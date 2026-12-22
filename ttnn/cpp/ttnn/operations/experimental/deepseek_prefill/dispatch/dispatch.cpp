@@ -6,7 +6,7 @@
 #include "device/dispatch_device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operation.hpp"
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 
@@ -24,15 +24,12 @@ std::array<ttnn::Tensor, 2> dispatch(
     uint32_t metadata_len,
     uint32_t max_dispatch_buffer_token_size,
     const std::optional<ttnn::Tensor>& padding_config,
-    const std::optional<ttnn::Tensor>& scales_tensor,
     const std::optional<ttnn::MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
     std::optional<uint32_t> cluster_axis,
     std::optional<uint32_t> num_links,
     std::optional<tt::tt_fabric::Topology> topology,
     bool use_l1_small_for_semaphores,
-    bool fp8_output,
-    bool fp8_scaled_input,
     uint32_t num_workers_per_sender) {
     auto* mesh_device = input_tensor.device();
     auto sd_id = subdevice_id.value_or(mesh_device->get_sub_device_ids().at(0));
@@ -41,13 +38,12 @@ std::array<ttnn::Tensor, 2> dispatch(
     // A singleton communication axis has no peers, even when other axes have devices.
     // Preserve omitted-axis behavior and the existing local worker pipeline.
     const bool singleton_domain =
-        mesh_device->shape().mesh_size() == 1 || (cluster_axis == 0 && mesh_device->shape()[0] == 1);
+        mesh_device->shape().mesh_size() == 1 ||
+        (cluster_axis.has_value() && *cluster_axis <= 1 && mesh_device->shape()[*cluster_axis] == 1);
     const bool local_only = singleton_domain && dispatch_group_size == 1;
     // Validate fabric configuration - only tested values are supported
     TT_FATAL(
-        cluster_axis.value_or(0) == 0,
-        "cluster_axis must be 0 (current value: {}). Other values are not tested.",
-        cluster_axis.value_or(0));
+        cluster_axis.value_or(0) <= 1, "cluster_axis must be 0 or 1 (current value: {}).", cluster_axis.value_or(0));
     TT_FATAL(
         (local_only || num_links.value_or(1) >= 1) && num_links.value_or(1) <= 4,
         "num_links must be between 1 and 4, or 0 on a singleton dispatch group (current value: {}).",
@@ -79,15 +75,12 @@ std::array<ttnn::Tensor, 2> dispatch(
         metadata_len,
         max_dispatch_buffer_token_size,
         padding_config,
-        scales_tensor,
         axis,
         num_links_,
         usable_topology,
         memory_config_,
         subdevice_core_range_set,
         use_l1_small_for_semaphores,
-        fp8_output,
-        fp8_scaled_input,
         num_workers_per_sender);
 }
 

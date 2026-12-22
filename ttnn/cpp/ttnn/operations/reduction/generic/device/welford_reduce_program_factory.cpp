@@ -5,13 +5,14 @@
 #include <bit>
 #include <cmath>
 
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/reduction/generic/device/reduce_op.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "welford_reduce_device_operation.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <cstdint>
 
 namespace ttnn::prim {
@@ -111,6 +112,40 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
     // hash, so the streaming and replay programmes remain distinct cache entries as the available L1 span changes.
     const auto usable_l1 = ttnn::operations::core::usable_program_l1_capacity(tensor_arg.device());
     plan.use_l1_replay = replay_tiles >= replay_min_tiles && footprint < usable_l1;
+    // The last tile may contain padding, but every shard needs at least one valid sample.
+    const bool width_has_no_empty_tiles = plan.Wt == tt::div_up(plan.W, plan.tile_width);
+    // Width groups use consecutive cores from the full grid. A custom manager can split
+    // a group across sub-devices or leave some of those workers outside its partitions.
+    const auto* device = tensor_arg.device();
+    if ((arch == tt::ARCH::BLACKHOLE || arch == tt::ARCH::WORMHOLE_B0) && plan.reduce_w &&
+        plan.input_format == DataFormat::Float32 && plan.output_format == DataFormat::Float32 &&
+        plan.fp32_dest_acc_en && plan.tile_width == 32 && plan.tile_height == 32 && width_has_no_empty_tiles &&
+        !operation_attributes.sub_core_grids &&
+        device->get_active_sub_device_manager_id() == device->get_default_sub_device_manager_id()) {
+        // At higher grid occupancy the gather cost moves the crossover to wider rows.
+        constexpr std::uint32_t width_shard_low_occupancy_units = 4;
+        constexpr std::uint32_t low_occupancy_min_tiles = 16;
+        constexpr std::uint32_t eight_shard_min_tiles = 32;
+        constexpr std::uint32_t four_shard_min_tiles = 64;
+
+        const auto grid = device->compute_with_storage_grid_size();
+        // Assign a separate core to every shard of every tile row.
+        for (auto shards : {8u, 4u}) {
+            const std::uint32_t min_tiles = plan.num_work_units <= width_shard_low_occupancy_units
+                                                ? low_occupancy_min_tiles
+                                                : (shards == 8 ? eight_shard_min_tiles : four_shard_min_tiles);
+            if (plan.Wt < min_tiles || grid.x * grid.y / plan.num_work_units < shards) {
+                continue;
+            }
+            // All cores reserve space for the longest shard, anchor, local state and gathered states.
+            const auto fp32_pages = static_cast<std::uint64_t>(tt::div_up(plan.Wt, shards)) + 1 + 1 + shards;
+            if (fp32_pages * plan.input_tile_size + plan.output_tile_size < usable_l1) {
+                plan.width_shards = shards;
+                plan.use_l1_replay = true;
+                break;
+            }
+        }
+    }
     return plan;
 }
 
@@ -121,11 +156,13 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
     tensor_return_value_t& tensor_return_value) {
     using namespace tt;
     using namespace tt::tt_metal;
-    using namespace tt::tt_metal::experimental;
 
     const auto& input = tensor_arg.mesh_tensor();
     const auto& output = tensor_return_value.mesh_tensor();
     const auto plan = select_plan(operation_attributes, tensor_arg);
+    if (plan.width_shards > 1) {
+        return create_parallel_width_program(plan, operation_attributes, tensor_arg, tensor_return_value);
+    }
     const auto W = plan.W;
     const auto H = plan.H;
     const auto Wt = plan.Wt;
@@ -735,14 +772,12 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-tt::tt_metal::experimental::ProgramRunArgs
-WelfordReduceDeviceOperation::WelfordReduceProgramFactory::override_runtime_arguments(
+tt::tt_metal::ProgramRunArgs WelfordReduceDeviceOperation::WelfordReduceProgramFactory::override_runtime_arguments(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_arg,
     tensor_return_value_t& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     using namespace tt::tt_metal;
-    using namespace tt::tt_metal::experimental;
     const auto& input = tensor_arg.mesh_tensor();
     const auto& output = tensor_return_value.mesh_tensor();
 
@@ -764,7 +799,7 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::override_runtime_argu
     params.kernel_run_args.push_back(
         KernelRunArgs{.kernel = COMPUTE_G1, .common_runtime_arg_values = compute_common_args});
     const auto plan = select_plan(operation_attributes, tensor_arg);
-    if (!plan.core_group_2.ranges().empty()) {
+    if (plan.width_shards == 1 && !plan.core_group_2.ranges().empty()) {
         params.kernel_run_args.push_back(
             KernelRunArgs{.kernel = COMPUTE_G2, .common_runtime_arg_values = compute_common_args});
     }

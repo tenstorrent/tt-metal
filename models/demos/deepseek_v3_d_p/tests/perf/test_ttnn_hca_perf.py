@@ -22,14 +22,13 @@ from loguru import logger
 import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Attention
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
+from models.demos.deepseek_v3_d_p.reference.attention_ops import DeepseekV4Attention
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.test_ttnn_hca import _MESH_CONFIGS, _SEED, _config
 from models.demos.deepseek_v3_d_p.tt.mla.heavily_compressed_attention import TtHCA
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import is_high_power
-from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program_merged
+from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged
 
 _CHUNK = PREFILL_CHUNK_TOKENS
 _CHUNKS = 2
@@ -37,8 +36,8 @@ _MAX_SEQ = 56_320  # the demo context, 11 chunks of 5120
 _MARGIN = 0.05
 
 _BASELINES = [
-    pytest.param("flash", DeepSeekV4FlashConfig, 10_300_000, id="flash"),  # both chunks -> 5.15 ms a chunk
-    pytest.param("pro", DeepSeekV4ProConfig, 18_420_000, id="pro"),  # both chunks -> 9.21 ms a chunk
+    pytest.param("flash", FlashShape, 10_300_000, id="flash"),  # both chunks -> 5.15 ms a chunk
+    pytest.param("pro", ProShape, 18_420_000, id="pro"),  # both chunks -> 9.21 ms a chunk
 ]
 
 # The team gates perf on the 14kW hosts. Set this to run anywhere for bring-up, where the baselines

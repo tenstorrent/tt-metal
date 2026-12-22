@@ -509,6 +509,7 @@ void cb_wait_front(int32_t operand, int32_t num_pages) {
  * | dst_local_l1_addr                 | Address in local L1 memory                         | uint32_t  | 0..1MB                           | True     |
  * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB                           | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 or 1                           | False    |
+ * | enable_noc_tracing (template argument) | NOC tracing enable                                 | bool      | true or false                    | False    |
  */
 // clang-format on
 template <bool enable_noc_tracing = true>
@@ -559,6 +560,10 @@ inline void noc_async_read(
  * Sets the stateful registers for an asynchronous read for a single packet with size <= NOC_MAX_BURST_SIZE (i.e. maximum packet size).
  * Refer to \a noc_async_read_set_state for more details.
  *
+ * If src_noc_addr is PCIe-routed, call \a noc_async_read_clear_pcie_state after the last read of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_TARG_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary read on read_cmd_buf.
+ *
  * Return value: None
  *
  * | Argument                          | Description                                        | Data type | Valid range                              | required |
@@ -591,7 +596,7 @@ FORCE_INLINE void noc_async_read_one_packet_set_state(
  * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..1MB              | True     |
  * | vc                                | Which VC to use for the transaction                | uint32_t  | 0-3 (Unicast VCs)   | False    |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 or 1              | False    |
- * | inc_num_issued (template argument)| Whether issued read counter should be increment    | uint32_t  | Any uint32_t number | False    |
+ * | inc_num_issued (template argument)| Whether issued read counter should be incremented  | bool      | true or false       | False    |
  * | use_vc (template argument)        | Enable custom VC usage                             | bool      | True or False       | False    |
  */
 // clang-format on
@@ -727,7 +732,8 @@ FORCE_INLINE void noc_async_read_with_state(
 // clang-format on
 inline void noc_async_read_clear_pcie_state(uint8_t noc = noc_index, uint8_t cmd_buf = read_cmd_buf) {
 #ifdef ARCH_BLACKHOLE
-    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    while (!noc_cmd_buf_ready(noc, cmd_buf)) {
+    }
     noc_cmd_buf_clear_targ_addr_mid(noc, cmd_buf);
 #endif
 }
@@ -1136,7 +1142,8 @@ FORCE_INLINE void noc_async_write_with_state(
 // clang-format on
 inline void noc_async_write_clear_pcie_state(uint8_t noc = noc_index, uint8_t cmd_buf = write_cmd_buf) {
 #ifdef ARCH_BLACKHOLE
-    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    while (!noc_cmd_buf_ready(noc, cmd_buf)) {
+    }
     noc_cmd_buf_clear_ret_addr_mid(noc, cmd_buf);
 #endif
 }
@@ -1615,17 +1622,20 @@ FORCE_INLINE void noc_async_write_page(
  * | s                          | TensorAccessor object                            | TensorAccessor | Any TensorAccessor object, refer to \a tensor_accessor.h | True     |
  * | dst_local_l1_addr          | Destination address in local L1 memory           | uint32_t       | 0..1MB                                                   | True     |
  * | noc                        | Which NOC to use for the transaction             | uint8_t        | 0 or 1                                                   | False    |
+ * | DSpec (template parameter) | DistributionSpec type                            | typename       | Deduced from s                                           | False    |
  */
 // clang-format on
 template <typename DSpec>
 FORCE_INLINE void noc_async_read_shard(
     const uint32_t shard_id, const TensorAccessor<DSpec>& s, std::uint32_t dst_local_l1_addr, uint8_t noc = noc_index) {
     auto shard_volume = s.dspec().shard_volume();
+    // Use the bank stride, not the page size: with an unaligned page size, page_size * shard_volume would stop short of
+    // the shard's last pages in the bank.
     RECORD_NOC_EVENT_WITH_ADDR(
         NocEventType::READ,
         dst_local_l1_addr,
         tensor_accessor::detail::transfer_shard_noc_addr(s, shard_id, /*offset=*/0, noc),
-        s.get_aligned_page_size() * shard_volume,
+        s.get_bank_page_stride() * shard_volume,
         -1,
         false,
         noc);
@@ -1633,7 +1643,7 @@ FORCE_INLINE void noc_async_read_shard(
     noc_async_read_impl<NOC_MAX_BURST_SIZE + 1, false>(
         tensor_accessor::detail::transfer_shard_noc_addr(s, shard_id, /*offset=*/0, noc),
         dst_local_l1_addr,
-        s.get_aligned_page_size() * shard_volume,
+        s.get_bank_page_stride() * shard_volume,
         noc);
 }
 
@@ -1659,11 +1669,13 @@ template <typename DSpec, bool posted = false>
 FORCE_INLINE void noc_async_write_shard(
     const uint32_t shard_id, const TensorAccessor<DSpec>& s, std::uint32_t src_local_l1_addr, uint8_t noc = noc_index) {
     auto shard_volume = s.dspec().shard_volume();
+    // Use the bank stride, not the page size: with an unaligned page size, page_size * shard_volume would stop short of
+    // the shard's last pages in the bank.
     RECORD_NOC_EVENT_WITH_ADDR(
         NocEventType::WRITE_,
         src_local_l1_addr,
         tensor_accessor::detail::transfer_shard_noc_addr(s, shard_id, /*offset=*/0, noc),
-        s.get_aligned_page_size() * shard_volume,
+        s.get_bank_page_stride() * shard_volume,
         NOC_UNICAST_WRITE_VC,
         posted,
         noc);
@@ -1671,7 +1683,7 @@ FORCE_INLINE void noc_async_write_shard(
     noc_async_write_impl<NOC_MAX_BURST_SIZE + 1, false, posted>(
         src_local_l1_addr,
         tensor_accessor::detail::transfer_shard_noc_addr(s, shard_id, /*offset=*/0, noc),
-        s.get_aligned_page_size() * shard_volume,
+        s.get_bank_page_stride() * shard_volume,
         noc);
 }
 
@@ -1927,7 +1939,8 @@ void noc_async_read_barrier(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_reads_flushed(noc));
     } else {
-        while (!ncrisc_noc_reads_flushed(noc));
+        while (!ncrisc_noc_reads_flushed(noc)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NRBD");
@@ -1957,7 +1970,8 @@ void noc_async_write_barrier(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_nonposted_writes_flushed(noc));
     } else {
-        while (!ncrisc_noc_nonposted_writes_flushed(noc));
+        while (!ncrisc_noc_nonposted_writes_flushed(noc)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NWBD");
@@ -1986,7 +2000,8 @@ void noc_async_writes_flushed(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_nonposted_writes_sent(noc));
     } else {
-        while (!ncrisc_noc_nonposted_writes_sent(noc));
+        while (!ncrisc_noc_nonposted_writes_sent(noc)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NWFD");
@@ -2012,7 +2027,8 @@ void noc_async_posted_writes_flushed(uint8_t noc = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_posted_writes_sent(noc));
     } else {
-        while (!ncrisc_noc_posted_writes_sent(noc));
+        while (!ncrisc_noc_posted_writes_sent(noc)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NPWD");
@@ -2040,7 +2056,8 @@ void noc_async_atomic_barrier(uint8_t noc_idx = noc_index) {
             invalidate_l1_cache();
         } while (!ncrisc_dynamic_noc_nonposted_atomics_flushed(noc_idx));
     } else {
-        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx));
+        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx)) {
+        }
     }
     invalidate_l1_cache();
     WAYPOINT("NABD");
@@ -2082,15 +2099,20 @@ void noc_async_full_barrier(uint8_t noc_idx = noc_index) {
         WAYPOINT("NFBD");
     } else {
         WAYPOINT("NFBW");
-        while (!ncrisc_noc_reads_flushed(noc_idx));
+        while (!ncrisc_noc_reads_flushed(noc_idx)) {
+        }
         WAYPOINT("NFCW");
-        while (!ncrisc_noc_nonposted_writes_sent(noc_idx));
+        while (!ncrisc_noc_nonposted_writes_sent(noc_idx)) {
+        }
         WAYPOINT("NFDW");
-        while (!ncrisc_noc_nonposted_writes_flushed(noc_idx));
+        while (!ncrisc_noc_nonposted_writes_flushed(noc_idx)) {
+        }
         WAYPOINT("NFEW");
-        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx));
+        while (!ncrisc_noc_nonposted_atomics_flushed(noc_idx)) {
+        }
         WAYPOINT("NFFW");
-        while (!ncrisc_noc_posted_writes_sent(noc_idx));
+        while (!ncrisc_noc_posted_writes_sent(noc_idx)) {
+        }
         WAYPOINT("NFBD");
     }
 }
@@ -2106,7 +2128,7 @@ void noc_async_full_barrier(uint8_t noc_idx = noc_index) {
  *
  * | Argument  | Description                            | Type     | Valid Range        | Required |
  * |-----------|----------------------------------------|----------|--------------------|----------|
- * | sem_addr  | Semaphore address in local L1 memory   | uint32_t | 0..1MB             | True     |
+ * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..1MB   | True     |
  * | val       | The target value of the semaphore      | uint32_t | Any uint32_t value | True     |
  */
 // clang-format on
@@ -2430,7 +2452,7 @@ FORCE_INLINE void noc_inline_dw_write_with_state(
  * | incr                       | The value to increment by                                        | uint32_t | Any uint32_t value               | True     |
  * | noc_id                     | Which NOC to use for the transaction                             | uint8_t  | 0 or 1                           | False    |
  * | vc                         | Which VC to use for the transaction                              | uint8_t  | 0-3 (Unicast VCs)                | False    |
- * | posted (template argument) | Whether the call is posted or nonposted (i.e. needs to be acked) | uint32_t | true or false                    | False    |
+ * | posted (template argument) | Whether the call is posted or nonposted (i.e. needs to be acked) | bool     | true or false                    | False    |
  */
 // clang-format on
 template <bool posted = false>
@@ -2604,7 +2626,8 @@ void noc_async_read_barrier_with_trid(uint32_t trid, uint8_t noc = noc_index) {
     RECORD_NOC_EVENT(NocEventType::READ_BARRIER_WITH_TRID, false, noc);
     // Order the counter poll after the NIU processes the read issue.
     // The NOC_CMD_CTRL read-back value must be used; an unused read is insufficient on Blackhole.
-    while (!noc_cmd_buf_ready(noc, read_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, read_cmd_buf)) {
+    }
     while (!ncrisc_noc_read_with_transaction_id_flushed(noc, trid)) {
         continue;
     }
@@ -2753,9 +2776,11 @@ void noc_async_write_barrier_with_trid(uint32_t trid, uint8_t noc = noc_index) {
     WAYPOINT("NWTW");
     RECORD_NOC_EVENT(NocEventType::WRITE_BARRIER_WITH_TRID, false, noc);
     // Order the counter poll after the write command reaches the NIU. The read-back value must be used.
-    while (!noc_cmd_buf_ready(noc, write_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
+    }
     if constexpr (write_reg_cmd_buf != write_cmd_buf) {
-        while (!noc_cmd_buf_ready(noc, write_reg_cmd_buf));
+        while (!noc_cmd_buf_ready(noc, write_reg_cmd_buf)) {
+        }
     }
     while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc, trid)) {
         continue;
@@ -2783,9 +2808,11 @@ void noc_async_write_flushed_with_trid(uint32_t trid, uint8_t noc = noc_index) {
     RECORD_NOC_EVENT(NocEventType::WRITE_FLUSH_WITH_TRID, false, noc);
     WAYPOINT("NFTW");
     // Order the counter poll after the write command reaches the NIU. The read-back value must be used.
-    while (!noc_cmd_buf_ready(noc, write_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
+    }
     if constexpr (write_reg_cmd_buf != write_cmd_buf) {
-        while (!noc_cmd_buf_ready(noc, write_reg_cmd_buf));
+        while (!noc_cmd_buf_ready(noc, write_reg_cmd_buf)) {
+        }
     }
     while (!ncrisc_noc_nonposted_write_with_transaction_id_sent(noc, trid)) {
         continue;

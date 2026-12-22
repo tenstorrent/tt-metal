@@ -2,6 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
+import warnings
+
 import pytest
 import torch
 
@@ -62,13 +65,14 @@ def run_moreh_softmax_nan_pad_test(shape, dim, strategy, device, provide_output=
     tt_output = (
         create_ttnn_tilized_tensor(torch.full(shape, float("nan")), device, ttnn.bfloat16) if provide_output else None
     )
-    result = ttnn.moreh_softmax(
-        create_ttnn_tilized_tensor(torch_input, device, ttnn.bfloat16),
-        dim,
-        output_tensor=tt_output,
-        strategy=strategy,
-        compute_kernel_config=get_compute_kernel_options(False),
-    )
+    with pytest.warns(FutureWarning, match="moreh_softmax"):
+        result = ttnn.moreh_softmax(
+            create_ttnn_tilized_tensor(torch_input, device, ttnn.bfloat16),
+            dim,
+            output_tensor=tt_output,
+            strategy=strategy,
+            compute_kernel_config=get_compute_kernel_options(False),
+        )
     # Check the provided buffer itself, not the return value.
     actual = ttnn.to_torch(tt_output if provide_output else result)
 
@@ -87,14 +91,15 @@ def run_moreh_softmax_backward_nan_pad_test(shape, dim, strategy, device, provid
     tt_input_grad = (
         create_ttnn_tilized_tensor(torch.full(shape, float("nan")), device, ttnn.bfloat16) if provide_output else None
     )
-    result = ttnn.moreh_softmax_backward(
-        create_ttnn_tilized_tensor(torch_output.detach(), device, ttnn.bfloat16),
-        create_ttnn_tilized_tensor(torch_output_grad, device, ttnn.bfloat16),
-        dim,
-        input_grad_tensor=tt_input_grad,
-        strategy=strategy,
-        compute_kernel_config=get_compute_kernel_options(False),
-    )
+    with pytest.warns(FutureWarning, match="moreh_softmax_backward"):
+        result = ttnn.moreh_softmax_backward(
+            create_ttnn_tilized_tensor(torch_output.detach(), device, ttnn.bfloat16),
+            create_ttnn_tilized_tensor(torch_output_grad, device, ttnn.bfloat16),
+            dim,
+            input_grad_tensor=tt_input_grad,
+            strategy=strategy,
+            compute_kernel_config=get_compute_kernel_options(False),
+        )
     # Check the provided buffer itself, not the return value.
     actual = ttnn.to_torch(tt_input_grad if provide_output else result)
 
@@ -249,3 +254,31 @@ def test_softmax_backward_shape_mismatch(backward_op, device, expect_error):
         backward_op(tt_output, tt_small, dim)
     with expect_error(RuntimeError, "input_grad shape"):
         backward_op(tt_output, tt_output_grad, dim, input_grad_tensor=tt_small)
+
+
+DEPRECATED_ENTRY_POINTS = [
+    "moreh_softmax",
+    "moreh_softmin",
+    "moreh_logsoftmax",
+    "moreh_softmax_backward",
+    "moreh_softmin_backward",
+    "moreh_logsoftmax_backward",
+]
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("fast_runtime_mode", [True, False])
+@pytest.mark.parametrize("name", DEPRECATED_ENTRY_POINTS)
+def test_moreh_softmax_deprecation_warning_points_at_caller(name, fast_runtime_mode, device):
+    operation = getattr(ttnn, name)
+    tensor = create_ttnn_tilized_tensor(torch.rand(1, 1, 32, 32), device, ttnn.bfloat16)
+    args = (tensor, tensor, 3) if name.endswith("_backward") else (tensor, 3)
+    with ttnn.manage_config("enable_fast_runtime_mode", fast_runtime_mode):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            call_line = inspect.currentframe().f_lineno + 1
+            operation(*args)
+    deprecations = [
+        w for w in record if issubclass(w.category, FutureWarning) and f"ttnn.{name} is deprecated" in str(w.message)
+    ]
+    assert [(w.filename, w.lineno) for w in deprecations] == [(__file__, call_line)]

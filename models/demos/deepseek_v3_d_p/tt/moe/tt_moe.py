@@ -23,18 +23,15 @@ from loguru import logger
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.moe.debug_logging import DEBUG_LOGGING_ENABLED
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
-    MOE_TRANSPORTS,
     ExpertMapping,
-    axis_wired_into_ring,
-    combine_overlap_payload_size,
-    fabric2d_setup_error,
+    get_ep_mesh_composer,
     get_ep_mesh_mapper,
+    get_sp_mesh_composer,
 )
-from models.demos.deepseek_v3_d_p.tt.moe.tt_combine import TtCombine2dModule, TtCombineModule
-from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatch2dModule, TtDispatchModule
+from models.demos.deepseek_v3_d_p.tt.moe.tt_combine import TtCombineModule
+from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatchModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_latent_proj import TtLatentMoeProjections
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, TtMoEGateConfig, TtMoEGatePrefill
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_intermediates import TtMoEIntermediates
@@ -130,6 +127,7 @@ class TtMoe(LightweightModule):
         latent_weights: dict | None = None,
         latent_use_norm: bool = True,
         gate_bias_centered: bool = False,
+        sp_axis: int = 0,
     ):
         """Build TTNN cache for MoE (gate + routed experts + shared expert) without device copy.
 
@@ -137,7 +135,12 @@ class TtMoe(LightweightModule):
         intermediate differs from the routed experts' (Kimi-K3: 6144 vs 3072). Note the routed-expert
         cache needs no dim arguments -- it derives shapes from the weight tensors themselves -- so
         ``routed_emb_dim`` does not appear here.
+
+        ``sp_axis`` is the mesh axis the dispatch groups run along (TP is the other one); it decides
+        the per-device placement baked into every cached tensor, so it must match the TtMoe that
+        loads the cache (see mesh_cache_key for keeping the two layouts' caches apart).
         """
+        tp_axis = 1 - sp_axis
         if shared_hidden_dim is None:
             shared_hidden_dim = hidden_dim
         # Build gate cache (delegate to TtMoEGatePrefill)
@@ -150,6 +153,8 @@ class TtMoe(LightweightModule):
                 n_routed_experts=gate_weights["weight"].shape[0],
                 bias_centered=gate_bias_centered,
             )
+            gate_config.ccl_config["DISPATCH_AXIS"] = sp_axis
+            gate_config.ccl_config["TP_AXIS"] = tp_axis
 
             TtMoEGatePrefill.build_ttnn_cache(
                 torch_weight=gate_weights["weight"],
@@ -169,6 +174,7 @@ class TtMoe(LightweightModule):
                 routed_expert_weights_dtype,
                 cache_path,
                 f"layer_{layer_idx}.routed_expert",
+                sp_axis=sp_axis,
             )
 
         # Build shared expert cache
@@ -181,6 +187,7 @@ class TtMoe(LightweightModule):
                 shared_expert_weights_dtype,
                 cache_path,
                 f"layer_{layer_idx}.shared_expert",
+                tp_axis=tp_axis,
             )
 
         # Gated on the weights, not the dims alone: without weights the placeholder branch would write
@@ -195,6 +202,7 @@ class TtMoe(LightweightModule):
                 cache_path=cache_path,
                 cache_name_prefix=f"layer_{layer_idx}.latent_proj",
                 use_norm=latent_use_norm,
+                tp_axis=tp_axis,
             )
 
     def __init__(
@@ -215,8 +223,6 @@ class TtMoe(LightweightModule):
         n_expert_groups: int,
         n_limited_groups: int,
         route_scale: float,
-        dispatch_fwd_vc_pages: int,
-        combine_fwd_vc_pages: int,
         num_links: Union[int, tuple[int, int]] = 1,
         topology: Union[ttnn.Topology, tuple[ttnn.Topology, ttnn.Topology]] = ttnn.Topology.Linear,
         routed_expert_weights: list[dict] = None,
@@ -224,7 +230,6 @@ class TtMoe(LightweightModule):
         routed_expert_activations_dtype=ttnn.bfloat8_b,
         routed_expert_weights_dtype=DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         routed_expert_activation=ttnn.RoutedExpertActivation.Silu,
-        routed_expert_hybrid_token_threshold=None,
         routed_expert_weights_dram_nd_sharded: Optional[bool] = None,
         shared_expert_activations_dtype=ttnn.bfloat16,
         shared_expert_weights_dtype=ttnn.bfloat8_b,
@@ -246,9 +251,8 @@ class TtMoe(LightweightModule):
         latent_use_norm: bool = True,
         rms_norm_eps: float = 1e-5,
         max_gate_seq_len_per_chip: Optional[int] = None,
-        overlap_routed_expert_with_combine: Optional[bool] = False,
-        moe_transport: Optional[str] = "direct",
         gate_bias_centered: bool = False,
+        sp_axis: int = 0,
     ):
         """
         Initialize TtMoe module.
@@ -269,9 +273,9 @@ class TtMoe(LightweightModule):
             emb_dim: Embedding dimension (default: 7168)
             hidden_dim: Hidden/intermediate dimension (default: 2048)
             num_links: Number of ethernet links for CCL. Int applies to both axes;
-                       tuple (row, col) allows separate config per axis.
+                       tuple (axis 0, axis 1) allows separate config per mesh axis.
             topology: CCL topology. Scalar applies to both axes;
-                      tuple (row, col) allows separate config per axis.
+                      tuple (axis 0, axis 1) allows separate config per mesh axis.
             routed_expert_weights: Optional list of dicts with gate_proj, up_proj, down_proj
                                    per expert. Length must be experts_per_chip.
             shared_expert_weights: Optional dict with gate_proj, up_proj, down_proj
@@ -317,55 +321,19 @@ class TtMoe(LightweightModule):
             rms_norm_eps: eps for that latent norm. Passed explicitly because
                 TtDistributedRmsNorm defaults to 1e-6 while K3's config says 1e-5.
             routed_expert_activation: GLU activation the fused routed-expert kernel runs.
-                Defaults to SiLU (DeepSeek / K2.7 / GLM). Kimi-K3 passes SituGlu. Routed only --
+                Defaults to SiLU (DeepSeek / GLM). Kimi-K3 passes SituGlu. Routed only --
                 the shared expert takes shared_expert_activation, which is a separate knob.
-            routed_expert_hybrid_token_threshold: split the routed experts across BOTH
-                routed-expert ops by load. None (default) keeps the single-op path. An int T
-                sends experts with <= T active tokens to moe_fused_swiglu and the rest to
-                unified_routed_expert_moe; each op reads the same device-resident counts and
-                drops the experts outside its band, so the split needs no extra tensor and no
-                host sync. The crossover is per model and per shape, not a constant -- measure
-                before choosing T: the two ops' per-shape device times are gated by
-                test_moe_fused_swiglu_perf.py and test_single_routed_expert_perf.py.
             routed_expert_weights_dram_nd_sharded: DRAM placement of the routed-expert weights.
                 None (default) takes TtRoutedExpert's arch default -- ND-sharded on Blackhole, where
                 both routed-expert ops read a per-core weight slice as one NoC transaction per
                 K-row; interleaved elsewhere. Passed straight through; the cache is placement-
                 agnostic, so this never invalidates one.
-            overlap_routed_expert_with_combine: run the routed expert and combine_fabric2d as ONE program
-                (hybrid_routed_expert_moe in overlap mode), combine taking each expert as soon as it is
-                written. Blackhole only. Off by default (False): only models that opt in with
-                ROUTED_EXPERT_COMBINE_OVERLAP (Kimi K2.7, GLM 5.3, Mistral Small 4) pass
-                init_helpers.routed_expert_combine_overlap_arg's None, which means on wherever it is
-                supported AND the mesh's fabric payload fits half a bf16 token plus combine_fabric2d's
-                routing tail -- open the mesh with init_helpers.moe_fabric_payload_size for that; with the
-                model's own EMB_SIZE payload MoE runs the routed expert then combine. True demands it.
-                Also needs a threshold that leaves the unified half some experts. Traced and eager forwards alike
-                overlap. Its three global semaphores and its DRAM forwarding buffer live in the mesh's TT_CCL;
-                everything else it places in L1 is freed when the op returns.
-            moe_transport: Which ops move tokens between chips, one of MOE_TRANSPORTS or None.
-                  "direct" (default): dispatch and combine (TtDispatchModule, TtCombineModule); the
-                    fabric carries each token straight to its destination chip.
-                  "fabric2d": dispatch_fabric2d and combine_fabric2d (TtDispatch2dModule,
-                    TtCombine2dModule); each chip on the way stores the token in DRAM and passes it on.
-                    Raises if the mesh cannot run it.
-                  None: "fabric2d" wherever the mesh can run it, "direct" elsewhere. Only models that opt
-                    in with MOE_FABRIC2D_TRANSPORT (Kimi K2.7, GLM 5.3) pass it, through
-                    init_helpers.moe_transport_arg.
-                The transport selects dispatch, and combine while overlap_routed_expert_with_combine is
-                off; with it on, combine_fabric2d runs inside the overlapped program under either
-                transport. With overlap_shared_expert_with_dispatch on,
-                "fabric2d" gives dispatch two core rows instead of one, which leaves the shared expert
-                one row fewer. "fabric2d" needs a Ring axis-0 topology on a 2D fabric whose axis 0 is
-                wired into a ring, an even axis-0 size of at least 4, metadata_len == 3,
-                num_experts_per_tok <= DISPATCH_FABRIC2D_MAX_TOPK, and a fabric max payload that fits
-                a whole routed_emb_dim bf16 token padded to 64 B plus a 64 B routing tail: open the
-                mesh with init_helpers.moe_fabric_payload_size for a model that opts in.
-            dispatch_fwd_vc_pages: Pages one of dispatch_fabric2d's forwarding channels holds.
-            combine_fwd_vc_pages: Pages one of combine's forwarding channels holds, for combine_fabric2d and
-                for the routed expert overlapped with combine.
             gate_bias_centered: cache and use the gate's correction bias mean-centred (the model config's
                 MOE_GATE_BIAS_CENTERED, see tt_moe_gate_prefill.centre_gate_bias).
+            sp_axis: Mesh axis the dispatch groups (SP) run along; TP is the other axis. 0 (default)
+                is the 8x4 Galaxy layout; 1 puts SP on the 4-wide ring axis for the 4x4 prefill
+                stages. Dispatch / combine run on sp_axis; the gate all-reduce, shared expert, latent
+                projections, x all-gather and post-combine reduce run on the TP axis.
         """
         super().__init__()
         self.mesh_device = mesh_device
@@ -378,43 +346,27 @@ class TtMoe(LightweightModule):
         self.num_routed_experts = num_routed_experts
         self.num_experts_per_tok = num_experts_per_tok
         self.seq_len_per_chip = seq_len_per_chip
-        self.dispatch_fwd_vc_pages = dispatch_fwd_vc_pages
-        self.combine_fwd_vc_pages = combine_fwd_vc_pages
         self.layer_idx = layer_idx  # GLOBAL index; only consumed by the env-gated routing dump
         self.emb_dim = emb_dim
         self.hidden_dim = hidden_dim
         self.routed_emb_dim = emb_dim if routed_emb_dim is None else routed_emb_dim
         self.shared_hidden_dim = hidden_dim if shared_hidden_dim is None else shared_hidden_dim
         self.use_latent_moe = self.routed_emb_dim != emb_dim
+        assert sp_axis in (0, 1), f"sp_axis must be 0 or 1, got {sp_axis}"
+        self.sp_axis = sp_axis
+        self.tp_axis = 1 - sp_axis
 
-        # Unpack row/col CCL config
+        # Per-axis CCL config: tuples are indexed by mesh axis (axis 0, axis 1), so pick the SP and TP
+        # entries by axis.
         if isinstance(num_links, tuple):
-            self.row_num_links, self.col_num_links = num_links
+            self.sp_num_links, self.tp_num_links = num_links[self.sp_axis], num_links[self.tp_axis]
         else:
-            self.row_num_links = self.col_num_links = num_links
+            self.sp_num_links = self.tp_num_links = num_links
 
         if isinstance(topology, tuple):
-            self.row_topology, self.col_topology = topology
+            self.sp_topology, self.tp_topology = topology[self.sp_axis], topology[self.tp_axis]
         else:
-            self.row_topology = self.col_topology = topology
-
-        if moe_transport is not None and moe_transport not in MOE_TRANSPORTS:
-            raise ValueError(f"TtMoe: moe_transport must be one of {MOE_TRANSPORTS} or None, got {moe_transport!r}")
-        # Settled before the sub-device manager, which a failure in the wrappers' own checks would leave registered.
-        fabric2d_error = None
-        if moe_transport != "direct":
-            if self.row_topology != ttnn.Topology.Ring:
-                fabric2d_error = f"fabric2d runs a ring on axis 0, but the axis-0 topology is {self.row_topology}"
-            elif metadata_len != 3:
-                fabric2d_error = f"the fabric2d ops write 3 metadata fields per token, got {metadata_len=}"
-            else:
-                fabric2d_error = fabric2d_setup_error(
-                    mesh_device,
-                    cluster_axis=0,
-                    emb_dim=self.routed_emb_dim,
-                    op="dispatch",
-                    num_experts_per_tok=num_experts_per_tok,
-                )
+            self.sp_topology = self.tp_topology = topology
 
         self.overlap_shared_expert_with_dispatch = overlap_shared_expert_with_dispatch
         # Optional SubDeviceTraceController (capture phase): the shared-expert/dispatch overlap's
@@ -439,9 +391,12 @@ class TtMoe(LightweightModule):
             max_sp_dim=max_gate_seq_len_per_chip,
             bias_centered=gate_bias_centered,
         )
-        gate_config.ccl_config["NUM_LINKS"] = self.col_num_links if isinstance(num_links, tuple) else num_links
-        # The gate all-reduce runs on the TP axis (cluster_axis=TP_AXIS), so it follows col_topology.
-        gate_config.ccl_config["TOPOLOGY"] = self.col_topology
+        gate_config.ccl_config["DISPATCH_AXIS"] = self.sp_axis
+        gate_config.ccl_config["TP_AXIS"] = self.tp_axis
+        # The gate's only collective is its all-reduce on the TP axis (cluster_axis=TP_AXIS), so its one
+        # NUM_LINKS and TOPOLOGY are the TP axis's.
+        gate_config.ccl_config["NUM_LINKS"] = self.tp_num_links
+        gate_config.ccl_config["TOPOLOGY"] = self.tp_topology
         if gate_score_func is not None:
             gate_config.score_func = gate_score_func
 
@@ -469,9 +424,10 @@ class TtMoe(LightweightModule):
         self.routing_setup = TtMoERoutingSetup(
             mesh_device,
             expert_dispatch_table,
-            num_links=gate_config.ccl_config["NUM_LINKS"],
+            num_links=self.sp_num_links,  # offset_cumsum gathers along the SP axis
             experts_per_chip=experts_per_chip,
             use_l1_small_for_semaphores=routing_use_l1_small_for_semaphores,
+            sp_axis=self.sp_axis,
         )
         logger.debug(f"Initializing TtMoe")
         logger.debug(f"  mesh_device.shape={mesh_device.shape}")
@@ -481,31 +437,10 @@ class TtMoe(LightweightModule):
         logger.debug(f"  seq_len_per_chip={seq_len_per_chip}, emb_dim={emb_dim}, hidden_dim={hidden_dim}")
 
         self.tt_expert_dispatch_table = TtDispatchModule.shard_expert_dispatch_table(
-            mesh_device, expert_dispatch_table, dispatch_axis=0
+            mesh_device, expert_dispatch_table, dispatch_axis=self.sp_axis
         )
-        # The ring wiring needs a device tensor, and this is the first.
-        if (
-            moe_transport != "direct"
-            and fabric2d_error is None
-            and not axis_wired_into_ring(self.tt_expert_dispatch_table, cluster_axis=0)
-        ):
-            fabric2d_error = (
-                f"the fabric {ttnn.get_fabric_config()} came up without a wrap link on axis 0; check the wrap cabling"
-            )
-        if fabric2d_error is not None and moe_transport == "fabric2d":
-            raise ValueError(f"TtMoe: moe_transport 'fabric2d': {fabric2d_error}")
-        if moe_transport is None:
-            moe_transport = "direct" if fabric2d_error is not None else "fabric2d"
-            if fabric2d_error is not None:
-                logger.info(f"TtMoe: running dispatch and combine, not the fabric2d ops: {fabric2d_error}")
-        self.moe_transport = moe_transport
-
-        force_shared_expert_linear = (
-            self.overlap_shared_expert_with_dispatch
-            and self.col_topology == ttnn.Topology.Ring
-            and moe_transport != "fabric2d"
-        )
-        self.shared_expert_topology = ttnn.Topology.Linear if force_shared_expert_linear else self.col_topology
+        force_shared_expert_linear = self.overlap_shared_expert_with_dispatch and self.tp_topology == ttnn.Topology.Ring
+        self.shared_expert_topology = ttnn.Topology.Linear if force_shared_expert_linear else self.tp_topology
         if force_shared_expert_linear:
             logger.info(
                 "TtMoe: shared-expert reduce-scatter forced to Linear (overlapped with the direct dispatch on a "
@@ -522,9 +457,7 @@ class TtMoe(LightweightModule):
         # sub-device manager is created.
         # ========================================
         if self.overlap_shared_expert_with_dispatch:
-            # routed_x is TILE, so dispatch_fabric2d untilizes it on row 1, under its senders on row 0
-            # next to the ethernet cores.
-            dispatch_sd_rows = 2 if moe_transport == "fabric2d" else 1
+            dispatch_sd_rows = 1
             grid = mesh_device.compute_with_storage_grid_size()
             grid_x, grid_y = grid.x, grid.y
             assert 0 < dispatch_sd_rows < grid_y, f"dispatch_sd_rows={dispatch_sd_rows} must be in (0, grid_y={grid_y})"
@@ -553,68 +486,31 @@ class TtMoe(LightweightModule):
             self.shared_sd_cores = None
             logger.debug("Sub-devices disabled: shared expert and dispatch will run sequentially")
 
-        # Initialize dispatch module (row axis: axis 0)
-        if moe_transport == "fabric2d":
-            self.dispatch_module = TtDispatch2dModule(
-                mesh_device=mesh_device,
-                experts_per_chip=experts_per_chip,
-                num_routed_experts=num_routed_experts,
-                num_experts_per_tok=num_experts_per_tok,
-                max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-                seq_len_per_chip=seq_len_per_chip,
-                emb_dim=self.routed_emb_dim,
-                cluster_axis=0,
-                num_links=self.row_num_links,
-                subdevice_id=self.dispatch_sd_id,
-                # Fetched here, at init, so the buffers are placed before any forward's tensors, and every layer
-                # shares one pair.
-                buffers=self.tt_ccl.get_dispatch_fabric2d_buffers(
-                    self.routed_emb_dim, seq_len_per_chip, self.row_num_links, self.dispatch_fwd_vc_pages
-                ),
-                fwd_vc_pages=self.dispatch_fwd_vc_pages,
-            )
-        else:
-            self.dispatch_module = TtDispatchModule(
-                mesh_device=mesh_device,
-                dispatch_group_size=dispatch_group_size,
-                experts_per_chip=experts_per_chip,
-                num_routed_experts=num_routed_experts,
-                num_experts_per_tok=num_experts_per_tok,
-                metadata_len=metadata_len,
-                max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-                seq_len_per_chip=seq_len_per_chip,
-                emb_dim=self.routed_emb_dim,
-                cluster_axis=0,
-                num_links=self.row_num_links,
-                topology=self.row_topology,
-                subdevice_id=self.dispatch_sd_id,
-            )
+        # Initialize dispatch module (SP axis)
+        self.dispatch_module = TtDispatchModule(
+            dispatch_group_size=dispatch_group_size,
+            experts_per_chip=experts_per_chip,
+            num_routed_experts=num_routed_experts,
+            num_experts_per_tok=num_experts_per_tok,
+            metadata_len=metadata_len,
+            max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
+            cluster_axis=self.sp_axis,
+            num_links=self.sp_num_links,
+            topology=self.sp_topology,
+            subdevice_id=self.dispatch_sd_id,
+        )
 
-        # Initialize combine module (row axis: axis 0)
-        if moe_transport == "fabric2d":
-            self.combine_module = TtCombine2dModule(
-                mesh_device=mesh_device,
-                experts_per_chip=experts_per_chip,
-                num_experts_per_tok=num_experts_per_tok,
-                seq_len_per_chip=seq_len_per_chip,
-                emb_dim=self.routed_emb_dim,
-                cluster_axis=0,
-                num_links=self.row_num_links,
-                fwd_vc_pages=self.combine_fwd_vc_pages,
-            )
-        else:
-            self.combine_module = TtCombineModule(
-                mesh_device=mesh_device,
-                dispatch_group_size=dispatch_group_size,
-                num_dispatch_groups=num_dispatch_groups,
-                experts_per_chip=experts_per_chip,
-                num_experts_per_tok=num_experts_per_tok,
-                seq_len_per_chip=seq_len_per_chip,
-                cluster_axis=0,
-                num_links=self.row_num_links,
-                topology=self.row_topology,
-                init_zeros=False,
-            )
+        # Initialize combine module (SP axis)
+        self.combine_module = TtCombineModule(
+            dispatch_group_size=dispatch_group_size,
+            experts_per_chip=experts_per_chip,
+            num_experts_per_tok=num_experts_per_tok,
+            seq_len_per_chip=seq_len_per_chip,
+            cluster_axis=self.sp_axis,
+            num_links=self.sp_num_links,
+            topology=self.sp_topology,
+            init_zeros=False,
+        )
 
         # Build (group, chip, local_expert) -> global expert id table, sharded
         # across the EP mesh so each device holds (1, 1, experts_per_chip).
@@ -626,78 +522,13 @@ class TtMoe(LightweightModule):
                 dispatch_group_size=dispatch_group_size,
                 num_dispatch_groups=num_dispatch_groups,
             ),
-            mesh_mapper=get_ep_mesh_mapper(mesh_device),
+            mesh_mapper=get_ep_mesh_mapper(mesh_device, self.sp_axis),
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh_device,
             dtype=ttnn.uint32,
         )
         global_expert_idx_tt = ttnn.squeeze(global_expert_idx_tt, 0)
         global_expert_idx_tt = ttnn.squeeze(global_expert_idx_tt, 0)
-
-        # An opted-in model (None) overlaps wherever the op can run: only Blackhole has it, combine_fabric2d relays tokens
-        # around a ring so the 2D fabric must wrap along mesh axis 0, and each token is at most two fabric packets so
-        # the payload must fit half of one. A mesh opened with the model's own payload (EMB_SIZE), or on a fabric that
-        # does not wrap, runs the routed expert then combine instead; moe_fabric_payload_size opens one with room for
-        # the overlap.
-        overlap_payload = combine_overlap_payload_size(self.routed_emb_dim)
-        fabric_payload = ttnn.get_tt_fabric_max_payload_size_bytes() if is_blackhole() else 0
-        ring_axis_wraps = ttnn.get_fabric_config() in (
-            ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
-            ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
-        )
-        overlap_fits = is_blackhole() and ring_axis_wraps and fabric_payload >= overlap_payload
-        if overlap_routed_expert_with_combine is None:
-            overlap_routed_expert_with_combine = overlap_fits
-        elif overlap_routed_expert_with_combine and not overlap_fits:
-            raise ValueError(
-                f"overlap_routed_expert_with_combine needs Blackhole, a 2D fabric that wraps along mesh axis 0 (got "
-                f"{'a ring' if ring_axis_wraps else 'no ring'}), and a fabric payload of at least {overlap_payload} B "
-                f"for half a bf16 token plus combine_fabric2d's routing tail (got {fabric_payload} B); open the mesh "
-                f"with moe_fabric_payload_size on a torus"
-            )
-        logger.info(
-            f"TtMoe: moe_transport {moe_transport!r}, routed expert overlapped with combine_fabric2d: "
-            f"{overlap_routed_expert_with_combine} (axis 0 {'ring' if ring_axis_wraps else 'linear'}, "
-            f"fabric payload {fabric_payload} B, overlap needs {overlap_payload} B)"
-        )
-        # combine_fabric2d relays tokens between the chips of one ring, so each chip needs its own dispatch
-        # group's rows of the table -- one row per ring chip -- and no other group's. Combine runs on mesh axis
-        # 0, so a group is a mesh column: shard the groups across columns and replicate down each one.
-        self.overlap_routed_expert_with_combine = overlap_routed_expert_with_combine
-        # Fetched here, not in forward: the first call creates them and synchronizes, which a trace cannot capture.
-        self.combine_overlap_semaphores = (
-            self.tt_ccl.get_combine_overlap_semaphores() if overlap_routed_expert_with_combine else None
-        )
-        # Fetched at init, before the first forward, so it is not allocated amid one forward's buffers; see
-        # TT_CCL.get_combine_forwarding_buffer.
-        self.combine_forwarding_buffer = (
-            self.tt_ccl.get_combine_forwarding_buffer(
-                self.routed_emb_dim,
-                experts_per_chip,
-                num_experts_per_tok,
-                self.seq_len_per_chip,
-                self.row_num_links,
-                fwd_vc_pages=self.combine_fwd_vc_pages,
-            )
-            if overlap_routed_expert_with_combine
-            else None
-        )
-        self.replicated_global_expert_idx_tt = None
-        if overlap_routed_expert_with_combine:
-            assert (
-                tuple(mesh_device.shape)[1] == num_dispatch_groups
-            ), f"{num_dispatch_groups} dispatch groups on a {tuple(mesh_device.shape)} mesh: expected one per column"
-            self.replicated_global_expert_idx_tt = ttnn.from_torch(
-                ExpertMapping.create_global_expert_idx_table(
-                    experts_per_chip=experts_per_chip,
-                    dispatch_group_size=dispatch_group_size,
-                    num_dispatch_groups=num_dispatch_groups,
-                ),
-                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(None, 0)),
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=mesh_device,
-                dtype=ttnn.uint32,
-            )
 
         # Initialize routed expert
         self.routed_expert = TtRoutedExpert(
@@ -713,18 +544,18 @@ class TtMoe(LightweightModule):
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.routed_expert",
             activation=routed_expert_activation,
-            hybrid_token_threshold=routed_expert_hybrid_token_threshold,
             weights_dram_nd_sharded=routed_expert_weights_dram_nd_sharded,
+            sp_axis=self.sp_axis,
         )
 
-        # Initialize shared expert (col axis: axis 1)
+        # Initialize shared expert (TP axis)
         self.shared_expert = TtSharedExpert(
             mesh_device=mesh_device,
             # The shared expert reads the pre-projection hidden, so it stays at the full emb_dim.
             emb_dim=emb_dim,
             hidden_dim=self.shared_hidden_dim,
             torch_weights=shared_expert_weights,
-            num_links=self.col_num_links,
+            num_links=self.tp_num_links,
             topology=self.shared_expert_topology,
             activations_dtype=shared_expert_activations_dtype,
             weights_dtype=shared_expert_weights_dtype,
@@ -736,6 +567,7 @@ class TtMoe(LightweightModule):
             situ_beta=shared_expert_situ_beta,
             situ_linear_beta=shared_expert_situ_linear_beta,
             clamped_silu_glu_limit=shared_expert_clamped_silu_glu_limit,
+            tp_axis=self.tp_axis,
         )
 
         self.latent_projections = (
@@ -748,24 +580,25 @@ class TtMoe(LightweightModule):
                 rms_norm_eps=rms_norm_eps,
                 # ~10% of routed-expert FLOPs, so they take the shared expert's precision.
                 weights_dtype=shared_expert_weights_dtype,
-                num_links=self.col_num_links,
-                topology=self.col_topology,
+                num_links=self.tp_num_links,
+                topology=self.tp_topology,
                 weight_cache_path=weight_cache_path,
                 cache_name_prefix=f"layer_{layer_idx}.latent_proj",
+                tp_axis=self.tp_axis,
             )
             if self.use_latent_moe
             else None
         )
 
-        # Initialize reduce module for post-combine reduction (col axis: axis 1)
+        # Initialize reduce module for post-combine reduction (TP axis)
         # topk_dim=3 because combine output is (1, dispatch_group_size, seq_len, topk, emb_dim)
-        # cluster_axis=1 to reduce-scatter across TP axis (same as shared expert)
+        # cluster_axis=tp_axis to reduce-scatter across the TP axis (same as shared expert)
         self.reduce_module = TtReduceModule(
             mesh_device=mesh_device,
             topk_dim=3,  # topk is at dim 3 in 5D tensor from combine
-            cluster_axis=1,  # TP axis for reduce-scatter
-            num_links=self.col_num_links,
-            topology=self.col_topology,
+            cluster_axis=self.tp_axis,  # TP axis for reduce-scatter
+            num_links=self.tp_num_links,
+            topology=self.tp_topology,
         )
 
         # Load debug flags from environment
@@ -787,16 +620,12 @@ class TtMoe(LightweightModule):
             self.mesh_device.remove_sub_device_manager(self.sd_manager_id)
             self.sd_manager_id = None
 
-    _dump_traced_warned = False  # see the traced-path branch below; warn once per process
-    _overlap_forward_logged = False  # the first overlapped forward logs once per process
-
     def _dump_routing(
         self,
         indices: ttnn.Tensor,
         scores: ttnn.Tensor,
         actual_start: int,
         cache_user_id: int,
-        traced: bool,
     ) -> None:
         """Env-gated (PREFILL_DUMP_ROUTING_DIR) host dump of the gate's per-token top-k selection.
 
@@ -819,32 +648,13 @@ class TtMoe(LightweightModule):
         wanted = os.environ.get("PREFILL_DUMP_ROUTING_LAYERS")
         if wanted and str(self.layer_idx) not in {s.strip() for s in wanted.split(",") if s.strip()}:
             return
-        if traced:
-            # A device->host readback is illegal inside a trace capture, and a capture recorded with
-            # one would be wrong for every replay. Stay off and say so rather than corrupt the run.
-            # Once per process, not once per MoE layer per chunk -- that would be ~69 x N identical
-            # lines on Kimi-K3 and would bury everything else in the log.
-            if not TtMoe._dump_traced_warned:
-                TtMoe._dump_traced_warned = True
-                logger.warning(
-                    "[TtMoe] PREFILL_DUMP_ROUTING_DIR is set but this is the traced path; "
-                    "routing dump skipped for all layers (run with use_trace=False to collect it)"
-                )
-            return
         try:
-            # SP is mesh axis 0 and the gate output is TP-replicated (the logits all-reduce), so concat
-            # along axis 0 over the SP rows and collapse the TP columns -- the same composition
-            # TtMoEGatePrefill._compose_logits_to_host uses.
-            composer = ttnn.create_mesh_composer(
-                self.mesh_device,
-                config=ttnn.MeshComposerConfig(
-                    dims=(0, -1),
-                    mesh_shape_override=ttnn.MeshShape(self.mesh_device.shape[0], 1),
-                ),
-            )
+            # The gate output is TP-replicated (the logits all-reduce), so concat on tensor dim 0 over the
+            # SP axis and collapse the TP replicas.
+            composer = get_sp_mesh_composer(self.mesh_device, self.sp_axis)
             host_indices = ttnn.to_torch(indices, mesh_composer=composer).reshape(-1, self.num_experts_per_tok)
             host_scores = ttnn.to_torch(scores, mesh_composer=composer).reshape(-1, self.num_experts_per_tok)
-            sp_factor = int(self.mesh_device.shape[0])
+            sp_factor = int(self.mesh_device.shape[self.sp_axis])
             os.makedirs(dump_dir, exist_ok=True)
             torch.save(
                 {
@@ -868,32 +678,6 @@ class TtMoe(LightweightModule):
         except Exception as exc:  # diagnostics must never fail a run
             logger.warning(f"[TtMoe] routing dump for layer {self.layer_idx} failed: {exc}")
 
-    def _routed_expert_and_combine(
-        self, dispatched_buffer, metadata, all_expert_offsets, expert_token_counts, expert_region_offsets
-    ):
-        """Steps 3 and 4 as one program: the routed expert, and combine_fabric2d taking each expert as soon
-        as it is written. Returns combine's output, the same (1, 1, seq_len_per_chip, topk, emb) the separate
-        combine produces.
-
-        `all_expert_offsets` is every origin chip's row of the dispatch offsets, (dispatch_group_size,
-        num_routed_experts) replicated along the dispatch axis: combine walks every origin chip's runs, not
-        just its own. offset_cumsum already builds it from the histograms it gathers, so no all-gather here."""
-        return self.routed_expert.forward_with_combine(
-            dispatched_buffer,
-            expert_token_counts,
-            expert_region_offsets,
-            metadata,
-            all_expert_offsets,
-            self.replicated_global_expert_idx_tt,
-            combine_axis=0,
-            combine_num_links=self.row_num_links,
-            num_experts_per_tok=self.num_experts_per_tok,
-            seq_len_per_chip=self.seq_len_per_chip,
-            combine_semaphores=self.combine_overlap_semaphores,
-            forwarding_buffer=self.combine_forwarding_buffer,
-            combine_fwd_vc_pages=self.combine_fwd_vc_pages,
-        )
-
     def forward(
         self,
         x: ttnn.Tensor,
@@ -901,7 +685,6 @@ class TtMoe(LightweightModule):
         actual_isl: int = None,
         padding_side: str = "right",
         actual_start: Optional[int] = None,
-        metadata: Optional[tuple] = None,
         input_ids: Optional[torch.Tensor] = None,
         cache_user_id: int = 0,
         residual: Optional[ttnn.Tensor] = None,
@@ -911,24 +694,16 @@ class TtMoe(LightweightModule):
 
         Args:
             x: Input tensor - TILE_LAYOUT, sharded:
-               - For 2D mesh: sharded dims=(0, -1) - dim 0 across axis 0, dim -1 across axis 1
-               - Shape per device: (dispatch_group_size/axis0, seq_len_per_chip, emb_dim/axis1)
+               - For 2D mesh: dim 0 sharded across the SP axis, dim -1 across the TP axis
+                 (dims=(0, -1) at sp_axis=0, (-1, 0) at sp_axis=1)
+               - Shape per device: (dispatch_group_size/SP, seq_len_per_chip, emb_dim/TP)
             return_intermediates: If True, return intermediate tensors for debugging
-            actual_isl: Actual ISL of the sequence (None = no padding). Doubles as the padding-config
-                GUARD: not-None enables padding awareness. On the traced path (`metadata` set) that is
-                its ONLY role — pass the full chunk, since the real per-chunk bound is read on-device
-                from the metadata tensors and this value is unused.
+            actual_isl: Actual sequence length, or None for no padding.
             padding_side: Padding side of the sequence
             actual_start: chunked-prefill absolute KV position of this chunk's first real token
                 (None/0 = single-shot, sequential SP layout). Required for correct per-chip real-token
                 counts: chunked prefill feeds the KV-pad-aware ROTATED block-cyclic layout, where a
                 chip's real rows are NOT its slice of the natural sequence. See build_padding_config.
-            metadata: the traced path's (slot_id, actual_start, actual_end) tuple of 1-element uint32
-                device tensors. When given, the padding config is built ON DEVICE from them
-                (build_padding_config_device) instead of on host — the host builder's from_torch is
-                illegal inside a trace capture, and a config baked in at capture time would be wrong
-                for every later chunk. Ignored unless padding awareness is active (actual_isl set and
-                a DEVICE_FP32 or GPT_DEVICE gate).
             input_ids: host token ids for the whole sequence, flat, one per row of x. Required by
                 the HASH_HOST / HASH_DEVICE gate modes, which select experts by tid2eid[input_ids].
                 HASH_DEVICE ships them per forward, so it is illegal inside a trace capture and
@@ -958,12 +733,6 @@ class TtMoe(LightweightModule):
         # gate modes) are dispatched first, so a shortened bound could drop real tokens.
         # Disable padding awareness for left padding and process the full (always-correct)
         # token range by clearing actual_isl for the rest of this forward.
-        #
-        # Under trace this stays ON: the captured (metadata) forward always passes the FULL chunk as
-        # actual_isl, so build_padding_config yields a single full-range config that the memoization
-        # below builds once during warm-up — the replayed command stream contains no host transfer.
-        # Only the eager/scalar paths pass a partial actual_isl, and that is the rotated-padded path
-        # #51440 fixed.
         if actual_isl is not None and padding_side != "right":
             logger.warning(
                 "[TtMoe.forward] padding-aware MoE is only supported for right padding; "
@@ -977,31 +746,12 @@ class TtMoe(LightweightModule):
         # the gate sentinel-marks padded tokens so routing_setup/combine stay consistent
         # with a shortened dispatch loop. In other gate modes padded tokens keep real
         # expert indices, so dispatch must process the full range -> padding_config=None.
-        #
-        # NOTE on `actual_isl` in this guard: it plays two DIFFERENT roles depending on the path.
-        #   * eager/scalar: it is BOTH the guard (not-None => padding awareness on) AND the actual
-        #     bound handed to the host builder below.
-        #   * traced (metadata set): it is ONLY the guard. The real per-chunk bound is read on-device
-        #     from the metadata tensors, so the caller passes the FULL chunk here (see
-        #     TtPrefillRuntime._forward_traced, actual_isl=chunk_size) purely to say "padding
-        #     awareness is ON" — its VALUE is deliberately unused. That is what keeps the guard
-        #     itself trace-safe: it is a static, capture-time decision (one captured program either
-        #     has the padding-aware ops or it does not), while the values that change per chunk stay
-        #     on-device. A caller that wanted padding awareness OFF under trace would pass
-        #     actual_isl=None and get a capture with no padding-aware path at all.
         padding_config = None
-        gate_marks_padding = self.gate.fallback_mode in (GateComputeMode.DEVICE_FP32, GateComputeMode.GPT_DEVICE)
-        if actual_isl is not None and gate_marks_padding:
-            if metadata is not None:
-                # Traced path: the per-chunk scalars live on-device in the metadata tensors, so build
-                # the config with the device op. The host builder's from_torch cannot run inside a
-                # capture, and a config baked in at capture time would be wrong for every later chunk.
-                # `actual_isl` is NOT forwarded here — only the guard above consumed it; the op derives
-                # the real bound from actual_start/actual_end itself.
-                # Raises for is_balanced=True (not expressible in the op's closed form).
-                padding_config = self.gate.build_padding_config_device(metadata, padding_side)
-            else:
-                padding_config = self.gate.build_padding_config(actual_isl, padding_side, actual_start or 0)
+        if actual_isl is not None and self.gate.fallback_mode in (
+            GateComputeMode.DEVICE_FP32,
+            GateComputeMode.GPT_DEVICE,
+        ):
+            padding_config = self.gate.build_padding_config(actual_isl, padding_side, actual_start or 0)
 
         scores, indices, gate_logits = self.gate(
             ttnn.view(x, (x.shape[0] * x.shape[1], x.shape[2])),
@@ -1011,15 +761,13 @@ class TtMoe(LightweightModule):
             actual_start=actual_start or 0,
             input_ids=input_ids,
         )
-
-        self._dump_routing(indices, scores, actual_start or 0, cache_user_id, metadata is not None)
+        self._dump_routing(indices, scores, actual_start or 0, cache_user_id)
 
         (
             tt_expert_offsets,
             tt_expert_token_counts,
             tt_expert_region_offsets,
             _,
-            tt_all_expert_offsets,
         ) = self.routing_setup(
             ttnn_top_k_experts_indices=indices,
             num_routed_experts=self.num_routed_experts,
@@ -1035,7 +783,7 @@ class TtMoe(LightweightModule):
         if self.debug_token_count:
             # DEBUG: Print full token counts per expert for monitoring (controlled by env var)
             _counts_4d = ttnn.unsqueeze_to_4D(tt_expert_token_counts)
-            _ep_composer = ttnn.create_mesh_composer(self.mesh_device, ttnn.MeshComposerConfig(dims=[1, 0]))
+            _ep_composer = get_ep_mesh_composer(self.mesh_device, self.sp_axis)
             _counts_host = ttnn.to_torch(_counts_4d, mesh_composer=_ep_composer).squeeze(2)
             logger.info(f"[TtMoe.forward] expert_token_counts: {_counts_host.flatten().tolist()}")
 
@@ -1061,18 +809,18 @@ class TtMoe(LightweightModule):
         # ========================================
         # Step 0: All-gather x to get full emb_dim (replicated across TP axis)
         # ========================================
-        # Input x is sharded: (dispatch_group_size/axis0, seq_len_per_chip, emb_dim/axis1)
+        # Input x is sharded: (dispatch_group_size over the SP axis, seq_len_per_chip, emb_dim over the TP axis)
         # Both shared_expert and dispatch need full emb_dim, so all-gather first
-        # Only needed if there are multiple devices in TP axis (axis 1)
-        if self.mesh_device.shape[1] > 1:
+        # Only needed if there are multiple devices in the TP axis
+        if self.mesh_device.shape[self.tp_axis] > 1:
             x = ttnn.experimental.all_gather_async(
                 x,
                 dim=-1,  # Gather along emb_dim
-                cluster_axis=1,  # Gather across axis 1 (TP axis)
-                multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=1),
-                barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=1),
-                num_links=self.col_num_links,
-                topology=self.col_topology,
+                cluster_axis=self.tp_axis,  # Gather across the TP axis
+                multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=self.tp_axis),
+                barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=self.tp_axis),
+                num_links=self.tp_num_links,
+                topology=self.tp_topology,
                 num_workers_per_link=8,
             )
         if DEBUG_LOGGING_ENABLED:
@@ -1086,12 +834,6 @@ class TtMoe(LightweightModule):
         routed_x = self.latent_projections.to_latent(x) if self.use_latent_moe else x
         if self.use_latent_moe and DEBUG_LOGGING_ENABLED:
             logger.debug(f"[TtMoe.forward] routed_x (latent) shape: {routed_x.shape}")
-
-        if self.moe_transport == "fabric2d":
-            # dispatch_fabric2d reads indices from DRAM. Copy them here, outside the sub-device window,
-            # so the copy uses the whole grid; the later to_memory_config(indices, DRAM) then returns
-            # the same tensor.
-            indices = ttnn.to_memory_config(indices, ttnn.DRAM_MEMORY_CONFIG)
 
         ttnn.tracy_message("`TT_SIGNPOST: dispatch_and_shared_expert_start`")
         if self.overlap_shared_expert_with_dispatch:
@@ -1107,25 +849,13 @@ class TtMoe(LightweightModule):
         # all-gathered latent under LatentMoE (routed_x is x itself when there is no latent space).
         if DEBUG_LOGGING_ENABLED:
             logger.debug(f"[TtMoe.forward] {routed_x.shape=} {routed_x.memory_config()=}")
-        if self.moe_transport == "fabric2d":
-            dispatched_buffer, metadata = self.dispatch_module(
-                routed_x,
-                indices,
-                expert_dispatch_table=self.tt_expert_dispatch_table,
-                expert_token_counts=tt_expert_token_counts,
-                expert_region_offsets=tt_expert_region_offsets,
-                all_expert_offsets=tt_all_expert_offsets,
-                padding_config=padding_config,
-            )
-        else:
-            dispatched_buffer, metadata = self.dispatch_module(
-                routed_x,
-                scores,
-                indices,
-                tt_expert_offsets,
-                self.tt_expert_dispatch_table,
-                padding_config=padding_config,
-            )
+        dispatched_buffer, metadata = self.dispatch_module(
+            routed_x,
+            indices,
+            tt_expert_offsets,
+            self.tt_expert_dispatch_table,
+            padding_config=padding_config,
+        )
         if DEBUG_LOGGING_ENABLED:
             logger.debug(
                 f"[TtMoe.forward] Dispatch output: buffer={dispatched_buffer.shape}, metadata={metadata.shape}"
@@ -1198,64 +928,33 @@ class TtMoe(LightweightModule):
         # ========================================
         # Step 3: Routed experts (enabled)
         # ========================================
-        # Dispatch output is (1, dispatch_group_size_per_device, experts_per_chip, max_tokens, emb_dim)
-        # Routed expert expects (experts_per_chip, max_tokens, emb_dim)
-        # Squeeze the first two dimensions
+        # The routed FFN takes the flat (max_dispatch_buffer_token_size, routed_emb_dim) buffer.
+        # Counts and region offsets identify each local expert's rows.
 
-        # TtRoutedExpert.forward owns the per-arch layout/dtype prep: Blackhole
-        # consumes the ROW_MAJOR bf16 buffer and returns a fresh output; Wormhole
-        # tiles it internally for the extract loop. Either way the ROW_MAJOR input
-        # is independent of the result and can be freed here, unless the PCC check
-        # needs it to compare against the bfloat16 torch reference.
+        # The routed experts allocate a fresh output for ROW_MAJOR input. Keep the input only for PCC.
         squeezed_dispatch = ttnn.squeeze(ttnn.squeeze(dispatched_buffer, dim=0), dim=0)
-        # Overlapped traced and eager alike: eager, the overlapped program now costs less host time than the routed
-        # expert then combine, so the device time it saves is not spent again on the host.
-        overlap_combine = self.overlap_routed_expert_with_combine
-        if overlap_combine and not TtMoe._overlap_forward_logged:
-            TtMoe._overlap_forward_logged = True
-            logger.info("TtMoe: forward runs the routed expert overlapped with combine_fabric2d")
-        if overlap_combine:
-            combined_output = self._routed_expert_and_combine(
-                squeezed_dispatch, metadata, tt_all_expert_offsets, tt_expert_token_counts, tt_expert_region_offsets
-            )
-            # The routed expert's output is internal to the overlapped program.
-            expert_outputs = None
-        else:
-            expert_outputs = self.routed_expert(squeezed_dispatch, tt_expert_token_counts, tt_expert_region_offsets)
+        expert_outputs = self.routed_expert(squeezed_dispatch, tt_expert_token_counts, tt_expert_region_offsets)
         if not return_intermediates:
             dispatched_buffer = ttnn.deallocate(dispatched_buffer)
         if DEBUG_LOGGING_ENABLED and expert_outputs is not None:
             logger.debug(f"[TtMoe.forward] expert_outputs shape: {expert_outputs.shape}")
 
-        if not overlap_combine:
-            # Add back the batch dimensions for combine
-            # (experts_per_chip, max_tokens, emb_dim) -> (1, 1, experts_per_chip, max_tokens, emb_dim)
-            expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
-            expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
-            if DEBUG_LOGGING_ENABLED:
-                logger.debug(f"[TtMoe.forward] expert_outputs (unsqueezed) shape: {expert_outputs.shape}")
+        # Restore the two leading singleton dimensions for combine.
+        expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
+        expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
+        if DEBUG_LOGGING_ENABLED:
+            logger.debug(f"[TtMoe.forward] expert_outputs shape: {expert_outputs.shape} {expert_outputs.dtype=}")
 
-                logger.debug(f"[TtMoe.forward] expert_outputs shape: {expert_outputs.shape} {expert_outputs.dtype=}")
-
-            # ========================================
-            # Step 4: Combine (enabled)
-            # ========================================
-            # Combine expects TILE_LAYOUT input
-            if self.moe_transport == "fabric2d":
-                combined_output = self.combine_module(
-                    expert_outputs,
-                    metadata,
-                    expert_token_counts=tt_expert_token_counts,
-                    expert_region_offsets=tt_expert_region_offsets,
-                    all_expert_offsets=tt_all_expert_offsets,
-                )
-            else:
-                combined_output = self.combine_module(
-                    expert_outputs,
-                    metadata,
-                    tt_expert_token_counts,
-                    tt_expert_region_offsets,
-                )
+        # ========================================
+        # Step 4: Combine (enabled)
+        # ========================================
+        # Combine expects TILE_LAYOUT input
+        combined_output = self.combine_module(
+            expert_outputs,
+            metadata,
+            tt_expert_token_counts,
+            tt_expert_region_offsets,
+        )
         if DEBUG_LOGGING_ENABLED:
             logger.debug(f"[TtMoe.forward] combined_output shape: {combined_output.shape} {combined_output.dtype=}")
 
@@ -1314,7 +1013,7 @@ class TtMoe(LightweightModule):
             # chunk of _counts_host holds that chip's nonzero counts; the sum of each chunk is
             # the chip's total dispatched tokens and must fit in the dispatch buffer.
             _counts_4d = ttnn.unsqueeze_to_4D(tt_expert_token_counts)
-            _ep_composer = ttnn.create_mesh_composer(self.mesh_device, ttnn.MeshComposerConfig(dims=[1, 0]))
+            _ep_composer = get_ep_mesh_composer(self.mesh_device, self.sp_axis)
             _counts_host = ttnn.to_torch(_counts_4d, mesh_composer=_ep_composer).squeeze(2)
             _per_chip_sums = _counts_host.to(torch.int64).flatten().view(-1, self.experts_per_chip).sum(dim=1)
             max_per_chip_sum = int(_per_chip_sums.max().item())

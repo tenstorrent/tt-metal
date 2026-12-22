@@ -10,18 +10,18 @@
 #include "ttnn/operations/normalization/layernorm/device/layernorm_common.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_device_operation_types.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_stats_selector.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/math.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include <optional>
 #include <bit>
@@ -35,7 +35,7 @@ namespace ttnn::prim {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
-namespace m2 = tt::tt_metal::experimental;
+namespace m2 = tt::tt_metal;
 
 struct LayerNormCbFootprint {
     std::uint64_t input = 0;
@@ -234,7 +234,7 @@ LayerNormInterleavedPlan LayerNormMultiCoreProgramFactory::select_plan(
     const std::uint32_t block_size = fp32_dest_acc_en ? 4 : 8;
 
     const auto input_format = datatype_to_dataformat_converter(input.dtype());
-    const auto output_format = input_format;
+    const auto output_format = datatype_to_dataformat_converter(operation_attributes.dtype.value_or(input.dtype()));
     const bool row_major_affine = (gamma.has_value() && gamma->layout() == Layout::ROW_MAJOR) ||
                                   (beta.has_value() && beta->layout() == Layout::ROW_MAJOR);
     const bool fp32_finalizer_arch = device->arch() == tt::ARCH::BLACKHOLE || device->arch() == tt::ARCH::WORMHOLE_B0;
@@ -412,6 +412,30 @@ LayerNormInterleavedPlan LayerNormMultiCoreProgramFactory::select_plan(
             plan.residual_tiles = read_ahead_residual;
         }
     }
+    // Quasar RMSNorm: sum x^2 in DEST, read the next row while this one is normalised and, on up to 8 cores, keep
+    // 4 blocks of a row in flight. Gamma goes on in chunks: 8 tiles with one row a core, where the writes of a busy
+    // grid must start early, else 32.
+    if (device->arch() == tt::ARCH::QUASAR && rms_norm && !plan.use_welford && !plan.large_tensor &&
+        !residual.has_value() && !input_is_row_major) {
+        plan.accumulate_squares = input.logical_shape()[-1] % tile_width == 0;
+        if (plan.accumulate_squares) {
+            plan.squared_tiles = block_size;
+        }
+        auto read_ahead = footprint(false);
+        read_ahead.input *= 2;
+        if (read_ahead.fits(usable_l1)) {
+            plan.input_tiles *= 2;
+        }
+        plan.pipelined_reader = num_cores <= 8;
+        if (gamma.has_value() && !beta.has_value() && !row_major_affine) {
+            const std::uint32_t chunk = std::min(plan.width_block_tiles, rows_per_core_group_1 > 1 ? 32u : 8u);
+            auto chunked = footprint(false);
+            chunked.affine_intermediate = static_cast<std::uint64_t>(chunk) * intermediate_tile_size;
+            if (chunked.fits(usable_l1)) {
+                plan.affine_chunk_tiles = chunk;
+            }
+        }
+    }
     return plan;
 }
 
@@ -553,8 +577,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     const uint32_t in5_t = selected_plan.gamma_tiles;
     const uint32_t in6_t = selected_plan.beta_tiles;
     const uint32_t im6_t = selected_plan.residual_value_tiles;
-    std::uint32_t im5_t = 2 * block_size;  // for buffering to/from *gamma/+beta
-    std::uint32_t im4_t = 8;               // 8 just in case, 4 would prob suffice
+    // for buffering to/from *gamma/+beta
+    std::uint32_t im5_t = selected_plan.affine_chunk_tiles ? selected_plan.affine_chunk_tiles : 2 * block_size;
+    std::uint32_t im4_t = 8;  // 8 just in case, 4 would prob suffice
     std::uint32_t im1_t = 2;
     std::uint32_t in2_t = 2;  // scaler for reduce coming from reader
     std::uint32_t in3_t = 2;  // epsilon coming from reader
@@ -894,6 +919,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     if (rms_norm) {
         reader.compiler_options.defines.emplace("RMSNORM", "1");
     }
+    if (selected_plan.pipelined_reader) {
+        reader.compiler_options.defines.emplace("LN_PIPELINED_ROW_READ", "1");
+    }
     if (input_is_row_major) {
         reader.compiler_options.defines.emplace("TILIZE_IN", "1");
     }
@@ -1069,6 +1097,12 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     }
     if (rms_norm) {
         compute.compiler_options.defines.emplace("RMSNORM", "1");
+    }
+    if (selected_plan.accumulate_squares) {
+        compute.compiler_options.defines.emplace("RMS_ACC_SQUARES", "1");
+    }
+    if (selected_plan.affine_chunk_tiles) {
+        compute.compiler_options.defines.emplace("RMS_AFFINE_CHUNK", std::to_string(selected_plan.affine_chunk_tiles));
     }
     if (input_is_row_major) {
         compute.compiler_options.defines.emplace("TILIZE_IN", "1");
