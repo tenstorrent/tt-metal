@@ -56,9 +56,11 @@ comparison.
   bare `ZONE_SCOPED` zone with no entry rendezvous: it is listed in
   `NON_RENDEZVOUS_MARKERS` (`helpers/perf/schema.py`), or the cross-thread
   overlap check fails. `L1_TO_L1` pairs unpack's zone start with pack's zone
-  end, so a zone that only one thread fills is still opened, empty, on every
-  thread. Its `L1_TO_L1` value then spans thread skew; when the module sweeps
-  the isolates, read the filling thread's (`PACK_ISOLATE` for a pack uninit).
+  end, but an `UNINIT` that only some threads record (a kernel whose uninit
+  has instructions on one thread only, for example a pack-only zone) takes its
+  `L1_TO_L1` value from the threads that have it, from their earliest start to
+  their latest end. A thread with nothing to uninit need not open the zone,
+  and a zone that holds no instruction measures nothing.
   A zone empty on every thread times only skew and can report a negative
   `L1_TO_L1`, which the runner rejects. End `UNINIT` with `PROFILER_SYNC()`
   like every other zone; without the sync, the previous zone's undrained work
@@ -179,7 +181,7 @@ Differences that matter when comparing architectures:
 ## Where reports land
 
 - Workers write `<module>.<worker>.csv` and `.post.csv` into
-  `/tmp/tt-llk-build/temp_perf_data/` (`$RUNNER_TEMP/tt-llk-build/...` under
+  `/tmp/tt-llk-build-<uid>/temp_perf_data/` (`$RUNNER_TEMP/tt-llk-build/...` under
   GitHub Actions). The worker is `gw0`, `gw1`, … under `-n`, else `master`.
 - At session finish they are combined into
   `tt_metal/tt-llk/perf_data/runs/<tag>/<module>/` and `perf_data/latest`
