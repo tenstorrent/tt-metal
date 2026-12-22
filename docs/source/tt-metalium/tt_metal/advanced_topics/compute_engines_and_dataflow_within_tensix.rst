@@ -7,8 +7,8 @@ The matrix and vector engines (FPU and SFPU) are integral to Tensix's compute ca
 
 Understanding the data flow between the register sets, the unpacker and packer, and the engines is critical for achieving optimal performance and resource utilization. Please refer to the relevant hardware and ISA documentation for more details.
 
-* `SFPU on Wormhole <https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/TensixCoprocessor/VectorUnit.md>`_
-* `FPU on Wormhole <https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/TensixCoprocessor/MatrixUnit.md>`_
+* `SFPU on Wormhole <https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/VectorUnit.md>`_
+* `FPU on Wormhole <https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/MatrixUnit.md>`_
 
 Component introduction
 ----------------------

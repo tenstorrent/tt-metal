@@ -88,8 +88,8 @@ inline void _llk_unpack_fast_untilize_block_(const std::uint32_t address, const 
     // and the following MOP expands to UNPACR instructions that consume it.
     // STALL_UNPACK blocks those UNPACRs; TRISC_CFG is STALLWAIT C10, which waits
     // until the current TRISC's config/GPR/TDMA write requests are processed.
-    // ISA: BlackholeA0/TensixTile/TensixCoprocessor/STALLWAIT.md,
-    // BlackholeA0/TensixTile/BabyRISCV/MemoryOrdering.md.
+    // ISA: TensixTile/TensixCoprocessor/STALLWAIT.md,
+    // TensixTile/BabyRISCV/MemoryOrdering.md.
     TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
     ckernel::ckernel_template::run();

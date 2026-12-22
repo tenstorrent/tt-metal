@@ -109,7 +109,7 @@ void kernel_main() {
         static_cast<size_t>(stick_size_padded));
 #else
     // WH/BH: a baby-RISCV store can retire before its write-request lands in L1, and the RISCV core and NoC
-    // are different L1 clients with no program-order guarantee (WormholeB0/TensixTile/BabyRISCV/
+    // are different L1 clients with no program-order guarantee (TensixTile/BabyRISCV/
     // MemoryOrdering.md). load_blocking the last filled word (blocking load + memory clobber) forces the fill
     // to be processed before the first loop-back read. Index must match fill_pad_dfb_with_val's ceil-rounded
     // word count: floor(size/4)-1 would fence on the word before a non-4B tail (racing its store) and

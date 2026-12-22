@@ -297,7 +297,7 @@ inline constexpr std::uint32_t canonical_unpA_tile_x_dim_cntx(const std::uint32_
  * related to is_fp32_dest_acc_en.  For a complete check, also call
  * is_unpacker_format_conversion_supported_dest().
  *
- * ISA doc reference: WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md
+ * ISA doc reference: TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md
  *
  * \param unpack_src_format   Data format of tiles in L1 (maps to InDataFormat config field).
  * \param unpack_dst_format   Desired register output format (maps to OutDataFormat config field).
@@ -527,7 +527,7 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
  * related to unpack_to_dest.  For a complete check, also call
  * is_unpacker_format_conversion_supported_fp32_acc().
  *
- * ISA doc reference: WormholeB0/TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md
+ * ISA doc reference: TensixTile/TensixCoprocessor/Unpackers/FormatConversion.md
  *
  * \param unpack_src_format Data format of tiles in L1 (maps to InDataFormat config field).
  * \param unpack_dst_format Desired register output format (maps to OutDataFormat config field).

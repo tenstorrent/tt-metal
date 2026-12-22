@@ -1599,7 +1599,7 @@ def test_srcreg_waitlike_zerosrc_guards_a_following_set_dvalid():
     assert out == [], out
     # The same pair with a PLAIN ZEROSRC: the ZEROSRC itself is the serializing form,
     # but the SET_DVALID after it is correctly NOT flagged. Per
-    # UNPACR_NOP_SETDVALID.md a bare SET_DVALID only needs to be sequenced after
+    # UNPACR_NOP.md a bare SET_DVALID only needs to be sequenced after
     # something that performed a wait, and a plain ZEROSRC does perform one (on
     # MatrixUnit.Src?Bank, which is the STRONGER wait). So exactly one finding.
     unfixed = [
@@ -1626,7 +1626,7 @@ def test_srcreg_waitlike_zerosrc_guards_a_following_set_dvalid():
 def test_srcreg_bare_setdvalid_needs_a_predecessor():
     """A bare SET_DVALID performs NO wait, so it must inherit one by sequencing.
 
-    UNPACR_NOP_SETDVALID.md: it "does not automatically wait at the Wait Gate to
+    UNPACR_NOP.md: it "does not automatically wait at the Wait Gate to
     ensure that AllowedClient == SrcClient::Unpackers". It also does not CLEAR the
     bank -- it sets AllowedClient = MatrixUnit and flips Unpackers[i].SrcBank -- so
     the pipelined/serializing distinction does not apply to it at all.

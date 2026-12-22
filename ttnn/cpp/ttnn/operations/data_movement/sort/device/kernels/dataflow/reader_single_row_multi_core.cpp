@@ -146,7 +146,7 @@ void kernel_main() {
                                     }
                                     // RISC-V stores retire before the write lands in SRAM, and the
                                     // RISC-V core and NoC are independent SRAM clients with no
-                                    // program-order guarantee between them (WormholeB0/TensixTile/
+                                    // program-order guarantee between them (TensixTile/
                                     // BabyRISCV/MemoryOrdering.md). Drain the fill so the compute
                                     // kernel cannot source a stale pair-row.
                                     __sync_synchronize();

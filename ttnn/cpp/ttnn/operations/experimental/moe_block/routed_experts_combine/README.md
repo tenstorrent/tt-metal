@@ -61,7 +61,7 @@ bits: without care, the op would not be bit-reproducible.
 accumulators sum those as int32 counts of q: the SFPU rounds each term v to round(v / q) (ties away from zero: a
 term exactly halfway between two counts goes to the one of larger magnitude) as a sign-magnitude int32, and the packer
 adds it into the token's sum in L1 with its INT32 L1 accumulation
-([tt-isa-documentation, packer accumulation](https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/TensixCoprocessor/Packers/Accumulation.md)).
+([tt-isa-documentation, packer accumulation](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/Packers/Accumulation.md)).
 Integer adds are exact, so the result is the same in any arrival order, up to (2^31 - 1) q (2^17 at q = 2^-14; the
 fp32 sums of multiples of q this replaced were exact only below 2^24 q). Past that the L1 add saturates at
 +-(2^31 - 1) and stays there (Blackhole treats the largest magnitude as an infinity), and a single term is clamped to

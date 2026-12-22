@@ -20,7 +20,7 @@ Reference for the performance monitor inside the RISC-V cores of a Tensix tile a
 Every window is entered after the CRT init and the go message, so rows of different cores are comparable except DM0, whose rows carry `window` = `launch` on the host.
 
 The Blackhole baby-core CSR list in the public ISA documentation
-([BlackholeA0/TensixTile/BabyRISCV/CSRs.md](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/BabyRISCV/CSRs.md))
+([TensixTile/BabyRISCV/CSRs.md](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/BabyRISCV/CSRs.md))
 contains `mcycle`, `minstret`, `mhpmcounter3/4`, `mhpmevent3/4` and `mcountinhibit` at the addresses used here. Quasar TRISCs use the same core design with the same CSR addresses. The Quasar data-movement cores are 64-bit cores with the standard counter CSRs. Both Quasar families run in machine mode.
 
 Wormhole RISC-V cores have no `mcycle`, `minstret` or `mhpm*` CSRs, so the option fails the JIT build on Wormhole instead of producing empty data.
@@ -53,7 +53,7 @@ The room for the markers is held back from the kernel's own zones, and `TT_METAL
 
 Only one event pair is captured per run (two pairs on a Quasar data-movement core), so a sweep over several pairs needs one run per pair. Without the option the hooks compile to nothing.
 
-The monitor is read twice per launch: `begin()` writes four CSRs and reads two, `end()` reads four, which is about 10 serializing CSR accesses per launch (16 on a data-movement core with counter 5 or 6 armed). Each one waits for the previous instruction to retire unless `cfg0.DisCsrSync` is set, see [cfg0](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/BabyRISCV/CSRs.md#cfg0).
+The monitor is read twice per launch: `begin()` writes four CSRs and reads two, `end()` reads four, which is about 10 serializing CSR accesses per launch (16 on a data-movement core with counter 5 or 6 armed). Each one waits for the previous instruction to retire unless `cfg0.DisCsrSync` is set, see [cfg0](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/BabyRISCV/CSRs.md#cfg0).
 
 ## 4. CSR map
 
@@ -67,7 +67,7 @@ The monitor is read twice per launch: `begin()` writes four CSRs and reads two, 
 | `0x323`, `0x324` | `mhpmevent3`, `mhpmevent4` | Event selects, section 5. |
 | `0x325`, `0x326` | `mhpmevent5`, `mhpmevent6` | Event selects of the Quasar data-movement cores only, section 7. |
 | `0x320` | `mcountinhibit` | Not written by tt-metal. |
-| `0x7C0` | `cfg0` (custom) | Counter wrap and clear-on-read bits, see [cfg0](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/BabyRISCV/CSRs.md#cfg0). The capture reads deltas and never writes it. |
+| `0x7C0` | `cfg0` (custom) | Counter wrap and clear-on-read bits, see [cfg0](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/BabyRISCV/CSRs.md#cfg0). The capture reads deltas and never writes it. |
 
 ## 5. Programming model
 
@@ -113,7 +113,7 @@ The select of one event is `((1 << bit) << 8) | set`. OR the masks of events of 
 - **Clear-on-read is per half-word** and a 64-bit read cannot be atomic, so the capture takes deltas of the low words instead.
 - **Events are sampled one cycle late and only while armed.** Ignore the first cycle after arming.
 - **Counter control bits** (`mcountinhibit` bits 3 and 4, the reset value of `mcountinhibit`, the counter overflow bit, CSRs that read zero when unimplemented, counters 5 and 6 reading zero on the baby cores) are not documented in the public ISA either. The capture relies on the behaviour listed in section 11 and never writes `mcountinhibit`.
-- **Clock gating.** A TRISC's `mcycle` can freeze while the core is gated, see the idle-core entry of [ClockGating.md](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/ClockGating.md), which applies only when the matching `RISCV_DEBUG_REG_CG_CTRL_EN` bits are set. A gated core shows fewer cycles than wall time.
+- **Clock gating.** A TRISC's `mcycle` can freeze while the core is gated, see the idle-core entry of [ClockGating.md](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/ClockGating.md), which applies only when the matching `RISCV_DEBUG_REG_CG_CTRL_EN` bits are set. A gated core shows fewer cycles than wall time.
 
 ## 9. Not the same thing as the Tensix perf counters
 

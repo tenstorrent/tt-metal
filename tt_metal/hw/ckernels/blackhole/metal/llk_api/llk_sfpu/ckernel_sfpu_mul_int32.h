@@ -127,7 +127,7 @@ inline void mul_int32_init() {
     // Configure macros.
     //
     // See:
-    //   https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/TensixCoprocessor/SFPLOADMACRO.md
+    //   https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/SFPLOADMACRO.md
     //
     // For each of simple, MAD, round, store, a macro can use up to one
     // instruction template.  This is packed into a 32-bit value per macro,

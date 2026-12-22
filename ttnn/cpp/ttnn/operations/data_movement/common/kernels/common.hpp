@@ -109,7 +109,7 @@ FORCE_INLINE noc_traits_t<UnicastEndpoint>::dst_args_type self_l1_dst_args(Noc n
 // CPU memmove of an L1 region, with the store-visibility drain the NoC datamover paths get for free.
 // A memmove is baby-RISCV stores; a store can retire before its write-request lands in L1, and the RISCV
 // core and the NoC are different L1 clients with no program-order guarantee between them
-// (WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md). When the copy is not deferred (!copy_async), drain
+// (TensixTile/BabyRISCV/MemoryOrdering.md). When the copy is not deferred (!copy_async), drain
 // the last written word (blocking load + memory clobber) so the copy is processed before the caller
 // publishes / NoC-reads the destination -- the counterpart of the NoC path's completion barrier.
 //

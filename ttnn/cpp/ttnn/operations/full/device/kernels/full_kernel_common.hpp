@@ -33,7 +33,7 @@ inline void zero_buffer(const DFB& dfb, uint32_t bytes) {
 // The non-zero fill is baby-RISCV stores and the page is then handed to the NoC as the source of
 // every output write. A store can retire before its write-request reaches L1, and the RISCV core
 // and the NoC are different L1 clients with no program-order guarantee between them
-// (WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md). Read back the last element of the page: the
+// (TensixTile/BabyRISCV/MemoryOrdering.md). Read back the last element of the page: the
 // RISCV's L1 port processes its requests in order, so once that load returns every fill store has
 // landed. Same construction as #50374 (deepseek_grouped_gate) and the pad reader's loop-back guard.
 // The load goes through the fill's own element type so it hits the last store's start address for

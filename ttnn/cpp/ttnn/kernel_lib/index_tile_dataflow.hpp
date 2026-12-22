@@ -131,7 +131,7 @@ FORCE_INLINE void generate_index_tile(DFB& dfb, const uint32_t wt) {
             }
             // A baby-RISCV store can retire before its write lands in L1, and the RISCV core and
             // the NoC are different L1 clients with no program-order guarantee between them
-            // (WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md). Read the last written word back
+            // (TensixTile/BabyRISCV/MemoryOrdering.md). Read the last written word back
             // so the seed is in L1 before the NoC reads it.
             (void)ckernel::load_blocking(seed + (seed_words - 1));
 

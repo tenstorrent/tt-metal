@@ -30,7 +30,7 @@ inline __attribute__((always_inline)) void fill_pad_dfb_with_val(
     // The seed above is baby-RISCV stores and the loop-back noc.async_read below uses it as its source.
     // A store can retire before its write-request lands in L1, and the RISCV core and the NoC are
     // different L1 clients with no program-order guarantee between them
-    // (WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md). Read back the last seeded word so the seed
+    // (TensixTile/BabyRISCV/MemoryOrdering.md). Read back the last seeded word so the seed
     // is processed before the first loop-back read is issued. Same guard as the interleaved reader of
     // this op (reader_pad_dims_rm_interleaved_v2.cpp) and #50374.
 #if defined(ARCH_QUASAR)

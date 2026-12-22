@@ -74,7 +74,7 @@ void kernel_main() {
         // The fill is baby-RISCV stores and the page is the NoC's source for every filled row below.
         // A store can retire before its write-request lands in L1, and the RISCV core and the NoC are
         // different L1 clients with no program-order guarantee between them
-        // (WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md). Read back the last filled element so
+        // (TensixTile/BabyRISCV/MemoryOrdering.md). Read back the last filled element so
         // the fill is processed before the first NoC write is issued. Same construction as #50374.
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
         // Quasar DM: the fill stores can sit in L1D/L2 while the NoC reads TL1. Flush the fill page (fences on

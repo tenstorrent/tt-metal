@@ -36,7 +36,7 @@ plain integer:
 3. SFP_STOCH_RND's unused VB. The float flavors (an `FP32_TO_*` Mod1, or a literal 0-3, 6
    or 7) never read VB, but Blackhole's automatic stalling treats it as an input; the
    canonical value is 9 (`p_sfpu::LCONST_0`), which the compiler emits and nothing writes late
-   (ISA doc, SFPSTOCHRND_FloatFloat). A VB naming LReg0-7 (a literal or `p_sfpu::LREG<n>`) is a
+   (ISA doc, SFPSTOCHRND). A VB naming LReg0-7 (a literal or `p_sfpu::LREG<n>`) is a
    finding. SFPLOADMACRO instruction templates (VD 12-15) are not checked.
 
 The verdict depends on this file, on the lexer in check_mutex_balance.py and on the

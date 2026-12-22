@@ -154,7 +154,7 @@ void kernel_main() {
                 copy_row0(b_tile, kFaceBytes, slot, kRowBytes);
                 // Those were RISC-V stores, and row 0 is next read by another L1 client: the NoC in the fill below,
                 // or the compute after the push. A store can retire before it lands in L1
-                // (WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md), so read the last stored word back first.
+                // (TensixTile/BabyRISCV/MemoryOrdering.md), so read the last stored word back first.
                 (void)ckernel::load_blocking(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(b_tile + kFaceBytes) + (B_ROW_WORDS - 1));
             }

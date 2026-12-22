@@ -373,8 +373,8 @@ __attribute__((noinline)) bool is_packer_to_L1_conversion_supported(const DataFo
  * @note Wormhole only — Blackhole uses a single Exp_section_size value. Centralizes the {1*D, 2*D, 3*D} triple
  *       hand-expanded in @ref cache_exponential_section_sizes_in_gprs and @ref set_packer_config.
  *
- * @see https://github.com/tenstorrent/tt-isa-documentation/tree/main/WormholeB0/TensixTile/TensixCoprocessor/Packers/OutputAddressGenerator.md
- * @see https://github.com/tenstorrent/tt-isa-documentation/tree/main/WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md
+ * @see https://github.com/tenstorrent/tt-isa-documentation/tree/main/TensixTile/TensixCoprocessor/Packers/OutputAddressGenerator.md
+ * @see https://github.com/tenstorrent/tt-isa-documentation/tree/main/TensixTile/TensixCoprocessor/UNPACR_Regular.md
  */
 constexpr std::uint32_t bfp_exp_section_size(const std::uint32_t idx, const std::uint32_t datum_bytes, const std::uint32_t num_faces)
 {
@@ -621,7 +621,7 @@ inline void set_packer_l1_offset(const std::uint32_t pack_dst_format, const std:
  * Packer exponent thresholding can be used toforce destination values that are not representable in
  * the packed format to zero when the exponent range narrows. This function enables it only when the
  *
- * @see https://github.com/tenstorrent/tt-isa-documentation/tree/main/WormholeB0/TensixTile/TensixCoprocessor/Packers/ExponentThresholding.md
+ * @see https://github.com/tenstorrent/tt-isa-documentation/tree/main/TensixTile/TensixCoprocessor/Packers/ExponentThresholding.md
  *
  * @tparam is_fp32_dest_acc_en True when Dest register is FP32.
  * @param pack_dst_format Pack output data format.

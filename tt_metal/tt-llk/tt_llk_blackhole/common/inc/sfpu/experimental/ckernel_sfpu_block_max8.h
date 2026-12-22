@@ -90,7 +90,7 @@ inline sfpi::vFloat load_masked(std::uint32_t band, std::uint32_t valid_scores)
  * These pairs represent two four-row bands from each of the left and right faces.
  * SFPSWAP leaves maxima in the even registers and minima in the odd scratch
  * registers. Blackhole auto-stalls the next SFPU instruction, so no SFPNOP is needed:
- * https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/TensixCoprocessor/SFPSWAP.md#instruction-scheduling
+ * https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/SFPSWAP.md#instruction-scheduling
  */
 inline void max_four_pairs()
 {
@@ -105,7 +105,7 @@ inline void max_four_pairs()
  *
  * Each SHFLROR1 rotates right by one instance without mixing physical lanes.
  * Blackhole auto-stalls the next SFPU instruction, so no SFPNOP is needed:
- * https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/TensixCoprocessor/SFPSHFT2.md#instruction-scheduling
+ * https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/SFPSHFT2.md#instruction-scheduling
  * @tparam FROM_MAX Select even-numbered maxima as sources; otherwise rotate scratch in place.
  */
 template <bool FROM_MAX>

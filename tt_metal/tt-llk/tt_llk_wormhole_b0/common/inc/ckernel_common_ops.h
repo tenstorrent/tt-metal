@@ -113,7 +113,7 @@
 // SETADC-family variants exposing the thread-id override, which the plain macros have no operand for.
 // ThreadOverride picks whose per-thread ADC set the write lands on: 0 is the issuing thread, non-zero
 // selects one explicitly -- pass p_setadc::THREAD_OVRD_*. SETADCXX has no override. See
-// tt-isa-documentation WormholeB0/TensixTile/TensixCoprocessor/SETADC.md for the field semantics.
+// tt-isa-documentation TensixTile/TensixCoprocessor/SETADC.md for the field semantics.
 #define SETADC_THREAD_OVRD_VALUE_SHIFT 16
 #define SETADC_THREAD_OVRD_CH1_SHIFT   3
 

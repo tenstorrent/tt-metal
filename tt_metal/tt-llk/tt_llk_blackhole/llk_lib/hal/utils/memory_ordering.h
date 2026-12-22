@@ -10,7 +10,7 @@ namespace hal::detail
 {
 
 // TODO: #58443 Remove the duplicate ckernel::load_blocking and store_blocking.
-// Ordering rules: tt-isa-documentation BlackholeA0/TensixTile/BabyRISCV/MemoryOrdering.md.
+// Ordering rules: tt-isa-documentation TensixTile/BabyRISCV/MemoryOrdering.md.
 
 /**
  * @brief Load a 32-bit word and stall the RISC until the load completes.

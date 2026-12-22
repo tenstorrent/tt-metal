@@ -129,7 +129,7 @@ void kernel_main() {
                 // The index buffer above is filled with baby-RISCV stores; the noc.async_write below reads
                 // it as its source. A baby-RISCV store can retire before its write-request lands in SRAM,
                 // and the RISCV core and NoC are different SRAM clients with no program-order guarantee
-                // between them (WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md). load_blocking the
+                // between them (TensixTile/BabyRISCV/MemoryOrdering.md). load_blocking the
                 // 32-bit word holding the last filled byte (blocking load + memory clobber) to drain the
                 // fill so the NoC write cannot source a stale index buffer.
                 {

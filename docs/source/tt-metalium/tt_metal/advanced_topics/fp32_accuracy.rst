@@ -7,9 +7,9 @@ Tensix provides two main compute engines: the matrix engine (FPU) and the vector
 
 The matrix engine is built for speed and scale, handling large matrix operations efficiently. Its design favors throughput, but this comes with a trade-off: most operations use bfloat16 or TF32 formats, which offer less precision than standard IEEE 754 FP32. Additionally, the matrix engine does not handle special values (inf, NaN, ...) properly. For many machine learning tasks, this is sufficient, but it may not meet the needs of workloads that demand high numerical accuracy. For detailed information about FPU and SFPU numerical accuracy characteristics, please review the following documentations:
 
-* `SFPU FMA Numerical Accuracy <https://github.com/tenstorrent/tt-isa-documentation/blob/main/Miscellaneous/FMA/README.md#correctness-of-fma_model_ieee>`_
-* `Floaring Point Bit Patterns <https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/TensixCoprocessor/FloatBitPatterns.md>`_
-* `FPU SrcA/B and Fidelity Phases <https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/TensixCoprocessor/SrcASrcB.md>`_
+* `SFPU FMA Numerical Accuracy <https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/VectorUnitMAD.md>`_
+* `Floaring Point Bit Patterns <https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/FloatBitPatterns.md>`_
+* `FPU SrcA/B and Fidelity Phases <https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/SrcASrcB.md>`_
 
 The vector engine, on the other hand, supports full 32-bit floating-point (FP32) arithmetic and is more IEEE 754-compliant (though not 100%). This makes it suitable for computations where precision is critical. However, as a vector unit, it processes data in smaller batches and at lower throughput—behavior similar to SIMD units found in conventional CPUs and GPUs.
 

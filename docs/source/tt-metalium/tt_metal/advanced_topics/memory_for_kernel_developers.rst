@@ -15,7 +15,7 @@ RISC-V Address Space
 
 For a kernel running on data-movement core 0 of Tensix core (0, 0), the binary is placed in that core's shared SRAM (historically "L1"). At runtime, instructions stream from shared SRAM into a small per-core instruction cache (0.5-2 KiB, about 128-512 instructions) to cut repeated SRAM fetches. Each RISC-V core also has a small private memory region for its stack and locals; this region and the shared SRAM are mapped at identical addresses on every core. The shared SRAM is always accessible to all cores; only the private region is isolated. Because many on-core agents contend for shared SRAM, RISC-V loads and stores to it have limited bandwidth and a latency of several cycles.
 
-Refer to the `Baby RISC-V <https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/BabyRISCV/README.md>`_ documentation for the RISC-V address space. The `L1 page <https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/L1.md>`_ documents the shared SRAM (L1) organization, its clients and performance characteristics.
+Refer to the `Baby RISC-V <https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/BabyRISCV/README.md>`_ documentation for the RISC-V address space. The `L1 page <https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/L1.md>`_ documents the shared SRAM (L1) organization, its clients and performance characteristics.
 
 .. code-block:: cpp
 

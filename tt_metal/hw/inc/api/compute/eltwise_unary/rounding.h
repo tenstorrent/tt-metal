@@ -102,8 +102,7 @@ ALWI void round_tile(uint32_t idst, int32_t decimals) {
  * This call is blocking and is only available on the compute engine.
  *
  * Note: this operation uses the SFPSTOCHRND instruction; see the known issues on Wormhole and Blackhole:
- * https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/TensixCoprocessor/SFPSTOCHRND_FloatFloat.md
- * https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/TensixCoprocessor/SFPSTOCHRND_FloatFloat.md
+ * https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/TensixCoprocessor/SFPSTOCHRND.md
  *
  * Return value: None
  *

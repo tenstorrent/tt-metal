@@ -59,7 +59,7 @@ TODO
 
 # L1 memory layouts
 Wormhole and Blackhole cards have the same memory layout. Quasar is similar in every aspect except that it's lacking a BRISC core, and thus space for its elf is not reserved in L1. There are 2 memory layouts for each card - performance and debug. The main difference is that the first utilizes local data memory of RISCV cores, and the latter uses L1 for everything, yielding poorer runtime performance. Layouts are located at `./tt-llk/tests/helpers/ld/*.memory.*.ld`, with performance layouts having nothing at the second wildcard, and debug layouts having `debug`.
-L1 specification (capacity, ports, etc.) is [available here](https://github.com/tenstorrent/tt-isa-documentation/blob/main/WormholeB0/TensixTile/L1.md)
+L1 specification (capacity, ports, etc.) is [available here](https://github.com/tenstorrent/tt-isa-documentation/blob/main/TensixTile/L1.md)
 
 
 ## Variable abstractions

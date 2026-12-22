@@ -101,7 +101,7 @@ void kernel_main() {
 
             // RISC-V stores retire before the write lands in L1 and the
             // RISC-V core / NoC are independent L1 clients with no
-            // program-order guarantee (see WormholeB0/TensixTile/BabyRISCV/
+            // program-order guarantee (see TensixTile/BabyRISCV/
             // MemoryOrdering.md).  __sync_synchronize() drains the fill so
             // the compute kernel cannot source a stale input tile.
             __sync_synchronize();

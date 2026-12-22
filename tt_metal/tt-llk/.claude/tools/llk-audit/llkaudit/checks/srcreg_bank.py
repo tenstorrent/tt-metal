@@ -331,7 +331,7 @@ class SrcRegBank(Check):
             # on SrcA says nothing about SrcB. `owned` is the OWN-BANK guard (what the
             # pipelined form needs); `sequenced` is the weaker "some bank wait already
             # happened", which is all a bare SET_DVALID needs to inherit per
-            # UNPACR_NOP_SETDVALID.md. Both are spent by each SET_DVALID, since it
+            # UNPACR_NOP.md. Both are spent by each SET_DVALID, since it
             # flips Unpackers[i].SrcBank.
             owned = {"A": False, "B": False}
             sequenced = {"A": False, "B": False}
@@ -423,7 +423,7 @@ class SrcRegBank(Check):
                                     f"{name} hands Src{src} over with no wait of its "
                                     "own and nothing before it to inherit one from "
                                     "(no real UNPACR, no ZEROSRC, no STALLWAIT on "
-                                    f"SRC{src}_CLR) — per UNPACR_NOP_SETDVALID.md "
+                                    f"SRC{src}_CLR) — per UNPACR_NOP.md "
                                     "SET_DVALID does not wait for "
                                     "AllowedClient == Unpackers, so this can publish "
                                     "a bank the Matrix Unit still owns"
