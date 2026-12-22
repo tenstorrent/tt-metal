@@ -532,3 +532,25 @@ def test_drop_test_modules_drops_the_package_attribute(monkeypatch):
     monkeypatch.setitem(sys.modules, "toytests.test_helper", old)
     TB._drop_test_modules()
     assert "toytests.test_helper" not in sys.modules and not hasattr(pkg, "test_helper")
+
+
+def test_refresh_settings_reaches_a_settings_of_a_reloaded_class(monkeypatch):
+    """F377 (DeepSeek-V4.1 KC.2, 2026-12-22): after a framework reload the held model's Settings is an instance of the old
+    class; batch._refresh_settings (isinstance) skipped it and the run read the load's snapshot (DECODER_SKIP off)."""
+    import sys
+    import types
+
+    from models.demos.common.bringup.testing import batch as TB
+
+    class Settings:  # the old class object (same name, not the current core.model_settings.Settings)
+        def __init__(self):
+            self.n = 0
+
+        def refresh(self):
+            self.n += 1
+
+    mod = types.ModuleType("toymodel.tt.settings")
+    mod.settings = Settings()
+    monkeypatch.setitem(sys.modules, "toymodel.tt.settings", mod)
+    TB._refresh_settings()
+    assert mod.settings.n == 1

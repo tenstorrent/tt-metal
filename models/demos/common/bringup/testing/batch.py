@@ -400,7 +400,10 @@ def _refresh_settings() -> None:
         if not name.endswith(".settings") or mod is None:
             continue
         for v in list(vars(mod).values()):
-            if isinstance(v, Settings):
+            # F377: by class name too: after the resident runner reloads the framework (core/model_settings is a
+            # framework module) a held model's Settings is an instance of the OLD class; isinstance missed it and its
+            # load-time snapshot kept the previous run's values (DeepSeek-V4.1 KC.2: DECODER_SKIP read off, run decode)
+            if isinstance(v, Settings) or (type(v).__name__ == "Settings" and callable(getattr(v, "refresh", None))):
                 v.refresh()
 
 

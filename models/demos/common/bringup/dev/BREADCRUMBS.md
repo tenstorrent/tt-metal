@@ -3679,3 +3679,10 @@ Mainline #67712 (2026-12-03) made LayerCompletionSink.chunk_failed abstract; tes
 so every contract run since the main merge failed at `Sink()` (TypeError, 3 s; first seen at KC.2). Sink.chunk_failed
 now records the chunk and the request's check fails on any. Selftest:
 test_contract_coverage.test_the_contract_sink_implements_every_abstract_method_of_the_engine_sink.
+
+## F377: a run on a held model read the load's switch values after a framework reload (2026-12-22, DeepSeek-V4.1 KC.2)
+batch._refresh_settings re-reads each model Settings snapshot after a run's environment is applied, found by isinstance.
+After the resident runner reloaded the framework (core/model_settings is a framework module; F373-F376 changed
+framework files), the held model's Settings was an instance of the old class: skipped, so test_skip_positions read
+DECODER_SKIP=off (the load's value) under DS41_DECODER_SKIP=decode and failed its precondition in 2 s. It now also
+matches by class name. Selftest: test_resident.test_refresh_settings_reaches_a_settings_of_a_reloaded_class.
