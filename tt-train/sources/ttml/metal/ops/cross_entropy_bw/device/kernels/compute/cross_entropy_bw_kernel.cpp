@@ -349,12 +349,15 @@ void reduce_sum_exp_x() {
     //     /* reduction_register */ reduction_register);
     // reduce_uninit();
 
-    // We used matmul_tiles instead of reduce_tile, because reduce_tile causes a loss of precision. The same issue has
-    // been observed in moreh’s ops.
-    reconfig_data_format(cb_mat_mul_reduce, cb_exp_sum_before_reduction);
-    matmul_init(cb_exp_sum_before_reduction, cb_mat_mul_reduce, 0);
-    matmul_tiles(
-        cb_exp_sum_before_reduction, cb_mat_mul_reduce, /* tile_idx */ 0, /* tile_idx */ 0, reduction_register);
+    // The row sum runs on the SFPU in fp32: cb_exp_sum_before_reduction is UnpackToDestFp32, so the partial sums
+    // are loaded into DST without going through SrcA/SrcB (reduce_tile and matmul_tiles would read them as Tf32,
+    // truncated, and every softmax row would then sum to slightly more than 1). cb_exp_sum_after_reduction is
+    // UnpackToDestFp32 too, so 1/sum is broadcast at full fp32 below.
+    reconfig_data_format(cb_exp_sum_before_reduction, cb_exp_sum_before_reduction);
+    copy_init(cb_exp_sum_before_reduction);
+    copy_tile(cb_exp_sum_before_reduction, /* tile_idx */ 0, reduction_register);
+    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(reduction_register);
 
     recip_tile_init();
     recip_tile(reduction_register);  // DST[0] = 1/sum(exp(x))
