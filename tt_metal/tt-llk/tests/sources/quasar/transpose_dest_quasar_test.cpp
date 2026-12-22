@@ -285,7 +285,7 @@ inline void run_datacopy_transpose_loop(
                     _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                     _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
                 }
-                _llk_math_transpose_dest_(dst_index + i);
+                _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
             }
 
             _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
