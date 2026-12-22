@@ -395,9 +395,10 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
 /**
  * @brief Program the datacopy MOP, selecting the move instruction (MOVA2D/MOVB2D/ELWADD) per direction, format, and broadcast.
  *
- * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16, which stays on MOVA2D) or the datum is UInt8; B2D uses
+ * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16, which stays on MOVA2D); B2D uses
  * MOVB2D (or ELWADD for column broadcast without exact_col_bcast, column/scalar broadcast into an FP32 dest, and every broadcast with
- * acc_to_dest) with loop counts derived from the broadcast type.
+ * acc_to_dest) with loop counts derived from the broadcast type. A2D also picks ELWADD for a UInt8 datum in 16-bit dest, but that
+ * configuration is unsupported: @ref _llk_math_eltwise_unary_datacopy_init_ asserts FP32 dest for an Int8/UInt8 A2D copy.
  *
  * @tparam type: Datacopy direction, values = <A2D/B2D>
  * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
@@ -432,7 +433,8 @@ inline void eltwise_unary_configure_mop(
 
         if (((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
         {
-            // use elwadd to handle unpacking data into src A as fp16, but dest is in fp32 mode OR to handle uint8 datums
+            // use elwadd to handle unpacking data into src A as fp16, but dest is in fp32 mode. The UInt8 clause only matters
+            // for UInt8 in 16-bit dest, which is unsupported (the datacopy init asserts FP32 dest for Int8/UInt8 A2D).
             ckernel_template tmp(outerloop, innerloop, TT_OP_ELWADD(0, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0));
             tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
             tmp.program();
@@ -552,13 +554,15 @@ inline void eltwise_unary_configure_mop(
  * @tparam type: Datacopy direction, values = <A2D/B2D>
  * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
  * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
- * @tparam is_int_fpu_en: Enable integer FPU datapath.
+ * @tparam is_int_fpu_en: Force the A2D ELWADD move in 16-bit dest (FP32 dest already selects it). Int8/UInt8 do not need it:
+ *         they require FP32 dest. Ignored for B2D.
  * @tparam acc_to_dest: Accumulate a B2D broadcast into dest instead of overwriting it; must match @ref _llk_unpack_A_init_ and
  *         @ref _llk_unpack_A_ (a mismatch drops the accumulation or hangs on SrcA). Needs a set dst_format that is not UInt16,
  *         and FP32 dest for Int8/UInt8/Int32; not supported with unpack-to-dest.
  * @tparam exact_col_bcast: B2D COL broadcast moves with MOVB2D (keeps -0.0 and NaN in 16-bit dest, slower) instead of ELWADD.
  * @param tensor_shape: Tile geometry (face_r_dim, face grid). Total face count must be 1, 2, or 4.
  * @param dst_format: Destination data format (DataFormat enum underlying value); 255 means unset.
+ * @note An A2D copy without broadcast of Int8/UInt8 requires is_fp32_dest_acc_en (asserted); there the MOP runs ELWADD.
  * @note COL broadcast supports only a full 32x32 tile (16-row faces, 2x2 face grid).
  * @note B2D ROW broadcast does not support a 32x16 tile (2x1 face grid).
  * @note On the unpack thread, pair with @ref _llk_unpack_A_init_ which feeds the tile.
@@ -615,6 +619,11 @@ inline void _llk_math_eltwise_unary_datacopy_init_(
 
     if constexpr (type == DataCopyType::A2D && src_b_bcast_type == BroadcastType::NONE)
     {
+        // Int8/UInt8 math needs 32-bit DEST, where the FP32-dest clause of the MOP already selects the ELWADD
+        // reconstruct path, so callers never have to request is_int_fpu_en for an 8-bit integer copy.
+        // masked_data_format folds UInt8 (30) onto Int8 (14); Int32 is left out on purpose.
+        LLK_ASSERT(
+            is_fp32_dest_acc_en || masked_data_format(dst_format) != to_underlying(DataFormat::Int8), "A2D datacopy of Int8/UInt8 requires FP32 Dest mode");
         eltwise_unary_configure_mop<type, is_fp32_dest_acc_en, src_b_bcast_type, is_int_fpu_en>(p_mova2d::MOV_8_ROWS, 16, tensor_shape, dst_format);
     }
     else if constexpr (type == DataCopyType::B2D)
