@@ -157,10 +157,12 @@ template <
     uint32_t ShardStrideGap,
     uint32_t SlabStrideGap,
     uint32_t RingDepth,
+    uint32_t WindowRows = 0,
     typename Accessor>
 FORCE_INLINE void trid_ring_gather(
     Noc& noc,
     const Accessor& kv,
+    const Accessor& history,
     uint32_t dst_l1,
     volatile tt_l1_ptr uint32_t* idx_ptr,
     uint32_t base,
@@ -181,7 +183,16 @@ FORCE_INLINE void trid_ring_gather(
         const uint32_t page =
             tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(
                 idx_ptr[base + p]);
-        noc.async_read(kv, local_l1, k_row_bytes, {.page_id = page_offset + page}, {.addr = dst_l1 + p * k_row_bytes});
+        // Each interleaved allocation starts its own bank rotation at page zero. Keep the destination
+        // in pick order even when adjacent picks switch sources. Single-source kernels fold this away.
+        const bool from_history = WindowRows != 0 && page >= WindowRows;
+        const uint32_t source_page = from_history ? page - WindowRows : page_offset + page;
+        noc.async_read(
+            from_history ? history : kv,
+            local_l1,
+            k_row_bytes,
+            {.page_id = source_page},
+            {.addr = dst_l1 + p * k_row_bytes});
     }
     const uint32_t to_drain = (cnt < D) ? cnt : D;
     for (uint32_t d = 0; d < to_drain; ++d) {
@@ -286,10 +297,12 @@ template <
     bool FusedDequant,
     uint32_t PackedRowBytes,
     uint32_t LatentRowBytes,
+    uint32_t WindowRows,
     typename Stage,
     typename Accessor>
 FORCE_INLINE void trid_ring_gather_staged(
     const Accessor& kv,
+    const Accessor& history,
     const Stage& stage,
     uint32_t dst_l1,
     volatile tt_l1_ptr uint32_t* idx_ptr,
@@ -315,24 +328,29 @@ FORCE_INLINE void trid_ring_gather_staged(
             noc_async_read_barrier_with_trid_no_poll(trid);  // pick i - D landed: its trid is free
         }
         const uint32_t n = picks[lo + i];
-        const uint32_t staged = stage.staged_row(n);
+        // Stage history-relative blocks. Window picks always use the original DRAM allocation.
+        const bool from_history = WindowRows != 0 && n >= WindowRows;
+        const uint32_t local = from_history ? n - WindowRows : n;
+        const uint32_t staged = n >= WindowRows ? stage.staged_row(local) : stage.rows;
         uint32_t coord, src;
         if (staged < stage.rows) {
             stage.slot_src(staged, coord, src);
         } else {
             const uint32_t page =
                 tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(
-                    n);
-            const uint64_t a = kv.get_noc_addr(page_offset + page);
+                    local);
+            const uint64_t a = from_history ? history.get_noc_addr(page) : kv.get_noc_addr(page_offset + page);
             coord = noc_coord_of(a);
             src = static_cast<uint32_t>(a);
         }
         noc_async_read_one_packet_with_trid(coord, src, dst, k_row_bytes, trid);
-        if (i >= D && i - D + 1 - handed >= tuning::LANDED_BATCH) {
-            compiler_barrier();
-            scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
-                dst_l1, scale_tiles_l1, lo + handed, lo + i - D + 1);
-            handed = i - D + 1;
+        if constexpr (LatentRowBytes != 0) {
+            if (i >= D && i - D + 1 - handed >= tuning::LANDED_BATCH) {
+                compiler_barrier();
+                scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
+                    dst_l1, scale_tiles_l1, lo + handed, lo + i - D + 1);
+                handed = i - D + 1;
+            }
         }
         dst += k_row_bytes;
         trid = trid == D ? 1 : trid + 1;
@@ -341,16 +359,18 @@ FORCE_INLINE void trid_ring_gather_staged(
     for (uint32_t d = 0; d < to_drain; ++d) {
         noc_async_read_barrier_with_trid(((cnt - to_drain + d) % D) + 1);
     }
-    if (handed < cnt) {
-        compiler_barrier();
-        scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
-            dst_l1, scale_tiles_l1, lo + handed, lo + cnt);
+    if constexpr (LatentRowBytes != 0) {
+        if (handed < cnt) {
+            compiler_barrier();
+            scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
+                dst_l1, scale_tiles_l1, lo + handed, lo + cnt);
+        }
     }
     noc_async_read_set_trid(0);
     noc_reads_num_issued[noc_index] += cnt;  // for the standard barriers
 }
 
-// Scaled KV: rows [lo, hi) of the picks from `base` into dst_l1, their scales expanded into the scale broadcast tiles
+// Gather [lo, hi) from base. Scaled KV (LatentRowBytes != 0) expands scales into the broadcast tiles
 // at scale_tiles_l1. Staging: picks in staged blocks come from L1 (with nothing staged every pick reads DRAM). The
 // reader and the writer gather disjoint rows of the same destination and scale tiles.
 template <
@@ -363,11 +383,13 @@ template <
     bool FusedDequant,
     uint32_t PackedRowBytes,
     uint32_t LatentRowBytes,
+    uint32_t WindowRows,
     typename Stage,
     typename Accessor>
-FORCE_INLINE void gather_scaled_rows(
+FORCE_INLINE void gather_rows(
     Noc& noc,
     const Accessor& kv,
+    const Accessor& history,
     const Stage& stage,
     uint32_t dst_l1,
     volatile tt_l1_ptr uint32_t* idx_ptr,
@@ -376,6 +398,7 @@ FORCE_INLINE void gather_scaled_rows(
     uint32_t hi,
     uint32_t page_offset,
     uint32_t scale_tiles_l1) {
+    constexpr uint32_t depth = LatentRowBytes == 0 ? tuning::K_TRID_RING : tuning::SCALED_K_TRID_RING;
     if constexpr (Staging) {
         trid_ring_gather_staged<
             BlockCyclic,
@@ -383,15 +406,18 @@ FORCE_INLINE void gather_scaled_rows(
             Sp,
             ShardStrideGap,
             SlabStrideGap,
-            tuning::SCALED_K_TRID_RING,
+            depth,
             FusedDequant,
             PackedRowBytes,
-            LatentRowBytes>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
+            LatentRowBytes,
+            WindowRows>(kv, history, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
     } else {
-        trid_ring_gather<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap, tuning::SCALED_K_TRID_RING>(
-            noc, kv, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
-        scatter_packed_scales<scale_block_count(LatentRowBytes), FusedDequant>(
-            dst_l1, scale_tiles_l1, lo, hi, PackedRowBytes, LatentRowBytes);
+        trid_ring_gather<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap, depth, WindowRows>(
+            noc, kv, history, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
+        if constexpr (LatentRowBytes != 0) {
+            scatter_packed_scales<scale_block_count(LatentRowBytes), FusedDequant>(
+                dst_l1, scale_tiles_l1, lo, hi, PackedRowBytes, LatentRowBytes);
+        }
     }
 }
 
@@ -412,19 +438,21 @@ FORCE_INLINE uint32_t clamped_block(uint32_t v) {
 
 // The blocks of the first token's picks a sampler sends core 0 (a kv_stage::sample_slot_bytes slot): [0] the count,
 // then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
-template <uint32_t TopK, uint32_t BlockShift>
+template <uint32_t TopK, uint32_t BlockShift, uint32_t WindowRows>
 FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot) {
     constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
     compiler_barrier();
     const uint32_t* picks = const_cast<const uint32_t*>(picks_v);  // landed: plain loads the compiler can pipeline
     volatile tt_l1_ptr kv_stage::BlockId* blocks = reinterpret_cast<volatile tt_l1_ptr kv_stage::BlockId*>(slot + 1);
     uint32_t n = 0;
-    for (uint32_t k = 0; k < TopK && n < tuning::SAMPLES; k += STEP, ++n) {
+    for (uint32_t k = 0; k < TopK && n < tuning::SAMPLES; k += STEP) {
         const uint32_t v = picks[k];
         if (v == INDEX_SENTINEL) {
             break;
         }
-        blocks[n] = clamped_block<BlockShift>(v);
+        if (v >= WindowRows) {
+            blocks[n++] = clamped_block<BlockShift>(v - WindowRows);
+        }
     }
     slot[0] = n;
 }
@@ -441,7 +469,7 @@ struct BlockPlan {
     static_assert(LEVELS <= 256, "counts are 8-bit");
     // Saturating at 255; [MAX_BLOCKS]: the partial last block and ids past the cache.
     static inline uint8_t counts[kv_stage::MAX_BLOCKS + 1];
-    static inline uint16_t level[LEVELS];                    // blocks per count (counts clamped to LEVELS - 1)
+    static inline uint16_t level[LEVELS];  // blocks per count (counts clamped to LEVELS - 1)
     // Pass 1's distinct blocks, the MAX_BLOCKS sink included (an L1 load costs ~40 cycles here).
     static inline kv_stage::BlockId seen[Samplers * tuning::SAMPLES];
 

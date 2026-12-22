@@ -60,6 +60,8 @@ constexpr uint32_t cb_recv_max = get_compile_time_arg_val(sparse_sdpa::writer_ct
 constexpr uint32_t cb_recv_sum = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_RECV_SUM);
 constexpr uint32_t cb_merge_ctrl = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_MERGE_CTRL);
 constexpr bool staging = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_PAGES) > 0;
+constexpr uint32_t window_rows = get_named_compile_time_arg_val("window_rows");
+static_assert(window_rows == 0 || (!scaled_kv && !block_cyclic && kv_elem_bytes == sizeof(uint16_t)));
 constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_CORES);
 constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_STAGE);
 constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_BANKS);
@@ -103,7 +105,9 @@ __attribute__((cold, noinline)) void stage_kv(Stage& stage, const Kv& kv, uint32
         // The staged gathers (after LIVE) read other cores' copies; this setup overlaps the copy reads.
         Stage::init_coords(reinterpret_cast<const ks::Xy*>(get_common_arg_addr(stage_xy_arg)));
         Stage::build_table(
-            list, staged, get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS) >> stage_block_shift);
+            list,
+            staged,
+            (get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS) - window_rows) >> stage_block_shift);
         noc_async_read_barrier();
         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ks::WRITER_SEMAPHORE_ID)), 1);
     }
@@ -137,6 +141,10 @@ void kernel_main() {
     constexpr uint32_t k_row_bytes = k_dim * kv_elem_bytes;
     constexpr uint32_t latent_row_bytes = vDHt * tt::constants::TILE_WIDTH;
     const auto kv = TensorAccessor(kv_args, kv_addr);
+    const auto history =
+        window_rows == 0
+            ? kv
+            : TensorAccessor(kv_args, get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::HISTORY_ADDRESS));
     // Q: rows [16, 32) of each 32-head block, on this NoC, into the block the reader reserved.
     constexpr uint32_t q_elem_bytes = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::Q_ELEM_BYTES);
     constexpr uint32_t q_row_bytes = k_dim * q_elem_bytes;
@@ -226,7 +234,7 @@ void kernel_main() {
     }
     Stage stage;
     if constexpr (staging) {
-        stage_kv(stage, kv, kv_batch_page_offset);
+        stage_kv(stage, history, kv_batch_page_offset);
     }
 
     const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;
@@ -264,8 +272,8 @@ void kernel_main() {
                         {.addr = dst_l1 + r * q_row_bytes});
                 }
                 noc.async_read_barrier();
-            } else if constexpr (scaled_kv) {
-                sparse_sdpa::gather_scaled_rows<
+            } else {
+                sparse_sdpa::gather_rows<
                     staging,
                     block_cyclic,
                     bc_chunk_local,
@@ -273,18 +281,10 @@ void kernel_main() {
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
                     fused_dequant,
-                    packed_row_bytes,
-                    latent_row_bytes>(
-                    noc, kv, stage, dst_l1, idx_ptr, base, 0, split, kv_batch_page_offset, scale_dst_l1);
-            } else {
-                sparse_sdpa::trid_ring_gather<
-                    block_cyclic,
-                    bc_chunk_local,
-                    bc_sp,
-                    bc_shard_stride_gap,
-                    bc_slab_stride_gap,
-                    sparse_sdpa::tuning::K_TRID_RING>(
-                    noc, kv, dst_l1, idx_ptr, base, 0, split, k_row_bytes, kv_batch_page_offset);
+                    scaled_kv ? packed_row_bytes : k_row_bytes,
+                    scaled_kv ? latent_row_bytes : 0,
+                    window_rows>(
+                    noc, kv, history, stage, dst_l1, idx_ptr, base, 0, split, kv_batch_page_offset, scale_dst_l1);
             }
             kack_cb.reserve_back(1);
             kack_cb.push_back(1);
