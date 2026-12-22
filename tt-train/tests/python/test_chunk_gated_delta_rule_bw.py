@@ -388,7 +388,7 @@ def test_correlated_keys_vs_oracle(shape, chunk_size, key_corr, saved_by, device
 
 
 # First chunk's error over the last chunk's in test_long_sequence_error_does_not_grow (measured on Blackhole: 1.06 for
-# dq, which reads no carried dS, 1.2-1.35 for dbeta and dk, 1.74 for dv and 1.79 for dg).
+# dq, which reads no carried dS, 1.33 for dbeta, 1.36 for dk, 1.41 for dg and 1.78 for dv).
 GROWTH_MAX = 2.0
 
 

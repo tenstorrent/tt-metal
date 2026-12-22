@@ -32,10 +32,21 @@ ttnn::Tensor sum_value_head_planes(const ttnn::Tensor& planes, uint32_t G, tt::t
     return ttnn::reshape(core::as_dtype(summed, dtype), ttnn::Shape({B, 1U, s[2], s[3]}));
 }
 
+// The geometry reads q's device, so q has to be on one, and allocated (an unallocated tensor has no device),
+// before the device op validates the rest.
+void check_q_on_device(const ttnn::Tensor& q) {
+    TT_FATAL(
+        q.storage_type() == ttnn::StorageType::DEVICE,
+        "chunk_gated_delta_rule_bw: q must be on Device. Storage type: {}",
+        enchantum::to_string(q.storage_type()));
+    TT_FATAL(q.is_allocated(), "chunk_gated_delta_rule_bw: q buffer is null");
+}
+
 }  // namespace
 
 void check_chunk_gated_delta_rule_bw_limits(
     const ttnn::Tensor& q, const ttnn::Tensor& g, uint32_t key_head_dim, uint32_t chunk_size) {
+    check_q_on_device(q);
     ops::chunk_gated_delta_rule_bw::device::check_limits(
         *q.device(), g.logical_shape()[-1], key_head_dim, chunk_size, q.dtype(), g.dtype());
 }
@@ -58,13 +69,7 @@ std::vector<std::optional<ttnn::Tensor>> chunk_gated_delta_rule_bw(
     const ChunkGatedDeltaRuleBwNeeds& needs) {
     using namespace ops::chunk_gated_delta_rule_bw::device;
 
-    // The geometry reads q's device, so q has to be on one, and allocated (an unallocated tensor has no device),
-    // before the device op validates the rest.
-    TT_FATAL(
-        q.storage_type() == ttnn::StorageType::DEVICE,
-        "chunk_gated_delta_rule_bw: q must be on Device. Storage type: {}",
-        enchantum::to_string(q.storage_type()));
-    TT_FATAL(q.is_allocated(), "chunk_gated_delta_rule_bw: q buffer is null");
+    check_q_on_device(q);
 
     const float scale_value = scale.has_value() ? *scale : 1.0F / std::sqrt(static_cast<float>(key_head_dim));
     auto outputs = ttnn::prim::ttml_chunk_gated_delta_rule_bw(

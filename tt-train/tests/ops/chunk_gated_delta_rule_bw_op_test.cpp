@@ -356,7 +356,7 @@ INSTANTIATE_TEST_SUITE_P(
         // 320 items, more than the 110 or 130 cores, at Vb = 2 (V is not split: B*HV is far over 24 scan units),
         // with bf16 gates.
         AccuracyCase{{5, 64, 2, 32, 64, 64, 32}, true, true, false, kBF16},
-        // The Qwen3.8 TP4 heads: two V blocks of Vb = 2 (B*HV*NVB = 24 scan units) and a single-buffered
+        // The Qwen3.8 TP4 heads: two V blocks of Vb = 2 (B*HV*NVB = 24 scan units) and a double-buffered
         // cb_load_vb, the only case here with more than one V block at Vb > 1.
         AccuracyCase{{1, 128, 4, 12, 128, 128, 64}, true, false, true}));
 
