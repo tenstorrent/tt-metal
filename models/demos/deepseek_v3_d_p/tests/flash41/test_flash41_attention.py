@@ -79,6 +79,36 @@ def test_query_head_order_and_rotation(device):
     assert torch.equal(ttnn.to_torch(weights), -scores.T.reshape(1, 1, 64, 32) / 64)
 
 
+@pytest.mark.parametrize("groups, k, n", [(1, 1280, 32768), (8, 4096, 1024)])
+def test_banked_projection(device, groups, k, n, expect_error):
+    """Read every output column and every K tile through the actual bank and group layout."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import upload_banked_projection
+
+    x = torch.zeros(1, groups, 160, k, dtype=torch.bfloat16)
+    rows = torch.arange(160)
+    pick = rows % (k // 32) * 32 + rows % 32
+    x[:, :, rows, pick] = 1
+    # Integers of this size are exact even when a face row shares one exponent.
+    rng = torch.Generator().manual_seed(17)
+    w = torch.randint(-16, 16, (groups, n, k), dtype=torch.int8, generator=rng)
+    expected = w[:, :, pick].permute(2, 0, 1).reshape(1, 1, 160, groups * n).float()
+    weight = upload_banked_projection(device, w[0] if groups == 1 else w[None])
+    memory = ttnn.DRAM_MEMORY_CONFIG if groups == 1 else ttnn.L1_MEMORY_CONFIG
+    for dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
+        activation = ttnn.from_torch(x, device=device, layout=ttnn.TILE_LAYOUT, dtype=dtype, memory_config=memory)
+        out_dtype = ttnn.bfloat16 if groups == 1 else dtype
+        y = ttnn.experimental.deepseek_prefill.banked_projection(activation, weight, dtype=out_dtype)
+        assert y.dtype == out_dtype and y.memory_config() == memory
+        assert torch.equal(ttnn.to_torch(y).float(), expected)
+    transposed = ttnn.from_torch(
+        x, device=device, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile((32, 32), transpose_tile=True), memory_config=memory
+    )
+    with expect_error(RuntimeError, "non-transposed 32x32 tiles"):
+        ttnn.experimental.deepseek_prefill.banked_projection(transposed, weight)
+    with expect_error(RuntimeError, "BFP8_B weight"):
+        ttnn.experimental.deepseek_prefill.banked_projection(activation, activation)
+
+
 def test_grouped_inverse_output(device):
     """Read both ends of every head through WO-A and an identity WO-B."""
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
@@ -134,6 +164,8 @@ def test_layer_zero_attention(mesh_device):
     assert op.output.wo_a.dtype == op.output.wo_b.dtype == ttnn.bfloat8_b
     assert op.output.compute.math_fidelity == ttnn.MathFidelity.HiFi2
     assert op.output.compute.fp32_dest_acc_en
+    for w in (op.query.wq_b, op.output.wo_a):
+        assert w.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
     start = 51200
     cache = torch.zeros((1, 1, 2 * DEPTH, 512), dtype=torch.bfloat16)
     with safe_open(d.parent / "kv_cache" / "layer_0_at_51200.safetensors", framework="pt") as f:

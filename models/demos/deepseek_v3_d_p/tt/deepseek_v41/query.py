@@ -9,6 +9,7 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import (
     input_projection_160,
     projection_compute_config,
+    upload_banked_projection,
     upload_projection,
 )
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
@@ -40,7 +41,7 @@ class TtV41Query(LightweightModule):
         packed = local_rows == 160 and wq_a.shape == (1280, 5120) and wq_b.shape == (32768, 1280)
         dtype = ttnn.bfloat8_b if packed else ttnn.bfloat16
         self.wq_a = upload_projection(device, wq_a, dtype=dtype)
-        self.wq_b = upload_projection(device, wq_b, dtype=dtype)
+        self.wq_b = upload_banked_projection(device, wq_b) if packed else upload_projection(device, wq_b)
         self.compute = projection_compute_config(weight_dtype=dtype)
 
     def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -58,10 +59,10 @@ class TtV41Query(LightweightModule):
         latent = self.norm(
             ttnn.matmul(x, self.wq_a, dtype=ttnn.bfloat16, program_config=program, compute_kernel_config=self.compute)
         )
-        q = ttnn.matmul(latent, self.wq_b, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
         if self.wq_b.dtype == ttnn.bfloat8_b:
-            # The rotary reader can split the 64 heads directly from the tiled WQ-B result.
+            q = ttnn.experimental.deepseek_prefill.banked_projection(latent, self.wq_b)
             return latent, rope.forward(q, input_heads_per_group=self.heads)
+        q = ttnn.matmul(latent, self.wq_b, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
         q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             q, num_heads=self.heads, num_kv_heads=0, transpose_k_heads=False
         )
