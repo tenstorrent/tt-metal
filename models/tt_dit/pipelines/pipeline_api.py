@@ -21,7 +21,9 @@ if TYPE_CHECKING:
 
 _R_co = TypeVar("_R_co", covariant=True)
 
-# The device params get_device_params may return; leave one out to keep the opener's default.
+# The keys main's mesh_device fixture acts on: the fabric settings it pops for set_fabric and the
+# open_mesh_device arguments the pipelines set. get_device_params returns and overrides only these; one left out
+# keeps the opener's default.
 DEVICE_PARAM_KEYS = (
     "l1_small_size",
     "trace_region_size",  # absent: the fixture picks the SKU's trace budget when it knows one
@@ -48,6 +50,14 @@ def fabric_params(mesh_shape: tuple[int, ...], topology: ttnn.Topology) -> dict:
     return {"fabric_config": _FABRICS[topology]}
 
 
+def with_device_overrides(device_params: dict, overrides: dict) -> dict:
+    """`device_params` with `overrides` on top; an override that is not a DEVICE_PARAM_KEYS key raises ValueError."""
+    unknown = sorted(set(overrides) - set(DEVICE_PARAM_KEYS))
+    if unknown:
+        raise ValueError(f"not device params: {unknown}")
+    return {**device_params, **overrides}
+
+
 class _Pipeline(Protocol[_R_co]):
     def __call__(
         self,
@@ -69,10 +79,10 @@ class PipelineAPIMixin:
         raise NotImplementedError(f"{cls.__name__} must define get_pipeline_config")
 
     @classmethod
-    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None) -> dict:
-        """The settings to open this shape's mesh with; `pipeline_config` None means this shape's preset.
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The settings to open this shape's mesh with (DEVICE_PARAM_KEYS only), `overrides` on top.
 
-        Returns only the DEVICE_PARAM_KEYS the pipeline sets.
+        A caller whose pipeline config needs other device settings passes them as overrides.
         """
         raise NotImplementedError(f"{cls.__name__} must define get_device_params")
 
