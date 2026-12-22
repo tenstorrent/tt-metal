@@ -360,14 +360,14 @@ def declared_transform(
 ) -> Transform:
     """The transform for a tensor from its declarations and its sharding.
 
-    ``fused`` is a fusing layer's declaration as ``fused_declaration`` reads it; ``logical_extent`` is ``(dim, logical
-    rows)`` from a padded vocab weight, a negative dim counting from the end, as in numpy. ``label`` is the live
-    tensor's topology label (``_topology.Label``), whose shards of the fused dim give the interleave. The declarations
-    are checked against ``global_shape`` and the label: a mismatch is a ``LayoutError`` naming ``key``, never a silent
-    identity. ``split`` is the tensor's TP split per dim (``_topology.tp_split``), the label's shard counts without the
-    FSDP axis: ``fully_shard`` cuts the weight it is given into contiguous pieces, so its split of a fused dim leaves
-    the segments in canonical order (the identity), where a tensor-parallel split interleaves them. Without
-    ``split`` every axis sharding the fused dim counts.
+    ``fused`` is a fusing layer's declaration as ``fused_declaration`` reads it, its dim already resolved for this rank;
+    ``logical_extent`` is ``(dim, logical rows)`` from a padded vocab weight, a negative dim counting from the end, as
+    in numpy. ``label`` is the live tensor's topology label (``_topology.Label``), whose shards of the fused dim give
+    the interleave. The declarations are checked against ``global_shape`` and the label: a mismatch is a ``LayoutError``
+    naming ``key``, never a silent identity. ``split`` is the tensor's TP split per dim (``_topology.tp_split``), the
+    label's shard counts without the FSDP axis: ``fully_shard`` cuts the weight it is given into contiguous pieces, so
+    its split of a fused dim leaves the segments in canonical order (the identity), where a tensor-parallel split
+    interleaves them. Without ``split`` every axis sharding the fused dim counts.
 
     Two combinations are refused rather than given a transform:
 
@@ -390,13 +390,11 @@ def declared_transform(
             raise LayoutError(f"{where}{what} declares dim {int(dim)}, out of range for a rank-{ndim} tensor")
         return int(dim) % ndim
 
-    if fused is not None:
-        fused = (resolve(fused.dim, "fused_segments"), fused.sizes)
     if logical_extent is not None:
         logical_extent = (resolve(logical_extent[0], "logical_extent"), logical_extent[1])
     if fused is not None and logical_extent is not None:
         raise LayoutError(
-            f"{where}fused_segments (dim {fused[0]}) and logical_extent (dim {logical_extent[0]}) both declared; no "
+            f"{where}fused_segments (dim {fused.dim}) and logical_extent (dim {logical_extent[0]}) both declared; no "
             f"transform describes a weight that is both fused and padded"
         )
     if logical_extent is not None:
@@ -406,7 +404,7 @@ def declared_transform(
         except LayoutError as err:
             raise LayoutError(f"{where}{err}") from None
     if fused is not None:
-        dim, sizes = fused
+        dim, sizes = fused.dim, fused.sizes
         axes = label.shard_axes(dim)
         if len(axes) > 1:
             raise LayoutError(
