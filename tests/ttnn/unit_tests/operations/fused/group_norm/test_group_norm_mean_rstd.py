@@ -27,6 +27,7 @@ from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils imp
     shard_config,
 )
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
+from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
 
 pytestmark = pytest.mark.use_module_device({"trace_region_size": 16 * 1024 * 1024})
 
@@ -487,6 +488,7 @@ def test_group_norm_mean_rstd_program_cache(device):
     assert counts == [counts[0] + i for i in range(len(counts))]
 
 
+@skip_for_slow_dispatch()
 def test_group_norm_mean_rstd_trace_capture(device):
     torch.manual_seed(0)
     N, C, H, W, num_groups = 2, 32, 32, 32, 8
