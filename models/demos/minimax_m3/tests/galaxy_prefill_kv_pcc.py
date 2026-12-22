@@ -350,18 +350,19 @@ class TraceImageReader:
         from safetensors.torch import load_file
 
         from models.demos.minimax_m3.multimodal import format as media_format
+        from models.demos.minimax_m3.tt.runners.prefill_kv_validation import image_spans
 
-        images = json.load(open(Path(trace_dir) / "metadata.json")).get("images", [])
-        rows = load_file(str(Path(trace_dir) / "image_rows.safetensors"))["rows"] if images else None
+        spans = image_spans(json.load(open(Path(trace_dir) / "metadata.json")))
+        rows = load_file(str(Path(trace_dir) / "image_rows.safetensors"))["rows"] if spans else None
         self.images, self.values, first = [], {}, 0
-        for i, image in enumerate(images):
+        for i, (start, end) in enumerate(spans):
             key = (i + 1).to_bytes(MEDIA_KEY_BYTES, "little")
-            n = image["num_tokens"]
+            n = end - start
             buf = memoryview(bytearray(media_format.stored_nbytes(n, hidden)))
             media_format.Header("image").write(buf)
             media_format.embeddings(buf, hidden)[:] = rows[first : first + n].view(torch.int16).numpy()
             first += n
-            self.images.append((image["start_pos"], image["start_pos"] + n, key))
+            self.images.append((start, end, key))
             self.values[key] = buf
 
     def refs(self, chunks: list) -> list:

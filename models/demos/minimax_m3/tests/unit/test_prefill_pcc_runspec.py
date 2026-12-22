@@ -23,6 +23,7 @@ from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.tests import galaxy_prefill_kv_pcc as h
 from models.demos.minimax_m3.tt.runners.prefill_kv_validation import (
     _hf_to_meta_rotary_perm,
+    kv_cache_pcc_check,
     kv_regions,
     naturalize_kv_block,
 )
@@ -203,14 +204,34 @@ class _HostRuntime:
     """read_slot_kv / read_seq_len over host tensors in natural order (sp=1, one chunk: identity layout)."""
 
     def __init__(self, k, v, ik):
-        self.config = SimpleNamespace(max_seq_len=k.shape[-2], sp_factor=1, chunk_size=k.shape[-2])
+        n_layers, _, n_tokens, head_dim = k.shape
+        self.config = SimpleNamespace(max_seq_len=n_tokens, sp_factor=1, chunk_size=n_tokens, num_layers=n_layers)
+        self.hf_config = SimpleNamespace(head_dim=head_dim, rotary_dim=head_dim // 2)
         self.blocks = [k, v, ik]
 
-    def read_slot_kv(self, kv_cache, slot_id, n_tokens):
+    def read_slot_kv(self, kv_cache, slot_id, n_tokens=None):
         return self.blocks
 
     def read_seq_len(self, n_tokens):
         return self.config.max_seq_len
+
+
+def _image_kv_golden(trace, layer=None, rows=None, fault=None):
+    """Writes a 2-layer KV golden into ``trace`` (16 tokens, image at [6, 10)) and returns the device K / V / index_k:
+    the golden in device layout, with V at ``rows`` of ``layer`` replaced by noise or drifted by adding it."""
+    torch.manual_seed(0)
+    gold = {n: torch.randn(2, 1, 2, 16, 64) for n in ("key", "value", "index_k")}  # [layer, batch, heads, seq, dim]
+    (trace / "kv_cache").mkdir()
+    for L in range(2):
+        save_file(
+            {f"{n}_cache_layer_{L}": g[L] for n, g in gold.items()}, str(trace / f"kv_cache/layer_{L}.safetensors")
+        )
+    perm = _hf_to_meta_rotary_perm(64, 32)
+    k, v, ik = gold["key"][:, 0][..., perm], gold["value"][:, 0].clone(), gold["index_k"][:, 0][..., perm]
+    if fault:
+        noise = 1.5 * torch.randn(2, rows[1] - rows[0], 64)
+        v[layer, :, rows[0] : rows[1]] = noise if fault == "replace" else v[layer, :, rows[0] : rows[1]] + noise
+    return k, v, ik
 
 
 @pytest.mark.parametrize(
@@ -225,22 +246,11 @@ class _HostRuntime:
 )
 def test_check_kv_pcc_gates_text_and_image(image_trace, layer, rows, fault, error, expect_error):
     trace = Path(image_trace[0])
-    torch.manual_seed(0)
-    gold = {n: torch.randn(2, 1, 2, 16, 64) for n in ("key", "value", "index_k")}  # [layer, batch, heads, seq, dim]
-    (trace / "kv_cache").mkdir()
-    for L in range(2):
-        save_file(
-            {f"{n}_cache_layer_{L}": g[L] for n, g in gold.items()}, str(trace / f"kv_cache/layer_{L}.safetensors")
-        )
-    perm = _hf_to_meta_rotary_perm(64, 32)
-    k, v, ik = gold["key"][:, 0][..., perm], gold["value"][:, 0].clone(), gold["index_k"][:, 0][..., perm]
-    if fault:
-        noise = 1.5 * torch.randn(2, rows[1] - rows[0], 64)
-        v[layer, :, rows[0] : rows[1]] = noise if fault == "replace" else v[layer, :, rows[0] : rows[1]] + noise
-    runtime, hf_config = _HostRuntime(k, v, ik), SimpleNamespace(head_dim=64, rotary_dim=32)
+    runtime = _HostRuntime(*_image_kv_golden(trace, layer, rows, fault))
 
     def check():
-        return h.check_kv_pcc(runtime, SimpleNamespace(max_seq_len=16), str(trace), 16, 2, hf_config, 0.88, [(6, 10)])
+        cache = SimpleNamespace(max_seq_len=16)
+        return h.check_kv_pcc(runtime, cache, str(trace), 16, 2, runtime.hf_config, 0.88, [(6, 10)])
 
     if error:
         with expect_error(h.GateFailure, error):
@@ -249,6 +259,29 @@ def test_check_kv_pcc_gates_text_and_image(image_trace, layer, rows, fault, erro
         mins, image_mins = check()
         assert min(mins.values()) == pytest.approx(1.0) and image_mins["layer 0"] == pytest.approx(1.0)
         assert (image_mins["deeper"] < 0.88) == (fault == "drift")
+
+
+@pytest.mark.parametrize("first_layer_idx, record_only", [(0, False), (0, True), (1, False)])
+def test_kv_cache_pcc_check_gates_image_from_metadata(
+    image_trace, first_layer_idx, record_only, monkeypatch, expect_error
+):
+    """The runner's check reads the image span from metadata.json; layer 0 is the global layer (first_layer_idx)."""
+    trace = Path(image_trace[0])
+    k, v, ik = _image_kv_golden(trace, first_layer_idx, (6, 10), "drift")
+    runtime = _HostRuntime(k[first_layer_idx:], v[first_layer_idx:], ik[first_layer_idx:])
+    monkeypatch.setenv("PREFILL_STANDALONE_CHUNKED_RECORD_ONLY", "1" if record_only else "0")
+    monkeypatch.delenv("PREFILL_STANDALONE_CHUNKED_PCC", raising=False)
+
+    def check():
+        return kv_cache_pcc_check(
+            runtime, None, slot_id=0, n_chunks=1, trace_dir=str(trace), first_layer_idx=first_layer_idx
+        )
+
+    if first_layer_idx == 0 and not record_only:
+        with expect_error(AssertionError, "layer 0 image"):
+            check()
+    else:
+        assert check() == pytest.approx(1.0)  # text positions only
 
 
 def test_runspec_rejects_isl_on_image_trace(image_trace, expect_error):
