@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -67,10 +68,13 @@ struct PlanInputs {
     bool has_gamma = false, has_beta = false, gamma_one = false;
     bool in_place = false;
     bool out_l1 = false;
+    // The caller passed output_tensor: the output is already allocated and l1_budget is below it, so the solve does
+    // not take the output's bytes off the budget.
+    bool output_allocated = false;
     Formats fmt;
     uint32_t grid_x = 0, grid_y = 0;  // device->compute_with_storage_grid_size()
-    // l1_cb_budget(), measured by the caller before the output is allocated (a caller's L1 output tensor, when it is
-    // not the input, is excluded from the scan).
+    // l1_cb_budget(), measured by the caller over every live L1 buffer: before the prim allocates the output, or with
+    // the caller's output_tensor in place (output_allocated).
     uint64_t l1_budget = 0;
     uint32_t l1_num_banks = 0;  // out_l1: the L1 interleaved output's bank count
     uint32_t l1_alignment = 0;  // out_l1: allocator()->get_alignment(L1), the L1 page alignment
@@ -170,6 +174,39 @@ struct CoreWork {
 // to the lowest live L1 buffer, ignoring the buffer at `exclude` (nullptr: none). From
 // device->lowest_occupied_compute_l1_address(); the memory view's block table only when `exclude` is that buffer.
 uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::Buffer* exclude);
+
+// Free L1 for the plan, held steady while a trace is captured. A trace replays the programs the capture hit in the
+// program cache, and the plan a call gets depends on the free L1 the planner was given: a capture that sees less or
+// more free L1 than the warm-up could land on a plan nothing compiled.
+//
+// The store holds the budgets programs were compiled under (record_budget, on a program-cache miss) and the free L1
+// each plan occupies. Outside capture stable_budget returns `live` unchanged. Inside capture it returns the budget of
+// the rank-th largest recorded sample whose plan fits `live` (rank 0: the largest), flagged `warmed`; the caller
+// must check that the program for that budget is still in the program cache, since the store outlives a cleared
+// cache, and ask for the next rank when it is not. When no sample of that rank fits or is left, or nothing was
+// recorded for the signature (the op never compiled for it, or it was evicted), `exhausted` is set, `budget` is
+// `live` and `refusal` holds the error text: the caller may still try the live budget (a program cached for it is a
+// hit, as without the store) and refuses with `refusal` only if that fails too.
+// The signature is `live` without the budget, the output placement (out_l1, in_place) and the shard geometry, so a
+// rerouted or fallen-back run finds the samples of its siblings: the program-cache check is what makes one valid.
+struct StableBudget {
+    uint64_t budget = 0;
+    bool warmed = false;
+    bool exhausted = false;
+    std::string refusal;
+};
+StableBudget stable_budget(const PlanInputs& live, bool capturing, uint64_t device_id, uint32_t rank = 0);
+
+// Bytes of free L1 the plan occupies on every worker core: its circular buffers plus the L1 output the solve took off
+// the budget first. A budget at least this large reproduces the plan.
+uint64_t plan_need(uint64_t budget, const Plan& plan);
+
+// Records that `plan` was compiled for `solved` (its l1_budget is the budget it was solved under). A no-op while
+// capturing: a capture must not teach the store a budget the warm-up did not see.
+void record_budget(const PlanInputs& solved, uint64_t device_id, const Plan& plan, bool capturing);
+
+// Empties the store (tests).
+void reset_budget_store();
 
 // Formats of the input / gamma / beta.
 Formats formats_of(const Tensor& input, const std::optional<Tensor>& gamma, const std::optional<Tensor>& beta);
