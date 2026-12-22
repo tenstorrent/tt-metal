@@ -2032,6 +2032,11 @@
 
 - name: TT-DiT Wan2.2-I2V-A14B unit tests (single BH galaxy)
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --no-deps --target "$GPL_VIDEO" \
+      -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     # Multihost jobs skip setup-job's watcher env; DISABLE_ETH avoids the ACTIVE_ETH overflow.
     export TT_METAL_WATCHER=30 TT_METAL_WATCHER_APPEND=1
     export TT_METAL_WATCHER_NOINLINE=1 TT_METAL_WATCHER_DISABLE_ETH=1

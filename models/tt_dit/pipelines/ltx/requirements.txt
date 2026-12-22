@@ -11,4 +11,4 @@
 # by the dev env, and av has none.
 
 diffusers==0.38.0
-av==17.0.1
+av==17.1.0
