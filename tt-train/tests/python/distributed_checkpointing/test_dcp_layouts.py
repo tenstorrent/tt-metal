@@ -222,6 +222,7 @@ def test_fused_segments_round_trip_through_json(expect_error):
     segments = FusedSegments(2, ("gate", "up"), (64, 64))
     assert segments.describe() == "[gate 64, up 64] on dim 2"
     assert fused_from_json(segments.to_json()) == segments
+    assert fused_from_json({**segments.to_json(), "order": "rows"}) == segments  # an unknown field is ignored
     for bad in (
         [2, ["gate", "up"], [64, 64]],
         {"dim": 2, "names": ["gate", "up"]},
@@ -229,7 +230,6 @@ def test_fused_segments_round_trip_through_json(expect_error):
         {"dim": -1, "names": ["gate", "up"], "sizes": [64, 64]},
         {"dim": 2, "names": ["gate", "up"], "sizes": [64, 0]},
         {"dim": 2, "names": ["gate", "up"], "sizes": [64, "64"]},
-        {"dim": 2, "names": ["gate", "up"], "sizes": [64, 64], "order": "rows"},
         {"dim": 2, "names": "gu", "sizes": [64, 64]},  # a string of names, one letter each
         {"dim": "2", "names": ["gate", "up"], "sizes": [64, 64]},
         {"dim": 2.0, "names": ["gate", "up"], "sizes": [64, 64]},

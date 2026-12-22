@@ -291,7 +291,7 @@ def fused_from_json(value) -> FusedSegments:
     """``FusedSegments.to_json``'s output read back; malformed is a ``LayoutError``."""
     if (
         not isinstance(value, dict)
-        or set(value) != {"dim", "names", "sizes"}
+        or not {"dim", "names", "sizes"} <= value.keys()  # readers ignore fields they do not know
         or not isinstance(value["names"], list)
         or not isinstance(value["sizes"], list)
     ):
