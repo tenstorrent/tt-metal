@@ -1101,6 +1101,92 @@ inline void calculate_acosh() {
 
 namespace ckernel::sfpu {
 
+// asinh for 32-bit DEST, one row per iteration. Same regions and the same operations on the same operands as the
+// generic loop of calculate_asinh below; what differs is the order in which they are issued.
+//
+// A multiply-add delivers its result one cycle later than other instructions, so an instruction that reads it
+// directly behind it is held for a cycle. The square root and the reciprocal are chains in which every
+// multiply-add reads the one before. The polynomial of the small region depends only on x, so its instructions
+// are issued between the steps of those two chains, for every lane, and its value p is the one value held across
+// log1p (log1p leaves a single LReg free). x itself is read from DST again where it is needed: DST still holds
+// it, because the log1p argument goes to log1p in a register. A round trip through a 32-bit DST would return the
+// same bits: the store only flushes denormals, and a multiply-add never produces one.
+template <int ITERATIONS>
+inline void _calculate_asinh_fp32_() {
+    constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
+    constexpr float LN2 = 0.6931471805599453f;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat inp = sfpi::dst_reg[0];
+        sfpi::vFloat x = inp * inp + 1.0f;  // sqrt argument, always >= 1
+        sfpi::vFloat s = inp * inp;
+
+        // root = sqrt(x): _sfpu_sqrt_ge0_<true> written out, with the polynomial P(s) between its steps.
+        // Its x == 0 fix-up is left out: x = inp * inp + 1 is never zero.
+        sfpi::vFloat half_x = sfpi::addexp(x, -1);
+        sfpi::vInt i = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x) >> 1);
+        sfpi::vFloat y = sfpi::as<sfpi::vFloat>(0x5f1110a0 - i);
+        sfpi::vFloat p = 4.375355784e-03f;
+
+        sfpi::vFloat t = half_x * y;
+        t = 1.5f - t * y;
+        sfpi::vFloat c = -1.484858524e-02f;
+        y = y * t;
+        p = p * s + c;
+
+        t = half_x * y;
+        t = 1.5f - t * y;
+        c = 2.785361186e-02f;
+        y = y * t;
+        p = p * s + c;
+
+        t = half_x * y;
+        t = 1.5f - t * y;
+        c = -4.417778924e-02f;
+        y = y * t;
+        p = p * s + c;
+
+        sfpi::vFloat root = x * y;
+        c = 7.495806366e-02f;
+        t = x - root * root;
+        p = p * s + c;
+        t = 0.5f * t;
+        c = -1.666652262e-01f;
+        root = root + t * y;
+        p = p * s + c;
+
+        // r = 1 / (1 + root): _sfpu_reciprocal_gt0_<true> written out, with the end of P(s) and the second
+        // read of x between its steps.
+        sfpi::vFloat den = 1.0f + root;
+        inp = sfpi::dst_reg[0];
+        sfpi::vFloat r = sfpi::approx_recip(den);
+        sfpi::vFloat e = -den * r + 1.0f;
+        p = p * s + 1.0f;
+        r = r * e + r;
+        sfpi::vFloat a = sfpi::abs(inp);
+        e = -den * r + 1.0f;
+        sfpi::vFloat arg = a - 1.0f;
+        r = r * e + r;
+
+        // log1p argument: |x| - 1 in the large region, |x| + x^2 / (1 + sqrt(1 + x^2)) below it.
+        v_if(a < LOG1P_LARGE) { arg = a + s * r; }
+        v_endif;
+
+        sfpi::vFloat res = calculate_log1p_fp32<true>(arg);
+
+        inp = sfpi::dst_reg[0];
+        a = sfpi::abs(inp);
+        v_if(a >= LOG1P_LARGE) { res = res + LN2; }
+        v_endif;
+        // Small region (|x| < 0.75): asinh(|x|) = |x| * P(x^2).
+        v_if(a < 0.75f) { res = a * p; }
+        v_endif;
+
+        // res is asinh(|x|) >= 0; restore the original sign.
+        res = sfpi::copysgn(res, inp);
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = res;
+    }
+}
+
 // Whether BF16 DEST runs the generated asinh kernel as one call over the whole tile.
 inline constexpr bool asinh_bf16_whole_tile = true;
 // asinh(x) = sign(x) * log(|x| + sqrt(x^2 + 1)), reformulated to remove the
@@ -1121,6 +1207,10 @@ inline void calculate_asinh() {
             calculate_asinh_bf16<ITERATIONS>();
             return;
         }
+    }
+    if constexpr (is_fp32_dest_acc_en) {
+        _calculate_asinh_fp32_<ITERATIONS>();
+        return;
     }
     constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
     constexpr float LN2 = 0.6931471805599453f;
