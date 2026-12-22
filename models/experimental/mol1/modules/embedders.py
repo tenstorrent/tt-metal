@@ -178,7 +178,7 @@ class TTTrunkRecyclingInit(Module):
         z2 = self.linear_no_bias_zinit2(s_init)  # [N, c_z]
 
         n_tok = int(z1.shape[-2])
-        lead = tuple(int(d) for d in z1.shape[:-2])
+        lead = tuple(int(d) for d in z1.shape)[:-2]
         # Broadcast outer sum: z1[..., N, 1, c_z] + z2[..., 1, N, c_z]
         z1_rm = ttnn.to_layout(z1, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(z1)
