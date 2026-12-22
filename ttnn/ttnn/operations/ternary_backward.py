@@ -72,18 +72,18 @@ def _golden_function(grad_tensor, input_tensor_a, input_tensor_b, input_tensor_c
 ttnn.attach_golden_function(ttnn.lerp_bw, golden_function=_golden_function)
 
 
-def _golden_function(grad_tensor, condition_tensor, input_tensor, other_tensor, *args, **kwargs):
+def _golden_function(grad_tensor, input_tensor_a, input_tensor_b, input_tensor_c, *args, **kwargs):
     import torch
 
-    input_tensor.retain_grad()
-    other_tensor.retain_grad()
+    input_tensor_b.retain_grad()
+    input_tensor_c.retain_grad()
 
     # TTNN predicates are 0/1 floating-point tensors, while torch.where requires a boolean condition.
-    pyt_y = torch.where(condition_tensor != 0, input_tensor, other_tensor)
+    pyt_y = torch.where(input_tensor_a != 0, input_tensor_b, input_tensor_c)
 
     pyt_y.backward(gradient=grad_tensor)
 
-    golden_tensor = [input_tensor.grad, other_tensor.grad]
+    golden_tensor = [input_tensor_b.grad, input_tensor_c.grad]
     return golden_tensor
 
 
