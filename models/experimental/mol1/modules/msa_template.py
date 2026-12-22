@@ -295,12 +295,17 @@ class TTMSABlock(Module):
             assert self.msa_stack is not None
             m_out = self.msa_stack(m, z_mid, msa_chunk_size=msa_chunk_size, ccl=ccl)
 
+        eff_chunk_size = chunk_size
+        if eff_chunk_size is None and ccl is None and len(z_mid.shape) >= 2 and int(z_mid.shape[-2]) > 512:
+            # Bound unsharded TriAtt QKV DRAM at N=1218 (c_z=448 -> 3*448=1344 ch = 4.09 GB unchunked -> 0.86 GB).
+            eff_chunk_size = 256
+
         _, z_out = self.pair_stack(
             s=None,
             z=z_mid,
             pair_mask=pair_mask,
             n_valid=n_valid,
-            chunk_size=chunk_size,
+            chunk_size=eff_chunk_size,
             pair_transition_chunk_size=pair_transition_chunk_size,
             ccl=ccl,
         )
