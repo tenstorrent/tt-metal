@@ -937,12 +937,12 @@ class DispatchPackedWriteLargeUnicastTestFixture : public DispatchPackedWriteTes
         if (is_discard) {
             // Use sentinel value to discard data
             sub_cmd.noc_xy_addr = 0;  // Unused for discard
-            sub_cmd.addr = CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD;
+            sub_cmd.addr_16B = CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD;
         } else {
             // Normal unicast write
             const CoreCoord virtual_coord = device_->virtual_core_from_logical_core(worker_coord, CoreType::WORKER);
             sub_cmd.noc_xy_addr = device_->get_noc_unicast_encoding(k_dispatch_downstream_noc, virtual_coord);
-            sub_cmd.addr = addr;
+            sub_cmd.addr_16B = encode_addr_16B(addr);
         }
         sub_cmd.length = xfer_size_bytes;
 

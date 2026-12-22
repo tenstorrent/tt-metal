@@ -5,6 +5,7 @@
 #pragma once
 
 #include "api/dataflow/noc.h"
+#include "internal/dataflow/bank_address.h"
 
 /**
  * @brief Wrapper around calculating unicast noc address given x, y, and address. This allows direct
@@ -67,7 +68,7 @@ enum class AllocatorBankType { L1, DRAM };
 
 template <AllocatorBankType bank_type>
 struct AllocatorBank {
-    uint64_t get_noc_addr_from_bank_id(uint32_t bank_id, uint32_t addr, uint8_t noc) const {
+    uint64_t get_noc_addr_from_bank_id(uint32_t bank_id, bank_address_t addr, uint8_t noc) const {
         return ::get_noc_addr_from_bank_id < bank_type == AllocatorBankType::DRAM > (bank_id, addr, noc);
     }
 };
@@ -133,11 +134,11 @@ template <AllocatorBankType bank_type>
 struct noc_traits_t<AllocatorBank<bank_type>> {
     struct src_args_type {
         uint32_t bank_id{};
-        uint32_t addr{};
+        bank_address_t addr{};
     };
     struct dst_args_type {
         uint32_t bank_id{};
-        uint32_t addr{};
+        bank_address_t addr{};
     };
     template <Noc::AddressType address_type>
     static auto src_addr(const AllocatorBank<bank_type>& src, const Noc& noc, const src_args_type& args) {

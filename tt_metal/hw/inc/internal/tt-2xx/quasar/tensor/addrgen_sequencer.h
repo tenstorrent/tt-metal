@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "internal/dataflow/bank_address.h"
 #include "internal/tt-2xx/quasar/noc/att/att_config.h"
 #include "internal/tt-2xx/quasar/noc_address_backend.h"
 #include "internal/tt-2xx/quasar/overlay/addrgen_api.hpp"
@@ -422,7 +423,7 @@ inline void restore_side(const overlay::AddrgenPosition& pos) {
 
 // Interleaved: the next pop is page `page_id`; the programming covers every later page.
 template <bool IsDram>
-TT_TA_SEEK_NOINLINE inline Seek plan_interleaved(uint32_t bank_base, uint32_t page_size, uint32_t page_id) {
+TT_TA_SEEK_NOINLINE inline Seek plan_interleaved(bank_address_t bank_base, uint32_t page_size, uint32_t page_id) {
     constexpr uint32_t num_banks = IsDram ? NUM_DRAM_BANKS : NUM_L1_BANKS;
     const noc_att::Window& window = interleaved_window<IsDram>();
     return Seek{

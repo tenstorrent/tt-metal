@@ -9,6 +9,7 @@
 #include "api/dataflow/dfb_access.h"
 #include "internal/debug/noc_zero_guard.h"
 #include "noc_address_backend.h"
+#include "internal/dataflow/bank_address.h"
 template <typename DSpecT>
 class TensorAccessor;
 
@@ -369,19 +370,19 @@ public:
             DEBUG_SANITIZE_NOC_TXN_ID(noc_id_, noc_opts.trid);
             noc_async_read_one_packet_with_state_with_trid(
                 0,
-                (uint32_t)get_src_ptr<AddressType::NOC>(src, src_args),
+                static_cast<bank_address_t>(get_src_ptr<AddressType::NOC>(src, src_args)),
                 get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args),
                 noc_opts.trid,
                 noc_id_);
         } else if constexpr (max_page_size <= NOC_MAX_BURST_SIZE) {
             noc_async_read_one_packet_with_state<true, has_flag(opts, NocOptions::CUSTOM_VC)>(
-                (uint32_t)get_src_ptr<AddressType::NOC>(src, src_args),
+                static_cast<bank_address_t>(get_src_ptr<AddressType::NOC>(src, src_args)),
                 get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args),
                 noc_opts.vc,
                 noc_id_);
         } else {
             noc_async_read_with_state(
-                (uint32_t)get_src_ptr<AddressType::NOC>(src, src_args),
+                static_cast<bank_address_t>(get_src_ptr<AddressType::NOC>(src, src_args)),
                 get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args),
                 size_bytes,
                 noc_id_);
@@ -625,7 +626,7 @@ public:
         if constexpr (max_page_size <= NOC_MAX_BURST_SIZE) {
             noc_async_write_one_packet_with_state<posted>(
                 get_src_ptr<AddressType::LOCAL_L1>(src, src_args),
-                (uint32_t)get_dst_ptr<AddressType::NOC>(dst, dst_args),
+                static_cast<bank_address_t>(get_dst_ptr<AddressType::NOC>(dst, dst_args)),
                 noc_id_);
         } else {
             // Any-len set_state does not program AT_LEN (size is supplied here). Sanitize with
@@ -642,7 +643,7 @@ public:
             // The addresses above: each endpoint is asked once per transfer (a stateful transfer address, such as the
             // Quasar address-generator sequence, advances when asked).
             ncrisc_noc_write_any_len_with_state<noc_mode, posted>(
-                noc_id_, write_cmd_buf, src_addr, (uint32_t)dst_addr, size_bytes);
+                noc_id_, write_cmd_buf, src_addr, static_cast<bank_address_t>(dst_addr), size_bytes);
             WAYPOINT("NWPD");
         }
     }

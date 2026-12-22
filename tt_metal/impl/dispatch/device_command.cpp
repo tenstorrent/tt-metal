@@ -230,7 +230,7 @@ template <bool hugepage_write>
 void DeviceCommand<hugepage_write>::add_prefetch_relay_paged(
     uint8_t is_dram,
     uint8_t start_page,
-    uint32_t base_addr,
+    DeviceAddr base_addr,
     uint32_t page_size,
     uint32_t pages,
     uint16_t length_adjust) {
@@ -242,7 +242,7 @@ void DeviceCommand<hugepage_write>::add_prefetch_relay_paged(
         relay_paged_cmd->relay_paged.is_dram_and_length_adjust =
             (is_dram << CQ_PREFETCH_RELAY_PAGED_IS_DRAM_SHIFT) |
             (length_adjust & CQ_PREFETCH_RELAY_PAGED_LENGTH_ADJUST_MASK);
-        relay_paged_cmd->relay_paged.base_addr = base_addr;
+        relay_paged_cmd->relay_paged.base_addr_16B = encode_addr_16B(base_addr);
         relay_paged_cmd->relay_paged.page_size = page_size;
         relay_paged_cmd->relay_paged.pages = pages;
     };
@@ -606,7 +606,7 @@ void DeviceCommand<hugepage_write>::add_dispatch_write_paged(
     bool flush_prefetch,
     uint8_t is_dram,
     uint16_t start_page,
-    uint32_t base_addr,
+    DeviceAddr base_addr,
     uint32_t page_size,
     uint32_t pages,
     const void* data) {
@@ -618,7 +618,7 @@ void DeviceCommand<hugepage_write>::add_dispatch_write_paged(
         write_cmd->base.cmd_id = CQ_DISPATCH_CMD_WRITE_PAGED;
         write_cmd->write_paged.is_dram = is_dram;
         write_cmd->write_paged.start_page = start_page;
-        write_cmd->write_paged.base_addr = base_addr;
+        write_cmd->write_paged.base_addr_16B = encode_addr_16B(base_addr);
         write_cmd->write_paged.page_size = page_size;
         write_cmd->write_paged.pages = pages;
     };
@@ -646,7 +646,7 @@ void DeviceCommand<hugepage_write>::add_dispatch_write_paged_with_custom_inline_
     bool flush_prefetch,
     uint8_t is_dram,
     uint16_t start_page,
-    uint32_t base_addr,
+    DeviceAddr base_addr,
     uint32_t page_size,
     uint32_t pages,
     uint32_t inline_data_sizeB,
@@ -659,7 +659,7 @@ void DeviceCommand<hugepage_write>::add_dispatch_write_paged_with_custom_inline_
         write_cmd->base.cmd_id = CQ_DISPATCH_CMD_WRITE_PAGED;
         write_cmd->write_paged.is_dram = is_dram;
         write_cmd->write_paged.start_page = start_page;
-        write_cmd->write_paged.base_addr = base_addr;
+        write_cmd->write_paged.base_addr_16B = encode_addr_16B(base_addr);
         write_cmd->write_paged.page_size = page_size;
         write_cmd->write_paged.pages = pages;
     };
@@ -715,11 +715,12 @@ void DeviceCommand<hugepage_write>::add_dispatch_write_host(
 }
 
 template <bool hugepage_write>
-void DeviceCommand<hugepage_write>::add_prefetch_exec_buf(uint32_t base_addr, uint32_t log_page_size, uint32_t pages) {
+void DeviceCommand<hugepage_write>::add_prefetch_exec_buf(
+    DeviceAddr base_addr, uint32_t log_page_size, uint32_t pages) {
     uint32_t increment_sizeB = tt::align(sizeof(CQPrefetchCmd), this->pcie_alignment);
     auto initialize_exec_buf_cmd = [&](CQPrefetchCmd* exec_buf_cmd) {
         exec_buf_cmd->base.cmd_id = CQ_PREFETCH_CMD_EXEC_BUF;
-        exec_buf_cmd->exec_buf.base_addr = base_addr;
+        exec_buf_cmd->exec_buf.base_addr_16B = encode_addr_16B(base_addr);
         exec_buf_cmd->exec_buf.log_page_size = log_page_size;
         exec_buf_cmd->exec_buf.pages = pages;
     };
@@ -1344,10 +1345,10 @@ template void DeviceCommand<true>::add_dispatch_write_host<true>(bool, uint64_t,
 template void DeviceCommand<false>::add_dispatch_write_host<false>(bool, uint64_t, bool, uint16_t, const void*);
 template void DeviceCommand<false>::add_dispatch_write_host<true>(bool, uint64_t, bool, uint16_t, const void*);
 
-template void DeviceCommand<true>::add_dispatch_write_paged<false>(bool, uint8_t, uint16_t, uint32_t, uint32_t, uint32_t, const void*);
-template void DeviceCommand<true>::add_dispatch_write_paged<true>(bool, uint8_t, uint16_t, uint32_t, uint32_t, uint32_t, const void*);
-template void DeviceCommand<false>::add_dispatch_write_paged<false>(bool, uint8_t, uint16_t, uint32_t, uint32_t, uint32_t, const void*);
-template void DeviceCommand<false>::add_dispatch_write_paged<true>(bool, uint8_t, uint16_t, uint32_t, uint32_t, uint32_t, const void*);
+template void DeviceCommand<true>::add_dispatch_write_paged<false>(bool, uint8_t, uint16_t, DeviceAddr, uint32_t, uint32_t, const void*);
+template void DeviceCommand<true>::add_dispatch_write_paged<true>(bool, uint8_t, uint16_t, DeviceAddr, uint32_t, uint32_t, const void*);
+template void DeviceCommand<false>::add_dispatch_write_paged<false>(bool, uint8_t, uint16_t, DeviceAddr, uint32_t, uint32_t, const void*);
+template void DeviceCommand<false>::add_dispatch_write_paged<true>(bool, uint8_t, uint16_t, DeviceAddr, uint32_t, uint32_t, const void*);
 
 template void DeviceCommand<true>::add_dispatch_write_linear<true, false>(uint8_t, uint32_t, DeviceAddr, DeviceAddr, const void*, uint32_t);
 template void DeviceCommand<true>::add_dispatch_write_linear<true, true>(uint8_t, uint32_t, DeviceAddr, DeviceAddr, const void*, uint32_t);

@@ -1007,7 +1007,9 @@ void generate_runtime_args_cmds_large_unicast(
         for (uint32_t k = 0; k < num_in_chunk; ++k) {
             const uint32_t i = offset_idx + k;
             large_sub_cmds[k] = CQDispatchWritePackedLargeUnicastSubCmd{
-                .noc_xy_addr = sub_cmds[i].noc_xy_addr, .addr = l1_arg_base_addr, .length = rta_payload_sizeB};
+                .noc_xy_addr = sub_cmds[i].noc_xy_addr,
+                .addr_16B = encode_addr_16B(l1_arg_base_addr),
+                .length = rta_payload_sizeB};
 
             auto& buf = core_payloads[k];
             buf.assign(aligned_core_payload, 0);
@@ -1837,7 +1839,8 @@ public:
                         uint32_t relayed_bytes =
                             tt::align(kg_transfer_info.lengths[kernel_idx], HostMemDeviceCommand::PROGRAM_PAGE_SIZE);
                         uint16_t length_adjust = uint16_t(relayed_bytes - kg_transfer_info.lengths[kernel_idx]);
-                        uint32_t base_address, page_offset;
+                        DeviceAddr base_address;
+                        uint32_t page_offset;
                         if (kg_transfer_info.page_offsets[kernel_idx] > CQ_PREFETCH_RELAY_PAGED_START_PAGE_MASK) {
                             const uint32_t num_banks =
                                 device->allocator_impl()->get_num_banks(kernels_buffer->buffer_type());
@@ -1899,7 +1902,7 @@ public:
                             cores);
                     }
 
-                    uint32_t base_address = kernels_buffer->address();
+                    const DeviceAddr base_address = kernels_buffer->address();
                     uint32_t page_offset = kg_transfer_info.page_offsets[kernel_idx];
 
                     // TODO: pack all these writes into 1 linear write
@@ -1955,7 +1958,7 @@ public:
                             prefetch_subcmds.emplace_back(CQPrefetchRelayPagedPackedSubCmd{
                                 .start_page = (uint16_t)page_offset,
                                 .log_page_size = (uint16_t)HostMemDeviceCommand::LOG2_PROGRAM_PAGE_SIZE,
-                                .base_addr = base_address,
+                                .base_addr_16B = encode_addr_16B(base_address),
                                 .length = read_length});
                         } else {
                             auto& prefetch_subcmds =
@@ -2971,7 +2974,7 @@ void update_program_dispatch_commands_impl(
                     .log2_page_size = uint16_t(HostMemDeviceCommand::LOG2_PROGRAM_PAGE_SIZE),
                     .start_page = 0,
                     .wp_offset_update = max_program_sizeB,
-                    .base_addr = cached_program_command_sequence.kernel_bins_base_addr,
+                    .base_addr_16B = encode_addr_16B(cached_program_command_sequence.kernel_bins_base_addr),
                     .length = program_sizeB});
         }
         TT_ASSERT(
@@ -3168,7 +3171,7 @@ void update_traced_program_dispatch_commands(
                     .log2_page_size = uint16_t(HostMemDeviceCommand::LOG2_PROGRAM_PAGE_SIZE),
                     .start_page = 0,
                     .wp_offset_update = max_program_sizeB,
-                    .base_addr = cached_program_command_sequence.kernel_bins_base_addr,
+                    .base_addr_16B = encode_addr_16B(cached_program_command_sequence.kernel_bins_base_addr),
                     .length = program_sizeB});
         }
         TT_ASSERT(
