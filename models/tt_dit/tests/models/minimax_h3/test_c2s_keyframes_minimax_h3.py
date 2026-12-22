@@ -16,7 +16,9 @@ What is checked, in three groups that need less and less of the tree:
 - ttnn (pytest in the tree): the window-mask layout with keyframe anchor rows, and a stand-in run of the mixin
   through `__call__` with fabricated encoders and an Euler stand-in for the base `_denoise`: mode off with a
   keyframe = the null plan bit for bit, the staged plan = a written-out loop with the anchors re-taken from the
-  full-grid rows at every stage, the counts every stage and the decode see, the Flash defaults, the refusals.
+  full-grid rows at every stage, the counts every stage and the decode see, the Flash defaults, the refusals; and
+  two keyframes at 37, 72 and 107 latent frames on the Base, HyperFlow, Flash and LightX2V plans: every stage's
+  layout (anchor positions, times, no collisions), anchor content (each keyframe's own crop, in order) and the loop.
 
 Runs under pytest in the tree and as a plain script by path on a machine without ttnn (the modules are loaded from
 `<tree root>/models/tt_dit/pipelines/minimax_h3` through a stand-in package, so no package `__init__` runs):
@@ -740,6 +742,104 @@ def test_mixin_stand_in_run_with_keyframes():
         assert stand_in.decodes == [{"rows": 2016 + 37 * 1008, "condition_rows": 2016, "grid": (48, 84)}]
         assert stand_in.prompt_keyframes == [[(1344, 768), (1344, 768)]] and stand_in.encoded_keyframes == [[(1344, 768), (1344, 768)]]
         assert out2.c2s["keyframes"]["anchors"] == ["first", "last"] and out2.c2s["decode_mode"] == "full"
+
+
+def _positions(ids) -> set:
+    return {tuple(round(float(v), 9) for v in row) for row in ids.tolist()}
+
+
+def test_two_keyframes_at_every_length_on_every_plan():
+    """Two keyframes (first + last) at 37, 72 and 107 latent frames through the mixin's `__call__` on the Base
+    (23/4/3/19), HyperFlow (4/1/3), Flash (2/1/3) and LightX2V (2+2) plans, with fabricated encoders and the Euler
+    stand-in: one `_denoise` call per plan stage with that grid's anchor count and sigma slice; the anchor block of
+    every stage is the DCT crop of each keyframe's OWN augmented full-grid rows, first then last (never swapped, never
+    from a stage's state); every stage layout puts "first" at the text length and "last" at the last pixel frame's
+    time (the same value at every grid), the "last" block sharing no (t, h, w) with the first block, the target or
+    the audio, the "first" block sharing exactly frame 0's positions; the full-grid stage carries the plain rows; the
+    final latents equal the written-out loop bit for bit. The batch-2 cells that lost the first keyframe (Base and
+    HyperFlow at 5 and 10 s) are among these configurations: everything the host builds for them is the base's."""
+    _need_torch()
+    _need_ttnn()
+    import types as _types
+
+    stand_in = _StandIn()
+    mod, c2s, packing = stand_in.mod, stand_in.c2s, stand_in.packing
+    hyperflow = _load("hyperflow_minimax_h3")
+    contract = hyperflow.MiniMaxH3HyperFlow(
+        version="stand-in", gate=0.25, sigmas=HYPERFLOW_RAW_GRID, video_shift=VIDEO_SHIFT, audio_shift=AUDIO_SHIFT, tasks=("t2va",)
+    )
+    plans = {
+        "base": (mod.MiniMaxH3C2SPipeline, 50, {}, [23, 4, 3, 19]),
+        "hyperflow": (mod.MiniMaxH3C2SHyperFlowPipeline, 9, {"hyperflow": contract}, [4, 1, 3]),
+        "flash": (mod.MiniMaxH3C2SFlashPipeline, 7, {"flash_layout": _types.SimpleNamespace(gate=0.25)}, [2, 1, 3]),
+        "turbo": (mod.MiniMaxH3C2STurboPipeline, 5, {"video_shift": 6.0, "audio_shift": AUDIO_SHIFT}, [2, 2]),
+    }
+    clean = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "noise": "coupled", "decode": "none", "return_latents": True}
+    pixel_frames = {37: 124, 72: 243, 107: 362}
+    text = TEXT_TOKENS + 2 * KEYFRAME_TEXT
+    first, last = _keyframe_images(2)
+    layouts: list = []
+    original = _StandIn.fake_denoise
+
+    def recording(self, pipe, transformer, layout, *args, **kwargs):
+        layouts.append(layout)
+        return original(self, pipe, transformer, layout, *args, **kwargs)
+
+    with stand_in.patched():
+        _StandIn.fake_denoise = recording
+        try:
+            for frames, audio in DURATIONS.values():
+                last_time = float(text) + packing._temporal_position_span(frames) - packing._ROPE_FRAME_RESCALE
+                assert abs(last_time - (text + (pixel_frames[frames] - 1) * 5.0 / 3.0)) < 1e-9
+                for name, (cls, steps, extra, counts) in plans.items():
+                    stand_in.reset()
+                    layouts.clear()
+                    stand_in.FRAMES, stand_in.AUDIO = frames, audio
+                    pipe = stand_in.make_pipeline(cls, **extra)
+                    out = pipe("p", image=first, last_image=last, c2s=clean, num_frames=pixel_frames[frames], seed=_StandIn.SEED)
+                    x, audio_latents, plan, expected_anchors, anchors_full = stand_in.reference(pipe, clean, [first, last], steps)
+                    grids = [(stage.grid[1] * 2, stage.grid[2] * 2) for stage in plan.stages]
+                    assert [stage.count for stage in plan.stages] == counts, (name, frames)
+                    assert [call["grid"] for call in stand_in.calls] == grids and [call["forwards"] for call in stand_in.calls] == counts
+                    assert [call["condition_rows"] for call in stand_in.calls] == [2 * (g[0] // 2) * (g[1] // 2) for g in grids]
+                    for call, stage in zip(stand_in.calls, plan.stages):
+                        assert all(abs(a - b) < 1e-6 for a, b in zip(call["video_sigmas"], stage.sigmas)), (name, frames, stage.index)
+                    assert torch.equal(out.video_latents, x) and torch.equal(out.audio_latents, audio_latents), (name, frames)
+                    assert torch.equal(stand_in.calls[-1]["anchors"], anchors_full)
+                    assert len(layouts) == len(grids)
+                    for call, expected, layout, grid in zip(stand_in.calls, expected_anchors, layouts, grids):
+                        rpf = (grid[0] // 2) * (grid[1] // 2)
+                        cond = 2 * rpf
+                        own_first = c2s.keyframe_anchor_rows(anchors_full[:1008], 1, FULL_LATENT, grid, CHANNELS, PATCH)
+                        own_last = c2s.keyframe_anchor_rows(anchors_full[1008:], 1, FULL_LATENT, grid, CHANNELS, PATCH)
+                        assert torch.equal(call["anchors"], expected), (name, frames, grid)
+                        assert torch.equal(call["anchors"][:rpf], own_first) and torch.equal(call["anchors"][rpf:], own_last)
+                        assert not torch.equal(own_first, own_last), "the two fabricated keyframes must differ"
+                        # The layout of that call: the base's fl2va layout at the stage grid.
+                        ids = layout.position_ids
+                        video_start = text + cond + 2 * audio
+                        assert int(layout.num_condition_video_rows) == cond and int(layout.video_indices[cond]) == video_start
+                        assert torch.equal(layout.video_indices[:cond], torch.arange(text, text + cond))
+                        assert layout.sequence_length == text + cond + 2 * audio + frames * rpf
+                        assert bool((ids[text : text + rpf, 0] == float(text)).all())
+                        assert bool((ids[text + rpf : text + cond, 0] == last_time).all())
+                        last_frame = video_start + (frames - 1) * rpf
+                        assert float(ids[last_frame, 0]) < last_time
+                        assert torch.equal(ids[text : text + rpf, 1:], ids[video_start : video_start + rpf, 1:])
+                        assert torch.equal(ids[text + rpf : text + cond, 1:], ids[last_frame : last_frame + rpf, 1:])
+                        first_set, last_set = _positions(ids[text : text + rpf]), _positions(ids[text + rpf : text + cond])
+                        video_set, audio_set = _positions(ids[video_start:]), _positions(ids[text + cond : video_start])
+                        assert len(first_set) == rpf and len(last_set) == rpf and not (first_set & last_set)
+                        assert not (last_set & video_set) and not (last_set & audio_set) and not (first_set & audio_set)
+                        assert len(first_set & video_set) == rpf  # frame 0, the base's design
+                        row_slot, _ = packing.build_slot_routing(layout, roles=("video", "audio", "condition_video"))
+                        assert bool((row_slot[text : text + cond] == 2).all())
+                    report = out.c2s
+                    assert report["keyframes"]["anchors"] == ["first", "last"]
+                    assert report["keyframes"]["rows_per_stage"] == [[list(g), 2 * (g[0] // 2) * (g[1] // 2)] for g in grids]
+                    assert [stage["condition_rows"] for stage in report["stages"]] == [2 * (g[0] // 2) * (g[1] // 2) for g in grids]
+        finally:
+            _StandIn.fake_denoise = original
 
 
 # ------------------------------------------------------------------------------------------------ plain-script run
