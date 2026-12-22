@@ -724,10 +724,10 @@ def test_private_slot_storage(monkeypatch, expect_error):
         assert history.kv.shape == (2, 1, 160, 512)
         assert history.keys.shape == (2, 1, 160, 128)
     scratch.update((workspace.kv_shard, workspace.key_shard, workspace.prefix))
-    scratch.update((workspace.kv, workspace.keys, workspace.kv_gather, workspace.key_gather))
+    scratch.update((workspace.kv, workspace.kv_gather))
     assert cache.buffers == exports and len(exports) == 5
-    assert len(private) == 28 and len(scratch) == 14
-    assert len(allocations) == len(set(exports) | private | scratch) == 47
+    assert len(private) == 28 and len(scratch) == 12
+    assert len(allocations) == len(set(exports) | private | scratch) == 45
 
 
 @pytest.mark.parametrize("end", [32, 64])

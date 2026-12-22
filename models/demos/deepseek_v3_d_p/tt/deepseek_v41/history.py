@@ -4,11 +4,11 @@
 """Device-selected slot history and pair selection shared by adjacent Flash blocks."""
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 
 from .bfp4 import bfp4_round_trip
 from .compression import HistoryProjection
 from .index_query import TtV41IndexQuery
+from .ring_score import RingScore
 from .slot_storage import SLAB_ROWS, history_buffer, history_shard, history_stride, uint32_buffer
 
 
@@ -32,9 +32,7 @@ class HistoryScratch:
         self.kv_shard = history_shard(mesh, 1, self.stride, 512)
         self.key_shard = history_shard(mesh, 1, self.stride, 128)
         self.kv_gather = history_buffer(mesh, self.stride * 32, 512)
-        self.key_gather = history_buffer(mesh, self.stride * 32, 128)
         self.kv = history_buffer(mesh, self.capacity, 512)
-        self.keys = history_buffer(mesh, self.capacity + CHUNK, 128)  # Mask guard for indexer_score_dsa.
 
     def gather(self, metadata, shard, gathered, active):
         # The kernel writes max(committed pairs - one slab, 0) on every replay.
@@ -79,9 +77,6 @@ class History:
         self.scratch.gather(metadata, self.scratch.kv_shard, self.scratch.kv_gather, self.active_kv)
         return current_keys
 
-    def gather_keys(self, metadata):
-        return self.scratch.gather(metadata, self.active_keys, self.scratch.key_gather, self.scratch.keys)
-
 
 def select_pairs(metadata, scores, positions, indices, slots):
     # Top-k ranks the same absolute positions consumed by RoPE. Keep extra
@@ -102,6 +97,7 @@ class PairSource:
         weights = checkpoint.load(a, b)
         self.query = TtV41IndexQuery(mesh, wq_b=weights[a], weights_proj=weights[b])
         self.history = History(served.storage, role.layer_id, scratch)
+        self.score = RingScore(mesh, self.history.stride)
         self.served = served
         self.layer = role.layer_id
         self.selected = ttnn.allocate_tensor_on_device(
@@ -113,13 +109,5 @@ class PairSource:
         gathered = self.history.write(bfp4_round_trip(kv), keys, metadata)
         self.served.history(self.layer, metadata, self.history.active_kv, gathered)
         q, weights = self.query(latent, norm, rope)
-        keys = self.history.gather_keys(metadata)
-        keys = ttnn.to_layout(keys, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat4_b)
-        capacity = self.history.capacity
-        # The score op only supports ratios 1 and 4 in its built-in mask. Start at
-        # the guard so all real scores are present. Shared top-k
-        # applies the ratio-two causal bound from the actual device record.
-        scores = ttnn.experimental.indexer_score_dsa(
-            q, keys, weights, chunk_start_idx=capacity, key_compression_ratio=1
-        )
+        scores = self.score(q, self.history.active_keys, weights, metadata)
         select_pairs(metadata, scores, positions, self.selected, self.history.slots)

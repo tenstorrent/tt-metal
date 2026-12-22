@@ -7,8 +7,9 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.flash41.payload import read_shards
+from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows, read_shards
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, select_pairs
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ring_score import RingScore
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
 
 
@@ -51,16 +52,30 @@ def test_pair_history(mesh_device):
         ttnn.Shape([1, 1, 160, 640]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
 
+    score = RingScore(mesh, cache.stride)
+    generator = torch.Generator().manual_seed(112)
+
+    def tiled(*shape):
+        host = torch.randn(shape, generator=generator).bfloat16()
+        host[..., 0, :] = 0  # One row of ties per chip.
+        return ttnn.from_torch(host, layout=ttnn.TILE_LAYOUT, device=mesh)
+
+    q, weights = tiled(1, 32, 160, 128), tiled(1, 1, 160, 32)
+    selected = ttnn.empty_like(indices)
+    control = ttnn.empty_like(indices)
+
     def run():
         cache.write(x, x[..., :128], meta)
-        cache.gather_keys(meta)
         select_pairs(meta, scores, positions, indices, 2)
+        logits = score(q, cache.active_keys, weights, meta)
+        select_pairs(meta, logits, positions, selected, 2)
+        return logits
 
     for _ in range(2):
         run()
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)
     try:
-        run()
+        traced = run()
     finally:
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     try:
@@ -82,17 +97,36 @@ def test_pair_history(mesh_device):
             ttnn.copy_host_to_device_tensor(addresses(start, end), positions)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
             expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n]
-            for dst, active, w in ((cache.kv, cache.active_kv, 512), (cache.keys, cache.scratch.keys, 128)):
+            for dst, active, w in ((cache.kv, cache.active_kv, 512), (cache.keys, cache.active_keys, 128)):
                 shards = ttnn.get_device_tensors(ttnn.from_device(dst))
                 assert len(shards) == 32
                 for rank, shard in enumerate(shards):
                     rows = expected[:, :, :w].reshape(2, -1, 32, 32, w)[:, :, rank]
                     assert torch.equal(ttnn.to_torch(shard).reshape_as(rows), rows)
-                for replica in ttnn.get_device_tensors(ttnn.from_device(active)):
+                for rank, replica in enumerate(ttnn.get_device_tensors(ttnn.from_device(active))):
                     got = ttnn.to_torch(replica).reshape(-1, w)
-                    assert torch.equal(got[: cap // 2], expected[slot, : cap // 2, :w])
+                    pairs = torch.arange(cap // 2)
+                    if active is cache.active_keys:
+                        pairs = pairs[pairs // 32 % 32 == rank]
+                    assert torch.equal(got[: len(pairs)], expected[slot, pairs, :w])
             got = read_shards(indices).reshape(5120, 640)
             p = torch.arange(start, start + 5120)[:, None]
+            # The former replicated path uses a trailing guard to keep every
+            # real pair visible to the downstream selector. Q is repeated across
+            # chips, so one reference shard covers every live score.
+            keys = torch.zeros((1, 1, score_width, 128), dtype=torch.bfloat16)
+            keys[0, 0, : cap // 2] = expected[slot, : cap // 2, :128]
+            full = ttnn.to_layout(ttnn.from_torch(keys, device=mesh), ttnn.TILE_LAYOUT, dtype=ttnn.bfloat4_b)
+            ref = ttnn.experimental.indexer_score_dsa(q, full, weights, chunk_start_idx=cache.capacity)
+            select_pairs(meta, ref, positions, control, 2)
+            assert torch.equal(read_shards(selected), read_shards(control))
+            if cap:
+                eager = score(q, cache.active_keys, weights, meta)
+                actual = gather_rows(traced)[:, : cap // 2]
+                assert torch.equal(actual, gather_rows(eager)[:, : cap // 2])
+                reference = ttnn.to_torch(ttnn.get_device_tensors(ref)[0]).reshape(160, -1)[:, : cap // 2]
+                visible = torch.arange(cap // 2) < (p + 1) // 2
+                assert torch.equal(actual, reference.repeat(32, 1).masked_fill(~visible, -torch.inf))
             col = torch.arange(640)
             count = (p + 1).clamp(max=128)
             pair = col - count

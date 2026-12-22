@@ -7,15 +7,16 @@
 
 constexpr uint32_t capacity = get_compile_time_arg_val(0);
 constexpr uint32_t offset = get_compile_time_arg_val(1);
-constexpr auto meta_args = TensorAccessorArgs<2>();
+constexpr uint32_t k = get_compile_time_arg_val(2);
+constexpr auto meta_args = TensorAccessorArgs<3>();
 constexpr auto score_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto rank_args = TensorAccessorArgs<score_args.next_compile_time_args_offset()>();
 constexpr auto output_args = TensorAccessorArgs<rank_args.next_compile_time_args_offset()>();
 
 void kernel_main() {
     auto meta = TensorAccessor(meta_args, get_arg_val<uint32_t>(0), 12);
-    auto scores = TensorAccessor(score_args, get_arg_val<uint32_t>(1), (capacity + 5120) * 2);
-    auto ranked = TensorAccessor(rank_args, get_arg_val<uint32_t>(2), 4096);
+    auto scores = TensorAccessor(score_args, get_arg_val<uint32_t>(1), capacity * 2);
+    auto ranked = TensorAccessor(rank_args, get_arg_val<uint32_t>(2), k * sizeof(uint32_t));
     auto output = TensorAccessor(output_args, get_arg_val<uint32_t>(3), 640 * 4);
     const uint32_t chip = get_arg_val<uint32_t>(4), worker = get_arg_val<uint32_t>(5);
     const uint32_t dest = (get_write_ptr(0) + 63) & ~63u;
@@ -32,7 +33,11 @@ void kernel_main() {
         const uint32_t pos = start + chip * 160 + row;
         const uint32_t visible = pos < end && pos < capacity * 2 ? (pos + 1) / 2 : 0;
         if (visible > flash_history::limit) {
-            noc_async_read(ranked.get_noc_addr(row), reinterpret_cast<uint32_t>(candidates), 4096);
+            // Either sorted page supplies the same 1024-rank overfetch. A clipped tie is resolved from scores.
+            noc_async_read(
+                ranked.get_noc_addr(row),
+                reinterpret_cast<uint32_t>(candidates),
+                flash_history::candidates * sizeof(uint32_t));
             noc_async_read_barrier();
             invalidate_l1_cache();
         }
@@ -46,7 +51,8 @@ void kernel_main() {
             }
             const uint32_t begin = index & ~255u;
             if (begin != cached) {
-                noc_async_read(scores.get_noc_addr(row, 2 * begin), reinterpret_cast<uint32_t>(block), 512);
+                const uint32_t count = capacity - begin < 256 ? capacity - begin : 256;
+                noc_async_read(scores.get_noc_addr(row, 2 * begin), reinterpret_cast<uint32_t>(block), count * 2);
                 noc_async_read_barrier();
                 invalidate_l1_cache();
                 cached = begin;
