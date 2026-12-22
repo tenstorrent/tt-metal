@@ -51,6 +51,8 @@ from ...parallel.manager import CCLManager
 from ...utils import cache as cache_module
 from ...utils import trace_store, walltime
 from ...utils.conv3d import conv3d_blocking_hash
+from ...utils.dram_accounting import dram_by_category
+from ...utils.dram_accounting import format_row as format_dram_row
 from ...utils.fuse_loras import LoraSpec, fuse_loras_into
 from ...utils.ltx import SPATIAL_COMPRESSION, TEMPORAL_COMPRESSION, ceil_to, latent_grid
 from ...utils.memory_log import log_dram
@@ -59,8 +61,6 @@ from ...utils.patchifiers import AudioLatentShape, VideoPixelShape
 from ...utils.progress import Watchdog
 from ...utils.tensor import bf16_tensor
 from ...utils.torch_threads import cap_torch_threads_to_half_the_cpus
-from ...utils.dram_accounting import dram_by_category
-from ...utils.dram_accounting import format_row as format_dram_row
 from ...utils.tracing import StateTensor, live_tracers, release_traced_functions, set_kernel_prewarm_capturing
 from ...utils.video import Audio
 from ..pipeline_api import PipelineAPIMixin
@@ -310,8 +310,15 @@ class LTXPipeline(PipelineAPIMixin):
     # ``_shape_slots`` and swapped in by ``select_shape``. Its DiT traces and trace state stay keyed by
     # the slot's ``@FxHxW`` suffix, so a switch between resident shapes rebuilds and captures nothing.
     _SHAPE_SLOT_ATTRS = (
-        "upsampler", "_upsampler_nf", "vae_decoder", "_vae_decoder_nf", "_t12_io",
-        "_init_num_frames", "_init_height", "_init_width", "_shape_suffix",
+        "upsampler",
+        "_upsampler_nf",
+        "vae_decoder",
+        "_vae_decoder_nf",
+        "_t12_io",
+        "_init_num_frames",
+        "_init_height",
+        "_init_width",
+        "_shape_suffix",
     )
     _shape_suffix: str = ""
     _shape_slots: dict | None = None
@@ -583,7 +590,10 @@ class LTXPipeline(PipelineAPIMixin):
                 tracer.release_trace()
         if self._audio_adapter is not None:
             self._audio_adapter.release_traces()
-        for decoder in [self.vae_decoder, *(slot["vae_decoder"] for slot in (getattr(self, "_shape_slots", None) or {}).values())]:
+        for decoder in [
+            self.vae_decoder,
+            *(slot["vae_decoder"] for slot in (getattr(self, "_shape_slots", None) or {}).values()),
+        ]:
             if decoder is not None:
                 decoder.release_trace()
         if self.vae_encoder is not None:
@@ -605,7 +615,10 @@ class LTXPipeline(PipelineAPIMixin):
         """The StateTensors sized by the warm shape: per-stage trace I/O, prompts, stage-transition I/O."""
         out = [v for s in self._trace_state.values() for k, v in vars(s).items() if isinstance(v, StateTensor)]
         out += [self._prompt_v, self._prompt_a]
-        ios = [getattr(self, "_t12_io", None), *(slot["_t12_io"] for slot in (getattr(self, "_shape_slots", None) or {}).values())]
+        ios = [
+            getattr(self, "_t12_io", None),
+            *(slot["_t12_io"] for slot in (getattr(self, "_shape_slots", None) or {}).values()),
+        ]
         out += [v for io in ios if isinstance(io, dict) for v in io.values() if isinstance(v, StateTensor)]
         return out
 
@@ -746,7 +759,9 @@ class LTXPipeline(PipelineAPIMixin):
         ok, why = self.shape_slots_supported()
         assert ok, f"warm_shapes: {why}"
         shapes = list(dict.fromkeys(tuple(int(v) for v in s) for s in shapes))
-        assert shapes and shapes[0] == self.warm_shape(), f"warm_shapes: {shapes[:1]} is not the active shape {self.warm_shape()}"
+        assert (
+            shapes and shapes[0] == self.warm_shape()
+        ), f"warm_shapes: {shapes[:1]} is not the active shape {self.warm_shape()}"
         assert not self._trace_state, "warm_shapes: release the warm traces first (reset_for_shape(..., warmup=False))"
         clock = time.monotonic
         t0 = clock()
@@ -759,7 +774,9 @@ class LTXPipeline(PipelineAPIMixin):
                 t = clock()
                 if i:
                     self._open_shape_slot(*shape)
-                self.warmup_buffers(num_frames=shape[0], height=shape[1], width=shape[2], warmup_capture=False, **warmup_kw)
+                self.warmup_buffers(
+                    num_frames=shape[0], height=shape[1], width=shape[2], warmup_capture=False, **warmup_kw
+                )
                 stats["warmup_s"]["%dx%dx%d" % shape] = round(clock() - t, 3)
             t = clock()
             self._capture_warmup_traces()
@@ -1714,6 +1731,7 @@ class LTXPipeline(PipelineAPIMixin):
             # prompt-only key that would serve another model's embeddings.
             logger.warning(f"{type(self.gemma_encoder_pair).__name__} has no cache identity; encoding without it")
             return None
+
         def path_for(encoder: dict) -> str:
             identity = {"prompts": prompts, "encoder": encoder}
             key = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
