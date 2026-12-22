@@ -1,10 +1,10 @@
-# Porting CCL Ops to Metal 2.0 — Fabric Connections, GlobalSemaphores and MeshSockets
+# Porting CCL Ops to Metal 2.0 — Fabric Connections, Fabric Muxes, GlobalSemaphores and MeshSockets
 
-> What a Metal 2.0 port adds for an op whose kernels send packets to other chips over the fabric, synchronize through a `GlobalSemaphore`, or stream data through a `MeshSocket`. Read it alongside the [port recipe](../port/metal2_port.md) and [TTNN integration](ttnn_factory.md). It covers only what differs for these ops. Everything else in the recipe applies unchanged, including the syntax-swap invariant: the ported kernels send the same packets to the same places as the legacy ones.
+> What a Metal 2.0 port adds for an op whose kernels send packets to other chips over the fabric (directly or through a fabric mux), synchronize through a `GlobalSemaphore`, or stream data through a `MeshSocket`. Read it alongside the [port recipe](../port/metal2_port.md) and [TTNN integration](ttnn_factory.md). It covers only what differs for these ops. Everything else in the recipe applies unchanged, including the syntax-swap invariant: the ported kernels send the same packets to the same places as the legacy ones.
 
 ## Read this first
 
-**Audience:** the auditor and the porter of a CCL op: anything under `ccl/` or `experimental/ccl/`, and any other op whose factory calls a `tt::tt_fabric::append_*` helper or passes a `GlobalSemaphore`'s `address()` or a `MeshSocket`'s config address to a kernel.
+**Audience:** the auditor and the porter of a CCL op: anything under `ccl/` or `experimental/ccl/`, and any other op whose factory calls a `tt::tt_fabric::append_*` helper, builds a fabric mux (`FabricMuxConfig`, `FabricMuxV2Config`), or passes a `GlobalSemaphore`'s `address()` or a `MeshSocket`'s config address to a kernel.
 
 **What's covered, in one table.** Each unsupported row is an [Appendix A](../audit/metal2_audit.md#appendix-a-metal-20-feature-compatibility) entry, so the audit gates on it before a port starts.
 
@@ -17,15 +17,15 @@
 | `append_fabric_connection_rt_args` (one sender, or `FabricConnectionManager` with present-flags) | `FabricConnectionsSpec` + `FabricConnectionBinding` | [Fabric connections](#fabric-connections) |
 | `append_routing_plane_connection_manager_rt_args` with one link per worker | the same, with several targets | [RoutingPlaneConnectionManager](#routingplaneconnectionmanager) |
 | RPCM with auto-selected or per-route links | **Unsupported** | [Appendix A](../audit/metal2_audit.md#routingplaneconnectionmanager-with-per-route-or-auto-selected-links--unsupported) |
-| Fabric mux (`FabricMuxConfig`, mux V2) | **Unsupported** | [Appendix A](../audit/metal2_audit.md#fabric-mux--unsupported) |
+| Fabric mux: V1 (`FabricMuxConfig`, a `tt_fabric_mux.cpp` kernel, `fabric_mux_connection_{ct,rt}_args`) or V2 (`FabricMuxV2Config`, `add_fabric_mux_v2_to_program`) | `FabricMuxSpec` + `FabricMuxBinding`; the runtime adds the mux kernel and writes every mux arg | [Fabric muxes](#fabric-muxes) |
 | `H2DSocket` / `D2HSocket` | **Unsupported** | [Appendix A](../audit/metal2_audit.md#h2d--d2h-socket--unsupported) |
 | `*FusedOpSignaler`, `GlobalCircularBuffer` | **Unsupported** | [Appendix A](../audit/metal2_audit.md#appendix-a-metal-20-feature-compatibility) |
 
 **Program shape.** CCL factories build one program per mesh coordinate (a per-coordinate `create_descriptor`, or a `WorkloadDescriptor`), so they target [`MeshWorkloadSpecFactoryConcept`](ttnn_factory.md#per-coordinate-programs-meshworkloadspecfactoryconcept). Keep one `PerCoordProgram` per coordinate, with `range = ttnn::MeshCoordinateRange(coord)`. Fabric targets resolve per device, and a device at the end of a line simply has fewer connections in its own spec. Don't merge coordinates into wider ranges: that is an optimization, not port work. **A ported-from factory that already merges** (`merge_per_device_programs = true`, e.g. `dit_fused_distributed_rmsnorm`) ports only if the merge survives whole, per [TTNN integration](ttnn_factory.md#per-coordinate-programs-meshworkloadspecfactoryconcept): splitting it adds host dispatch work on every call, and a port must be performance-neutral. One `ProgramSpec` must resolve its fabric targets on every device of its range, and a kernel's bound sides are fixed per compiled program. So the legacy range ports as one entry only on a 1D fabric (2D targets are absolute peers) and only when every device in it has the same set of sides, as on a ring. `pad_per_device_runtime_args = true` is the cue that it doesn't: the legacy merge pads the devices with fewer connections. Otherwise stop. Fabric connection args that differ per device become framework-owned per-device run args on their own.
 
-**Gen1 only.** Fabric connection bindings are rejected on 2nd-gen architectures, and the fabric calls of the device `GlobalSemaphore` exist only in kernels built with fabric enabled on Wormhole and Blackhole.
+**Gen1 only.** Fabric connection and fabric mux bindings are rejected on 2nd-gen architectures, and the fabric calls of the device `GlobalSemaphore` exist only in kernels built with fabric enabled on Wormhole and Blackhole.
 
-**The Device 2.0 gate and CCL kernels.** Raw `GlobalSemaphore` primitives, the fabric's device API (including `safe_get_noc_addr` from `tt_metal/fabric/hw/inc/noc_addr.h`), and calls the Device 2.0 migration marked `legacy primitive retained` do not fail the [Device 2.0 prerequisite](../audit/metal2_audit.md#device-20-prerequisite). Other Device 1.0 idioms (raw `noc_async_*` on hand-built addresses, address generators, program semaphores by raw address) still do, including as arguments to a sanctioned call.
+**The Device 2.0 gate and CCL kernels.** Raw `GlobalSemaphore` primitives, the fabric's device API (including `safe_get_noc_addr` from `tt_metal/fabric/hw/inc/noc_addr.h`), and calls the Device 2.0 migration marked `legacy primitive retained` do not fail the [Device 2.0 prerequisite](../audit/metal2_audit.md#device-20-prerequisite). Neither do the program semaphores a legacy [fabric mux](#fabric-muxes) client reads only to build and end its connection, because the port deletes them. Other Device 1.0 idioms (raw `noc_async_*` on hand-built addresses, address generators, other program semaphores by raw address) still do, including as arguments to a sanctioned call.
 
 **Not a precedent:** `experimental/kda/qkv_causal_conv1d_silu` is already on `MeshWorkloadSpecFactoryConcept`, but it reaches the fabric through `tt::tt_metal::internal::compute_fabric_connection_rt_args`, an internal API that predates fabric connection specs. Don't copy it; use the specs below.
 
@@ -289,8 +289,120 @@ tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
 
 The program now fails at build time where legacy may have silently misrouted:
 - **No neighbour in a direction** (an edge device given that target). The fix is the per-coordinate spec listing only the sides it has, as above.
-- **Two connections of one program on the same (direction, link) of a device.** Legacy configurations reach this on a 2-device ring (forward and backward are the same chip), with a duplicated cluster axis, or with more links than a direction forwards. **Don't set `fabric_connection_options.disable_exclusive_fabric_link_check`** to make it pass. The header allows it only when the op's kernels serialize their use of the shared router; whether they do is the op owner's call, not a port decision. Report the configuration as a finding.
+- **Two connections of one program on the same (direction, link) of a device.** A fabric mux's connection counts as one. Legacy configurations reach this on a 2-device ring (forward and backward are the same chip), with a duplicated cluster axis, or with more links than a direction forwards. **Don't set `fabric_connection_options.disable_exclusive_fabric_link_check`** to make it pass. The header allows it only when the op's kernels serialize their use of the shared router; whether they do is the op owner's call, not a port decision. Report the configuration as a finding.
 - **Semaphores per node:** each target uses two program semaphores on its node. Legacy allocated the same ones; a failure here means the spec's `links` covers more nodes than legacy connected.
+
+## Fabric muxes
+
+A fabric mux lets several kernel instances share one fabric connection. Legacy builds it by hand: a `FabricMuxConfig` (V1) or `FabricMuxV2Config` (V2), the mux kernel on a core of its own, the mux's L1 map, and the connection args of each client core. In Metal 2.0 the mux is a program-scope resource: the program declares a `FabricMuxSpec`, data-movement kernels bind it, and the runtime adds the mux kernel, places its map, allocates the mux semaphores and writes every mux arg. **Each instance of a binding kernel is one mux client.** The declarations are experimental and live in advanced options: `ProgramSpec::advanced_options.fabric_muxes` and `KernelSpec::advanced_options.fabric_mux_bindings` (`experimental/metal2_host_api/fabric_mux_spec.hpp`, `advanced_options.hpp`). Read the header's Mux Server and Mux Client notes before you start.
+
+```cpp
+// Legacy V1 (per coordinate, per mux):
+tt::tt_fabric::FabricMuxConfig mux_config(/* clients, buffers per client, buffer size, ... */);
+mux_config.place_in_program_local_l1(desc, mux_cores);
+// ... a tt_fabric_mux.cpp kernel on mux_core, with
+//     mux_config.get_fabric_mux_run_time_args(*mesh_device, self_node, peer, link, desc, mux_core) ...
+// ... per client core: fabric_mux_connection_ct_args / fabric_mux_connection_rt_args(valid, is_termination_master, ...) ...
+
+// Metal 2.0:
+using namespace tt::tt_metal::experimental;
+spec.advanced_options.fabric_muxes.push_back(FabricMuxSpec{
+    .unique_id = FabricMuxSpecName{"mux_l0_fwd"},
+    .node = mux_core,
+    .target = CMAKE_UNIQUE_NAMESPACE::fabric_mux_target(*mesh_device, self_node, peer),
+    .link = link,
+    .num_buffers_per_client = static_cast<uint8_t>(num_buffers_per_client),
+    .version_specific_config = FabricMuxSpecV1Config{
+        .termination_master = {.kernel = tt::tt_metal::KernelSpecName{"writer_l0_fwd"}, .node = master_core}}});
+writer_l0_fwd.advanced_options.fabric_mux_bindings = {FabricMuxBinding{
+    .fabric_mux_spec_name = FabricMuxSpecName{"mux_l0_fwd"}, .accessor_name = "mux"}};
+```
+
+A mux has one target, so `fabric_mux_target` takes the single target that [`fabric_target`](#resolving-a-legacy-peer-to-a-target) resolves. Both legacy mux kinds reach their router through `append_fabric_connection_rt_args`, so the resolution is the same. Put it next to `fabric_target`, in the same `CMAKE_UNIQUE_NAMESPACE`:
+
+```cpp
+tt::tt_metal::experimental::FabricTarget fabric_mux_target(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    tt::tt_fabric::FabricNodeId peer) {
+    return std::visit(
+        [](const auto& targets) -> tt::tt_metal::experimental::FabricTarget { return targets.front(); },
+        fabric_target(mesh_device, self, peer));
+}
+```
+
+- **One spec per legacy mux that has a client,** declared only on the devices where legacy built it. `node` is the legacy mux core, `target` is the legacy mux's peer, `link` is its link index, and `num_buffers_per_client` is its buffer count per full-size channel, cast to `uint8_t` as the legacy config constructor did. A legacy mux with no client is not declared: the runtime rejects a mux that no kernel binds. `neighbor_pad_halo` builds one on core (0,0) when no link and direction sends.
+- **Keep the version:** `FabricMuxConfig` becomes `FabricMuxSpecV1Config`, and `FabricMuxV2Config` becomes `FabricMuxSpecV2Config`. They run different mux kernels, so changing the version is not port work.
+- **The NOC is the only kernel setting to carry.** A legacy V1 mux kernel's `.noc` becomes `V1Config::noc`, and a V2 `forwarder_noc` becomes `V2Config::forwarder_noc` (`RISCV_0_default` is `NOC_0`, `RISCV_1_default` is `NOC_1`). The runtime uses the processor, `noc_mode` and `opt_level` that the legacy factories set, so those drop.
+- **The runtime sizes the mux from its clients:** one channel per binding kernel instance, with the default fabric channel buffer size and no header-only channels. A factory that computes the buffer count keeps that code and passes its result to `num_buffers_per_client`. This includes a count scaled by the client count (`exp_ring_joint_sdpa`) and a count shrunk until the map fits in L1 (`selective_reduce_combine`). Give that code the client count that the runtime will use: the number of instances of the kernels that bind the mux.
+- **The V1 termination master** is the legacy client with `is_termination_master` set: the `KernelSpec` that holds that core after the [split](#client-kernels-one-kernelspec-per-client-set), and the core. V2 has none.
+- **A factory that picks the mux or a direct connection when it builds the program** ports as one factory. The same condition declares `FabricMuxSpec`s on one path and `FabricConnectionsSpec`s on the other.
+- **The mux core belongs to the mux.** No kernel, `SemaphoreSpec` or DFB of the program may include it, and two muxes can't share a core. Legacy already kept its kernels off the mux core. A semaphore or CB range that is a bounding box (`selective_reduce_combine`) must still exclude it. If it doesn't, the program is rejected: stop and report it.
+- **What the runtime now owns is [Dropped Plumbing](../port/metal2_port.md#dropped-plumbing):** the `FabricMuxConfig` / `FabricMuxV2Config` used to build the mux, `place_in_program_local_l1`, the mux kernel and its args (`get_fabric_mux_run_time_args`, `add_fabric_mux_v2_to_program`), the client semaphores (per core, grid-wide, or a `termination_master_semaphore_id`), and the client CT and RT args.
+- **Nothing to rebind on a cache hit.** A mux has no run args, and the runtime keeps the mux args itself.
+
+### Client kernels: one KernelSpec per client set
+
+The client set of a mux is exactly the nodes of the kernels that bind it, and the V1 termination master waits for all of them. A legacy writer often runs on the cores of several muxes, every link and direction, and gives each core its own mux in its runtime args, or a `valid = 0` flag when the core has none. Split it, as for fabric connections:
+
+- **One `KernelSpec` per set of cores that use the same muxes,** with the same source. Usually that is one per (link, direction). A kernel binds several muxes when each of its cores uses all of them, as the `reduce_to_root` root reader and the `all_to_all_dispatch_metadata` writer do.
+- **Cores that legacy gave no mux** (`valid = 0`, line ends, the split-head followers of `exp_ring_joint_sdpa`) go in a `KernelSpec` that binds no mux. As clients, they would get a channel and would have to end it.
+- **A kernel that keeps its muxes in an array by direction** (`all_to_all_dispatch_metadata`, `selective_reduce_combine`): legacy appends one client block per neighbour, and the kernel reads the blocks back in its direction order. Bind each mux under an accessor named for the direction slot that the legacy order gave it (`mux_d0`, `mux_d1`, …), and build the array from the tokens. The loop and its direction test stay. A token is present exactly where legacy appended a block:
+
+```cpp
+constexpr std::array mux_tokens = {
+    fabric_mux::v1::get_token_if_present<"mux_d0">(), fabric_mux::v1::get_token_if_present<"mux_d1">(),
+    fabric_mux::v1::get_token_if_present<"mux_d2">(), fabric_mux::v1::get_token_if_present<"mux_d3">()};
+```
+
+- **The shared source looks the token up:** `fabric_mux::v1::get_token_if_present<"<accessor_name>">()` (or `v2::`), which is `nullptr` on a split that doesn't bind it. The legacy `valid` flag becomes the null test. The buffer count is a template argument, so give the unbound split a constant:
+
+```cpp
+constexpr auto* mux_token = fabric_mux::v1::get_token_if_present<"mux">();
+constexpr uint8_t mux_num_buffers = mux_token != nullptr ? mux_token->num_buffers_per_client() : 1;
+```
+
+### Kernel side
+
+The client builds its sender from the binding token. Connect, send and disconnect stay as legacy has them. The V1 termination branch becomes one call.
+
+```cpp
+// Legacy V1:
+bool mux_connection_valid = get_arg_val<uint32_t>(arg_idx++) == 1;
+// ... the mux's CT args and the rest of the client's mux RT args ...
+auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<fabric_mux_num_buffers_per_channel>(
+    fabric_mux_x, fabric_mux_y, /* ... */, fabric_mux_l1_base);
+tt::tt_fabric::fabric_client_connect(mux);
+// ... sends ...
+tt::tt_fabric::fabric_client_disconnect(mux);
+if (is_termination_master) {
+    noc_semaphore_wait(termination_sync_ptr, num_mux_clients - 1);
+    tt::tt_fabric::fabric_endpoint_terminate(fabric_mux_x, fabric_mux_y, fabric_mux_l1_base + termination_signal_offset);
+} else {
+    noc_semaphore_inc(termination_master_sync_noc_addr, 1);
+    noc_async_atomic_barrier();
+}
+
+// Metal 2.0 V1:
+constexpr auto token = fabric_mux::v1::mux;
+auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<token.num_buffers_per_client()>(token);
+tt::tt_fabric::fabric_client_connect(mux);
+// ... sends, unchanged ...
+tt::tt_fabric::fabric_client_disconnect(mux);
+tt::tt_fabric::fabric_endpoint_terminate(token);
+
+// Legacy V2:
+auto mux = tt::tt_fabric::FabricMuxV2Sender<EAGER_STAGING>::build_from_args(mux_arg_idx);
+
+// Metal 2.0 V2 (open(), the sends and close() unchanged):
+auto mux = tt::tt_fabric::FabricMuxV2Sender<EAGER_STAGING>::build_from_binding(fabric_mux::v2::mux);
+```
+
+- **The kernel must end every client it binds, on every path,** or the runtime is left in an undefined state with no error. V1: disconnect it if it is connected, then `fabric_endpoint_terminate(token)`. V2: `open()`, then `close()`. Legacy ended only valid clients, which is the same set after the split. A return before the connect (`all_gather` unicast's writer when it has no work) is correct only on a split that binds no mux. If it can happen on a binding split, stop and report it.
+- **`fabric_endpoint_terminate(token)` replaces the whole termination branch,** on the master and on the other clients. The master's wait, the other clients' increment, the termination-sync semaphore and the client count drop. A branch that ends several muxes at once, through one shared termination-sync semaphore, becomes one call per bound mux.
+- **Keep the legacy template arguments.** A buffer count that was a mux CT arg (`fabric_mux_num_buffers_per_channel`) becomes `token.num_buffers_per_client()`. `EAGER_STAGING` stays as it is.
+- **The V1 builder waits until the mux is ready,** as the legacy program-local builder did. The `fabric_mux_l1_base` output and the mux's address and offset args drop.
+- **Change nothing else.** `fabric_client_connect_start` / `_finish`, the sends, the barriers before disconnect, and any wait for free mux slots stay as legacy has them. The kernel's fabric includes (`tt_fabric_mux_interface.hpp`, `tt_fabric_mux_v2_sender.hpp`) already bring in the token type.
 
 ## Verifying a CCL port
 
@@ -302,7 +414,6 @@ The program now fails at build time where legacy may have silently misrouted:
 
 Summarized here; the recognition signals are in [Appendix A](../audit/metal2_audit.md#appendix-a-metal-20-feature-compatibility).
 
-- **Fabric mux**, in any form. A factory that chooses the mux or a direct connection at run time is gated whole: the port is one factory, and splitting it is a device-op change.
 - **Different links for the targets of one RPCM**, including auto-selected links.
 - **A `GlobalSemaphore` in a compute kernel.**
 - **A caller `GlobalSemaphore` that no override re-applies on a cache hit.**
