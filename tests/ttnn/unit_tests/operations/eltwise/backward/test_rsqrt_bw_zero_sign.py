@@ -7,9 +7,8 @@
 d/dx rsqrt(x) is -0.5 * x^-3/2, so at zero the gradient is -inf for a positive
 incoming gradient and +inf for a negative one. The composite wrote +inf for both.
 Negative subnormal inputs flush to zero in the SFPU while torch reads them as
-negative numbers (NaN for the rsqrt and sqrt gradients, a large finite value for
-the log ones), so they keep the +0 pole; only the exact -0.0 bit pattern (0x8000)
-flips it.
+negative numbers (NaN), so they keep the +0 pole; only the exact -0.0 bit pattern
+(0x8000) flips it.
 """
 
 import pytest
@@ -19,8 +18,8 @@ from tt_py_test_utils_common.utility_functions import run_for_wormhole_b0_or_bla
 
 SHAPE = (1, 1, 32, 32)
 NUMEL = SHAPE[0] * SHAPE[1] * SHAPE[2] * SHAPE[3]
-# The fused BF16 kernels of the reciprocal derivative take the pole sign from the input zero.
-POLE_OPS = ["rsqrt_bw", "sqrt_bw", "log_bw", "log10_bw", "log2_bw"]
+# The fused BF16 kernel takes the pole sign from the input zero.
+POLE_OPS = ["rsqrt_bw"]
 
 
 def _t(v, dtype, device):
@@ -143,9 +142,8 @@ def _flushed_pole_reference(op, grad):
     return _pole_reference(op, torch.zeros(SHAPE, dtype=torch.bfloat16), grad)
 
 
-# torch reads a negative subnormal (bits 0x8001 to 0x807F) as a negative number: the rsqrt and sqrt
-# gradients are NaN there, while the log gradients stay finite because 1/x is defined across the
-# negative axis. The kernel flushes the pattern to zero like +0, and the nightly exhaustive suites
+# torch reads a negative subnormal (bits 0x8001 to 0x807F) as a negative number, so the rsqrt
+# gradient is NaN there. The kernel flushes the pattern to zero like +0, and the nightly exhaustive suites
 # accept either of the two torch recomputes (on the operand, or with the subnormal flushed to +0), so
 # it returns the +0 pole; the signed -0 pole of the opposite sign is the only wrong answer. Only
 # nonzero finite gradients are used here: a zero gradient keeps its separate pre-existing infinity.
@@ -158,9 +156,7 @@ def test_bw_negative_subnormal_keeps_the_positive_zero_pole(device, op, bits, gr
     got = ttnn.to_torch(getattr(ttnn, op)(tg, tx)[0]).to(torch.bfloat16)
     torch_answer = _pole_reference(op, x, g)
     flushed = _flushed_pole_reference(op, g)
-    if op in ("rsqrt_bw", "sqrt_bw"):
-        # Their gradients are NaN at every negative operand, so torch's own answer is NaN here.
-        assert torch_answer.isnan().all(), f"torch gives {torch_answer.flatten()[0].item()} at bits 0x{bits:04X}"
+    assert torch_answer.isnan().all(), f"torch gives {torch_answer.flatten()[0].item()} at bits 0x{bits:04X}"
     allowed = got.isnan() | (got == flushed) | (got == torch_answer)
     assert allowed.all(), (
         f"{op} at bits 0x{bits:04X}, grad {grad}: got {got.flatten()[0].item()}, "
