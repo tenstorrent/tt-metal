@@ -899,12 +899,19 @@ class TestTriage:
         finally:
             l1.write(address, expected)
 
+        # Each RISC that runs the corrupted image reports it: the first RISC alone on Wormhole and Blackhole, and on
+        # Quasar, where that is trisc0 of NEO 0, the trisc0 of every NEO, since the NEOs share one copy of it in L1.
+        image_riscs = [
+            risc for risc in location.noc_block.all_riscs if risc.risc_location.risc_name == risc_location.risc_name
+        ]
         errors = [check for check in triage.CHECKS if check.type is CheckType.ERROR]
-        assert len(errors) == 1, logged_errors()
-        assert errors[0].location == location and errors[0].risc_name == risc_location.risc_name
-        message = "".join(errors[0].message.split())
-        for info in (f"4/{len(text.data)}", f"{address:08x}", f"expected:{expected.hex()}", f"found:{corrupted.hex()}"):
-            assert info in message, errors[0].message
+        assert len(errors) == len(image_riscs), logged_errors()
+        infos = (f"4/{len(text.data)}", f"{address:08x}", f"expected:{expected.hex()}", f"found:{corrupted.hex()}")
+        for error in errors:
+            assert error.location == location and error.risc_name == risc_location.risc_name, error.formatted_message
+            message = "".join(error.message.split())
+            for info in infos:
+                assert info in message, error.formatted_message
 
     def test_check_cb_inactive(self):
         self.run_triage_script("check_cb_inactive.py")
