@@ -348,13 +348,18 @@ def test_trace_allocation_tracking_acknowledgments_and_lifetime(device, expect_e
     assert trace_output.is_allocated()
 
 
-def _capture_trace_with_freed_intermediate(device, memory_config):
-    """Capture a trace whose capture allocates and frees an intermediate; return its address."""
+def _capture_trace_with_freed_intermediate(device, memory_config, on_begin=None):
+    """Capture a trace whose capture allocates and frees an intermediate; return its address.
+
+    ``on_begin(trace_id)``, if given, runs right after the capture begins, before anything is allocated.
+    """
     shape = ttnn.Shape((1, 1, 32, 32))
     trace_input = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory_config)
     ttnn.neg(ttnn.neg(trace_input, memory_config=memory_config), memory_config=memory_config)
 
     trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    if on_begin is not None:
+        on_begin(trace_id)
     intermediate = ttnn.neg(trace_input, memory_config=memory_config)
     intermediate_address = intermediate.buffer_address()
     trace_output = ttnn.neg(intermediate, memory_config=memory_config)
@@ -426,6 +431,38 @@ def test_trace_allocation_overlap_reports_only_overlapping_buffers(device, memor
     assert late.is_allocated()
     assert not ttnn._ttnn.operations.trace.get_unsafe_tracked_ids(device, trace_id)
     assert trace_output.is_allocated()
+
+
+@skip_for_slow_dispatch()
+@pytest.mark.skipif(
+    not trace_allocation_tracker.TRACE_ALLOC_OVERLAP, reason="requires TT_METAL_TRACE_ALLOC_TRACKING=overlap at startup"
+)
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 200000, "num_command_queues": 2}], indirect=True)
+def test_trace_allocation_overlap_end_on_wrong_cq_keeps_recording(device, expect_error):
+    """Ending a capture on a CQ that is not capturing it is refused, and the capture keeps recording its memory."""
+
+    def end_on_wrong_cq(trace_id):
+        with expect_error(RuntimeError, r"CQ 1 is not being used for tracing"):
+            ttnn.end_trace_capture(device, trace_id, cq_id=1)
+
+    # The intermediate is allocated and freed on CQ 0 after the refused end, while the capture is still running.
+    trace_id, _, trace_output, intermediate_address, allocate = _capture_trace_with_freed_intermediate(
+        device, ttnn.DRAM_MEMORY_CONFIG, on_begin=end_on_wrong_cq
+    )
+    try:
+        victim, fillers = _allocate_into(allocate, intermediate_address)
+        victim_id = victim.buffer_unique_id()
+        with expect_error(RuntimeError, rf"before replay of trace {int(trace_id)} in memory its capture used") as error:
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        assert re.search(rf"Buffer {victim_id}\b", str(error.value))
+        with expect_error(RuntimeError, rf"Replaying trace {int(trace_id)} would overwrite 1 live buffer"):
+            ttnn._ttnn_execute_trace(device, trace_id, cq_id=0, blocking=True)
+
+        victim.deallocate()
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        assert trace_output.is_allocated() and all(tensor.is_allocated() for tensor in fillers)
+    finally:
+        ttnn.release_trace(device, trace_id)
 
 
 @skip_for_slow_dispatch()

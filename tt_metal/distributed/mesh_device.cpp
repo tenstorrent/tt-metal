@@ -1853,10 +1853,8 @@ void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id
 void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
     TracyTTMetalEndMeshTrace(*this, this->get_device_ids(), *trace_id);
 
-    // Register the trace on any exit, including thrown exceptions, so subsequent allocations are treated
-    // conservatively until the trace is released.
-    auto register_trace_on_exit = ttsl::make_cleanup([this, trace_id]() { this->register_active_trace(trace_id); });
-
+    // Checked before the guard below: a request naming the wrong CQ or trace leaves the capture running, so it must
+    // not register the trace, which in overlap mode would also stop recording the capture's footprint.
     TT_FATAL(
         this->mesh_command_queues_[cq_id]->trace_id() == trace_id,
         "CQ {} is not being used for tracing tid {}",
@@ -1870,6 +1868,11 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) 
         *trace_id,
         this->mesh_id_,
         active_sub_device_manager->id());
+
+    // Register the trace on any exit, including thrown exceptions, so subsequent allocations are treated
+    // conservatively until the trace is released.
+    auto register_trace_on_exit = ttsl::make_cleanup([this, trace_id]() { this->register_active_trace(trace_id); });
+
     this->mesh_command_queues_[cq_id]->record_end();
 
     // End DRAM high water mark tracking if trace_region_size is 0 (dynamic allocation mode)
