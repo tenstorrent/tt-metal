@@ -36,12 +36,13 @@ DEVICE_PARAM_KEYS = (
     "fabric_manager",
 )
 
-# The fabric each CCL topology runs on.
+# Default fabric per CCL topology. Linear also runs on FABRIC_1D_RING; another fabric (e.g. 2D) is a
+# fabric_config device override.
 _FABRICS = {ttnn.Topology.Linear: ttnn.FabricConfig.FABRIC_1D, ttnn.Topology.Ring: ttnn.FabricConfig.FABRIC_1D_RING}
 
 
 def fabric_params(mesh_shape: tuple[int, ...], topology: ttnn.Topology) -> dict:
-    """The fabric to open a mesh with: the topology's fabric, none on one device."""
+    """The default fabric for the topology; none on one device."""
     if math.prod(mesh_shape) == 1:
         return {}
     return {"fabric_config": _FABRICS[topology]}
