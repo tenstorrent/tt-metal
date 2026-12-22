@@ -1,0 +1,16 @@
+# sfpi trial 8.7.0-iadd
+
+		#######################################
+		###   NOT A RELEASE, DO NOT DEPLOY  ###
+		#######################################
+
+sfpi_repo='https://github.com/tenstorrent/sfpi'
+sfpi_version='8.7.0-iadd'
+sfpi_base='8.7.0'
+sfpi_parent='8.7.0'
+sfpi_grandparent='8.6.0'
+sfpi_build='1223'
+sfpi_hashtype='sha256'
+sfpi_x86_64_debian_txz_hash='650ad33e477d279da221bf70816cb3a450b8c88e1f91315c678ad7a98c77fd20'
+sfpi_x86_64_debian_deb_hash='2a1896299886ce0d7e46bd13f4d2ff26e1e8585c959477779f65e2e5b286255d'
+sfpi_x86_64_fedora_rpm_hash='461b22072d7e91c4cfcf9b934666ecdc2fe17d11194e8a6360126e2b83536697'
