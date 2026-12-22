@@ -194,6 +194,10 @@ def _check_pair_history(mesh, cache, dispatch):
                 reference = ttnn.to_torch(ttnn.get_device_tensors(ref)[0]).reshape(160, -1)[:, : cap // 2]
                 visible = torch.arange(cap // 2) < (p + 1) // 2
                 assert torch.equal(actual, reference.repeat(32, 1).masked_fill(~visible, -torch.inf))
+                del eager
+            # Eager checks allocate after capture. Release their device
+            # tensors before the next replay reuses the temporary space.
+            del full, ref
             col = torch.arange(640)
             count = (p + 1).clamp(max=128)
             pair = col - count
