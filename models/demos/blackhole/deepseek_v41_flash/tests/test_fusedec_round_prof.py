@@ -259,6 +259,10 @@ def _setup(md, rec):
         if not BASE_POS
         else BASE_POS + torch.tensor([7 * b for b in range(B)])
     )
+    # FD_IDLE=<users> (comma list): idle slots as the server feeds them (base 0, token 0: padding rows at positions 0..k)
+    for b in [int(u) for u in os.environ.get("FD_IDLE", "").split(",") if u.strip()]:
+        base[b] = 0
+        X[b, :] = 0
     for b in range(B):
         m.pool.release(b)
         m.pool.admit(b, int(base[b]) + 64)

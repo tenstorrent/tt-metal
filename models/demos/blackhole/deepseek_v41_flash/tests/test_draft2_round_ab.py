@@ -61,6 +61,46 @@ HOSTS = os.environ.get("STACK_HOSTS_FILE", "")
 HOST_IP = os.environ.get("STACK_HOST_IP", "10.82.97.43")
 AGENT = os.environ.get("STACK_AGENT", "draft2")
 ROUTES = os.environ.get("MB_ROUTES", "")
+# FD_IDLE (test_fusedec_round_prof._setup): users of the batch that are idle slots (base 0, token 0: the served padding rows). Their forced
+# routes are one shared pattern (the first idle user's rows: same token at the same positions -> the same picks, as served); a set
+# with DSV41_RFL_IDLEMASK runs its ON arm on the routes the router's idle-row remap gives (every idle row takes the picks of the first
+# live row of its mesh row; row 0 of the mesh row when all are idle), and the bit checks cover the live users' logits only.
+IDLE = [int(u) for u in os.environ.get("FD_IDLE", "").split(",") if u.strip()]
+
+
+def _idle_routes(z, U, n, rows_mesh, remap):
+    """z [L, rows, 6] forced routes -> (copy) idle users' rows set to the shared idle pattern, and with ``remap`` to the donor picks"""
+    z = z.copy()
+    G = U * n
+    idle_rows = [b * n + j for b in IDLE for j in range(n)]
+    if IDLE:
+        pat = z[:, IDLE[0] * n : IDLE[0] * n + n].copy()
+        for b in IDLE:
+            z[:, b * n : b * n + n] = pat
+    if remap:
+        for g in range(rows_mesh):
+            rows = list(range(g * G, (g + 1) * G))
+            live = [r for r in rows if r not in idle_rows]
+            d = live[0] if live else rows[0]
+            for r in rows:
+                if r in idle_rows and r != d:
+                    z[:, r] = z[:, d]
+    return z
+
+
+def _live_logits(lg, U, n, cols):
+    """the logits rows of live users only (FD_IDLE): device d is mesh row d // cols; its rows are its U users x n"""
+    if not IDLE:
+        return lg
+    out = []
+    for d, t in enumerate(lg):
+        g = d // cols
+        x = t.reshape(-1, t.shape[-1])
+        keep = [r for r in range(min(U * n, x.shape[0])) if (g * U + r // n) not in IDLE]
+        out.append(x[keep].clone())
+    return out
+
+
 VARIANT_KEY = "MZ_FLAGS"  # a set holding it runs moe_compute under the variant program-cache key
 # read per call by SpecRunner._round (not captured): set in the "on" arms only
 HOST_ONLY = {"DSV41_SPLIT_LATE_PARAMS", "DSV41_ENGRAM_NATIVE"}
@@ -486,12 +526,19 @@ def test_draft2_round_ab(mesh_device):
                         continue
                     routes[k].set(Z[f"off_k{k}_s{s}"])
                     walls, checks = {"off": [], "on": []}, []
+                    idle_set = bool(IDLE) and any(f.partition("=")[0] == "DSV41_RFL_IDLEMASK" for f in flags)
+                    if IDLE:
+                        z_off = _idle_routes(Z[f"off_k{k}_s{s}"], r.U, r.n, int(md.shape[0]), False)
+                        z_on = _idle_routes(Z[f"off_k{k}_s{s}"], r.U, r.n, int(md.shape[0]), idle_set)
+                        routes[k].set(z_off)
                     for i, v in enumerate(["off", "on"] * ALT):
                         bind(v)
+                        if IDLE:
+                            routes[k].set(z_on if v == "on" else z_off)
                         fresh()
                         _xt(md, r.tid_a)
                         ttnn.synchronize_device(md)
-                        lg = _logits(r.cur_logits)
+                        lg = _live_logits(_logits(r.cur_logits), r.U, r.n, int(md.shape[1]))
                         fresh()
                         _xt(md, r.tid)
                         ttnn.synchronize_device(md)
@@ -523,10 +570,9 @@ def test_draft2_round_ab(mesh_device):
                                 )
                             chk["pass"] = (
                                 chk["logits_bitexact"]
-                                and chk["pack1_equal"]
-                                and chk["pack2_equal"]
-                                and all(chk[f"served_{tag}_equal"] for tag in srv)
-                            )
+                                and (bool(IDLE) or (chk["pack1_equal"] and chk["pack2_equal"]))
+                                and (bool(IDLE) or all(chk[f"served_{tag}_equal"] for tag in srv))
+                            )  # (FD_IDLE: the packs / served outputs hold the idle users' rows too; the live logits decide)
                             ok_all &= chk["pass"]
                         chk["sha"] = _digest(lg)
                         checks.append(chk)
@@ -544,7 +590,7 @@ def test_draft2_round_ab(mesh_device):
                             fresh()
                             _xt(md, r.tid_a)
                             ttnn.synchronize_device(md)
-                            ok_s = _eq(_logits(r.cur_logits), ref[(k, s)][0])
+                            ok_s = _eq(_live_logits(_logits(r.cur_logits), r.U, r.n, int(md.shape[1])), ref[(k, s)][0])
                             n_a = progs["on"].get("tid_a", -1) if isinstance(progs.get("on"), dict) else -1
                             n_ch = int(md.shape[0]) * int(md.shape[1])
                             _log(
