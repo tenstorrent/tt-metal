@@ -28,22 +28,51 @@ void kernel_main() {
         return;
     }
     compute_kernel_hw_startup(cb_in, cb_in, cb_out);
-    cb_wait_front(cb_in, num_slots * tiles_per_part);
-    DeviceZoneScopedN("MOE_SUM");
-    for (uint32_t t = 0; t < tiles_per_part; ++t) {
-        tile_regs_acquire();
-        copy_init(cb_in);
-        copy_tile(cb_in, t, 0);
-        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in);
-        for (uint32_t slot = 1; slot < num_slots; ++slot) {
-            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in, slot * tiles_per_part + t, 0);
+    if constexpr (tiles_per_part > 4u) {
+        // A several-row block's part: more tiles than DEST holds, so a tile at a time over all the slots.
+        cb_wait_front(cb_in, num_slots * tiles_per_part);
+        DeviceZoneScopedN("MOE_SUM");
+        for (uint32_t t = 0; t < tiles_per_part; ++t) {
+            tile_regs_acquire();
+            copy_init(cb_in);
+            copy_tile(cb_in, t, 0);
+            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in);
+            for (uint32_t slot = 1; slot < num_slots; ++slot) {
+                add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in, slot * tiles_per_part + t, 0);
+            }
+            tile_regs_commit();
+            cb_reserve_back(cb_out, 1);
+            tile_regs_wait();
+            pack_tile(0, cb_out);
+            tile_regs_release();
+            cb_push_back(cb_out, 1);
         }
-        tile_regs_commit();
-        cb_reserve_back(cb_out, 1);
-        tile_regs_wait();
-        pack_tile(0, cb_out);
-        tile_regs_release();
-        cb_push_back(cb_out, 1);
+        cb_pop_front(cb_in, num_slots * tiles_per_part);
+        return;
     }
+    // The part's tiles stay in DEST while the slots come in (the reader pushes each slot once it has landed):
+    // tile t of slot 0, then tile t of each later slot added in slot order, as a whole-slots sum would.
+    tile_regs_acquire();
+    cb_wait_front(cb_in, tiles_per_part);
+    copy_init(cb_in);
+    for (uint32_t t = 0; t < tiles_per_part; ++t) {
+        copy_tile(cb_in, t, t);
+    }
+    add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in);
+    for (uint32_t slot = 1; slot < num_slots; ++slot) {
+        cb_wait_front(cb_in, (slot + 1u) * tiles_per_part);
+        for (uint32_t t = 0; t < tiles_per_part; ++t) {
+            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in, slot * tiles_per_part + t, t);
+        }
+    }
+    DeviceZoneScopedN("MOE_SUM");
+    tile_regs_commit();
+    cb_reserve_back(cb_out, tiles_per_part);
+    tile_regs_wait();
+    for (uint32_t t = 0; t < tiles_per_part; ++t) {
+        pack_tile(t, cb_out);
+    }
+    tile_regs_release();
+    cb_push_back(cb_out, tiles_per_part);
     cb_pop_front(cb_in, num_slots * tiles_per_part);
 }

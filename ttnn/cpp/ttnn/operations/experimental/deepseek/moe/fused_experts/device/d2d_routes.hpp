@@ -23,6 +23,9 @@ struct D2DRoute {
     uint32_t steer;
 };
 constexpr uint32_t kD2DNoSteer = 0xFF;
+// Or'd into `steer` (the spine's direction): the spine delivers only at `dst`, whose row then delivers over `hops`
+// E and W of it (d2d_send.h steer_d2d_unicast). For receivers that are a run of one row off the sender's.
+constexpr uint32_t kD2DSpineTeeth = 0x10;
 
 // The sends from `src` that land on exactly the chips `dsts`: one multicast when a line or a spine with
 // teeth does, otherwise a unicast to each. All of them leave `src` in one direction, so that one

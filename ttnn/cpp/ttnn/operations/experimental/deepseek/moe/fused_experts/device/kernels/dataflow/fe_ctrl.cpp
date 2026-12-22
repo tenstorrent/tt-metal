@@ -139,15 +139,49 @@ void kernel_main() {
         get_noc_multicast_addr(route_x0, route_y0, route_x1, route_y1, FE_HDR_ADDR + kHdrBytes);
     const uint64_t route_row_mcast = get_noc_multicast_addr(route_x0, route_y0, route_x1, route_y1, replica_addr);
 
+#if defined(FE_CTRL_PARTS_ROUTE)
+    // TT_FE_PARTS_ROUTE: the router's partial cores, fed in the router stage (their header at FE_CTRL_PART_HDR_ADDR,
+    // their go words after it, their K slice of the row into their cb_rin, whose address part 0 sends at launch).
+    constexpr uint32_t kParts = FE_CTRL_PARTS_ROUTE;
+    const uint32_t parts_arg = 2u + 2u * num_senders + num_requesters + 1u;
+    const uint32_t part_k_tiles = get_arg_val<uint32_t>(parts_arg);
+    const uint32_t part_k_slice = get_arg_val<uint32_t>(parts_arg + 1u);
+    uint64_t part_hdr_noc[kParts];
+    uint64_t part_go_noc[kParts];
+    uint64_t part_row_noc[kParts];
+    uint32_t part_k_start[kParts];
+    {
+        auto* mailbox = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_CTRL_PART_MAILBOX));
+        uint32_t part_row_addr;
+        do {
+            invalidate_l1_cache();
+            part_row_addr = *mailbox;
+        } while (part_row_addr == 0u);
+        for (uint32_t p = 0; p < kParts; ++p) {
+            const uint32_t xy = get_arg_val<uint32_t>(parts_arg + 2u + 2u * p);
+            part_k_start[p] = get_arg_val<uint32_t>(parts_arg + 3u + 2u * p);
+            part_hdr_noc[p] = get_noc_addr(xy >> 16, xy & 0xFFFFu, FE_CTRL_PART_HDR_ADDR);
+            part_go_noc[p] = get_noc_addr(xy >> 16, xy & 0xFFFFu, FE_CTRL_PART_HDR_ADDR + kHdrBytes);
+            part_row_noc[p] = get_noc_addr(xy >> 16, xy & 0xFFFFu, part_row_addr);
+        }
+    }
+#endif
     auto set_go_words = [&](uint32_t value) {
         for (uint32_t w = 0; w < kFeGoWords; ++w) {
             go_words[w] = value;
         }
         fe_store_fence();
     };
-    auto send_route_go = [&](uint32_t value) {
+    auto send_route_go = [&](uint32_t value, bool parts = true) {
         set_go_words(value);
         noc_async_write_multicast(go_l1, route_go_mcast, kFeGoWords * 4u, route_cores);
+#if defined(FE_CTRL_PARTS_ROUTE)
+        for (uint32_t p = 0; p < kParts && parts; ++p) {
+            noc_async_write(go_l1, part_go_noc[p], kFeGoWords * 4u);
+        }
+#else
+        (void)parts;
+#endif
         noc_async_write_barrier();
     };
     auto send_expert_go = [&](uint32_t value) {
@@ -234,10 +268,16 @@ void kernel_main() {
                         get_noc_addr(sender_x[s], sender_y[s], sender_ring_addr + (e % kFeSourceRing) * 4u),
                         4u);
                 }
-                noc_async_write_multicast(headers_l1 + layer * kHdrBytes, hdr_mcast, kHdrBytes, mcast_cores);
-                noc_async_write_multicast(page + kHdrBytes, row_mcast, page_row_bytes(page), mcast_cores);
-                noc_async_write_barrier();
-                send_expert_go(e + 1u);
+                {
+                    DeviceZoneScopedN("FE_CTRL_ROW");
+                    noc_async_write_multicast(headers_l1 + layer * kHdrBytes, hdr_mcast, kHdrBytes, mcast_cores);
+                    noc_async_write_multicast(page + kHdrBytes, row_mcast, page_row_bytes(page), mcast_cores);
+                    noc_async_write_barrier();
+                }
+                {
+                    DeviceZoneScopedN("FE_CTRL_GO");
+                    send_expert_go(e + 1u);
+                }
                 noc_semaphore_inc(get_noc_addr(merge_x, merge_y, get_semaphore(sem_expert_go_id)), 1);
                 noc_async_atomic_barrier();
             };
@@ -276,13 +316,33 @@ void kernel_main() {
                     headers[layer * kFeHdrWords + kFeHdrRows] =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[kFeHdrRows];
                     fe_store_fence();
+#if defined(FE_CTRL_PARTS_ROUTE)
+                    // The partial cores first (the router's critical path), and their go as soon as their slices
+                    // have landed.
+                    {
+                        const uint32_t tile_bytes = page_row_bytes(page) / part_k_tiles;
+                        for (uint32_t p = 0; p < kParts; ++p) {
+                            const uint32_t off = part_k_start[p] * tile_bytes;
+                            noc_async_write(hdr_l1, part_hdr_noc[p], kHdrBytes);
+                            noc_async_write(page + kHdrBytes + off, part_row_noc[p] + off, part_k_slice * tile_bytes);
+                        }
+                        noc_async_write_barrier();
+                        set_go_words(r + 1u);
+                        for (uint32_t p = 0; p < kParts; ++p) {
+                            noc_async_write(go_l1, part_go_noc[p], kFeGoWords * 4u);
+                        }
+                    }
+#endif
                     const uint32_t entry = merge_ring_addr + (r % kFeSourceRing) * kHdrBytes;
                     noc_async_write(hdr_l1, get_noc_addr(merge_x, merge_y, entry), kHdrBytes);
                     noc_async_write_multicast(hdr_l1, route_hdr_mcast, kHdrBytes, route_cores);
+#if !defined(FE_CTRL_NO_ROUTE_ROW)
+                    // (FE_CTRL_NO_ROUTE_ROW: the router row holds no partial core, so needs no row.)
                     noc_async_write_multicast(page + kHdrBytes, route_row_mcast, page_row_bytes(page), route_cores);
+#endif
                     noc_async_write_barrier();
                     noc_semaphore_inc(merge_go_addr, 1);
-                    send_route_go(r + 1u);
+                    send_route_go(r + 1u, /*parts=*/false);
                     noc_async_atomic_barrier();
                 };
                 DeviceZoneScopedN("FE_CTRL_ROUTE_MCAST");

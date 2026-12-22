@@ -41,13 +41,39 @@ void kernel_main() {
 
     {
         DeviceZoneScopedN("MOE_SUM_WAIT");
+        {
+            // The first partial in: the request's round trip to the nearest MoE chip.
+            DeviceZoneScopedN("MOE_SUM_FIRST");
+            bool any = false;
+            while (!any) {
+                invalidate_l1_cache();
+                for (uint32_t slot = 0; slot < num_slots; ++slot) {
+                    any |= flags[slot] != 0u;
+                }
+            }
+        }
+#ifdef MOE_SUM_ARRIVALS  // profiling aid: define it to log each slot's arrival
+        // Each slot's arrival, in arrival order (a timestamped datum: the slot).
+        uint32_t seen = 0;
+        while (seen != (1u << num_slots) - 1u) {
+            invalidate_l1_cache();
+            for (uint32_t slot = 0; slot < num_slots; ++slot) {
+                if ((seen >> slot & 1u) == 0u && flags[slot] != 0u) {
+                    seen |= 1u << slot;
+                    DeviceTimestampedData("MOE_SLOT", slot);
+                }
+            }
+        }
+#endif
+        // Each slot to the compute as soon as it and every slot before it are in: the sum runs in chip order (so
+        // every chip of the requester packs the same bits) while the farther chips' partials are still coming.
         for (uint32_t slot = 0; slot < num_slots; ++slot) {
             do {
                 invalidate_l1_cache();
             } while (flags[slot] == 0u);
+            cb_push_back(cb_in, tiles_per_part);
         }
     }
-    cb_push_back(cb_in, num_slots * tiles_per_part);
     {
         DeviceZoneScopedN("MOE_SUM_WRITE");
         cb_wait_front(cb_out, tiles_per_part);

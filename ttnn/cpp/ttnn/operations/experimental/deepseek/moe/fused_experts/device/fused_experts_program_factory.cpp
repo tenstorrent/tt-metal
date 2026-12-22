@@ -57,6 +57,10 @@ constexpr uint32_t kFeSourceRingBytes = 16u * 4u;
 constexpr uint32_t kRouterParts = 10;
 // Bound on the link-0 sender's candidate exchange routes (the whole-mesh branches out of a chip).
 constexpr uint32_t kMaxExchangeRoutes = 4;
+// TT_FE_PARTS_ROUTE: the partial cores' header offset in the header tensor's 64 words, and the control core's
+// semaphore that takes their cb_rin address.
+constexpr uint32_t kPartHeaderOffset = 128;
+constexpr uint32_t kPartsRouteMailboxSem = 14;
 // A core's score and ranking tiles sit in DEST together: 8 16-bit tiles in half-sync mode.
 constexpr uint32_t kRouterMaxTilesPerCore = 4;
 
@@ -108,6 +112,8 @@ struct AllReduceEpilogue {
     ttnn::MeshCoordinate coord;
     // Together they reach every other reduced chip exactly once.
     std::vector<AllReduceBranch> branches;
+    // The chips of this chip's mesh column (axis 0) only: the column router's candidate exchange.
+    std::vector<AllReduceBranch> col_branches;
     std::optional<PersistentEpilogue> persistent;
 };
 }  // namespace
@@ -243,6 +249,12 @@ ProgramDescriptor build_program_descriptor(
     const uint32_t num_expert_groups = parallel_experts ? kParallelGroups : 1u;
     // The most experts a group runs in an iteration (FE_GROUP_EXPERTS): 1 but for several-row persistent requests.
     const uint32_t group_experts = parallel_experts ? num_active / kParallelGroups : 1u;
+    // Banked expert path (TT_FUSED_EXPERTS_BANKED=1; kernels/dataflow/banked_reader.cpp): one reader core per DRAM
+    // bank streams that bank's share of every expert and multiplies it itself; helper cores reduce the gate/up.
+    const bool banked = [] {
+        const char* e = std::getenv("TT_FUSED_EXPERTS_BANKED");
+        return e != nullptr && e[0] == '1';
+    }();
     // Down/H shards per core: H is 64-column sharded, so 16 cores cover 4 shards each at H == 4096
     // and 5 at H == 5120.
     TT_FATAL(
@@ -424,9 +436,12 @@ ProgramDescriptor build_program_descriptor(
     // then bumps sem_router there.
     const uint32_t router_tiles = run_router ? num_weights / tt::constants::TILE_WIDTH : 0u;
     // The serial path broadcasts the input over the expert grid and the router row as one rectangle, so its router
-    // row is the expert grid's width (6 on Wormhole); the 6-expert path takes up to kRouterCores.
+    // row is the expert grid's width (6 on Wormhole); the 6-expert path takes up to kRouterCores. The persistent op's
+    // sharded router (below) has one candidate slot per chip instead, whatever the chip count.
     const uint32_t num_router_cores =
-        std::min(!parallel_experts && run_router && !input_replicated ? GRID_X : kRouterCores, router_tiles);
+        run_router && persistent != nullptr
+            ? router_tiles
+            : std::min(!parallel_experts && run_router && !input_replicated ? GRID_X : kRouterCores, router_tiles);
     auto router_tile_count = [&](uint32_t c) {
         return router_tiles / num_router_cores + (c < router_tiles % num_router_cores ? 1u : 0u);
     };
@@ -453,8 +468,86 @@ ProgramDescriptor build_program_descriptor(
     // else 4 (Wormhole's 8 columns: the parts, the reducer and the merge on x 0-5, the control core and one link
     // sender after them).
     const bool sharded_router = run_router && persistent != nullptr;
-    const uint32_t router_parts = sharded_router ? (grid.x >= kRouterParts + 2u ? kRouterParts : 4u) : 0u;
-    const uint32_t router_row_cores = sharded_router ? router_parts + 2u : num_router_cores;
+    // A narrow grid (Wormhole's 8 columns) shares its last row with the control core, the reducer, the route merge and
+    // one link sender per link: 4 parts with one link, 3 with two, 2 with three, 1 with four.
+    const uint32_t row_links = all_reduce != nullptr ? all_reduce->num_links : 1u;
+    const uint32_t narrow_router_parts = grid.x > row_links + 4u ? std::min<uint32_t>(4u, grid.x - 3u - row_links) : 1u;
+    // Banked path: the grid's roles. Bank b's reader sits next to the bank's NoC endpoint (measured; banks 0 and 5
+    // sit on the router row, so one row up); the (num_routed + 1) * 4 helpers take the next cores in row order, and
+    // the sharded router's partial cores kBankedRouterParts of the rest (K slices of 16 tiles, where the router
+    // row's 3 parts take 64), so the router row keeps just the reducer and the route merge.
+    constexpr uint32_t kBankedBanks = 12;
+    // TT_FE_ROUTER_PARTS: the banked router's partial count (default 6; K slices of 192 / n tiles).
+    const uint32_t kBankedRouterParts = std::getenv("TT_FE_ROUTER_PARTS") != nullptr
+                                            ? static_cast<uint32_t>(std::atoi(std::getenv("TT_FE_ROUTER_PARTS")))
+                                            : 6u;
+    const std::array<CoreCoord, kBankedBanks> bank_cores = {
+        CoreCoord{3, 7},
+        CoreCoord{0, 0},
+        CoreCoord{0, 4},
+        CoreCoord{0, 5},
+        CoreCoord{4, 0},
+        CoreCoord{7, 7},
+        CoreCoord{4, 1},
+        CoreCoord{4, 7},
+        CoreCoord{4, 6},
+        CoreCoord{4, 2},
+        CoreCoord{4, 4},
+        CoreCoord{4, 5}};
+    std::vector<CoreCoord> helper_cores;
+    std::vector<CoreCoord> banked_router_cores;
+    std::vector<CoreCoord> banked_spare_cores;  // grid cores left idle by the banked roles
+    if (banked) {
+        const uint32_t num_helpers = (num_routed + 1u) * 4u;
+        for (uint32_t y = 0; y < GRID_Y; ++y) {
+            for (uint32_t x = 0; x < GRID_X; ++x) {
+                const CoreCoord c{x, y};
+                if (std::find(bank_cores.begin(), bank_cores.end(), c) != bank_cores.end()) {
+                    continue;
+                }
+                if (helper_cores.size() < num_helpers) {
+                    helper_cores.push_back(c);
+                } else if (sharded_router && banked_router_cores.size() < kBankedRouterParts) {
+                    banked_router_cores.push_back(c);
+                } else {
+                    banked_spare_cores.push_back(c);
+                }
+            }
+        }
+        TT_FATAL(helper_cores.size() == num_helpers, "fused_experts banked: {} helpers do not fit", num_helpers);
+        TT_FATAL(
+            !sharded_router || banked_router_cores.size() == kBankedRouterParts,
+            "fused_experts banked: no room for {} router parts",
+            kBankedRouterParts);
+    }
+    const uint32_t router_parts =
+        sharded_router
+            ? (banked ? kBankedRouterParts : (grid.x >= kRouterParts + 2u ? kRouterParts : narrow_router_parts))
+            : 0u;
+    const uint32_t router_row_parts = banked ? 0u : router_parts;  // the parts on the router row
+    // TT_FUSED_EXPERTS_COL_ROUTER=1 (banked): each chip scores its mesh row's experts (4 tile columns, each K-split
+    // over 3 of the 12 partial cores, each column its own reducer on the router row), so the candidate exchange runs
+    // only down the mesh column, among chips that take their requests from the same requester.
+    const char* col_router_env = std::getenv("TT_FUSED_EXPERTS_COL_ROUTER");
+    const bool col_router =
+        banked && sharded_router && col_router_env != nullptr && std::string_view{col_router_env} == "1";
+    constexpr uint32_t kColRouterCols = 4;
+    // TT_FE_PARTS_ROUTE (default on, =0 for off; banked, one reducer): the partial cores join the router stage -- the
+    // control core writes each its header, its K slice of the row (into its own cb_rin, not the replica) and its go
+    // right after the route multicast, instead of their waiting for the grid's row multicast and go.
+    const char* parts_route_env = std::getenv("TT_FE_PARTS_ROUTE");
+    const bool parts_route = banked && sharded_router && !col_router && persistent != nullptr &&
+                             !(parts_route_env != nullptr && parts_route_env[0] == '0');
+    const uint32_t num_reducers = col_router ? kColRouterCols : 1u;
+    // The column router's reducers take the grid's idle cores (the router row then holds the route merge, the
+    // control core and the link senders); they run in the grid's stage, like the partial cores.
+    TT_FATAL(
+        !col_router || banked_spare_cores.size() >= kColRouterCols,
+        "fused_experts: the column router needs {} idle grid cores for its reducers, found {}",
+        kColRouterCols,
+        banked_spare_cores.size());
+    const uint32_t row_reducers = col_router ? 0u : num_reducers;
+    const uint32_t router_row_cores = sharded_router ? router_row_parts + row_reducers + 1u : num_router_cores;
     // GLM-style sigmoid routers rank on score + a large correction bias (~35, its 8th and 9th rankings ~2e-4
     // apart): the sharded router then keeps fp32 from the partials (HiFi4, fp32 DEST) through the top-k.
     const bool sharded_precise = sharded_router && operation_attributes.router_sigmoid;
@@ -498,17 +591,29 @@ ProgramDescriptor build_program_descriptor(
                 nd.grid.str());
         }
     }
-    const uint32_t router_k_slice = sharded_router ? k_tiles / router_parts : 0u;
+    const uint32_t parts_per_reducer = sharded_router ? router_parts / num_reducers : 0u;
+    const uint32_t router_k_slice = sharded_router ? k_tiles / parts_per_reducer : 0u;
+    std::vector<CoreCoord> router_part_list;
+    for (uint32_t p = 0; p < router_parts; ++p) {
+        router_part_list.push_back(banked ? banked_router_cores[p] : CoreCoord{p, GRID_Y});
+    }
     const CoreRangeSet router_part_cores =
-        sharded_router ? CoreRangeSet{CoreRange{{0, GRID_Y}, {router_parts - 1u, GRID_Y}}} : CoreRangeSet{};
-    const CoreCoord router_reducer{router_parts, GRID_Y};
+        sharded_router ? CoreRangeSet(std::vector<CoreRange>(router_part_list.begin(), router_part_list.end()))
+                       : CoreRangeSet{};
+    const CoreCoord router_reducer{router_row_parts, GRID_Y};
+    std::vector<CoreCoord> router_reducers;
+    for (uint32_t j = 0; j < num_reducers; ++j) {
+        router_reducers.push_back(col_router ? banked_spare_cores[j] : CoreCoord{router_row_parts + j, GRID_Y});
+    }
     if (sharded_router) {
         TT_FATAL(
-            router_tiles == num_router_cores && k_tiles % router_parts == 0 && router_k_slice % 2u == 0,
+            router_tiles == num_router_cores && k_tiles % parts_per_reducer == 0 && router_k_slice % 2u == 0 &&
+                router_parts % num_reducers == 0,
             "fused_experts: the sharded router takes {} partial cores, each an even K slice, and one candidate slot "
-            "per chip (32 experts each, at most {}); got {} gate tile columns and {} K tiles",
+            "per chip (32 experts each); got {} gate tile columns over {} chips and {} K tiles",
             router_parts,
-            kRouterCores,
+            router_tiles,
+            num_router_cores,
             router_tiles,
             k_tiles);
     }
@@ -938,7 +1043,11 @@ ProgramDescriptor build_program_descriptor(
     // runs behind the read instead of after the last byte (the whole-slice wait left ~13 us of
     // compute after the read at TP12). The pieces tile the slice, so the down phase still starts
     // slice-aligned.
-    constexpr uint32_t kParallelGateUpPieces = 4;
+    // As many pieces as the weight has K-shards when they split evenly (each piece then one shard, on one bank), else
+    // 4.
+    const uint32_t kParallelGateUpPieces =
+        gate_up_k_shards > 4u && gate_up_k_shards % 2u == 0u && k_tiles % gate_up_k_shards == 0u ? gate_up_k_shards
+                                                                                                 : 4u;
     const bool parallel_pieces = parallel_experts && !uniform_stride && k_tiles % kParallelGateUpPieces == 0u;
     const uint32_t gate_up_reserve_tiles = split_gate_up ? half_slice_tiles
                                            : parallel_pieces
@@ -956,7 +1065,7 @@ ProgramDescriptor build_program_descriptor(
     const uint32_t routed_split =
         parallel_experts && cores_per_expert == 2u * kGridY && i_shards_per_core == 1u && swiglu_tiles_per_core == 1u &&
                 num_producers < kGridY && parallel_pieces && kParallelGateUpPieces % kRoutedSplit == 0u &&
-                gate_up_k_shards == kParallelGateUpPieces && kOutTilesPerCore * out_tile_bytes <= wtmp_cb_bytes &&
+                gate_up_k_shards % kRoutedSplit == 0u && kOutTilesPerCore * out_tile_bytes <= wtmp_cb_bytes &&
                 (!has_shared || shared_first_local + 2u <= kGridY)
             ? kRoutedSplit
             : 1u;
@@ -997,8 +1106,12 @@ ProgramDescriptor build_program_descriptor(
     // Only the current block's down slices can be prefetched: compute consumes them in block order,
     // so going past the block would stall the reader before its next gather.
     const uint32_t down_slots = weights_cb_bytes / (down_reserve_tiles * down_tile_bytes);
-    const uint32_t down_prefetch = std::min(
+    uint32_t down_prefetch = std::min(
         parallel_experts ? shards_per_core * group_experts : experts_block, down_slots > 1u ? down_slots - 1u : 0u);
+    // Profiling aid: cap the down prefetch (TT_FUSED_EXPERTS_DEBUG_DOWN_PREFETCH=n).
+    if (const char* v = std::getenv("TT_FUSED_EXPERTS_DEBUG_DOWN_PREFETCH"); v != nullptr && v[0] != '\0') {
+        down_prefetch = std::min<uint32_t>(down_prefetch, static_cast<uint32_t>(std::atoi(v)));
+    }
 
     // CB reuse: the gather/broadcast sync is a hard barrier between Phase 1 (gate_up) and Phase 2
     // (down) of a block, so Phase-1 buffers are dead during Phase 2 and can host Phase-2 buffers in
@@ -1424,6 +1537,53 @@ ProgramDescriptor build_program_descriptor(
             }}},
         });
     }
+    // Banked path CBs (see banked_reader.cpp): the bank cores' gate/up K-partials (fp32 one-row), the activation
+    // tiles every helper sends every bank core, the shared expert's weight chunks, a helper's weight tile, the bank
+    // output / helper activation, and a helper's 12 banks' partial pairs.
+    constexpr uint32_t cb_bpart = CBIndex::c_26;
+    constexpr uint32_t cb_bact = CBIndex::c_27;
+    constexpr uint32_t cb_bws = CBIndex::c_28;
+    constexpr uint32_t cb_bhw = CBIndex::c_29;
+    constexpr uint32_t cb_bout = CBIndex::c_30;
+    constexpr uint32_t cb_bhin = CBIndex::c_31;
+    if (banked) {
+        TT_FATAL(has_shared, "fused_experts banked: needs the shared expert");
+        const tt::tt_metal::Tile one_row_tile({1u, tt::constants::TILE_WIDTH});
+        const TileDescriptor one_row_desc(one_row_tile);
+        const uint32_t f32_bytes = one_row_tile.get_tile_size(tt::DataFormat::Float32);
+        const uint32_t bf16_bytes = one_row_tile.get_tile_size(tt::DataFormat::Float16_b);
+        auto one_row_cb = [&](uint32_t index, tt::DataFormat df, uint32_t pages, uint32_t bytes) {
+            desc.cbs.push_back(CBDescriptor{
+                .total_size = pages * bytes,
+                .core_ranges = all_cores,
+                .format_descriptors = {{CBFormatDescriptor{
+                    .buffer_index = index,
+                    .data_format = df,
+                    .page_size = bytes,
+                    .tile = one_row_desc,
+                }}},
+            });
+        };
+        one_row_cb(cb_bpart, tt::DataFormat::Float32, 16u, f32_bytes);
+        one_row_cb(cb_bact, tt::DataFormat::Float16_b, (num_routed + 1u) * 4u, bf16_bytes);
+        one_row_cb(cb_bhw, tt::DataFormat::Float16_b, 2u, bf16_bytes);
+        one_row_cb(cb_bout, tt::DataFormat::Float16_b, 16u, bf16_bytes);
+        one_row_cb(cb_bhin, tt::DataFormat::Float32, 2u * kBankedBanks, f32_bytes);
+        TT_FATAL(
+            shared_gate_up_tile_bytes == shared_down_tile_bytes,
+            "fused_experts banked: shared gate/up and down must share a dtype");
+        desc.cbs.push_back(CBDescriptor{
+            // The whole shared expert's bank share (8 gate/up and 4 down chunks of 16): the reader prefetches the next
+            // layer's into it (FE_B_PREFETCH).
+            .total_size = 12u * 16u * shared_gate_up_tile_bytes,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = cb_bws,
+                .data_format = datatype_to_dataformat_converter(tensor_args.shared_gate_up_weights->dtype()),
+                .page_size = shared_gate_up_tile_bytes,
+            }}},
+        });
+    }
     // Writer-private landing area for DRAM-resident ROW_MAJOR rows on their way into cb_input.
     constexpr uint32_t cb_rm_stage = CBIndex::c_14;
     if (rm_rows && !input_replicated) {
@@ -1462,7 +1622,7 @@ ProgramDescriptor build_program_descriptor(
     constexpr uint32_t cb_rpart = CBIndex::c_22;
     constexpr uint32_t cb_rparts = CBIndex::c_23;
     if (sharded_router) {
-        const CoreRangeSet reducer_set{CoreRange(router_reducer, router_reducer)};
+        const CoreRangeSet reducer_set{std::vector<CoreRange>(router_reducers.begin(), router_reducers.end())};
         // sharded_precise: the partials and the [score, ranking] tiles are fp32 (the bias stays bf16).
         auto tiny_cb = [&](uint32_t index, uint32_t tiles, const CoreRangeSet& cores, bool fp32 = false) {
             const uint32_t bytes = fp32 ? router_part_tile_bytes : router_score_tile_bytes;
@@ -1486,7 +1646,7 @@ ProgramDescriptor build_program_descriptor(
                 .page_size = input_page_size,
                 .tile = input_tile_desc,
             }}},
-            .buffer = input_buffer,
+            .buffer = parts_route ? nullptr : input_buffer,
         });
         desc.cbs.push_back(CBDescriptor{
             .total_size = router_k_slice * router_tile_bytes,
@@ -2006,7 +2166,9 @@ ProgramDescriptor build_program_descriptor(
          down_local_for(input_sender),
          shared_gate_up_binding,
          shared_down_binding});
-    desc.kernels.push_back(std::move(input_sender_desc));
+    if (!banked) {  // the banked reader is the receiver on every grid core
+        desc.kernels.push_back(std::move(input_sender_desc));
+    }
 
     // ---- Receiver reader kernel on the other 62 cores (NoC 0). ----
     std::vector<uint32_t> receiver_ct_args = {
@@ -2099,9 +2261,11 @@ ProgramDescriptor build_program_descriptor(
         desc.kernels.push_back(std::move(d));
     };
     // Receivers minus hub1 (which, when active, is its own NOC-1 kernel instance).
-    build_receiver(receiver_noc0_cores, NOC::NOC_0);
-    if (!receiver_hub1_cores.empty()) {
-        build_receiver(receiver_hub1_cores, NOC::NOC_1);
+    if (!banked) {
+        build_receiver(receiver_noc0_cores, NOC::NOC_0);
+        if (!receiver_hub1_cores.empty()) {
+            build_receiver(receiver_hub1_cores, NOC::NOC_1);
+        }
     }
 
     // ---- Fused TP all-reduce (MultiCoreAllReduce only). ----
@@ -2250,7 +2414,9 @@ ProgramDescriptor build_program_descriptor(
                 core, KernelDescriptor::CoreRuntimeArgs{core_index_for(core), down_local_for(core)});
         }
     }
-    desc.kernels.push_back(std::move(compute_desc));
+    if (!banked) {
+        desc.kernels.push_back(std::move(compute_desc));
+    }
 
     // ---- Writer kernel on all 64 cores (two processor groups). ----
     std::vector<uint32_t> writer_ct_args = {
@@ -2415,11 +2581,205 @@ ProgramDescriptor build_program_descriptor(
     };
     // The writer always takes the other DM processor on the other NoC, so hub1 -- whose reader is on
     // NOC 1 -- is the one core set whose writer runs on NOC 0 and keeps RISCV_1.
-    if (!writer_hub1_cores.empty()) {
-        make_writer(writer_hub1_cores, DataMovementProcessor::RISCV_1, NOC::NOC_0);
+    if (!banked) {
+        if (!writer_hub1_cores.empty()) {
+            make_writer(writer_hub1_cores, DataMovementProcessor::RISCV_1, NOC::NOC_0);
+        }
+        make_writer(writer_noc1_cores, DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        make_writer(writer_noc0_cores, DataMovementProcessor::RISCV_0, NOC::NOC_0);
+    } else {
+        // ---- Banked path: reader (RISCV_0, NoC 0), compute and writer (RISCV_1, NoC 1) on every grid core. ----
+        TT_FATAL(
+            persistent != nullptr && fuse_ar && batch == 1u && k_tiles == kBankedBanks * 16u && i_tiles == 4u &&
+                num_routed == 8u && group_experts > 1u && input_tile_h == 1u &&
+                kBankedBanks % all_reduce->num_links == 0u &&
+                static_cast<uint32_t>(device->num_dram_channels()) == kBankedBanks,
+            "fused_experts banked: needs the persistent one-row op with the reduce, 12 DRAM banks, K = 192 tiles, "
+            "I = 4 tiles, 8 routed experts");
+        TT_FATAL(
+            down_tile_bytes == weight_tile_bytes && weights_cb_bytes % (32u * weight_tile_bytes) == 0u &&
+                weights_cb_bytes >= 8u * 32u * weight_tile_bytes,
+            "fused_experts banked: routed gate/up and down share a dtype and cb_weights holds whole 32-tile chunks");
+        const uint32_t banks_per_link = kBankedBanks / all_reduce->num_links;
+        const uint32_t out_one_row_bytes =
+            tt::tt_metal::Tile({1u, tt::constants::TILE_WIDTH}).get_tile_size(tt::DataFormat::Float16_b);
+        const uint32_t part_one_row_bytes =
+            tt::tt_metal::Tile({1u, tt::constants::TILE_WIDTH}).get_tile_size(tt::DataFormat::Float32);
+        const uint32_t half_bytes = ar_cores_per_link *
+                                    (operation_attributes.output_memory_config.shard_spec()->shape[1] / TILE_DIM) *
+                                    out_tile_bytes;
+        TT_FATAL(
+            half_bytes == banks_per_link * 16u * out_one_row_bytes && out_tile_bytes == out_one_row_bytes,
+            "fused_experts banked: a link's staging half ({} B) must hold its {} banks' 16 output tiles",
+            half_bytes,
+            banks_per_link);
+        // Every grid core but the router's partial cores (their own kernels) runs the banked kernels.
+        std::vector<CoreRange> banked_ranges;
+        for (uint32_t y = 0; y < GRID_Y; ++y) {
+            for (uint32_t x = 0; x < GRID_X; ++x) {
+                const CoreCoord c{x, y};
+                if (std::find(router_part_list.begin(), router_part_list.end(), c) == router_part_list.end() &&
+                    !(col_router &&
+                      std::find(router_reducers.begin(), router_reducers.end(), c) != router_reducers.end())) {
+                    banked_ranges.emplace_back(c, c);
+                }
+            }
+        }
+        const CoreRangeSet banked_cores(banked_ranges);
+        auto xy_of = [&](const CoreCoord& c) {
+            const auto n = device->worker_core_from_logical_core(c);
+            return static_cast<uint32_t>((n.x << 16) | n.y);
+        };
+        const uint32_t hit_gu_addrs = num_weights + num_active * batch;
+        const uint32_t hit_dn_addrs = hit_gu_addrs + num_active;
+
+        std::vector<uint32_t> b_reader_ct = {
+            sem_id,
+            static_cast<uint32_t>(cb_input),
+            k_tiles,
+            static_cast<uint32_t>(cb_bcast),
+            hit_gu_addrs,
+            hit_dn_addrs,
+            static_cast<uint32_t>(cb_weights),
+            static_cast<uint32_t>(cb_bws),
+            weight_tile_bytes,
+            shared_gate_up_tile_bytes,
+            num_routed,
+            static_cast<uint32_t>(cb_bhin),
+            sem_gather_id,
+            static_cast<uint32_t>(cb_bhw),
+            num_weights,
+            batch,
+            sem_weights_id,
+            kBankedBanks};
+        TensorAccessorArgs(*gate_up0_buffer).append_to(b_reader_ct);
+        TensorAccessorArgs(*down0_buffer).append_to(b_reader_ct);
+        TensorAccessorArgs(*shared_gate_up_buffer).append_to(b_reader_ct);
+        TensorAccessorArgs(*shared_down_buffer).append_to(b_reader_ct);
+        const char* pf_env = std::getenv("TT_FUSED_EXPERTS_BANKED_PREFETCH");
+        const bool b_prefetch = pf_env == nullptr || std::string(pf_env) != "0";
+        if (b_prefetch) {
+            TensorAccessorArgs(*layer_table_buffer).append_to(b_reader_ct);
+            b_reader_ct.push_back(operation_attributes.persistent->num_layers);
+        }
+        KernelDescriptor b_reader;
+        b_reader.kernel_source = std::string(kKernelDir) + "/dataflow/banked_reader.cpp";
+        b_reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        b_reader.core_ranges = banked_cores;
+        b_reader.compile_time_args = b_reader_ct;
+        b_reader.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
+        if (sharded_router) {
+            b_reader.defines.emplace_back("FE_B_ROUTER_PARTS", std::to_string(router_parts) + "u");
+            if (std::getenv("TT_FUSED_EXPERTS_BANKED_NO_IDS_WAIT") != nullptr) {
+                b_reader.defines.emplace_back("FE_B_NO_IDS_WAIT", "1");
+            }
+            b_reader.defines.emplace_back("FE_B_ROUTER_SEM", std::to_string(sem_reduce_id));
+        }
+        if (b_prefetch) {
+            b_reader.defines.emplace_back("FE_B_PREFETCH", "1");
+            if (sharded_router) {
+                b_reader.defines.emplace_back("FE_B_PART_NOTIFY", std::to_string(router_parts) + "u");
+            }
+        }
+
+        KernelDescriptor b_compute;
+        b_compute.kernel_source = std::string(kKernelDir) + "/compute/banked_compute.cpp";
+        b_compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        b_compute.core_ranges = banked_cores;
+        b_compute.compile_time_args = {
+            static_cast<uint32_t>(cb_input),
+            static_cast<uint32_t>(cb_weights),
+            static_cast<uint32_t>(cb_bws),
+            static_cast<uint32_t>(cb_bpart),
+            static_cast<uint32_t>(cb_bact),
+            static_cast<uint32_t>(cb_bout),
+            static_cast<uint32_t>(cb_bhin),
+            static_cast<uint32_t>(cb_bhw),
+            k_tiles,
+            num_routed,
+            limit_bits,
+            shared_limit_bits,
+            kBankedBanks};
+        if (const char* dbg = std::getenv("TT_FUSED_EXPERTS_BANKED_DEBUG")) {
+            b_compute.defines.emplace_back("FE_B_DEBUG", dbg);
+        }
+        if (const char* dbg = std::getenv("TT_FUSED_EXPERTS_BANKED_OUT_ACT")) {
+            b_compute.defines.emplace_back("FE_B_DEBUG_OUT_ACT", std::string(dbg) + "u");
+        }
+        b_compute.config = ComputeConfigDescriptor{
+            .math_fidelity = MathFidelity::LoFi,
+            .fp32_dest_acc_en = true,
+            .dst_full_sync_en = true,  // the down's 16 one-row output tiles in one fp32 DEST
+        };
+
+        KernelDescriptor b_writer;
+        b_writer.kernel_source = std::string(kKernelDir) + "/dataflow/banked_writer.cpp";
+        b_writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        b_writer.core_ranges = banked_cores;
+        b_writer.compile_time_args = {
+            static_cast<uint32_t>(cb_bpart),
+            static_cast<uint32_t>(cb_bact),
+            sem_bcast_id,
+            static_cast<uint32_t>(cb_bout),
+            static_cast<uint32_t>(cb_bhin),
+            sem_gather_id,
+            sem_ar_ready_id,
+            num_routed,
+            half_bytes,
+            kBankedBanks,
+            banks_per_link,
+            part_one_row_bytes,
+            out_one_row_bytes};
+        b_writer.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1};
+
+        for (uint32_t y = 0; y < GRID_Y; ++y) {
+            for (uint32_t x = 0; x < GRID_X; ++x) {
+                const CoreCoord core{x, y};
+                if (!banked_cores.contains(core)) {
+                    continue;
+                }
+                const auto bit = std::find(bank_cores.begin(), bank_cores.end(), core);
+                const auto hit = std::find(helper_cores.begin(), helper_cores.end(), core);
+                std::vector<uint32_t> rd_args;
+                std::vector<std::variant<uint32_t, Buffer*>> wr_args;
+                if (bit != bank_cores.end()) {
+                    const uint32_t b = static_cast<uint32_t>(bit - bank_cores.begin());
+                    rd_args = {1u, b};
+                    wr_args = {1u, b, all_reduce->scratch};
+                    for (uint32_t link = 0; link < all_reduce->num_links; ++link) {
+                        const auto n = device->worker_core_from_logical_core(ar_senders[link]);
+                        wr_args.push_back(static_cast<uint32_t>(n.x));
+                        wr_args.push_back(static_cast<uint32_t>(n.y));
+                    }
+                    for (const auto& h : helper_cores) {
+                        wr_args.push_back(xy_of(h));
+                    }
+                } else if (hit != helper_cores.end()) {
+                    const uint32_t slot = static_cast<uint32_t>(hit - helper_cores.begin());
+                    rd_args = {2u, slot};
+                    wr_args = {2u, slot};
+                    for (const auto& bc : bank_cores) {
+                        wr_args.push_back(xy_of(bc));
+                    }
+                } else {
+                    rd_args = {0u, 0u};
+                    wr_args = {0u, 0u};
+                }
+                std::vector<uint32_t> b_rd_args = {
+                    rd_args[0], rd_args[1], static_cast<uint32_t>(layer_table_buffer->address())};
+                for (const auto& pc : router_part_list) {
+                    b_rd_args.push_back(xy_of(pc));
+                }
+                b_reader.runtime_args.emplace_back(
+                    core, KernelDescriptor::CoreRuntimeArgs(b_rd_args.begin(), b_rd_args.end()));
+                b_compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{rd_args[0], rd_args[1]});
+                b_writer.emplace_runtime_args(core, wr_args);
+            }
+        }
+        desc.kernels.push_back(std::move(b_reader));
+        desc.kernels.push_back(std::move(b_compute));
+        desc.kernels.push_back(std::move(b_writer));
     }
-    make_writer(writer_noc1_cores, DataMovementProcessor::RISCV_1, NOC::NOC_1);
-    make_writer(writer_noc0_cores, DataMovementProcessor::RISCV_0, NOC::NOC_0);
 
     // ---- In-op router on the router cores: bias reader + top-k (NoC 0) and the gate compute. ----
     // The persistent op's candidate slots (one slot per chip for each requester, whose one row in flight they hold),
@@ -2449,7 +2809,7 @@ ProgramDescriptor build_program_descriptor(
     if (sharded_router) {
         TT_FATAL(fuse_ar && !ar_senders.empty(), "fused_experts: the sharded router exchanges through link 0's sender");
         const auto merge_noc = device->worker_core_from_logical_core(route_merge);
-        const auto reducer_noc = device->worker_core_from_logical_core(router_reducer);
+        [[maybe_unused]] const auto reducer_noc = device->worker_core_from_logical_core(router_reducer);
         const auto exchange_noc = device->worker_core_from_logical_core(ar_senders[0]);
 
         std::vector<uint32_t> part_reader_ct_args = {
@@ -2463,6 +2823,12 @@ ProgramDescriptor build_program_descriptor(
             router_part_tile_bytes,
         };
         TensorAccessorArgs(*router_weight_buffer).append_to(part_reader_ct_args);
+        const char* rp_pf_env = std::getenv("TT_FUSED_EXPERTS_BANKED_PREFETCH");
+        const bool rp_prefetch = banked && (rp_pf_env == nullptr || std::string(rp_pf_env) != "0");
+        if (rp_prefetch) {
+            TensorAccessorArgs(*layer_table_buffer).append_to(part_reader_ct_args);
+            part_reader_ct_args.push_back(operation_attributes.persistent->num_layers);
+        }
         KernelDescriptor part_reader;
         part_reader.kernel_source = std::string(kKernelDir) + "/dataflow/router_partial.cpp";
         part_reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
@@ -2470,6 +2836,30 @@ ProgramDescriptor build_program_descriptor(
         part_reader.compile_time_args = part_reader_ct_args;
         part_reader.config =
             DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
+        if (banked) {
+            part_reader.defines.emplace_back("FE_RP_NOTIFY", std::to_string(kBankedBanks) + "u");
+            part_reader.defines.emplace_back("FE_RP_NOTIFY_SEM", std::to_string(sem_reduce_id));
+            if (rp_prefetch) {
+                part_reader.defines.emplace_back("FE_RP_PREFETCH", "1");
+            }
+        }
+        if (parts_route) {
+            part_reader.defines.emplace_back("FE_RP_ROUTE_MAILBOX", std::to_string(kPartsRouteMailboxSem));
+        }
+        if (col_router) {
+            TT_FATAL(rp_prefetch, "fused_experts: the column router needs the banked prefetch");
+            part_reader.defines.emplace_back("FE_RP_COLS", std::to_string(kColRouterCols) + "u");
+        }
+        // TT_FUSED_EXPERTS_ROUTER_SLOTS: a chip whose slots are all padding (every merge skips them) reads no gate.
+        if (const char* active = std::getenv("TT_FUSED_EXPERTS_ROUTER_SLOTS");
+            active != nullptr && banked && std::getenv("TT_FE_IDLE_PARTS_READ") == nullptr) {
+            const uint32_t n = static_cast<uint32_t>(std::atoi(active));
+            const uint32_t first_vc =
+                col_router ? kColRouterCols * (all_reduce->device_index / kColRouterCols) : all_reduce->device_index;
+            if (first_vc >= n) {
+                part_reader.defines.emplace_back("FE_RP_IDLE", "1");
+            }
+        }
         KernelDescriptor part_compute;
         part_compute.kernel_source = std::string(kKernelDir) + "/compute/router_partial.cpp";
         part_compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
@@ -2477,115 +2867,157 @@ ProgramDescriptor build_program_descriptor(
         part_compute.compile_time_args = {cb_rin, k_tiles, cb_rw, cb_rpart, router_k_slice};
         // custom_mm, as in matmul_decode: LoFi and a 16-bit DEST; sharded_precise: HiFi4 and an fp32 DEST, as the
         // unsharded router_precise (Wormhole's custom_mm at ct_dim 1), its partial packed fp32.
-        part_compute.config = ComputeConfigDescriptor{
-            .math_fidelity = sharded_precise ? MathFidelity::HiFi4 : MathFidelity::LoFi,
-            .fp32_dest_acc_en = sharded_precise};
+        MathFidelity part_fidelity = sharded_precise ? MathFidelity::HiFi4 : MathFidelity::LoFi;
+        if (const char* f = std::getenv("TT_FE_ROUTER_FIDELITY"); f != nullptr) {  // TEMP experiment: 2 / 3 / 4
+            part_fidelity = f[0] == '2' ? MathFidelity::HiFi2 : f[0] == '3' ? MathFidelity::HiFi3 : MathFidelity::HiFi4;
+        }
+        part_compute.config =
+            ComputeConfigDescriptor{.math_fidelity = part_fidelity, .fp32_dest_acc_en = sharded_precise};
         for (uint32_t p = 0; p < router_parts; ++p) {
-            const CoreCoord core{p, GRID_Y};
-            part_reader.emplace_runtime_args(
-                core,
-                {p * router_k_slice,
-                 p,
-                 static_cast<uint32_t>(reducer_noc.x),
-                 static_cast<uint32_t>(reducer_noc.y),
-                 persistent->parts_sem_addr});
-            part_compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{p * router_k_slice});
+            const CoreCoord core = router_part_list[p];
+            // Part p: K slice p % parts_per_reducer of gate column p / parts_per_reducer, into that column's reducer.
+            const uint32_t slice = p % parts_per_reducer;
+            const uint32_t column = p / parts_per_reducer;
+            const auto rnoc = device->worker_core_from_logical_core(router_reducers[column]);
+            std::vector<uint32_t> part_args = {
+                slice * router_k_slice,
+                slice,
+                static_cast<uint32_t>(rnoc.x),
+                static_cast<uint32_t>(rnoc.y),
+                persistent->parts_sem_addr};
+            if (banked) {
+                for (const auto& bc : bank_cores) {
+                    const auto n = device->worker_core_from_logical_core(bc);
+                    part_args.push_back(static_cast<uint32_t>((n.x << 16) | n.y));
+                }
+                // The persistent op launches once and holds its layer table for its life.
+                const auto layer_table_addr = static_cast<uint32_t>(layer_table_buffer->address());  // smuggled-rta-ok
+                part_args.push_back(layer_table_addr);
+                part_args.push_back(column);
+            }
+            part_reader.runtime_args.emplace_back(
+                core, KernelDescriptor::CoreRuntimeArgs(part_args.begin(), part_args.end()));
+            part_compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{slice * router_k_slice});
         }
         desc.kernels.push_back(std::move(part_reader));
         desc.kernels.push_back(std::move(part_compute));
 
-        std::vector<uint32_t> reducer_reader_ct_args = {
-            cb_rparts,
-            router_parts,
-            cb_rbias,
-            cb_rout,
-            top_k,
-            all_reduce->device_index,
-            router_cand_slot_bytes,
-            num_router_cores,
-            sem_router_id,
-            router_tiles,
-            static_cast<uint32_t>(router_bias_buffer->page_size()),
-        };
-        TensorAccessorArgs(*router_bias_buffer).append_to(reducer_reader_ct_args);
-        reducer_reader_ct_args.push_back(batch);
-        KernelDescriptor reducer_reader;
-        reducer_reader.kernel_source = std::string(kKernelDir) + "/dataflow/router_reduce.cpp";
-        reducer_reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        reducer_reader.core_ranges = CoreRangeSet(CoreRange(router_reducer, router_reducer));
-        reducer_reader.compile_time_args = reducer_reader_ct_args;
-        reducer_reader.config =
-            DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
-        reducer_reader.emplace_runtime_args(
-            router_reducer,
-            {cand_slots_addr(),
-             static_cast<uint32_t>(merge_noc.x),
-             static_cast<uint32_t>(merge_noc.y),
-             static_cast<uint32_t>(exchange_noc.x),
-             static_cast<uint32_t>(exchange_noc.y),
-             persistent->parts_sem_addr,
-             persistent->cand_ready_sem_addr,
-             persistent->forwarded_sem_addr});
-        KernelDescriptor reducer_compute;
-        reducer_compute.kernel_source = std::string(kKernelDir) + "/compute/router_reduce.cpp";
-        reducer_compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        reducer_compute.core_ranges = CoreRangeSet(CoreRange(router_reducer, router_reducer));
-        reducer_compute.compile_time_args = {
-            cb_rparts, router_parts, cb_rbias, cb_rout, router_tiles, all_reduce->device_index, batch};
-        // fp32 DEST, so the partials add without a 16-bit rounding per step.
-        ComputeConfigDescriptor reducer_config{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true};
-        if (sharded_precise) {
-            // fp32 partials unpacked straight to DEST and added on the SFPU (exact), sigmoid scores, and fp32
-            // [score, ranking] tiles for the reader's top-k.
-            reducer_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-            for (uint32_t cb : {cb_rparts, cb_rparts + kOneRowCbOffset}) {
-                if (cb < NUM_CIRCULAR_BUFFERS) {
-                    reducer_config.unpack_to_dest_mode[cb] = UnpackToDestMode::UnpackToDestFp32;
+        TT_FATAL(!col_router || batch == 1u, "fused_experts: the column router takes one-row blocks");
+        for (uint32_t j = 0; j < num_reducers; ++j) {
+            const CoreCoord rcore = router_reducers[j];
+            // The candidate slot this reducer fills: the chip's own, or (column router) virtual chip 4 r + j of the
+            // chip's mesh row r -- its bias tile and its slot on every merge of the column.
+            const uint32_t vc = col_router ? kColRouterCols * (all_reduce->device_index / kColRouterCols) + j
+                                           : all_reduce->device_index;
+            std::vector<uint32_t> reducer_reader_ct_args = {
+                cb_rparts,
+                parts_per_reducer,
+                cb_rbias,
+                cb_rout,
+                top_k,
+                vc,
+                router_cand_slot_bytes,
+                num_router_cores,
+                sem_router_id,
+                router_tiles,
+                static_cast<uint32_t>(router_bias_buffer->page_size()),
+            };
+            TensorAccessorArgs(*router_bias_buffer).append_to(reducer_reader_ct_args);
+            reducer_reader_ct_args.push_back(batch);
+            KernelDescriptor reducer_reader;
+            reducer_reader.kernel_source = std::string(kKernelDir) + "/dataflow/router_reduce.cpp";
+            reducer_reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
+            reducer_reader.core_ranges = CoreRangeSet(CoreRange(rcore, rcore));
+            reducer_reader.compile_time_args = reducer_reader_ct_args;
+            reducer_reader.config =
+                DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
+            if (const char* d = std::getenv("TT_FE_DEBUG_TOPK_DELAY"); d != nullptr) {  // TEMP sensitivity test
+                reducer_reader.defines.emplace_back("FE_DEBUG_TOPK_DELAY", std::string(d) + "u");
+            }
+            reducer_reader.emplace_runtime_args(
+                rcore,
+                {cand_slots_addr(),
+                 static_cast<uint32_t>(merge_noc.x),
+                 static_cast<uint32_t>(merge_noc.y),
+                 static_cast<uint32_t>(exchange_noc.x),
+                 static_cast<uint32_t>(exchange_noc.y),
+                 persistent->parts_sem_addr,
+                 persistent->cand_ready_sem_addr,
+                 persistent->forwarded_sem_addr});
+            KernelDescriptor reducer_compute;
+            reducer_compute.kernel_source = std::string(kKernelDir) + "/compute/router_reduce.cpp";
+            reducer_compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
+            reducer_compute.core_ranges = CoreRangeSet(CoreRange(rcore, rcore));
+            reducer_compute.compile_time_args = {
+                cb_rparts, parts_per_reducer, cb_rbias, cb_rout, router_tiles, vc, batch};
+            // fp32 DEST, so the partials add without a 16-bit rounding per step.
+            ComputeConfigDescriptor reducer_config{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true};
+            if (sharded_precise) {
+                // fp32 partials unpacked straight to DEST and added on the SFPU (exact), sigmoid scores, and fp32
+                // [score, ranking] tiles for the reader's top-k.
+                reducer_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+                for (uint32_t cb : {cb_rparts, cb_rparts + kOneRowCbOffset}) {
+                    if (cb < NUM_CIRCULAR_BUFFERS) {
+                        reducer_config.unpack_to_dest_mode[cb] = UnpackToDestMode::UnpackToDestFp32;
+                    }
                 }
             }
-        }
-        reducer_compute.config = reducer_config;
-        if (sharded_precise) {
-            reducer_compute.defines.emplace_back("FE_ROUTER_SIGMOID", "1");
-            reducer_compute.defines.emplace_back("FE_ROUTER_FP32_OUT", "1");
-            reducer_reader.defines.emplace_back("FE_ROUTER_FP32_OUT", "1");
-        }
-        // Several rows: the reducer's RISCV_1 (FE_TOPK_HELPER) takes the second half of the rows' top-k, handed
-        // over through four semaphores of the reducer core. 11-13 are the control core's elsewhere; 14 is the route
-        // merge's expert-go, unused on the reducer. The slot semaphore is the address the reader will copy, so the
-        // helper writes that slot instead of recomputing it from the header.
-        if (batch > 1u) {
-            constexpr uint32_t sem_topk_go_id = 11;
-            constexpr uint32_t sem_topk_addr_id = 12;
-            constexpr uint32_t sem_topk_done_id = 13;
-            constexpr uint32_t sem_topk_slot_id = 14;
-            for (uint32_t id : {sem_topk_go_id, sem_topk_addr_id, sem_topk_done_id, sem_topk_slot_id}) {
-                desc.semaphores.push_back(SemaphoreDescriptor{
-                    .id = id,
-                    .core_type = CoreType::WORKER,
-                    .core_ranges = CoreRangeSet(CoreRange(router_reducer, router_reducer)),
-                    .initial_value = 0,
-                });
+            reducer_compute.config = reducer_config;
+            if (sharded_precise) {
+                reducer_compute.defines.emplace_back("FE_ROUTER_SIGMOID", "1");
+                reducer_compute.defines.emplace_back("FE_ROUTER_FP32_OUT", "1");
+                reducer_reader.defines.emplace_back("FE_ROUTER_FP32_OUT", "1");
             }
-            KernelDescriptor helper = reducer_reader;
-            helper.config =
-                DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1};
-            helper.defines.emplace_back("FE_TOPK_HELPER", "1");
-            for (KernelDescriptor* k : {&reducer_reader, &helper}) {
-                k->defines.emplace_back("FE_TOPK_SEM_GO", std::to_string(sem_topk_go_id));
-                k->defines.emplace_back("FE_TOPK_SEM_ADDR", std::to_string(sem_topk_addr_id));
-                k->defines.emplace_back("FE_TOPK_SEM_DONE", std::to_string(sem_topk_done_id));
-                k->defines.emplace_back("FE_TOPK_SEM_SLOT", std::to_string(sem_topk_slot_id));
+            // Several rows: the reducer's RISCV_1 (FE_TOPK_HELPER) takes the second half of the rows' top-k, handed
+            // over through four semaphores of the reducer core. 11-13 are the control core's elsewhere; 14 is the route
+            // merge's expert-go, unused on the reducer. The slot semaphore is the address the reader will copy, so the
+            // helper writes that slot instead of recomputing it from the header.
+            // TT_FE_TOPK_SPLIT (default on, =0 for off; one-row fp32 router): the helper takes experts 16-31 of the
+            // row's top-k instead.
+            const char* split_env = std::getenv("TT_FE_TOPK_SPLIT");
+            const bool topk_split1 = batch == 1u && sharded_precise && !(split_env != nullptr && split_env[0] == '0');
+            if (batch > 1u || topk_split1) {
+                constexpr uint32_t sem_topk_go_id = 11;
+                constexpr uint32_t sem_topk_addr_id = 12;
+                constexpr uint32_t sem_topk_done_id = 13;
+                constexpr uint32_t sem_topk_slot_id = 14;
+                for (uint32_t id : {sem_topk_go_id, sem_topk_addr_id, sem_topk_done_id, sem_topk_slot_id}) {
+                    desc.semaphores.push_back(SemaphoreDescriptor{
+                        .id = id,
+                        .core_type = CoreType::WORKER,
+                        .core_ranges = CoreRangeSet(CoreRange(rcore, rcore)),
+                        .initial_value = 0,
+                    });
+                }
+                KernelDescriptor helper = reducer_reader;
+                helper.config =
+                    DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1};
+                helper.defines.emplace_back("FE_TOPK_HELPER", "1");
+                for (KernelDescriptor* k : {&reducer_reader, &helper}) {
+                    k->defines.emplace_back("FE_TOPK_SEM_GO", std::to_string(sem_topk_go_id));
+                    k->defines.emplace_back("FE_TOPK_SEM_ADDR", std::to_string(sem_topk_addr_id));
+                    k->defines.emplace_back("FE_TOPK_SEM_DONE", std::to_string(sem_topk_done_id));
+                    k->defines.emplace_back("FE_TOPK_SEM_SLOT", std::to_string(sem_topk_slot_id));
+                    if (topk_split1) {
+                        k->defines.emplace_back("FE_TOPK_SPLIT1", "1");
+                    }
+                }
+                desc.kernels.push_back(std::move(helper));
             }
-            desc.kernels.push_back(std::move(helper));
+            desc.kernels.push_back(std::move(reducer_reader));
+            desc.kernels.push_back(std::move(reducer_compute));
         }
-        desc.kernels.push_back(std::move(reducer_reader));
-        desc.kernels.push_back(std::move(reducer_compute));
         // The route merge takes every chip's candidates from the slots.
         for (auto& kernel : desc.kernels) {
             if (kernel.kernel_source.ends_with("/dataflow/compute_expert_ids.cpp") &&
                 kernel.core_ranges.contains(CoreRangeSet(CoreRange(route_merge, route_merge)))) {
                 kernel.defines.emplace_back("FE_ROUTER_SHARDED", "1");
+                if (const char* v = std::getenv("TT_FE_IDS_LINKED"); !(v != nullptr && v[0] == '0')) {
+                    kernel.defines.emplace_back("FE_IDS_LINKED", "1");
+                }
+                if (const char* v = std::getenv("TT_FE_MERGE_FAST1"); !(v != nullptr && v[0] == '0')) {
+                    kernel.defines.emplace_back("FE_MERGE_FAST1", "1");
+                }
                 kernel.defines.emplace_back("FE_CAND_ADDR", std::to_string(cand_slots_addr()) + "u");
                 kernel.defines.emplace_back("FE_NUM_REQUESTERS", std::to_string(cand_sets) + "u");
                 kernel.defines.emplace_back("FE_MERGE_RING_ADDR", std::to_string(merge_ring_addr()) + "u");
@@ -2719,6 +3151,15 @@ ProgramDescriptor build_program_descriptor(
                     .initial_value = 0,
                 });
             }
+            if (parts_route) {
+                // The partial cores' cb_rin address, from part 0 at launch.
+                desc.semaphores.push_back(SemaphoreDescriptor{
+                    .id = kPartsRouteMailboxSem,
+                    .core_type = CoreType::WORKER,
+                    .core_ranges = ctrl_set,
+                    .initial_value = 0,
+                });
+            }
         }
         // The output cores push exactly their ring_size slots, which the compute pops in one go. The
         // senders take the scratch base -- their staging -- from their own cb_ar_scratch, so they
@@ -2774,6 +3215,9 @@ ProgramDescriptor build_program_descriptor(
         KernelDescriptor ar_sender;
         ar_sender.source_type = KernelDescriptor::SourceType::FILE_PATH;
         ar_sender.core_ranges = ar_sender_set;
+        if (const char* div = std::getenv("TT_FUSED_EXPERTS_DEBUG_RED_DIV")) {
+            ar_sender.defines.emplace_back("FE_RED_DEBUG_DIV", std::string(div) + "u");
+        }
         // On a sender, past its staging's two halves: the source ring the control core writes each iteration's
         // requester into.
         const uint32_t part_bytes = ar_cores_per_link * core_bytes;
@@ -2839,7 +3283,8 @@ ProgramDescriptor build_program_descriptor(
             const uint32_t count =
                 std::min<uint32_t>(ar_cores_per_link, static_cast<uint32_t>(ar_out_cores.size()) - first);
             // Several experts per group: each output core's H-slices arrive one by one, from their folders.
-            std::vector<uint32_t> sender_args = {group_experts > 1u ? count * shards_per_core : count};
+            std::vector<uint32_t> sender_args = {
+                banked ? kBankedBanks / all_reduce->num_links : (group_experts > 1u ? count * shards_per_core : count)};
             std::vector<tt::tt_fabric::FabricNodeId> dst_nodes;
             if (persistent != nullptr) {
                 const auto& params = *operation_attributes.persistent;
@@ -2866,12 +3311,24 @@ ProgramDescriptor build_program_descriptor(
                 // Link 0 also carries the sharded router's candidate exchange, along the whole-mesh branches, each
                 // on the connection in its first hop's direction (shared with the partials' when they go there).
                 const bool exchange = sharded_router && link == 0u;
-                sender_args.push_back(exchange ? static_cast<uint32_t>(all_reduce->branches.size()) : 0u);
+                // The spine branches (N / S legs, the farther chips) first.
+                auto exchange_branches = col_router ? all_reduce->col_branches : all_reduce->branches;
+                if (std::getenv("TT_FE_EXCHANGE_LINE_FIRST") == nullptr) {
+                    std::stable_sort(
+                        exchange_branches.begin(), exchange_branches.end(), [](const auto& a, const auto& b) {
+                            const auto ns = [](const auto& br) {
+                                return br.hops[tt::tt_fabric::eth_chan_directions::NORTH] +
+                                       br.hops[tt::tt_fabric::eth_chan_directions::SOUTH];
+                            };
+                            return ns(a) > ns(b);
+                        });
+                }
+                sender_args.push_back(exchange ? static_cast<uint32_t>(exchange_branches.size()) : 0u);
                 if (exchange) {
                     TT_FATAL(
-                        all_reduce->branches.size() <= kMaxExchangeRoutes,
+                        exchange_branches.size() <= kMaxExchangeRoutes,
                         "fused_experts: the candidate exchange takes {} branches, more than the sender's {}",
-                        all_reduce->branches.size(),
+                        exchange_branches.size(),
                         kMaxExchangeRoutes);
                     const auto merge_noc = device->worker_core_from_logical_core(route_merge);
                     const auto reducer_noc = device->worker_core_from_logical_core(router_reducer);
@@ -2884,7 +3341,16 @@ ProgramDescriptor build_program_descriptor(
                          static_cast<uint32_t>(reducer_noc.y),
                          persistent->cand_ready_sem_addr,
                          persistent->forwarded_sem_addr});
-                    for (const auto& branch : all_reduce->branches) {
+                    if (col_router) {
+                        // The column router: this chip's first virtual chip and its reducers (x << 16 | y), whose
+                        // slots it forwards (FE_COL_ROUTER).
+                        sender_args.push_back(kColRouterCols * (all_reduce->device_index / kColRouterCols));
+                        for (const auto& rc : router_reducers) {
+                            const auto n = device->worker_core_from_logical_core(rc);
+                            sender_args.push_back(static_cast<uint32_t>((n.x << 16) | n.y));
+                        }
+                    }
+                    for (const auto& branch : exchange_branches) {
                         const auto first_hop = device->get_fabric_node_id(branch.first_hop);
                         auto it = std::find(dst_nodes.begin(), dst_nodes.end(), first_hop);
                         if (it == dst_nodes.end()) {
@@ -3004,8 +3470,12 @@ ProgramDescriptor build_program_descriptor(
             }
             const auto ctrl_noc = device->worker_core_from_logical_core(ctrl_core);
             for (auto& kernel : desc.kernels) {
+                // TT_FE_PARTS_ROUTE: the partial cores keep their own header (and go words) past the grid's.
+                const bool part_kernel = parts_route && kernel.kernel_source.ends_with("/router_partial.cpp");
                 kernel.defines.emplace_back("FE_PERSISTENT", "1");
-                kernel.defines.emplace_back("FE_HDR_ADDR", std::to_string(persistent->header->address()));
+                kernel.defines.emplace_back(
+                    "FE_HDR_ADDR",
+                    std::to_string(persistent->header->address() + (part_kernel ? kPartHeaderOffset : 0u)));
                 kernel.defines.emplace_back("FE_REWIND_CBS", std::to_string(rewind_cbs & 0xFFFFFFFFu) + "u");
                 kernel.defines.emplace_back("FE_REWIND_CBS_HI", std::to_string(rewind_cbs >> 32) + "u");
                 if (native_one_row) {
@@ -3014,9 +3484,9 @@ ProgramDescriptor build_program_descriptor(
                 kernel.defines.emplace_back("FE_SEM_WRITER_DONE", std::to_string(sem_writer_done_id));
                 // Each stage reports to its own count: the router row (router cores and route merge) runs a
                 // row ahead of the worker grid, the reduce senders a row behind it.
-                const uint32_t ready_id = router_cores.contains(kernel.core_ranges)    ? sem_route_ready_id
-                                          : ar_sender_set.contains(kernel.core_ranges) ? sem_reduce_ready_id
-                                                                                       : sem_ready_id;
+                const uint32_t ready_id = part_kernel || router_cores.contains(kernel.core_ranges) ? sem_route_ready_id
+                                          : ar_sender_set.contains(kernel.core_ranges)             ? sem_reduce_ready_id
+                                                                                                   : sem_ready_id;
                 kernel.defines.emplace_back("FE_SEM_READY", std::to_string(ready_id));
                 kernel.defines.emplace_back("FE_SEM_OUT_COUNT", std::to_string(sem_out_count_id));
                 kernel.defines.emplace_back("FE_CTRL_X", std::to_string(ctrl_noc.x));
@@ -3055,7 +3525,7 @@ ProgramDescriptor build_program_descriptor(
                 row_bytes,
                 params.num_layers,
                 cb_ctrl,
-                GRID_X * GRID_Y,
+                GRID_X * GRID_Y - (parts_route ? router_parts : 0u),
                 0u,  // is_root: no chip reduces, so no chip has an output to wait for
                 sem_out_done_id,
                 sem_out_stop_id,
@@ -3073,7 +3543,7 @@ ProgramDescriptor build_program_descriptor(
                 route_rect[4] + 1u,
                 // The router stage's ready reports: the partial cores' and the reducer's (the route merge reports
                 // none: it runs on its own count, see fe_ctrl.cpp).
-                router_parts + 1u,
+                router_row_parts + row_reducers + (parts_route ? router_parts : 0u),
                 sem_route_ready_id,
                 static_cast<uint32_t>(route_merge_noc.x),
                 static_cast<uint32_t>(route_merge_noc.y),
@@ -3101,6 +3571,9 @@ ProgramDescriptor build_program_descriptor(
             if (native_one_row) {
                 add_native_one_row_defines(ctrl_desc);
             }
+            if (banked && router_row_parts == 0u) {
+                ctrl_desc.defines.emplace_back("FE_CTRL_NO_ROUTE_ROW", "1");
+            }
             std::vector<std::variant<uint32_t, Buffer*>> ctrl_rt_args = {layer_table_buffer, input_buffer};
             for (const auto& s : ar_senders) {
                 ctrl_rt_args.push_back(static_cast<uint32_t>(device->worker_core_from_logical_core(s).x));
@@ -3113,6 +3586,20 @@ ProgramDescriptor build_program_descriptor(
                 params.input_socket_config_addresses.begin(),
                 params.input_socket_config_addresses.end());
             ctrl_rt_args.push_back(sender_ring_addr);
+            if (parts_route) {
+                // The partial cores: the row's tiles and a part's, then each part's NoC x << 16 | y and first tile.
+                ctrl_desc.defines.emplace_back("FE_CTRL_PARTS_ROUTE", std::to_string(router_parts) + "u");
+                ctrl_desc.defines.emplace_back("FE_CTRL_PART_MAILBOX", std::to_string(kPartsRouteMailboxSem));
+                ctrl_desc.defines.emplace_back(
+                    "FE_CTRL_PART_HDR_ADDR", std::to_string(persistent->header->address() + kPartHeaderOffset));
+                ctrl_rt_args.push_back(k_tiles);
+                ctrl_rt_args.push_back(router_k_slice);
+                for (uint32_t p = 0; p < router_parts; ++p) {
+                    const auto n = device->worker_core_from_logical_core(router_part_list[p]);
+                    ctrl_rt_args.push_back(static_cast<uint32_t>((n.x << 16) | n.y));
+                    ctrl_rt_args.push_back((p % parts_per_reducer) * router_k_slice);
+                }
+            }
             ctrl_desc.emplace_runtime_args(ctrl_core, ctrl_rt_args);
             desc.kernels.push_back(std::move(ctrl_desc));
         }
@@ -3124,6 +3611,33 @@ ProgramDescriptor build_program_descriptor(
         kernel.defines.emplace_back("FE_CB_WTMP", std::to_string(static_cast<uint32_t>(cb_wtmp)));
         kernel.defines.emplace_back("FE_CB_ACC", std::to_string(static_cast<uint32_t>(cb_acc)));
         kernel.defines.emplace_back("FE_ROUTED_SPLIT", std::to_string(routed_split) + "u");
+        // Profiling aid: the routed gate_up readers push their pieces without reading them (wrong results).
+        if (const char* v = std::getenv("TT_FUSED_EXPERTS_DEBUG_NO_WEIGHT_READS"); v != nullptr && v[0] == '1') {
+            kernel.defines.emplace_back("FE_DEBUG_NO_WEIGHT_READS", "1");
+        }
+        // Slice mode (TT_FUSED_EXPERTS_SLICE=1, the persistent op's one-row TP16 shape): group g computes I-tile g of
+        // all the hits instead of whole experts, so its gate_up reads stay on the banks the host stores column shard g
+        // on (TT_FUSED_EXPERTS_SLICE_BANKS: 12 bank ids, 3 a column; see fetch_gate_up.h).
+        if (const char* v = std::getenv("TT_FUSED_EXPERTS_SLICE"); v != nullptr && v[0] == '1') {
+            const uint32_t col_shards = i_tiles / swiglu_tiles_per_core;
+            TT_FATAL(
+                persistent != nullptr && batch == 1u && group_experts * num_producers == num_routed &&
+                    num_producers == kParallelGroups && i_tiles == kParallelGroups && routed_split == 2u &&
+                    i_shards_per_core == 1u && col_shards == 4u && gate_up_k_shards == 6u,
+                "fused_experts: slice mode needs the persistent one-row TP16 shape (groups {}, producers {}, i_tiles "
+                "{}, group experts {}, routed {}, routed split {}, K shards {})",
+                kParallelGroups,
+                num_producers,
+                i_tiles,
+                group_experts,
+                num_routed,
+                routed_split,
+                gate_up_k_shards);
+            kernel.defines.emplace_back("FE_SLICE", "1");
+            if (const char* b = std::getenv("TT_FUSED_EXPERTS_SLICE_BANKS"); b != nullptr && b[0] != '\0') {
+                kernel.defines.emplace_back("FE_SLICE_BANKS", b);
+            }
+        }
         kernel.defines.emplace_back("FE_KSPLIT", std::to_string(kspl) + "u");
         kernel.defines.emplace_back("FE_CB_KPART", std::to_string(static_cast<uint32_t>(cb_kpart)));
         kernel.defines.emplace_back("FE_CB_MM", std::to_string(static_cast<uint32_t>(cb_mm)));
@@ -3133,6 +3647,52 @@ ProgramDescriptor build_program_descriptor(
         kernel.defines.emplace_back("FE_GROUP_EXPERTS", std::to_string(group_experts) + "u");
         kernel.defines.emplace_back("FE_SEM_WEIGHTS", std::to_string(sem_weights_id));
         kernel.defines.emplace_back("FE_PARTNER_BASE", std::to_string(partner_base) + "u");
+    }
+    // The sharded router's candidate slots with room past their candidates: the slot's last word is its completion
+    // flag (FE_CAND_FLAG, its word index), which the slot's write bumps once landed (the reducer's NoC increment
+    // here, the exchange's fused fabric increment elsewhere), so the merge takes each slot as it lands.
+    if (sharded_router && router_cand_slot_bytes / 4u > batch * top_k * 3u &&
+        std::getenv("TT_FUSED_EXPERTS_CAND_COUNTED") == nullptr) {
+        const std::string flag_word = std::to_string(router_cand_slot_bytes / 4u - 1u) + "u";
+        for (auto& kernel : desc.kernels) {
+            if (kernel.kernel_source.ends_with("/dataflow/router_reduce.cpp") ||
+                kernel.kernel_source.ends_with("/dataflow/fe_reduce_sender.cpp") ||
+                kernel.kernel_source.ends_with("/dataflow/compute_expert_ids.cpp")) {
+                kernel.defines.emplace_back("FE_CAND_FLAG", flag_word);
+            }
+        }
+        // TT_FUSED_EXPERTS_ROUTER_SLOTS=n: only the first n slots hold experts that can be picked (the rest score
+        // padding columns, zero gate and a -1e9 bias), so the merge takes just those and waits for no other chip.
+        if (const char* active = std::getenv("TT_FUSED_EXPERTS_ROUTER_SLOTS"); active != nullptr) {
+            const uint32_t n = static_cast<uint32_t>(std::atoi(active));
+            TT_FATAL(
+                n >= 1u && n <= num_router_cores,
+                "fused_experts: TT_FUSED_EXPERTS_ROUTER_SLOTS {} out of 1..{}",
+                n,
+                num_router_cores);
+            for (auto& kernel : desc.kernels) {
+                if (kernel.kernel_source.ends_with("/dataflow/compute_expert_ids.cpp")) {
+                    kernel.defines.emplace_back("FE_CAND_ACTIVE", std::to_string(n) + "u");
+                    if (std::getenv("TT_FE_CAND_LOG") != nullptr) {  // TEMP profiling
+                        kernel.defines.emplace_back("FE_CAND_LOG", "1");
+                    }
+                }
+                // A chip whose slots are all padding forwards none of them: no merge reads them.
+                const uint32_t first_vc = col_router ? kColRouterCols * (all_reduce->device_index / kColRouterCols)
+                                                     : all_reduce->device_index;
+                if (kernel.kernel_source.ends_with("/dataflow/fe_reduce_sender.cpp") && first_vc >= n &&
+                    std::getenv("TT_FE_IDLE_EXCHANGE") == nullptr) {
+                    kernel.defines.emplace_back("FE_EXCHANGE_IDLE", "1");
+                }
+            }
+        }
+    }
+    if (col_router) {
+        for (auto& kernel : desc.kernels) {
+            if (kernel.kernel_source.ends_with("/dataflow/fe_reduce_sender.cpp")) {
+                kernel.defines.emplace_back("FE_COL_ROUTER", std::to_string(kColRouterCols) + "u");
+            }
+        }
     }
     return desc;
 }
@@ -3216,7 +3776,8 @@ tt::tt_metal::WorkloadDescriptor FusedExpertsDeviceOperation::MultiCoreAllReduce
     std::shared_ptr<Tensor> header;
     std::shared_ptr<Tensor> out_staging;
     if (persistent.has_value()) {
-        constexpr uint32_t kHeaderWords = 32;
+        // 64: the grid's header and go words, then (TT_FE_PARTS_ROUTE) the partial cores' at kPartHeaderOffset.
+        constexpr uint32_t kHeaderWords = 64;
         const auto& in_grid = input.memory_config().shard_spec().value().grid;
         const uint32_t num_header_cores = in_grid.num_cores();
         header = std::make_shared<Tensor>(Tensor::from_vector(
@@ -3299,7 +3860,15 @@ tt::tt_metal::WorkloadDescriptor FusedExpertsDeviceOperation::MultiCoreAllReduce
                 branches.push_back(branch);
             }
         }
+        std::vector<AllReduceBranch> col_branches;
         if (whole_mesh) {
+            for (const auto& leg : legs(0)) {
+                if (leg.hops > 0) {
+                    AllReduceBranch col{*leg.neighbour, {}};
+                    col.hops[leg.dir] = leg.hops;
+                    col_branches.push_back(col);
+                }
+            }
             for (const auto& leg : legs(0)) {
                 if (leg.hops > 0) {
                     AllReduceBranch branch{*leg.neighbour, {}};
@@ -3321,6 +3890,7 @@ tt::tt_metal::WorkloadDescriptor FusedExpertsDeviceOperation::MultiCoreAllReduce
             .out_ready_sem_addr = static_cast<uint32_t>(workload.semaphores[0].address()),
             .coord = coord,
             .branches = std::move(branches),
+            .col_branches = std::move(col_branches),
         };
         if (persistent.has_value()) {
             epilogue.persistent = PersistentEpilogue{

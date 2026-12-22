@@ -37,11 +37,9 @@
 //   6: native (a one-row request to a block op sends its plain row)   7+: TensorAccessorArgs(input)
 //
 // Runtime args:
-//   0: layer   1: input address   2: send_start (0 on the main core)   3: send_bytes   4: the partner's NoC x
-//   (kNoPartner: none; main core only)   5: its NoC y   6: num_routes   7+: the request's routes (d2d_send.h),
+//   0: layer   1: input address   2: send_start (0 on the main core)   3: send_bytes   4: num_partners (main core;
+//   0 on a partner)   then each partner's NoC x and y   then num_routes and the request's routes (d2d_send.h),
 //   then the fabric connection they leave by
-
-constexpr uint32_t kNoPartner = 0xFFFFFFFFu;
 
 void kernel_main() {
     constexpr uint32_t request_config_addr = get_compile_time_arg_val(0);
@@ -67,12 +65,32 @@ void kernel_main() {
     const auto input = TensorAccessor(input_args, get_arg_val<uint32_t>(arg_idx++));
     const uint32_t send_start = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t send_bytes = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t partner_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t partner_y = get_arg_val<uint32_t>(arg_idx++);
+    // The main core's partners (each sends its own part of the page over its own link): their count, then NoC x, y.
+    constexpr uint32_t kMaxPartners = 3;
+    const uint32_t num_partners = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t partner_x[kMaxPartners];
+    uint32_t partner_y[kMaxPartners];
+    for (uint32_t i = 0; i < num_partners; ++i) {
+        partner_x[i] = get_arg_val<uint32_t>(arg_idx++);
+        partner_y[i] = get_arg_val<uint32_t>(arg_idx++);
+    }
     const uint32_t num_routes = get_arg_val<uint32_t>(arg_idx++);
     D2DRoute routes[kMaxRoutes];
     for (uint32_t r = 0; r < num_routes; ++r) {
         routes[r] = read_d2d_route(arg_idx);
+    }
+    const uint32_t page_l1 = get_write_ptr(cb_page);
+    // The row's read goes out first, overlapping the fabric connection's open.
+    if (send_start > 0u) {
+        noc_async_read(input.get_noc_addr(0) + (send_start - kHdrBytes), page_l1 + send_start, send_bytes);
+    } else if constexpr (block_rows > 1u && !native) {
+        const uint64_t src = input.get_noc_addr(0);
+        for (uint32_t c = 0; c < row_bytes / kFaceRowBytes; ++c) {
+            noc_async_read(
+                src + c * kFaceRowBytes, page_l1 + kHdrBytes + c * block_rows * kFaceRowBytes, kFaceRowBytes);
+        }
+    } else {
+        noc_async_read(input.get_noc_addr(0), page_l1 + kHdrBytes, send_bytes - kHdrBytes);
     }
     tt::tt_fabric::RoutingPlaneConnectionManager request_connection;
     open_connections(request_connection, 1, arg_idx);
@@ -80,11 +98,9 @@ void kernel_main() {
     D2DHeaderRing<kSendHeaders> headers;
     headers.init();
     auto* sender = &request_connection.get(0).sender;
-    const uint32_t page_l1 = get_write_ptr(cb_page);
 
     if (send_start > 0u) {
-        // The partner: its part of the row, once the main core has the page's place.
-        noc_async_read(input.get_noc_addr(0) + (send_start - kHdrBytes), page_l1 + send_start, send_bytes);
+        // The partner: its part of the row (read above), once the main core has the page's place.
         auto* place = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
         auto* sent_addr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
         auto* rx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
@@ -120,15 +136,6 @@ void kernel_main() {
     if constexpr (block_rows > 1u) {
         header[kHdrRowsWord] = 1u;
     }
-    if constexpr (block_rows > 1u && !native) {
-        const uint64_t src = input.get_noc_addr(0);
-        for (uint32_t c = 0; c < row_bytes / kFaceRowBytes; ++c) {
-            noc_async_read(
-                src + c * kFaceRowBytes, page_l1 + kHdrBytes + c * block_rows * kFaceRowBytes, kFaceRowBytes);
-        }
-    } else {
-        noc_async_read(input.get_noc_addr(0), page_l1 + kHdrBytes, send_bytes - kHdrBytes);
-    }
     noc_async_read_barrier();
 
     SocketSenderInterface request = create_sender_socket_interface(request_config_addr);
@@ -140,11 +147,11 @@ void kernel_main() {
         const uint32_t rx_x = receiver.d2d.downstream_noc_x;
         const uint32_t rx_y = receiver.d2d.downstream_noc_y;
         const uint32_t dst = request.downstream_fifo_addr + request.write_ptr;
-        if (partner_x != kNoPartner) {
-            noc_inline_dw_write(get_noc_addr(partner_x, partner_y, get_semaphore(0)), dst);
+        for (uint32_t i = 0; i < num_partners; ++i) {
+            noc_inline_dw_write(get_noc_addr(partner_x[i], partner_y[i], get_semaphore(0)), dst);
             noc_inline_dw_write(
-                get_noc_addr(partner_x, partner_y, get_semaphore(1)), request.downstream_bytes_sent_addr);
-            noc_inline_dw_write(get_noc_addr(partner_x, partner_y, get_semaphore(2)), (rx_x << 16) | rx_y);
+                get_noc_addr(partner_x[i], partner_y[i], get_semaphore(1)), request.downstream_bytes_sent_addr);
+            noc_inline_dw_write(get_noc_addr(partner_x[i], partner_y[i], get_semaphore(2)), (rx_x << 16) | rx_y);
         }
         const uint32_t sent_before = request.bytes_sent;
         socket_push_pages(request, 1);

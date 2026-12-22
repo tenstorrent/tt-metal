@@ -4,6 +4,8 @@
 
 #include "persistent_moe_request_device_operation.hpp"
 
+#include <algorithm>
+#include <cstdlib>
 #include <variant>
 
 #include <tt-metalium/experimental/fabric/fabric.hpp>
@@ -22,7 +24,6 @@ using tt::tt_metal::distributed::SocketEndpoint;
 
 constexpr uint32_t kRequestHeaderBytes = 64;
 constexpr uint32_t kRequestStopLayer = 0xFFFFFFFFu;
-constexpr uint32_t kRequestNoPartner = 0xFFFFFFFFu;  // moe_request.cpp's kNoPartner
 constexpr uint32_t kMinPartnerPackets = 4;
 
 // This chip's side of the request socket: the core that sends the request, and the request's receivers.
@@ -95,11 +96,12 @@ RequestPage request_page(const PersistentMoeRequestParams& attributes, const Ten
 // kMinPartnerPackets packets or more and the route's first hop has a second link. It sends the page's back part.
 // A link carries about a packet per 0.84 us; the partner starts about 0.7 us behind the main core (it waits for
 // the page's place), so a several-row block's 41 KB page gains ~3.5 us, while a one-row 10 KB page (3 packets) loses.
+// Several partners (TT_FE_REQ_PARTNERS, up to the first hop's links less one and the page's packets less one): the
+// page's packets dealt out in runs, one run a sender, each on its own link.
 struct RequestPartner {
-    tt::tt_metal::CoreCoord core;
-    uint32_t link0;
-    uint32_t link1;
-    uint32_t split;  // the page bytes the main core sends; the partner sends the rest
+    std::vector<tt::tt_metal::CoreCoord> cores;  // the partners
+    std::vector<uint32_t> links;                 // main core's, then each partner's
+    std::vector<uint32_t> starts;                // each sender's first page byte (main core 0), then the page end
 };
 
 std::optional<RequestPartner> request_partner(
@@ -112,13 +114,32 @@ std::optional<RequestPartner> request_partner(
     const uint32_t packets = (page_bytes + max_payload - 1) / max_payload;
     const auto links = tt::tt_fabric::get_forwarding_link_indices(mesh, src, next);
     const auto grid = mesh.compute_with_storage_grid_size();
-    if (packets < kMinPartnerPackets || links.size() < 2 || grid.x < 2) {
+    const char* min_env = std::getenv("TT_FE_REQ_MIN_PARTNER_PACKETS");  // TEMP experiment
+    const uint32_t min_packets = min_env != nullptr ? static_cast<uint32_t>(std::atoi(min_env)) : kMinPartnerPackets;
+    if (packets < min_packets || links.size() < 2 || grid.x < 2) {
         return std::nullopt;
     }
-    const tt::tt_metal::CoreCoord partner =
-        core.x + 1 < grid.x ? tt::tt_metal::CoreCoord(core.x + 1, core.y) : tt::tt_metal::CoreCoord(core.x - 1, core.y);
-    return RequestPartner{
-        .core = partner, .link0 = links[0], .link1 = links[1], .split = ((packets + 1) / 2) * max_payload};
+    const char* n_env = std::getenv("TT_FE_REQ_PARTNERS");
+    uint32_t num = n_env != nullptr ? static_cast<uint32_t>(std::atoi(n_env)) : 1u;
+    num = std::min<uint32_t>({num, static_cast<uint32_t>(links.size()) - 1u, packets - 1u, 3u});
+    if (num == 0u) {
+        return std::nullopt;
+    }
+    RequestPartner partner;
+    for (uint32_t i = 1; i <= num; ++i) {
+        partner.cores.push_back(
+            core.x + i < grid.x ? tt::tt_metal::CoreCoord(core.x + i, core.y)
+                                : tt::tt_metal::CoreCoord(core.x - (i - (grid.x - 1u - core.x)), core.y));
+    }
+    for (uint32_t i = 0; i <= num; ++i) {
+        partner.links.push_back(links[i]);
+        // Sender i's packets: the first (packets % senders) take one more.
+        const uint32_t senders = num + 1u;
+        const uint32_t before = (i * (packets / senders)) + std::min(i, packets % senders);
+        partner.starts.push_back(before * max_payload);
+    }
+    partner.starts.push_back(page_bytes);
+    return partner;
 }
 
 // The partials buffer's layout (see PersistentMoeRequestParams): its sum cores, one per part of the row, the
@@ -381,7 +402,9 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
                                  : std::nullopt;
         CoreRangeSet senders(CoreRange(core, core));
         if (partner.has_value()) {
-            senders = senders.merge(CoreRangeSet(CoreRange(partner->core, partner->core)));
+            for (const auto& pc : partner->cores) {
+                senders = senders.merge(CoreRangeSet(CoreRange(pc, pc)));
+            }
             // The partner's page place, the receivers' bytes_sent address and their core, from the main core.
             for (uint32_t id = 0; id < 3; ++id) {
                 desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = senders, .initial_value = 0});
@@ -430,12 +453,14 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
             std::vector<uint32_t> args = {
                 attributes.layer, static_cast<uint32_t>(input.buffer()->address()), start, bytes};
             if (main && partner.has_value()) {
-                const auto noc = mesh->worker_core_from_logical_core(partner->core);
-                args.push_back(noc.x);
-                args.push_back(noc.y);
+                args.push_back(static_cast<uint32_t>(partner->cores.size()));
+                for (const auto& pc : partner->cores) {
+                    const auto noc = mesh->worker_core_from_logical_core(pc);
+                    args.push_back(noc.x);
+                    args.push_back(noc.y);
+                }
             } else {
-                args.push_back(kRequestNoPartner);
-                args.push_back(kRequestNoPartner);
+                args.push_back(0u);
             }
             args.push_back(static_cast<uint32_t>(routes.size()));
             for (const auto& route : routes) {
@@ -455,8 +480,14 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
                 at, KernelDescriptor::CoreRuntimeArgs(args.begin(), args.end()));
         };
         if (partner.has_value()) {
-            sender_args(core, 0, partner->split, partner->link0, true);
-            sender_args(partner->core, partner->split, page.payload_bytes - partner->split, partner->link1, false);
+            for (uint32_t i = 0; i < partner->links.size(); ++i) {
+                sender_args(
+                    i == 0u ? core : partner->cores[i - 1u],
+                    partner->starts[i],
+                    partner->starts[i + 1u] - partner->starts[i],
+                    partner->links[i],
+                    i == 0u);
+            }
         } else {
             sender_args(core, 0, page.payload_bytes, 0u, true);
         }
@@ -679,7 +710,7 @@ void PersistentMoeRequestDeviceOperation::MultiCore::override_runtime_arguments(
                                  : std::nullopt;
         std::vector<tt::tt_metal::CoreCoord> senders = {endpoints->core};
         if (partner.has_value()) {
-            senders.push_back(partner->core);
+            senders.insert(senders.end(), partner->cores.begin(), partner->cores.end());
         }
         for (const auto& c : senders) {
             auto& args = tt::tt_metal::GetRuntimeArgs(program, 0, c);

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3's persistent TP12 MoE server (tt/decode/persistent_moe.py) on one Wormhole Galaxy, against torch.
+"""GLM-5.3's persistent TP16 MoE server (tt/decode/persistent_moe.py) on one Wormhole Galaxy, against torch.
 
 Synthetic GLM-shaped layers (D 6144, 256 experts, top-8, I 2048, sigmoid router + correction bias, routed scaling 2.5,
 a bf8 shared expert) on the 3x4 MoE submesh at row 5, one 1x4 requester at row 4. To keep the build small only
@@ -10,6 +10,7 @@ all 256, and the reference does the same aliasing). Each step's block of rows go
 torch on the same routing.
 
     GLM53_PMOE_ROWS=1,2,4  GLM53_PMOE_STEPS=6  GLM53_PMOE_TIMING=100 (back-to-back host-loop latency per request)
+    GLM53_PMOE_TRACE=50 (latency per request from a captured trace of 50 requests: no host dispatch)
 """
 
 import os
@@ -31,6 +32,7 @@ DISTINCT = int(os.environ.get("GLM53_PMOE_DISTINCT", "16"))
 NUM_LAYERS = 2
 STEPS = int(os.environ.get("GLM53_PMOE_STEPS", "6"))
 TIMING = int(os.environ.get("GLM53_PMOE_TIMING", "0"))
+TRACE = int(os.environ.get("GLM53_PMOE_TRACE", "0"))  # requests per captured trace; 0 = no traced timing
 PCC = 0.98
 
 
@@ -89,12 +91,15 @@ class _Layer:
 
 
 @pytest.mark.timeout(7200)
-@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_2D}], indirect=True)
+@pytest.mark.parametrize(
+    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_2D, "trace_region_size": 8 << 20}], indirect=True
+)
 @pytest.mark.parametrize("mesh_device", [pm.GALAXY_MESH], indirect=True, ids=["8x4"])
 @pytest.mark.parametrize("rows", [int(r) for r in os.environ.get("GLM53_PMOE_ROWS", "1").split(",")])
 @torch.no_grad()
-def test_moe_persistent_tp12(mesh_device, rows):
+def test_moe_persistent_tp16(mesh_device, rows):
     moe_mesh, request_meshes = pm.create_meshes(mesh_device)
+    logger.info(f"DEVICE IDS moe {moe_mesh.get_device_ids()} req {request_meshes[0].get_device_ids()}")
     start = time.perf_counter()
     host_layers = [_Layer(100 + i) for i in range(NUM_LAYERS)]
     layers = {}
@@ -117,7 +122,8 @@ def test_moe_persistent_tp12(mesh_device, rows):
         top_k=TOP_K,
         routed_scaling_factor=SCALING,
         rows=rows,
-        single_senders=[True],
+        single_senders=[os.environ.get("GLM53_PMOE_SINGLE", "1") == "1"],
+        num_links=int(os.environ.get("GLM53_PMOE_LINKS", "2")),
     )
     torch.manual_seed(7)
     report, failed = [], False
@@ -131,6 +137,29 @@ def test_moe_persistent_tp12(mesh_device, rows):
             ttnn.deallocate(out)
             want, ids = host_layers[layer].reference(x)
             pccs = [_pcc(want[r], got[r]) for r in range(rows)]
+            if (dump := os.environ.get("GLM53_PMOE_DUMP")) is not None:
+                hl = host_layers[layer]
+                xr = x[0].double()
+                scores = torch.sigmoid(xr @ hl.gate_q.double())
+                w = scores[ids[0]]
+                w = SCALING * w / (w.sum() + 1e-20)
+                mlps = [(gt, up, dn) for gt, up, dn in [hl.shared] + [hl.expert(e) for e in ids[0].tolist()]]
+                acts = [torch.nn.functional.silu(xr @ gt.double()) * (xr @ up.double()) for gt, up, _ in mlps]
+                comps = [a @ dn.double() for a, (_, _, dn) in zip(acts, mlps)]
+                torch.save(
+                    dict(
+                        x=x,
+                        got=got,
+                        want=want,
+                        w=w,
+                        acts=torch.stack(acts),
+                        comps=torch.stack(comps),
+                        layer=layer,
+                        dsum=torch.stack([dn.double().sum(0) for _, _, dn in mlps]),
+                        lin=torch.stack([(xr @ gt.double()) @ dn.double() for gt, _, dn in mlps]),
+                    ),
+                    f"{dump}_{s}.pt",
+                )
             failed |= not all(p >= PCC for p in pccs)
             report.append(
                 f"step {s} layer {layer}: PCC {[f'{p:.5f}' for p in pccs]} ids row0 {ids[0].tolist()} | got max "
@@ -150,6 +179,24 @@ def test_moe_persistent_tp12(mesh_device, rows):
             ttnn.synchronize_device(request_meshes[0])
             us = (time.perf_counter() - t0) / TIMING * 1e6
             report.append(f"{rows} row(s): {us:.1f} us per request (host loop, back to back)")
+            logger.info(report[-1])
+        if TRACE:
+            # TRACE requests captured into one trace on the requester, replayed: device time without host dispatch
+            mesh = request_meshes[0]
+            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+            outs = [server.request(0, i % NUM_LAYERS) for i in range(TRACE)]
+            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+            reps = 5
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            us = (time.perf_counter() - t0) / (reps * TRACE) * 1e6
+            ttnn.release_trace(mesh, tid)
+            for o in outs:
+                ttnn.deallocate(o)
+            report.append(f"{rows} row(s): {us:.1f} us per request (traced, {TRACE} per trace)")
             logger.info(report[-1])
     finally:
         server.stop()
