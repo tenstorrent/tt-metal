@@ -66,6 +66,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--decode-layout", default=None, help="Path to decode_weight_layout.json exported by tt-blaze serve.py")
     parser.add_argument("--train-prefill-pb", default=None, help="Output path for trainer_prefill_weights.pb")
     parser.add_argument("--train-decode-pb", default=None, help="Output path for trainer_decode_weights.pb")
+    parser.add_argument("--trainer-device-map", default=None, help="Output path for trainer_device_map.txt (mesh chip asic lines)")
     parser.add_argument("--prefill-kvm-id", default=None, help="Target KVM formation/manager ID for Prefill pool")
     parser.add_argument("--decode-kvm-id", default=None, help="Target KVM formation/manager ID for Decode pool")
     parser.add_argument("--prefill-host-name", default=None, help="KVM host_name in trainer_prefill_weights.pb")
@@ -130,6 +131,26 @@ def _apply_cli_overrides(raw: Dict[str, Any], args: argparse.Namespace) -> None:
         dg["ready_timeout_s"] = float(args.ready_timeout_s)
 
 
+def _export_trainer_device_map(device: Any, path: str) -> None:
+    """Write ``<mesh_id> <chip_id> <unique_asic_id>`` lines atomically for trainer kv_manager."""
+    import ttnn
+
+    rows, cols = int(device.shape[0]), int(device.shape[1])
+    lines: List[str] = []
+    for r in range(rows):
+        for c in range(cols):
+            fnid = device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+            mid, cid = int(fnid.mesh_id), int(fnid.chip_id)
+            uid = int(ttnn.cluster.get_chip_unique_id_from_fabric_node_id(device, mid, cid))
+            lines.append(f"{mid} {cid} {uid}\n")
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp_path.write_text("".join(lines), encoding="utf-8")
+    os.replace(tmp_path, out_path)
+    logging.info("Exported trainer device map (%d chips) -> %s", len(lines), out_path)
+
+
 def _build_dual_pool_sender_factory(
     *,
     prefill_manifest_path: str,
@@ -142,6 +163,7 @@ def _build_dual_pool_sender_factory(
     decode_kvm_url: str,
     decode_kvm_id: str,
     decode_host_name: str,
+    trainer_device_map_path: Optional[str],
     ready_timeout_s: float,
 ):
     """Return a ``weight_sender_factory(model, device)`` for ``GRPOTrainer``."""
@@ -161,6 +183,8 @@ def _build_dual_pool_sender_factory(
             decode_kvm_url,
             decode_kvm_id,
         )
+        if trainer_device_map_path:
+            _export_trainer_device_map(device, trainer_device_map_path)
         manifest = json.loads(Path(prefill_manifest_path).read_text(encoding="utf-8"))
 
         # ttml Llama already applies unpermute_proj_rows on Q/K during safetensors load,
@@ -174,6 +198,7 @@ def _build_dual_pool_sender_factory(
             pb_path=prefill_pb_path,
             kvm_url=prefill_kvm_url,
             host_name=prefill_host_name,
+            mesh_id_override=None,
             allow_sharded=True,
             allow_row_major=True,
             pack_fn=pack_prefill,
@@ -185,6 +210,7 @@ def _build_dual_pool_sender_factory(
             pb_path=decode_pb_path,
             kvm_url=decode_kvm_url,
             host_name=decode_host_name,
+            mesh_id_override=None,
             hf_rope=False,
             http_timeout_s=max(120.0, float(ready_timeout_s)),
         )
@@ -239,6 +265,7 @@ def main() -> None:
     decode_kvm_id = args.decode_kvm_id or os.environ.get("DECODE_KVM_TARGET_ID") or "decode-weights"
     prefill_host_name = args.prefill_host_name or os.environ.get("TRAINER_PREFILL_KVM_HOST") or dgen_cfg.kvm_host_name or "trainer-prefill"
     decode_host_name = args.decode_host_name or os.environ.get("TRAINER_DECODE_KVM_HOST") or "trainer-decode"
+    trainer_device_map = args.trainer_device_map or os.environ.get("TRAINER_DEVICE_MAP_PATH")
 
     missing = [
         name
@@ -302,6 +329,7 @@ def main() -> None:
         decode_kvm_url=str(decode_kvm_url),
         decode_kvm_id=str(decode_kvm_id),
         decode_host_name=str(decode_host_name),
+        trainer_device_map_path=str(trainer_device_map) if trainer_device_map else None,
         ready_timeout_s=float(dgen_cfg.ready_timeout_s),
     )
 
