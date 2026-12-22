@@ -393,7 +393,8 @@ in Dest. The only difference is that the partial product is a *matrix* product.
 |---|---|
 | `OPERAND_REGISTERS` | Which src register each stimulus lands in, in argument order. `(Reg.SRC_B, Reg.SRC_A)` on every architecture. |
 | `models_fidelity(cfg)` | The FPU's answer for this input format: its split has to be modelled, and the datums have to be floats. All three architectures model it, so `False` means an integer input, where the exact product is what the device gives too. |
-| `_product(srcA, srcB, layout, k_face)` | The one place operand order lives, so a subclass inverting it overrides neither `apply` nor `partial_product`. `k_face` picks the 16-wide slice of the inner dimension. Arranges the two registers into matrices and hands them to `blocks.fpu_sum_of_products`. |
+| `_product(srcA, srcB, layout)` | The one place operand order lives, so a subclass inverting it overrides neither the exact nor the per-phase path. Takes operand pairs stacked on a leading axis and returns every K face's product of each, `(pair, k_face, datum)`. Arranges the registers into matrices and hands them to `blocks.fpu_sum_of_products`. |
+| `k_face_product(regs, *, layout, k_tile, phases, phase_index, k_face)` | What one Dest write adds. The first write that reads a pair of src registers computes the products of every K tile, phase and K face in them in one batched multiply, and the later writes read theirs back from a memo. The writes stay one step each, as each rounds Dest. |
 | `operand_geometry`, `output_geometry` | Each operand's tile shape from `MatmulLayout`, see "Tiny tiles". |
 | `_default_src_format`, `_resolve_dest_format` | The hint's family for both src registers and a 16-bit Dest, see "2x register formats". Without a hint, the base class's. |
 
@@ -405,6 +406,7 @@ architecture overrides them:
 | `k_faces(tile_dims_A, k_face_dim=16)` | How many MVMULs cover one tile's inner dimension: A's columns over 16, since SrcA's face is 16x16. 2 for a 32-wide K, 1 for a 16x16 tile, 1 with a 2x register format (`k_face_dim=32`). One Dest write each. |
 | `face_order_permutation(dims)` | Index maps between a tile's face order and its logical matrix, for any tile shape. |
 | `k_face_indices(tile_dims_A, tile_dims_B, k_face, k_face_dim=16)` | The `k_face_dim`-wide window of A's columns and `k_face_dim`-tall window of B's rows one MVMUL reads. |
+| `k_face_windows(tile_dims_A, tile_dims_B, k_face_dim=16)` | `k_face_indices` of every K face, stacked, so one gather reads every window. |
 
 ### Accumulation: exact within one MVMUL, rounded at every Dest write
 

@@ -19,6 +19,7 @@ from helpers.tile_constants import (
 )
 
 from ...data_transfer_blocks import Geometry
+from ...data_transfer_blocks.units.fidelity import PhaseMemo
 from ..chain import Chain, Dest, Out, Reg, Registers
 from ..golden import Golden, OpConfig
 
@@ -112,6 +113,18 @@ def k_face_indices(
     return a_logical[:, lo:hi], b_logical[lo:hi, :]
 
 
+@lru_cache(maxsize=None)
+def k_face_windows(
+    dims_A: TileDims, dims_B: TileDims, k_face_dim: int = K_FACE_DIM
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """:func:`k_face_indices` of every K face, stacked as ``(k_face, row, column)``."""
+    windows = [
+        k_face_indices(dims_A, dims_B, k_face, k_face_dim)
+        for k_face in range(k_faces(dims_A, k_face_dim))
+    ]
+    return torch.stack([a for a, _ in windows]), torch.stack([b for _, b in windows])
+
+
 if TYPE_CHECKING:
     # Annotation only, since arch imports this module.
     from ..arch import Arch
@@ -203,6 +216,9 @@ class MatmulGolden(Golden):
         self.transpose_srcA = transpose_srcA
         self.register_format_hint = register_format_hint
         self.k_face_dim = K_FACE_DIM if register_format_hint is None else K_FACE_DIM_2X
+        # The products of the tiles in the src registers, computed on the
+        # first Dest write that reads them.
+        self._products_memo = PhaseMemo()
 
     def _register_family(self) -> Optional[DataFormat]:
         """The src family the hint lands both inputs in, if there is a hint."""
@@ -316,10 +332,10 @@ class MatmulGolden(Golden):
     def build_chain(self, cfg: OpConfig) -> Chain:
         """Output tile ``(r, c)`` is ``sum_k A(r, k) @ B(k, c)``, folded in Dest.
 
-        K tile is the outer loop, as in the kernel, and every Dest write rounds.
-        Output tiles are independent, so each step runs on all of them at
-        once: K step ``k`` unpacks ``A(r, k)`` and ``B(k, c)`` of every output
-        tile together.
+        K tile is the outer loop of the Dest writes, as in the kernel, and
+        every Dest write rounds. Output tiles are independent and the src
+        registers feed nothing but these writes, so one unpack per operand
+        loads every K tile of every output tile, K tile major.
         """
         self._check_register_format(cfg)
         ct, kt = cfg.layout.ct_dim, cfg.tiles_per_output
@@ -329,26 +345,27 @@ class MatmulGolden(Golden):
         chain = Chain()
         for group in self.tile_groups(cfg):
             dests = [Dest(out) for out in group]
-            for k in range(kt):
-                tiles_of = [
-                    (r * kt + k, k * ct + c)
-                    for r, c in (divmod(out, ct) for out in group)
-                ]
-                chain.then(
-                    *(
-                        unpack[register](
-                            cfg,
-                            source=[
-                                self.source(operand, tile_of[operand])
-                                for tile_of in tiles_of
-                            ],
-                            into=register,
-                            index=operand,
-                            transpose=transpose[register],
-                        )
-                        for operand, register in enumerate(self.OPERAND_REGISTERS)
+            tiles_of = [
+                (r * kt + k, k * ct + c)
+                for k in range(kt)
+                for r, c in (divmod(out, ct) for out in group)
+            ]
+            chain.then(
+                *(
+                    unpack[register](
+                        cfg,
+                        source=[
+                            self.source(operand, tile_of[operand])
+                            for tile_of in tiles_of
+                        ],
+                        into=register,
+                        index=operand,
+                        transpose=transpose[register],
                     )
+                    for operand, register in enumerate(self.OPERAND_REGISTERS)
                 )
+            )
+            for k in range(kt):
                 self._k_tile_steps(chain, cfg, k, dests)
             chain.then(
                 self.dest_to_l1(cfg, into=[Out(out) for out in group], source=dests)
@@ -364,70 +381,120 @@ class MatmulGolden(Golden):
         prefix = f"t{k_tile}" if cfg.tiles_per_output > 1 else ""
         if self.models_fidelity(cfg):
             srcA_format, srcB_format = self.src_formats(cfg)
-            phases = self.blocks.fpu_phases(
-                self.math_fidelity, srcA_format, srcB_format
+            phases = tuple(
+                self.blocks.fpu_phases(self.math_fidelity, srcA_format, srcB_format)
             )
-            for phase in phases:
-                for k_face in range(k_faces(cfg.layout.tile_dims_A, self.k_face_dim)):
-                    chain.then(
-                        self.src_to_dest(
-                            cfg,
-                            partial(
-                                self.partial_product,
-                                phase=phase,
-                                k_face=k_face,
-                                layout=cfg.layout,
-                            ),
-                            reads=(Reg.SRC_A, Reg.SRC_B),
-                            into=dest,
-                            accumulate=(k_tile, phase, k_face) != (0, 0, 0),
-                            name=f"{self.op_name}[{prefix}p{phase}k{k_face}]",
-                        )
-                    )
+            labels = [f"p{phase}" for phase in phases]
         else:
-            # Still one step per K face. The missing mantissa split is a
+            # Still one write per K face. The missing mantissa split is a
             # separate gap from the Dest rounding between faces.
+            phases = None
+            labels = [""]
+        for phase_index, label in enumerate(labels):
             for k_face in range(k_faces(cfg.layout.tile_dims_A, self.k_face_dim)):
                 chain.then(
                     self.src_to_dest(
                         cfg,
-                        partial(self.apply, k_face=k_face, layout=cfg.layout),
+                        partial(
+                            self.k_face_product,
+                            layout=cfg.layout,
+                            k_tile=k_tile,
+                            phases=phases,
+                            phase_index=phase_index,
+                            k_face=k_face,
+                        ),
                         reads=(Reg.SRC_A, Reg.SRC_B),
                         into=dest,
-                        accumulate=(k_tile, k_face) != (0, 0),
-                        name=f"{self.op_name}[{prefix}k{k_face}]",
+                        accumulate=(k_tile, phase_index, k_face) != (0, 0, 0),
+                        name=f"{self.op_name}[{prefix}{label}k{k_face}]",
                     )
                 )
 
     # ------------------------------------------------------------------
 
+    def k_face_product(
+        self,
+        regs: Registers,
+        *,
+        layout: MatmulLayout,
+        k_tile: int,
+        phases: Optional[Tuple[int, ...]],
+        phase_index: int,
+        k_face: int,
+    ) -> torch.Tensor:
+        """What one Dest write adds: phase ``phases[phase_index]`` of K face
+        `k_face` of K tile `k_tile`.
+
+        Every write multiplies tiles of the same two src registers, so the
+        first one computes all of their products in one batched multiply and
+        the rest read theirs back. The writes stay one step each, because each
+        rounds Dest.
+        """
+        srcA, srcB = regs[Reg.SRC_A], regs[Reg.SRC_B]
+        slots = self._products_memo.slots(srcA, srcB)
+        key = (layout, phases)
+        products = slots.get(key)
+        if products is None:
+            products = slots[key] = self._products(srcA, srcB, layout, phases)
+        # The registers hold the K tiles one after another.
+        return products[phase_index, k_face].reshape(layout.kt_dim, -1)[k_tile]
+
+    def _products(
+        self,
+        srcA: torch.Tensor,
+        srcB: torch.Tensor,
+        layout: MatmulLayout,
+        phases: Optional[Tuple[int, ...]],
+    ) -> torch.Tensor:
+        """Every (phase, K face) product of two src registers,
+        ``(phase, k_face, datum)``.
+
+        `phases` of None multiplies the whole operands, the exact product
+        where the split is not modelled. Otherwise the FPU picks the windows
+        of each phase. It carries non-finite operands on the first phase and
+        zeroes them on the rest, so an infinity reaches each output position
+        exactly once.
+        """
+        if phases is None:
+            pairs = [(srcA, srcB)]
+        else:
+            pairs = [
+                self.blocks.fpu_operand_halves(srcA, srcB, phase) for phase in phases
+            ]
+        return self._product(
+            torch.stack([a for a, _ in pairs]),
+            torch.stack([b for _, b in pairs]),
+            layout,
+        )
+
     @staticmethod
     def _face_slice(
         values: torch.Tensor, index: torch.Tensor, dims: TileDims
     ) -> torch.Tensor:
-        """One operand's window of a K face of each tile, as the logical
-        matrices to multiply, ``(tile, row, column)``.
+        """One operand's window of every K face of each tile, as the logical
+        matrices to multiply, ``(pair, tile, k_face, row, column)``.
 
         A src register holds its tile face-ordered, so ``reshape(rows, cols)``
         is not the logical matrix: row 0 of a 32x32 tile is logical row 0
         columns 0-15 then logical row 1 columns 0-15. The leading entries line
         up, which is why the wrong answer looks plausible. `index` comes from
-        :func:`k_face_indices` and carries both the rearrangement and the
-        window, converting nothing, so an integer register stays integer.
+        :func:`k_face_windows` and carries both the rearrangement and the
+        windows, converting nothing, so an integer register stays integer.
         """
         per_tile = dims[0] * dims[1]
-        if values.numel() % per_tile:
+        if values.shape[-1] % per_tile:
             raise ValueError(
                 f"a {dims[0]}x{dims[1]} tile has {per_tile} datums, got "
-                f"{values.numel()}, which is not a whole number of tiles. "
+                f"{values.shape[-1]}, which is not a whole number of tiles. "
                 f"Multi-tile operands go through layout=MatmulLayout(...)."
             )
-        return values.reshape(-1, per_tile)[:, index]
+        return values.reshape(values.shape[0], -1, per_tile)[:, :, index]
 
     @staticmethod
     def _from_tile(matrix: torch.Tensor, dims: TileDims) -> torch.Tensor:
-        """Each tile of the logical result back in face order, which is how
-        Dest holds it, one tile after another.
+        """``(pair, tile, k_face, row, column)`` products back in face order,
+        which is how Dest holds them, as ``(pair, k_face, datum)`` with one
+        tile after another.
 
         Keeps the product's own type. An integer matmul accumulates in int64
         and reaches 2**35, so casting to ``Int32`` here would wrap negative
@@ -435,16 +502,15 @@ class MatmulGolden(Golden):
         clamp into a sign flip.
         """
         _, to_face_order = face_order_permutation(dims)
-        return matrix.reshape(matrix.shape[0], -1)[:, to_face_order].reshape(-1)
+        pairs, tiles, faces = matrix.shape[:3]
+        in_face_order = matrix.reshape(pairs, tiles, faces, -1)[..., to_face_order]
+        return in_face_order.transpose(1, 2).reshape(pairs, faces, -1)
 
     def _product(
-        self,
-        srcA: torch.Tensor,
-        srcB: torch.Tensor,
-        layout: MatmulLayout,
-        k_face: int,
+        self, srcA: torch.Tensor, srcB: torch.Tensor, layout: MatmulLayout
     ) -> torch.Tensor:
-        """The matrix product, in this architecture's operand order.
+        """The matrix products of stacked operand pairs, ``(pair, k_face,
+        datum)``, in this architecture's operand order.
 
         ``Dest = SrcB @ SrcA``, which with :attr:`OPERAND_REGISTERS` putting
         the first operand in SrcB gives ``arg0 @ arg1``. Both halves have to
@@ -452,33 +518,15 @@ class MatmulGolden(Golden):
         everywhere but still plausible.
 
         The one place operand order lives, so a diverging subclass overrides
-        this rather than both the exact and the per-phase paths. `k_face`
-        picks a slice of the inner dimension, columns of A and rows of B. It
-        is 16 wide, or the whole 32 with a 2x register format.
+        this rather than both the exact and the per-phase paths. Each K face
+        is a slice of the inner dimension, columns of A and rows of B. It is
+        16 wide, or the whole 32 with a 2x register format.
         """
-        a_index, b_index = k_face_indices(
-            layout.tile_dims_A, layout.tile_dims_B, k_face, self.k_face_dim
+        a_index, b_index = k_face_windows(
+            layout.tile_dims_A, layout.tile_dims_B, self.k_face_dim
         )
         product = self.blocks.fpu_sum_of_products(
             self._face_slice(srcB, a_index, layout.tile_dims_A),
             self._face_slice(srcA, b_index, layout.tile_dims_B),
         )
         return self._from_tile(product, layout.tile_dims_out)
-
-    def apply(
-        self, regs: Registers, *, layout: MatmulLayout, k_face: int
-    ) -> torch.Tensor:
-        """One K face's exact product, where the split is not modelled."""
-        return self._product(regs[Reg.SRC_A], regs[Reg.SRC_B], layout, k_face)
-
-    def partial_product(
-        self, regs: Registers, *, phase: int, k_face: int, layout: MatmulLayout
-    ) -> torch.Tensor:
-        """One fidelity phase, the matrix product of the chosen operand halves.
-
-        The FPU picks the windows. It carries non-finite operands on the first
-        phase and zeroes them on the rest, so an infinity reaches each output
-        position exactly once.
-        """
-        a, b = self.blocks.fpu_operand_halves(regs[Reg.SRC_A], regs[Reg.SRC_B], phase)
-        return self._product(a, b, layout, k_face)
