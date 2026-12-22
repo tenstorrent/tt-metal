@@ -117,6 +117,12 @@ Derived derive(const CacheConfig& config) {
 void validate(const CacheConfig& config, const Derived& d, const MapGeometry& geom) {
     const GenerationPolicy& policy = config.policy;
     const uint32_t kcs = policy.k_chunk_size.get();
+    // Only Dense and Window are addressed; any other policy would silently get Dense rows.
+    TT_FATAL(
+        std::holds_alternative<temporal::Dense>(config.spec.temporal) ||
+            std::holds_alternative<temporal::Window>(config.spec.temporal),
+        "to_chunk_map: cache '{}' uses a TemporalPolicy that is not addressed yet (only Dense and Window are)",
+        config.name);
     TT_FATAL(d.num_banks > 0, "to_chunk_map: cache '{}' is on an arch with no DRAM banks", config.name);
     TT_FATAL(kcs > 0, "to_chunk_map: cache '{}' has a k_chunk_size of 0", config.name);
     const uint32_t per_dev_seq = geom.max_seq_len / d.sp_dim;

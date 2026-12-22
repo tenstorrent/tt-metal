@@ -1117,5 +1117,80 @@ TEST(ToChunkMap, CPU_AHeadAxisNeedsASchemeThatAddressesHeads) {
     EXPECT_ANY_THROW(to_chunk_map(model));
 }
 
+// --- Fail loudly on an unimplemented TemporalPolicy: silently falling through as Dense gives wrong rows ---
+TEST(ToChunkMap, CPU_RejectsUnimplementedTemporalPolicies) {
+    const std::vector<TemporalPolicy> unimplemented = {
+        temporal::None{}, temporal::Rolling{}, temporal::Static{}, temporal::BlockLocal{BlockLocalSpan{8192}}};
+    for (const TemporalPolicy& policy : unimplemented) {
+        CacheLayoutModel model = m3_prefill_model(kOneMesh);
+        model.caches.front().spec.temporal = policy;
+        EXPECT_ANY_THROW(to_chunk_map(model))
+            << "temporal variant " << policy.index() << " should be rejected until it has its own addressing";
+    }
+}
+
+// --- Gapped `layers`: non-contiguous published layers (GLM 5.4 publishes 0..53 and 82..105) ---
+// GLM 5.4 publishes its full-attention cache on layers 0..53 and 82..105, with pass-2 SWA on 54..81.
+// The full-attention cache holds every layer in [0, 106) but only publishes the gapped list; the
+// addresser must only write rows for the published layers, leaving the SWA layers empty.
+TEST(ToChunkMap, CPU_GappedPublishedLayersLeaveTheGapAtSizeZero) {
+    const uint32_t total_layers = 106;
+    std::vector<uint32_t> published;
+    for (uint32_t layer = 0; layer < 54; ++layer) {
+        published.push_back(layer);
+    }
+    for (uint32_t layer = 82; layer < total_layers; ++layer) {
+        published.push_back(layer);
+    }
+
+    const uint32_t num_slots = 2;
+    const uint32_t max_seq_len = kPrefillSeqLen;
+    const uint64_t base = 0x40000ull;
+
+    const KvLayoutSpec spec{
+        .tensor = make_bfp8_ndshard_spec(
+            Shape{num_slots, 1, max_seq_len, kPrefillHeadDim}, Shape{1, 1, kTileLocal, kPrefillHeadDim}),
+        .temporal = temporal::Dense{},
+        .arch = tt::ARCH::BLACKHOLE};
+    GenerationPolicy policy;
+    policy.bank_scheme = BankScheme::Natural;
+    policy.bank_order = BankOrder::Identity;
+    policy.k_chunk_size = KChunkSize{kTileLocal};
+    policy.device_chunk_size = DeviceChunkSize{max_seq_len};
+    const CacheConfig config{
+        .spec = spec,
+        .topology = TensorTopology(
+            MeshShape{1}, {MeshMapperConfig::Replicate{}}, std::vector<MeshCoordinate>{MeshCoordinate(0u)}),
+        .policy = policy,
+        .base_addr = base,
+        .name = "full_attn_k_h0",
+        .layers = published,
+        .first_layer = 0,
+        .num_layers = total_layers};
+    const MapGeometry geom{
+        .num_layers = total_layers, .num_slots = num_slots, .max_seq_len = max_seq_len, .position_step = kTileLocal};
+    const KvChunkAddressTable table = to_chunk_map({config}, tt::tt_fabric::MeshId{0}, MeshShape{1}, geom);
+
+    const uint32_t cfg = table.config_id_of("full_attn_k_h0");
+    for (uint32_t layer = 0; layer < total_layers; ++layer) {
+        const bool publishes = std::binary_search(published.begin(), published.end(), layer);
+        const KvCacheLocation loc = table.lookup(layer, 0, 0, cfg);
+        if (publishes) {
+            EXPECT_GT(loc.size_bytes, 0u) << "published layer " << layer << " has no row";
+        } else {
+            EXPECT_EQ(loc.size_bytes, 0u) << "gap layer " << layer << " has a row";
+        }
+    }
+    // Both ends of each contiguous run are addressed; the gap in the middle has no rows at any
+    // position, not just at position 0.
+    for (uint32_t pos = 0; pos < max_seq_len; pos += kTileLocal) {
+        EXPECT_GT(table.lookup(53, pos, 0, cfg).size_bytes, 0u) << "pos=" << pos;
+        EXPECT_GT(table.lookup(82, pos, 0, cfg).size_bytes, 0u) << "pos=" << pos;
+        for (uint32_t layer = 54; layer < 82; ++layer) {
+            EXPECT_EQ(table.lookup(layer, pos, 0, cfg).size_bytes, 0u) << "layer=" << layer << " pos=" << pos;
+        }
+    }
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::internal::disaggregation
