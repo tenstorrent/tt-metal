@@ -28,6 +28,7 @@ add_subdirectory(unified_routed_expert_ffn)
 add_subdirectory(update_padded_kv_cache)
 add_subdirectory(zero_padded_kv_cache)
 add_subdirectory(banked_projection)
+add_subdirectory(engram_gate)
 
 # Domain-level umbrella target: ttnncpp links this one target instead of
 # enumerating this team's individual op libraries. Add/remove entries here
@@ -47,6 +48,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::DeepSeekPrefill::EngramLookup
         TTNN::Ops::Experimental::DeepSeekPrefill::Extract
         TTNN::Ops::Experimental::DeepSeekPrefill::BankedProjection
+        TTNN::Ops::Experimental::DeepSeekPrefill::EngramGate
         TTNN::Ops::Experimental::DeepSeekPrefill::FlashCache
         TTNN::Ops::Experimental::DeepSeekPrefill::H2dSocketSync
         TTNN::Ops::Experimental::DeepSeekPrefill::Insert
@@ -91,6 +93,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::EngramLookup>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::Extract>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::BankedProjection>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::EngramGate>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::FlashCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::H2dSocketSync>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::Insert>
