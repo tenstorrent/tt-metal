@@ -201,8 +201,28 @@ def test_snapshot_send_ml(mesh_device):
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
 
+    # (SSML_BARRIER=1, default: a mesh-wide CCL after each compare, as in serving, where every two sends of this instance are separated by a
+    #  P chunk's all-gathers: an owner never waits for its receivers, so back-to-back calls with no barrier race by design (ml_u2 [M]))
+    bar = os.environ.get("SSML_BARRIER", "1") == "1"
+    bt = ttnn.from_torch(
+        torch.zeros(1, 1, 32, 32),
+        device=mesh,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+    def barrier():
+        a = ttnn.all_gather(bt, dim=3, cluster_axis=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        b = ttnn.all_gather(a, dim=2, cluster_axis=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(a)
+        ttnn.deallocate(b)
+
     def step():
         for tab, rs, gold, blk in ((tabs[0], rings, ga, pa), (tabs[1], ringsb, gb, pb)):
+            if bar:
+                barrier()
             ml(rs, slab, [p * WINDOW for p in pages], blk, table=tab, write=False)
             page_copy(slab, flat, 0, 0, NL * WINDOW)
             ft = ttnn.to_layout(flat, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -239,7 +259,7 @@ def test_snapshot_send_ml(mesh_device):
     calls = 2 * REP * replays
     hand = calls * NL * 4
     print(
-        f"SSML stress done: {calls} ML calls ({hand} layer-block sends), mismatching elements per chip max {max(vals):.0f}",
+        f"SSML stress done (barrier {bar}): {calls} ML calls ({hand} layer-block sends), mismatching elements per chip max {max(vals):.0f}",
         flush=True,
     )
     assert max(vals) == 0, f"stress: mismatches {vals}"
