@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "ckernel.h"
+#include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_recip.h"
@@ -242,73 +243,143 @@ inline void calculate_sfpu_binary_mul(
     }
 }
 
+// One row of calculate_sfpu_binary_div for an fp32 Dest: result = in0 / in1, not yet stored. The row's store is
+// issued by the next row, or by the caller after the last row.
+//
+// The reciprocal is sfpu_reciprocal_iter<1, true>, written out here with the same instructions on the same
+// operands, so that other instructions of the row can go between the dependent SFPMADs. An instruction that reads
+// an SFPMAD result in the very next cycle is held for one cycle; one that does not read it uses the cycle. The
+// five dependent SFPMADs of a row are separated by: the load of -0.0, the exponent of in0, the store of the row
+// before, the exponent of in1, and the difference of the two exponents.
+// The store steps Dest to this row through ADDR_MOD_6 (dest += 2), which replaces the dst_reg++ of each row; in0
+// and in1 are loaded before it, from one row ahead.
+template <bool FIRST_ROW>
+sfpi_inline void _binary_div_fp32_row_(
+    const std::uint32_t off_in0, const std::uint32_t off_in1, const std::uint32_t off_out, sfpi::vFloat& result) {
+    constexpr std::uint32_t ahead = FIRST_ROW ? 0 : 1;
+    sfpi::vFloat in0 = sfpi::dst_reg[off_in0 + ahead];
+    sfpi::vFloat in1 = sfpi::dst_reg[off_in1 + ahead];
+
+    // Refine signed mantissas with magnitudes in [1, 2), so neither the
+    // reciprocal nor the residual underflows, then restore the exponent.
+    sfpi::vFloat ma = sfpi::setexp(in0, 127);
+    sfpi::vFloat mb = sfpi::setexp(in1, 127);
+    // The hardware seed needs one Newton step before quotient refinement. See sfpu_reciprocal_iter for the
+    // negated t; normalized operands cannot trigger the exceptional reciprocal cases.
+    sfpi::vFloat r = sfpi::approx_recip(mb);
+    sfpi::vFloat t = mb * r - sfpi::vConstFloatPrgm0;
+    r = r * -t - 0.0f;
+    sfpi::vInt ea = sfpi::exexp(in0, sfpi::ExponentMode::Biased);
+    sfpi::vFloat q = ma * r;
+    if constexpr (!FIRST_ROW) {
+        sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = result;
+    }
+    sfpi::vFloat residual = ma - q * mb;
+    // eb is unbiased, which absorbs the bias in exponent below.
+    sfpi::vInt eb = sfpi::exexp(in1);
+    q = q + residual * r;
+
+    // Split exponent restoration between two factors. Their product
+    // supplies hardware overflow/underflow handling, while power-of-two
+    // scaling is exact for normal results.
+    sfpi::vInt exponent = ea - eb + sfpi::exexp(q, sfpi::ExponentMode::Biased);
+    sfpi::vInt half = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(exponent) >> 1);
+    result = sfpi::setexp(q, half) * sfpi::setexp(sfpi::vFloat(1.0f), exponent - half);
+
+    // For exceptional inputs only the reciprocal's sign and zero/Inf
+    // classification matter. Inverting its exponent gives Inf for zero,
+    // zero for Inf/NaN, and a finite nonzero scale for every normal divisor.
+    // Zero scales would hide NaN divisors, so add an all-ones NaN bit
+    // pattern where |in1| > +Inf in sign-magnitude order, and +0 elsewhere.
+    // Normal inputs have biased exponents in [1, 254], or unbiased exponents
+    // in [-126, 127]; zero/subnormal and Inf/NaN fall outside. A biased exponent
+    // is never negative, so its lower bound is a zero test (one SFPSETCC); each
+    // other bound is a sign test on SFPIADD, and the compares narrow lanes
+    // without SFPAND.
+    v_if(!(ea != 0 && ea < 255 && eb >= -126 && eb < 128)) {
+        sfpi::vFloat scale = sfpi::setman(sfpi::as<sfpi::vFloat>(~sfpi::as<sfpi::vInt>(in1)), 0);
+        sfpi::vFloat nan_divisor =
+            sfpi::as<sfpi::vFloat>(sfpi::mask(sfpi::setsgn(in1, 0) > std::numeric_limits<float>::infinity()));
+        // Inverting in1 also inverts the scale's sign, so negate the product.
+        result = nan_divisor - in0 * scale;
+    }
+    v_endif;
+}
+
+// One row of calculate_sfpu_binary_div for a 16-bit Dest: result = in0 / in1 rounded to bf16, not yet stored. The
+// row's store is issued by the next row, or by the caller after the last row.
+//
+// The reciprocal is sfpu_reciprocal_iter<2>, written out here with the same instructions on the same operands, so
+// that other instructions of the row can go between its dependent SFPMADs (see _binary_div_fp32_row_): the store
+// of the row before behind t, the load of in0 behind y1, and the t < 0 check behind the first SFPMAD of the second
+// Newton-Raphson step. That SFPMAD is issued for every lane instead of only under t < 0: it writes a temporary
+// that only the conditional SFPMAD behind it reads, so no result changes.
+// The store steps Dest to this row through ADDR_MOD_6 (dest += 2), which replaces the dst_reg++ of each row; in1
+// is loaded before it, from one row ahead, and in0 after it.
+// neg_zero is the -0.0 addend of the Newton-Raphson steps. FIRST_ROW loads it, behind the first SFPMAD, and it
+// stays in its LREG for the whole call.
+template <bool FIRST_ROW>
+sfpi_inline void _binary_div_bf16_row_(
+    const std::uint32_t off_in0,
+    const std::uint32_t off_in1,
+    const std::uint32_t off_out,
+    sfpi::vFloat& result,
+    sfpi::vFloat& neg_zero) {
+    constexpr std::uint32_t ahead = FIRST_ROW ? 0 : 1;
+    sfpi::vFloat in1 = sfpi::dst_reg[off_in1 + ahead];
+    sfpi::vFloat y = sfpi::approx_recip(in1);
+    // See sfpu_reciprocal_iter for the negated t and the t < 0 check (t is NaN for in1 = 0 or in1 = inf).
+    sfpi::vFloat t = in1 * y - sfpi::vConstFloatPrgm0;
+    if constexpr (FIRST_ROW) {
+        neg_zero = -0.0f;
+    } else {
+        sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = result;
+    }
+    sfpi::vFloat y1 = y * -t + neg_zero;
+    sfpi::vFloat in0 = sfpi::dst_reg[off_in0];
+    sfpi::vFloat neg_t2 = sfpi::vConstFloatPrgm0 - in1 * y1;
+    v_if(t < 0) { y = y1 * neg_t2 + neg_zero; }
+    v_endif;
+
+    result = in0 * y;
+    v_if(in1 == 0) {
+        v_if(in0 == 0) { result = std::numeric_limits<float>::quiet_NaN(); }
+        v_else {
+            sfpi::vFloat inf = std::numeric_limits<float>::infinity();
+            result = sfpi::copysgn(inf, in0);
+        }
+        v_endif;
+    }
+    v_endif;
+
+    // software RNE approach:
+    result = float32_to_bf16_rne(result);
+}
+
 template <bool APPROXIMATION_MODE, BinaryOp BINOP, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_binary_div(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-        sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-
-        sfpi::vFloat result;
-        if constexpr (is_fp32_dest_acc_en) {
-            // Refine signed mantissas with magnitudes in [1, 2), so neither the
-            // reciprocal nor the residual underflows, then restore the exponent.
-            sfpi::vFloat ma = sfpi::setexp(in0, 127);
-            sfpi::vFloat mb = sfpi::setexp(in1, 127);
-            // The hardware seed needs one Newton step before quotient refinement.
-            sfpi::vFloat r = sfpu_reciprocal_iter<1, true>(mb);
-            sfpi::vFloat q = ma * r;
-            sfpi::vFloat residual = ma - q * mb;
-            q = q + residual * r;
-
-            sfpi::vInt ea = sfpi::exexp(in0, sfpi::ExponentMode::Biased);
-            // eb is unbiased, which absorbs the bias in exponent below.
-            sfpi::vInt eb = sfpi::exexp(in1);
-            // Split exponent restoration between two factors. Their product
-            // supplies hardware overflow/underflow handling, while power-of-two
-            // scaling is exact for normal results.
-            sfpi::vInt exponent = ea - eb + sfpi::exexp(q, sfpi::ExponentMode::Biased);
-            sfpi::vInt half = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(exponent) >> 1);
-            result = sfpi::setexp(q, half) * sfpi::setexp(sfpi::vFloat(1.0f), exponent - half);
-
-            // For exceptional inputs only the reciprocal's sign and zero/Inf
-            // classification matter. Inverting its exponent gives Inf for zero,
-            // zero for Inf/NaN, and a finite nonzero scale for every normal divisor.
-            // Zero scales would hide NaN divisors, so add an all-ones NaN bit
-            // pattern where |in1| > +Inf in sign-magnitude order, and +0 elsewhere.
-            // Normal inputs have biased exponents in [1, 254], or unbiased exponents
-            // in [-126, 127]; zero/subnormal and Inf/NaN fall outside. Each bound is a
-            // sign test on SFPIADD, and the compares narrow lanes without SFPAND.
-            v_if(!(ea >= 1 && ea < 255 && eb >= -126 && eb < 128)) {
-                sfpi::vFloat scale = sfpi::setman(sfpi::as<sfpi::vFloat>(~sfpi::as<sfpi::vInt>(in1)), 0);
-                sfpi::vFloat nan_divisor = sfpi::as<sfpi::vFloat>(sfpi::mask(sfpi::setsgn(in1, 0) > std::numeric_limits<float>::infinity()));
-                // Inverting in1 also inverts the scale's sign, so negate the product.
-                result = nan_divisor - in0 * scale;
-            }
-            v_endif;
-        } else {
-            result = in0 * sfpu_reciprocal_iter<2>(in1);
-            v_if(in1 == 0) {
-                v_if(in0 == 0) { result = std::numeric_limits<float>::quiet_NaN(); }
-                v_else {
-                    result = std::numeric_limits<float>::infinity();
-                    result = sfpi::copysgn(result, in0);
-                }
-                v_endif;
-            }
-            v_endif;
+    const std::uint32_t off_in0 = dst_index_in0 * dst_tile_size_sfpi;
+    const std::uint32_t off_in1 = dst_index_in1 * dst_tile_size_sfpi;
+    const std::uint32_t off_out = dst_index_out * dst_tile_size_sfpi;
+    // Rows are rotated by one store: row d's result is stored while row d + 1 is computed, and the last row's
+    // result after the loop.
+    sfpi::vFloat result;
+    if constexpr (is_fp32_dest_acc_en) {
+        _binary_div_fp32_row_<true>(off_in0, off_in1, off_out, result);
+        for (int d = 1; d < ITERATIONS; d++) {
+            _binary_div_fp32_row_<false>(off_in0, off_in1, off_out, result);
         }
-
-        if constexpr (!is_fp32_dest_acc_en) {
-            // software RNE approach:
-            result = float32_to_bf16_rne(result);
+    } else {
+        sfpi::vFloat neg_zero;
+        _binary_div_bf16_row_<true>(off_in0, off_in1, off_out, result, neg_zero);
+        for (int d = 1; d < ITERATIONS; d++) {
+            _binary_div_bf16_row_<false>(off_in0, off_in1, off_out, result, neg_zero);
         }
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
-        sfpi::dst_reg++;
     }
+    sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = result;
 }
 
 template <bool APPROXIMATION_MODE /*unused*/, BinaryOp BINOP>
