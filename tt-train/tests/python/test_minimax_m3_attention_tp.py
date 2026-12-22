@@ -64,6 +64,12 @@ def _load(attn: MiniMaxM3Attention, arrays: dict[str, np.ndarray]) -> dict[str, 
     return params
 
 
+def _per_kv_head(cfg: MiniMaxM3Config) -> tuple[tuple[str, int], ...]:
+    """The segments q_proj and o_proj declare: one per KV head, holding the rows of the query heads that share it."""
+    rows = cfg.num_attention_heads // cfg.num_key_value_heads * cfg.head_dim
+    return tuple((f"kv_head{i}", rows) for i in range(cfg.num_key_value_heads))
+
+
 def _first_copy(value: ttnn.Tensor, tensor: ttml.autograd.Tensor) -> np.ndarray:
     """Device 0's copy of ``value``, which every device holds whole.
 
@@ -144,8 +150,7 @@ def test_matches_the_layer_without_tp(tp_size, tp_strategy):
     tp_weights = weights_from_hf(tp_cfg, hf)
     params = _load(model, tp_weights)
     assert set(params) == set(tp_weights)
-    rows_per_kv_head = cfg.num_attention_heads // cfg.num_key_value_heads * cfg.head_dim
-    per_kv_head = tuple((f"kv_head{i}", rows_per_kv_head) for i in range(cfg.num_key_value_heads))
+    per_kv_head = _per_kv_head(cfg)
     for attn in (reference, model):  # declared alike, so a checkpoint of either loads into the other
         assert attn.q_proj.weight.checkpoint_layout == {"fused": (2, per_kv_head)}
         assert attn.o_proj.weight.checkpoint_layout == {"fused": (3, per_kv_head)}
@@ -239,7 +244,7 @@ def test_lora_matches_the_layer_without_tp(tp_size, tp_strategy):
     _load(model, weights_from_hf(tp_cfg, hf))
     LoraModel(model, lora)
     params = _load(model, {name: _in_tp_head_order(cfg, name, array, tp_size) for name, array in adapters.items()})
-    per_kv_head = tuple((f"kv_head{i}", q_out // cfg.num_key_value_heads) for i in range(cfg.num_key_value_heads))
+    per_kv_head = _per_kv_head(cfg)
     for attn in (reference, model):
         assert attn.q_proj.lora_B.checkpoint_layout == {"fused": (2, per_kv_head)}
         assert attn.o_proj.lora_A.checkpoint_layout == {"fused": (3, per_kv_head)}
