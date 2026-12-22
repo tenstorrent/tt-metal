@@ -190,6 +190,13 @@ public:
 
     bool is_active() const { return active_; }
 
+    // Benchmarking only: lay out at most `bytes` of the dispatch engine's stage ring from the next Start on; 0 for
+    // all of it. Has no effect on a DRAM-core prefetcher.
+    void limit_dispatch_engine_stage_ring_for_benchmark(uint32_t bytes) { de_stage_ring_bytes_limit_ = bytes; }
+    // Benchmarking only: cut each receiver's share of the dispatch engine's stage ring into `runs` runs from the next
+    // Start on (tensor_prefetcher_fifo::kStageRunsPerShareOffset); 0 for the default.
+    void set_dispatch_engine_stage_runs_for_benchmark(uint32_t runs) { de_stage_runs_per_share_override_ = runs; }
+
 private:
     // ---- Constants shared with the kernel side ----
     // The request page wire format (header + entry table + deduplicated layout table)
@@ -396,6 +403,12 @@ private:
         uint32_t written = 0;
     };
     uint32_t fifo_region_base_ = 0;
+    // The dispatch engine's stage ring bytes the kernels lay out (fifo::kStageRingBytesOffset), and the benchmark's
+    // limit on it (0: none).
+    uint32_t de_stage_ring_bytes_ = 0;
+    uint32_t de_stage_ring_bytes_limit_ = 0;
+    // The benchmark's runs per share (fifo::kStageRunsPerShareOffset; 0: the default).
+    uint32_t de_stage_runs_per_share_override_ = 0;
     tensor_prefetcher_fifo::RegionLayout fifo_layout_;
     std::vector<DeviceFifo> fifos_;
 

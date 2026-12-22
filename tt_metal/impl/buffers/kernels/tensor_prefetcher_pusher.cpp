@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#if defined(TENSOR_PREFETCHER_BENCH_OLD_PUSHER)
+// Bench A/B: the pusher as it was before its write counts were deferred and a run's last packet went out early
+// (PR head 2d6f86e05ef). Its LEAN items switch those changes on one at a time.
+#include "tt_metal/impl/buffers/kernels/tensor_prefetcher_pusher_old.cpp"
+#elif defined(TENSOR_PREFETCHER_BENCH_WRAP_PUSHER)
+#include "tt_metal/impl/buffers/kernels/tensor_prefetcher_pusher_wrap.cpp"
+#else
 // Tensor prefetcher pusher. Fast dispatch runs it on a dispatch engine beside the CQ kernels, paired with
 // tensor_prefetcher_reader.cpp: the reader stages weight blocks from DRAM into this core's L1 and the
 // pusher sends staged blocks on to the receivers. Every Tensor prefetcher kernel retires every request slot
@@ -42,7 +49,6 @@ using tensor_prefetcher::FifoConsumer;
 using tensor_prefetcher::kTrids;
 using tensor_prefetcher::LanePage;
 using tensor_prefetcher::stage_ring_base;
-using tensor_prefetcher::stage_ring_size;
 namespace stage_counts = tensor_prefetcher::stage_counts;
 using tensor_prefetcher::TensorStream;
 using tensor_prefetcher::TridQueue;
@@ -118,7 +124,10 @@ static_assert(sizeof(Run) == 16);
 class LanePipes {
 public:
     LanePipes(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t num_lanes, uint32_t entry_size, Rx* rx) :
-        rx_(rx), entry_size_(entry_size), footprint_(fifo::stage_block_footprint(entry_size)), num_lanes_(num_lanes) {
+        rx_(rx),
+        entry_size_(entry_size),
+        footprint_(fifo::stage_block_footprint(entry_size)),
+        num_lanes_(num_lanes) {
         // One thread owns every receiver: the Rx records are not partitioned between threads.
         ASSERT(get_num_threads() == 1);
         const uint32_t transfer_blocks = TensorStream::max_run_blocks(entry_size);
@@ -386,11 +395,12 @@ private:
     }
 
     [[gnu::cold, gnu::noinline]] bool reset_layout(
-        const FifoConsumer& requests, uint32_t num_receivers, uint32_t share_bytes) {
+        const FifoConsumer& requests, uint32_t ring_bytes, uint32_t num_receivers, uint32_t share_bytes) {
         // The reader lays the stage ring out for new shares only once it is empty, and starts each share over.
         if (!finish(requests)) {
             return false;
         }
+        layout_ring_bytes_ = ring_bytes;
         layout_receivers_ = num_receivers;
         layout_share_bytes_ = share_bytes;
         for (uint32_t i = 0; i < fifo::kMaxReceivers; ++i) {
@@ -497,8 +507,8 @@ private:
 
     // Plans receiver `x`'s next run from `stage_offset`, where its last one ended in its share, as StageCursor does: a
     // block that does not fit before the share's end starts it over.
-    static FORCE_INLINE void plan_run(
-        Rx& x, uint32_t stage_offset, uint32_t share_bytes, uint32_t footprint, uint32_t blocks_left) {
+    static FORCE_INLINE void
+    plan_run(Rx& x, uint32_t stage_offset, uint32_t share_bytes, uint32_t footprint, uint32_t blocks_left) {
         const bool wraps = stage_offset + footprint > share_bytes;
         const uint32_t at = wraps ? 0 : stage_offset;
         const uint32_t skip = wraps ? share_bytes - stage_offset : 0;
@@ -523,10 +533,15 @@ private:
         }
         if (num_tensors != 0) {
             const uint32_t num_receivers = pipes_ ? pipes_->num_receivers() : count_slot_receivers(slot, num_lanes);
-            if (num_receivers != layout_receivers_) {
-                const uint32_t share_bytes = fifo::stage_share_bytes(stage_ring_size, num_receivers);
-                if (!reset_layout(requests, num_receivers, share_bytes)) {
-                    return false;
+            const uint32_t ring_bytes = tensor_prefetcher::stage_ring_bytes();
+            if (num_receivers != layout_receivers_ || ring_bytes != layout_ring_bytes_) {
+                const uint32_t share_bytes = fifo::stage_share_bytes(ring_bytes, num_receivers);
+                if (num_receivers != layout_receivers_ || share_bytes != layout_share_bytes_) {
+                    if (!reset_layout(requests, ring_bytes, num_receivers, share_bytes)) {
+                        return false;
+                    }
+                } else {
+                    layout_ring_bytes_ = ring_bytes;
                 }
             }
             const uint32_t share_bytes = layout_share_bytes_;
@@ -697,6 +712,7 @@ private:
     }
 
     Rx rx_[fifo::kMaxReceivers];
+    uint32_t layout_ring_bytes_ = 0;
     uint32_t layout_receivers_ = 0;
     uint32_t layout_share_bytes_ = 0;
     std::optional<LanePipes> pipes_;
@@ -726,3 +742,5 @@ void kernel_main() {
     // Termination: a request may have left runs in flight for the next one.
     pusher.abandon();
 }
+
+#endif  // TENSOR_PREFETCHER_BENCH_OLD_PUSHER, TENSOR_PREFETCHER_BENCH_WRAP_PUSHER

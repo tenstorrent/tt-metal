@@ -378,11 +378,17 @@ set(JITAPI_FILES
     impl/dispatch/kernels/cq_realtime_profiler_push.cpp
     impl/dispatch/kernels/device_print_dispatch.h
     impl/buffers/kernels/tensor_prefetcher.cpp
+    impl/buffers/kernels/tensor_prefetcher_bench.h
     impl/buffers/kernels/tensor_prefetcher_fifo_device.h
     impl/buffers/kernels/tensor_prefetcher_groups.h
     impl/buffers/kernels/tensor_prefetcher_pusher.cpp
+    impl/buffers/kernels/tensor_prefetcher_pusher_old.cpp
+    impl/buffers/kernels/tensor_prefetcher_pusher_wrap.cpp
     impl/buffers/kernels/tensor_prefetcher_reader.cpp
     impl/buffers/kernels/tensor_prefetcher_reader.h
+    impl/buffers/kernels/tensor_prefetcher_reader_v2.h
+    impl/buffers/kernels/tensor_prefetcher_reader_v3.h
+    impl/buffers/tensor_prefetcher_bench.hpp
     impl/buffers/tensor_prefetcher_fifo.hpp
     impl/buffers/tensor_prefetcher_request.hpp
     fabric/impl/kernels/edm_fabric/fabric_erisc_router.cpp

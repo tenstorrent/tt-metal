@@ -59,8 +59,18 @@ void TensorPrefetcherManager::start_on_dispatch_engine() {
     // The request serializer sizes layouts from the stage ring as the DRAM-core kernel splits it (halves
     // and thirds). The dispatch-engine kernels split it per receiver instead, which queue time checks.
     fifo_layout_ = tensor_prefetcher_region_layout(mesh_device_->impl().metal_env().get_cluster());
-    set_stage_ring_size(
-        fifo_layout_.stage_ring_bytes(mem_map.unused_l1_size()), metal.hal().get_alignment(HalMemType::L1));
+    const uint32_t capacity =
+        tensor_prefetcher_stage_ring_capacity(fifo_layout_, mem_map.unused_l1_size(), metal.rtoptions());
+    de_stage_ring_bytes_ = capacity;
+    if (de_stage_ring_bytes_limit_ != 0 && de_stage_ring_bytes_limit_ < capacity) {
+        de_stage_ring_bytes_ = de_stage_ring_bytes_limit_ / fifo::kLineBytes * fifo::kLineBytes;
+    }
+    TT_FATAL(
+        de_stage_ring_bytes_ >= fifo::kMinStageRingBytes,
+        "The dispatch-engine Tensor prefetcher needs a stage ring of at least {} B, not {} B",
+        fifo::kMinStageRingBytes,
+        de_stage_ring_bytes_);
+    set_stage_ring_size(de_stage_ring_bytes_, metal.hal().get_alignment(HalMemType::L1));
 
     // The kernels run for as long as fast dispatch does and keep their counters across prefetcher runs,
     // so a run resumes at the device's count. An earlier run's stop waited for them to go idle.
@@ -87,6 +97,24 @@ void TensorPrefetcherManager::start_on_dispatch_engine() {
     // The engine keeps the one signal slot table its kernels wait on. Zero it before anything can signal, as a
     // DRAM-core start does for its kernels; the kernels are idle, so none is waiting on a slot. The host counts
     // of waits restart with the slots, before the worker that owns them starts.
+    // The kernels are idle, so they take the ring's size and runs per share as they plan the next request.
+    const uint32_t runs_per_share =
+        de_stage_runs_per_share_override_ != 0 ? de_stage_runs_per_share_override_ : fifo::kDefaultStageRunsPerShare;
+    std::vector<std::byte> ring_words(fifo::kStageRunsPerShareOffset - fifo::kStageRingBytesOffset + fifo::kLineBytes);
+    std::memcpy(ring_words.data(), &de_stage_ring_bytes_, sizeof(uint32_t));
+    std::memcpy(
+        ring_words.data() + (fifo::kStageRunsPerShareOffset - fifo::kStageRingBytesOffset),
+        &runs_per_share,
+        sizeof(uint32_t));
+    for (IDevice* device : devices_) {
+        write_dram_sender_l1(
+            *mesh_device_,
+            device,
+            sender_logical_cores_.front(),
+            fifo_region_base_ + fifo::kStageRingBytesOffset,
+            ring_words);
+    }
+
     signal_slots_l1_addr_ = fifo_region_base_ + fifo::signal_slot_offset(0);
     signal_slot_stride_ = fifo::kLineBytes;
     const std::vector<std::byte> zero_slots(kNumSignalSlots * signal_slot_stride_, std::byte{0});
@@ -118,9 +146,8 @@ void TensorPrefetcherManager::validate_dispatch_engine_pages(
         target.total_receivers,
         fifo::kMaxReceivers);
     // The largest block each receiver's share of the stage ring takes, exactly as the kernels size the shares.
-    const uint32_t max_block_bytes = fifo::max_stage_block_bytes(fifo::stage_share_bytes(
-        fifo_layout_.stage_ring_bytes(mesh_device_->impl().metal_context().dispatch_mem_map().unused_l1_size()),
-        target.total_receivers));
+    const uint32_t max_block_bytes =
+        fifo::max_stage_block_bytes(fifo::stage_share_bytes(de_stage_ring_bytes_, target.total_receivers));
     for (const auto& page : sender_pages) {
         const TensorPrefetcherRequestHeader& header = header_of(page);
         if (header.base.cmd_id != DRAM_PREFETCHER_CMD_PREFETCH) {

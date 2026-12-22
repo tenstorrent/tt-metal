@@ -14,7 +14,17 @@
 #include "api/dataflow/dataflow_api.h"
 #include "tt_metal/impl/buffers/kernels/tensor_prefetcher_fifo_device.h"
 #include "tt_metal/impl/buffers/kernels/tensor_prefetcher_groups.h"
+#if defined(TENSOR_PREFETCHER_BENCH_READER_V2)
+// Benchmarking (tensor_prefetcher_bench.h): a reader that reads every run that fits in one pass, so the reads on both
+// sides of a share's end share a pass and an id.
+#include "tt_metal/impl/buffers/kernels/tensor_prefetcher_reader_v2.h"
+#elif defined(TENSOR_PREFETCHER_BENCH_READER_V3)
+// Benchmarking: READER_V2 with its wait as a loop of its own (one id query and one count per waiting receiver) and
+// passes published between the steps of a tensor boundary.
+#include "tt_metal/impl/buffers/kernels/tensor_prefetcher_reader_v3.h"
+#else
 #include "tt_metal/impl/buffers/kernels/tensor_prefetcher_reader.h"
+#endif
 
 namespace fifo = tt::tt_metal::tensor_prefetcher_fifo;
 using tensor_prefetcher::GroupSelection;
@@ -136,6 +146,50 @@ public:
         cached_layout_offset_ = layout_offset;
     }
 
+#if defined(TENSOR_PREFETCHER_BENCH_READER_V2) || defined(TENSOR_PREFETCHER_BENCH_READER_V3)
+    // Legacy 4-argument signatures kept only for the bench READER_V2/V3 variants.
+    uint32_t plan_blocks(
+        volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t e, const TensorStream& stream, uint32_t read_trid) {
+        const LanePage page(slot, 0);
+        volatile tt_l1_ptr TensorPrefetcherEntry* entry = page.entry(e);
+        volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout = page.layout_at(entry->layout_offset);
+        has_selector_ = entry->selector_mode != tt::tt_metal::TENSOR_PREFETCHER_SELECTOR_NONE;
+        const uint32_t selected =
+            groups_.select(entry, layout->group_stride_bytes, layout->recv_stride_bytes, read_trid);
+#if !defined(NOC_API_V1)
+        last_src_coord_ = ~0u;
+#endif
+        return selected * stream.block_count;
+    }
+    void begin_tensor(
+        volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t e, const TensorStream& stream, uint32_t /*blocks*/) {
+        block_bytes_ = stream.block_bytes;
+        block_count_ = stream.block_count;
+        for (uint32_t i = 0; i < stream.num_receivers; ++i) {
+            const uint32_t lane = stream.lane[i];
+            const LanePage page(slot, lane);
+            volatile tt_l1_ptr TensorPrefetcherEntry* entry = page.entry(e);
+            volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout = page.layout_at(entry->layout_offset);
+            const uint32_t off = (layout->recv_index_base + stream.receiver_in_lane[i]) * layout->recv_stride_bytes;
+            slab_noc_base_[i] = get_noc_addr_from_bank_id<true>(slot->lane_bank_id[lane], entry->bank_local_base + off);
+            selected_[i] = 0;
+            group_block_[i] = 0;
+        }
+        const LanePage page(slot, 0);
+        volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout0 = page.layout_at(page.entry(e)->layout_offset);
+        group_stride_ = layout0->group_stride_bytes;
+        block_dram_stride_ = layout0->block_stride_bytes;
+        if (block_dram_stride_ != block_bytes_) {
+            tile_bytes_ = layout0->coalesced_page_size;
+            tiles_per_block_ = layout0->coalesced_num_pages;
+            tile_dram_stride_ = layout0->sub_stride_bytes;
+        } else {
+            tile_bytes_ = 0;
+            tiles_per_block_ = 0;
+            tile_dram_stride_ = 0;
+        }
+    }
+#endif
     bool ready(uint32_t /*i*/, uint32_t /*block*/) const { return true; }
     // A group's blocks are back to back in the slab, so a read runs to the end of the block's group.
     uint32_t contiguous_blocks(uint32_t i, uint32_t block, uint32_t max_blocks) const {
@@ -148,7 +202,20 @@ public:
         ASSERT(block == selected_[i] * block_count_ + group_block_[i]);
         const uint32_t group_off =
             group_stride_ == 0 ? 0 : (has_selector_ ? groups_.group(selected_[i]) : selected_[i]) * group_stride_;
-        if (block_dram_stride_ == block_bytes_) {
+#if defined(TENSOR_PREFETCHER_BENCH_FAKE_DRAM)
+        // Benchmarking (tensor_prefetcher_bench.h): the same reads with the same ids, from a worker's L1 (1) or 64 B
+        // of it (2), so DRAM does not set the pace; unless the host's mode word says to read DRAM.
+        if ((tensor_prefetcher::bench::mode & tt::tt_metal::tensor_prefetcher_bench::kModeRealSource) == 0) {
+            issue_read(
+                get_noc_addr(
+                    TENSOR_PREFETCHER_BENCH_FAKE_SRC_X,
+                    TENSOR_PREFETCHER_BENCH_FAKE_SRC_Y,
+                    TENSOR_PREFETCHER_BENCH_FAKE_SRC_ADDR),
+                dst,
+                TENSOR_PREFETCHER_BENCH_FAKE_DRAM == 2 ? 64 : num_blocks * block_bytes_);
+        } else
+#endif
+            if (block_dram_stride_ == block_bytes_) {
             const uint64_t dram_noc_addr = slab_noc_base_[i] + group_off + group_block_[i] * block_dram_stride_;
             issue_read(dram_noc_addr, dst, num_blocks * block_bytes_);
         } else {

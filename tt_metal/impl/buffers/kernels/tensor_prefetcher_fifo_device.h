@@ -11,7 +11,8 @@
 //   TENSOR_PREFETCHER_REGION_BASE        L1 base of the region
 //   TENSOR_PREFETCHER_LANES              lanes per request slot (fifo::RegionLayout)
 //   TENSOR_PREFETCHER_KERNEL_STATE_BYTES all the kernels' own state (fifo::RegionLayout)
-//   TENSOR_PREFETCHER_STAGE_RING_SIZE    bytes of the region's stage ring
+//   TENSOR_PREFETCHER_STAGE_RING_SIZE    bytes of the region's stage ring; the host says how much of it the kernels
+//                                        lay out (fifo::kStageRingBytesOffset)
 //   TENSOR_PREFETCHER_KERNEL_INDEX       this kernel's index in tensor_prefetcher_kernels(): its FIFO consumer
 //   TENSOR_PREFETCHER_STATE_BASE         L1 base of this kernel's own state, zeroed before launch
 //   TENSOR_PREFETCHER_STATE_SIZE         bytes of this kernel's own state
@@ -29,6 +30,7 @@
 #ifdef ARCH_QUASAR
 #include "internal/tt-2xx/quasar/overlay/llk_intf_api.hpp"
 #endif
+#include "tt_metal/impl/buffers/tensor_prefetcher_bench.hpp"
 #include "tt_metal/impl/buffers/tensor_prefetcher_fifo.hpp"
 #include "tt_metal/impl/buffers/tensor_prefetcher_request.hpp"
 #include "tt_metal/impl/dispatch/kernels/dispatch_noc_trids.hpp"
@@ -52,7 +54,14 @@ static_assert(kTrids.size() >= 1 && kTrids.end() <= dispatch_noc_trids::kTensorP
 // Groups of this kernel's transactions in flight, one per id, retired in the order they were issued: slot k's
 // transactions carry kTrids[k], and the oldest group is in slot `oldest`.
 struct TridQueue {
+#ifdef TENSOR_PREFETCHER_BENCH_IN_FLIGHT
+    // Benchmarking: fewer groups in flight than this kernel has ids (tensor_prefetcher_bench.h).
+    static constexpr uint32_t kSlots =
+        TENSOR_PREFETCHER_BENCH_IN_FLIGHT < kTrids.size() ? TENSOR_PREFETCHER_BENCH_IN_FLIGHT : kTrids.size();
+    static_assert(kSlots >= 1);
+#else
     static constexpr uint32_t kSlots = kTrids.size();
+#endif
     uint32_t oldest = 0;
     uint32_t in_flight = 0;
 
@@ -105,7 +114,8 @@ inline constexpr Region region{
     .layout = fifo::RegionLayout{
         .lanes = TENSOR_PREFETCHER_LANES, .kernel_state_bytes = TENSOR_PREFETCHER_KERNEL_STATE_BYTES}};
 inline constexpr uint32_t stage_ring_base = region.stage_ring_base();
-inline constexpr uint32_t stage_ring_size = TENSOR_PREFETCHER_STAGE_RING_SIZE;
+// The most stage ring bytes the region holds. The kernels lay out as many as the host says (stage_ring_bytes()).
+inline constexpr uint32_t stage_ring_capacity = TENSOR_PREFETCHER_STAGE_RING_SIZE;
 
 // What the reader and the pusher tell each other about a receiver's share of the stage ring: the bytes the reader has
 // staged that the pusher has not yet pushed (sent on, so the reader may stage into them again), counting the gaps
@@ -118,7 +128,7 @@ namespace stage_counts {
 // (10 cycles to read, against about 38 for an uncached L1 word). A counter counts kLineBytes units in 16 bits: shares,
 // block footprints and end-of-share gaps are whole lines, and the ring is under 4 MiB.
 static_assert(fifo::kMaxReceivers <= 2 * overlay::LLK_INTF_COUNTER_SIZE);
-static_assert(stage_ring_size / fifo::kLineBytes <= 0xFFFF, "A tile counter counts a share's lines in 16 bits");
+static_assert(stage_ring_capacity / fifo::kLineBytes <= 0xFFFF, "A tile counter counts a share's lines in 16 bits");
 FORCE_INLINE constexpr uint64_t group(uint32_t i) { return i / overlay::LLK_INTF_COUNTER_SIZE; }
 FORCE_INLINE constexpr uint64_t counter(uint32_t i) { return i % overlay::LLK_INTF_COUNTER_SIZE; }
 // The first of the L1 words the other builds count in says the counters are reset. The host zeroes it before launch.
@@ -155,8 +165,49 @@ FORCE_INLINE uint32_t unpushed(uint32_t i) { return *region.staged(i) - *region.
 #endif
 }  // namespace stage_counts
 
+// How many runs the host has the kernels cut each receiver's share into (fifo::kStageRunsPerShareOffset), at least 1.
+// Written with stage_ring_bytes(), and read as each tensor is planned.
+FORCE_INLINE uint32_t stage_runs_per_share() {
+    const uint32_t runs = *region_ptr<uint32_t>(region.base, fifo::kStageRunsPerShareOffset);
+    ASSERT(runs > 0);
+    return runs;
+}
+
+// The stage ring bytes the host has the kernels lay their shares out in, at most stage_ring_capacity. The host writes
+// it only while the kernels are idle, so a kernel reads it as it plans a tensor.
+FORCE_INLINE uint32_t stage_ring_bytes() {
+    const uint32_t bytes = *region_ptr<uint32_t>(region.base, fifo::kStageRingBytesOffset);
+    ASSERT(bytes <= stage_ring_capacity && bytes % fifo::kLineBytes == 0);
+    return bytes;
+}
 inline constexpr uint32_t kernel_state_base = TENSOR_PREFETCHER_STATE_BASE;
 inline constexpr uint32_t kernel_state_size = TENSOR_PREFETCHER_STATE_SIZE;
+
+// Benchmarking (tensor_prefetcher_bench.h, TRACE_RING): a kernel answers the host's dump requests where it looks at the
+// terminate word, and notes where it is.
+namespace bench {
+#if defined(TENSOR_PREFETCHER_BENCH_TRACE_RING)
+[[gnu::cold, gnu::noinline]] void answer_dump_request(uint32_t request);
+inline uint32_t where = 0;
+inline uint32_t dump_polls = 0;
+inline uint32_t dump_request_seen = 0;
+FORCE_INLINE void set_where(uint32_t place) { where = place; }
+FORCE_INLINE void poll_dump_request() {
+    namespace tb = tt::tt_metal::tensor_prefetcher_bench;
+    if ((++dump_polls & (tb::kDumpPollPeriod - 1)) == 0) {
+        const uint32_t request = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            TENSOR_PREFETCHER_BENCH_AREA + tb::kDumpRequestOffset + MEM_L1_UNCACHED_BASE);
+        if (request != dump_request_seen) {
+            dump_request_seen = request;
+            answer_dump_request(request);
+        }
+    }
+}
+#else
+FORCE_INLINE void set_where(uint32_t) {}
+FORCE_INLINE void poll_dump_request() {}
+#endif
+}  // namespace bench
 
 // This kernel's view of the FIFO: it retires slots in order and publishes how many it has retired.
 class FifoConsumer {
@@ -167,7 +218,10 @@ public:
         rd_(region_ptr<uint32_t>(region.base, fifo::fifo_rd_offset(TENSOR_PREFETCHER_KERNEL_INDEX))),
         rd_count_(*rd_) {}
 
-    FORCE_INLINE bool terminate_requested() const { return *terminate_ != 0; }
+    FORCE_INLINE bool terminate_requested() const {
+        bench::poll_dump_request();
+        return *terminate_ != 0;
+    }
 
     // Polling the uncached terminate word costs an L1 round trip (~38 cycles). Checking every 32 idle passes keeps
     // shutdown reaction under ~1 us while keeping the active poll loop free of uncached stalls.
@@ -181,6 +235,7 @@ public:
 
     // Waits for the next unretired slot. Returns nullptr if termination was requested first.
     FORCE_INLINE volatile tt_l1_ptr fifo::SlotHeader* wait_for_slot() const {
+        bench::set_where(tt::tt_metal::tensor_prefetcher_bench::kWhereRequestWait);
         WAYPOINT("TFW");
         while (*wr_ == rd_count_) {
             if (terminate_requested()) {
@@ -382,12 +437,25 @@ struct StageGeometry {
     uint32_t block_footprint = 0;
 };
 
+// Benchmarking: the older pusher and reader variants (OLD_PUSHER, WRAP_PUSHER, READER_V2, READER_V3) plan each tensor
+// with plan_tensor(), which the PR's own kernels do not use.
+#if defined(TENSOR_PREFETCHER_BENCH_OLD_PUSHER) || defined(TENSOR_PREFETCHER_BENCH_WRAP_PUSHER) || \
+    defined(TENSOR_PREFETCHER_BENCH_READER_V2) || defined(TENSOR_PREFETCHER_BENCH_READER_V3)
+#define TENSOR_PREFETCHER_BENCH_PLAN_TENSOR
+#endif
+
 // How one tensor of a PREFETCH slot streams: every receiver of every lane, numbered in lane order. The
 // kernels derive the same plan from the same slot, so a receiver number names the same stage share for all.
 struct TensorStream : StageGeometry {
     uint32_t num_receivers = 0;
     // Blocks of each of the tensor's groups per receiver; a group selector decides how many groups arrive.
     uint32_t block_count = 0;
+    // The most blocks one read or one write to a receiver moves: its 1/stage_runs_per_share() of a share.
+    uint32_t share_run_blocks = 1;
+#ifdef TENSOR_PREFETCHER_BENCH_PLAN_TENSOR
+    uint8_t lane[fifo::kMaxReceivers];
+    uint8_t receiver_in_lane[fifo::kMaxReceivers];
+#endif
 
     // The L1 address `offset` bytes into receiver `i`'s share of the stage ring.
     uint32_t stage_addr(uint32_t i, uint32_t offset) const { return stage_ring_base + i * share_bytes + offset; }
@@ -399,7 +467,11 @@ struct TensorStream : StageGeometry {
     static uint32_t max_run_blocks(uint32_t block_bytes) {
         return block_bytes >= kMaxRunBytes ? 1 : kMaxRunBytes / block_bytes;
     }
+#ifdef TENSOR_PREFETCHER_BENCH_MAX_RUN_BYTES
+    static constexpr uint32_t kMaxRunBytes = TENSOR_PREFETCHER_BENCH_MAX_RUN_BYTES;
+#else
     static constexpr uint32_t kMaxRunBytes = 256 * 1024;
+#endif
 };
 
 // How many blocks of `footprint` bytes fit in `bytes`, at most `max_blocks`. Divides only when fewer than
@@ -447,5 +519,46 @@ private:
 
     uint32_t offset_ = 0;
 };
+
+#ifdef TENSOR_PREFETCHER_BENCH_PLAN_TENSOR
+// Plans tensor `e` of a PREFETCH slot. The host serializes one page per lane for the same tensors, so every
+// lane agrees on the geometry and differs only in its bank, its receivers and their slabs.
+FORCE_INLINE void plan_tensor(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t e, TensorStream& stream) {
+    const uint32_t num_lanes = slot->num_lanes;
+    stream.num_receivers = 0;
+    for (uint32_t l = 0; l < num_lanes; ++l) {
+        const LanePage page(slot, l);
+        volatile tt_l1_ptr TensorPrefetcherEntry* entry = page.entry(e);
+        volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout = page.layout_at(entry->layout_offset);
+        // Receiver-contiguous and batched: the host rejects the rest for this placement.
+        ASSERT(
+            layout->layout_mode == static_cast<uint32_t>(TensorPrefetcherLayoutMode::ReceiverContiguous) &&
+            layout->streaming == 0);
+        const uint32_t block_bytes = layout->page_bytes_per_recv;
+        const uint32_t block_count = layout->block_count;
+        if (l == 0) {
+            stream.block_bytes = block_bytes;
+            stream.block_count = block_count;
+        }
+        ASSERT(stream.block_bytes == block_bytes && stream.block_count == block_count);
+        // The lane's pipe receivers, from the sender config page the host stamped into this core's L1.
+        const uint32_t lane_receivers = experimental::load_prefetcher_pipe_config_word(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page.header()->prefetch.target_config_page_addr),
+            REMOTE_DFB_CFG_NUM_RECEIVERS);
+        for (uint32_t r = 0; r < lane_receivers; ++r) {
+            const uint32_t i = stream.num_receivers++;
+            ASSERT(i < fifo::kMaxReceivers);
+            stream.lane[i] = l;
+            stream.receiver_in_lane[i] = r;
+        }
+    }
+    stream.share_bytes = fifo::stage_share_bytes(stage_ring_bytes(), stream.num_receivers);
+    stream.block_footprint = fifo::stage_block_footprint(stream.block_bytes);
+    const uint32_t run_bytes = stream.share_bytes / stage_runs_per_share();
+    stream.share_run_blocks = run_bytes < stream.block_footprint ? 1 : run_bytes / stream.block_footprint;
+    // The host checks the fit at queue time.
+    ASSERT(stream.block_bytes <= fifo::max_stage_block_bytes(stream.share_bytes));
+}
+#endif  // TENSOR_PREFETCHER_BENCH_PLAN_TENSOR
 
 }  // namespace tensor_prefetcher
