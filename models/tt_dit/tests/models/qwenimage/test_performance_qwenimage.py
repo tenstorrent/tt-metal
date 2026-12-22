@@ -173,8 +173,8 @@ def print_report(
     print("=" * 100)
     print(f"Checkpoint: {checkpoint_name}, runs per case: {len(next(iter(iterations.values())))}")
     print(
-        f"Configuration: cfg={pipeline_config['cfg'][0]}, sp={pipeline_config['sp'][0]}, "
-        f"tp={pipeline_config['tp'][0]}, encoder_tp={pipeline_config['encoder_tp'][0]}"
+        f"Configuration: cfg={pipeline_config['cfg'][0]}, sp={pipeline_config['dit_sp'][0]}, "
+        f"tp={pipeline_config['dit_tp'][0]}, encoder_tp={pipeline_config['encoder_tp'][0]}"
     )
     print(f"Mesh Shape: {mesh_device.shape}")
     print(f"Topology: {pipeline_config['topology']}, links: {pipeline_config['num_links']}")
@@ -317,8 +317,8 @@ def test_qwenimage_pipeline_performance(
                 "height": 1024,
                 "num_steps": NUM_INFERENCE_STEPS,
                 "cfg_factor": pipeline_config["cfg"][0],
-                "sp_factor": pipeline_config["sp"][0],
-                "tp_factor": pipeline_config["tp"][0],
+                "sp_factor": pipeline_config["dit_sp"][0],
+                "tp_factor": pipeline_config["dit_tp"][0],
                 "num_frames": 1,
                 "encoder_tp_factor": pipeline_config["encoder_tp"][0],
                 "topology": str(pipeline_config["topology"]),

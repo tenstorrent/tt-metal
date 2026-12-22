@@ -32,8 +32,20 @@ DBCACHE_MESH_DEVICE_PARAMS = [
     ),
 ]
 
+# The edit checkpoints trace one spatial bucket per number of input images (up to 3 for Edit-2509 and 2511) instead of
+# one per resolution. Measured on WH 2x4: Edit 95 MB, Edit-2509 187 MB. WH 4x8 is not measured.
 EDIT_MESH_DEVICE_PARAMS = [
-    preset_row(QwenImagePipeline, (2, 2), id="2x2", device=REQ_EXACT, config={"edit": True}),
-    preset_row(QwenImagePipeline, (2, 4), id="2x4", device=REQ_EXACT, config={"edit": True}),
-    preset_row(QwenImagePipeline, (4, 8), id="4x8", device=REQ_EXACT, config={"edit": True}),
+    preset_row(QwenImagePipeline, (2, 2), id="2x2", device=REQ_EXACT),
+    preset_row(
+        QwenImagePipeline,
+        (2, 4),
+        id="2x4",
+        device={**REQ_EXACT, "trace_region_size": 790_000_000 if is_blackhole() else 200_000_000},
+    ),
+    preset_row(
+        QwenImagePipeline,
+        (4, 8),
+        id="4x8",
+        device={**REQ_EXACT, "trace_region_size": 790_000_000 if is_blackhole() else 600_000_000},
+    ),
 ]
