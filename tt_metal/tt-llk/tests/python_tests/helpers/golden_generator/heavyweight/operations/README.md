@@ -42,6 +42,7 @@ that runs them.
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
+| `pipelines/sfpu_ema.py` | `Ema`, the column-wise exponential moving average of `ckernel_sfpu_ema.h` down a stream of Dest tiles |
 | `pipelines/sfpu_welfords.py` | `Welfords`, the running per-column mean and variance of `ckernel_sfpu_welfords.h` over a stream of Dest tiles |
 
 Layering, each knowing strictly less about the hardware than the one below:
@@ -991,6 +992,20 @@ truncates. The result is the mean and M2 / N: tile row 0 of two tiles in the
 ROW layout, with rows 1 to 3 zeroed, or the raw lanes of a group slot in the
 FACE layout. Both models agree bit for bit. Simplified runs the recurrence on
 the 32 lanes in torch, about 2.5 times faster.
+
+`Ema(alpha_bits, beta_bits, transpose_dest)` runs `calculate_ema` on every
+tile of the run, `y = alpha * y_prev + beta * x` down each column. It is a
+`DestBlockOp` that takes all the tiles at once, because the kernel keeps the
+last output row in LReg[4] from one tile to the next. The weights are the fp32
+bit patterns the kernel loads, and the carry starts at zero. Each row costs
+two SFPMADs, each rounded once to fp32: `beta * x + 0`, then `alpha * y_prev`
+plus that. The kernel writes the output to the Dest tile after the input, and
+`apply_block` returns that tile for each input tile, as the pack reads it. A
+Float16_b Dest truncates each stored row, while the carry stays fp32. With
+`transpose_dest=Transpose.Yes`, each input tile is transposed in Dest first,
+as the kernel's `transpose_dest` does, which moves every value exactly. Both
+models agree bit for bit. Simplified runs the recurrence on the 32 columns in
+torch, about 3 times faster.
 
 ### On SrcS
 

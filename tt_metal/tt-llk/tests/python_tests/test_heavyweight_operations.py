@@ -38,6 +38,7 @@ from helpers.golden_generator.heavyweight.operations import (
     EltwiseBinaryGolden,
     EltwiseBinaryReuseDestGolden,
     EltwiseBinarySpec,
+    Ema,
     Fill,
     FoldLayout,
     In,
@@ -3070,4 +3071,83 @@ def test_welfords_models_agree(op, fmt):
     rows = torch.rand(128, 32, generator=generator, dtype=torch.float64) * 8 - 2
     granular = _welfords(op, rows, fmt, SfpuModel.Granular)
     simplified = _welfords(op, rows, fmt, SfpuModel.Simplified)
+    assert torch.equal(granular, simplified)
+
+
+_HALF_BITS, _ONE_BITS = 0x3F000000, 0x3F800000
+
+
+def _ema(op, rows, dest_acc, model):
+    """Float16_b tiles whose rows are `rows`, a [32 * tiles, 32] stack, run
+    through `op` from SrcA into a Float32 Dest with `dest_acc`, else a
+    Float16_b one, and packed in the Dest format, as [tile, row, column]."""
+    tiles = rows.shape[0] // 32
+    fmt = DataFormat.Float16_b
+    tilized = rows.reshape(tiles, 2, 16, 2, 16).permute(0, 1, 3, 2, 4).reshape(-1)
+    out = (
+        get_golden(SfpuSpec(op, unpack_to_dest=False), QUASAR)
+        .run(
+            tilized.to(torch.bfloat16),
+            fmt,
+            DataFormat.Float32 if dest_acc else fmt,
+            dest_acc=dest_acc,
+            sfpu_model=model,
+        )
+        .to(torch.float64)
+    )
+    return (
+        out.reshape(tiles, 2, 2, 16, 16).permute(0, 1, 3, 2, 4).reshape(tiles, 32, 32)
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_ema_carries_the_chain_across_tiles(model):
+    """With alpha 0.5 and beta 1, a 2 in row 0 and zeros below halve down
+    every column, through the second tile too."""
+    rows = torch.zeros(64, 32, dtype=torch.float64)
+    rows[0] = 2.0
+    out = _ema(Ema(_HALF_BITS, _ONE_BITS), rows, True, model).reshape(64, 32)
+    expected = (2.0 * 0.5 ** torch.arange(64, dtype=torch.float64)).reshape(64, 1)
+    assert torch.equal(out, expected.expand(64, 32))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_ema_store_to_a_float16_b_dest_truncates(model):
+    """Row 1 is 0.5 * (1 + 3 * 2**-7) + 1 = 1.5 + 3 * 2**-8, which the store
+    truncates to 1.5 + 2**-7 where rounding would give 1.5 + 2**-6."""
+    rows = torch.zeros(32, 32, dtype=torch.float64)
+    rows[0] = 1 + 3 * 2.0**-7
+    rows[1] = 1.0
+    out = _ema(Ema(_HALF_BITS, _ONE_BITS), rows, False, model)
+    assert torch.equal(out[0, 1], torch.full((32,), 1.5 + 2.0**-7, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_ema_transpose_dest_runs_down_the_input_rows(model):
+    """transpose_dest makes the chain run along each input row instead."""
+    generator = torch.Generator().manual_seed(5)
+    rows = (torch.rand(64, 32, generator=generator, dtype=torch.float64) * 8 - 4).to(
+        torch.bfloat16
+    )
+    transposed = rows.reshape(2, 32, 32).transpose(1, 2).reshape(64, 32)
+    op = Ema(_HALF_BITS, _ONE_BITS)
+    expected = _ema(op, transposed.double(), False, model)
+    out = _ema(
+        dataclasses.replace(op, transpose_dest=Transpose.Yes),
+        rows.double(),
+        False,
+        model,
+    )
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("dest_acc", [False, True])
+@pytest.mark.parametrize("transpose", [Transpose.No, Transpose.Yes])
+def test_ema_models_agree(dest_acc, transpose):
+    generator = torch.Generator().manual_seed(13)
+    rows = torch.rand(96, 32, generator=generator, dtype=torch.float64) * 8 - 4
+    rows = rows.to(torch.bfloat16).double()
+    op = Ema(0x3F19999A, 0x3ECCCCCC, transpose)
+    granular = _ema(op, rows, dest_acc, SfpuModel.Granular)
+    simplified = _ema(op, rows, dest_acc, SfpuModel.Simplified)
     assert torch.equal(granular, simplified)
