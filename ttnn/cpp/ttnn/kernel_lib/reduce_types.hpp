@@ -110,6 +110,8 @@ enum class AccumulateReloadMode : std::uint8_t {
 enum class ReducePartialMode : std::uint8_t {
     None = 0,
     // ReduceAlgorithm::Native scales the last tile with the partial scaler; a zero scaler also excludes MAX inputs.
+    // On Blackhole, MAX + REDUCE_ROW applies scaler face 0 to every data face (tt-metal #60736), so padded face
+    // columns are not masked for that combination.
     Scaler = 1,
     // ReduceAlgorithm::TileSum masks the last tile before folding it into DST.
     Mask = 2,

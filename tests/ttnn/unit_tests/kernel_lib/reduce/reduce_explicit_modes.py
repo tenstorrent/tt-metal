@@ -954,16 +954,33 @@ def _skip_reason(device, case: ReduceCase) -> str | None:
         return "bf16 MIN is not validated on Quasar"
     if case.additive:
         return "TileSum is not validated on Quasar"
+    if case.partial:
+        return "Quasar Native reduce rejects partial scalers; use TileSum + Mask"
     if case.pool == "MAX" and case.dim == "REDUCE_ROW" and case.calls > 1:
         return "The MAX row accumulator reload is not supported on Quasar"
     return None
 
 
 @pytest.mark.parametrize("case", ALL_CASES, ids=lambda case: case.name)
-def test_reduce_explicit_modes(device, case: ReduceCase):
+def test_reduce_explicit_modes(device, request, case: ReduceCase):
     reason = _skip_reason(device, case)
     if reason:
         pytest.skip(reason)
+    # TODO: fix the partial reduce scaler for MAX reduce on Blackhole. Blackhole's MAX REDUCE_ROW gives every
+    # data face scaler face 0 since tt-metal #60736, so the partial scaler no longer zeroes padded face columns.
+    if (
+        "BLACKHOLE" in str(device.arch()).upper()
+        and not case.additive
+        and case.pool == "MAX"
+        and case.dim == "REDUCE_ROW"
+        and case.partial
+    ):
+        request.node.add_marker(
+            pytest.mark.xfail(
+                reason="Fails with the partial reduce scaler on Blackhole; TODO fix for MAX REDUCE_ROW (#60736)",
+                strict=True,
+            )
+        )
 
     actual, expected = _run_case(device, case)
     if case.input_dtype == "int32":

@@ -9,6 +9,7 @@
 //   runtime args:      [dst_addr, num_output_tiles, scale_bits]
 
 #include <cstdint>
+#include <optional>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -31,11 +32,12 @@ void kernel_main() {
     const uint32_t num_output_tiles = get_arg_val<uint32_t>(1);
     const float scale = __builtin_bit_cast(float, get_arg_val<uint32_t>(2));
 
+    std::optional<DataflowBufferAnyPattern> auxiliary;
     if constexpr (produce_auxiliary) {
-        DataflowBuffer auxiliary(cb_auxiliary);
+        auxiliary.emplace(cb_auxiliary);
         dataflow_kernel_lib::
             prepare_reduce_auxiliary_tiles<cb_auxiliary, algorithm, pool_type, reduce_dim, partial_elements>(
-                auxiliary, scale);
+                *auxiliary, scale);
     }
 
     const uint32_t page_bytes = get_local_cb_interface(cb_output).fifo_page_size;

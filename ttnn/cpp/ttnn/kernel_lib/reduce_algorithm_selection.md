@@ -36,6 +36,8 @@ The runnable example is `tests/ttnn/unit_tests/kernel_lib/reduce/test_reduce_alg
    - Quasar has no measurements. `Native` cannot take a partial edge there (its LLK applies face 0 of the scaler
      to every face), so a non-tile-aligned `REDUCE_ROW`/`REDUCE_COL` on Quasar must use `TileSum` with
      `ReducePartialMode::Mask`. `TileSum` on Quasar does not support `WaitAndPopPerTile` or `CopySeedSfpuAdd`.
+   - On Blackhole, `Native` `MAX` + `REDUCE_ROW` also applies face 0 of the scaler to every face (tt-metal
+     #60736), so `ReducePartialMode::Scaler` does not mask padded face columns for that combination.
 4. Accuracy can override the cutoff in favour of `TileSum`:
    - `REDUCE_SCALAR` AVG: `Native` applies `1/sqrt(N)` twice, `TileSum` applies `1/N` once on an fp32 sum. In
      fp32 DEST the max error drops from ~1.5e-3 to ~8e-6 (see [Accuracy](#accuracy)).
@@ -145,7 +147,7 @@ matters.
 `TileSum` is chosen when the reduced tiles per output `R` is at least the cutoff. Row is `REDUCE_ROW`
 (reduce W), column is `REDUCE_COL` (reduce H), scalar is `REDUCE_SCALAR` (reduce HW).
 
-**Blackhole** (P150b, 2026-09-23)
+**Blackhole** (P150b, 2026-09-23; measured before Blackhole fast reduce, #60736)
 
 | Math fidelity | Row | Column | Scalar |
 |---|---:|---:|---:|

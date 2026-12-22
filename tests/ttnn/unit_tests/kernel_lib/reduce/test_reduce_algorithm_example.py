@@ -220,6 +220,8 @@ def _run(device, example: Example) -> tuple[torch.Tensor, torch.Tensor]:
 
 @pytest.mark.parametrize("example", _examples(), ids=_example_id)
 def test_reduce_algorithm_example(device, example: Example):
+    if "QUASAR" in str(device.arch()).upper() and example.algorithm == "Native" and example.partial:
+        pytest.skip("Quasar Native reduce rejects partial scalers; use TileSum + Mask")
     actual, expected = _run(device, example)
     tolerance = 0.05 * expected.abs().max().item() + 0.02
     assert torch.allclose(actual, expected, rtol=0.0, atol=tolerance), (actual - expected).abs().max()
