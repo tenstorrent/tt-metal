@@ -7,9 +7,9 @@
 #include <algorithm>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 
@@ -18,8 +18,7 @@ using namespace tt::tt_metal;
 static const uint32_t max_read_size = 2048;  // max read size in bytes for reader and writer kernels
 
 namespace ttnn::prim {
-using ttnn::operations::data_movement::float_to_uint16;
-using ttnn::operations::data_movement::pack_two_uint16_into_uint32;
+using ttnn::operations::data_movement::pack_scalar_into_uint32;
 
 namespace {
 
@@ -60,8 +59,9 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
     auto stick_size = W * a.element_size();
     auto stick_size_padded = W_padded * a.element_size();
     auto stick_size_padded_front = front_pad[-1] * a.element_size();
-    uint32_t stick_size_padded_aligned = tt::align(stick_size_padded, hal::get_l1_alignment());
-    uint32_t stick_size_padded_DRAM_aligned = tt::align(stick_size_padded, hal::get_dram_alignment());
+    const auto props = tt::tt_metal::experimental::get_device_properties(*a.device());
+    uint32_t stick_size_padded_aligned = tt::align(stick_size_padded, props.node_local_mem_alignment());
+    uint32_t stick_size_padded_DRAM_aligned = tt::align(stick_size_padded, props.dram_alignment());
 
     // Input page-based addressing
     uint32_t num_input_pages_in_row = 1;
@@ -103,14 +103,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
 
     TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
 
-    uint32_t packed_pad_value;
-    if (a.dtype() == DataType::INT32 || a.dtype() == DataType::UINT32) {
-        packed_pad_value = pad_value;
-    } else if (a.dtype() == DataType::UINT16) {
-        packed_pad_value = pack_two_uint16_into_uint32({float_to_uint16(pad_value), float_to_uint16(pad_value)});
-    } else {
-        packed_pad_value = pack_two_bfloat16_into_uint32({bfloat16(pad_value), bfloat16(pad_value)});
-    }
+    uint32_t packed_pad_value = pack_scalar_into_uint32(a.dtype(), pad_value);
 
     Group<DataflowBufferSpec> dataflow_buffers;
 
@@ -126,7 +119,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
     // pad_align: a realignment staging area, allocated only when the reader can actually take one of
     // the two branches that use it. Registration and binding stay gated on needs_pad_align_dfb /
     // PAD_ALIGN_DFB — an unbound declared scratchpad is rejected at program creation.
-    bool unaligned = stick_size_padded_aligned % hal::get_dram_alignment() != 0;
+    bool unaligned = stick_size_padded_aligned % props.dram_alignment() != 0;
     const bool needs_pad_align_dfb = stick_size_padded_front != 0 || unaligned;
     if (needs_pad_align_dfb) {
         scratchpads.push_back(ScratchpadSpec{

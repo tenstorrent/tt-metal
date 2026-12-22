@@ -41,11 +41,13 @@ def _memcfg(mesh, spec):
 
 
 def _upload(x, mesh, spec, dt):
-    tt = U.to_tt(x, mesh, dtype=U.DTYPES[dt])
+    tt = U.to_tt(x, mesh, dtype=U.bf8_dtype(dt))
     return tt if spec == "dram" else U.op("to_memory_config")(tt, _memcfg(mesh, spec))
 
 
 def _run(mesh, shape, a_dt, b_dt, a_mem, b_mem, out_mem):
+    # bfloat8_b runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see ``op_utils.bf8_dtype``).
+    U.xfail_bf8_on_quasar(a_dt, b_dt)
     a = U.torch_rand(shape)
     b = U.torch_rand(shape)
     tt_a = _upload(a, mesh, a_mem, a_dt)

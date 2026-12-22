@@ -25,7 +25,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <vector>
 
@@ -222,7 +222,9 @@ CaseResult run_case(const Case& c) {
         "composite",
         device,
         [&]() { (void)composite_forward(in.gate, in.up); },
-        [&]() { (void)ttml::metal::swiglu_elemwise_bw(in.gate, in.up, in.dL_dh, in.preallocated_dgate); }));
+        [&]() {
+            (void)ttml::metal::swiglu_elemwise_bw(in.gate, in.up, in.dL_dh, /*activation=*/{}, in.preallocated_dgate);
+        }));
 
     result.arms.push_back(run_arm(
         "packed",
