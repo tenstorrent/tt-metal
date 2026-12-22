@@ -11,6 +11,9 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #if ROW_MAJOR_OUTPUT
 #include "api/compute/pack_untilize.h"
+#elif defined(INDEXED_BFP8_OUTPUT)
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/pack.h"
 #endif
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
@@ -80,7 +83,7 @@ void kernel_main() {
     DataflowBuffer cos_interm_dfb_obj(cos_interm_dfb);
     DataflowBuffer sin_interm_dfb_obj(sin_interm_dfb);
     DataflowBuffer out_dfb_obj(out_dfb);
-#if ROW_MAJOR_OUTPUT
+#if ROW_MAJOR_OUTPUT || defined(INDEXED_BFP8_OUTPUT)
     // Row-major output (indexed RoPE with a concat prefix): each tile row leaves as one untilized block of the
     // prefix tiles (from the reader) then the rotated ones, 32 rows of (prefix_Wt + Wt) tiles' width, for the writer.
     constexpr auto prefix_dfb = dfb::prefix;
@@ -217,6 +220,37 @@ void kernel_main() {
                 rows_dfb_obj.push_back(row_Wt);
                 // Back to those formats, which the next tile row's first reconfigure starts from.
                 reconfig_data_format_srca(out_dfb, cos_interm_dfb);
+                pack_reconfig_data_format(rows_dfb, out_dfb);
+#elif defined(INDEXED_BFP8_OUTPUT)
+                // Preserve the BF16 rounding point before typecast, including the rotated tail.
+                // Each half of DEST holds at least four tiles with either accumulator precision.
+                static_assert(row_Wt == 16 && Wt == 2);
+                prefix_dfb_obj.wait_front(prefix_Wt);
+                out_dfb_obj.wait_front(Wt);
+                rows_dfb_obj.reserve_back(row_Wt);
+                pack_reconfig_data_format(out_dfb, rows_dfb);
+                copy_init(prefix_dfb);
+                constexpr uint32_t block = 4;
+                for (uint32_t base = 0; base < row_Wt; base += block) {
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < block; ++i) {
+                        const uint32_t tile = base + i;
+                        if (tile < prefix_Wt) {
+                            copy_tile(prefix_dfb, tile, i);
+                        } else {
+                            copy_tile(out_dfb, tile - prefix_Wt, i);
+                        }
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < block; ++i) {
+                        pack_tile(i, rows_dfb);
+                    }
+                    tile_regs_release();
+                }
+                prefix_dfb_obj.pop_front(prefix_Wt);
+                out_dfb_obj.pop_front(Wt);
+                rows_dfb_obj.push_back(row_Wt);
                 pack_reconfig_data_format(rows_dfb, out_dfb);
 #endif
 

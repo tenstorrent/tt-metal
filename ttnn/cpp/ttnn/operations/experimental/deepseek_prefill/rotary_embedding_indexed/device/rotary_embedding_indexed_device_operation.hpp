@@ -36,6 +36,7 @@ struct RotaryEmbeddingIndexedDeviceOperation {
         uint32_t rotary_offset;
         uint32_t input_heads_per_group;
         uint32_t output_heads_per_group;
+        bool pack_bfp8;
         MemoryConfig output_mem_config;
         ttnn::DeviceComputeKernelConfig compute_kernel_config;
         // Write the output row-major (each row the prefix channels then the rotated ones), for a consumer that
@@ -128,6 +129,7 @@ ttnn::Tensor rotary_embedding_indexed(
     bool row_major_output = false,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     uint32_t input_heads_per_group = 1,
-    uint32_t output_heads_per_group = 1);
+    uint32_t output_heads_per_group = 1,
+    bool pack_bfp8 = false);
 
 }  // namespace ttnn::prim

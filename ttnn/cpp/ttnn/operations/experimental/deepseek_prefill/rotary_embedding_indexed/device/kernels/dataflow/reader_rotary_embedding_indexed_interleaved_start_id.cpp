@@ -119,7 +119,7 @@ void kernel_main() {
     const auto s3 = TensorAccessor(tensor::trans_mat);
 
     DataflowBuffer dfb_input(dfb::input);
-#if ROW_MAJOR_OUTPUT
+#if ROW_MAJOR_OUTPUT || defined(INDEXED_BFP8_OUTPUT)
     // Row-major output: compute untilizes each tile row's prefix tiles with its rotated ones, so the reader fetches
     // them.
     constexpr auto prefix_Wt = get_arg(args::prefix_Wt);
@@ -217,10 +217,16 @@ void kernel_main() {
 
                 noc.async_read_barrier();
                 dfb_input.push_back(Wt);
-#if ROW_MAJOR_OUTPUT
+#if ROW_MAJOR_OUTPUT || defined(INDEXED_BFP8_OUTPUT)
                 dfb_prefix.reserve_back(prefix_Wt);
                 uint32_t prefix_l1_write_addr = dfb_prefix.get_write_ptr();
-                const uint32_t prefix_first_page = ((batch_id * n_heads + head_num) * Ht + seq_tile) * prefix_Wt;
+                // In the BFP8 path the prefix accessor aliases input, with its full head stride.
+                const uint32_t prefix_first_page = ((batch_id * n_heads + head_num) * Ht + seq_tile) *
+#if ROW_MAJOR_OUTPUT
+                                                   prefix_Wt;
+#else
+                                                   input_Wt;
+#endif
                 for (uint32_t col = 0; col < prefix_Wt; ++col) {
                     noc.async_read(
                         s_prefix,
