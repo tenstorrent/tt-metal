@@ -37,45 +37,117 @@ def get_conv_output_dim(input, window, stride=1, pad=0, dilation=1):
 
 
 # TODO: remove this function after #21040 is fixed
-def prepare_conv_transpose2d_weights(*args, **kwargs):
+def prepare_conv_transpose2d_weights(
+    *,
+    weight_tensor,
+    input_memory_config,
+    input_layout,
+    weights_format,
+    in_channels,
+    out_channels,
+    batch_size,
+    input_height,
+    input_width,
+    kernel_size,
+    stride,
+    padding,
+    output_padding=(0, 0),
+    dilation,
+    has_bias,
+    groups,
+    device,
+    input_dtype,
+    output_dtype=None,
+    conv_config=None,
+    compute_config=None,
+    dram_slice_config=None,
+    mirror_kernel=True,
+):
     """
-    TTNN ConvTranspose2D applies preprocessing to the weights tensors before performing the conv_tranpose2D operation, to convert the weights into a format suitable for the operation.
-    This can be applied just once to the weights and bias tensors, and the resulting tensors can be reused for multiple invocations of the same operation.
-    The exact format of the weights and bias tensors depends on the input tensor parameters and the sharding scheme.
+    Prepares ``ttnn.conv_transpose2d`` weights on the device, in the layout the convolution uses for one set of its
+    arguments.
 
-    Args:
-        *args: Must be empty. The C++ op accepts keyword arguments only.
-        **kwargs: Keyword arguments forwarded to the C++ op as keyword arguments.
+    Prepare the weights once and pass the result as `weight_tensor` to each ``ttnn.conv_transpose2d`` call with the
+    same arguments: the same input memory configuration, layout and data type, the same sizes, and the same
+    `conv_config`, `compute_config`, `dram_slice_config` and `mirror_kernel`. With a bias, set `conv_config.weights_dtype`,
+    and pass a bias prepared by ``ttnn.prepare_conv_transpose2d_bias`` with the same arguments, including `conv_config`.
 
-    The following arguments are forwarded to the C++ op as keyword arguments:
-        - weight_tensor (ttnn.Tensor): the weight tensor in PyTorch Conv2d format.
-        - input_memory_config (ttnn.MemoryConfig): the memory configuration for the input tensor.
-        - input_layout (ttnn.Layout): the layout of the input tensor.
-        - weights_format (str): the format of the weights tensor. Currently only supports IOHW. (in_channels, out_channels, kernel_height, kernel_width)
-        - in_channels (int): number of input channels.
-        - out_channels (int): number of output channels.
-        - batch_size (int): batch size.
-        - input_height (int): height of the input tensor.
-        - input_width (int): width of the input tensor.
-        - kernel_size (tuple[int, int]): size of the convolving kernel.
-        - stride (tuple[int, int]): stride of the cross-correlation.
-        - padding (tuple[int, int] or tuple[int, int, int, int]): zero-padding added to both sides of the input. [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].
-        - output_padding (tuple[int, int]): additional size added to one side of each dimension in the output. Must match the value passed to conv_transpose2d so weight preparation and the op agree on the output size and slicing. Default: [0, 0].
-        - dilation (tuple[int, int]): spacing between kernel elements.
-        - has_bias (bool): whether the convolution has a bias term.
-        - groups (int): number of blocked connections from input channels to output channels.
-        - device (ttnn.IDevice): the device to use.
-        - input_dtype (ttnn.DataType): the data type of the input tensor.
-        - output_dtype (ttnn.DataType, optional): the data type of the output tensor. Default None (uses input_dtype).
-        - conv_config (ttnn.Conv2dConfig, optional): configuration for convolution. Default: None.
-        - compute_config (ttnn.DeviceComputeKernelConfig, optional): configuration for compute kernel. Default: None.
-        - dram_slice_config (ttnn.Conv2dSliceConfig, optional): configuration for DRAM slicing. Default: None.
-        - mirror_kernel (bool, optional): mirror the kernel during preparation; set to False if it is already mirrored. Default: True.
+    Keyword Args:
+        weight_tensor (ttnn.Tensor): the weights, in [in_channels, out_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout.
+        input_memory_config (ttnn.MemoryConfig): the memory configuration of the convolution's input.
+        input_layout (ttnn.Layout): the layout of the convolution's input.
+        weights_format (str): the order of the weights' dimensions: ``"IOHW"``.
+        in_channels (int): the number of input channels.
+        out_channels (int): the number of output channels.
+        batch_size (int): the batch size.
+        input_height (int): the input height.
+        input_width (int): the input width.
+        kernel_size (tuple[int, int]): the kernel height and width.
+        stride (tuple[int, int]): the stride along the height and width.
+        padding (tuple[int, int] or tuple[int, int, int, int]): [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].
+        output_padding (tuple[int, int], optional): the size added to the bottom and the right of the output. Defaults to `(0, 0)`.
+        dilation (tuple[int, int]): the spacing between kernel elements along the height and width.
+        has_bias (bool): whether the convolution has a bias.
+        groups (int): the number of groups the input and output channels are split into.
+        device (ttnn.MeshDevice): the device to prepare the weights on.
+        input_dtype (ttnn.DataType): the data type of the convolution's input.
+        output_dtype (ttnn.DataType, optional): the data type of the convolution's output. Defaults to `None`, which uses `input_dtype`.
+        conv_config (ttnn.Conv2dConfig, optional): the convolution's config. Its `weights_dtype` sets the data type of the prepared weights. Defaults to `None`.
+        compute_config (ttnn.DeviceComputeKernelConfig, optional): the convolution's compute kernel configuration. Defaults to `None`.
+        dram_slice_config (ttnn.Conv2dSliceConfig, optional): the convolution's DRAM slice config. Defaults to `None`.
+        mirror_kernel (bool, optional): whether to flip the kernel along its height and width, as a transposed convolution of `weight_tensor` needs. Pass `False` for weights that are already flipped. Defaults to `True`.
 
-    :return: The preprocessed weight tensor on device
-    :rtype: [ttnn.Tensor]: The preprocessed weight tensor on device
+    Returns:
+        ttnn.Tensor: the prepared weights, on the device in TILE layout, in `conv_config.weights_dtype`, or in the data type of `weight_tensor` when it isn't set.
+
+    Note:
+        Supported weight dtypes and layouts, on the host:
+
+        .. list-table::
+           :header-rows: 1
+
+           * - Dtypes
+             - Layouts
+           * - BFLOAT16, FLOAT32
+             - ROW_MAJOR
+
+        Supported prepared weight dtypes and layouts, in `conv_config.weights_dtype`:
+
+        .. list-table::
+           :header-rows: 1
+
+           * - Dtypes
+             - Layouts
+           * - BFLOAT16, FLOAT32, BFLOAT8_B
+             - TILE
+
+        Without `conv_config.weights_dtype`, the weights keep the data type of `weight_tensor`.
     """
-    return ttnn._ttnn.operations.conv.prepare_conv_transpose2d_weights(*args, **kwargs)
+    return ttnn._ttnn.operations.conv.prepare_conv_transpose2d_weights(
+        weight_tensor=weight_tensor,
+        input_memory_config=input_memory_config,
+        input_layout=input_layout,
+        weights_format=weights_format,
+        in_channels=in_channels,
+        out_channels=out_channels,
+        batch_size=batch_size,
+        input_height=input_height,
+        input_width=input_width,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        output_padding=output_padding,
+        dilation=dilation,
+        has_bias=has_bias,
+        groups=groups,
+        device=device,
+        input_dtype=input_dtype,
+        output_dtype=output_dtype,
+        conv_config=conv_config,
+        compute_config=compute_config,
+        dram_slice_config=dram_slice_config,
+        mirror_kernel=mirror_kernel,
+    )
 
 
 # TODO: remove this function after #21040 is fixed
@@ -85,30 +157,24 @@ def prepare_conv_transpose2d_bias(*args, **kwargs):
     This can be applied just once to the weights and bias tensors, and the resulting tensors can be reused for multiple invocations of the same convolution operation.
     The exact format of the weights and bias tensors depends on the input tensor parameters and the sharding scheme.
 
-    Args:
-        *args: Must be empty. The C++ op accepts keyword arguments only.
-        **kwargs: Keyword arguments forwarded to the C++ op as keyword arguments.
-
-    The following arguments are forwarded to the C++ op as keyword arguments:
-        - bias_tensor (ttnn.Tensor): the bias tensor in PyTorch Conv2d format.
-        - input_memory_config (ttnn.MemoryConfig): the memory configuration for the input tensor.
-        - input_layout (ttnn.Layout): the layout of the input tensor.
-        - in_channels (int): number of input channels.
-        - out_channels (int): number of output channels.
-        - batch_size (int): batch size.
-        - input_height (int): height of the input tensor.
-        - input_width (int): width of the input tensor.
-        - kernel_size (tuple[int, int]): size of the convolving kernel.
-        - stride (tuple[int, int]): stride of the cross-correlation.
-        - padding (tuple[int, int] or tuple[int, int, int, int]): zero-padding added to both sides of the input. [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].
-        - dilation (tuple[int, int]): spacing between kernel elements.
-        - device (ttnn.IDevice): the device to use.
-        - input_dtype (ttnn.DataType): the data type of the input tensor.
-        - output_dtype (ttnn.DataType, optional): the data type of the output tensor. Default None (uses input_dtype).
-        - groups (int): number of blocked connections from input channels to output channels.
-        - conv_config (ttnn.Conv2dConfig, optional): configuration for convolution. This config must have weights_dtype set to the same dtype as the processed weights tensor. Default: None.
-        - compute_config (ttnn.DeviceComputeKernelConfig, optional): configuration for compute kernel. Default: None.
-        - dram_slice_config (ttnn.Conv2dSliceConfig, optional): configuration for DRAM slicing. Default: None.
+    :param ttnn.Tensor bias: the bias tensor in PyTorch Conv2d format.
+    :param ttnn.MemoryConfig input_memory_config: the memory configuration for the input tensor.
+    :param ttnn.Tensor input_layout: the layout of the input tensor.
+    :param int: in_channels:  number of input channels.
+    :param int: out_channels:  number of output channels.
+    :param int: batch_size:  batch size.
+    :param int: input_height:  height of the input tensor.
+    :param int: input_width:  width of the input tensor.
+    :param tuple[int  , int] kernel_size: size of the convolving kernel.
+    :param tuple[int, int] stride: stride of the cross-correlation.
+    :param tuple[int, int] or tuple[int, int, int, int]) padding: zero-padding added to both sides of the input. [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].
+    :param tuple[int, int] dilation: spacing between kernel elements.
+    :param ttnn.IDevice device:  the device to use.
+    :param ttnn.DataType input_dtype: the data type of the input tensor.
+    :param ttnn.DataType, None output_dtype: the data type of the output tensor. Default None (uses input_dtype)
+    :param int groups:  number of blocked connections from input channels to output channels.
+    :param ttnn.Conv2dConfig, None conv_config: configuration for convolution. This config must have weights_dtype set to the same dtype as the processed weights tensor. Default: None
+    :param ttnn.DeviceComputeKernelConfig, None compute_config: configuration for compute kernel. Default: None
 
     :return: The preprocessed bias tensor on device
     :rtype: [ttnn.Tensor]: The preprocessed bias tensor on device
@@ -118,82 +184,207 @@ def prepare_conv_transpose2d_bias(*args, **kwargs):
 
 
 # TODO: remove this function after #21040 is fixed
-def prepare_conv_weights(*args, **kwargs):
+def prepare_conv_weights(
+    *,
+    weight_tensor,
+    input_memory_config,
+    input_layout,
+    weights_format,
+    in_channels,
+    out_channels,
+    batch_size,
+    input_height,
+    input_width,
+    kernel_size,
+    stride,
+    padding,
+    dilation,
+    has_bias,
+    groups,
+    device,
+    input_dtype,
+    output_dtype=None,
+    conv_config=None,
+    compute_config=None,
+    slice_config=None,
+):
     """
-    TTNN Conv2D applies preprocessing to the weights tensors before performing the convolution operation, to convert the weights into a format suitable for the operation.
-    This can be applied just once to the weights and bias tensors, and the resulting tensors can be reused for multiple invocations of the same convolution operation.
-    The exact format of the weights and bias tensors depends on the input tensor parameters and the sharding scheme.
+    Prepares ``ttnn.conv2d`` weights on the device, in the layout the convolution uses for one set of its arguments.
 
-    Args:
-        *args: Must be empty. The C++ op accepts keyword arguments only.
-        **kwargs: Keyword arguments forwarded to the C++ op as keyword arguments.
+    Prepare the weights once and pass the result as `weight_tensor` to each ``ttnn.conv2d`` call with the same
+    arguments: the same input memory configuration, layout and data type, the same sizes, and the same `conv_config`,
+    `compute_config` and `slice_config`. When the convolution has a bias, set `conv_config.weights_dtype`, and pass the
+    same `conv_config` to ``ttnn.prepare_conv_bias``.
 
-    The following arguments are forwarded to the C++ op as keyword arguments:
-        - weight_tensor (ttnn.Tensor): the weight tensor in PyTorch Conv2d format.
-        - input_memory_config (ttnn.MemoryConfig): the memory configuration for the input tensor.
-        - input_layout (ttnn.Layout): the layout of the input tensor.
-        - weights_format (str): the format of the weights tensor. Currently only supports OIHW. (out_channels, in_channels, kernel_height, kernel_width)
-        - in_channels (int): number of input channels.
-        - out_channels (int): number of output channels.
-        - batch_size (int): batch size.
-        - input_height (int): height of the input tensor.
-        - input_width (int): width of the input tensor.
-        - kernel_size (tuple[int, int]): size of the convolving kernel.
-        - stride (tuple[int, int]): stride of the cross-correlation.
-        - padding (tuple[int, int] or tuple[int, int, int, int]): zero-padding added to both sides of the input. [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].
-        - dilation (tuple[int, int]): spacing between kernel elements.
-        - has_bias (bool): whether the convolution has a bias term.
-        - groups (int): number of blocked connections from input channels to output channels.
-        - device (ttnn.IDevice): the device to use.
-        - input_dtype (ttnn.DataType): the data type of the input tensor.
-        - output_dtype (ttnn.DataType, optional): the data type of the output tensor. Default None (uses input_dtype).
-        - conv_config (ttnn.Conv2dConfig, optional): configuration for convolution. Default: None.
-        - compute_config (ttnn.DeviceComputeKernelConfig, optional): configuration for compute kernel. Default: None.
-        - slice_config (ttnn.Conv2dSliceConfig, optional): configuration for DRAM slicing. Default: None.
+    Keyword Args:
+        weight_tensor (ttnn.Tensor): the weights, in [out_channels, in_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout.
+        input_memory_config (ttnn.MemoryConfig): the memory configuration of the convolution's input.
+        input_layout (ttnn.Layout): the layout of the convolution's input.
+        weights_format (str): the order of the weights' dimensions: ``"OIHW"``.
+        in_channels (int): the number of input channels.
+        out_channels (int): the number of output channels.
+        batch_size (int): the batch size.
+        input_height (int): the input height.
+        input_width (int): the input width.
+        kernel_size (tuple[int, int]): the kernel height and width.
+        stride (tuple[int, int]): the stride along the height and width.
+        padding (tuple[int, int] or tuple[int, int, int, int]): [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].
+        dilation (tuple[int, int]): the spacing between kernel elements along the height and width.
+        has_bias (bool): whether the convolution has a bias.
+        groups (int): the number of groups the input and output channels are split into.
+        device (ttnn.MeshDevice): the device to prepare the weights on.
+        input_dtype (ttnn.DataType): the data type of the convolution's input.
+        output_dtype (ttnn.DataType, optional): the data type of the convolution's output. Defaults to `None`, which uses `input_dtype`.
+        conv_config (ttnn.Conv2dConfig, optional): the convolution's config. Its `weights_dtype` sets the data type of the prepared weights. Defaults to `None`.
+        compute_config (ttnn.DeviceComputeKernelConfig, optional): the convolution's compute kernel configuration. Defaults to `None`.
+        slice_config (ttnn.Conv2dSliceConfig, optional): the convolution's slice config. Defaults to `None`.
 
-    :return: The preprocessed weight tensor on device
-    :rtype: [ttnn.Tensor]: The preprocessed weight tensor on device
+    Returns:
+        ttnn.Tensor: the prepared weights, on the device in TILE layout, in `conv_config.weights_dtype`, or in the data type of `weight_tensor` when it isn't set.
+
+    Note:
+        Supported weight dtypes and layouts, on the host:
+
+        .. list-table::
+           :header-rows: 1
+
+           * - Dtypes
+             - Layouts
+           * - BFLOAT16, FLOAT32
+             - ROW_MAJOR
+
+        Supported prepared weight dtypes and layouts, in `conv_config.weights_dtype`:
+
+        .. list-table::
+           :header-rows: 1
+
+           * - Dtypes
+             - Layouts
+           * - BFLOAT16, FLOAT32, BFLOAT8_B
+             - TILE
+
+        Without `conv_config.weights_dtype`, the weights keep the data type of `weight_tensor`.
     """
-    return ttnn._ttnn.operations.conv.prepare_conv_weights(*args, **kwargs)
+    return ttnn._ttnn.operations.conv.prepare_conv_weights(
+        weight_tensor=weight_tensor,
+        input_memory_config=input_memory_config,
+        input_layout=input_layout,
+        weights_format=weights_format,
+        in_channels=in_channels,
+        out_channels=out_channels,
+        batch_size=batch_size,
+        input_height=input_height,
+        input_width=input_width,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        has_bias=has_bias,
+        groups=groups,
+        device=device,
+        input_dtype=input_dtype,
+        output_dtype=output_dtype,
+        conv_config=conv_config,
+        compute_config=compute_config,
+        slice_config=slice_config,
+    )
 
 
 # TODO: remove this function after #21040 is fixed
-def prepare_conv_bias(*args, **kwargs):
+def prepare_conv_bias(
+    *,
+    bias_tensor,
+    input_memory_config,
+    input_layout,
+    in_channels,
+    out_channels,
+    batch_size,
+    input_height,
+    input_width,
+    kernel_size,
+    stride,
+    padding,
+    dilation,
+    groups,
+    device,
+    input_dtype,
+    output_dtype=None,
+    conv_config,
+    compute_config=None,
+    slice_config=None,
+):
     """
-    TTNN Conv2D applies preprocessing to the bias tensors before performing the convolution operation, to convert the bias into a format suitable for the operation.
-    This can be applied just once to the weights and bias tensors, and the resulting tensors can be reused for multiple invocations of the same convolution operation.
-    The exact format of the weights and bias tensors depends on the input tensor parameters and the sharding scheme.
+    Prepares a ``ttnn.conv2d`` bias on the device, in the layout the convolution uses for one set of its arguments.
 
-    Args:
-        *args: Must be empty. The C++ op accepts keyword arguments only.
-        **kwargs: Keyword arguments forwarded to the C++ op as keyword arguments.
+    Pass the result as `bias_tensor` to each ``ttnn.conv2d`` call with the same arguments, together with weights
+    prepared by ``ttnn.prepare_conv_weights`` in the same data type.
 
-    The following arguments are forwarded to the C++ op as keyword arguments:
-        - bias_tensor (ttnn.Tensor): the bias tensor in PyTorch Conv2d format.
-        - input_memory_config (ttnn.MemoryConfig): the memory configuration for the input tensor.
-        - input_layout (ttnn.Layout): the layout of the input tensor.
-        - in_channels (int): number of input channels.
-        - out_channels (int): number of output channels.
-        - batch_size (int): batch size.
-        - input_height (int): height of the input tensor.
-        - input_width (int): width of the input tensor.
-        - kernel_size (tuple[int, int]): size of the convolving kernel.
-        - stride (tuple[int, int]): stride of the cross-correlation.
-        - padding (tuple[int, int] or tuple[int, int, int, int]): zero-padding added to both sides of the input. [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].
-        - dilation (tuple[int, int]): spacing between kernel elements.
-        - device (ttnn.IDevice): the device to use.
-        - input_dtype (ttnn.DataType): the data type of the input tensor.
-        - output_dtype (ttnn.DataType, optional): the data type of the output tensor. Default None (uses input_dtype).
-        - groups (int): number of blocked connections from input channels to output channels.
-        - conv_config (ttnn.Conv2dConfig, optional): configuration for convolution. This config must have weights_dtype set to the same dtype as the processed weights tensor. Default: None.
-        - compute_config (ttnn.DeviceComputeKernelConfig, optional): configuration for compute kernel. Default: None.
-        - slice_config (ttnn.Conv2dSliceConfig, optional): configuration for DRAM slicing. Default: None.
+    Keyword Args:
+        bias_tensor (ttnn.Tensor): the bias, in [1, 1, 1, out_channels] format on the host in ROW_MAJOR layout.
+        input_memory_config (ttnn.MemoryConfig): the memory configuration of the convolution's input.
+        input_layout (ttnn.Layout): the layout of the convolution's input.
+        in_channels (int): the number of input channels.
+        out_channels (int): the number of output channels.
+        batch_size (int): the batch size.
+        input_height (int): the input height.
+        input_width (int): the input width.
+        kernel_size (tuple[int, int]): the kernel height and width.
+        stride (tuple[int, int]): the stride along the height and width.
+        padding (tuple[int, int] or tuple[int, int, int, int]): [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right].
+        dilation (tuple[int, int]): the spacing between kernel elements along the height and width.
+        groups (int): the number of groups the input and output channels are split into.
+        device (ttnn.MeshDevice): the device to prepare the bias on.
+        input_dtype (ttnn.DataType): the data type of the convolution's input.
+        output_dtype (ttnn.DataType, optional): the data type of the convolution's output. Defaults to `None`, which uses `input_dtype`.
+        conv_config (ttnn.Conv2dConfig): the convolution's config, with `weights_dtype` set to the data type of the prepared weights.
+        compute_config (ttnn.DeviceComputeKernelConfig, optional): the convolution's compute kernel configuration. Defaults to `None`.
+        slice_config (ttnn.Conv2dSliceConfig, optional): the convolution's slice config, accepted for symmetry with ``ttnn.prepare_conv_weights``; the prepared bias is the same for every slice config. Defaults to `None`.
 
-    :return: The preprocessed bias tensor on device
-    :rtype: [ttnn.Tensor]: The preprocessed bias tensor on device
+    Returns:
+        ttnn.Tensor: the prepared bias, on the device in TILE layout, in `conv_config.weights_dtype`.
 
+    Note:
+        Supported bias dtypes and layouts, on the host:
+
+        .. list-table::
+           :header-rows: 1
+
+           * - Dtypes
+             - Layouts
+           * - BFLOAT16, FLOAT32
+             - ROW_MAJOR
+
+        Supported prepared bias dtypes and layouts, in `conv_config.weights_dtype`:
+
+        .. list-table::
+           :header-rows: 1
+
+           * - Dtypes
+             - Layouts
+           * - BFLOAT16, FLOAT32, BFLOAT8_B
+             - TILE
     """
-    return ttnn._ttnn.operations.conv.prepare_conv_bias(*args, **kwargs)
+    return ttnn._ttnn.operations.conv.prepare_conv_bias(
+        bias_tensor=bias_tensor,
+        input_memory_config=input_memory_config,
+        input_layout=input_layout,
+        in_channels=in_channels,
+        out_channels=out_channels,
+        batch_size=batch_size,
+        input_height=input_height,
+        input_width=input_width,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        groups=groups,
+        device=device,
+        input_dtype=input_dtype,
+        output_dtype=output_dtype,
+        conv_config=conv_config,
+        compute_config=compute_config,
+        slice_config=slice_config,
+    )
 
 
 def _golden_function(

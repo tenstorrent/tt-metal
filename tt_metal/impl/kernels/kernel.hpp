@@ -7,22 +7,27 @@
 #include <tt-umd/types/core_coordinates.hpp>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <variant>
 #include <vector>
 
-#include "api/tt-metalium/kernel_types.hpp"
-#include "api/tt-metalium/runtime_args_data.hpp"
-#include "api/tt-metalium/device.hpp"
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "impl/host_api/temp_quasar_api.hpp"
-#include "api/tt-metalium/experimental/offline_kernel_compile.hpp"
+#include <tt-metalium/experimental/offline_kernel_compile.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_mux_spec.hpp>
 #include <tt-metalium/workload/specification/scratchpad_spec.hpp>
 #include "impl/context/metal_context.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/metal2_host_api/sram_arena_support.hpp"
-#include "core_coord.hpp"
-#include "hal_types.hpp"
 #include "jit_build/jit_build_settings.hpp"
 #include "impl/program/program_impl.hpp"
 #include "impl/kernels/kernel_source.hpp"
@@ -144,7 +149,7 @@ using SemaphoreBindingHandleMap = std::unordered_map<std::string, SemaphoreBindi
 
 // Metal 2.0: per-kernel resolved TensorBinding.
 // Carries the offsets the kernel-side codegen needs to emit a token, plus the program-level
-// TensorParameter name so SetProgramRunArgs can fill the binding's base-address slot
+// TensorParameter name so Program::set_program_run_args can fill the binding's base-address slot
 // (and any runtime accessor fields) from the corresponding TensorArgument at enqueue time.
 struct TensorBindingHandle {
     std::string accessor_name;          // user-facing identifier (kernel symbol in `tensor::`)
@@ -177,7 +182,7 @@ struct TensorBindingHandle {
 //  - The base address is allocated at Program-compile time or supplied through an SRAMArena
 //    argument, and is passed to the kernel as an implicit CRTA.
 //  - Since the address is persistent across enqueues, we store it on the Kernel object rather
-//    than rely on the statefulness of the CRTA buffer. (The invariant of SetProgramRunArgs is that
+//    than rely on the statefulness of the CRTA buffer. (The invariant of Program::set_program_run_args is that
 //    the CRTA and RTA buffers are completely overwritten when it's called.)
 //  - It is possible for DFB size overrides to be applied between enqueues. If this happens, the
 //    allocated scratchpad addresses will update between enqueues as well.
@@ -191,17 +196,78 @@ struct ScratchpadBindingHandle {
     uint32_t allocated_address = 0;           // L1 base address; 0 until allocated or bound
     std::optional<LLKMetadata> llk_metadata;  // LLK related metadata (dataformat/ tile format)
     // Present only if the binding handle could share it's allocation with another scratchpad.
-    // Configured in advanced options: ScratchpadAdvancedOptions::allow_instance_multi_binding.
+    // Set for allow_instance_multi_binding, override_placement, and the map of a fabric mux. Grouping allocations
+    // does not itself permit multiple binding kernel instances on a reserved node.
     // For all the scratchpad binding handle sharing the same identifier,
     // the size_bytes are all equivalent.
     //
     // Note this field does not affect kernel hash computation,
     // as the build artifact of 2 kernels with/without shared allocation is the same.
     //
-    // The ScratchpadSpecName serves as an identifier & does not carry specific meaning.
-    using AllocationIdentifier = ScratchpadSpecName;
-    std::optional<ScratchpadSpecName> shared_allocation_identifier;
+    // The name serves as an identifier & does not carry specific meaning: a ScratchpadSpecName for a user scratchpad,
+    // or a FabricMuxSpecName for the map of a fabric mux, so that the two never share an allocation.
+    using AllocationIdentifier = std::variant<ScratchpadSpecName, experimental::FabricMuxSpecName>;
+    std::optional<AllocationIdentifier> shared_allocation_identifier;
     std::optional<SRAMArenaSource> allocation_override;
+    // Resolved reservation nodes, excluded from the kernel hash.
+    // Invariant: Placement is non-empty and fixed for the Program's lifetime.
+    CoreRangeSet placement;
+};
+
+// Metal 2.0: per-kernel resolved GlobalSemaphore binding. The address is a run argument: Program::set_program_run_args
+// writes the bound GlobalSemaphore's address into the word at addr_crta_word.
+struct GlobalSemaphoreBindingHandle {
+    std::string accessor_name;                    // user-facing identifier (kernel symbol in `global_sem::`)
+    std::string global_semaphore_parameter_name;  // refers back to the program-level GlobalSemaphoreParameter
+    uint32_t addr_crta_word = 0;                  // word index of the address slot within the kernel's CRTA buffer
+};
+
+// Metal 2.0: per-kernel resolved MeshSocket binding. The config address is a run argument:
+// Program::set_program_run_args writes the bound MeshSocket's config buffer address into the word at addr_crta_word.
+struct MeshSocketBindingHandle {
+    std::string accessor_name;               // user-facing identifier (kernel symbol in `mesh_socket::`)
+    std::string mesh_socket_parameter_name;  // refers back to the program-level MeshSocketParameter
+    uint32_t addr_crta_word = 0;             // word index of the address slot within the kernel's CRTA buffer
+};
+
+// Metal 2.0: the words of a fabric connection binding on each device of the MeshDevice that the Program was built on,
+// in mesh order: for each node in the spec's links, the words of that node.
+using FabricConnectionWordsByDevice =
+    std::vector<std::pair<distributed::MeshCoordinate, std::unordered_map<CoreCoord, std::vector<uint32_t>>>>;
+
+// Metal 2.0: per-kernel resolved fabric connection binding (KernelAdvancedOptions::FabricConnectionBinding).
+// Emitted as a constexpr token in the `fabric::` namespace. On every node of the kernel, the binding owns
+// num_targets * words_per_target RTA words from rta_word, one block per target in target order:
+//   [router ethernet channel, teardown semaphore id, buffer index semaphore id]
+// On a 2D fabric, each block also holds [destination chip id, destination mesh id].
+// Each node of the kernel is in the spec's links.
+// The words are immutable and differ per device that the Program runs on: the runtime writes the first device's words
+// on every node when it creates the node's RTA buffer. Where the Program runs on another device, the MeshWorkload gives
+// that device its own words as per-device runtime args (see ProgramImpl::device_specific_runtime_args).
+struct FabricConnectionBindingHandle {
+    static constexpr uint32_t kWordsPerTarget1D = 3;
+    static constexpr uint32_t kWordsPerTarget2D = 5;
+
+    std::string accessor_name;  // user-facing identifier (kernel symbol in `fabric::`)
+    uint32_t rta_word = 0;      // word index of the binding's first RTA word, on every node
+    uint32_t num_targets = 0;
+    uint32_t words_per_target = 0;
+    // The words of each node in the spec's links, on each device.
+    FabricConnectionWordsByDevice words_by_device;
+};
+
+// Metal 2.0: per-kernel resolved fabric mux binding (KernelAdvancedOptions::FabricMuxBinding).
+// Emitted as a constexpr token in the `fabric_mux::v1::` or `fabric_mux::v2::` namespace, after the version of the
+// bound mux. On every node of the kernel, the binding owns num_words RTA words from rta_word: the V1 or V2 mux client
+// args of the node's channel. The words are immutable and the same on every device that the Program runs on.
+struct FabricMuxBindingHandle {
+    std::string accessor_name;  // user-facing identifier (kernel symbol in `fabric_mux::v<version>::`)
+    uint32_t version = 1;       // the version of the bound mux: 1 or 2
+    uint32_t rta_word = 0;      // word index of the binding's first RTA word, on every node
+    uint32_t num_words = 0;     // the number of the binding's RTA words, on every node
+    uint32_t num_buffers_per_client = 0;  // the bound mux's num_buffers_per_client
+    // The words of each node of the kernel.
+    std::unordered_map<CoreCoord, std::vector<uint32_t>> words_by_node;
 };
 
 // Metal 2.0: per-kernel resolved PrefetcherPipe accessor (KernelAdvancedOptions::PrefetcherPipeBinding).
@@ -267,6 +333,8 @@ public:
     const CoreRangeSet& core_range_set() const { return core_range_set_; }
 
     const std::set<CoreCoord>& cores_with_runtime_args() const { return core_with_runtime_args_; }
+    // 1 when runtime-arg storage is prefixed with a watcher count word, else 0.
+    uint32_t watcher_count_word_offset() const { return watcher_count_word_offset_; }
 
     const std::map<std::string, std::string>& defines() const { return defines_; }
 
@@ -287,18 +355,22 @@ public:
     // block for easy removal. Accessor/override methods are public; the
     // backing members follow under `protected:`, and the enclosing `public:`
     // access is restored after the closing fence.
-    const NamedRuntimeArgNamespaces& named_runtime_arg_namespaces() const { return named_runtime_arg_namespaces_; }
-    void set_named_runtime_arg_namespaces(const NamedRuntimeArgNamespaces& namespaces) {
-        named_runtime_arg_namespaces_ = namespaces;
+    // The maps are shared, read-only, by the kernels built from the same named args (process_named_args).
+    const NamedRuntimeArgNamespaces& named_runtime_arg_namespaces() const;
+    void set_named_runtime_arg_namespaces(std::shared_ptr<const NamedRuntimeArgNamespaces> namespaces) {
+        named_runtime_arg_namespaces_ = std::move(namespaces);
     }
-    const NamedCTArgNamespaces& named_ct_arg_namespaces() const { return named_ct_arg_namespaces_; }
-    void set_named_ct_arg_namespaces(const NamedCTArgNamespaces& namespaces) { named_ct_arg_namespaces_ = namespaces; }
+    const NamedCTArgNamespaces& named_ct_arg_namespaces() const;
+    void set_named_ct_arg_namespaces(std::shared_ptr<const NamedCTArgNamespaces> namespaces) {
+        named_ct_arg_namespaces_ = std::move(namespaces);
+    }
     void process_named_runtime_args(std::function<void(const NamedRuntimeArgNamespaces&)>) const override;
     void process_named_ct_arg_namespaces(std::function<void(const NamedCTArgNamespaces&)>) const override;
 
 protected:
-    NamedRuntimeArgNamespaces named_runtime_arg_namespaces_;
-    NamedCTArgNamespaces named_ct_arg_namespaces_;
+    // Null means none.
+    std::shared_ptr<const NamedRuntimeArgNamespaces> named_runtime_arg_namespaces_;
+    std::shared_ptr<const NamedCTArgNamespaces> named_ct_arg_namespaces_;
 
 public:
     ////////////////////////////////////////////////////////////
@@ -317,6 +389,10 @@ public:
     std::size_t logical_common_runtime_arg_count() const;
     RuntimeArgsData& common_runtime_args_data();
     void set_common_runtime_args_count(uint32_t count);
+    // Once a command sequence is assembled, the runtime-arg views point into it and hold the current values. Before
+    // the program's command sequences are discarded, copy the current values back into the kernel's own storage and
+    // point the views there again, so the next assembly starts from them.
+    void reclaim_runtime_args_from_command_sequence();
     uint32_t get_common_runtime_args_count() const { return this->common_runtime_args_count_; }
 
     virtual bool configure(
@@ -373,6 +449,55 @@ public:
     void set_scratchpad_binding_handles(std::vector<ScratchpadBindingHandle> handles) {
         scratchpad_binding_handles_ = std::move(handles);
     }
+    // GlobalSemaphore binding handles are set post-construction (before compile: they are part of
+    // the kernel cache key and of kernel_bindings_generated.h).
+    void process_global_semaphore_binding_handles(
+        std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)>) const override;
+    const std::vector<GlobalSemaphoreBindingHandle>& global_semaphore_binding_handles() const {
+        return global_semaphore_binding_handles_;
+    }
+    void set_global_semaphore_binding_handles(std::vector<GlobalSemaphoreBindingHandle> handles) {
+        global_semaphore_binding_handles_ = std::move(handles);
+    }
+    // MeshSocket binding handles are set post-construction (before compile: they are part of
+    // the kernel cache key and of kernel_bindings_generated.h).
+    void process_mesh_socket_binding_handles(
+        std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)>) const override;
+    const std::vector<MeshSocketBindingHandle>& mesh_socket_binding_handles() const {
+        return mesh_socket_binding_handles_;
+    }
+    void set_mesh_socket_binding_handles(std::vector<MeshSocketBindingHandle> handles) {
+        mesh_socket_binding_handles_ = std::move(handles);
+    }
+    // Fabric connection binding handles are set post-construction (before compile: they are part of
+    // the kernel cache key and of kernel_bindings_generated.h).
+    void process_fabric_connection_binding_handles(
+        std::function<void(const std::string& accessor_name, uint32_t rta_word, uint32_t num_targets)>) const override;
+    const std::vector<FabricConnectionBindingHandle>& fabric_connection_binding_handles() const {
+        return fabric_connection_binding_handles_;
+    }
+    void set_fabric_connection_binding_handles(std::vector<FabricConnectionBindingHandle> handles) {
+        fabric_connection_binding_handles_ = std::move(handles);
+    }
+    // Writes the words of each fabric connection binding into the RTA buffer of each node that the kernel runs on:
+    // the resolved words on a node in the spec's links, zeros on other nodes.
+    // precondition: each node of the kernel has an RTA buffer that holds the fabric connection section.
+    void write_fabric_connection_runtime_args();
+    // Fabric mux binding handles are set post-construction (before compile: they are part of the kernel cache key and
+    // of kernel_bindings_generated.h).
+    void process_fabric_mux_binding_handles(
+        std::function<void(
+            const std::string& accessor_name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_client)>)
+        const override;
+    const std::vector<FabricMuxBindingHandle>& fabric_mux_binding_handles() const {
+        return fabric_mux_binding_handles_;
+    }
+    void set_fabric_mux_binding_handles(std::vector<FabricMuxBindingHandle> handles) {
+        fabric_mux_binding_handles_ = std::move(handles);
+    }
+    // Writes the words of each fabric mux binding into the RTA buffer of each node that the kernel runs on.
+    // precondition: each node of the kernel has an RTA buffer that holds the fabric mux section.
+    void write_fabric_mux_runtime_args();
     // PrefetcherPipe binding handles are set post-construction (before compile: they are part of
     // the kernel cache key and of kernel_bindings_generated.h).
     void process_prefetcher_pipe_binding_handles(
@@ -456,9 +581,9 @@ public:
 
     // Resolve query_buf_rw's raw slots to bound objects (TensorParameter name + bound buffer address).
     // Non-const: reads the kernel's CRTA (where the runtime wrote the bound addresses), so the addresses are those
-    // of the last SetProgramRunArgs / UpdateTensorArgs -- call after the final run-args update for the enqueue being
-    // analyzed, and after the binary is compiled. A slot that can't be resolved marks the result opaque.
-    // `program` is the one this kernel belongs to: it holds the address each borrowed-memory DFB is bound to.
+    // of the last Program::set_program_run_args / Program::update_tensor_args -- call after the final run-args update
+    // for the enqueue being analyzed, and after the binary is compiled. A slot that can't be resolved marks the result
+    // opaque. `program` is the one this kernel belongs to: it holds the address each borrowed-memory DFB is bound to.
     ResolvedBufRw resolve_buf_rw(const IDevice& device, const detail::ProgramImpl& program);
 
     void set_precompiled_config(experimental::PrecompiledKernelConfig config);
@@ -514,6 +639,14 @@ protected:
     std::vector<ScratchpadBindingHandle> scratchpad_binding_handles_;
     // Metal 2.0: tensor binding sequences (set post-construction, like scratchpads).
     std::vector<TensorBindingSequenceHandle> tensor_binding_sequences_;
+    // Metal 2.0: GlobalSemaphore bindings (set post-construction, like scratchpads).
+    std::vector<GlobalSemaphoreBindingHandle> global_semaphore_binding_handles_;
+    // Metal 2.0: MeshSocket bindings (set post-construction, like GlobalSemaphores).
+    std::vector<MeshSocketBindingHandle> mesh_socket_binding_handles_;
+    // Metal 2.0: fabric connection bindings (set post-construction; immutable per-node words).
+    std::vector<FabricConnectionBindingHandle> fabric_connection_binding_handles_;
+    // Metal 2.0: fabric mux bindings (set post-construction; immutable per-node words).
+    std::vector<FabricMuxBindingHandle> fabric_mux_binding_handles_;
     // Metal 2.0: PrefetcherPipe accessors -> program slot (set post-construction, like scratchpads).
     std::vector<PrefetcherPipeBindingHandle> prefetcher_pipe_binding_handles_;
     // Metal 2.0: number of user CTA-vararg words at the start of compile_time_args_.

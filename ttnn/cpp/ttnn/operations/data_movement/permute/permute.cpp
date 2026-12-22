@@ -3,17 +3,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "permute.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/data_movement/transpose/device/transpose_utils.hpp"
 #include "ttnn/operations/data_movement/permute/device/permute_device_operation.hpp"
 
-#include <tt-metalium/hal.hpp>
 #include "ttnn/tensor/tensor_utils.hpp"
 
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 
 namespace ttnn::operations::data_movement::detail {
 
@@ -55,7 +56,11 @@ ttnn::Tensor permute_impl(
             }
             auto output_padded_shape = ttnn::Shape(std::move(out_padded_vec));
             auto spec = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                a, output_padded_shape, output_mem_config->memory_layout(), input_orientation_hint);
+                a,
+                output_padded_shape,
+                output_mem_config->memory_layout(),
+                output_mem_config->buffer_type(),
+                input_orientation_hint);
             resolved_mc =
                 MemoryConfig(output_mem_config->memory_layout(), output_mem_config->buffer_type(), std::move(spec));
         }
@@ -68,6 +73,30 @@ ttnn::Tensor permute_impl(
     auto prim_permute = [&](const ttnn::Tensor& input) -> ttnn::Tensor {
         return ttnn::prim::permute(input, dims, output_mem_config.value_or(a.memory_config()), std::nullopt, pad_value);
     };
+
+    // An MX tile (Quasar) is not a flat element array: only the 4D CN permute moves whole tiles. Every other MX
+    // permute, including rank > 4, runs in bfloat16 and is packed back to MX. The bfloat16 copy is 2x the MX size (more
+    // for a padded dim), so it is staged in DRAM rather than in the L1 the caller asked for. Sharded MX tensors are
+    // rejected for those permutes: the bfloat16 detour is interleaved, so a sharded input or output would silently
+    // change placement. Identity and CN permutes keep their native (sharded-capable) paths.
+    if (tt::tt_metal::is_mx(a.dtype())) {
+        bool identity = true;
+        for (uint32_t i = 0; i < dims.size(); ++i) {
+            identity = identity && dims[i] == i;
+        }
+        const bool is_cn_permute = rank == 4 && dims[0] == 1 && dims[1] == 0 && dims[2] == 2 && dims[3] == 3;
+        if (!(identity && rank == 4) && !is_cn_permute) {
+            TT_FATAL(
+                !a.is_sharded() && !(output_mem_config.has_value() && output_mem_config->is_sharded()),
+                "permute of an MX tensor ({}) supports interleaved input and output only; convert with "
+                "ttnn.to_memory_config first.",
+                a.dtype());
+            const auto dram = ttnn::DRAM_MEMORY_CONFIG;
+            auto as_bf16 = ttnn::typecast(a, DataType::BFLOAT16, dram);
+            auto permuted = permute_impl(as_bf16, dims, dram, pad_value);
+            return ttnn::typecast(permuted, a.dtype(), output_mem_config.value_or(a.memory_config()));
+        }
+    }
 
     if (rank > 4) {
         if (a.is_sharded()) {
@@ -91,9 +120,18 @@ ttnn::Tensor permute_impl(
     bool cn = N == 1 && C == 0 && H == 2 && W == 3;
     bool cnwh = N == 1 && C == 0 && H == 3 && W == 2;
     bool bfloat8_supported = wh || cn || cnwh;
-    bool typecast = formatted_input_tensor.dtype() == DataType::BFLOAT8_B and !bfloat8_supported && !a.is_sharded();
-    formatted_input_tensor =
-        typecast ? ttnn::typecast(formatted_input_tensor, DataType::BFLOAT16) : formatted_input_tensor;
+    // Only the WH and CN kernels handle block-float tiles, so bfloat8_b and bfloat4_b go through bfloat16 elsewhere.
+    // A sharded permute that keeps dim 0 runs as transposes, and ttnn::transpose does its own block-float conversion:
+    // only its WH and CN kernels take block-float tiles, and HC converts to bfloat16 and back around the transpose.
+    // So the conversion still happens for such a permute, just inside transpose, not here.
+    const bool sharded_transpose_chain = a.is_sharded() && N == 0;
+    const DataType input_dtype = formatted_input_tensor.dtype();
+    bool typecast = (input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported &&
+                    !sharded_transpose_chain;
+    // A sharded input stages its bfloat16 detour in DRAM, so the bfloat16 copies don't take L1 next to the input.
+    const bool stage_in_dram = typecast && a.is_sharded();
+    formatted_input_tensor = typecast && !stage_in_dram ? ttnn::typecast(formatted_input_tensor, DataType::BFLOAT16)
+                                                        : formatted_input_tensor;
 
     auto output = formatted_input_tensor;
     auto transpose_wh = [&](const ttnn::Tensor& input,
@@ -133,6 +171,17 @@ ttnn::Tensor permute_impl(
                 input_memory_config.created_with_nd_shard_spec()
                     ? MemoryConfig(input_memory_config.buffer_type(), input_memory_config.nd_shard_spec())
                     : MemoryConfig(input_memory_config.memory_layout(), input_memory_config.buffer_type()));
+            if (stage_in_dram) {
+                // typecast can't change the memory layout, so the moves to and from DRAM are explicit. The conversion
+                // back runs on the interleaved tensor, whose padding fill has no single-slice limit.
+                const auto target_config =
+                    PermuteDeviceOperation::compute_output_specs({dims, effective_config, pad_value}, {a, std::nullopt})
+                        .memory_config();
+                const auto dram = ttnn::DRAM_MEMORY_CONFIG;
+                auto as_bf16 = ttnn::typecast(ttnn::to_memory_config(a, dram, std::nullopt), DataType::BFLOAT16);
+                auto permuted = ttnn::prim::permute(as_bf16, dims, dram, std::nullopt, pad_value);
+                return ttnn::to_memory_config(ttnn::typecast(permuted, input_dtype), target_config, std::nullopt);
+            }
             output = ttnn::prim::permute(formatted_input_tensor, dims, effective_config, std::nullopt, pad_value);
         }
     } else {
@@ -149,7 +198,7 @@ ttnn::Tensor permute_impl(
         }
     }
     // Convert back to original dtype if typecast was performed.
-    output = typecast ? ttnn::typecast(output, DataType::BFLOAT8_B) : output;
+    output = typecast && !stage_in_dram ? ttnn::typecast(output, input_dtype) : output;
     return output;
 }
 
@@ -217,6 +266,7 @@ ttnn::Tensor permute(
     if (operations::data_movement::detail::is_permute_nop(input_tensor, normalized_dims)) {
         return ttnn::to_memory_config(input_tensor, memory_config.value_or(input_tensor.memory_config()));
     }
+    operations::data_movement::validate_default_tile(input_tensor, "ttnn.permute");
 
     auto adjust_order = [](const ttsl::SmallVector<uint32_t>& dims) {
         ttsl::SmallVector<uint32_t> new_order;
@@ -235,14 +285,7 @@ ttnn::Tensor permute(
 
     const auto input_layout = input_tensor.layout();
 
-    if (input_layout == Layout::ROW_MAJOR && memory_config.has_value() && memory_config->is_sharded() &&
-        memory_config->shard_spec().has_value()) {
-        uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
-        TT_FATAL(
-            memory_config->shard_spec()->shape[1] * input_tensor.element_size() % (l1_alignment) == 0,
-            "Shard page size must be aligned to {}B for L1 Tensor",
-            l1_alignment);
-    }
+    // prim::permute stages a row-major output whose sharded rows are not aligned, so any shard width works here.
     auto output_tensor = operations::data_movement::detail::permute_impl(itensor, iorder, memory_config, pad_value);
     output_tensor = ttnn::to_layout(output_tensor, input_layout);
 

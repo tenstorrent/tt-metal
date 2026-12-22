@@ -15,14 +15,14 @@ you branched off, *not* latest main. Name any two refs and it compares those ins
 ```bash
 S=tt_metal/tt-llk/.claude/scripts/perf_compare_commits.sh
 
-$S blackhole perf_math_matmul                                   # branch vs branch point
-$S blackhole perf_math_matmul --baseline v0.60.0                # vs a tag
-$S wormhole  perf_math_matmul --baseline 1a2b3c4 --current 9f8e7d6   # two hashes
-$S blackhole perf_math_matmul --baseline HEAD~5 --dry-run       # what would it measure?
+$S blackhole perf_matmul                                   # branch vs branch point
+$S blackhole perf_matmul --baseline v0.60.0                # vs a tag
+$S wormhole  perf_matmul --baseline 1a2b3c4 --current 9f8e7d6   # two hashes
+$S blackhole perf_matmul --baseline HEAD~5 --dry-run       # what would it measure?
 ```
 
-In Claude Code, `/perf-regression-check perf_math_matmul` (or "compare perf of
-`perf_math_matmul` between abc123 and def456") drives the same script.
+In Claude Code, `/perf-regression-check perf_matmul` (or "compare perf of
+`perf_matmul` between abc123 and def456") drives the same script.
 
 ## Options
 | option | default | meaning |
@@ -65,11 +65,12 @@ asserts.
   ±10% away because the kernel layout moved. Prove whether the measured code changed with the
   "Layout sensitivity" steps in `SKILL.md` before calling it a regression.
 - **Accounting:** a schema version or `tile_cnt` change makes points incomparable; it is not a
-  regression (`../perf-test/references/perf-facts.md`).
+  regression; a rename recorded in the catalog still matches
+  (`../perf-test/references/perf-facts.md`).
 
 ## Cost
 A full sweep per side per iteration, plus a build per commit — for a test like
-`perf_math_matmul` expect **~15 min** the first time. After that, any comparison involving an
+`perf_matmul` expect **~15 min** the first time. After that, any comparison involving an
 already-measured commit reuses its cached runs, so a chain of comparisons (A-vs-B, then
 B-vs-C) only pays for the new commit.
 
@@ -79,7 +80,8 @@ includes from outside it), a private build tree, then N producer/consumer sweeps
 between the two sides so thermals and other tenants bias neither. The two sets of CSVs go to
 `perf/regression_compare.py` — the same module the PR gate runs — which reads the raw
 `perf_data` CSVs directly (no Parquet, no database — works on any commit, merged or not) and
-reports median-vs-median per point.
+reports median-vs-median per point. Renames recorded in the schema catalog are mapped first
+(`SKILL.md`, "Interpreting results").
 
 A point is a regression only when it is **both** more than `--threshold` slower **and** more
 than `--min-cycles` slower. Either clause alone produces false positives: percentage on small

@@ -11,6 +11,7 @@ from typing import Any
 
 import ttml
 from ttml.datasets import Batch
+from ttml.models.deepseek.moe import update_expert_biases
 from ttml.trainers import SFTTrainer, TrainerCallback
 
 import moe_activation_logger
@@ -22,11 +23,11 @@ class ThroughputCallback(TrainerCallback):
     """Print wall-clock TPS / TFLOPS / MFU every `log_interval` steps."""
 
     def __init__(
-        self, flops_per_token: float, peak_tflops: float, data_parallel_size: int = 1, log_interval: int = 1
+        self, flops_per_token: float, peak_tflops: float, token_shards: int = 1, log_interval: int = 1
     ) -> None:
         self._flops_per_token = flops_per_token
         self._peak_tflops = peak_tflops
-        self._data_parallel_size = max(1, int(data_parallel_size))
+        self._token_shards = max(1, int(token_shards))
         self._log_interval = max(1, int(log_interval))
         self._step_start: float | None = None
         self._tokens_in_step: int = 0
@@ -37,8 +38,8 @@ class ThroughputCallback(TrainerCallback):
 
     def on_after_forward(self, trainer: SFTTrainer, batch: Batch, loss: float) -> None:
         shape = batch.input_ids.shape()
-        # Per-device micro-shard tokens × data_parallel_size = global tokens processed this step.
-        self._tokens_in_step += int(shape[0]) * int(shape[-1]) * self._data_parallel_size
+        # Per-device micro-shard tokens × the devices holding disjoint tokens (dp, fsdp, cp) = global tokens this step.
+        self._tokens_in_step += int(shape[0]) * int(shape[-1]) * self._token_shards
 
     def on_step_end(self, trainer: SFTTrainer, step: int, step_loss: float = 0.0, *args: Any, **kwargs: Any) -> None:
         if step % self._log_interval != 0 or self._step_start is None:
@@ -117,12 +118,11 @@ class MoECallback(TrainerCallback):
         if not hasattr(trainer.model, "get_moe_layers"):
             return
         moe_layers = trainer.model.get_moe_layers()
-        # Log BEFORE update_expert_bias: update resets the underlying _token_counts buffer,
+        # Log BEFORE update_expert_biases: the update resets the underlying _token_counts buffer,
         # which the logger reads to compute activation probabilities.
         if self._log_path and moe_activation_logger.should_log_step(step):
             moe_activation_logger.log_step_expert_balance(self._log_path, step, moe_layers)
-        for layer in moe_layers:
-            layer.update_expert_bias()
+        update_expert_biases(moe_layers)
 
 
 class AverageLossCallback(TrainerCallback):

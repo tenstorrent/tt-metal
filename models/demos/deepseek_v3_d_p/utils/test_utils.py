@@ -10,6 +10,7 @@ from typing import Any, Optional, Union
 import torch
 from loguru import logger
 from safetensors import safe_open
+from safetensors.torch import save_file
 
 import ttnn
 from models.demos.deepseek_v3.utils.hf_model_utils import dequantize_state_dict as _fp8_dequantize_state_dict
@@ -30,6 +31,17 @@ def read_sharded_rows(tensor_dir: Path, key: str, start: int, end: int) -> torch
             parts.append(f.get_slice(key)[max(start, s) - s : min(end, e) - s].to(torch.float32))
     assert parts, f"no shards overlap rows [{start}:{end}] in {tensor_dir}"
     return torch.cat(parts, dim=0)
+
+
+def write_sharded_rows(tensor_dir: Path, key: str, start: int, rows: torch.Tensor) -> None:
+    """Write `rows` as rows [start, start + len(rows)) of `key`: one rows_<s>_<e>.safetensors shard that
+    read_sharded_rows reads back. Rejects a shard that overlaps another (re-writing the same range replaces it)."""
+    end = start + rows.shape[0]
+    tensor_dir.mkdir(parents=True, exist_ok=True)
+    for shard in tensor_dir.glob("rows_*.safetensors"):
+        s, e = (int(x) for x in shard.stem.split("_")[1:3])
+        assert (s, e) == (start, end) or e <= start or s >= end, f"rows [{start}:{end}] overlap {shard}"
+    save_file({key: rows.contiguous()}, str(tensor_dir / f"rows_{start:08d}_{end:08d}.safetensors"))
 
 
 def interleave_pe(pe: torch.Tensor) -> torch.Tensor:
@@ -105,20 +117,26 @@ def unrotate_cache_layer(cache_slot: torch.Tensor, positions: torch.Tensor, tota
     return nat[:total_len]
 
 
-def cache_half_pccs(golden: torch.Tensor, dev: torch.Tensor, split: int, pe_interleave: bool) -> tuple[float, float]:
-    """PCC the two halves of a [N, head_dim] cache block vs golden, returning (pcc_first, pcc_second). The
-    first `split` columns compare directly; the rest compare directly unless `pe_interleave`, where the
-    golden's HF half-split RoPE is re-based to the device Meta interleave. This is the single home for the
-    cache-compare convention: KVPE = [nope | pe] (split=kv_lora, pe_interleave=True); indexer-K =
-    [rope | nope] (split=index_head_dim//2, pe_interleave=False -- GLM indexer RoPE is natively interleaved)."""
-    from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
-    _, pcc_first = comp_pcc(golden[:, :split], dev[:, :split])
+def cache_halves(
+    golden: torch.Tensor, dev: torch.Tensor, split: int, pe_interleave: bool
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """The two (golden, device) halves of a [N, head_dim] cache block, in the device's basis. The first `split`
+    columns compare directly; the rest compare directly unless `pe_interleave`, where the golden's HF half-split
+    RoPE is re-based to the device Meta interleave. This is the single home for the cache-compare convention:
+    KVPE = [nope | pe] (split=kv_lora, pe_interleave=True); indexer-K = [rope | nope] (split=index_head_dim//2,
+    pe_interleave=False -- GLM indexer RoPE is natively interleaved)."""
     ref_second = golden[:, split:]
     if pe_interleave:
         ref_second = interleave_pe(ref_second)
-    _, pcc_second = comp_pcc(ref_second, dev[:, split:])
-    return pcc_first, pcc_second
+    return (golden[:, :split], dev[:, :split]), (ref_second, dev[:, split:])
+
+
+def cache_half_pccs(golden: torch.Tensor, dev: torch.Tensor, split: int, pe_interleave: bool) -> tuple[float, float]:
+    """PCC of the two `cache_halves` of a [N, head_dim] cache block vs golden: (pcc_first, pcc_second)."""
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
+
+    first, second = cache_halves(golden, dev, split, pe_interleave)
+    return comp_pcc(*first)[1], comp_pcc(*second)[1]
 
 
 def print_buffers(device, name, buffer_type):
@@ -404,8 +422,8 @@ def _dequantize_pack_quantized_state_dict(
 def is_per_tensor_fp8(quantization_config: Any) -> bool:
     """True for fp8 checkpoints scaled per tensor rather than per [128,128] block.
 
-    Signature is ``quant_method == "fp8"`` with **no** ``weight_block_size`` (Mistral Small 4 ships
-    `null`). The block-wise dequantizer cannot express this: it asserts
+    The signature is ``quant_method == "fp8"`` with no ``weight_block_size``.
+    The block-wise dequantizer cannot express this because it asserts
     ``tensor.ndim == inv_scale.ndim`` and a block shape of matching rank, and per-tensor scales are
     rank-0 scalars (dense) or ``[E, 1, 1]`` (stacked experts).
     """
@@ -419,7 +437,7 @@ def is_per_tensor_fp8(quantization_config: Any) -> bool:
 def _scale_to(tensor: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """``(tensor * scale).to(dtype)``, without promoting the whole tensor to fp32 at once.
 
-    A stacked-expert weight is huge -- Mistral's ``mlp.experts.gate_up_proj`` is
+    A stacked-expert weight is huge -- a ``mlp.experts.gate_up_proj`` is
     [128, 4096, 4096] = 2.1G elements -- so the one-expression form costs ~21 GB of transient
     host RAM (8.6 fp32 input + 8.6 fp32 product + 4.3 bf16 output) for a single tensor, on a
     box that loads these layer by layer precisely to stay within RAM. When the scale has one
@@ -483,7 +501,7 @@ def dequantize_state_dict(
 ) -> dict[str, torch.Tensor]:
     """Dequantize an HF (sub-)state_dict for the d_p pipeline.
 
-    Three schemes are in play: compressed-tensors pack-quantized INT4, Mistral Small 4's
+    Three schemes are in play: compressed-tensors pack-quantized INT4,
     per-tensor fp8, and DeepSeek's block-wise fp8 (delegated unchanged to the shared deepseek_v3
     dequantizer).
     """

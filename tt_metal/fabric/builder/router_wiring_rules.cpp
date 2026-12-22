@@ -5,6 +5,7 @@
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 
 #include "tt_metal/fabric/fabric_builder_context.hpp"
+#include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"
 
 #include <algorithm>
@@ -67,6 +68,16 @@ TurnRole turn_role(RoutingDirection dir, EdgeCapability cap, ExpressAxis express
     return TurnRole::UNRESTRICTED;  // Y cardinal, any capability
 }
 
+}  // namespace
+
+std::array<uint32_t, builder_config::MAX_NUM_VCS> RouterVcShape::producer_sender_counts() const {
+    auto counts = sender_counts;
+    if (host_rdma_channel.has_value()) {
+        counts[0] -= 1;
+    }
+    return counts;
+}
+
 // Emit flat-index prefix sums and enforce capacity ceilings at the common construction site.
 // Express with VC2 reaches the sender ceiling exactly (5+4+1).
 void finalize_vc_shape_bases(RouterVcShape& shape) {
@@ -89,6 +100,8 @@ void finalize_vc_shape_bases(RouterVcShape& shape) {
         receiver_base,
         builder_config::num_max_receiver_channels);
 }
+
+namespace {
 
 // This router's own edge, read off the chip it sits on. A router exists because discovery
 // classified a neighbor in its facing direction, so an absent entry is a caller error rather than
@@ -131,6 +144,16 @@ void check_vc0_downstream_capacity(const RouterTurnSet& turn_set, ExpressAxis ex
 
 }  // namespace
 
+std::optional<uint32_t> target_vc_from_z_boundary(RoutingDirection egress, bool intermesh_vc_disabled) {
+    if (egress == RoutingDirection::N || egress == RoutingDirection::S) {
+        return intermesh_vc_disabled ? 0u : 1u;
+    }
+    if (!intermesh_vc_disabled && (egress == RoutingDirection::E || egress == RoutingDirection::W)) {
+        return 1u;
+    }
+    return std::nullopt;
+}
+
 bool wires_into(
     RoutingDirection producer_direction,
     EdgeCapability producer_capability,
@@ -157,11 +180,8 @@ bool wires_into(
             egress_is_z ? EdgeCapability::INTRAMESH_EXPRESS : EdgeCapability::INTRAMESH_CARDINAL);
     };
 
-    // A boundary producer's VC1 receiver fans out to non-self VC1 senders; its VC0 receiver crosses
-    // over to downstream VC1 and feeds nothing on VC0. This is the only VC-sensitive producer role.
-    // With intermesh_vc_disabled, turn_set_for_router wires the boundary on VC0 instead.
     if (producer_role == TurnRole::INTERMESH_BOUNDARY) {
-        return vc == 1;
+        return target_vc_from_z_boundary(egress_direction, /*intermesh_vc_disabled=*/false) == vc;
     }
 
     // Non-express is producer-blind: every non-self cardinal wires in, and Z is a target only as
@@ -304,29 +324,31 @@ RouterVcShape router_vc_shape(
         // No VC1 or VC2 channels are ever created, independent of the num_vcs answer above.
         vc0_senders = builder_config::get_num_used_sender_channel_count(topology);
     } else {
-        // VC0: worker + wired producers, by family. The chip's Z-port role adds nothing on VC0:
-        // an intermesh boundary's VC0 receiver forwards nowhere, so no from-boundary producer
-        // exists on VC0 -- the role addend lands on VC1 (on VC0 with intermesh_vc_disabled).
+        const auto boundary_vc = chip_z_role == ZPortRole::INTERMESH_BOUNDARY
+                                     ? target_vc_from_z_boundary(facing, intermesh_vc_disabled)
+                                     : std::nullopt;
+
+        // The express width already includes the Z producer slot, used by a chord on other chips.
         if (z_boundary_router) {
             vc0_senders = boundary_vc0_sender_count();
-        } else if (
-            intermesh_vc_disabled && chip_z_role == ZPortRole::INTERMESH_BOUNDARY &&
-            !is_x_axis_direction(facing, express_axis)) {
-            TT_FATAL(!express_routing_enabled, "intermesh_vc_disabled does not support express routing");
-            // The Z router hands landed packets to N and S on VC0, so they get one more VC0 sender.
-            vc0_senders = non_express_vc0_sender_count() + 1;
         } else if (express_routing_enabled) {
             vc0_senders = express_vc0_sender_count();
         } else {
-            // Frozen by standing decision: worker + every non-self cardinal.
-            vc0_senders = non_express_vc0_sender_count();
+            vc0_senders = non_express_vc0_sender_count() + (boundary_vc == 0u ? 1u : 0u);
+        }
+        if (boundary_vc == 0u) {
+            TT_FATAL(
+                vc0_senders > builder::get_downstream_sender_channel_for_vc(
+                                  true, 0, eth_chan_directions::Z, builder::routing_direction_to_eth_direction(facing)),
+                "A router facing {} on an intermesh boundary chip needs the Z producer slot on VC0",
+                enchantum::to_string(facing));
         }
 
         // VC1: wired producers, by family, when the VC exists (zero by default).
         if (requires_vc1) {
             if (z_boundary_router) {
                 vc1_senders = boundary_vc1_sender_count();
-            } else if (chip_z_role == ZPortRole::INTERMESH_BOUNDARY) {
+            } else if (boundary_vc == 1u) {
                 // A mesh router on a boundary chip gains the from-boundary slot; its width is the
                 // frozen one in either mode (the express family's 4 coincides by unrelated arithmetic).
                 vc1_senders = non_express_vc1_sender_count() + 1;
@@ -337,12 +359,22 @@ RouterVcShape router_vc_shape(
             }
         }
 
-        // VC2: one sender by VC2's own definition.
-        vc2_senders = requires_vc2 ? 1 : 0;
+        if (requires_vc2) {
+            // forwarding: VC0's producers without its worker
+            vc2_senders = vc_config->vc2_forwards ? vc0_senders - 1 : 1;
+        } else {
+            vc2_senders = 0;
+        }
 
         // Receivers: one per active carrier VC. The boundary services no VC2 receiver.
         vc1_receivers = requires_vc1 ? 1 : 0;
         vc2_receivers = (requires_vc2 && !z_boundary_router) ? 1 : 0;
+    }
+
+    if (vc_config && vc_config->requires_host_rdma) {
+        TT_FATAL(!express_routing_enabled, "TT_METAL_ENABLE_FABRIC_HOST_RDMA is not supported with express routing");
+        shape.host_rdma_channel = vc0_senders;
+        vc0_senders += 1;
     }
 
     shape.sender_counts = {vc0_senders, vc1_senders, vc2_senders};
@@ -388,20 +420,10 @@ RouterTurnSet turn_set_for_router(
         }
     };
 
-    // The boundary template: the full non-self set on VC1, typed from-boundary. Its VC0 senders
-    // are fed by the mesh routers' boundary targets on their own turn sets, so there is no VC0
-    // arm here -- traffic arriving on its VC0 receiver crosses over onto these same VC1
-    // downstream senders instead. Nothing in the turn matrix applies to it, which is why the
-    // set is the full set: not a special case, a consequence.
     if (z_boundary_router) {
         for (const auto dir : k_cardinal_directions) {
-            if (intermesh_vc_disabled) {
-                // With intermesh_vc_disabled the template is on VC0 and holds only N and S.
-                if (!is_x_axis_direction(dir, express_axis)) {
-                    turn_set[0].push_back(ConnectionTarget(0, dir));
-                }
-            } else {
-                turn_set[1].push_back(ConnectionTarget(1, dir));
+            if (const auto vc = target_vc_from_z_boundary(dir, intermesh_vc_disabled)) {
+                turn_set[*vc].emplace_back(*vc, dir);
             }
         }
         return turn_set;
@@ -485,6 +507,25 @@ RouterArchetype router_archetype(
     return RouterArchetype{
         router_vc_shape(topology, facing, chip_capabilities, express_axis, vc_config),
         turn_set_for_router(topology, facing, chip_capabilities, express_axis, vc_config)};
+}
+
+void check_vc_shape(const RouterVcShape& shape) {
+    TT_FATAL(
+        shape.num_vcs <= builder_config::MAX_NUM_VCS,
+        "Router shape has {} VCs, over the {}-VC limit",
+        shape.num_vcs,
+        builder_config::MAX_NUM_VCS);
+    auto expected = shape;
+    finalize_vc_shape_bases(expected);  // checks the channel ceilings
+    TT_FATAL(
+        expected.sender_flat_base == shape.sender_flat_base && expected.receiver_flat_base == shape.receiver_flat_base,
+        "Router shape bases aren't prefix sums of its channel counts");
+    // producer_sender_counts() leaves it out as VC0's last
+    TT_FATAL(
+        !shape.host_rdma_channel.has_value() || *shape.host_rdma_channel + 1 == shape.sender_counts[0],
+        "Router shape's host_rdma channel {} is not VC0's last of {} senders",
+        shape.host_rdma_channel.value_or(0),
+        shape.sender_counts[0]);
 }
 
 }  // namespace tt::tt_fabric
