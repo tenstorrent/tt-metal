@@ -449,14 +449,20 @@ def test_v41_trace_handoff(device):
     for reference in (a, b):
         for x, y in zip(reference, rebound, strict=True):
             assert not torch.equal(x, y)
-    # Keep both weights and both inputs alive. Rebind the first after running
-    # the second, then exercise repeated traces with a changed input buffer.
-    with TracedStep(device, lambda: step(first)) as trace:
+    # Keep both input sets alive. Warm both copy programs before capture so
+    # their persistent cache buffers cannot overlap trace scratch.
+    inputs = [ttnn.empty_like(t) for t in first[1:]]
+
+    def load(payload):
+        for src, dst in zip(payload[1:], inputs, strict=True):
+            ttnn.copy(src, dst)
+
+    load(first)
+    with TracedStep(device, lambda: step((first[0], *inputs))) as trace:
         trace.capture()
         for payload in (first, second):
             if payload is second:
-                for src, dst in zip(second[1:], first[1:], strict=True):
-                    ttnn.copy(src, dst)
+                load(second)
             expected = a if payload is first else rebound
             for _ in range(3):
                 trace.replay()
