@@ -1268,7 +1268,6 @@ void ReadMeshDeviceProfilerResults(
         detail::ReadDeviceProfilerResults(ctx, &mesh_device, device, virtual_cores, state, metadata);
     }
 
-    // Call i is keyed to device i's worker: parallel_for_on_thread_pool maps calls to get_devices() in order.
     const std::vector<Device*> devices = mesh_device.impl().get_devices();
     mesh_device.impl().parallel_for_on_thread_pool(devices.size(), [&ctx, &devices, state, &metadata](size_t i) {
         const std::vector<CoreCoord> virtual_cores = detail::getVirtualCoresForProfiling(ctx, devices[i], state);

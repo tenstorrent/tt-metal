@@ -268,8 +268,7 @@ TEST_F(MeshWorkloadTestSuite, ProgramPreparationRejectsReuseOnAnotherMeshDevice)
 }
 
 // program_preparation::compile prepares each program of a slow-dispatch workload on its first local device, those of
-// different programs in parallel on the mesh's thread pool. Single-device meshes, where the pool runs every call on the
-// caller, are covered by CustomKernelConfigBufferTest; this covers the pool on two devices.
+// different programs in parallel on the mesh's thread pool.
 class ProgramPreparationSlowDispatchTest : public MeshDeviceFixtureBase {
 protected:
     static constexpr const char* kKernel = "tests/tt_metal/tt_metal/test_kernels/misc/runtime_args_kernel.cpp";

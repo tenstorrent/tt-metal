@@ -531,7 +531,6 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
                     break;
                 }
             }
-            // A range with no local device has no work on this host.
         }
         launch_thread_pool_->parallel_for(device_ids, [&](size_t i) {
             dispatch_program(
