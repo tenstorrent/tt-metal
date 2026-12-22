@@ -90,7 +90,9 @@ def test_pipeline_7r6r_end_to_end_quietbox():
 
     feat_bundle = _load_fixture_bundle(fixtures_dir, "7r6r")
     noise_path = fixtures_dir / "7r6r_noise_pack.pt"
-    ref_path = fixtures_dir / "7r6r_ref_bf16trunk.pt"
+    ref_fp32_path = fixtures_dir / "7r6r_ref_fp32.pt"
+    ref_bf16_path = fixtures_dir / "7r6r_ref_bf16trunk.pt"
+    ref_path = ref_fp32_path if ref_fp32_path.is_file() else ref_bf16_path
     if not noise_path.is_file() or not ref_path.is_file():
         pytest.skip(f"Missing 7r6r noise/reference fixtures in {fixtures_dir}")
 
@@ -98,6 +100,12 @@ def test_pipeline_7r6r_end_to_end_quietbox():
     atom_metadata = feat_bundle.get("atom_metadata")
     noise_raw = torch.load(str(noise_path), map_location="cpu", weights_only=False)
     ref_out = torch.load(str(ref_path), map_location="cpu", weights_only=False)
+    ref_label = ref_path.name
+    ref_alt = (
+        torch.load(str(ref_bf16_path), map_location="cpu", weights_only=False)
+        if (ref_path == ref_fp32_path and ref_bf16_path.is_file())
+        else None
+    )
 
     noise_pack = DiffusionNoisePack(
         x_init=noise_raw["x_init"],
@@ -276,6 +284,7 @@ def test_pipeline_7r6r_end_to_end_quietbox():
         parity["diffusion_single_step_rmse"] = diff_step_rmse
 
     # Print full parity summary
+    print(f"[E2E_7r6r] Primary upstream reference: {ref_label}", flush=True)
     print(
         f"[E2E_7r6r] trunk_cycle_20: s_pcc={parity['s_pcc']:.6f} (bar>={TRUNK_S_PCC_MIN}) | "
         f"z_pcc={parity['z_pcc']:.6f} (bar>={TRUNK_Z_PCC_MIN})",
@@ -290,6 +299,16 @@ def test_pipeline_7r6r_end_to_end_quietbox():
         f"|d_ipTM|={parity['iptm_abs_diff']:.5f} (bar<={E2E_IPTM_ABS_DIFF_MAX})",
         flush=True,
     )
+    if ref_alt is not None:
+        pt_bf16_vs_fp32 = evaluate_mol1_parity(ref_alt, ref_out, input_feature_dict)
+        print(
+            f"[E2E_7r6r] PyTorch_BF16_autocast vs PyTorch_FP32 baseline: "
+            f"s_pcc={pt_bf16_vs_fp32['s_pcc']:.6f} z_pcc={pt_bf16_vs_fp32['z_pcc']:.6f} | "
+            f"RMSD={pt_bf16_vs_fp32['all_atom_rmsd_mean_angstrom']:.4f} A | "
+            f"LDDT={pt_bf16_vs_fp32['lddt_mean']:.4f} | pLDDT MAE={pt_bf16_vs_fp32['plddt_mae']:.4f} | "
+            f"|d_pTM|={pt_bf16_vs_fp32['ptm_abs_diff']:.5f} | |d_ipTM|={pt_bf16_vs_fp32['iptm_abs_diff']:.5f}",
+            flush=True,
+        )
 
     # Save sample structures & JSON report if requested
     out_dir_env = os.environ.get("MOL1_E2E_OUT_DIR", "").strip()
@@ -386,7 +405,10 @@ def test_pipeline_7r6r_single_chip_1x1_smoke():
 
     feat_bundle = _load_fixture_bundle(fixtures_dir, "7r6r")
     noise_raw = torch.load(str(fixtures_dir / "7r6r_noise_pack.pt"), map_location="cpu", weights_only=False)
-    ref_out = torch.load(str(fixtures_dir / "7r6r_ref_bf16trunk.pt"), map_location="cpu", weights_only=False)
+    ref_p = fixtures_dir / "7r6r_ref_fp32.pt"
+    if not ref_p.is_file():
+        ref_p = fixtures_dir / "7r6r_ref_bf16trunk.pt"
+    ref_out = torch.load(str(ref_p), map_location="cpu", weights_only=False)
 
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
     try:

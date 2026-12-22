@@ -228,7 +228,7 @@ class Mol1Pipeline:
             c_z=cfg.c_z,
             c_s_inputs=cfg.c_s_inputs,
             mesh_device=mesh_device,
-            dtype=cfg.trunk_dtype,
+            dtype=cfg.trunk_residual_dtype,
             high_precision=high_precision,
         )
 
@@ -297,7 +297,8 @@ class Mol1Pipeline:
         key_src = (
             f"{checkpoint_path.name}:{st.st_size}:{int(st.st_mtime)}:"
             f"mesh={tuple(self.mesh_device.shape)}:"
-            f"trunk={self.config.trunk_dtype}:diff={self.config.diffusion_dtype}:"
+            f"trunk={self.config.trunk_dtype}:trunk_resid={self.config.trunk_residual_dtype}:"
+            f"diff={self.config.diffusion_dtype}:"
             f"conf={self.config.confidence_dtype}:hp={self.high_precision}"
         )
         return hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:16]
@@ -483,15 +484,25 @@ class Mol1Pipeline:
                     ttnn.deallocate(v)
             release_atom_index_cache(emb_index_cache)
 
-        # 2. Initial s_init, z_init = f(s_inputs, relp, token_bonds)
+        # 2. Initial s_init, z_init = f(s_inputs, relp, token_bonds) in trunk_residual_dtype (FP32)
+        resid_dtype = self.config.trunk_residual_dtype
+        if s_inputs.dtype != resid_dtype:
+            s_inputs_resid = ttnn.typecast(s_inputs, resid_dtype)
+            ttnn.deallocate(s_inputs)
+            s_inputs = s_inputs_resid
+
         relp_tt = _to_device_tile(input_feature_dict["relp"], mesh, dtype)
         relp_embed = self.relative_position_encoding(relp_tt)
         ttnn.deallocate(relp_tt)
+        if relp_embed.dtype != resid_dtype:
+            relp_embed_resid = ttnn.typecast(relp_embed, resid_dtype)
+            ttnn.deallocate(relp_embed)
+            relp_embed = relp_embed_resid
 
         tb_cpu = input_feature_dict["token_bonds"].to(torch.float32)
         if tb_cpu.ndim == 2:
             tb_cpu = tb_cpu.unsqueeze(-1)
-        tb_tt = _to_device_tile(tb_cpu, mesh, dtype)
+        tb_tt = _to_device_tile(tb_cpu, mesh, resid_dtype)
         s_init, z_init = self.trunk_recycling_init.init_representations(s_inputs, relp_embed, tb_tt)
         ttnn.deallocate(relp_embed)
         ttnn.deallocate(tb_tt)

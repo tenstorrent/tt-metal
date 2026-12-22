@@ -28,7 +28,12 @@ from models.experimental.mol1.modules.common import (
     MolTransition,
     ensure_mesh_device,
 )
-from models.experimental.mol1.modules.pairformer import TTPairformerBlock, TTPairformerStack
+from models.experimental.mol1.modules.pairformer import (
+    TTPairformerBlock,
+    TTPairformerStack,
+    _as_compute_dtype,
+    _residual_add_mixed,
+)
 from models.experimental.mol1.ops.common import safe_deallocate
 from models.tt_dit.layers.module import Module, ModuleList
 
@@ -115,8 +120,11 @@ class TTMSAStack(Module):
         num_msa = shape[-3]
         tr_chunk = self.transition_msa_chunk_size
         if tr_chunk <= 0 or num_msa <= tr_chunk:
-            delta = self.transition_m(m)
-            out = ttnn.add(m, delta)
+            m_in, owns_in = _as_compute_dtype(m, self.dtype)
+            delta = self.transition_m(m_in)
+            if owns_in:
+                ttnn.deallocate(m_in)
+            out = _residual_add_mixed(m, delta)
             ttnn.deallocate(delta)
             return out
 
@@ -128,8 +136,11 @@ class TTMSAStack(Module):
             starts[-3] = start
             ends[-3] = end
             m_c = ttnn.slice(m, starts, ends)
-            d_c = self.transition_m(m_c)
-            o_c = ttnn.add(m_c, d_c)
+            m_c_in, owns_in = _as_compute_dtype(m_c, self.dtype)
+            d_c = self.transition_m(m_c_in)
+            if owns_in:
+                ttnn.deallocate(m_c_in)
+            o_c = _residual_add_mixed(m_c, d_c)
             ttnn.deallocate(m_c)
             ttnn.deallocate(d_c)
             out_chunks.append(o_c)
@@ -141,8 +152,14 @@ class TTMSAStack(Module):
         return out
 
     def _forward_chunk(self, m: ttnn.Tensor, z: ttnn.Tensor) -> ttnn.Tensor:
-        pwa_delta = self.msa_pair_weighted_averaging(m, z)
-        m_mid = ttnn.add(m, pwa_delta)
+        m_in, owns_m = _as_compute_dtype(m, self.dtype)
+        z_in, owns_z = _as_compute_dtype(z, self.dtype)
+        pwa_delta = self.msa_pair_weighted_averaging(m_in, z_in)
+        if owns_m:
+            ttnn.deallocate(m_in)
+        if owns_z:
+            ttnn.deallocate(z_in)
+        m_mid = _residual_add_mixed(m, pwa_delta)
         ttnn.deallocate(pwa_delta)
         out = self._run_transition_chunked(m_mid)
         ttnn.deallocate(m_mid)
@@ -253,8 +270,11 @@ class TTMSABlock(Module):
         msa_chunk_size: Optional[int] = None,
         pair_transition_chunk_size: Optional[int] = None,
     ) -> tuple[Optional[ttnn.Tensor], ttnn.Tensor]:
-        opm_delta = self.outer_product_mean_msa(m)
-        z_mid = ttnn.add(z, opm_delta)
+        m_in, owns_m_in = _as_compute_dtype(m, self.dtype)
+        opm_delta = self.outer_product_mean_msa(m_in)
+        if owns_m_in:
+            ttnn.deallocate(m_in)
+        z_mid = _residual_add_mixed(z, opm_delta)
         ttnn.deallocate(opm_delta)
 
         m_out: Optional[ttnn.Tensor] = None
@@ -426,7 +446,10 @@ class TTMSAModule(Module):
         if owns_msa_in:
             ttnn.deallocate(msa_in)
 
-        s_proj = self.linear_no_bias_s(s_inputs)
+        s_in_comp, owns_s_comp = _as_compute_dtype(s_inputs, self.dtype)
+        s_proj = self.linear_no_bias_s(s_in_comp)
+        if owns_s_comp:
+            ttnn.deallocate(s_in_comp)
         if len(s_proj.shape) == len(m_proj.shape) - 1:
             # Broadcast [N, c_m] -> [1, N, c_m] or [B, N, c_m] -> [B, 1, N, c_m]
             insert_dim = len(s_proj.shape) - 2
@@ -438,6 +461,12 @@ class TTMSAModule(Module):
         ttnn.deallocate(m_proj)
         safe_deallocate(s_bcast, s_proj)
         ttnn.deallocate(s_proj)
+
+        # Preserve FP32 residual precision for m when z is FP32 (m reaches |m|~11072 in trained Mol-1)
+        if z.dtype != m_cur.dtype:
+            m_cast = ttnn.typecast(m_cur, z.dtype)
+            ttnn.deallocate(m_cur)
+            m_cur = m_cast
 
         z_cur = z
         owns_z = False
@@ -656,7 +685,11 @@ class TTTemplateEmbedder(Module):
             return 0
 
         # Upstream applies layernorm_z(z) once before looping, and linear_no_bias_z(z_ln) is identical per template.
-        z_ln = self.layernorm_z(z)
+        z_in_dtype = z.dtype
+        z_comp, owns_z_comp = _as_compute_dtype(z, self.dtype)
+        z_ln = self.layernorm_z(z_comp)
+        if owns_z_comp:
+            ttnn.deallocate(z_comp)
         z_proj = self.linear_no_bias_z(z_ln)
         ttnn.deallocate(z_ln)
 
@@ -721,6 +754,10 @@ class TTTemplateEmbedder(Module):
 
         out = self.linear_no_bias_u(u_relu)
         ttnn.deallocate(u_relu)
+        if out.dtype != z_in_dtype:
+            out_cast = ttnn.typecast(out, z_in_dtype)
+            ttnn.deallocate(out)
+            out = out_cast
         return out
 
 
