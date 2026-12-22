@@ -14,15 +14,21 @@ the table's new rows.
 The full-model case prefills a 100K-token document twice through the production bounded cache, unpaged and then with
 the global layers paged over shuffled blocks of one backing slot (``GptOssKVCache.bind_block`` per chunk, as the
 runtime does), and the last position's logits must agree: same top-1 token, logits PCC at least ``PAGED_PCC``.
+
+The partial-block case runs the shipped runtime (first ``PARTIAL_LAYERS`` layers, two global) on prompts cut where
+tt-d-gen cuts a P/D handoff, ``floor((L - 1) / 64) * 64``, so the last chunk ends inside its block. Paged and
+unpaged must hold byte-equal global-layer KV over [0, cut) and equal window rings after that chunk.
 """
 
 import json
+from dataclasses import replace
 
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.adapter import get_adapter
 from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
 from models.demos.ergo_d_p.tests.common import (
     CACHE_ROOT,
@@ -36,6 +42,8 @@ from models.demos.ergo_d_p.tests.common import (
     Prefill,
     pcc,
 )
+from models.demos.ergo_d_p.tests.test_ergo_capacity_probe import _chunk, _runtime
+from models.demos.ergo_d_p.tests.test_ergo_users_probe import _params
 from models.demos.ergo_d_p.tt.attention import sdpa_program_config
 from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
@@ -259,3 +267,64 @@ def test_full_model_paged_matches_unpaged_100k(mesh_device, device_params):
     result = last_logits(paged)
     _check("full model 100k last position", reference, result)
     assert int(result.argmax()) == int(reference.argmax()), "paged top-1 differs from unpaged"
+
+
+# Layers 0-7: global layers 3 and 7, so local layers 4-6 see a paged global layer's output.
+PARTIAL_LAYERS = 8
+PARTIAL_BLOCKS = 3
+# tt-d-gen's P/D cut grid.
+CUT_GRID = 64
+
+
+def _global_rows(cache, kv, positions, block_of) -> torch.Tensor:
+    """Each global layer's K or V at ``positions`` on every chip: [chip, layer, position, head_dim]; ``block_of``
+    maps a logical block to its batch block (the slot for an unpaged cache)."""
+    rows, cols = MESH_SHAPE
+    local = CHUNK_SIZE // rows
+    n_global = sum(not sliding for sliding, _, _ in kv.layer_map)
+    shards = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(cache)]
+    out = []
+    for chip, shard in enumerate(shards):
+        r = chip // cols
+        layers = []
+        for ordinal in range(n_global):
+            held = [p for p in positions if (p % CHUNK_SIZE) // local == r]
+            batch = [block_of(p // CHUNK_SIZE) * n_global + ordinal for p in held]
+            row = [p % local if kv.paged else (p // CHUNK_SIZE) * local + p % local for p in held]
+            layers.append(shard[batch, 0, row])
+        out.append(torch.stack(layers))
+    return out
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("prompt_len", [1025, 5121, 6143], ids=["L1025", "L5121", "L6143"])
+@pytest.mark.timeout(3600)
+def test_partial_last_block_matches_unpaged(mesh_device, device_params, prompt_len):
+    """A prompt cut mid-block: global KV over [0, cut) byte-equal and window rings equal, paged vs unpaged."""
+    cut = (prompt_len - 1) // CUT_GRID * CUT_GRID
+    tokens = json.loads(TTFT_DOC.read_text())["ids"][:cut]
+    adapter = get_adapter("ergo_d_p")
+    params = _params(adapter, PARTIAL_LAYERS, PARTIAL_BLOCKS * CHUNK_SIZE, 1)
+    hf_config, runtime = _runtime(mesh_device, adapter, params)
+    unpaged = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+    paged = adapter.allocate_kv_cache(
+        mesh_device=mesh_device, hf_config=hf_config, params=replace(params, kv_pool_slots=1)
+    )
+    row = [2, 0, 1]
+    for caches in (unpaged, paged):
+        runtime.compile(caches)
+        request = {"block_table_row": row} if caches is paged else {}
+        for start in range(0, cut, CHUNK_SIZE):
+            end = min(start + CHUNK_SIZE, cut)
+            _chunk(runtime, tokens[start:end], start, end, 0, caches, **request)
+        ttnn.synchronize_device(mesh_device)
+    positions = list(range(cut))
+    for which in ("k", "v"):
+        reference = _global_rows(getattr(unpaged[0], which), unpaged[0], positions, lambda block: 0)
+        result = _global_rows(getattr(paged[0], which), paged[0], positions, lambda block: row[block])
+        assert all(torch.equal(a, b) for a, b in zip(reference, result)), f"global {which} differs over [0, {cut})"
+        rings = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(getattr(unpaged.rings, which))]
+        paged_rings = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(getattr(paged.rings, which))]
+        assert all(torch.equal(a, b) for a, b in zip(rings, paged_rings)), f"window ring {which} differs at {cut}"
+    logger.info(f"[ergo-pf] partial block L={prompt_len} cut={cut}: global KV byte-equal, rings equal")
