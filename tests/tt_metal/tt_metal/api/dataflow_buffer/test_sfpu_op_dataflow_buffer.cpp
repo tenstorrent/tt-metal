@@ -72,8 +72,9 @@ SfpuOpInput make_sfpu_op_input(SfpuOpData data, size_t num_elements, int seed) {
             break;
         }
         case SfpuOpData::Float32:
-            // float32 in [0, 1), one word per element.
-            input.values = tt::test_utils::generate_uniform_random_vector<float>(0.0f, 1.0f, num_elements, seed);
+            // float32 in [-1, 1), one word per element: both signs and a full 24-bit mantissa, so a recycled input or
+            // output slot shows up as a different float.
+            input.values = tt::test_utils::generate_uniform_random_vector<float>(-1.0f, 1.0f, num_elements, seed);
             input.words.resize(num_elements);
             for (size_t i = 0; i < num_elements; i++) {
                 input.words[i] = std::bit_cast<uint32_t>(input.values[i]);
@@ -302,13 +303,18 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
         }
     }
     ASSERT_EQ(is_float ? out_values.size() : output.size(), num_elements);
+    // A float32 result keeps all of its bits, so one truncated to bfloat16 precision fails the float32 bound. An input
+    // that comes through the FPU is held in SrcA/SrcB as TF32, 10 mantissa bits: 2 * in is then off by up to 2^-10.
+    const bool fpu_input = test_case.route == SfpuOpRoute::FpuDestAndL1ToSrcs;
+    const float rtol = is_bf16 ? 0.05f : (fpu_input ? 0.0f : 1e-5f);
+    const float atol = is_bf16 ? 0.05f : (fpu_input ? 1e-3f : 1e-6f);
     size_t mismatches = 0;
     for (size_t i = 0; i < num_elements; i++) {
         const float in_value = input.values[i];
         const float in1_value = has_in1 ? input1.values[i] : 0.0f;
         const float expected = test_case.expected(in_value, in1_value);
         if (is_float) {
-            if (!is_close(out_values[i], expected, 0.05f, 0.05f)) {
+            if (!is_close(out_values[i], expected, rtol, atol)) {
                 if (mismatches++ < 8) {
                     ADD_FAILURE() << "tile " << i / elements_per_tile << " element " << i % elements_per_tile << ": in "
                                   << in_value << " in1 " << in1_value << " out " << out_values[i] << " expected "
