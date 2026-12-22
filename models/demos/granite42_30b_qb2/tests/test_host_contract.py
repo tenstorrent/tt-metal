@@ -270,6 +270,19 @@ class TestServingContract(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "restart"):
             self.decode()
 
+    def test_deferred_sampling_accepts_disabled_logprobs(self):
+        payload = self.decode(sampling_params=None, defer_device_sampling=True)
+        self.params.enable_log_probs = False
+        tokens = self.adapter.sample_deferred_decode(payload, self.params)
+        self.assertIs(tokens, self.adapter.generator.sample_decode.return_value)
+
+    def test_deferred_sampling_rejects_scalar_logprobs(self):
+        payload = self.decode(sampling_params=None, defer_device_sampling=True)
+        self.params.enable_log_probs = True
+        with self.assertRaisesRegex(ValueError, "logprobs"):
+            self.adapter.sample_deferred_decode(payload, self.params)
+        self.adapter.generator.sample_decode.assert_not_called()
+
     def test_deferred_logprobs_rejected_even_without_a_mask(self):
         payload = self.decode(sampling_params=None, defer_device_sampling=True)
         self.params.enable_log_probs = [True, False]
@@ -278,6 +291,21 @@ class TestServingContract(unittest.TestCase):
             self.adapter.sample_deferred_decode(payload, self.params)
         self.adapter.generator.prepare_sampling_rows.assert_not_called()
         self.adapter.generator.sample_decode.assert_not_called()
+
+    def test_prefill_cannot_overwrite_a_pending_decode(self):
+        payload = self.decode(sampling_params=None, defer_device_sampling=True)
+        generator = self.adapter.generator
+        generator.reset_mock()
+
+        with self.assertRaisesRegex(RuntimeError, "deferred decode is pending"):
+            self.adapter.prefill_forward(
+                torch.tensor([[1], [2]]), self.table, [object()], [1, 1], sampling_params=self.params
+            )
+
+        self.assertEqual(generator.mock_calls, [])
+        self.assertIs(self.adapter.deferred_decode, payload)
+        self.adapter.sample_deferred_decode(payload, self.params)
+        generator.sample_decode.assert_called_once_with(payload.state, grammar=False)
 
     def test_a_decode_while_a_deferred_payload_is_pending_raises_before_any_effect(self):
         self.adapter.enable_device_grammar()

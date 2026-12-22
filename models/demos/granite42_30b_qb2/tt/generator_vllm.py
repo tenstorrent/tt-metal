@@ -62,6 +62,11 @@ class GraniteForCausalLM:
         if self._deferred_sampling_failed:
             raise RuntimeError("Deferred sampling failed after submission; restart the model runner")
 
+    def _check_forward_allowed(self):
+        self._raise_if_deferred_sampling_failed()
+        if self._deferred_decode is not None:
+            raise RuntimeError("A deferred decode is pending; sample it with sample_deferred_decode first")
+
     # vLLM checks its generation protocol before the TT plugin selects the
     # prefill/decode execution path. The GPU entry points are not used by TT.
     def embed_input_ids(self, input_ids):
@@ -172,7 +177,7 @@ class GraniteForCausalLM:
         intermediate_prefill_mask=None,
         **kwargs,
     ):
-        self._raise_if_deferred_sampling_failed()
+        self._check_forward_allowed()
 
         prompt_lens = [int(x) for x in prompt_lens]
         starts = torch.as_tensor(start_pos).reshape(-1).tolist() if start_pos is not None else None
@@ -213,10 +218,7 @@ class GraniteForCausalLM:
         slot_remap=None,
         **kwargs,
     ):
-        self._raise_if_deferred_sampling_failed()
-
-        if self._deferred_decode is not None:
-            raise RuntimeError("A deferred decode is pending; sample it with sample_deferred_decode first")
+        self._check_forward_allowed()
 
         if not enable_trace:
             # Preparation still belongs to the generator; runtime always replays.
@@ -271,6 +273,8 @@ class GraniteForCausalLM:
                 raise ValueError("Deferred sampling requires device sampling parameters")
 
             logprobs = getattr(sampling_params, "enable_log_probs", None)
+            if isinstance(logprobs, bool):
+                logprobs = [logprobs]
             if logprobs is not None and any(logprobs):
                 raise ValueError("Device grammar sampling does not return logprobs")
 
