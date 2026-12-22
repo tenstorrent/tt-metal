@@ -173,6 +173,9 @@ def timing_session(mesh_device, runtime, cache, ids, tmp_path):
         chosen = DEFAULT if short is None else None if short == "gather" else int(short)
         assert chosen is None or (0 <= chosen < COUNT and chosen % CHUNK == 0)
         if short is None or os.getenv("FLASH_CODE_SINGLE") == "1":
+            if chosen != DEFAULT:
+                run("single_default", 1, DEFAULT)
+                run("triple_default", 3, DEFAULT)
             run("single", 1, chosen)
         run("triple", 3, chosen)
         if short is None:
