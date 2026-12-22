@@ -276,6 +276,8 @@ TEST_F(UnitMeshMultiCQSingleDeviceTraceFixture, TensixEnqueueOneProgramTraceLoop
         }
 
         this->device_->replay_mesh_trace(mesh_command_queue, trace_id, false);
+        // The read is on the other command queue: wait for the replay before reading its output.
+        data_movement_queue.enqueue_wait_for_event(mesh_command_queue.enqueue_record_event());
         distributed::ReadShard(data_movement_queue, trace_outputs[i], output, distributed::MeshCoordinate{0, 0}, true);
 
         // Expect same output across all loops
