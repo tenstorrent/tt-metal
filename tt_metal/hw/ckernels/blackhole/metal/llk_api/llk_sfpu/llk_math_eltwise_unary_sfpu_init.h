@@ -50,6 +50,7 @@ void less_than_equal_zero_init();
 void less_than_zero_init();
 void logical_not_unary_init();
 void mask_init();
+void negative_init();
 void not_equal_zero_init();
 void power_init();
 void prelu_init();
@@ -96,8 +97,6 @@ inline void isnan_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 inline void isneginf_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 inline void isposinf_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
-
-inline void negative_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 inline void silu_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
