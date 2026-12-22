@@ -21,7 +21,8 @@ from .attention import MiniMaxM3Attention
 
 def _moe_config(config) -> SimpleNamespace:
     """The DeepSeek MoE fields of a MiniMax-M3 config: sigmoid scores, the correction bias picks the top-k only, the
-    picked scores normalized and scaled by ``routed_scaling_factor``, one expert group."""
+    picked scores normalized and scaled by ``routed_scaling_factor``, one expert group, swigluoai in the routed and
+    shared experts."""
     return SimpleNamespace(
         dim=config.hidden_size,
         n_routed_experts=config.num_local_experts,
@@ -33,6 +34,10 @@ def _moe_config(config) -> SimpleNamespace:
         moe_inter_dim=config.intermediate_size,
         n_shared_experts=config.n_shared_experts,
         moe_type="sparse_ep",
+        routed_expert_activation="swigluoai",
+        shared_expert_activation="swigluoai",
+        swiglu_alpha=config.swiglu_alpha,
+        swiglu_limit=config.swiglu_limit,
     )
 
 
@@ -40,11 +45,9 @@ class MiniMaxM3Block(AbstractModuleBase):
     """One MiniMax-M3.1 decoder layer: pre-norm attention and a pre-norm MLP, each added to the residual.
 
     The MLP is a dense SwiGLU where ``config.moe_layer_freq[layer_idx]`` is 0, otherwise ttml's DeepSeek mixture of
-    experts with M3.1's routing (:func:`_moe_config`) and shared expert. Under tensor parallelism the dense MLP and the
+    experts with M3.1's routing (:func:`_moe_config`) and shared expert. Every MLP uses swigluoai, M3.1's clamped
+    SwiGLU, with ``config.swiglu_alpha`` and ``config.swiglu_limit``. Under tensor parallelism the dense MLP and the
     shared expert are split across the ``tp`` axis, and the routed experts are divided among its devices.
-
-    M3.1's MLPs use swigluoai, a clamped SwiGLU, and ttml's MLP kernels compute SiLU's, so ``forward`` raises. The
-    attention (``self_attn``) and the router (``mlp.compute_routing``) run on their own.
 
     Args:
         config: A :class:`~ttml.models.minimax_m3.MiniMaxM3Config`.
@@ -70,7 +73,14 @@ class MiniMaxM3Block(AbstractModuleBase):
         if config.moe_layer_freq[layer_idx]:
             self.mlp = SparseMoEEP(_moe_config(config), axis_name=tp_axis)
         else:
-            self.mlp = DeepSeekMLP(config.hidden_size, config.dense_intermediate_size, tp_axis_name=tp_axis)
+            self.mlp = DeepSeekMLP(
+                config.hidden_size,
+                config.dense_intermediate_size,
+                tp_axis_name=tp_axis,
+                activation="swigluoai",
+                alpha=config.swiglu_alpha,
+                limit=config.swiglu_limit,
+            )
 
     def forward(
         self,
@@ -80,10 +90,14 @@ class MiniMaxM3Block(AbstractModuleBase):
         position_offset: int = 0,
         rope_positions: Optional[ttml.ops.rope.RotaryEmbeddingPositions] = None,
     ):
-        raise NotImplementedError(
-            "MiniMax-M3.1's MLPs use swigluoai, a clamped SwiGLU, which ttml's MLP kernels do not compute; the "
-            "attention (self_attn) and the router (mlp.compute_routing) run on their own"
+        residual = hidden_states
+        hidden_states = self.self_attn(
+            self.input_layernorm(hidden_states), mask, past_key_values, position_offset, rope_positions
         )
+        hidden_states = ttml.ops.binary.add(residual, hidden_states)
+        residual = hidden_states
+        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
+        return ttml.ops.binary.add(residual, hidden_states)
 
 
 class MiniMaxM3(Qwen3):

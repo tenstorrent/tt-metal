@@ -19,12 +19,12 @@ import pytest
 import torch
 
 import ttml
-from minimax_m3_helpers import hf_attention_weights
+from minimax_m3_helpers import device_grad, hf_attention_weights, reference_attention
 from tensor_helpers import assert_relative_error, to_bf16, to_device
 from ttml.common.utils import build_causal_mask, build_rope_params_from_config, unpermute_proj_rows
 from ttml.models.minimax_m3 import MiniMaxM3Attention, MiniMaxM3Config, weights_from_hf
 
-from models.demos.minimax_m3.reference.model import build_rope, partial_rope, rms_norm
+from models.demos.minimax_m3.reference.model import build_rope, partial_rope
 from models.demos.minimax_m3.utils.model_variant import load_config
 
 SEED = 2026
@@ -45,32 +45,9 @@ def _reference(hf: dict, weights: dict, x: np.ndarray, upstream: np.ndarray):
     """Reference output, input gradient and HF weight gradients of ``mean(attention(x) * upstream)``, in fp32."""
     w = {name: torch.from_numpy(array).requires_grad_() for name, array in weights.items()}
     x_t = torch.from_numpy(x).requires_grad_()
-    batch, seq_len, _ = x.shape
-    n_q, n_kv = hf["num_attention_heads"], hf["num_key_value_heads"]
-    head_dim, rotary_dim, eps = hf["head_dim"], hf["rotary_dim"], hf["rms_norm_eps"]
-    cos, sin = build_rope(seq_len, rotary_dim, float(hf["rope_theta"]))
-
-    def heads(name: str, n_heads: int) -> torch.Tensor:
-        """[B, S, hidden] projected to [B, n_heads, S, head_dim]."""
-        return (x_t @ w[name].T).view(batch, seq_len, n_heads, head_dim).transpose(1, 2)
-
-    def normed_and_turned(prefix: str, n_heads: int) -> torch.Tensor:
-        projected = heads(f"{prefix}_proj.weight", n_heads)
-        return partial_rope(rms_norm(projected, w[f"{prefix}_norm.weight"], eps, gemma=True), cos, sin, rotary_dim)
-
-    q, k, v = normed_and_turned("q", n_q), normed_and_turned("k", n_kv), heads("v_proj.weight", n_kv)
-    # Query head h reads KV head h // (n_q // n_kv).
-    k, v = k.repeat_interleave(n_q // n_kv, dim=1), v.repeat_interleave(n_q // n_kv, dim=1)
-    out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
-    out = out.transpose(1, 2).reshape(batch, seq_len, n_q * head_dim) @ w["o_proj.weight"].T
+    out = reference_attention(hf, w, x_t)
     (out * torch.from_numpy(upstream)).mean().backward()
     return out.detach().numpy(), x_t.grad.numpy(), {name: tensor.grad.numpy() for name, tensor in w.items()}
-
-
-def _grad(tensor) -> np.ndarray:
-    grad = tensor.get_grad_tensor()
-    assert grad is not None, "no gradient"
-    return grad.to_numpy()
 
 
 def test_unpermute_proj_rows_reorders_only_the_rotary_rows(expect_error):
@@ -155,7 +132,7 @@ def test_partial_rope_matches_reference(seq_len, offset):
     out_np = out.to_numpy()
 
     assert_relative_error(out_np, ref.detach().numpy()[..., order], ROPE_MAX_ERROR, "rope output")
-    assert_relative_error(_grad(x_tt), x_ref.grad.numpy()[..., order], ROPE_MAX_ERROR, "rope input grad")
+    assert_relative_error(device_grad(x_tt), x_ref.grad.numpy()[..., order], ROPE_MAX_ERROR, "rope input grad")
     # cos 1 and sin 0 leave the channels past rotary_dim bit for bit.
     np.testing.assert_array_equal(out_np[..., cfg.rotary_dim :], x[..., order][..., cfg.rotary_dim :])
 
@@ -197,11 +174,11 @@ def test_attention_matches_reference(hidden_size, batch, seq_len, explicit_mask)
     ttml.ops.unary.mean(ttml.ops.binary.mul(out, upstream_tt)).backward(False)
 
     assert_relative_error(out.to_numpy().reshape(ref_out.shape), ref_out, ATTENTION_MAX_ERROR, "output")
-    assert_relative_error(_grad(x_tt).reshape(ref_dx.shape), ref_dx, ATTENTION_MAX_ERROR, "input grad")
+    assert_relative_error(device_grad(x_tt).reshape(ref_dx.shape), ref_dx, ATTENTION_MAX_ERROR, "input grad")
 
     # The reference's gradients in ttml's layout; adding 1 to the norm weights does not change their gradient.
     r, kv_out = cfg.rotary_dim, cfg.num_key_value_heads * cfg.head_dim
-    kv_grad = _grad(params["kv_proj.weight"]).reshape(2 * kv_out, hidden_size)
+    kv_grad = device_grad(params["kv_proj.weight"]).reshape(2 * kv_out, hidden_size)
     expected = {
         "q_proj.weight": unpermute_proj_rows(ref_grads["q_proj.weight"], cfg.num_attention_heads, r),
         "kv_proj.weight (K rows)": unpermute_proj_rows(ref_grads["k_proj.weight"], cfg.num_key_value_heads, r),
@@ -211,12 +188,12 @@ def test_attention_matches_reference(hidden_size, batch, seq_len, explicit_mask)
         "k_norm.weight": unpermute_proj_rows(ref_grads["k_norm.weight"], 1, r),
     }
     actual = {
-        "q_proj.weight": _grad(params["q_proj.weight"]),
+        "q_proj.weight": device_grad(params["q_proj.weight"]),
         "kv_proj.weight (K rows)": kv_grad[:kv_out],
         "kv_proj.weight (V rows)": kv_grad[kv_out:],
-        "o_proj.weight": _grad(params["o_proj.weight"]),
-        "q_norm.weight": _grad(params["q_norm.weight"]),
-        "k_norm.weight": _grad(params["k_norm.weight"]),
+        "o_proj.weight": device_grad(params["o_proj.weight"]),
+        "q_norm.weight": device_grad(params["q_norm.weight"]),
+        "k_norm.weight": device_grad(params["k_norm.weight"]),
     }
     for name, want in expected.items():
         assert_relative_error(actual[name].reshape(want.shape), want, ATTENTION_MAX_ERROR, f"{name} grad")
