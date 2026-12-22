@@ -119,7 +119,7 @@ def _get_unary_golden_table():
         "hardsigmoid": torch.nn.functional.hardsigmoid,
         "lgamma": torch.lgamma,
         "log1p": torch.log1p,
-        "mish": lambda _x: torch.nn.functional.mish(_x.to(torch.float)),
+        "mish": lambda _x: torch.nn.functional.mish(_x.to(torch.float)).to(_x.dtype),
         "hardmish": lambda _x: torch_hardmish(_x),
         "multigammaln": torch_multigammaln,
         "rad2deg": torch.rad2deg,
@@ -934,7 +934,7 @@ ttnn.attach_golden_function(ttnn.celu, golden_function=_golden_function_celu)
 def _golden_function_softcap(input_tensor_a, beta, *args, **kwargs):
     import torch
 
-    return beta * torch.tanh(input_tensor_a.to(torch.float32) / beta)
+    return (beta * torch.tanh(input_tensor_a.to(torch.float32) / beta)).to(input_tensor_a.dtype)
 
 
 ttnn.attach_golden_function(ttnn.softcap, golden_function=_golden_function_softcap)

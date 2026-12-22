@@ -201,6 +201,18 @@ def test_unary_goldens_cover_unsigned_chain_integer_hardswish_and_gelu_policy():
     assert gelu_output._ttnn_comparison_config.ulp_threshold == 10
 
 
+def test_unary_mish_and_softcap_goldens_preserve_input_dtype():
+    input_tensor = torch.tensor([-2.0, 0.0, 2.0], dtype=torch.bfloat16)
+
+    mish_output = ttnn.get_golden_function(ttnn.mish)(input_tensor)
+    softcap_output = ttnn.get_golden_function(ttnn.softcap)(input_tensor, beta=25.0)
+
+    assert mish_output.dtype == input_tensor.dtype
+    assert softcap_output.dtype == input_tensor.dtype
+    assert torch.equal(mish_output, torch.nn.functional.mish(input_tensor.float()).to(input_tensor.dtype))
+    assert torch.equal(softcap_output, (25.0 * torch.tanh(input_tensor.float() / 25.0)).to(input_tensor.dtype))
+
+
 def test_moreh_clip_grad_norm_golden_masks_matching_nonfinite_values():
     golden_function = ttnn.get_golden_function(ttnn.moreh_clip_grad_norm)
     golden = golden_function([torch.tensor([float("inf")])], max_norm=1.0)
