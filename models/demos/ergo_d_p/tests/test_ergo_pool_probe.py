@@ -5,13 +5,15 @@
 
 The pool comes in backing slots of the served depth (1,049,600 tokens = 205 blocks of one 5,120-token chunk), as
 tt-d-gen's chunk table contract sizes it, beside ``REQUEST_SLOTS`` request slots (their local-layer slabs and rings).
-The scan allocates the runner's cache (``ErgoPrefillAdapter.allocate_kv_cache`` with ``kv_pool_slots``) for growing
-pool sizes until one fails, recording per-bank DRAM. The largest pool that allocates then warms up as the runner does
-and prefills the deepest chunk of the last request slot into the pool's last block, which proves it runs, not only
-allocates. Reported per pool: blocks, slot units (pool tokens / 524,288) and whole 524,288-token requests
+The runtime warms up first on a one-slot pool, so the runner's lazily allocated buffers (the ring SDPA's gather
+buffers, CCL scratch) are resident as they are in serving; the trace region is reserved at device open. The scan then
+allocates the runner's cache (``ErgoPrefillAdapter.allocate_kv_cache`` with ``kv_pool_slots``) for growing pool
+sizes, and each pool that allocates prefills the deepest chunk of the last request slot into its last block, so a
+pool counts only if it runs. The scan stops at the first pool that does not allocate. Reported per pool: blocks, slot units (pool tokens / 524,288) and whole 524,288-token requests
 (blocks / 103). Results go to ``RESULTS/pool-probe.json``.
 """
 
+import gc
 import json
 import time
 from dataclasses import replace
@@ -53,45 +55,49 @@ def test_pool_size_probe(mesh_device, device_params):
     adapter = get_adapter("ergo_d_p")
     params = replace(_params(adapter, 64, DOC_DEPTH, REQUEST_SLOTS), kv_pool_slots=1)
     hf_config, runtime = _runtime(mesh_device, adapter, params)
+    width = DOC_DEPTH // CHUNK_SIZE
+    tokens = json.loads(TTFT_DOC.read_text())["ids"][:CHUNK_SIZE]
     report = {"request_slots": REQUEST_SLOTS, "depth": DOC_DEPTH, "runtime": _dram(mesh_device), "scan": []}
-    logger.info(f"[ergo-pool] runtime built at {DOC_DEPTH}, {REQUEST_SLOTS} request slots: {report['runtime']}")
-    fits = 0
-    for pool_slots in range(1, MAX_POOL_SLOTS + 1):
-        row = _pool_row(pool_slots, DOC_DEPTH)
-        try:
-            kv = adapter.allocate_kv_cache(
-                mesh_device=mesh_device, hf_config=hf_config, params=replace(params, kv_pool_slots=pool_slots)
-            )
-        except RuntimeError as error:
-            row["error"] = str(error).splitlines()[0][:300]
-            report["scan"].append(row)
-            logger.info(f"[ergo-pool] {row}")
-            break
-        row["after_kv"] = _dram(mesh_device)
-        report["scan"].append(row)
-        logger.info(f"[ergo-pool] {row}")
-        _free(kv)
-        fits = pool_slots
-    assert fits, "not even one backing slot allocates"
 
-    kv = adapter.allocate_kv_cache(
-        mesh_device=mesh_device, hf_config=hf_config, params=replace(params, kv_pool_slots=fits)
-    )
+    def allocate(pool_slots):
+        return adapter.allocate_kv_cache(
+            mesh_device=mesh_device, hf_config=hf_config, params=replace(params, kv_pool_slots=pool_slots)
+        )
+
+    # Warm up first: the runner's lazy buffers (ring gathers, CCL) stay allocated.
+    kv = allocate(1)
     t = time.perf_counter()
     runtime.compile(kv)
     ttnn.synchronize_device(mesh_device)
     report["warmup_s"] = round(time.perf_counter() - t, 1)
-    width = DOC_DEPTH // CHUNK_SIZE
-    last = fits * width - 1
-    row = [-1] * width
-    row[width - 1] = last
-    tokens = json.loads(TTFT_DOC.read_text())["ids"][:CHUNK_SIZE]
-    t = time.perf_counter()
-    _chunk(runtime, tokens, DOC_DEPTH - CHUNK_SIZE, DOC_DEPTH, REQUEST_SLOTS - 1, kv, block_table_row=row)
-    ttnn.synchronize_device(mesh_device)
-    report["deep_chunk_s"] = round(time.perf_counter() - t, 2)
-    report["after_chunk"] = _dram(mesh_device)
-    report["largest"] = _pool_row(fits, DOC_DEPTH)
     _free(kv)
-    (RESULTS / "pool-probe.json").write_text(json.dumps(report, indent=1))
-    logger.info(f"[ergo-pool] PASS largest pool {report['largest']}, deep chunk {report['deep_chunk_s']} s")
+    report["warmed"] = _dram(mesh_device)
+    logger.info(f"[ergo-pool] warmed up at {DOC_DEPTH}, {REQUEST_SLOTS} request slots: {report['warmed']}")
+    largest = 0
+    for pool_slots in range(1, MAX_POOL_SLOTS + 1):
+        row = _pool_row(pool_slots, DOC_DEPTH)
+        try:
+            kv = allocate(pool_slots)
+        except RuntimeError as error:
+            row["error"] = str(error).splitlines()[0][:300]
+        else:
+            row["after_kv"] = _dram(mesh_device)
+            table = [-1] * width
+            table[-1] = pool_slots * width - 1
+            t = time.perf_counter()
+            _chunk(runtime, tokens, DOC_DEPTH - CHUNK_SIZE, DOC_DEPTH, REQUEST_SLOTS - 1, kv, block_table_row=table)
+            ttnn.synchronize_device(mesh_device)
+            row["deep_chunk_s"] = round(time.perf_counter() - t, 2)
+            _free(kv)
+            largest = pool_slots
+        # A failed allocation's partial tensors die with its frames.
+        gc.collect()
+        row["after_free"] = _dram(mesh_device)
+        report["scan"].append(row)
+        report["largest"] = _pool_row(largest, DOC_DEPTH)
+        (RESULTS / "pool-probe.json").write_text(json.dumps(report, indent=1))
+        logger.info(f"[ergo-pool] {row}")
+        if "error" in row:
+            break
+    assert largest, "not even one backing slot allocates beside the warmed-up runtime"
+    logger.info(f"[ergo-pool] PASS largest pool {report['largest']}")
