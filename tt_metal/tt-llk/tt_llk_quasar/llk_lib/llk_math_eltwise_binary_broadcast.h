@@ -264,9 +264,9 @@ constexpr bool broadcast_face_pairs_possible()
 
 /**
  * @brief True when a column or row broadcast tile runs @ref _llk_math_eltwise_binary_broadcast_face_pairs_: three or more fidelity phases after the source
- * formats (two for a HiFi2 column broadcast), four faces of 16 rows, and two row groups per face. The 16-row check is the one the face-local phase-major gate
- * makes (@ref _llk_math_eltwise_binary_phase_major_selected_), so the pass takes only tiles that schedule takes. Column broadcast passes the two faces of a
- * face row, row broadcast the two faces of a face column.
+ * formats (two for a row broadcast and a HiFi2 column broadcast), four faces of 16 rows, and two row groups per face. The 16-row check is the one the
+ * face-local phase-major gate makes (@ref _llk_math_eltwise_binary_phase_major_selected_), so the pass takes only tiles that schedule takes. Column
+ * broadcast passes the two faces of a face row, row broadcast the two faces of a face column.
  *
  * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity
@@ -282,8 +282,9 @@ inline bool broadcast_face_pairs_selected(const MathFidelitySchedule fidelity, c
     }
     else
     {
-        // HiFi2 four-face row stays face-local: the row pass is 2.7 to 3.4 cy/tile slower there, its tile-end SrcB releases outweigh the hazard it hides.
-        constexpr std::uint8_t min_phases = BROADCAST_TYPE == BroadcastType::COL && MATH_FIDELITY_TYPE == ckernel::MathFidelity::HiFi2 ? 2 : 3;
+        // Row takes the pass from two phases: on HiFi2 four-face row tiles it is 0.3 to 2.1 cy/tile faster than face-local, as its last phase reads the
+        // repeat posts.
+        constexpr std::uint8_t min_phases = BROADCAST_TYPE == BroadcastType::ROW || MATH_FIDELITY_TYPE == ckernel::MathFidelity::HiFi2 ? 2 : 3;
         return fidelity.phase_count >= min_phases && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == MAX_FACE_R_DIM;
     }
 }
@@ -376,36 +377,41 @@ inline void face_pairs_late_switch_slot()
     TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, p_elwise::SRCB_BCAST_COL, ADDR_MOD_3, 0 /*dst*/);
 }
 
-/// Replay slots of the end of a row pass tile: 1 ELWMUL (the last row group, releasing both operands) and 2 x (STALLWAIT, CLEARDVALID) that release the two
-/// SrcB posts the pass never read. load_replay_buf does not check this against the instructions @ref row_pass_tile_end_slots emits.
+/// Replay slots of the end of a four-face row pass tile: the last row group of pass A, then the three row groups and the last one of pass B.
+/// load_replay_buf does not check this against the instructions @ref row_pass_tile_end_slots emits.
 constexpr std::uint32_t ROW_PASS_TILE_END_LEN = 5;
 
 /**
- * @brief The replay slots of the end of a row pass tile: the last row group of the last pass, then the release of the two SrcB posts that repeat the first two
- * and are never read, each once math is idle and the post has landed. The MOP replays them as its last outer loop instruction, so the posts are released in
- * order with the math.
+ * @brief The replay slots of the end of a four-face row pass tile, after the three later-phase slots: the rest of the last phase of both passes. The last row
+ * group of pass A releases the third SrcB post and steps to pass B, the last of pass B releases the fourth post and SrcA.
  */
 inline void row_pass_tile_end_slots()
 {
     constexpr std::uint32_t BCAST = p_elwise::SRCB_BCAST_ROW;
+    TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_5, 0 /*dst*/);
+    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
     TTI_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/);
-    TTI_STALLWAIT(p_stall::STALL_MATH, 0 /*wait_res_idx_2*/, p_stall::MATH /*wait_res_idx_1*/, p_stall::SRCB_VLD /*wait_res_idx_0*/);
-    TTI_CLEARDVALID(
-        p_cleardvalid::CLR_SRCB_VLD /*cleardvalid*/,
-        0 /*cleardvalid_S*/,
-        0 /*dest_dvalid_reset*/,
-        0 /*dest_dvalid_client_bank_reset*/,
-        0 /*dest_pulse_last*/,
-        0 /*reset*/);
-    TTI_STALLWAIT(p_stall::STALL_MATH, 0 /*wait_res_idx_2*/, p_stall::MATH /*wait_res_idx_1*/, p_stall::SRCB_VLD /*wait_res_idx_0*/);
-    TTI_CLEARDVALID(
-        p_cleardvalid::CLR_SRCB_VLD /*cleardvalid*/,
-        0 /*cleardvalid_S*/,
-        0 /*dest_dvalid_reset*/,
-        0 /*dest_dvalid_client_bank_reset*/,
-        0 /*dest_pulse_last*/,
-        0 /*reset*/);
 }
+
+/// Replay slots of phase 0 of the four-face row pass.
+constexpr std::uint32_t ROW_PASS_PHASE0_SLOTS = 4;
+/// Replay slots of a later phase of the four-face row pass, one fewer than phase 0: the instruction after them issues the last row group.
+constexpr std::uint32_t ROW_PASS_LATER_PHASE_SLOTS = ROW_PASS_PHASE0_SLOTS - 1;
+/// Replay slots of the last phase of both passes: the later-phase slots and the tile end.
+constexpr std::uint32_t ROW_PASS_LAST_PHASE_LEN = ROW_PASS_LATER_PHASE_SLOTS + ROW_PASS_TILE_END_LEN;
+/// First replay slot of the last phase, which execute replays after the MOP.
+constexpr std::uint32_t ROW_PASS_LAST_PHASE_SLOT = broadcast_replay_base<ROW_PASS_PHASE0_SLOTS + ROW_PASS_LAST_PHASE_LEN>() + ROW_PASS_PHASE0_SLOTS;
+
+/// Whether the last init on this Neo programmed the four-face row pass, whose last phase execute replays after the MOP. Init decides it from the source
+/// formats and the tile shape and every broadcast init writes it. Execute only reads it: it has no template or shape arguments to assert it against.
+/// Declared like @ref eltwise_binary_reuse_move_free.
+#ifdef ENV_LLK_INFRA
+static bool eltwise_binary_broadcast_row_last_phase = false;
+#else
+inline thread_local bool eltwise_binary_broadcast_row_last_phase = false;
+#endif
 
 /**
  * @brief Sets up addrmods and mop config for a broadcast multiply above LoFi that runs two faces that broadcast the same source face in one pass, see
@@ -416,9 +422,10 @@ inline void row_pass_tile_end_slots()
  * post after the row groups of the first face (the last instruction of phase 0 when GROUPS is 1) and the pass reads the second post from then on. With
  * LATE_SWITCH (a four-face column pass at four phases, which is HiFi4 with both source formats wide) the release comes with the last instruction of phase 1
  * instead, so the second post has two phases to land. At three phases the release comes with phase 0, which is faster than phase 1 for Float32-output tiles
- * with acc_to_dest False. Row broadcast passes the two faces of a face column (0 and 2 on the first post, 1 and 3 on the second), then releases the last two
- * posts, which repeat the first two, unread. A row tile of two tiny faces (GROUPS 1) holds both faces in one post, one row group apart, and the pass steps
- * SrcB from face 0 to face 1.
+ * with acc_to_dest False. A four-face row broadcast passes the two faces of a face column (0 and 2 on the first post, 1 and 3 on the second); the last
+ * phase of each pass runs after them on the last two posts, which repeat the first two (execute replays it, see @ref
+ * eltwise_binary_broadcast_row_last_phase). A row tile of two tiny faces (GROUPS 1) holds both faces in one post, one row group apart, and the pass steps SrcB
+ * from face 0 to face 1.
  *
  * The pass records its replay body at the top of replay bank 0 (@ref broadcast_replay_base): GROUPS 1 (column, and the tiny row pass) slots 28 to 30, column
  * GROUPS 2 slots 24 to 30 (8 slots, 23 to 30, with LATE_SWITCH), four-face row slots 19 to 30 (4 for phase 0, 3 for a later phase, @ref
@@ -438,7 +445,7 @@ inline void row_pass_tile_end_slots()
  * @param acc_to_dest: When true, the first phase accumulates into dest as well.
  */
 template <BroadcastType BROADCAST_TYPE, std::uint32_t GROUPS, std::uint32_t FPU_ROWS = ELTWISE_MATH_ROWS, bool LATE_SWITCH = false>
-inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySchedule fidelity, const bool acc_to_dest)
+TT_ALWAYS_INLINE void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySchedule fidelity, const bool acc_to_dest)
 {
     static_assert(GROUPS == 1 || GROUPS == 2, "A face spans one or two row groups");
     static_assert(!LATE_SWITCH || (BROADCAST_TYPE == BroadcastType::COL && GROUPS == 2), "The late switch is for the four-face column pass");
@@ -489,6 +496,24 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
             .dest     = {.incr = static_cast<std::uint16_t>(-rewind)},
             .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}
             .set(ADDR_MOD_3);
+        if constexpr (ROW_FOUR_FACE)
+        {
+            // _llk_math_sub_bcast_cols_reuse_custom_ also sets ADDR_MOD_5: a flow that runs it between this init and the multiply runs this init again.
+            // End of pass B of the MOP: back to row 0, next phase.
+            addr_mod_t {
+                .srca     = {.incr = static_cast<std::uint8_t>(-(rewind + GROUPS * FPU_ROWS))},
+                .srcb     = {.clr = 1},
+                .dest     = {.incr = static_cast<std::uint16_t>(-(rewind + GROUPS * FPU_ROWS))},
+                .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}
+                .set(ADDR_MOD_4);
+            // End of pass A of the last phase: on to pass B, same phase.
+            addr_mod_t {
+                .srca     = {.incr = static_cast<std::uint8_t>(pass_step)},
+                .srcb     = {.clr = 1},
+                .dest     = {.incr = static_cast<std::uint16_t>(pass_step)},
+                .fidelity = {.incr = 0, .clr = 0}}
+                .set(ADDR_MOD_5);
+        }
 
         // PASS_GROUPS slots hold phase 0, one fewer the steps of a later phase, then for a row pass the end of the tile and with LATE_SWITCH the switching
         // last instruction of phase 1.
@@ -498,6 +523,9 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
         constexpr std::uint32_t LATE_SLOTS        = LATE_SWITCH ? 1 : 0;
         constexpr std::uint32_t REPLAY_LEN        = PHASE0_SLOTS + LATER_PHASE_SLOTS + TILE_END_SLOTS + LATE_SLOTS;
         constexpr std::uint32_t REPLAY_BASE       = broadcast_replay_base<REPLAY_LEN>();
+        static_assert(
+            !ROW_FOUR_FACE || (REPLAY_BASE + PHASE0_SLOTS == ROW_PASS_LAST_PHASE_SLOT && LATER_PHASE_SLOTS + TILE_END_SLOTS == ROW_PASS_LAST_PHASE_LEN),
+            "Execute replays the last phase of the four-face row pass from the slots init records");
         load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
             [acc_to_dest]
             {
@@ -519,36 +547,62 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
                     face_pairs_late_switch_slot();
                 }
             });
-        ckernel_template temp(
-            GROUPS /*outer loop: passes, as many as the row groups per face*/,
-            fidelity.phase_count - (LATE_SWITCH ? 2 : 1) /*inner loop: later phases*/,
-            TT_OP_REPLAY(
-                REPLAY_BASE + PHASE0_SLOTS /*start_idx*/, LATER_PHASE_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
-            TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
-        // With LATE_SWITCH the start op also replays phase 1 and its switching last instruction.
-        temp.set_start_op(TT_OP_REPLAY(
-            REPLAY_BASE /*start_idx*/,
-            LATE_SWITCH ? PHASE0_SLOTS + LATER_PHASE_SLOTS + LATE_SLOTS : PHASE0_SLOTS /*len*/,
-            0 /*last*/,
-            0 /*set_mutex*/,
-            0 /*execute_while_loading*/,
-            0 /*load_mode*/));
-        temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
         if constexpr (ROW_FOUR_FACE)
         {
-            temp.set_last_outer_loop_instr(TT_OP_REPLAY(
-                REPLAY_BASE + PHASE0_SLOTS + LATER_PHASE_SLOTS /*start_idx*/,
-                TILE_END_SLOTS /*len*/,
+            // The MOP runs phases 0 to P-2 of pass A on the first post and of pass B on the second; execute replays the last phase of A on the third post and
+            // of B on the fourth. At two phases the MOP runs phase 0 alone: it replays the first three row groups and issues the fourth itself, as the
+            // instruction that releases the post.
+            const bool two               = fidelity.phase_count == 2;
+            const std::uint32_t acc_last = (two && !acc_to_dest) ? 0 : 1;
+            // At two phases op1 is a NOP, so the loop is one op (the three-argument constructor sets op1 the same way).
+            ckernel_template round1(
+                GROUPS /*outer loop: passes, as many as the row groups per face*/,
+                two ? 1 : fidelity.phase_count - 2 /*inner loop: later phases of round 1*/,
+                two ? TT_OP_ELWMUL(p_elwise::CLR_NONE, acc_last /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/)
+                    : TT_OP_REPLAY(
+                          REPLAY_BASE + PHASE0_SLOTS /*start_idx*/,
+                          LATER_PHASE_SLOTS /*len*/,
+                          0 /*last*/,
+                          0 /*set_mutex*/,
+                          0 /*execute_while_loading*/,
+                          0 /*load_mode*/),
+                two ? TT_OP_NOP : TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
+            round1.set_start_op(TT_OP_REPLAY(
+                REPLAY_BASE /*start_idx*/,
+                two ? PHASE0_SLOTS - 1 : PHASE0_SLOTS /*len*/,
                 0 /*last*/,
                 0 /*set_mutex*/,
                 0 /*execute_while_loading*/,
                 0 /*load_mode*/));
+            round1.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, acc_last /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+            round1.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, acc_last /*en_dst_acc*/, BCAST, ADDR_MOD_4, 0 /*dst*/));
+            round1.program_bank0_sw_cntl(instrn_buffer);
         }
         else
         {
+            ckernel_template temp(
+                GROUPS /*outer loop: passes, as many as the row groups per face*/,
+                fidelity.phase_count - (LATE_SWITCH ? 2 : 1) /*inner loop: later phases*/,
+                TT_OP_REPLAY(
+                    REPLAY_BASE + PHASE0_SLOTS /*start_idx*/,
+                    LATER_PHASE_SLOTS /*len*/,
+                    0 /*last*/,
+                    0 /*set_mutex*/,
+                    0 /*execute_while_loading*/,
+                    0 /*load_mode*/),
+                TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
+            // With LATE_SWITCH the start op also replays phase 1 and its switching last instruction.
+            temp.set_start_op(TT_OP_REPLAY(
+                REPLAY_BASE /*start_idx*/,
+                LATE_SWITCH ? PHASE0_SLOTS + LATER_PHASE_SLOTS + LATE_SLOTS : PHASE0_SLOTS /*len*/,
+                0 /*last*/,
+                0 /*set_mutex*/,
+                0 /*execute_while_loading*/,
+                0 /*load_mode*/));
+            temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
             temp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+            temp.program_bank0_sw_cntl(instrn_buffer);
         }
-        temp.program_bank0_sw_cntl(instrn_buffer);
     }
 }
 
@@ -593,6 +647,8 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
  * @note @ref _llk_math_eltwise_binary_broadcast_ runs the configured op with matching template args.
  * @note Pass the source register formats: for ELWMUL, init lowers the fidelity to the highest one they can use and skips phases they
  *       cannot use. Run init again whenever either format changes.
+ * @note A four-face row multiply from two fidelity phases records its last phase for execute to replay after the MOP and sets
+ *       @ref eltwise_binary_broadcast_row_last_phase; every other config clears it.
  */
 template <EltwiseBinaryType ELTWISE_BINARY_TYPE, BroadcastType BROADCAST_TYPE, ckernel::MathFidelity MATH_FIDELITY_TYPE>
 inline void _llk_math_eltwise_binary_broadcast_init_(
@@ -608,8 +664,11 @@ inline void _llk_math_eltwise_binary_broadcast_init_(
     static_assert(
         MATH_FIDELITY_TYPE == ckernel::MathFidelity::LoFi || ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL,
         "Math fidelity larger than LoFi only works with Eltwise MUL");
-    const auto fidelity = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
-    if (broadcast_face_pairs_selected<BROADCAST_TYPE, MATH_FIDELITY_TYPE>(fidelity, tensor_shape))
+    const auto fidelity   = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
+    const bool face_pairs = broadcast_face_pairs_selected<BROADCAST_TYPE, MATH_FIDELITY_TYPE>(fidelity, tensor_shape);
+
+    eltwise_binary_broadcast_row_last_phase = BROADCAST_TYPE == BroadcastType::ROW && face_pairs;
+    if (face_pairs)
     {
         _llk_math_eltwise_binary_broadcast_face_pairs_<
             BROADCAST_TYPE,
@@ -649,6 +708,8 @@ inline void _llk_math_eltwise_binary_broadcast_init_(
  * @param tile_idx: Tile index into the destination register. If dest reg in 16-bit mode -> values = [0 - 8] in double buffering mode, values = [0 - 16] in
  * full mode. If dest reg in 32-bit mode -> values = [0 - 4] in double buffering mode, values = [0 - 8] in full mode
  * @note Call @ref _llk_math_eltwise_binary_broadcast_init_ with matching template args before this function.
+ * @note After a four-face row multiply init from two fidelity phases, this function replays the last phase after the MOP
+ *       (@ref eltwise_binary_broadcast_row_last_phase).
  */
 inline void _llk_math_eltwise_binary_broadcast_(const std::uint32_t tile_idx)
 {
@@ -656,6 +717,10 @@ inline void _llk_math_eltwise_binary_broadcast_(const std::uint32_t tile_idx)
 
     // Run MOP
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+    if (eltwise_binary_broadcast_row_last_phase)
+    {
+        TTI_REPLAY(ROW_PASS_LAST_PHASE_SLOT, ROW_PASS_LAST_PHASE_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+    }
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();
