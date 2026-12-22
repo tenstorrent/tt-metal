@@ -5805,16 +5805,19 @@ class TestReportVersion:
 
 
 class TestReportIndexes:
-    """``import_report`` indexes the tables ttnn-visualizer reads by key (ttnn-visualizer#2779)."""
+    """``import_report`` indexes the tables ttnn-visualizer reads by key (tenstorrent/ttnn-visualizer#2779)."""
 
-    # Pinned rather than read from ``REPORT_INDEXES_SQL``, so dropping or renaming one fails here.
+    # Pinned rather than read from ``_REPORT_INDEXES_SQL``, so dropping, renaming or reordering one fails here.
     EXPECTED_INDEXES = {
-        ("idx_buffers_operation_address", "buffers"),
-        ("idx_buffers_address_operation", "buffers"),
-        ("idx_buffer_chunks_operation", "buffer_chunks"),
-        ("idx_input_tensors_tensor", "input_tensors"),
-        ("idx_output_tensors_tensor", "output_tensors"),
-        ("idx_device_tensors_tensor", "device_tensors"),
+        "idx_buffers_operation_device_address": (
+            "buffers",
+            ["operation_id", "device_id", "address", "buffer_type", "max_size_per_bank", "rank"],
+        ),
+        "idx_buffers_address_operation": ("buffers", ["address", "operation_id"]),
+        "idx_buffer_chunks_operation": ("buffer_chunks", ["operation_id"]),
+        "idx_input_tensors_tensor": ("input_tensors", ["tensor_id"]),
+        "idx_output_tensors_tensor": ("output_tensors", ["tensor_id"]),
+        "idx_device_tensors_tensor": ("device_tensors", ["tensor_id"]),
     }
 
     @staticmethod
@@ -5824,27 +5827,31 @@ class TestReportIndexes:
     def test_import_creates_the_indexes(self, tmp_path, single_relu_mock_graph):
         conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
         try:
-            indexes = set(
-                cursor.execute(
-                    "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
-                ).fetchall()
-            )
+            indexes = {}
+            for name, table in cursor.execute(
+                "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
+            ).fetchall():
+                columns = [row[2] for row in cursor.execute(f"PRAGMA index_info({name})")]
+                indexes[name] = (table, columns)
         finally:
             conn.close()
-        assert self.EXPECTED_INDEXES <= indexes
+        for name, expected in self.EXPECTED_INDEXES.items():
+            assert indexes.get(name) == expected, (name, indexes.get(name))
 
     def test_visualizer_lookups_use_an_index(self, tmp_path, single_relu_mock_graph):
-        """The shapes of ttnn-visualizer's per-request queries search an index rather than scan the table or build
-        a temporary one."""
+        """The shapes of ttnn-visualizer's per-request queries (``DatabaseQueries`` in
+        ``backend/ttnn_visualizer/queries.py``) search an index rather than scan the table or build a temporary one."""
         conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
         try:
+            # ``query_buffer_chunks``: one operation's chunks, for the buffer-pages route.
             chunks = self._plan(cursor, "SELECT * FROM buffer_chunks WHERE operation_id = ? AND rank = ?", (1, 0))
+            # ``query_next_buffer``: the next allocation at an address after an operation.
             next_buffer = self._plan(
                 cursor,
                 "SELECT * FROM buffers WHERE address = ? AND operation_id > ? AND rank = ? ORDER BY operation_id",
                 (0, 1, 0),
             )
-            # As ttnn-visualizer's ``query_tensors`` joins a tensor to its buffer, through the operations using it.
+            # ``query_tensors``: a tensor joined to its buffer, through the operations using it.
             tensor = self._plan(
                 cursor,
                 "SELECT t.tensor_id, b.max_size_per_bank, GROUP_CONCAT(dt.address) FROM tensors t "
@@ -5858,11 +5865,54 @@ class TestReportIndexes:
             )
         finally:
             conn.close()
-        assert "idx_buffer_chunks_operation" in chunks
-        assert "idx_buffers_address_operation" in next_buffer
-        for index in ("idx_buffers_operation_address", "idx_output_tensors_tensor", "idx_device_tensors_tensor"):
+        assert "idx_buffer_chunks_operation" in chunks, chunks
+        assert "SCAN" not in chunks, chunks
+        assert "idx_buffers_address_operation (address=? AND operation_id>?)" in next_buffer, next_buffer
+        for index in (
+            "idx_buffers_operation_device_address",
+            "idx_input_tensors_tensor",
+            "idx_output_tensors_tensor",
+            "idx_device_tensors_tensor",
+        ):
             assert index in tensor, tensor
         assert "AUTOMATIC" not in tensor, tensor
+        # ``tensors`` itself is searched by its primary key; nothing else is scanned.
+        assert "SCAN" not in tensor, tensor
+
+    def test_whole_table_buffer_reads_stay_on_the_index(self, tmp_path, single_relu_mock_graph):
+        """ttnn-visualizer's whole-table ``buffers`` reads walk ``idx_buffers_operation_device_address`` in operation
+        order; the index carries every column they read, so they never go back to the table for a row."""
+        conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
+        try:
+            plans = [
+                # ``query_buffer_totals_by_operation``
+                self._plan(
+                    cursor,
+                    "SELECT operation_id, buffer_type, device_id, SUM(max_size_per_bank), COUNT(*) FROM buffers "
+                    "WHERE 1=1 AND rank = ? GROUP BY operation_id, buffer_type, device_id",
+                    (0,),
+                ),
+                # ``iter_buffer_sizes``
+                self._plan(
+                    cursor,
+                    "SELECT operation_id, address, max_size_per_bank FROM buffers WHERE buffer_type = ? AND rank = ? "
+                    "ORDER BY operation_id",
+                    (1, 0),
+                ),
+                # ``iter_l1_extents_by_operation``
+                self._plan(
+                    cursor,
+                    "SELECT operation_id, device_id, address, MAX(max_size_per_bank) FROM buffers "
+                    "WHERE buffer_type IN (?, ?) AND address IS NOT NULL AND max_size_per_bank > 0 AND rank = ? "
+                    "GROUP BY operation_id, device_id, address ORDER BY operation_id",
+                    (1, "L1", 0),
+                ),
+            ]
+        finally:
+            conn.close()
+        # A plain ``USING INDEX`` would mean a table lookup per row: slower than scanning with no index at all.
+        for plan in plans:
+            assert "USING COVERING INDEX idx_buffers_operation_device_address" in plan, plan
 
 
 class TestBufferChunksSchemaAndAggregation:
