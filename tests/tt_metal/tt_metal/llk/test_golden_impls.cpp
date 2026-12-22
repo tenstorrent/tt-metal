@@ -360,4 +360,49 @@ std::vector<std::uint32_t> gold_standard_tilize_w_reduce_col_max(
     return tt::test_utils::pack_vector<std::uint32_t, bfloat16>(result);
 }
 
+std::vector<std::uint32_t> gold_standard_tilize_w_reduce_row_max(
+    const std::vector<std::uint32_t>& src0_vec,
+    const std::vector<std::uint32_t>& src1_vec,
+    const GoldenConfig& config) {
+    float scaler = 1.0f;
+    if (!src1_vec.empty()) {
+        std::vector<bfloat16> scaler_unpacked = tt::test_utils::unpack_vector<bfloat16, std::uint32_t>(src1_vec);
+        scaler = static_cast<float>(scaler_unpacked[0]);
+    }
+
+    std::vector<std::uint32_t> tilized = gold_standard_tilize(src0_vec, config);
+    std::vector<bfloat16> tilized_unpacked = tt::test_utils::unpack_vector<bfloat16, std::uint32_t>(tilized);
+
+    const int num_tiles = config.num_tiles_r_dim * config.num_tiles_c_dim;
+    const int face_r_dim = config.face_r_dim;
+    const int face_c_dim = config.face_c_dim;
+    int num_faces_c = config.num_faces_c_dim;
+    if (num_faces_c == 0) {
+        num_faces_c = config.num_faces >= 2 ? 2 : 1;
+    }
+    const int num_faces_r = config.num_faces / num_faces_c;
+    const int face_elems = face_r_dim * face_c_dim;
+    const int tile_elems = config.num_faces * face_elems;
+
+    std::vector<bfloat16> result(num_tiles * tile_elems, bfloat16(0.0f));
+    for (int t = 0; t < num_tiles; t++) {
+        const int tile_offset = t * tile_elems;
+        for (int fr = 0; fr < num_faces_r; fr++) {
+            for (int r = 0; r < face_r_dim; r++) {
+                // The tilize unpack does not transpose SrcA, so lane r takes the max of column r of the faces in the row.
+                float row_max = -std::numeric_limits<float>::max();
+                for (int fc = 0; fc < num_faces_c; fc++) {
+                    const int face_offset = tile_offset + (fr * num_faces_c + fc) * face_elems;
+                    for (int c = 0; c < face_r_dim; c++) {
+                        row_max = fmaxf(row_max, static_cast<float>(tilized_unpacked[face_offset + c * face_c_dim + r]));
+                    }
+                }
+                result[tile_offset + fr * num_faces_c * face_elems + r * face_c_dim] = bfloat16(row_max * scaler);
+            }
+        }
+    }
+
+    return tt::test_utils::pack_vector<std::uint32_t, bfloat16>(result);
+}
+
 }  // namespace unit_tests::compute

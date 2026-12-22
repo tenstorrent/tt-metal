@@ -81,4 +81,11 @@ std::vector<uint32_t> gold_standard_tilize_w_elwadd(
 std::vector<uint32_t> gold_standard_tilize_w_reduce_col_max(
     const std::vector<uint32_t>& src0_vec, const std::vector<uint32_t>& src1_vec, const GoldenConfig& config);
 
+// Tilizes row-major src0_vec, then performs reduce row with PoolType::MAX on faces the tilize unpack leaves
+// untransposed: lane r is the max of column r of the faces in the face row.
+// Only the first column of the first face of each face row holds the reduced value; the other lanes are zero here
+// and unspecified on the device. src1_vec is the scaler tile; the scaler is extracted from its first element.
+std::vector<uint32_t> gold_standard_tilize_w_reduce_row_max(
+    const std::vector<uint32_t>& src0_vec, const std::vector<uint32_t>& src1_vec, const GoldenConfig& config);
+
 }  // namespace unit_tests::compute
