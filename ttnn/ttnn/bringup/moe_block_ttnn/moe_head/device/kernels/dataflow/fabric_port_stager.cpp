@@ -23,6 +23,9 @@
 #include "../reduce_scatter.hpp"
 #include "../head_shared_words.hpp"
 
+// (rf-pstep, host env DSV41_RFP_HEAD_INTERLEAVE: head_named_args.hpp kPortInterleave) the gather / reduce-scatter order
+constexpr bool port_interleave = get_named_compile_time_arg_val(moe_head_named_args::kPortInterleave) != 0;
+
 // (x's accessor args: the kernel's only positional compile-time args, from 0 - the rest are named: x_gather.hpp)
 constexpr auto x_accessor_args = TensorAccessorArgs<0>();
 
@@ -86,7 +89,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
     const auto x = TensorAccessor(x_accessor_args, args.x_address, moe_block_tiles::kBf16TileBytes);
     volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.arrival_counter_address);
     uint32_t batch_packets = 0, write_address = 0;
-    for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
+    auto gather_chunk = [&](uint32_t chunk) {
         for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
             const uint32_t upstream_base = args.entries.upstream_base(entry),
                            packets_per_chunk = args.entries.packets_per_chunk(entry);
@@ -146,17 +149,47 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                     }
                 });
         }
-    }
-    noc_semaphore_wait_min(x_loaded, args.x_loaded_count);  // (re-arm: every engine core counted itself on every port)
-    noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(x_loaded)), 0u - args.x_loaded_count);
-    noc_async_atomic_barrier();
-    uint32_t packets_pushed = 0;  // (the gather left CB 0 batch-aligned; the phases after it share one count)
+    };
+    auto rearm_x_loaded = [&]() {  // (re-arm: every engine core counted itself on every port)
+        noc_semaphore_wait_min(x_loaded, args.x_loaded_count);
+        noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(x_loaded)), 0u - args.x_loaded_count);
+        noc_async_atomic_barrier();
+    };
+    // (the reduce-scatter / latent phases' count - CB 0's batch alignment; the gather pushes whole groups)
+    uint32_t packets_pushed = 0;
     // (a word a matmul core of my link: kMaxPortCores at most - head_shared_words.hpp, the host checks it)
     uint32_t reduce_scatter_handoffs_seen[moe_head_reduce_scatter_words::kMaxPortCores],
         latent_handoffs_seen[moe_head_reduce_scatter_words::kMaxPortCores];
-    for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
+    auto scatter_chunk = [&](uint32_t chunk) {
         latent_all_to_all_gather(args.latent_all_to_all, packets_pushed, chunk, latent_handoffs_seen);
         reduce_scatter_gather(args.reduce_scatter, packets_pushed, chunk, reduce_scatter_handoffs_seen);
+    };
+    if constexpr (port_interleave) {
+        // G0 G1 R0 G2 R1 .. G(n-1) R(n-2) R(n-1): chunk c's reduce-scatter right after chunk c + 1's gather (the sender
+        // walks the same order); CB 0 padded to a group boundary before each gather
+        for (uint32_t step = 0; step < x_gather_num_live_chunks; ++step) {
+            gather_chunk(step);
+            if (step + 1 == x_gather_num_live_chunks) {
+                rearm_x_loaded();
+            }
+            if (step > 0) {
+                scatter_chunk(step - 1);
+                if (packets_pushed % packets_per_group) {
+                    cb_reserve_back(0, (packets_per_group - packets_pushed % packets_per_group) * tiles_per_packet);
+                    cb_push_back(0, (packets_per_group - packets_pushed % packets_per_group) * tiles_per_packet);
+                    packets_pushed += packets_per_group - packets_pushed % packets_per_group;
+                }
+            }
+        }
+        scatter_chunk(x_gather_num_live_chunks - 1);
+    } else {
+        for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
+            gather_chunk(chunk);
+        }
+        rearm_x_loaded();
+        for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
+            scatter_chunk(chunk);
+        }
     }
     if constexpr (row_block::BLOCKS > 1) {
         if (packets_pushed % packets_per_group) {  // (row blocks: the last group padded - the next block's gather

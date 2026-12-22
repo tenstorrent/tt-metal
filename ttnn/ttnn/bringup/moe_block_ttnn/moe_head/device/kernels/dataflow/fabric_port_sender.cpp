@@ -29,6 +29,9 @@ using namespace tt::tt_fabric;
 #include "../reduce_scatter.hpp"
 #include "../router_fabric_sends.hpp"
 
+// (rf-pstep, host env DSV41_RFP_HEAD_INTERLEAVE: head_named_args.hpp kPortInterleave) the gather / reduce-scatter order
+constexpr bool port_interleave = get_named_compile_time_arg_val(moe_head_named_args::kPortInterleave) != 0;
+
 // Named compile-time args besides x_gather.hpp's (head_gather_program.cpp ChipProgram::gather): the router iterations
 // (1: one) - the logits of every iteration and a "started" round each; and whether the logits go ahead of the x gather
 namespace names = moe_head_named_args;
@@ -326,7 +329,10 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
             }
             routing_exchange.poll(connection, routing_exchange_header, false, ROUTING_EXCHANGE_MY_CHIP);
         };
-        for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks && args.num_entries > 0; ++chunk) {
+        auto gather_chunk = [&](uint32_t chunk) {
+            if (args.num_entries == 0) {
+                return;
+            }
             for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
                 const uint32_t packets_per_chunk = args.entries.packets_per_chunk(entry);
                 uint32_t packets_sent = 0;
@@ -397,13 +403,38 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                     blocking_header,
                     get_noc_addr(args.watcher_noc_x, args.watcher_noc_y, args.watcher_counter_address));
             }
-        }
-        poll_interleaved_sends();
+        };
         uint32_t packets_popped = 0;  // (as the stager's packets_pushed)
-        for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
+        auto scatter_chunk = [&](uint32_t chunk) {
             latent_all_to_all_send(latent, connection, packet_headers, poll_interleaved_sends, packets_popped, chunk);
             reduce_scatter_send(
                 reduce_scatter, connection, packet_headers, poll_interleaved_sends, packets_popped, chunk);
+        };
+        if constexpr (port_interleave) {
+            // (the stager's order: G0 G1 R0 G2 R1 .. G(n-1) R(n-2) R(n-1); its group padding popped before each gather)
+            for (uint32_t step = 0; step < x_gather_num_live_chunks; ++step) {
+                gather_chunk(step);
+                if (step + 1 == x_gather_num_live_chunks) {
+                    poll_interleaved_sends();
+                }
+                if (step > 0) {
+                    scatter_chunk(step - 1);
+                    if (packets_popped % packets_per_group) {
+                        cb_wait_front(0, (packets_per_group - packets_popped % packets_per_group) * tiles_per_packet);
+                        cb_pop_front(0, (packets_per_group - packets_popped % packets_per_group) * tiles_per_packet);
+                        packets_popped += packets_per_group - packets_popped % packets_per_group;
+                    }
+                }
+            }
+            scatter_chunk(x_gather_num_live_chunks - 1);
+        } else {
+            for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
+                gather_chunk(chunk);
+            }
+            poll_interleaved_sends();
+            for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
+                scatter_chunk(chunk);
+            }
         }
         if constexpr (row_block::BLOCKS > 1) {
             if (packets_popped % packets_per_group) {  // (row blocks: the stager padded its last group - the next

@@ -12,6 +12,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/operation.hpp"
+#include "head_chip_program.hpp"  // (port_interleave_enabled)
 
 namespace ttnn::operations::bringup::moe_block::moe_head {
 
@@ -130,7 +131,8 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         args.actual_start.has_value(),
         args.metadata.has_value(),
         attrs.config.shape.row_blocks,
-        attrs.split);
+        attrs.split,
+        port_interleave_enabled());
 }
 
 MoEHeadDeviceOperation::program_factory_t MoEHeadDeviceOperation::select_program_factory(

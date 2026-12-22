@@ -8,6 +8,8 @@
 // moe_head.
 #pragma once
 
+#include <cstdlib>
+
 #include <functional>
 #include <optional>
 #include <set>
@@ -15,6 +17,14 @@
 #include "head_model.hpp"
 
 namespace ttnn::operations::bringup::moe_block::moe_head {
+
+// rf-pstep (env DSV41_RFP_HEAD_INTERLEAVE=1, default off): the port kernels interleave the x gather and the
+// reduce-scatter by chunk (G0 G1 R0 G2 R1 ..: chunk c's reduce-scatter no longer queues behind every later chunk's
+// gather); the same packets
+inline bool port_interleave_enabled() {
+    const char* e = std::getenv("DSV41_RFP_HEAD_INTERLEAVE");
+    return e != nullptr && e[0] == '1';
+}
 
 // One chip's program.
 class ChipProgram {
