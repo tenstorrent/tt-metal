@@ -116,4 +116,16 @@ void kernel_main() {
             prep_chunk<Ct, Kt, Vt, QK_NORM != 0>(dfbs, SCALE_BITS, EPS_BITS);
         }
     }
+#ifdef ARCH_QUASAR
+    // Quasar firmware waits at exit until every bound DFB is empty; dummy_unpack orders each POP after its WAIT
+    // (the SFPU solve never reads mask).
+    dummy_unpack(eye.get_id());
+    POP(eye, cc);
+    dummy_unpack(tril.get_id());
+    POP(tril, cc);
+    dummy_unpack(ones.get_id());
+    POP(ones, cc);
+    dummy_unpack(mask.get_id());
+    POP(mask, gdn_handoff::kMaskTiles);
+#endif
 }

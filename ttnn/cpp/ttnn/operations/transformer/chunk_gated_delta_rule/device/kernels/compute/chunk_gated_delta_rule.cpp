@@ -459,4 +459,13 @@ void kernel_main() {
         POP(cb_stmp, kv);
         POP(cb_supd, kv);
     }
+#ifdef ARCH_QUASAR
+    // Quasar firmware waits at exit until every bound DFB is empty; dummy_unpack orders each POP after its WAIT.
+    dummy_unpack(cb_eye.get_id());
+    POP(cb_eye, cc);
+    dummy_unpack(cb_tril.get_id());
+    POP(cb_tril, cc);
+    dummy_unpack(cb_ones.get_id());
+    POP(cb_ones, cc);
+#endif
 }

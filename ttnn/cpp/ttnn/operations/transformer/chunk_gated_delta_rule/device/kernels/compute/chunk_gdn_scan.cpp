@@ -48,7 +48,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup(nkd.get_id(), vbeta.get_id(), out.get_id());
 
-    WAIT(eye, 1);  // the reader's identity tile (never popped)
+    WAIT(eye, 1);  // the reader's identity tile (popped at exit on Quasar only)
 
     for (uint32_t c = 0; c < NC; c++) {
         // State uses three single-producer buffers:
@@ -78,4 +78,9 @@ void kernel_main() {
             scan_step<Ct, Kt, Vt>(dfbs, cur_S, dst);
         }
     }
+#ifdef ARCH_QUASAR
+    // Quasar firmware waits at exit until every bound DFB is empty; dummy_unpack orders the POP after its WAIT.
+    dummy_unpack(eye.get_id());
+    POP(eye, 1);
+#endif
 }

@@ -143,6 +143,10 @@ void kernel_main() {
     // Send chunk c's VALID to the current head's receivers: their word for slot (c % NBUF), at the same address.
     auto set_valid = [&](uint32_t slot) {
         const uint32_t word = valid_base + 4 * slot;
+#ifdef ARCH_QUASAR
+        // The NoC reads the payload from L1 directly: land the flag's store first.
+        asm volatile("fence" ::: "memory");
+#endif
         if constexpr (POSTED || UNICAST) {
             // One non-posted 4-byte write of this core's word into each receiver's, so the teardown barrier drains
             // it. POSTED: ordered behind this item's posted data writes: same NIU, same write command buffer, same VC
@@ -333,6 +337,9 @@ void kernel_main() {
             canary[slot] = (GDN_HANDOFF_FAULT == gdn_handoff::kFaultWrongCanary) ? c + 1 : c;
 #else
             canary[slot] = c;
+#endif
+#ifdef ARCH_QUASAR
+            asm volatile("fence" ::: "memory");  // the NoC reads the canary from L1 directly
 #endif
             // This same address is every remote receiver's canary word for the slot.
             const uint32_t canary_addr = canary_base + 4 * slot;
