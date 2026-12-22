@@ -1146,5 +1146,5 @@ def test_rotary_embedding_indexed_grouped_rows(device, expect_error):
 
     with expect_error(RuntimeError, "requires Blackhole BF16 head grouping"):
         rotate(rows)
-    with expect_error(RuntimeError, "requires Blackhole BF16 head grouping"):
+    with expect_error(RuntimeError, "Only TILE layout is supported for BFLOAT8_B dtype"):
         rotate(packed, input_heads_per_group=4, row_major_output=True, pack_bfp8=True)
