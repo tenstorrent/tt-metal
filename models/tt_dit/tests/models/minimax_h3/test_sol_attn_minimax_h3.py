@@ -28,8 +28,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3Attention as TorchMiniMaxH3Attention
-from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3RotaryPosEmbed
 from loguru import logger
 
 import ttnn
@@ -308,6 +306,13 @@ def test_sol_attn_vs_torch_ref(
     topology: ttnn.Topology,
     reset_seeds,
 ) -> None:
+    ref = pytest.importorskip(
+        "diffusers.models.transformers.transformer_minimax_h3",
+        reason="pinned diffusers MiniMax-H3 reference not installed",
+    )
+    TorchMiniMaxH3Attention = ref.MiniMaxH3Attention
+    MiniMaxH3RotaryPosEmbed = ref.MiniMaxH3RotaryPosEmbed
+
     seq_len = 2048
     torch_model = TorchMiniMaxH3Attention(
         hidden_size=HIDDEN,
