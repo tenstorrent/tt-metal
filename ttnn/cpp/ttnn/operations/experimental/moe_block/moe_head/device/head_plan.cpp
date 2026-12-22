@@ -583,8 +583,8 @@ static void pair_gate_up_transfers(const HeadShape& shape, int64_t arena_max, st
             narrow.sizing->router_k_chunk_tiles == wide.sizing->router_k_chunk_tiles) {
             candidate.layout.gate_up_accumulation_tiles = step;
             std::swap(best, candidate);
+            return;
         }
-        return;
     }
 }
 
