@@ -606,3 +606,93 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
         f"[SC1] direct reference including verification_s={perf_counter()-begin:.3f} decoder_s={decoder_s:.3f} published_s={published_s:.3f}",
         flush=True,
     )
+
+
+def test_flash41_clock(mesh_device, trace, monkeypatch):
+    """Check that timestamp page offsets change across commands and trace replay."""
+    from models.demos.deepseek_v3_d_p.tests.flash41.profile_stage import Timeline
+
+    timeline = Timeline(mesh_device)
+    timeline.install(monkeypatch)
+
+    def stamp():
+        timeline.labels.clear()
+        for i in range(4):
+            timeline.mark(str(i))
+
+    stamp()
+    ttnn.synchronize_device(mesh_device)
+    assert len(timeline.read()) == 32
+    if trace:
+        capture = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        try:
+            stamp()
+        finally:
+            ttnn.end_trace_capture(mesh_device, capture, cq_id=0)
+        try:
+            for _ in range(2):
+                ttnn.execute_trace(mesh_device, capture, cq_id=0, blocking=True)
+                assert len(timeline.read()) == 32
+        finally:
+            ttnn.release_trace(mesh_device, capture)
+
+
+def test_stage_gap(mesh_device, trace, monkeypatch, tmp_path):
+    """Interleave matched controls and marked replays in one continuous probe run."""
+    from models.demos.deepseek_v3_d_p.tests.flash41.metrics import PROBE_COUNT, WARMUP_CHUNKS
+    from models.demos.deepseek_v3_d_p.tests.flash41.profile_stage import Timeline
+
+    if not trace:
+        pytest.skip("Trace profiling only")
+    count = PROBE_COUNT * CHUNK
+    with safe_open(os.environ["FLASH_SC1_PROBE_IDS"], framework="pt") as fixture:
+        ids = fixture.get_slice("token_ids")[:count]
+    assert ids.shape == (count,) and ids.min() >= 0 and ids.max() < 129280
+    capacity = 1049600
+    timeline = Timeline(mesh_device)
+    runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, capacity, defer_capture=True)
+    marked = {}
+    try:
+        # First use owns a persistent generic-op program-cache buffer.
+        # Warm it on this mesh before either trace binds temporary addresses.
+        timeline.mark("warm")
+        ttnn.synchronize_device(mesh_device)
+        runtime.capture_trace(cache)
+        _memory(mesh_device, "captured")
+        assert runtime.overlap is not None and runtime.dispatch_from == 128000
+        for dispatch in runtime._delivery_modes():
+            marked[dispatch] = timeline.capture(runtime, monkeypatch, dispatch)
+        _memory(mesh_device, "marked")
+        sink = _Sink()
+        runtime.set_layer_completion_sink(sink)
+        payloads = [_payload(mesh_device, ids, 0, a, a + CHUNK, capacity) for a in range(0, count, CHUNK)]
+        for i in range(WARMUP_CHUNKS):
+            _send(runtime, cache, sink, i, payloads[i])
+        print(f"[SC1] Excluding {WARMUP_CHUNKS} complete warmup chunks", flush=True)
+        dest = Path(os.environ["FLASH_SC1_METRICS_DIR"]) / "gap.json"
+        data = dict(
+            labels={"gather": marked[False][1], "dispatch": marked[True][1]}, samples=[], submit_ms=[], digests={}
+        )
+        reader = RecordReader(cache, tmp_path)
+        for i, payload in enumerate(payloads):
+            submit, events = _send(runtime, cache, sink, WARMUP_CHUNKS + i, payload)
+            data["submit_ms"].append((events[-1] - submit) / 1e6)
+            if i in (0, 9, 19, 50, 101, 203):
+                end = payload[0].actual_end
+                want = reader.final_records(0, end - CHUNK, end)
+                data["samples"].extend(timeline.measure(runtime, marked, end))
+                # The final timed pair ends with a plain replay. Verify the marked output separately.
+                marked[runtime._use_dispatch([end - CHUNK])][0].replay()
+                got = reader.final_records(0, end - CHUNK, end)
+                data["digests"][end] = [[k, want[k].hex(), got[k].hex()] for k in want]
+                dest.write_text(json.dumps(data, allow_nan=False) + "\n")
+                print(
+                    f"[SC1] profile {i+1}/{PROBE_COUNT}, matching digests {sum(want[k]==got[k] for k in want)}/{len(want)}",
+                    flush=True,
+                )
+            elif (i + 1) % 32 == 0:
+                print(f"[SC1] probes {i+1}/{PROBE_COUNT}", flush=True)
+    finally:
+        for program, _ in marked.values():
+            program.release()
+        runtime.release_trace()
