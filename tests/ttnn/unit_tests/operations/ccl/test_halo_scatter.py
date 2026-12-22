@@ -95,3 +95,24 @@ def test_halo_scatter_compact_buffer_moves_to_l1(device):
             compact_tt, to_device(x, device, ttnn.bfloat16), np_padding_h=pH, np_padding_w=pW
         )
         assert torch.equal(ttnn.to_torch(out_tt), golden_padded(compact, x, pH, pW))
+
+
+def test_halo_scatter_mixed_page_alignment(device):
+    # 48-byte sticks pad to 64 bytes in DRAM but stay 48 bytes in L1, so each copy must move only the stick.
+    torch.manual_seed(0)
+    input_shape, pH, pW = [1, 2, 4, 6, 24], 1, 1
+    B, T, H, W, C = input_shape
+    total_sticks = B * T * (2 * pH * W + 2 * pW * (H + 2 * pH))
+    x = torch.rand(input_shape).to(torch.bfloat16)
+    compact = torch.rand(total_sticks, C).to(torch.bfloat16)
+    x_tt = ttnn.from_torch(
+        x, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    out_tt = ttnn.experimental.halo_scatter(
+        to_device(compact, device, ttnn.bfloat16),
+        x_tt,
+        np_padding_h=pH,
+        np_padding_w=pW,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    assert torch.equal(ttnn.to_torch(out_tt), golden_padded(compact, x, pH, pW))

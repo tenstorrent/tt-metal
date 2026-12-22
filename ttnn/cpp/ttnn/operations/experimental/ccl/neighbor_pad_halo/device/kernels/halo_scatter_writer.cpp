@@ -13,7 +13,8 @@ void kernel_main() {
     const uint32_t stick_start = get_arg(args::stick_start);
     const uint32_t stick_count = get_arg(args::stick_count);
 
-    constexpr uint32_t page_size = get_arg(args::page_size);
+    constexpr uint32_t stick_bytes = get_arg(args::stick_bytes);  // bytes copied per stick
+    constexpr uint32_t entry_size = get_arg(args::entry_size);    // staging entry stride
     constexpr uint32_t outer = get_arg(args::outer);  // B*T frames
     constexpr uint32_t Hp = get_arg(args::Hp);        // padded H = Hd + 2*pH
     constexpr uint32_t Wp = get_arg(args::Wp);        // padded W = Wd + 2*pW
@@ -87,16 +88,16 @@ void kernel_main() {
         // Batch of reads: src -> staging entries, one barrier.
         for (uint32_t k = 0; k < n; k++) {
             if (gi + k < n_int) {
-                noc.async_read(x_src, staging, page_size, {.page_id = gi + k}, {.offset_bytes = k * page_size});
+                noc.async_read(x_src, staging, stick_bytes, {.page_id = gi + k}, {.offset_bytes = k * entry_size});
             } else {
                 noc.async_read(
-                    compact, staging, page_size, {.page_id = gi + k - n_int}, {.offset_bytes = k * page_size});
+                    compact, staging, stick_bytes, {.page_id = gi + k - n_int}, {.offset_bytes = k * entry_size});
             }
         }
         noc.async_read_barrier();
         // Batch of writes: staging entries -> padded pages, one barrier.
         for (uint32_t k = 0; k < n; k++) {
-            noc.async_write(staging, dst, page_size, {.offset_bytes = k * page_size}, {.page_id = dst_page(gi + k)});
+            noc.async_write(staging, dst, stick_bytes, {.offset_bytes = k * entry_size}, {.page_id = dst_page(gi + k)});
         }
         noc.async_write_barrier();
     }

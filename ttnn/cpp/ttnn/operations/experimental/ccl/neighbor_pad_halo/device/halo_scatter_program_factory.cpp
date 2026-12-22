@@ -45,7 +45,13 @@ ttnn::device_operation::ProgramArtifacts NpHaloScatterProgramFactory::create_pro
     const uint32_t Hp = Hd + 2 * pH;
     const uint32_t Wp = Wd + 2 * pW;
 
-    const uint32_t page_size = compact.mesh_buffer().aligned_page_size();
+    // Each tensor pads its sticks to its own memory's alignment, so copy only the stick, and space the staging entries
+    // by the widest padded stick so that a read from any of the three lands aligned.
+    const uint32_t stick_bytes = compact.mesh_buffer().page_size();
+    const auto entry_size = static_cast<uint32_t>(std::max(
+        {x_src.mesh_buffer().aligned_page_size(),
+         compact.mesh_buffer().aligned_page_size(),
+         dst.mesh_buffer().aligned_page_size()}));
 
     // Every padded page is written once: interior (Hd*Wd) from x + border (2 H-sections pH*Wd + 2
     // W-sections Hp*pW) from compact, per frame.
@@ -95,7 +101,8 @@ ttnn::device_operation::ProgramArtifacts NpHaloScatterProgramFactory::create_pro
                         },
                     .compile_time_args =
                         {
-                            {"page_size", page_size},
+                            {"stick_bytes", stick_bytes},
+                            {"entry_size", entry_size},
                             {"outer", outer},
                             {"Hp", Hp},
                             {"Wp", Wp},
@@ -109,7 +116,7 @@ ttnn::device_operation::ProgramArtifacts NpHaloScatterProgramFactory::create_pro
                     .hw_config = ttnn::create_writer_datamovement_config(),
                 },
             },
-        .scratchpads = {ScratchpadSpec{.unique_id = STAGING, .size_per_node = batch * page_size}},
+        .scratchpads = {ScratchpadSpec{.unique_id = STAGING, .size_per_node = batch * entry_size}},
         .tensor_parameters =
             {
                 TensorParameter{.unique_id = X, .spec = x_src.tensor_spec()},
