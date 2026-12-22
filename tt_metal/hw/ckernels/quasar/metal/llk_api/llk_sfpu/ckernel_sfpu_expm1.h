@@ -72,20 +72,20 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
 
         sfpi::vFloat c2 = 4.177856445e-02f;
 
-        sfpi::vFloat f = j * sfpi::vConstFloatPrgm1 + a;  // -ln(2)
+        sfpi::vFloat f = (j * sfpi::vConstFloatPrgm1) + a;  // -ln(2)
 
-        r = r * f + c2;
+        r = (r * f) + c2;
 
         sfpi::vFloat s = f * f;
 
-        r = r * f + sfpi::vConstFloatPrgm2;
+        r = (r * f) + sfpi::vConstFloatPrgm2;
 
         sfpi::vFloat w = 0.5f;
         r = __builtin_rvtt_sfpmad(r.get(), f.get(), w.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
 
         sfpi::vFloat infinity = std::numeric_limits<float>::infinity();
 
-        r = r * s + f;
+        r = (r * s) + f;
 
         // For j == 0.0, r is already expm1(a). Avoid half-scaled
         // reconstruction as subnormals flush to zero, so
@@ -99,7 +99,7 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
             sfpi::vFloat abs_jm2 = sfpi::abs(jm2);
             bias = scale - w;
             sfpi::vInt tail = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag8>(abs_jm2, sfpi::RoundMode::Nearest));
-            r = scale * r + bias;
+            r = (scale * r) + bias;
 
             v_if(tail >= 127) {
                 // Positive side becomes +inf; NaNs should propagate through the multiply.
@@ -121,24 +121,24 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
 
         sfpi::vFloat c4 = 1.393107930e-3f;
 
-        sfpi::vFloat f = j * sfpi::vConstFloatPrgm1 + a;
-        f = j * -1.42860677e-6f + f;  // -ln(2)_lo
+        sfpi::vFloat f = (j * sfpi::vConstFloatPrgm1) + a;
+        f = (j * -1.42860677e-6f) + f;  // -ln(2)_lo
 
         s = f * f;
 
-        r = r * f + c4;
-        r = r * f + 8.333439939e-3f;
-        r = r * f + 4.166680202e-2f;
+        r = (r * f) + c4;
+        r = (r * f) + 8.333439939e-3f;
+        r = (r * f) + 4.166680202e-2f;
         sfpi::vFloat w = 0.5f;
-        r = r * f + sfpi::vConstFloatPrgm2;
+        r = (r * f) + sfpi::vConstFloatPrgm2;
         sfpi::vFloat c0 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(w) + -1);
 
         u = f;
         sfpi::vFloat jm1 = j + -1.0f;
-        r = r * f + c0;
+        r = (r * f) + c0;
         v_if(jm1 == 0.0f) { u += 0.5f; }
         v_endif;
-        r = r * s + u;
+        r = (r * s) + u;
 
         v_if(j != 0.0f) {
             v_if(jm1 != 0.0f) {
@@ -150,7 +150,7 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
                 x = x - w;
                 // abs(-NaN) = -NaN, otherwise the result will be positive.
                 sfpi::vFloat abs_jm2 = sfpi::abs(jm2);
-                r = r * t + x;
+                r = (r * t) + x;
                 // This will be -127 in the case of -NaN, otherwise 0 <= clamped <= 127.
                 sfpi::vInt clamped =
                     sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag8>(abs_jm2, sfpi::RoundMode::Nearest));

@@ -32,10 +32,10 @@ inline void calculate_binary_comp_int32(
             RELATIONAL_OP == SfpuType::ge || RELATIONAL_OP == SfpuType::eq || RELATIONAL_OP == SfpuType::ne,
         "Supported operation types: lt, gt, le, ge, eq, ne");
 
-    constexpr bool is_equality = (RELATIONAL_OP == SfpuType::eq || RELATIONAL_OP == SfpuType::ne);
-    constexpr bool swap_operands = (RELATIONAL_OP == SfpuType::gt || RELATIONAL_OP == SfpuType::le);
+    constexpr bool is_equality = ((RELATIONAL_OP == SfpuType::eq) || (RELATIONAL_OP == SfpuType::ne));
+    constexpr bool swap_operands = ((RELATIONAL_OP == SfpuType::gt) || (RELATIONAL_OP == SfpuType::le));
     constexpr bool invert_result =
-        (RELATIONAL_OP == SfpuType::le || RELATIONAL_OP == SfpuType::ge || RELATIONAL_OP == SfpuType::eq);
+        ((RELATIONAL_OP == SfpuType::le) || (RELATIONAL_OP == SfpuType::ge) || (RELATIONAL_OP == SfpuType::eq));
 
     if constexpr (invert_result || is_equality) {
         TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_USHORT, 0x01);

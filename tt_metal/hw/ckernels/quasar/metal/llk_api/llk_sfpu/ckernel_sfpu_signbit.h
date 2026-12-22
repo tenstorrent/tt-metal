@@ -113,8 +113,8 @@ inline void init_signbit() {
  */
 template <bool APPROXIMATION_MODE, DataFormat FMT, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_signbit() {
-    constexpr bool is_int_fmt = FMT == DataFormat::Int32 || FMT == DataFormat::Int16 || FMT == DataFormat::Int8 ||
-                                FMT == DataFormat::UInt16 || FMT == DataFormat::UInt8;
+    constexpr bool is_int_fmt = (FMT == DataFormat::Int32) || (FMT == DataFormat::Int16) || (FMT == DataFormat::Int8) ||
+                                (FMT == DataFormat::UInt16) || (FMT == DataFormat::UInt8);
     // Every float width must arrive canonicalized to Float32: zero_comp_traits keys is_float on
     // Float32 alone, so Float16/Float16_b would silently take the integer result encoding.
     constexpr bool is_float_fmt = FMT == DataFormat::Float32;

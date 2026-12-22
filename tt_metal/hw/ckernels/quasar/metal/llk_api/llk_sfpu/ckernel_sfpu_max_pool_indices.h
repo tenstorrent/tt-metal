@@ -290,8 +290,8 @@ inline __attribute__((always_inline)) void max_pool_final_swap_(
     max_pool_swap_<p_sfpu::LREG0, p_sfpu::LREG1>();
 
     if constexpr (accumulate) {
-        const std::uint32_t va = (values_tile_idx + 1) * MAX_POOL_DEST_TILE_SIZE + col;
-        const std::uint32_t ia = (indices_tile_idx + 1) * MAX_POOL_DEST_TILE_SIZE + col;
+        const std::uint32_t va = ((values_tile_idx + 1) * MAX_POOL_DEST_TILE_SIZE) + col;
+        const std::uint32_t ia = ((indices_tile_idx + 1) * MAX_POOL_DEST_TILE_SIZE) + col;
         if (chunk > 0) {
             TT_SFPLOAD(p_sfpu::LREG1, val_mode, ADDR_MOD_7, 0 /* done */, va);  // previous running max
             TT_SFPLOAD(p_sfpu::LREG5, idx_mode, ADDR_MOD_7, 0 /* done */, ia);

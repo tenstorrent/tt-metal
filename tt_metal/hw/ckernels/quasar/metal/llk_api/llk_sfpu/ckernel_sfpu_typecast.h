@@ -21,7 +21,7 @@ namespace sfpu {
 // picked from these classes, not from individual formats.
 template <DataFormat FMT>
 inline constexpr bool _typecast_is_fp16_() {
-    return FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b;
+    return (FMT == DataFormat::Float16) || (FMT == DataFormat::Float16_b);
 }
 
 template <DataFormat FMT>
@@ -31,12 +31,12 @@ inline constexpr bool _typecast_is_float_() {
 
 template <DataFormat FMT>
 inline constexpr bool _typecast_is_int8_() {
-    return FMT == DataFormat::UInt8 || FMT == DataFormat::Int8;
+    return (FMT == DataFormat::UInt8) || (FMT == DataFormat::Int8);
 }
 
 template <DataFormat FMT>
 inline constexpr bool _typecast_is_unsigned_int_() {
-    return FMT == DataFormat::UInt8 || FMT == DataFormat::UInt16;
+    return (FMT == DataFormat::UInt8) || (FMT == DataFormat::UInt16);
 }
 
 /**
@@ -69,23 +69,24 @@ inline void init_typecast() {
 // Dest past its first tile. Float16 is not handled: it is being deprecated.
 template <typename VTYPE, DataFormat FMT, bool EN_32BIT_DEST>
 inline VTYPE _typecast_load_() {
-    if constexpr (EN_32BIT_DEST && FMT == DataFormat::Float16_b) {
+    if constexpr (EN_32BIT_DEST && (FMT == DataFormat::Float16_b)) {
         return sfpi::as<VTYPE>(sfpi::vFloat(sfpi::dst_reg[0].mode<sfpi::DataLayout::F32>()));
     } else if constexpr (
-        FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
-        FMT == DataFormat::Tf32) {
-        constexpr sfpi::DataLayout layout = FMT == DataFormat::Float16 ? sfpi::DataLayout::F16a
-                                    : FMT == DataFormat::Float16_b ? sfpi::DataLayout::F16b
-                                    : FMT == DataFormat::Float32 || FMT == DataFormat::Tf32
-                                    ? sfpi::DataLayout::F32 : sfpi::DataLayout::None;
+        (FMT == DataFormat::Float16) || (FMT == DataFormat::Float16_b) || (FMT == DataFormat::Float32) ||
+        (FMT == DataFormat::Tf32)) {
+        constexpr sfpi::DataLayout layout = FMT == DataFormat::Float16     ? sfpi::DataLayout::F16a
+                                            : FMT == DataFormat::Float16_b ? sfpi::DataLayout::F16b
+                                            : ((FMT == DataFormat::Float32) || (FMT == DataFormat::Tf32))
+                                                ? sfpi::DataLayout::F32
+                                                : sfpi::DataLayout::None;
         return sfpi::as<VTYPE>(sfpi::vFloat(sfpi::dst_reg[0].mode<layout>()));
     } else if constexpr (FMT == DataFormat::Int32) {
         const sfpi::vInt value = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
         return sfpi::as<VTYPE>(sfpi::convert<sfpi::vSMag>(value));
-    } else if constexpr (FMT == DataFormat::Int16 || FMT == DataFormat::Int8) {
+    } else if constexpr ((FMT == DataFormat::Int16) || (FMT == DataFormat::Int8)) {
         constexpr sfpi::DataLayout layout = FMT == DataFormat::Int16 ? sfpi::DataLayout::SM16 : sfpi::DataLayout::SM8;
         return sfpi::as<VTYPE>(sfpi::vSMag(sfpi::dst_reg[0].mode<layout>()));
-    } else if constexpr (FMT == DataFormat::UInt16 || FMT == DataFormat::UInt8) {
+    } else if constexpr ((FMT == DataFormat::UInt16) || (FMT == DataFormat::UInt8)) {
         constexpr sfpi::DataLayout layout = FMT == DataFormat::UInt16 ? sfpi::DataLayout::U16
                                     : FMT == DataFormat::UInt8 ? sfpi::DataLayout::U8
                                     : sfpi::DataLayout::None;
@@ -107,25 +108,26 @@ inline VTYPE _typecast_load_() {
 // fp32 there: the bf16 store mode writes wrong values into a 32-bit Dest past its first tile.
 template <DataFormat FMT, bool EN_32BIT_DEST, typename TYPE>
 inline void _typecast_store_(TYPE value) {
-    if constexpr (EN_32BIT_DEST && FMT == DataFormat::Float16_b) {
+    if constexpr (EN_32BIT_DEST && (FMT == DataFormat::Float16_b)) {
         sfpi::dst_reg[0].mode<sfpi::DataLayout::F32>(ADDR_MOD_6) = sfpi::as<sfpi::vFloat>(value);
     } else if constexpr (
-        FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
-        FMT == DataFormat::Tf32) {
-        constexpr sfpi::DataLayout layout = FMT == DataFormat::Float16 ? sfpi::DataLayout::F16a
-                                    : FMT == DataFormat::Float16_b ? sfpi::DataLayout::F16b
-                                    : FMT == DataFormat::Float32 || FMT == DataFormat::Tf32
-                                    ? sfpi::DataLayout::F32 : sfpi::DataLayout::None;
+        (FMT == DataFormat::Float16) || (FMT == DataFormat::Float16_b) || (FMT == DataFormat::Float32) ||
+        (FMT == DataFormat::Tf32)) {
+        constexpr sfpi::DataLayout layout = FMT == DataFormat::Float16     ? sfpi::DataLayout::F16a
+                                            : FMT == DataFormat::Float16_b ? sfpi::DataLayout::F16b
+                                            : ((FMT == DataFormat::Float32) || (FMT == DataFormat::Tf32))
+                                                ? sfpi::DataLayout::F32
+                                                : sfpi::DataLayout::None;
         sfpi::dst_reg[0].mode<layout>(ADDR_MOD_6) = sfpi::as<sfpi::vFloat>(value);
     } else if constexpr (FMT == DataFormat::Int32) {
         sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) =
             sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(value));
-    } else if constexpr (EN_32BIT_DEST && (FMT == DataFormat::Int8 || FMT == DataFormat::UInt8)) {
+    } else if constexpr (EN_32BIT_DEST && ((FMT == DataFormat::Int8) || (FMT == DataFormat::UInt8))) {
         sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) = sfpi::as<sfpi::vInt>(value);
-    } else if constexpr (FMT == DataFormat::Int16 || FMT == DataFormat::Int8) {
+    } else if constexpr ((FMT == DataFormat::Int16) || (FMT == DataFormat::Int8)) {
         constexpr sfpi::DataLayout layout = FMT == DataFormat::Int16 ? sfpi::DataLayout::SM16 : sfpi::DataLayout::SM8;
         sfpi::dst_reg[0].mode<layout>(ADDR_MOD_6) = sfpi::as<sfpi::vSMag>(value);
-    } else if constexpr (FMT == DataFormat::UInt16 || FMT == DataFormat::UInt8) {
+    } else if constexpr ((FMT == DataFormat::UInt16) || (FMT == DataFormat::UInt8)) {
         constexpr sfpi::DataLayout layout = FMT == DataFormat::UInt16  ? sfpi::DataLayout::U16
                                     : FMT == DataFormat::UInt8 ? sfpi::DataLayout::U8
                                     : sfpi::DataLayout::None;
@@ -255,7 +257,7 @@ inline void _calculate_typecast_arith_sfp_rows_() {
  */
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_typecast() {
-    if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
+    if constexpr ((SRC_FMT == DataFormat::UInt16) && (DST_FMT == DataFormat::Float32)) {
         // UInt16 in a 32-bit Dest word: load the low 16 bits zero-extended and store fp32.
         _calculate_typecast_uint16_to_fp32_<ITERATIONS>();
         return;

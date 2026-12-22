@@ -91,7 +91,7 @@ sfpi_inline sfpi::vFloat _sfpu_atan2_(sfpi::vFloat y, sfpi::vFloat x) {
     sfpi::vFloat half_pi = 0x1.921fb6p+0f;
     sfpi::vFloat t = q * s;
     sfpi::vFloat x_abs = sfpi::setsgn(x, 0 /* sgn */);
-    r = t * a + a;
+    r = (t * a) + a;
 
     // Special cases:
 

@@ -30,14 +30,14 @@ sfpi_inline sfpi::vFloat sfpu_sqrt_custom(sfpi::vFloat in) {
     //
     // Quasar: sfpi::is_finite spelled out. SFPI lowers its nearby() compare to a CC-only SFPIADD into read-only
     // LREG8, which leaves the lane mask unchanged on Quasar.
-    v_if(val != 0.0f && sfpi::exexp(val, sfpi::ExponentMode::Biased) < 255) {
+    v_if((val != 0.0f) && (sfpi::exexp(val, sfpi::ExponentMode::Biased) < 255)) {
         // Fast inverse square-root seed + Newton-Raphson refinements.
         sfpi::vUInt magic = sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::sFloat16b(0x5f37)));
         sfpi::vFloat approx = sfpi::as<sfpi::vFloat>(magic - (sfpi::as<sfpi::vUInt>(val) >> 1));
         sfpi::vFloat neg_half_val = val * -0.5f;
 #pragma GCC unroll 2
         for (int i = 0; i < NEWTON_ITERATIONS; i++) {
-            approx = ((approx * approx) * neg_half_val + 1.5f) * approx;
+            approx = (((approx * approx) * neg_half_val) + 1.5f) * approx;
         }
         out = approx * val;
     }

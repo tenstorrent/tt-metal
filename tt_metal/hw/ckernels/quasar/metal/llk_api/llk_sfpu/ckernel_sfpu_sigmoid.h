@@ -94,23 +94,20 @@ inline void _calculate_sigmoid_group_() {
     ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
 #else
     _for_each_pair_<N>([&](int j) {
-        TT_SFPLOAD(p_sfpu::LREG0 + 2 * j, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
+        TT_SFPLOAD(
+            p_sfpu::LREG0 + (2 * j), p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
     });
+    _for_each_pair_<N>([&](int j) { TT_SFPMOV(p_sfpu::LREG0 + (2 * j), p_sfpu::LREG1 + (2 * j), 1 /*instr_mod1*/); });
+    _for_each_pair_<N>(
+        [&](int j) { TT_SFPNONLINEAR(p_sfpu::LREG1 + (2 * j), p_sfpu::LREG0 + (2 * j), p_sfpnonlinear::EXP_MODE); });
     _for_each_pair_<N>([&](int j) {
-        TT_SFPMOV(p_sfpu::LREG0 + 2 * j, p_sfpu::LREG1 + 2 * j, 1 /*instr_mod1*/);
+        TT_SFPADD(
+            p_sfpu::LCONST_1, p_sfpu::LREG0 + (2 * j), p_sfpu::LCONST_1, p_sfpu::LREG1 + (2 * j), 0 /*instr_mod1*/);
     });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPNONLINEAR(p_sfpu::LREG1 + 2 * j, p_sfpu::LREG0 + 2 * j, p_sfpnonlinear::EXP_MODE);
-    });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0 + 2 * j, p_sfpu::LCONST_1, p_sfpu::LREG1 + 2 * j, 0 /*instr_mod1*/);
-    });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPNONLINEAR(p_sfpu::LREG1 + 2 * j, p_sfpu::LREG0 + 2 * j, p_sfpnonlinear::RECIP_MODE);
-    });
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPSTORE(p_sfpu::LREG0 + 2 * j, 0, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
-    });
+    _for_each_pair_<N>(
+        [&](int j) { TT_SFPNONLINEAR(p_sfpu::LREG1 + (2 * j), p_sfpu::LREG0 + (2 * j), p_sfpnonlinear::RECIP_MODE); });
+    _for_each_pair_<N>(
+        [&](int j) { TT_SFPSTORE(p_sfpu::LREG0 + (2 * j), 0, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS); });
     ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
 #endif
 }
@@ -119,10 +116,10 @@ template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_sigmoid_() {
     constexpr int GROUP = 4;
 #pragma GCC unroll 2
-    for (int d = 0; d < ITERATIONS / GROUP; d++) {
+    for (int d = 0; d < (ITERATIONS / GROUP); d++) {
         _calculate_sigmoid_group_<GROUP>();
     }
-    if constexpr (ITERATIONS % GROUP != 0) {
+    if constexpr ((ITERATIONS % GROUP) != 0) {
         _calculate_sigmoid_group_<ITERATIONS % GROUP>();
     }
 }
