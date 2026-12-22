@@ -26,8 +26,9 @@ from ...models.transformers.ltx.transformer_ltx import (
     build_video_pad_mask,
 )
 from ...models.vae.vae_ltx import upsample_latent
-from ...utils import timing_tree, walltime
+from ...utils import timing_tree
 from ...utils import tracing as tracing_module
+from ...utils import walltime
 from ...utils.cache import compile_only_supported, device_dispatch_off, program_compile_only, warm_stage
 from ...utils.ltx_euler import EulerTail
 from ...utils.patchifiers import AudioLatentShape, VideoPixelShape
@@ -44,9 +45,9 @@ from .pipeline_ltx import (
     TEMPORAL_COMPRESSION,
     LTXPipeline,
     LTXTransformerState,
-    takes_on_event,
     latent_grid,
     ref_still_encode,
+    takes_on_event,
 )
 
 # Distilled sigma schedules for the two stages. The defaults are the shipped 8-step (stage 1)
@@ -694,16 +695,28 @@ class LTXDistilledPipeline(LTXPipeline):
                 for family in families:
                     self._emit(SectionStart(f"warm_kernels:s1:{family}"))
                     self._denoise_no_guidance(
-                        v_p, a_p, num_frames=num_frames, height=height // 2, width=width // 2,
-                        sigma_values=s1_sigmas, seed=0, image_conds=conds(family, height // 2, width // 2),
+                        v_p,
+                        a_p,
+                        num_frames=num_frames,
+                        height=height // 2,
+                        width=width // 2,
+                        sigma_values=s1_sigmas,
+                        seed=0,
+                        image_conds=conds(family, height // 2, width // 2),
                     )
                 self._emit(SectionStart("warm_kernels:upsample"))
                 self._warmup_upsample(num_frames, height, width)
                 for family in families:
                     self._emit(SectionStart(f"warm_kernels:s2:{family}"))
                     self._denoise_no_guidance(
-                        v_p, a_p, num_frames=num_frames, height=height, width=width, sigma_values=s2_sigmas,
-                        seed=0, initial_video_latent=torch.zeros(1, lf * lh * lw, self.in_channels),
+                        v_p,
+                        a_p,
+                        num_frames=num_frames,
+                        height=height,
+                        width=width,
+                        sigma_values=s2_sigmas,
+                        seed=0,
+                        initial_video_latent=torch.zeros(1, lf * lh * lw, self.in_channels),
                         initial_audio_latent=torch.zeros(1, als.frames, self.in_channels),
                         image_conds=conds(family, height, width),
                     )
