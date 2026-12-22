@@ -15,7 +15,7 @@
 
 #include "dataflow_common.hpp"
 
-namespace paged_kv {
+namespace paged_kv_pool {
 
 struct BlockMap {
     const volatile tt_l1_ptr uint32_t* row;
@@ -112,4 +112,4 @@ struct PagedAddrGenerator {
     }
 };
 
-}  // namespace paged_kv
+}  // namespace paged_kv_pool

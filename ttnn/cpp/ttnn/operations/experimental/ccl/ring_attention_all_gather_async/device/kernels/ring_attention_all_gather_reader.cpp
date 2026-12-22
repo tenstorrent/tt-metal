@@ -160,6 +160,9 @@ void kernel_main() {
     constexpr auto meta_args = TensorAccessorArgs<kMetaArgsOffset>();
     constexpr uint32_t kKvMetaArgsOffset = has_metadata ? meta_args.next_compile_time_args_offset() : kMetaArgsOffset;
     constexpr auto kv_meta_args = TensorAccessorArgs<kKvMetaArgsOffset>();
+    // Paged KV: the table's accessor follows; otherwise a valid fallback offset.
+    constexpr uint32_t kPageTableArgsOffset = paged_kv ? kv_meta_args.next_compile_time_args_offset() : kMetaArgsOffset;
+    constexpr auto page_table_args = TensorAccessorArgs<kPageTableArgsOffset>();
 
     ///////////////////////////////////////////////////
     // ARGS
@@ -187,7 +190,7 @@ void kernel_main() {
     // The slice is always emitted into output slot 0, whatever the output batch size.
     std::array<uint32_t, num_inputs> input_batch_base;
     // Paged KV: each input's slot row, bound to its layer.
-    [[maybe_unused]] std::array<paged_kv::BlockMap, num_inputs> block_maps{};
+    [[maybe_unused]] std::array<paged_kv_pool::BlockMap, num_inputs> block_maps{};
 
     for (uint32_t input_idx = 0; input_idx < num_inputs; input_idx++) {
         input_tensor_Wt[input_idx] = get_arg_val<uint32_t>(arg_idx++);
@@ -245,8 +248,7 @@ void kernel_main() {
                 const uint32_t cache_batch_idx = trace_metadata::bounded_cache_batch_idx(
                     slot_id, kv_cache_num_layers, kv_cache_layer_idx, input_cache_batch_extent[input_idx]);
                 if constexpr (paged_kv) {
-                    constexpr auto page_table_args = TensorAccessorArgs<kv_meta_args.next_compile_time_args_offset()>();
-                    block_maps[input_idx] = paged_kv::read_block_map(
+                    block_maps[input_idx] = paged_kv_pool::read_block_map(
                         meta_noc,
                         cb_page_table,
                         cache_batch_idx / kv_cache_num_layers,

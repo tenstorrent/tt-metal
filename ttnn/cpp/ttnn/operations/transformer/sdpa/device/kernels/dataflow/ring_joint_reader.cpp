@@ -846,10 +846,10 @@ void kernel_main() {
 
     const auto q_generator = PaddedAddrGenerator(q_reader, input_q_tile_logical);
     // Paged KV: one row read serves K and V; reads split at block edges.
-    [[maybe_unused]] paged_kv::BlockMap k_block_map{};
+    [[maybe_unused]] paged_kv_pool::BlockMap k_block_map{};
     if constexpr (paged_kv) {
         const uint32_t num_layers = get_common_arg_val<uint32_t>(metadata_common_arg_base + 1);
-        k_block_map = paged_kv::read_block_map(
+        k_block_map = paged_kv_pool::read_block_map(
             Noc{},
             cb_page_table,
             kv_cache_batch_idx / num_layers,
@@ -865,7 +865,7 @@ void kernel_main() {
     }
     const auto local_k_generator = [&]() {
         if constexpr (paged_kv) {
-            return paged_kv::PagedAddrGenerator(local_k_reader, k_block_map, kv_local_padded_Nt);
+            return paged_kv_pool::PagedAddrGenerator(local_k_reader, k_block_map, kv_local_padded_Nt);
         } else {
             return PaddedAddrGenerator(local_k_reader, input_k_tile_logical);
         }
@@ -878,10 +878,10 @@ void kernel_main() {
         TensorTileShape(gathered_kv_batch_dim, NHV, gathered_padded_Nt, v_row_Wt);
     const auto local_v_generator = [&]() {
         if constexpr (paged_kv) {
-            paged_kv::BlockMap v_block_map = k_block_map;
+            paged_kv_pool::BlockMap v_block_map = k_block_map;
             v_block_map.heads = NHV;
             v_block_map.Wt = v_row_Wt;
-            return paged_kv::PagedAddrGenerator(local_v_reader, v_block_map, kv_local_padded_Nt);
+            return paged_kv_pool::PagedAddrGenerator(local_v_reader, v_block_map, kv_local_padded_Nt);
         } else {
             return PaddedAddrGenerator(local_v_reader, input_v_tile_logical);
         }
