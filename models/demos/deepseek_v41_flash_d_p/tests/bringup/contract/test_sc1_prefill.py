@@ -260,7 +260,7 @@ def _agentic_ids():
     return np.asarray(ids), dict(source=path.name, sha256=digest, token_hash=token_hash, token_count=len(ids))
 
 
-def _fingerprints(reader, layers, capacity):
+def _fingerprints(reader, layers, capacity, *, window15=None):
     """Read all 20 window snapshots and three separated records of each history owner after timing."""
     out = {}
     for cfg in C.served_configs(layers):
@@ -275,6 +275,8 @@ def _fingerprints(reader, layers, capacity):
                 record = reader.record(name, 0, layer, pos)
                 assert len(record) == cfg["record_bytes"]
                 sha.update(record)
+                if snapshot and layer == 15 and window15 is not None:
+                    window15[pos] = record
             out[f"{name}:{layer}"] = sha.hexdigest()
     assert not reader.replica_mismatch and len(out) == 28
     return out
@@ -462,6 +464,10 @@ def test_sc1_host_probes(mesh_device, monkeypatch, tmp_path):
     assert capacity == 1044480 and capacity % 2048 == 0
     modes = os.getenv("DS41_SYNC_MODES", "ABCDEFG")
     assert modes and modes == "".join(m for m in "ABCDEFG" if m in modes)
+    warm_repeat = os.getenv("DS41_SYNC_WARM_REPEAT", "0")
+    assert warm_repeat in ("0", "1")
+    if warm_repeat == "1":
+        assert modes == "ABCDEFG"
     wiki = load(blob)["token_ids"][:capacity].numpy()
     agentic, provenance = _agentic_ids()
     for ids in (wiki, agentic):
@@ -491,20 +497,36 @@ def test_sc1_host_probes(mesh_device, monkeypatch, tmp_path):
         partial.write_text(json.dumps(raw, allow_nan=False) + "\n")
         partial.replace(destination)
 
+    def continuous(mode, warm):
+        ids = agentic if mode == "E" else wiki
+        payloads = [R.server_payload(ids[a : a + R.CHUNK], a, a + R.CHUNK) for a in range(0, capacity, R.CHUNK)]
+        result = _continuous(mesh_device, runtime, kv, layers, payloads, mode, warm)
+        result["source"] = provenance["source"] if mode == "E" else path.name
+        return result
+
     reader = None
     mismatches = {}
-    for mode in modes:
+    order = modes
+    windows = {}
+    if warm_repeat == "1":
+        order = raw["order"] = ["A", "B", "B2", "C", "D", "E", "E2", "F", "G"]
+        raw["mismatches"] = mismatches
+        raw["precondition"] = {}
+        for mode in "BE":
+            print(f"[SC1] precondition {mode}", flush=True)
+            raw["precondition"][mode] = continuous(mode, 0)
+            save()
+    for label in order:
+        mode = label[0]
         if mode == "G":
             raw["variants"][mode] = dict(
                 source=provenance["source"], **_sparse_points(mesh_device, runtime, kv, agentic)
             )
             save()
             continue
-        ids = agentic if mode == "E" else wiki
-        payloads = [R.server_payload(ids[a : a + R.CHUNK], a, a + R.CHUNK) for a in range(0, capacity, R.CHUNK)]
-        result = _continuous(mesh_device, runtime, kv, layers, payloads, mode, warmup)
-        result["source"] = provenance["source"] if mode == "E" else path.name
-        raw["variants"][mode] = result
+        if warm_repeat == "1":
+            print(f"[SC1] measure {label}", flush=True)
+        result = raw["variants"][label] = continuous(mode, warmup)
         if mode == "A":
             for key, field in (("producer_ns", "samples"), ("warmup_ns", "warmup")):
                 raw[key] = [(r["submit_ns"], r["ack_ns"]) for r in result[field]]
@@ -512,12 +534,27 @@ def test_sc1_host_probes(mesh_device, monkeypatch, tmp_path):
         if reader is None:
             table = C.export_table(runtime, kv, mesh_device, str(tmp_path / "sc1.pb"), 40)
             reader = C.TableReader(table, C.device_map(mesh_device, str(tmp_path / "devices.json")))
-        records = result["records"] = _fingerprints(reader, layers, capacity)
-        save()
-        if mode != "A" and "A" in raw["variants"]:
-            baseline = raw["variants"]["A"]["records"]
+        window = {}
+        records = result["records"] = _fingerprints(reader, layers, capacity, window15=window)
+        if warm_repeat == "1":
+            assert sorted(window) == [0, 32, 64, 96]
+            first = {"B2": "B", "E2": "E", "F": "A"}.get(label)
+            if first:
+                result["window15"] = dict(
+                    reference=first,
+                    record_bytes=len(window[0]),
+                    changed_bytes={
+                        pos: sum(a != b for a, b in zip(windows[first][pos], record)) for pos, record in window.items()
+                    },
+                )
+            elif mode in "ABE":
+                windows[label] = window
+        reference = mode if label != mode else "A"
+        if label != reference and reference in raw["variants"]:
+            baseline = raw["variants"][reference]["records"]
             different = [k for k in records if records[k] != baseline[k]]
-            print(f"[SC1] {mode} changed {len(different)}/28 sampled records vs A", flush=True)
-            if bool(different) != (mode == "E"):
-                mismatches[mode] = different
+            print(f"[SC1] {label} changed {len(different)}/28 sampled records vs {reference}", flush=True)
+            if bool(different) != (label == "E"):
+                mismatches[label] = different
+        save()
     assert not mismatches, mismatches
