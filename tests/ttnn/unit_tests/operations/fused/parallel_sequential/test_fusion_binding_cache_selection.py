@@ -6,16 +6,12 @@ import pytest
 import torch
 import ttnn
 
-from tt_py_test_utils_common.utility_functions import is_blackhole
 from models.experimental.ops.descriptors import op_descriptor as descriptor_impl
 from models.experimental.ops.descriptors.fusion import Sequential, clear_build_cache
 from models.experimental.ops.descriptors.op_descriptor import LazyOutputList, OpDescriptor
 from tests.ttnn.unit_tests.operations.fused.parallel_sequential.test_parallel_sequential_global_cb import (
     build_identity_op,
 )
-
-
-pytestmark = pytest.mark.skipif(not is_blackhole(), reason="not yet run on Wormhole")
 
 
 def _tensor(shape, value, device, tile=None):
