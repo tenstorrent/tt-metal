@@ -118,14 +118,9 @@ def patch_hf_config(config: Qwen3Config, hf_config: dict[str, Any]) -> None:
         or any(lt != "full_attention" for lt in hf_config["layer_types"])
     ):
         del hf_config["layer_types"]
-    sync_rope_config(config, hf_config)
     # transformers' Qwen3Config defaults rope_theta to 10_000.0 (both v4 and v5), whereas TTML's Qwen3Config defaults
     # to 1_000_000.0 (matching released checkpoints); write rope_theta explicitly under the legacy schema.
-    cur_theta = hf_config.get("rope_theta")
-    if (not isinstance(hf_config.get("rope_parameters"), dict) or isinstance(hf_config.get("rope_scaling"), dict)) and (
-        isinstance(cur_theta, bool) or cur_theta != config.rope_theta
-    ):
-        hf_config["rope_theta"] = config.rope_theta
+    sync_rope_config(config, hf_config, default_theta=None)
 
 
 def _build_hf_spec(
@@ -215,7 +210,8 @@ def load_from_safetensors(
 ) -> LoadResult:
     """Load HuggingFace ``Qwen3ForCausalLM`` safetensors into a Python Qwen3 model, through ``ttml.formats.hf.load``.
 
-    Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
+    Collective under ``tt-run``, over every rank of the current context or the ranks listed in *ranks* (e.g.
+    ``ranks=[0]`` when only rank 0 owns the model).
     """
     from ttml.formats import hf
 

@@ -254,7 +254,7 @@ def read_hf_config(path: str | os.PathLike) -> dict[str, Any]:
 
 
 def _same_value(a: object, b: object) -> bool:
-    return isinstance(a, bool) == isinstance(b, bool) and a == b
+    return isinstance(a, (bool, np.bool_)) == isinstance(b, (bool, np.bool_)) and bool(a == b)
 
 
 def _same_dict(cur: dict[str, Any], expected: dict[str, Any]) -> bool:
@@ -359,9 +359,11 @@ def _llama3_fields(rs: Any) -> dict[str, Any]:
     }
 
 
-def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
+def sync_rope_config(config: Any, hf_config: dict[str, Any], *, default_theta: float | None = 10000.0) -> None:
     """Keep RoPE fields (``rope_theta``, ``rope_parameters``, ``rope_scaling``) consistent with *config* across
-    ``transformers`` v4 and v5 schemas."""
+    ``transformers`` v4 and v5 schemas. Pass ``default_theta=None`` to always write ``rope_theta`` explicitly under the
+    legacy schema (e.g. Qwen3, whose HF and TTML defaults differ)."""
+    theta_default: object = _MISSING if default_theta is None else default_theta
     rs = getattr(config, "rope_scaling", None)
     llama3 = _llama3_fields(rs) if has_rope_scaling(rs) else None
     is_unscaled = llama3 is None and rs is not None
@@ -382,7 +384,7 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
             hf_config["rope_theta"] = config.rope_theta
         if not isinstance(hf_config.get("rope_scaling"), dict):
             return
-    elif not _same_value(hf_config.get("rope_theta", 10000.0), config.rope_theta):
+    elif not _same_value(hf_config.get("rope_theta", theta_default), config.rope_theta):
         hf_config["rope_theta"] = config.rope_theta
 
     cur_scaling = hf_config.get("rope_scaling")
@@ -390,7 +392,7 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
         if isinstance(cur_scaling, dict):
             if "rope_theta" in cur_scaling and not _same_value(cur_scaling["rope_theta"], config.rope_theta):
                 hf_config["rope_scaling"] = {**cur_scaling, "rope_theta": config.rope_theta}
-            if has_rope_params and not _same_value(hf_config.get("rope_theta", 10000.0), config.rope_theta):
+            if has_rope_params and not _same_value(hf_config.get("rope_theta", theta_default), config.rope_theta):
                 hf_config["rope_theta"] = config.rope_theta
         return
     if llama3 is not None:
@@ -405,7 +407,7 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
         )
         if not cur_is_matching:
             hf_config["rope_scaling"] = expected_scaling
-        if has_rope_params and not _same_value(hf_config.get("rope_theta", 10000.0), config.rope_theta):
+        if has_rope_params and not _same_value(hf_config.get("rope_theta", theta_default), config.rope_theta):
             hf_config["rope_theta"] = config.rope_theta
     elif isinstance(cur_scaling, dict):
         # Clear any dict rope_scaling when unscaled unless it is a clean default dict with no rope_parameters
@@ -617,20 +619,11 @@ def embedding_rules(
     hf_head: str = "lm_head.weight",
 ) -> list[WeightRule]:
     """Build the 1 tied or 2 untied token-embedding / LM-head rules for a causal LM under *root*."""
-    if not isinstance(root, str):
-        raise TypeError(f"root must be str, got {type(root).__name__}")
-    if not root or root.endswith("/"):
-        raise ValueError(f"root must be a non-empty str without a trailing '/', got {root!r}")
-    validated_names = set(validate_str_collection(names, source="names")) if names is not None else None
     shape = (vocab_size, hidden_size)
     head_name = f"{root}/fc/weight"
     embed_name = f"{root}/tok_emb/weight"
     if tied:
-        survivor = (
-            embed_name
-            if (validated_names is not None and head_name not in validated_names and embed_name in validated_names)
-            else head_name
-        )
+        survivor = embed_name if (names is not None and head_name not in names and embed_name in names) else head_name
         return [WeightRule.one_to_one(survivor, hf_embed, shape)]
     return [
         WeightRule.one_to_one(embed_name, hf_embed, shape),

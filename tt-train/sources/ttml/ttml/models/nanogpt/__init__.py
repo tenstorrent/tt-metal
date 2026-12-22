@@ -27,9 +27,6 @@ from ttml.modules import (
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .pos_embedding import PositionalEmbedding, TrainablePositionalEmbedding
 from .gpt_block import GPTBlock
-from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
-
-load_gpt2_from_safetensors = load_from_safetensors
 
 if TYPE_CHECKING:
     from ttml.formats.hf import HfSpec, LoadResult
@@ -170,7 +167,8 @@ class NanoGPT(AbstractModuleBase):
     ) -> LoadResult:
         """Load HuggingFace GPT-2 weights from a directory of .safetensors files.
 
-        Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
+        Collective under ``tt-run``, over every rank of the current context or the ranks listed in *ranks* (e.g.
+        ``ranks=[0]`` when only rank 0 owns the model).
 
         Args:
             safetensors_path: Directory holding the .safetensors file(s)
@@ -195,6 +193,9 @@ def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:
 
 
 from .flops import calculate_flops_per_token
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
+
+load_gpt2_from_safetensors = load_from_safetensors
 
 __all__ = [
     "PositionalEmbedding",

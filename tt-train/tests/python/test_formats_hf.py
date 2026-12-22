@@ -2,7 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device-free tests for ``ttml.formats.hf.load``, ``HfSpec``, ``HfLoadPlan``, and multi-rank coordination."""
+"""Device-free tests for ``ttml.formats.hf`` (``load``, ``HfSpec``, ``HfLoadPlan``, multi-rank coordination, and
+shared spec / config-sync helpers)."""
 
 from __future__ import annotations
 
@@ -752,22 +753,19 @@ def test_check_parameter_coverage_and_embedding_rules(expect_error):
         check_parameter_coverage(["M/w"], [r], model_name="  ")
     with expect_error(TypeError, "exempt"):
         check_parameter_coverage(["M/w", "M/b"], [r], model_name="Stub", exempt="M/b")
-    with expect_error(ValueError, "root must be a non-empty str"):
-        embedding_rules("", None, vocab_size=8, hidden_size=4, tied=True)
-    with expect_error(ValueError, "root must be a non-empty str"):
-        embedding_rules("M/", None, vocab_size=8, hidden_size=4, tied=True)
-    with expect_error(TypeError, "names"):
-        embedding_rules("M", "M/fc/weight", vocab_size=8, hidden_size=4, tied=True)  # type: ignore[arg-type]
 
 
-def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch, expect_error):
+def test_is_positive_finite():
     from ttml.common.utils import is_positive_finite
-    from ttml.formats.hf import parse_rope_config, sync_hf_fields, sync_rope_config
 
     assert is_positive_finite(1) and is_positive_finite(1.5)
     assert is_positive_finite(np.float32(1e-6)) and is_positive_finite(np.int64(1000000))
     for bad_num in (True, False, np.bool_(True), 0, -1, float("nan"), float("inf"), float("-inf"), 10**400, "1"):
         assert not is_positive_finite(bad_num), f"expected False for {bad_num!r}"
+
+
+def test_parse_rope_config_valid():
+    from ttml.formats.hf import parse_rope_config
 
     assert parse_rope_config({"rope_theta": 500000.0}, default_theta=10000.0) == (500000.0, None)
     assert parse_rope_config({"rope_theta": np.float32(500000.0)}) == (500000.0, None)
@@ -805,7 +803,10 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
     }
     assert type(llama3["original_context_length"]) is int
 
-    for bad_cfg, err_cls, msg in (
+
+@pytest.mark.parametrize(
+    ("bad_cfg", "err_cls", "msg"),
+    [
         ({"rope_parameters": "yarn"}, TypeError, "rope_parameters must be a mapping or None"),
         ({"rope_scaling": "yarn"}, TypeError, "rope_scaling must be a mapping or None"),
         ({"rope_parameters": {"rope_type": "yarn", "factor": 4.0}}, ValueError, "rope type 'yarn' is not supported"),
@@ -861,26 +862,59 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
             ValueError,
             "low_freq_factor < high_freq_factor",
         ),
-    ):
-        with expect_error(err_cls, msg):
-            parse_rope_config(bad_cfg)
-    for bad_theta in (0.0, -1.0, True, float("inf"), 10**400):
-        with expect_error(ValueError, "rope_theta must be a finite positive"):
-            parse_rope_config({"rope_theta": bad_theta})
-    for bad_llama3 in (
-        {"rope_type": "llama3", "factor": 8.0},
-        {"rope_type": "llama3", "factor": 0.0, "original_max_position_embeddings": 8192},
-        {"rope_type": "llama3", "factor": False, "original_max_position_embeddings": 8192},
-        {"rope_type": "llama3", "factor": True, "original_max_position_embeddings": 8192},
-        {"rope_type": "llama3", "factor": float("nan"), "original_max_position_embeddings": 8192},
-        {"rope_type": "llama3", "factor": float("inf"), "original_max_position_embeddings": 8192},
-        {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": 0},
-        {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": True},
-    ):
-        with expect_error(ValueError, "requires positive 'factor'"):
-            parse_rope_config({"rope_scaling": bad_llama3})
+        ({"rope_theta": 0.0}, ValueError, "rope_theta must be a finite positive"),
+        ({"rope_theta": -1.0}, ValueError, "rope_theta must be a finite positive"),
+        ({"rope_theta": True}, ValueError, "rope_theta must be a finite positive"),
+        ({"rope_theta": float("inf")}, ValueError, "rope_theta must be a finite positive"),
+        ({"rope_theta": 10**400}, ValueError, "rope_theta must be a finite positive"),
+        ({"rope_scaling": {"rope_type": "llama3", "factor": 8.0}}, ValueError, "requires positive 'factor'"),
+        (
+            {"rope_scaling": {"rope_type": "llama3", "factor": 0.0, "original_max_position_embeddings": 8192}},
+            ValueError,
+            "requires positive 'factor'",
+        ),
+        (
+            {"rope_scaling": {"rope_type": "llama3", "factor": False, "original_max_position_embeddings": 8192}},
+            ValueError,
+            "requires positive 'factor'",
+        ),
+        (
+            {"rope_scaling": {"rope_type": "llama3", "factor": True, "original_max_position_embeddings": 8192}},
+            ValueError,
+            "requires positive 'factor'",
+        ),
+        (
+            {"rope_scaling": {"rope_type": "llama3", "factor": float("nan"), "original_max_position_embeddings": 8192}},
+            ValueError,
+            "requires positive 'factor'",
+        ),
+        (
+            {"rope_scaling": {"rope_type": "llama3", "factor": float("inf"), "original_max_position_embeddings": 8192}},
+            ValueError,
+            "requires positive 'factor'",
+        ),
+        (
+            {"rope_scaling": {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": 0}},
+            ValueError,
+            "requires positive 'factor'",
+        ),
+        (
+            {"rope_scaling": {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": True}},
+            ValueError,
+            "requires positive 'factor'",
+        ),
+    ],
+)
+def test_parse_rope_config_rejects_invalid(expect_error, bad_cfg, err_cls, msg):
+    from ttml.formats.hf import parse_rope_config
 
-    # sync_rope_config hardening: extra-key stripping, rs=None dual-key/embedded theta, and unscaled clearing.
+    with expect_error(err_cls, msg):
+        parse_rope_config(bad_cfg)
+
+
+def test_sync_rope_config_hardening():
+    from ttml.formats.hf import parse_rope_config, sync_rope_config
+
     rs_none_unscaled = SimpleNamespace(
         scaling_factor=0.0, high_freq_factor=4.0, low_freq_factor=1.0, original_context_length=0
     )
@@ -978,9 +1012,9 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
         assert v4_bad["rope_theta"] == 50000.0 and v4_bad["rope_scaling"] is None
         assert parse_rope_config(v4_bad) == (50000.0, None)
 
-    # 5. Bool-vs-float equality guard: True != 1.0 in rope_scaling / rope_parameters / rope_theta.
+    # 5. Bool/np.bool_ vs float equality guard and default_theta=None explicit legacy write.
     bool_llama3_v4 = {
-        "rope_theta": 500000.0,
+        "rope_theta": np.bool_(True),
         "rope_scaling": {
             "rope_type": "llama3",
             "factor": 8.0,
@@ -989,7 +1023,8 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
             "original_max_position_embeddings": 8192,
         },
     }
-    sync_rope_config(cfg_llama3, bool_llama3_v4)
+    sync_rope_config(SimpleNamespace(rope_theta=1.0, rope_scaling=rs_llama3), bool_llama3_v4)
+    assert type(bool_llama3_v4["rope_theta"]) is float
     assert type(bool_llama3_v4["rope_scaling"]["low_freq_factor"]) is float
     assert parse_rope_config(bool_llama3_v4)[1]["low_freq_factor"] == 1.0
 
@@ -999,17 +1034,28 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
             "rope_theta": 500000.0,
             "factor": 8.0,
             "high_freq_factor": 4.0,
-            "low_freq_factor": True,
+            "low_freq_factor": np.bool_(True),
             "original_max_position_embeddings": 8192,
         }
     }
     sync_rope_config(cfg_llama3, bool_llama3_v5)
     assert type(bool_llama3_v5["rope_parameters"]["low_freq_factor"]) is float
 
-    cfg: dict[str, object] = {"a": 1, "b": True}
-    sync_hf_fields(cfg, {"a": 1, "b": 1, "c": False, "d": 2, "e": None}, defaults={"c": False})
-    assert cfg == {"a": 1, "b": 1, "d": 2, "e": None} and type(cfg["b"]) is int and "c" not in cfg
+    explicit_legacy: dict[str, object] = {}
+    sync_rope_config(SimpleNamespace(rope_theta=10000.0), explicit_legacy, default_theta=None)
+    assert explicit_legacy == {"rope_theta": 10000.0}
 
+
+def test_sync_hf_fields():
+    from ttml.formats.hf import sync_hf_fields
+
+    cfg: dict[str, object] = {"a": 1, "b": True, "f": np.bool_(True)}
+    sync_hf_fields(cfg, {"a": 1, "b": 1, "c": False, "d": 2, "e": None, "f": 1}, defaults={"c": False})
+    assert cfg == {"a": 1, "b": 1, "d": 2, "e": None, "f": 1}
+    assert type(cfg["b"]) is int and type(cfg["f"]) is int and "c" not in cfg
+
+
+def test_check_export_runs_before_io(tmp_path, monkeypatch, expect_error):
     def _forbid():
         raise ValueError("cannot export this config")
 

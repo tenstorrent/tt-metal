@@ -15,7 +15,7 @@ Implements the Qwen3 architecture:
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -34,7 +34,6 @@ from ttml.modules import AbstractModuleBase, Embedding, ModuleList, LinearLayer
 
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .transformer import Qwen3Block, Qwen3RMSNorm
-from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 
 
 @dataclass(frozen=True)
@@ -132,17 +131,22 @@ class Qwen3Config:
             raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
         if _optional_bool(get("use_sliding_window", False), field_name="use_sliding_window"):
             raise ValueError("sliding-window attention is not supported by TTML Qwen3")
+        num_hidden_layers = validate_positive_int(req("num_hidden_layers"), what="num_hidden_layers")
         raw_layer_types = get("layer_types", None)
         if raw_layer_types is not None:
-            if isinstance(raw_layer_types, NON_SEQ_ITERABLES) or not isinstance(raw_layer_types, Iterable):
+            if isinstance(raw_layer_types, NON_SEQ_ITERABLES) or not isinstance(raw_layer_types, Sequence):
                 raise TypeError(
-                    f"layer_types must be an iterable of strings or None, got {type(raw_layer_types).__name__}"
+                    f"layer_types must be a sequence of strings or None, got {type(raw_layer_types).__name__}"
                 )
             layer_types = list(raw_layer_types)
             if "sliding_attention" in layer_types:
                 raise ValueError("sliding-window attention is not supported by TTML Qwen3")
             if bad := [lt for lt in layer_types if lt != "full_attention"]:
                 raise ValueError(f"unsupported layer_types {bad!r} in Qwen3 config; only 'full_attention' is supported")
+            if len(layer_types) != num_hidden_layers:
+                raise ValueError(
+                    f"layer_types length ({len(layer_types)}) must match num_hidden_layers ({num_hidden_layers})"
+                )
 
         rope_theta, llama3 = parse_rope_config(hf_config, default_theta=1000000.0)
         rope_scaling = Qwen3RopeScalingConfig(**llama3) if llama3 is not None else Qwen3RopeScalingConfig()
@@ -173,7 +177,7 @@ class Qwen3Config:
             vocab_size=req("vocab_size"),
             hidden_size=hidden_size,
             intermediate_size=req("intermediate_size"),
-            num_hidden_layers=req("num_hidden_layers"),
+            num_hidden_layers=num_hidden_layers,
             num_attention_heads=num_heads,
             num_key_value_heads=num_kv_heads,
             head_dim=head_dim,
@@ -322,6 +326,7 @@ class Qwen3(AbstractModuleBase):
 
 
 from .flops import calculate_flops_per_token
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 
 __all__ = [
     "Qwen3",

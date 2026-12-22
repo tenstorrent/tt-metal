@@ -257,10 +257,17 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
         ({"num_attention_heads": 4, "num_key_value_heads": 3}, ValueError, "must be divisible by num_key_value_heads"),
         ({"head_dim": 63}, ValueError, "head_dim must be even"),
         ({"layer_types": ["full_attention", "linear_attention"]}, ValueError, "unsupported layer_types"),
-        ({"layer_types": "sliding_attention"}, TypeError, "layer_types must be an iterable"),
-        ({"layer_types": {"full_attention": "sliding_attention"}}, TypeError, "layer_types must be an iterable"),
-        ({"layer_types": {}}, TypeError, "layer_types must be an iterable"),
-        ({"layer_types": bytearray(b"sliding_attention")}, TypeError, "layer_types must be an iterable"),
+        (
+            {"layer_types": ["full_attention"]},
+            ValueError,
+            "layer_types length \\(1\\) must match num_hidden_layers \\(2\\)",
+        ),
+        ({"layer_types": []}, ValueError, "layer_types length \\(0\\) must match num_hidden_layers \\(2\\)"),
+        ({"layer_types": {"full_attention"}}, TypeError, "layer_types must be a sequence"),
+        ({"layer_types": "sliding_attention"}, TypeError, "layer_types must be a sequence"),
+        ({"layer_types": {"full_attention": "sliding_attention"}}, TypeError, "layer_types must be a sequence"),
+        ({"layer_types": {}}, TypeError, "layer_types must be a sequence"),
+        ({"layer_types": bytearray(b"sliding_attention")}, TypeError, "layer_types must be a sequence"),
         ({"attention_bias": "false"}, TypeError, "attention_bias must be bool or None"),
         ({"tie_word_embeddings": "false"}, TypeError, "tie_word_embeddings must be bool or None"),
         (
@@ -273,6 +280,31 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
 def test_qwen3_config_from_hf_rejects_invalid_configs(expect_error, patch, error_cls, message):
     with expect_error(error_cls, message):
         Qwen3Config.from_hf({**_BASE_HF_DICT, **patch}, SEQ)
+
+
+@pytest.mark.parametrize(
+    ("override", "error_cls", "message"),
+    [
+        ({"rms_norm_eps": 0.0}, ValueError, "rms_norm_eps must be a finite positive"),
+        ({"rms_norm_eps": float("nan")}, ValueError, "rms_norm_eps must be a finite positive"),
+        ({"rope_theta": -1.0}, ValueError, "rope_theta must be a finite positive"),
+        ({"rope_theta": True}, ValueError, "rope_theta must be a finite positive"),
+        ({"attention_bias": "false"}, TypeError, "attention_bias must be bool"),
+    ],
+)
+def test_qwen3_config_post_init_guards(expect_error, override, error_cls, message):
+    # Direct Qwen3Config(...) construction validates rms_norm_eps, rope_theta, and attention_bias.
+    with expect_error(error_cls, message):
+        dataclasses.replace(ttml_config(tied=False), **override)
+
+
+def test_qwen3_config_from_hf_truncation_override_allows_full_layer_types():
+    truncated = Qwen3Config.from_hf(
+        {**_BASE_HF_DICT, "layer_types": ["full_attention", "full_attention"]},
+        SEQ,
+        num_hidden_layers=1,
+    )
+    assert truncated.num_hidden_layers == 1
 
 
 def test_qwen3_checkpoint_diagnostics_and_bias_guard(tmp_path, expect_error):

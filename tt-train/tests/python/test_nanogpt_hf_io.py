@@ -41,7 +41,6 @@ from llama_safetensors_helpers import read_safetensors_dir, save_checkpoint
 from ttml.formats import WeightRule, hf
 from ttml.formats.hf import HfCheckpoint, HfSpec, LoadResult
 from ttml.models.nanogpt import NanoGPT, load_from_safetensors, patch_hf_config
-from ttml.models.nanogpt.hf_format import _build_rules
 
 
 # ---------------------------------------------------------------------------
@@ -56,7 +55,7 @@ def test_hf_spec_guards_and_prepare_load(tmp_path, monkeypatch, expect_error):
     with expect_error(TypeError, "vocab_size"):
         NanoGPT.hf_spec(cfg, vocab_size=0)  # type: ignore[call-arg]
     with expect_error(ValueError, "positive"):
-        _build_rules(cfg, vocab_size=0)
+        NanoGPT.hf_spec(nanogpt_config(vocab_size=0))
     with expect_error(ValueError, "positional_embedding_type"):
         NanoGPT.hf_spec(nanogpt_config(positional_embedding_type="learned"))  # type: ignore[arg-type]
     with expect_error(ValueError, "positional_embedding_type"):

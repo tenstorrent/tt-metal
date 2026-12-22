@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 
 from .. import WeightTyingType
 
+import numpy as np
+
 if TYPE_CHECKING:
     from ttml.formats import WeightRule
     from ttml.formats.hf import HfCheckpoint, HfLoadPlan, HfSpec, LoadResult
@@ -112,19 +114,6 @@ def _build_rules_for_root(
     return tuple(rules)
 
 
-def _build_rules(
-    config: NanoGPTConfig,
-    parameter_names: Iterable[str] | None = None,
-    root: str | None = None,
-    *,
-    vocab_size: int | None = None,
-) -> tuple[WeightRule, ...]:
-    from ttml.formats import resolve_root
-
-    resolved_root, names = resolve_root(parameter_names, root, anchor=_ROOT_ANCHOR, default=_DEFAULT_ROOT)
-    return _build_rules_for_root(config, resolved_root, names, vocab_size=vocab_size)
-
-
 def _check_export_compat(config: NanoGPTConfig) -> None:
     if _validate_pos_type(config) == "fixed":
         raise ValueError(
@@ -141,7 +130,11 @@ def patch_hf_config(config: NanoGPTConfig, hf_config: dict[str, Any]) -> None:
 
     _check_export_compat(config)
     src_vocab = hf_config.get("vocab_size")
-    if isinstance(src_vocab, int) and not isinstance(src_vocab, bool) and src_vocab < config.vocab_size:
+    if (
+        isinstance(src_vocab, (int, np.integer))
+        and not isinstance(src_vocab, (bool, np.bool_))
+        and src_vocab < config.vocab_size
+    ):
         raise ValueError(
             f"cannot export NanoGPT with vocab_size={config.vocab_size} over a source checkpoint of "
             f"vocab_size={src_vocab}: zero-padded LM-head rows would be exported as real tokens with logit 0; "
@@ -149,21 +142,18 @@ def patch_hf_config(config: NanoGPTConfig, hf_config: dict[str, Any]) -> None:
         )
     # GPT-2 defaults tie_word_embeddings=True when omitted.
     sync_tie_word_embeddings(config.weight_tying == WeightTyingType.Enabled, hf_config, default=True)
-    sync_hf_fields(
-        hf_config,
-        {
-            "n_positions": config.block_size,
-            "vocab_size": config.vocab_size,
-            "n_embd": config.n_embd,
-            "n_layer": config.n_layer,
-            "n_head": config.n_head,
-        },
-        defaults={"n_positions": 1024},
-    )
-    if "n_ctx" in hf_config and hf_config["n_ctx"] != config.block_size:
-        hf_config["n_ctx"] = config.block_size
-    if hf_config.get("n_inner") not in (None, 4 * config.n_embd):
-        hf_config["n_inner"] = 4 * config.n_embd
+    updates: dict[str, Any] = {
+        "n_positions": config.block_size,
+        "vocab_size": config.vocab_size,
+        "n_embd": config.n_embd,
+        "n_layer": config.n_layer,
+        "n_head": config.n_head,
+    }
+    if "n_ctx" in hf_config:
+        updates["n_ctx"] = config.block_size
+    if hf_config.get("n_inner") is not None:
+        updates["n_inner"] = 4 * config.n_embd
+    sync_hf_fields(hf_config, updates, defaults={"n_positions": 1024})
 
 
 def _prepare_load(
@@ -239,11 +229,13 @@ def _build_hf_spec(
     root: str | None = None,
 ) -> HfSpec:
     """Build the declarative HuggingFace conversion spec for a NanoGPT configured by *config*."""
+    from ttml.formats import resolve_root
     from ttml.formats.hf import HfSpec
 
+    resolved_root, names = resolve_root(parameter_names, root, anchor=_ROOT_ANCHOR, default=_DEFAULT_ROOT)
     wte_name = f"{_PREFIX}wte.weight"
     return HfSpec(
-        rules=_build_rules(config, parameter_names, root=root),
+        rules=_build_rules_for_root(config, resolved_root, names),
         patch_hf_config=partial(patch_hf_config, config),
         canonical_name=_canonical_name,
         ignored_key_suffixes=(".attn.bias", ".attn.masked_bias"),
@@ -263,7 +255,8 @@ def load_from_safetensors(
 ) -> LoadResult:
     """Load HuggingFace GPT-2 ``.safetensors`` weights into a Python NanoGPT model, through ``ttml.formats.hf.load``.
 
-    Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
+    Collective under ``tt-run``, over every rank of the current context or the ranks listed in *ranks* (e.g.
+    ``ranks=[0]`` when only rank 0 owns the model).
     """
     from ttml.formats import hf
 
