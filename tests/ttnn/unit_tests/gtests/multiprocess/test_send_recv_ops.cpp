@@ -9,6 +9,7 @@
 #include "ttnn/operations/experimental/reshape/view.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/distributed/create_socket.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
 
 #include "tt_metal/multihost/fabric_tests/multihost_fabric_fixtures.hpp"
@@ -242,6 +243,53 @@ TEST_P(MeshDeviceNanoExabox2x4SendRecvFixture, MultiSendRecvAsync) {
             }
         }
     }
+}
+
+// Both ranks open their whole local mesh. Rank 0 sends a tensor over an MPI socket and rank 1 sends it back.
+TEST(MPISocketSendRecv, TensorRoundTrip) {
+    const auto& context = distributed::multihost::DistributedContext::get_current_world();
+    if (*context->size() != 2) {
+        GTEST_SKIP() << "Needs exactly two ranks";
+    }
+    auto mesh_device =
+        distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
+
+    distributed::SocketConfig socket_config;
+    socket_config.distributed_context = context;
+    const distributed::multihost::Rank other_rank{1 - *context->rank()};
+    auto socket = ttnn::distributed::create_socket(
+        ttnn::distributed::SocketType::MPI,
+        ttnn::distributed::EndpointSocketType::BIDIRECTIONAL,
+        mesh_device,
+        other_rank,
+        socket_config);
+    EXPECT_EQ(socket->get_rank(), other_rank);
+
+    const ttnn::Shape shape{1, 1, 32, 64};
+    auto replicate = ttnn::distributed::replicate_tensor_to_mesh_mapper(*mesh_device);
+    auto composer = ttnn::distributed::concat_mesh_to_tensor_composer(*mesh_device, /*dim=*/0);
+    const Tensor expected =
+        ttnn::experimental::view(ttnn::arange(0, shape.volume(), 1, DataType::FLOAT32), shape).to_layout(Layout::TILE);
+    auto to_mesh = [&](const Tensor& tensor) {
+        return ttnn::distributed::distribute_tensor(tensor, *replicate, std::nullopt).to_device(mesh_device.get());
+    };
+    auto to_values = [&](const Tensor& tensor) {
+        return ttnn::distributed::aggregate_tensor(tensor, *composer).to_vector<float>();
+    };
+    const auto expected_values = to_values(to_mesh(expected));
+
+    if (*context->rank() == 0) {
+        socket->send(to_mesh(expected));
+        auto received = to_mesh(ttnn::zeros(shape, DataType::FLOAT32, Layout::TILE));
+        socket->recv(received);
+        EXPECT_EQ(to_values(received), expected_values);
+    } else {
+        auto received = to_mesh(ttnn::zeros(shape, DataType::FLOAT32, Layout::TILE));
+        socket->recv(received);
+        EXPECT_EQ(to_values(received), expected_values);
+        socket->send(received);
+    }
+    mesh_device->close();
 }
 
 }  // namespace tt::tt_metal
