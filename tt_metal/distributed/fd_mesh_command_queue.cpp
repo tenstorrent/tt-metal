@@ -1800,8 +1800,19 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
 void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blocking) {
     auto lock = lock_api_function_();
     TT_FATAL(!trace_id_.has_value(), "Trace replay is not supported during trace capture.");
-    in_use_ = true;
     auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
+    TT_FATAL(
+        trace_inst != nullptr,
+        "Trace instance {} must exist on Mesh device {}'s active sub-device manager {}",
+        *trace_id,
+        mesh_device_->id(),
+        *mesh_device_->get_active_sub_device_manager_id());
+    // Every trace replay comes through here, from MeshDevice::replay_mesh_trace or from a direct caller, so the replay
+    // is checked here, under the same API lock as the submission and before anything is sent.
+    auto& device_impl = mesh_device_->impl();
+    device_impl.verify_trace_replay(trace_id, *trace_inst->desc);
+    device_impl.replay_tensor_prefetcher_requests(trace_id);
+    in_use_ = true;
     submit_replay_buffer(trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids, *trace_inst->mesh_buffer);
     if (blocking) {
         this->finish_nolock();

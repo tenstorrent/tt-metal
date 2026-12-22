@@ -316,7 +316,12 @@ public:
     void remove_unsafe_tracked_id(size_t buffer_unique_id);
     // Throws if a buffer that replaying the trace would corrupt is alive: always for L1 buffers in the region the
     // trace's static circular buffers use; with TT_METAL_TRACE_ALLOC_TRACKING, for every unsafe buffer it tracks.
+    // The command queue runs it on every trace replay, before sending anything.
     void verify_trace_replay(const MeshTraceId& trace_id, const MeshTraceDescriptor& trace_desc) const;
+    // Re-sends the Tensor prefetcher requests captured with the trace, if any. The command queue calls it on every
+    // trace replay, after verify_trace_replay and before the trace, so the host worker can begin filling the pipes as
+    // the consuming programs are dispatched.
+    void replay_tensor_prefetcher_requests(const MeshTraceId& trace_id);
     void push_corruptible_allocation_scope();
     void pop_corruptible_allocation_scope();
 

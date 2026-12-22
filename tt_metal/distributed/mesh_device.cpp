@@ -1916,14 +1916,17 @@ void MeshDeviceImpl::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_i
         *trace_id,
         this->mesh_id_,
         *(active_sub_device_manager->id()));
-    this->verify_trace_replay(trace_id, *trace_buffer->desc);
-    // Re-send any Tensor prefetcher requests captured during this trace's capture, before
-    // dispatching the trace so the host worker can begin filling the pipes as the consuming
-    // program is dispatched. No-op (and no manager created) when the prefetcher is unused.
+    // The queue checks the replay and re-sends the trace's Tensor prefetcher requests, so a caller that uses the
+    // queue directly gets both too.
+    mesh_command_queues_[cq_id]->enqueue_trace(trace_id, blocking);
+}
+
+// NOLINTNEXTLINE(readability-make-member-function-const)
+void MeshDeviceImpl::replay_tensor_prefetcher_requests(const MeshTraceId& trace_id) {
+    // No-op (and no manager created) when the prefetcher is unused.
     if (tensor_prefetcher_) {
         tensor_prefetcher_->replay_trace(trace_id);
     }
-    mesh_command_queues_[cq_id]->enqueue_trace(trace_id, blocking);
 }
 
 uint32_t MeshDeviceImpl::get_trace_buffers_size() const { return trace_buffers_size_; }
