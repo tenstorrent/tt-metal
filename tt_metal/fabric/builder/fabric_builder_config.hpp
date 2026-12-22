@@ -10,6 +10,7 @@
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "tt_metal/hostdevcommon/api/hostdevcommon/fabric_common.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_channel_progress_log_types.hpp"
 #include <tt-umd/types/arch.hpp>
 #include <vector>
 #include <algorithm>
@@ -110,9 +111,13 @@ static constexpr std::size_t num_downstream_edms_2d_vc1_wide =
 static constexpr std::size_t num_downstream_edms_1d = num_downstream_edms_vc0;
 static constexpr std::size_t num_downstream_edms_2d = num_downstream_edms_2d_vc0 + num_downstream_edms_2d_vc1;
 static constexpr std::size_t max_downstream_edms_without_vc2_forwarding = 8;
-// VC0 and VC1 four each (3 mesh + Z: an inter-domain Z perimeter router is a boundary router), and a forwarding VC2's
-// four domain directions
-static constexpr std::size_t max_downstream_edms = 12;
+// The router packs its teardown semaphores densely across VCs (VC1's after VC0's, VC2's after VC1's), so the table
+// must hold every VC's widest fanout at once: an express/wide intermesh router (or an inter-domain Z perimeter router,
+// a boundary router) forwards VC0 and VC1 four ways each and VC2 up to four more.
+static constexpr std::size_t max_downstream_edms =
+    num_downstream_edms_2d_vc0_express + num_downstream_edms_2d_vc1_wide + num_sender_channels_vc2_forwarding;
+// The router reads MAX_NUM_SENDER_CHANNELS teardown semaphores.
+static_assert(max_downstream_edms <= num_max_sender_channels);
 
 // 2D mesh directions (N, E, S, W)
 static constexpr uint32_t num_mesh_directions_2d = 4;
@@ -179,6 +184,13 @@ uint32_t get_vc0_downstream_edm_count(bool is_2D_routing, bool express_routing_e
 uint32_t get_vc1_downstream_edm_count(bool is_2D_routing, bool express_routing_enabled = false);
 
 }  // namespace builder_config
+
+// The channel progress log has a record for every channel and VC any router can have.
+static_assert(
+    k_channel_progress_log_sender_channels == builder_config::num_max_sender_channels &&
+        k_channel_progress_log_receiver_channels == builder_config::num_max_receiver_channels &&
+        k_channel_progress_log_vcs == builder_config::MAX_NUM_VCS,
+    "RouterChannelProgressLog's channel counts are the builder's maximums");
 
 /**
  * Structure to hold all parameters needed for allocator construction.

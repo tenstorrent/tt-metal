@@ -844,7 +844,7 @@ TTML uses a **unified mesh API** where a single process manages all devices on a
 **Example: Single Device Optimization**
 
 ```python
-# Single device (N150/N300)
+# Single device (P100/P150)
 device_config:
   mesh_shape: [1, 1]  # Single device
   enable_ddp: false
@@ -912,8 +912,8 @@ transformer_config:
 - **TP (FSDP)**: Parameter sharding → lower memory usage per device, parameters gathered/reduced as needed
 
 **Device Mesh Shapes:**
-- **Single device**: `[1, 1]` (N150, P150) - 1 process, 1 device
-- **Dual device**: `[1, 2]` (N300, P300) - 1 process, 2 devices
+- **Single device**: `[1, 1]` (P100, P150) - 1 process, 1 device
+- **Dual device**: `[1, 2]` (P300) - 1 process, 2 devices
 - **LoudBox**: `[1, 8]` (8 devices) - 1 process, 8 devices
 - **Galaxy**: `[1, 32]` (32 devices) - 1 process, 32 devices
 - **Multi-host**: Multiple processes (1 per host), each managing its own device mesh
@@ -1266,6 +1266,20 @@ TEST(OpsTest, MatmulBackward) {
     // ... test gradient computation
 }
 ```
+
+### **Where a test goes**
+
+Test each behaviour once, in one language:
+
+- **Ops and kernels** (`ttml::ops`, `ttml::metal`): C++ gtests in `tests/ops/`. The merge gate runs only these
+  (`ttml_tests` without the `NIGHTLY_` tests), so they are the tests that keep a bad change out of main. Numerics
+  against a float64 reference, edge cases, program-cache hits and preallocated outputs belong here. The device
+  tilize behind `core::from_vector` and the default Python upload stores a NaN as +inf; to keep every bf16 bit
+  pattern, tilize on the host with `test_utils::from_bf16_bits`, as `SwigluPackedOpTest.Backward_EveryBf16Gate` does.
+- **Python** (`tests/python/`): these run only in the L2 nightly, after the merge. Use them for code written in
+  Python (modules, models, trainers, autograd functions defined in Python). For a C++ op, only check its binding:
+  one call per entry point, its defaults, and the error type that reaches Python.
+- Do not mirror a C++ test in Python, or a Python test in C++.
 
 ### **Nightly Tests**
 

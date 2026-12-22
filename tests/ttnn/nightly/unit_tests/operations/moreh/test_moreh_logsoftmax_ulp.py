@@ -73,12 +73,13 @@ def _run_ttnn_logsoftmax(
     tt_input = ttnn.from_torch(input_torch, dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     ttnn.fill_implicit_tile_padding(tt_input, 42)
     compute_kernel_config = _make_logsoftmax_compute_kernel_config(device, fp32_dest_acc_en)
-    tt_out = ttnn.operations.moreh.logsoftmax(
-        tt_input,
-        dim,
-        compute_kernel_config=compute_kernel_config,
-        strategy=strategy,
-    )
+    with pytest.warns(FutureWarning, match="moreh_logsoftmax"):
+        tt_out = ttnn.operations.moreh.logsoftmax(
+            tt_input,
+            dim,
+            compute_kernel_config=compute_kernel_config,
+            strategy=strategy,
+        )
     return ttnn.to_torch(tt_out).to(input_torch.dtype)
 
 

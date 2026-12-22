@@ -340,11 +340,15 @@ def main():
         runtime._on_layer_complete = on_layer_complete
 
         if n_media:
-            from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
+            from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
+            from models.demos.minimax_m3.multimodal import format as media_format
 
             # Before compile(), which warms the splice only when a reader is installed.
-            runtime.media_embedding_reader = StubEmbeddingReader(hf_config.hidden_size)
-            print(f"[zone-prof] media reader: StubEmbeddingReader(hidden={hf_config.hidden_size})", flush=True)
+            runtime.media_embedding_reader = StubEmbeddingReader(media_format, hf_config.hidden_size)
+            print(
+                f"[zone-prof] media reader: StubEmbeddingReader(media_format, hidden={hf_config.hidden_size})",
+                flush=True,
+            )
 
         # --- 1. WARMUP: JIT-compiles every op and populates the program cache. Its ops land in the CSV
         # too, but outside the `profiled_chunk` zone, so the parser drops them.
