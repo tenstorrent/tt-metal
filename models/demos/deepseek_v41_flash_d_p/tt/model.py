@@ -2245,22 +2245,35 @@ class TtDS41Model:
         return pend
 
     def snap_ml_check(self) -> tuple:
-        """DSV41_RFP2_SNAP_ML=check: every recorded multi-layer snapshot call's slab rows vs the stock sends' shadow, every chip, bit for
-        bit (host; after the chunk ran) -> (layers same, layers differ)"""
+        """DSV41_RFP2_SNAP_ML=check: every multi-layer snapshot call's slab rows against the definition, every chip, bit for bit (host;
+        after the chunk ran, the rings unchanged): block b = zeros ('zero'), the chip's own ring rows ('local'), the owner's ring rows
+        (an owner index) -> (layers same, layers differ)"""
         checks = self.__dict__.pop("_snap_ml_checks", [])
         same = diff = 0
-        for slab, sh, page0s in checks:
-            a = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(slab)]
-            b = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(sh)]
+        for slab, layers in checks:
+            sl = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(slab)]
             rows = int(slab.shape[-2])
-            for p0 in page0s:
+            for p0, ring_t, blocks in layers:
+                rg = [ttnn.to_torch(t).reshape(-1, int(ring_t.shape[-1])) for t in ttnn.get_device_tensors(ring_t)]
                 bi = int(p0) // rows
-                ok = all(
-                    torch.equal(x[bi].contiguous().view(torch.int16), y[bi].contiguous().view(torch.int16))
-                    for x, y in zip(a, b)
-                )
+                ok = True
+                for c, x in enumerate(sl):
+                    got = x[bi].reshape(rows, -1)
+                    for k, (kind, rr) in enumerate(blocks):
+                        if kind == "zero":
+                            want = torch.zeros_like(got[32 * k : 32 * k + 32])
+                        else:
+                            src = c if kind == "local" else int(kind)
+                            want = rg[src][int(rr) : int(rr) + 32]
+                        if not torch.equal(
+                            got[32 * k : 32 * k + 32].contiguous().view(torch.int16),
+                            want.contiguous().view(torch.int16),
+                        ):
+                            ok = False
                 same += ok
                 diff += not ok
+                if not ok and diff <= 8:
+                    print(f"RFP2 snap ML check DIFF batch {bi} blocks {blocks}", flush=True)
         return same, diff
 
     def _snap_ml_flush(self) -> None:
@@ -2299,24 +2312,9 @@ class TtDS41Model:
                     else:
                         send(ring_t, slab, page0, blocks)
             elif os.environ.get("DSV41_RFP2_SNAP_ML") == "check":
-                # (the stock per-layer sends into a shadow of the slab, compared after the chunk by the wire: snap_ml_check)
-                slab = es[0][2]
-                shadows = self.__dict__.setdefault("_snap_ml_shadow", {})
-                sh = shadows.get(id(slab))
-                if sh is None:
-                    from .p_trace_set import capturing
-
-                    if capturing():
-                        continue
-                    sh = shadows[id(slab)] = ttnn.allocate_tensor_on_device(
-                        slab.shape, slab.dtype, slab.layout, self.mesh, slab.memory_config()
-                    )
-                for send, ring_t, _, page0, blocks, iv in es:
-                    if iv is not None:
-                        send.call_ind(ring_t, sh, page0, iv[0], iv[1])
-                    else:
-                        send(ring_t, sh, page0, blocks)
-                self.__dict__.setdefault("_snap_ml_checks", []).append((slab, sh, [e[3] for e in es]))
+                # (checked by the wire after the chunk against the definition from the rings: owner rows / own rows / zeros; a shadow
+                #  written by 40 back-to-back stock sends is NOT a reference: an owner one call ahead races its receivers there)
+                self.__dict__.setdefault("_snap_ml_checks", []).append((es[0][2], [(e[3], e[1], e[4]) for e in es]))
 
     def _tail_layer(self, i: int, h, start: int, state: DS41DeviceState, end: int | None) -> TailH:
         """DECODER_SKIP=replay128 (P.31), the request's last chunk [start, end). The first decoder layer (20): its KV
