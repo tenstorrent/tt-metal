@@ -40,6 +40,7 @@ class GraniteForCausalLM:
         "supports_prefix_caching": True,
         "supports_async_decode": True,
         "supports_sample_on_device": True,
+        "supports_device_grammar": True,
         "supports_device_penalties": False,
         "supports_chunked_prefill": True,
         "supports_device_chunked_prefill": True,
