@@ -48,7 +48,9 @@ class TtV41Query(LightweightModule):
         self.wq_b = upload_projection(device, wq_b, dtype=dtype)
         self.compute = projection_compute_config(weight_dtype=dtype)
 
-    def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    def forward(
+        self, x: ttnn.Tensor, rope: TtV41RoPE, *, row_major_output: bool = False
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Return the indexer's [1,1,S,rank] latent and rotated [1,heads,S,512] attention queries."""
         if (
             len(x.shape) != 4
@@ -66,8 +68,9 @@ class TtV41Query(LightweightModule):
         q = ttnn.matmul(latent, self.wq_b, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
         if self.wq_b.dtype == ttnn.bfloat8_b:
             # The rotary reader can split the 64 heads directly from the tiled WQ-B result.
-            return latent, rope.forward(q, input_heads_per_group=self.heads)
+            return latent, rope.forward(q, input_heads_per_group=self.heads, row_major_output=row_major_output)
         q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             q, num_heads=self.heads, num_kv_heads=0, transpose_k_heads=False
         )
-        return latent, rope.forward(q)
+        q = rope.forward(q)
+        return latent, ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT) if row_major_output else q
