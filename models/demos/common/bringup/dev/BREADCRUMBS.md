@@ -3699,3 +3699,10 @@ pull by hand at once (~2 h); an orchestrator started meanwhile would wait for a 
 an op-level task that loads no weights could run. BRINGUP_WEIGHT_CACHE_PULL=off skips the start pull (one line in the
 log); the brief of any task then says to load no model before the hand pull finished. Selftest:
 test_weight_cache_mirror.test_orchestrator_skips_its_start_pull_when_told.
+
+## F380: the resident runner restarts after a tt-llk header edit (2026-12-22, DeepSeek-V4.1 TW.1 / DS41-614)
+A process builds each kernel hash once; the resident runner restarts when a kernel source changes, but its watch list
+(testing/resident.kernel_sources) held only */kernels/* and tt_metal/hw. An edited LLK header (tt_metal/tt-llk, e.g.
+TW.1's top-k DEST-bank wait) left a held process on the old kernels, so an A/B of an LLK change would measure the old
+code on its second side. tt_metal/tt-llk (without tests / docs) is now a kernel root. Selftest:
+test_resident.test_an_llk_header_is_a_kernel_source_and_its_tests_are_not.

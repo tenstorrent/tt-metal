@@ -554,3 +554,21 @@ def test_refresh_settings_reaches_a_settings_of_a_reloaded_class(monkeypatch):
     monkeypatch.setitem(sys.modules, "toymodel.tt.settings", mod)
     TB._refresh_settings()
     assert mod.settings.n == 1
+
+
+def test_an_llk_header_is_a_kernel_source_and_its_tests_are_not(tmp_path):
+    """F380 (DS41-614, TW.1): a compute kernel includes the tt-llk headers; a process builds each kernel hash once, so an
+    edited LLK header needs a new process. Its tests / docs are not kernel sources."""
+    hdr = tmp_path / "tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/x.h"
+    tst = tmp_path / "tt_metal/tt-llk/tests/sources/t.cpp"
+    other = tmp_path / "tt_metal/impl/y.cpp"
+    for f in (hdr, tst, other):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("a")
+    got = TR.kernel_sources(tmp_path)
+    assert str(hdr) in got and str(tst) not in got and str(other) not in got
+    fp = TR.Fingerprint(tmp_path, modules=lambda: {}, libs=lambda: [])
+    time.sleep(0.01)
+    hdr.write_text("changed")
+    os.utime(hdr, (time.time() + 5, time.time() + 5))
+    assert any("x.h" in w for w in fp.changes().get("restart", []))

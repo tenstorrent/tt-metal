@@ -64,6 +64,8 @@ SERVER_FILES = {
 }
 KERNEL_ROOTS = ("ttnn/cpp", "ttnn/ttnn/bringup", "tt_metal", "models")
 HW_ROOT = "tt_metal/hw"
+# F380: the LLK headers every compute kernel includes (JIT-built, hashed once per process); their tests are not kernels
+LLK_ROOT = "tt_metal/tt-llk"
 # variables of the process, not of a run: fixed at its start (the device runtime reads them once) or the shell's own
 PROCESS_PREFIXES = ("TT_", "ARCH_NAME", "LD_", "PYTHON", "TTPOOL_", "TTRUN_", "SAFE_PYTEST", "OMP_", "MKL_")
 PROCESS_KEYS = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "TMPDIR", "LANG", "TERM", "HOSTNAME"}
@@ -128,12 +130,15 @@ def mapped_libraries(maps: str = "/proc/self/maps") -> list[str]:
 
 
 def kernel_sources(repo: Path = REPO) -> dict:
-    """{path: stat} of every kernel source a process may build: files under a kernels/ directory, and tt_metal/hw."""
+    """{path: stat} of every kernel source a process may build: files under a kernels/ directory, tt_metal/hw and the
+    LLK headers (tt_metal/tt-llk without its tests and docs, F380)."""
     out = {}
     for root in KERNEL_ROOTS:
         for d, dirs, files in os.walk(repo / root):
             dirs[:] = [x for x in dirs if x not in ("__pycache__", ".git", "build")]
-            if "/kernels" not in d.replace("\\", "/") + "/" and not d.startswith(str(repo / HW_ROOT)):
+            if d.startswith(str(repo / LLK_ROOT)):
+                dirs[:] = [x for x in dirs if x not in ("tests", "docs")]
+            elif "/kernels" not in d.replace("\\", "/") + "/" and not d.startswith(str(repo / HW_ROOT)):
                 continue
             for f in files:
                 p = os.path.join(d, f)
