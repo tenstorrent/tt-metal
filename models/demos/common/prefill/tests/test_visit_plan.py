@@ -175,6 +175,7 @@ def test_runner_waits_for_receives_and_flushes_warmup(monkeypatch, stages, fault
 
     links = {edge: Link() for edge in p.links}
     monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", gather)
+    monkeypatch.setattr(runner.ttnn, "distributed_context_barrier", barrier.wait)
     monkeypatch.setattr(runner.ttnn, "copy", lambda a, b: b.__setitem__(slice(None), a))
     monkeypatch.setattr(runner.ttnn, "clone", list)
     monkeypatch.setattr(runner.ttnn, "synchronize_device", lambda _: None)

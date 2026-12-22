@@ -1298,6 +1298,8 @@ class _VisitIO:
             if not prepared:
                 with watch_visit(self.rank, "socket warm-up and capture", warmup=True):
                     self._capture(runtime, caches)
+                    # Shorter stages must not start their per-round deadline while peers still capture.
+                    ttnn.distributed_context_barrier()
                 prepared = True
             for operations in self.plan.rounds(count):
                 with watch_visit(self.rank, operations), _with_hang_timeout(self.mesh):

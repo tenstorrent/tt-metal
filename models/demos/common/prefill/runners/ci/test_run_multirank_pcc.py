@@ -1504,6 +1504,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
             env = self.one_record(records, name)["env"]
             self.assertEqual(env["PREFILL_NUM_LAYERS"], "26")
             self.assertEqual(env["PREFILL_CHUNK_SIZE"], "2560")
+            self.assertEqual(env["PREFILL_MTP_LEVELS"], "0")
+            self.assertEqual(env["PREFILL_MTP_DECODE_LEVELS"], "0")
             self.assertNotIn("PREFILL_VISIT_PLAN", env)
         self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_FUSED_RMSNORM"], "0")
 

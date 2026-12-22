@@ -6,7 +6,7 @@ The reference schedule runs 78 physical layers in 106 positions. The second pass
 | --- | --- | --- |
 | `sc1` | One 8×4 reference | 0 |
 | `sc4` | Original 8×4 stages, optional `glm54_u4` | 0, 1, 2, 3 |
-| `sc1_rr` | Single 4×4 ring mesh, first 26 layers only | 0 |
+| `sc1_rr` | Single 4×4 ring mesh, first 26 layers only, MTP off | 0 |
 | `sc1_4x4` | `glm54_pp2`, cut before layer 40 | 0, 1, 0, 1 |
 | `sc4_4x4`, `sc4_rr` | `glm54_pp8`, cuts before 13, 26, 33, 40, 47, 54 and 66 | 0, 1, 2, 3, 4, 5, (4), (3), 2, 3, 4, 5, 6, 7 |
 
