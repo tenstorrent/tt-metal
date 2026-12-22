@@ -1,26 +1,16 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 loop pass-2 two-bank sparse MLA (A2-A6) with its window carried across chunks and user slots, on device.
+"""GLM-5.4 two-bank sparse MLA on two loop layers of an 8x4 torus.
 
-Module level (``TtGlm54LoopMLA``, ``forward(attention=pass2_attention)``), as G2 builds it: two loop layers on one
-8x4 torus-xy mesh, tier-1 MLA weights (``glm_random_mla_weights``, the draw ``glm54_tier1_weights`` makes; layer 2
-owns an indexer here so pass 1 produces a second top-k set). Per chunk:
+Pass 1 fills bank A and produces two top-k sets, one per indexer. Pass 2 consumes the
+copied sets as G2 would, writes active KV and saves the last 128 rows per layer and slot.
 
-* pass 1: each layer is a full sparse layer writing its KVPE into its slot's pass-1 rows (bank A) and returning its
-  top-k; the sets are copied into their own buffers, as G2 receives them (``tt.loop_handoff``);
-* pass 2: each layer is a 'shared' pass-2 layer (no indexer) fed its group's set (``pass1_index_set``), reading bank A
-  and writing its own KV to the shared workspace, retaining only the history for the slot's next
-  chunk.
-
-``test_two_bank_device`` runs a schedule of chunks of two user slots interleaved, and checks: pass 2 leaves every
-slot's pass-1 rows byte-identical and the other slot's history untouched; last-chunk pass 2 is deterministic; and, per
-slot at the end, ``LoopPass2MLAReference`` run single-shot over the slot's whole prompt (on the device's bank A and
-top-k sets) matches the chunked device output (``accuracy.BARS``: PCC >= 0.99 per chunk and over each SP shard's first W rows,
-which read the previous shard's rows, with NRMSE, and the chunk output's fitted gain, which an output scaled by
-four bf16 steps up or down must fail) and the workspace's rows (PCC >= 0.998). The reference is chunk-invariant, so this is
-chunked vs single-shot. ``test_two_bank_traced`` replays one captured pass-2 forward over the whole interleaved
-schedule bit-identically to eager; ``test_two_bank_index_list`` checks the device index list row for row.
+Interleaving two slots checks that pass 2 preserves bank A and the other slot's saved KV.
+Compare chunked outputs and active KV with a single-shot LoopPass2MLAReference using
+the device's bank A and top-k sets. Check shard boundaries separately where attention
+crosses into the previous shard. See accuracy.BARS for thresholds.
+The last chunk must be deterministic and traced replay must match eager execution exactly.
 """
 
 import functools
@@ -40,14 +30,18 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import stage_config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check, pearson
-from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import (
+from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import (
     CHUNK,
     MAX_POSITIONS,
+    cache_bytes,
     replicated_uint32_scalar,
+    reset_rows,
+    upload_rows,
     window_config,
     window_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
@@ -71,11 +65,11 @@ NUM_SLOTS = 2
 SCALE_FAULTS = (1.03125, 0.96875)
 SCALE_REPORTED = 1.0078125
 SENTINEL = 0xFFFFFFFF
-HISTORY_SENTINEL_BYTE = 0xFF  # every history byte: NaN in bf16 and in the FP8 scales
+SAVED_KV_SENTINEL_BYTE = 0xFF  # each saved KV byte: NaN in bf16 and in the FP8 scales
 
 # (slot, start, end) chunks in execution order; every chunk is a 5120-row slab, `end` its real tokens.
 SCHEDULES = {
-    # Slot 0: full chunks then a partial one (boundaries at 5120 and 10240; positions past the workspace span 10240) whose
+    # Slot 0: full chunks then a partial one (boundaries at 5120 and 10240; positions past the active buffer span 10240) whose
     # end 11999 is ragged (not a multiple of the 32-row tile): its last tile is part real rows, part padding.
     # Slot 1: a 96-token chunk, then chunks starting mid-slab (rotated layout, partial carry at 96).
     # Short windows and top-k are in it too: slot 1's 96-token chunk has every row < W, and every first chunk's rows
@@ -142,7 +136,7 @@ INDEX_STARTS = [
 
 
 def expected_index_list(index, start: int, topk: torch.Tensor, query_rows: int, sp: int, tp: int) -> torch.Tensor:
-    """Host index list of chip (s, t): per query row, its window's workspace ids (positions >= 0, ascending), then its top-k,
+    """Host index list of chip (s, t): per query row, its window's sliding window cache indices (positions >= 0, ascending), then its top-k,
     then sentinels; topk is [sp, tp, rows, k] with sentinel tails. [sp, tp, rows, W + k]."""
     W, width = index.window, index.width
     positions = rotated_chunk_positions(start, sp, index.chunk_local)
@@ -152,7 +146,7 @@ def expected_index_list(index, start: int, topk: torch.Tensor, query_rows: int, 
             for r in range(query_rows):
                 p = positions[s][t * query_rows + r]
                 window = [
-                    index.workspace_base + (start % CHUNK + q - start) % (2 * CHUNK)
+                    index.active_kv_base + (start % CHUNK + q - start) % (2 * CHUNK)
                     for q in range(max(0, p - W + 1), p + 1)
                 ]
                 a = [v for v in topk[s, t, r].tolist() if v != SENTINEL]
@@ -168,8 +162,8 @@ def expected_index_list(index, start: int, topk: torch.Tensor, query_rows: int, 
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(0)
 def test_two_bank_index_list(mesh_device):
-    """The device index list (workspace ids of each query row's window from the chunk start on device, rotated layout,
-    compaction) equals the host expectation from rotated_chunk_positions and workspace offsets, row for row, over aligned,
+    """The device index list (sliding window cache indices of each query row's window from the chunk start on device, rotated layout,
+    compaction) equals the host expectation from rotated_chunk_positions and sliding window offsets, row for row, over aligned,
     mid-block, boundary-chip and late starts; the top-k keeps its own sentinel tails. Two top-k sets per start, both
     after one start_chunk: the window part and the permutation persist across a chunk's sets."""
     config = window_config("scaled_fp8")
@@ -177,7 +171,7 @@ def test_two_bank_index_list(mesh_device):
     rows, topk = CHUNK // (sp * tp), config.index_topk
     index = TwoBankIndex(
         mesh_device,
-        workspace_base=MAX_POSITIONS,
+        active_kv_base=MAX_POSITIONS,
         window=config.loop_window_size,
         chunk_global=CHUNK,
         query_rows=rows,
@@ -322,9 +316,9 @@ class _Stage:
         nat[:, blockcyclic_positions(self.shape[0] * self.shape[1], CHUNK, flat.shape[1])] = flat
         return nat.view(NUM_SLOTS, len(LOOP_LAYERS), self.capacity, -1)
 
-    def history_rows(self):
+    def saved_rows(self):
         state = self.window
-        raw = striped_cache_to_host(state.history, self.mesh, SP_AXIS).reshape(32, state.layout.history_rows, -1)
+        raw = striped_cache_to_host(state.saved_kv, self.mesh, SP_AXIS).reshape(32, state.layout.saved_rows, -1)
         slices = []
         for slot in range(NUM_SLOTS):
             for layer in range(len(LOOP_LAYERS)):
@@ -333,54 +327,22 @@ class _Stage:
         return torch.stack(slices).view(NUM_SLOTS, len(LOOP_LAYERS), 128, -1)
 
     def persistent_cache(self):
-        return torch.cat([self.cache_natural(), self.history_rows()], dim=2)
+        return torch.cat([self.cache_natural(), self.saved_rows()], dim=2)
 
-    def workspace_chunk(self, start, end):
-        flat = striped_cache_to_host(self.window.workspace, self.mesh, SP_AXIS)
+    def active_kv_chunk(self, start, end):
+        flat = striped_cache_to_host(self.window.active_kv, self.mesh, SP_AXIS)
         natural = torch.empty_like(flat)
         natural[:, blockcyclic_positions(32, CHUNK, 2 * CHUNK)] = flat
         return self.logical(natural[0, start % CHUNK : start % CHUNK + end - start])
 
-    def history_input(self, data):
-        h = self.window.history
-        rows = ttnn.from_torch(
-            data if h.dtype == ttnn.fp8_e4m3 else data.view(torch.bfloat16),
-            device=self.mesh,
-            dtype=ttnn.uint8 if h.dtype == ttnn.fp8_e4m3 else ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
-        )
-        rows.update_tensor_topology(h.tensor_topology())
-        return rows
-
-    def reset_history(self, rows):
-        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-            self.window.history, rows, slot_idx=0, layer_idx=0, num_layers=1, kv_actual_global=0, cluster_axis=None
-        )
-
     def poison_window(self, byte: int) -> None:
-        """Poison both workspace and history with exact bytes, leaving Bank A untouched."""
-        storage = self.cache.storage
-        assert storage.dtype in (ttnn.fp8_e4m3, ttnn.bfloat16), f"no byte fill for a {storage.dtype} cache"
-        row_bytes = storage.shape[-1] * (1 if storage.dtype == ttnn.fp8_e4m3 else 2)
-        state = self.window
-        rows = self.history_input(
-            torch.full((1, 1, 32 * state.layout.history_rows, row_bytes), byte, dtype=torch.uint8)
-        )
-        self.reset_history(rows)
-        ttnn.deallocate(rows)
-        rows = self.history_input(torch.full((1, 1, CHUNK, row_bytes), byte, dtype=torch.uint8))
-        for start in (0, CHUNK):
-            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                state.workspace,
-                rows,
-                slot_idx=0,
-                layer_idx=0,
-                num_layers=1,
-                kv_actual_global=start,
-                cluster_axis=None,
-            )
-        ttnn.deallocate(rows)
+        """Fill both sliding window cache buffers with the sentinel, leaving bank A untouched."""
+        for storage in (self.window.saved_kv, self.window.active_kv):
+            row_bytes = storage.shape[-1] * (1 if storage.dtype == ttnn.fp8_e4m3 else 2)
+            data = torch.full((self.mesh.get_num_devices(), storage.shape[2], row_bytes), byte, dtype=torch.uint8)
+            rows = upload_rows(storage, data)
+            reset_rows(storage, rows)
+            ttnn.deallocate(rows)
 
     def logical(self, physical: torch.Tensor) -> torch.Tensor:
         """Physical cache rows [..., row] -> logical bf16 [..., 576]."""
@@ -443,13 +405,13 @@ def _byte_rows(t: torch.Tensor) -> torch.Tensor:
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_two_bank_device(mesh_device, window_format, schedule):
-    """Run the interleaved schedule; per chunk: pass 2 leaves every slot's pass-1 rows and the other slot's history
+    """Run the interleaved schedule; per chunk: pass 2 leaves every slot's pass-1 rows and the other slot's saved KV
     byte-identical; at the last chunk: pass 2 is deterministic (check_determinism); per slot at the end: chunked device
-    output and workspace rows vs the single-shot reference on the device's bank A and top-k."""
+    output and active KV rows vs the single-shot reference on the device's bank A and top-k."""
     stage = _Stage(mesh_device, window_format)
     outputs = {(slot, L): [] for slot in range(NUM_SLOTS) for L in LOOP_LAYERS}
-    # Read each layer’s workspace before the next layer overwrites it.
-    workspace_rows = {(slot, L): [] for slot in range(NUM_SLOTS) for L in LOOP_LAYERS}
+    # Read each layer’s active KV before the next layer overwrites it.
+    active_kv_rows = {(slot, L): [] for slot in range(NUM_SLOTS) for L in LOOP_LAYERS}
     set_rows = {(slot, k): [] for slot in range(NUM_SLOTS) for k in range(len(LOOP_LAYERS))}
     for slot, start, end in SCHEDULES[schedule]:
         sets = stage.pass1_chunk(slot, start, end)
@@ -457,15 +419,14 @@ def test_two_bank_device(mesh_device, window_format, schedule):
             set_rows[(slot, k)].append(stage.indices(s, start)[: end - start])
         before = stage.persistent_cache()
         # Replaying the final chunk requires its original prefix, since a
-        # single history retains only the latest version.
+        # slot retains only the latest saved KV.
         if (slot, start, end) == SCHEDULES[schedule][-1]:
-            prefix = stage.history_input(
-                _byte_rows(striped_cache_to_host(stage.window.history, stage.mesh, SP_AXIS)).unsqueeze(1)
-            )
+            saved = stage.window.saved_kv
+            prefix = upload_rows(saved, cache_bytes(saved))
         for L in LOOP_LAYERS:
             out = stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets, consecutive=True), start)
             outputs[(slot, L)].append(out[:, : end - start])
-            workspace_rows[(slot, L)].append(stage.workspace_chunk(start, end))
+            active_kv_rows[(slot, L)].append(stage.active_kv_chunk(start, end))
         ttnn.synchronize_device(mesh_device)
         after = stage.persistent_cache()
         changed = (_byte_rows(after) != _byte_rows(before)).any(-1)  # [slots, layers, MAX_POSITIONS]
@@ -473,12 +434,14 @@ def test_two_bank_device(mesh_device, window_format, schedule):
             f"slot {slot} chunk {start}: pass 2 changed pass-1 rows (bank A): "
             f"{changed[:, :, :MAX_POSITIONS].nonzero()[:4].tolist()}"
         )
-        assert not changed[1 - slot].any(), f"slot {slot} chunk {start}: pass 2 changed the other slot's history"
+        assert not changed[1 - slot].any(), f"slot {slot} chunk {start}: pass 2 changed the other slot's saved KV"
         for L in LOOP_LAYERS:
             cache = after[slot, LOOP_LAYERS.index(L)]
             q = torch.arange(max(0, end - 128), end)
             saved = stage.logical(cache[MAX_POSITIONS + q % 128])
-            assert torch.equal(saved, torch.cat(workspace_rows[(slot, L)])[-len(q) :])
+            assert_equal(
+                torch.cat(active_kv_rows[(slot, L)])[-len(q) :], saved, name=f"saved KV slot {slot} layer {L} end {end}"
+            )
         for t in sets:
             ttnn.deallocate(t)
     _check_last_chunk_determinism(stage, SCHEDULES[schedule][-1], prefix)
@@ -496,7 +459,7 @@ def test_two_bank_device(mesh_device, window_format, schedule):
                     slot=slot,
                     chunks=chunks,
                     out=torch.cat(outputs[(slot, L)], dim=1),
-                    window_kv=torch.cat(workspace_rows[(slot, L)], dim=0),
+                    window_kv=torch.cat(active_kv_rows[(slot, L)], dim=0),
                     bank_a=stage.logical(cache[:total]),
                     indices=torch.cat(set_rows[(slot, pass1_index_set(stage.config, L))], dim=0).view(1, 1, total, -1),
                 )
@@ -517,7 +480,7 @@ def _check_last_chunk_determinism(stage, chunk, prefix):
     hidden = {L: stage.to_device(_chunk_rows(slot, L, 2, start, end), start) for L in LOOP_LAYERS}
 
     def step():
-        stage.reset_history(prefix)
+        reset_rows(stage.window.saved_kv, prefix)
         return [
             stage.pass2_forward(L, None, None, None, sets, hidden[L], metadata, consecutive=True) for L in LOOP_LAYERS
         ]
@@ -557,7 +520,7 @@ def _window_failures(got, exp, window) -> list[str]:
 def _check_vs_single_shot(config, case, layer, slot, chunks, *, out, window_kv, bank_a, indices):
     """LoopPass2MLAReference single-shot over the slot's prompt (positions 0 .. end of its last chunk) on the device's
     bank A and top-k vs the chunked device output, per chunk (two_bank.output, which gates the fitted gain) and over the
-    first W rows from each SP shard start (``_windows``: the carry readers and the halo readers), and vs the workspace's
+    first W rows from each SP shard start (``_windows``: the carry readers and the halo readers), and vs the active buffer's
     rows of every position, each read right after its chunk. Control: the device output scaled by each of
     SCALE_FAULTS must fail the output bar."""
     window, total = config.loop_window_size, chunks[-1][1]
@@ -567,8 +530,8 @@ def _check_vs_single_shot(config, case, layer, slot, chunks, *, out, window_kv, 
     ref = LoopPass2MLAReference(mla_ref, window=window, latent_dim=config.kv_lora_rank).forward(
         _prompt(slot, layer, 2, total), kvpe_a=bank_a, indices_a=indices, actual_start=0
     )
-    window_metrics, kv_failures = check(f"L{layer} workspace rows", ref.kvpe, window_kv, BARS["two_bank.ring"])
-    logger.info(f"[{case}] L{layer}: workspace rows {window_metrics} over {total} positions")
+    window_metrics, kv_failures = check(f"L{layer} active KV rows", ref.kvpe, window_kv, BARS["two_bank.ring"])
+    logger.info(f"[{case}] L{layer}: active KV rows {window_metrics} over {total} positions")
     for start, end in chunks:
         got, exp = out[:, start:end], ref.output[:, start:end]
         metrics, failures = check(f"L{layer} chunk {start} output", exp, got, BARS["two_bank.output"])
@@ -591,7 +554,7 @@ def _check_vs_single_shot(config, case, layer, slot, chunks, *, out, window_kv, 
 def test_window_check_catches_a_wrong_carry():
     """Control (CPU only): the chunk-start window check that certifies the carry fails when the carry is wrong.
     The reference runs chunk 2 of a prompt with a zeroed carry, and with the carry of the wrong positions (0..W-2, as a
-    misplaced history row read would give), against the same reference run single-shot; the correct carry passes."""
+    misplaced saved KV row read would give), against the same reference run single-shot; the correct carry passes."""
     config = window_config("scaled_fp8")
     W, n = config.loop_window_size, CHUNK + 1024
     mla_ref = SparseMLAReference(config, glm_random_mla_weights(config, 1, GLM54_SYNTHETIC_SEED), seq_len=MAX_POSITIONS)
@@ -623,10 +586,10 @@ def test_window_check_catches_a_wrong_carry():
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_two_bank_traced(mesh_device, window_format):
-    """Replay both layers on an interleaved schedule. Poison history and workspace before
+    """Replay both layers on an interleaved schedule. Poison both cache buffers before
     each run so missing writes fail the exact cache and output comparisons against eager."""
     stage = _Stage(mesh_device, window_format)
-    # Capture the fused history transfer together with its consumer.
+    # Capture the paired sliding window cache transfer together with its consumer.
     layers = LOOP_LAYERS
     schedule = SCHEDULES["two_slots"]
 
@@ -643,7 +606,7 @@ def test_two_bank_traced(mesh_device, window_format):
         for mla in stage.pass2.values():
             mla.set_trace_controller(controller)
 
-    stage.poison_window(HISTORY_SENTINEL_BYTE)
+    stage.poison_window(SAVED_KV_SENTINEL_BYTE)
     eager = []
     for slot, start, end in schedule:
         sets = stage.pass1_chunk(slot, start, end)
@@ -652,7 +615,7 @@ def test_two_bank_traced(mesh_device, window_format):
         eager.append([stage.output_to_torch(t, start) for t in outputs])
     ttnn.synchronize_device(mesh_device)
     eager_cache = _byte_rows(stage.persistent_cache())
-    assert (eager_cache[:, :, MAX_POSITIONS:] != HISTORY_SENTINEL_BYTE).any(), "the eager schedule wrote no history"
+    assert (eager_cache[:, :, MAX_POSITIONS:] != SAVED_KV_SENTINEL_BYTE).any(), "the eager schedule saved no KV"
     # Persistent inputs the capture reads; their contents change between replays.
     slot0, start0, end0 = schedule[0]
     p_meta = [replicated_uint32_scalar(mesh_device, v) for v in (slot0, start0, end0)]
@@ -662,14 +625,14 @@ def test_two_bank_traced(mesh_device, window_format):
         mesh_device, lambda: forward(p_sets, p_hidden, p_meta), attach=attach, detach=lambda: attach(None)
     ) as trace:
         trace.capture()
-        stage.poison_window(HISTORY_SENTINEL_BYTE)
+        stage.poison_window(SAVED_KV_SENTINEL_BYTE)
         filled = _byte_rows(stage.persistent_cache())
         assert (
-            filled[:, :, MAX_POSITIONS:] == HISTORY_SENTINEL_BYTE
-        ).all(), "the history was not reset to the sentinel"
+            filled[:, :, MAX_POSITIONS:] == SAVED_KV_SENTINEL_BYTE
+        ).all(), "the saved KV was not reset to the sentinel"
         assert torch.equal(
             filled[:, :, :MAX_POSITIONS], eager_cache[:, :, :MAX_POSITIONS]
-        ), "resetting history changed bank A"
+        ), "resetting saved KV changed bank A"
         for k, (slot, start, end) in enumerate(schedule):
             for src, dst in zip(stage.pass1_chunk(slot, start, end), p_sets, strict=True):
                 ttnn.copy(src, dst)
@@ -694,7 +657,7 @@ def test_two_bank_traced(mesh_device, window_format):
 @pytest.mark.timeout(0)
 def test_two_bank_presend_matches_inline_dispatch(mesh_device):
     """Pass-2 pre-send: a layer whose successor reuses its top-k set sends the successor's bank-A rows beside its own
-    attention into the compact buffer it does not read, and the successor receives only its workspace rows. The successor's
+    attention into the compact buffer it does not read, and the successor receives only its active KV rows. The successor's
     output is bit-identical to sending every row in line, the pre-sending layer's within its bar
     (BARS["two_bank.presend_vs_inline"]); the dispatches split as PREFIX + REST exactly where expected."""
     stage = _Stage(mesh_device, "scaled_fp8")

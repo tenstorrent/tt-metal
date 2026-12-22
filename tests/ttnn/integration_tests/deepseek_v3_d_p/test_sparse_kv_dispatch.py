@@ -913,9 +913,9 @@ def test_dispatch_tier(mesh_device, fabric, tier):
 @run_for_blackhole()
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("mesh_device,device_params", [((8, 4), _fabric_params("torus_xy"))], indirect=True)
-def test_dispatch_workspace(mesh_device):
+def test_dispatch_rebinds_kv_suffix(mesh_device):
     """Bitwise local and remote rows across the split, fresh and recorded.
-    Change slot and workspace address between calls on the cached program.
+    Change slot and KV suffix address between calls on the cached program.
     """
     mesh = mesh_device
     n = mesh.get_num_devices()
@@ -973,5 +973,5 @@ def test_dispatch_workspace(mesh_device):
                     assert torch.equal(out[chip, pages[keep]], virtual[rows[keep]]), (part, replay, slot, chip)
                     assert (out[chip, pages[~keep]] == sentinel).all()
     assert torch.equal(before, raw(cache))
-    for snapshot, workspace in zip(snapshots, suffixes, strict=True):
-        assert torch.equal(snapshot, raw(workspace))
+    for snapshot, suffix in zip(snapshots, suffixes, strict=True):
+        assert torch.equal(snapshot, raw(suffix))

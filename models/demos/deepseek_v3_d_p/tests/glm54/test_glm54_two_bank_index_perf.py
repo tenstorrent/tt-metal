@@ -15,8 +15,8 @@ import ttnn
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
+from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import replicated_uint32_scalar
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import synthetic_topk, two_bank_mesh_params
-from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import replicated_uint32_scalar
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.gate import gate
@@ -31,7 +31,7 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 PERF_TARGETS_MS: dict = {}
 MARGIN_OVERRIDES: dict = {}
 
-_WORKSPACE_BASE = WARM_CACHE_TOKENS + CHUNK_TOKENS  # the index math does not depend on where the workspace starts
+_ACTIVE_KV_BASE = WARM_CACHE_TOKENS + CHUNK_TOKENS  # the index math does not depend on where the active KV range starts
 INDEX_CASE = {"joint_list": "glm_5_4-two_bank_joint_list", "start_chunk": "glm_5_4-two_bank_start_chunk"}
 INDEX_SCENARIO = "warm"
 
@@ -41,12 +41,12 @@ class _IndexBuild:
 
     def __init__(self, mesh_device):
         self.mesh = mesh_device
-        config = glm54_reduced_config(_WORKSPACE_BASE)
+        config = glm54_reduced_config(_ACTIVE_KV_BASE)
         sp, tp = tuple(mesh_device.shape)
         rows, topk = CHUNK_TOKENS // (sp * tp), config.index_topk
         self.index = TwoBankIndex(
             mesh_device,
-            workspace_base=_WORKSPACE_BASE,
+            active_kv_base=_ACTIVE_KV_BASE,
             window=config.loop_window_size,
             chunk_global=CHUNK_TOKENS,
             query_rows=rows,
@@ -54,7 +54,7 @@ class _IndexBuild:
             sp_axis=SP_AXIS,
             tp_sequence_sharded=True,
         )
-        start = _WORKSPACE_BASE - CHUNK_TOKENS
+        start = _ACTIVE_KV_BASE - CHUNK_TOKENS
         self.chunk_start = replicated_uint32_scalar(mesh_device, start)
         self.chunk_end = replicated_uint32_scalar(mesh_device, start + CHUNK_TOKENS)
         host = synthetic_topk(start, sp, tp, rows, topk, "median", seed=17)
@@ -93,7 +93,7 @@ def _report_index_build(device_params, mesh_device, name, step):
             "mesh": "8x4",
             "sp_axis": SP_AXIS,
             "chunk_tokens": CHUNK_TOKENS,
-            "cache_tokens": _WORKSPACE_BASE - CHUNK_TOKENS,
+            "cache_tokens": _ACTIVE_KV_BASE - CHUNK_TOKENS,
             "fabric": device_params["fabric_config"].name,
             "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
             "trace_pcc": pcc,

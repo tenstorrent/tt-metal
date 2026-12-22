@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """GLM-5.4 pass-2 storage. One serial writer per stage. The transformer owns
-the history for its bound KV cache for the lifetime of that runtime. A nonzero
-start requires history ending at that exact position. To rewind after the
+the saved KV for each layer and slot for the lifetime of that runtime. A nonzero
+start requires saved KV ending at that exact position. To rewind after the
 window has wrapped, restore the corresponding prefix snapshot first.
 No migration consumer may read an entry concurrently with an update.
 
@@ -27,9 +27,9 @@ class SlidingWindowLayout:
 
     def __post_init__(self):
         if self.slots < 1 or self.layers < 1 or self.chips not in (16, 32) or self.window != 128:
-            raise ValueError(f"Unsupported history geometry {self}")
+            raise ValueError(f"Unsupported sliding window cache geometry {self}")
         if self.chunk % (32 * self.chips) or self.chunk < self.window * self.chips:
-            raise ValueError("Expected whole 32-row stripes at least as long as the history")
+            raise ValueError("Expected whole 32-row stripes at least as long as the window")
 
     @property
     def slot_stride(self) -> int:
@@ -37,7 +37,7 @@ class SlidingWindowLayout:
         return -(-self.layers // self.chips) * self.chips
 
     @property
-    def history_rows(self) -> int:
+    def saved_rows(self) -> int:
         return self.slots * (self.slot_stride // self.chips) * self.window
 
     def entry(self, slot, layer):
@@ -48,7 +48,7 @@ class SlidingWindowLayout:
 
 
 class SlidingWindowCache:
-    """Stage-owned history and mesh-owned serial workspace, initialized before capture."""
+    """Each transformer saves its own KV. Serial layers share the active KV buffer on the mesh."""
 
     def __init__(self, mla):
         config, mesh = mla.config, mla.mesh_device
@@ -76,10 +76,10 @@ class SlidingWindowCache:
                 tp_axis=mla.tp_shard_kv_axis,
             ).storage
 
-        self.history = allocate(layout.history_rows * layout.chips)
-        key = ("glm54_workspace", self.sp_axis, layout.chunk, self.history.dtype, self.history.shape[-1])
-        self.workspace = mla.tt_ccl.get_layer_shared(key, lambda: allocate(2 * layout.chunk))
-        self.semaphore = mla.tt_ccl.get_window_history_semaphore()
+        self.saved_kv = allocate(layout.saved_rows * layout.chips)
+        key = ("glm54_workspace", self.sp_axis, layout.chunk, self.saved_kv.dtype, self.saved_kv.shape[-1])
+        self.active_kv = mla.tt_ccl.get_layer_shared(key, lambda: allocate(2 * layout.chunk))
+        self.semaphore = mla.tt_ccl.get_sliding_window_semaphore()
 
         grid = mesh.compute_with_storage_grid_size()
         self.overlap = (grid.x, grid.y) == (12, 10)
@@ -97,8 +97,8 @@ class SlidingWindowCache:
         if layer < 0 or next_layer >= self.layout.layers:
             raise IndexError(next_layer)
         ttnn.experimental.transfer_sliding_window_kv_cache(
-            self.workspace,
-            self.history,
+            self.active_kv,
+            self.saved_kv,
             *metadata[:3],
             mode=mode,
             layer=layer,
@@ -111,7 +111,7 @@ class SlidingWindowCache:
     def write(self, values, metadata, tp_axis):
         latent, rope = values if isinstance(values, tuple) else (values, None)
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-            self.workspace,
+            self.active_kv,
             latent,
             metadata[0],
             metadata[1],

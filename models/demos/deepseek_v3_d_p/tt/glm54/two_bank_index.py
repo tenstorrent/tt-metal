@@ -4,7 +4,7 @@
 """GLM-5.4 pass-2 attention over pass-1 top-k rows and a sliding window.
 
 Sparse dispatch addresses two tensors through one index list. Positions below
-``workspace_base`` select the layer's pass-1 KV. Higher positions select a
+``active_kv_base`` select the layer's pass-1 KV. Higher positions select a
 two-chunk workspace shared by successive layers and slots. Both sources use
 the same row format, scaled FP8 or BF16.
 
@@ -68,7 +68,7 @@ class TwoBankIndex:
         self,
         mesh_device,
         *,
-        workspace_base: int,
+        active_kv_base: int,
         window: int,
         chunk_global: int,
         query_rows: int,
@@ -82,9 +82,9 @@ class TwoBankIndex:
         self.chunk_local = chunk_global // sp
         if chunk_global % (sp * 32) or self.chunk_local % query_rows:
             raise ValueError(f"chunk {chunk_global} must split into 32-row SP shards of whole query-row blocks")
-        if workspace_base < chunk_global or workspace_base % chunk_global or window - 1 > chunk_global:
+        if active_kv_base < chunk_global or active_kv_base % chunk_global or window - 1 > chunk_global:
             raise ValueError(
-                f"workspace base {workspace_base} must be whole chunks and window {window} at most a chunk + 1"
+                f"workspace base {active_kv_base} must be whole chunks and window {window} at most a chunk + 1"
             )
         self.mesh_device = mesh_device
         self._zero = ttnn.from_torch(
@@ -94,7 +94,7 @@ class TwoBankIndex:
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
-        self.workspace_base = workspace_base
+        self.active_kv_base = active_kv_base
         self.window = window
         self.chunk_global = chunk_global
         self.period = 2 * chunk_global
@@ -139,7 +139,7 @@ class TwoBankIndex:
         self.compacted = min(self.width, 2 * self.window)
         self._joint = None  # (pass-1 top-k set number, index list) held for the set's other pass-2 layers
 
-    def workspace_metadata(self, metadata):
+    def active_kv_metadata(self, metadata):
         """One batch-zero write, with the original rotation and valid extent."""
         start = _scalar_f32(metadata[1])
         a = ttnn.subtract(start, _floor_mul(start, self.chunk_global, 16.0))
@@ -165,7 +165,7 @@ class TwoBankIndex:
             q = min(start + o - (W - 1) + j, end - 1)                 -- window slot j's position; padding rows
                                                                          (p >= end) read only rows this chunk wrote,
                                                                          so they do not depend on earlier requests
-            id = workspace_base + ((q - start + sigma_s) mod (2 * chunk))
+            id = active_kv_base + ((q - start + sigma_s) mod (2 * chunk))
             perm = min(c + max(0, W - 1 - start - o), W + top-k)      -- slide rows with p < W - 1 left
         """
         L, W, chunk = self.chunk_local, self.window, self.chunk_global
@@ -182,7 +182,7 @@ class TwoBankIndex:
         # The current chunk fits without wrapping. Only its preceding
         # history can cross row zero. Keep all arithmetic exact in fp32.
         relative = ttnn.subtract(q, ttnn.subtract(start, sigma_s))
-        ids = ttnn.add(_wrap_below(relative, self.period), float(self.workspace_base))
+        ids = ttnn.add(_wrap_below(relative, self.period), float(self.active_kv_base))
         shift = ttnn.relu(ttnn.subtract(ttnn.rsub(o, float(W - 1)), start))
         perm = ttnn.minimum(ttnn.add(self._column, shift), float(self.width))
 
