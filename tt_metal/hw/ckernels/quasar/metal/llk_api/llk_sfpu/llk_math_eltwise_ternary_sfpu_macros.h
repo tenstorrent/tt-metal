@@ -6,6 +6,8 @@
 
 #include <cstdint>
 
+#include <utility>
+
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_math_eltwise_ternary_sfpu.h"
@@ -38,48 +40,76 @@ inline __attribute__((always_inline)) void _sfpu_ternary_check_(
         "dst_index_out exceeds max dest tiles");
 }
 
+// Check one ternary SFPU call, then run it, both on the tile shape of the call: a per-face kernel that takes
+// trisc::Tile32x32Only turns DstTileShape::Recorded into DstTileShape::Tile32x32, see sfpu_kernel_dst_tile_shape.
+template <
+    DstSync DST_SYNC,
+    bool DST_ACCUM,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded,
+    typename Callable,
+    typename... Args>
+inline __attribute__((always_inline)) void _sfpu_ternary_call_(
+    Callable&& sfpu_func,
+    std::uint32_t dst_index_in0,
+    std::uint32_t dst_index_in1,
+    std::uint32_t dst_index_in2,
+    std::uint32_t dst_index_out,
+    VectorMode vector_mode,
+    Args&&... args) {
+    constexpr trisc::DstTileShape tile_shape = ::sfpu_kernel_dst_tile_shape<
+        TILE_SHAPE,
+        Callable,
+        std::uint32_t,
+        std::uint32_t,
+        std::uint32_t,
+        std::uint32_t,
+        Args...>;
+    _sfpu_ternary_check_<DST_SYNC, DST_ACCUM, tile_shape>(
+        dst_index_in0, dst_index_in1, dst_index_in2, dst_index_out, vector_mode);
+    ::_llk_math_eltwise_ternary_sfpu_params_<tile_shape>(
+        std::forward<Callable>(sfpu_func),
+        dst_index_in0,
+        dst_index_in1,
+        dst_index_in2,
+        dst_index_out,
+        vector_mode,
+        std::forward<Args>(args)...);
+}
+
 }  // namespace ckernel
 
 // Strip the parentheses around the template-argument tuple passed to SFPU_TERNARY_CALL.
 
 #define _SFPU_TERN_EXPAND(...) __VA_ARGS__
 
-/*
- * Macro hygiene: DST_IN0/DST_IN1/DST_IN2/DST_OUT/VECTOR_MODE are evaluated
- * by both the check and params call. Keep call sites to identifiers/literals,
- * not side effects.
- */
+// Templated functor in `ckernel::sfpu`.
 #define SFPU_TERNARY_CALL(DST_SYNC, DST_ACCUM, FN, TEMPLATES, DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE, ...) \
-    (::ckernel::_sfpu_ternary_check_<DST_SYNC, DST_ACCUM>(DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE),         \
-     _llk_math_eltwise_ternary_sfpu_params_(                                                                        \
-         ::ckernel::sfpu::FN<_SFPU_TERN_EXPAND TEMPLATES>,                                                          \
-         DST_IN0,                                                                                                   \
-         DST_IN1,                                                                                                   \
-         DST_IN2,                                                                                                   \
-         DST_OUT,                                                                                                   \
-         VECTOR_MODE,                                                                                               \
-         ##__VA_ARGS__))
+    ::ckernel::_sfpu_ternary_call_<DST_SYNC, DST_ACCUM>(                                                            \
+        ::ckernel::sfpu::FN<_SFPU_TERN_EXPAND TEMPLATES>,                                                           \
+        DST_IN0,                                                                                                    \
+        DST_IN1,                                                                                                    \
+        DST_IN2,                                                                                                    \
+        DST_OUT,                                                                                                    \
+        VECTOR_MODE,                                                                                                \
+        ##__VA_ARGS__)
 
 // Templated functor in `ckernel::sfpu` on a Dest tile shape named at compile time, whatever the math inits recorded.
 #define SFPU_TERNARY_CALL_TINY_TILE(                                                                      \
     DST_SYNC, DST_ACCUM, TILE_SHAPE, FN, TEMPLATES, DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE, ...) \
-    (::ckernel::_sfpu_ternary_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(                                    \
-         DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE),                                                \
-     _llk_math_eltwise_ternary_sfpu_params_<TILE_SHAPE>(                                                  \
-         ::ckernel::sfpu::FN<_SFPU_TERN_EXPAND TEMPLATES, TILE_SHAPE>,                                    \
-         DST_IN0,                                                                                         \
-         DST_IN1,                                                                                         \
-         DST_IN2,                                                                                         \
-         DST_OUT,                                                                                         \
-         VECTOR_MODE,                                                                                     \
-         ##__VA_ARGS__))
+    ::ckernel::_sfpu_ternary_call_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(                                      \
+        ::ckernel::sfpu::FN<_SFPU_TERN_EXPAND TEMPLATES, TILE_SHAPE>,                                     \
+        DST_IN0,                                                                                          \
+        DST_IN1,                                                                                          \
+        DST_IN2,                                                                                          \
+        DST_OUT,                                                                                          \
+        VECTOR_MODE,                                                                                      \
+        ##__VA_ARGS__)
 
 // Non-templated functor in `ckernel::sfpu`.
-#define SFPU_TERNARY_CALL_NO_TEMPLATE_ARGS(                                                                 \
-    DST_SYNC, DST_ACCUM, FN, DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE, ...)                          \
-    (::ckernel::_sfpu_ternary_check_<DST_SYNC, DST_ACCUM>(DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE), \
-     _llk_math_eltwise_ternary_sfpu_params_(                                                                \
-         ::ckernel::sfpu::FN, DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE, ##__VA_ARGS__))
+#define SFPU_TERNARY_CALL_NO_TEMPLATE_ARGS(                                        \
+    DST_SYNC, DST_ACCUM, FN, DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE, ...) \
+    ::ckernel::_sfpu_ternary_call_<DST_SYNC, DST_ACCUM>(                           \
+        ::ckernel::sfpu::FN, DST_IN0, DST_IN1, DST_IN2, DST_OUT, VECTOR_MODE, ##__VA_ARGS__)
 
 /*
  * Ternary SFPU init macros (4 total)

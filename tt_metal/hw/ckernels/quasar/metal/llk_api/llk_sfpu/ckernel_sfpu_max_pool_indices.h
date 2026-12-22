@@ -430,6 +430,8 @@ inline void init_max_pool_with_indices() {
  *       network this replays.
  * @note Run this once per tile under VectorMode::None, not once per face: it addresses the whole
  *       tile itself, and every row but row 0 is scratch on return.
+ * @note The tile indices are sized in 32x32 tiles (MAX_POOL_DEST_TILE_SIZE), so the kernel takes
+ *       trisc::Tile32x32Only.
  */
 template <
     bool APPROXIMATION_MODE,
@@ -442,7 +444,8 @@ inline void calculate_max_pool_with_indices(
     const std::uint32_t values_tile_idx,
     const std::uint32_t indices_tile_idx,
     [[maybe_unused]] const std::uint32_t unused_tile_idx,
-    const std::uint32_t chunk) {
+    const std::uint32_t chunk,
+    trisc::Tile32x32Only = {}) {
     if constexpr (num_rows <= 9) {
         _calculate_max_pool_with_indices_<is_fp32_dest_acc_en, layout, accumulate>(
             values_tile_idx, indices_tile_idx, chunk);

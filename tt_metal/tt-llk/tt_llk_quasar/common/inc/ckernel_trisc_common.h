@@ -159,7 +159,8 @@ struct Tile32x32Only
 // through DstTileShape::Recorded). Starts at the 32x32 stride, so Dest is laid out in 32x32 slots until an init records
 // another shape. Kept in TRISC local memory because a RISC-V read of the TILE_SHAPE_IDX GPR stalls the math thread on
 // every tile. Per TRISC like dest_register_offset (tt-llk#1678): ENV_LLK_INFRA uses a plain static; the metal build
-// defines it in tt_metal/hw/firmware/src/tt-2xx/trisc.cc and resets it before every kernel launch.
+// defines it in tt_metal/hw/firmware/src/tt-2xx/trisc.cc, where every TRISC sets it to that stride before each kernel
+// launch.
 #ifdef ENV_LLK_INFRA
 static std::uint16_t dest_tile_shape_idx = ckernel::to_underlying(DstTileShape::Tile32x32);
 #else

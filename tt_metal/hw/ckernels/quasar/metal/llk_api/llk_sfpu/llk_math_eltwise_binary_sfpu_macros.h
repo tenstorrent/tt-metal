@@ -6,6 +6,8 @@
 
 #include <cstdint>
 
+#include <utility>
+
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_math_eltwise_binary_sfpu.h"
@@ -15,7 +17,8 @@
 //
 // The forms that name no tile shape use DstTileShape::Recorded: Dest indices are sized by the stride the last math init
 // recorded, so they name the tiles that copy_tile or an FPU op put there. The kernel reads the same stride through its
-// own TILE_SHAPE default.
+// own TILE_SHAPE default. A kernel written for 32x32 tiles only takes trisc::Tile32x32Only and keeps the 32x32 size.
+// The bound check and the call size the Dest indices by the same shape.
 
 namespace ckernel {
 
@@ -37,12 +40,41 @@ inline __attribute__((always_inline)) void _sfpu_binary_check_(
         "Quasar binary SFPU supports vector modes R, C, RC, None, RC_custom");
 }
 
-// The form the Compute API calls directly (as on BH/WH), naming only the sync mode. The Dest bound is
-// the 16-bit one, the larger, so a valid index is never rejected.
+// The form the Compute API calls directly (as on BH/WH), naming only the sync mode: the extra index checks of the
+// column and scalar broadcast normalisations, which are written for 32x32 tiles. The Dest bound is the 16-bit one, the
+// larger, so a valid index is never rejected.
 template <DstSync DST_SYNC>
 inline __attribute__((always_inline)) void _sfpu_binary_check_(
     std::uint32_t dst_index_in0, std::uint32_t dst_index_in1, std::uint32_t dst_index_out, VectorMode vector_mode) {
-    _sfpu_binary_check_<DST_SYNC, false /*DST_ACCUM*/>(dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+    _sfpu_binary_check_<DST_SYNC, false /*DST_ACCUM*/, trisc::DstTileShape::Tile32x32>(
+        dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+}
+
+// Check one binary SFPU call, then run it, both on the tile shape of the call: a kernel that takes
+// trisc::Tile32x32Only turns DstTileShape::Recorded into DstTileShape::Tile32x32, see sfpu_kernel_dst_tile_shape.
+template <
+    DstSync DST_SYNC,
+    bool DST_ACCUM,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded,
+    typename Callable,
+    typename... Args>
+inline __attribute__((always_inline)) void _sfpu_binary_call_(
+    Callable&& sfpu_func,
+    std::uint32_t dst_index_in0,
+    std::uint32_t dst_index_in1,
+    std::uint32_t dst_index_out,
+    VectorMode vector_mode,
+    Args&&... args) {
+    constexpr trisc::DstTileShape tile_shape =
+        ::sfpu_kernel_dst_tile_shape<TILE_SHAPE, Callable, std::uint32_t, std::uint32_t, std::uint32_t, Args...>;
+    _sfpu_binary_check_<DST_SYNC, DST_ACCUM, tile_shape>(dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+    ::_llk_math_eltwise_binary_sfpu_params_<tile_shape>(
+        std::forward<Callable>(sfpu_func),
+        dst_index_in0,
+        dst_index_in1,
+        dst_index_out,
+        vector_mode,
+        std::forward<Args>(args)...);
 }
 
 }  // namespace ckernel
@@ -51,33 +83,26 @@ inline __attribute__((always_inline)) void _sfpu_binary_check_(
 
 #define _SFPU_BIN_EXPAND(...) __VA_ARGS__
 
-/*
- * Macro hygiene: DST_IN0/DST_IN1/DST_OUT/VECTOR_MODE are evaluated by both
- * the check and params call. Keep call sites to identifiers/literals, not
- * side effects.
- */
+// Templated functor in `ckernel::sfpu`.
 #define SFPU_BINARY_CALL(DST_SYNC, DST_ACCUM, FN, TEMPLATES, DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE, ...) \
-    (::ckernel::_sfpu_binary_check_<DST_SYNC, DST_ACCUM>(DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE),         \
-     _llk_math_eltwise_binary_sfpu_params_(                                                               \
-         ::ckernel::sfpu::FN<_SFPU_BIN_EXPAND TEMPLATES>, DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE, ##__VA_ARGS__))
+    ::ckernel::_sfpu_binary_call_<DST_SYNC, DST_ACCUM>(                                                   \
+        ::ckernel::sfpu::FN<_SFPU_BIN_EXPAND TEMPLATES>, DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE, ##__VA_ARGS__)
 
 // Templated functor in `ckernel::sfpu` on a Dest tile shape named at compile time, whatever the math inits recorded.
-#define SFPU_BINARY_CALL_TINY_TILE(                                                                           \
-    DST_SYNC, DST_ACCUM, TILE_SHAPE, FN, TEMPLATES, DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE, ...)              \
-    (::ckernel::_sfpu_binary_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE), \
-     _llk_math_eltwise_binary_sfpu_params_<TILE_SHAPE>(                                                       \
-         ::ckernel::sfpu::FN<_SFPU_BIN_EXPAND TEMPLATES, TILE_SHAPE>,                                         \
-         DST_IN0,                                                                                             \
-         DST_IN1,                                                                                             \
-         DST_OUT,                                                                                             \
-         VECTOR_MODE,                                                                                         \
-         ##__VA_ARGS__))
+#define SFPU_BINARY_CALL_TINY_TILE(                                                              \
+    DST_SYNC, DST_ACCUM, TILE_SHAPE, FN, TEMPLATES, DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE, ...) \
+    ::ckernel::_sfpu_binary_call_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(                              \
+        ::ckernel::sfpu::FN<_SFPU_BIN_EXPAND TEMPLATES, TILE_SHAPE>,                             \
+        DST_IN0,                                                                                 \
+        DST_IN1,                                                                                 \
+        DST_OUT,                                                                                 \
+        VECTOR_MODE,                                                                             \
+        ##__VA_ARGS__)
 
 // Non-templated functor in `ckernel::sfpu`.
 #define SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC, DST_ACCUM, FN, DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE, ...) \
-    (::ckernel::_sfpu_binary_check_<DST_SYNC, DST_ACCUM>(DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE),               \
-     _llk_math_eltwise_binary_sfpu_params_(                                                                     \
-         ::ckernel::sfpu::FN, DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE, ##__VA_ARGS__))
+    ::ckernel::_sfpu_binary_call_<DST_SYNC, DST_ACCUM>(                                                         \
+        ::ckernel::sfpu::FN, DST_IN0, DST_IN1, DST_OUT, VECTOR_MODE, ##__VA_ARGS__)
 
 /*
  * Binary SFPU init macros (4 total)

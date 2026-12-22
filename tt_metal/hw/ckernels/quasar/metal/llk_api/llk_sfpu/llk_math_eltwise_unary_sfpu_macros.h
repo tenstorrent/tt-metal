@@ -6,6 +6,8 @@
 
 #include <cstdint>
 
+#include <utility>
+
 #include "llk_assert.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "llk_math_eltwise_unary_sfpu.h"
@@ -15,6 +17,7 @@
 // The forms that name no tile shape use DstTileShape::Recorded: a Dest index is sized by the stride the last math init
 // recorded, so it names the tile that copy_tile or an FPU op put there, and RC covers that tile's faces. A kernel
 // written for 32x32 tiles only takes trisc::Tile32x32Only and keeps the 32x32 size, or its caller names that shape.
+// The bound check and the call size the Dest index by the same shape.
 
 namespace ckernel {
 
@@ -28,34 +31,46 @@ inline __attribute__((always_inline)) void _sfpu_check_(std::uint32_t dst_index,
         "Quasar SFPU supports vector modes R, C, RC, None, RC_custom");
 }
 
+// Check one unary SFPU call, then run it, both on the tile shape of the call: a kernel that takes trisc::Tile32x32Only
+// turns DstTileShape::Recorded into DstTileShape::Tile32x32, see sfpu_kernel_dst_tile_shape.
+template <
+    DstSync DST_SYNC,
+    bool DST_ACCUM,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded,
+    typename Callable,
+    typename... Args>
+inline __attribute__((always_inline)) void _sfpu_unary_call_(
+    Callable&& sfpu_func, std::uint32_t dst_index, VectorMode vector_mode, Args&&... args) {
+    constexpr trisc::DstTileShape tile_shape = ::sfpu_kernel_dst_tile_shape<TILE_SHAPE, Callable, Args...>;
+    _sfpu_check_<DST_SYNC, DST_ACCUM, tile_shape>(dst_index, vector_mode);
+    ::_llk_math_eltwise_unary_sfpu_params_<tile_shape>(
+        std::forward<Callable>(sfpu_func), dst_index, vector_mode, std::forward<Args>(args)...);
+}
+
 }  // namespace ckernel
 
 // Strip the parentheses around the template-argument tuple passed to SFPU_UNARY_CALL.
 
 #define _SFPU_EXPAND(...) __VA_ARGS__
 
-// Macro hygiene: DST_IDX and VECTOR_MODE are evaluated by both the check and
-// params call. Keep call sites to identifiers/literals, not side effects.
+// Templated functor in `ckernel::sfpu`.
 #define SFPU_UNARY_CALL(DST_SYNC, DST_ACCUM, FN, TEMPLATES, DST_IDX, VECTOR_MODE, ...) \
-    (::ckernel::_sfpu_check_<DST_SYNC, DST_ACCUM>(DST_IDX, VECTOR_MODE),               \
-     _llk_math_eltwise_unary_sfpu_params_(                                             \
-         ::ckernel::sfpu::FN<_SFPU_EXPAND TEMPLATES>, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
+    ::ckernel::_sfpu_unary_call_<DST_SYNC, DST_ACCUM>(                                 \
+        ::ckernel::sfpu::FN<_SFPU_EXPAND TEMPLATES>, DST_IDX, VECTOR_MODE, ##__VA_ARGS__)
 
 // Templated functor in `ckernel::sfpu` on a Dest tile shape named at compile time, whatever the math inits recorded.
 #define SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, DST_ACCUM, TILE_SHAPE, FN, TEMPLATES, DST_IDX, VECTOR_MODE, ...) \
-    (::ckernel::_sfpu_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(DST_IDX, VECTOR_MODE),                         \
-     _llk_math_eltwise_unary_sfpu_params_<TILE_SHAPE>(                                                       \
-         ::ckernel::sfpu::FN<_SFPU_EXPAND TEMPLATES>, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
+    ::ckernel::_sfpu_unary_call_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(                                           \
+        ::ckernel::sfpu::FN<_SFPU_EXPAND TEMPLATES>, DST_IDX, VECTOR_MODE, ##__VA_ARGS__)
 
 // Non-templated functor in `ckernel::sfpu`.
 #define SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC, DST_ACCUM, FN, DST_IDX, VECTOR_MODE, ...) \
-    (::ckernel::_sfpu_check_<DST_SYNC, DST_ACCUM>(DST_IDX, VECTOR_MODE),                     \
-     _llk_math_eltwise_unary_sfpu_params_(::ckernel::sfpu::FN, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
+    ::ckernel::_sfpu_unary_call_<DST_SYNC, DST_ACCUM>(::ckernel::sfpu::FN, DST_IDX, VECTOR_MODE, ##__VA_ARGS__)
 
 // Non-templated functor in `ckernel::sfpu` on a Dest tile shape named at compile time.
 #define SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(DST_SYNC, DST_ACCUM, TILE_SHAPE, FN, DST_IDX, VECTOR_MODE, ...) \
-    (::ckernel::_sfpu_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(DST_IDX, VECTOR_MODE),                               \
-     _llk_math_eltwise_unary_sfpu_params_<TILE_SHAPE>(::ckernel::sfpu::FN, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
+    ::ckernel::_sfpu_unary_call_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(                                                 \
+        ::ckernel::sfpu::FN, DST_IDX, VECTOR_MODE, ##__VA_ARGS__)
 
 // Init macros take OP first, then the optional init callback and template args.
 
