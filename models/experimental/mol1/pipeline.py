@@ -60,10 +60,38 @@ from models.experimental.mol1.modules import (
     prepare_atom_to_token_idx,
     release_atom_index_cache,
 )
+from models.experimental.mol1.modules.diffusion import (
+    compute_sample_scales_cpu,
+    release_diffusion_caches,
+)
 from models.experimental.mol1.ops.common import safe_deallocate
 from models.experimental.mol1.ops.confidence_ops import build_slot_bucket_plan
 from models.experimental.mol1.parallel import Mol1CCLHelper, is_trunk_parallel_enabled
 from models.tt_dit.utils.substate import pop_substate
+
+
+def _to_host_tile(
+    t: torch.Tensor,
+    dtype: ttnn.DataType,
+    *,
+    mesh_mapper: Optional[Any] = None,
+) -> ttnn.Tensor:
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    kwargs: dict[str, Any] = {
+        "dtype": dtype,
+        "layout": ttnn.TILE_LAYOUT,
+    }
+    if mesh_mapper is not None:
+        kwargs["mesh_mapper"] = mesh_mapper
+    return ttnn.from_torch(t.detach().cpu().to(dtype=torch_dtype).contiguous(), **kwargs)
+
+
+def _mesh_trace_region_bytes(mesh_device: ttnn.MeshDevice) -> int:
+    try:
+        view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.TRACE)
+        return int(view.total_bytes_per_bank * view.num_banks)
+    except Exception:
+        return 0
 
 
 def _to_device_tile(
@@ -94,7 +122,13 @@ def _to_host_first_chip(t: ttnn.Tensor, mesh_device: ttnn.MeshDevice) -> torch.T
 def _release_projected_pair_biases(ppb: Any) -> None:
     if ppb is None:
         return
-    biases = getattr(ppb, "biases", None)
+    if hasattr(ppb, "deallocate"):
+        try:
+            ppb.deallocate()
+            return
+        except Exception:
+            pass
+    biases = getattr(ppb, "blocks", None) or getattr(ppb, "biases", None)
     if biases is not None:
         for b in biases:
             if isinstance(b, ttnn.Tensor):
@@ -108,7 +142,7 @@ def _release_projected_pair_biases(ppb: Any) -> None:
 def _release_slot_plan(slot_plan: Optional[dict[str, Any]]) -> None:
     if not slot_plan:
         return
-    for key in ("perm_idx_ttnn", "inv_perm_idx_ttnn"):
+    for key in ("perm_idx_ttnn", "inv_perm_idx_ttnn", "token_perm_idx_ttnn"):
         t = slot_plan.get(key)
         if isinstance(t, ttnn.Tensor):
             try:
@@ -303,7 +337,7 @@ class Mol1Pipeline:
             f"trunk={self.config.trunk_dtype}:trunk_resid={self.config.trunk_residual_dtype}:"
             f"trunk_single={self.config.trunk_single_dtype}:"
             f"diff={self.config.diffusion_dtype}:"
-            f"conf={self.config.confidence_dtype}:hp={self.high_precision}"
+            f"conf={self.config.confidence_dtype}:hp={self.high_precision}:fmt=v2_hdpad_qscale"
         )
         return hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:16]
 
@@ -745,6 +779,8 @@ class Mol1Pipeline:
             atom_to_token_idx=atom_to_token_idx,
             d_lm=d_lm_tt,
             v_lm=v_lm_tt,
+            s_inputs=s_inputs_f32,
+            s_trunk=s_trunk_f32,
             index_cache=diff_index_cache,
             pair_row_chunk_size=pair_row_chunk_size,
         )
@@ -758,10 +794,76 @@ class Mol1Pipeline:
         noise_schedule = self.noise_scheduler(N_step=N_step, device=torch.device("cpu"), dtype=torch.float32)
         dp_size = self.num_devices
         shard0 = ttnn.ShardTensorToMesh(mesh, dim=0) if dp_size > 1 else None
+        repl_mapper = ttnn.ReplicateTensorToMesh(mesh) if dp_size > 1 else None
         concat0 = ttnn.ConcatMeshToTensor(mesh, dim=0) if dp_size > 1 else None
+
+        trace_env = os.environ.get("MOL1_TRACE_DIFFUSION", "1").strip() != "0"
+        trace_bytes = _mesh_trace_region_bytes(mesh)
+        use_trace = trace_env and (trace_bytes > 0) and (N_step >= 2)
+        if trace_env and N_step >= 2 and trace_bytes == 0:
+            logger.info("[Mol1Pipeline] Diffusion trace disabled: mesh opened with trace_region_size=0")
+
+        # Persistent device input buffers + captured trace handle (shared across ALL DP waves since
+        # per-chip shape is always [1, N_atom, 3]).
+        x_noisy_buf: Optional[ttnn.Tensor] = None
+        t_hat_buf: Optional[ttnn.Tensor] = None
+        c_in_buf: Optional[ttnn.Tensor] = None
+        c_skip_buf: Optional[ttnn.Tensor] = None
+        c_out_buf: Optional[ttnn.Tensor] = None
+        x_denoised_traced: Optional[ttnn.Tensor] = None
+        trace_id: Optional[Any] = None
+
+        step_static_kwargs: dict[str, Any] = {
+            "relp_feature": relp_tt,
+            "s_inputs": s_inputs_f32,
+            "s_trunk": s_trunk_f32,
+            "z_trunk": z_trunk_f32,
+            "atom_to_token_idx": atom_to_token_idx,
+            "pair_z": caches["pair_z"],
+            "single_proj": caches.get("single_proj"),
+            "p_lm": caches["p_lm"],
+            "c_l": caches["c_l"],
+            "c_l_combined": caches.get("c_l_combined"),
+            "p_lm_out": caches.get("p_lm_out"),
+            "projected_pair_biases": caches["projected_pair_biases"],
+            "atom_encoder_pair_biases": caches.get("atom_encoder_pair_biases"),
+            "atom_decoder_pair_biases": caches.get("atom_decoder_pair_biases"),
+            "atom_encoder_cond_cache": caches.get("atom_encoder_cond_cache"),
+            "atom_decoder_cond_cache": caches.get("atom_decoder_cond_cache"),
+            "index_cache": diff_index_cache,
+            "pair_row_chunk_size": pair_row_chunk_size,
+        }
+
+        def _prepare_wave_x_cpu(x_noisy_wave: torch.Tensor, wave_n_cur: int) -> torch.Tensor:
+            if dp_size > 1 and wave_n_cur < dp_size:
+                pad_n = dp_size - wave_n_cur
+                return torch.cat([x_noisy_wave, x_noisy_wave[-1:].expand(pad_n, -1, -1)], dim=0).contiguous()
+            return x_noisy_wave.contiguous()
+
+        def _update_step_buffers(x_in_cpu: torch.Tensor, t_hat_1: torch.Tensor) -> None:
+            nonlocal x_noisy_buf, t_hat_buf, c_in_buf, c_skip_buf, c_out_buf
+            c_in_cpu, c_skip_cpu, c_out_cpu = compute_sample_scales_cpu(t_hat_1, self.config.sigma_data)
+            if x_noisy_buf is None:
+                x_noisy_buf = _to_device_tile(x_in_cpu, mesh, dtype, mesh_mapper=shard0)
+                t_hat_buf = _to_device_tile(t_hat_1, mesh, dtype, mesh_mapper=repl_mapper)
+                c_in_buf = _to_device_tile(c_in_cpu, mesh, dtype, mesh_mapper=repl_mapper)
+                c_skip_buf = _to_device_tile(c_skip_cpu, mesh, dtype, mesh_mapper=repl_mapper)
+                c_out_buf = _to_device_tile(c_out_cpu, mesh, dtype, mesh_mapper=repl_mapper)
+            else:
+                ttnn.copy_host_to_device_tensor(_to_host_tile(x_in_cpu, dtype, mesh_mapper=shard0), x_noisy_buf)
+                ttnn.copy_host_to_device_tensor(_to_host_tile(t_hat_1, dtype, mesh_mapper=repl_mapper), t_hat_buf)
+                ttnn.copy_host_to_device_tensor(_to_host_tile(c_in_cpu, dtype, mesh_mapper=repl_mapper), c_in_buf)
+                ttnn.copy_host_to_device_tensor(_to_host_tile(c_skip_cpu, dtype, mesh_mapper=repl_mapper), c_skip_buf)
+                ttnn.copy_host_to_device_tensor(_to_host_tile(c_out_cpu, dtype, mesh_mapper=repl_mapper), c_out_buf)
+
+        def _read_denoised(out_tt: ttnn.Tensor, wave_n_cur: int) -> torch.Tensor:
+            if dp_size > 1 and wave_n_cur > 1:
+                return ttnn.to_torch(out_tt, mesh_composer=concat0).float()[:wave_n_cur]
+            return _to_host_first_chip(out_tt, mesh)
 
         all_sample_coords: list[torch.Tensor] = []
         step_times: list[float] = []
+        global_step_idx = 0
 
         try:
             for wave_start in range(0, N_sample, dp_size):
@@ -801,54 +903,65 @@ class Mol1Pipeline:
                         eps_noise = torch.randn_like(x_l, dtype=torch.float32)
                     x_noisy = x_l + float(noise_scale_lambda) * delta_noise_level * eps_noise
 
-                    # Denoise on device: 4-chip DP when wave_n > 1 on 2x2 mesh
+                    # Denoise on device: 4-chip DP on 2x2 (with optional TTNN trace capture)
                     t_hat_1 = t_hat_scalar.reshape(1).to(torch.float32)
-                    if dp_size > 1 and wave_n > 1:
-                        if wave_n < dp_size:
-                            pad_n = dp_size - wave_n
-                            x_in_cpu = torch.cat([x_noisy, x_noisy[-1:].expand(pad_n, -1, -1)], dim=0)
+                    if use_trace:
+                        x_in_cpu = _prepare_wave_x_cpu(x_noisy, wave_n)
+                        _update_step_buffers(x_in_cpu, t_hat_1)
+                        if global_step_idx == 0:
+                            # Warmup / compile step (untraced) — populates all lazy caches before capture
+                            x_den_warm = self.diffusion_module.forward_step_device(
+                                x_noisy=x_noisy_buf,
+                                t_hat_noise_level=t_hat_buf,
+                                c_in=c_in_buf,
+                                c_skip=c_skip_buf,
+                                c_out=c_out_buf,
+                                **step_static_kwargs,
+                            )
+                            x_denoised = _read_denoised(x_den_warm, wave_n)
+                            ttnn.deallocate(x_den_warm)
+                        elif trace_id is None:
+                            # Capture trace once on step 1, then execute & replay across all remaining steps & waves
+                            ttnn.synchronize_device(mesh)
+                            trace_id = ttnn.begin_trace_capture(mesh, cq_id=0)
+                            x_denoised_traced = self.diffusion_module.forward_step_device(
+                                x_noisy=x_noisy_buf,
+                                t_hat_noise_level=t_hat_buf,
+                                c_in=c_in_buf,
+                                c_skip=c_skip_buf,
+                                c_out=c_out_buf,
+                                **step_static_kwargs,
+                            )
+                            ttnn.end_trace_capture(mesh, trace_id, cq_id=0)
+                            ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=False)
+                            x_denoised = _read_denoised(x_denoised_traced, wave_n)
                         else:
-                            x_in_cpu = x_noisy
-                        x_noisy_tt = _to_device_tile(x_in_cpu, mesh, dtype, mesh_mapper=shard0)
-                        x_denoised_tt = self.diffusion_module(
-                            x_noisy=x_noisy_tt,
-                            t_hat_noise_level=t_hat_1,
-                            relp_feature=relp_tt,
-                            s_inputs=s_inputs_f32,
-                            s_trunk=s_trunk_f32,
-                            z_trunk=z_trunk_f32,
-                            atom_to_token_idx=atom_to_token_idx,
-                            pair_z=caches["pair_z"],
-                            p_lm=caches["p_lm"],
-                            c_l=caches["c_l"],
-                            projected_pair_biases=caches["projected_pair_biases"],
-                            index_cache=diff_index_cache,
-                            pair_row_chunk_size=pair_row_chunk_size,
-                        )
-                        x_denoised = ttnn.to_torch(x_denoised_tt, mesh_composer=concat0).float()[:wave_n]
-                        ttnn.deallocate(x_noisy_tt)
-                        ttnn.deallocate(x_denoised_tt)
+                            ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=False)
+                            x_denoised = _read_denoised(x_denoised_traced, wave_n)
                     else:
-                        # Single-sample wave (on 1x1 or final remainder sample on 2x2)
-                        x_noisy_tt = _to_device_tile(x_noisy, mesh, dtype)
-                        x_denoised_tt = self.diffusion_module(
-                            x_noisy=x_noisy_tt,
-                            t_hat_noise_level=t_hat_1,
-                            relp_feature=relp_tt,
-                            s_inputs=s_inputs_f32,
-                            s_trunk=s_trunk_f32,
-                            z_trunk=z_trunk_f32,
-                            atom_to_token_idx=atom_to_token_idx,
-                            pair_z=caches["pair_z"],
-                            p_lm=caches["p_lm"],
-                            c_l=caches["c_l"],
-                            projected_pair_biases=caches["projected_pair_biases"],
-                            index_cache=diff_index_cache,
-                            pair_row_chunk_size=pair_row_chunk_size,
-                        )
-                        x_denoised = _to_host_first_chip(x_denoised_tt, mesh)
-                        ttnn.deallocate(x_noisy_tt)
-                        ttnn.deallocate(x_denoised_tt)
+                        if dp_size > 1 and wave_n > 1:
+                            x_in_cpu = _prepare_wave_x_cpu(x_noisy, wave_n)
+                            x_noisy_tt = _to_device_tile(x_in_cpu, mesh, dtype, mesh_mapper=shard0)
+                            x_denoised_tt = self.diffusion_module(
+                                x_noisy=x_noisy_tt,
+                                t_hat_noise_level=t_hat_1,
+                                **step_static_kwargs,
+                            )
+                            x_denoised = ttnn.to_torch(x_denoised_tt, mesh_composer=concat0).float()[:wave_n]
+                            ttnn.deallocate(x_noisy_tt)
+                            ttnn.deallocate(x_denoised_tt)
+                        else:
+                            x_noisy_tt = _to_device_tile(x_noisy, mesh, dtype)
+                            x_denoised_tt = self.diffusion_module(
+                                x_noisy=x_noisy_tt,
+                                t_hat_noise_level=t_hat_1,
+                                **step_static_kwargs,
+                            )
+                            x_denoised = _to_host_first_chip(x_denoised_tt, mesh)
+                            ttnn.deallocate(x_noisy_tt)
+                            ttnn.deallocate(x_denoised_tt)
+
+                    global_step_idx += 1
 
                     if step_hook is not None and wave_start == 0:
                         step_hook(step_i, x_noisy, t_hat_scalar.expand(wave_n), x_denoised)
@@ -862,24 +975,30 @@ class Mol1Pipeline:
                     if log_every > 0 and ((step_i + 1) % log_every == 0 or step_i == 0 or step_i + 1 == N_step):
                         elapsed_wave = time.perf_counter() - t_wave_start
                         ms_per_step = (elapsed_wave / (step_i + 1)) * 1000.0
+                        mode_tag = "traced" if trace_id is not None else "untraced"
                         print(
                             f"[Mol1Pipeline] Diffusion wave [{wave_start}:{wave_end}]/{N_sample} "
-                            f"step {step_i + 1}/{N_step}: avg {ms_per_step:.1f} ms/step (elapsed {elapsed_wave:.1f}s)",
+                            f"step {step_i + 1}/{N_step} ({mode_tag}): avg {ms_per_step:.1f} ms/step (elapsed {elapsed_wave:.1f}s)",
                             flush=True,
                         )
 
                 all_sample_coords.append(x_l)
         finally:
-            ttnn.deallocate(relp_tt)
-            _release_projected_pair_biases(caches.get("projected_pair_biases"))
-            for key in ("pair_z_4d", "pair_z", "p_lm", "c_l"):
-                t = caches.get(key)
-                if isinstance(t, ttnn.Tensor):
+            if trace_id is not None:
+                try:
+                    ttnn.synchronize_device(mesh)
+                    ttnn.release_trace(mesh, trace_id)
+                except Exception:
+                    pass
+            for buf in (x_denoised_traced, x_noisy_buf, t_hat_buf, c_in_buf, c_skip_buf, c_out_buf):
+                if isinstance(buf, ttnn.Tensor):
                     try:
-                        if t.is_allocated():
-                            ttnn.deallocate(t)
+                        if buf.is_allocated():
+                            ttnn.deallocate(buf)
                     except Exception:
                         pass
+            ttnn.deallocate(relp_tt)
+            release_diffusion_caches(caches)
             release_atom_index_cache(diff_index_cache)
 
         coords_all = torch.cat(all_sample_coords, dim=0)
@@ -888,6 +1007,7 @@ class Mol1Pipeline:
             "mean_wave_step_ms": (sum(step_times) / max(1, len(step_times))) * 1000.0,
             "diffusion_total_s": time.perf_counter() - t_start,
             "dp_size": dp_size,
+            "traced": trace_id is not None,
         }
         return coords_all, timing_info
 
@@ -917,10 +1037,16 @@ class Mol1Pipeline:
             atom_to_tokatom_idx,
             max_atoms_per_token=self.config.max_atoms_per_token,
             device=mesh,
+            atom_to_token_idx=atom_to_token_idx,
         )
         dp_size = self.num_devices
         shard0 = ttnn.ShardTensorToMesh(mesh, dim=0) if dp_size > 1 else None
         concat0 = ttnn.ConcatMeshToTensor(mesh, dim=0) if dp_size > 1 else None
+
+        # Precompute shared trunk inputs (s_trunk_norm, z_base) ONCE across all DP waves.
+        s_trunk_norm, z_base = self.confidence_head.prepare_trunk_inputs(
+            s_inputs_f32, s_trunk_f32, z_trunk_f32
+        )
 
         plddts, paes, pdes, resolveds = [], [], [], []
         try:
@@ -951,6 +1077,8 @@ class Mol1Pipeline:
                         slot_plan=slot_plan,
                         chunk_size=chunk_size,
                         pair_transition_chunk_size=pair_transition_chunk_size,
+                        s_trunk_norm=s_trunk_norm,
+                        z_base=z_base,
                     )
                     plddts.append(ttnn.to_torch(o_plddt, mesh_composer=concat0).float()[:wave_n])
                     paes.append(ttnn.to_torch(o_pae, mesh_composer=concat0).float()[:wave_n])
@@ -972,6 +1100,8 @@ class Mol1Pipeline:
                         slot_plan=slot_plan,
                         chunk_size=chunk_size,
                         pair_transition_chunk_size=pair_transition_chunk_size,
+                        s_trunk_norm=s_trunk_norm,
+                        z_base=z_base,
                     )
                     plddts.append(_to_host_first_chip(o_plddt, mesh))
                     paes.append(_to_host_first_chip(o_pae, mesh))
@@ -981,6 +1111,8 @@ class Mol1Pipeline:
                 for t in (rep_tt, o_plddt, o_pae, o_pde, o_res):
                     ttnn.deallocate(t)
         finally:
+            ttnn.deallocate(s_trunk_norm)
+            ttnn.deallocate(z_base)
             ttnn.deallocate(a2t_tt)
             _release_slot_plan(slot_plan)
 

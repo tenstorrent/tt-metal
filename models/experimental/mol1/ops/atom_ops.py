@@ -706,6 +706,7 @@ def aggregate_atom_to_token_ttnn(
     n_token: int,
     *,
     device=None,
+    zeros_rm: Optional[ttnn.Tensor] = None,
 ) -> ttnn.Tensor:
     """Aggregate per-atom embeddings to per-token embeddings via mean pooling (``scatter_mean``).
 
@@ -752,14 +753,24 @@ def aggregate_atom_to_token_ttnn(
         idx_rm = idx_rep
         owns_idx_rm = True
 
-    zeros_rm = ttnn.zeros(
-        (*lead_dims, n_token, feat_dim),
-        dtype=x_atom.dtype,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=device,
-    )
-    summed_rm = ttnn.scatter_add(zeros_rm, -2, idx_rm, x_rm)
-    zeros_rm.deallocate(True)
+    target_shape = (*lead_dims, n_token, feat_dim)
+    if (
+        zeros_rm is not None
+        and tuple(int(s) for s in zeros_rm.shape) == target_shape
+        and zeros_rm.dtype == x_atom.dtype
+        and zeros_rm.layout == ttnn.ROW_MAJOR_LAYOUT
+    ):
+        # Pure device copy — zero host-to-device writes (safe inside TTNN trace capture).
+        dst_rm = ttnn.clone(zeros_rm)
+    else:
+        dst_rm = ttnn.zeros(
+            target_shape,
+            dtype=x_atom.dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+        )
+    summed_rm = ttnn.scatter_add(dst_rm, -2, idx_rm, x_rm)
+    dst_rm.deallocate(True)
     if owns_x_rm:
         x_rm.deallocate(True)
     if owns_idx_rm:
@@ -874,6 +885,7 @@ def local_windowed_attention_ttnn(
     k_trunk_idx_ttnn: Optional[ttnn.Tensor] = None,
     local_mask_bias_ttnn: Optional[ttnn.Tensor] = None,
     bias_is_trunk_first: bool = False,
+    precomputed_total_bias: Optional[ttnn.Tensor] = None,
 ) -> ttnn.Tensor:
     """Local 32x128 windowed attention matching upstream ``_local_attention`` (``primitives.py:559-656``).
 
@@ -933,7 +945,7 @@ def local_windowed_attention_ttnn(
         owns_idx = True
 
     owns_local_mask = False
-    if local_mask_bias_ttnn is None:
+    if precomputed_total_bias is None and local_mask_bias_ttnn is None:
         local_mask_bias_ttnn = build_local_mask_bias(
             n_atom,
             n_queries=n_queries,
@@ -1004,24 +1016,32 @@ def local_windowed_attention_ttnn(
             v_sdpa.deallocate(True)
             v_sdpa = v_tmp
 
-        bias_work = trunked_attn_bias
-        owns_bias_work = False
-        if bias_work is not None and bias_work.dtype != dtype:
-            bias_work = ttnn.typecast(bias_work, dtype)
-            owns_bias_work = True
+        if precomputed_total_bias is not None:
+            if batch_prod > 1 and int(precomputed_total_bias.shape[0]) == n_trunks:
+                total_bias = ttnn.repeat(precomputed_total_bias, [batch_prod, 1, 1, 1])
+                owns_total_bias = True
+            else:
+                total_bias = precomputed_total_bias
+                owns_total_bias = False
+        else:
+            bias_work = trunked_attn_bias
+            owns_bias_work = False
+            if bias_work is not None and bias_work.dtype != dtype:
+                bias_work = ttnn.typecast(bias_work, dtype)
+                owns_bias_work = True
 
-        total_bias, owns_total_bias = _format_bias_for_local_attn(
-            bias_work,
-            local_mask_bias_ttnn,
-            batch_prod=batch_prod,
-            num_heads=num_heads,
-            n_trunks=n_trunks,
-            n_queries=n_queries,
-            n_keys=n_keys,
-            bias_is_trunk_first=bias_is_trunk_first,
-        )
-        if owns_bias_work:
-            bias_work.deallocate(True)
+            total_bias, owns_total_bias = _format_bias_for_local_attn(
+                bias_work,
+                local_mask_bias_ttnn,
+                batch_prod=batch_prod,
+                num_heads=num_heads,
+                n_trunks=n_trunks,
+                n_queries=n_queries,
+                n_keys=n_keys,
+                bias_is_trunk_first=bias_is_trunk_first,
+            )
+            if owns_bias_work:
+                bias_work.deallocate(True)
 
         # ---- Attention core: BF16 SDPA vs FP32 composite ----
         if dtype == ttnn.bfloat16:

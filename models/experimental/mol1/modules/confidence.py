@@ -214,10 +214,8 @@ class TTConfidenceHead(Module):
         n_tok = int(s1.shape[-2])
         lead = tuple(int(d) for d in s1.shape)[:-2]
 
-        s1_rm = ttnn.to_layout(s1, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(s1)
-        s1_3d = ttnn.to_layout(ttnn.reshape(s1_rm, (*lead, 1, n_tok, self.c_z)), ttnn.TILE_LAYOUT)
-        ttnn.deallocate(s1_rm)
+        # Adding a leading singleton dim before the last 2 tiled dims stays in TILE_LAYOUT directly.
+        s1_3d = ttnn.reshape(s1, (*lead, 1, n_tok, self.c_z))
 
         s2_rm = ttnn.to_layout(s2, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(s2)
@@ -225,7 +223,8 @@ class TTConfidenceHead(Module):
         ttnn.deallocate(s2_rm)
 
         z_init = ttnn.add(s1_3d, s2_3d)
-        ttnn.deallocate(s1_3d)
+        safe_deallocate(s1_3d, s1)
+        ttnn.deallocate(s1)
         ttnn.deallocate(s2_3d)
 
         if use_embedding:
@@ -252,9 +251,18 @@ class TTConfidenceHead(Module):
 
         Returns ``(plddt_pred [N_atom, 50], pae_pred [N, N, 64], pde_pred [N, N, 64], resolved_pred [N_atom, 2])``.
         """
-        # 1. Exact FP32 pairwise representative-atom Euclidean distance & 39-bin one-hot
+        # 1. Exact FP32 pairwise representative-atom Euclidean distance & 39-bin one-hot.
+        # Reuse dist_u [N, N, 1] between one-hot and linear_no_bias_d_wo_onehot, and accumulate
+        # z_d1 into z_base BEFORE computing z_d2 to minimize peak DRAM at N=1218.
         dist = fp32_cdist_ttnn(x_pred_rep_coords)  # [N, N] FP32 TILE
-        dist_oh = distance_bin_one_hot_ttnn(dist, self.lower_bins.data, self.upper_bins.data)  # [N, N, 39] FP32 TILE
+        dist_u = _unsqueeze_last_dim_tile(dist)
+        ttnn.deallocate(dist)
+        dist_oh = distance_bin_one_hot_ttnn(
+            dist_u,
+            self.lower_bins.data,
+            self.upper_bins.data,
+            dist_unsqueezed=dist_u,
+        )  # [N, N, 39] FP32 TILE
         if self.dtype != ttnn.float32:
             dist_oh_in = ttnn.typecast(dist_oh, self.dtype)
             ttnn.deallocate(dist_oh)
@@ -262,9 +270,9 @@ class TTConfidenceHead(Module):
 
         z_d1 = self.linear_no_bias_d(dist_oh)
         ttnn.deallocate(dist_oh)
+        z_step1 = ttnn.add(z_base, z_d1)
+        ttnn.deallocate(z_d1)
 
-        dist_u = _unsqueeze_last_dim_tile(dist)
-        ttnn.deallocate(dist)
         if self.dtype != ttnn.float32:
             dist_u_in = ttnn.typecast(dist_u, self.dtype)
             ttnn.deallocate(dist_u)
@@ -273,20 +281,24 @@ class TTConfidenceHead(Module):
         z_d2 = self.linear_no_bias_d_wo_onehot(dist_u)
         ttnn.deallocate(dist_u)
 
-        z_step1 = ttnn.add(z_base, z_d1)
-        ttnn.deallocate(z_d1)
         z_in = ttnn.add(z_step1, z_d2)
         ttnn.deallocate(z_step1)
         ttnn.deallocate(z_d2)
 
-        # 2. 4-block PairformerStack (FP32 for N <= 2560)
+        # 2. 4-block PairformerStack (FP32 for N <= 2560).
+        # Default pair_transition_chunk_size=128 for large N in FP32 so [N, N, 4*c_z] (11.2 GB at N=1218)
+        # never causes DRAM OOM.
+        eff_pt_chunk = pair_transition_chunk_size
+        if eff_pt_chunk is None and self.dtype == ttnn.float32 and int(z_in.shape[-2]) > 640:
+            eff_pt_chunk = 128
+
         s_single, z_pair = self.pairformer_stack(
             s_trunk_norm,
             z_in,
             pair_mask=pair_mask,
             n_valid=n_valid,
             chunk_size=chunk_size,
-            pairformer_transition_chunk_size=pair_transition_chunk_size,
+            pairformer_transition_chunk_size=eff_pt_chunk,
         )
         ttnn.deallocate(z_in)
 
@@ -314,24 +326,40 @@ class TTConfidenceHead(Module):
         pde_pred = self.linear_no_bias_pde(pde_in)
         ttnn.deallocate(pde_in)
 
-        # 5. Broadcast s_single [N_token, c_s] -> [N_atom, c_s] & zero-extra-FLOP slot-bucketed linear
-        n_atom = int(slot_plan["n_atom"])
-        a_atom = gather_rows_ttnn(
-            atom_to_token_idx_ttnn,
-            s_single,
-            output_layout=ttnn.TILE_LAYOUT,
-            valid_rows=n_atom,
-        )
-        ttnn.deallocate(s_single)
+        # 5. pLDDT & resolved heads: if slot_plan has fused token_perm_idx_ttnn, run row-wise
+        # LayerNorm at token granularity [N_tok, c_s] (~10x fewer rows!) and fuse token->atom
+        # broadcast directly into the slot-bucket gather (100% mathematically identical).
+        if slot_plan.get("token_perm_idx_ttnn") is not None:
+            plddt_in_tok = self.plddt_ln(s_single)
+            plddt_pred = indexed_slot_linear_ttnn(
+                plddt_in_tok, self._plddt_slot_weights(), slot_plan, use_token_perm=True
+            )
+            ttnn.deallocate(plddt_in_tok)
 
-        plddt_in = self.plddt_ln(a_atom)
-        plddt_pred = indexed_slot_linear_ttnn(plddt_in, self._plddt_slot_weights(), slot_plan)
-        ttnn.deallocate(plddt_in)
+            resolved_in_tok = self.resolved_ln(s_single)
+            ttnn.deallocate(s_single)
+            resolved_pred = indexed_slot_linear_ttnn(
+                resolved_in_tok, self._resolved_slot_weights(), slot_plan, use_token_perm=True
+            )
+            ttnn.deallocate(resolved_in_tok)
+        else:
+            n_atom = int(slot_plan["n_atom"])
+            a_atom = gather_rows_ttnn(
+                atom_to_token_idx_ttnn,
+                s_single,
+                output_layout=ttnn.TILE_LAYOUT,
+                valid_rows=n_atom,
+            )
+            ttnn.deallocate(s_single)
 
-        resolved_in = self.resolved_ln(a_atom)
-        ttnn.deallocate(a_atom)
-        resolved_pred = indexed_slot_linear_ttnn(resolved_in, self._resolved_slot_weights(), slot_plan)
-        ttnn.deallocate(resolved_in)
+            plddt_in = self.plddt_ln(a_atom)
+            plddt_pred = indexed_slot_linear_ttnn(plddt_in, self._plddt_slot_weights(), slot_plan)
+            ttnn.deallocate(plddt_in)
+
+            resolved_in = self.resolved_ln(a_atom)
+            ttnn.deallocate(a_atom)
+            resolved_pred = indexed_slot_linear_ttnn(resolved_in, self._resolved_slot_weights(), slot_plan)
+            ttnn.deallocate(resolved_in)
 
         return plddt_pred, pae_pred, pde_pred, resolved_pred
 
@@ -350,6 +378,8 @@ class TTConfidenceHead(Module):
         n_valid: Optional[int] = None,
         chunk_size: Optional[int] = None,
         pair_transition_chunk_size: Optional[int] = None,
+        s_trunk_norm: Optional[ttnn.Tensor] = None,
+        z_base: Optional[ttnn.Tensor] = None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         """Run ConfidenceHead for single sample ``[N, 3]`` or multi-sample ``[S, N, 3]``."""
         owns_plan = False
@@ -362,9 +392,11 @@ class TTConfidenceHead(Module):
             )
             owns_plan = True
 
-        s_trunk_norm, z_base = self.prepare_trunk_inputs(
-            s_inputs, s_trunk, z_trunk, use_embedding=use_embedding
-        )
+        owns_trunk_prep = s_trunk_norm is None or z_base is None
+        if owns_trunk_prep:
+            s_trunk_norm, z_base = self.prepare_trunk_inputs(
+                s_inputs, s_trunk, z_trunk, use_embedding=use_embedding
+            )
         try:
             coords_shape = tuple(int(d) for d in x_pred_rep_coords.shape)
             if len(coords_shape) == 2:
@@ -445,10 +477,10 @@ class TTConfidenceHead(Module):
 
             raise ValueError(f"Expected x_pred_rep_coords rank 2 or 3, got shape {coords_shape}")
         finally:
-            ttnn.deallocate(s_trunk_norm)
-            ttnn.deallocate(z_base)
+            if owns_trunk_prep:
+                ttnn.deallocate(s_trunk_norm)
+                ttnn.deallocate(z_base)
             if owns_plan:
-                if slot_plan.get("perm_idx_ttnn") is not None:
-                    ttnn.deallocate(slot_plan["perm_idx_ttnn"])
-                if slot_plan.get("inv_perm_idx_ttnn") is not None:
-                    ttnn.deallocate(slot_plan["inv_perm_idx_ttnn"])
+                for k in ("perm_idx_ttnn", "inv_perm_idx_ttnn", "token_perm_idx_ttnn"):
+                    if slot_plan.get(k) is not None:
+                        ttnn.deallocate(slot_plan[k])

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 import torch
@@ -207,38 +208,88 @@ class TriangleMultiplicationOp:
             compute_kernel_config=self.ln_compute_config,
         )
 
-        # 2. Fused [a, b] projection and fused [a_gate, b_gate] sigmoid projection.
-        ab_proj = minimal_matmul_linear(
-            z_norm,
-            self.w_ab_proj,
-            device=self.device,
-            compute_kernel_config=self.mm_compute_config,
-        )
-        ab_gate = minimal_matmul_linear(
-            z_norm,
-            self.w_ab_gate,
-            device=self.device,
-            compute_kernel_config=self.mm_compute_config,
-            fused_activation=ttnn.UnaryOpType.SIGMOID,
-        )
-        ab = ttnn.multiply(ab_proj, ab_gate)
-        ttnn.deallocate(ab_proj)
-        ttnn.deallocate(ab_gate)
-
-        # 3. Zero-mask ALL padded positions (explicit [n_valid:N_in] AND implicit tile padding
-        #    [N_in:ceil(N_in/32)*32]) BEFORE splitting & contracting over k.
-        #    Without this, LayerNorm bias and sigmoid(0)=0.5 leave non-zero values in padded
-        #    lanes that leak into sum_k a[i,k,c] * b[j,k,c] (outgoing) / a[k,i,c] * b[k,j,c] (incoming).
+        # 2-4. Fused [a, b] projection, sigmoid gate, padding mask, and channel split.
+        # For large N in FP32 (e.g. N=1218), materializing [N, N, 2*c_hidden] (5.58 GB each for
+        # ab_proj, ab_gate, ab) simultaneously exceeds single-chip 32 GB DRAM. Row-chunking keeps
+        # intermediate peak under ~1.2 GB with identical math.
         valid_mask = self._get_valid_pair_mask(effective_valid, n_in, pair_mask)
-        if valid_mask is not None:
-            ab_masked = ttnn.multiply(ab, valid_mask)
-            ttnn.deallocate(ab)
-            ab = ab_masked
+        fp32_trimul_chunk = int(os.environ.get("MOL1_FP32_TRIMUL_CHUNK", "256"))
+        use_row_chunk = (
+            self.dtype == ttnn.float32
+            and fp32_trimul_chunk > 0
+            and n_in > 640
+            and fp32_trimul_chunk < n_in
+        )
+        if use_row_chunk:
+            a_chunks: list[ttnn.Tensor] = []
+            b_chunks: list[ttnn.Tensor] = []
+            for start in range(0, n_in, fp32_trimul_chunk):
+                end = min(start + fp32_trimul_chunk, n_in)
+                z_c = ttnn.slice(z_norm, [start, 0, 0], [end, n_in, self.c_z], pad_value=0.0)
+                ab_proj_c = minimal_matmul_linear(
+                    z_c,
+                    self.w_ab_proj,
+                    device=self.device,
+                    compute_kernel_config=self.mm_compute_config,
+                )
+                ab_gate_c = minimal_matmul_linear(
+                    z_c,
+                    self.w_ab_gate,
+                    device=self.device,
+                    compute_kernel_config=self.mm_compute_config,
+                    fused_activation=ttnn.UnaryOpType.SIGMOID,
+                )
+                ttnn.deallocate(z_c)
+                ab_c = ttnn.multiply(ab_proj_c, ab_gate_c)
+                ttnn.deallocate(ab_proj_c)
+                ttnn.deallocate(ab_gate_c)
+                if valid_mask is not None:
+                    vm_c = ttnn.slice(valid_mask, [start, 0, 0], [end, n_in, 1], pad_value=0.0)
+                    ab_m = ttnn.multiply(ab_c, vm_c)
+                    ttnn.deallocate(ab_c)
+                    ttnn.deallocate(vm_c)
+                    ab_c = ab_m
+                a_c = ttnn.slice(ab_c, [0, 0, 0], [end - start, n_in, self.c_hidden], pad_value=0.0)
+                b_c = ttnn.slice(ab_c, [0, 0, self.c_hidden], [end - start, n_in, 2 * self.c_hidden], pad_value=0.0)
+                ttnn.deallocate(ab_c)
+                a_chunks.append(a_c)
+                b_chunks.append(b_c)
+            a = a_chunks[0] if len(a_chunks) == 1 else ttnn.concat(a_chunks, dim=0)
+            b = b_chunks[0] if len(b_chunks) == 1 else ttnn.concat(b_chunks, dim=0)
+            if len(a_chunks) > 1:
+                for c in a_chunks:
+                    ttnn.deallocate(c)
+                for c in b_chunks:
+                    ttnn.deallocate(c)
+        else:
+            ab_proj = minimal_matmul_linear(
+                z_norm,
+                self.w_ab_proj,
+                device=self.device,
+                compute_kernel_config=self.mm_compute_config,
+            )
+            ab_gate = minimal_matmul_linear(
+                z_norm,
+                self.w_ab_gate,
+                device=self.device,
+                compute_kernel_config=self.mm_compute_config,
+                fused_activation=ttnn.UnaryOpType.SIGMOID,
+            )
+            ab = ttnn.multiply(ab_proj, ab_gate)
+            ttnn.deallocate(ab_proj)
+            ttnn.deallocate(ab_gate)
 
-        # 4. Split fused [a, b] along channel dim (c_hidden is a multiple of 32).
-        a = ttnn.slice(ab, [0, 0, 0], [n_in, n_in, self.c_hidden], pad_value=0.0)
-        b = ttnn.slice(ab, [0, 0, self.c_hidden], [n_in, n_in, 2 * self.c_hidden], pad_value=0.0)
-        ttnn.deallocate(ab)
+            # 3. Zero-mask ALL padded positions (explicit [n_valid:N_in] AND implicit tile padding
+            #    [N_in:ceil(N_in/32)*32]) BEFORE splitting & contracting over k.
+            if valid_mask is not None:
+                ab_masked = ttnn.multiply(ab, valid_mask)
+                ttnn.deallocate(ab)
+                ab = ab_masked
+
+            # 4. Split fused [a, b] along channel dim (c_hidden is a multiple of 32).
+            a = ttnn.slice(ab, [0, 0, 0], [n_in, n_in, self.c_hidden], pad_value=0.0)
+            b = ttnn.slice(ab, [0, 0, self.c_hidden], [n_in, n_in, 2 * self.c_hidden], pad_value=0.0)
+            ttnn.deallocate(ab)
 
         # 5. Triangular contraction across k via batched [c_hidden, N_in, N_in] matmul.
         #    pad_value=0.0 guarantees newly exposed tile padding along both N_in dims stays 0.0.
@@ -254,11 +305,33 @@ class TriangleMultiplicationOp:
         ttnn.deallocate(b)
 
         if self.dtype == ttnn.float32:
-            p = fp32_matmul_accurate(a_perm, b_perm, device=self.device)
+            split_mode = os.environ.get("MOL1_FP32_SPLIT", "0").strip().lower()
+            if split_mode == "1" and n_in > 900 and self.c_hidden >= 128:
+                # Under 3-term split at N=1218, [c_hidden, N, N] fp32 matmul allocates 3x 2.79 GB
+                # intermediates simultaneously; channel-chunking into 128-ch slabs keeps peak well under 32 GB.
+                c_step = 128
+                p_chunks: list[ttnn.Tensor] = []
+                for c0 in range(0, self.c_hidden, c_step):
+                    c1 = min(c0 + c_step, self.c_hidden)
+                    ap_c = ttnn.slice(a_perm, [c0, 0, 0], [c1, n_in, n_in], pad_value=0.0)
+                    bp_c = ttnn.slice(b_perm, [c0, 0, 0], [c1, n_in, n_in], pad_value=0.0)
+                    p_chunks.append(fp32_matmul_accurate(ap_c, bp_c, device=self.device))
+                    ttnn.deallocate(ap_c)
+                    ttnn.deallocate(bp_c)
+                ttnn.deallocate(a_perm)
+                ttnn.deallocate(b_perm)
+                p = p_chunks[0] if len(p_chunks) == 1 else ttnn.concat(p_chunks, dim=0)
+                if len(p_chunks) > 1:
+                    for pc in p_chunks:
+                        ttnn.deallocate(pc)
+            else:
+                p = fp32_matmul_accurate(a_perm, b_perm, device=self.device)
+                ttnn.deallocate(a_perm)
+                ttnn.deallocate(b_perm)
         else:
             p = ttnn.matmul(a_perm, b_perm, compute_kernel_config=self.mm_compute_config)
-        ttnn.deallocate(a_perm)
-        ttnn.deallocate(b_perm)
+            ttnn.deallocate(a_perm)
+            ttnn.deallocate(b_perm)
 
         x = ttnn.permute(p, (1, 2, 0), pad_value=0.0)
         ttnn.deallocate(p)
@@ -698,14 +771,13 @@ class TriangleAttentionOp:
             scores_biased = ttnn.add(scores, attn_bias)
             ttnn.deallocate(scores)
 
-            probs = ttnn.softmax(
+            fast_sm = os.environ.get("MOL1_FP32_FAST_SOFTMAX", "0").strip() == "1"
+            probs = ttnn.softmax_in_place(
                 scores_biased,
-                dim=-1,
-                compute_kernel_config=self.softmax_compute_config,
                 numeric_stable=True,
-                fast_and_approximate_mode=False,
+                compute_kernel_config=self.softmax_compute_config,
+                fast_and_approximate_mode=fast_sm,
             )
-            ttnn.deallocate(scores_biased)
 
             o_heads = fp32_matmul_accurate(probs, v, device=self.device)
             ttnn.deallocate(probs)
@@ -851,12 +923,23 @@ class TriangleAttentionOp:
             mask_bias_2d = ttnn.multiply(ttnn.subtract(pm, 1.0), self.inf)
             mask_bias_4d = ttnn.reshape(mask_bias_2d, (n_in, 1, 1, n_padded))
 
-        # Select chunking: FP32 defaults to row-chunked (to bound O(B_chunk * H * N^2) DRAM);
+        # Select chunking: FP32 defaults to DRAM-bounded row-chunking (larger chunks at small/mid N
+        # cut dispatch & kernel overhead while staying safely within 32 GB DRAM at N=1218);
         # BF16 runs full batch B=N_in into FlashAttention-2 SDPA unless chunk_size or general pair_mask is given.
         effective_chunk = chunk_size
         if effective_chunk is None:
             if self.dtype == ttnn.float32:
-                effective_chunk = self.default_fp32_chunk_size
+                env_chunk = os.environ.get("MOL1_FP32_TRIATT_CHUNK", "").strip()
+                if env_chunk:
+                    effective_chunk = int(env_chunk)
+                else:
+                    # Bound scores + probs DRAM (2 * B_chunk * H * N_pad^2 * 4B) to ~6.5 GB
+                    bytes_per_row = 2 * self.no_heads * n_padded * n_padded * 4
+                    auto_chunk = max(
+                        self.default_fp32_chunk_size,
+                        (int(6_500_000_000 // max(1, bytes_per_row)) // TILE_SIZE) * TILE_SIZE,
+                    )
+                    effective_chunk = min(256, max(TILE_SIZE, auto_chunk))
             elif mask_bias_4d is not None:
                 effective_chunk = 32
 

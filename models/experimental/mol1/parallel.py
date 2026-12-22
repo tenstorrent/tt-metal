@@ -86,6 +86,7 @@ def open_mol1_mesh_device(
     *,
     enable_fabric: Optional[bool] = None,
     fabric_config: Optional[ttnn.FabricConfig] = None,
+    trace_region_size: Optional[int] = None,
 ) -> ttnn.MeshDevice:
     """Open a Mol-1 MeshDevice (``1x4`` / ``2x2`` on 4+ devices, ``1x1`` fallback) with fabric configured.
 
@@ -95,6 +96,9 @@ def open_mol1_mesh_device(
     carves the requested 4-chip submesh via ``create_submesh`` (required by TT-Fabric).
     """
     num_dev = int(ttnn.get_num_devices())
+    if trace_region_size is None:
+        trace_region_size = int(os.environ.get("MOL1_TRACE_REGION_SIZE", str(128 * 1024 * 1024)))
+    open_kwargs = {"trace_region_size": int(trace_region_size)} if int(trace_region_size) > 0 else {}
     if mesh_shape is None:
         env_shape = _parse_mesh_shape_env()
         if env_shape is not None and env_shape[0] * env_shape[1] <= num_dev:
@@ -122,12 +126,12 @@ def open_mol1_mesh_device(
             else:
                 parent_shape = (1, num_dev)
             ttnn.set_fabric_config(fcfg)
-            parent = ttnn.open_mesh_device(ttnn.MeshShape(*parent_shape))
+            parent = ttnn.open_mesh_device(ttnn.MeshShape(*parent_shape), **open_kwargs)
             submesh = parent.create_submesh(ttnn.MeshShape(*mesh_shape))
             _PARENT_MESH_BY_SUBMESH[id(submesh)] = parent
             return submesh
         ttnn.set_fabric_config(fcfg)
-    return ttnn.open_mesh_device(ttnn.MeshShape(*mesh_shape))
+    return ttnn.open_mesh_device(ttnn.MeshShape(*mesh_shape), **open_kwargs)
 
 
 def close_mol1_mesh_device(mesh_device: ttnn.MeshDevice) -> None:

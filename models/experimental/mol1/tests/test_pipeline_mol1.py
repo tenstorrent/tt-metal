@@ -72,11 +72,12 @@ def _load_fixture_bundle(fixtures_dir: Path, name: str) -> dict[str, Any]:
 
 def _open_quietbox_or_single() -> tuple[ttnn.MeshDevice, Mol1ParallelConfig]:
     num_dev = int(ttnn.get_num_devices())
+    trace_region_size = int(os.environ.get("MOL1_TRACE_REGION_SIZE", str(128 * 1024 * 1024)))
     if num_dev >= 4:
-        mesh = open_mol1_mesh_device()
+        mesh = open_mol1_mesh_device(trace_region_size=trace_region_size)
         mshape = (int(mesh.shape[0]), int(mesh.shape[1]))
         return mesh, Mol1ParallelConfig(mesh_shape=mshape, pair_row_parallel=4, sample_dp=4)
-    mesh = open_mol1_mesh_device((1, 1), enable_fabric=False)
+    mesh = open_mol1_mesh_device((1, 1), enable_fabric=False, trace_region_size=trace_region_size)
     return mesh, Mol1ParallelConfig.single_device()
 
 
@@ -170,7 +171,8 @@ def test_pipeline_7r6r_end_to_end_quietbox():
                 ref_out["z_trunk"].float().contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh
             )
             from models.experimental.mol1.modules import prepare_atom_index_cache, release_atom_index_cache
-            from models.experimental.mol1.pipeline import _release_projected_pair_biases, _to_device_tile, _to_host_first_chip
+            from models.experimental.mol1.modules.diffusion import release_diffusion_caches
+            from models.experimental.mol1.pipeline import _to_device_tile, _to_host_first_chip
 
             n_tok = int(feat_prep["residue_index"].shape[-1])
             idx_cache = prepare_atom_index_cache(
@@ -203,6 +205,8 @@ def test_pipeline_7r6r_end_to_end_quietbox():
                     atom_to_token_idx=feat_prep["atom_to_token_idx"],
                     d_lm=dlm_tt,
                     v_lm=vlm_tt,
+                    s_inputs=ref_si_tt,
+                    s_trunk=ref_s_tt,
                     index_cache=idx_cache,
                 )
                 x0_noisy = ref_out["diff_step0_x_noisy"][0:1].float()
@@ -217,19 +221,22 @@ def test_pipeline_7r6r_end_to_end_quietbox():
                     z_trunk=ref_z_tt,
                     atom_to_token_idx=feat_prep["atom_to_token_idx"],
                     pair_z=caches["pair_z"],
+                    single_proj=caches.get("single_proj"),
                     p_lm=caches["p_lm"],
                     c_l=caches["c_l"],
+                    c_l_combined=caches.get("c_l_combined"),
+                    p_lm_out=caches.get("p_lm_out"),
                     projected_pair_biases=caches["projected_pair_biases"],
+                    atom_encoder_pair_biases=caches.get("atom_encoder_pair_biases"),
+                    atom_decoder_pair_biases=caches.get("atom_decoder_pair_biases"),
+                    atom_encoder_cond_cache=caches.get("atom_encoder_cond_cache"),
+                    atom_decoder_cond_cache=caches.get("atom_decoder_cond_cache"),
                     index_cache=idx_cache,
                 )
                 x0_den_cpu = _to_host_first_chip(x0_den_tt, mesh)
                 ttnn.deallocate(x0_noisy_tt)
                 ttnn.deallocate(x0_den_tt)
-                _release_projected_pair_biases(caches.get("projected_pair_biases"))
-                for key in ("pair_z_4d", "pair_z", "p_lm", "c_l"):
-                    t = caches.get(key)
-                    if isinstance(t, ttnn.Tensor) and t.is_allocated():
-                        ttnn.deallocate(t)
+                release_diffusion_caches(caches)
             finally:
                 for t in (ref_si_tt, ref_s_tt, ref_z_tt, relp_tt, rp_tt, rc_tt, rm_tt, re_tt, ra_tt, dlm_tt, vlm_tt):
                     ttnn.deallocate(t)

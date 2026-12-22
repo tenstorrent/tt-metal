@@ -26,7 +26,11 @@ from models.experimental.mol1.modules.common import (
     MolLinear,
     ensure_mesh_device,
 )
-from models.experimental.mol1.modules.diffusion_transformer import TTDiffusionTransformer
+from models.experimental.mol1.modules.diffusion_transformer import (
+    TTAtomCondCache,
+    TTDiffusionTransformer,
+    TTProjectedPairBiases,
+)
 from models.experimental.mol1.ops.atom_ops import (
     aggregate_atom_to_token_ttnn,
     build_k_trunk_indices,
@@ -280,6 +284,12 @@ def prepare_atom_index_cache(
         dtype=ttnn.float32,
         batch_dims=batch_dims,
     )
+    scatter_zeros_rm = ttnn.zeros(
+        (*batch_dims, n_token, c_token),
+        dtype=ttnn.float32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+    )
 
     cache: dict[str, Any] = {
         "n_atom": n_atom,
@@ -291,6 +301,7 @@ def prepare_atom_index_cache(
         "mask_trunked_ttnn": mask_trunked_ttnn,
         "scatter_idx_ttnn": scatter_idx_ttnn,
         "inv_atom_count_ttnn": inv_atom_count_ttnn,
+        "scatter_zeros_rm": scatter_zeros_rm,
     }
 
     if include_pair_gather:
@@ -483,18 +494,39 @@ class TTAtomTransformer(Module):
         self._local_cache[key] = entry
         return entry
 
+    def prepare_local_pair_biases(
+        self,
+        p: ttnn.Tensor,
+        *,
+        n_atom: int,
+        local_cache: Optional[dict[str, Any]] = None,
+    ) -> TTProjectedPairBiases:
+        """Precompute constant per-block local ``total_bias`` ``[n_trunks, H, n_queries, n_keys]``."""
+        if local_cache is None or local_cache.get("local_mask_bias_ttnn") is None:
+            local_cache = self.get_local_cache(n_atom)
+        l_mask = local_cache["local_mask_bias_ttnn"]
+        return self.diffusion_transformer.prepare_local_pair_biases(p, l_mask)
+
+    def prepare_cond_cache(self, c: ttnn.Tensor) -> TTAtomCondCache:
+        """Precompute constant per-block AdaLN & output gates for constant atom conditioning ``c``."""
+        return self.diffusion_transformer.prepare_atom_cond_cache(c)
+
     def forward(
         self,
         q: ttnn.Tensor,
         c: ttnn.Tensor,
-        p: ttnn.Tensor,
+        p: Optional[ttnn.Tensor] = None,
         *,
         local_cache: Optional[dict[str, Any]] = None,
+        projected_pair_biases: Optional[TTProjectedPairBiases] = None,
+        atom_cond_cache: Optional[TTAtomCondCache] = None,
     ) -> ttnn.Tensor:
-        p_shape = tuple(int(d) for d in p.shape)
-        assert len(p_shape) >= 4, f"Expected p shape [..., n_trunks, n_queries, n_keys, c_atompair], got {p_shape}"
-        assert p_shape[-3] == self.n_queries, f"Expected n_queries={self.n_queries}, got {p_shape[-3]}"
-        assert p_shape[-2] == self.n_keys, f"Expected n_keys={self.n_keys}, got {p_shape[-2]}"
+        if projected_pair_biases is None:
+            assert p is not None, "Either p or projected_pair_biases must be provided to TTAtomTransformer."
+            p_shape = tuple(int(d) for d in p.shape)
+            assert len(p_shape) >= 4, f"Expected p shape [..., n_trunks, n_queries, n_keys, c_atompair], got {p_shape}"
+            assert p_shape[-3] == self.n_queries, f"Expected n_queries={self.n_queries}, got {p_shape[-3]}"
+            assert p_shape[-2] == self.n_keys, f"Expected n_keys={self.n_keys}, got {p_shape[-2]}"
 
         n_atom = int(q.shape[-2])
         if local_cache is None or (
@@ -505,9 +537,11 @@ class TTAtomTransformer(Module):
         return self.diffusion_transformer(
             a=q,
             s=c,
-            z=p,
+            z=None if projected_pair_biases is not None else p,
             n_queries=self.n_queries,
             n_keys=self.n_keys,
+            projected_pair_biases=projected_pair_biases,
+            atom_cond_cache=atom_cond_cache,
             local_cache=local_cache,
         )
 
@@ -912,6 +946,148 @@ class TTAtomAttentionEncoder(Module):
 
         return p_lm, c_l
 
+    def prepare_step_cache(
+        self,
+        *,
+        c_l: ttnn.Tensor,
+        p_lm: ttnn.Tensor,
+        s: ttnn.Tensor,
+        atom_to_token_idx: Union[torch.Tensor, ttnn.Tensor],
+        index_cache: Optional[dict[str, Any]] = None,
+        atom_to_token_idx_ttnn: Optional[ttnn.Tensor] = None,
+        local_cache: Optional[dict[str, Any]] = None,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """Precompute request-constant ``(c_l_combined, p_lm_out)`` across all 200 diffusion steps.
+
+        Requires ``has_coords=True``. Executes the trunk-single broadcast, trunked pair sum
+        ``p_lm + cl_proj + cm_proj``, and ``small_mlp`` residual once per request.
+        """
+        assert self.has_coords, "prepare_step_cache is only for has_coords=True (DiffusionModule)"
+        assert self.layernorm_s is not None and self.linear_no_bias_s is not None
+
+        if index_cache is not None:
+            if atom_to_token_idx_ttnn is None:
+                atom_to_token_idx_ttnn = index_cache.get("atom_to_token_idx_ttnn")
+            if local_cache is None:
+                local_cache = index_cache
+
+        n_atom = int(c_l.shape[-2])
+        if local_cache is None or (
+            local_cache.get("k_trunk_idx_ttnn") is None or local_cache.get("local_mask_bias_ttnn") is None
+        ):
+            local_cache = self.atom_transformer.get_local_cache(n_atom)
+        k_trunk_idx_ttnn = local_cache["k_trunk_idx_ttnn"]
+
+        owns_a2t = False
+        a2t_tt = atom_to_token_idx_ttnn
+        if a2t_tt is None:
+            if isinstance(atom_to_token_idx, ttnn.Tensor):
+                a2t_tt = atom_to_token_idx
+            else:
+                a2t_tt = ttnn.from_torch(
+                    atom_to_token_idx.detach().cpu().reshape(-1).to(torch.int32),
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.mesh_device,
+                )
+                owns_a2t = True
+
+        try:
+            s_norm = self.layernorm_s(s)
+            s_proj = self.linear_no_bias_s(s_norm)
+            ttnn.deallocate(s_norm)
+            s_atom = _broadcast_token_to_atom_ttnn(s_proj, a2t_tt)
+            ttnn.deallocate(s_proj)
+
+            c_shape = tuple(int(d) for d in c_l.shape)
+            c_unsq = ttnn.reshape(c_l, (*c_shape[:-2], 1, c_shape[-2], c_shape[-1]))
+            c_l_combined = ttnn.add(c_unsq, s_atom)
+            ttnn.deallocate(s_atom)
+            safe_deallocate(c_unsq, c_l, c_l_combined)
+
+            c_l_q, c_l_k, _ = rearrange_qk_to_dense_trunk_ttnn(
+                c_l_combined,
+                c_l_combined,
+                n_atom=n_atom,
+                n_queries=self.n_queries,
+                n_keys=self.n_keys,
+                k_trunk_idx_ttnn=k_trunk_idx_ttnn,
+                device=self.mesh_device,
+            )
+
+            c_lead = tuple(int(d) for d in c_l_combined.shape)[:-2]
+            n_trunks = int(c_l_q.shape[-3])
+
+            cl_relu_raw = ttnn.relu(c_l_q)
+            safe_deallocate(c_l_q, c_l_combined)
+            if cl_relu_raw.dtype != ttnn.float32:
+                cl_relu = ttnn.typecast(cl_relu_raw, ttnn.float32)
+                ttnn.deallocate(cl_relu_raw)
+            else:
+                cl_relu = cl_relu_raw
+            cl_proj = self.linear_no_bias_cl(cl_relu)
+            ttnn.deallocate(cl_relu)
+            cl_bcast, _ = _ensure_tile_with_shape_and_dtype(
+                cl_proj,
+                (*c_lead, n_trunks, self.n_queries, 1, self.c_atompair),
+                ttnn.float32,
+            )
+            safe_deallocate(cl_proj, cl_bcast)
+
+            cm_relu_raw = ttnn.relu(c_l_k)
+            safe_deallocate(c_l_k, c_l_combined)
+            if cm_relu_raw.dtype != ttnn.float32:
+                cm_relu = ttnn.typecast(cm_relu_raw, ttnn.float32)
+                ttnn.deallocate(cm_relu_raw)
+            else:
+                cm_relu = cm_relu_raw
+            cm_proj = self.linear_no_bias_cm(cm_relu)
+            ttnn.deallocate(cm_relu)
+            cm_bcast = ttnn.reshape(cm_proj, (*c_lead, n_trunks, 1, self.n_keys, self.c_atompair))
+
+            p_work = p_lm
+            owns_p_work = False
+            if p_work.dtype != ttnn.float32:
+                p_work = ttnn.typecast(p_work, ttnn.float32)
+                owns_p_work = True
+            p_lead = tuple(int(d) for d in p_work.shape)[:-4]
+            if p_lead != c_lead and len(p_lead) == len(c_lead):
+                rep = [
+                    c_lead[i] if (p_lead[i] == 1 and c_lead[i] > 1) else 1
+                    for i in range(len(p_lead))
+                ] + [1, 1, 1, 1]
+                if any(r > 1 for r in rep):
+                    p_rep = ttnn.repeat(p_work, rep)
+                    if owns_p_work:
+                        ttnn.deallocate(p_work)
+                    p_work = p_rep
+                    owns_p_work = True
+
+            p_plus_cl = ttnn.add(p_work, cl_bcast)
+            ttnn.deallocate(cl_bcast)
+            if owns_p_work:
+                ttnn.deallocate(p_work)
+
+            p_plus_cm = ttnn.add(p_plus_cl, cm_bcast)
+            ttnn.deallocate(p_plus_cl)
+            safe_deallocate(cm_bcast, cm_proj)
+            ttnn.deallocate(cm_proj)
+
+            mlp_delta = self.small_mlp(p_plus_cm)
+            p_lm_f32 = ttnn.add(p_plus_cm, mlp_delta)
+            ttnn.deallocate(p_plus_cm)
+            ttnn.deallocate(mlp_delta)
+            if self.dtype != ttnn.float32:
+                p_lm_out = ttnn.typecast(p_lm_f32, self.dtype)
+                ttnn.deallocate(p_lm_f32)
+            else:
+                p_lm_out = p_lm_f32
+
+            return c_l_combined, p_lm_out
+        finally:
+            if owns_a2t and a2t_tt is not None:
+                ttnn.deallocate(a2t_tt)
+
     def forward(
         self,
         atom_to_token_idx: Union[torch.Tensor, ttnn.Tensor],
@@ -937,14 +1113,23 @@ class TTAtomAttentionEncoder(Module):
         inv_atom_count_ttnn: Optional[ttnn.Tensor] = None,
         mask_trunked_ttnn: Optional[ttnn.Tensor] = None,
         local_cache: Optional[dict[str, Any]] = None,
+        c_l_combined: Optional[ttnn.Tensor] = None,
+        p_lm_out: Optional[ttnn.Tensor] = None,
+        projected_pair_biases: Optional[TTProjectedPairBiases] = None,
+        atom_cond_cache: Optional[TTAtomCondCache] = None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         """Run ``TTAtomAttentionEncoder`` returning ``(a, q_l, c_l, p_lm)``."""
+        has_step_cache = (
+            c_l_combined is not None
+            and (p_lm_out is not None or projected_pair_biases is not None)
+        )
         if self.has_coords:
             assert r_l is not None, "r_l is required when has_coords=True"
-            assert s is not None, "s is required when has_coords=True"
-            assert z is not None or (p_lm is not None and c_l is not None), (
-                "z (or precomputed p_lm/c_l) is required when has_coords=True"
-            )
+            if not has_step_cache:
+                assert s is not None, "s is required when has_coords=True"
+                assert z is not None or (p_lm is not None and c_l is not None), (
+                    "z (or precomputed p_lm/c_l) is required when has_coords=True"
+                )
 
         if index_cache is not None:
             if atom_to_token_idx_ttnn is None:
@@ -964,7 +1149,7 @@ class TTAtomAttentionEncoder(Module):
 
         owns_p_lm = False
         owns_c_l = False
-        if p_lm is None or c_l is None:
+        if not has_step_cache and (p_lm is None or c_l is None):
             assert (
                 ref_pos is not None
                 and ref_charge is not None
@@ -992,7 +1177,7 @@ class TTAtomAttentionEncoder(Module):
             owns_p_lm = True
             owns_c_l = True
 
-        n_atom = int(c_l.shape[-2])
+        n_atom = int(c_l_combined.shape[-2]) if has_step_cache else int(c_l.shape[-2])
         if n_token is None:
             if s is not None:
                 n_token = int(s.shape[-2])
@@ -1008,10 +1193,10 @@ class TTAtomAttentionEncoder(Module):
             local_cache = self.atom_transformer.get_local_cache(n_atom)
         k_trunk_idx_ttnn = local_cache["k_trunk_idx_ttnn"]
 
-        # Resolve 1D atom_to_token_idx on device if needed (for r_l != None)
+        # Resolve 1D atom_to_token_idx on device if needed (only when not using precomputed step cache)
         owns_a2t = False
         a2t_tt = atom_to_token_idx_ttnn
-        if r_l is not None and a2t_tt is None:
+        if not has_step_cache and r_l is not None and a2t_tt is None:
             if isinstance(atom_to_token_idx, ttnn.Tensor):
                 a2t_tt = atom_to_token_idx
             else:
@@ -1024,129 +1209,144 @@ class TTAtomAttentionEncoder(Module):
                 owns_a2t = True
 
         try:
-            # 1. Add trunk single embedding s and noisy positions r_l if provided
-            owns_q_in = False
-            if r_l is not None:
-                assert s is not None
-                assert (
-                    self.layernorm_s is not None
-                    and self.linear_no_bias_s is not None
-                    and self.linear_no_bias_r is not None
-                )
-                s_norm = self.layernorm_s(s)
-                s_proj = self.linear_no_bias_s(s_norm)
-                ttnn.deallocate(s_norm)
-                s_atom = _broadcast_token_to_atom_ttnn(s_proj, a2t_tt)
-                ttnn.deallocate(s_proj)
-
-                # c_l: [*batch, N_atom, c_atom] -> [*batch, 1, N_atom, c_atom]
-                c_shape = tuple(int(d) for d in c_l.shape)
-                c_unsq = ttnn.reshape(c_l, (*c_shape[:-2], 1, c_shape[-2], c_shape[-1]))
-                c_l_new = ttnn.add(c_unsq, s_atom)
-                ttnn.deallocate(s_atom)
-                safe_deallocate(c_unsq, c_l, c_l_new)
-                if owns_c_l:
-                    ttnn.deallocate(c_l)
-                c_l = c_l_new
-                owns_c_l = True
-
+            if has_step_cache:
+                assert self.linear_no_bias_r is not None
+                c_l = c_l_combined
                 r_proj = self.linear_no_bias_r(r_l)
                 q_in = ttnn.add(c_l, r_proj)
                 ttnn.deallocate(r_proj)
                 owns_q_in = True
             else:
-                q_in = c_l
+                # 1. Add trunk single embedding s and noisy positions r_l if provided
                 owns_q_in = False
+                if r_l is not None:
+                    assert s is not None
+                    assert (
+                        self.layernorm_s is not None
+                        and self.linear_no_bias_s is not None
+                        and self.linear_no_bias_r is not None
+                    )
+                    s_norm = self.layernorm_s(s)
+                    s_proj = self.linear_no_bias_s(s_norm)
+                    ttnn.deallocate(s_norm)
+                    s_atom = _broadcast_token_to_atom_ttnn(s_proj, a2t_tt)
+                    ttnn.deallocate(s_proj)
 
-            # 2. Add combined single conditioning to pair representation
-            c_l_q, c_l_k, _ = rearrange_qk_to_dense_trunk_ttnn(
-                c_l,
-                c_l,
-                n_atom=n_atom,
-                n_queries=self.n_queries,
-                n_keys=self.n_keys,
-                k_trunk_idx_ttnn=k_trunk_idx_ttnn,
-                device=self.mesh_device,
-            )
+                    # c_l: [*batch, N_atom, c_atom] -> [*batch, 1, N_atom, c_atom]
+                    c_shape = tuple(int(d) for d in c_l.shape)
+                    c_unsq = ttnn.reshape(c_l, (*c_shape[:-2], 1, c_shape[-2], c_shape[-1]))
+                    c_l_new = ttnn.add(c_unsq, s_atom)
+                    ttnn.deallocate(s_atom)
+                    safe_deallocate(c_unsq, c_l, c_l_new)
+                    if owns_c_l:
+                        ttnn.deallocate(c_l)
+                    c_l = c_l_new
+                    owns_c_l = True
 
-            # cl_term: linear_no_bias_cl(relu(c_l_q)) reshaped to [*c_lead, n_trunks, n_queries, 1, c_atompair]
-            # Run pair conditioning + small_mlp in FP32 to avoid compounding BF16 rounding before AtomTransformer.
-            c_lead = tuple(int(d) for d in c_l.shape)[:-2]
-            n_trunks = int(c_l_q.shape[-3])
+                    r_proj = self.linear_no_bias_r(r_l)
+                    q_in = ttnn.add(c_l, r_proj)
+                    ttnn.deallocate(r_proj)
+                    owns_q_in = True
+                else:
+                    q_in = c_l
+                    owns_q_in = False
 
-            cl_relu_raw = ttnn.relu(c_l_q)
-            safe_deallocate(c_l_q, c_l, q_in)
-            if cl_relu_raw.dtype != ttnn.float32:
-                cl_relu = ttnn.typecast(cl_relu_raw, ttnn.float32)
-                ttnn.deallocate(cl_relu_raw)
-            else:
-                cl_relu = cl_relu_raw
-            cl_proj = self.linear_no_bias_cl(cl_relu)
-            ttnn.deallocate(cl_relu)
-            cl_bcast, _ = _ensure_tile_with_shape_and_dtype(
-                cl_proj,
-                (*c_lead, n_trunks, self.n_queries, 1, self.c_atompair),
-                ttnn.float32,
-            )
-            safe_deallocate(cl_proj, cl_bcast)
+                # 2. Add combined single conditioning to pair representation
+                c_l_q, c_l_k, _ = rearrange_qk_to_dense_trunk_ttnn(
+                    c_l,
+                    c_l,
+                    n_atom=n_atom,
+                    n_queries=self.n_queries,
+                    n_keys=self.n_keys,
+                    k_trunk_idx_ttnn=k_trunk_idx_ttnn,
+                    device=self.mesh_device,
+                )
 
-            # cm_term: linear_no_bias_cm(relu(c_l_k)) reshaped to [*c_lead, n_trunks, 1, n_keys, c_atompair]
-            cm_relu_raw = ttnn.relu(c_l_k)
-            safe_deallocate(c_l_k, c_l, q_in)
-            if cm_relu_raw.dtype != ttnn.float32:
-                cm_relu = ttnn.typecast(cm_relu_raw, ttnn.float32)
-                ttnn.deallocate(cm_relu_raw)
-            else:
-                cm_relu = cm_relu_raw
-            cm_proj = self.linear_no_bias_cm(cm_relu)
-            ttnn.deallocate(cm_relu)
-            cm_bcast = ttnn.reshape(cm_proj, (*c_lead, n_trunks, 1, self.n_keys, self.c_atompair))
+                # cl_term: linear_no_bias_cl(relu(c_l_q)) reshaped to [*c_lead, n_trunks, n_queries, 1, c_atompair]
+                # Run pair conditioning + small_mlp in FP32 to avoid compounding BF16 rounding before AtomTransformer.
+                c_lead = tuple(int(d) for d in c_l.shape)[:-2]
+                n_trunks = int(c_l_q.shape[-3])
 
-            # Ensure p_lm leading batch dims match c_lead if c_lead has broadcast dim > 1 while p_lm has 1
-            p_work = p_lm
-            owns_p_work = owns_p_lm
-            if p_work.dtype != ttnn.float32:
-                p_f32 = ttnn.typecast(p_work, ttnn.float32)
-                if owns_p_work:
-                    ttnn.deallocate(p_work)
-                p_work = p_f32
-                owns_p_work = True
-            p_lead = tuple(int(d) for d in p_work.shape)[:-4]
-            if p_lead != c_lead and len(p_lead) == len(c_lead):
-                rep = [
-                    c_lead[i] if (p_lead[i] == 1 and c_lead[i] > 1) else 1
-                    for i in range(len(p_lead))
-                ] + [1, 1, 1, 1]
-                if any(r > 1 for r in rep):
-                    p_rep = ttnn.repeat(p_work, rep)
+                cl_relu_raw = ttnn.relu(c_l_q)
+                safe_deallocate(c_l_q, c_l, q_in)
+                if cl_relu_raw.dtype != ttnn.float32:
+                    cl_relu = ttnn.typecast(cl_relu_raw, ttnn.float32)
+                    ttnn.deallocate(cl_relu_raw)
+                else:
+                    cl_relu = cl_relu_raw
+                cl_proj = self.linear_no_bias_cl(cl_relu)
+                ttnn.deallocate(cl_relu)
+                cl_bcast, _ = _ensure_tile_with_shape_and_dtype(
+                    cl_proj,
+                    (*c_lead, n_trunks, self.n_queries, 1, self.c_atompair),
+                    ttnn.float32,
+                )
+                safe_deallocate(cl_proj, cl_bcast)
+
+                # cm_term: linear_no_bias_cm(relu(c_l_k)) reshaped to [*c_lead, n_trunks, 1, n_keys, c_atompair]
+                cm_relu_raw = ttnn.relu(c_l_k)
+                safe_deallocate(c_l_k, c_l, q_in)
+                if cm_relu_raw.dtype != ttnn.float32:
+                    cm_relu = ttnn.typecast(cm_relu_raw, ttnn.float32)
+                    ttnn.deallocate(cm_relu_raw)
+                else:
+                    cm_relu = cm_relu_raw
+                cm_proj = self.linear_no_bias_cm(cm_relu)
+                ttnn.deallocate(cm_relu)
+                cm_bcast = ttnn.reshape(cm_proj, (*c_lead, n_trunks, 1, self.n_keys, self.c_atompair))
+
+                # Ensure p_lm leading batch dims match c_lead if c_lead has broadcast dim > 1 while p_lm has 1
+                p_work = p_lm
+                owns_p_work = owns_p_lm
+                if p_work.dtype != ttnn.float32:
+                    p_f32 = ttnn.typecast(p_work, ttnn.float32)
                     if owns_p_work:
                         ttnn.deallocate(p_work)
-                    p_work = p_rep
+                    p_work = p_f32
                     owns_p_work = True
+                p_lead = tuple(int(d) for d in p_work.shape)[:-4]
+                if p_lead != c_lead and len(p_lead) == len(c_lead):
+                    rep = [
+                        c_lead[i] if (p_lead[i] == 1 and c_lead[i] > 1) else 1
+                        for i in range(len(p_lead))
+                    ] + [1, 1, 1, 1]
+                    if any(r > 1 for r in rep):
+                        p_rep = ttnn.repeat(p_work, rep)
+                        if owns_p_work:
+                            ttnn.deallocate(p_work)
+                        p_work = p_rep
+                        owns_p_work = True
 
-            p_plus_cl = ttnn.add(p_work, cl_bcast)
-            ttnn.deallocate(cl_bcast)
-            if owns_p_work:
-                ttnn.deallocate(p_work)
+                p_plus_cl = ttnn.add(p_work, cl_bcast)
+                ttnn.deallocate(cl_bcast)
+                if owns_p_work:
+                    ttnn.deallocate(p_work)
 
-            p_plus_cm = ttnn.add(p_plus_cl, cm_bcast)
-            ttnn.deallocate(p_plus_cl)
-            safe_deallocate(cm_bcast, cm_proj)
-            ttnn.deallocate(cm_proj)
+                p_plus_cm = ttnn.add(p_plus_cl, cm_bcast)
+                ttnn.deallocate(p_plus_cl)
+                safe_deallocate(cm_bcast, cm_proj)
+                ttnn.deallocate(cm_proj)
 
-            # 3. Small MLP residual on pair activations (in FP32)
-            mlp_delta = self.small_mlp(p_plus_cm)
-            p_lm_f32 = ttnn.add(p_plus_cm, mlp_delta)
-            ttnn.deallocate(p_plus_cm)
-            ttnn.deallocate(mlp_delta)
-            if self.dtype != ttnn.float32:
-                p_lm_out = ttnn.typecast(p_lm_f32, self.dtype)
-                ttnn.deallocate(p_lm_f32)
-            else:
-                p_lm_out = p_lm_f32
+                # 3. Small MLP residual on pair activations (in FP32)
+                mlp_delta = self.small_mlp(p_plus_cm)
+                p_lm_f32 = ttnn.add(p_plus_cm, mlp_delta)
+                ttnn.deallocate(p_plus_cm)
+                ttnn.deallocate(mlp_delta)
+                if self.dtype != ttnn.float32:
+                    p_lm_out = ttnn.typecast(p_lm_f32, self.dtype)
+                    ttnn.deallocate(p_lm_f32)
+                else:
+                    p_lm_out = p_lm_f32
 
             # 4. Cross-attention AtomTransformer
-            q_l_out = self.atom_transformer(q_in, c_l, p_lm_out, local_cache=local_cache)
+            q_l_out = self.atom_transformer(
+                q_in,
+                c_l,
+                p_lm_out,
+                local_cache=local_cache,
+                projected_pair_biases=projected_pair_biases,
+                atom_cond_cache=atom_cond_cache,
+            )
             if owns_q_in:
                 ttnn.deallocate(q_in)
 
@@ -1186,6 +1386,7 @@ class TTAtomAttentionEncoder(Module):
             owns_inv_f32 = inv_cnt.dtype != ttnn.float32
             inv_cnt_f32 = ttnn.typecast(inv_cnt, ttnn.float32) if owns_inv_f32 else inv_cnt
 
+            scatter_zeros_rm = index_cache.get("scatter_zeros_rm") if index_cache is not None else None
             try:
                 a_f32 = aggregate_atom_to_token_ttnn(
                     q_tok_f32,
@@ -1193,6 +1394,7 @@ class TTAtomAttentionEncoder(Module):
                     inv_cnt_f32,
                     n_token=n_token,
                     device=self.mesh_device,
+                    zeros_rm=scatter_zeros_rm,
                 )
                 if self.dtype != ttnn.float32:
                     a = ttnn.typecast(a_f32, self.dtype)
@@ -1274,11 +1476,13 @@ class TTAtomAttentionDecoder(Module):
         a: ttnn.Tensor,
         q_skip: ttnn.Tensor,
         c_skip: ttnn.Tensor,
-        p_skip: ttnn.Tensor,
+        p_skip: Optional[ttnn.Tensor] = None,
         *,
         index_cache: Optional[dict[str, Any]] = None,
         atom_to_token_idx_ttnn: Optional[ttnn.Tensor] = None,
         local_cache: Optional[dict[str, Any]] = None,
+        projected_pair_biases: Optional[TTProjectedPairBiases] = None,
+        atom_cond_cache: Optional[TTAtomCondCache] = None,
     ) -> ttnn.Tensor:
         if index_cache is not None:
             if atom_to_token_idx_ttnn is None:
@@ -1308,7 +1512,14 @@ class TTAtomAttentionDecoder(Module):
             q = ttnn.add(a_atom, q_skip)
             ttnn.deallocate(a_atom)
 
-            q_out = self.atom_transformer(q, c_skip, p_skip, local_cache=local_cache)
+            q_out = self.atom_transformer(
+                q,
+                c_skip,
+                p_skip,
+                local_cache=local_cache,
+                projected_pair_biases=projected_pair_biases,
+                atom_cond_cache=atom_cond_cache,
+            )
             ttnn.deallocate(q)
 
             q_norm = self.layernorm_q(q_out)
