@@ -31,9 +31,9 @@ the re-index aliases and the 128-row window snapshot real (both were "to do" in 
 | # | Config | Layers (alias entries) | Rows / record | Row format, bytes | Record bytes | Records per (slot, layer) | `max_sequence_length` declared | Tensor type | Served range | Device group |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0 | `0_window_kv` | 0-39 | 32 | bf16 x 512, row-major, 1024 B | 32,768 | 4 (positions 0, 32, 64, 96) | 128 (P.43) | Snapshot | 128 rows: position p at row p % 128 for p in [cap - 128, cap); rows with no such p are zero | whole mesh (32 chips) |
-| 1 | `1_compress_kv_r2` | 2, 8, 14 | 16 | bf16 x 512, row-major, 1024 B | 16,384 | max_seq / 32 | max_seq | History | [0, cap) | one chip (TP-dedup) |
+| 1 | `1_compress_kv_r2` | 2, 8, 14 | 16 | bfloat4_b row record of 512 values, 320 B | 5,120 | max_seq / 32 | max_seq | History | [0, cap) | one chip (TP-dedup) |
 | 2 | `2_index_k_r2` | 2, 8, 14 | 16 | Blaze fp8 row, 192 B | 3,072 | max_seq / 32 | max_seq | History | [0, cap) | mesh row (TP-replicated) |
-| 3 | `3_compress_kv_r1` | 20 | 32 | bf16 x 512, row-major, 1024 B | 32,768 | max_seq / 32 | max_seq | History | [0, cap) | one chip (TP-dedup) |
+| 3 | `3_compress_kv_r1` | 20 | 32 | bfloat4_b row record of 512 values, 320 B | 10,240 | max_seq / 32 | max_seq | History | [0, cap) | one chip (TP-dedup) |
 | 4 | `4_index_k_r1` | 20 (+ 24, 28, 32, 36 as aliases of 20) | 32 | Blaze fp8 row, 192 B | 6,144 | max_seq / 32 | max_seq | History | [0, cap) | mesh row (TP-replicated) |
 
 - Config names sort in table order: `KvChunkAddressTable` numbers configs in sorted name order (DS41-6).
@@ -52,11 +52,11 @@ Distinct bytes count one copy of each record (aliases and replicas add none).
 | Config | Entries per slot at 56,320 | Records below cap (56,256) | Distinct MiB per slot | Entries per slot at 1,048,576 | Records below cap (1,048,512) | Distinct MiB per slot |
 |---|---|---|---|---|---|---|
 | `0_window_kv` | 160 (40 x 4) | 160 | 5.00 | 160 (40 x 4) | 160 | 5.00 |
-| `1_compress_kv_r2` | 5,280 (3 x 1,760) | 5,274 | 82.41 | 98,304 (3 x 32,768) | 98,298 | 1,535.91 |
+| `1_compress_kv_r2` | 5,280 (3 x 1,760) | 5,274 | 25.75 | 98,304 (3 x 32,768) | 98,298 | 479.97 |
 | `2_index_k_r2` | 5,280 (3 x 1,760) | 5,274 | 15.45 | 98,304 (3 x 32,768) | 98,298 | 287.98 |
-| `3_compress_kv_r1` | 1,760 | 1,758 | 54.94 | 32,768 | 32,766 | 1,023.94 |
+| `3_compress_kv_r1` | 1,760 | 1,758 | 17.17 | 32,768 | 32,766 | 319.98 |
 | `4_index_k_r1` | 8,800 (5 x 1,760; 7,040 are aliases) | 8,790 | 10.30 | 163,840 (5 x 32,768; 131,072 aliases) | 163,830 | 191.99 |
-| **Total** | 21,280 | | **168.10** | 393,376 | | **3,044.81** |
+| **Total** | 21,280 | | **73.67** | 393,376 | | **1,284.92** |
 
 56,320 is the bring-up's test length (11 chunks of 5,120). 1,048,576 (1M) is the deployment's maximum.
 
@@ -90,7 +90,7 @@ All in `tt/settings.py` (environment variable `DS41_<NAME>`). Verified by callin
 | `WINDOW_KV_KEEP` | `snapshot128` | `full`: `0_window_kv` becomes a History config of every position, TP-dedup, max_seq / 32 records per layer (1.25 GiB a chip a slot at 1M). `ring` / `none`: no `0_window_kv` at all (the serving runtime refuses both) |
 | `REINDEX_SERVE` | `alias` | `copy`: layers 24-36 in `4_index_k_r1` get slabs of their own, written with layer 20's rows (same entry counts, ~96 MiB more a chip a slot at 1M) |
 | `INDEX_K_SERVED` | `fp8_row192` | `bf16`: index rows are bf16 x 128 (256 B), records 4,096 / 8,192 B, and `4_index_k_r1` covers layer 20 only (no re-index entries) |
-| `CKV_FORMAT` | `bf16` | `bfp4_rows`: changes what attention reads and the values' precision, **not the table**. The served records stay bf16 rows (holding 4-bit-rounded values). Checked: `served_configs` gives the same table |
+| `CKV_FORMAT` | `bf16` | `bfp4_rows`: changes what attention reads (the attention table's records), **not the table**. The served records are the 320 B bfloat4_b row records either way (`COMPRESS_KV_SERVED=bfp4_rows`, its only value). Checked: `served_configs` gives the same table |
 | `PREFILL_END` | `cap` | `end`: prefill computes and writes every position up to the engine's actual_end (P.42's path); the served bytes below cap are the same (P.49 test), the table is the same |
 | `DECODER_SKIP` | `off` | `decode` (P.51): the table is the same; prefill serves history [0, P) and the snapshot of layers 0-19 at P (P = (N - 128) // KV_BLOCK_SIZE x KV_BLOCK_SIZE, tt-d-gen's stop); layers 20-39's snapshot records are not written (decode rebuilds those windows). A chunk's global_write_start keeps every history record below it unwritten |
 | `KV_BLOCK_SIZE` | 64 | Changes only cap (and so which window rows the snapshot holds and how many history records decode reads). Set it to the deployed worker's value |
