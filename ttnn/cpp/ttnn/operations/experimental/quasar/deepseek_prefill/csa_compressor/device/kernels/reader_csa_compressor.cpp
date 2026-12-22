@@ -78,10 +78,9 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr uint16_t*>(candidate_kv.get_write_ptr());
         volatile tt_l1_ptr uint16_t* candidate_score_ptr =
             reinterpret_cast<volatile tt_l1_ptr uint16_t*>(candidate_score.get_write_ptr());
-        for (uint32_t i = 0; i < 8 * kTileElems; ++i) {
-            candidate_kv_ptr[i] = 0;
-            candidate_score_ptr[i] = 0;
-        }
+        // NoC zero fill; the bias read barrier below also completes it.
+        noc.async_write_zeros(candidate_kv, 8 * kTileBytes);
+        noc.async_write_zeros(candidate_score, 8 * kTileBytes);
 
         const uint32_t output_tile_row = output_tile / output_width_tiles;
         const uint32_t feature_tile = output_tile % output_width_tiles;
@@ -92,6 +91,7 @@ void kernel_main() {
         noc.async_read(bias, ca_bias, kTileBytes, {.page_id = feature_tile}, {.offset_bytes = 0});
         noc.async_read(bias, cb_bias, kTileBytes, {.page_id = output_width_tiles + feature_tile}, {.offset_bytes = 0});
         noc.async_read_barrier();
+        noc.write_zeros_l1_barrier();
         invalidate_l1_cache();
 
         // Windows past the chunk's real length stay zero, which is the pooled value they must produce.
