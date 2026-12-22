@@ -6,28 +6,16 @@
 
 #include "slice_write_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::prim::qsr {
 
-struct SliceWriteRMInterleavedSharedVariables {
-    tt::tt_metal::KernelHandle unary_reader_kernel_id = 0;
-    tt::tt_metal::KernelHandle unary_writer_kernel_id = 0;
-    tt::tt_metal::CoreCoord compute_with_storage_grid_size;
-    uint32_t max_read_size = 0;
-};
-
+// Metal-2.0 (Quasar) row-major slice_write, interleaved input -> interleaved output. The reader copies the
+// input sticks into a dataflow buffer; the writer drains it into the output at start_id + the padded-dim walk
+// (reading back and rewriting whole output rows when the last dim is strided).
 struct SliceWriteRMInterleavedProgramFactory {
-    using shared_variables_t = SliceWriteRMInterleavedSharedVariables;
-    using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
-
-    static cached_program_t create(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const SliceWriteParams& operation_attributes, const SliceWriteInputs& tensor_args, Tensor& tensor_return_value);
-
-    static void override_runtime_arguments(
-        cached_program_t& cached_program,
-        const SliceWriteParams& operation_attributes,
-        const SliceWriteInputs& tensor_args,
-        Tensor& tensor_return_value);
 };
 
 }  // namespace ttnn::prim::qsr

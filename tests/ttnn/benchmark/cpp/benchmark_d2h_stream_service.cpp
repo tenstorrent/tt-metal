@@ -20,16 +20,16 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/small_vector.hpp>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <internal/mesh_device.hpp>
 
 #include "impl/context/metal_context.hpp"
@@ -428,7 +428,7 @@ void run_d2h_stream_service_benchmark(benchmark::State& state, const BenchmarkCa
         total_iters,
         coords.size());
     tt::tt_metal::distributed::EnqueueMeshWorkload(
-        g_mesh_device->mesh_command_queue(), producer_workload, /*blocking=*/false);
+        g_mesh_device->mesh_command_queue(0), producer_workload, /*blocking=*/false);
 
     std::vector<uint32_t> host_storage(global_shape.volume(), 0u);
     auto host_mapper =
@@ -498,7 +498,7 @@ void run_d2h_stream_service_benchmark(benchmark::State& state, const BenchmarkCa
 
         log_info(tt::LogTest, "[{}] Starting final untimed producer Finish() tail", cs.label);
         const auto finish_t0 = std::chrono::steady_clock::now();
-        tt::tt_metal::distributed::Finish(g_mesh_device->mesh_command_queue());
+        tt::tt_metal::distributed::Finish(g_mesh_device->mesh_command_queue(0));
         const auto finish_t1 = std::chrono::steady_clock::now();
 
         const double elapsed_s = std::chrono::duration<double>(t1 - t0).count();

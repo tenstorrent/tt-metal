@@ -24,18 +24,20 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 
+#include <tt-metalium/execution/command_list.hpp>
+#include <tt-metalium/experimental/command_list.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
@@ -211,6 +213,7 @@ struct SenderKernelParams {
     uint32_t write_primitive = 0;
     uint32_t do_barrier = 0;
     uint32_t num_threads = 1;
+    uint32_t counter_base = 0;  // pattern value of the first staged entry
 
     uint32_t data_pattern() const { return cross_node_dfb_test::data_pattern_for_write_primitive(write_primitive); }
 };
@@ -283,7 +286,8 @@ Program make_sender_program(
         p.data_pattern(),
         p.entry_size,
         p.num_entries,
-        pipe.receiver_cores().num_cores());
+        pipe.receiver_cores().num_cores(),
+        p.counter_base);
     program.set_program_run_args(pipe_run_args(pipe, {sender_staging_args("sender", pipe)}));
     return program;
 }
@@ -321,8 +325,8 @@ Program& persistent_run_on_mesh_device(
     const auto device_range = persistent_unit_mesh_device_range();
     workload_out = distributed::MeshWorkload{};
     workload_out.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload_out, false);
-    distributed::Finish(mesh_device->mesh_command_queue());
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload_out, false);
+    distributed::Finish(mesh_device->mesh_command_queue(0));
     return workload_out.get_programs().at(device_range);
 }
 
@@ -330,7 +334,7 @@ Program& persistent_run_on_mesh_device(
 // alive its Program keeps that program-local L1 placed, as an op held in the program cache does.
 distributed::MeshWorkload run_program_with_cb(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const CoreRangeSet& cores) {
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device);
     CreateKernel(
         program,
         blank_kernel_path,
@@ -378,11 +382,11 @@ void persistent_run_overlapping_programs(
         const auto device_range = persistent_unit_mesh_device_range();
         distributed::MeshWorkload first_workload;
         first_workload.add_program(device_range, std::move(first_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), first_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), first_workload, false);
         distributed::MeshWorkload second_workload;
         second_workload.add_program(device_range, std::move(second_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), second_workload, false);
-        distributed::Finish(mesh_device->mesh_command_queue());
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), second_workload, false);
+        distributed::Finish(mesh_device->mesh_command_queue(0));
     }
     if (!fast_dispatch) {
         experimental::DispatchContext::get().disable_asynchronous_slow_dispatch(mesh_device.get());
@@ -477,14 +481,14 @@ uint32_t run_persistent_1toN_cross_program(
         // can enqueue the consumer while the producer is live, then let both drain.
         distributed::MeshWorkload sender_workload;
         sender_workload.add_program(persistent_unit_mesh_device_range(), std::move(sender_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), sender_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), sender_workload, false);
 
         mesh_device->set_sub_device_stall_group({{SubDeviceId{1}}});
         distributed::MeshWorkload receiver_workload;
         receiver_workload.add_program(persistent_unit_mesh_device_range(), std::move(receiver_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), receiver_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), receiver_workload, false);
         mesh_device->reset_sub_device_stall_group();
-        distributed::Finish(mesh_device->mesh_command_queue());
+        distributed::Finish(mesh_device->mesh_command_queue(0));
     } else {
         // Two programs so producer/consumer overlap when the ring would otherwise fill before
         // the consumer is launched. (Do not merge into one Program when sender/receiver use
@@ -535,10 +539,10 @@ uint32_t run_persistent_mt_sender_partition_r(
 // Relay DFB (pipe -> TRISC) helpers
 // ============================================================================
 
-uint32_t prefetcher_pipe_relay_expected_checksum(uint32_t total_entries) {
+uint32_t prefetcher_pipe_relay_expected_checksum(uint32_t total_entries, uint32_t counter_base = 0) {
     uint32_t checksum = 0;
     for (uint32_t i = 0; i < total_entries; ++i) {
-        checksum += static_cast<uint32_t>(static_cast<uint8_t>(i)) * 0x01010101u;
+        checksum += static_cast<uint32_t>(static_cast<uint8_t>(counter_base + i)) * 0x01010101u;
     }
     return checksum;
 }
@@ -555,7 +559,18 @@ struct PrefetcherPipeRelayParams {
     uint32_t batch_size = 1;
     uint32_t num_producers = 1;
     uint32_t num_consumers = 1;
+    m2::DFBAccessPattern pap = m2::DFBAccessPattern::STRIDED;
     m2::DFBAccessPattern cap = m2::DFBAccessPattern::STRIDED;
+    // Block size of the BLOCKED side, in relay entries. A BLOCKED producer's block is one pipe entry.
+    uint32_t block_size = 0;
+    // For resuming BLOCKED consumers in a later program: how many blocks came before this run (block b
+    // of the run goes to consumer (first_block + b) % C) and the pattern value of its first pipe entry,
+    // so a resumed run stages different bytes.
+    uint32_t first_block = 0;
+    uint32_t counter_base = 0;
+    // After everything is consumed, the receiver re-pages its bound relay in place to this pipe entry
+    // size and reports the relay's layout before and after, checked against the pipe's ring.
+    uint32_t repage_entry_size = 0;
     std::optional<uint32_t> receiver_entry_size_override = std::nullopt;
     uint32_t trisc_delay_iterations = 0;
     // Relay entries per pipe entry: the relay pages each pipe entry this much finer (1 = like the
@@ -586,8 +601,18 @@ struct RelayConsumerParams {
     uint32_t trisc_delay_iterations = 0;
     uint32_t num_producers = 1;  // receiver DM threads = pipe credit lanes
     uint32_t num_consumers = 1;  // TRISC threads
+    m2::DFBAccessPattern pap = m2::DFBAccessPattern::STRIDED;
     m2::DFBAccessPattern cap = m2::DFBAccessPattern::STRIDED;
+    uint32_t block_size = 0;             // block of the BLOCKED side, in relay entries
     uint32_t relay_pages_per_entry = 1;  // relay entries per pipe entry
+    // BLOCKED consumers: blocks in this run (0 = every consumer pops entries_per_consumer) and how many
+    // blocks came before it.
+    uint32_t total_blocks = 0;
+    uint32_t first_block = 0;
+    // Receiver: after the run, re-page the bound relay to this pipe entry size (0 = never) and record
+    // its layout at probe_addr.
+    uint32_t repage_entry_size = 0;
+    uint32_t probe_addr = 0;
 };
 
 RelayConsumerSpecs make_relay_consumer(
@@ -606,18 +631,29 @@ RelayConsumerSpecs make_relay_consumer(
             },
     };
     bind_pipe(c.receiver, std::move(pipes), "in");
-    c.receiver.dfb_bindings.push_back(m2::ProducerOf(relay_name, "relay"));
+    c.receiver.dfb_bindings.push_back(
+        p.pap == m2::DFBAccessPattern::BLOCKED ? m2::BlockedProducerOf(relay_name, "relay", p.block_size)
+                                               : m2::ProducerOf(relay_name, "relay"));
     c.receiver.compile_time_args = {
         {"total_entries", p.pipe_total_entries},
         {"batch_size", p.pipe_batch_size},
-        {"relay_pages_per_entry", p.relay_pages_per_entry}};
-    c.compute.dfb_bindings.push_back(
-        p.cap == m2::DFBAccessPattern::ALL ? m2::AllConsumerOf(relay_name, "relay")
-                                           : m2::StridedConsumerOf(relay_name, "relay"));
+        {"relay_pages_per_entry", p.relay_pages_per_entry},
+        {"repage_entry_size", p.repage_entry_size},
+        {"probe_addr", p.probe_addr}};
+    if (p.cap == m2::DFBAccessPattern::ALL) {
+        c.compute.dfb_bindings.push_back(m2::AllConsumerOf(relay_name, "relay"));
+    } else if (p.cap == m2::DFBAccessPattern::BLOCKED) {
+        c.compute.dfb_bindings.push_back(m2::BlockedConsumerOf(relay_name, "relay", p.block_size));
+    } else {
+        c.compute.dfb_bindings.push_back(m2::StridedConsumerOf(relay_name, "relay"));
+    }
     c.compute.compile_time_args = {
         {"entries_this_thread", p.entries_per_consumer},
         {"batch_size", p.trisc_batch_size},
-        {"delay_iterations", p.trisc_delay_iterations}};
+        {"delay_iterations", p.trisc_delay_iterations},
+        {"total_blocks", p.total_blocks},
+        {"first_block", p.first_block},
+        {"num_consumers", p.num_consumers}};
     c.compute.runtime_arg_schema.runtime_arg_names = {"result_addr"};
     return c;
 }
@@ -642,9 +678,14 @@ uint32_t verify_relay_results(
     m2::DFBAccessPattern cap,
     uint32_t entries_per_consumer,
     uint32_t total_entries,
-    uint32_t relay_pages_per_entry = 1) {
-    const uint32_t expected_checksum =
-        relay_pages_per_entry * prefetcher_pipe_relay_expected_checksum(total_entries / relay_pages_per_entry);
+    uint32_t relay_pages_per_entry = 1,
+    uint32_t counter_base = 0,
+    // Per-consumer expectations, used when consumers get different shares or each consumer's bytes are
+    // known (empty: every consumer pops entries_per_consumer, no per-consumer checksum).
+    std::span<const uint32_t> expected_entries_per_consumer = {},
+    std::span<const uint32_t> expected_checksum_per_consumer = {}) {
+    const uint32_t expected_checksum = relay_pages_per_entry * prefetcher_pipe_relay_expected_checksum(
+                                                                   total_entries / relay_pages_per_entry, counter_base);
     uint32_t pass_count = 0;
     for (const CoreCoord& core : corerange_to_cores(receiver_cores)) {
         std::vector<uint32_t> result(num_consumers * 2, 0);
@@ -659,8 +700,15 @@ uint32_t verify_relay_results(
         uint32_t got_entries = 0;
         uint32_t got_checksum = 0;
         for (uint32_t tid = 0; tid < num_consumers; ++tid) {
-            const bool count_ok = result[tid * 2 + 0] == entries_per_consumer;
-            const bool checksum_ok = cap != m2::DFBAccessPattern::ALL || result[tid * 2 + 1] == expected_checksum;
+            const uint32_t expected_entries =
+                expected_entries_per_consumer.empty() ? entries_per_consumer : expected_entries_per_consumer[tid];
+            const bool count_ok = result[tid * 2 + 0] == expected_entries;
+            bool checksum_ok = true;
+            if (cap == m2::DFBAccessPattern::ALL) {
+                checksum_ok = result[tid * 2 + 1] == expected_checksum;
+            } else if (!expected_checksum_per_consumer.empty()) {
+                checksum_ok = result[tid * 2 + 1] == expected_checksum_per_consumer[tid];
+            }
             if (!count_ok || !checksum_ok) {
                 ok = false;
                 log_error(
@@ -669,7 +717,7 @@ uint32_t verify_relay_results(
                     core.str(),
                     tid,
                     result[tid * 2 + 0],
-                    entries_per_consumer,
+                    expected_entries,
                     result[tid * 2 + 1]);
             }
             got_entries += result[tid * 2 + 0];
@@ -692,6 +740,52 @@ uint32_t verify_relay_results(
         }
     }
     return pass_count;
+}
+
+// Expected layout of a single-lane BLOCKED relay producer around an in-place re-page, derived from the
+// pipe's ring: the relay entry is the pipe entry divided by relay_pages, the stride is one relay entry
+// (a block is contiguous), the counter window is the ring's whole pipe entries, and the cursor is the
+// pipe's rd pointer rounded up to the next block of the new page grid.
+void verify_relay_repage_probe(
+    distributed::MeshDevice& device,
+    const experimental::PrefetcherPipe& pipe,
+    const CoreRangeSet& receiver_cores,
+    uint32_t probe_addr,
+    const PrefetcherPipeRelayParams& params,
+    uint32_t consumed_pipe_entries,
+    uint32_t relay_pages) {
+    const uint32_t ring_start = pipe.buffer_address();
+    const uint32_t ring_size = pipe.ring_size();
+    auto expected_at = [&](uint32_t pipe_entry, uint32_t cursor_bytes) {
+        const uint32_t usable = ring_size - ring_size % pipe_entry;
+        const uint32_t relay_entry = pipe_entry / relay_pages;
+        return std::vector<uint32_t>{ring_start + cursor_bytes, relay_entry, relay_entry, usable, usable};
+    };
+    const uint32_t e1 = params.entry_size;
+    const uint32_t e2 = params.repage_entry_size;
+    const uint32_t usable_e1 = ring_size - ring_size % e1;
+    const uint32_t usable_e2 = ring_size - ring_size % e2;
+    const uint32_t cursor_e1 = (consumed_pipe_entries * e1) % usable_e1;
+    // set_receiver_entry_size rounds the rd pointer up to the new entry size (wrapping at the new
+    // usable limit); the producer's next block starts there, since one block is one pipe entry.
+    uint32_t cursor_e2 = ((cursor_e1 + e2 - 1) / e2) * e2;
+    if (cursor_e2 >= usable_e2) {
+        cursor_e2 = 0;
+    }
+    std::vector<uint32_t> expected = expected_at(e1, cursor_e1);
+    const std::vector<uint32_t> after = expected_at(e2, cursor_e2);
+    expected.insert(expected.end(), after.begin(), after.end());
+    for (const CoreCoord& core : corerange_to_cores(receiver_cores)) {
+        std::vector<uint32_t> probe(10, 0);
+        slow_dispatch::ReadFromL1(
+            device,
+            core,
+            probe_addr,
+            std::span<uint8_t>(reinterpret_cast<uint8_t*>(probe.data()), probe.size() * sizeof(uint32_t)),
+            CoreType::WORKER);
+        EXPECT_EQ(probe, expected) << "relay geometry around the re-page on " << core.str()
+                                   << " ([write_ptr, stride, entry, window, span] before, then after)";
+    }
 }
 
 // Prog A (or same-program): sender push. Prog B: receiver DM bind_relay + TRISC consume.
@@ -762,6 +856,7 @@ uint32_t run_prefetcher_pipe_relay(
     // iteration, or the DM would block in pop_front waiting for consumers that are still
     // waiting for their batch. batch_size == 1 never needs the factor.
     uint32_t pipe_batch_size = params.batch_size;
+    uint32_t trisc_batch_size = params.batch_size;
     if (params.batch_size > 1 && params.cap == m2::DFBAccessPattern::STRIDED &&
         params.num_consumers > params.num_producers) {
         TT_FATAL(
@@ -769,6 +864,58 @@ uint32_t run_prefetcher_pipe_relay(
             "STRIDED relay: num_consumers must be a multiple of num_producers");
         pipe_batch_size *= params.num_consumers / params.num_producers;
     }
+    // BLOCKED relays move whole shares per op, so the TRISC batch is the consumer share. A BLOCKED
+    // consumer needs every block of a round published before the DM pops (pop_front waits for all of
+    // this thread's acks), so the pipe batch covers one round of consumer blocks. A BLOCKED producer's
+    // block is one pipe entry, so its pipe batch stays as given.
+    const uint32_t bs = params.block_size;
+    std::vector<uint32_t> expected_entries;    // per consumer, when the shares differ
+    std::vector<uint32_t> expected_checksums;  // per consumer, when each one's entries are known
+    uint32_t total_blocks = 0;
+    if (params.cap == m2::DFBAccessPattern::BLOCKED) {
+        TT_FATAL(bs > 0 && params.batch_size == 1, "BLOCKED consumer: set block_size and leave batch_size at 1");
+        TT_FATAL(relay_total_entries % bs == 0, "BLOCKED consumer: the run must be whole blocks");
+        trisc_batch_size = bs;
+        total_blocks = relay_total_entries / bs;
+        // Block b of the run goes to consumer (first_block + b) % C, so a run that is not a whole
+        // number of rounds gives the consumers different shares.
+        expected_entries.assign(params.num_consumers, 0);
+        for (uint32_t b = 0; b < total_blocks; ++b) {
+            expected_entries[(params.first_block + b) % params.num_consumers] += bs;
+        }
+        if (params.pap != m2::DFBAccessPattern::BLOCKED) {
+            // With STRIDED lanes, relay entry e of the run lands in block e / bs and carries the pattern
+            // word of pipe entry e / relay_pages, so each consumer's bytes are known.
+            expected_checksums.assign(params.num_consumers, 0);
+            for (uint32_t e = 0; e < relay_total_entries; ++e) {
+                expected_checksums[(params.first_block + e / bs) % params.num_consumers] +=
+                    static_cast<uint32_t>(static_cast<uint8_t>(params.counter_base + e / relay_pages)) * 0x01010101u;
+            }
+        }
+        const uint32_t round = params.num_consumers * bs;
+        if (total_blocks % params.num_consumers == 0) {
+            TT_FATAL(
+                round % (params.num_producers * relay_pages) == 0,
+                "BLOCKED consumer: a round of blocks ({} relay entries) must be whole pipe entries per producer",
+                round);
+            pipe_batch_size = round / (params.num_producers * relay_pages);
+        } else {
+            // A partial round: the DM pops one block at a time (pop_front waits only for that block's
+            // consumer).
+            TT_FATAL(
+                params.num_producers == 1 && bs % relay_pages == 0,
+                "BLOCKED consumer partial round: one lane, and a block must be whole pipe entries");
+            pipe_batch_size = bs / relay_pages;
+        }
+    } else if (params.pap == m2::DFBAccessPattern::BLOCKED) {
+        TT_FATAL(
+            bs == relay_pages, "BLOCKED relay producer: block_size must be relay_pages_per_entry (one pipe entry)");
+        trisc_batch_size = params.cap == m2::DFBAccessPattern::ALL ? bs : bs / params.num_consumers;
+        TT_FATAL(trisc_batch_size > 0, "BLOCKED producer with STRIDED consumers: num_consumers must divide the block");
+    }
+    TT_FATAL(
+        !expected_entries.empty() || entries_per_consumer % trisc_batch_size == 0,
+        "entries_per_consumer must be divisible by the TRISC batch");
     TT_FATAL(
         (recv_total_entries / params.num_producers) % pipe_batch_size == 0,
         "per-hart pipe entries {} must be divisible by pipe batch {}",
@@ -784,12 +931,22 @@ uint32_t run_prefetcher_pipe_relay(
     const uint32_t result_page_size = std::max(32u, result_words * static_cast<uint32_t>(sizeof(uint32_t)));
     auto result_buffer = cross_node_dfb_test::make_cross_node_data_buffer(device, receiver_cores, result_page_size, 1);
     const uint32_t result_addr = static_cast<uint32_t>(result_buffer->address());
+    // Re-page probe: 10 words per receiver thread (layout before and after set_receiver_entry_size).
+    decltype(result_buffer) probe_buffer;
+    uint32_t probe_addr = 0;
+    if (params.repage_entry_size != 0) {
+        TT_FATAL(params.num_producers == 1, "the re-page probe expects a single-lane receiver");
+        TT_FATAL(params.same_program, "the re-page probe runs the receiver and sender in one program");
+        probe_buffer = cross_node_dfb_test::make_cross_node_data_buffer(device, receiver_cores, 64, 1);
+        probe_addr = static_cast<uint32_t>(probe_buffer->address());
+    }
 
     const SenderKernelParams sender_params{
         .entry_size = params.entry_size,
         .num_entries = params.total_entries,
         .write_primitive = 0,
-        .num_threads = params.num_sender_threads};
+        .num_threads = params.num_sender_threads,
+        .counter_base = params.counter_base};
     RelayConsumerSpecs consumer = make_relay_consumer(
         {pipe_param},
         RelayConsumerParams{
@@ -798,12 +955,18 @@ uint32_t run_prefetcher_pipe_relay(
             .pipe_total_entries = recv_total_entries,
             .pipe_batch_size = pipe_batch_size,
             .entries_per_consumer = entries_per_consumer,
-            .trisc_batch_size = params.batch_size,
+            .trisc_batch_size = trisc_batch_size,
             .trisc_delay_iterations = params.trisc_delay_iterations,
             .num_producers = params.num_producers,
             .num_consumers = params.num_consumers,
+            .pap = params.pap,
             .cap = params.cap,
+            .block_size = bs,
             .relay_pages_per_entry = relay_pages,
+            .total_blocks = total_blocks,
+            .first_block = params.first_block,
+            .repage_entry_size = params.repage_entry_size,
+            .probe_addr = probe_addr,
         });
 
     if (params.same_program) {
@@ -827,7 +990,8 @@ uint32_t run_prefetcher_pipe_relay(
             sender_params.data_pattern(),
             params.entry_size,
             params.total_entries,
-            1);
+            1,
+            params.counter_base);
         program.set_program_run_args(pipe_run_args(
             pipe, {sender_staging_args("sender", pipe), compute_result_args(receiver_cores, result_addr)}));
         EXPECT_EQ(
@@ -852,7 +1016,7 @@ uint32_t run_prefetcher_pipe_relay(
         persistent_run_overlapping_programs(mesh_device, std::move(program_sender), std::move(program_consumer));
     }
 
-    return verify_relay_results(
+    const uint32_t verified = verify_relay_results(
         device,
         receiver_cores,
         result_addr,
@@ -860,7 +1024,14 @@ uint32_t run_prefetcher_pipe_relay(
         params.cap,
         entries_per_consumer,
         relay_total_entries,
-        relay_pages);
+        relay_pages,
+        params.counter_base,
+        expected_entries,
+        expected_checksums);
+    if (params.repage_entry_size != 0) {
+        verify_relay_repage_probe(device, pipe, receiver_cores, probe_addr, params, recv_total_entries, relay_pages);
+    }
+    return verified;
 }
 
 // 1P1C relay with an optional receiver-side entry size that differs from the sender's.
@@ -2841,6 +3012,265 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_RelayDFB_Backpressure_NoOverwrite) 
         1u);
 }
 
+// --- BLOCKED relays -------------------------------------------------------------------------
+// A relay DFB is a normal local DFB, so either side may be BLOCKED. A producer-side block is one
+// pipe entry (relay_pages_per_entry relay entries), which is what a credit lane already owns, so
+// the pipe protocol does not change.
+
+// STRIDED pipe lanes feeding a BLOCKED compute consumer: one consumer takes whole blocks of 4.
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_RelayDFB_Blocked_SB_1P1C) {
+    if (!is_quasar_arch()) {
+        GTEST_SKIP() << "BLOCKED relay DFBs require Quasar";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    constexpr uint32_t entry_size = 256;
+    constexpr uint32_t ring_depth = 8;
+    auto pipe = make_pipe(mesh_device.get(), CoreCoord(0, 0), CoreRangeSet(CoreRange({1, 0})), entry_size * ring_depth);
+    EXPECT_EQ(
+        run_prefetcher_pipe_relay(
+            mesh_device,
+            pipe,
+            PrefetcherPipeRelayParams{
+                .entry_size = entry_size,
+                .ring_depth = ring_depth,
+                .total_entries = 8,
+                .cap = m2::DFBAccessPattern::BLOCKED,
+                .block_size = 4,
+            }),
+        1u);
+}
+
+// Two BLOCKED consumers alternate blocks of 2 while the pipe keeps filling (same program, slow TRISC).
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_RelayDFB_Blocked_SB_1P2C_Backpressure) {
+    if (!is_quasar_arch()) {
+        GTEST_SKIP() << "BLOCKED relay DFBs require Quasar";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    constexpr uint32_t entry_size = 256;
+    constexpr uint32_t ring_depth = 8;
+    auto pipe = make_pipe(mesh_device.get(), CoreCoord(0, 0), CoreRangeSet(CoreRange({1, 0})), entry_size * ring_depth);
+    EXPECT_EQ(
+        run_prefetcher_pipe_relay(
+            mesh_device,
+            pipe,
+            PrefetcherPipeRelayParams{
+                .entry_size = entry_size,
+                .ring_depth = ring_depth,
+                .total_entries = 16,
+                .num_consumers = 2,
+                .cap = m2::DFBAccessPattern::BLOCKED,
+                .block_size = 2,
+                .trisc_delay_iterations = 1000,
+                .same_program = true,
+            }),
+        1u);
+}
+
+// A second program resumes the relay at the saved checkpoint, which is on block 2, so each BLOCKED
+// consumer must jump to its own next block (consumer 0 to block 2, consumer 1 to block 3). The second
+// run stages different bytes and each consumer's sum is checked, so a consumer that did not jump
+// cannot pass on the first run's stale bytes.
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_RelayDFB_Blocked_SB_1P2C_CrossProgram_Resume) {
+    if (!is_quasar_arch()) {
+        GTEST_SKIP() << "BLOCKED relay DFBs require Quasar";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    constexpr uint32_t entry_size = 256;
+    constexpr uint32_t ring_depth = 8;
+    auto pipe = make_pipe(mesh_device.get(), CoreCoord(0, 0), CoreRangeSet(CoreRange({1, 0})), entry_size * ring_depth);
+    PrefetcherPipeRelayParams params{
+        .entry_size = entry_size,
+        .ring_depth = ring_depth,
+        .total_entries = 4,
+        .num_consumers = 2,
+        .cap = m2::DFBAccessPattern::BLOCKED,
+        .block_size = 2,
+    };
+    EXPECT_EQ(run_prefetcher_pipe_relay(mesh_device, pipe, params), 1u);
+    params.first_block = 2;
+    params.counter_base = 4;
+    EXPECT_EQ(run_prefetcher_pipe_relay(mesh_device, pipe, params), 1u);
+}
+
+// A resumed program that does not start on a whole round, the first run gives block 0 to consumer 0
+// only, so the second run must put consumer 1 on block 1 (two entries into the ring) and consumer 0
+// on block 2. Different bytes per run and per-consumer sums catch a consumer that resumes too far.
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_RelayDFB_Blocked_SB_1P2C_CrossProgram_Resume_PartialRound) {
+    if (!is_quasar_arch()) {
+        GTEST_SKIP() << "BLOCKED relay DFBs require Quasar";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    constexpr uint32_t entry_size = 256;
+    constexpr uint32_t ring_depth = 8;
+    auto pipe = make_pipe(mesh_device.get(), CoreCoord(0, 0), CoreRangeSet(CoreRange({1, 0})), entry_size * ring_depth);
+    PrefetcherPipeRelayParams params{
+        .entry_size = entry_size,
+        .ring_depth = ring_depth,
+        .total_entries = 2,  // block 0 only
+        .num_consumers = 2,
+        .cap = m2::DFBAccessPattern::BLOCKED,
+        .block_size = 2,
+    };
+    EXPECT_EQ(run_prefetcher_pipe_relay(mesh_device, pipe, params), 1u);
+    params.total_entries = 6;  // blocks 1, 2 and 3: two for consumer 1, one for consumer 0
+    params.first_block = 1;
+    params.counter_base = 2;
+    EXPECT_EQ(run_prefetcher_pipe_relay(mesh_device, pipe, params), 1u);
+}
+
+// A bound BLOCKED relay re-paged in place, once its blocks are consumed, the receiver switches the
+// pipe entry from 512 to 1024 bytes with set_receiver_entry_size. The relay keeps two pages per pipe
+// entry, so its entry and stride double, its counter window stays one ring, and its cursor lands on
+// the next block of the new grid (the pipe's rd pointer, already on a 1024-byte boundary).
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_RelayDFB_Blocked_Repage_KeepsBlockLayout) {
+    if (!is_quasar_arch()) {
+        GTEST_SKIP() << "BLOCKED relay DFBs require Quasar";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    constexpr uint32_t entry_size = 512;  // two relay entries of 256
+    constexpr uint32_t ring_depth = 4;
+    auto pipe = make_pipe(mesh_device.get(), CoreCoord(0, 0), CoreRangeSet(CoreRange({1, 0})), entry_size * ring_depth);
+    EXPECT_EQ(
+        run_prefetcher_pipe_relay(
+            mesh_device,
+            pipe,
+            PrefetcherPipeRelayParams{
+                .entry_size = entry_size,
+                .ring_depth = ring_depth,
+                .total_entries = 2,
+                .pap = m2::DFBAccessPattern::BLOCKED,
+                .cap = m2::DFBAccessPattern::ALL,
+                .block_size = 2,
+                .repage_entry_size = 1024,
+                .relay_pages_per_entry = 2,
+                .same_program = true,
+            }),
+        1u);
+}
+
+// BLOCKED producer lanes (one pipe entry = one block of 2 relay entries) feeding BLOCKED consumers.
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_MultiDM_RelayProducers2_Blocked_BB_2P2C) {
+    if (!is_quasar_arch()) {
+        GTEST_SKIP() << "BLOCKED relay DFBs require Quasar";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    constexpr uint32_t entry_size = 512;  // two relay entries of 256
+    constexpr uint32_t ring_depth = 4;
+    auto pipe = make_pipe(
+        mesh_device.get(),
+        CoreCoord(0, 0),
+        CoreRangeSet(CoreRange({1, 0})),
+        entry_size * ring_depth,
+        /*num_credit_lanes=*/2);
+    EXPECT_EQ(
+        run_prefetcher_pipe_relay(
+            mesh_device,
+            pipe,
+            PrefetcherPipeRelayParams{
+                .entry_size = entry_size,
+                .ring_depth = ring_depth,
+                .total_entries = 4,
+                .num_producers = 2,
+                .num_consumers = 2,
+                .pap = m2::DFBAccessPattern::BLOCKED,
+                .cap = m2::DFBAccessPattern::BLOCKED,
+                .block_size = 2,
+                .relay_pages_per_entry = 2,
+                .num_sender_threads = 2,
+            }),
+        1u);
+}
+
+// BLOCKED producer lanes feeding STRIDED consumers, each consumer takes one entry of every block.
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_MultiDM_RelayProducers2_Blocked_BS_2P2C) {
+    if (!is_quasar_arch()) {
+        GTEST_SKIP() << "BLOCKED relay DFBs require Quasar";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    constexpr uint32_t entry_size = 512;  // two relay entries of 256
+    constexpr uint32_t ring_depth = 4;
+    auto pipe = make_pipe(
+        mesh_device.get(),
+        CoreCoord(0, 0),
+        CoreRangeSet(CoreRange({1, 0})),
+        entry_size * ring_depth,
+        /*num_credit_lanes=*/2);
+    EXPECT_EQ(
+        run_prefetcher_pipe_relay(
+            mesh_device,
+            pipe,
+            PrefetcherPipeRelayParams{
+                .entry_size = entry_size,
+                .ring_depth = ring_depth,
+                .total_entries = 4,
+                .num_producers = 2,
+                .num_consumers = 2,
+                .pap = m2::DFBAccessPattern::BLOCKED,
+                .cap = m2::DFBAccessPattern::STRIDED,
+                .block_size = 2,
+                .relay_pages_per_entry = 2,
+                .num_sender_threads = 2,
+            }),
+        1u);
+}
+
+// BLOCKED producer lanes feeding one ALL consumer, which sees every block whole.
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_MultiDM_RelayProducers2_Blocked_BALL_2P1C) {
+    if (!is_quasar_arch()) {
+        GTEST_SKIP() << "BLOCKED relay DFBs require Quasar";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    constexpr uint32_t entry_size = 512;  // two relay entries of 256
+    constexpr uint32_t ring_depth = 4;
+    auto pipe = make_pipe(
+        mesh_device.get(),
+        CoreCoord(0, 0),
+        CoreRangeSet(CoreRange({1, 0})),
+        entry_size * ring_depth,
+        /*num_credit_lanes=*/2);
+    EXPECT_EQ(
+        run_prefetcher_pipe_relay(
+            mesh_device,
+            pipe,
+            PrefetcherPipeRelayParams{
+                .entry_size = entry_size,
+                .ring_depth = ring_depth,
+                .total_entries = 4,
+                .num_producers = 2,
+                .num_consumers = 1,
+                .pap = m2::DFBAccessPattern::BLOCKED,
+                .cap = m2::DFBAccessPattern::ALL,
+                .block_size = 2,
+                .relay_pages_per_entry = 2,
+                .num_sender_threads = 2,
+            }),
+        1u);
+}
+
 TEST_F(PrefetcherPipeFixture, PrefetcherPipe_RelayDFB_CrossProgram_DifferentEntrySize) {
     if (const auto reason = insufficient_worker_grid_reason(2); !reason.empty()) {
         GTEST_SKIP() << reason;
@@ -3067,10 +3497,36 @@ bool run_coordinated_resize(
 
     distributed::MeshWorkload workload_a;
     workload_a.add_program(persistent_unit_mesh_device_range(), std::move(program_a));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload_a, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload_a, false);
 
     // Subsequent FD work waits for SD1 idle (not long-running A on SD0).
     mesh_device->set_sub_device_stall_group({{SubDeviceId{1}}});
+
+    // On Quasar the sender's credit count is cached on the core so the host may read a stale value, so
+    // probe the receiver's count instead; it is updated with NoC atomics and always reads correctly.
+    const CoreCoord probe_core = is_quasar_arch() ? receiver_core : sender_core;
+    if (pad_room == ResizePadRoom::PENDING) {
+        // Wait until all E1 entries have arrived before checking that the resize is still blocked. A timeout
+        // fails the test but lets the rest of it run, so B still releases A.
+        const uint32_t l1_alignment = MetalContext::instance().hal().get_alignment(HalMemType::L1);
+        const uint32_t e1_units = total_entries_e1 * (e1 / l1_alignment);
+        uint32_t sent = 0;
+        uint32_t acked = 0;
+        bool e1_arrived = false;
+        for (uint32_t i = 0; i < 10000; ++i) {
+            const auto credits = prefetcher_pipe_test::read_pipe_credits(device, pipe, probe_core);
+            sent = credits.first;
+            acked = credits.second;
+            if (sent - acked >= e1_units) {
+                e1_arrived = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_TRUE(e1_arrived)
+            << "Timed out waiting for the E1 entries before checking resize backpressure; probe credits=" << sent << "/"
+            << acked << " expected outstanding=" << e1_units;
+    }
 
     // A resizes before any receiver is enqueued exactly when the pad fits.
     const bool resized_early =
@@ -3083,11 +3539,8 @@ bool run_coordinated_resize(
         EXPECT_FALSE(resized_early) << "set_entry_size(E2) published its pad into a full ring; sender credits="
                                     << sender_sent << "/" << sender_acked;
     }
-    // Quasar: local pages_sent is updated via cached stores; mid-run host TL1 peeks of the
-    // sender slot often still see 0 even after an L2 flush on emu. The receiver slot is
-    // incremented by NOC atomics into TL1, so it is the reliable undrained-E1 probe.
     if (is_quasar_arch()) {
-        const auto [recv_sent, recv_acked] = prefetcher_pipe_test::read_pipe_credits(device, pipe, receiver_core);
+        const auto [recv_sent, recv_acked] = prefetcher_pipe_test::read_pipe_credits(device, pipe, probe_core);
         EXPECT_LT(recv_acked, recv_sent)
             << "E1 unexpectedly drained before its receiver program was enqueued; receiver credits=" << recv_sent << "/"
             << recv_acked << " sender credits=" << sender_sent << "/" << sender_acked;
@@ -3110,7 +3563,7 @@ bool run_coordinated_resize(
     program_b.set_program_run_args(pipe_run_args(pipe));
     distributed::MeshWorkload workload_b;
     workload_b.add_program(persistent_unit_mesh_device_range(), std::move(program_b));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload_b, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload_b, false);
 
     if (pad_room == ResizePadRoom::PENDING) {
         EXPECT_TRUE(poll_sem_set(device, sender_core, resized_sem.address(), 10000))
@@ -3121,7 +3574,7 @@ bool run_coordinated_resize(
     Program program_c = make_receiver_program(device, pipe, e2, total_entries_e2);
     distributed::MeshWorkload workload_c;
     workload_c.add_program(persistent_unit_mesh_device_range(), std::move(program_c));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload_c, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload_c, false);
 
     // Release A to push at E2; C is already bound/running on the peer sub-device.
     MetalContext::instance().get_cluster().write_core(
@@ -3131,7 +3584,7 @@ bool run_coordinated_resize(
         go_sem.address());
 
     mesh_device->reset_sub_device_stall_group();
-    distributed::Finish(mesh_device->mesh_command_queue());
+    distributed::Finish(mesh_device->mesh_command_queue(0));
 
     // E2 entries start at the first E2 grid point at or after the E1 cursor and wrap at the usable limit.
     // Their expected counter values continue after the E1 entries.
@@ -3384,6 +3837,311 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_MultiPipeAccessor_CrossProgram_2S2R
         verify_relay_results(
             device, receiver_cores, result_addr, 1, m2::DFBAccessPattern::STRIDED, total_entries, total_entries),
         2u);
+}
+
+// ============================================================================
+// Command lists: PrefetcherPipe parameters
+// ============================================================================
+
+// One Program relays pipes "a" and "b". They are carved from one space, so they share their addresses in the recorded
+// commands, and here also one relay DFB.
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddresses) {
+    if (!is_fast_dispatch() || is_quasar()) {
+        GTEST_SKIP() << "Command lists require fast dispatch on Wormhole B0 or Blackhole";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(2, 2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    distributed::MeshDevice& device = *mesh_device;
+    auto& cq = mesh_device->mesh_command_queue();
+    constexpr uint32_t entry_size = 256;
+    constexpr uint32_t ring_depth = 4;
+    constexpr uint32_t total_entries = 8;
+    const CoreCoord sender_a(0, 0);
+    const CoreCoord sender_b(1, 0);
+    const CoreRangeSet senders(CoreRange(sender_a, sender_b));
+    const CoreRangeSet receivers(CoreRange(CoreCoord(0, 1), CoreCoord(1, 1)));
+    const std::vector<std::pair<CoreCoord, CoreRangeSet>> mappings = {
+        {sender_a, CoreRangeSet(CoreRange(CoreCoord(0, 1)))}, {sender_b, CoreRangeSet(CoreRange(CoreCoord(1, 1)))}};
+    const auto make_space = [&](uint32_t ring_size) {
+        return experimental::CreatePrefetcherPipeSpace(
+            mesh_device->mesh_command_queue(0),
+            experimental::PrefetcherPipeSpaceConfig{
+                .sender_cores = senders,
+                .receiver_domain = receivers,
+                .ring_size = ring_size,
+                .max_receivers_per_pipe = 1,
+            });
+    };
+    auto space = make_space(entry_size * ring_depth);
+    auto moved_space = make_space(entry_size * ring_depth);
+    auto bigger_space = make_space(2 * entry_size * ring_depth);
+    std::vector<experimental::PrefetcherPipe> pipes = space.create_pipes(mappings);
+    std::vector<experimental::PrefetcherPipe> moved = moved_space.create_pipes(mappings);
+    std::vector<experimental::PrefetcherPipe> bigger = bigger_space.create_pipes(mappings);
+    ASSERT_NE(moved[0].config_address(), pipes[0].config_address());
+    ASSERT_NE(moved[0].buffer_address(), pipes[0].buffer_address());
+
+    const experimental::PrefetcherPipeParamName name_a{"a"};
+    const experimental::PrefetcherPipeParamName name_b{"b"};
+    auto result_buffer = cross_node_dfb_test::make_cross_node_data_buffer(device, receivers, 32, 1);
+    const uint32_t result_addr = static_cast<uint32_t>(result_buffer->address());
+    const SenderKernelParams sender_params{.entry_size = entry_size, .num_entries = total_entries};
+    RelayConsumerSpecs consumer = make_relay_consumer(
+        {name_a, name_b},
+        RelayConsumerParams{
+            .entry_size = entry_size,
+            .ring_depth = ring_depth,
+            .pipe_total_entries = total_entries,
+            .entries_per_consumer = total_entries,
+        });
+    m2::ProgramSpec spec{
+        .name = "pipe_relay_command_list",
+        .kernels = {sender_kernel_spec("sender", {name_a, name_b}, sender_params), consumer.receiver, consumer.compute},
+        .dataflow_buffers = {consumer.relay},
+        .work_units =
+            {work_unit("sender_wu", {"sender"}, senders), work_unit("receiver_wu", {"receiver", "compute"}, receivers)},
+        .advanced_options =
+            {.prefetcher_pipe_parameters =
+                 {pipe_parameter(name_a, pipes[0], entry_size), pipe_parameter(name_b, pipes[1], entry_size)}},
+    };
+    Program program(device, spec);
+    {
+        m2::ProgramRunArgs args;
+        m2::ProgramRunArgs::KernelRunArgs sender_args{.kernel = m2::KernelSpecName{"sender"}};
+        for (const auto& pipe : pipes) {
+            prefetcher_pipe_test::write_sender_l1_staging(
+                device, pipe.sender_cores(), pipe, sender_params.data_pattern(), entry_size, total_entries, 1);
+            m2::AddRuntimeArgsForNode(
+                sender_args.runtime_arg_values,
+                pipe.sender_core(),
+                {{"staging_addr", prefetcher_pipe_test::sender_l1_staging_address(pipe)}});
+        }
+        args.kernel_run_args = {std::move(sender_args), compute_result_args(receivers, result_addr)};
+        args.advanced_options.prefetcher_pipe_args = {
+            {name_a, experimental::PrefetcherPipeArgument{pipes[0]}},
+            {name_b, experimental::PrefetcherPipeArgument{pipes[1]}}};
+        program.set_program_run_args(args);
+    }
+    distributed::MeshWorkload workload;
+    workload.add_program(persistent_unit_mesh_device_range(), std::move(program));
+    const Program& recorded = workload.get_programs().begin()->second;
+
+    const experimental::CmdListPrefetcherPipeArgName arg_a{"a"};
+    const experimental::CmdListPrefetcherPipeArgName arg_b{"b"};
+    const auto pipe_info = [&](const experimental::PrefetcherPipeParamName& name) {
+        return std::vector<experimental::CmdListPrefetcherPipeArgInfo>{{.program = recorded, .param_name = name}};
+    };
+    const auto patch_args = [&](experimental::PrefetcherPipe& a, experimental::PrefetcherPipe* b) {
+        CmdListArgPatch patch;
+        patch.advanced_options.prefetcher_pipe_args.emplace(arg_a, experimental::PrefetcherPipeArgument{a});
+        if (b != nullptr) {
+            patch.advanced_options.prefetcher_pipe_args.emplace(arg_b, experimental::PrefetcherPipeArgument{*b});
+        }
+        return patch;
+    };
+
+    // A pipe sharing its addresses with a pipe whose parameter is not on the list cannot move.
+    {
+        CommandListBuilder builder(device);
+        builder.add(
+            cq,
+            workload,
+            CmdListParameters{.advanced_options = {.prefetcher_pipe_parameters = {{arg_a, pipe_info(name_a)}}}});
+        auto list = builder.build(cq);
+        EXPECT_ANY_THROW(list.update_args(patch_args(moved[0], nullptr)));
+    }
+
+    // Replays `list` and checks its senders wrote, and its relays read, the rings of `used` and not of `unused`.
+    const auto expect_replay_uses = [&](CommandList& list,
+                                        const std::vector<experimental::PrefetcherPipe>& used,
+                                        const std::vector<experimental::PrefetcherPipe>& unused) {
+        std::vector<uint32_t> zeros(2, 0);
+        for (size_t i = 0; i < used.size(); ++i) {
+            prefetcher_pipe_test::zero_receiver_rings(device, used[i]);
+            prefetcher_pipe_test::zero_receiver_rings(device, unused[i]);
+            slow_dispatch::WriteToL1(
+                device, mappings[i].second.ranges().front().start_coord, result_addr, zeros, CoreType::WORKER);
+        }
+        EnqueueCommandList(cq, list, /*blocking=*/true);
+        EXPECT_EQ(
+            verify_relay_results(
+                device, receivers, result_addr, 1, m2::DFBAccessPattern::STRIDED, total_entries, total_entries),
+            2u);
+        for (size_t i = 0; i < used.size(); ++i) {
+            const CoreCoord receiver = mappings[i].second.ranges().front().start_coord;
+            EXPECT_TRUE(prefetcher_pipe_test::verify_receiver_ring(
+                device,
+                used[i],
+                receiver,
+                sender_params.data_pattern(),
+                entry_size,
+                ring_depth,
+                0,
+                1,
+                total_entries - ring_depth));
+            const auto old_ring =
+                prefetcher_pipe_test::read_receiver_ring_bytes(device, unused[i], receiver, unused[i].ring_size());
+            EXPECT_TRUE(std::ranges::all_of(old_ring, [](uint8_t b) { return b == 0; }));
+        }
+    };
+
+    CommandListBuilder builder(device);
+    builder.add(
+        cq,
+        workload,
+        CmdListParameters{
+            .advanced_options = {
+                .prefetcher_pipe_parameters = {{arg_a, pipe_info(name_a)}, {arg_b, pipe_info(name_b)}}}});
+    auto list = builder.build(cq);
+    auto unpatched = builder.build(cq);
+
+    EXPECT_ANY_THROW({
+        CmdListArgPatch patch;
+        patch.advanced_options.prefetcher_pipe_args.emplace(
+            experimental::CmdListPrefetcherPipeArgName{"unknown"}, experimental::PrefetcherPipeArgument{moved[0]});
+        list.update_args(patch);
+    });
+    EXPECT_ANY_THROW(list.update_args(patch_args(bigger[0], &bigger[1])));
+    EXPECT_ANY_THROW(list.update_args(patch_args(moved[0], nullptr)));
+    EXPECT_ANY_THROW(list.update_args(patch_args(moved[0], &pipes[1])));
+    // A rejected patch leaves the list on its pipes.
+    expect_replay_uses(list, pipes, moved);
+
+    list.update_args(patch_args(moved[0], &moved[1]));
+    expect_replay_uses(list, moved, pipes);
+    // A list built from the same recording keeps the old pipes.
+    expect_replay_uses(unpatched, pipes, moved);
+}
+
+// A sender Program and a receiver Program on one pipe. update_args() must move both or neither when both are in the
+// list, and may move either when the list holds only that one.
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_RejectsMovingOneSideOfAPipe) {
+    if (!is_fast_dispatch() || is_quasar()) {
+        GTEST_SKIP() << "Command lists require fast dispatch on Wormhole B0 or Blackhole";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(1, 2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    distributed::MeshDevice& device = *mesh_device;
+    auto& cq = mesh_device->mesh_command_queue();
+    constexpr uint32_t entry_size = 256;
+    constexpr uint32_t ring_depth = 4;
+    constexpr uint32_t total_entries = 8;
+    const CoreCoord sender(0, 0);
+    const CoreRangeSet senders(CoreRange{sender});
+    const CoreRangeSet receivers(CoreRange{CoreCoord(0, 1)});
+    const std::vector<std::pair<CoreCoord, CoreRangeSet>> mappings = {{sender, receivers}};
+    const auto make_space = [&] {
+        return experimental::CreatePrefetcherPipeSpace(
+            mesh_device->mesh_command_queue(0),
+            experimental::PrefetcherPipeSpaceConfig{
+                .sender_cores = senders,
+                .receiver_domain = receivers,
+                .ring_size = entry_size * ring_depth,
+                .max_receivers_per_pipe = 1,
+            });
+    };
+    auto space = make_space();
+    auto moved_space = make_space();
+    std::vector<experimental::PrefetcherPipe> pipes = space.create_pipes(mappings);
+    std::vector<experimental::PrefetcherPipe> moved = moved_space.create_pipes(mappings);
+
+    const experimental::PrefetcherPipeParamName name{"a"};
+    auto result_buffer = cross_node_dfb_test::make_cross_node_data_buffer(device, receivers, 32, 1);
+    const uint32_t result_addr = static_cast<uint32_t>(result_buffer->address());
+    const auto pipe_args = [&](std::vector<m2::ProgramRunArgs::KernelRunArgs> kernels) {
+        m2::ProgramRunArgs args;
+        args.kernel_run_args = std::move(kernels);
+        args.advanced_options.prefetcher_pipe_args = {{name, experimental::PrefetcherPipeArgument{pipes[0]}}};
+        return args;
+    };
+
+    const SenderKernelParams sender_params{.entry_size = entry_size, .num_entries = total_entries};
+    m2::ProgramSpec sender_spec{
+        .name = "pipe_command_list_sender",
+        .kernels = {sender_kernel_spec("sender", {name}, sender_params)},
+        .work_units = {work_unit("sender_wu", {"sender"}, senders)},
+        .advanced_options = {.prefetcher_pipe_parameters = {pipe_parameter(name, pipes[0], entry_size)}},
+    };
+    Program sender_program(device, sender_spec);
+    {
+        m2::ProgramRunArgs::KernelRunArgs sender_args{.kernel = m2::KernelSpecName{"sender"}};
+        m2::AddRuntimeArgsForNode(
+            sender_args.runtime_arg_values,
+            sender,
+            {{"staging_addr", prefetcher_pipe_test::sender_l1_staging_address(pipes[0])}});
+        sender_program.set_program_run_args(pipe_args({std::move(sender_args)}));
+    }
+    RelayConsumerSpecs consumer = make_relay_consumer(
+        {name},
+        RelayConsumerParams{
+            .entry_size = entry_size,
+            .ring_depth = ring_depth,
+            .pipe_total_entries = total_entries,
+            .entries_per_consumer = total_entries,
+        });
+    m2::ProgramSpec receiver_spec{
+        .name = "pipe_command_list_receiver",
+        .kernels = {consumer.receiver, consumer.compute},
+        .dataflow_buffers = {consumer.relay},
+        .work_units = {work_unit("receiver_wu", {"receiver", "compute"}, receivers)},
+        .advanced_options = {.prefetcher_pipe_parameters = {pipe_parameter(name, pipes[0], entry_size)}},
+    };
+    Program receiver_program(device, receiver_spec);
+    receiver_program.set_program_run_args(pipe_args({compute_result_args(receivers, result_addr)}));
+
+    distributed::MeshWorkload sender_workload;
+    sender_workload.add_program(persistent_unit_mesh_device_range(), std::move(sender_program));
+    distributed::MeshWorkload receiver_workload;
+    receiver_workload.add_program(persistent_unit_mesh_device_range(), std::move(receiver_program));
+
+    const experimental::CmdListPrefetcherPipeArgName tx{"tx"};
+    const experimental::CmdListPrefetcherPipeArgName rx{"rx"};
+    const auto parameters = [&](const experimental::CmdListPrefetcherPipeArgName& arg,
+                                const distributed::MeshWorkload& workload) {
+        return CmdListParameters{
+            .advanced_options = {
+                .prefetcher_pipe_parameters = {
+                    {arg,
+                     std::vector<experimental::CmdListPrefetcherPipeArgInfo>{
+                         {.program = workload.get_programs().begin()->second, .param_name = name}}}}}};
+    };
+    const auto patch_of = [&](std::initializer_list<experimental::CmdListPrefetcherPipeArgName> args) {
+        CmdListArgPatch patch;
+        for (const auto& arg : args) {
+            patch.advanced_options.prefetcher_pipe_args.emplace(arg, experimental::PrefetcherPipeArgument{moved[0]});
+        }
+        return patch;
+    };
+
+    // Both sides are command-list parameters.
+    {
+        CommandListBuilder builder(device);
+        builder.add(cq, sender_workload, parameters(tx, sender_workload));
+        builder.add(cq, receiver_workload, parameters(rx, receiver_workload));
+        auto list = builder.build(cq);
+        EXPECT_ANY_THROW(list.update_args(patch_of({tx})));
+        EXPECT_ANY_THROW(list.update_args(patch_of({rx})));
+        EXPECT_NO_THROW(list.update_args(patch_of({tx, rx})));
+    }
+    // The receiver is recorded but is not a command-list parameter, so the sender cannot leave it.
+    {
+        CommandListBuilder builder(device);
+        builder.add(cq, sender_workload, parameters(tx, sender_workload));
+        builder.add(cq, receiver_workload, CmdListParameters{});
+        auto list = builder.build(cq);
+        EXPECT_ANY_THROW(list.update_args(patch_of({tx})));
+    }
+    // The list holds only the sender. Its receiver runs outside the list, so the sender moves freely.
+    {
+        CommandListBuilder builder(device);
+        builder.add(cq, sender_workload, parameters(tx, sender_workload));
+        auto list = builder.build(cq);
+        EXPECT_NO_THROW(list.update_args(patch_of({tx})));
+    }
 }
 
 }  // namespace tt::tt_metal

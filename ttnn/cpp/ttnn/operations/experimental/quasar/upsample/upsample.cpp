@@ -4,16 +4,17 @@
 
 #include "upsample.hpp"
 #include <algorithm>
-#include "tt-metalium/shape.hpp"
+#include "tt-metalium/vocabulary/shape.hpp"
 #include "ttnn/operations/experimental/quasar/upsample/device/upsample_device_operation.hpp"
-#include "tt-metalium/buffer_types.hpp"
-#include "tt-metalium/work_split.hpp"
+#include "ttnn/operations/experimental/quasar/upsample/device/upsample_common.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/experimental/quasar/halo/halo.hpp"
 #include "ttnn/operations/experimental/quasar/reshape_view/reshape.hpp"
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::operations::experimental::quasar::upsample {
 
@@ -88,6 +89,13 @@ ttnn::Tensor upsample(
     const std::string& mode,
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input_tensor.dtype()),
+        "Quasar upsample does not support MX tensors ({}): it replicates per-pixel channel sticks of a row-major "
+        "tensor, and an MX tile (32-element blocks with a shared scale) has no row-major layout. Typecast to "
+        "bfloat16 first.",
+        input_tensor.dtype());
+
     tt::tt_metal::MemoryConfig mem_config = output_mem_config.value_or(input_tensor.memory_config());
 
     // Parse scale factors from variant - extract as floats
@@ -115,7 +123,15 @@ ttnn::Tensor upsample(
         },
         scale_factor);
 
-    // Validation is handled by the device operation's validate_on_program_cache_miss
+    // The device operation validates the rest, but bilinear mode builds the halo from these scales first.
+    TT_FATAL(scale_h > 0.0f, "scale_factor_h must be positive, got {}", scale_h);
+    TT_FATAL(scale_w > 0.0f, "scale_factor_w must be positive, got {}", scale_w);
+    TT_FATAL(
+        mode != "bilinear" || (operations::experimental::quasar::upsample::is_integer_scale(scale_h) &&
+                               operations::experimental::quasar::upsample::is_integer_scale(scale_w)),
+        "bilinear mode requires integer scale factors, got ({}, {})",
+        scale_h,
+        scale_w);
 
     auto* device = input_tensor.device();
     TT_FATAL(device != nullptr, "upsample expects an allocated device tensor as input");

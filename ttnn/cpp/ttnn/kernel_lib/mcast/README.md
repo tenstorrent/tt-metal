@@ -17,7 +17,9 @@ selects hardware multicast or chain unicast without requiring separate kernel im
 
 The host and device entry-point headers contain usage examples. Both device entry points produce the same channel
 interface: kernels obtain a sender with `sender(noc)` and a receiver with `receiver(noc)`. Role-polymorphic kernels can
-use `optional_sender(noc)`, `optional_receiver(noc)`, `can_send()`, and `can_receive()`.
+use `optional_sender(noc)`, `optional_receiver(noc)`, `can_send()`, and `can_receive()`. A kernel that only waits for the signal
+of a fixed-sender hardware-multicast Flag channel without a handshake, such as a second kernel on a receiving core, is
+attached through the `observers` argument of the `ProgramDescriptor` `attach()` and calls `observe_signal()`.
 
 For example, a Metal 2.0 host attachment and device declaration share the `channel` prefix:
 
@@ -32,6 +34,10 @@ constexpr auto channel = MCAST_ARGS(channel);
 The decoded channel selects the pipe implementation from the host-configured `TransferMode`. A regular or irregular
 hardware multicast uses `SenderPipe` and `ReceiverPipe`. `TransferMode::ChainUnicast` uses `ChainSenderPipe` and
 `ChainReceiverPipe`; a chain receiver calls `receive_and_forward()` so intermediate receivers relay the payload.
+
+A rotating hardware-multicast Flag channel uses a third semaphore, a sender-local signal source that holds VALID for
+the kernel's lifetime, so the NoC never reads the data-ready cell the sender clears and receives on. Such a channel sends
+only VALID.
 
 ## File map
 
