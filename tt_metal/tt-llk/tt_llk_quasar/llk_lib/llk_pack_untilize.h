@@ -101,15 +101,13 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
     ckernel_template temp = (tensor_shape.num_faces_c_dim == 1)
                                 ? ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(next_tile_dest_rows))
                                 : ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(face_dest_rows), pack_face_rows(next_tile_dest_rows));
-    if (num_outer_loops == 1)
+    // The last PACR of every outer loop resets the row index, so no start op is needed: the init and the previous call leave it at 0.
+    // PACR_STRIDE with Src_Row_Idx_Inc set and a value of 0 resets the row counter instead of stepping it; the PACR still advances the L1 tile index.
+    const std::uint32_t reset_row_idx = pack_face_rows(0 /*dest_rows_to_next_face*/);
+    temp.set_last_inner_loop_instr(reset_row_idx);
+    temp.set_last_outer_loop_instr(reset_row_idx);
+    if (num_outer_loops > 1)
     {
-        // One outer loop: the next call sets both tile indices before any PACR, so only the row index needs a reset.
-        // The last PACR resets it with a row step of 0 and still advances the L1 tile index, so no op runs before the first PACR.
-        temp.set_last_outer_loop_instr(pack_face_rows(0 /*dest_rows_to_next_face*/));
-    }
-    else
-    {
-        temp.set_start_op(TT_OP_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_pacr::PACK0, 0));
         temp.set_end_ops(
             TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS * l1_row_stride - block_face_columns),
             TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS));
@@ -201,7 +199,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
  *       PACR_UNTILIZE path: PACR_STRIDE reads Dest relative to THCON_PACKER0_REG0_SRC_ADDR_OFFSET, which
  *       @ref _llk_pack_dest_semaphore_section_done_ moves per SyncHalf bank, while PACR_UNTILIZE ignores it. The ISA does
  *       not document this; tests/python_tests/quasar/test_pack_untilize_semaphore_sync_quasar.py establishes it for
- *       1x32, 2x32 and 8x32 tiles.
+ *       1x32, 2x32, 4x32 and 8x32 tiles.
  */
 template <bool is_fp32_dest_acc_en>
 inline void _llk_pack_untilize_(const std::uint32_t dest_idx, const std::uint32_t l1_tile_idx, const TensorShape& tensor_shape)

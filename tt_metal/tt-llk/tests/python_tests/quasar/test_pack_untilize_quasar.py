@@ -49,6 +49,7 @@ PACK_UNTILIZE_TILE_SIZES = [
     (32, 32),
     (1, 32),
     (2, 32),
+    (4, 32),
 ]
 
 # Quasar has no UInt16 encoding: UInt16 rides the Int16 datapath (see infer_data_formats).
