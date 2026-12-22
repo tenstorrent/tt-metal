@@ -749,12 +749,46 @@ def test_private_slot_storage(monkeypatch, expect_error):
     assert len(private) == 28 and len(scratch) == 11
     assert len(allocations) == len(set(exports) | private | scratch) == 44
     assert workspace.block_max is None
-    assert HistoryScratch(storage, two_level_cutover=0).block_max is None
     large = SimpleNamespace(mesh=mesh, max_seq_len=1049600)
     assert HistoryScratch(large).block_max is None
-    enabled = HistoryScratch(large, two_level_cutover=131072)
-    assert tuple(enabled.block_max.shape) == (1, 1, 160, 16416)
-    assert enabled.two_level_cutover == 131072
+
+
+@pytest.mark.parametrize("links", [1, 2])
+def test_history_links_and_maxima(monkeypatch, links):
+    from unittest.mock import Mock
+
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import history as H
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import ring_score
+
+    mesh = SimpleNamespace(shape=(8, 4))
+    ccl = Mock()
+    supported = Mock(return_value=True)
+    gather, score = Mock(), Mock()
+    for module in (H, ring_score):
+        monkeypatch.setattr(module, "get_tt_ccl", lambda mesh: ccl)
+    for op in ("zeros", "from_torch", "to_layout", "slice"):
+        monkeypatch.setattr(R.ttnn, op, Mock())
+    monkeypatch.setattr(R.ttnn, "allocate_tensor_on_device", lambda shape, *args: Mock(shape=shape))
+    monkeypatch.setattr(R.ttnn.experimental, "is_sparse_kv_dispatch_supported", supported)
+    monkeypatch.setattr(R.ttnn.experimental, "high_bw_all_gather", gather)
+    monkeypatch.setattr(R.ttnn.experimental, "ring_indexer_score_dsa", score)
+    scratch = H.HistoryScratch(SimpleNamespace(mesh=mesh, max_seq_len=1049600), dispatch_from=256000, num_links=links)
+    supported.assert_called_once_with(mesh, 32, 16416 * 32, links)
+    ccl.get_sparse_kv_dispatch_planner.assert_called_once_with(links)
+    scratch.gather()
+    assert gather.call_args.kwargs["num_links"] == links
+    assert scratch.block_max is None
+    scratch.dispatching = True
+    assert tuple(scratch.block_max.shape) == (1, 1, 160, 16416)
+    ring_score.RingScore(mesh, num_links=scratch.num_links)(
+        None, scratch.key_shard, None, None, block_max=scratch.block_max
+    )
+    assert score.call_args.kwargs["num_links"] == links
+    assert score.call_args.kwargs["block_max_output"] is scratch.dispatch_max
+    scratch.dispatching = False
+    assert scratch.block_max is None
+    small = H.HistoryScratch(SimpleNamespace(mesh=mesh, max_seq_len=10240), dispatch_from=0, num_links=links)
+    assert small.dispatching and small.block_max is None
 
 
 @pytest.mark.parametrize("end", [32, 64])
@@ -838,12 +872,16 @@ def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, mod
     cache = SimpleNamespace(state=SlotState(2, capacity), max_seq_len=capacity)
     runtime = R.FlashRuntime(None, None, config, dispatch_from=cutoff)
     maxima = object()
-    scratch = SimpleNamespace(dispatching=False, block_max=None, enable_overlap=Mock())
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import HistoryScratch
 
-    def stage(*args, dispatch_from, two_level_cutover, num_links):
+    scratch = HistoryScratch.__new__(HistoryScratch)
+    scratch.dispatching = False
+    scratch.enable_overlap = Mock()
+
+    def stage(*args, dispatch_from, num_links):
         assert dispatch_from == (cutoff if True in modes else None)
-        assert two_level_cutover == (0 if True in modes else None)
-        scratch.block_max = maxima if two_level_cutover == 0 else None
+        assert num_links == config.num_links
+        scratch.dispatch_max = maxima if dispatch_from is not None else None
         return SimpleNamespace(scratch=scratch)
 
     monkeypatch.setattr(R.ttnn.experimental, "is_sparse_kv_dispatch_supported", lambda *args: supported)
@@ -880,6 +918,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
     scratch = runtime.overlap = H.HistoryScratch.__new__(H.HistoryScratch)
     runtime.stage = SimpleNamespace(served=cache, scratch=scratch)
     scratch.mesh = mesh
+    scratch.num_links = 1
     scratch.prefix, scratch.kv_shard, scratch.kv_gather = "prefix", "shard", "gather"
     resources = SimpleNamespace(
         manager_id=41,
@@ -909,6 +948,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
         assert options["ready_semaphore"] == "ready" and options["data_valid_semaphore"] == "valid"
         assert options["output_tensor"] == "gather" and options["gathered_prefix_tensor"] == "prefix"
         assert options["gathered_slab_global"] == 1024
+        assert options["num_links"] == 1
         if interrupted and len(owners) == 15:
             raise KeyboardInterrupt("second packed chunk")
 

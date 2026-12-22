@@ -30,7 +30,6 @@ class FlashRuntime:
         if dispatch_from is not None and dispatch_from < 0:
             raise ValueError("Flash KV dispatch threshold must be nonnegative")
         self.dispatch_from = dispatch_from
-        self._dispatch_max = None
         self.mesh_device = mesh
         self.config = params
         self.checkpoint = checkpoint
@@ -66,9 +65,6 @@ class FlashRuntime:
     def _set_delivery(self, dispatch):
         if self.dispatch_from is not None:
             self.stage.scratch.dispatching = dispatch
-            # Reuse the delivery traces. Gather ranks 1024 directly. Dispatch
-            # builds maxima and ranks 2048 without a second runtime cutoff.
-            self.stage.scratch.block_max = self._dispatch_max if dispatch else None
 
     def compile(self, kv_cache):
         if self.stage is not None:
@@ -89,11 +85,8 @@ class FlashRuntime:
             Path(self.config.weight_cache_path),
             kv_cache,
             dispatch_from=self.dispatch_from,
-            two_level_cutover=0 if self.dispatch_from is not None else None,
             num_links=self.config.num_links,
         )
-        if self.dispatch_from is not None:
-            self._dispatch_max = self.stage.scratch.block_max
         width = self.config.forward_chunks
         rows = torch.zeros(8, 1, width * (CHUNK // 8), dtype=torch.int32)
         self.ids = _upload_ids(rows, mesh, mesh_shape=(8, 4), sp_axis=0)

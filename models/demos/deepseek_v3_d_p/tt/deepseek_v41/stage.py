@@ -36,7 +36,6 @@ class FlashStage:
         cache: Path,
         served: ServedCache,
         *,
-        two_level_cutover=None,
         dispatch_from=None,
         num_links=2,
     ):
@@ -50,9 +49,7 @@ class FlashStage:
             mesh, capacity, theta=config["compress_rope_theta"], scaling=config["rope_scaling"]
         )
         self.blocks = []
-        self.scratch = HistoryScratch(
-            storage, two_level_cutover=two_level_cutover, dispatch_from=dispatch_from, num_links=num_links
-        )
+        self.scratch = HistoryScratch(storage, dispatch_from=dispatch_from, num_links=num_links)
         pairs = {}
         for role in roles[:-1]:
             layer = role.layer_id
