@@ -56,6 +56,7 @@ from .pipelines.sfpu import (
     Where,
 )
 from .pipelines.sfpu_binary import BinarySfpu
+from .pipelines.sfpu_binary_bcast import SfpuBinaryBcast
 from .pipelines.sfpu_ema import Ema
 from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
@@ -116,6 +117,7 @@ __all__ = [
     "SfpuGolden",
     "SfpuModel",
     "SfpuOp",
+    "SfpuBinaryBcast",
     "SfpuMaxPoolWithIndices",
     "SfpuReduce",
     "Square",
