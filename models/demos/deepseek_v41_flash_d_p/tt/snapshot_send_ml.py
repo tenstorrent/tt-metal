@@ -39,7 +39,7 @@ constexpr uint32_t PAGE = get_compile_time_arg_val(0);
 constexpr uint32_t NLMAX = get_compile_time_arg_val(1);
 constexpr uint32_t NB = 4;
 constexpr uint32_t BR = 32;
-constexpr uint32_t RW = 8;  // words a table row
+constexpr uint32_t RW = 8;  // words a table row (DRAM page 32 B; in L1 each row at a 64 B stride: DRAM reads keep 64 B alignment)
 constexpr auto g_args = TensorAccessorArgs<2>();
 constexpr auto s_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
 constexpr auto t_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
@@ -56,20 +56,20 @@ void kernel_main() {
     const auto S = TensorAccessor(s_args, slab, PAGE);
     const auto T = TensorAccessor(t_args, table, RW * 4);
     const uint32_t tab = (get_write_ptr(0) + 63) & ~63u;           // (NLMAX + 1) rows of RW words
-    const uint32_t buf = (tab + (NLMAX + 1) * RW * 4 + 63) & ~63u;  // BR rows
+    const uint32_t buf = (tab + (NLMAX + 1) * 64 + 63) & ~63u;  // BR rows
     const uint32_t zbuf = buf + BR * PAGE;                          // one zero row
     noc_async_read(T.get_noc_addr(0), tab, RW * 4);
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* tw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tab);
     const uint32_t nl = tw[0] < NLMAX ? tw[0] : NLMAX;
     for (uint32_t l = 0; l < nl; ++l) {
-        noc_async_read(T.get_noc_addr(1 + l), tab + (1 + l) * RW * 4, RW * 4);
+        noc_async_read(T.get_noc_addr(1 + l), tab + (1 + l) * 64, RW * 4);
     }
     noc_async_read_barrier();
     bool zeroed = false;
     uint32_t seen[NB] = {0, 0, 0, 0};
     for (uint32_t l = 0; l < nl; ++l) {
-        volatile tt_l1_ptr uint32_t* row = tw + (1 + l) * RW;
+        volatile tt_l1_ptr uint32_t* row = tw + (1 + l) * 16;
         const auto G = TensorAccessor(g_args, row[0], PAGE);
         const uint32_t page0 = row[1], rrp = row[2], cp = row[3];
         uint32_t kind[NB], codes[NB];
@@ -173,18 +173,18 @@ void kernel_main() {
     const auto T = TensorAccessor(t_args, table, RW * 4);
     auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
     const uint32_t tab = (get_write_ptr(0) + 63) & ~63u;
-    const uint32_t buf = (tab + (NLMAX + 1) * RW * 4 + 63) & ~63u;
+    const uint32_t buf = (tab + (NLMAX + 1) * 64 + 63) & ~63u;
     noc_async_read(T.get_noc_addr(0), tab, RW * 4);
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* tw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tab);
     const uint32_t nl = tw[0] < NLMAX ? tw[0] : NLMAX;
     for (uint32_t l = 0; l < nl; ++l) {
-        noc_async_read(T.get_noc_addr(1 + l), tab + (1 + l) * RW * 4, RW * 4);
+        noc_async_read(T.get_noc_addr(1 + l), tab + (1 + l) * 64, RW * 4);
     }
     noc_async_read_barrier();
     bool busy = false;  // (a port with no block this call never touches its fabric connection)
     for (uint32_t l = 0; l < nl && !busy; ++l) {
-        const uint32_t cp = tw[(1 + l) * RW + 3];
+        const uint32_t cp = tw[(1 + l) * 16 + 3];
         for (uint32_t b = 0; b < NB; ++b) {
             const uint32_t code = snap_code(cp, b);
             busy = busy || (code != CODE_ZERO && code != CODE_LOCAL && snap_child(code, mr, mc, nr, nc, R, C, wx, wy));
@@ -204,7 +204,7 @@ void kernel_main() {
     conn.open();
     uint32_t used[NB] = {0, 0, 0, 0};
     for (uint32_t l = 0; l < nl; ++l) {
-        volatile tt_l1_ptr uint32_t* row = tw + (1 + l) * RW;
+        volatile tt_l1_ptr uint32_t* row = tw + (1 + l) * 16;
         const auto G = TensorAccessor(g_args, row[0], PAGE);
         const uint32_t page0 = row[1], rrp = row[2], cp = row[3];
         for (uint32_t b = 0; b < NB; ++b) {
@@ -283,7 +283,7 @@ class SnapshotSendML(SnapshotSend):
             processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
         )
         geo = [self.R, self.C, int(bool(self.wrap_x)), int(bool(self.wrap_y))]
-        tab_b = (self.nl_max + 1) * ROW_WORDS * 4 + 64
+        tab_b = (self.nl_max + 1) * 64 + 64
         md = ttnn.MeshProgramDescriptor()
         hc = ttnn.CoreCoord(*HOME)
         for r in range(self.R):
