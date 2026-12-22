@@ -50,13 +50,19 @@ def run_main(monkeypatch):
     monkeypatch.setenv("PREFILL_PRODUCER_CHUNKS", str(CHUNKS))
     monkeypatch.setenv("PREFILL_SEND_SHUTDOWN", "1")
 
-    def run(*, drain_acks, channel=True, received=None, failed_chunks=0):
+    def run(*, drain_acks, channel=True, received=None, failed_chunks=0, chunks=()):
         monkeypatch.setenv("PREFILL_PRODUCER_CHECK_PCC", "0")
         monkeypatch.setenv("PREFILL_PRODUCER_DRAIN_ACKS", "1" if drain_acks else "0")
         pushes = []
         stats = types.SimpleNamespace(
             total_chunks=CHUNKS, total_pushes=CHUNKS, completed=1, wall_s=1.0, push_ms=[1.0], resident={}
         )
+
+        def drive(cfg, push_fn):
+            for chunk in chunks:
+                push_fn([chunk])
+            return stats
+
         with mock.patch.object(producer.ttnn, "H2DStreamService") as service, mock.patch.object(
             producer, "connect_layer_completion_channel", return_value=object() if channel else None
         ) as connect, mock.patch.object(
@@ -70,9 +76,9 @@ def run_main(monkeypatch):
             "wait_for_layer_completions",
             side_effect=lambda drain, expected: 0 if drain is None else (expected if received is None else received),
         ), mock.patch.object(
-            producer, "_resolve_slot_prompts", return_value=({0: "trace"}, None, {"trace": None})
+            producer, "_resolve_slot_prompts", return_value=({0: "trace"}, None, {"trace": range(CHUNKS * 1024)})
         ), mock.patch.object(
-            producer, "run_schedule", return_value=stats
+            producer, "run_schedule", side_effect=drive
         ), mock.patch.object(
             producer, "_push", side_effect=lambda *args: pushes.append(args)
         ), mock.patch.object(
@@ -93,6 +99,31 @@ def test_drain_acks_passes_when_every_ack_arrives(run_main):
     rc, connected, pushes = run_main(drain_acks=True)
     assert (rc, connected) == (0, True)
     assert [p[-1] for p in pushes] == [b"\0" * METADATA_BYTES]  # the SHUTDOWN sentinel
+
+
+def test_visits_close_warmup_rewind_and_short_final_group(run_main, monkeypatch):
+    import struct
+
+    monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp2")
+    monkeypatch.setenv("PREFILL_INFLIGHT_DEPTH", "4")
+    monkeypatch.setenv("PREFILL_PRODUCER_WARMUP_CHUNKS", "1")
+    monkeypatch.setattr(producer, "MTP_LEVELS", 1)
+    monkeypatch.setattr(producer, "MTP_DECODE_LEVELS", 4)
+    monkeypatch.setattr(producer, "NUM_LAYERS", 106)
+    monkeypatch.setattr(producer, "NUM_ACK_LAYERS", 106)
+    pushes = [producer.ChunkPush(0, i, i * 1024, end, 1500) for i, end in enumerate((1024, 1500))] * 2
+    rc, connected, records = run_main(drain_acks=True, received=550, chunks=pushes)
+    assert (rc, connected) == (0, True)
+    assert [struct.unpack("iii", r[-1]) for r in records[:-1]] == [
+        (0, 0, 1024),
+        (0, 0, 0),
+        (0, 0, 1024),
+        (0, 1024, 1500),
+        (0, 0, 0),
+        (0, 0, 1024),
+        (0, 1024, 1500),
+        (0, 0, 0),
+    ]
 
 
 def test_drain_acks_fails_on_a_missing_ack_and_still_shuts_the_runner_down(run_main):
