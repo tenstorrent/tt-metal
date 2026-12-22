@@ -404,20 +404,21 @@ def test_v41_pre_handoff(device, expect_error):
         logits = F.linear(F.rms_norm(flat, (flat.shape[-1],), eps=cfg.norm_eps), fn)
         next_pre, post, comb = parametrize(logits, scale, base, cfg)
         collapsed = torch.einsum("ti,tih->th", pre, x)
-        _v41_check(f"{step}.terminal", collapsed, mhc_collapse(streams, carry, cfg.n))
+        hidden = mhc_collapse(streams, carry, cfg.n)
+        _v41_check(f"{step}.terminal", collapsed, hidden)
         x = torch.einsum("tij,tih->tjh", comb, x) - post.unsqueeze(-1) * collapsed.unsqueeze(1)
         pre = next_pre
-        for name, ref, got in zip(("pre", "post", "comb"), (pre, post, comb), wrap.hc_mixes(streams)):
+        coefficients = wrap.hc_mixes(streams)
+        for name, ref, got in zip(("pre", "post", "comb"), (pre, post, comb), coefficients, strict=True):
             _v41_check(f"{step}.{name}", ref, got)
-        streams, carry = wrap.forward_with_pre(streams, carry, ttnn.neg)
+        carry, tt_post, tt_comb = coefficients
+        streams = ttnn.experimental.deepseek_prefill.mhc_post_mix(streams, ttnn.neg(hidden), tt_post, tt_comb)
         _v41_check(f"{step}.streams", x, streams)
         _v41_check(f"{step}.carry", pre, carry)
     with expect_error(ValueError, "one pre coefficient"):
-        wrap.forward_with_pre(streams, streams, lambda h: h)
+        mhc_collapse(streams, streams, cfg.n)
 
     wrong = _up(device, torch.ones(1, 1, 32, 2))
-    with expect_error(ValueError, "one pre coefficient"):
-        wrap.forward_with_pre(streams, wrong, ttnn.neg)
     with expect_error(ValueError, "one pre coefficient"):
         mhc_collapse(streams, wrong, cfg.n)
 
@@ -435,10 +436,13 @@ def test_v41_trace_handoff(device):
 
     first = make(10)
     second = make(20)
+    gamma = ttnn.from_torch(torch.ones(1, 1, 1, cfg.dim, dtype=torch.bfloat16), device=device, layout=ttnn.TILE_LAYOUT)
 
     def step(args):
         wrap, x, pre = args
-        return wrap.forward_with_pre(x, pre, ttnn.neg)
+        h = ttnn.typecast(ttnn.neg(mhc_collapse(x, pre, cfg.n)), ttnn.bfloat16)
+        updated, normalized, mixes = wrap.post_norm(x, h, wrap.hc_mixes(x), gamma)
+        return updated, normalized, *wrap.split_sinkhorn(mixes)
 
     def host(output):
         return [ttnn.to_torch(t) for t in output]
@@ -466,7 +470,9 @@ def test_v41_trace_handoff(device):
             expected = a if payload is first else rebound
             for _ in range(3):
                 trace.replay()
-                for name, ref, got in zip(("streams", "carry"), expected, host(trace.output), strict=True):
+                for name, ref, got in zip(
+                    ("streams", "normalized", "pre", "post", "comb"), expected, host(trace.output), strict=True
+                ):
                     assert_equal(ref, got, name=name, bitwise=True)
 
 
@@ -493,16 +499,31 @@ def test_v41_checkpoint_handoff(device):
 
         x, pre = rows("x").split([cfg.n * cfg.dim, cfg.n], dim=-1)
         streams, carry = _up(device, x[None, None]), _up(device, pre[None, None])
-        for step, output, residual in (("attn", "attn_out", "h_mid"), ("ffn", "mlp_out", "out")):
-            wrap = TtMHCWrap(device, cfg, *(weights[f"hc_{step}_{k}"] for k in ("fn", "base", "scale")))
-            mixes = rows(f"{step}_hc").split([cfg.n, cfg.n, cfg.n**2], dim=-1)
-            for name, ref, got in zip(("pre", "post", "comb"), mixes, wrap.hc_mixes(streams)):
+
+        def wrap(step):
+            return TtMHCWrap(device, cfg, *(weights[f"hc_{step}_{k}"] for k in ("fn", "base", "scale")))
+
+        def bf16(t):
+            return ttnn.from_torch(t.bfloat16().reshape(1, 1, -1, cfg.dim), device=device, layout=ttnn.TILE_LAYOUT)
+
+        def check(step, coefficients, updated, residual):
+            refs = rows(f"{step}_hc").split([cfg.n, cfg.n, cfg.n**2], dim=-1)
+            for name, ref, got in zip(("pre", "post", "comb"), refs, coefficients, strict=True):
                 _v41_check(f"{step}.{name}", ref, got)
+            _v41_check(f"{step}.streams", rows(residual)[:, : cfg.n * cfg.dim], updated)
 
-            def sublayer(h):
-                _v41_check(f"{step}.collapse", rows(f"{step}_in"), h)
-                return _up(device, rows(output)[None, None])
-
-            streams, carry = wrap.forward_with_pre(streams, carry, sublayer)
-            _v41_check(f"{step}.streams", rows(residual)[:, : cfg.n * cfg.dim], streams)
-            _v41_check(f"{step}.carry", mixes[0], carry)
+        _v41_check("attn.collapse", rows("attn_in"), mhc_collapse(streams, carry, cfg.n))
+        attn = wrap("attn").hc_mixes(streams)
+        ffn = wrap("ffn")
+        streams, normalized, mixes = ffn.post_norm(
+            streams, bf16(rows("attn_out")), attn, bf16(weights["ffn_norm.weight"])
+        )
+        check("attn", attn, streams, "h_mid")
+        _v41_check("ffn.collapse", rows("ffn_in"), mhc_collapse(streams, attn[0], cfg.n))
+        _v41_check("ffn.norm", rows("ffn_norm").bfloat16(), normalized)
+        coefficients = ffn.split_sinkhorn(mixes)
+        _, post, comb = coefficients
+        streams = ttnn.experimental.deepseek_prefill.mhc_post_mix(
+            streams, _up(device, rows("mlp_out")[None, None]), post, comb
+        )
+        check("ffn", coefficients, streams, "out")
