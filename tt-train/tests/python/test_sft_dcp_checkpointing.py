@@ -29,6 +29,7 @@ from ttml.models.llama import Llama, LlamaConfig
 from ttml.modules import LoraConfig, LoraModel
 from ttml.parallel import TPStrategy
 from ttml.trainers import DcpCheckpointing, SFTConfig, SFTTrainer, TrainerCallback
+from ttml.trainers.utils import tt_metal_version
 from ttml.trainers.utils.dcp_checkpointing import _stateful
 
 VOCAB = 64
@@ -37,14 +38,30 @@ BATCH = 2
 STEPS = 4
 
 
+class _RecordSaves(TrainerCallback):
+    def __init__(self, out: list[str]) -> None:
+        self._out = out
+
+    def on_save(self, trainer, step, path):
+        self._out.append(path)
+
+
+@pytest.fixture(autouse=True)
+def _reset_graph_after_device_test(request):
+    yield
+    if request.node.get_closest_marker("requires_device") is not None:
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
 # ── Device-free unit tests ──
 
 
 def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
-    raw = {"run": "a"}
+    raw = {"run": "a", "nested": {"k": 1}}
     io = DcpCheckpointing(header=raw, trainable_only=True, keep_last=2)
     raw["run"] = "mutated"
-    assert io.header == {"run": "a"}
+    raw["nested"]["k"] = 999
+    assert io.header == {"run": "a", "nested": {"k": 1}}
 
     with expect_error(TypeError, "mapping"):
         DcpCheckpointing(header=["bad"])  # type: ignore[arg-type]
@@ -60,9 +77,11 @@ def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
         DcpCheckpointing(keep_last=-3)
 
 
-def test_rotate_uses_active_context_coordinator_and_skips_incomplete_or_other_prefixes(tmp_path, monkeypatch):
-    def _make_complete(name: str) -> Path:
-        p = tmp_path / name
+def test_rotate_uses_active_context_coordinator_and_skips_incomplete_or_other_prefixes(
+    tmp_path, monkeypatch, expect_error
+):
+    def _make_complete(name: str, parent: Path = tmp_path) -> Path:
+        p = parent / name
         p.mkdir()
         (p / "index.json").write_text("{}", encoding="utf-8")
         return p
@@ -71,6 +90,12 @@ def test_rotate_uses_active_context_coordinator_and_skips_incomplete_or_other_pr
         _make_complete(dcp.step_dir_name(step, "run"))
     _make_complete(dcp.step_dir_name(1, "other"))
     (tmp_path / dcp.step_dir_name(9, "run")).mkdir()  # incomplete (no index.json)
+    # A symlinked complete checkpoint must not count toward keep_last or get passed to rmtree.
+    ext = tmp_path / "external"
+    ext.mkdir()
+    ext_ckpt = _make_complete("ext_ckpt", parent=ext)
+    link_ckpt = tmp_path / dcp.step_dir_name(99, "run")
+    link_ckpt.symlink_to(ext_ckpt)
 
     io = DcpCheckpointing(keep_last=2)
 
@@ -78,7 +103,7 @@ def test_rotate_uses_active_context_coordinator_and_skips_incomplete_or_other_pr
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 1)
     io._rotate(str(tmp_path), "run")
-    assert len(os.listdir(tmp_path)) == 6
+    assert len(os.listdir(tmp_path)) == 8
 
     # Context rank 0 rotates even in a split launch where MPI world rank is nonzero.
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
@@ -86,13 +111,105 @@ def test_rotate_uses_active_context_coordinator_and_skips_incomplete_or_other_pr
     io._rotate(str(tmp_path), "run")
     remaining = sorted(os.listdir(tmp_path))
     assert remaining == [
+        "external",
         dcp.step_dir_name(1, "other"),
         dcp.step_dir_name(3, "run"),
         dcp.step_dir_name(4, "run"),
         dcp.step_dir_name(9, "run"),
+        dcp.step_dir_name(99, "run"),
     ]
+    assert link_ckpt.is_symlink() and ext_ckpt.is_dir()
+
+    # Preserves keep= even when higher-step checkpoints already exist (e.g. restarting a run in the same dir).
+    just_saved = _make_complete(dcp.step_dir_name(1, "run"))
+    io._rotate(str(tmp_path), "run", keep=just_saved)
+    assert just_saved.is_dir()
+
+    # latest() returns None for missing dirs, propagates NotADirectoryError for files, and rejects bytes paths.
     assert io.latest(tmp_path / "missing") is None
-    assert io.latest(tmp_path, "run") == str(tmp_path / dcp.step_dir_name(4, "run"))
+    assert io.latest(tmp_path, "other") == str(tmp_path / dcp.step_dir_name(1, "other"))
+    regular_file = tmp_path / "not_a_dir.pkl"
+    regular_file.write_text("hi", encoding="utf-8")
+    with expect_error(NotADirectoryError, "Not a directory"):
+        io.latest(regular_file)
+    with expect_error(TypeError, "checkpoint_dir must be str or os.PathLike"):
+        io.latest(str(tmp_path).encode())  # type: ignore[arg-type]
+
+
+def test_save_saver_loader_directory_header_precedence_and_version_fallback(tmp_path, monkeypatch, expect_error):
+    import importlib.metadata
+
+    calls: list[tuple[tuple, dict]] = []
+
+    def _fake_save(*args, **kwargs):
+        calls.append((args, kwargs))
+        p = Path(args[0])
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "index.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(path=str(p))
+
+    monkeypatch.setattr(dcp, "save", _fake_save)
+    monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
+
+    io = DcpCheckpointing(
+        header={"step": 999, "tt_metal_version": "override", "run": "exp"},
+        trainable_only=True,
+        keep_last=None,
+    )
+    trainer = SimpleNamespace(
+        model="m",
+        optimizer="opt",
+        train_dataloader=[1, 2, 3],
+        step=2,
+        config=SimpleNamespace(checkpoint_dir=str(tmp_path), checkpoint_prefix="run"),
+    )
+    assert io.directory(trainer) == str(tmp_path / dcp.step_dir_name(2, "run"))
+
+    # Invalid trainer.step values are rejected cleanly.
+    for bad_step in (-1, True, 1.5):
+        bad_trainer = SimpleNamespace(**{**trainer.__dict__, "step": bad_step})
+        with expect_error(ValueError, "trainer.step"):
+            io.directory(bad_trainer)
+        with expect_error(ValueError, "trainer.step"):
+            io.save(bad_trainer, tmp_path / "bad")
+
+    # Authoritative step & tt_metal_version override caller header; non-stateful dataloader becomes None.
+    out = io.save(trainer, tmp_path / "custom_dir")
+    assert out == str(tmp_path / "custom_dir")
+    assert calls[-1][1]["header"]["step"] == 2
+    assert calls[-1][1]["header"]["tt_metal_version"] != "override"
+    assert calls[-1][1]["header"]["run"] == "exp"
+    assert calls[-1][1]["dataloader"] is None
+    assert calls[-1][1]["overwrite"] is True and calls[-1][1]["trainable_only"] is True
+
+    # saver() ignores proposed path and keeps all checkpoints when keep_last=None.
+    s2 = io.saver(trainer, str(tmp_path / "ignored.pkl"))
+    trainer.step = 4
+    s4 = io.saver(trainer, str(tmp_path / "ignored2.pkl"))
+    assert Path(s2).is_dir() and Path(s4).is_dir()
+
+    # saver() with keep_last=1 never deletes the just-saved lower-step checkpoint when higher-step ckpts exist.
+    io_keep = DcpCheckpointing(keep_last=1)
+    trainer.step = 1
+    s1 = io_keep.saver(trainer)
+    assert Path(s1).is_dir() and Path(s4).is_dir() and not Path(s2).exists()
+
+    # save() and load() pass directory straight to dcp (no pre-fspath crash on None, preserving collective check).
+    seen_none: list[object] = []
+    monkeypatch.setattr(
+        dcp, "load", lambda d, **kw: (seen_none.append(d), dcp.LoadResult(str(d), {"step": 5}, {}, [], [], []))[1]
+    )
+    assert io.loader(trainer, Path(s1)) == 5
+    io.load(trainer, None)  # type: ignore[arg-type]
+    assert seen_none[-1] is None
+
+    # tt_metal_version() falls back to "unknown" when ttnn metadata is unavailable.
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda _pkg: (_ for _ in ()).throw(importlib.metadata.PackageNotFoundError("ttnn")),
+    )
+    assert tt_metal_version() == "unknown"
 
 
 def test_load_validates_step_header_before_mutating_state(tmp_path, monkeypatch, expect_error):
@@ -305,34 +422,32 @@ def test_a_resumed_run_ends_where_the_uninterrupted_one_does(tmp_path, lora):
 def test_lora_checkpoints_hold_only_what_trains(tmp_path):
     io = DcpCheckpointing(trainable_only=True)
     model = _model(seed=0, lora=True)
-    trainer = _trainer(model, tmp_path, io, save_interval=2)
+    trainer = _trainer(model, tmp_path, io, save_interval=2, max_steps=2)
     trainer.train()
     keys = set(dcp.read_index(str(tmp_path / "step_0000002")).entries)
     params = {k for k in keys if k.startswith("model/")}
+    opt_keys = {k for k in keys if k.startswith("optimizer/")}
     assert params and all(k.endswith(("/lora_A", "/lora_B")) for k in params), sorted(params)
-    assert any(k.startswith("optimizer/") for k in keys)
+    assert opt_keys and all(
+        "/lora_A/" in k or "/lora_B/" in k or k.endswith(("/lora_A", "/lora_B")) for k in opt_keys
+    ), sorted(opt_keys)
 
 
 @pytest.mark.requires_device
 def test_the_header_names_the_step_and_the_tt_metal_build(tmp_path):
     io = DcpCheckpointing(header={"model_config": {"hidden_size": 64}})
-    trainer = _trainer(_model(seed=0), tmp_path, io, save_interval=2)
+    trainer = _trainer(_model(seed=0), tmp_path, io, save_interval=2, max_steps=2)
     trainer.train()
-    header = dcp.read_header(str(tmp_path / "step_0000004"))
-    assert header["step"] == 4 and header["model_config"] == {"hidden_size": 64}
+    header = dcp.read_header(str(tmp_path / "step_0000002"))
+    assert header["step"] == 2 and header["model_config"] == {"hidden_size": 64}
     assert header["tt_metal_version"] not in ("", "unknown")
 
 
 @pytest.mark.requires_device
 def test_keep_last_rotates_and_a_save_cut_short_is_skipped(tmp_path):
-    saves = []
-
-    class Saves(TrainerCallback):
-        def on_save(self, trainer, step, path):
-            saves.append(path)
-
+    saves: list[str] = []
     io = DcpCheckpointing(keep_last=2)
-    _trainer(_model(seed=0), tmp_path, io, save_interval=1, callbacks=[Saves()]).train()
+    _trainer(_model(seed=0), tmp_path, io, save_interval=1, callbacks=[_RecordSaves(saves)]).train()
     assert sorted(os.listdir(tmp_path)) == ["step_0000003", "step_0000004"]
     assert saves == [str(tmp_path / dcp.step_dir_name(step)) for step in range(1, STEPS + 1)], "on_save gets the dir"
     (tmp_path / "step_0000009").mkdir()  # a save that died before writing its index
@@ -342,17 +457,17 @@ def test_keep_last_rotates_and_a_save_cut_short_is_skipped(tmp_path):
 @pytest.mark.requires_device
 def test_on_save_reports_the_path_a_saver_returns(tmp_path):
     """A saver that writes somewhere else returns where, as a ``str`` or a ``pathlib.Path``; ``on_save`` gets a str."""
-    saves = []
-
-    class Saves(TrainerCallback):
-        def on_save(self, trainer, step, path):
-            saves.append(path)
+    saves: list[str] = []
 
     def saver(trainer, path):
         return tmp_path / f"elsewhere-{trainer.step}"
 
     _trainer(
-        _model(seed=0), tmp_path, SimpleNamespace(saver=saver, loader=None), save_interval=2, callbacks=[Saves()]
+        _model(seed=0),
+        tmp_path,
+        SimpleNamespace(saver=saver, loader=None),
+        save_interval=2,
+        callbacks=[_RecordSaves(saves)],
     ).train()
     assert saves == [str(tmp_path / "elsewhere-2"), str(tmp_path / "elsewhere-4")]
 
