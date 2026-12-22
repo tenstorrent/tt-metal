@@ -6,13 +6,13 @@
 
 #include "ckernel.h"
 #include "sfpi.h"
-#include "ckernel_sfpu_exp.h"  // _sfpu_round_to_nearest_int32_
+#include "sfpu/ckernel_sfpu_converter.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// fp32 core shared by pow(tensor, tensor), pow(tensor, scalar) and rpow, identical on Wormhole and
-// Blackhole (plain SFPI only).
+// fp32 core shared by pow(tensor, tensor), pow(tensor, scalar) and rpow (plain SFPI only). The Wormhole
+// copy has the same operations; here the statements are in another order (see "Instruction order" below).
 //
 // pow(x, y) = 2^(y * log2|x|). The error of z = y*log2|x| reaches the result as |dz| * ln2 relative,
 // so for |z| up to 126 log2|x| has to be good to ~2^-29 of |y*log2 m|, not to one fp32 ulp. Here
@@ -37,6 +37,12 @@ namespace sfpu {
 // Registers: the binary path keeps base and pow live across the core, and at its peak (inside
 // _sfpu_log2x2_df_) the core needs the other 6 LRegs, so all 8 are in use. The order of operations
 // below is what keeps it there.
+//
+// Instruction order: the instructions are issued in the order of the statements. An instruction that
+// reads the result of the multiply-add (SFPMAD, SFPADD, SFPMUL, SFPMULI, SFPADDI) issued directly before
+// it is held for one cycle. So where two steps of one chain would be adjacent, a step of another chain or
+// a constant load is written between them, as far as the 8 LRegs allow. This is why the statements below
+// do not follow the order of the derivation; do not regroup them without reading the compiled listing.
 namespace pow_df {
 // 1/(m+1) ~ SEED_A - SEED_B*(m+1) on [1.707, 2.414]: 1.6% error, 2^-23.9 after two Newton steps (fp16).
 constexpr float SEED_A = 0.9853515625f;
@@ -68,51 +74,69 @@ sfpi_inline sfpi::vFloat _pow_df_rnd8_(sfpi::vFloat a) {
     return sfpi::convert<sfpi::vFloat16b>(a, sfpi::RoundMode::Nearest);
 }
 
-// 2*log2|x| = th + tl with th rounded to 8 significant bits. abs_base >= 0; 0, inf and NaN give twice
-// the k + log2 m of the previous sqrt(2) reduction, and the callers handle the special cases as before.
-sfpi_inline void _sfpu_log2x2_df_(sfpi::vFloat abs_base, sfpi::vFloat& th, sfpi::vFloat& tl) {
+// 2*log2|x| = th + tl with th rounded to 8 significant bits, without its last step: the caller completes
+// tl = zc * p + tl (as _sfpu_log2x2_df_ does), and can issue an instruction of its own in front of that
+// multiply-add, which reads the p written by the last instruction here. abs_base >= 0; 0, inf and NaN give
+// twice the k + log2 m of the previous sqrt(2) reduction, and the callers handle the special cases as before.
+sfpi_inline void _sfpu_log2x2_parts_df_(
+    sfpi::vFloat abs_base, sfpi::vFloat& th, sfpi::vFloat& tl, sfpi::vFloat& zc, sfpi::vFloat& p) {
     using namespace pow_df;
     // |x| = 2^k * m, m in [0.70703125, 1.4140625): integer subtraction on the bits (#44419).
     sfpi::vInt e = sfpi::as<sfpi::vInt>(abs_base) - sfpi::as<sfpi::vInt>(sfpi::vFloat(0.70703125f));
     e = sfpi::as<sfpi::vInt>(sfpi::setman(sfpi::as<sfpi::vFloat>(e), 0));
     sfpi::vFloat m = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(abs_base) - e);
-    // 2k as an exact float: |e| = |k| << 23, convert, restore the sign, scale by 2^-22 (as in
-    // calculate_log_body; addexp would turn k = 0 into 2^-22 * 2^127, so it is a multiply).
-    sfpi::vFloat kf = sfpi::convert<sfpi::vFloat>(sfpi::abs(e), sfpi::RoundMode::Nearest);
-    kf = sfpi::copysgn(kf, sfpi::as<sfpi::vFloat>(e));
-    kf = kf * 0x1.0p-22f;
 
     // s = (m - 1)/(m + 1) = sh + sl. r ~ 1/(m+1) to 2^-23.9; its error only reaches sl (<= 2^-8 s).
+    // The two Newton steps r = r * (2 - d * r) are written as t = 2 - d * r; r = r * t, with the steps of kf
+    // between them.
+    // kf is 2k as an exact float: |e| = |k| << 23, convert, restore the sign, scale by 2^-22 (as in
+    // calculate_log_body; addexp would turn k = 0 into 2^-22 * 2^127, so it is a multiply).
     sfpi::vFloat d = m + 1.0f;
     sfpi::vFloat r = SEED_A - SEED_B * d;
-    r = r * (2.0f - d * r);
-    r = r * (2.0f - d * r);
+    sfpi::vFloat t = 2.0f - d * r;
+    sfpi::vFloat kf = sfpi::convert<sfpi::vFloat>(sfpi::abs(e), sfpi::RoundMode::Nearest);
+    r = r * t;
+    t = 2.0f - d * r;
+    kf = sfpi::copysgn(kf, sfpi::as<sfpi::vFloat>(e));
+    r = r * t;
     // m + 1 = dh + dl exactly: dh - 1 and m - (dh - 1) are exact (Sterbenz).
     sfpi::vFloat dh = _pow_df_rnd8_(d);
-    sfpi::vFloat dl = m - (dh - 1.0f);
     sfpi::vFloat u = m - 1.0f;  // exact (Sterbenz)
-    sfpi::vFloat sh = _pow_df_rnd8_(u * r);
+    sfpi::vFloat dl = m - (dh - 1.0f);
+    sfpi::vFloat sh = u * r;
+    kf = kf * 0x1.0p-22f;
+    sh = _pow_df_rnd8_(sh);
     // u - sh*dh is exact: sh*dh has 16 bits and equals u*(1 +- 2^-7), Sterbenz. The second remainder
     // term is 2^-8 smaller, so its rounding does not matter.
-    sfpi::vFloat rem = u - sh * dh;
-    rem = rem - sh * dl;
-    sfpi::vFloat sl = rem * r;
-    sfpi::vFloat zc = sh + sl;  // s rounded once: feeds the series tail without the error of r
-
+    //
     // 2*log2 m = KH*sh (exact) + KH*sl + zc*P(zc^2).
     // T = 2k + 2*log2 m = th + tl: th = rnd8(2k + KH*sh). 2k - th is exact (both are multiples of
     // ulp(th) and |2k - th| <= |th|), and adding KH*sh is exact or off by 2^-24 of a value <= 2^-7 |T|,
     // so tl carries no error that scales with |T|. tl also takes KH*sl and the whole series tail (KL*s
     // and the atanh terms from s^3 on), so |tl| < 2^-5 |T| (2^-5.8 at |s| = 0.17 with |k| <= 1).
+    //
+    // The steps of the remainder (rem, sl, zc) alternate with those of th and tl (a, th, tl).
+    sfpi::vFloat rem = u - sh * dh;
     sfpi::vFloat a = sh * KH;
-    th = _pow_df_rnd8_(kf + a);
-    tl = (kf - th) + a;
-    tl = sl * KH + tl;
+    rem = rem - sh * dl;
+    th = kf + a;
+    sfpi::vFloat sl = rem * r;
+    th = _pow_df_rnd8_(th);
+    zc = sh + sl;  // s rounded once: feeds the series tail without the error of r
+    tl = kf - th;
     sfpi::vFloat w = zc * zc;
-    sfpi::vFloat p = w * P4 + P3;
+    tl = tl + a;
+    tl = sl * KH + tl;
+    p = w * P4 + P3;
     p = p * w + P2;
     p = p * w + P1;
     p = p * w + KL;
+}
+
+// 2*log2|x| = th + tl, complete.
+sfpi_inline void _sfpu_log2x2_df_(sfpi::vFloat abs_base, sfpi::vFloat& th, sfpi::vFloat& tl) {
+    sfpi::vFloat zc, p;
+    _sfpu_log2x2_parts_df_(abs_base, th, tl, zc, p);
     tl = zc * p + tl;
 }
 
@@ -120,20 +144,26 @@ sfpi_inline void _sfpu_log2x2_df_(sfpi::vFloat abs_base, sfpi::vFloat& th, sfpi:
 // and yl = y/2 - yh exact. Halving y keeps yh finite: rnd8(y) would round |y| >= 0x7F7F8000
 // (~3.3962e38) up to inf and make z NaN, e.g. pow(1, FLT_MAX). Both scalings are exact, so z_hi and
 // z_lo are the same as for splitting y and log2|x| directly.
+// h = y/2 is issued in front of the last multiply-add of the logarithm, and h * tl in front of yl.
 sfpi_inline void _sfpu_pow_z_df_(sfpi::vFloat abs_base, sfpi::vFloat pow, sfpi::vFloat& z_hi, sfpi::vFloat& z_lo) {
-    sfpi::vFloat th, tl;
-    _sfpu_log2x2_df_(abs_base, th, tl);
+    sfpi::vFloat th, tl, zc, p;
+    _sfpu_log2x2_parts_df_(abs_base, th, tl, zc, p);
     sfpi::vFloat h = pow * 0.5f;
+    tl = zc * p + tl;
     sfpi::vFloat yh = _pow_df_rnd8_(h);
+    sfpi::vFloat hl = h * tl;
     sfpi::vFloat yl = h - yh;
     z_hi = yh * th;
-    z_lo = yl * th + h * tl;
+    z_lo = yl * th + hl;
 }
 
-// 2^f for |f| <= 0.5 (plus a fraction of an ulp), coefficients in pow_df (see E1).
-sfpi_inline sfpi::vFloat _sfpu_pow_df_exp2_poly_(sfpi::vFloat f) {
+// 2^f for |f| <= 0.5 (plus a fraction of an ulp), f = fa + fb, coefficients in pow_df (see E1).
+// The sum is formed here, behind the load of E6: fa is the result of the caller's last add.
+sfpi_inline sfpi::vFloat _sfpu_pow_df_exp2_poly_(sfpi::vFloat fa, sfpi::vFloat fb) {
     using namespace pow_df;
-    sfpi::vFloat r = E6 * f + E5;
+    sfpi::vFloat r = E6;
+    sfpi::vFloat f = fa + fb;
+    r = f * r + E5;
     r = r * f + E4;
     r = r * f + E3;
     r = r * f + E2;
@@ -160,20 +190,27 @@ sfpi_inline sfpi::vFloat _sfpu_pow_df_exp2_poly_(sfpi::vFloat f) {
 // (it sends one as +-FLT_MAX) and skips the check with POW_CAN_BE_INF = false.
 template <bool POW_CAN_BE_INF = true>
 sfpi_inline sfpi::vFloat _sfpu_pow2_df_(sfpi::vFloat z_hi, sfpi::vFloat z_lo) {
+    // The loads of the clamp bound and of the rounding constant are issued around the first add: there they
+    // separate multiply-adds that read each other's result (see "Instruction order" at the top).
+    const sfpi::vFloat lim = -126.5f;
     sfpi::vFloat s = z_hi + z_lo;
+    const sfpi::vFloat c231 = Converter::as_float(0x4B400000U);  // 2^23 + 2^22
     if constexpr (POW_CAN_BE_INF) {
         v_if(sfpi::exexp(z_hi, sfpi::ExponentMode::Biased) >= 255) { s = z_hi; }
         v_endif;
     }
     sfpi::vFloat e = z_lo - (s - z_hi);
-    v_if(s < -126.5f) {
+    v_if(s < lim) {
         s = -126.5f;
         e = 0.0f;
     }
     v_endif;
-    sfpi::vInt k_int;
-    sfpi::vFloat k = _sfpu_round_to_nearest_int32_(s, k_int);
-    sfpi::vFloat y = _sfpu_pow_df_exp2_poly_((s - k) + e);
+    // k = round to nearest of s and its integer k_int: the three operations of _sfpu_round_to_nearest_int32_
+    // (ckernel_sfpu_exp.h), written out because the load of their constant is issued above.
+    sfpi::vFloat tmp = s + c231;
+    sfpi::vFloat k = tmp - c231;
+    sfpi::vInt k_int = sfpi::as<sfpi::vInt>(tmp) - sfpi::as<sfpi::vInt>(c231);
+    sfpi::vFloat y = _sfpu_pow_df_exp2_poly_(s - k, e);
     sfpi::vInt out_exp = sfpi::exexp(y, sfpi::ExponentMode::Biased) + k_int;
     y = sfpi::setexp(y, out_exp);
     v_if(out_exp >= 255) { y = std::numeric_limits<float>::infinity(); }
