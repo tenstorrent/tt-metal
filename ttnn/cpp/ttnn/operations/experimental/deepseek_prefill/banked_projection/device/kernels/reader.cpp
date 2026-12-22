@@ -7,7 +7,7 @@
 
 void kernel_main() {
     using namespace banked_projection;
-    constexpr Plan plan{get_compile_time_arg_val(0) != 0};
+    constexpr Plan plan{get_compile_time_arg_val(0)};
     constexpr auto args = TensorAccessorArgs<1>();
     constexpr uint32_t x_bytes = get_tile_size(input);
     constexpr uint32_t w_bytes = get_tile_size(weight);
@@ -26,7 +26,7 @@ void kernel_main() {
     const uint32_t x1 = get_arg_val<uint32_t>(5);
     const uint32_t y1 = get_arg_val<uint32_t>(6);
     const bool sender = column == 0;
-    const uint32_t x_start = plan.query ? 0 : bank * mt * plan.kt;
+    const uint32_t x_start = plan.dense ? 0 : bank * mt * plan.kt;
     const uint32_t w_start = get_common_arg_val<uint32_t>(1) + column * plan.kt * w_bytes;
     const uint32_t ready_addr = get_semaphore(ready);
     const uint32_t valid_addr = get_semaphore(valid);
