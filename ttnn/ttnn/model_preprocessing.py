@@ -163,6 +163,7 @@ torch_dtype_to_ttnn_dtype = {
     torch.int16: ttnn.uint16,
     torch.int32: ttnn.int32,
     torch.int64: ttnn.uint32,
+    torch.float16: ttnn.bfloat16,
     torch.bfloat16: ttnn.bfloat16,
     torch.float32: ttnn.bfloat16,
     torch.float64: ttnn.bfloat16,
