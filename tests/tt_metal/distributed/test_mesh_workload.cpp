@@ -268,41 +268,44 @@ TEST_F(MeshWorkloadTestSuite, ProgramPreparationRejectsReuseOnAnotherMeshDevice)
 }
 
 // program_preparation::compile prepares each program of a slow-dispatch workload on its first local device, those of
-// different programs in parallel on the mesh's thread pool. Mesh fixtures run in fast dispatch only, so this opens the
-// whole system mesh itself when TT_METAL_SLOW_DISPATCH_MODE is set.
-class ProgramPreparationSlowDispatchTest : public ::testing::Test {
+// different programs in parallel on the mesh's thread pool. Single-device meshes, where the pool runs every call on the
+// caller, are covered by CustomKernelConfigBufferTest; this covers the pool on two devices.
+class ProgramPreparationSlowDispatchTest : public MeshDeviceFixtureBase {
 protected:
     static constexpr const char* kKernel = "tests/tt_metal/tt_metal/test_kernels/misc/runtime_args_kernel.cpp";
     static constexpr uint32_t kNumArgs = 4;
     static constexpr CoreCoord kCore{0, 0};
 
+    ProgramPreparationSlowDispatchTest() :
+        MeshDeviceFixtureBase(Config{.mesh_shape = MeshShape{1, 2}, .allow_slow_dispatch = true}) {}
+
     void SetUp() override {
         if (getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
             GTEST_SKIP() << "Slow dispatch only (set TT_METAL_SLOW_DISPATCH_MODE)";
         }
-        const MeshShape shape = MetalContext::instance().get_system_mesh().shape();
-        if (shape.mesh_size() < 2) {
-            GTEST_SKIP() << "Needs at least two devices";
-        }
-        mesh_device_ = MeshDevice::create(MeshDeviceConfig(shape));
-    }
-    void TearDown() override {
-        if (mesh_device_) {
-            mesh_device_->close();
-            mesh_device_.reset();
-        }
+        MeshDeviceFixtureBase::SetUp();
     }
 
     uint32_t results_addr() const { return mesh_device_->allocator()->get_base_allocator_addr(HalMemType::L1); }
 
-    // One program per device, each writing its own runtime args to L1; `broken_index` names a program whose kernel
-    // does not compile.
-    MeshWorkload one_program_per_device(std::optional<uint32_t> broken_index = std::nullopt) {
+    // This host's coordinates, in mesh order.
+    std::vector<MeshCoordinate> local_coords() const {
+        std::vector<MeshCoordinate> coords;
+        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+            if (mesh_device_->impl().is_local(coord)) {
+                coords.push_back(coord);
+            }
+        }
+        return coords;
+    }
+
+    // One program per local device, each writing its own runtime args to L1; the program on `broken` does not compile.
+    MeshWorkload one_program_per_device(const std::optional<MeshCoordinate>& broken = std::nullopt) {
         MeshWorkload workload;
         uint32_t index = 0;
-        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+        for (const auto& coord : local_coords()) {
             std::map<std::string, std::string> defines{{"RESULTS_ADDR", std::to_string(results_addr())}};
-            if (broken_index != index) {
+            if (broken != coord) {
                 defines.emplace("NUM_RUNTIME_ARGS", std::to_string(kNumArgs));
             }
             Program program = CreateProgram(*mesh_device_);
@@ -326,11 +329,12 @@ protected:
         }
         return args;
     }
-
-    std::shared_ptr<MeshDevice> mesh_device_;
 };
 
 TEST_F(ProgramPreparationSlowDispatchTest, CompilePreparesEveryProgramForItsDevice) {
+    if (local_coords().size() < 2) {
+        GTEST_SKIP() << "Needs two local devices";
+    }
     MeshWorkload workload = one_program_per_device();
     for (auto& [range, program] : workload.get_programs()) {
         ASSERT_FALSE(program.impl().is_compiled()) << range;
@@ -347,7 +351,7 @@ TEST_F(ProgramPreparationSlowDispatchTest, CompilePreparesEveryProgramForItsDevi
     EnqueueMeshWorkload(cq, workload, /*blocking=*/true);
     Finish(cq);
     uint32_t index = 0;
-    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+    for (const auto& coord : local_coords()) {
         std::vector<uint32_t> results;
         ::tt::tt_metal::detail::ReadFromDeviceL1(
             mesh_device_->impl().get_device(coord), kCore, results_addr(), kNumArgs * sizeof(uint32_t), results);
@@ -358,13 +362,15 @@ TEST_F(ProgramPreparationSlowDispatchTest, CompilePreparesEveryProgramForItsDevi
 
 // A program that does not compile makes compile throw, after the other programs have been prepared.
 TEST_F(ProgramPreparationSlowDispatchTest, CompileThrowsWhenAProgramDoesNotCompile) {
-    MeshWorkload workload = one_program_per_device(/*broken_index=*/0);
+    const auto coords = local_coords();
+    if (coords.size() < 2) {
+        GTEST_SKIP() << "Needs two local devices";
+    }
+    const MeshCoordinate broken = coords.front();
+    MeshWorkload workload = one_program_per_device(broken);
     EXPECT_ANY_THROW(experimental::program_preparation::compile(*mesh_device_, workload));
-    const MeshCoordinate broken = *MeshCoordinateRange(mesh_device_->shape()).begin();
     for (auto& [range, program] : workload.get_programs()) {
-        if (!range.contains(broken)) {
-            EXPECT_TRUE(program.impl().is_compiled()) << range;
-        }
+        EXPECT_EQ(program.impl().is_compiled(), !range.contains(broken)) << range;
     }
 }
 

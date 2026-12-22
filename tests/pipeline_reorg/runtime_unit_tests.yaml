@@ -206,6 +206,17 @@
 # runtime_distributed run on wh_llmbox with the 15-min unit budget was redundant and could not
 # complete in time on 8 devices. Smaller SKUs above skip the multi-device (2x4/4x8) suites.
 
+# --- Multi-Device Slow Dispatch Tests ---
+# The mesh device suites above skip slow dispatch; these need two devices.
+- name: runtime_sd_distributed
+  cmd: TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='ProgramPreparationSlowDispatchTest.*'
+  skus:
+    wh_n300_civ2:
+      timeout: 5
+  owner_id: U099A7FMKL2 # Manish Sudumbrekar
+  team: runtime
+  budget_type: unit
+
 # --- IOMMU PinnedMemory Tests (SD + FD) ---
 # This job installs only the build artifact, not the Python wheel (see setup-job's wheel-artifact-name input,
 # which runtime-unit-tests-impl.yaml does not pass), so every command here must be a prebuilt C++ binary. The
