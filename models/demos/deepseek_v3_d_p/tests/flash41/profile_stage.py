@@ -99,7 +99,7 @@ class Timeline:
             (attention.FlashAttention, "attention layout"),
             (attention.Window, "window"),
             (compression.HistoryProjection, "compression"),
-            (shared_experts.SharedFlashExperts, "expert norm"),
+            (shared_experts.SharedFlashExperts, "expert layout"),
             (shared_experts.TtMoEBlockFfn, "MoEBlock"),
             (residual.TerminalKV, "terminal"),
         ]:
@@ -129,7 +129,15 @@ class Timeline:
         hook(ttnn.experimental, "sparse_kv_plan", "plan")
         hook(ttnn.experimental, "sparse_kv_dispatch", "dispatch")
         hook(ttnn.experimental.deepseek_prefill, "attach_flash_window", "attach")
-        for op in ("stage_flash_history", "compose_flash_indices", "mhc_pre_mix", "mhc_post_mix", "mhc_split_sinkhorn"):
+        for op in (
+            "stage_flash_history",
+            "compose_flash_indices",
+            "pack_flash_bfp4_rows",
+            "mhc_pre_mix",
+            "mhc_post_mix",
+            "mhc_post_norm",
+            "mhc_split_sinkhorn",
+        ):
             hook(ttnn.experimental.deepseek_prefill, op, op)
         hook(residual.TtMHCWrap, "hc_mixes", "mix projection")
         hook(shared_experts, "_exchange", "exchange")
