@@ -293,6 +293,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     const bool retain_x = sizing.can_retain_x_segment();
     const uint32_t x_steps = retain_x ? model.x_segment_steps : 2;
     const uint32_t x_bytes = x_steps * x_step_bytes;
+    // Keep the last two SHARED_EXPERT_CB_X slots in xin. With retain_x, any earlier
+    // slots extend backwards into the tail of hall until the H exchange starts.
     const uint32_t x_offset = u32(x_end - x_bytes);
     cbs.push_back(
         arena_cb(buffers[SOURCE_ARENA], SHARED_EXPERT_CB_X, x_offset, x_bytes, bf16, kBf16TileBytes, all_cores));
