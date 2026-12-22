@@ -38,7 +38,8 @@ void kernel_main() {
     // ARGS
     ///////////////////////////////////////////////////
     const size_t neighbor_sem = GlobalSemaphore(global_sem::neighbor_sem).address();
-    const size_t barrier_sem = GlobalSemaphore(global_sem::barrier_sem).address();
+    GlobalSemaphore barrier_sem_obj(global_sem::barrier_sem);
+    const size_t barrier_sem = barrier_sem_obj.address();
 
     // Common runtime args
     const uint32_t input_halo_dim_size = get_arg(args::input_halo_dim_size);
@@ -166,7 +167,7 @@ void kernel_main() {
             }
 
             if constexpr (ring_size > 1) {
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), ring_size - 1);
+                barrier_sem_obj.wait_min(ring_size - 1);
             }
         } else {
             // W barrier: 1-hop unicast to immediate W neighbor only.
@@ -211,10 +212,10 @@ void kernel_main() {
             // Wait for 1 barrier inc from each adjacent W device (if it exists)
             uint32_t w_barrier_wait = (is_first_chip ? 0u : 1u) + (is_last_chip ? 0u : 1u);
             if (w_barrier_wait > 0) {
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), w_barrier_wait);
+                barrier_sem_obj.wait_min(w_barrier_wait);
             }
         }
-        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 0);
+        barrier_sem_obj.set(0);
     }
 
     // Corners-only optimization for 2D H writers:

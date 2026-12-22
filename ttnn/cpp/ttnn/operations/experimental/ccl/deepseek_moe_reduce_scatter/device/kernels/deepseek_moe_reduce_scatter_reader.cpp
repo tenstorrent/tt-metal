@@ -14,7 +14,7 @@ constexpr uint32_t ring_size = get_arg(args::ring_size);
 constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
 
 void kernel_main() {
-    size_t op_semaphore = GlobalSemaphore(global_sem::op_semaphore).address();
+    GlobalSemaphore op_semaphore(global_sem::op_semaphore);
     const bool direction = get_arg(args::direction);  // 1 is forward, 0 is backward
     const int32_t start_tiles_read = get_arg(args::start_tiles_read);
     const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
@@ -44,8 +44,7 @@ void kernel_main() {
         uint32_t tiles_to_read = start_tiles_to_read;
         while (tiles_read < tiles_to_read) {
             if (do_reduce) {
-                noc_semaphore_wait_min(
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(op_semaphore), semaphore_target_val + 1);
+                op_semaphore.wait_min(semaphore_target_val + 1);
                 semaphore_target_val++;
             }
 
@@ -66,5 +65,5 @@ void kernel_main() {
     }
 
     // reset the semaphore
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(op_semaphore), 0);
+    op_semaphore.set(0);
 }

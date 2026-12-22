@@ -97,7 +97,7 @@ void kernel_main() {
     const uint32_t group_size = get_arg(args::group_size);            // workers in this forwarder's group
     // out_ready_sem: a GlobalSemaphore — PEER forwarders fuse-inc it over fabric
     // (same L1 addr on every chip). Local pointer for the wait + reset.
-    const uint32_t out_ready_sem_addr = GlobalSemaphore(global_sem::out_ready).address();
+    GlobalSemaphore out_ready_sem(global_sem::out_ready);
     // This chip's position on the ring and its forward / backward line-multicast routes.
     const uint32_t my_device_index = get_arg(args::my_device_index);
     const auto forward_route = line_multicast_route_from_args(get_arg(args::forward_route));
@@ -154,8 +154,7 @@ void kernel_main() {
     const uint32_t packet_base =
         static_cast<uint32_t>(local_mem::detail::AddressAccess::address(packet_buf.local_mem()));
 
-    const uint64_t out_ready_sem_noc = safe_get_noc_addr(my_x[0], my_y[0], out_ready_sem_addr, 0);
-    volatile tt_l1_ptr uint32_t* out_ready_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem_addr);
+    const uint64_t out_ready_sem_noc = safe_get_noc_addr(my_x[0], my_y[0], out_ready_sem.address(), 0);
 
     uint32_t cumulative_arrivals = 0;
     uint32_t cumulative_incs = 0;
@@ -198,8 +197,7 @@ void kernel_main() {
                 /*flush=*/true);
             cumulative_incs += (ring_size - 1);
             if (cumulative_incs > 0) {
-                // out_ready is a GlobalSemaphore.
-                noc_semaphore_wait_min(out_ready_sem_ptr, cumulative_incs);
+                out_ready_sem.wait_min(cumulative_incs);
             }
             noc.async_write_barrier();
             noc.async_atomic_barrier();
@@ -224,8 +222,7 @@ void kernel_main() {
     // sticks -> races (fast-but-wrong) or desyncs into a hang. (go/out_ready already
     // reset.)
     //
-    // out_ready is a GlobalSemaphore.
-    noc_semaphore_set(out_ready_sem_ptr, 0);
+    out_ready_sem.set(0);
     fwd_arrival_sem.set(0);
     // Guard close on is_logically_connected(), matching the canonical CCL writers.
     if (fabric_connection.is_logically_connected()) {

@@ -38,7 +38,7 @@ void kernel_main() {
     const uint32_t outer_dims_to_keep_start = get_arg(args::outer_dims_to_keep_start);
     const uint32_t outer_dims_to_keep_end = get_arg(args::outer_dims_to_keep_end);
     const uint32_t num_sticks_per_outer_dim = get_arg(args::num_sticks_per_outer_dim);
-    size_t out_ready_sem = GlobalSemaphore(global_sem::out_ready_sem).address();
+    GlobalSemaphore out_ready_sem(global_sem::out_ready_sem);
 
     uint32_t read_size = stick_size;
     const auto src_accessor = TensorAccessor(tensor::input);
@@ -93,8 +93,8 @@ void kernel_main() {
 
     // Check that the semaphore is received
     if (!is_first_chip) {
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), 1);
+        out_ready_sem.wait_min(1);
     }
 
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), 0);
+    out_ready_sem.set(0);
 }

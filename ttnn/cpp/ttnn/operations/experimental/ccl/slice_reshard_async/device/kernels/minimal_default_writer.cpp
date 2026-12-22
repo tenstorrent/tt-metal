@@ -45,7 +45,8 @@ void kernel_main() {
     bool use_barrier_sem = get_arg(args::use_barrier_sem);
     const uint8_t barrier_sem_noc0_x = get_arg(args::barrier_sem_noc0_x);
     const uint8_t barrier_sem_noc0_y = get_arg(args::barrier_sem_noc0_y);
-    size_t barrier_sem = GlobalSemaphore(global_sem::barrier_sem).address();
+    GlobalSemaphore barrier_sem_obj(global_sem::barrier_sem);
+    const size_t barrier_sem = barrier_sem_obj.address();
     // Direction 1 sends forward, direction 0 backward; the program binds the side whose neighbour exists.
     auto fabric_connection = FabricConnectionManager::build_from_optional_bindings(
         fabric::get_token_if_present<"fwd">(), fabric::get_token_if_present<"bwd">());
@@ -92,9 +93,9 @@ void kernel_main() {
             noc_obj.async_writes_flushed();
         }
         if (!is_last_chip) {
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 1);
+            barrier_sem_obj.wait_min(1);
         }
-        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 0);
+        barrier_sem_obj.set(0);
     }
 
     if (!is_last_chip) {

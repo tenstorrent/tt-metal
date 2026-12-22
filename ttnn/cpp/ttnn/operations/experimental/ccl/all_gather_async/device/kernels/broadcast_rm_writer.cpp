@@ -147,8 +147,9 @@ void kernel_main() {
     // ARGS
     ///////////////////////////////////////////////////
 
-    const address_t out_ready_sem_bank_addr = GlobalSemaphore(global_sem::out_ready).address();
-    size_t barrier_sem = GlobalSemaphore(global_sem::barrier).address();
+    GlobalSemaphore out_ready_sem(global_sem::out_ready);
+    GlobalSemaphore barrier_sem(global_sem::barrier);
+    const address_t out_ready_sem_bank_addr = out_ready_sem.address();
     uint32_t output_page_id_start = get_arg(args::output_page_id_start);
     uint32_t output_page_id_end = get_arg(args::output_page_id_end);
     bool wait_output_semaphore = get_arg(args::wait_output_semaphore);
@@ -174,7 +175,8 @@ void kernel_main() {
         ranges[0] = ranges[1];
     }
 
-    uint64_t barrier_sem_noc_addr_in_pkt = safe_get_noc_addr(barrier_sem_noc0_x, barrier_sem_noc0_y, barrier_sem, 0);
+    uint64_t barrier_sem_noc_addr_in_pkt =
+        safe_get_noc_addr(barrier_sem_noc0_x, barrier_sem_noc0_y, barrier_sem.address(), 0);
     fabric_multicast_noc_unicast_atomic_inc_set_state<
         UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
         fabric_connection,
@@ -194,8 +196,8 @@ void kernel_main() {
     DataflowBuffer dfb0(dfb::in0);
 
     uint32_t num_total_targets = num_targets_forward_direction + num_targets_backward_direction;
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), num_total_targets);
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 0);
+    barrier_sem.wait_min(num_total_targets);
+    barrier_sem.set(0);
 
     // 1. mcast via fabric to remote tensor addresses
 
@@ -242,13 +244,12 @@ void kernel_main() {
 
     // 3. wait for mcast output ready semaphore
     if (wait_output_semaphore) {
-        volatile tt_l1_ptr uint32_t* sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem_bank_addr);
-        noc_semaphore_wait(sem_ptr, out_ready_sem_wait_value);
+        out_ready_sem.wait(out_ready_sem_wait_value);
     }
 
     // 4. global semaphore reset
     if (reset_global_semaphore) {
-        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem_bank_addr), 0);
+        out_ready_sem.set(0);
     }
 
     close_connections(fabric_connection);

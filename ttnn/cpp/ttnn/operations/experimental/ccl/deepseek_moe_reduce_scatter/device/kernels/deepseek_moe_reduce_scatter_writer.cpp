@@ -33,7 +33,7 @@ void kernel_main() {
 
     const uint8_t pre_op_barrier_semaphore_noc0_x = get_arg(args::pre_op_barrier_semaphore_noc0_x);
     const uint8_t pre_op_barrier_semaphore_noc0_y = get_arg(args::pre_op_barrier_semaphore_noc0_y);
-    size_t pre_op_barrier_semaphore = GlobalSemaphore(global_sem::pre_op_barrier_semaphore).address();
+    GlobalSemaphore pre_op_barrier_semaphore(global_sem::pre_op_barrier_semaphore);
 
     const uint32_t start_tiles_read = get_arg(args::start_tiles_read);
     const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
@@ -67,7 +67,7 @@ void kernel_main() {
 
     // execute pre op barrier send phase
     uint64_t pre_op_barrier_semaphore_noc_address = safe_get_noc_addr(
-        pre_op_barrier_semaphore_noc0_x, pre_op_barrier_semaphore_noc0_y, pre_op_barrier_semaphore, 0);
+        pre_op_barrier_semaphore_noc0_x, pre_op_barrier_semaphore_noc0_y, pre_op_barrier_semaphore.address(), 0);
     fabric_unicast_noc_unicast_atomic_inc(
         fabric_connection,
         unicast_sem_inc_route_id,
@@ -85,9 +85,8 @@ void kernel_main() {
         page_size * 2);
 
     // execute pre op barrier wait phase
-    // Device 2.0 migration: legacy primitives retained, pre_op_barrier_semaphore is a GlobalSemaphore address.
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pre_op_barrier_semaphore), 1);
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pre_op_barrier_semaphore), 0);
+    pre_op_barrier_semaphore.wait_min(1);
+    pre_op_barrier_semaphore.set(0);
 
     Noc noc_obj;
     int slice_idx = direction ? my_chip_id - 1 : my_chip_id + 1;

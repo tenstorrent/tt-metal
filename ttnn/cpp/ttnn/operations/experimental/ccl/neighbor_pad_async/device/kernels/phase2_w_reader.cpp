@@ -35,8 +35,8 @@ inline void zeroPad(Noc& noc, OutDfb& cb) {
 }
 
 void kernel_main() {
-    const uint32_t barrier_sem_addr = GlobalSemaphore(global_sem::barrier_sem).address();
-    const uint32_t w_neighbor_sem_addr = GlobalSemaphore(global_sem::neighbor_sem).address();
+    GlobalSemaphore barrier_sem(global_sem::barrier_sem);
+    GlobalSemaphore w_neighbor_sem(global_sem::neighbor_sem);
 
     // Common runtime args
     const uint32_t barrier_count = get_arg(args::barrier_count);        // num_h_fabric_cores only
@@ -128,8 +128,8 @@ void kernel_main() {
     // Phase 2: H-pad rows (corners) from OUTPUT DRAM (after H halo received)
     // =========================================================================
     if (barrier_count > 0) {
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), barrier_count);
-        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 0);
+        barrier_sem.wait_min(barrier_count);
+        barrier_sem.set(0);
     }
 
     for (uint32_t t = 0; t < t_count; ++t) {
@@ -217,10 +217,8 @@ void kernel_main() {
     // Phase 3: wait for all incoming W sticks from neighbor
     // =========================================================================
     if (!is_first_chip) {
-        volatile tt_l1_ptr uint32_t* w_neighbor_sem_ptr =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_neighbor_sem_addr);
         // Wait for t_count * h_out increments (one per row sent by our W neighbor)
-        noc_semaphore_wait_min(w_neighbor_sem_ptr, t_count * h_out);
-        noc_semaphore_set(w_neighbor_sem_ptr, 0);
+        w_neighbor_sem.wait_min(t_count * h_out);
+        w_neighbor_sem.set(0);
     }
 }

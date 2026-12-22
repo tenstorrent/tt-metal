@@ -28,7 +28,7 @@ void kernel_main() {
     ///////////////////////////////////////////////////
     // ARGS
     ///////////////////////////////////////////////////
-    const size_t h_neighbor_sem = GlobalSemaphore(global_sem::neighbor_sem).address();
+    GlobalSemaphore h_neighbor_sem(global_sem::neighbor_sem);
 
     // Common runtime args
     const uint32_t input_halo_dim_size = get_arg(args::input_halo_dim_size);
@@ -123,7 +123,7 @@ void kernel_main() {
                 // Using cumulative waits (od+1) instead of resetting to 0 each iteration
                 // avoids a race where the writer sends multiple sem incs before the reader
                 // processes them — resetting to 0 would discard pending incs and cause a hang.
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h_neighbor_sem), od + 1);
+                h_neighbor_sem.wait_min(od + 1);
 
                 for (uint32_t pad_id = 0; pad_id < padding; pad_id++) {
                     // Use num_l1_recv_sticks_per_row (corners-only count) instead of
@@ -138,11 +138,11 @@ void kernel_main() {
                 }
             }
             // Reset after all waits are complete (safe: no more fabric increments expected)
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h_neighbor_sem), 0);
+            h_neighbor_sem.set(0);
         } else {
             // 1D case: fabric wrote directly to DRAM; just wait for all outer_dims
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h_neighbor_sem), outer_dim_size);
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h_neighbor_sem), 0);
+            h_neighbor_sem.wait_min(outer_dim_size);
+            h_neighbor_sem.set(0);
         }
     }
 }
