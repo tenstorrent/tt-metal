@@ -11,7 +11,9 @@ SP cache, and every chunk attends through the cache-backed ring SDPA, which carr
 chips and chunks. The chunk's cache slot and start position are device scalars (``ChunkMetadata``) that RoPE,
 the cache write and the ring SDPA read on device, so one captured trace replays every chunk of every slot. With the
 bounded cache the local layers keep only two chunks in circular slabs, which the ring SDPA reads through the host's
-slot and start, so that cache runs eager.
+slot and start, so that cache runs eager. With a paged pool (``GptOssKVCache.paged``) a global layer writes the
+chunk whole into the block the runtime bound (device scalars ``block_id`` / ``block_start``) and the ring SDPA reads
+the slot's blocks through the device page table, both trace-safe.
 
 The input arrives TP-sharded on hidden. Its TP all-gather runs inside the QKV matmul
 (``all_gather_minimal_matmul_async``, as DeepSeek V3's dense FFN gathers into gate|up), so the matmul starts on the
@@ -46,6 +48,26 @@ SDPA_MAX_K_SPLITS = 4
 
 def _norm_weight(weight: torch.Tensor) -> torch.Tensor:
     return weight.float().reshape(1, 1, 1, -1)
+
+
+def sdpa_program_config(mesh_device, is_global, local_heads, seq_len_per_chip):
+    """Ring SDPA config: 128-token chunks on sliding layers, packed key bands on global ones."""
+    grid = mesh_device.compute_with_storage_grid_size()
+    # One column stays free for the ring CCL workers.
+    sdpa_grid = ttnn.CoreCoord(grid.x - 1, grid.y)
+    q_chunk, k_chunk, k_splits = SDPA_CHUNK, SDPA_CHUNK, 1
+    if is_global:
+        q_chunk, k_chunk = GLOBAL_SDPA_Q_CHUNK, GLOBAL_SDPA_K_CHUNK
+        # Key bands of whole rows of units packing the heads' Q rows.
+        units = -(-local_heads * seq_len_per_chip // q_chunk)
+        k_splits = min(sdpa_grid.y // -(-units // sdpa_grid.x), SDPA_MAX_K_SPLITS)
+    return ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=sdpa_grid,
+        q_chunk_size=q_chunk,
+        k_chunk_size=k_chunk,
+        k_splits=k_splits,
+        exp_approx_mode=False,
+    )
 
 
 class ErgoAttention:
@@ -109,22 +131,8 @@ class ErgoAttention:
         self.norm_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
+        self.sdpa_program = sdpa_program_config(mesh_device, self.is_global, self.local_heads, seq_len_per_chip)
         grid = mesh_device.compute_with_storage_grid_size()
-        # One column stays free for the ring CCL workers.
-        sdpa_grid = ttnn.CoreCoord(grid.x - 1, grid.y)
-        q_chunk, k_chunk, k_splits = SDPA_CHUNK, SDPA_CHUNK, 1
-        if self.is_global:
-            q_chunk, k_chunk = GLOBAL_SDPA_Q_CHUNK, GLOBAL_SDPA_K_CHUNK
-            # Key bands of whole rows of units packing the heads' Q rows.
-            units = -(-self.local_heads * seq_len_per_chip // q_chunk)
-            k_splits = min(sdpa_grid.y // -(-units // sdpa_grid.x), SDPA_MAX_K_SPLITS)
-        self.sdpa_program = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=sdpa_grid,
-            q_chunk_size=q_chunk,
-            k_chunk_size=k_chunk,
-            k_splits=k_splits,
-            exp_approx_mode=False,
-        )
         self.sdpa_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
         )
@@ -202,6 +210,8 @@ class ErgoAttention:
             q, k = q_rot, k_rot
 
         circular = kv_cache.bounded_sliding and not self.is_global
+        # Paged global layers use the block pool.
+        paged = kv_cache.paged and self.is_global
         if kv_cache.bounded_sliding:
             _, layer, num_layers = kv_cache.layer_map[cache_layer]
         else:
@@ -213,8 +223,8 @@ class ErgoAttention:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
                 cache,
                 cache_chunk,
-                slot_idx=metadata.slot_id,
-                kv_actual_global=metadata.actual_start,
+                slot_idx=kv_cache.block_id if paged else metadata.slot_id,
+                kv_actual_global=kv_cache.block_start if paged else metadata.actual_start,
                 layer_idx=layer,
                 num_layers=num_layers,
                 cluster_axis=axis,
@@ -242,6 +252,7 @@ class ErgoAttention:
                 slot_idx=metadata.slot_id,
                 layer_idx=layer,
                 num_layers=num_layers,
+                page_table=kv_cache.page_table if paged else None,
             )
         out = dense_sp_attention(
             q,

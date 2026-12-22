@@ -736,7 +736,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     bool split_forwarding_enabled,
     bool partial_readiness_enabled,
     RingAttentionRankMapping rank_mapping,
-    RingAttentionBalance* balance) {
+    RingAttentionBalance* balance,
+    const std::optional<Tensor>& page_table) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
     using tt::tt_metal::CBDescriptor;
     using tt::tt_metal::CBFormatDescriptor;
@@ -1087,6 +1088,25 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
         }
     }
 
+    // Paged KV: page-table row CB on sender cores.
+    const bool paged_kv = page_table.has_value();
+    TT_FATAL(!paged_kv || has_slot_metadata, "a paged KV gather reads its slot from slot_id metadata");
+    const uint32_t page_table_cb_index = tt::CB::c_in5;
+    const uint32_t page_table_stick_size = paged_kv ? page_table->mesh_buffer().aligned_page_size() : 0;
+    if (paged_kv) {
+        for (const auto& core_ranges : {sender_forward_core_ranges, sender_backward_core_ranges}) {
+            desc.cbs.push_back(CBDescriptor{
+                .total_size = page_table_stick_size,
+                .core_ranges = core_ranges,
+                .format_descriptors = {{CBFormatDescriptor{
+                    .buffer_index = static_cast<uint8_t>(page_table_cb_index),
+                    .data_format = tt::DataFormat::Int32,
+                    .page_size = page_table_stick_size,
+                }}},
+            });
+        }
+    }
+
     // Tensor Info
     const uint32_t num_inputs = input_tensor.size();
     // Even-ring split-forwarding: the caller owns the protocol decision (a fused consumer must implement
@@ -1149,6 +1169,9 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             tt::tt_metal::TensorAccessorArgs(has_slot_metadata ? slot_id->buffer() : input_tensor[0].buffer())
                 .append_to(args);
             tt::tt_metal::TensorAccessorArgs(kv_actual_isl->buffer()).append_to(args);
+            if (paged_kv) {
+                tt::tt_metal::TensorAccessorArgs(page_table->buffer()).append_to(args);
+            }
         }
         return args;
     };
@@ -1238,6 +1261,16 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     sender_reader_backward_kernel.compile_time_args =
         make_reader_compile_time_args(sender_backward_cb_index, kBackwardDirection);
     sender_reader_backward_kernel.common_runtime_args = {ring_index, num_targets_forward, num_targets_backward};
+    // Paged KV: block rows, pool blocks, row CB.
+    for (auto* reader_kernel : {&sender_reader_forward_kernel, &sender_reader_backward_kernel}) {
+        reader_kernel->named_compile_time_args = {
+            {"paged_kv_block_t",
+             paged_kv ? input_tensor[0].padded_shape()[kSequenceDimension] / tt::constants::TILE_HEIGHT : 0u},
+            {"paged_kv_pool_blocks",
+             paged_kv ? input_tensor[0].padded_shape()[kBatchDimension] / kv_cache_num_layers : 0u},
+            {"cb_page_table", page_table_cb_index},
+        };
+    }
 
     // Writer
     KernelDescriptor sender_writer_backward_kernel{};
@@ -1301,7 +1334,9 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             const uint32_t full_batch_head_size = input_tensor_shape[kBatchDimension] * num_heads;
 
             const uint32_t input_tensor_Wt = input_tensor_shape[kWidthDimension] / tt::constants::TILE_WIDTH;
-            const uint32_t input_tensor_Ht = input_tensor_shape[kSequenceDimension] / tt::constants::TILE_HEIGHT;
+            // Paged input height: max_blocks pool blocks.
+            const uint32_t input_tensor_Ht = input_tensor_shape[kSequenceDimension] / tt::constants::TILE_HEIGHT *
+                                             (paged_kv ? page_table->logical_shape()[-1] : 1u);
             const uint32_t output_tensor_Wt = output_tensor_shape[kWidthDimension] / tt::constants::TILE_WIDTH;
             const uint32_t output_tensor_Ht = output_tensor_shape[kSequenceDimension] / tt::constants::TILE_HEIGHT;
             TT_ASSERT(!(input_tensor_shape[kWidthDimension] % tt::constants::TILE_WIDTH));
@@ -1346,7 +1381,10 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             tensor_descriptor_args.push_back(valid_pages_per_batch_head);  // 6 == valid_pages_per_batch_head
             tensor_descriptor_args.push_back(placement.link);              // 7 == worker_link
             if (has_metadata) {
-                tensor_descriptor_args.push_back(input_tensor_shape[kBatchDimension]);  // 8 == input_cache_batch_extent
+                // 8 == input_cache_batch_extent (logical when paged)
+                tensor_descriptor_args.push_back(
+                    paged_kv ? page_table->logical_shape()[0] * kv_cache_num_layers
+                             : input_tensor_shape[kBatchDimension]);
             }
         }
         return tensor_descriptor_args;
@@ -1392,6 +1430,10 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             reader_args.push_back(chunk_local_tiles);
             reader_args.push_back(kv_cache_num_layers);
             reader_args.push_back(kv_cache_layer_idx);
+            if (paged_kv) {
+                reader_args.push_back(page_table->buffer());
+                reader_args.push_back(page_table_stick_size);
+            }
         }
         if (fuse_op) {
             std::vector<uint32_t> signaler_args;

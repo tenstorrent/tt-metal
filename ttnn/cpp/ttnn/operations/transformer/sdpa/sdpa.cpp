@@ -248,7 +248,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
     std::optional<uint32_t> kv_cache_num_layers,
     std::optional<uint32_t> kv_cache_layer_idx,
     const std::optional<ttnn::Tensor>& kv_valid_end_tensor,
-    bool dynamic_local_n) {
+    bool dynamic_local_n,
+    const std::optional<ttnn::Tensor>& page_table) {
     // Normalize empty joints to nullopt (see drop_if_empty).
     const std::optional<ttnn::Tensor> joint_q = drop_if_empty(joint_tensor_q);
     const std::optional<ttnn::Tensor> joint_k = drop_if_empty(joint_tensor_k);
@@ -258,7 +259,11 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
     // attribute becomes the worst-case placeholder (see RingJointSDPAInputs).
     const std::size_t ring_size =
         (cluster_axis == 0) ? mesh_device.get_view().num_rows() : mesh_device.get_view().num_cols();
-    const std::size_t padded_ring_n = static_cast<std::size_t>(input_tensor_k.logical_shape()[2]) * ring_size;
+    // A paged slot spans max_blocks pool blocks per device.
+    const std::size_t local_kv_n =
+        static_cast<std::size_t>(input_tensor_k.logical_shape()[2]) *
+        (page_table.has_value() ? static_cast<std::size_t>(page_table->logical_shape()[-1]) : 1);
+    const std::size_t padded_ring_n = local_kv_n * ring_size;
     const std::size_t padded_ring_l =
         joint_k.has_value() ? static_cast<std::size_t>(joint_k->logical_shape()[2]) * ring_size : 0;
     const auto split_logical_length =
@@ -317,7 +322,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
         logical_n_tensor,
         logical_l_tensor,
         kv_valid_end_tensor,
-        dynamic_local_n);
+        dynamic_local_n,
+        page_table);
     return {
         output_tensors[prim::RING_JOINT_SDPA_OUTPUT_IDX],
         output_tensors[prim::RING_JOINT_SDPA_JOINT_OUTPUT_IDX],

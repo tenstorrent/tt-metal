@@ -22,6 +22,13 @@ instead, when an on-device compare shows the rings still equal an export of them
 The table pairs config i with decode's config i: ``k_h0..k_h7`` and ``v_h0..v_h7`` hold the global layers at full
 depth, one strided row per (slot, layer) whose period is one chunk group; ``k_window_h0..7`` and ``v_window_h0..7``
 hold the local layers' rings as ``window``-token snapshots.
+
+With a paged pool (``GptOssKVCache.paged``) the global configs describe the pool, per tt-d-gen's chunk table contract
+for paged pools: slots [0, R) are the request slots and [R, R + N) the pool's N backing slots of ``max_seq_len``
+tokens, paged by ``page_tokens`` = one block. Backing slot k's page j is pool block k * W + j (W blocks per backing
+slot), whose rows are the pool tensor's batch (block * n_global + ordinal), so the KV Manager pages are exactly the
+device blocks a block table names. Request slots' global rows point at the trash block (no command names them), and
+the rings become ``Window`` configs of the R request slots.
 """
 
 from collections.abc import Iterator
@@ -312,15 +319,22 @@ def build_window_kv_chunk_table(
     specs = [(f"{which}_h{h}", h, False, getattr(kv, which)) for which in ("k", "v") for h in range(cols)]
     specs += [(f"{which}_window_h{h}", h, True, getattr(rings, which)) for which in ("k", "v") for h in range(cols)]
     names = [_stable_config_name(i, len(specs)) for i in range(len(specs))]
+    # Paged: backing slots follow the request slots.
+    backing = kv.pool_blocks // (kv.max_seq_len // kv.block_tokens) if kv.paged else 0
     configs = {}
     for name, (_, _, is_ring, _) in zip(names, specs):
         configs[name] = _make_config(
             num_layers=kv.num_layers,
             max_seq_len=rings.window if is_ring else kv.max_seq_len,
-            num_users=kv.num_users,
+            num_users=kv.num_users if is_ring else kv.num_users + backing,
             chunk_size_bytes=chunk_bytes,
         )
-        configs[name].tensor_type = disagg.KvChunkTensorType.Snapshot if is_ring else disagg.KvChunkTensorType.Kv
+        if is_ring:
+            ring_type = disagg.KvChunkTensorType.Window if kv.paged else disagg.KvChunkTensorType.Snapshot
+            configs[name].tensor_type = ring_type
+        else:
+            configs[name].tensor_type = disagg.KvChunkTensorType.Kv
+            configs[name].page_tokens = kv.block_tokens if kv.paged else 0
     table = disagg.KvChunkAddressTable(configs, {name: disagg.ChunkCompression.STRIDED_ROWS for name in names})
 
     host_name = f"host-{_host_tag_int():08x}"
@@ -356,18 +370,44 @@ def build_window_kv_chunk_table(
             group = rows * local_blocks
             n_global = len(global_layers)
             for layer, ordinal in global_layers:
-                first = (slot * n_global + ordinal) * blocks
+                if kv.paged:
+                    # Request slot rows sit on the trash block.
+                    first = (kv.pool_blocks * n_global + ordinal) * blocks
+                    stride = 0
+                else:
+                    first = (slot * n_global + ordinal) * blocks
+                    stride = local_blocks // banks * chunk_bytes
                 table.set_strided_row(
                     layer,
                     slot,
                     chunk_bytes,
                     [location(base, first + j % local_blocks) for j in range(group)],
-                    [local_blocks // banks * chunk_bytes] * group,
+                    [stride] * group,
+                    [groups[j // local_blocks, h] for j in range(group)],
+                    config_id,
+                )
+        if is_ring or not kv.paged:
+            continue
+        # Pool block k*W+j holds backing slot k's page j.
+        group = rows * local_blocks
+        n_global = len(global_layers)
+        width = kv.max_seq_len // kv.block_tokens
+        assert blocks == local_blocks, f"a pool block holds {blocks} 32-row blocks a chip, a chunk {local_blocks}"
+        for k in range(backing):
+            for layer, ordinal in global_layers:
+                first = (k * width * n_global + ordinal) * blocks
+                table.set_strided_row(
+                    layer,
+                    kv.num_users + k,
+                    chunk_bytes,
+                    [location(base, first + j % local_blocks) for j in range(group)],
+                    [n_global * blocks // banks * chunk_bytes] * group,
                     [groups[j // local_blocks, h] for j in range(group)],
                     config_id,
                 )
     logger.info(
         f"[ergo-kv-table] {len(specs)} configs ({', '.join(s[0] for s in specs)}), {len(global_layers)} global and "
-        f"{len(local_layers)} local layers, {kv.num_users} slots, window {rings.window}, chunk {chunk_bytes} B"
+        f"{len(local_layers)} local layers, {kv.num_users} slots + {backing} backing slots, window {rings.window}, "
+        f"chunk {chunk_bytes} B"
     )
     return table

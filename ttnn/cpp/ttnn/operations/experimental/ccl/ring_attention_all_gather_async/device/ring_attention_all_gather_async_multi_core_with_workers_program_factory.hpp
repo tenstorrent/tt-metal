@@ -302,6 +302,7 @@ constexpr uint32_t kWriterBackwardKernelOffset = 3;
 //   [+0] slot_id buffer address        [+1] kv_actual_isl buffer address
 //   [+2] chunk_local_tiles             [+3] kv_cache_num_layers      [+4] kv_cache_layer_idx
 // The reader recomposes the gathered slot on-device as slot_id[0] * num_layers + layer_idx.
+// Paged: [+5] page_table address  [+6] stick size
 //
 // Buffer addresses are auto-patched on cache hits by the descriptor framework, but the two LAYER
 // scalars are plain values: a caller that shares ONE cached program across layers (rather than
@@ -389,7 +390,9 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     // once when complete. Only consumers that interpret the doubled semaphore protocol may enable it.
     bool partial_readiness_enabled = false,
     RingAttentionRankMapping rank_mapping = {},
-    RingAttentionBalance* balance = nullptr);
+    RingAttentionBalance* balance = nullptr,
+    // Paged KV: block pools read through this table.
+    const std::optional<Tensor>& page_table = std::nullopt);
 
 void ring_attention_neighbor_halo_exchange_helper(
     tt::tt_metal::ProgramDescriptor& desc,

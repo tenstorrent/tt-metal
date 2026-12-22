@@ -65,7 +65,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
     std::optional<uint32_t> kv_cache_num_layers,
     std::optional<uint32_t> kv_cache_layer_idx,
     const std::optional<ttnn::Tensor>& kv_valid_end_tensor,
-    bool dynamic_local_n) {
+    bool dynamic_local_n,
+    const std::optional<ttnn::Tensor>& page_table) {
     auto strategy = use_column_major_ccl ? ttnn::ccl::CoreAllocationStrategy::COL_MAJOR
                                          : ttnn::ccl::CoreAllocationStrategy::ROW_MAJOR;
 
@@ -108,7 +109,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
         kv_cache_num_layers,
         kv_cache_layer_idx,
         kv_valid_end_tensor,
-        dynamic_local_n);
+        dynamic_local_n,
+        page_table);
     return outputs;
 }
 
@@ -806,6 +808,12 @@ void bind_sdpa(nb::module_& mod) {
                 rows in the tiles past it are not written and hold unspecified values. Same one-element
                 UINT32 contract as slot_id; requires the metadata path (slot_id / kv_actual_isl_tensor on
                 chunked-shaped prefill) and no sliding window. Defaults to None.
+            page_table (ttnn.Tensor, optional): Paged KV. input_tensor_k / input_tensor_v are then block pools
+                [pool_blocks * kv_cache_num_layers, nkv, block_rows, d], one batch entry per (block, layer), and
+                slot s reads its logical block b (block_rows rows per device) from pool block page_table[s][b];
+                its per-device cache length is max_blocks * block_rows. INT32 ROW_MAJOR DRAM interleaved
+                [slots, max_blocks]; entries past the pool read its last (trash) block. Requires the metadata
+                path, no sliding window, no circular cache and no dynamic_local_n. Defaults to None.
 
         Chunked-prefill mode is entered implicitly when input_tensor_q's per-device seq
         length is less than input_tensor_k's (Q is the latest slab; K is the populated
@@ -875,7 +883,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("kv_cache_num_layers").noconvert() = nb::none(),
         nb::arg("kv_cache_layer_idx").noconvert() = nb::none(),
         nb::arg("kv_valid_end_tensor").noconvert() = nb::none(),
-        nb::arg("dynamic_local_n") = false);
+        nb::arg("dynamic_local_n") = false,
+        nb::arg("page_table").noconvert() = nb::none());
 
     ttnn::bind_function<"sparse_ring_sdpa", "ttnn.transformer.">(
         mod,

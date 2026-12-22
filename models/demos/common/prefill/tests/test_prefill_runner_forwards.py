@@ -205,6 +205,21 @@ def test_first_rank_decodes_media_refs_from_the_metadata_bytes(monkeypatch, expe
         runner._decode_metadata(bytes(raw), with_media=True)
 
 
+def test_first_rank_decodes_the_block_table_row(monkeypatch):
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", 1)
+    monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(1))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    monkeypatch.setattr(runner, "KV_BLOCK_TABLE_WORDS", 4)
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+    raw = pack_forward_metadata([PrefillChunk(3, C, 2 * C)], 1, block_table_row=[9, 4], table_words=4)
+    meta = runner._decode_metadata(raw, with_block_table=True)
+    assert (meta["chunks"], meta["block_table_row"]) == ([PrefillChunk(3, C, 2 * C)], [9, 4, -1, -1])
+    assert "block_table_row" not in runner._decode_metadata(raw)
+    shutdown = sentinel_metadata(SHUTDOWN_WORD, 1, table_words=4)
+    assert "block_table_row" not in runner._decode_metadata(shutdown, with_block_table=True)
+
+
 def test_only_the_first_rank_acks_with_a_chunks_only_record(monkeypatch):
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
     sockets = runner.SocketBuffers(metadata=None)

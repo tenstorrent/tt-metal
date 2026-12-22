@@ -64,6 +64,7 @@ def dense_sp_attention(
     slot_idx=0,
     layer_idx=0,
     num_layers=1,
+    page_table=None,
 ):
     """Cache-read ring_joint over the accumulated prefix [0:logical_n] (multi-chunk / chunked prefill).
 
@@ -78,6 +79,7 @@ def dense_sp_attention(
                       wraps its local slab addressing (chunk group g in slab g mod n_slabs, slab count
                       derived on-device from the cache/Q geometry). False on full layers / unbounded
                       caches. kv_actual and logical_n stay TRUE ABSOLUTE lengths either way.
+    page_table        int32 [slots, max_blocks] table over block pools
     -> out            [1, n_q_local, chunk_local, head_dim]  block-cyclic over the chunk
     """
     assert cache_k.dtype == ttnn.bfloat8_b and cache_v.dtype == ttnn.bfloat8_b, (
@@ -139,5 +141,6 @@ def dense_sp_attention(
         attention_sink=attention_sink,
         sliding_window_size=sliding_window_size,
         circular_kv_cache=circular_kv_cache,
+        page_table=page_table,
     )
     return out
