@@ -14,11 +14,12 @@
 // The main loop runs in passes, so one core keeps several ports at 1 ms rounds: a pass issues every due port's reads at
 // once and waits on one barrier (phase A), pops the RX timestamp FIFOs of the ports taking a burst, one entry at a time
 // across those ports (B0), acts and writes L1 with one write barrier (B1), then sends (B2). Every port is due again at
-// the next pass, except a transmitter waiting for its next burst's time. A port sends all its ready frames in one pass,
-// in sub-rounds across the ports (one frame each, then one write barrier and every port's next TX-busy read behind one
-// read barrier), and a receiver takes every frame that has landed, so a burst needs about six passes.
-// A value that a flag guards (a frame's egress stamps, the round word) is read in a later pass than the flag, never
-// from the same read: a frame landing during a read could otherwise pair a new flag with old words.
+// the next pass, except a transmitter waiting for its next burst's time and an idle receiver, which sleeps until
+// shortly before the next burst is due. A port sends all its ready frames in one pass, in sub-rounds across the ports
+// (one frame each, then one write barrier and every port's next TX-busy read behind one read barrier), and a receiver
+// takes every frame that has landed, so a burst needs about six passes. A value that a flag guards (a frame's egress
+// stamps, the round word) is read in a later pass than the flag, never from the same read: a frame landing during a
+// read could otherwise pair a new flag with old words.
 //
 // Runtime args: the port count, then per port its tile (NocXy word), its profiler control vector's L1 address, and 1 if
 // it is the link's transmitter. The kernel ends once the host has stopped every port.
@@ -52,6 +53,14 @@ constexpr uint32_t kBurstTicks =
 constexpr uint32_t kMaxLeadTicks = 1u << 20;
 // A remote PTP restart takes a dozen NoC writes, each well under a microsecond; 100 us leaves room.
 constexpr uint32_t kRestartLeadTicks = 5000;
+// A restart that times out or lands late is retried; a port whose timer never restarts cleanly is not served, since its
+// stamps would not be refclk x 20 ns.
+constexpr uint32_t kRestartAttempts = 3;
+// An idle receiver sleeps until this long before the next burst is due: the start of the pass whose reads saw the last
+// burst's first frame, plus kBurstTicks. That start is at most one pass after the frame landed (the pass before it read
+// no frame), so a quarter of a burst interval, at most 20 us, covers a pass and the transmitter's dither. Waking late
+// only delays that burst's take.
+constexpr uint32_t kRxWakeLeadTicks = kBurstTicks / 4 < 1000 ? kBurstTicks / 4 : 1000;
 static_assert(kBurstFrames * kFrameBytes == kernel_profiler::kLinkSyncSlotBytes);
 
 // A NoC transfer keeps the source address's offset within its aligned block (16 B on Blackhole L1, 64 B for DRAM), so
@@ -157,6 +166,7 @@ private:
 
 UpdatePeriod g_period;
 uint32_t g_random_state = 1;
+uint32_t g_pass_start = 0;  // this pass's phase A, in refclk ticks
 
 FORCE_INLINE uint32_t refclk_lo() { return eth_ptp::kRefclkLo.read(); }
 
@@ -168,6 +178,7 @@ struct Port {
     uint32_t control_vector = 0;
     bool transmitter = false;
     bool stopped = false;
+    bool serving = false;  // its PTP timer restarted cleanly, its stamp rule and header are installed
     uint32_t round = 0, ring_tail = 0;
     StampSum egress, ingress;
     uint32_t select_before = 0, no_match_before = 0;
@@ -176,6 +187,8 @@ struct Port {
     uint32_t next_burst_refclk = 0, frames_to_send = 0, round_bursts_sent = 0;
     // Receiver
     uint32_t frames_taken = 0, frames_echoed = 0;
+    uint32_t last_arrival_refclk = 0;  // the start of the pass whose reads saw the last burst's first frame
+    bool arrival_seen = false;
     // This pass
     Pending pending = Pending::None;  // a step that needs reads issued in the next pass's phase A
     bool taking = false;              // B0 pops this port's FIFO
@@ -199,9 +212,20 @@ struct Port {
     // PortBase::start, on the port's tile.
     void start() {
         cv_write(kernel_profiler::SPSC_LINK_SYNC_TAIL, ring_tail);
-        const auto restart = remote_ptp::impl::restart_ptp_timer(tile, kRestartLeadTicks, 1u << 20);
-        l1_words(kDiagPorts + index * 32)[kStart] =
-            0x100u | (restart.acked ? 1u : 0u) | (restart.landed ? 2u : 0u) | (restart.time_late ? 4u : 0u);
+        // Diag kStart: 0x100, the last attempt's acked (1), landed (2), time_late (4) and tick_increment_late (8) bits,
+        // and the attempts made from bit 12.
+        uint32_t attempts = 0;
+        for (; attempts < kRestartAttempts && !serving; attempts++) {
+            const auto restart = remote_ptp::impl::restart_ptp_timer(tile, kRestartLeadTicks, 1u << 20);
+            serving = restart.acked && restart.landed && !restart.time_late && !restart.tick_increment_late;
+            l1_words(kDiagPorts + index * 32)[kStart] =
+                0x100u | (restart.acked ? 1u : 0u) | (restart.landed ? 2u : 0u) | (restart.time_late ? 4u : 0u) |
+                (restart.tick_increment_late ? 8u : 0u) | ((attempts + 1) << 12);
+        }
+        if (!serving) {
+            noc_async_write_barrier();
+            return;  // the port only answers Stop (act)
+        }
         no_match_before = remote_ptp::impl::install_rule(tile, remote_ptp::kDestination);
         select_before = remote_ptp::impl::install_header(tile, remote_ptp::kDestination);
         remote_ptp::impl::arm_in_frame(tile);
@@ -212,9 +236,11 @@ struct Port {
     }
     // PortBase::stop.
     void stop() {
-        remote_ptp::impl::disarm(tile);
-        remote_ptp::impl::uninstall_header(tile, select_before);
-        remote_ptp::impl::uninstall_rule(tile, no_match_before);
+        if (serving) {
+            remote_ptp::impl::disarm(tile);
+            remote_ptp::impl::uninstall_header(tile, select_before);
+            remote_ptp::impl::uninstall_rule(tile, no_match_before);
+        }
         cv_write(kernel_profiler::SPSC_LINK_SYNC_DONE, kernel_profiler::kResidentDoneWord);
         noc_async_write_barrier();
         stopped = true;
@@ -269,6 +295,9 @@ struct Port {
     void issue_reads() {
         frames_read = false;
         issue(kSCtl, cv_addr(kernel_profiler::SPSC_LINK_SYNC_CTL), sizeof(uint32_t));
+        if (!serving) {
+            return;
+        }
         const auto issue_take = [&] {
             issue(kSFifo, eth_ptp::kRxStampStatus.addr, sizeof(uint32_t));
             issue(kSFrames, frame_addr(0), kBurstFrames * kFrameBytes);
@@ -355,14 +384,29 @@ struct Port {
             stop();
             return;
         }
+        if (!serving) {
+            next_poll_refclk = refclk_lo() + kBurstTicks;  // nothing to do until Stop
+            return;
+        }
         if (transmitter) {
             tx_act();
         } else {
             rx_act();
         }
-        // Due again at the next pass, except a transmitter waiting for its next burst's time. Pacing every step of a
-        // burst by a poll interval (kBurstTicks / 16, about 2 us at 1 ms rounds) kept rounds at 1.29 ms.
-        next_poll_refclk = transmitter && pending == Pending::None && !tx_due() ? next_burst_refclk : refclk_lo();
+        // Due again at the next pass, except a transmitter waiting for its next burst's time and an idle receiver,
+        // which sleeps until shortly before the next burst is due. Pacing every step of a burst by a poll interval
+        // (kBurstTicks / 16, about 2 us at 1 ms rounds) kept rounds at 1.29 ms. Polling idle receivers every pass cost
+        // a link-bound Galaxy ring 1.2% throughput: the reads reach the router's tile.
+        if (transmitter) {
+            next_poll_refclk = pending == Pending::None && !tx_due() ? next_burst_refclk : refclk_lo();
+        } else if (arrival_seen && pending == Pending::None && frames_taken == 0 && frames_echoed == 0) {
+            // Due at once if the wake time has passed: a value kept from long ago could otherwise wrap ahead of now.
+            const uint32_t now = refclk_lo();
+            const uint32_t wake = last_arrival_refclk + kBurstTicks - kRxWakeLeadTicks;
+            next_poll_refclk = wake - now <= kBurstTicks ? wake : now;
+        } else {
+            next_poll_refclk = refclk_lo();
+        }
     }
     // TransmitterPort.
     void tx_act() {
@@ -427,6 +471,8 @@ struct Port {
                frames_word(frames_taken, remote_ptp::kFrameAwaitingEchoWord) != 0) {
             if (frames_taken == 0) {
                 pending = Pending::RxRound;
+                last_arrival_refclk = g_pass_start;
+                arrival_seen = true;
             } else if (frames_taken == kBurstFrames - 1) {
                 pending = Pending::RxTake;
             } else {
@@ -508,6 +554,7 @@ void kernel_main() {
         global[kGLoops]++;
         // Phase A: every due port's reads at once.
         const uint32_t pass_start = refclk_lo();
+        g_pass_start = pass_start;
         uint32_t n = 0;
         for (uint32_t i = 0; i < count && i < kMaxPorts; i++) {
             Port& port = g_ports[i];
@@ -530,6 +577,11 @@ void kernel_main() {
         }
         if (taking != 0) {
             for (uint32_t entry = 0; entry < kBurstFrames; entry++) {
+                // The previous entry's pop writes land before this entry's reads: a read must not overtake the pop and
+                // read the same entry again.
+                if (entry != 0) {
+                    noc_async_write_barrier();
+                }
                 for (uint32_t k = 0; k < n; k++) {
                     if (g_ports[due[k]].taking) {
                         g_ports[due[k]].issue_pop();
