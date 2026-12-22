@@ -446,7 +446,7 @@ TEST_F(DramKernelFixture, DramKernelDRISCReadFromTensixL1) {
     EXPECT_EQ(result[0], kMagicValue) << "DRISC should have read the value from Tensix L1";
 }
 
-// The read of DramKernelDRISCReadFromTensixL1 with the program built from a ProgramDescriptor, the way ttnn.generic_op
+// The read of DramKernelDRISCReadFromTensixL1 with the program built from a ProgramDescriptor, the way generic_op
 // builds one: a DramConfigDescriptor kernel on a logical DRAM core, with compile-time args and per-core runtime args.
 // Run it with TT_METAL_DRAM_KERNEL_SEATS unset, or with seat 0:0 in the list: the kernel runs on the first usable
 // endpoint of bank 0, and kernel creation refuses a core that is not a named seat.
