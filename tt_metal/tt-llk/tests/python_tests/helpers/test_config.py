@@ -505,7 +505,7 @@ class TestConfig:
 
     @staticmethod
     def counted_zones_address() -> int | None:
-        """counters.h COUNTED_ZONES_REG, or None on ttsim (no overlay registers, counters compiled out)."""
+        """counters.h COUNTED_ZONES_REG, or None on ttsim (no overlay registers, so no counters)."""
         if TestConfig.runs_on_ttsim():
             return None
         match TestConfig.CHIP_ARCH:
@@ -1754,7 +1754,7 @@ class TestConfig:
             if TestConfig.CHIP_ARCH == ChipArchitecture.QUASAR
             else "-DLLK_BOOT_MODE_BRISC "
         )
-        # ttsim models no counter or overlay registers; the RTL emulator does, so it keeps them.
+        # ttsim doesn't model every register the harness uses (tests/TTSIM.md); the RTL emulator does.
         if TestConfig.runs_on_ttsim():
             OPTIONS_COMPILE += "-DTT_METAL_TTSIM "
 

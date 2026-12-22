@@ -46,11 +46,10 @@ namespace llk_perf
 {
 
 // Both builds, before the TRISCs run, as metal's firmware does before each kernel: zero the debug feature chicken bits
-// (L1 arbitration among them) an earlier program may have left set. Not counter work. Metal's Quasar firmware doesn't
-// clear them (tt-2xx/trisck.cc), so neither does this.
+// (L1 arbitration among them) an earlier program may have left set. Not counter work. Quasar ttsim refuses the write.
 inline void clear_debug_features()
 {
-#if !defined(ARCH_QUASAR)
+#if !(defined(ARCH_QUASAR) && defined(TT_METAL_TTSIM))
     llk::perf::clear_debug_feature_disable();
 #endif
 }
