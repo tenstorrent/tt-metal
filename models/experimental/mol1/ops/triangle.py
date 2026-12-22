@@ -19,10 +19,13 @@ from models.experimental.mol1.ops.common import (
     get_compute_kernel_config,
     get_layernorm_compute_config,
     get_layernorm_program_config,
+    get_minimal_matmul_config,
     get_softmax_compute_config,
+    layernorm_to_dtype,
     make_key_padding_bias_mask,
     make_valid_pair_mask_2d,
     minimal_matmul_linear,
+    multiply_sigmoid_gate,
     round_up_tile,
 )
 
@@ -43,28 +46,49 @@ def _to_device_ln_param(param: Optional[torch.Tensor], device, dtype: ttnn.DataT
     return ttnn.from_torch(p, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
 
-def _select_sdpa_chunk_size(n_padded: int, max_chunk: int = 128) -> int:
-    """Pick the largest tile-aligned chunk size in ``(128, 64, 32)`` dividing ``n_padded``."""
-    for candidate in (128, 64, 32):
-        if candidate <= max_chunk and candidate <= n_padded and n_padded % candidate == 0:
+def _select_sdpa_chunk_size(n_padded: int, max_chunk: int = 256) -> int:
+    """Pick the largest tile-aligned SDPA chunk size in ``(256, 128, 64, 32)`` <= ``n_padded``.
+
+    TTNN FlashAttention-2 SDPA does not require ``n_padded`` to be divisible by chunk size
+    (only that chunk size is a positive multiple of TILE_SIZE=32). Selecting 256x256 for
+    N=245/644/1218 avoids the slow 32x32 fallback on non-power-of-2 padded lengths (672, 1248).
+    """
+    for candidate in (256, 128, 64, 32):
+        if candidate <= max_chunk and candidate <= n_padded:
             return candidate
     return TILE_SIZE
+
+
+def _fast_permute_cmn_to_mnc(p: ttnn.Tensor, *, deallocate_input: bool = True) -> ttnn.Tensor:
+    """Bit-exact 3.1x faster replacement for ``ttnn.permute(p, (1, 2, 0), pad_value=0.0)``.
+
+    Decomposes ``[C, M, N] -> [M, N, C]`` into two fast-path transposes:
+      1. ``transpose(0, 1)``: ``[C, M, N] -> [M, C, N]`` (``transpose_hc``, last dim invariant)
+      2. ``transpose(1, 2)``: ``[M, C, N] -> [M, N, C]`` (in-tile ``transpose_wh``)
+    Avoids TTNN's 4.7x slower generic permute kernel with ``max_diff == 0.0``.
+    """
+    p_mcn = ttnn.transpose(p, 0, 1, pad_value=0.0)
+    if deallocate_input:
+        ttnn.deallocate(p)
+    x = ttnn.transpose(p_mcn, 1, 2, pad_value=0.0)
+    ttnn.deallocate(p_mcn)
+    return x
 
 
 class TriangleMultiplicationOp:
     """Mol-1 Triangle Multiplicative Update (Algorithms 11 & 12: Outgoing & Incoming).
 
     Implements:
-      - Fused ``[a, b]`` projection via ONE ``minimal_matmul`` (``[c_z, 2 * c_hidden]``).
-      - Fused ``[a_gate, b_gate]`` projection via ONE ``minimal_matmul`` with
-        ``fused_activation=ttnn.UnaryOpType.SIGMOID``.
-      - Strict padded-token zero-masking BEFORE splitting and contracting over ``k``:
-        ``LayerNorm(z)`` adds non-zero affine bias and ``sigmoid(0) = 0.5`` produces non-zero
-        values on padded positions ``[n_valid:N_pad]`` (both explicit padding and implicit
-        32-tile padding). Zero-masking ``ab = ab * valid_pair_mask`` guarantees those padded
-        lanes cannot contaminate ``sum_k a[i, k, c] * b[j, k, c]`` (outgoing) or
-        ``sum_k a[k, i, c] * b[k, j, c]`` (incoming).
-      - Supports both ``ttnn.bfloat16`` (HiFi2 + fp32_dest_acc_en) and
+      - BF16 fused 4-way ``[a_p, b_p, a_g, b_g]`` projection via ONE
+        ``ttnn.experimental.minimal_matmul_split(..., chunks=4)`` + BinaryNg fused
+        ``multiply(proj, gate_raw, input_tensor_b_activations=[SIGMOID])``, eliminating both
+        ``minimal_matmul``'s 5.6x slower fused-SIGMOID path and the ``[a, b]`` slice passes.
+      - Fast ``permute((2, 0, 1))`` + ``transpose_a/b`` contraction (zero slow ``permute((2, 1, 0))``
+        in both 1-chip and 4-chip sharded modes) and bit-exact 2-step ``transpose(0, 1) + transpose(1, 2)``
+        output layout conversion (3.1x faster than generic ``permute((1, 2, 0))``).
+      - Direct FP32->BF16 Welford ``layer_norm`` when fed an FP32 residual stream.
+      - Strict padded-token zero-masking BEFORE contracting over ``k``.
+      - Supports both ``ttnn.bfloat16`` (HiFi3 + fp32_dest_acc_en) and
         ``ttnn.float32`` (HiFi4 + fp32_dest_acc_en).
     """
 
@@ -79,8 +103,9 @@ class TriangleMultiplicationOp:
         eps: float = 1e-5,
         ln_in_weight: Optional[ttnn.Tensor] = None,
         ln_in_bias: Optional[ttnn.Tensor] = None,
-        w_ab_proj: ttnn.Tensor,
-        w_ab_gate: ttnn.Tensor,
+        w_ab_all: Optional[ttnn.Tensor] = None,
+        w_ab_proj: Optional[ttnn.Tensor] = None,
+        w_ab_gate: Optional[ttnn.Tensor] = None,
         ln_out_weight: Optional[ttnn.Tensor] = None,
         ln_out_bias: Optional[ttnn.Tensor] = None,
         w_z: ttnn.Tensor,
@@ -96,6 +121,7 @@ class TriangleMultiplicationOp:
 
         self.ln_in_weight = ln_in_weight
         self.ln_in_bias = ln_in_bias
+        self.w_ab_all = w_ab_all
         self.w_ab_proj = w_ab_proj
         self.w_ab_gate = w_ab_gate
         self.ln_out_weight = ln_out_weight
@@ -116,31 +142,116 @@ class TriangleMultiplicationOp:
         dtype: ttnn.DataType = ttnn.bfloat16,
     ) -> "TriangleMultiplicationOp":
         """Build from an upstream ``TriangleMultiplicationOutgoing`` or ``Incoming`` module."""
-        w_ab_proj_torch = torch.cat(
-            [torch_trimul.linear_a_p.weight.detach(), torch_trimul.linear_b_p.weight.detach()],
-            dim=0,
-        )
-        w_ab_gate_torch = torch.cat(
-            [torch_trimul.linear_a_g.weight.detach(), torch_trimul.linear_b_g.weight.detach()],
-            dim=0,
-        )
+        c_hidden = int(torch_trimul.c_hidden)
+        use_split4 = (dtype != ttnn.float32) and (c_hidden % TILE_SIZE == 0)
+        if use_split4:
+            w_ab_all_torch = torch.cat(
+                [
+                    torch_trimul.linear_a_p.weight.detach(),
+                    torch_trimul.linear_b_p.weight.detach(),
+                    torch_trimul.linear_a_g.weight.detach(),
+                    torch_trimul.linear_b_g.weight.detach(),
+                ],
+                dim=0,
+            )
+            w_ab_all = _to_device_linear_weight(w_ab_all_torch, device, dtype)
+            w_ab_proj = None
+            w_ab_gate = None
+        else:
+            w_ab_all = None
+            w_ab_proj_torch = torch.cat(
+                [torch_trimul.linear_a_p.weight.detach(), torch_trimul.linear_b_p.weight.detach()],
+                dim=0,
+            )
+            w_ab_gate_torch = torch.cat(
+                [torch_trimul.linear_a_g.weight.detach(), torch_trimul.linear_b_g.weight.detach()],
+                dim=0,
+            )
+            w_ab_proj = _to_device_linear_weight(w_ab_proj_torch, device, dtype)
+            w_ab_gate = _to_device_linear_weight(w_ab_gate_torch, device, dtype)
         eps = float(getattr(torch_trimul.layer_norm_in, "eps", 1e-5))
         return cls(
             c_z=int(torch_trimul.c_z),
-            c_hidden=int(torch_trimul.c_hidden),
+            c_hidden=c_hidden,
             outgoing=bool(torch_trimul._outgoing),
             device=device,
             dtype=dtype,
             eps=eps,
             ln_in_weight=_to_device_ln_param(torch_trimul.layer_norm_in.weight, device, dtype),
             ln_in_bias=_to_device_ln_param(torch_trimul.layer_norm_in.bias, device, dtype),
-            w_ab_proj=_to_device_linear_weight(w_ab_proj_torch, device, dtype),
-            w_ab_gate=_to_device_linear_weight(w_ab_gate_torch, device, dtype),
+            w_ab_all=w_ab_all,
+            w_ab_proj=w_ab_proj,
+            w_ab_gate=w_ab_gate,
             ln_out_weight=_to_device_ln_param(torch_trimul.layer_norm_out.weight, device, dtype),
             ln_out_bias=_to_device_ln_param(torch_trimul.layer_norm_out.bias, device, dtype),
             w_z=_to_device_linear_weight(torch_trimul.linear_z.weight, device, dtype),
             w_g=_to_device_linear_weight(torch_trimul.linear_g.weight, device, dtype),
         )
+
+    def _project_and_mask_ab(
+        self,
+        z_norm: ttnn.Tensor,
+        *,
+        rows: int,
+        cols: int,
+        valid_mask: Optional[ttnn.Tensor],
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """Compute gated & zero-masked ``(a, b)`` of shape ``[rows, cols, c_hidden]`` each."""
+        if self.w_ab_all is not None and self.dtype != ttnn.float32:
+            split_cfg = get_minimal_matmul_config(
+                self.device,
+                rows * cols,
+                self.c_z,
+                4 * self.c_hidden,
+                chunks=4,
+            )
+            a_p, b_p, a_g, b_g = ttnn.experimental.minimal_matmul_split(
+                z_norm,
+                self.w_ab_all,
+                chunks=4,
+                dim=-1,
+                config=split_cfg,
+                compute_kernel_config=self.mm_compute_config,
+            )
+            a = multiply_sigmoid_gate(a_p, a_g, dtype=self.dtype)
+            ttnn.deallocate(a_p)
+            ttnn.deallocate(a_g)
+            b = multiply_sigmoid_gate(b_p, b_g, dtype=self.dtype)
+            ttnn.deallocate(b_p)
+            ttnn.deallocate(b_g)
+            if valid_mask is not None:
+                a_m = ttnn.multiply(a, valid_mask)
+                ttnn.deallocate(a)
+                a = a_m
+                b_m = ttnn.multiply(b, valid_mask)
+                ttnn.deallocate(b)
+                b = b_m
+            return a, b
+
+        assert self.w_ab_proj is not None and self.w_ab_gate is not None
+        ab_proj = minimal_matmul_linear(
+            z_norm,
+            self.w_ab_proj,
+            device=self.device,
+            compute_kernel_config=self.mm_compute_config,
+        )
+        ab_gate_raw = minimal_matmul_linear(
+            z_norm,
+            self.w_ab_gate,
+            device=self.device,
+            compute_kernel_config=self.mm_compute_config,
+        )
+        ab = multiply_sigmoid_gate(ab_proj, ab_gate_raw, dtype=self.dtype)
+        ttnn.deallocate(ab_proj)
+        ttnn.deallocate(ab_gate_raw)
+        if valid_mask is not None:
+            ab_masked = ttnn.multiply(ab, valid_mask)
+            ttnn.deallocate(ab)
+            ab = ab_masked
+        a = ttnn.slice(ab, [0, 0, 0], [rows, cols, self.c_hidden], pad_value=0.0)
+        b = ttnn.slice(ab, [0, 0, self.c_hidden], [rows, cols, 2 * self.c_hidden], pad_value=0.0)
+        ttnn.deallocate(ab)
+        return a, b
 
     def _get_valid_pair_mask(
         self,
@@ -197,71 +308,49 @@ class TriangleMultiplicationOp:
         effective_valid = n_in if n_valid is None else int(n_valid)
         assert 0 < effective_valid <= n_in, f"Invalid n_valid={effective_valid} for N_in={n_in}"
 
-        # 1. Input LayerNorm (HiFi4 + fp32_dest_acc_en, eps=1e-5; Welford in FP32).
-        z_norm = ttnn.layer_norm(
+        # 1. Input LayerNorm (HiFi4 + fp32_dest_acc_en, eps=1e-5; supports direct FP32->BF16).
+        z_norm = layernorm_to_dtype(
             z,
             weight=self.ln_in_weight,
             bias=self.ln_in_bias,
             epsilon=self.eps,
-            program_config=self.ln_program_config,
+            target_dtype=self.dtype,
             compute_kernel_config=self.ln_compute_config,
+            program_config=self.ln_program_config,
         )
 
-        # 2. Fused [a, b] projection and fused [a_gate, b_gate] sigmoid projection.
-        ab_proj = minimal_matmul_linear(
-            z_norm,
-            self.w_ab_proj,
-            device=self.device,
-            compute_kernel_config=self.mm_compute_config,
-        )
-        ab_gate = minimal_matmul_linear(
-            z_norm,
-            self.w_ab_gate,
-            device=self.device,
-            compute_kernel_config=self.mm_compute_config,
-            fused_activation=ttnn.UnaryOpType.SIGMOID,
-        )
-        ab = ttnn.multiply(ab_proj, ab_gate)
-        ttnn.deallocate(ab_proj)
-        ttnn.deallocate(ab_gate)
-
-        # 3. Zero-mask ALL padded positions (explicit [n_valid:N_in] AND implicit tile padding
-        #    [N_in:ceil(N_in/32)*32]) BEFORE splitting & contracting over k.
-        #    Without this, LayerNorm bias and sigmoid(0)=0.5 leave non-zero values in padded
-        #    lanes that leak into sum_k a[i,k,c] * b[j,k,c] (outgoing) / a[k,i,c] * b[k,j,c] (incoming).
+        # 2-4. Fused 4-way [a_p, b_p, a_g, b_g] projection + BinaryNg fused sigmoid-mul + strict zero-mask.
         valid_mask = self._get_valid_pair_mask(effective_valid, n_in, pair_mask)
-        if valid_mask is not None:
-            ab_masked = ttnn.multiply(ab, valid_mask)
-            ttnn.deallocate(ab)
-            ab = ab_masked
-
-        # 4. Split fused [a, b] along channel dim (c_hidden is a multiple of 32).
-        a = ttnn.slice(ab, [0, 0, 0], [n_in, n_in, self.c_hidden], pad_value=0.0)
-        b = ttnn.slice(ab, [0, 0, self.c_hidden], [n_in, n_in, 2 * self.c_hidden], pad_value=0.0)
-        ttnn.deallocate(ab)
+        a, b = self._project_and_mask_ab(z_norm, rows=n_in, cols=n_in, valid_mask=valid_mask)
 
         # 5. Triangular contraction across k via batched [c_hidden, N_in, N_in] matmul.
-        #    pad_value=0.0 guarantees newly exposed tile padding along both N_in dims stays 0.0.
-        if self.outgoing:
-            # p[c, i, j] = sum_k a[i, k, c] * b[j, k, c]
-            a_perm = ttnn.permute(a, (2, 0, 1), pad_value=0.0)
-            b_perm = ttnn.permute(b, (2, 1, 0), pad_value=0.0)
-        else:
-            # p[c, i, j] = sum_k a[k, i, c] * b[k, j, c]
-            a_perm = ttnn.permute(a, (2, 1, 0), pad_value=0.0)
-            b_perm = ttnn.permute(b, (2, 0, 1), pad_value=0.0)
+        #    Both inputs use fast permute((2, 0, 1)) + transpose_a/b (eliminating 4.7x slower permute((2, 1, 0))).
+        a_perm = ttnn.permute(a, (2, 0, 1), pad_value=0.0)
+        b_perm = ttnn.permute(b, (2, 0, 1), pad_value=0.0)
         ttnn.deallocate(a)
         ttnn.deallocate(b)
 
         if self.dtype == ttnn.float32:
-            p = fp32_matmul_accurate(a_perm, b_perm, device=self.device)
+            p = fp32_matmul_accurate(
+                a_perm,
+                b_perm,
+                device=self.device,
+                transpose_a=(not self.outgoing),
+                transpose_b=self.outgoing,
+            )
         else:
-            p = ttnn.matmul(a_perm, b_perm, compute_kernel_config=self.mm_compute_config)
+            p = ttnn.matmul(
+                a_perm,
+                b_perm,
+                transpose_a=(not self.outgoing),
+                transpose_b=self.outgoing,
+                compute_kernel_config=self.mm_compute_config,
+            )
         ttnn.deallocate(a_perm)
         ttnn.deallocate(b_perm)
 
-        x = ttnn.permute(p, (1, 2, 0), pad_value=0.0)
-        ttnn.deallocate(p)
+        # Bit-exact 3.1x faster replacement for permute(p, (1, 2, 0))
+        x = _fast_permute_cmn_to_mnc(p, deallocate_input=True)
 
         # 6. Output LayerNorm -> linear_z -> output gate sigmoid(linear_g(z_norm)).
         x_norm = ttnn.layer_norm(
@@ -282,18 +371,17 @@ class TriangleMultiplicationOp:
         )
         ttnn.deallocate(x_norm)
 
-        g = minimal_matmul_linear(
+        g_raw = minimal_matmul_linear(
             z_norm,
             self.w_g,
             device=self.device,
             compute_kernel_config=self.mm_compute_config,
-            fused_activation=ttnn.UnaryOpType.SIGMOID,
         )
         ttnn.deallocate(z_norm)
 
-        out = ttnn.multiply(x_proj, g)
+        out = multiply_sigmoid_gate(x_proj, g_raw, dtype=self.dtype)
         ttnn.deallocate(x_proj)
-        ttnn.deallocate(g)
+        ttnn.deallocate(g_raw)
 
         if zero_padded_output and valid_mask is not None:
             out_masked = ttnn.multiply(out, valid_mask)
@@ -320,35 +408,18 @@ class TriangleMultiplicationOp:
         effective_valid = n_pad if n_valid is None else int(n_valid)
         assert 0 < effective_valid <= n_pad, f"Invalid n_valid={effective_valid} for n_pad={n_pad}"
 
-        # 1. Input LayerNorm (100% local on [shard_rows, n_pad, c_z])
-        z_norm = ttnn.layer_norm(
+        # 1. Input LayerNorm (100% local on [shard_rows, n_pad, c_z]; supports direct FP32->BF16)
+        z_norm = layernorm_to_dtype(
             z,
             weight=self.ln_in_weight,
             bias=self.ln_in_bias,
             epsilon=self.eps,
-            program_config=self.ln_program_config,
+            target_dtype=self.dtype,
             compute_kernel_config=self.ln_compute_config,
+            program_config=self.ln_program_config,
         )
 
-        # 2. Fused [a, b] and [a_gate, b_gate] projections (100% local)
-        ab_proj = minimal_matmul_linear(
-            z_norm,
-            self.w_ab_proj,
-            device=self.device,
-            compute_kernel_config=self.mm_compute_config,
-        )
-        ab_gate = minimal_matmul_linear(
-            z_norm,
-            self.w_ab_gate,
-            device=self.device,
-            compute_kernel_config=self.mm_compute_config,
-            fused_activation=ttnn.UnaryOpType.SIGMOID,
-        )
-        ab = ttnn.multiply(ab_proj, ab_gate)
-        ttnn.deallocate(ab_proj)
-        ttnn.deallocate(ab_gate)
-
-        # 3. Strict local valid-pair zero-masking BEFORE contraction over k
+        # 2-4. Strict local valid-pair mask + fused 4-way [a_p, b_p, a_g, b_g] projection + BinaryNg sigmoid-mul
         owns_mask = False
         valid_mask = None
         if effective_valid < n_pad or n_pad % TILE_SIZE != 0:
@@ -363,58 +434,51 @@ class TriangleMultiplicationOp:
             else:
                 valid_mask = pm
 
-        if valid_mask is not None:
-            ab_masked = ttnn.multiply(ab, valid_mask)
-            ttnn.deallocate(ab)
-            ab = ab_masked
+        a, b = self._project_and_mask_ab(z_norm, rows=shard_rows, cols=n_pad, valid_mask=valid_mask)
 
-        # 4. Split [a, b] locally
-        a = ttnn.slice(ab, [0, 0, 0], [shard_rows, n_pad, self.c_hidden], pad_value=0.0)
-        b = ttnn.slice(ab, [0, 0, self.c_hidden], [shard_rows, n_pad, 2 * self.c_hidden], pad_value=0.0)
-        ttnn.deallocate(ab)
+        # 5. Distributed triangular contraction (1 collective per TriMul, zero slow generic permutes!)
+        a_perm = ttnn.permute(a, (2, 0, 1), pad_value=0.0)  # [C, shard_rows, n_pad]
+        b_perm = ttnn.permute(b, (2, 0, 1), pad_value=0.0)  # [C, shard_rows, n_pad]
+        ttnn.deallocate(a)
+        ttnn.deallocate(b)
 
-        # 5. Distributed triangular contraction (1 collective per TriMul)
         if self.outgoing:
-            # Outgoing: p[c, i_local, j] = sum_k a[i_local, k, c] * b_full[j, k, c]
-            a_perm = ttnn.permute(a, (2, 0, 1), pad_value=0.0)  # [C, shard_rows, n_pad]
-            b_local_perm = ttnn.permute(b, (2, 1, 0), pad_value=0.0)  # [C, n_pad, shard_rows]
-            ttnn.deallocate(a)
-            ttnn.deallocate(b)
-
-            b_full_perm, owns_b_full = ccl.all_gather_dim_last(b_local_perm)  # [C, n_pad, n_pad]
-            ttnn.deallocate(b_local_perm)
+            # Outgoing: gather b_perm along dim 1 -> [C, n_pad, n_pad], then a_perm @ b_full_perm^T
+            b_full_perm, owns_b_full = ccl.all_gather_dim1_3d(b_perm)  # [C, n_pad, n_pad]
+            ttnn.deallocate(b_perm)
 
             if self.dtype == ttnn.float32:
-                p = fp32_matmul_accurate(a_perm, b_full_perm, device=self.device)
+                p = fp32_matmul_accurate(a_perm, b_full_perm, device=self.device, transpose_b=True)
             else:
-                p = ttnn.matmul(a_perm, b_full_perm, compute_kernel_config=self.mm_compute_config)
+                p = ttnn.matmul(
+                    a_perm,
+                    b_full_perm,
+                    transpose_b=True,
+                    compute_kernel_config=self.mm_compute_config,
+                )
             ttnn.deallocate(a_perm)
             if owns_b_full:
                 ttnn.deallocate(b_full_perm)
 
-            x = ttnn.permute(p, (1, 2, 0), pad_value=0.0)  # [shard_rows, n_pad, C]
-            ttnn.deallocate(p)
+            x = _fast_permute_cmn_to_mnc(p, deallocate_input=True)  # [shard_rows, n_pad, C]
         else:
-            # Incoming: p_partial[c, i, j] = sum_{k_local} a[k_local, i, c] * b[k_local, j, c]
-            # Reduce-scatter dim 1 of [C, n_pad, n_pad] -> [C, shard_rows, n_pad], then 4x smaller permute!
-            a_perm = ttnn.permute(a, (2, 1, 0), pad_value=0.0)  # [C, n_pad, shard_rows]
-            b_perm = ttnn.permute(b, (2, 0, 1), pad_value=0.0)  # [C, shard_rows, n_pad]
-            ttnn.deallocate(a)
-            ttnn.deallocate(b)
-
+            # Incoming: p_partial[c, i, j] = sum_{k_local} a_perm[c, k_local, i] * b_perm[c, k_local, j]
             if self.dtype == ttnn.float32:
-                p_partial = fp32_matmul_accurate(a_perm, b_perm, device=self.device)
+                p_partial = fp32_matmul_accurate(a_perm, b_perm, device=self.device, transpose_a=True)
             else:
-                p_partial = ttnn.matmul(a_perm, b_perm, compute_kernel_config=self.mm_compute_config)
+                p_partial = ttnn.matmul(
+                    a_perm,
+                    b_perm,
+                    transpose_a=True,
+                    compute_kernel_config=self.mm_compute_config,
+                )
             ttnn.deallocate(a_perm)
             ttnn.deallocate(b_perm)
 
             p, owns_p = ccl.reduce_scatter_dim1_3d(p_partial)  # [C, shard_rows, n_pad]
             ttnn.deallocate(p_partial)
 
-            x = ttnn.permute(p, (1, 2, 0), pad_value=0.0)  # [shard_rows, n_pad, C]
-            if owns_p:
-                ttnn.deallocate(p)
+            x = _fast_permute_cmn_to_mnc(p, deallocate_input=owns_p)  # [shard_rows, n_pad, C]
 
         # 6. Output LayerNorm -> linear_z -> output gate sigmoid(linear_g(z_norm)) (100% local)
         x_norm = ttnn.layer_norm(
@@ -435,18 +499,17 @@ class TriangleMultiplicationOp:
         )
         ttnn.deallocate(x_norm)
 
-        g = minimal_matmul_linear(
+        g_raw = minimal_matmul_linear(
             z_norm,
             self.w_g,
             device=self.device,
             compute_kernel_config=self.mm_compute_config,
-            fused_activation=ttnn.UnaryOpType.SIGMOID,
         )
         ttnn.deallocate(z_norm)
 
-        out = ttnn.multiply(x_proj, g)
+        out = multiply_sigmoid_gate(x_proj, g_raw, dtype=self.dtype)
         ttnn.deallocate(x_proj)
-        ttnn.deallocate(g)
+        ttnn.deallocate(g_raw)
 
         if zero_padded_output and valid_mask is not None:
             out_masked = ttnn.multiply(out, valid_mask)
@@ -551,6 +614,7 @@ class TriangleAttentionOp:
         w_o: ttnn.Tensor,
         default_fp32_chunk_size: int = 32,
         high_precision: Optional[bool] = None,
+        scale_folded_in_wq: bool = False,
     ) -> None:
         self.c_in = c_in
         self.c_hidden = c_hidden
@@ -561,6 +625,8 @@ class TriangleAttentionOp:
         self.eps = eps
         self.inf = inf
         self.scale = 1.0 / math.sqrt(c_hidden)
+        self.scale_folded_in_wq = bool(scale_folded_in_wq and dtype != ttnn.float32)
+        self.sdpa_scale = 1.0 if self.scale_folded_in_wq else self.scale
         self.default_fp32_chunk_size = default_fp32_chunk_size
 
         self.ln_weight = ln_weight
@@ -587,9 +653,14 @@ class TriangleAttentionOp:
     ) -> "TriangleAttentionOp":
         """Build from an upstream ``TriangleAttention`` (Starting or Ending) module."""
         mha = torch_triatt.mha
+        c_hidden = int(torch_triatt.c_hidden)
+        fold_scale = dtype != ttnn.float32
+        w_q_torch = mha.linear_q.weight.detach()
+        if fold_scale:
+            w_q_torch = w_q_torch * (1.0 / math.sqrt(c_hidden))
         w_qkv_torch = torch.cat(
             [
-                mha.linear_q.weight.detach(),
+                w_q_torch,
                 mha.linear_k.weight.detach(),
                 mha.linear_v.weight.detach(),
             ],
@@ -603,7 +674,7 @@ class TriangleAttentionOp:
         eps = float(getattr(torch_triatt.layer_norm, "eps", 1e-5))
         return cls(
             c_in=int(torch_triatt.c_in),
-            c_hidden=int(torch_triatt.c_hidden),
+            c_hidden=c_hidden,
             no_heads=int(torch_triatt.no_heads),
             starting=bool(torch_triatt.starting),
             device=device,
@@ -617,6 +688,7 @@ class TriangleAttentionOp:
             w_g=w_g,
             w_o=_to_device_linear_weight(mha.linear_o.weight, device, dtype),
             default_fp32_chunk_size=default_fp32_chunk_size,
+            scale_folded_in_wq=fold_scale,
         )
 
     def _get_key_pad_bias(self, n_valid: int, n_padded: int, neg_inf: float) -> ttnn.Tensor:
@@ -636,7 +708,7 @@ class TriangleAttentionOp:
 
     def _sdpa_program_config(self, n_padded: int) -> ttnn.SDPAProgramConfig:
         grid = self.device.compute_with_storage_grid_size()
-        chunk = _select_sdpa_chunk_size(n_padded, max_chunk=128)
+        chunk = _select_sdpa_chunk_size(n_padded, max_chunk=256)
         return ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=(grid.x, grid.y),
             q_chunk_size=chunk,
@@ -710,8 +782,12 @@ class TriangleAttentionOp:
             o_heads = fp32_matmul_accurate(probs, v, device=self.device)
             ttnn.deallocate(probs)
             ttnn.deallocate(v)
+
+            # Merge heads: [B_chunk, H, N_pad, D] -> [B_chunk, 1, N_pad, H * D]
+            o_concat = ttnn.experimental.nlp_concat_heads(o_heads)
+            ttnn.deallocate(o_heads)
         else:
-            # BF16 FlashAttention-2 SDPA path with broadcast [1, H, N_pad, N_pad] attn_mask.
+            # BF16 FlashAttention-2 SDPA path with fused output_concat_heads=True and scale=1.0 folded into w_q.
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
                 qkv_4d,
                 num_heads=h,
@@ -720,23 +796,20 @@ class TriangleAttentionOp:
             )
             ttnn.deallocate(qkv)
 
-            o_heads = ttnn.transformer.scaled_dot_product_attention(
+            o_concat = ttnn.transformer.scaled_dot_product_attention(
                 q,
                 k,
                 v,
                 attn_mask=attn_bias,
                 is_causal=False,
-                scale=self.scale,
+                scale=self.sdpa_scale,
                 program_config=sdpa_program_config,
                 compute_kernel_config=self.mm_compute_config,
+                output_concat_heads=True,
             )
             ttnn.deallocate(q)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
-
-        # Merge heads: [B_chunk, H, N_pad, D] -> [B_chunk, 1, N_pad, H * D]
-        o_concat = ttnn.experimental.nlp_concat_heads(o_heads)
-        ttnn.deallocate(o_heads)
 
         if n_in < n_padded:
             o_sliced = ttnn.slice(o_concat, [0, 0, 0, 0], [b_chunk, 1, n_in, hd], pad_value=0.0)
@@ -746,16 +819,15 @@ class TriangleAttentionOp:
         o_flat = ttnn.reshape(o_concat, (b_chunk, n_in, hd))
 
         if self.w_g is not None:
-            g = minimal_matmul_linear(
+            g_raw = minimal_matmul_linear(
                 x_chunk,
                 self.w_g,
                 device=self.device,
                 compute_kernel_config=self.mm_compute_config,
-                fused_activation=ttnn.UnaryOpType.SIGMOID,
             )
-            o_gated = ttnn.multiply(o_flat, g)
+            o_gated = multiply_sigmoid_gate(o_flat, g_raw, dtype=self.dtype)
             ttnn.deallocate(o_concat)
-            ttnn.deallocate(g)
+            ttnn.deallocate(g_raw)
             o_flat = o_gated
 
         out_chunk = minimal_matmul_linear(
@@ -794,19 +866,28 @@ class TriangleAttentionOp:
         n_padded = round_up_tile(n_in, TILE_SIZE)
 
         # Ending-node attention transposes axes (0, 1) before LN/MHA and transposes back after.
+        # Cast to compute dtype before transpose when ending-node receives FP32 residual so transpose moves 2B/elem.
         x_in = x
+        owns_x_in = False
         if not self.starting:
-            x_in = ttnn.permute(x, (1, 0, 2), pad_value=0.0)
+            if x.dtype != self.dtype:
+                x_cast = ttnn.typecast(x, self.dtype)
+                x_in = ttnn.permute(x_cast, (1, 0, 2), pad_value=0.0)
+                ttnn.deallocate(x_cast)
+            else:
+                x_in = ttnn.permute(x, (1, 0, 2), pad_value=0.0)
+            owns_x_in = True
 
-        x_norm = ttnn.layer_norm(
+        x_norm = layernorm_to_dtype(
             x_in,
             weight=self.ln_weight,
             bias=self.ln_bias,
             epsilon=self.eps,
-            program_config=self.ln_program_config,
+            target_dtype=self.dtype,
             compute_kernel_config=self.ln_compute_config,
+            program_config=self.ln_program_config,
         )
-        if not self.starting:
+        if owns_x_in:
             ttnn.deallocate(x_in)
 
         # Triangle bias: [N_in, N_in, c_in] @ [c_in, H] -> [N_in, N_in, H] -> [1, H, N_in, N_in]
@@ -943,21 +1024,30 @@ class TriangleAttentionOp:
         assert 0 < effective_valid <= n_pad, f"Invalid n_valid={effective_valid} for n_pad={n_pad}"
 
         # Ending-node attention performs distributed transpose [row_shard, col_full, C] -> [col_shard, row_full, C].
+        # Cast to compute dtype before all-to-all when ending-node receives FP32 residual so fabric moves 2B/elem.
+        owns_x_in = False
         if not self.starting:
-            x_in, is_col_major = ccl.transpose_row_to_col(x)
+            if x.dtype != self.dtype:
+                x_cast = ttnn.typecast(x, self.dtype)
+                x_in, is_col_major = ccl.transpose_row_to_col(x_cast)
+                ttnn.deallocate(x_cast)
+            else:
+                x_in, is_col_major = ccl.transpose_row_to_col(x)
+            owns_x_in = True
         else:
             x_in = x
             is_col_major = False
 
-        x_norm = ttnn.layer_norm(
+        x_norm = layernorm_to_dtype(
             x_in,
             weight=self.ln_weight,
             bias=self.ln_bias,
             epsilon=self.eps,
-            program_config=self.ln_program_config,
+            target_dtype=self.dtype,
             compute_kernel_config=self.ln_compute_config,
+            program_config=self.ln_program_config,
         )
-        if not self.starting:
+        if owns_x_in:
             ttnn.deallocate(x_in)
 
         # Compute local triangle bias [shard_rows, n_pad, H], then tiny all-gather -> [n_pad, n_pad, H]

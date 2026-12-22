@@ -120,10 +120,7 @@ class TTMSAStack(Module):
         num_msa = shape[-3]
         tr_chunk = self.transition_msa_chunk_size
         if tr_chunk <= 0 or num_msa <= tr_chunk:
-            m_in, owns_in = _as_compute_dtype(m, self.dtype)
-            delta = self.transition_m(m_in)
-            if owns_in:
-                ttnn.deallocate(m_in)
+            delta = self.transition_m(m)
             out = _residual_add_mixed(m, delta)
             ttnn.deallocate(delta)
             return out
@@ -136,10 +133,7 @@ class TTMSAStack(Module):
             starts[-3] = start
             ends[-3] = end
             m_c = ttnn.slice(m, starts, ends)
-            m_c_in, owns_in = _as_compute_dtype(m_c, self.dtype)
-            d_c = self.transition_m(m_c_in)
-            if owns_in:
-                ttnn.deallocate(m_c_in)
+            d_c = self.transition_m(m_c)
             o_c = _residual_add_mixed(m_c, d_c)
             ttnn.deallocate(m_c)
             ttnn.deallocate(d_c)
@@ -854,10 +848,7 @@ class TTTemplateEmbedder(Module):
         sharded_rem: list[ttnn.Tensor] = precomputed_template_at["sharded_rem"]
 
         z_in_dtype = z_shard.dtype
-        z_comp, owns_z_comp = _as_compute_dtype(z_shard, self.dtype)
-        z_ln = self.layernorm_z(z_comp)
-        if owns_z_comp:
-            ttnn.deallocate(z_comp)
+        z_ln = self.layernorm_z(z_shard)
         z_proj_shard = self.linear_no_bias_z(z_ln)  # [shard_rows, n_pad, c]
         ttnn.deallocate(z_ln)
 
@@ -1007,10 +998,7 @@ class TTTemplateEmbedder(Module):
 
         # Upstream applies layernorm_z(z) once before looping, and linear_no_bias_z(z_ln) is identical per template.
         z_in_dtype = z.dtype
-        z_comp, owns_z_comp = _as_compute_dtype(z, self.dtype)
-        z_ln = self.layernorm_z(z_comp)
-        if owns_z_comp:
-            ttnn.deallocate(z_comp)
+        z_ln = self.layernorm_z(z)
         z_proj = self.linear_no_bias_z(z_ln)
         ttnn.deallocate(z_ln)
 

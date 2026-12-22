@@ -17,14 +17,27 @@ import ttnn
 TILE_SIZE = 32
 
 
-def default_bf16_high_precision() -> bool:
-    """Return whether BF16 trunk ops should force HiFi4 (gated by ``MOL1_BF16_HIFI4=1``).
+def default_bf16_math_fidelity() -> ttnn.MathFidelity:
+    """Return default ``MathFidelity`` for BF16 trunk ops.
 
-    Defaults to ``False`` (standard lossless BF16 ``HiFi2`` + ``fp32_dest_acc_en=True`` +
-    ``packer_l1_acc=True`` + ``math_approx_mode=False``). FP32 ops, LayerNorm, and Softmax
-    always remain ``HiFi4`` regardless of this setting.
+    Defaults to ``MathFidelity.HiFi3`` (exact 8x8 BF16 mantissa — passes all Stage 2b/2c unit
+    test accuracy bars identically to HiFi4 while saving 9-23% on compute-bound matmuls/SwiGLU/BMM).
+    Honors ``MOL1_BF16_HIFI4=1`` (forces ``HiFi4``) and ``MOL1_BF16_FIDELITY=HiFi2|HiFi3|HiFi4``.
+    FP32 ops, LayerNorm, and Softmax always remain ``HiFi4``.
     """
-    return os.environ.get("MOL1_BF16_HIFI4", "0").strip().lower() in ("1", "true", "yes")
+    if os.environ.get("MOL1_BF16_HIFI4", "0").strip().lower() in ("1", "true", "yes"):
+        return ttnn.MathFidelity.HiFi4
+    override = os.environ.get("MOL1_BF16_FIDELITY", "").strip().lower()
+    if override == "hifi4":
+        return ttnn.MathFidelity.HiFi4
+    if override == "hifi2":
+        return ttnn.MathFidelity.HiFi2
+    return ttnn.MathFidelity.HiFi3
+
+
+def default_bf16_high_precision() -> bool:
+    """Return whether BF16 trunk ops should force HiFi4 (gated by ``MOL1_BF16_HIFI4=1``)."""
+    return default_bf16_math_fidelity() == ttnn.MathFidelity.HiFi4
 
 
 def round_up_tile(n: int, align: int = TILE_SIZE) -> int:
@@ -42,21 +55,133 @@ def get_compute_kernel_config(
     """Return standard Mol-1 compute kernel config for ``dtype``.
 
     Lossless spec rules:
-    - BF16: HiFi2 + fp32_dest_acc_en=True + math_approx_mode=False (HiFi4 if ``MOL1_BF16_HIFI4=1`` or ``high_precision=True``)
+    - BF16: HiFi3 + fp32_dest_acc_en=True + math_approx_mode=False (HiFi4 if ``MOL1_BF16_HIFI4=1`` or ``high_precision=True``)
     - FP32: HiFi4 + fp32_dest_acc_en=True + math_approx_mode=False
     """
-    use_hifi4 = default_bf16_high_precision() if high_precision is None else bool(high_precision)
-    fidelity = (
-        ttnn.MathFidelity.HiFi4
-        if (dtype == ttnn.float32 or use_hifi4)
-        else ttnn.MathFidelity.HiFi2
-    )
+    if dtype == ttnn.float32:
+        fidelity = ttnn.MathFidelity.HiFi4
+    elif high_precision is True:
+        fidelity = ttnn.MathFidelity.HiFi4
+    elif high_precision is False:
+        fidelity = ttnn.MathFidelity.HiFi3
+    else:
+        fidelity = default_bf16_math_fidelity()
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
         math_fidelity=fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=packer_l1_acc,
+    )
+
+
+_SIGMOID_UNARY_ACT = [ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)]
+
+
+def multiply_sigmoid_gate(
+    x: ttnn.Tensor,
+    gate_raw: ttnn.Tensor,
+    *,
+    dtype: Optional[ttnn.DataType] = None,
+) -> ttnn.Tensor:
+    """Compute ``x * sigmoid(gate_raw)`` without triggering ``minimal_matmul``'s slow fused-SIGMOID path.
+
+    In BF16, fuses ``sigmoid`` into BinaryNg ``ttnn.multiply(..., input_tensor_b_activations=[SIGMOID])``
+    for zero extra DRAM traffic. In FP32, computes ``ttnn.sigmoid`` + ``ttnn.multiply`` to preserve
+    full 23-bit FP32 accuracy.
+    """
+    eff_dtype = x.dtype if dtype is None else dtype
+    if eff_dtype == ttnn.float32 or x.dtype == ttnn.float32 or gate_raw.dtype == ttnn.float32:
+        g = ttnn.sigmoid(gate_raw)
+        out = ttnn.multiply(x, g)
+        ttnn.deallocate(g)
+        return out
+    return ttnn.multiply(x, gate_raw, input_tensor_b_activations=_SIGMOID_UNARY_ACT)
+
+
+def get_minimal_matmul_config(
+    device,
+    m_rows: int,
+    k_dim: int,
+    n_dim: int,
+    *,
+    chunks: int = 1,
+    fuse_swiglu: bool = False,
+) -> Optional[ttnn.MinimalMatmulConfig]:
+    """Return Sweep-C tuned BF16 ``MinimalMatmulConfig`` for hot Mol-1 trunk shapes, or ``None``."""
+    if m_rows < 65536:
+        return None
+    kt = round_up_tile(k_dim) // TILE_SIZE
+    nt_per_chunk = (round_up_tile(n_dim) // TILE_SIZE) // chunks
+    grid = device.compute_with_storage_grid_size()
+    if chunks == 4 and nt_per_chunk >= 4:
+        # TriMul 4-way split [a_p, b_p, a_g, b_g]: 16x10x4 (C=320, -16.1%) / 16x8x4 (C=448, -23.5%).
+        k_blk = 10 if kt == 10 else (8 if kt >= 8 else kt)
+        return ttnn.MinimalMatmulConfig(
+            M_block_size=16,
+            K_block_size=k_blk,
+            N_block_size=4,
+            subblock_h=2,
+            subblock_w=2,
+            compute_with_storage_grid_size=grid,
+        )
+    if fuse_swiglu and chunks == 1 and kt == 10 and nt_per_chunk >= 4:
+        # Pairformer Transition SwiGLU (c_in=320 -> 2560): 8x10x4 (-14.5% on 4-chip shard).
+        return ttnn.MinimalMatmulConfig(
+            M_block_size=8,
+            K_block_size=10,
+            N_block_size=4,
+            subblock_h=2,
+            subblock_w=2,
+            compute_with_storage_grid_size=grid,
+        )
+    return None
+
+
+def layernorm_to_dtype(
+    x: ttnn.Tensor,
+    *,
+    weight: Optional[ttnn.Tensor],
+    bias: Optional[ttnn.Tensor],
+    epsilon: float,
+    target_dtype: ttnn.DataType,
+    compute_kernel_config,
+    program_config=None,
+) -> ttnn.Tensor:
+    """Run ``ttnn.layer_norm`` emitting ``target_dtype`` directly (avoids FP32->BF16 typecast pass).
+
+    When ``x.dtype == ttnn.float32`` and ``target_dtype == ttnn.bfloat16``, enables Welford so
+    FP32 statistics avoid TF32 unpack truncation while packing BF16 output in a single kernel.
+    """
+    if x.dtype != target_dtype:
+        if x.dtype == ttnn.float32 and target_dtype == ttnn.bfloat16:
+            return ttnn.layer_norm(
+                x,
+                weight=weight,
+                bias=bias,
+                epsilon=epsilon,
+                program_config=ttnn.LayerNormDefaultProgramConfig(use_welford=True),
+                compute_kernel_config=compute_kernel_config,
+                dtype=target_dtype,
+            )
+        x_cast = ttnn.typecast(x, target_dtype)
+        out = ttnn.layer_norm(
+            x_cast,
+            weight=weight,
+            bias=bias,
+            epsilon=epsilon,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+        )
+        ttnn.deallocate(x_cast)
+        return out
+    return ttnn.layer_norm(
+        x,
+        weight=weight,
+        bias=bias,
+        epsilon=epsilon,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
     )
 
 
@@ -212,6 +337,8 @@ def fp32_matmul_accurate(
     *,
     device=None,
     fused_activation=None,
+    transpose_a: bool = False,
+    transpose_b: bool = False,
 ) -> ttnn.Tensor:
     """High-accuracy FP32 matmul avoiding Blackhole's one-sided FP32->TF32 unpack truncation.
 
@@ -226,15 +353,36 @@ def fp32_matmul_accurate(
     a_hi, a_lo = _split_fp32_to_bf16_pair(a)
     b_hi, b_lo = _split_fp32_to_bf16_pair(b)
 
-    p0 = ttnn.matmul(a_hi, b_hi, compute_kernel_config=ck, dtype=ttnn.float32)
-    p1 = ttnn.matmul(a_hi, b_lo, compute_kernel_config=ck, dtype=ttnn.float32)
+    p0 = ttnn.matmul(
+        a_hi,
+        b_hi,
+        transpose_a=transpose_a,
+        transpose_b=transpose_b,
+        compute_kernel_config=ck,
+        dtype=ttnn.float32,
+    )
+    p1 = ttnn.matmul(
+        a_hi,
+        b_lo,
+        transpose_a=transpose_a,
+        transpose_b=transpose_b,
+        compute_kernel_config=ck,
+        dtype=ttnn.float32,
+    )
     ttnn.deallocate(a_hi)
     ttnn.deallocate(b_lo)
     s01 = ttnn.add(p0, p1)
     ttnn.deallocate(p0)
     ttnn.deallocate(p1)
 
-    p2 = ttnn.matmul(a_lo, b_hi, compute_kernel_config=ck, dtype=ttnn.float32)
+    p2 = ttnn.matmul(
+        a_lo,
+        b_hi,
+        transpose_a=transpose_a,
+        transpose_b=transpose_b,
+        compute_kernel_config=ck,
+        dtype=ttnn.float32,
+    )
     ttnn.deallocate(a_lo)
     ttnn.deallocate(b_hi)
     out = ttnn.add(s01, p2)

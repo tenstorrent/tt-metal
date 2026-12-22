@@ -19,6 +19,7 @@ from .common import (
     get_softmax_compute_config,
     make_key_padding_bias_mask,
     minimal_matmul_linear,
+    multiply_sigmoid_gate,
     round_up_tile,
     safe_deallocate,
 )
@@ -894,12 +895,11 @@ class MSAPairWeightedAveragingOp:
                 device=self.device,
                 compute_kernel_config=self.compute_config,
             )
-            g_chunk = minimal_matmul_linear(
+            g_chunk_raw = minimal_matmul_linear(
                 m_norm,
                 self.w_mg,
                 device=self.device,
                 compute_kernel_config=self.compute_config,
-                fused_activation=self._sigmoid_activation,
             )
             ttnn.deallocate(m_norm)
 
@@ -954,8 +954,8 @@ class MSAPairWeightedAveragingOp:
                 ttnn.deallocate(wv_chunk)
                 wv_chunk = wv_trimmed
 
-            o_chunk = ttnn.multiply(g_chunk, wv_chunk)
-            ttnn.deallocate(g_chunk)
+            o_chunk = multiply_sigmoid_gate(wv_chunk, g_chunk_raw, dtype=self.dtype)
+            ttnn.deallocate(g_chunk_raw)
             ttnn.deallocate(wv_chunk)
 
             out_chunk = minimal_matmul_linear(

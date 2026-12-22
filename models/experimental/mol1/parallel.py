@@ -341,6 +341,23 @@ class Mol1CCLHelper:
             return ttnn.reshape(y4, (int(y4.shape[1]), int(y4.shape[2]), int(y4.shape[3]))), caller_owns
         return y4, caller_owns
 
+    def all_gather_dim1_3d(self, x_3d: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
+        """All-gather a 3D ``[C, shard_rows, N_pad]`` tensor along dim 1 -> ``[C, N_pad, N_pad]``.
+
+        Used by ``TriMulOut`` with fast ``permute((2, 0, 1))`` + ``transpose_b=True`` so neither
+        ``a`` nor ``b`` ever triggers the slow generic ``permute((2, 1, 0))`` kernel.
+        """
+        assert len(x_3d.shape) == 3, f"Expected 3D tensor, got {tuple(x_3d.shape)}"
+        x4 = ttnn.reshape(x_3d, (1, int(x_3d.shape[0]), int(x_3d.shape[1]), int(x_3d.shape[2])))
+        axes = self._ag_axes(col_major=False)
+        caller_owns = False
+        if x4.dtype == ttnn.float32 and self.fp32_ag_native is False:
+            y4 = self._all_gather_fp32_split(x4, dim=2, axes=axes)
+            caller_owns = True
+        else:
+            y4 = self._all_gather_4d_axes(x4, dim=2, axes=axes, use_hyperparams=True)
+        return ttnn.reshape(y4, (int(y4.shape[1]), int(y4.shape[2]), int(y4.shape[3]))), caller_owns
+
     def all_gather_dim_last(self, x_3d: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
         """All-gather a 3D ``[C, N_pad, shard_cols]`` tensor along its last dim -> ``[C, N_pad, N_pad]``.
 
