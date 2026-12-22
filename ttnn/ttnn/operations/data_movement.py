@@ -12,7 +12,10 @@ from ttnn.operations.golden_common import golden_to_output_dtype
 
 def _preprocess_golden_function_inputs(args, kwargs):
     input_tensor, args, kwargs = ttnn.reflection.pop_argument("input_tensor", args, kwargs)
-    pad_arg, args, kwargs = ttnn.reflection.pop_argument("padding", args, kwargs)
+    if args or "padding" in kwargs:
+        pad_arg, args, kwargs = ttnn.reflection.pop_argument("padding", args, kwargs)
+    else:
+        pad_arg, args, kwargs = ttnn.reflection.pop_argument("output_padded_shape", args, kwargs)
 
     rank = len(input_tensor.shape)
     input_shape = list(input_tensor.shape)
@@ -48,19 +51,24 @@ def _preprocess_golden_function_inputs(args, kwargs):
     return (input_tensor, padding, value), {}
 
 
-def _golden_function(input_tensor, padding, *args, value=0, **_):
+def _golden_function(
+    input_tensor, padding=None, *args, value=0, output_padded_shape=None, input_tensor_start=None, **_
+):
     import torch
 
     # Global comparison path passes raw ttnn.pad args; support both overloads:
     # (padding_pairs, value) and (output_padded_shape, input_tensor_start, value).
+    if padding is None:
+        padding = output_padded_shape
     if len(padding) == 0 or isinstance(padding[0], (list, tuple)):
         pad_pairs = list(padding)
         if args:
             value = args[0]
     else:
-        input_tensor_start = args[0]
-        if len(args) > 1:
-            value = args[1]
+        if args:
+            input_tensor_start = args[0]
+            if len(args) > 1:
+                value = args[1]
         input_shape = list(input_tensor.shape)
         pad_pairs = [
             (input_tensor_start[i], padding[i] - input_shape[i] - input_tensor_start[i])
