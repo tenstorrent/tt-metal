@@ -108,7 +108,7 @@ def parse_args() -> argparse.Namespace:
 
 def _apply_cli_overrides(raw: Dict[str, Any], args: argparse.Namespace) -> None:
     tc = raw.setdefault("training_config", {})
-    gc = raw.setdefault("grpo_config", {})
+    gc = tc.setdefault("grpo_config", {})
     dc = raw.setdefault("device_config", {})
     hc = raw.setdefault("http_rollout_config", {})
 
