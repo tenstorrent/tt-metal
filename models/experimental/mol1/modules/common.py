@@ -373,7 +373,7 @@ class MolTransition(Module):
         y = self.layernorm1(x)
         if self.use_fused_swiglu:
             m_rows = 1
-            for d in y.shape[:-1]:
+            for d in tuple(y.shape)[:-1]:
                 m_rows *= int(d)
             mm_cfg = get_minimal_matmul_config(
                 self.mesh_device,
