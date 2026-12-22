@@ -19,6 +19,7 @@ def test_integer_sweep_rejects_one_wrong_value(device, monkeypatch, sweep):
     monkeypatch.setattr(sweep, "random", rng)
     dram = ttnn.DRAM_MEMORY_CONFIG
     if sweep is nonzero:
+        monkeypatch.setattr("tests.sweep_framework.sweep_utils.utils.random", rng)
         args = ((1, 1, 1, 256), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, dram, dram)
     else:
         layout = ttnn.TILE_LAYOUT
