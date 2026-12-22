@@ -1046,9 +1046,9 @@ class TtReindexer(TtIndexer):
         if self.glue and os.environ.get("DSV41_RFP2_IDX_BIAS", "0") == "1":
             # (rf-pstep2: the bias by tt/cand_bias.CandBias's two programs, its own persistent TILE bias instead of the -inf row)
             if t not in self._cbias:
-                from .cand_bias import CandBias
+                from .cand_bias import shared
 
-                self._cbias[t] = CandBias(self.mesh, self.sq, -(-(t // self.block) // 32) * 32, self.ctopk)
+                self._cbias[t] = shared(self.mesh, self.sq, -(-(t // self.block) // 32) * 32, self.ctopk)
             return
         if t not in self._neg:
             # 32-byte ROW_MAJOR pages; INDEXER_GLUE=on: 64-byte (the score op reads the bias in DRAM-aligned windows)

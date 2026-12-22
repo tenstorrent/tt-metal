@@ -262,6 +262,20 @@ class CandBias:
         return self.bias
 
 
+_SHARED: dict = {}  # (id(mesh), sq, nb, k) -> (mesh, CandBias)
+
+
+def shared(mesh, sq: int, nb: int, k: int) -> "CandBias":
+    """One CandBias per (mesh, Sq, NB, K) for every re-index layer of every P model on the mesh: each call rewrites the whole bias
+    (no state between calls) and the score op of that layer consumes it before the next layer's call (one command queue), so the
+    layers share the buffers. The stock path keeps a 41.8 MB -inf row per layer and P size (4 layers x 2 sizes)."""
+    key = (id(mesh), int(sq), int(nb), int(k))
+    hit = _SHARED.get(key)
+    if hit is None or hit[0] is not mesh:
+        hit = _SHARED[key] = (mesh, CandBias(mesh, sq, nb, k))
+    return hit[1]
+
+
 def reference(neg_rm, cands, src):
     """the stock path's bias (indexer.TtReindexer.__call__, INDEXER_GLUE=on): a new TILE tensor (free it)"""
     brm = ttnn.scatter(neg_rm, -1, cands, src, memory_config=ttnn.DRAM_MEMORY_CONFIG)
