@@ -651,6 +651,7 @@ def test_create_heads_with_slice_integer_batch_offset(device, offset_dtype):
         (1, 12, True),  # a single shard wider than the 10 tile input
         (4, 3, False),  # 4 x 3 tiles == 12 tiles, last shard is partial
         (3, 4, False),  # 3 x 4 tiles == 12 tiles, last shard is partial
+        (6, 2, False),  # 5 shards cover 10 tiles, the sixth shard is empty
     ),
 )
 def test_create_heads_width_shard_must_cover_fused_width(
