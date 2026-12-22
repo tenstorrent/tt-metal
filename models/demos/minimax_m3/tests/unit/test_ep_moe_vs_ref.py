@@ -52,11 +52,14 @@ def _moe(x, w):
     return routed + _ffn(x, *w["shared"])
 
 
-def _build(mesh_device, seq_len):
-    rows, cols = mesh_device.shape
-    assert (rows, cols) == (8, 4), "this test targets the (8,4) galaxy layout (EP=32, SP=8 rows)"
-    torch.manual_seed(0)
+_HOST_CACHE = {}
 
+
+def _host_weights(rows, seq_len):
+    key = (rows, seq_len)
+    if key in _HOST_CACHE:
+        return _HOST_CACHE[key]
+    torch.manual_seed(0)
     w = {
         "gate": torch.randn(E, HIDDEN) * 0.05,
         "bias": torch.randn(E) * 0.1,
@@ -65,7 +68,6 @@ def _build(mesh_device, seq_len):
     }
     x = torch.randn(rows, seq_len, HIDDEN, dtype=torch.bfloat16)
     ref = [_moe(x[r].float(), w) for r in range(rows)]
-
     state = {
         "gate.weight": w["gate"],
         "e_score_correction_bias": w["bias"],
@@ -77,7 +79,15 @@ def _build(mesh_device, seq_len):
         state[f"experts.{e}.w1.weight"] = w1
         state[f"experts.{e}.w3.weight"] = w3
         state[f"experts.{e}.w2.weight"] = w2
+    _HOST_CACHE.clear()
+    _HOST_CACHE[key] = (state, x, ref)
+    return state, x, ref
 
+
+def _build(mesh_device, seq_len, expert_weight_dtype=ttnn.bfloat4_b):
+    rows, cols = mesh_device.shape
+    assert (rows, cols) == (8, 4), "this test targets the (8,4) galaxy layout (EP=32, SP=8 rows)"
+    state, x, ref = _host_weights(rows, seq_len)
     hf_config = SimpleNamespace(**_CFG)
     mesh_config = MeshConfig((rows, cols), tp=cols)
     ccl = CCLManager(mesh_device, num_links=get_default_num_links(mesh_device), topology=ttnn.Topology.Linear)
@@ -88,7 +98,7 @@ def _build(mesh_device, seq_len):
         ccl_manager=ccl,
         layer_idx=3,
         mesh_config=mesh_config,
-        expert_weight_dtype=ttnn.bfloat4_b,
+        expert_weight_dtype=expert_weight_dtype,
         use_ep_moe=True,
         ep_seq_len_per_chip=seq_len,
     )
@@ -113,9 +123,10 @@ def _run(mlp, mesh_device, x):
 
 @parametrize_mesh_with_fabric(mesh_shapes=[(8, 4)], moe_fabric=True)
 @pytest.mark.parametrize("seq_len", [128], ids=["s128"])
-def test_ep_moe_vs_ref(mesh_device, device_params, seq_len, reset_seeds):
+@pytest.mark.parametrize("expert_weight_dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b], ids=["bf4", "bf8"])
+def test_ep_moe_vs_ref(mesh_device, device_params, seq_len, expert_weight_dtype, reset_seeds):
     """tt/mlp.py MLP (MoEBlock: router + shared + 128-expert EP routed) on (8,4) vs torch ref + repeat check."""
-    mlp, x, ref = _build(mesh_device, seq_len)
+    mlp, x, ref = _build(mesh_device, seq_len, expert_weight_dtype=expert_weight_dtype)
     first = _run(mlp, mesh_device, x)
     again = _run(mlp, mesh_device, x)
     for r, row in enumerate(first):

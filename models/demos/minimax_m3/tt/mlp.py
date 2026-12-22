@@ -113,9 +113,9 @@ class MLP:
             raise NotImplementedError("MiniMax-M3 MoE requires multi-device MoEBlock (use_ep_moe=True).")
         if not self.sharded_residual:
             raise NotImplementedError("MiniMax-M3 MoEBlock requires sharded residual (M3_SHARDED_RESIDUAL=1).")
-        if expert_weight_dtype != ttnn.bfloat4_b:
+        if expert_weight_dtype not in (ttnn.bfloat4_b, ttnn.bfloat8_b):
             raise NotImplementedError(
-                f"MiniMax-M3 MoEBlock uses bfloat4_b routed experts (got {expert_weight_dtype}; set EXPERT_DTYPE=bf4)."
+                f"MiniMax-M3 MoEBlock supports bfloat4_b or bfloat8_b routed experts (got {expert_weight_dtype})."
             )
         assert hf_config.n_shared_experts == 1, f"n_shared_experts={hf_config.n_shared_experts}: expected 1"
         assert (hf_config.swiglu_alpha, hf_config.swiglu_limit) == ROUTED_EXPERT_SWIGLU, (
@@ -136,7 +136,7 @@ class MLP:
             hf_config=hf_config,
             cache_path=routed_cache,
             state_dict=block_sd,
-            options=MoEBlockFfnOptions(sp_axis=sp_axis),
+            options=MoEBlockFfnOptions(sp_axis=sp_axis, routed_weights_dtype=expert_weight_dtype),
             # MiniMax per-layer cache dirs (model.layers.{L}/mlp/experts_ep) store files prefixed with layer_0.*
             cache_layer_idx=0,
         )
