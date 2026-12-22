@@ -1047,3 +1047,104 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   resumed: determinism / last rung / contract kept; the 5k ladder runs (05:29, decode: 0-19 full, 20 kv-only),
   new runner process: host RAM 129 GB available after load.
 - 05:38 KC.2 PASS -> 40b3d7f3b99 (5k ladder 534 s). KC.3 (5k ladder, fused off) started; runner holds the 5120 model: host RAM 131 GB available.
+
+## 2026-12-22 16:14 UTC session start on a NEW node (infrastructure)
+
+- bh-glx-110-c10u02 lost 10:02 UTC (job cancelled by root): its /scratch, logs of 06:21-10:02 and uncommitted records are
+  gone. State = origin dnijemcevic/model_bringup aa9ec2f43e3 (KC.1, KC.2, KC.3, LD.3 gated and pushed). Capacity page
+  not updated; stays as is.
+- New node bh-glx-120-b09u08, Slurm job 304904 (no time limit), REV B Galaxy (slower DRAM than c10u02's rev C): no perf
+  number from here is compared with earlier ones; any perf judgment is an A/B on this node in one session; the capacity
+  page is not updated from this node. Schedule: Prefill's 2AM-2PM ET only (Agentic day 0 SC may take it after).
+- 16:16 box check: build done 16:12 (node_setup), python_env present; no chip lock held, no other user's device job;
+  33 /dev/tenstorrent; recover-hosts (skip mpi stress / reset / sys-triage) OK, all links healthy; test_box on the 8x4
+  PASS (33 s).
+- Host RAM baseline: total 566 GB, available 468 GB (> 247 GB serving load + 20 GB reserve); 49 GB used by no process.
+- /scratch layout: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/{runs,profiles}; hf_full -> /data hf_full
+  (44 safetensors listed). /localdev/dnijemcevic does not exist (root-owned /localdev): agents.read paths there are
+  unreadable on this node.
+- 16:17 weight cache pull (571 GB from /data) and goldens mirror sync (77 GB) started, idle I/O, nice 19 (tmux wcache,
+  gsync).
+- 16:2x git identity was unset on the fresh clone: set repo-local user.name / user.email to the owner's (as on every
+  earlier commit).
+- 16:2x FRAMEWORK F378 (d689d11ba27): BRINGUP_WEIGHT_CACHE_PUSH=off keeps the weight cache's /data master read only
+  (the orchestrator pushes a run's new cache files and writes the master's manifest at run start; owner: /data read
+  only). The orchestrator on this node runs with it set. Selftest test_push_off_keeps_the_master_read_only (10 pass).
+- 16:2x Queued (975d45c5755): HT.1 (test only: one isolation case that reaches Hide.tails' basic branch, gather_hide.py
+  ~:560, a packed segment ending inside a chunk at a slot's capacity, byte compare vs each request alone + a repeat;
+  test-reviewer before its gate) and HR.1 (gate only, the accuracy units HEAD has not run: history bfp4, 8192 last
+  rung, packed fast tier, slim deep sweep, long-path forced reference + consistency, the single 512k golden; full load,
+  one run each). Launch after the weight cache pull (the orchestrator pulls synchronously at start; ~18:15 UTC at
+  ~5 GB/min).
+- 16:2x Top-k (upstream 40d443f5bed1, K512 two-chunk DEST bank wait): our ckernel_sfpu_topk_xl_split.h is identical to
+  the fix's parent (same `need` line, :224). Reach analysis (read only) running.
+- Run dir recreated (runs/galaxy_8x4-full/run1/run.json, same run name as the ledger's state).
+- 16:3x Top-k reach (read only, cited lines checked by the overseer): the fork index top-k (INDEX_TOPK_OP=fork, k 512)
+  reaches topk_xl_split_math_row<512> with 2 chunks in (A) a later segment of 2 chunks (rows of 32m+2 chunks: valid
+  length in (16384m+512, 16384m+1024]; layers 2 / 8 / 14 at ratio 2 on the plain path, e.g. a 5120 chunk ending at
+  133120, a packed 2048 segment at history 131072; never a whole 8192 chunk at aligned starts) and (B) two-level stage 2
+  (a packed chip with a short own length beside a block-path lane). Stock op: never. In our code MATH steps 5-9 run on
+  one tile of DEST bank 0 while PACK is a step behind on the other tile of bank 0 (tiles do not overlap; whether that
+  is a hardware hazard: unknown). The fork includes the shared header: upstream's fix would cover it.
+- 16:3x FRAMEWORK F379 (f30b0fd077a): BRINGUP_WEIGHT_CACHE_PULL=off skips the orchestrator's synchronous start pull
+  (the hand pull runs; ~18:30 at ~3.8 GB/min), so op-level work starts now. Selftest added (11 pass).
+- 16:3x Queued TW.1 (9e07ad3b605) first: op-level repro of the K512 two-chunk case on the mesh (real call shapes, random
+  + tie-heavy scores, >= 50 repeats byte for byte, vs torch), then upstream's 3-line wait, same test + op times both
+  sides on this node, then one model-level determinism at a reaching position (after the pull). Chain TW.1 -> HT.1 ->
+  HR.1 (HR.1 then covers TW.1's accuracy on the final code). test-reviewer on each new test before its gate.
+- 16:3x goldens mirror done (77 GB, 899 s). Orchestrator started (tmux ds41orch, resume --until HR.1, BRINGUP_WEIGHT_CACHE_PUSH=off, BRINGUP_WEIGHT_CACHE_PULL=off); TW.1 attempt 1 started. Watch armed. OWNER (16:4x): perf on this rev B node is never compared with recorded numbers (already the rule above).
+- 16:35 heartbeat: job 304904 running; orchestrator alive, TW.1 attempt 1 agent started 16:34 (transcript live, no test file yet); host RAM 467 GB available; weight cache pull 94 / 571 GB; goldens mirror complete.
+- 16:4x OWNER: work on a forked branch (another session on a rev C node measures perf on model_bringup). Switched this checkout to dnijemcevic/model_bringup_work1 at 9e07ad3b605 (same commit: no file changed, TW.1's agent unaffected); local dnijemcevic/model_bringup reset to origin aa9ec2f43e3. Every commit of this session goes to model_bringup_work1; nothing pushed.
+- 16:56 heartbeat: job 304904 running; host RAM 465 GB available; weight cache 187 / 571 GB. TW.1 attempt 1: STEP 1
+  (no fix) and STEP 2 (upstream's wait) done on the mesh: 1743 calls x 32 chips a side, 7 shapes (case A plain / packed,
+  case B two-level), rand / tied / flat inputs, 51 synced + 32 queued calls each: 0 wrong, 0 repeat mismatches, both
+  sides (NO repro). Op time with vs without the fix within +-0.5 % (131-854 us a call). Fix kept (uncommitted, agent
+  at work). STEP 3 (model-level determinism) waits for the pull. The agent's resident runner is idle (1.3 GB, no model).
+- 16:5x NON-MODEL change in the tree (reported to the owner): tt-llk ckernel_sfpu_topk_xl_split.h, upstream
+  40d443f5bed1's wait, byte-identical to that commit; upstream branch, not in main.
+- 16:5x ~/.claude/agents was empty on the fresh node: linked the framework's agent definitions (test-reviewer etc.)
+  for the next session; this session runs the test-reviewer from its definition file. Reviewing TW.1's new test.
+- 17:0x test-reviewer on TW.1: op unit KEEP (~1 device min, measured 16:46:18-16:47:10; cannot tell fix from no fix:
+  a no-harm / determinism check, the reach is from code). STEP 3's model test (opt-in TW1_MODEL_DET=1) built 26 x 5120
+  chunks from 0 per sequence: note OV-178 (one chunk at the reaching position, skip-position entry, twice byte for
+  byte, log the top-k valid lengths), attempt 1 aborted (OV-179), attempt 2 started with STEP 1 / 2 kept in the tree.
+  Note ids: the last node's uncommitted overseer.yaml (OV-178..180 of 12-22 morning) was lost, so ids restart at 178.
+- 17:1x test-reviewer on HR.1 / HT.1 gate lists (missed at queueing; owner asked): HR.1 test_history_bfp4 CUT (aligned 1024000: fold and TW.1 reach nothing there; test_compress_kv_served answered it on HEAD), test_chunk8192_reference -k last (from0 builds 7 chunks), consistency LC_CASES=4x2k (single cases reach neither change), rest KEEP; est ~43-71 -> ~35-55 min wall (rev C times; rev B slower). HT.1: in-test bf16 history also needs COMPRESS_KV_SERVED=bf16 + COMPRESSOR_FUSED=off (else raises), no slot-capacity fill (6k form), never the engine, gate on the full load so HR.1 shares it. Applied to tasks.yaml (ledger only, TW.1's agent unaffected).
+- 17:11 heartbeat: job 304904 running; TW.1 attempt 2 working (transcript live), its idle resident runner (1.3 GB) up; host RAM 465 GB available; weight cache 266 / 571 GB (~18:20).
+- 17:26 heartbeat: job 304904 running; TW.1 attempt 2 working (transcript live; STEP 3 waits for the pull); host RAM 466 GB available; weight cache 371 / 571 GB (~17:55 at the current ~7 GB/min). Owner asked about the fix's effect: op table given (same bytes, +-0.5 %); a model-level A/B offered, not queued.
+- 17:3x OWNER: queue every check not yet run on HEAD: they are HR.1; moved HR.1 before HT.1 (chain TW.1 -> HR.1 -> HT.1).
+- 17:41 heartbeat: job 304904 running; TW.1 attempt 2 working (waits for the pull); host RAM 466 GB available; weight cache 485 / 571 GB (~17:53).
+
+## 2026-12-22 ~17:50 hand-off: work moves to another machine (owner)
+
+- Why: this node's Prefill window ends 19:00 UTC (Agentic may take it); the accuracy re-check would run past it.
+- Stopped cleanly: orchestrator paused + TW.1 attempt 2 aborted (OV-180, nothing lost: STEP 1 / 2 were already done),
+  resident runner stopped, no chip held. Branch dnijemcevic/model_bringup_work1 pushed to origin (owner's word);
+  dnijemcevic/model_bringup untouched (aa9ec2f43e3, another session measures perf on it).
+- Commits on work1 over aa9ec2f43e3, each separable: F378 d689d11ba27 and F379 f30b0fd077a (framework env switches);
+  tt-llk top-k wait 1737d867d7d (NON-MODEL, upstream 40d443f5bed1 byte-identical, not gated); TW.1 WIP 15359ade2ab
+  (test + report, not gated); ledger commits (TW.1 / HR.1 / HT.1 queued, reviewer cuts, order).
+- Next (ledger order TW.1 -> HR.1 -> HT.1; resume picks them up):
+  1. TW.1 (attempt 3): STEP 3 only: TW1_MODEL_DET=1 BRINGUP_BATCH_MAX_SEQ=133120 test_topk_k512_two_chunk_model
+     (one 5120 chunk at 128000 entered at its position, twice byte for byte, log the top-k valid lengths: case A ran),
+     then the gate (op unit, ~1 device min; test-reviewer: KEEP). Owner view on the fix: a precaution (no repro, no
+     cost); the owner was offered a model-level A/B (~15-20 device min, both sides on one node), not asked for yet.
+  2. HR.1 (gate only): the accuracy units HEAD has not run (8192 last rung, packed fast tier, slim deep sweep,
+     long-path forced reference + consistency 4x2k, single-request 512k golden l02), one full 40-layer load, ~35-55 min
+     on rev C. Owner wants these results first. A fast-tier failure on its 330 s wall limit alone is timing on a slower
+     node: classify, never loosen.
+  3. HT.1 (agent, test only): Hide.tails' basic branch (gather_hide.py ~:560) reached with HISTORY_FORMAT=bf16 +
+     COMPRESS_KV_SERVED=bf16 + COMPRESSOR_FUSED=off in-test (not a shipped path: the 4-bit default always takes the
+     owned gather / the engine); test-reviewer on its file before the gate. Owner asked whether it is worth running:
+     overseer recommends keep (cheap, shares HR.1's load); not answered.
+- New-node setup that this node needed (do the same on the next one): git user.name / user.email (repo-local, the
+  owner's); /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/{runs/galaxy_8x4-full/run1/run.json,profiles};
+  hf_full -> /data/.../hf_full; goldens mirror (`reference.golden sync`, ~15 min, 77 GB); weight cache pull
+  (`core.weight_cache pull`, 571 GB, ~1.5 h); ~/.claude/agents linked to models/demos/common/bringup/agents/*.md (else
+  no test-reviewer agent type); Stop hook heartbeat_stop.py in ~/.claude/settings.json; orchestrator env
+  BRINGUP_WEIGHT_CACHE_PUSH=off (owner: /data read only) and, while a hand pull runs, BRINGUP_WEIGHT_CACHE_PULL=off.
+- Framework follow-ups: DS41-614 (the resident runner does not watch tt_metal/tt-llk for kernel changes: a held
+  process keeps old kernels after an llk edit) needs a framework fix with a selftest. DS41-612's text is stale (F374
+  fixed the tag lookup): update the entry. Note ids restarted at OV-178 (the lost node's uncommitted overseer.yaml).
+- Owner rules this session: perf only as an A/B on one node in one session (rev B vs rev C differ); the capacity
+  page is not updated from rev B numbers; push only to model_bringup_work1; plain task names in reports.

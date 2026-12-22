@@ -1854,6 +1854,34 @@ notes:
   text: 'The overseer stopped attempt 7 (fix): Overseer: the gate failure was mine, not your code: test_long_paths_forced_reference
     needs all 40 layers and the gate ran it under the serving load (DECODER_SKIP=decode -> SERVING_LOAD=prefill since DL.1).
     I fix the gate and run only the remaining units. Do nothing.'
+- id: OV-178
+  tasks:
+  - TW.1
+  status: open
+  t: '2026-12-22T16:57:08'
+  text: 'STEP 3 (test_topk_k512_two_chunk_model): do not build the history chunk by chunk from 0 (26 x 5120 chunks per sequence;
+    owner''s standing rule: a check at a long history is ONE chunk at that position). Run only the chunk that reaches case
+    A (e.g. the 5120 chunk ending at 133120: start 128000), entered at its position the way tests/test_skip_positions.py
+    does (SKIP_POS / SKIP_ENTRY: no golden needed, determinism only), twice on the same load, every output and served write
+    byte for byte, and log the index top-k calls'' valid lengths to show case A ran. Keep it opt-in for the gate as now
+    (TW1_MODEL_DET=1) and run it once after the weight cache pull. The op unit stays as is (test-reviewer: KEEP, ~1 device
+    minute).'
+- id: OV-179
+  tasks:
+  - TW.1
+  status: open
+  t: '2026-12-22T16:57:19'
+  text: 'The overseer stopped attempt 1 (fix): STEP 3 as written builds 26 x 5120 chunks from 0 per sequence; slim it to
+    one chunk at the reaching position (note OV-178). STEP 1 / 2 results, the header fix and the op test are kept in the
+    tree.'
+- id: OV-180
+  tasks:
+  - TW.1
+  status: open
+  t: '2026-12-22T17:50:40'
+  text: 'The overseer stopped attempt 2 (fix): Owner 2026-12-22 ~17:45: work moves to another machine (this node''s Prefill
+    window ends 19:00 UTC). Hand-off: STEP 1 / 2 done and committed as WIP; remaining: STEP 3 (one chunk at the reaching
+    position, twice) and the gate.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
