@@ -28,10 +28,11 @@ def find_step_summaries(content: str) -> List[Dict[str, int | float | None]]:
         ValueError: If the counts of step/loss/step_time matches differ.
     """
     step_pattern = r"Step:\s*(\d+)"
-    loss_pattern = r"Loss:\s*([\d.]+)"
-    step_time_pattern = r"Time:\s+([\d.]+)\s*ms"
-    mfu_pattern = r"MFU:\s+([\d.]+)\s*%"
-    tps_pattern = r"TPS:\s+([\d.]+)"
+    number_pattern = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+    loss_pattern = rf"Loss:\s*({number_pattern})"
+    step_time_pattern = rf"Time:\s+({number_pattern})\s*ms"
+    mfu_pattern = rf"MFU:\s+({number_pattern})\s*%"
+    tps_pattern = rf"TPS:\s+({number_pattern})"
 
     step_matches = re.findall(step_pattern, content, re.DOTALL)
     loss_matches = re.findall(loss_pattern, content, re.DOTALL)
