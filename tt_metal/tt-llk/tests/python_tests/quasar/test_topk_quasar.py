@@ -28,21 +28,21 @@ import sys
 import pytest
 import torch
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import (
-    ELEMENTS_PER_TILE,
-    TILE_DIMENSIONS,
-    TilizeGolden,
-    TopKGolden,
-    TransposeGolden,
-    UntilizeGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    TOPK_INDEX_FORMAT,
+    FoldLayout,
+    SfpuModel,
+    TopKSpec,
+    TopKStage,
+    get_golden,
 )
 from helpers.llk_params import DestAccumulation, TopKSortDirection
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import PerfRunType, create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import TestConfig, skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     INPUT_DIMENSIONS,
@@ -50,10 +50,66 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     TOPK,
 )
-from helpers.utils import _RECORD_TEST_ORDER, passed_test, result_tensor
+from helpers.tile_constants import (
+    DEFAULT_TILE_C_DIM,
+    DEFAULT_TILE_R_DIM,
+    FACE_C_DIM,
+    MAX_FACE_R_DIM,
+    MAX_TILE_ELEMENTS,
+)
+from helpers.tilize_untilize import tilize_block, untilize_block
+from helpers.utils import _RECORD_TEST_ORDER, format_dict, passed_test, result_tensor
 from test_topk import _adversarial_value_bits
 
 NUM_STAGES = 2  # Values and Indices stage
+ELEMENTS_PER_TILE = MAX_TILE_ELEMENTS
+TILE_DIMENSIONS = (DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM)
+
+
+def _transpose_tiles(tensor: torch.Tensor) -> torch.Tensor:
+    """Transpose every 32x32 tile of a tilized tensor, in place in the tile order: swap
+    faces 1 and 2 and transpose within each face. A permutation, so bits survive."""
+    faces = tensor.reshape(-1, 2, 2, MAX_FACE_R_DIM, FACE_C_DIM)
+    return faces.transpose(1, 2).transpose(-1, -2).reshape(tensor.shape)
+
+
+def topk_golden(src_A, formats, K, sort_direction, input_dimensions):
+    """The heavyweight golden laid out as the result is checked: per row of tiles, a tile of
+    the K values then a tile of their indices, as uint16 bits in the output's dtype, tilized
+    and no longer transposed."""
+    num_rows, num_cols = input_dimensions
+    half = num_cols // NUM_STAGES
+    torch_format = format_dict[formats.output_format]
+    values = src_A.reshape(num_rows, num_cols)[:, :half].flatten()
+    indices = torch.arange(half, dtype=torch.int32).repeat(num_rows)
+    operands = [
+        tilize_block(values, [num_rows, half], formats.input_format).flatten(),
+        tilize_block(indices, [num_rows, half], TOPK_INDEX_FORMAT).flatten(),
+    ]
+    stages = {}
+    for stage, out_format in (
+        (TopKStage.VALUES, formats.output_format),
+        (TopKStage.INDICES, TOPK_INDEX_FORMAT),
+    ):
+        stages[stage] = get_golden(TopKSpec(K, sort_direction, stage), QUASAR).run(
+            operands,
+            [formats.input_format, TOPK_INDEX_FORMAT],
+            out_format,
+            layout=FoldLayout(half // DEFAULT_TILE_C_DIM),
+            sfpu_model=SfpuModel.Simplified,
+        )
+    value_tiles = (
+        stages[TopKStage.VALUES].to(torch_format).reshape(-1, ELEMENTS_PER_TILE)
+    )
+    index_tiles = (
+        stages[TopKStage.INDICES]
+        .to(torch.int32)
+        .to(torch.uint16)
+        .view(torch_format)
+        .reshape(-1, ELEMENTS_PER_TILE)
+    )
+    golden = torch.stack([value_tiles, index_tiles], dim=1).flatten()
+    return _transpose_tiles(golden)
 
 
 def transform_result_tensor_to_right_form(
@@ -75,29 +131,7 @@ def transform_result_tensor_to_right_form(
         )
 
     # We need to transpose the result to return it to the original row-wise order.
-    transpose_util = get_golden_generator(TransposeGolden)
-
-    # First: transpose faces (swap face positions).
-    res_tensor = transpose_util.transpose_faces_multi_tile(
-        res_tensor,
-        formats.output_format,
-        num_tiles=num_tiles_in_input,
-        tilize=False,
-        untilize=False,
-        input_dimensions=[num_rows_tensor, num_cols_tensor],
-    )
-
-    # Then: transpose within each face.
-    res_tensor = transpose_util.transpose_within_faces_multi_tile(
-        res_tensor,
-        formats.output_format,
-        num_tiles=num_tiles_in_input,
-        tilize=False,
-        untilize=False,
-        input_dimensions=[num_rows_tensor, num_cols_tensor],
-    )
-
-    return res_tensor
+    return _transpose_tiles(res_tensor)
 
 
 def prepare_input_tensor_for_topk(src_A, formats, input_dimensions=[32, 128]):
@@ -124,10 +158,7 @@ def prepare_input_tensor_for_topk(src_A, formats, input_dimensions=[32, 128]):
 
         src_A[indices_start_idx:indices_end_idx] = uint16_indices.view(src_A.dtype)
 
-    src_tilizer = get_golden_generator(TilizeGolden)
-    src_A = src_tilizer(src_A, input_dimensions, formats.input_format)
-
-    return src_A
+    return tilize_block(src_A, input_dimensions, formats.input_format).flatten()
 
 
 def make_unique_value_input(src_A, input_dimensions=[32, 128]):
@@ -166,16 +197,15 @@ def validate_topk_indices(
         )
 
     # Untilize both result and golden tensors to get them back to the original layout for easier comparison.
-    untilizer = get_golden_generator(UntilizeGolden)
-    res_tensor_untilized = untilizer(
+    res_tensor_untilized = untilize_block(
         res_tensor, formats.output_format, [num_rows_tensor, num_cols_tensor]
-    )
-    golden_tensor_untilized = untilizer(
+    ).flatten()
+    golden_tensor_untilized = untilize_block(
         golden_tensor, formats.output_format, [num_rows_tensor, num_cols_tensor]
-    )
-    original_input_tensor_untilized = untilizer(
+    ).flatten()
+    original_input_tensor_untilized = untilize_block(
         original_input_tensor, formats.input_format, input_dimensions
-    )
+    ).flatten()
 
     values_offset = 0
     indices_offset = num_cols_tensor // 2  # Indices stored in second half of row.
@@ -310,14 +340,8 @@ def run_topk_quasar_case(
     if unique_values:
         src_A = make_unique_value_input(src_A, input_dimensions)
 
-    golden_generator = get_golden_generator(TopKGolden)
-    golden_tensor = golden_generator(
-        src_A,
-        formats.input_format,
-        K,
-        sort_direction,
-        input_dimensions=input_dimensions,
-    )
+    skip_if_direct_golden_unsupported("the heavyweight top-k golden")
+    golden_tensor = topk_golden(src_A, formats, K, sort_direction, input_dimensions)
 
     src_A = prepare_input_tensor_for_topk(src_A, formats, input_dimensions)
 
@@ -564,7 +588,7 @@ def _dest32_device_input(row_bits_u16, num_rows):
     )
     rows = torch.cat([values, indices], dim=1).flatten()
     dims = [num_rows, DEST32_INPUT_DIMENSIONS_W]
-    tilized = get_golden_generator(TilizeGolden)(rows, dims, DataFormat.Float32)
+    tilized = tilize_block(rows, dims, DataFormat.Float32).flatten()
     # transform_result_tensor_to_right_form transposes every tile; transposition is an involution.
     return transform_result_tensor_to_right_form(
         tilized, DEST32_FORMATS, w_values, dims
@@ -576,9 +600,9 @@ def _dest32_device_result(res_tensor, num_rows, K):
     res_tensor = transform_result_tensor_to_right_form(
         res_tensor, DEST32_FORMATS, K, [num_rows, DEST32_INPUT_DIMENSIONS_W]
     )
-    untilized = get_golden_generator(UntilizeGolden)(
+    untilized = untilize_block(
         res_tensor, DataFormat.Float32, [num_rows, K * NUM_STAGES]
-    )
+    ).flatten()
     words = untilized.reshape(num_rows, K * NUM_STAGES).contiguous().view(torch.int32)
     value_words = words[:, :K].to(torch.int64) & 0xFFFFFFFF
     indices = words[:, K:].to(torch.int64)

@@ -26,6 +26,7 @@ from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
     OP_SPECS,
     QUASAR,
+    TOPK_INDEX_FORMAT,
     WORMHOLE,
     Abs,
     Add,
@@ -79,6 +80,8 @@ from helpers.golden_generator.heavyweight.operations import (
     Signbit,
     Square,
     Swiglu,
+    TopKSpec,
+    TopKStage,
     Typecast,
     UnaryFunction,
     UnaryMaxMin,
@@ -105,6 +108,7 @@ from helpers.llk_params import (
     MathOperation,
     ReduceDimension,
     ReducePool,
+    TopKSortDirection,
     Transpose,
     VectorMode,
     format_dict,
@@ -3244,6 +3248,74 @@ def test_reshuffle_rows_refuses_a_short_mask():
         ValueError, match="32 entries"
     ):
         ReshuffleRows((0, 1))
+
+
+def _topk(rows, direction, stage, k=32, model=SfpuModel.Simplified, index_format=None):
+    """Top-k of the [32, 32 * n] matrix `rows` beside its column numbers, the
+    result tile of `stage` brought back from the kernel's transposed layout."""
+    n = rows.shape[1] // 32
+    index_format = index_format or TOPK_INDEX_FORMAT
+    ids = torch.arange(rows.shape[1], dtype=torch.int32).repeat(32, 1)
+    operands = [
+        tilize_block(rows.flatten(), [32, 32 * n], DataFormat.Float16_b).flatten(),
+        tilize_block(ids.flatten(), [32, 32 * n], index_format).flatten(),
+    ]
+    out_format = DataFormat.Float16_b if stage == TopKStage.VALUES else index_format
+    out = get_golden(TopKSpec(k, direction, stage), QUASAR).run(
+        operands,
+        [DataFormat.Float16_b, index_format],
+        out_format,
+        layout=FoldLayout(n),
+        sfpu_model=model,
+    )
+    return untilize_block(out, out_format, [32, 32]).reshape(32, 32).T
+
+
+@pytest.mark.parametrize("direction", list(TopKSortDirection), ids=lambda d: d.name)
+def test_topk_keeps_the_best_32_of_each_row_with_their_indices(direction):
+    """Four tiles of values per row: the 32 best, best first, and the column
+    each came from. Equal values keep their input order."""
+    generator = torch.Generator().manual_seed(23)
+    rows = torch.randint(-50, 50, (32, 128), generator=generator).to(torch.bfloat16)
+    descending = direction == TopKSortDirection.Descending
+    best = torch.sort(rows.float(), dim=1, descending=descending, stable=True)
+    values = _topk(rows, direction, TopKStage.VALUES)
+    indices = _topk(rows, direction, TopKStage.INDICES)
+    assert torch.equal(values.float(), best.values[:, :32])
+    assert torch.equal(indices.long(), best.indices[:, :32])
+
+
+def test_topk_is_modelled_simplified_only():
+    rows = torch.zeros(32, 64, dtype=torch.bfloat16)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified only"
+    ):
+        _topk(
+            rows,
+            TopKSortDirection.Descending,
+            TopKStage.VALUES,
+            model=SfpuModel.Granular,
+        )
+
+
+def test_topk_refuses_a_k_that_is_not_one_tile():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="k is 32"
+    ):
+        get_golden(TopKSpec(16, TopKSortDirection.Descending, TopKStage.VALUES), QUASAR)
+
+
+def test_topk_refuses_index_tiles_of_another_format():
+    rows = torch.zeros(32, 64, dtype=torch.bfloat16)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="index tiles are"
+    ):
+        _topk(
+            rows,
+            TopKSortDirection.Descending,
+            TopKStage.VALUES,
+            index_format=DataFormat.Int32,
+        )
 
 
 @pytest.mark.parametrize("dest_acc", [False, True])
