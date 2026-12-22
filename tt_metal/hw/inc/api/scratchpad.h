@@ -135,14 +135,17 @@ public:
     [[nodiscard]] constexpr DataFormat get_dataformat() const noexcept { return data_format_; }
 
 #if defined(COMPILE_FOR_TRISC)
-    // Returns the LLKOperand pointing to the base address of the scratchpad
+    // Returns the LLKOperand that starts `offset` tiles of Operand after the base address of the scratchpad
     // Functionalities meant to be used with LLKOperand for LLK 2.0
     //
     // Parameters:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<scratchpad::token>)
+    // - offset: Where the operand starts in the scratchpad; LLK ops index tiles from there. (default: the base)
     template <typename Operand>
-    [[nodiscard]] Operand operand() const noexcept {
-        return Operand{(static_cast<uint32_t>(local_mem::detail::AddressAccess::address(start_addr_)) >> 4) - 1};
+    [[nodiscard]] Operand operand(TileOffset offset = TileOffset{0}) const noexcept {
+        // tile_stride_words is in 16-byte L1 words.
+        const uint32_t tile_bytes = tile_stride_words(Operand::descriptor) * 16;
+        return operand_at<Operand>(offset.num_tiles * tile_bytes);
     }
 #endif
 
@@ -188,6 +191,16 @@ private:
         }
         return local_mem::detail::check_region_range(offset, count, size);
     }
+
+#if defined(COMPILE_FOR_TRISC)
+    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the scratchpad's base.
+    // Precondition: `offset_bytes` is a multiple of 16 (one L1 word).
+    template <typename Operand>
+    [[nodiscard]] Operand operand_at(uint32_t offset_bytes) const noexcept {
+        const uint32_t base_address = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(start_addr_));
+        return Operand{((base_address + offset_bytes) >> 4) - 1};
+    }
+#endif
 
     // Create a Scratchpad from an SRAM (L1) base address, size in bytes, data format and bounds check.
     // This ctor is private because a Scratchpad represents an allocated SRAM (L1) region.

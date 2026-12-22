@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Scratchpad bounds checks on hardware: on a DM core, check_memory_access of a range of elements or bytes of a
-// scratchpad reports whether it is inside, and a NoC transfer that runs past the end of a scratchpad trips a device
-// assert.
+// Scratchpad bounds checks on hardware: an LLK operand made at a tile offset starts that many tiles into the
+// scratchpad. On a DM core, check_memory_access of a range of elements or bytes of a scratchpad reports whether it is
+// inside, and a NoC transfer that runs past the end of a scratchpad trips a device assert.
 
 #include <gtest/gtest.h>
 #include <chrono>
@@ -31,6 +31,7 @@ namespace tt::tt_metal::experimental {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
+using test_helpers::MakeMinimalGen1ComputeKernel;
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalWorkUnit;
 using test_helpers::ProgramSpecHWTest;
@@ -44,6 +45,78 @@ constexpr uint32_t kReportAddr = 100 * 1024;
 constexpr uint32_t kReportedValid = 0;
 constexpr uint32_t kReportedInvalid = 1;
 constexpr uint32_t kReportedUnknown = 2;
+
+// Reports at `report_addr` the distance, in 16-byte L1 words, from the LLK operand that scratchpad "pad" makes at its
+// base to the one it makes at tile `first_tile`.
+constexpr const char* kReportOffsetOperandAddressSource = R"(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
+#include "internal/risc_attribs.h"
+void kernel_main() {
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using Op = LLKOperandFrom<scratch::pad>;
+    const Op at_base = pad.operand<Op>();
+    const Op at_offset = pad.operand<Op>(TileOffset{get_arg(args::first_tile)});
+    auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
+    report[0] = at_offset.l1_address - at_base.l1_address;
+}
+)";
+
+// Test helper (not a public API): a ProgramSpec with a Float16_b scratchpad "pad" of `num_tiles` tiles, and a
+// Gen1 compute kernel "compute" of source `source` in LLK debug mode on kNode, with runtime args "first_tile", "tile"
+// and "report_addr".
+ProgramSpec MakeOffsetReportingProgramSpec(const std::string& source, uint32_t num_tiles) {
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{source};
+    kernel.runtime_arg_schema = {.runtime_arg_names = {"first_tile", "tile", "report_addr"}};
+    kernel.advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    kernel.scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    return ProgramSpec{
+        .name = "scratchpad_operand_offset",
+        .kernels = {kernel},
+        .scratchpads = {ScratchpadSpec{
+            .unique_id = ScratchpadSpecName{"pad"},
+            .size_per_node = num_tiles * kTileBytes,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        }},
+        .work_units = {MakeMinimalWorkUnit("work_unit", kNode, {"compute"})},
+    };
+}
+
+// Test helper (not a public API): clears the report word at kReportAddr on kNode, runs `spec` with runtime args
+// "first_tile" = `first_tile`, "tile" = `tile` and "report_addr" = kReportAddr, and returns the reported word.
+uint32_t RunAndReadOffsetReport(
+    distributed::MeshDevice& mesh_device, const ProgramSpec& spec, uint32_t first_tile, uint32_t tile) {
+    distributed::MeshWorkload workload(mesh_device, spec);
+    workload.get_programs().begin()->second.set_program_run_args(ProgramRunArgs{
+        .kernel_run_args = {{
+            .kernel = KernelSpecName{"compute"},
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                kNode, {{"first_tile", first_tile}, {"tile", tile}, {"report_addr", kReportAddr}}),
+        }},
+    });
+    std::vector<uint32_t> poison{0xDEADBEEFu};
+    slow_dispatch::WriteToL1(mesh_device, kNode, kReportAddr, poison);
+    distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), workload, /*blocking=*/true);
+    std::vector<uint32_t> report;
+    slow_dispatch::ReadFromL1(mesh_device, kNode, kReportAddr, sizeof(uint32_t), report);
+    return report.at(0);
+}
+
+TEST_F(ProgramSpecHWTest, ScratchpadOperandAtATileOffsetStartsThatManyTilesIn) {
+    // An LLK operand that a Scratchpad makes at TileOffset{1} starts one tile after the scratchpad's base.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    const ProgramSpec spec = MakeOffsetReportingProgramSpec(kReportOffsetOperandAddressSource, /*num_tiles=*/2);
+
+    EXPECT_EQ(RunAndReadOffsetReport(*mesh_device, spec, /*first_tile=*/1, /*tile=*/0), kTileBytes / 16);
+}
 
 // The size of the scratchpad that the DM kernels below check: 2 tiles, 1024 uint32_t elements.
 constexpr uint32_t kCheckedPadBytes = 2 * kTileBytes;

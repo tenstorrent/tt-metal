@@ -35,6 +35,7 @@ namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
 using test_helpers::BindTensorParameterToKernel;
+using test_helpers::MakeMinimalGen1ComputeKernel;
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalTensorParameter;
 using test_helpers::MakeMinimalWorkUnit;
@@ -175,6 +176,25 @@ KernelSpec WithRangeReportingSource(KernelSpec kernel, const char* source, std::
     return kernel;
 }
 
+// Reports at `report_addr` the distance, in 16-byte L1 words, from the LLK operand that binding "t" makes at its base
+// to the one it makes at tile `first_tile`.
+constexpr const char* kReportOffsetOperandAddressSource = R"(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
+#include "internal/risc_attribs.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    using Op = LLKOperandFrom<tensor::t>;
+    const Op at_base = t.operand<Op>();
+    const Op at_offset = t.operand<Op>(TileOffset{get_arg(args::first_tile)});
+    auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
+    report[0] = at_offset.l1_address - at_base.l1_address;
+}
+)";
+
 // Test helper (not a public API): the source of a DM kernel that copies page `page` of binding "t" to its page 0 with a
 // NoC read, through a LocalTensorAccessor made with constructor arguments `accessor_args` (for example
 // "tensor::t, BoundsCheckPolicy::Off").
@@ -222,6 +242,17 @@ void kernel_main() {
     report[0] = static_cast<uint32_t>(check);
 }
 )";
+
+// Test helper (not a public API): a Gen1 compute kernel of source `source` that reports at `report_addr` (a runtime
+// arg) about the LLK operand that TensorParameter "t" makes at tile `first_tile` (a runtime arg), with runtime arg
+// "tile" for the tile it checks.
+KernelSpec MakeOffsetOperandReportingComputeKernel(const std::string& source) {
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{source};
+    kernel.runtime_arg_schema = {.runtime_arg_names = {"first_tile", "tile", "report_addr"}};
+    BindTensorParameterToKernel(kernel, "t", "t");
+    return kernel;
+}
 
 // Test helper (not a public API): a MeshWorkload that runs `kernel` on kNode0 and kNode1 of every device, with
 // TensorParameters `parameters`.
@@ -377,6 +408,22 @@ TEST_F(LtaPageCheckHWTest, CheckMemoryAccessReportsPaddingInAnInterleavedSlotPas
     SetRunArgs(workload, "dm", {{"element", 1 * kElementsPerPage}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
 
     EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::Contains(kReportedInvalid));
+}
+
+TEST_F(LtaPageCheckHWTest, LlkOperandAtATileOffsetStartsThatManyTilesIn) {
+    // An LLK operand that a LocalTensorAccessor makes at TileOffset{1} starts one tile after the region's base.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(
+        *mesh_device, MakeOffsetOperandReportingComputeKernel(kReportOffsetOperandAddressSource), {t});
+    SetRunArgs(workload, "compute", {{"first_tile", 1}, {"tile", 0}, {"report_addr", kReportAddr}}, {{"t", &tensor}});
+
+    // A bfloat16 32x32 tile is 2048 B: 128 16-byte L1 words.
+    EXPECT_THAT(RunAndReadReports(*mesh_device, workload), ::testing::ElementsAre(128u, 128u));
 }
 
 TEST_F(LtaPageCheckHWTest, CheckMemoryAccessOfAnElementRangeIsInvalidWhenAnyPageHoldsNoData) {

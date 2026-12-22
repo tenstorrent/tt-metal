@@ -179,14 +179,17 @@ public:
     }
 
 #if defined(COMPILE_FOR_TRISC)
-    // Returns the LLKOperand pointing to the base address of the local tensor accessor
+    // Returns the LLKOperand that starts `offset` tiles of Operand after the base address of the local tensor accessor
     // Functionalities meant to be used with LLKOperand for LLK 2.0
     //
     // Parameters:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<tensor::token>)
+    // - offset: Where the operand starts in the region; LLK ops index tiles from there. (default: the region's base)
     template <typename Operand>
-    [[nodiscard]] Operand operand() const noexcept {
-        return Operand{(static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem_)) >> 4) - 1};
+    [[nodiscard]] Operand operand(TileOffset offset = TileOffset{0}) const noexcept {
+        // tile_stride_words is in 16-byte L1 words.
+        const uint32_t tile_bytes = tile_stride_words(Operand::descriptor) * 16;
+        return operand_at<Operand>(offset.num_tiles * tile_bytes);
     }
 #endif
 
@@ -213,6 +216,16 @@ public:
     [[nodiscard]] CoreLocalMem<T> local_mem() const noexcept { return mem_; }
 
 private:
+#if defined(COMPILE_FOR_TRISC)
+    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the region's base.
+    // Precondition: `offset_bytes` is a multiple of 16 (one L1 word).
+    template <typename Operand>
+    [[nodiscard]] Operand operand_at(uint32_t offset_bytes) const noexcept {
+        const uint32_t base_address = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem_));
+        return Operand{((base_address + offset_bytes) >> 4) - 1};
+    }
+#endif
+
 #if defined(ENABLE_LLK_ASSERT)
     // Turns on the page check of the tensor described by `Args`, given the binding token's page check word offset and
     // this node's page check word: its bank index for a sharded tensor, and the number of its local pages that hold
