@@ -26,7 +26,6 @@ class TtV41IndexQuery(LightweightModule):
         """Return decoded BFP4 queries [1,32,S,128] and scaled BF16 weights [1,1,S,32]."""
         if len(x.shape) != 4 or not x.shape[2]:
             raise ValueError("Expected a nonempty sequence of attention inputs")
-        tokens = x.shape[2]
         for tensor, projection in ((latent, self.wq_b), (x, self.weights_proj)):
             if (
                 tensor.shape != (1, 1, tokens, projection.shape[0])
@@ -35,7 +34,7 @@ class TtV41IndexQuery(LightweightModule):
             ):
                 raise ValueError("Expected aligned tiled BF16 query latent and attn_norm [1,1,tokens,width]")
         q = ttnn.matmul(latent, self.wq_b, compute_kernel_config=self.compute)
-        q = ttnn.transpose(ttnn.reshape(q, (1, tokens, 32, 128)), 1, 2)
+        q, _, _ = ttnn.experimental.nlp_create_qkv_heads(q, num_heads=32, num_kv_heads=0, transpose_k_heads=False)
         queries = bfp4_round_trip(rope.forward(q))
         weights = ttnn.matmul(x, self.weights_proj, compute_kernel_config=self.compute)
         return queries, ttnn.multiply(weights, (128 * 32) ** -0.5)
