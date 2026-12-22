@@ -625,8 +625,8 @@ FlatRoutedExpertPlan make_plan(
     for (size_t i = 0; i < Layout::kDirectFeederRowOffsets.size(); ++i) {
         preferred_feeder_rows[i] = std::min(row0 + Layout::kDirectFeederRowOffsets[i], row1);
     }
-    for (uint32_t feeder = 0; feeder < feeder_cols.size(); ++feeder) {
-        Core c = first_free(feeder_cols[feeder], preferred_feeder_rows);
+    for (uint32_t column : feeder_cols) {
+        Core c = first_free(column, preferred_feeder_rows);
         p.x_feeder_cores.push_back(c);
         taken.insert({c.x, c.y});
     }
