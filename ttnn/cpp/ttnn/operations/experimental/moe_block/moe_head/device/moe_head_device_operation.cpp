@@ -121,6 +121,7 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         config.layout.engine_columns,
         config.layout.compact_reduce_scatter_zones,
         config.layout.router_iterations,
+        config.layout.whole_k_families,
         config.shape.rows,
         config.shape.accumulators,
         config.fidelity,
