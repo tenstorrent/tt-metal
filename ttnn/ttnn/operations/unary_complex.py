@@ -4,8 +4,6 @@
 
 import ttnn
 
-from ttnn.operations import integer_golden
-
 __all__ = []
 
 
@@ -54,17 +52,6 @@ def _golden_function(input_tensor_a, *args, **kwargs):
 
 
 ttnn.attach_golden_function(ttnn.is_real, golden_function=_golden_function)
-
-
-def _golden_function(input_tensor_a, *args, **kwargs):
-    import torch
-
-    if integer_golden.is_unsigned_dtype(input_tensor_a.dtype):
-        return input_tensor_a.clone()
-    return torch.abs(input_tensor_a)
-
-
-ttnn.attach_golden_function(ttnn.abs, golden_function=_golden_function)
 
 
 def _golden_function(input_tensor_a, *args, **kwargs):

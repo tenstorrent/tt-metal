@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib
+
 import pytest
 import torch
 import ttnn
@@ -17,9 +19,13 @@ import ttnn
 )
 def test_abs_unsigned(dtype, values):
     x = torch.tensor(values, dtype=torch.int64).to(dtype)
+    expected = x.clone()
+    importlib.import_module("ttnn.operations.unary")
     result = ttnn.get_golden_function(ttnn.abs)(x)
     assert result.dtype == dtype
-    assert torch.equal(result, x)
+    assert torch.equal(result, expected)
+    assert torch.equal(x, expected)
+    assert result.data_ptr() != x.data_ptr()
 
 
 @pytest.mark.parametrize(
