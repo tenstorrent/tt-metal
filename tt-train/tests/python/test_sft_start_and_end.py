@@ -272,21 +272,15 @@ def test_eval_reshards_fsdp_updates_progress_bar_and_handles_empty_and_none_mask
     bar_order: list[tuple] = []
 
     class _Bar:
-        def __init__(self, *a, **k):
-            pass
+        def __init__(self, iterable=(), *a, **k):
+            self._iterable = iterable
 
-        def __enter__(self):
-            return self
+        def __iter__(self):
+            return iter(self._iterable)
 
-        def __exit__(self, *a):
-            return False
-
-        def set_postfix(self, values):
+        def set_postfix(self, values, **_kwargs):
             if "val_loss" in values:
                 bar_order.append(("postfix", values["val_loss"]))
-
-        def update(self, n):
-            pass
 
     class _Observe(TrainerCallback):
         def on_eval_end(self, trainer, step, eval_loss):
