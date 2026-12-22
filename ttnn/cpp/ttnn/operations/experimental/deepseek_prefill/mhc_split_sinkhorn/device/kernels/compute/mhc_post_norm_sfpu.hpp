@@ -10,6 +10,20 @@ namespace stats_sfpu {
 using namespace sfpi;
 constexpr int N = mhcn::n, CF = mhcn::cf, T = 32;
 
+template <int V>
+sfpi_inline void store_update(const vFloat (&acc)[N]) {
+    vFloat s = acc[0] * acc[0];
+#pragma GCC unroll 4
+    for (int k = 1; k < N; ++k) {
+        s = acc[k] * acc[k] + s;
+    }
+#pragma GCC unroll 4
+    for (int k = 0; k < N; ++k) {
+        dst_reg[T * (CF + k) + V] = acc[k];
+    }
+    dst_reg[T * (CF + N) + V] = s;
+}
+
 // Mix sixteen rows at a time. The three coefficient tiles leave five
 // FP32 DEST slots for h and the four streams, overwritten by X' and sum(X'^2).
 template <int V>
@@ -31,16 +45,7 @@ sfpi_inline void mix_vector() {
             acc[k] = d * vFloat(dst_reg[4 * (k * (N + 1) + 1 + j) + q4]) + acc[k];
         }
     }
-    vFloat s = acc[0] * acc[0];
-#pragma GCC unroll 4
-    for (int k = 1; k < N; ++k) {
-        s = acc[k] * acc[k] + s;
-    }
-#pragma GCC unroll 4
-    for (int k = 0; k < N; ++k) {
-        dst_reg[T * (CF + k) + V] = acc[k];
-    }
-    dst_reg[T * (CF + N) + V] = s;
+    store_update<V>(acc);
 }
 
 template <int V0, int... Vs>
@@ -52,6 +57,27 @@ template <int H>
 void mix_half() {
     mix_vectors<16 * H>(std::make_integer_sequence<int, 16>{});
 }
+// With identity mixing, apply each stream's own gate to the same value.
+// Tile 0 holds the broadcast gates, in the same lane order as the incoming pre.
+template <int V>
+sfpi_inline void gated_vector() {
+    constexpr int block = 4 * (V >> 4) + ((V >> 1) & 3);
+    const vFloat value = dst_reg[T * CF + V];
+    vFloat acc[N];
+#pragma GCC unroll 4
+    for (int k = 0; k < N; ++k) {
+        acc[k] = value * vFloat(dst_reg[8 * k + block]) + vFloat(dst_reg[T * (CF + 1 + k) + V]);
+    }
+    store_update<V>(acc);
+}
+
+template <int... Vs>
+sfpi_inline void gated_vectors(std::integer_sequence<int, Vs...>) {
+    (gated_vector<Vs>(), ...);
+}
+
+void gated_update() { gated_vectors(std::make_integer_sequence<int, T>{}); }
+
 // DEST tile A += DEST tile B, lane-wise (fp32).
 template <int A, int B>
 void add_tiles() {
