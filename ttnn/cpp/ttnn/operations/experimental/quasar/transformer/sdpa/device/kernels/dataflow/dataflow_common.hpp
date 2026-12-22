@@ -481,6 +481,8 @@ void fill_neginf_and_causal_diagonal_tiles_bf16(Noc noc, DFB& dfb) {
     constexpr uint64_t NEG4 = 0xFF80FF80FF80FF80ull;
     constexpr uint32_t face_bytes = tt::constants::FACE_HW * 2;
     constexpr uint32_t words_per_face = face_bytes / sizeof(uint64_t);
+    constexpr uint32_t bf16_per_word = sizeof(uint64_t) / 2;
+    constexpr uint32_t words_per_row = tt::constants::FACE_WIDTH / bf16_per_word;
     const uint32_t neg_addr = dfb.get_write_ptr();
     const uint32_t diag_addr = neg_addr + tile_bytes;
     volatile tt_l1_ptr uint64_t* neg = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(neg_addr);
@@ -489,10 +491,10 @@ void fill_neginf_and_causal_diagonal_tiles_bf16(Noc noc, DFB& dfb) {
         neg[i] = NEG4;
     }
     for (uint32_t r = 0; r < tt::constants::FACE_HEIGHT; r++) {
-        for (uint32_t w = 0; w < 4; w++) {
-            const uint32_t first = 4 * w;
-            const uint32_t keep = r + 1 > first ? (r + 1 - first < 4 ? r + 1 - first : 4) : 0;
-            diag[r * 4 + w] = keep == 4 ? 0 : NEG4 << (16 * keep);
+        for (uint32_t w = 0; w < words_per_row; w++) {
+            const uint32_t first = bf16_per_word * w;
+            const uint32_t keep = r + 1 > first ? (r + 1 - first < bf16_per_word ? r + 1 - first : bf16_per_word) : 0;
+            diag[r * words_per_row + w] = keep == bf16_per_word ? 0 : NEG4 << (16 * keep);
         }
     }
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)

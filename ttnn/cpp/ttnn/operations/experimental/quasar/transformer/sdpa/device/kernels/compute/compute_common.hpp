@@ -61,11 +61,11 @@ ALWI void reset_pack_operand_tracking() {}
 // writing to the previous ring → the intended DFB is never written → all-zero output, no assert (this
 // caused sdpa's first emulator run to return an all-zero tensor).
 //
-// BUT `pack_init` is a FULL re-init: it also resets the packer's per-tile dest write pointer /
-// accumulation-section state. Calling it at a SAME-operand reconfig (e.g. mid-L1-accumulate on the same
-// operand) clobbers the in-progress accumulation (bounded-wrong output). So `pack_init` must run ONLY on a genuine
-// operand change vs the last ACTUAL pack — tracked at runtime here (handles cross-helper carry and if-constexpr
-// branches without static per-site classification; runtime-tracking design from the sdpa_decode fork).
+// `pack_init` clears the packer tile/face/row counters and reprograms the BFD and MOP (Quasar llk_pack_init); it
+// leaves the L1-acc config alone. Each pack_tile sets its own L1 tile index and an L1 accumulation lives in L1, so a
+// pack_init between L1-accumulating packs of one operand is safe (the merged running sum relies on it). It runs only
+// on an operand change vs the last ACTUAL pack, to save its cost — tracked at runtime here (handles cross-helper carry
+// and if-constexpr branches without static per-site classification; runtime-tracking design from the sdpa_decode fork).
 // Requirement: every pack-operand switch goes through this wrapper; matmul_blocks / pack_tile inherit
 // the wrapper-set operand (they never call pack_init/pack_reconfig themselves).
 //
@@ -417,6 +417,19 @@ void recip_block_inplace(InDFB& dfb_in, uint32_t num_tiles) {
     dfb_in.push_back(num_tiles);
 }
 
+// L1-accumulates DST tiles [dst0, dst0 + n) into tile `row` of reduce_dfb; `accumulate` adds onto its current value.
+ALWI void pack_row_sum_l1_acc(uint32_t dst0, uint32_t n, uint32_t reduce_dfb, uint32_t row, bool accumulate) {
+    if (accumulate) {
+        pack_reconfig_l1_acc(1);
+    }
+    for (uint32_t j = 0; j < n; ++j) {
+        pack_tile<true>(dst0 + j, reduce_dfb, row);
+        if (j == 0 && !accumulate) {
+            pack_reconfig_l1_acc(1);
+        }
+    }
+}
+
 /**
  * in0_dfb = exp((in0_dfb - in1_dfb) * scale_fp32)
  */
@@ -445,7 +458,9 @@ void sub_exp_block_bcast_cols_inplace(
     reconfig_data_format(in0_dfb, in1_dfb);
     sub_bcast_cols_init(in0_dfb, in1_dfb);
 
-#ifndef ARCH_QUASAR
+#ifdef ARCH_QUASAR
+    exp_tile_init<true /* approx */>();
+#else
     // The exponential function uses InputClamping::None for better performance. This version
     // produces incorrect outputs for inputs <~ -88, but those outputs are guaranteed to be negative.
     // Enable packer ReLU to zero any negative values produced by the exponential approximation.
@@ -469,17 +484,17 @@ void sub_exp_block_bcast_cols_inplace(
 #endif
 
 #ifdef ARCH_QUASAR
-    if (granularity == 1 && 2 * dst_tiles <= compute_kernel_lib::DEST_AUTO_LIMIT && rows % 2 == 0) {
-        const uint32_t n = 2 * dst_tiles;
-        for (uint32_t i = 0; i < rows; i += 2) {
+    constexpr uint32_t rows_per_acquire = 2;
+    if (granularity == 1 && rows_per_acquire * dst_tiles <= compute_kernel_lib::DEST_AUTO_LIMIT &&
+        rows % rows_per_acquire == 0) {
+        const uint32_t n = rows_per_acquire * dst_tiles;
+        for (uint32_t i = 0; i < rows; i += rows_per_acquire) {
             tile_regs_acquire();
-            for (uint32_t j = 0; j < dst_tiles; ++j) {
-                sub_tiles_bcast_cols(in0_dfb, in1_dfb, j, i, j);
+            for (uint32_t r = 0; r < rows_per_acquire; ++r) {
+                for (uint32_t j = 0; j < dst_tiles; ++j) {
+                    sub_tiles_bcast_cols(in0_dfb, in1_dfb, r * dst_tiles + j, i + r, r * dst_tiles + j);
+                }
             }
-            for (uint32_t j = 0; j < dst_tiles; ++j) {
-                sub_tiles_bcast_cols(in0_dfb, in1_dfb, dst_tiles + j, i + 1, dst_tiles + j);
-            }
-            exp_tile_init<true /* approx */>();
             for (uint32_t j = 0; j < n; ++j) {
                 sdpa_scaled_exp_tile(j, scale_fp32);
             }
@@ -498,16 +513,8 @@ void sub_exp_block_bcast_cols_inplace(
             }
             if constexpr (do_reduce) {
                 pack_reconfig_out(reduce_dfb);
-                for (uint32_t r = 0; r < 2; ++r) {
-                    if (reduce_accumulate) {
-                        pack_reconfig_l1_acc(1);
-                    }
-                    for (uint32_t j = 0; j < dst_tiles; ++j) {
-                        pack_tile<true>(r * dst_tiles + j, reduce_dfb, i + r);
-                        if (j == 0) {
-                            pack_reconfig_l1_acc(1);
-                        }
-                    }
+                for (uint32_t r = 0; r < rows_per_acquire; ++r) {
+                    pack_row_sum_l1_acc(r * dst_tiles, dst_tiles, reduce_dfb, i + r, reduce_accumulate);
                     pack_reconfig_l1_acc(0);
                 }
             }
@@ -527,7 +534,6 @@ void sub_exp_block_bcast_cols_inplace(
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sub_tiles_bcast_cols(in0_dfb, in1_dfb, j, i, j);
             }
-            exp_tile_init<true /* approx */>();
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sdpa_scaled_exp_tile(j, scale_fp32);
             }
@@ -561,17 +567,7 @@ void sub_exp_block_bcast_cols_inplace(
                 pack_reconfig_out(reduce_dfb);
                 // While we have results in DST, take advantage of L1 accumulation
                 // to reduce row x cols tiles to rows x 1 tiles.
-                if (u > 0 || reduce_accumulate) {
-                    // If on the same row, keep accumulating
-                    pack_reconfig_l1_acc(1);
-                }
-                for (uint32_t j = 0; j < dst_tiles; ++j) {
-                    pack_tile<true>(j, reduce_dfb, i);
-                    if (u == 0 && j == 0) {
-                        // If this was the first tile of a row, start accumulating
-                        pack_reconfig_l1_acc(1);
-                    }
-                }
+                pack_row_sum_l1_acc(0, dst_tiles, reduce_dfb, i, u > 0 || reduce_accumulate);
             }
             tile_regs_release();
             if constexpr (do_reduce) {
@@ -898,7 +894,13 @@ void sub_exp_block(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out, uint32_t n
     // Postcondition: in0_dfb and in1_dfb has num_tiles produced
 
     sub_init(in0_dfb, in1_dfb);
-#ifndef ARCH_QUASAR
+#ifdef ARCH_QUASAR
+    // exp_tile uses ExpFp32Accurate on a 32-bit Dest without approx; sdpa_scaled_exp_tile has only the LUT exp.
+    constexpr bool lut_exp = EXP_APPROX_MODE || !DST_ACCUM_MODE;
+    if constexpr (lut_exp) {
+        exp_tile_init<true>();
+    }
+#else
     exp_tile_init<EXP_APPROX_MODE>();
 #endif
     dfb_in0.wait_front(num_tiles);
@@ -919,9 +921,19 @@ void sub_exp_block(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out, uint32_t n
         for (uint32_t i = 0; i < n; i++) {
             sub_tiles(in0_dfb, in1_dfb, b + i, b + i, i);
         }
-        exp_tile_init<true>();
-        for (uint32_t i = 0; i < n; i++) {
-            sdpa_scaled_exp_tile(i, scale_fp32);
+        if constexpr (lut_exp) {
+            for (uint32_t i = 0; i < n; i++) {
+                sdpa_scaled_exp_tile(i, scale_fp32);
+            }
+        } else {
+            binop_with_scalar_tile_init();
+            for (uint32_t i = 0; i < n; i++) {
+                mul_unary_tile(i, scale_fp32);
+            }
+            exp_tile_init<false>();
+            for (uint32_t i = 0; i < n; i++) {
+                exp_tile<false, false /*scale_en*/>(i);
+            }
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -1305,7 +1317,7 @@ __attribute__((optimize("Os"))) void sub_block(In0DFB& dfb_in0, In1DFB& dfb_in1,
 }
 
 /**
- * out_dfb = in0_dfb @ in1_dfb (+ prev_dfb * bcast_cols(emd_dfb) when rescale, accumulated onto the matmul
+ * out_dfb = in0_dfb @ in1_dfb (+ prev_dfb * bcast_cols(emd_dfb) when rescale, Quasar only, accumulated onto the matmul
  * result in DST; the caller waits for and pops prev and emd)
  */
 template <
@@ -1395,6 +1407,7 @@ ALWI void matmul_blocks(
                 reconfig_data_format(in1_dfb, in0_dfb);
                 matmul_block_init(in0_dfb, in1_dfb, transpose, subblock_w, subblock_h, in0_block_w);
             }
+#ifdef ARCH_QUASAR
             if (rescale) {
                 const uint32_t prev_dfb = dfb_prev->get_id();
                 const uint32_t emd_dfb = dfb_emd->get_id();
@@ -1410,6 +1423,7 @@ ALWI void matmul_blocks(
                 reconfig_data_format(in1_dfb, in0_dfb);
                 matmul_block_init(in0_dfb, in1_dfb, transpose, subblock_w, subblock_h, in0_block_w);
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             uint32_t dst_idx = 0;
