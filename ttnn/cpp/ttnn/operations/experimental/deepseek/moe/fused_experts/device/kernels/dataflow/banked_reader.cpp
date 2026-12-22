@@ -16,9 +16,10 @@
 
 #include "../persistent.h"
 
-// Banked expert path (FE_BANKED), reader. The persistent op's one-row experts on 12 bank cores, one per DRAM bank
-// (each streams only its own bank: the one-reader-a-bank pattern is what reaches the DRAM's full rate), plus
-// helper cores that reduce the bank cores' gate/up K-partials (see banked_compute.cpp, banked_writer.cpp).
+// Banked expert path (FE_BANKED), reader. The persistent op's experts (1, 2, 4 or 8 token rows, in (rows x 32) tiles;
+// several rows run the union of their picks, whose size the route merge sends: fe_banked_hits) on 12 bank cores, one
+// per DRAM bank (each streams only its own bank: the one-reader-a-bank pattern is what reaches the DRAM's full rate),
+// plus helper cores that reduce the bank cores' gate/up K-partials (see banked_compute.cpp, banked_writer.cpp).
 //
 // The host stores every expert so that bank b holds, contiguously, the expert's share bank core b multiplies:
 //   gate/up: the [16 k-tiles x 8 cols] block of K rows [16b, 16b + 16) (cols g0 u0 g1 u1 g2 u2 g3 u3), as the
@@ -34,9 +35,10 @@
 //
 // Compile-time args: 0 sem_ids, 1 cb_input, 2 k_tiles, 3 cb_bcast, 4 hit gate/up address offset (in cb_bcast),
 // 5 hit down address offset, 6 cb_w (routed weights), 7 cb_ws (shared weights), 8 routed tile bytes, 9 shared tile
-// bytes, 10 num_routed (hits), 11 cb_hin, 12 sem_hin, 13 cb_hw, 14 weight offset (in cb_bcast), 15 batch,
-// 16 sem_weights, 17 num_banks; then TensorAccessorArgs: routed gate/up, routed down, shared gate/up, shared down.
-// Runtime args: role (0 idle, 1 bank, 2 helper), then bank: b; helper: 4e + i (expert slot e: 0 shared, 1 + h hit h).
+// bytes, 10 num_routed (the most hits), 11 cb_hin, 12 cb_hw, 13 weight offset (in cb_bcast), 14 batch (token rows),
+// 15 sem_weights, 16 num_banks; then TensorAccessorArgs: routed gate/up, routed down, shared gate/up, shared down.
+// Runtime args: role (0 idle, 1 bank, 2 helper), then bank: b; helper: 4 set + i (its expert slots: persistent.h
+// kFeHelperSets).
 
 namespace {
 constexpr uint32_t sem_ids_id = get_compile_time_arg_val(0);
@@ -51,13 +53,12 @@ constexpr uint32_t w_tile_bytes = get_compile_time_arg_val(8);
 constexpr uint32_t ws_tile_bytes = get_compile_time_arg_val(9);
 constexpr uint32_t num_routed = get_compile_time_arg_val(10);
 constexpr uint32_t cb_hin = get_compile_time_arg_val(11);
-constexpr uint32_t sem_hin = get_compile_time_arg_val(12);
-constexpr uint32_t cb_hw = get_compile_time_arg_val(13);
-constexpr uint32_t weight_base = get_compile_time_arg_val(14);
-constexpr uint32_t batch = get_compile_time_arg_val(15);
-constexpr uint32_t sem_weights = get_compile_time_arg_val(16);
-constexpr uint32_t num_banks = get_compile_time_arg_val(17);
-constexpr auto gu_args = TensorAccessorArgs<18>();
+constexpr uint32_t cb_hw = get_compile_time_arg_val(12);
+constexpr uint32_t weight_base = get_compile_time_arg_val(13);
+constexpr uint32_t batch = get_compile_time_arg_val(14);
+constexpr uint32_t sem_weights = get_compile_time_arg_val(15);
+constexpr uint32_t num_banks = get_compile_time_arg_val(16);
+constexpr auto gu_args = TensorAccessorArgs<17>();
 constexpr auto dn_args = TensorAccessorArgs<gu_args.next_compile_time_args_offset()>();
 constexpr auto sgu_args = TensorAccessorArgs<dn_args.next_compile_time_args_offset()>();
 constexpr auto sdn_args = TensorAccessorArgs<sgu_args.next_compile_time_args_offset()>();
@@ -87,8 +88,9 @@ constexpr uint32_t kSharedGuChunks = kGuTiles / kSharedChunk;  // 8
 constexpr uint32_t kRoutedGuChunks = kGuTiles / kRoutedChunk;  // 4 an expert
 constexpr uint32_t kSharedDnChunks = kDnTiles / kSharedChunk;  // 4
 constexpr uint32_t kRoutedDnChunks = kDnTiles / kRoutedChunk;  // 2 an expert
-constexpr uint32_t kChunks =
-    kSharedGuChunks + num_routed * kRoutedGuChunks + kSharedDnChunks + num_routed * kRoutedDnChunks;
+constexpr uint32_t stream_chunks(uint32_t hits) {
+    return kSharedGuChunks + hits * kRoutedGuChunks + kSharedDnChunks + hits * kRoutedDnChunks;
+}
 }  // namespace
 
 void kernel_main() {
@@ -103,6 +105,8 @@ void kernel_main() {
     uint32_t pf_gu = 0;
     uint32_t pf_dn = 0;
 #endif
+    // A helper's landed partials so far, per wave (cumulative: a wave runs only in the iterations with enough hits).
+    uint32_t wave_target[kFeMaxHelperWaves] = {};
 
     for (uint32_t iter = 0; fe_begin_iteration(iter, cb_input, k_tiles, /*has_writer=*/true); ++iter) {
         // The row is in this core's replica (cb_input aliased over it): publish it to the compute.
@@ -128,6 +132,8 @@ void kernel_main() {
             }
 #endif
             bool have_ids = false;
+            // The iteration's hits: for several rows, set once the shared gate/up is issued (below).
+            uint32_t hits = num_routed;
             // Issue chunk n into `dst`, tagged `trid`.
             auto issue = [&](uint32_t n, uint32_t dst, uint32_t trid) {
                 noc_async_read_set_trid(trid, noc.get_noc_id());
@@ -145,7 +151,7 @@ void kernel_main() {
                     return;
                 }
                 n -= kSharedGuChunks;
-                if (n < num_routed * kRoutedGuChunks) {
+                if (n < hits * kRoutedGuChunks) {
                     if (!have_ids) {
                         DeviceZoneScopedN("FE_B_WAIT_IDS");
 #if !defined(FE_B_NO_IDS_WAIT)
@@ -167,7 +173,7 @@ void kernel_main() {
                         {.offset_bytes = 0});
                     return;
                 }
-                n -= num_routed * kRoutedGuChunks;
+                n -= hits * kRoutedGuChunks;
                 if (n < kSharedDnChunks) {
                     // 16 tiles: 2 down shards of 8.
                     const auto w = TensorAccessor(sdn_args, shared_dn);
@@ -202,10 +208,10 @@ void kernel_main() {
                     return {cb_ws, kSharedChunk};
                 }
                 n -= kSharedGuChunks;
-                if (n < num_routed * kRoutedGuChunks) {
+                if (n < hits * kRoutedGuChunks) {
                     return {cb_w, kRoutedChunk};
                 }
-                n -= num_routed * kRoutedGuChunks;
+                n -= hits * kRoutedGuChunks;
                 if (n < kSharedDnChunks) {
                     return {cb_ws, kSharedChunk};
                 }
@@ -222,7 +228,8 @@ void kernel_main() {
             }
 #endif
             DeviceZoneScopedN("FE_B_STREAM");
-            for (uint32_t n = 0; n < kChunks + kDepth; ++n) {
+            uint32_t chunks = stream_chunks(hits);
+            for (uint32_t n = 0; n < chunks + kDepth; ++n) {
                 if (n >= kDepth && !(pf_hit && chunk_of(n - kDepth).cb == cb_ws)) {
                     const uint32_t m = n - kDepth;
                     const Chunk c = chunk_of(m);
@@ -230,7 +237,14 @@ void kernel_main() {
                     cb_push_back(c.cb, c.tiles);
                     (c.cb == cb_w ? pending_w : pending_ws) -= c.tiles;
                 }
-                if (n < kChunks) {
+                if constexpr (batch > 1u) {
+                    if (n == kSharedGuChunks) {
+                        DeviceZoneScopedN("FE_B_WAIT_HITS");
+                        hits = fe_wait_hits(iter);
+                        chunks = stream_chunks(hits);
+                    }
+                }
+                if (n < chunks) {
                     const Chunk c = chunk_of(n);
                     if (pf_hit && c.cb == cb_ws) {
                         continue;
@@ -277,7 +291,7 @@ void kernel_main() {
                 }
                 for (uint32_t j = 0; j < kSharedDnChunks; ++j) {
                     issue(
-                        kSharedGuChunks + num_routed * kRoutedGuChunks + j,
+                        kSharedGuChunks + hits * kRoutedGuChunks + j,
                         base + (kGuTiles + j * kSharedChunk) * ws_tile_bytes,
                         kPfTrid);
                 }
@@ -287,35 +301,52 @@ void kernel_main() {
 #endif
             noc_async_read_set_trid(0, noc.get_noc_id());
         } else if (role == 2u) {
-            // Helper for expert slot e: its 12 banks' [gate | up] partials land in cb_hin (2 fp32 tiles a bank, at
-            // the bank's slot), counted on sem_hin; its weight tile (every element the hit's routing weight, 1 for the
-            // shared expert) goes to cb_hw.
-            const uint32_t e = arg1 / 4u;
+            // Helper: for each of its expert slots e, a wave each, the 12 banks' [gate | up] partials land in the
+            // wave's part of cb_hin (2 fp32 tiles a bank, at the bank's slot), counted on the wave's word; the slot's
+            // weight tile (row r every element row r's routing weight for the hit, 1 for the shared expert) goes to
+            // cb_hw.
+            const uint32_t set = arg1 / 4u;
             CircularBuffer hw(cb_hw);
-            hw.reserve_back(1);
-            uint32_t w_bits = 0x3F80u;  // bf16 1.0
-            if (e > 0u) {
-#if !defined(FE_B_NO_IDS_WAIT)
-                Semaphore<>(sem_weights).wait_min(iter + 1u);
-#endif
-                invalidate_l1_cache();
-                CircularBuffer cbb(cb_bcast);
-                volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbb.get_write_ptr());
-                w_bits = ids[weight_base + (e - 1u) * batch] >> 16;
-            }
-            volatile tt_l1_ptr uint32_t* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hw.get_write_ptr());
-            // A 1x32 bf16 tile: two faces of one 16-wide row, 16 words.
-            for (uint32_t i = 0; i < 16u; ++i) {
-                tile[i] = (w_bits << 16) | w_bits;
-            }
-            hw.push_back(1);
             CircularBuffer hin(cb_hin);
-            hin.reserve_back(2u * num_banks);
-            {
-                DeviceZoneScopedN("FE_B_HELPER_WAIT");
-                Semaphore<>(sem_hin).wait_min(num_banks * (iter + 1u));
+            for (uint32_t wave = 0; fe_helper_has_slot<batch>(iter, num_routed, set, wave); ++wave) {
+                const uint32_t e = wave * kFeHelperSets + set;
+                hw.reserve_back(1);
+                volatile tt_l1_ptr uint32_t* ids = nullptr;
+                if (e > 0u) {
+#if !defined(FE_B_NO_IDS_WAIT)
+                    Semaphore<>(sem_weights).wait_min(iter + 1u);
+#endif
+                    invalidate_l1_cache();
+                    CircularBuffer cbb(cb_bcast);
+                    ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbb.get_write_ptr());
+                }
+                volatile tt_l1_ptr uint32_t* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hw.get_write_ptr());
+                // A (rows x 32) bf16 tile: two (rows x 16) faces, 8 words a face row.
+                for (uint32_t r = 0; r < batch; ++r) {
+                    const uint32_t w_bits = e == 0u ? 0x3F80u : ids[weight_base + (e - 1u) * batch + r] >> 16;
+                    const uint32_t word = (w_bits << 16) | w_bits;
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        tile[8u * r + i] = word;
+                        tile[8u * (batch + r) + i] = word;
+                    }
+                }
+                hw.push_back(1);
+                hin.reserve_back(2u * num_banks);
+                {
+                    DeviceZoneScopedN("FE_B_HELPER_WAIT");
+                    wave_target[wave] += num_banks;
+                    noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_HDR_ADDR) + kFeHelperWaveWord + wave,
+                        wave_target[wave]);
+                }
+                hin.push_back(2u * num_banks);
             }
-            hin.push_back(2u * num_banks);
+        }
+    }
+    if (role == 2u) {
+        // Every partial counted has been waited for: none is still on its way.
+        for (uint32_t wave = 0; wave < kFeMaxHelperWaves; ++wave) {
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_HDR_ADDR)[kFeHelperWaveWord + wave] = 0u;
         }
     }
 #if defined(FE_B_PREFETCH)

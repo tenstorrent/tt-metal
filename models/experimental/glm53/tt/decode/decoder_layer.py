@@ -26,7 +26,13 @@ from models.experimental.glm53.tt.common import (
     row_tile_mem,
     to_row,
 )
-from models.experimental.glm53.tt.decode.attention import DecodeStep, GLM53MLADecode, IndexerState, VerifyStep
+from models.experimental.glm53.tt.decode.attention import (
+    VERIFY_TOKENS,
+    DecodeStep,
+    GLM53MLADecode,
+    IndexerState,
+    VerifyStep,
+)
 from models.experimental.glm53.tt.decode.mlp import GLM53MLP
 from models.experimental.glm53.tt.decode.moe import GLM53MoE
 
@@ -71,7 +77,8 @@ class GLM53DecoderLayer:
         if self.is_moe and moe_service is not None and moe_service.serves(layer_idx):
             from models.experimental.glm53.tt.decode.persistent_moe import ServedMoE
 
-            assert not verify, "the MoE server serves one-row decode steps"
+            tokens = VERIFY_TOKENS if verify is True else int(verify) or 1
+            assert moe_service.rows == tokens, f"{tokens}-token steps on a server of {moe_service.rows}-row blocks"
             self.mlp = ServedMoE(moe_service, moe_service.requester_of(ctx.device), layer_idx)
         elif self.is_moe:
             self.mlp = GLM53MoE(ctx, cfg, src, load)
@@ -115,11 +122,18 @@ class GLM53DecoderLayer:
         * input norm (``x += pending``) -> TILE DRAM, qkv_decode's x;
         * attention verify -> all-reduced in ``x``'s layout (o_proj's weight cores), the post norm's fused residual;
         * post norm -> the dense MLP's gate / up activation cores, or TILE DRAM for the MoE;
-        * MLP / MoE -> this chip's partial in ``x``'s layout -> all-reduce, left pending."""
+        * MLP / MoE -> this chip's partial in ``x``'s layout -> all-reduce, left pending. On the MoE server: the post
+          norm writes ``x``'s layout, the block request as it is, and the response is the whole output in it."""
         ctx, t = self.ctx, step.tokens
         a = row_norm(x, self.input_norm, self.eps, residual=pending, layout=TL)
         r1 = self.attn.forward_verify(a, step)
         ttnn.deallocate(a)
+        if getattr(self.mlp, "served", False):
+            m = row_norm(x, self.post_norm, self.eps, residual=r1, memory_config=x.memory_config(), layout=TL)
+            ttnn.deallocate(r1)
+            out = self.mlp.decode_rows(m)
+            ttnn.deallocate(m)
+            return x, out
         if self.is_moe:
             m = row_norm(x, self.post_norm, self.eps, residual=r1, layout=TL)
             part = self.mlp.decode_rows(m, x.memory_config())

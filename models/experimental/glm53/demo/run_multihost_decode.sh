@@ -23,6 +23,14 @@
 # on rank 0, stages 1-4 on rank 1 -- the prompt, the tokens read back and the token loop stay on this host, and the
 # hidden stream crosses the hosts at 0 -> 1 and 4 -> 5. GLM53_STAGE_RANKS overrides the placement.
 #
+# --pmoe: the MoE layers on a persistent TP16 MoE server on each Galaxy (mesh columns 1-2; tt/decode/persistent_moe.py),
+# the attention on the two TP8 columns beside it. So 4 stages (starts 0, 22, 42, 62; ranks 0,1,1,0), the MTP head on the
+# last one, and again the prompt, the tokens and the token loop on this host. A server holds 37 layers' experts: rank 0's
+# serves layers 3-21, 62-77 and the MTP's 78, rank 1's 22-58, and 59-61 stay in their stage. Each host needs its server's
+# layers in the server cache (tools/fill_pmoe_cache.py). With --serve too; GLM53_MTP=0 leaves the MTP head out:
+#
+#   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --pmoe
+#
 # --split: no second host; this Galaxy split into two 8x2 meshes, one per rank (wh_galaxy_split_two_8x2 descriptor,
 # rank bindings discovered by tt-run's new mode), so the same
 # cross-rank sockets run on one host -- a check of the multi-host path that needs one machine:
@@ -53,10 +61,11 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
   [ -f "$SCRIPT" ] || { echo "run from the repo root" >&2; exit 2; }
   export TT_METAL_HOME=$PWD
   export GLM53_TP=${GLM53_TP:-8}
-  split=0
+  split=0 pmoe=0
   for arg in "$@"; do
     case "$arg" in
       --split) split=1 ;;
+      --pmoe) pmoe=1 ;;
       --link-check) export GLM53_MULTIHOST_RUN=link ;;
       --serve) export GLM53_MULTIHOST_RUN=serve ;;
       *) echo "unknown argument $arg" >&2; exit 2 ;;
@@ -71,6 +80,7 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
       if [[ $a =~ ^[A-Za-z0-9_.,:/=+-]*$ ]]; then printf '%s ' "$a"; else printf '%q ' "$a"; fi
     done
   }
+  [ $split = 0 ] || [ $pmoe = 0 ] || { echo "--pmoe needs whole Galaxies (not --split)" >&2; exit 2; }
   if [ $split = 1 ]; then
     export GLM53_MESH_SHAPE=8x2 GLM53_DECODE_LAYERS=${GLM53_DECODE_LAYERS:-64}
     export GLM53_LAYERS_PER_STAGE=${GLM53_LAYERS_PER_STAGE:-16}
@@ -80,6 +90,11 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
   fi
   export GLM53_MESH_SHAPE=8x4 GLM53_DECODE_LAYERS=${GLM53_DECODE_LAYERS:-78}
   export GLM53_LAYERS_PER_STAGE=${GLM53_LAYERS_PER_STAGE:-16}
+  if [ $pmoe = 1 ]; then
+    export GLM53_PMOE_LAYERS=${GLM53_PMOE_LAYERS:-3-58,62-78} GLM53_PMOE_RANKS=${GLM53_PMOE_RANKS:-0,1}
+    export GLM53_STAGE_STARTS=${GLM53_STAGE_STARTS:-0,22,42,62} GLM53_STAGE_RANKS=${GLM53_STAGE_RANKS:-0,1,1,0}
+    export GLM53_MTP_STAGE=${GLM53_MTP_STAGE:-0}
+  fi
   # 8 stages: the model over 7 (balanced), the MTP head alone on the 8th; stage 0 and stages 5-7 on this host
   export GLM53_MTP=${GLM53_MTP:-1}
   [ "$GLM53_MTP" = 0 ] || export GLM53_MTP_STAGE=${GLM53_MTP_STAGE:-1}
@@ -111,6 +126,9 @@ REMOTE
   fi
   if [ "${GLM53_MTP_STAGE:-0}" = 1 ]; then
     layout="${GLM53_DECODE_LAYERS} layers over ${GLM53_MODEL_STAGES} stages + an MTP stage (GLM53_MTP=$GLM53_MTP)"
+  elif [ -n "${GLM53_PMOE_LAYERS:-}" ]; then
+    layout="${GLM53_DECODE_LAYERS} layers, stages from ${GLM53_STAGE_STARTS:-every $GLM53_LAYERS_PER_STAGE}, MoE servers"
+    layout+=" on ranks ${GLM53_PMOE_RANKS:-0} (layers $GLM53_PMOE_LAYERS), GLM53_MTP=$GLM53_MTP"
   else
     layout="${GLM53_DECODE_LAYERS} layers, ${GLM53_LAYERS_PER_STAGE} a stage"
   fi

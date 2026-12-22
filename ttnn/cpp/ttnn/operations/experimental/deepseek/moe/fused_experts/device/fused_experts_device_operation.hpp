@@ -53,8 +53,15 @@ inline constexpr uint32_t kParallelExperts = 6;
 inline constexpr uint32_t kDownCoresPerExpert = 2 * kGridY;
 // The persistent op's several-row requests: the union of the rows' selections, up to rows * top_k experts, goes
 // over the 6 groups round robin -- hit h to group h % 6, as its (h / 6)-th expert -- so a group runs up to this
-// many experts in a row, every one's gate_up before one gather, then every one's down chained in DEST.
-inline constexpr uint32_t kMaxGroupExperts = 8;
+// many experts in a row, every one's gate_up before one gather, then every one's down chained in DEST. 16: 8 rows of
+// top-8 over Wormhole's 4 groups.
+inline constexpr uint32_t kMaxGroupExperts = 16;
+
+// Bytes of one chip's router candidate slot (persistent op): each row's top_k (key, id, score) words in turn and one
+// more word, the slot's completion flag (FE_CAND_FLAG), 64-byte aligned.
+inline uint32_t fused_experts_cand_slot_bytes(uint32_t rows, uint32_t top_k) {
+    return ((rows * top_k * 3u + 1u) * 4u + 63u) & ~63u;
+}
 
 // The parallel path's group count on a grid `grid_x` wide: kParallelExperts 2-column groups when they fit (Blackhole's
 // 12 of 13 columns), else as many as do (Wormhole's 8 columns: 4).

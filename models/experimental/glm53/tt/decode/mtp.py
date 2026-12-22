@@ -39,9 +39,12 @@ from models.experimental.glm53.tt.decode.decoder_layer import GLM53DecoderLayer
 
 class GLM53MTP:
     """The MTP layer on a stage that also holds the LM head (``lm_head`` ``[D, V / tp]`` per chip, ``vocab_offset``
-    each chip's first vocab id as :func:`~.model.argmax_constants` makes them)."""
+    each chip's first vocab id as :func:`~.model.argmax_constants` makes them). ``moe_service`` (a
+    :class:`~.persistent_moe.MoEService`): the layer's MoE runs on it if it serves the layer."""
 
-    def __init__(self, ctx: TPContext, cfg, src, model_src, cache_dir, *, max_seq: int, verify: bool = False):
+    def __init__(
+        self, ctx: TPContext, cfg, src, model_src, cache_dir, *, max_seq: int, verify: bool = False, moe_service=None
+    ):
         self.ctx, self.cfg = ctx, cfg
         self.hidden, self.eps = cfg.hidden_size, cfg.rms_norm_eps
         idx = cfg.mtp_layer_idx
@@ -63,7 +66,9 @@ class GLM53MTP:
             return torch.cat([e, torch.zeros(tp, 1, e.shape[-1], dtype=e.dtype)], 1).reshape(-1, e.shape[-1])
 
         self.embed = WeightLoader(ctx, cache_dir, "model")("embed_vshard", sharded_embed, layout=RM, shard_dim=0)
-        self.layer = GLM53DecoderLayer(ctx, cfg, idx, src, load, max_seq=max_seq, verify=verify)
+        self.layer = GLM53DecoderLayer(
+            ctx, cfg, idx, src, load, max_seq=max_seq, verify=verify, moe_service=moe_service
+        )
 
     def embed_row(self, tok: ttnn.Tensor, vocab_offset: ttnn.Tensor) -> ttnn.Tensor:
         """``tok`` [1, 1, 1, 1] int32 RM (replicated) -> its embedding as a residual row."""

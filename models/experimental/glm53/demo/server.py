@@ -971,17 +971,20 @@ def open_stages():
     return mesh, stages
 
 
-def serve(stages, link: RankLink, args) -> None:
-    """Builds the model on ``stages`` and serves it (rank 0) or follows rank 0 (the others) until shut down. Every
+def serve(mesh, stages, link: RankLink, args) -> None:
+    """Builds the model on ``stages`` of ``mesh`` (with ``GLM53_PMOE_LAYERS``, the persistent MoE server beside them) and serves it (rank 0) or follows rank 0 (the others) until shut down. Every
     object holding a socket of the decoder is local here, so they are all gone once this returns -- before the mesh
     closes (a socket outliving its mesh crashes in its destructor)."""
     import ttnn
 
-    from models.experimental.glm53.tests.decode.test_full_model_decode_demo import MAX_SEQ, build_decoder
+    from models.experimental.glm53.tests.decode import test_full_model_decode_demo as demo
     from models.experimental.glm53.tests.helpers import SNAPSHOT
     from models.experimental.glm53.tt.tokenizer_chat import load_tokenizer
 
-    built = build_decoder(stages, MAX_SEQ)
+    moe_service = None
+    if demo.PMOE_LAYERS and link.rank in demo.PMOE_RANKS:
+        moe_service, stages = demo.make_moe_service(mesh, stages)
+    built = demo.build_decoder(stages, demo.MAX_SEQ, moe_service)
     dec = built.dec
     multi = link.world > 1
     try:
@@ -1015,6 +1018,8 @@ def serve(stages, link: RankLink, args) -> None:
             link.send({"op": "exit"})
     finally:
         dec.release()
+        if moe_service is not None:
+            moe_service.stop()
         if multi:
             ttnn.distributed_context_barrier()  # no rank closes its mesh while a peer's last socket send is in flight
 
@@ -1033,7 +1038,7 @@ def main(argv=None) -> int:
         raise SystemExit("the GLM-5.3 checkpoint is not available")
     mesh, stages = open_stages()
     try:
-        serve(stages, RankLink(), args)
+        serve(mesh, stages, RankLink(), args)
     finally:
         gc.collect()  # the decoder's sockets and traces go while the mesh is still open
         del stages
