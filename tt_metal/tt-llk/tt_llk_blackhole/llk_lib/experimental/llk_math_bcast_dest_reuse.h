@@ -126,7 +126,7 @@ inline void bcast_dest_reuse_move_dest_to_srcb()
  * @brief `DST[dst_index + t] = SrcA[t] (+, -, *) bcast(DST[src_index])` for `num_tiles` tiles.
  * @tparam clear_dest ZEROACC the acquired DEST section after MOVD2B (`ELWMUL` accumulates into DEST).
  * @note Do not run `copy_init` / `datacopy` between @ref _llk_math_bcast_dest_reuse_init_ and this call
- *       (leaves the Src zero-substitution flag at keep; asserted under LLK asserts).
+ *       (sets the Src zero-substitution flag, and ELW* need it clear; asserted under LLK asserts).
  */
 template <
     EltwiseBinaryType eltwise_binary_type,
@@ -159,12 +159,12 @@ inline void _llk_math_bcast_dest_reuse_(
 
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
 
-    // The init re-established the operand-driven flag; an op issued between it and this call must not have
-    // left keep behind, or the MOP keeps the denormal Src operands it should flush (fires only under LLK asserts).
+    // The init cleared the flag; an op issued between it and this call must not have set it again (fires only
+    // under LLK asserts).
     LLK_ASSERT(
-        math::src_zero_flag_hw == (requires_disabled_src_zero_flag(math::src_zero_flag_srca_fmt, math::src_zero_flag_srcb_fmt) ? 1u : 0u),
-        "bcast_dest_reuse: Src zero-substitution flag does not hold the operand-driven value; an op between the init "
-        "and this call left it at keep");
+        math::src_zero_flag_hw == 0,
+        "bcast_dest_reuse: Src zero-substitution flag is set; an op between the init and this call left it set, and "
+        "ELW* need it clear");
 
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(src_index);
     bcast_dest_reuse_move_dest_to_srcb<bcast_type>();
@@ -277,7 +277,7 @@ inline void bcast_dest_reuse_configure_addrmod(const std::uint32_t num_faces)
 }
 
 /**
- * @brief Initialize addr-mods, MOP, and default Src zero-substitution state for @ref _llk_math_bcast_dest_reuse_.
+ * @brief Initialize addr-mods, MOP, and the cleared Src zero-substitution flag for @ref _llk_math_bcast_dest_reuse_.
  * @note Pairs with @ref _llk_unpack_A_bcast_dest_reuse_init_ on the unpack thread.
  */
 template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type, std::uint32_t num_tiles, MathFidelity math_fidelity>
@@ -306,10 +306,6 @@ inline void _llk_math_bcast_dest_reuse_init_(const ckernel::TensorShape tensor_s
 
     TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
 
+    math::_configure_elw_zero_flag_state_(); // ELW* need the Src zero flag clear
     math::reset_counters(p_setrwc::SET_ABD_F);
-
-    // ELWADD/ELWMUL/ELWSUB read the Src zero-substitution flag and the addr-mod/MOP setup above does not touch
-    // it, so re-establish the operand-driven DEFAULT here -- otherwise a preceding copy_init/datacopy op that
-    // left PRESERVE leaks into the MOP (denormal Src results differ). Mirrors _llk_math_eltwise_binary_init_.
-    math::_configure_default_zero_flag_state_();
 }

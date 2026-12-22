@@ -18,6 +18,7 @@ namespace ckernel
 inline void _llk_math_eltwise_mul_scalar_block_init_()
 {
     TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
+    math::_configure_elw_zero_flag_state_(); // ELW* need the Src zero flag clear
     math::reset_counters(p_setrwc::SET_ABD_F);
 }
 

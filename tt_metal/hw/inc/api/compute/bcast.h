@@ -75,8 +75,10 @@ ALWI void unary_bcast_init(uint32_t icb) {
               false /*acc_to_dest*/,
               exact_col_bcast>(icb)));
         if constexpr (bcast_type != BroadcastType::COL || exact_col_bcast || !keep_zero_sign) {
-            // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0.
-            MATH((ckernel::math::_configure_copy_zero_flag_state_(dst_format, keep_zero_sign)));
+            // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0. A copy that runs as
+            // ELWADD (FP32 dest) keeps the flag clear.
+            MATH((_configure_datacopy_b2d_zero_flag_state_<bcast_type, is_fp32_dest_acc_en, exact_col_bcast>(
+                dst_format, keep_zero_sign)));
         }
     }
 #endif
