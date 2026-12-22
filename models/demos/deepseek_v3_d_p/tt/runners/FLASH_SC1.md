@@ -117,9 +117,10 @@ this path. Keep migration and the generic MLA output checker disabled.
 The three compressed history owners overlap single-level top-k (1024
 candidates) with BF16 gathering using the shared GLM `auto` profile.
 `TT_SPARSE_MLA_OVERLAP_PROFILE=off` serializes those operations. At a
-chunk start of 256,000 cached tokens or later the owner instead ranks
-2048 candidates in two levels and dispatches only selected rows. Both
-routes supply the same 512 history winners to all six readers. A packed
+chunk start of 128,000 cached tokens or later the owner instead ranks
+2048 candidates in two levels and dispatches only selected rows. Only
+compact dispatch enables L1 staging of frequently used history blocks.
+Both routes supply the same 512 history winners to all six readers. A packed
 forward selects the dispatch trace when either real chunk reaches the
 threshold. Empty tail entries never select a route.
 

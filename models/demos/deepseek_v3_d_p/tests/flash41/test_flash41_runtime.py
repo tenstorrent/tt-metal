@@ -341,7 +341,7 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error, width):
         runtime, served, _, checkpoint, _, rank, first = serve.call_args.args
         assert served is cache and rank == 0 and first
         assert runtime.checkpoint is checkpoint
-        assert runtime.dispatch_from == R.FlashConfig.sparse_kv_full_layers_from
+        assert runtime.dispatch_from == R.FlashConfig.sparse_kv_full_layers_from == 25 * 5120
         params = runtime.config
         assert (params.num_layers, params.num_users, params.max_seq_len) == (40, 2, 61440)
         assert params.use_trace and params.is_last_rank
@@ -772,7 +772,7 @@ def test_history_links_and_maxima(monkeypatch, links):
     monkeypatch.setattr(R.ttnn.experimental, "is_sparse_kv_dispatch_supported", supported)
     monkeypatch.setattr(R.ttnn.experimental, "high_bw_all_gather", gather)
     monkeypatch.setattr(R.ttnn.experimental, "ring_indexer_score_dsa", score)
-    scratch = H.HistoryScratch(SimpleNamespace(mesh=mesh, max_seq_len=1049600), dispatch_from=256000, num_links=links)
+    scratch = H.HistoryScratch(SimpleNamespace(mesh=mesh, max_seq_len=1049600), dispatch_from=128000, num_links=links)
     supported.assert_called_once_with(mesh, 32, 16416 * 32, links)
     ccl.get_sparse_kv_dispatch_planner.assert_called_once_with(links)
     scratch.gather()
@@ -854,10 +854,10 @@ def test_packed_capture_rollback(monkeypatch, expect_error, low_memory):
 @pytest.mark.parametrize(
     "cutoff,capacity,supported,override,modes,overlap",
     [
-        (256000, 261120, True, None, (False, True), "auto"),
-        (256000, 256000, True, None, (False,), "auto"),
-        (256000, 1049600, False, "off", (False,), None),
-        (256000, 1049600, True, "0", (False, True), None),
+        (128000, 133120, True, None, (False, True), "auto"),
+        (128000, 128000, True, None, (False,), "auto"),
+        (128000, 1049600, False, "off", (False,), None),
+        (128000, 1049600, True, "0", (False, True), None),
         (None, 1049600, True, "galaxy_rows1", (False,), "galaxy_rows1"),
         (0, 1049600, True, None, (True,), None),
     ],
@@ -897,7 +897,7 @@ def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, mod
         scratch.enable_overlap.assert_called_once_with(overlap)
     else:
         scratch.enable_overlap.assert_not_called()
-    for starts in ([255968], [256000, 0], [0, 256000], [0]):
+    for starts in ([122880], [127968], [128000], [133120], [128000, 0], [0, 128000], [0]):
         dispatch = True in modes and max(starts) >= cutoff
         assert runtime._use_dispatch(starts) == dispatch
         runtime._set_delivery(dispatch)
