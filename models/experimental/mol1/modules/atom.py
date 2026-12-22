@@ -1023,7 +1023,7 @@ class TTAtomAttentionEncoder(Module):
             )
 
             # cl_term: linear_no_bias_cl(relu(c_l_q)) reshaped to [*c_lead, n_trunks, n_queries, 1, c_atompair]
-            c_lead = tuple(int(d) for d in c_l.shape[:-2])
+            c_lead = tuple(int(d) for d in c_l.shape)[:-2]
             n_trunks = int(c_l_q.shape[-3])
 
             cl_relu = ttnn.relu(c_l_q)
@@ -1047,7 +1047,7 @@ class TTAtomAttentionEncoder(Module):
             # Ensure p_lm leading batch dims match c_lead if c_lead has broadcast dim > 1 while p_lm has 1
             p_work = p_lm
             owns_p_work = owns_p_lm
-            p_lead = tuple(int(d) for d in p_work.shape[:-4])
+            p_lead = tuple(int(d) for d in p_work.shape)[:-4]
             if p_lead != c_lead and len(p_lead) == len(c_lead):
                 rep = [
                     c_lead[i] if (p_lead[i] == 1 and c_lead[i] > 1) else 1
@@ -1083,7 +1083,7 @@ class TTAtomAttentionEncoder(Module):
 
             # 5. Project to c_token with ReLU and mean-aggregate atom -> token
             q_tok = self.linear_no_bias_q(q_l_out, fused_activation=ttnn.UnaryOpType.RELU)
-            q_lead = tuple(int(d) for d in q_tok.shape[:-2])
+            q_lead = tuple(int(d) for d in q_tok.shape)[:-2]
 
             owns_scatter = False
             s_idx = scatter_idx_ttnn
