@@ -9,13 +9,14 @@ Schedules are described in sfpu_ema_quasar_test.cpp. perf_sfpu_ema_quasar.py reu
 import pytest
 import torch
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import (
-    TILE_DIM,
-    TilizeGolden,
-    UntilizeGolden,
-    ema_down_columns,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    Ema,
+    SfpuModel,
+    SfpuSpec,
+    get_golden,
 )
+from helpers.golden_generators import TILE_DIM
 from helpers.llk_params import (
     DataCopyType,
     DestAccumulation,
@@ -30,6 +31,7 @@ from helpers.param_config import parametrize
 from helpers.perf.core import create_test_or_perf_config
 from helpers.sfpu_dispatch_constants import EMA_ALPHA_BITS, EMA_BETA_BITS
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_SYNC,
@@ -43,12 +45,30 @@ from helpers.test_variant_parameters import (
     UNPACKER_ENGINE_SEL,
 )
 from helpers.tile_constants import MAX_NUM_FACES
+from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
 
 # No Float32: the SrcA datacopy narrows it to TF32 (the unary sweep covers it via unpack-to-Dest).
 EMA_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
 ]
+
+
+def ema_golden(device_src_A, formats, dest_acc, transpose, input_dimensions):
+    """The packed result as the heavyweight golden models the kernel, untilized. The chain
+    runs row by row, so the Simplified model, which agrees with Granular bit for bit, saves
+    most of the golden's time."""
+    op = Ema(
+        alpha_bits=EMA_ALPHA_BITS, beta_bits=EMA_BETA_BITS, transpose_dest=transpose
+    )
+    golden = get_golden(SfpuSpec(op, unpack_to_dest=False), QUASAR).run(
+        device_src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_acc,
+        sfpu_model=SfpuModel.Simplified,
+    )
+    return untilize_block(golden, formats.output_format, input_dimensions)
 
 
 def ema_transpose_modes(dest_sync, dest_acc):
@@ -103,15 +123,7 @@ def test_sfpu_ema_quasar(
     src_A = src_A.to(torch_format)
     src_B = torch.zeros(time_tiles * TILE_DIM * TILE_DIM, dtype=torch_format)
 
-    ema_input = src_A
-    if transpose == Transpose.Yes:
-        ema_input = src_A.reshape(time_tiles, TILE_DIM, TILE_DIM).transpose(1, 2)
-        ema_input = ema_input.reshape(input_dimensions)
-    golden = ema_down_columns(ema_input).to(format_dict[formats.output_format])
-
-    device_src_A = get_golden_generator(TilizeGolden)(
-        src_A.flatten(), input_dimensions, formats.input_format
-    )
+    device_src_A = tilize_block(src_A, input_dimensions, formats.input_format).flatten()
 
     test_config_kwargs = {
         "test_name": "sources/quasar/sfpu_ema_quasar_test.cpp",
@@ -154,11 +166,11 @@ def test_sfpu_ema_quasar(
         configuration.run(perf_report)
         return
 
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
     res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format)
-    res_tensor = get_golden_generator(UntilizeGolden)(
-        res_tensor, formats.output_format, input_dimensions
-    )
+    res_tensor = untilize_block(res_tensor, formats.output_format, input_dimensions)
+    golden = ema_golden(device_src_A, formats, dest_acc, transpose, input_dimensions)
 
     assert passed_test(
         golden.flatten(), res_tensor.flatten(), formats.output_format
