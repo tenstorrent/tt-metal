@@ -1680,7 +1680,7 @@ using namespace internal;
 bool hb0_ok(const Cfg& c, const Io& io, uint32_t Kt) {
     return hb0_enabled() && c.in0_amm && io.din && !c.tra && c.nob == 1 && c.nobw == 1 && c.bq == 0 && c.tern == 0 &&
            c.th == 32 && c.tw == 32 && c.l1b == 0 && !c.trb && !c.mmb && c.ibw >= 2 && c.ibw % 2 == 0 &&
-           Kt >= 2 * c.ibw && (c.il || c.natw) && io.posted && !fabric_bit();
+           Kt >= 2 * c.ibw && (c.il || c.natw) && io.posted && (io.dout || c.rm) && !fabric_bit();
 }
 
 namespace {

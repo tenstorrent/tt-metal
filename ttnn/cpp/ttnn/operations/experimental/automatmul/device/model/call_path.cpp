@@ -8,8 +8,6 @@
 #include "call_path.hpp"
 
 #include <cctype>
-#include <cstdio>
-#include <cstdlib>
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -92,10 +90,6 @@ void hb0_pass(CallPlan& c, const WeightLayout& w, const CostEpi& epi, bool in_l1
     for (auto& ch : c.plan.chunks) {
         if (!cost2d::hb0_ok(ch.cfg, io, w.Kt)) {
             continue;
-        }
-        if (std::getenv("NAT29_CHK")) {  // NAT29DBG
-            auto [t0, tm0] = cost2d::estimate(ch.Mt, w.Kt, ch.Nt, dt, fid, ch.cfg, io, w.tb, 0.0, act);
-            std::fprintf(stderr, "HB0CHK %.6f %.6f %s\n", t0, ch.t_us, t0 == ch.t_us ? "same" : "DIFF");
         }
         const cost2d::Hb0Scope scope;
         auto [t, tm] = cost2d::estimate(ch.Mt, w.Kt, ch.Nt, dt, fid, ch.cfg, io, w.tb, 0.0, act);

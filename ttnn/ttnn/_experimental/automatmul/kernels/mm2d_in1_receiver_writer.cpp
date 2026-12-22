@@ -188,6 +188,19 @@ void kernel_main() {
 
                     // wait on in1 semaphore value to become VALID (set by mcast sender after it multicasts data)
                     receiver_sem.wait(VALID);
+#ifdef AMM_HB0
+                    // NAT29 (DESIGN.md 2.115): block 0 in two half-depth parts (K rows [0, h), then [h, 2h)), each its
+                    // own handshake round with the sender; the compute starts on the first
+                    if (block == 0 && bh == 0 && bw == 0 && b == 0) {
+                        static_assert(num_blocks_inner_dim >= 2 && in1_block_num_tiles % 2 == 0, "AMM_HB0: two parts");
+                        dfb_in1.push_back(in1_block_num_tiles / 2);
+                        receiver_sem.set(INVALID);
+                        sender_sem.up(noc, in1_mcast_sender_noc_x, in1_mcast_sender_noc_y, 1);
+                        receiver_sem.wait(VALID);
+                        dfb_in1.push_back(in1_block_num_tiles / 2);
+                        continue;
+                    }
+#endif
 
                     dfb_in1.push_back(in1_block_num_tiles);
                 }

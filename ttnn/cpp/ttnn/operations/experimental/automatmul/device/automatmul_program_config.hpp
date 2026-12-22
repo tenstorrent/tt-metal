@@ -131,14 +131,17 @@ struct Automatmul2DChunk {
     // tile through its TensorAccessor (the il read), so each writer's columns are consecutive output columns (no
     // AMM_OUT_PERM_WB scatter over an L1-sharded output's shard cores). Only with out_perm; planned behind 2D_NATW.
     bool natw = false;
+    // NAT29 HB0 (DESIGN.md 2.115): K block 0 delivered in two half-depth parts and computed in two passes (the call
+    // path's HB0 pass sets it where cost2d::hb0_ok holds and it prices lower)
+    bool hb0 = false;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "Nt", "mt0", "nt0", "ibw", "sub_h", "sub_w", "rem", "pcm", "pcn", "l1acc", "read_ahead", "cb_budget",
-        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "bl1", "sparse", "natw");
+        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "bl1", "sparse", "natw", "hb0");
     auto attribute_values() const {
         return std::forward_as_tuple(
             Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0_amm, tr, nob, nobw,
-            bq, bg, bl1, sparse, natw);
+            bq, bg, bl1, sparse, natw, hb0);
     }
 };
 

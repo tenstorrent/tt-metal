@@ -894,6 +894,18 @@ Mm2dProgram build_mm2d_program(
              "automatmul 2D: natural-order reads need an in-place interleaved weight and no read-ahead");
     const bool natw = c.natw;
     const bool il = w.il || natw;
+    // NAT29 HB0 (DESIGN.md 2.115): K block 0 in two half-depth parts (AMM_HB0 = ibw / 2 on the in0 sender, both in1
+    // kernels, automatmul's in0 receiver and the compute): the scope cost2d::hb0_ok prices
+    const bool hb0 = c.hb0;
+    TT_FATAL(!hb0 || (c.in0_amm && !io.in_l1 && !io.in_sharded && il && !w.trb && nobt == 1 && num_blocks >= 2 &&
+                      ibw % 2 == 0 && !tra && !tern && !kspl && tw == 32 && !c.read_ahead && extra.posted &&
+                      !extra.collective),
+             "automatmul 2D: block 0 in two parts (hb0) needs the in0 sender on a DRAM activation, the tile-by-tile "
+             "[K, N] weight read, one output block, at least two even K blocks and no transpose / addcmul / K split");
+    const std::string hb0_h = std::to_string(ibw / 2);
+    if (hb0) {
+        in1_s_def.emplace_back("AMM_HB0", hb0_h);
+    }
     if (!il) {
         in1_s_def.emplace_back("IN1_STRIPS", "1");
     } else if (w.trb) {
@@ -1069,6 +1081,9 @@ Mm2dProgram build_mm2d_program(
         in1_r_src = kdir + "/mm2d_in1_rw_ob.cpp";
         in1_s_def.insert(in1_s_def.end(), nob_def.begin(), nob_def.end());
     }
+    TT_FATAL(!hb0 || in1_r_src == kdir + "/mm2d_in1_receiver_writer.cpp",
+             "automatmul 2D: block 0 in two parts (hb0) needs automatmul's in1 receiver-writer (a posted DRAM or "
+             "row-major output)");
     const hw::Defines nob_def1(nob_def.begin(), nob_def.begin() + std::min<size_t>(1, nob_def.size()));
     const hw::Defines nob_def2(nob_def.begin(), nob_def.begin() + std::min<size_t>(2, nob_def.size()));
 
@@ -1250,6 +1265,9 @@ Mm2dProgram build_mm2d_program(
         k.runtime_args = to_rt(rt_in0_s);
         k.defines = in0_s_def;
         k.defines.emplace_back("IN0_NSLOT", std::to_string(nslot0));
+        if (hb0) {
+            k.defines.emplace_back("AMM_HB0", hb0_h);
+        }
         if (c.in0_amm) {  // in0_amm_defines(): AMM_IN0_PFCAP / PFMIN defaults
             k.defines.emplace_back("IN0_PFCAP", "32");
             k.defines.emplace_back("IN0_PFMIN", "48");
@@ -1310,6 +1328,9 @@ Mm2dProgram build_mm2d_program(
         if (bias) {
             k.defines.emplace_back("FUSE_BIAS", "1");
         }
+        if (hb0) {
+            k.defines.emplace_back("AMM_HB0", hb0_h);
+        }
         k.named_compile_time_args = in1_names;
         k.config = dm(R0, n_in1r);
         pd.kernels.push_back(std::move(k));
@@ -1318,11 +1339,14 @@ Mm2dProgram build_mm2d_program(
     if (in0_recv.num_cores()) {
         KernelDescriptor k;
         // GCL5 (C9): automatmul's receiver with the operand reads (tt-metal's otherwise)
-        k.kernel_source = kdir + (tern ? "/amm_in0_rcv.cpp" : "/tt_mm2d_in0_receiver.cpp");
+        k.kernel_source = kdir + ((tern || hb0) ? "/amm_in0_rcv.cpp" : "/tt_mm2d_in0_receiver.cpp");  // (NAT29 hb0)
         k.core_ranges = in0_recv;
         k.compile_time_args = in0_r_ct;
         k.runtime_args = to_rt(rt_in0_r);
         k.named_compile_time_args = {{"cb_in0", 0}};
+        if (hb0) {
+            k.defines.emplace_back("AMM_HB0", hb0_h);
+        }
         k.config = dm(R1, n_in0r);
         if (tern) {
             tern_kernel(k, TERN_RT_R);
@@ -1344,16 +1368,22 @@ Mm2dProgram build_mm2d_program(
         if (bias) {
             k.defines.emplace_back("FUSE_BIAS", "1");
         }
+        if (hb0) {
+            k.defines.emplace_back("AMM_HB0", hb0_h);
+        }
         k.named_compile_time_args = in1_names;
         k.config = dm(R0, wr);
         pd.kernels.push_back(std::move(k));
         roles.push_back("in1_ro");
         KernelDescriptor k2;
-        k2.kernel_source = kdir + (tern ? "/amm_in0_rcv.cpp" : "/tt_mm2d_in0_receiver.cpp");  // (GCL5 C9)
+        k2.kernel_source = kdir + ((tern || hb0) ? "/amm_in0_rcv.cpp" : "/tt_mm2d_in0_receiver.cpp");  // (GCL5 C9, NAT29)
         k2.core_ranges = *other;
         k2.compile_time_args = in0_r_ct;
         k2.runtime_args = to_rt(rt_in0_ro);
         k2.named_compile_time_args = {{"cb_in0", 0}};
+        if (hb0) {
+            k2.defines.emplace_back("AMM_HB0", hb0_h);
+        }
         k2.config = dm(R1, rd);
         if (tern) {
             tern_kernel(k2, TERN_RT_R);
@@ -1404,6 +1434,9 @@ Mm2dProgram build_mm2d_program(
             k.defines.emplace_back("AMM_REM_W", std::to_string(rem));
         }
         k.defines.emplace_back("AMM_FASTBLK", "1");  // AMM_2D_FASTBLK default
+        if (hb0) {
+            k.defines.emplace_back("AMM_HB0", hb0_h);
+        }
         if (bias) {
             k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
         }

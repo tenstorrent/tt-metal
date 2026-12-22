@@ -107,6 +107,18 @@ static void amm_sp_in0_receiver() {
 #define AMM_IN0_RSTRIDE Kt
 #endif
 
+// AMM_HB0 (= h = ibw / 2; NAT29, DESIGN.md 2.115): K block 0 goes in two half-depth parts: part a (K tiles [0, h) of
+// every row, row-major bh x h at the slot's start) and part b (K tiles [h, ibw), after part a), both issued at once
+// under transaction ids 1 / 15; part a is multicast with its own handshake round (the receivers push half a block),
+// then part b as the block's usual round. The compute starts block 0 on part a (mm2d_compute.cpp AMM_HB0).
+#ifndef AMM_HB0
+#define AMM_HB0 0
+#endif
+#if AMM_HB0 && (defined(AMM_SPARSE) || defined(AMM_IN0_KSPL) || defined(AMM_IN0_PK) || defined(AMM_IN0_ACC) || \
+                defined(AMM_TERN) || defined(AMM_IN1_SPLIT) || defined(AMM_SP_RES) || defined(AMM_SP_ROLE))
+#error "AMM_HB0: one dense interleaved activation (no sparse / K split / PK / accessor / addcmul / in1 split)"
+#endif
+
 void kernel_main() {
 #ifdef AMM_SP_ROLE
     if (get_arg_val<uint32_t>(9) != 0) {  // SPM10: a multicast receiver (above)
@@ -378,6 +390,31 @@ void kernel_main() {
         noc_async_read_set_trid(0);
     };
 #endif
+#if AMM_HB0
+    static_assert(2 * AMM_HB0 == ibw && AMM_NOB == 1 && AMM_NOBW == 1 && nblocks >= 2 && IN0_DRAM == 1,
+                  "AMM_HB0: half of an even K block, one output block, a DRAM activation");
+    constexpr uint32_t HB_TRID_B = 15;  // part b's reads (block 14's id; its reads start long after part b landed)
+    // block 0's part q (K tiles [q h, q h + h) of every valid row) into the slot at l1, row-major h tiles a row
+    auto hb0_read = [&](uint32_t l1, uint32_t q) {
+        noc_async_read_set_trid(q == 0 ? 1 : HB_TRID_B);
+        const uint32_t nrow = rows < bh ? rows : bh;
+        uint32_t dst = l1 + q * bh * AMM_HB0 * tb;
+        uint32_t prow = tile0 + q * AMM_HB0;
+        for (uint32_t r = 0; r < nrow; ++r) {
+            uint32_t bank = prow % NB, off = in0_addr + (prow / NB) * tb;
+            for (uint32_t w = 0; w < AMM_HB0; ++w) {
+                AMM_IN0_RD(get_noc_addr_from_bank_id<true>(bank, off), dst, tb);
+                dst += tb;
+                if (++bank == NB) {
+                    bank = 0;
+                    off += tb;
+                }
+            }
+            prow += Kt;
+        }
+        noc_async_read_set_trid(0);
+    };
+#endif
     const uint32_t cb_base = get_write_ptr(cb_in0);  // the CB's first slot (fresh program: write pointer at base)
     uint32_t slot = 0;
     bool prefetched = false;
@@ -417,6 +454,32 @@ void kernel_main() {
         cb_reserve_back(cb_in0, block_tiles);
         const uint32_t l1 = cb_base + slot * block_bytes;
         const uint32_t npages = npages_of(blk);
+        // this block's multicast (AMM_HB0 block 0: part b only, after part a's round below), its reads' id, its push
+        [[maybe_unused]] uint32_t mc_l1 = l1, mc_bytes = block_bytes;
+        uint32_t push_tiles = block_tiles, bar_trid = (blk % 15) + 1;
+#if AMM_HB0
+        if (blk == 0) {
+            hb0_read(l1, 0);
+            hb0_read(l1, 1);
+            {
+                DeviceZoneScopedN("I0_HBA");
+                noc_async_read_barrier_with_trid(1);
+            }
+#ifndef SKIP_MCAST
+            noc_semaphore_wait(sem_s, ndests);
+            noc_semaphore_set(sem_s, 0);
+            noc_async_write_multicast(l1, get_noc_multicast_addr(x0, y0, x1, y1, l1), block_bytes / 2, ncores, true);
+            noc_async_writes_flushed();  // BH: the data must leave before the flag is multicast
+            noc_semaphore_set_multicast(sem_r_addr, mc_flag, ncores);
+            noc_async_writes_flushed();  // the flag has left: the link is closed before any further read (block 1's)
+#endif
+            cb_push_back(cb_in0, block_tiles / 2);
+            mc_l1 = l1 + block_bytes / 2;
+            mc_bytes = block_bytes / 2;
+            push_tiles = block_tiles / 2;
+            bar_trid = HB_TRID_B;
+        } else
+#endif
         if (!prefetched) {
             read_pages(blk, l1, 0, npages);
         }
@@ -444,7 +507,7 @@ void kernel_main() {
         {
             DeviceZoneScopedN("I0_READ");
             // noc_async_read_barrier_with_trid, polling the own slot meanwhile
-            const uint32_t trid = (blk % 15) + 1;
+            const uint32_t trid = bar_trid;
             while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
             while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
                 if (!prefetched) {
@@ -482,7 +545,7 @@ void kernel_main() {
         }
         {
             DeviceZoneScopedN("I0_READ");
-            noc_async_read_barrier_with_trid((blk % 15) + 1);
+            noc_async_read_barrier_with_trid(bar_trid);
         }
 #ifndef SKIP_MCAST
         // every receiver has reserved its slot
@@ -496,7 +559,7 @@ void kernel_main() {
         noc_semaphore_set(sem_s, 0);
         {
             DeviceZoneScopedN("I0_MCAST");
-            noc_async_write_multicast(l1, get_noc_multicast_addr(x0, y0, x1, y1, l1), block_bytes, ncores, true);
+            noc_async_write_multicast(mc_l1, get_noc_multicast_addr(x0, y0, x1, y1, mc_l1), mc_bytes, ncores, true);
             noc_async_writes_flushed();  // BH: the data must leave before the flag is multicast
         }
         noc_semaphore_set_multicast(sem_r_addr, mc_flag, ncores);
@@ -507,7 +570,7 @@ void kernel_main() {
                 read_pages(blk + 1, next_l1, rest0, npages_of(blk + 1));
             }
         }
-        cb_push_back(cb_in0, block_tiles);
+        cb_push_back(cb_in0, push_tiles);
 #ifdef AMM_IN1_SPLIT
         *sp1_done = blk + 1;  // after the trid barrier: this block's odd in1 tiles have landed
 #endif

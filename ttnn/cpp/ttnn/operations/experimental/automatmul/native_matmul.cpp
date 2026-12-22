@@ -395,6 +395,7 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
         k.bg = c.bg;
         k.bl1 = c.bl1;  // NWT-3
         k.natw = c.natw;  // R2D: the in-place weight read in natural column order
+        k.hb0 = c.hb0;    // NAT29: block 0 in two half-depth parts
         chunks.push_back(k);
     }
     return chunks;

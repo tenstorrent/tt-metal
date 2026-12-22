@@ -360,6 +360,19 @@ void kernel_main() {
 #else
 #define AMM_I1_COL(w) (bw < num_blocks_w_dim - 1 || w < last_block_w)
 #endif
+// AMM_HB0 (= h = in1_block_h / 2; NAT29, DESIGN.md 2.115): the interleaved (tile by tile) read's K block 0 in two
+// half-depth parts: rows [0, h) under transaction id 1 and rows [h, 2h) under id 2, both issued at once; part a is
+// multicast in its own handshake round (the receivers push half a block, the compute starts on it), then part b as
+// the block's usual round. One output block, one batch; the plain il loop only.
+#ifndef AMM_HB0
+#define AMM_HB0 0
+#endif
+#if AMM_HB0 && (defined(IN1_STRIPS) || defined(AMM_IN1_PIPE) || defined(AMM_IN1_COLREAD) || defined(AMM_IN1_SPLIT) || \
+                defined(AMM_IL_NOC1) || defined(AMM_IL_CAP) || defined(AMM_KMAP) || defined(AMM_RD1) || defined(AMM_NOB) || \
+                defined(IN1_SHARDED) || defined(IN1_DRAM_WIDTH_SHARDED) || defined(IN1_DRAM_HEIGHT_SHARDED) || \
+                defined(ENABLE_GLOBAL_CB) || defined(XRS_NPH))
+#error "AMM_HB0: the plain interleaved in1 read"
+#endif
 
 #ifdef IN1_DRAM_HEIGHT_SHARDED
     constexpr uint32_t in1_KtNt_per_batch = get_compile_time_arg_val(after_bias_offset);        // K*N tiles per batch
@@ -724,6 +737,8 @@ void kernel_main() {
 #endif  // IN1_DRAM_WIDTH_SHARDED
 
                     for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
+                        // AMM_HB0: block 0's part b only in the round below (its offset in the slot, its tiles)
+                        [[maybe_unused]] uint32_t hb_off = 0, hb_push = in1_block_num_tiles;
                         if constexpr (fuse_op_all_gather) {
                             fused_op_receiver.update_current_block_start_tile_id(
                                 block, in1_tensor_current_inner_dim_block_start_tile_id, in1_batch_tile_id);
@@ -925,6 +940,32 @@ void kernel_main() {
                             in1_tensor_current_w_dim_block_tile_id + amm_kmap(block) * in1_tensor_stride_h;
 #endif
                         uint32_t in1_tensor_row_start_tile_id = in1_tensor_current_inner_dim_block_start_tile_id;
+#if AMM_HB0
+                        static_assert(2 * AMM_HB0 == in1_block_h && num_blocks_inner_dim >= 2, "AMM_HB0: two parts");
+                        const bool hb0_now = block == 0 && bh == 0 && bw == 0 && b == 0;
+                        if (hb0_now) {  // both parts' reads (ids 1 / 2), row-major in the slot as the loop below
+                            uint32_t row = in1_tensor_row_start_tile_id;
+                            uint32_t dst = static_cast<uint32_t>(in1_start_address);
+                            for (uint32_t h = 0; h < in1_block_h; ++h) {
+                                if (h == 0 || h == AMM_HB0) {
+                                    noc_async_read_set_trid(h == 0 ? 1 : 2);
+                                }
+                                uint32_t tid = row;
+                                for (uint32_t w = 0; w < in1_block_w; ++w) {
+                                    if (AMM_I1_COL(w)) {
+                                        noc_async_read(s1.get_noc_addr(tid), dst, in1_single_tile_size_bytes);
+                                    }
+                                    dst += in1_aligned_tile_size_bytes;
+                                    tid += in1_tensor_stride_w;
+                                }
+                                row += in1_tensor_stride_h;
+                            }
+                            noc_async_read_set_trid(0);
+                        }
+#define AMM_HB0_H0 (hb0_now ? in1_block_h : 0u)
+#else
+#define AMM_HB0_H0 0u
+#endif
 #ifdef AMM_IN1_SPLIT
                         *amm_il_addr = static_cast<uint32_t>(in1_start_address);
                         *amm_il_go = ++amm_il_blk;  // after the address: one hart's stores land in order
@@ -1005,7 +1046,7 @@ void kernel_main() {
 #ifdef AMM_IL_CAP
                         uint32_t amm_cap_n = 0;  // DOOR5: reads issued since the last chunk barrier
 #endif
-                        for (uint32_t h = 0; h < in1_block_h; ++h) {
+                        for (uint32_t h = AMM_HB0_H0; h < in1_block_h; ++h) {
 #endif
                             uint32_t in1_tensor_tile_id = in1_tensor_row_start_tile_id;
                             for (uint32_t w = 0; w < in1_block_w; ++w) {
@@ -1048,6 +1089,40 @@ void kernel_main() {
                         // Barrier! make sure the reads are done
                         {
                             AMM_I1Z("I1_BAR");
+#if AMM_HB0
+                            if (hb0_now) {  // part a: its own round, then part b's reads awaited below
+                                noc_async_read_barrier_with_trid(1);
+#ifndef SKIP_MCAST
+                                sender_sem.wait(in1_mcast_num_dests);
+                                sender_sem.set(0);
+                                const MulticastEndpoint hb_dst;
+                                noc.async_write_multicast(
+                                    CoreLocalMem<uint32_t>(static_cast<uint32_t>(in1_start_address)),
+                                    hb_dst,
+                                    in1_block_size_bytes / 2,
+                                    in1_mcast_num_cores,
+                                    {},
+                                    {.noc_x_start = in1_mcast_dest_noc_start_x,
+                                     .noc_y_start = in1_mcast_dest_noc_start_y,
+                                     .noc_x_end = in1_mcast_dest_noc_end_x,
+                                     .noc_y_end = in1_mcast_dest_noc_end_y,
+                                     .addr = static_cast<uint32_t>(in1_start_address)},
+                                    true);
+                                noc.async_writes_flushed();  // BH: the data leaves before the flag
+                                receiver_sem.set_multicast(
+                                    noc,
+                                    in1_mcast_dest_noc_start_x,
+                                    in1_mcast_dest_noc_start_y,
+                                    in1_mcast_dest_noc_end_x,
+                                    in1_mcast_dest_noc_end_y,
+                                    in1_mcast_num_cores);
+#endif
+                                dfb_in1.push_back(in1_block_num_tiles / 2);
+                                noc_async_read_barrier_with_trid(2);
+                                hb_off = in1_block_size_bytes / 2;
+                                hb_push = in1_block_num_tiles / 2;
+                            } else
+#endif
                             noc.async_read_barrier();
                         }
 #ifdef AMM_IN1_SPLIT
@@ -1080,16 +1155,16 @@ void kernel_main() {
                         const MulticastEndpoint mcast_dst;
                         // num_dests must not include source, since we are NOT really doing a local copy!
                         noc.async_write_multicast(
-                            CoreLocalMem<uint32_t>(static_cast<uint32_t>(in1_start_address)),
+                            CoreLocalMem<uint32_t>(static_cast<uint32_t>(in1_start_address) + hb_off),
                             mcast_dst,
-                            in1_block_size_bytes,
+                            in1_block_size_bytes - hb_off,
                             in1_mcast_num_cores,
                             {},
                             {.noc_x_start = in1_mcast_dest_noc_start_x,
                              .noc_y_start = in1_mcast_dest_noc_start_y,
                              .noc_x_end = in1_mcast_dest_noc_end_x,
                              .noc_y_end = in1_mcast_dest_noc_end_y,
-                             .addr = static_cast<uint32_t>(in1_start_address)},
+                             .addr = static_cast<uint32_t>(in1_start_address) + hb_off},
                             true);
 
                         // Note: no need for write barrier, since these two multicasts are done on the same noc id and
@@ -1115,7 +1190,7 @@ void kernel_main() {
 #endif  // SKIP_MCAST
 
 #ifndef IN1_SHARDED
-                        dfb_in1.push_back(in1_block_num_tiles);
+                        dfb_in1.push_back(hb_push);
 #endif  // IN1_SHARDED
 #ifdef AMM_NOB
                         // after the flag: the link is closed (K2 concerns reads; writes here never sit inside it)
