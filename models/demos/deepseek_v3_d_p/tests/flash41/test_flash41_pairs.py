@@ -21,22 +21,22 @@ from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceCo
     [dict(trace_region_size=64 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
     indirect=True,
 )
-@pytest.mark.parametrize("overlap", [False, True], ids=["serial", "overlap"])
-def test_pair_history(mesh_device, overlap):
+@pytest.mark.parametrize("delivery", ["serial", "overlap", "dispatch"])
+def test_pair_history(mesh_device, delivery):
     mesh = mesh_device
     storage = SlotStorage(mesh, 2, 15360)  # Last slab is only half populated.
-    scratch = HistoryScratch(storage)
+    scratch = HistoryScratch(storage, dispatch_from=5120 if delivery == "dispatch" else None)
     assert declared_seq_shard_factor(scratch.kv_shard) == 32
     assert declared_seq_shard_factor(scratch.key_shard) == 32
-    if overlap:
+    if delivery == "overlap":
         scratch.enable_overlap("auto")
     try:
-        _check_pair_history(mesh, History(storage, 2, scratch))
+        _check_pair_history(mesh, History(storage, 2, scratch), delivery == "dispatch")
     finally:
         scratch.release_overlap()
 
 
-def _check_pair_history(mesh, cache):
+def _check_pair_history(mesh, cache, dispatch):
     def record(slot, start, end):
         return ttnn.from_torch(
             torch.tensor([slot, start, end]).reshape(1, 1, 1, 3),
@@ -76,6 +76,8 @@ def _check_pair_history(mesh, cache):
     q, weights = tiled(1, 32, 160, 128), tiled(1, 1, 160, 32)
     selected = ttnn.empty_like(indices)
     control = ttnn.empty_like(indices)
+    if dispatch:
+        compact_ids = ttnn.empty_like(indices)
 
     def run():
         cache.write(x, x[..., :128], meta)
@@ -85,6 +87,8 @@ def _check_pair_history(mesh, cache):
         logits = score(q, cache.active_keys, weights, meta)
         ranked = cache.scratch.rank_and_gather(logits, positions)
         ttnn.experimental.deepseek_prefill.compose_flash_indices(meta, logits, ranked, selected, 2, striped=True)
+        if dispatch:
+            cache.scratch.dispatch(meta, logits, ranked, compact_ids, 2)
         return logits
 
     for _ in range(2):
@@ -147,6 +151,23 @@ def _check_pair_history(mesh, cache):
             select_pairs(meta, ref, positions, control, 2)
             want = read_shards(control).long()
             live_pair = (want >= 2 * DEPTH) & (want != 2**32 - 1)
+            if dispatch:
+                # The window and padding are unchanged. Compact IDs must name
+                # the exact selected rows, without duplicates or stale routes.
+                mapped = read_shards(compact_ids)
+                assert torch.equal(mapped[~live_pair], want[~live_pair])
+                landed = ttnn.get_device_tensors(ttnn.from_device(cache.scratch.compact))
+                unique = []
+                for rank, shard in enumerate(landed):
+                    absolute = want[rank, live_pair[rank]] - 2 * DEPTH
+                    pages = mapped[rank, live_pair[rank]] - 2 * DEPTH
+                    rows = ttnn.to_torch(shard).reshape(-1, 512)
+                    assert ((pages >= 0) & (pages < len(rows))).all()
+                    count = absolute.unique().numel()
+                    assert torch.equal(pages.unique(), torch.arange(count))
+                    assert torch.equal(rows[pages], expected[slot, absolute])
+                    unique.append(count)
+                print(f"Flash dispatch slot={slot} start={start} end={end} distinct_rows={unique}", flush=True)
             ids = want[live_pair] - 2 * DEPTH
             want[live_pair] = 2 * DEPTH + ids // 32 % 32 * cache.stride + ids // 1024 * 32 + ids % 32
             assert torch.equal(read_shards(selected), want)

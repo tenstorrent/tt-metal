@@ -197,7 +197,8 @@ def test_runtime_sequence(monkeypatch, traced, host, transport, expect_error):
 
 
 @pytest.mark.parametrize("traced", [False, True])
-def test_packed_requests(monkeypatch, expect_error, traced):
+@pytest.mark.parametrize("cutoff", [None, 0, 1280])
+def test_packed_requests(monkeypatch, expect_error, traced, cutoff):
     from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
 
     cache = SimpleNamespace(state=SlotState(2, 61440))
@@ -212,12 +213,13 @@ def test_packed_requests(monkeypatch, expect_error, traced):
 
     class Model:
         served = cache
+        scratch = SimpleNamespace(dispatching=False)
 
         def __call__(self, ids, record, on_ready):
             assert on_ready is None
             calls.append(("stage", ids, record))
 
-    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced, forward_chunks=2))
+    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced, forward_chunks=2), dispatch_from=cutoff)
     runtime.stage = Model()
     runtime.ids = SimpleNamespace(buffer_address=lambda: 1, shape=(1, 1, 1280))
     runtime.records = [SimpleNamespace(device=lambda: None) for _ in range(2)]
@@ -241,7 +243,8 @@ def test_packed_requests(monkeypatch, expect_error, traced):
     monkeypatch.setattr(R.ttnn, "release_trace", lambda mesh, trace: calls.append(("release", trace)))
     stages = [("stage", (i * 640, (i + 1) * 640), record) for i, record in enumerate(runtime.records)]
     if traced:
-        handles = iter([11, 22])
+        modes = [False] if cutoff is None else [True] if cutoff == 0 else [False, True]
+        handles = iter(11 * count + int(mode) for mode in modes for count in (1, 2))
         monkeypatch.setattr(R.ttnn, "begin_trace_capture", lambda mesh, cq_id: next(handles))
         monkeypatch.setattr(R.ttnn, "end_trace_capture", lambda mesh, trace, cq_id: calls.append(("end", trace)))
         region = SimpleNamespace(
@@ -249,7 +252,10 @@ def test_packed_requests(monkeypatch, expect_error, traced):
         )
         monkeypatch.setattr(R.ttnn, "get_memory_view", lambda *args: region)
         runtime.capture_trace(cache)
-        assert calls == [stages[0], *stages, "sync", stages[0], ("end", 11), *stages, ("end", 22)]
+        expected = [stages[0], *stages] * len(modes) + ["sync"]
+        for mode in modes:
+            expected.extend([stages[0], ("end", 11 + int(mode)), *stages, ("end", 22 + int(mode))])
+        assert calls == expected
         calls.clear()
 
     def wire(chunks):
@@ -271,14 +277,17 @@ def test_packed_requests(monkeypatch, expect_error, traced):
         real = [c for c in chunks if not c.is_empty]
         runtime.prefill_forward(runtime.ids, cache, chunks, metadata_msg=wire(chunks))
         records = [("record", forward_metadata_words([c], 1), runtime.records[i]) for i, c in enumerate(real)]
-        compute = [("trace", 11 * len(real))] if traced else stages[: len(real)]
+        # The second forward reaches the exact cutoff on its second slot.
+        dispatch = cutoff == 0 or (cutoff == 1280 and chunks != prefixes)
+        assert runtime.stage.scratch.dispatching == dispatch
+        compute = [("trace", 11 * len(real) + int(dispatch))] if traced else stages[: len(real)]
         acks = [(layer, layer + 1, c.slot_id, c.actual_start, c.actual_end) for layer in range(40) for c in real]
         assert calls == [*records, *compute, "sync", *(("commit", c) for c in real), *acks]
         calls.clear()
     assert cache.state.retained == [1792, 5120]
     if traced:
         runtime.release_trace()
-        assert calls == ["sync", ("release", 11), ("release", 22)]
+        assert calls == ["sync", *(("release", 11 * count + int(mode)) for mode in modes for count in (1, 2))]
 
 
 @pytest.mark.parametrize("width", [1, 2])
@@ -882,7 +891,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
         assert cleanup == [("reset", []), ("remove", [])]
     else:
         runtime.capture_trace(cache)
-        assert [runtime.traces[n].num_segments for n in (1, 2)] == [7, 13]
+        assert [runtime.traces[n, False].num_segments for n in (1, 2)] == [7, 13]
         for program in runtime.traces.values():
             program.replay(sync=False)
         assert replayed == list(owners)
@@ -890,3 +899,26 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
         assert cleanup == [("remove", [])]
     assert not active and not runtime.traces
     assert released == list(owners)
+
+
+def test_dispatch_warmup_acks(monkeypatch):
+    """Only one warmup sends ACKs. Both captured routes must still include them."""
+    cache = SimpleNamespace(state=SlotState(2, 10240))
+    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=True, forward_chunks=1), dispatch_from=5120)
+    runtime.stage = SimpleNamespace(served=cache, scratch=SimpleNamespace())
+    service = object()
+    runtime.set_d2h_ack_service(service)
+    calls = []
+    region = SimpleNamespace(total_bytes_allocated_per_bank=0, largest_contiguous_bytes_free_per_bank=1, num_banks=8)
+    monkeypatch.setattr(
+        runtime, "_run", lambda count, service: calls.append((runtime.stage.scratch.dispatching, service))
+    )
+    monkeypatch.setattr(R.ttnn, "get_memory_view", lambda *args: region)
+    monkeypatch.setattr(R.ttnn, "begin_trace_capture", lambda mesh, cq_id: len(calls))
+    monkeypatch.setattr(R.ttnn, "end_trace_capture", lambda *args, **kwargs: None)
+    monkeypatch.setattr(R.ttnn, "synchronize_device", lambda mesh: calls.append("sync"))
+    monkeypatch.setattr(R.ttnn, "release_trace", lambda *args: None)
+    runtime.capture_trace(cache)
+    assert runtime.warmup_ack_count() == 40
+    assert calls == [(False, service), (True, None), "sync", (False, service), (True, service)]
+    runtime.release_trace()

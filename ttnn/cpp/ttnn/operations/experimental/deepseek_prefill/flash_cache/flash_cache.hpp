@@ -39,6 +39,7 @@ Tensor stage_flash_history(
     uint32_t capacity);
 
 // Write local attention indices in window order then pair-position order.
+// For a 512-column unstriped output, write just the absolute pair IDs for sparse_kv_plan.
 // Before dispatch or replay validate record against the allocated window slots
 // (slot < slots) and score capacity. The kernel uses the slot directly as an offset.
 Tensor compose_flash_indices(
@@ -48,6 +49,9 @@ Tensor compose_flash_indices(
     const Tensor& indices,
     uint32_t slots,
     bool striped);
+
+// Join a sparse_kv_plan compact ID table to the independently stored local window.
+Tensor attach_flash_window(const Tensor& record, const Tensor& compact, const Tensor& indices, uint32_t slots);
 
 // Write decoder snapshots or striped KV and FP8 index records to caller-owned pages.
 // Both KV and keys start at the current compute chunk.

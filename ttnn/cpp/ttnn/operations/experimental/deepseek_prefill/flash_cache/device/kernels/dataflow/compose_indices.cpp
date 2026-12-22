@@ -9,7 +9,8 @@ constexpr uint32_t capacity = get_compile_time_arg_val(0);
 constexpr uint32_t offset = get_compile_time_arg_val(1);
 constexpr uint32_t k = get_compile_time_arg_val(2);
 constexpr uint32_t stride = get_compile_time_arg_val(3);
-constexpr auto meta_args = TensorAccessorArgs<4>();
+constexpr uint32_t output_width = get_compile_time_arg_val(4);
+constexpr auto meta_args = TensorAccessorArgs<5>();
 constexpr auto score_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto rank_args = TensorAccessorArgs<score_args.next_compile_time_args_offset()>();
 constexpr auto output_args = TensorAccessorArgs<rank_args.next_compile_time_args_offset()>();
@@ -18,7 +19,7 @@ void kernel_main() {
     auto meta = TensorAccessor(meta_args, get_arg_val<uint32_t>(0), 12);
     auto scores = TensorAccessor(score_args, get_arg_val<uint32_t>(1), capacity * 2);
     auto ranked = TensorAccessor(rank_args, get_arg_val<uint32_t>(2), k * sizeof(uint32_t));
-    auto output = TensorAccessor(output_args, get_arg_val<uint32_t>(3), 640 * 4);
+    auto output = TensorAccessor(output_args, get_arg_val<uint32_t>(3), output_width * 4);
     const uint32_t chip = get_arg_val<uint32_t>(4), worker = get_arg_val<uint32_t>(5);
     const uint32_t dest = (get_write_ptr(0) + 63) & ~63u;
     auto* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dest);
@@ -61,9 +62,14 @@ void kernel_main() {
             const uint32_t bits = block[index - cached];
             return (bits & 0x7f80) == 0 ? 0 : bits;
         };
-        flash_history::attention_indices<stride>(
-            candidates, ids, scratch, bins, score, visible, offset, slot, start, pos, end);
-        noc_async_write(dest, output.get_noc_addr(row), 640 * 4);
+        if constexpr (output_width == flash_history::limit) {
+            // Dispatch deduplicates absolute history rows before attaching the local window.
+            flash_history::compose_pairs(candidates, ids, scratch, bins, visible, 0, score);
+        } else {
+            flash_history::attention_indices<stride>(
+                candidates, ids, scratch, bins, score, visible, offset, slot, start, pos, end);
+        }
+        noc_async_write(dest, output.get_noc_addr(row), output_width * 4);
         noc_async_write_barrier();
     }
 }

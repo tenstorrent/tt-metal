@@ -29,6 +29,10 @@ def test_stage_history_bounds(expect_error):
     prefix = ttnn.from_torch(torch.zeros(1, 1, 1, 1), dtype=ttnn.uint32)
     with expect_error(RuntimeError, "Expected 2560 paired history rows"):
         stage(record, full, full, full, prefix, 2560)
+    with expect_error(RuntimeError, "Invalid window slot count"):
+        ttnn.experimental.deepseek_prefill.attach_flash_window(record, full, full, 0)
+    with expect_error(RuntimeError, "Expected unpadded"):
+        ttnn.experimental.deepseek_prefill.attach_flash_window(record, full, full, 2)
     with expect_error(RuntimeError, "whole 1024-pair slabs"):
         ttnn.experimental.deepseek_prefill.compose_flash_indices(
             record, ttnn.from_torch(torch.zeros(1, 1, 160, 2560, dtype=torch.bfloat16)), full, full, 2, striped=True
