@@ -113,3 +113,28 @@ def test_prod_dims_block_float(dim, npu_dtype, device):
     ref = torch.prod(torch_input, dim=dim)
     ref = ttnn.to_torch(ttnn.from_torch(ref, dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device))
     assert torch.allclose(out, ref, atol=1e-2), f"dim={dim} {npu_dtype}: expected {ref}, got {out}"
+
+
+# Bounds as in test_prod_all.py: float32 meets the numerics spec's 1e-5 relative bound; bfloat16 is
+# one rounding of the result.
+DIM_ACCURACY_REL_BOUND = {ttnn.float32: 1e-05, ttnn.bfloat16: 1e-02}
+
+
+@pytest.mark.parametrize("npu_dtype", (ttnn.float32, ttnn.bfloat16), ids=["float32", "bfloat16"])
+@pytest.mark.parametrize("num_factors", (64, 1024))
+@pytest.mark.parametrize("dim", (0, 1, 2, 3))
+def test_prod_dim_accuracy(dim, num_factors, npu_dtype, device):
+    torch.manual_seed(0)
+    shape = [2, 2, TILE_HEIGHT, TILE_WIDTH]
+    shape[dim] = num_factors
+    torch_input = torch.empty(shape).uniform_(0.9, 1.1)
+
+    cpu_dtype = torch.float32 if npu_dtype == ttnn.float32 else torch.bfloat16
+    golden = torch.prod(torch_input.to(cpu_dtype).to(torch.float64), dim=dim)
+    tt_input = ttnn.from_torch(torch_input, dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.to_torch(ttnn.prod(tt_input, dim=dim)).to(torch.float64)
+
+    rel_error = ((out - golden) / golden).abs().max().item()
+    logger.info(f"dim={dim} num_factors={num_factors} {npu_dtype}: max relative error {rel_error}")
+    bound = DIM_ACCURACY_REL_BOUND[npu_dtype]
+    assert rel_error <= bound, f"max relative error {rel_error} exceeds {bound}"
