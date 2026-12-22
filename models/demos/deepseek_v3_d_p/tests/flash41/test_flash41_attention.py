@@ -143,7 +143,7 @@ def test_layer_zero_attention(mesh_device):
 )
 def test_sparse_owner_and_consumer(mesh_device):
     """Use the saved prefix only. Layer 3 must read the current layer 2 selection and pair history."""
-    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import PairSource
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import HistoryScratch, PairSource
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
 
     if not os.environ.get("DSV41_GOLDEN_CHUNK"):
@@ -159,7 +159,7 @@ def test_sparse_owner_and_consumer(mesh_device):
     mesh = mesh_device
     served = ServedCache(mesh, 2, end)
     storage = served.bind(mesh)
-    source = PairSource(mesh, weights, roles[2], config, served)
+    source = PairSource(mesh, weights, roles[2], config, served, HistoryScratch(storage))
     angles = FlashAngles(mesh, end, theta=config["compress_rope_theta"], scaling=config["rope_scaling"])
     pos = torch.arange(start, end).reshape(1, -1)
     positions = ttnn.from_torch(pos, dtype=ttnn.uint32, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
@@ -178,10 +178,20 @@ def test_sparse_owner_and_consumer(mesh_device):
         )
 
     cache = d.parent / "kv_cache"
+
+    def seed_history(destination, prefix):
+        # Split the natural prefix into 32-pair stripes, then concatenate each chip's stripes.
+        width = destination.shape[-1]
+        host = torch.zeros(32, 2, 1, source.history.stride, width, dtype=torch.bfloat16)
+        stripes = prefix.reshape(-1, 32, 32, width).transpose(0, 1).reshape(32, -1, width)
+        host[:, 0, 0, : stripes.shape[1]] = stripes
+        mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(host.flatten(0, 1), mesh_mapper=mapper), destination)
+
     prefix = slice(0, start // 2)
     with safe_open(cache / "layer_2.safetensors", framework="pt") as f:
-        seed(source.history.kv, prefix, f.get_slice("compress_kv_cache_layer_2")[prefix])
-        seed(source.history.keys, prefix, f.get_slice("index_k_cache_layer_2")[prefix])
+        seed_history(source.history.kv, f.get_slice("compress_kv_cache_layer_2")[prefix])
+        seed_history(source.history.keys, f.get_slice("index_k_cache_layer_2")[prefix])
 
     calls = []
     for layer in (2, 3):

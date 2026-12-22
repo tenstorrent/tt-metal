@@ -676,17 +676,20 @@ def test_flash_rotary_table(monkeypatch, factor):
 
 
 def test_private_slot_storage(monkeypatch, expect_error):
+    from unittest.mock import Mock
+
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import Window
-    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 
     allocations = []
 
-    def allocate(*args, **kwargs):
-        tensor = object()
+    def allocate(shape, *args, **kwargs):
+        tensor = Mock(shape=shape)
         allocations.append(tensor)
         return tensor
 
+    monkeypatch.setattr(R.ttnn, "TensorTopology", Mock())
     for op in ("allocate_tensor_on_device", "from_torch", "zeros"):
         monkeypatch.setattr(R.ttnn, op, allocate)
     mesh = SimpleNamespace(shape=(8, 4))
@@ -695,7 +698,8 @@ def test_private_slot_storage(monkeypatch, expect_error):
     storage = cache.bind(mesh)
     front = FlashInput(storage)
     windows = [Window(storage, layer) for layer in range(20)]
-    histories = {layer: History(storage, layer) for layer in (2, 8, 14)}
+    workspace = HistoryScratch(storage)
+    histories = {layer: History(storage, layer, workspace) for layer in (2, 8, 14)}
     with expect_error(ValueError, "pair history owner"):
         storage.history(20)
     with expect_error(RuntimeError, "already bound"):
@@ -716,10 +720,14 @@ def test_private_slot_storage(monkeypatch, expect_error):
         assert (history.kv, history.keys) == storage.history(layer)
         assert history.capacity == 5120
         private.update((history.kv, history.keys))
-        scratch.update((history.active_kv, history.active_keys))
+        assert history.scratch is workspace
+        assert history.kv.shape == (2, 1, 160, 512)
+        assert history.keys.shape == (2, 1, 160, 128)
+    scratch.update((workspace.kv_shard, workspace.key_shard, workspace.prefix))
+    scratch.update((workspace.kv, workspace.kv_gather))
     assert cache.buffers == exports and len(exports) == 5
-    assert len(private) == 28 and len(scratch) == 13
-    assert len(allocations) == len(set(exports) | private | scratch) == 46
+    assert len(private) == 28 and len(scratch) == 12
+    assert len(allocations) == len(set(exports) | private | scratch) == 45
 
 
 @pytest.mark.parametrize("end", [32, 64])

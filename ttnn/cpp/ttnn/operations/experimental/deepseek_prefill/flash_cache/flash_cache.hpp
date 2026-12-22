@@ -29,8 +29,17 @@ Tensor prepare_flash_input(
 Tensor update_flash_window(
     const Tensor& record, const Tensor& values, const Tensor& ring, std::optional<Tensor> indices);
 
-// Stage paired BF16 KV or index history from 2560 rows and update the selected slot.
-Tensor stage_flash_history(const Tensor& record, const Tensor& values, const Tensor& storage, const Tensor& active);
+// One row-major shard per chip. The slot owns a stripe of 32 pairs in each 1024-pair slab.
+Tensor stage_flash_history(
+    const Tensor& record,
+    const Tensor& values,
+    const Tensor& storage,
+    const Tensor& shard,
+    const Tensor& prefix,
+    uint32_t capacity);
+
+// Convert the bounded chip-major gather to natural pair order for replicated consumers.
+Tensor restore_flash_history(const Tensor& record, const Tensor& gathered, const Tensor& active);
 
 // Write local attention indices in window order then pair-position order.
 // Before dispatch or replay validate record against the allocated window slots
