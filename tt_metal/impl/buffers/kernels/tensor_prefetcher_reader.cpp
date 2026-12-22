@@ -35,6 +35,16 @@ namespace {
 // the blocks of every selected group in selection order: ascending for a mask, list order for an index list.
 class DramBlockSource {
 public:
+    DramBlockSource() {
+#if !defined(NOC_API_V1)
+        // Pre-program the read command buffer's constant VC registers once; only this kernel uses read_cmd_buf.
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+            read_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_REQ_VC_REG_OFFSET / 8, NOC_OVERLAY_RD_REQ_VC);
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+            read_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_RESP_VC_REG_OFFSET / 8, NOC_OVERLAY_RD_RESP_VC);
+#endif
+    }
+
     void begin_request(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t num_lanes, const uint32_t* lane_receivers) {
         num_lanes_ = num_lanes;
         for (uint32_t l = 0; l < num_lanes; ++l) {
@@ -42,17 +52,6 @@ public:
             lane_receivers_[l] = lane_receivers[l];
         }
         cached_layout_offset_ = ~0u;
-#if !defined(NOC_API_V1)
-        if (!reads_prepared_) {
-            // Pre-program the read command buffer's constant VC registers once; only this kernel uses read_cmd_buf.
-            __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-                read_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_REQ_VC_REG_OFFSET / 8, NOC_OVERLAY_RD_REQ_VC);
-            __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-                read_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_RESP_VC_REG_OFFSET / 8, NOC_OVERLAY_RD_RESP_VC);
-            reads_prepared_ = true;
-            last_src_coord_ = ~0u;
-        }
-#endif
     }
 
     uint32_t plan_blocks(
@@ -64,20 +63,20 @@ public:
         // Every lane names the same groups and the same selector.
         const LanePage page(slot, 0);
         volatile tt_l1_ptr TensorPrefetcherEntry* entry = page.entry(e);
-        // Load num_groups (uint16_t) and selector_mode (uint8_t) in a single 32-bit uncached load rather than two
-        // 38-cycle uncached loads, and skip loading TensorPrefetcherTensorLayout when no selector is present.
-        static_assert(offsetof(TensorPrefetcherEntry, num_groups) == 16);
-        static_assert(offsetof(TensorPrefetcherEntry, selector_mode) == 18);
-        const uint32_t word4 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(entry)[4];
-        const uint32_t num_groups = word4 & 0xFFFFu;
-        const uint32_t mode = (word4 >> 16) & 0xFFu;
+        // num_groups and selector_mode share a word: one uncached load (~38 cycles) reads both, where reading the
+        // fields would take two, and the layout is loaded only for a selector.
+        constexpr uint32_t kGroupsOffset = offsetof(TensorPrefetcherEntry, num_groups);
+        constexpr uint32_t kModeShift = (offsetof(TensorPrefetcherEntry, selector_mode) - kGroupsOffset) * 8;
+        static_assert(kGroupsOffset % sizeof(uint32_t) == 0 && sizeof(TensorPrefetcherEntry::num_groups) == 2);
+        static_assert(kModeShift == 16 && sizeof(TensorPrefetcherEntry::selector_mode) == 1);
+        const uint32_t word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(entry)[kGroupsOffset / sizeof(uint32_t)];
+        const uint32_t num_groups = static_cast<uint16_t>(word);
+        const uint32_t mode = static_cast<uint8_t>(word >> kModeShift);
         if (mode == tt::tt_metal::TENSOR_PREFETCHER_SELECTOR_NONE) {
             has_selector_ = false;
             return num_groups * stream.block_count;
         }
-        volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout =
-            reinterpret_cast<volatile tt_l1_ptr TensorPrefetcherTensorLayout*>(
-                reinterpret_cast<volatile tt_l1_ptr uint8_t*>(page.header()) + layout_offset);
+        volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout = page.layout_at(layout_offset);
         has_selector_ = true;
         const uint32_t selected =
             groups_.select(entry, layout->group_stride_bytes, layout->recv_stride_bytes, read_trid);
@@ -96,45 +95,42 @@ public:
         uint32_t /*blocks*/) {
         block_bytes_ = stream.block_bytes;
         block_count_ = stream.block_count;
+        // Each lane's page holds the tensor's layout at the same offset: lane 0's gives the geometry every lane shares,
+        // and each lane's own gives where its receivers' slabs lie.
         const bool layout_changed = (layout_offset != cached_layout_offset_);
+        if (layout_changed) {
+            volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout = LanePage(slot, 0).layout_at(layout_offset);
+            group_stride_ = layout->group_stride_bytes;
+            block_dram_stride_ = layout->block_stride_bytes;
+            if (block_dram_stride_ != block_bytes_) {
+                tile_bytes_ = layout->coalesced_page_size;
+                tiles_per_block_ = layout->coalesced_num_pages;
+                tile_dram_stride_ = layout->sub_stride_bytes;
+            } else {
+                tile_bytes_ = 0;
+                tiles_per_block_ = 0;
+                tile_dram_stride_ = 0;
+            }
+        }
         uint32_t i = 0;
         for (uint32_t l = 0; l < num_lanes_; ++l) {
             const LanePage page(slot, l);
             const uint32_t base = page.entry(e)->bank_local_base;
-            const uint32_t lr = lane_receivers_[l];
             const uint32_t bank = lane_bank_[l];
+            uint32_t recv_index_base = 0;
+            uint32_t recv_stride = 0;
             if (layout_changed) {
-                volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout =
-                    reinterpret_cast<volatile tt_l1_ptr TensorPrefetcherTensorLayout*>(
-                        reinterpret_cast<volatile tt_l1_ptr uint8_t*>(page.header()) + layout_offset);
-                const uint32_t recv_index_base = layout->recv_index_base;
-                const uint32_t recv_stride = layout->recv_stride_bytes;
-                if (l == 0) {
-                    group_stride_ = layout->group_stride_bytes;
-                    block_dram_stride_ = layout->block_stride_bytes;
-                    if (block_dram_stride_ != block_bytes_) {
-                        tile_bytes_ = layout->coalesced_page_size;
-                        tiles_per_block_ = layout->coalesced_num_pages;
-                        tile_dram_stride_ = layout->sub_stride_bytes;
-                    } else {
-                        tile_bytes_ = 0;
-                        tiles_per_block_ = 0;
-                        tile_dram_stride_ = 0;
-                    }
+                volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout = page.layout_at(layout_offset);
+                recv_index_base = layout->recv_index_base;
+                recv_stride = layout->recv_stride_bytes;
+            }
+            for (uint32_t r = 0; r < lane_receivers_[l]; ++r, ++i) {
+                if (layout_changed) {
+                    recv_slab_offset_[i] = (recv_index_base + r) * recv_stride;
                 }
-                for (uint32_t r = 0; r < lr; ++r, ++i) {
-                    const uint32_t off = (recv_index_base + r) * recv_stride;
-                    recv_slab_offset_[i] = off;
-                    slab_noc_base_[i] = get_noc_addr_from_bank_id<true>(bank, base + off);
-                    selected_[i] = 0;
-                    group_block_[i] = 0;
-                }
-            } else {
-                for (uint32_t r = 0; r < lr; ++r, ++i) {
-                    slab_noc_base_[i] = get_noc_addr_from_bank_id<true>(bank, base + recv_slab_offset_[i]);
-                    selected_[i] = 0;
-                    group_block_[i] = 0;
-                }
+                slab_noc_base_[i] = get_noc_addr_from_bank_id<true>(bank, base + recv_slab_offset_[i]);
+                selected_[i] = 0;
+                group_block_[i] = 0;
             }
         }
         cached_layout_offset_ = layout_offset;
@@ -227,7 +223,6 @@ private:
     uint32_t group_block_[fifo::kMaxReceivers] = {};
 #if !defined(NOC_API_V1)
     uint32_t last_src_coord_ = ~0u;
-    bool reads_prepared_ = false;
 #endif
 };
 

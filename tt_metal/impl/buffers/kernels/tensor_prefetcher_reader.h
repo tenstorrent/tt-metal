@@ -26,7 +26,8 @@
 //
 // A BlockSource has these members, `i` naming a receiver of the tensor's TensorStream:
 //   void begin_request(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t num_lanes, const uint32_t* lane_receivers)
-//       Before the reader serves the tensors of `slot`, with each lane's receiver count cached from the pipe config.
+//       Before the reader serves the tensors of `slot`, with each lane's receiver count as its pipe config gives it
+//       for this slot (count_receivers).
 //   uint32_t plan_blocks(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t e, const TensorStream& stream,
 //                        uint32_t layout_offset, uint32_t read_trid)
 //       Only in a planning reader: how many blocks each receiver gets of tensor `e` of `slot`, planned as
@@ -56,7 +57,6 @@
 
 #include <stdint.h>
 
-#include <algorithm>
 #include <type_traits>
 #include <utility>
 
@@ -102,8 +102,8 @@ struct ReaderState {
     StageCursor land[fifo::kMaxReceivers];
     // Bytes of each receiver's share staged: published (`staged`), and counting the reads in flight (`issued`). And
     // the pusher's count for it as last read: it only grows, so the reader reads it again only when the count it has
-    // does not leave room for the longest run it could read. The host zeroes the shared counts before launch, and
-    // this kernel is the only writer of `staged`, so these start at 0 with them.
+    // does not leave room for the longest run it could read. The shared counts start at 0 (stage_counts), and this
+    // kernel is the only one that adds to `staged`, so these start at 0 with them.
     uint32_t staged[fifo::kMaxReceivers] = {};
     uint32_t issued[fifo::kMaxReceivers] = {};
     uint32_t pushed_seen[fifo::kMaxReceivers] = {};
@@ -162,6 +162,14 @@ FORCE_INLINE bool land_passes(ReaderState& state, BlockSource& source) {
     return landed;
 }
 
+// Termination: waits for every read in flight to land, without publishing it.
+[[gnu::cold, gnu::noinline]] inline void abandon_passes(ReaderState& state) {
+    for (uint32_t k = 0; k < ReaderState::kMaxPasses; ++k) {
+        noc_async_read_barrier_with_trid(kTrids[k]);
+    }
+    state.queue.in_flight = 0;
+}
+
 // Waits for every read in flight to land and publishes it. False, with nothing in flight, if termination was
 // requested first.
 template <typename BlockSource>
@@ -170,10 +178,7 @@ template <typename BlockSource>
     WAYPOINT("TRLW");
     while (state.queue.in_flight > 0) {
         if (!land_passes(state, source) && requests.terminate_requested()) {
-            for (uint32_t k = 0; k < ReaderState::kMaxPasses; ++k) {
-                noc_async_read_barrier_with_trid(kTrids[k]);
-            }
-            state.queue.in_flight = 0;
+            abandon_passes(state);
             return false;
         }
     }
@@ -198,9 +203,6 @@ template <typename BlockSource>
     }
     uint32_t to_issue = stream.num_receivers * blocks;
     uint32_t idle_passes = 0;
-    // Polling the uncached terminate word costs an L1 round trip (~38 cycles). Checking every 32 idle passes keeps
-    // shutdown reaction under ~1 us while keeping the active poll loop free of uncached stalls.
-    constexpr uint32_t kIdlePollPeriod = 32;
     WAYPOINT("TRSW");
     while (to_issue > 0) {
         bool progressed = land_passes(state, source);
@@ -279,7 +281,7 @@ template <typename BlockSource>
             } else {
                 WAYPOINT("TRSB");
             }
-            if ((++idle_passes & (kIdlePollPeriod - 1)) == 0 && requests.terminate_requested()) {
+            if (requests.terminate_requested_throttled(++idle_passes)) {
                 land_all_passes(requests, state, source);
                 return false;
             }
@@ -293,10 +295,8 @@ template <typename BlockSource>
 }
 
 // The stage-ring layout, kept across slots so consecutive PREFETCH slots with the same receiver count skip the
-// divisions. Each lane's receiver count is read from its pipe's config page for every slot: a pipe created after
-// another is freed may take the same config page with a different receiver count.
+// divisions.
 struct StageLayout {
-    uint32_t lane_receivers[TENSOR_PREFETCHER_LANES] = {};
     uint32_t num_receivers = 0;
     uint32_t share_bytes = 0;
 };
@@ -319,20 +319,11 @@ bool stage_request(
         return true;  // DRAIN is the pusher's alone.
     }
     // Publish any passes from the previous slot that have already landed before stalling on uncached slot loads.
-    if (state.queue.in_flight > 0) {
-        land_passes(state, source);
-    }
+    land_passes(state, source);
     const uint32_t num_tensors = header->prefetch.num_entries;
     if (num_tensors != 0) {
-        uint32_t num_receivers = 0;
-        for (uint32_t l = 0; l < num_lanes; ++l) {
-            volatile tt_l1_ptr uint32_t* cfg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                LanePage(slot, l).header()->prefetch.target_config_page_addr);
-            const uint32_t lr = experimental::load_prefetcher_pipe_config_word(cfg, REMOTE_DFB_CFG_NUM_RECEIVERS);
-            layout.lane_receivers[l] = lr;
-            num_receivers += lr;
-            ASSERT(num_receivers <= fifo::kMaxReceivers);
-        }
+        uint32_t lane_receivers[TENSOR_PREFETCHER_LANES];
+        const uint32_t num_receivers = count_receivers(slot, num_lanes, lane_receivers);
         uint32_t share_bytes = layout.share_bytes;
         if (num_receivers != layout.num_receivers) {
             // Drain any in-flight reads from the old layout before waiting for the pusher and resetting shares.
@@ -351,27 +342,21 @@ bool stage_request(
         TensorStream stream;
         stream.num_receivers = num_receivers;
         stream.share_bytes = share_bytes;
-        source.begin_request(slot, num_lanes, layout.lane_receivers);
+        source.begin_request(slot, num_lanes, lane_receivers);
 
         uint32_t prev_layout_offset = ~0u;
         uint32_t max_run_blocks = 1;
         for (uint32_t e = 0; e < num_tensors; ++e) {
-            if (e > 0 && state.queue.in_flight > 0) {
+            if (e > 0) {
                 land_passes(state, source);
             }
             const uint32_t layout_offset = page0.entry(e)->layout_offset;
             if (layout_offset != prev_layout_offset) {
                 volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout0 =
-                    reinterpret_cast<volatile tt_l1_ptr TensorPrefetcherTensorLayout*>(
-                        reinterpret_cast<volatile tt_l1_ptr uint8_t*>(header) + layout_offset);
-                // Receiver-contiguous and batched: the host rejects the rest for this placement.
-                ASSERT(
-                    layout0->layout_mode == static_cast<uint32_t>(TensorPrefetcherLayoutMode::ReceiverContiguous) &&
-                    layout0->streaming == 0);
+                    staged_layout(page0, layout_offset, share_bytes);
                 stream.block_bytes = layout0->page_bytes_per_recv;
                 stream.block_count = layout0->block_count;
                 stream.block_footprint = fifo::stage_block_footprint(stream.block_bytes);
-                ASSERT(stream.block_bytes <= fifo::max_stage_block_bytes(share_bytes));
                 max_run_blocks = reads_runs<BlockSource>::value ? stream.max_run_blocks() : 1;
                 prev_layout_offset = layout_offset;
             }
@@ -393,13 +378,8 @@ bool stage_request(
         }
     }
     // Keep passes in flight into a queued PREFETCH slot; otherwise land them all now.
-    volatile tt_l1_ptr fifo::SlotHeader* next = requests.next_slot();
-    const bool next_is_prefetch = next != nullptr && next->command == fifo::kSlotRequest &&
-                                  LanePage(next, 0).header()->base.cmd_id == tt::tt_metal::DRAM_PREFETCHER_CMD_PREFETCH;
-    if (next_is_prefetch) {
-        if (state.queue.in_flight > 0) {
-            land_passes(state, source);
-        }
+    if (next_prefetch_slot(requests) != nullptr) {
+        land_passes(state, source);
         return true;
     }
     return land_all_passes(requests, state, source);
@@ -414,10 +394,7 @@ void run_reader(BlockSource& source) {
         return stage_request(requests, slot, layout, reader_state, source);
     });
     if (reader_state.queue.in_flight > 0) {
-        for (uint32_t k = 0; k < ReaderState::kMaxPasses; ++k) {
-            noc_async_read_barrier_with_trid(kTrids[k]);
-        }
-        reader_state.queue.in_flight = 0;
+        abandon_passes(reader_state);
     }
 }
 

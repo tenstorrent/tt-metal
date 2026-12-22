@@ -22,7 +22,6 @@
 
 #include <stdint.h>
 
-#include <algorithm>
 #include <new>
 #include <optional>
 
@@ -42,7 +41,6 @@ using tensor_prefetcher::blocks_in;
 using tensor_prefetcher::FifoConsumer;
 using tensor_prefetcher::kTrids;
 using tensor_prefetcher::LanePage;
-using tensor_prefetcher::region;
 using tensor_prefetcher::stage_ring_base;
 using tensor_prefetcher::stage_ring_size;
 namespace stage_counts = tensor_prefetcher::stage_counts;
@@ -93,10 +91,11 @@ struct alignas(64) Rx {
     uint32_t run_skip = 0;
     uint32_t run_need = 0;
     uint16_t run_blocks = 0;
-    // Most blocks one run carries from pipe half-ring / transfer cap, and further clamped by contiguous blocks in the
-    // stage share for the pipe's entry_size (1 when a block's footprint exceeds its size).
+    // The most blocks one run carries: what one transfer moves (TensorStream::max_run_blocks), at most half the pipe's
+    // ring, and 1 when a block's stage footprint exceeds its size (its blocks do not lie back to back). A run is
+    // credited only once all of it has left this core, so a run that filled a ring would leave its receiver with
+    // nothing to take while the run was written; with half, the receiver takes one half while the other is written.
     uint16_t max_run_blocks = 0;
-    uint16_t tensor_max_run = 0;
     uint8_t lane = 0;
     uint8_t runs = 0;
 };
@@ -132,14 +131,15 @@ public:
             PrefetcherPipe& pipe = (*this)[l];
             const uint32_t ring_entries = pipe.ring_entries();
             const uint32_t half_ring = ring_entries < 2 ? 1 : ring_entries / 2;
-            const uint32_t max_run = half_ring < transfer_blocks ? half_ring : transfer_blocks;
-            const uint32_t tensor_max_run = max_run < contiguous_blocks ? max_run : contiguous_blocks;
+            const uint32_t ring_max_run = half_ring < transfer_blocks ? half_ring : transfer_blocks;
+            const uint32_t max_run = ring_max_run < contiguous_blocks ? ring_max_run : contiguous_blocks;
             // The lanes' receivers in lane order, as TensorStream numbers them.
             const uint32_t num_receivers = pipe.num_receivers();
             for (uint32_t r = 0; r < num_receivers; ++r, ++i) {
                 ASSERT(i < fifo::kMaxReceivers);
                 const PrefetcherPipe::ReceiverRing ring = pipe.receiver_ring(r, Noc{});
-                // issue_credit() pre-programs NOC_AT_IND_32(0), which requires 16 B-aligned credit targets.
+                // prepare_writes() pre-programs NOC_AT_IND_32(0) for issue_credit(), which requires 16 B-aligned
+                // credit targets.
                 ASSERT(((ring.sent_noc_addr >> 2) & 0x3) == 0);
                 if (r == 0) {
                     lane_ring_[l] = {
@@ -157,7 +157,6 @@ public:
                 x.inflight_units = 0;
                 x.next_offset = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ring.cursor_addr);
                 x.max_run_blocks = static_cast<uint16_t>(max_run);
-                x.tensor_max_run = static_cast<uint16_t>(tensor_max_run);
                 x.lane = static_cast<uint8_t>(l);
                 x.runs = 0;
             }
@@ -260,34 +259,27 @@ FORCE_INLINE void issue_credit(uint64_t sent_noc_addr, uint32_t units) {
         false /*linked*/,
         true /*posted*/,
         MEM_NOC_ATOMIC_RET_VAL_ADDR);
-#elif defined(NOC_API_V3)
+#else
+#if defined(NOC_API_V3)
     __builtin_riscv_ttrocc_scmdbuf_wr_reg(TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, sent_noc_addr);
-    __builtin_riscv_ttrocc_scmdbuf_wr_reg(
-        TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_INLINE_DATA_REG_OFFSET / 8, static_cast<uint64_t>(units));
-    __builtin_riscv_ttrocc_scmdbuf_issue_trans();
 #else
     __builtin_riscv_ttrocc_scmdbuf_wr_reg(
         TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, static_cast<uint32_t>(sent_noc_addr));
     __builtin_riscv_ttrocc_scmdbuf_wr_reg(
         TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_COORD_REG_OFFSET / 8,
         static_cast<uint32_t>(sent_noc_addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
+#endif
     __builtin_riscv_ttrocc_scmdbuf_wr_reg(
         TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_INLINE_DATA_REG_OFFSET / 8, static_cast<uint64_t>(units));
     __builtin_riscv_ttrocc_scmdbuf_issue_trans();
 #endif
 }
 
-// A NoC write of `len` bytes from this core's L1 to `dst`, tagged `trid`, on the write command buffer and
-// NOC_UNICAST_WRITE_VC: what Noc::async_write<NocOptions::TXN_ID> issues, less the registers prepare_writes set.
-FORCE_INLINE void write_with_trid(uint32_t src, uint64_t dst, uint32_t len, uint32_t trid) {
-    DEBUG_SANITIZE_NOC_TXN_ID(noc_index, trid);
+#if !defined(NOC_API_V1)
+// Issues a write on the write command buffer whose id, and on NOC_API_V2 destination core, are already set: only the
+// source, the address in the destination core and the length change.
+FORCE_INLINE void issue_write(uint32_t src, uint64_t dst, uint32_t len) {
     DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, dst, src, len);
-#if defined(NOC_API_V1)
-    ncrisc_noc_fast_write_any_len<noc_mode, true>(
-        noc_index, write_cmd_buf, src, dst, len, NOC_UNICAST_WRITE_VC, false, false, 1, true, false, trid);
-#else
-    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_TR_ID_REG_OFFSET / 8, trid);
 #if defined(NOC_API_V3)
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8, noc_v3_local_operand(src));
@@ -298,14 +290,31 @@ FORCE_INLINE void write_with_trid(uint32_t src, uint64_t dst, uint32_t len, uint
         write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8, src);
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, static_cast<uint32_t>(dst));
+#endif
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8, len);
+    __builtin_riscv_ttrocc_cmdbuf_issue_trans(write_cmd_buf);
+}
+#endif
+
+// A NoC write of `len` bytes from this core's L1 to `dst`, tagged `trid`, on the write command buffer and
+// NOC_UNICAST_WRITE_VC: what Noc::async_write<NocOptions::TXN_ID> issues, less the registers prepare_writes set.
+FORCE_INLINE void write_with_trid(uint32_t src, uint64_t dst, uint32_t len, uint32_t trid) {
+    DEBUG_SANITIZE_NOC_TXN_ID(noc_index, trid);
+#if defined(NOC_API_V1)
+    DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, dst, src, len);
+    ncrisc_noc_fast_write_any_len<noc_mode, true>(
+        noc_index, write_cmd_buf, src, dst, len, NOC_UNICAST_WRITE_VC, false, false, 1, true, false, trid);
+#else
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_TR_ID_REG_OFFSET / 8, trid);
+#if !defined(NOC_API_V3)
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         write_cmd_buf,
         TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_COORD_REG_OFFSET / 8,
         static_cast<uint32_t>(dst >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
 #endif
-    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8, len);
-    __builtin_riscv_ttrocc_cmdbuf_issue_trans(write_cmd_buf);
+    issue_write(src, dst, len);
 #endif
 }
 
@@ -315,21 +324,7 @@ FORCE_INLINE void write_rest_of_run(uint32_t src, uint64_t dst, uint32_t len, [[
 #if defined(NOC_API_V1)
     write_with_trid(src, dst, len, trid);
 #else
-    DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, dst, src, len);
-#if defined(NOC_API_V3)
-    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8, noc_v3_local_operand(src));
-    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, dst);
-#else
-    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8, src);
-    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, static_cast<uint32_t>(dst));
-#endif
-    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8, len);
-    __builtin_riscv_ttrocc_cmdbuf_issue_trans(write_cmd_buf);
+    issue_write(src, dst, len);
 #endif
 }
 
@@ -420,14 +415,7 @@ private:
 
     [[gnu::cold, gnu::noinline]] static uint32_t count_slot_receivers(
         volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t num_lanes) {
-        uint32_t total = 0;
-        for (uint32_t l = 0; l < num_lanes; ++l) {
-            const uint32_t cfg = LanePage(slot, l).header()->prefetch.target_config_page_addr;
-            total += experimental::load_prefetcher_pipe_config_word(
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cfg), REMOTE_DFB_CFG_NUM_RECEIVERS);
-        }
-        ASSERT(total > 0 && total <= fifo::kMaxReceivers);
-        return total;
+        return tensor_prefetcher::count_receivers(slot, num_lanes);
     }
 
     // Credits every run whose writes have left this core's L1, oldest first, and returns whether any did.
@@ -510,7 +498,7 @@ private:
         const bool wraps = stage_offset + footprint > share_bytes;
         const uint32_t at = wraps ? 0 : stage_offset;
         const uint32_t skip = wraps ? share_bytes - stage_offset : 0;
-        uint32_t longest = blocks_left < x.tensor_max_run ? blocks_left : x.tensor_max_run;
+        uint32_t longest = blocks_left < x.max_run_blocks ? blocks_left : x.max_run_blocks;
         longest = blocks_in(share_bytes - at, footprint, longest);
         x.run_at = at;
         x.run_skip = skip;
@@ -549,15 +537,8 @@ private:
                 }
                 const uint32_t layout_offset = page0.entry(e)->layout_offset;
                 if (layout_offset != cached_layout_offset) {
-                    volatile tt_l1_ptr tt::tt_metal::TensorPrefetcherTensorLayout* layout =
-                        reinterpret_cast<volatile tt_l1_ptr tt::tt_metal::TensorPrefetcherTensorLayout*>(
-                            reinterpret_cast<volatile tt_l1_ptr uint8_t*>(page0.header()) + layout_offset);
-                    ASSERT(
-                        layout->layout_mode ==
-                            static_cast<uint32_t>(tt::tt_metal::TensorPrefetcherLayoutMode::ReceiverContiguous) &&
-                        layout->streaming == 0);
-                    block_bytes = layout->page_bytes_per_recv;
-                    ASSERT(block_bytes <= fifo::max_stage_block_bytes(share_bytes));
+                    block_bytes =
+                        tensor_prefetcher::staged_layout(page0, layout_offset, share_bytes)->page_bytes_per_recv;
                     cached_layout_offset = layout_offset;
                 }
                 uint32_t blocks = 0;
@@ -588,10 +569,6 @@ private:
 
                 uint32_t first_receiver = 0;
                 uint32_t idle_passes = 0;
-                // Polling the uncached terminate word costs an L1 round trip (~38 cycles). Checking every 32 idle
-                // passes keeps shutdown reaction under ~1 us while keeping the active poll loop free of uncached
-                // stalls.
-                constexpr uint32_t kIdlePollPeriod = 32;
                 WAYPOINT("TPPW");
                 while (to_write > 0) {
                     bool progressed = queue_.in_flight != 0 && credit_sent();
@@ -671,7 +648,7 @@ private:
                         } else {
                             WAYPOINT("TPPR");
                         }
-                        if ((++idle_passes & (kIdlePollPeriod - 1)) == 0 && requests.terminate_requested()) {
+                        if (requests.terminate_requested_throttled(++idle_passes)) {
                             abandon();
                             return false;
                         }
@@ -684,11 +661,8 @@ private:
             }
         }
         // Keep runs in flight into a queued PREFETCH slot that targets the same pipes; otherwise finish now.
-        volatile tt_l1_ptr fifo::SlotHeader* next = requests.next_slot();
-        const bool next_continues =
-            next != nullptr && next->command == fifo::kSlotRequest && pipes_ &&
-            pipes_->carries(next, next->num_lanes) &&
-            LanePage(next, 0).header()->base.cmd_id == tt::tt_metal::DRAM_PREFETCHER_CMD_PREFETCH;
+        volatile tt_l1_ptr fifo::SlotHeader* next = pipes_ ? tensor_prefetcher::next_prefetch_slot(requests) : nullptr;
+        const bool next_continues = next != nullptr && pipes_->carries(next, next->num_lanes);
         return next_continues || finish(requests);
     }
 
@@ -699,6 +673,7 @@ private:
         for (uint32_t t = 0; t < num_targets; ++t) {
             const uint32_t config_page_addr = targets[t];
             volatile tt_l1_ptr uint32_t* config_page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(config_page_addr);
+            // Keep the entry size the pipe last applied, so draining never re-grids it.
             PrefetcherPipe pipe(
                 DramSenderConfigPage{config_page_addr},
                 experimental::load_prefetcher_pipe_config_word(config_page, PREFETCHER_PIPE_CFG_APPLIED_ENTRY_SIZE));
@@ -725,6 +700,9 @@ private:
     TridQueue queue_;
 };
 
+// kernel_main keeps the Pusher on its stack, which shares the dispatch data-movement core's local memory
+// (MEM_DISPATCH_DM_LOCAL_SIZE) with the kernel's thread-local globals, the firmware's frames and the frames of every
+// call the pusher makes. A quarter of the local memory for the Pusher leaves the rest for those.
 static_assert(
     sizeof(Pusher) <= MEM_DISPATCH_DM_LOCAL_SIZE / 4,
     "The Pusher outgrows its share of the dispatch data-movement core's stack");
@@ -735,6 +713,7 @@ void kernel_main() {
     WAYPOINT("TPCW");
     while (!tensor_prefetcher::stage_counts::ready()) {
     }
+    // On the stack: the kernel runs until fast dispatch ends, and a global would need a destructor at exit.
     Pusher pusher;
     tensor_prefetcher::serve_requests(
         [&pusher](const FifoConsumer& requests, volatile tt_l1_ptr fifo::SlotHeader* slot) {

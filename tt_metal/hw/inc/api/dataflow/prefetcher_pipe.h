@@ -1342,14 +1342,16 @@ private:
         constexpr uint32_t kReqVc = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_REQ_VC_REG_OFFSET / 8;
         constexpr uint32_t kRespVc = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_RESP_VC_REG_OFFSET / 8;
         constexpr uint32_t kDestAddr = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8;
-        constexpr uint32_t kDestCoord = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_COORD_REG_OFFSET / 8;
+        [[maybe_unused]] constexpr uint32_t kDestCoord = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_COORD_REG_OFFSET / 8;
         constexpr uint32_t kLen = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8;
         constexpr uint32_t kTags = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_PACKET_TAGS_REG_OFFSET / 8;
         const uint64_t saved_misc = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kMisc);
         const uint64_t saved_req_vc = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kReqVc);
         const uint64_t saved_resp_vc = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kRespVc);
         const uint64_t saved_dest_addr = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kDestAddr);
+#if !defined(NOC_API_V3)
         const uint64_t saved_dest_coord = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kDestCoord);
+#endif
         const uint64_t saved_len = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kLen);
         const uint64_t saved_tags = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kTags);
 
@@ -1373,7 +1375,9 @@ private:
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kReqVc, saved_req_vc);
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kRespVc, saved_resp_vc);
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kDestAddr, saved_dest_addr);
+#if !defined(NOC_API_V3)
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kDestCoord, saved_dest_coord);
+#endif
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kLen, saved_len);
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kTags, saved_tags);
     }
