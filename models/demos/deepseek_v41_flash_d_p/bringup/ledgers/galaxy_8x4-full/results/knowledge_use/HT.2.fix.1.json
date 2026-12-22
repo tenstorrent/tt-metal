@@ -1,0 +1,25 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [
+  "DS41-380",
+  "DS41-513",
+  "DS41-616"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HT.2",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T20:24:56",
+  "head": "b02fb85363d",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HT.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_tails_isolation.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py"
+  ]
+ }
+}

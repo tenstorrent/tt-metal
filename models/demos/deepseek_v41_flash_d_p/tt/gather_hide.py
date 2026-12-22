@@ -551,28 +551,15 @@ class Hide:
             STATS["tails"] += len(group.ckvs)
             gathers = [(-1, lambda sub: history_gather.owned_tails_send(plan, sub))] + pieces
             return self.split.region(gathers, steps, "indexer")
-        plans = []
-        for k, r in enumerate(self.oc.pk.segs):
-            c = r.state.compress.get(s)
-            if c is None or s in r.state.shared_compress:
-                continue
-            ckv = c.ckv
-            nb = history_gather.chunk_periods(r.start, self.chunk, r.run_end)  # (OT.1 / KC.1)
-            local_rows = nb * ckv.stripe // ckv.ratio  # (tt/sparse_attention._compressed's gather rows)
-            p = history_gather.tail_prepare(ckv, r.start, local_rows, loc=self._loc(ckv, k))
-            if p is not None:
-                plans.append(p)
-        if not plans:
-            return serial()
-        STATS["tails"] += len(plans)
-        # ONE gather for every segment's tail (each owner's rows of every segment, segment after segment): a tail is
-        # latency-bound (~0.45 ms on the gather column for 1.3 MB, PB.3H stamps), four back to back stalled the steps
-        small = self._small(plans)
-        x = history_gather.tails_input(plans)
-        gathers = [(-1, lambda sub: history_gather.tails_gather(plans, x, small, sub))]
-        out = self.split.region(gathers, steps, "indexer")
-        history_gather.tails_finish(plans, small)
-        return out
+        # HT.2 (OWNER 2026-12-22, DS41-616): the basic (non-owned) tail loop was dead and is removed. Hide is made only
+        # by tt/packed_glued.GluedCall, whose attention (packed_onecall.sdpa_lanes) needs HISTORY_FORMAT=bfp4; under
+        # bfp4 GluedCall.owned is on and every gathered source with a hidden history has an owned group. A source
+        # without one (HISTORY_GATHER_HIDE=off, or a bf16 history) has no tested tail path here: refuse it.
+        raise RuntimeError(
+            f"PACKED_GATHER_HIDE=on: KV source {s} has no owned history group (Hide.tails' non-owned tail loop was "
+            "removed by HT.2, DS41-616: the glued one-call path needs HISTORY_FORMAT=bfp4 and HISTORY_GATHER_HIDE=on, "
+            f"which make every gathered source owned; owned={getattr(self.oc, 'owned', None)})"
+        )
 
     def topk(self, i: int, steps: list):
         """Layer i's index top-k: an engine region (GE.1) beside the engine's walk; the basic plan runs it as is."""

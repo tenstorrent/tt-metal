@@ -1,0 +1,56 @@
+{
+ "used": [
+  {
+   "id": "DS41-616",
+   "how": "the basic tail loop is dead on HEAD, so it is replaced by a raise; the test runs the bfp4 shipped history only",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-380",
+   "how": "reach wrappers (tails, owned_tails_prepare/send, Engine.region) are set on the modules Hide.tails' globals read; the poison uses that history_gather's _BUF",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-513",
+   "how": "served digests read the engram tails and id history only after model.wait_engram()",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the gate's test_determinism unit asks for a fresh process, so a later unit's Bench may be the process's only model load; a test must allow loads <= 1, not == 0"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the model change only removes a dead branch, and the rest is test-side"
+  },
+  {
+   "id": "OV-187",
+   "answer": "done",
+   "evidence": "(1) the 3 owned history buffers are poisoned with 0x77 before all 12 case-chunk calls; (2) eng's packed slots are rotated J->3 K->0 L->1 M->2; (3) the test asserts eng basic == 0 and records tails_<v>_tail_sends (noeng 6, 3072 rows) and tails_<v>_engine_tail_launches (eng 6), each required > 0; (4) bystanders are digested 3 times, at the variant boundaries. Gate: PASS HT.2"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HT.2",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T20:48:57",
+  "head": "3a3a8acaa64",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HT.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HT.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HT.2.fix.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_tails_isolation.py"
+  ]
+ }
+}

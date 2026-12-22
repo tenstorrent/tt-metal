@@ -1645,3 +1645,26 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
 - Per-chunk values: none touched. The kernel's wait depends on K and num_chunks, which are compile-time args of the program it is already in, so it adds no runtime arg and no new program-cache key.
 - Device runs: none, by owner order (the orchestrator measures both sides through the gate's units). I wrote no probe record (the overseer records TW.1's table) and ran no gate --check.
 - NON-MODEL CHANGE: tt_metal/tt-llk/.../ckernel_sfpu_topk_xl_split.h: upstream 40d443f5bed1's fix, byte-identical (already upstream).
+
+## HT.2 attempt 2 (fix, 2026-12-22): isolation of a packed chunk whose segment ends inside it, two variants (noeng / eng)
+- Model change (kept from attempt 1): tt/gather_hide.py Hide.tails. The basic (non-owned) tail loop is replaced by a
+  RuntimeError that names the reason (DS41-616: dead on HEAD, because bfp4 makes every gathered source owned). The
+  owned branch and the engine branch are unchanged.
+- New test: tests/packed/test_tails_isolation.py (ISOLATION_TEST, BATCH_SHARED, the gate's full load and shipped
+  settings, bfp4 history). The case is J [0,8192), [8192,14336), then J[14336,16384) | K | L | M [0,2048). J's segment
+  starts mid-period and ends inside the chunk, so chunk_periods trims it (2 periods, not 3).
+  - noeng: the basic plan, Hide.tails' owned branch.
+  - eng: the same load with GATHER_ENGINE_ALWAYS=on at call time.
+- OV-187 fixes in this attempt:
+  1. Before EVERY case-chunk call (alone and packed), every owned history buffer (history_gather._BUF, hist_owners set,
+     bfp4) is filled with 0x77 on the device: page_copy from one junk tensor per shape. Without this, the alone J leaves
+     its tail rows in the source's shared buffer.
+  2. eng's packed slots are rotated (J K L M -> 3 0 1 2).
+  3. Actual sends are counted: owned_tails_send calls and rows (noeng), and gather_engine.Engine.region launches with
+     an oob piece (eng). Both are wrapped on the modules Hide's globals read (DS41-380). Each must be > 0, and eng must
+     have 0 basic chunks.
+  4. Bystander digests are taken only 3 times: before noeng, between the variants, after eng.
+- Gotcha: the gate's test_determinism unit asks for a fresh process, so this unit's Bench may be the process's one model
+  load. The test asserts loads <= 1 (attempt 1 asserted == 0 and failed on that alone; its isolation was clean).
+- Per-chunk values: none touched. The model change only removes a dead branch, and the test's poison is test-side.
+- Re-run: `gate HT.2 --spec $BRINGUP_SPEC --check --unit HT.2#test_tails_isolation`.
