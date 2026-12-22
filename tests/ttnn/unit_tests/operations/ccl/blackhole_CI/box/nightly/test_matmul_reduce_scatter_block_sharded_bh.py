@@ -17,26 +17,31 @@ NUM_CALLS = 2
 
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
-def test_matmul_reduce_scatter_block_sharded_in0(mesh_device):
+@pytest.mark.parametrize("transpose_mcast", [False, True], ids=["row_mcast", "transposed_mcast"])
+def test_matmul_reduce_scatter_block_sharded_in0(mesh_device, transpose_mcast):
     torch.manual_seed(0)
     nd = mesh_device.get_num_devices()
+    # A rectangular grid: with transpose_mcast, M runs along x and in0's K shards along y.
     grid_x, grid_y = 8, 4
-    M, K_local, N = 128, 256, 512
+    M, K_local, N = (256 if transpose_mcast else 128), 256, 512
     K = K_local * nd
-    per_core_M = M // TILE // grid_y
-    per_core_N = N // TILE // grid_x
-    in0_block_w = K_local // TILE // grid_x
+    m_cores, n_cores = (grid_x, grid_y) if transpose_mcast else (grid_y, grid_x)
+    per_core_M = M // TILE // m_cores
+    per_core_N = N // TILE // n_cores
+    in0_block_w = K_local // TILE // n_cores
 
     grid_size = mesh_device.compute_with_storage_grid_size()
     sem_crs = ttnn.CoreRangeSet(
         {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_size.x - 1, grid_size.y - 1))}
     )
-    in0_mem = ttnn.create_sharded_memory_config(
-        shape=(per_core_M * TILE, in0_block_w * TILE),
-        core_grid=ttnn.CoreGrid(y=grid_y, x=grid_x),
-        strategy=ttnn.ShardStrategy.BLOCK,
-        orientation=ttnn.ShardOrientation.ROW_MAJOR,
-        use_height_and_width_as_shard_shape=True,
+    in0_mem = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))}),
+            [per_core_M * TILE, in0_block_w * TILE],
+            ttnn.ShardOrientation.COL_MAJOR if transpose_mcast else ttnn.ShardOrientation.ROW_MAJOR,
+        ),
     )
 
     def to_device(t, mapper, memory_config=ttnn.DRAM_MEMORY_CONFIG):
@@ -73,7 +78,7 @@ def test_matmul_reduce_scatter_block_sharded_in0(mesh_device):
         out_subblock_w=1,
         per_core_M=per_core_M,
         per_core_N=per_core_N,
-        transpose_mcast=False,
+        transpose_mcast=transpose_mcast,
         fused_activation=None,
         fuse_batch=True,
     )
