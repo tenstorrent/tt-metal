@@ -101,27 +101,26 @@ void apply_statistics_inplace(const uint32_t cb_attention_weights, const uint32_
 
 // Applies softmax statistics (exp(S - lse)) directly on DST registers.
 // Scores must already be in DST[scores_reg] from the matmul + mask/scale.
-// Loads lse from cb_intermediates via column-broadcast and computes in-place using SFPU.
-// Scores stay in DST at full FP32 — no CB roundtrip, no TF32 truncation.
+// lse is loaded from cb_intermediates with a column broadcast at full fp32: cb_intermediates is
+// UnpackToDestFp32, so unary_bcast takes the 32-bit path through DST. Through SrcB, lse would be truncated to
+// Tf32, and an lse of 8-16 can lose up to 2^-7, which scales its whole row of P by up to 0.8%.
+// The 32-bit broadcast reads the tile with unpacker A, so unpacker A is set to the lse format for it and set
+// back to cb_matmul_srca (the preceding matmul's SrcA operand) after it: left in the matmul's format, it reads
+// the fp32 words as 16-bit values and every gradient becomes inf/NaN.
 // Must be called inside a tile_regs_acquire/commit block, after matmul + mask.
 // lse_tile_idx: the row's lse tile in cb_intermediates (a dQ work item keeps one per head fronted).
 void apply_softmax_statistics_on_dst(
-    const uint32_t scores_reg, const uint32_t cb_intermediates, const uint32_t lse_tile_idx = 0U) {
+    const uint32_t scores_reg,
+    const uint32_t cb_intermediates,
+    const uint32_t cb_matmul_srca,
+    const uint32_t lse_tile_idx = 0U) {
     const uint32_t lse_reg = scores_reg + 1U;
 
-    // Reconfigure only SrcB for the B2D broadcast (Float32 intermediates).
-    // SrcA is left as-is from the preceding matmul to preserve its format.
-    reconfig_data_format_srcb(cb_intermediates);
-
-    // Lightweight MOP reinit for unary_bcast<COL> with B2D path.
-    // Only reprograms UNPACK and MATH MOPs — does NOT reset MATH-PACK sync or PACK dest,
-    // so it is safe inside an acquire block (unlike the full unary_bcast_init).
-    UNPACK((llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(
-        false, false, cb_intermediates)));
-    MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(
-        cb_intermediates)));
-
+    reconfig_data_format(cb_intermediates, cb_intermediates);
+    unary_bcast_init<BroadcastType::COL>(cb_intermediates);
     unary_bcast<BroadcastType::COL>(cb_intermediates, lse_tile_idx, lse_reg);
+    unary_bcast_uninit<BroadcastType::COL>(cb_intermediates);
+    reconfig_data_format_srca(cb_intermediates, cb_matmul_srca);
 
     sub_binary_tile_init();
     sub_binary_tile(scores_reg, lse_reg, scores_reg);
@@ -545,6 +544,8 @@ void update_grad_row(
     }
     // Nothing in the block loop touches the unpack or math state, so the matmul is set up once for the row.
     reconfig_data_format_srca(cb_prev_srca, cb_b);
+    // matmul in0 is SrcB: program its format too, rather than rely on what the previous op left there.
+    reconfig_data_format_srcb(cb_a);
     matmul_init(cb_a, cb_b, /*transpose*/ 0);
     for (uint32_t tile_idx = 0; tile_idx < tiles_per_row; tile_idx += block_size) {
         tile_regs_acquire();
