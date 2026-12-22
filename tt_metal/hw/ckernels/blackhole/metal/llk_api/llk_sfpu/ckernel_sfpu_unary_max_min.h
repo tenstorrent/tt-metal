@@ -28,6 +28,31 @@ sfpi_inline void calculate_unary_max_min_float_body() {
     TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
 }
 
+#ifndef DISABLE_SFPLOADMACRO
+// The row loop of the two-cycle schedule: one SFPLOADMACRO (macro 0: SFPSWAP against LREG12, then the store) and
+// one SFPNOP per row. The SFPNOP is required: the simple sub-unit is busy with the SFPSWAP for two cycles, so the
+// next row's SFPSWAP cannot start in the cycle after it. Rows alternate between LREG0 and LREG1.
+//
+// Two rows per pass, so that every word is a compile-time constant and the loop unrolls for any ITERATIONS. A call
+// with ITERATIONS = 32 walks a whole tile: ADDR_MOD_6 on the SFPLOADMACRO steps Dest by one row per word, which
+// carries across the face boundaries.
+template <InstrModLoadStore MOD0, int ITERATIONS>
+sfpi_inline void unary_max_min_swap_rows() {
+    constexpr int offset = 0;
+#pragma GCC unroll 16
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG0, MOD0, ADDR_MOD_6, offset);
+        TTI_SFPNOP;
+        TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG1, MOD0, ADDR_MOD_6, offset);
+        TTI_SFPNOP;
+    }
+    if constexpr (ITERATIONS & 1) {
+        TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG0, MOD0, ADDR_MOD_6, offset);
+        TTI_SFPNOP;
+    }
+}
+#endif
+
 template <bool IS_MAX_OP = true, bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_unary_max_min(uint value) {
     // This uses SFPLOADMACRO to achieve a throughput of 2 cycles per input row.
@@ -49,16 +74,9 @@ inline void calculate_unary_max_min(uint value) {
         sfpi::dst_reg++;
     }
 #else
-    constexpr int offset = 0;
-
     sfpi::l_reg[sfpi::LRegs::LReg0].in_use();
     sfpi::l_reg[sfpi::LRegs::LReg1].in_use();
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        int a = d & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
-        TT_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset | (a >> 2));
-        TTI_SFPNOP;
-    }
+    unary_max_min_swap_rows<InstrModLoadStore::DEFAULT, ITERATIONS>();
     TTI_SFPNOP;
     TTI_SFPNOP;
 #endif
@@ -149,12 +167,7 @@ inline void calculate_unary_max_min_int32(uint value) {
 
         sfpi::l_reg[sfpi::LRegs::LReg0].in_use();
         sfpi::l_reg[sfpi::LRegs::LReg1].in_use();
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            int a = d & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
-            TT_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::INT32, ADDR_MOD_6, offset | (a >> 2));
-            TTI_SFPNOP;
-        }
+        unary_max_min_swap_rows<InstrModLoadStore::INT32, ITERATIONS>();
     }
     TTI_SFPNOP;
     TTI_SFPNOP;
