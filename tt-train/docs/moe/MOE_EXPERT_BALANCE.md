@@ -72,7 +72,7 @@ The sparse schedule (dense early, sampled later) keeps file size manageable whil
 
 ```bash
 python tt-train/sources/examples/train/train.py \
-    --config configs/nano_deepseek.yaml \
+    --config training_shakespeare_nano_deepseek_char.yaml \
     --log-expert-activations moe_activation.csv
 ```
 
@@ -145,8 +145,9 @@ Healthy routing looks like a roughly uniform color across all experts. A single 
 
 1. **Run training with logging enabled:**
    ```bash
+   mkdir -p runs/exp1
    python tt-train/sources/examples/train/train.py \
-       --config configs/nano_deepseek.yaml \
+       --config training_shakespeare_nano_deepseek_char.yaml \
        --log-expert-activations runs/exp1/moe_activation.csv \
        > runs/exp1/train.log 2>&1
    ```
