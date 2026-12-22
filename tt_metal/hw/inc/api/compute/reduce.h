@@ -48,6 +48,9 @@ namespace ckernel {
  *   - `REDUCE_SCALAR`: the scalar result is at face-0 `[0, 0]`; every other datum in the tile is zero.
  *   - `REDUCE_ROW`:    each row's reduced value is at column 0 of that row; every other datum in the tile is zero.
  *   - `REDUCE_COL`:    each column's reduced value is at row 0 of that column; every other datum in the tile is zero.
+ * On Quasar, smaller tiles with a second face along the reduced dimension (16x32 with `REDUCE_ROW` or
+ * `REDUCE_SCALAR`, 32x16 with `REDUCE_COL` or `REDUCE_SCALAR`) still pack that face as it is in Dst
+ * (https://github.com/tenstorrent/tt-metal/issues/69850).
  * A reset to the default packer mask happens via `reduce_uninit` (or by the next non-reduce init); until then this
  * contract holds for every pack into `ocb`.
  *
