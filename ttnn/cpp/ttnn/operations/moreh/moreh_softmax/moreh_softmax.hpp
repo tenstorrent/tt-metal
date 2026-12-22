@@ -9,6 +9,8 @@
 
 namespace ttnn {
 
+[[deprecated("moreh_softmax is deprecated; use ttnn::softmax, or ttnn::moreh_softmin / ttnn::moreh_logsoftmax for "
+             "op = SOFTMIN / LOGSOFTMAX, instead.")]]
 Tensor moreh_softmax(
     const Tensor& input_tensor,
     uint32_t dim,

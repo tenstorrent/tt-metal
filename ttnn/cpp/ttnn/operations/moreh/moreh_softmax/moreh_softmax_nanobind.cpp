@@ -11,9 +11,25 @@
 
 #include "moreh_softmax.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 #include "ttnn-nanobind/export_enum.hpp"
 
 namespace ttnn::operations::moreh::moreh_softmax {
+namespace {
+Tensor moreh_softmax_deprecated(
+    const Tensor& input_tensor,
+    uint32_t dim,
+    const std::optional<Tensor>& output_tensor,
+    MorehSoftmaxOp op,
+    MorehSoftmaxOpParallelizationStrategy strategy,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    ttnn::warn_deprecated(
+        "ttnn.moreh_softmax",
+        "ttnn.softmax, or ttnn.moreh_softmin / ttnn.moreh_logsoftmax for op=SOFTMIN / LOGSOFTMAX,");
+    return ttnn::moreh_softmax(input_tensor, dim, output_tensor, op, strategy, memory_config, compute_kernel_config);
+}
+}  // namespace
 
 void bind_moreh_softmax_operation(nb::module_& mod) {
     export_enum<MorehSoftmaxOp>(mod, "MorehSoftmaxOp");
@@ -24,6 +40,10 @@ void bind_moreh_softmax_operation(nb::module_& mod) {
         Moreh Softmax Operation
 
         Computes softmax along the specified dimension.
+
+        .. deprecated:: 0.86
+           Use ``ttnn.softmax`` instead. For ``op=MorehSoftmaxOp.SOFTMIN`` or ``LOGSOFTMAX``, use
+           ``ttnn.moreh_softmin`` or ``ttnn.moreh_logsoftmax``.
 
         Args:
             input_tensor (ttnn.Tensor): The input tensor.
@@ -43,7 +63,7 @@ void bind_moreh_softmax_operation(nb::module_& mod) {
     ttnn::bind_function<"moreh_softmax">(
         mod,
         moreh_softmax_doc,
-        &ttnn::moreh_softmax,
+        &moreh_softmax_deprecated,
         nb::arg("input_tensor").noconvert(),
         nb::arg("dim").noconvert(),
         nb::kw_only(),

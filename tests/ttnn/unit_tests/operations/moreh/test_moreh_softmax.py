@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
+
 import pytest
 import torch
 
@@ -227,3 +229,19 @@ def test_moreh_softmax_provided_output(device):
 def test_moreh_softmax_backward_provided_output(device):
     torch.manual_seed(0)
     run_moreh_softmax_backward_nan_pad_test([2, 32, 128], 2, BackwardStrategy.SMALL_W, device, provide_output=True)
+
+
+@pytest.mark.parametrize("call", ["moreh_softmax", "operations.moreh.softmax"])
+def test_moreh_softmax_is_deprecated(call, device):
+    """ttnn.moreh_softmax warns at the caller's line, also through the ttnn.operations.moreh alias, and still runs."""
+    op = ttnn.moreh_softmax if call == "moreh_softmax" else ttnn.operations.moreh.softmax
+    torch_input = torch.randint(0, 4, [32, 32]).to(torch.bfloat16)
+    tt_input = create_ttnn_tilized_tensor(torch_input, device, ttnn.bfloat16)
+    with pytest.warns(FutureWarning, match=r"^ttnn\.moreh_softmax is deprecated .*use ttnn\.softmax") as record:
+        call_line = inspect.currentframe().f_lineno + 1
+        result = op(tt_input, 1)
+    assert [(w.filename, w.lineno) for w in record if issubclass(w.category, FutureWarning)] == [(__file__, call_line)]
+    passing, output_pcc = comp_allclose_and_pcc(
+        torch.softmax(torch_input.float(), 1), ttnn.to_torch(result).float(), rtol=0.05, atol=0.05
+    )
+    assert passing, output_pcc
