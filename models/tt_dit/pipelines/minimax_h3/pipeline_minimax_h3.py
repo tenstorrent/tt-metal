@@ -86,11 +86,12 @@ from ...models.transformers.minimax_h3.adaln_tilerow import DEFAULT_MAX_MIXED_TI
 from ...models.transformers.minimax_h3.agmm_config import AgmmMode, resolve_agmm_mode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
+from ...models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
-from ...parallel.manager import CCLManager
+from ...parallel.manager import CCLManager, CCLOp
 from ...utils import dram_probe
 from ...utils.conv3d import conv3d_blocking_hash
 from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
@@ -155,10 +156,10 @@ from .references import (
     encode_references,
     prepare_references,
     reference_condition_shapes,
-    split_condition_blocks,
+    reference_condition_spec,
 )
 from .scheduler import MiniMaxH3Scheduler
-from .vsa_geometry import MiniMaxH3VSAGeometry, build_vsa_geometry, prefix_segments_from_layout, vsa_min_padded_len
+from .vsa_geometry import MiniMaxH3VSAGeometry, Segment, build_vsa_geometry, segments_from_layout, vsa_min_padded_len
 from .weights_minimax_h3 import resolve_weights_dir
 
 # ImageNet statistics; the video VAE emits normalized RGB and the pipeline reverts it. Imported from
@@ -383,6 +384,15 @@ def select_bucket(seq_len: int, ladder: tuple[int, ...]) -> int:
         f"packed sequence length {seq_len} exceeds the top bucket {ladder[-1]} "
         f"(ladder {ladder}); shorten the request or deploy with a taller ladder"
     )
+
+
+def _row_runs(rows: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """Half-open `(start, stop)` runs of consecutive row indices."""
+    rows = torch.unique(rows)
+    breaks = torch.nonzero(rows[1:] != rows[:-1] + 1).flatten() + 1
+    starts = torch.cat([rows[:1], rows[breaks]])
+    stops = torch.cat([rows[breaks - 1], rows[-1:]]) + 1
+    return tuple(zip(starts.tolist(), stops.tolist()))
 
 
 class SeqLen(NamedTuple):
@@ -797,7 +807,7 @@ def ref2va_layout_from_inputs(
     audio_sampling_rate: int,
     audio_latent_channels: int,
     patch_size: tuple[int, int, int] = (1, 2, 2),
-) -> tuple[MiniMaxH3PackedSequence, tuple[int, int, int], tuple[int, ...]]:
+) -> tuple[MiniMaxH3PackedSequence, tuple[int, int, int], tuple[Segment, ...]]:
     """The packed layout a ``ref2va`` request gets, computed on the host from its inputs alone.
 
     Same steps and order as ``MiniMaxH3Pipeline.__call__`` for ref2va -- ``prepare_references``, the token presentation,
@@ -806,8 +816,8 @@ def ref2va_layout_from_inputs(
     encoder outputs' shapes), and the layout depends on nothing else. No device, no VAE weights; the tokenizer and the
     Qwen3-VL image / video processors decide the conditioner rows exactly as in the pipeline.
 
-    Returns ``(layout, video_grid, prefix_segments)``: the packed sequence, the target video's ``(t, h, w)`` token grid,
-    and the 1D prefix segments VSA lays out (``prefix_segments_from_layout``).
+    Returns ``(layout, video_grid, segments)``: the packed sequence, the target video's ``(t, h, w)`` token grid, and
+    the segments VSA lays out (``segments_from_layout``), each reference video a region.
     """
     height, width = resolve_canvas_size(width, height)
     prepared, num_frames = prepare_references(
@@ -854,7 +864,7 @@ def ref2va_layout_from_inputs(
     )
     p_t, p_h, p_w = patch_size
     video_grid = (num_latent_frames // p_t, latent_height // p_h, latent_width // p_w)
-    return layout, video_grid, prefix_segments_from_layout(layout, video_grid)
+    return layout, video_grid, segments_from_layout(layout, reference_condition_spec(prepared), video_grid)
 
 
 class MiniMaxH3Pipeline(PipelineAPIMixin):
@@ -893,6 +903,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         precompute_adaln_modulation: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        sol_config: MiniMaxH3SolConfig | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
@@ -910,8 +921,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         evicts the video VAE."""
         self.mesh_device = mesh_device
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
-        # whole packed sequence in VSA tile order. t2va / fl2va layouts only.
+        # whole packed sequence in VSA tile order, each ref2va reference video a region of its own.
         self.vsa_config = vsa_config
+        # Sol-Attn: every DiT attention runs block-sparse; eager bucketed denoise path only.
+        self.sol_config = sol_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
         self.audio_shift = AUDIO_SHIFT if audio_shift is None else float(audio_shift)
@@ -946,6 +959,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError(
                 "VSA with trace_denoise needs the bucketed path; dynamic_length re-captures per length "
                 "and would replay a stale routing plan (see tracked follow-up)"
+            )
+        if sol_config is not None and (self.dynamic_length or self.trace_denoise):
+            raise ValueError(
+                f"Sol-Attn needs the eager bucketed denoise path, got {path.name}: its routing pre-pass uploads the "
+                f"request's length as host constants. Set {_DYNAMIC_LENGTH_ENV}=0 and trace_denoise=False"
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
@@ -1132,12 +1150,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         self._host_log("building the Qwen3-VL text encoder")
         # The `dynamic_length` encoder needs the line reduce-scatter (`Qwen3VlContext`): this manager serves it alone.
-        self.encoder_ccl_manager = CCLManager(
-            mesh_device=mesh_device,
-            num_links=num_links,
-            topology=topology,
-            reduce_scatter_topology=ttnn.Topology.Linear if self.encoder_dynamic_length else None,
-        )
+        self.encoder_ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+        if self.encoder_dynamic_length:
+            self.encoder_ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear, tp_axis)
         self._text_encoder, self._text_config = build_minimax_h3_text_encoder(
             self.weights_dir / "text_encoder",
             mesh_device=self.mesh_device,
@@ -1752,6 +1767,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=self.agmm_mode,
             ff1_output_dtype=self.ff1_output_dtype,
             vsa_config=self.vsa_config,
+            sol_config=self.sol_config,
         )
 
     @property
@@ -1893,7 +1909,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
     def _assembly_indices(
         self,
-        condition_spec: Sequence[tuple[str, int]],
+        condition_spec: Sequence[tuple[str, int, tuple[int, int, int] | None]],
         caps: MiniMaxH3ArenaCaps,
         l_len: int,
         a_len: int,
@@ -1910,7 +1926,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         indices[:l_len] = torch.arange(l_len)
         pos = l_len
         cursors = {"video": 0, "audio": 0}
-        for modality, rows in condition_spec:
+        for modality, rows, _ in condition_spec:
             base = src[f"condition_{modality}"] + cursors[modality]
             cursors[modality] += rows
             indices[pos : pos + rows] = torch.arange(base, base + rows)
@@ -1934,19 +1950,33 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             indices = vsa_geometry.untile_index[indices.long()].to(torch.int32)
         return self._replicated_indices(indices)
 
-    def _vsa_geometry(self, layout: MiniMaxH3PackedSequence, grid: tuple[int, int, int]) -> MiniMaxH3VSAGeometry:
-        """Select the request's rung and lay its VSA tiles out in it. Host only.
+    def _vsa_geometry(
+        self,
+        layout: MiniMaxH3PackedSequence,
+        target_grid: tuple[int, int, int],
+        condition_spec: Sequence[tuple[str, int, tuple[int, int, int] | None]],
+    ) -> MiniMaxH3VSAGeometry:
+        """Select the request's rung (on the dynamic-length path its own padded length) and lay its VSA tiles out in
+        it. Host only.
 
-        Everything before the generated video is dense prefix: `[text | condition keyframes | audio]` for t2va /
-        fl2va, `[text | reference blocks | target audio]` for ref2va. Each run of one modality is its own 1D segment,
-        so a chunk never mixes a reference's audio with its frames. The rung is the smallest that holds the tiles in
-        whole 64-row blocks.
+        Everything before the generated video is dense prefix -- `[text | condition keyframes | audio]` for t2va /
+        fl2va, `[text | reference blocks | target audio]` for ref2va -- except each reference video, which is a
+        region with its own top-k unless `ref_keep_rate` is None. Each dense run of one modality is its own 1D
+        segment, so a chunk never mixes a reference's audio with its frames. The rung is the smallest that holds the
+        tiles in whole tile slots.
         """
-        segments = prefix_segments_from_layout(layout, grid)
-        min_len = vsa_min_padded_len(segments, grid, self.sp_factor)
+        if self.vsa_config.ref_keep_rate is None:
+            condition_spec = ()
+        segments = segments_from_layout(layout, condition_spec, target_grid)
+        tile_size = self.vsa_config.tile_size
+        min_len = vsa_min_padded_len(segments, self.sp_factor, tile_size)
         rung = self._select_bucket(min_len) if self.bucket_denoise else self._padded_length(min_len)
-        geometry = build_vsa_geometry(segments, grid, sp_factor=self.sp_factor, padded_len=rung)
-        self._log(f"VSA geometry: {geometry.n_real_tiles} tiles in {geometry.n_blocks} blocks at rung {rung}")
+        geometry = build_vsa_geometry(segments, sp_factor=self.sp_factor, padded_len=rung, tile_size=tile_size)
+        regions = [span for span in segments if isinstance(span, tuple)]
+        self._log(
+            f"VSA geometry: {geometry.n_regions} regions {regions} {geometry.n_real_tiles} tiles ({tile_size}-token) "
+            f"in {geometry.n_blocks} blocks at rung {rung}"
+        )
         return geometry
 
     # ------------------------------------------------------------------ decode
@@ -2557,10 +2587,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         # The typed conditioning region, in packed order. Derived from the same reference walk as the
         # layout, so the two cannot disagree about where a block starts.
-        condition_spec = [
-            (modality, block.shape[0])
-            for block, modality in split_condition_blocks(prepared, condition_rows, audio_condition_rows)
-        ]
+        condition_spec = reference_condition_spec(prepared)
 
         return self._denoise_and_decode(
             layout=layout,
@@ -2592,6 +2619,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Each step's video and audio endpoint `r` for two-time conditioning; None for single-time."""
         return None
 
+    def _timestep_rows(
+        self, timestep: torch.Tensor, endpoint: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Per-step `[slots, width]` rows for `timestep` and `endpoint`; a None endpoint means the subclass folded it in."""
+        return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
+
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
         """Per-step model state a subclass swaps in ahead of forward `step`; nothing by default."""
 
@@ -2610,7 +2643,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         latent_width: int,
         num_audio_latents: int,
         on_event: PipelineEventCallback,
-        condition_spec: Sequence[tuple[str, int]] | None = None,
+        condition_spec: Sequence[tuple[str, int, tuple[int, int, int] | None]] | None = None,
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
@@ -3257,7 +3290,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         audio_rows: torch.Tensor,
         scheduler: MiniMaxH3Scheduler,
         audio_scheduler: MiniMaxH3Scheduler,
-        condition_spec: Sequence[tuple[str, int]] | None = None,
+        condition_spec: Sequence[tuple[str, int, tuple[int, int, int] | None]] | None = None,
         on_event: PipelineEventCallback = null_callback,
         vsa_grid: tuple[int, int, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3265,17 +3298,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
         shape for `ref2va`, whose reference soundtracks contribute audio condition rows.
 
-        `condition_spec` is the conditioning region as `[(modality, rows), ...]` in **packed order**,
+        `condition_spec` is the conditioning region as `[(modality, rows, grid), ...]` in **packed order**,
         which is how the model wants it: `ref2va` interleaves the two modalities there, so the row
-        counts alone cannot say where each block starts. Left out, it is derived as one `"video"` block
-        covering the layout's video condition rows -- exactly `t2va` and `fl2va`.
+        counts alone cannot say where each block starts. `grid` is a reference video's token grid (a VSA
+        region), None otherwise. Left out, it is derived as one `"video"` block covering the layout's video
+        condition rows -- exactly `t2va` and `fl2va`.
         """
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
         if condition_spec is None:
-            condition_spec = [("video", num_cond)] if num_cond else []
-        spec_video = sum(rows for modality, rows in condition_spec if modality == "video")
-        spec_audio = sum(rows for modality, rows in condition_spec if modality == "audio")
+            condition_spec = [("video", num_cond, None)] if num_cond else []
+        spec_video = sum(rows for modality, rows, _ in condition_spec if modality == "video")
+        spec_audio = sum(rows for modality, rows, _ in condition_spec if modality == "audio")
         if (spec_video, spec_audio) != (num_cond, num_cond_audio):
             raise ValueError(
                 f"condition_spec covers {spec_video} video / {spec_audio} audio rows but the layout has "
@@ -3307,7 +3341,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if over:
             raise ValueError(f"request exceeds the arena caps: {', '.join(over)} (see MiniMaxH3ArenaCaps)")
 
-        vsa_geometry = self._vsa_geometry(layout, vsa_grid) if vsa_grid is not None else None
+        vsa_geometry = self._vsa_geometry(layout, vsa_grid, condition_spec) if vsa_grid is not None else None
         if vsa_geometry is not None:
             rung = vsa_geometry.padded_len
         elif self.bucket_denoise:
@@ -3331,16 +3365,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             row_adaln = vsa_geometry.permute_metadata(row_adaln)
 
         state = self._buckets.setdefault(rung, _BucketState()) if self.bucket_denoise else self._request_state
+        if vsa_geometry is not None and state.vsa_prepass is not None:
+            # The routing runs one pass per region, so a trace holds that many passes: re-capture on a change.
+            state.warm = state.warm and state.vsa_prepass.n_regions == vsa_geometry.n_regions
         traced = self.trace_denoise and state.warm
         if self.trace_denoise and not state.warm:
             self.release_traces()
 
         if vsa_geometry is not None:
-            if state.vsa_prepass is None or state.vsa_prepass.rung != rung:
+            # The dynamic-length path keeps one pre-pass, built at the longest served length; a request's rows are
+            # taken at run time.
+            prepass_rung = self.max_sequence_length if self.dynamic_length else rung
+            if state.vsa_prepass is None or state.vsa_prepass.rung != prepass_rung:
                 state.vsa_prepass = VSAPrepass(
-                    rung=rung,
+                    rung=prepass_rung,
                     sp_factor=self.sp_factor,
-                    sparsity=self.vsa_config.sparsity,
+                    config=self.vsa_config,
                     num_heads=self.transformer_config["num_attention_heads"] // self.tp_factor,
                     head_dim=self.transformer_config["attention_head_dim"],
                     mesh_device=self.mesh_device,
@@ -3435,6 +3475,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_logical_n.update(self._logical_length(logical_n), traced=traced)
         audio_start = l_len + num_cond + num_cond_audio
         video_start = audio_start + a_target
+        if self.sol_config is not None:
+            # ref2va interleaves reference media between the text and audio rows, so its text + audio sink is no prefix.
+            sink_ranges = (
+                _row_runs(torch.cat([layout.text_indices, layout.audio_indices])) if self.task == "ref2va" else None
+            )
+            transformer.set_sol_request(
+                padded_length=rung,
+                logical_n=layout.sequence_length,
+                sink_tokens=video_start,
+                sink_ranges=sink_ranges,
+            )
         self._tt_video_out_idx.update(
             self._output_indices(video_start, v_target, caps.video_rows, vsa_geometry), traced=traced
         )
@@ -3475,17 +3526,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             }
             return slot_levels(slot_roles, **level_kwargs), slot_levels(slot_roles, **endpoint_kwargs)
 
-        def upload_levels(levels: tuple[torch.Tensor, torch.Tensor | None]) -> None:
-            timestep, endpoint = levels
+        def upload_levels(levels: tuple[torch.Tensor, torch.Tensor | None]) -> bool:
+            timestep, endpoint = self._timestep_rows(*levels)
             self._tt_timestep.update(
-                timestep.reshape(1, 1, -1, 1), traced=traced, dtype=ttnn.float32, device=self.mesh_device
+                timestep.reshape(1, 1, *timestep.shape), traced=traced, dtype=ttnn.float32, device=self.mesh_device
             )
             if endpoint is not None:
                 self._tt_endpoint_timestep.update(
-                    endpoint.reshape(1, 1, -1, 1), traced=traced, dtype=ttnn.float32, device=self.mesh_device
+                    endpoint.reshape(1, 1, *endpoint.shape), traced=traced, dtype=ttnn.float32, device=self.mesh_device
                 )
+            return endpoint is not None
 
-        upload_levels(step_levels(0))
+        has_endpoint = upload_levels(step_levels(0))
         # Every step's adaLN tables in one projection a block (one FSDP gather of its weight a denoise, not a step);
         # each forward then picks its step's rows by an embedding lookup. The stacked rows are padded to
         # ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them). The
@@ -3502,10 +3554,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     f"{ADALN_PREPARED_ROWS // num_slots} steps or precompute_adaln_modulation=False"
                 )
 
+            step_rows = [self._timestep_rows(*lv) for lv in levels]
+
             def stacked(k: int) -> ttnn.Tensor:
-                rows = torch.cat([lv[k].reshape(-1) for lv in levels])
-                rows = torch.nn.functional.pad(rows, (0, ADALN_PREPARED_ROWS - rows.numel()))
-                return from_torch(rows.reshape(1, 1, -1, 1), device=self.mesh_device, dtype=ttnn.float32)
+                rows = torch.cat([sr[k] for sr in step_rows])
+                rows = torch.nn.functional.pad(rows, (0, 0, 0, ADALN_PREPARED_ROWS - rows.shape[0]))
+                return from_torch(rows.reshape(1, 1, *rows.shape), device=self.mesh_device, dtype=ttnn.float32)
 
             def modulation_row_indices(i: int) -> dict:
                 rows = torch.arange(i * num_slots, (i + 1) * num_slots, dtype=torch.int32)
@@ -3527,7 +3581,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     # Inside the scope, so the FSDP gather pair of the projection is freed with the steps' pairs;
                     # inside the try, so a failed prepare releases the tables already built.
                     stacked_ts = stacked(0)
-                    stacked_ep = None if endpoints is None else stacked(1)
+                    stacked_ep = stacked(1) if has_endpoint else None
                     transformer.prepare_modulation(stacked_ts, stacked_ep)
                     ttnn.deallocate(stacked_ts)
                     if stacked_ep is not None:
@@ -3559,7 +3613,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                             pad_to=rung,
                             traced=traced,
                             **tilerow_kwargs,
-                            **({} if endpoints is None else {"endpoint_timestep": self._tt_endpoint_timestep.value}),
+                            **({"endpoint_timestep": self._tt_endpoint_timestep.value} if has_endpoint else {}),
                             **(modulation_row_indices(i) if precompute_adaln_modulation else {}),
                         )
                     except RuntimeError as err:

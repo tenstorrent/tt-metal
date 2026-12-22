@@ -4,6 +4,7 @@
 
 #pragma once
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "ckernel_addrmod.h"
@@ -33,23 +34,30 @@ inline void _llk_math_eltwise_ternary_sfpu_init_()
 }
 
 /**
- * @brief Dispatches a ternary SFPU kernel over faces selected by @p vector_mode.
+ * @brief Dispatches a ternary SFPU kernel, selecting the contract from the kernel signature.
  *
- * Sets the DEST section base to tile 0, calls @p sfpu_func once per selected face with the
- * supplied tile indices, advances the face pointer between calls, then signals
- * SFPU done.
+ * Sets the DEST section base to tile 0, runs the kernel, then signals SFPU done. Two kernel
+ * contracts are supported, chosen at compile time with @c std::is_invocable_v:
+ *  - Per-face kernel: @c f(in0, in1, in2, out, args...) processes one face. The wrapper calls it once per
+ *    face selected by @p vector_mode and advances the face pointer between calls.
+ *  - Face-walking kernel: @c f(in0, in1, in2, out, VectorMode, args...) takes a 5th @c VectorMode argument.
+ *    The wrapper calls it exactly once and forwards @p vector_mode; the kernel must walk every selected face
+ *    and advance the face pointer itself, otherwise only one face is processed.
  *
- * @tparam TILE_SHAPE     Dest tile shape used when setting the tile-zero destination base.
- * @tparam F              Callable type matching the ternary SFPU kernel signature.
- * @tparam ARGS           Any extra arguments forwarded verbatim to @p sfpu_func.
+ * A kernel that takes @c VectorMode for any other reason is treated as face-walking.
  *
- * @param sfpu_func       Ternary SFPU kernel (e.g. @c calculate_where<DataFormat::Float32, false>).
- * @param dst_index_in0   DEST tile index for the first input operand (e.g. condition).
- * @param dst_index_in1   DEST tile index for the second input operand (e.g. true_val).
- * @param dst_index_in2   DEST tile index for the third input operand (e.g. false_val).
- * @param dst_index_out   DEST tile index that receives the result.
- * @param vector_mode     Faces to process: R (0-1), C (0,2), RC (all 4, default), or scalar (once).
- * @param args            Extra arguments forwarded to @p sfpu_func after the tile indices.
+ * @tparam TILE_SHAPE: Dest tile shape used when setting the tile-zero destination base.
+ * @tparam Callable: Callable type matching one of the two kernel contracts above.
+ * @tparam Args: Any extra arguments forwarded verbatim to @p sfpu_func.
+ *
+ * @param sfpu_func: Ternary SFPU kernel, per-face or face-walking (@c calculate_where<DataFormat::Float32, false> is face-walking).
+ * @param dst_index_in0: DEST tile index for the first input operand (e.g. condition).
+ * @param dst_index_in1: DEST tile index for the second input operand (e.g. true_val).
+ * @param dst_index_in2: DEST tile index for the third input operand (e.g. false_val).
+ * @param dst_index_out: DEST tile index that receives the result.
+ * @param vector_mode: Faces to process: R (0-1), C (0,2), RC (all 4, default), or scalar (once).
+ *                     Forwarded to the kernel only when it is face-walking.
+ * @param args: Extra arguments forwarded to @p sfpu_func after the tile indices (and @c VectorMode).
  */
 template <ckernel::trisc::DstTileShape TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x32, typename Callable, typename... Args>
 inline void _llk_math_eltwise_ternary_sfpu_params_(
@@ -62,7 +70,15 @@ inline void _llk_math_eltwise_ternary_sfpu_params_(
     Args&&... args)
 {
     _llk_math_eltwise_sfpu_start_<TILE_SHAPE>(0);
-    _llk_math_eltwise_sfpu_apply_vector_mode_(
-        std::forward<Callable>(sfpu_func), vector_mode, dst_index_in0, dst_index_in1, dst_index_in2, dst_index_out, std::forward<Args>(args)...);
+    if constexpr (std::is_invocable_v<Callable, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, VectorMode, Args...>)
+    {
+        // The kernel walks the selected faces itself, so it records its body once per call instead of once per face.
+        std::forward<Callable>(sfpu_func)(dst_index_in0, dst_index_in1, dst_index_in2, dst_index_out, vector_mode, std::forward<Args>(args)...);
+    }
+    else
+    {
+        _llk_math_eltwise_sfpu_apply_vector_mode_(
+            std::forward<Callable>(sfpu_func), vector_mode, dst_index_in0, dst_index_in1, dst_index_in2, dst_index_out, std::forward<Args>(args)...);
+    }
     _llk_math_eltwise_sfpu_done_();
 }
