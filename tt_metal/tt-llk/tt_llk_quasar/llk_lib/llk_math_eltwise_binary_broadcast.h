@@ -318,8 +318,7 @@ inline bool broadcast_tiny_pairs_selected(const MathFidelitySchedule fidelity, c
  *
  * With two row groups per face (GROUPS 2) the second row group releases the SrcB post of the first face, and the rest of the pass reads the second post (a row
  * pass reads it without a release between its faces). With one row group per face (GROUPS 1) both faces of phase 0 read the first post; a column pass
- * releases it with the last instruction of phase 0 (a release after the first instruction left the last rows of 4-row and 8-row faces wrong from the second
- * tile on), and a row pass keeps its single post until the tile end releases it.
+ * releases it with the last instruction of phase 0, and a row pass keeps its single post until the tile end releases it.
  *
  * @tparam BROADCAST_TYPE: COL or ROW
  * @tparam GROUPS: Row groups per face, 1 or 2
