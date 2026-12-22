@@ -233,7 +233,7 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
 // (the last MVMUL before the finalize adds) also resets SrcA, DEST and the phase. The SrcB counter is 16 there
 // (ADDR_MOD_1 stepped it in this phase), so a step of 16 leaves it at 32.
 template <CustomMmDestLayout layout>
-inline void custom_mm_configure_hifi2_addrmod()
+inline void custom_mm_configure_hifi2_addrmod(const bool phase1_rows)
 {
     addr_mod_t {
         .srca     = {.incr = 0, .clr = 1, .cr = 0},
@@ -254,7 +254,7 @@ inline void custom_mm_configure_hifi2_addrmod()
     addr_mod_t {
         .srca     = {.incr = 0, .clr = 1, .cr = 0},
         .srcb     = {.incr = 0, .clr = 1, .cr = 0},
-        .dest     = {.incr = custom_mm_hifi2_phase1_rows(layout) ? 8 : 0, .clr = 0, .cr = custom_mm_hifi2_phase1_rows(layout) ? 0 : 1},
+        .dest     = {.incr = static_cast<std::int16_t>(phase1_rows ? 8 : 0), .clr = 0, .cr = static_cast<std::uint8_t>(phase1_rows ? 0 : 1)},
         .fidelity = {.incr = 1, .clr = 0},
     }
         .set(ADDR_MOD_4); // Back to the start of the tile in SrcA and SrcB, next fidelity phase; DEST back to the start of
@@ -282,11 +282,11 @@ inline void custom_mm_configure_hifi2_addrmod()
 template <CustomMmDestLayout layout>
 inline void custom_mm_configure_hifi2_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
 {
-    constexpr bool phase1_rows = custom_mm_hifi2_phase1_rows(layout);
+    const bool phase1_rows = custom_mm_hifi2_phase1_rows(layout, operandB_face_r_dim, ct_dim);
     load_replay_buf(
         ckernel::math::replay_buf_offset,
         custom_mm_replay_buf_len(operandB_face_r_dim, TILE_NUM_FACES, true, phase1_rows),
-        [operandB_face_r_dim]
+        [operandB_face_r_dim, phase1_rows]
         {
             // Phase 0: implicit 1 and the top 4 mantissa bits of in1
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F0 @ F0 => 0
@@ -298,7 +298,7 @@ inline void custom_mm_configure_hifi2_mop(const std::uint32_t operandB_face_r_di
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
 
-            if constexpr (phase1_rows)
+            if (phase1_rows)
             {
                 TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // The last MVMUL, then the finalize of one output face
                 TTI_MOVD2B(0, 0, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 8);  // Phase-0 split partial to SrcB rows 32+ of the face
@@ -374,7 +374,7 @@ inline void _llk_math_custom_mm_init_(
     if constexpr (fidelity == MathFidelity::HiFi2)
     {
         LLK_ASSERT(!custom_mm_narrow(in1_num_faces), "custom_mm: HiFi2 needs a 4-face in1");
-        custom_mm_configure_hifi2_addrmod<layout>();
+        custom_mm_configure_hifi2_addrmod<layout>(custom_mm_hifi2_phase1_rows(layout, operandB_face_r_dim, ct_dim));
         custom_mm_configure_hifi2_mop<layout>(operandB_face_r_dim, ct_dim);
     }
     else if (custom_mm_narrow(in1_num_faces))
@@ -434,7 +434,7 @@ inline void _llk_math_custom_mm_(
     LLK_ASSERT(kt_dim >= 1, "custom_mm: kt_dim must be at least 1");
     LLK_ASSERT(custom_mm_legal_in1_num_faces(in1_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
 
-    constexpr bool phase1_rows         = fidelity == MathFidelity::HiFi2 && custom_mm_hifi2_phase1_rows(layout);
+    const bool phase1_rows             = fidelity == MathFidelity::HiFi2 && custom_mm_hifi2_phase1_rows(layout, operandB_face_r_dim, ct_dim);
     const std::uint32_t replay_buf_len = custom_mm_replay_buf_len(operandB_face_r_dim, in1_num_faces, fidelity == MathFidelity::HiFi2, phase1_rows);
     static_assert(!finalize || custom_mm_split_acc(layout), "custom_mm: finalize merges split partials, so it needs a SplitAcc layout");
     constexpr std::uint32_t tile_rows     = custom_mm_tile_rows(layout);
@@ -456,7 +456,7 @@ inline void _llk_math_custom_mm_(
         }
             .set(ADDR_MOD_6); // Move to next face in all three regs, used for final accumulation
 
-        if constexpr (phase1_rows)
+        if (phase1_rows)
         {
             // The 8 MVMULs, then the replayed finalize of each output face and its closing ELWADD, which moves on to
             // the next face (ADDR_MOD_6), the next tile (ADDR_MOD_2) or, on the last tile, ends the block (ADDR_MOD_3)

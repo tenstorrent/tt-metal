@@ -58,10 +58,12 @@ constexpr bool custom_mm_split_acc(const CustomMmDestLayout layout)
 // Whether HiFi2 runs its fidelity phase 1 on DEST rows of their own, 32 rows on from phase 0's. A fidelity phase
 // re-reads the blocks the phase before wrote four MVMULs earlier, which stalls on the 5-cycle block read restriction;
 // separate blocks do not. Only the layouts with 64 rows per tile have the 32 rows to spare, so the others keep both
-// phases on the same rows.
-constexpr bool custom_mm_hifi2_phase1_rows(const CustomMmDestLayout layout)
+// phases on the same rows. The faster math then exposes the unpack/math handoff when a finalize runs often per SrcB
+// load, so the schedule is kept for 4-row (or narrower) in0 faces with ct_dim 2 or more; 8-row in0 faces and ct_dim 1
+// run the shared-rows schedule. Evaluated once per init or call, never per tile.
+constexpr bool custom_mm_hifi2_phase1_rows(const CustomMmDestLayout layout, const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
 {
-    return layout == CustomMmDestLayout::DefaultSplitAcc;
+    return layout == CustomMmDestLayout::DefaultSplitAcc && operandB_face_r_dim != 8 && ct_dim >= 2;
 }
 
 // Faces in a narrow in1 tile: [32, 16], or [16, 32] with transpose. A full in1 tile has MAX_NUM_FACES.
