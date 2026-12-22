@@ -9,9 +9,11 @@
 
 namespace ttnn::transformer {
 
-ttnn::Tensor sparse_sdpa(
+namespace {
+ttnn::Tensor sparse_sdpa_impl(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,
+    const std::optional<ttnn::Tensor>& history,
     const ttnn::Tensor& indices,
     uint32_t v_dim,
     SparseKVFormat kv_format,
@@ -24,7 +26,8 @@ ttnn::Tensor sparse_sdpa(
     bool block_cyclic_cache_tp_sharded,
     const std::optional<ttnn::Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    bool stage_history) {
     const uint32_t k_dim = q.logical_shape()[3];  // head dim, from the tensor
     const float resolved_scale = scale.value_or(1.0f / std::sqrt(static_cast<float>(k_dim)));
 
@@ -98,7 +101,80 @@ ttnn::Tensor sparse_sdpa(
         block_cyclic,
         attention_sink,
         sub_core_grids,
-        memory_config);
+        memory_config,
+        history,
+        stage_history);
+}
+}  // namespace
+
+ttnn::Tensor sparse_sdpa(
+    const ttnn::Tensor& q,
+    const ttnn::Tensor& kv,
+    const ttnn::Tensor& indices,
+    uint32_t v_dim,
+    SparseKVFormat kv_format,
+    std::optional<float> scale,
+    uint32_t k_chunk_size,
+    std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
+    std::optional<uint32_t> cache_batch_idx,
+    std::optional<uint32_t> block_cyclic_sp_axis,
+    std::optional<uint32_t> block_cyclic_chunk_local,
+    bool block_cyclic_cache_tp_sharded,
+    const std::optional<ttnn::Tensor>& attention_sink,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    return sparse_sdpa_impl(
+        q,
+        kv,
+        std::nullopt,
+        indices,
+        v_dim,
+        kv_format,
+        scale,
+        k_chunk_size,
+        compute_kernel_config,
+        cache_batch_idx,
+        block_cyclic_sp_axis,
+        block_cyclic_chunk_local,
+        block_cyclic_cache_tp_sharded,
+        attention_sink,
+        sub_core_grids,
+        memory_config,
+        false);
+}
+
+ttnn::Tensor sparse_sdpa_two_source(
+    const ttnn::Tensor& q,
+    const ttnn::Tensor& window,
+    const ttnn::Tensor& history,
+    const ttnn::Tensor& indices,
+    uint32_t v_dim,
+    SparseKVFormat kv_format,
+    std::optional<float> scale,
+    uint32_t k_chunk_size,
+    std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<ttnn::Tensor>& attention_sink,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    bool stage_history) {
+    return sparse_sdpa_impl(
+        q,
+        window,
+        history,
+        indices,
+        v_dim,
+        kv_format,
+        scale,
+        k_chunk_size,
+        compute_kernel_config,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        false,
+        attention_sink,
+        sub_core_grids,
+        memory_config,
+        stage_history);
 }
 
 }  // namespace ttnn::transformer

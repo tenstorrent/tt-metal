@@ -517,6 +517,50 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("memory_config") = nb::none());
 
+    ttnn::bind_function<"sparse_sdpa_two_source", "ttnn.transformer.">(
+        mod,
+        R"doc(
+        Sparse SDPA on BF16 window and history rows without materializing their concatenation.
+        Uses the same scale, sink, compute options and output layout as sparse_sdpa.
+        The two sources must be unpadded, interleaved ROW_MAJOR tensors in DRAM on Q's device.
+
+        Args:
+            q (ttnn.Tensor): [1, H, S, K_DIM] ROW_MAJOR BF16 query.
+            window (ttnn.Tensor): [1, 1, W, K_DIM] BF16, addressed by indices below W.
+            history (ttnn.Tensor): [1, 1, T, K_DIM] BF16, addressed by subtracting W from other valid indices.
+            indices (ttnn.Tensor): [1, 1, S, TOPK] ROW_MAJOR uint32. Each row must contain at least one
+                valid index in [0, W + T), followed by optional 0xFFFFFFFF padding. Bounds are caller-checked.
+            v_dim (int): leading columns of each selected row used as V.
+
+        Keyword Args:
+            kv_format (SparseKVFormat): must be BF16.
+            scale (float, optional): defaults to K_DIM ** -0.5.
+            k_chunk_size (int): keys per chunk, default 128.
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): compute settings.
+            attention_sink (ttnn.Tensor, optional): BF16 [1, 1, 1, H] sink scaled with QK.
+            sub_core_grids (ttnn.CoreRangeSet, optional): worker cores.
+            memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
+            stage_history (bool, optional): sample and stage full history blocks in available L1 for
+                512-wide BF16 rows. Useful for compact history with repeated picks. Defaults to False.
+        Returns:
+            ttnn.Tensor: [1, H, S, v_dim] ROW_MAJOR BF16.
+        )doc",
+        &ttnn::transformer::sparse_sdpa_two_source,
+        nb::arg("q").noconvert(),
+        nb::arg("window").noconvert(),
+        nb::arg("history").noconvert(),
+        nb::arg("indices").noconvert(),
+        nb::arg("v_dim"),
+        nb::kw_only(),
+        nb::arg("kv_format"),
+        nb::arg("scale") = nb::none(),
+        nb::arg("k_chunk_size") = 128,
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("attention_sink") = nb::none(),
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("stage_history") = false);
+
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,
         R"doc(
