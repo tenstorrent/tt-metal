@@ -123,7 +123,7 @@ def run_pack_untilize_semaphore_sync(
     formats=SEMAPHORE_SYNC_FORMATS,
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     dest_sync=[DestSync.Half, DestSync.Full],
-    tile_dimensions=[(1, 32), (2, 32), (4, 32), (8, 32)],
+    tile_dimensions=[(1, 32), (2, 32), (4, 32), (8, 32), (16, 16), (16, 32), (32, 16)],
     rows_per_section=[1, 2],
 )
 def test_pack_untilize_semaphore_sync_strided_quasar(
