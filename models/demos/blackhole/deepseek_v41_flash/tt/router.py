@@ -394,6 +394,7 @@ class DSV41Gate(TTMoEGate):
                     rpf=rpf,
                     done=done,
                     chain=(True if os.environ.get("DSV41_ROUTER_T24_CHAIN", "0") == "1" else None) if T > 16 else None,
+                    idle=self.idle_arg(T),
                 )
 
             prog, io, outs = build(None)
@@ -413,10 +414,21 @@ class DSV41Gate(TTMoEGate):
             out_l1=os.environ.get("DSV41_ROUTER_L1", "1") == "1",
             chain=True if T > 16 and os.environ.get("DSV41_ROUTER_T24_CHAIN", "0") == "1" else None,
             rbank=rb,
+            idle=self.idle_arg(T),
         )
 
     def fused2_s(self):
         return ROUTER_S
+
+    def idle_arg(self, T):
+        """DSV41_RFL_IDLEMASK=1 (call time, default off): (pos [T] int32, rows per user) for the router's idle-row remap, set by the
+        decode layer around its MoE call (``_idle``); None when off or not set"""
+        if os.environ.get("DSV41_RFL_IDLEMASK", "0") != "1":
+            return None
+        got = getattr(self, "_idle", None)
+        if got is None or int(got[0].shape[-1]) != int(T) or int(T) % int(got[1]):
+            return None
+        return got
 
     def rpf24_job(self, T):
         """DSV41_RFL_RPF24=1 (call time; default off, with DSV41_FZTAIL_RPFS): the weight prefetch job of the one-program router at
@@ -474,6 +486,7 @@ class DSV41Gate(TTMoEGate):
             rbank=rb,
             rpf=rpf,
             done=done,
+            idle=self.idle_arg(T),
         )
 
     def _forward_exact(self, tt_x: ttnn.Tensor):

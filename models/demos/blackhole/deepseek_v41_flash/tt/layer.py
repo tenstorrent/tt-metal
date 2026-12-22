@@ -486,6 +486,15 @@ class DSV41Layer:
         _kft_release(self.mesh_device, "front")
         _MC.WANT = False
         tp = getattr(self, "shared_tp", None)
+        _gate = getattr(self.moe, "gate", None)
+        if (
+            _gate is not None
+            and os.environ.get("DSV41_RFL_IDLEMASK", "0") == "1"
+            and isinstance(st, dict)
+            and st.get("pos") is not None
+        ):
+            # DSV41_RFL_IDLEMASK: the router remaps the rows of idle users (router.DSV41Gate.idle_arg)
+            _gate._idle = (st["pos"], int(getattr(self.attention, "nq", 0) or getattr(self.attention, "n", 0) or 1))
         use_tp = tp is not None and getattr(self.moe, "can_fold", lambda: False)() and h.shape[2] < 32
         if use_tp:
             if (
@@ -576,6 +585,8 @@ class DSV41Layer:
         _CD.flush(self.mesh_device)
         _kft_release(self.mesh_device, "router")
         mark("moe")
+        if _gate is not None:
+            _gate._idle = None
         if isinstance(m, _FT.FusedPartial):
             pass
         else:

@@ -164,6 +164,28 @@ void kernel_main() {
     {
         DeviceZoneScopedN("RW_ownwait");
     }
+#ifdef IDLE_REMAP
+    // DSV41_RFL_IDLEMASK: rows of idle users (pos of the user's first row <= 0: no live request in the slot, its
+    // padding rows) take the picks of the first live row of this mesh row (the donor), so they add no expert the live
+    // rows do not already use; the live rows' picks are untouched. All rows idle: row 0 is the donor.
+    constexpr auto ir_pos_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
+    const auto ir_pos = TensorAccessor(ir_pos_args, get_common_arg_val<uint32_t>(IR_POS_ADDR), T * 4);
+    experimental::CB ir_cb(IR_CB);
+    ir_cb.reserve_back(1);
+    noc.async_read(ir_pos, ir_cb, T * 4, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
+    noc.async_read_barrier();
+    volatile tt_l1_ptr int32_t* ir_p = reinterpret_cast<volatile tt_l1_ptr int32_t*>(ir_cb.get_write_ptr());
+    auto ir_idle = [&](uint32_t r) -> bool { return ir_p[(r / IR_N) * IR_N] <= 0; };
+    uint32_t ir_donor = 0;
+    for (uint32_t r = 0; r < T; ++r) {
+        if (!ir_idle(r)) {
+            ir_donor = r;
+            break;
+        }
+    }
+    volatile tt_l1_ptr uint32_t* ir_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(IR_SEM));
+    uint32_t ir_waits = 0;
+#endif
     const auto w_acc = TensorAccessor(w_args, w_addr, OPAGE);
     const auto i_acc = TensorAccessor(i_args, i_addr, OPAGE);
     cbg.reserve_back(1);
@@ -255,6 +277,26 @@ void kernel_main() {
         noc.async_write(cbo, w_acc, K * 2, {.offset_bytes = 0}, {.page_id = t, .offset_bytes = 0});
         noc.async_write(cbo, i_acc, K * 2, {.offset_bytes = 64}, {.page_id = t, .offset_bytes = 0});
         noc.async_write_barrier();
+#ifdef IDLE_REMAP
+        if (t == ir_donor) {
+            // the donor's row is in the outputs: release the owners of the idle rows
+            for (uint32_t r = 0; r < T; ++r) {
+                if (r != ir_donor && ir_idle(r)) {
+                    noc_semaphore_inc(
+                        get_noc_addr(CX_(r % NT, (r / NT) % S), CY_(r % NT, (r / NT) % S), get_semaphore(IR_SEM)), 1);
+                }
+            }
+            noc_async_atomic_barrier();
+        } else if (ir_idle(t)) {
+            noc_semaphore_wait_min(ir_sem, ++ir_waits);
+            noc_async_read(w_acc.get_noc_addr(ir_donor), cbo.get_write_ptr(), K * 2);
+            noc_async_read(i_acc.get_noc_addr(ir_donor), cbo.get_write_ptr() + 64, K * 2);
+            noc_async_read_barrier();
+            noc.async_write(cbo, w_acc, K * 2, {.offset_bytes = 0}, {.page_id = t, .offset_bytes = 0});
+            noc.async_write(cbo, i_acc, K * 2, {.offset_bytes = 64}, {.page_id = t, .offset_bytes = 0});
+            noc.async_write_barrier();
+        }
+#endif
 #ifdef DSPO_SIG_N
         // DSV41_FZTAIL_DSPO: the MoE dispatch in this program reads the row once every row owner has signalled (L1
         // outputs)
@@ -273,4 +315,7 @@ void kernel_main() {
 #endif
     *fa = 0;
     *fb = 0;
+#ifdef IDLE_REMAP
+    *ir_sem = 0;
+#endif
 }

@@ -119,13 +119,14 @@ def router_fused(
     base=(0, 0),
     chain=None,
     rbank=False,
+    idle=None,
 ):
     """x bf16 TILE [1,1,T,5120] (T <= 32), wk = relayout_weight(w, S) (relayout_weight_bank when ``rbank``; bf16, or bfp8 for
     DSV41_ROUTER_WBFP8), bias = bias_tile(b) -> (weights bf16 RM [T,1,1,k],
     indices uint16 RM [T,1,1,k]) [, rank, score fp32 tiles when ``dump``].  ``out_l1``: outputs in the layouts the MoE dispatch
     wants (ids L1 interleaved, weights height-sharded L1).  ``half``: SFPU over rows 0..15 only (T <= 16)."""
     prog, io, outs = router_program(
-        x, wk, bias, S, k, eps, scale, block, dump, out_l1, half, opage, gx, base, chain=chain, rbank=rbank
+        x, wk, bias, S, k, eps, scale, block, dump, out_l1, half, opage, gx, base, chain=chain, rbank=rbank, idle=idle
     )
     ttnn.generic_op(
         *CD.host_prog(x.device(), io, prog)
@@ -155,6 +156,7 @@ def router_program(
     rbank=False,
     rpf=None,
     done=None,
+    idle=None,
 ):
     """router_fused's program without running it -> (ProgramDescriptor, io tensors, outputs).  ``cores``: 12 * S logical cores, core
     (n, s) = cores[n * S + s], instead of the gx-wide rectangle at ``base`` (to share a program with kernels on other cores).
@@ -163,6 +165,8 @@ def router_program(
     (None: DSV41_ROUTER_CHAIN).  ``rbank``: ``wk`` is relayout_weight_bank(w, S) (bank-local B-tile packets, every block in flight).
     ``done`` = (NOC coords of cores, semaphore id): every row owner increments that semaphore on each of those cores once its row of
     the outputs is written (DSV41_FZTAIL_DSPO: the MoE dispatch merged into the same program waits for the T increments).
+    ``idle`` = (pos tensor [T] int32, rows per user n): DSV41_RFL_IDLEMASK, the row owner of a row whose user is idle (pos of the user's
+    first row <= 0) writes the picks (weights and ids) of the first live row instead of its own (router_fused_writer IDLE_REMAP).
     """
     _, _, T, K = (int(v) for v in x.shape)
     gx = gx or GX
@@ -222,7 +226,7 @@ def router_program(
         _cb(core_set, CS, 1, 4096, f32),
         _cb(core_set, CG, 1, 4096, f32),
         _cb(core_set, CO, 1, 128, f32),
-    ]
+    ] + ([_cb(core_set, 9, 1, 128, ttnn.int32)] if idle is not None else [])
     XB = 1024 if T <= 16 else 2048
     swap = router_nocswap()
     rcfg = (
@@ -286,7 +290,8 @@ def router_program(
         + _acc(w_out)
         + _acc(i_out)
         + _acc(rank)
-        + _acc(score),
+        + _acc(score)
+        + (_acc(idle[0]) if idle is not None else []),
         rt_w,
         None,
         wcfg,
@@ -298,8 +303,10 @@ def router_program(
             score.buffer_address(),
         ]
         + (table if table is not None else px + py)
-        + ([v for p in done[0] for v in (p.x, p.y)] if done else []),
+        + ([v for p in done[0] for v in (p.x, p.y)] if done else [])
+        + ([idle[0].buffer_address()] if idle is not None else []),
     )
+    n_common_w = 5 + len(table if table is not None else px + py) + (2 * len(done[0]) if done else 0)
     writer.defines = (
         ([("CORE_TABLE", "1")] if table is not None else [])
         + ([("CHAIN", "1")] if chain else [])
@@ -310,6 +317,17 @@ def router_program(
                 ("DSPO_BASE", str(5 + len(table if table is not None else px + py))),
             ]
             if done
+            else []
+        )
+        + (
+            [
+                ("IDLE_REMAP", "1"),
+                ("IR_N", str(int(idle[1]))),
+                ("IR_POS_ADDR", str(n_common_w)),
+                ("IR_CB", "9"),
+                ("IR_SEM", "4"),
+            ]
+            if idle is not None
             else []
         )
     )
@@ -333,7 +351,10 @@ def router_program(
         + ([("CHAIN", "1")] if chain else [])
         + ([("RWBFP8", "1")] if wb8 else [])
     )
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(4)]
+    sems = [
+        ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0)
+        for i in range(5 if idle is not None else 4)
+    ]
     prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
     prog.custom_program_hash = _hash(
         0x5B4,
@@ -371,8 +392,11 @@ def router_program(
         tuple(_acc(i_out)),
         tuple(_acc(rank)),
         tuple(_acc(score)),
+        (int(idle[1]),) + tuple(_acc(idle[0])) if idle is not None else (),
     )
     io = [x, wk, bias, rank, score, w_out, i_out] if dump else [x, wk, bias, w_out, i_out]
+    if idle is not None:
+        io.append(idle[0])
     if rpf is not None:
         io.append(rpf)
     return prog, io, ((w_out, i_out, rank, score) if dump else (w_out, i_out))
