@@ -47,7 +47,7 @@ For the closed-form schedule equations and formal proofs of balance, 1-hop local
 
 ### Full attention
 
-With `is_causal=False` (`AttentionMaskType::None` in Metal), every query attends to every key. All columns have the same amount of work, so each core keeps **one K/V column** in L1. The row packets move around a folded ring, carrying `dQ` as before. No column pairing, K/V swaps or intermediate `dQ` spills are needed.
+With `is_causal=False` (`AttentionMaskType::None` in Metal), every query attends to every key. All columns have the same amount of work, so each core keeps **one K/V column** in L1. The row packets move around a closed ring of 1-hop NoC transfers ([§3.2](#32-serpentine-core-placement-and-scoped-multicasts)), carrying `dQ` as before. No column pairing, K/V swaps or intermediate `dQ` spills are needed.
 
 Follow **R8** below: it starts on C8, wraps to C1 and finishes on C7, which writes the completed `dQ` to DRAM.
 
@@ -70,7 +70,7 @@ Follow **R8** below: it starts on C8, wraps to C1 and finishes on C7, which writ
 capacity = ⌊gx / w⌋ × ⌊gy / h⌋
 ```
 
-   - Tie-break toward wider rectangles (larger `w`).
+   - Tie-break toward wider rectangles (larger `w`). Full attention first prefers rectangles with a closed 1-hop loop (both sides `≥ 2`, `C` even).
 
 ### 3.2 Serpentine Core Placement and Scoped Multicasts
 
@@ -104,6 +104,16 @@ This layout preserves two hardware properties simultaneously:
 
 1. **Every relay hop is 1 physical NoC hop:** adjacent snake indices `(k, k + 1)` are always horizontally adjacent within a row or vertically adjacent at row turns (`C8 → C7` above), so packets never cross another group's rectangle.
 2. **Scoped `E1`/`E2` multicasts:** Each group is a single axis-aligned `CoreRange`, so `C1` and `C2` publish `E1`/`E2` with one `noc_semaphore_set_multicast_loopback_src` targeting only their own `w × h` bounding box — groups are completely independent.
+
+**Full attention** needs a closed ring, so `relay_core_of` places cores `1..C` along a **closed 1-hop loop** instead: row 0 left to right, a serpentine over columns `1..w-1` of rows `1..h-1`, then back up column 0 (transposed when only `w` is even). A `4 × 2` group becomes:
+
+```text
+C1 → C2 → C3 → C4
+↑              ↓
+C8 ← C7 ← C6 ← C5
+```
+
+Such a loop exists only when both sides are `≥ 2` and `C` is even. Otherwise (a single row, or odd `w` and `h`) the ring is folded onto the serpentine path as `1, C, 2, C - 1, …`, so each hop spans at most two cores.
 
 ### 3.3 Blackhole 12×10 Grid Utilization (`d = 128`, auto `Bt = 4`)
 

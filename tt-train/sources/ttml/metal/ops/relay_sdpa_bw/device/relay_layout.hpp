@@ -72,8 +72,8 @@ void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
 
 uint64_t relay_cb_bytes(uint32_t Bt, uint32_t Wt);
 
-// One (batch, head) runs on a w x h rectangle of C cores laid along a serpentine path (1-hop causal snake, <=2-hop
-// folded full ring). Groups tile the grid side by side, row-major.
+// One (batch, head) runs on a w x h rectangle of C cores: causal along a 1-hop serpentine snake, full around a closed
+// 1-hop loop (a <=2-hop folded ring on rectangles without one). Groups tile the grid side by side, row-major.
 struct RelayPlan {
     uint32_t block_tiles{};     // Bt
     uint32_t cores{};           // C

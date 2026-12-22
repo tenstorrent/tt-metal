@@ -10,6 +10,7 @@
 #include <optional>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -27,9 +28,17 @@ struct GroupShape {
     uint32_t width, height, across, capacity;
 };
 
-// Rectangle of area C fitting the most groups on grid; ties go to the wider rectangle.
-std::optional<GroupShape> best_group_shape(uint32_t C, const tt::tt_metal::CoreCoord& grid) {
+// A closed 1-hop loop through every cell of a w x h grid exists iff both sides are >= 2 and the cell count is even.
+bool has_one_hop_ring(uint32_t w, uint32_t h) {
+    return w >= 2U && h >= 2U && (w % 2U == 0U || h % 2U == 0U);
+}
+
+// Rectangle of area C fitting the most groups on grid; full-attention ties go to a 1-hop ring, then the wider one.
+std::optional<GroupShape> best_group_shape(uint32_t C, const tt::tt_metal::CoreCoord& grid, bool full) {
     const auto gx = static_cast<uint32_t>(grid.x), gy = static_cast<uint32_t>(grid.y);
+    const auto rank = [full](const GroupShape& s) {
+        return std::tuple{s.capacity, full && has_one_hop_ring(s.width, s.height), s.width};
+    };
     std::optional<GroupShape> best;
     for (uint32_t h = 1U; h <= gy; ++h) {
         if (C % h != 0U || C / h > gx) {
@@ -37,11 +46,38 @@ std::optional<GroupShape> best_group_shape(uint32_t C, const tt::tt_metal::CoreC
         }
         const uint32_t w = C / h;
         const GroupShape s{w, h, gx / w, (gx / w) * (gy / h)};
-        if (!best || s.capacity > best->capacity || (s.capacity == best->capacity && s.width > best->width)) {
+        if (!best || rank(s) > rank(*best)) {
             best = s;
         }
     }
     return best;
+}
+
+tt::tt_metal::CoreCoord serpentine_offset(uint32_t k, uint32_t w) {
+    const uint32_t row = k / w;
+    const uint32_t along = k % w;
+    return {row % 2U == 0U ? along : w - 1U - along, row};
+}
+
+// Row 0 left to right, a serpentine over columns 1..w-1 of rows 1..h-1 ending at column 1, then up column 0.
+tt::tt_metal::CoreCoord even_height_ring_offset(uint32_t p, uint32_t w, uint32_t h) {
+    const uint32_t body = (h - 1U) * (w - 1U);
+    if (p < w) {
+        return {p, 0U};
+    }
+    if (p >= w + body) {
+        return {0U, h - 1U - (p - w - body)};
+    }
+    const auto s = serpentine_offset(p - w, w - 1U);
+    return {w - 1U - s.x, 1U + s.y};
+}
+
+tt::tt_metal::CoreCoord one_hop_ring_offset(uint32_t p, uint32_t w, uint32_t h) {
+    if (h % 2U == 0U) {
+        return even_height_ring_offset(p, w, h);
+    }
+    const auto transposed = even_height_ring_offset(p, h, w);
+    return {transposed.y, transposed.x};
 }
 
 // Causal core owns 2 row blocks (C >= 2); full owns 1 (C >= 3 so prev/next ring neighbors don't share a credit word).
@@ -61,7 +97,7 @@ std::optional<RelayPlan> try_plan(
         return std::nullopt;
     }
     const uint32_t C = S / core_rows;
-    const auto shape = best_group_shape(C, grid);
+    const auto shape = best_group_shape(C, grid, !causal);
     if (!shape) {
         return std::nullopt;
     }
@@ -92,14 +128,16 @@ tt::tt_metal::CoreRange relay_group_range(const RelayPlan& plan, uint32_t g) {
     return tt::tt_metal::CoreRange(origin, {origin.x + plan.group_width - 1U, origin.y + plan.group_height - 1U});
 }
 
-// Core c of group g sits at snake position k on the serpentine path: row k / w, left to right on even rows.
+// Full attention walks a closed 1-hop loop when the rectangle has one; otherwise core c sits at its snake position on
+// the serpentine path.
 tt::tt_metal::CoreCoord relay_core_of(const RelayPlan& plan, uint32_t g, uint32_t c) {
-    const uint32_t k = RelaySchedule(plan.cores, relay_schedule_mode(plan.mask_type)).snake_index_of(c);
-    const uint32_t row = k / plan.group_width;
-    const uint32_t along = k % plan.group_width;
-    const uint32_t col = row % 2U == 0U ? along : plan.group_width - 1U - along;
+    const uint32_t w = plan.group_width, h = plan.group_height;
+    const auto offset =
+        plan.is_full() && has_one_hop_ring(w, h)
+            ? one_hop_ring_offset(c - 1U, w, h)
+            : serpentine_offset(RelaySchedule(plan.cores, relay_schedule_mode(plan.mask_type)).snake_index_of(c), w);
     const auto origin = relay_group_range(plan, g).start_coord;
-    return {origin.x + col, origin.y + row};
+    return {origin.x + offset.x, origin.y + offset.y};
 }
 
 // Union of group rectangles, never their bounding box: a gap core would get kernels without runtime args.

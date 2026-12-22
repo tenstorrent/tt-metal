@@ -209,7 +209,8 @@ public:
     // Causal parity snake: 2, 4, ..., 2 floor(C / 2), then 2 ceil(C / 2) - 1, ..., 3, 1.
     // Because column_at(i, t) steps j by -2 (mod M) each timestep, consecutive owners along any streak are always
     // adjacent indices k and k +/- 1 on this ordering (1-hop physical transfers), with cores 1 and 2 at the two ends.
-    // Full: fold the ring as 1, C, 2, C - 1, ... so each hop spans at most two path positions.
+    // Full, on rectangles without a closed 1-hop loop: fold the ring as 1, C, 2, C - 1, ... so each hop spans at most
+    // two path positions.
     constexpr uint32_t snake_core_at(uint32_t k) const {
         if (full_) {
             return k % 2U == 0U ? k / 2U + 1U : C_ - k / 2U;

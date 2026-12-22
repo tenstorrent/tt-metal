@@ -164,6 +164,40 @@ TEST(RelayScheduleTest, SerpentineLayoutAndPartialRowRegionAreExact) {
     }
 }
 
+TEST(RelayScheduleTest, FullRingIsOneHopOnEvenRectanglesAndFoldedOtherwise) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const std::vector<std::pair<uint32_t, uint32_t>> shapes = {
+        {4U, 2U}, {4U, 8U}, {11U, 10U}, {12U, 10U}, {2U, 5U}, {3U, 3U}, {6U, 1U}, {1U, 4U}};
+    for (const auto& [w, h] : shapes) {
+        const uint32_t C = w * h;
+        const device::RelayPlan plan{
+            .block_tiles = 4U,
+            .cores = C,
+            .head_dim_tiles = 4U,
+            .group_width = w,
+            .group_height = h,
+            .groups_across = 2U,
+            .capacity = 2U,
+            .mask_type = ttml::metal::AttentionMaskType::None};
+        const RelaySchedule sched(C, RelayScheduleMode::Full);
+        const int max_hop = w >= 2U && h >= 2U && C % 2U == 0U ? 1 : 2;
+        for (uint32_t g = 0U; g < plan.capacity; ++g) {
+            const auto range = device::relay_group_range(plan, g);
+            std::set<std::pair<size_t, size_t>> seen;
+            for (uint32_t c = 1U; c <= C; ++c) {
+                const auto coord = device::relay_core_of(plan, g, c);
+                const auto next = device::relay_core_of(plan, g, sched.next_neighbor(c));
+                ASSERT_TRUE(range.contains(coord));
+                ASSERT_TRUE(seen.insert({coord.x, coord.y}).second);
+                const int hop = std::abs(static_cast<int>(coord.x) - static_cast<int>(next.x)) +
+                                std::abs(static_cast<int>(coord.y) - static_cast<int>(next.y));
+                ASSERT_GE(hop, 1) << w << "x" << h << " core " << c;
+                ASSERT_LE(hop, max_hop) << w << "x" << h << " core " << c;
+            }
+        }
+    }
+}
+
 TEST(RelayScheduleTest, SplitStatisticCoversSpecialsBorrowsAndPrecision) {
     using ttml::metal::ops::relay_sdpa_bw::split_statistic;
     const auto bf16_to_double = [](uint16_t h) {
