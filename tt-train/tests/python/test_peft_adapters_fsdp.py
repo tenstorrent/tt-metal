@@ -124,7 +124,8 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
             assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED
             assert block._fsdp_state._cached_shards
 
-        # Post-reshard validate_model failure (F32 -> BF16 overflow) reshards as documented but writes no weights.
+        # Post-reshard validate_model failure (F32 -> BF16 overflow) reshards as documented, before clearing
+        # _cached_shards or writing weights.
         ovf_dir = tmp_path / "ovf_adapter"
         ovf_dir.mkdir()
         (ovf_dir / ADAPTER_CONFIG_NAME).write_bytes((fsdp_out / ADAPTER_CONFIG_NAME).read_bytes())
@@ -135,7 +136,7 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
             load_peft(lora, spec, ovf_dir, base_model_name_or_path="base")
         for block in model.blocks:
             assert block._fsdp_state.sharded_state == _ShardedState.SHARDED
-            assert not block._fsdp_state._cached_shards
+            assert block._fsdp_state._cached_shards
         assert_same_tensors(dict(dcp.canonical_parameters(lora, names=list(mutated))), mutated)
 
         # Re-gather via forward and verify a valid load_peft reshards and restores weights bit-for-bit.
