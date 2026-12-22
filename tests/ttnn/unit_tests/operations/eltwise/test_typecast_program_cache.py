@@ -304,3 +304,63 @@ def test_typecast_row_major_padded_heights(device, runtime_rows):
             y = ttnn.typecast(x, ttnn.float32, runtime_rows=runtime_rows)
         assert torch.equal(ttnn.to_torch(y), torch_input.to(torch.float32)), height
     assert device.cache_entries_counter.total == 2
+
+
+def test_typecast_tile_one_program_over_shapes(device):
+    # With runtime_rows, a tile-aligned interleaved program reads the tile
+    # counts at run time. From one tile per core up, every shape of the same
+    # rank shares it, with other heights, widths and outer dims. This mirrors
+    # Wan's latents at different video sizes. The tensors stay alive so that
+    # each call gets new buffers.
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+    device.cache_entries_counter.reset()
+    kept = []
+    for shape in [(1, 1, 32 * cores, 64), (1, 1, 32 * 517, 64), (2, 3, 32 * cores, 96), (1, 1, 32, 32 * (cores + 3))]:
+        torch_input = torch.randn(shape, dtype=torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        with device.cache_entries_counter.measure():
+            y = ttnn.typecast(x, ttnn.float32, runtime_rows=True)
+        assert torch.equal(ttnn.to_torch(y), torch_input.to(torch.float32)), shape
+        kept += [x, y]
+    assert device.cache_entries_counter.total == 1
+
+
+def test_typecast_tile_few_tiles_and_other_ranks_get_their_own_programs(device):
+    # Below one tile per core, the core set depends on the tile count. Another
+    # rank also gets its own program.
+    device.cache_entries_counter.reset()
+    for shape in [(1, 1, 32, 64), (1, 1, 96, 64), (32, 4096), (1, 1, 32, 4096)]:
+        torch_input = torch.randn(shape, dtype=torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        with device.cache_entries_counter.measure():
+            y = ttnn.typecast(x, ttnn.float32, runtime_rows=True)
+        assert torch.equal(ttnn.to_torch(y), torch_input.to(torch.float32)), shape
+    assert device.cache_entries_counter.total == 4
+
+
+def test_typecast_tile_without_runtime_rows_keeps_one_program_per_shape(device):
+    grid = device.compute_with_storage_grid_size()
+    device.cache_entries_counter.reset()
+    for rows in [32 * grid.x * grid.y, 64 * grid.x * grid.y]:
+        torch_input = torch.randn((1, 1, rows, 64), dtype=torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        with device.cache_entries_counter.measure():
+            y = ttnn.typecast(x, ttnn.float32)
+        assert torch.equal(ttnn.to_torch(y), torch_input.to(torch.float32)), rows
+    assert device.cache_entries_counter.total == 2
+
+
+def test_typecast_tile_padded_keeps_one_program_per_shape(device):
+    # A TILE tensor whose logical shape is not whole tiles keeps the full hash,
+    # so two heights padded to the same tile count get separate programs.
+    grid = device.compute_with_storage_grid_size()
+    rows = 32 * grid.x * grid.y
+    device.cache_entries_counter.reset()
+    for height in [rows - 7, rows - 13]:
+        torch_input = torch.randn((1, 1, height, 64), dtype=torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        with device.cache_entries_counter.measure():
+            y = ttnn.typecast(x, ttnn.float32, runtime_rows=True)
+        assert torch.equal(ttnn.to_torch(y), torch_input.to(torch.float32)), height
+    assert device.cache_entries_counter.total == 2

@@ -269,6 +269,16 @@ Tensor TypecastDeviceOperation::create_output_tensors(const TypecastParams& args
 ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
+    if (typecast_tile_is_shape_free(args, tensor_args)) {
+        // The kernels read the page counts at run time, and a tile is the same page
+        // for every shape. With fewer pages than cores, the core set depends on the
+        // page count, so the hash keeps it.
+        const auto grid = input.device()->compute_with_storage_grid_size();
+        const uint32_t num_pages = input.mesh_buffer().num_pages();
+        const uint32_t pages_key = num_pages >= grid.x * grid.y ? 0 : num_pages;
+        return tt::tt_metal::operation::hash_operation<TypecastDeviceOperation>(
+            args, input.tensor_spec().tensor_layout(), input.logical_shape().rank(), pages_key);
+    }
     if (!typecast_rm_chunked_is_shape_free(args, tensor_args)) {
         // The flag stays out of the full hash. Where it has no effect, the
         // program is the same either way.
