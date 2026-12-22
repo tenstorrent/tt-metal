@@ -27,8 +27,6 @@ namespace sol_reader_detail {
 constexpr uint32_t kBlockTiles = 2;
 constexpr uint32_t kBlockTokens = 64;
 constexpr uint32_t kMaxResidentSlots = 16;
-constexpr uint32_t kMaxExactBlocks = 4;
-constexpr uint32_t kMaxExactTiles = 8;
 constexpr uint32_t kMaxSinks = 16;
 constexpr uint32_t kBiasTableWords = 33;
 constexpr uint32_t kFaceWords = 128;    // 16x16 bf16 = 512 B = 128 u32
@@ -46,6 +44,7 @@ FORCE_INLINE int32_t f32_bits_to_ordered(uint32_t u) {
 FORCE_INLINE bool f32_bits_is_nan(uint32_t u) { return (u & 0x7FFFFFFFu) > 0x7F800000u; }
 
 // Deterministic batch iterator over 128-bit union_exact_bits (must match sol_sdpa_streaming.hpp verbatim).
+template <uint32_t kMaxExactBlocks>
 FORCE_INLINE uint32_t sol_next_exact_batch(
     const uint32_t (&union_bits)[4], uint32_t active_blocks, uint32_t& cur, uint8_t (&batch_t)[kMaxExactBlocks]) {
     uint32_t cnt = 0;
@@ -126,32 +125,78 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
     uint32_t local_kept = 0u;
     uint32_t local_total = 0u;
 
-    for (uint32_t t = 0; t < active_blocks; ++t) {
-        if (chunk_len[t] == 0u) {
-            continue;
-        }
-        ++local_total;
-        bool is_exact = slot_force_all || (chunk_forced_k[t] != 0u) || (t >= band_lo && t <= band_hi);
-        if (!is_exact && !tau_is_nan) {
-            const uint32_t ti = t >> 5;
-            const uint32_t col = t & 31u;
-            const uint32_t elem_off = (col < 16u) ? col : (256u + col - 16u);
-            const volatile tt_l1_ptr uint16_t* tile_ptr =
-                reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(proxy_base_addr + ti * kBf16TileBytes);
-            const uint32_t score_bits = static_cast<uint32_t>(tile_ptr[elem_off]) << 16;
-            if (!f32_bits_is_nan(score_bits) && f32_bits_to_ordered(score_bits) > tau_ord) {
-                is_exact = true;
+    if (slot_force_all) {
+        for (uint32_t t = 0; t < active_blocks; ++t) {
+            if (chunk_len[t] == 0u) {
+                continue;
             }
-        }
-        if (is_exact) {
             const uint32_t w = t >> 5;
             const uint32_t bit = 1u << (t & 31u);
             slot_bits[w] |= bit;
             union_bits[w] |= bit;
             ++local_kept;
-        } else {
-            has_approx = true;
+            ++local_total;
         }
+        kept_cells += local_kept;
+        total_cells += local_total;
+        return false;
+    }
+
+    const uint32_t active_t = (active_blocks + 31u) >> 5;
+    for (uint32_t ti = 0; ti < active_t; ++ti) {
+        const uint32_t t_base = ti << 5;
+        const uint32_t rem = active_blocks - t_base;
+        const uint32_t cols = rem < 32u ? rem : 32u;
+        const volatile tt_l1_ptr uint16_t* tile_ptr =
+            reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(proxy_base_addr + ti * kBf16TileBytes);
+        uint32_t bits_w = 0u;
+
+        const uint32_t c_half = cols < 16u ? cols : 16u;
+        for (uint32_t col = 0; col < c_half; ++col) {
+            const uint32_t t = t_base + col;
+            if (chunk_len[t] == 0u) {
+                continue;
+            }
+            ++local_total;
+            bool is_exact = (chunk_forced_k[t] != 0u) || (t >= band_lo && t <= band_hi);
+            if (!is_exact && !tau_is_nan) {
+                const uint32_t score_bits = static_cast<uint32_t>(tile_ptr[col]) << 16;
+                if (!f32_bits_is_nan(score_bits) && f32_bits_to_ordered(score_bits) > tau_ord) {
+                    is_exact = true;
+                }
+            }
+            if (is_exact) {
+                bits_w |= (1u << col);
+                ++local_kept;
+            } else {
+                has_approx = true;
+            }
+        }
+        if (cols > 16u) {
+            const volatile tt_l1_ptr uint16_t* face1_ptr = tile_ptr + 256u;
+            for (uint32_t col = 16u; col < cols; ++col) {
+                const uint32_t t = t_base + col;
+                if (chunk_len[t] == 0u) {
+                    continue;
+                }
+                ++local_total;
+                bool is_exact = (chunk_forced_k[t] != 0u) || (t >= band_lo && t <= band_hi);
+                if (!is_exact && !tau_is_nan) {
+                    const uint32_t score_bits = static_cast<uint32_t>(face1_ptr[col - 16u]) << 16;
+                    if (!f32_bits_is_nan(score_bits) && f32_bits_to_ordered(score_bits) > tau_ord) {
+                        is_exact = true;
+                    }
+                }
+                if (is_exact) {
+                    bits_w |= (1u << col);
+                    ++local_kept;
+                } else {
+                    has_approx = true;
+                }
+            }
+        }
+        slot_bits[ti] = bits_w;
+        union_bits[ti] |= bits_w;
     }
     kept_cells += local_kept;
     total_cells += local_total;
@@ -213,6 +258,8 @@ void kernel_main() {
     constexpr uint32_t DHt = get_named_compile_time_arg_val("DHt");
     constexpr uint32_t Sq_chunk_t = get_named_compile_time_arg_val("Sq_chunk_t");
     constexpr uint32_t C_t = get_named_compile_time_arg_val("pooled_chunk_t");
+    constexpr uint32_t kMaxExactBlocks = get_named_compile_time_arg_val("max_exact_blocks");
+    constexpr uint32_t kMaxExactTiles = get_named_compile_time_arg_val("max_exact_tiles");
     constexpr uint32_t q_local_padded_Nt = get_named_compile_time_arg_val("q_local_padded_Nt");
     constexpr uint32_t gathered_padded_Nt = get_named_compile_time_arg_val("gathered_padded_Nt");
     constexpr uint32_t nb = get_named_compile_time_arg_val("nb");
@@ -357,6 +404,20 @@ void kernel_main() {
         PaddedAddrGenerator(TensorAccessor(q_args, q_addr), StaticTensorTileShape<1, NH, q_local_padded_Nt, DHt>());
     const auto local_k_reader = TensorAccessor(k_args, k_addr);
     const auto local_v_reader = TensorAccessor(v_args, v_addr);
+    [[maybe_unused]] const auto gathered_k_reader = [&]() {
+        if constexpr (ring_size > 1) {
+            return TensorAccessor(gathered_k_args, gathered_k_addr);
+        } else {
+            return 0u;
+        }
+    }();
+    [[maybe_unused]] const auto gathered_v_reader = [&]() {
+        if constexpr (ring_size > 1) {
+            return TensorAccessor(gathered_v_args, gathered_v_addr);
+        } else {
+            return 0u;
+        }
+    }();
     const StaticTensorTileShape<1, NH, q_local_padded_Nt, DHt> local_kv_shape;
     [[maybe_unused]] const StaticTensorTileShape<1, NH, gathered_padded_Nt, DHt> gathered_kv_shape;
     const auto pooled_k_generator = PaddedAddrGenerator(
@@ -467,7 +528,8 @@ void kernel_main() {
                     const uint32_t active_blocks = rem_blocks < kC ? rem_blocks : kC;
                     const uint32_t active_t = (active_blocks + 31u) / 32u;
 
-                    // 1. Push KC[ring_id, pc] (transposed) into cb_kt_in, and VC[ring_id, pc] into cb_v_in.
+                    // 1. Push KC[ring_id, pc] (transposed) into cb_kt_in, then issue VC async reads
+                    //    and overlap chunk_len / chunk_forced_k precomputation behind VC DRAM latency.
                     const uint32_t p_row0 = pooled_shard_row0 + pc * C_t;
                     const Slice p_slice(0, h, p_row0, p_row0 + active_t, 0, DHt);
                     {
@@ -477,31 +539,32 @@ void kernel_main() {
                             pooled_k_generator, p_slice, pooled_total_Nt, cb_kt_in, cb_kt.get_write_ptr(), k_tile_bytes, true);
                         cb_kt.push_back(kKvSlotTiles);
                     }
-                    {
-                        CircularBuffer cb_v(cb_v_in);
-                        cb_v.reserve_back(kKvSlotTiles);
-                        fetch_block(
-                            pooled_v_generator, p_slice, pooled_total_Nt, cb_v_in, cb_v.get_write_ptr(), v_tile_bytes, false);
-                        cb_v.push_back(kKvSlotTiles);
-                    }
-
-                    // Precompute per-block length, pooled bias, and K-side forced-exact flags once for this chunk.
                     uint8_t chunk_len[kC];
                     uint16_t chunk_len_bias[kC];
                     uint8_t chunk_forced_k[kC];
                     const uint32_t shard_tok_base = ring_id * shard_tokens;
                     const uint32_t chunk_global_blk0 = ring_id * nb + blk_start;
-                    for (uint32_t t = 0; t < active_blocks; ++t) {
-                        const uint32_t kb = blk_start + t;
-                        const uint32_t len_t =
-                            sparse_blocks::geometric_len<kBlockTokens>(shard_tokens, logical_n, nb, ring_id, kb);
-                        chunk_len[t] = static_cast<uint8_t>(len_t);
-                        chunk_len_bias[t] = bias_lut[len_t];
-                        bool fk = block_overlaps_sink(shard_tok_base + kb * kBlockTokens, len_t);
-                        if constexpr (has_exact_block_mask) {
-                            fk = fk || (exact_mask_l1[ring_id * nb_pad + kb] != 0u);
+                    {
+                        CircularBuffer cb_v(cb_v_in);
+                        cb_v.reserve_back(kKvSlotTiles);
+                        pooled_v_generator.issue_reads(
+                            p_slice, pooled_total_Nt, cb_v_in, cb_v.get_write_ptr(), DHt * v_tile_bytes, v_tile_bytes, 0);
+                        // Precompute per-block length, pooled bias, and K-side forced-exact flags while VC is in flight.
+                        for (uint32_t t = 0; t < active_blocks; ++t) {
+                            const uint32_t kb = blk_start + t;
+                            const uint32_t len_t =
+                                sparse_blocks::geometric_len<kBlockTokens>(shard_tokens, logical_n, nb, ring_id, kb);
+                            chunk_len[t] = static_cast<uint8_t>(len_t);
+                            chunk_len_bias[t] = bias_lut[len_t];
+                            bool fk = block_overlaps_sink(shard_tok_base + kb * kBlockTokens, len_t);
+                            if constexpr (has_exact_block_mask) {
+                                fk = fk || (exact_mask_l1[ring_id * nb_pad + kb] != 0u);
+                            }
+                            chunk_forced_k[t] = fk ? 1u : 0u;
                         }
-                        chunk_forced_k[t] = fk ? 1u : 0u;
+                        noc.async_read_barrier();
+                        noc.write_zeros_l1_barrier();
+                        cb_v.push_back(kKvSlotTiles);
                     }
 
                     // 2a. Route every slot g from cb_proxy_scores (overlaps Compute's slot g+1 Proxy GEMM!).
@@ -587,43 +650,61 @@ void kernel_main() {
                     }
 
                     // 2d. Immediately stream exact K/V batches (overlaps Compute Step 3 approx softmax!).
-                    uint32_t cur = 0u;
-                    uint8_t batch_t[kMaxExactBlocks];
-                    while (true) {
-                        const uint32_t nb_blk = sol_next_exact_batch(union_exact_bits, active_blocks, cur, batch_t);
-                        if (nb_blk == 0u) {
-                            break;
-                        }
+                    struct ExactBatchPlan {
+                        uint8_t batch_t[kMaxExactBlocks];
                         uint8_t blk_tiles[kMaxExactBlocks];
                         uint8_t blk_col0[kMaxExactBlocks];
                         uint8_t bias_real_cols[kMaxExactBlocks];
+                        uint32_t nb_blk;
+                        uint32_t batch_tiles;
+                        uint32_t n_bias;
+                    };
+                    ExactBatchPlan plans[2];
+                    uint32_t cur = 0u;
+                    const auto prepare_batch = [&](ExactBatchPlan& pl) {
+                        pl.nb_blk =
+                            sol_next_exact_batch<kMaxExactBlocks>(union_exact_bits, active_blocks, cur, pl.batch_t);
                         uint32_t batch_tiles = 0u;
                         uint32_t n_bias = 0u;
-                        for (uint32_t j = 0; j < nb_blk; ++j) {
-                            const uint32_t len_j = static_cast<uint32_t>(chunk_len[batch_t[j]]);
-                            const uint32_t bt = (len_j + 31u) / 32u;
-                            blk_col0[j] = static_cast<uint8_t>(batch_tiles);
-                            blk_tiles[j] = static_cast<uint8_t>(bt);
-                            if (len_j % 32u != 0u) {
-                                bias_real_cols[n_bias++] = static_cast<uint8_t>(len_j % 32u);
+                        for (uint32_t j = 0; j < pl.nb_blk; ++j) {
+                            const uint32_t len_j = static_cast<uint32_t>(chunk_len[pl.batch_t[j]]);
+                            const uint32_t bt = (len_j + 31u) >> 5;
+                            pl.blk_col0[j] = static_cast<uint8_t>(batch_tiles);
+                            pl.blk_tiles[j] = static_cast<uint8_t>(bt);
+                            if ((len_j & 31u) != 0u) {
+                                pl.bias_real_cols[n_bias++] = static_cast<uint8_t>(len_j & 31u);
                             }
                             batch_tiles += bt;
                         }
+                        pl.batch_tiles = batch_tiles;
+                        pl.n_bias = n_bias;
+                    };
+
+                    const uint32_t local_h_base = local_kv_shape.id_of(0, h, 0, 0);
+                    const uint32_t gathered_h_base = gathered_kv_shape.id_of(0, h, 0, 0);
+
+                    uint32_t pidx = 0u;
+                    prepare_batch(plans[0]);
+                    while (plans[pidx].nb_blk > 0u) {
+                        const ExactBatchPlan& pl = plans[pidx];
+                        const uint32_t next_pidx = pidx ^ 1u;
 
                         // Fetch K (transposed tile order [d * batch_tiles + col]) into cb_kt_in.
                         {
                             CircularBuffer cb_kt(cb_kt_in);
                             cb_kt.reserve_back(kKvSlotTiles);
                             const uint32_t kt_base = cb_kt.get_write_ptr();
-                            const auto issue_k_reads = [&](const auto& k_reader, const auto& kv_shape) {
-                                for (uint32_t j = 0; j < nb_blk; ++j) {
-                                    const uint32_t kb = blk_start + static_cast<uint32_t>(batch_t[j]);
+                            const uint32_t d_stride = pl.batch_tiles * k_tile_bytes;
+                            const auto issue_k_reads = [&](const auto& k_reader, uint32_t h_base) {
+                                for (uint32_t j = 0; j < pl.nb_blk; ++j) {
+                                    const uint32_t kb = blk_start + static_cast<uint32_t>(pl.batch_t[j]);
                                     const uint32_t src_row0 = kv_shard_row0 + kb * kBlockTiles;
-                                    for (uint32_t r = 0; r < blk_tiles[j]; ++r) {
-                                        const uint32_t col = static_cast<uint32_t>(blk_col0[j]) + r;
-                                        const uint32_t tile_base = kv_shape.id_of(0, h, src_row0 + r, 0);
-                                        for (uint32_t d = 0; d < DHt; ++d) {
-                                            const uint32_t dst_addr = kt_base + (d * batch_tiles + col) * k_tile_bytes;
+                                    const uint32_t bt = static_cast<uint32_t>(pl.blk_tiles[j]);
+                                    uint32_t col = static_cast<uint32_t>(pl.blk_col0[j]);
+                                    uint32_t tile_base = h_base + src_row0 * DHt;
+                                    for (uint32_t r = 0; r < bt; ++r, ++col, tile_base += DHt) {
+                                        uint32_t dst_addr = kt_base + col * k_tile_bytes;
+                                        for (uint32_t d = 0; d < DHt; ++d, dst_addr += d_stride) {
                                             noc.async_read(
                                                 k_reader,
                                                 CoreLocalMem<uint32_t>(dst_addr),
@@ -635,30 +716,32 @@ void kernel_main() {
                                 }
                             };
                             if constexpr (ring_size == 1) {
-                                issue_k_reads(local_k_reader, local_kv_shape);
-                            } else if (source_is_local) {
-                                issue_k_reads(local_k_reader, local_kv_shape);
+                                issue_k_reads(local_k_reader, local_h_base);
                             } else {
-                                issue_k_reads(TensorAccessor(gathered_k_args, gathered_k_addr), gathered_kv_shape);
+                                if (source_is_local) {
+                                    issue_k_reads(local_k_reader, local_h_base);
+                                } else {
+                                    issue_k_reads(gathered_k_reader, gathered_h_base);
+                                }
                             }
                             noc.async_read_barrier();
                             cb_kt.push_back(kKvSlotTiles);
                         }
 
-                        // Fetch V ([col * DHt + d]) into cb_v_in.
+                        // Fetch V ([col * DHt + d]) into cb_v_in, hiding next-batch prep behind V DRAM reads.
                         {
                             CircularBuffer cb_v(cb_v_in);
                             cb_v.reserve_back(kKvSlotTiles);
                             const uint32_t v_base = cb_v.get_write_ptr();
-                            const auto issue_v_reads = [&](const auto& v_reader, const auto& kv_shape) {
-                                for (uint32_t j = 0; j < nb_blk; ++j) {
-                                    const uint32_t kb = blk_start + static_cast<uint32_t>(batch_t[j]);
+                            const auto issue_v_reads = [&](const auto& v_reader, uint32_t h_base) {
+                                for (uint32_t j = 0; j < pl.nb_blk; ++j) {
+                                    const uint32_t kb = blk_start + static_cast<uint32_t>(pl.batch_t[j]);
                                     const uint32_t src_row0 = kv_shard_row0 + kb * kBlockTiles;
-                                    for (uint32_t r = 0; r < blk_tiles[j]; ++r) {
-                                        const uint32_t col = static_cast<uint32_t>(blk_col0[j]) + r;
-                                        const uint32_t tile_base = kv_shape.id_of(0, h, src_row0 + r, 0);
-                                        for (uint32_t d = 0; d < DHt; ++d) {
-                                            const uint32_t dst_addr = v_base + (col * DHt + d) * v_tile_bytes;
+                                    const uint32_t bt = static_cast<uint32_t>(pl.blk_tiles[j]);
+                                    uint32_t dst_addr = v_base + static_cast<uint32_t>(pl.blk_col0[j]) * DHt * v_tile_bytes;
+                                    uint32_t tile_base = h_base + src_row0 * DHt;
+                                    for (uint32_t r = 0; r < bt; ++r, tile_base += DHt) {
+                                        for (uint32_t d = 0; d < DHt; ++d, dst_addr += v_tile_bytes) {
                                             noc.async_read(
                                                 v_reader,
                                                 CoreLocalMem<uint32_t>(dst_addr),
@@ -670,27 +753,33 @@ void kernel_main() {
                                 }
                             };
                             if constexpr (ring_size == 1) {
-                                issue_v_reads(local_v_reader, local_kv_shape);
-                            } else if (source_is_local) {
-                                issue_v_reads(local_v_reader, local_kv_shape);
+                                issue_v_reads(local_v_reader, local_h_base);
                             } else {
-                                issue_v_reads(TensorAccessor(gathered_v_args, gathered_v_addr), gathered_kv_shape);
+                                if (source_is_local) {
+                                    issue_v_reads(local_v_reader, local_h_base);
+                                } else {
+                                    issue_v_reads(gathered_v_reader, gathered_h_base);
+                                }
                             }
+                            // Overlap next batch metadata computation while V reads are in flight.
+                            prepare_batch(plans[next_pidx]);
                             noc.async_read_barrier();
                             cb_v.push_back(kKvSlotTiles);
                         }
 
                         // Generate key-bias tiles for any partial-tile tail block in this batch.
-                        if (n_bias > 0u) {
+                        if (pl.n_bias > 0u) {
                             CircularBuffer cb_kb(cb_key_bias);
                             cb_kb.reserve_back(kMaxExactBlocks);
                             const uint32_t kb_base = cb_kb.get_write_ptr();
-                            for (uint32_t e = 0; e < n_bias; ++e) {
-                                generate_key_bias_tile(noc, kb_base + e * kBf16TileBytes, bias_real_cols[e], neg_bf16);
+                            for (uint32_t e = 0; e < pl.n_bias; ++e) {
+                                generate_key_bias_tile(noc, kb_base + e * kBf16TileBytes, pl.bias_real_cols[e], neg_bf16);
                             }
                             noc.async_read_barrier();
                             cb_kb.push_back(kMaxExactBlocks);
                         }
+
+                        pidx = next_pidx;
                     }
                 }
             }

@@ -22,6 +22,8 @@ void kernel_main() {
     constexpr uint32_t DHt = get_named_compile_time_arg_val("DHt");
     constexpr uint32_t Sq_chunk_t = get_named_compile_time_arg_val("Sq_chunk_t");
     constexpr uint32_t C_t = get_named_compile_time_arg_val("pooled_chunk_t");
+    constexpr uint32_t kMaxExactBlocks = get_named_compile_time_arg_val("max_exact_blocks");
+    constexpr uint32_t kMaxExactTiles = get_named_compile_time_arg_val("max_exact_tiles");
     constexpr uint32_t q_local_padded_Nt = get_named_compile_time_arg_val("q_local_padded_Nt");
     constexpr uint32_t nb = get_named_compile_time_arg_val("nb");
     constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
@@ -147,6 +149,8 @@ void kernel_main() {
                             Sq_chunk_t,
                             DHt,
                             C_t,
+                            kMaxExactBlocks,
+                            kMaxExactTiles,
                             scale_fp32,
                             resident_slots,
                             kQkCap,
@@ -180,6 +184,8 @@ void kernel_main() {
                             Sq_chunk_t,
                             DHt,
                             C_t,
+                            kMaxExactBlocks,
+                            kMaxExactTiles,
                             scale_fp32,
                             resident_slots,
                             kQkCap,

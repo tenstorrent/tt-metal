@@ -33,8 +33,6 @@ ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width
 namespace sol_sdpa_compute {
 
 constexpr uint32_t kMaxResidentSlots = 16;
-constexpr uint32_t kMaxExactBlocks = 4;
-constexpr uint32_t kMaxExactTiles = 8;
 
 // Full-32x32 no-MOP matmul helpers: pass literal 32x32 tile dims so replay_buf_len=16 folds to a
 // compile-time immediate for TTI_REPLAY even when GCC outlines a call site on trisc1.
@@ -125,6 +123,7 @@ constexpr uint32_t sol_find_pv_w(uint32_t dht, uint32_t max_w) {
 }
 
 // Deterministic batch iterator over 128-bit union_exact_bits (must match sol_sdpa_reader.cpp verbatim).
+template <uint32_t kMaxExactBlocks>
 ALWI uint32_t sol_next_exact_batch(
     const uint32_t (&union_bits)[4], uint32_t active_blocks, uint32_t& cur, uint8_t (&batch_t)[kMaxExactBlocks]) {
     uint32_t cnt = 0;
@@ -482,7 +481,8 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     const uint8_t* run_ws,
     const uint8_t* n_runs,
     const uint32_t initialized_mask,
-    const bool apply_col_bias) {
+    const bool apply_col_bias,
+    const bool pop_v_after_s6) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t max_cols_per_acq = kDst / Sq_chunk_t;
     constexpr uint32_t pv_w = sol_find_pv_w(DHt, max_cols_per_acq);
@@ -864,6 +864,11 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         }
         s5_flush(st, true);
     }
+    if (pop_v_after_s6) {
+        // Early-pop cb_v_in immediately after S6 (hardware-pipelined via STALL_THCON/UNPACK)
+        // so Reader can start prefetching the next batch's V while S6b (P@I) runs.
+        CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
+    }
 
     // ---- S6b: row sums P @ I into Float32 cb_sum_in ----
     sdpa_maybe_reconfig_data_format<cb_v_in, cb_sum_identity, cb_qkt_im, cb_qkt_im>();
@@ -920,6 +925,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 template <
     uint32_t Sq_chunk_t,
     uint32_t DHt,
+    uint32_t kMaxExactBlocks,
     uint32_t scale_fp32,
     uint32_t cb_q_in,
     uint32_t cb_kt_in,
@@ -946,7 +952,8 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
     const uint32_t initialized_mask,
     const uint32_t batch_tiles,
     const uint8_t* bias_cols,
-    const uint32_t n_bias) {
+    const uint32_t n_bias,
+    const bool is_last_group) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t kRunStride = kMaxExactBlocks;
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
@@ -1004,6 +1011,11 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
         }
         sol_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxResidentSlots>(st);
     }
+    if (is_last_group) {
+        // Early-pop cb_kt_in immediately after S1 so Reader can prefetch the next batch's K
+        // while S2..S6b run (enables zero-stall 1x KV buffering on 8-block batches).
+        CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
+    }
     sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
 
     if (n_bias > 0) {
@@ -1026,6 +1038,9 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
             }
         }
         end_mask_l1_accumulate();
+        if (is_last_group) {
+            CircularBuffer(cb_key_bias).pop_front(kMaxExactBlocks);
+        }
     }
 
     cb_push_back_hold_wr_ptr(cb_qkt_im, kQkCap);
@@ -1046,7 +1061,8 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
         cb_sum_in,
         cb_prev_out,
         kStatsCap,
-        kKvSlotTiles>(slots, n_slots, W, off, run_cols, run_ws, n_runs, initialized_mask, /*apply_col_bias=*/false);
+        kKvSlotTiles>(
+        slots, n_slots, W, off, run_cols, run_ws, n_runs, initialized_mask, /*apply_col_bias=*/false, is_last_group);
 
     CircularBuffer(cb_qkt_im).pop_front(kQkCap);
 }
@@ -1056,6 +1072,8 @@ template <
     uint32_t Sq_chunk_t,
     uint32_t DHt,
     uint32_t C_t,
+    uint32_t kMaxExactBlocks,
+    uint32_t kMaxExactTiles,
     uint32_t scale_fp32,
     uint32_t resident_slots,
     uint32_t kQkCap,
@@ -1228,20 +1246,29 @@ void sol_process_pooled_chunk(
             cb_prev_out,
             kStatsCap,
             kKvSlotTiles>(
-            ap_slots, n_ap, ap_W, ap_off, ap_run_cols, ap_run_ws, ap_n_runs, initialized, /*apply_col_bias=*/true);
+            ap_slots,
+            n_ap,
+            ap_W,
+            ap_off,
+            ap_run_cols,
+            ap_run_ws,
+            ap_n_runs,
+            initialized,
+            /*apply_col_bias=*/true,
+            /*pop_v_after_s6=*/true);
         initialized |= has_approx_mask;
     } else {
         // Drain unused VC when all blocks are exact (or all slots are padding).
         CircularBuffer(cb_v_in).wait_front(kKvSlotTiles);
+        CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
     }
-    CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
     CircularBuffer(cb_qkt_im).pop_front(kQkCap);
 
     // ==================== STEP 4: Exact K/V Inner Loop ====================
     uint32_t cur = 0;
     uint8_t batch_t[kMaxExactBlocks];
     while (true) {
-        const uint32_t nb_blk = sol_next_exact_batch(union_exact_bits, active_blocks, cur, batch_t);
+        const uint32_t nb_blk = sol_next_exact_batch<kMaxExactBlocks>(union_exact_bits, active_blocks, cur, batch_t);
         if (nb_blk == 0u) {
             break;
         }
@@ -1333,9 +1360,11 @@ void sol_process_pooled_chunk(
                     ++g1;
                 }
                 ASSERT(g1 > g0);
+                const bool is_last_group = (g1 == n_group);
                 sol_exact_group_step<
                     Sq_chunk_t,
                     DHt,
+                    kMaxExactBlocks,
                     scale_fp32,
                     cb_q_in,
                     cb_kt_in,
@@ -1361,20 +1390,20 @@ void sol_process_pooled_chunk(
                     initialized,
                     batch_tiles,
                     bias_cols,
-                    n_bias);
+                    n_bias,
+                    is_last_group);
                 for (uint32_t m = g0; m < g1; ++m) {
                     initialized |= 1u << m_slots[m];
                 }
                 g0 = g1;
             }
         } else {
+            CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
             CircularBuffer(cb_v_in).wait_front(kKvSlotTiles);
-        }
-
-        CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
-        CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
-        if (n_bias > 0u) {
-            CircularBuffer(cb_key_bias).pop_front(kMaxExactBlocks);
+            CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
+            if (n_bias > 0u) {
+                CircularBuffer(cb_key_bias).pop_front(kMaxExactBlocks);
+            }
         }
     }
 
