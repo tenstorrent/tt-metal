@@ -207,7 +207,16 @@ def _preprocess_golden_function_inputs(args, kwargs):
     return (ttnn.to_torch(input_tensor), tuple(shape), *args), kwargs
 
 
-def _golden_function(input_tensor, shape: Union[ttnn.Shape, Tuple[int, ...]]) -> ttnn.Tensor:
+def _golden_function(
+    input_tensor,
+    shape: Union[ttnn.Shape, Tuple[int, ...]] = None,
+    padded_shape=None,
+    *,
+    logical_shape: Union[ttnn.Shape, Tuple[int, ...]] = None,
+    **_,
+) -> ttnn.Tensor:
+    if shape is None:
+        shape = logical_shape
     return input_tensor.reshape(shape).contiguous().clone()
 
 
