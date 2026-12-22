@@ -1107,20 +1107,21 @@ AgPrice price_ag(
             p_ht = std::move(ps[nas + 1]);
         }
     }
-    // GCL15 (DESIGN.md 2.114): on QB2's 4-die ring (a collective plans under the fabric bit), with more activation rows
-    // per die than weight columns (S > N), an untransposed candidate whose in0 senders bind (its 2D price exposes in0
-    // time: Terms::exp_in0 > 0) is not priced where a transposed plan exists (add_cand below). Untransposed, the in0
-    // senders (column 0, NoC1, the bit's 1 KiB commands) take their west-door responses round each grid row westward and
-    // multicast the in0 blocks the same way (H_WRONG): the NoC1 row links the fabric routers' DRAM writes (the gather's
-    // receive floor) cross. When that loop binds it keeps the links busy throughout and the gather slows; with slack
-    // (exp_in0 0) it does not. QB2 302292 (HOST_FMAX 850), flux_o bf16 S 8192, untransposed 8x9 (in0 exposed): gather
-    // 295-342 cycles per packet against 247-288 transposed on the same dies, call 998 / 864 us, priced 849.7 / 844.2;
-    // 302534 (1000 MHz): the untransposed plans without in0 exposure (wan_o S 2048 / 4096, q4_gdn_out bf8 S 4096) measured
-    // 1.7-7.6 % faster than transposed. Unpriced (the gather's link law has no in0 term). Transposed, in0 runs on NoC0
-    // down the columns. Debug hook CCL_TRS=0: off (A / B)
+    // GCL15 (DESIGN.md 2.114): on QB2's 4-die ring (a collective plans under the fabric bit), with more activation
+    // rows per die than weight columns (S > N), an untransposed candidate whose in0 senders bind (its 2D price exposes
+    // in0 time: Terms::exp_in0 > 0) is not priced where a transposed plan exists (add_cand below). Untransposed, the
+    // in0 senders (column 0, NoC1, the bit's 1 KiB commands) take their west-door responses round each grid row
+    // westward and multicast the in0 blocks the same way (H_WRONG): the NoC1 row links the fabric routers' DRAM writes
+    // (the gather's receive floor) cross. When that loop binds it keeps the links busy throughout and the gather
+    // slows; with slack (exp_in0 0) it does not. QB2 302292 (HOST_FMAX 850), flux_o bf16 S 8192, untransposed 8x9 (in0
+    // exposed): gather 295-342 cycles per packet against 247-288 transposed on the same dies, call 998 / 864 us,
+    // priced 849.7 / 844.2; 302534 (1000 MHz): the untransposed plans without in0 exposure (wan_o S 2048 / 4096,
+    // q4_gdn_out bf8 S 4096) measured 1.7-7.6 % faster than transposed. Unpriced (the gather's link law has no in0
+    // term). Transposed, in0 runs on NoC0 down the columns. Debug hook CCL_TRS=0: off (A / B)
     auto in0x = [](const std::optional<Plan2D>& p) {
         return p && !p->chunks.empty() && !p->chunks[0].cfg.tr &&
-               std::any_of(p->chunks.begin(), p->chunks.end(), [](const cost2d::Chunk& c) { return c.terms.exp_in0 > 0.0; });
+               std::any_of(p->chunks.begin(), p->chunks.end(),
+                           [](const cost2d::Chunk& c) { return c.terms.exp_in0 > 0.0; });
     };
     const bool tr_s = tr_ok && p_tr && ring != nullptr && ring4(*ring) && !ring->galaxy && !ring->f2d && S > w.N &&
                       debug::get_or("CCL_TRS", "1") != "0";
@@ -1443,7 +1444,7 @@ AgPrice price_ag(
     };
     // GCL13 (DESIGN.md 2.109): under kfree each gather K block width the plan's K blocks allow (an even divisor of Ktl
     // that every chunk's ibw divides), kbw first, then ascending; the cheapest fused price (the earlier on a tie)
-    bool kfix = false;  // GCL15: set below, before any candidate is priced
+    bool kfix = false;  // GCL15: set below (before any candidate is priced): ibw among the weight's own
     auto fused_best = [&](const Plan2D& pl, AgPrice& o, bool mc) {
         std::vector<uint32_t> ks;
         auto fits = [&](uint32_t k) {
@@ -1457,10 +1458,16 @@ AgPrice price_ag(
             }
             return true;
         };
+        // GCL15: under kfix only the plans of the weight's own ibws (each chunk's ibw divides kbw: the head's search)
+        if (kfix && std::any_of(pl.chunks.begin(), pl.chunks.end(),
+                                [&](const cost2d::Chunk& c) { return kbw % c.cfg.ibw != 0; })) {
+            o.fused = INF;
+            return;
+        }
         if (!kfree || fits(kbw)) {
             ks.push_back(kbw);
         }
-        if (kfree && !kfix) {
+        if (kfree) {
             for (uint32_t k = 2; k <= Ktl; k += 2) {
                 if (k != kbw && fits(k)) {
                     ks.push_back(k);
@@ -1483,17 +1490,17 @@ AgPrice price_ag(
             o.fused = INF;
         }
     };
-    // GCL15 (DESIGN.md 2.114): kbw_free only where the gather can shorten the call. When the head-ibw plan at the
-    // weight's own K block (kbw) is stall-free (its fused price is its matmul's: the gather never holds a gate), no other
-    // gather K block can shorten the call; the extra ibws it admits only re-open the 2D planner's own close calls (QB2
-    // 302916 zones, q4_mlp_gu bf8 S 1024: ibw 8 x 20 K blocks priced 335.67 vs ibw 10 x 16 at 335.76, measured 343.0
-    // vs 339.1 us in fresh processes, 302792; bf8 S 2048 686.4 vs 675.2, bf16 S 1024 335.7 vs 334.3). Then the plans
-    // keep kbw (the head's search). Hook CCL_KFIX=0: off (A / B)
+    // GCL15 (DESIGN.md 2.114): kbw_free frees the gather's K block; the matmul's K block (ibw) stays among the
+    // weight's own (divisors of kbw: the head's search) where the call is matmul-bound: the head-ibw plan's gather
+    // ends within its matmul's time (gather <= amm_grid). There the extra ibws only re-open the 2D planner's own close
+    // calls. QB2 302916 zones / 302792 + 303072 fresh processes, q4_mlp_gu bf8 S 1024: ibw 8 (20 K blocks) priced
+    // 335.67 vs ibw 10 (16) 335.76, measured 343.0 vs 339.1 us (S 2048 686.4 vs 675.2); the free gather K block itself
+    // keeps its gains (bf8 q4_attn_qkv / gdn_in S 512 / 1024: 0.89-0.95 of the head). Hook CCL_KFIX=0: off (A / B)
     if (kfree && p_hb && debug::get_or("CCL_KFIX", "1") != "0") {
         AgPrice oh = out;
         kb = kbw;
         fused_best1(*p_hb, oh, kinds.sf ? false : kinds.mc);
-        kfix = oh.fused < INF && oh.fused <= oh.amm_grid * (1.0 + 1e-9);
+        kfix = oh.fused < INF && oh.gather <= oh.amm_grid;
     }
     const AgPrice base = out;
     std::vector<Plan2DArgs> redo;

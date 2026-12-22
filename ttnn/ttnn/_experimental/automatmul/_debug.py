@@ -185,8 +185,8 @@ ones this package applies (the ops' arguments):
                       priced as such; DESIGN.md 2.80; A / B only)
   CCL_TRS=0           C++ (GCL15, DESIGN.md 2.114): QB2's 4-die ring fused all_gather_matmul with S > N without its
                       transposed-first rule (the untransposed plans priced too, as before; A / B only)
-  CCL_KFIX=0          C++ (GCL15, DESIGN.md 2.114): QB2's ring fused AG prices every free gather K block (kbw_free) even
-                      where the weight's own K block is matmul-bound (A / B only)
+  CCL_KFIX=0          C++ (GCL15, DESIGN.md 2.114): QB2 ring fused AG under kbw_free searches every in0 K block (ibw) even
+                      where the head-ibw plan is matmul-bound (A / B only)
   CCL_TPP=2           C++: the gathers keep 2-tile packets for a bf8_b / bf4_b x (GCL3's 4-tile packets off; priced as
                       such; DESIGN.md 2.55; A / B only)
   IL_DOORSLOT=1       C++ (KRN study): the 1D il door slots counted per door, not pooled per bank
