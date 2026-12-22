@@ -9,8 +9,13 @@
 
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "api/bounds_check_policy.h"
 #include "api/scratchpad_binding_token.h"
 #include "experimental/kernel_args.h"
+
+// Forward declared from api/dataflow/noc.h, which defines it for DM kernels only.
+template <typename T>
+struct noc_traits_t;
 
 /**
  * @brief Kernel-side typed span over a Program-scope scratchpad.
@@ -23,6 +28,7 @@
  *   // Host code declares the accessor name "my_scratchpad_name" for this kernel.
  *   // In the kernel:
  *   Scratchpad<int32_t> my_pad(scratch::my_scratchpad_name);
+ *   Scratchpad<int32_t> unchecked_pad(scratch::my_scratchpad_name, BoundsCheckPolicy::Off);  // no bounds check
  * @endcode
  *
  * The region is provided as raw, uninitialized memory, with no synchronization of read/write
@@ -33,7 +39,10 @@
  * 3. Data races across pipeline stages (Unpack/Math/Pack) in compute kernels.
  * 4. Data races across kernels when ScratchpadSpec::advanced_options.allow_instance_multi_binding is enabled.
  *
- * Indexed access via operator[] is bounds-checked with ASSERT (see api/debug/assert.h for when it's activated).
+ * Indexed access via operator[], scoped_lock(), the start offset of a NoC transfer and the range that
+ * Noc::async_write_zeros zeroes are bounds-checked against the scratchpad's size with ASSERT (see api/debug/assert.h
+ * for when it's activated).
+ * Construct with BoundsCheckPolicy::Off (see api/bounds_check_policy.h) to turn off all of these checks.
  *
  * @tparam T Element type the region is viewed as.
  * @see scratchpad_spec.hpp (host-side ScratchpadSpec)
@@ -51,23 +60,27 @@ public:
     using reference = T&;
     using const_reference = const T&;
 
-    // Metal 2.0 ctor: Create a Scratchpad from its binding token:
-    [[nodiscard]] explicit Scratchpad(const ScratchpadBindingToken& token) noexcept :
+    // Metal 2.0 ctor: Create a Scratchpad from its binding token, with the bounds check `bounds_check_policy`.
+    [[nodiscard]] explicit Scratchpad(
+        const ScratchpadBindingToken& token,
+        BoundsCheckPolicy bounds_check_policy = BoundsCheckPolicy::Default) noexcept :
         Scratchpad(
             pointer{get_common_arg_val<uint32_t>(token.crta_offset_)},
             token.size_in_bytes_,
-            static_cast<DataFormat>(token.llk_metadata_.format)) {}
+            static_cast<DataFormat>(token.llk_metadata_.format),
+            bounds_check_policy) {}
 
     /** @brief Get the element at the given index
      *
-     * The index is bounds-checked with ASSERT (see api/debug/assert.h for when it's activated).
+     * The index is bounds-checked with ASSERT (see api/debug/assert.h for when it's activated), unless the scratchpad
+     * was made with BoundsCheckPolicy::Off.
      *
      * @param index The index of the element to get
      * @return Reference to the element at the given index
      */
     [[nodiscard]] reference operator[](uint32_t index) const {
         auto location = start_addr_ + index;
-        ASSERT(location < sentinel_addr_);
+        ASSERT(!checks_bounds() || location < sentinel_addr_);
         return *location;
     }
 
@@ -130,22 +143,45 @@ public:
 
     /** @brief Lock num_elements elements starting at element `offset`.
      *
+     * The locked elements are bounds-checked with ASSERT, unless the scratchpad was made with BoundsCheckPolicy::Off.
+     *
      * @param offset       Index of the first element to lock.
      * @param num_elements Number of T elements to lock.
      */
     [[nodiscard]] auto scoped_lock(uint32_t offset, uint32_t num_elements) const {
-        ASSERT(start_addr_ + offset + num_elements <= sentinel_addr_);
+        ASSERT(!checks_bounds() || start_addr_ + offset + num_elements <= sentinel_addr_);
         return (start_addr_ + offset).scoped_lock(num_elements);
     }
 
 private:
-    // Create a Scratchpad from an SRAM (L1) base address and size in bytes.
+    friend struct ::noc_traits_t<Scratchpad>;
+
+    // Returns true unless the scratchpad was made with BoundsCheckPolicy::Off. A value outside BoundsCheckPolicy
+    // checks bounds.
+    [[nodiscard]] bool checks_bounds() const noexcept { return bounds_check_policy_ != BoundsCheckPolicy::Off; }
+
+    // Returns true if the scratchpad is not checked, or the byte at `offset_bytes` lies inside it.
+    [[nodiscard]] bool holds_byte(uint32_t offset_bytes) const noexcept {
+        return !checks_bounds() || offset_bytes < size_in_bytes();
+    }
+
+    // Returns true if the scratchpad is not checked, or the `num_bytes` bytes at `offset_bytes` lie inside it.
+    [[nodiscard]] bool holds_bytes(uint32_t offset_bytes, uint32_t num_bytes) const noexcept {
+        return !checks_bounds() || static_cast<uint64_t>(offset_bytes) + num_bytes <= size_in_bytes();
+    }
+
+    // Create a Scratchpad from an SRAM (L1) base address, size in bytes, data format and bounds check.
     // This ctor is private because a Scratchpad represents an allocated SRAM (L1) region.
     // A user may NOT construct a Scratchpad from an arbitrary address/size. (Use CoreLocalMem for that use case.)
-    [[nodiscard]] Scratchpad(pointer base_addr, size_type size_in_bytes, DataFormat data_format) noexcept :
+    [[nodiscard]] Scratchpad(
+        pointer base_addr,
+        size_type size_in_bytes,
+        DataFormat data_format,
+        BoundsCheckPolicy bounds_check_policy) noexcept :
         start_addr_(base_addr),
         sentinel_addr_(pointer{local_mem::detail::AddressAccess::address(base_addr) + uintptr_t{size_in_bytes}}),
-        data_format_(data_format) {
+        data_format_(data_format),
+        bounds_check_policy_(bounds_check_policy) {
         ASSERT(local_mem::detail::AddressAccess::address(base_addr) % alignof(T) == 0);
         ASSERT(size_in_bytes % sizeof(T) == 0);
     }
@@ -153,7 +189,7 @@ private:
     // constexpr note:
     // The following members could be `constexpr` if `CoreLocalMem<T>` supported constexpr
     // construction/copy and constexpr address access:
-    //   - Scratchpad(pointer, size_type, DataFormat)
+    //   - Scratchpad(pointer, size_type, DataFormat, BoundsCheckPolicy)
     //   - size(), size_in_bytes()
     //   - local_mem()
     //   - begin(), end()
@@ -168,6 +204,7 @@ private:
     // sentinel_addr_ could be omitted in class layout if we inject the size information as a template parameter.
     pointer start_addr_, sentinel_addr_;
     DataFormat data_format_;
+    BoundsCheckPolicy bounds_check_policy_;
 };
 
 // A scratchpad is a node-local SRAM (L1) allocation, so it can be either endpoint of a NoC transaction (DM kernels

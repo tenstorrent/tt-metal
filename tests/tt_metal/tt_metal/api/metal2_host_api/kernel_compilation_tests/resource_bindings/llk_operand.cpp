@@ -511,5 +511,93 @@ void kernel_main() {
     EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
+namespace CMAKE_UNIQUE_NAMESPACE {
+// Test helper (not a public API): the source of a compute kernel that accesses elements and locks elements through a
+// LocalTensorAccessor on binding "a" and a Scratchpad on binding "pad", both made with the bounds check
+// `bounds_check_policy` (for example "BoundsCheckPolicy::Off").
+std::string MakeBoundsCheckPolicySourcesKernelSource(const std::string& bounds_check_policy) {
+    return R"(
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a, )" +
+           bounds_check_policy + R"();
+    Scratchpad<uint32_t> pad(scratch::pad, )" +
+           bounds_check_policy + R"();
+    auto a_lock = a.scoped_lock(0, 2);
+    auto pad_lock = pad.scoped_lock(0, 2);
+    a[0] = pad[1];
+    pad[0] = a[1];
+}
+)";
+}
+
+// Test helper (not a public API): a ProgramSpec whose compute kernel, in LLK debug mode `llk_debug_mode`, runs
+// `source` with a sharded TensorParameter "a" bound as "a" and a Float16_b scratchpad of 2 tiles bound as "pad".
+ProgramSpec MakeBoundsCheckPolicySourcesProgramSpec(const std::string& source, LLKDebugMode llk_debug_mode) {
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    spec.kernels[1].advanced_options.llk_debug_mode = llk_debug_mode;
+    spec.tensor_parameters = {MakeShardedTensorParameter("a", tt::tt_metal::Shape{1, 1, 64, 32}, {64, 32}, 1)};
+    BindTensorParameterToKernel(spec.kernels[1], "a", "a");
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 2 * 2048,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    }};
+    spec.kernels[1].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    spec.kernels[1].source = KernelSpec::SourceCode{source};
+    return spec;
+}
+
+TEST_F(LLKOperandInterop, SourcesWithEachBoundsCheckPolicyCompile) {
+    // A compute kernel in LLK debug mode makes a LocalTensorAccessor and a Scratchpad with each BoundsCheckPolicy, and
+    // uses their elements.
+    for (const std::string bounds_check_policy : {"BoundsCheckPolicy::Default", "BoundsCheckPolicy::Off"}) {
+        SCOPED_TRACE(bounds_check_policy);
+        const ProgramSpec spec = MakeBoundsCheckPolicySourcesProgramSpec(
+            MakeBoundsCheckPolicySourcesKernelSource(bounds_check_policy), LLKDebugMode::ENABLE);
+        ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+
+        EXPECT_NO_THROW(Program(*mesh_device_, spec));
+    }
+}
+
+TEST_F(LLKOperandInterop, SourcesWithEachBoundsCheckPolicyCompileOutsideLlkDebugMode) {
+    // A compute kernel with llk_debug_mode DISABLE still compiles a LocalTensorAccessor and a Scratchpad made with each
+    // BoundsCheckPolicy.
+    for (const std::string bounds_check_policy : {"BoundsCheckPolicy::Default", "BoundsCheckPolicy::Off"}) {
+        SCOPED_TRACE(bounds_check_policy);
+        const ProgramSpec spec = MakeBoundsCheckPolicySourcesProgramSpec(
+            MakeBoundsCheckPolicySourcesKernelSource(bounds_check_policy), LLKDebugMode::DISABLE);
+        ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+
+        EXPECT_NO_THROW(Program(*mesh_device_, spec));
+    }
+}
+
+TEST_F(LLKOperandInterop, SourceWithANonBoundsCheckPolicyArgumentFailsToCompile) {
+    // The second constructor argument of a LocalTensorAccessor or a Scratchpad must be a BoundsCheckPolicy.
+    for (const std::string declaration :
+         {"LocalTensorAccessor<uint32_t> a(tensor::a, true)", "Scratchpad<uint32_t> pad(scratch::pad, 1)"}) {
+        SCOPED_TRACE(declaration);
+        const ProgramSpec spec = MakeBoundsCheckPolicySourcesProgramSpec(
+            R"(
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    )" + declaration +
+                R"(;
+}
+)",
+            LLKDebugMode::DISABLE);
+
+        EXPECT_THAT(
+            [&] { Program(*mesh_device_, spec); },
+            ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("no matching function")));
+    }
+}
+
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 }  // namespace tt::tt_metal::experimental

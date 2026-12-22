@@ -104,7 +104,8 @@ KernelSpec MakeElementReadingDMKernel() {
 }
 
 // Test helper (not a public API): the source of a DM kernel that copies page `page` of binding "t" to its page 0 with a
-// NoC read, through a LocalTensorAccessor made with constructor arguments `accessor_args`.
+// NoC read, through a LocalTensorAccessor made with constructor arguments `accessor_args` (for example
+// "tensor::t, BoundsCheckPolicy::Off").
 std::string MakeNocPageCopySource(const std::string& accessor_args) {
     return R"(
 #include <cstdint>
@@ -287,6 +288,20 @@ TEST_F(LtaPageCheckHWTest, NocReadFromAPaddingPageAsserts) {
     SetRunArgs(workload, "dm", "page", 1, {{"t", &tensor}});
 
     EXPECT_FALSE(RunAndReadWatcherException(*mesh_device, workload).empty());
+}
+
+TEST_F(LtaPageCheckHWTest, NocReadFromAPaddingPageOfAnAccessorWithBoundsCheckPolicyOffDoesNotAssert) {
+    // A LocalTensorAccessor made with BoundsCheckPolicy::Off does not check NoC transfers, so reading a padding
+    // page passes.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // 3 tiles high, 2 tiles per shard: local page 1 of node (1, 0) is padding.
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(
+        *mesh_device, MakeNocPageCopyDMKernel(MakeNocPageCopySource("tensor::t, BoundsCheckPolicy::Off")), {t});
+    SetRunArgs(workload, "dm", "page", 1, {{"t", &tensor}});
+
+    EXPECT_EQ(RunAndReadWatcherException(*mesh_device, workload), "");
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
