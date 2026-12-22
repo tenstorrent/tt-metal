@@ -35,7 +35,7 @@ inline void Noc::async_write_zeros(
     } else if constexpr (is_scratchpad_v<Scratch>) {
         ASSERT(scratch.size_in_bytes() >= max_chunk);
     }
-    uint32_t src_addr = get_src_ptr<AddressType::LOCAL_L1>(scratch, src_args_t<Scratch>{});
+    uint32_t src_addr = get_src_ptr<AddressType::LOCAL_L1>(scratch, src_args_t<Scratch>{}, max_chunk);
     // Addressed directly rather than through get_dst_ptr, so note the write here.
     tt_buf_rw::note_if_bound<tt_buf_rw::kWrite, ::TensorAccessor<DSpecT>>();
     uint64_t dst = tensor_accessor::detail::transfer_noc_addr(accessor, args.page_id, args.offset_bytes, noc_id_);
