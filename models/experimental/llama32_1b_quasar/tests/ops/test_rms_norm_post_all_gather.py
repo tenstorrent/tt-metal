@@ -45,6 +45,7 @@ def _torch_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.
     return ref(x.float())
 
 
+@U.xfail_on_quasar("layernorm_distributed only builds Wormhole/Blackhole compute settings so far")
 @U.with_default_mesh()
 @pytest.mark.parametrize(
     "shape",

@@ -19,14 +19,14 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/experimental/mesh_workload_runtime_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <distributed/mesh_device_impl.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
@@ -120,7 +120,7 @@ void PerDeviceRuntimeArgsChecks::unique_and_common_fields_eager() {
     const CoreCoord plain_core{0, 0}, field_core{1, 0};
     const uint32_t results = results_addr();
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const auto kernel = create_kernel(
         program, CoreRangeSet(CoreRange(plain_core, field_core)), results, DataMovementProcessor::RISCV_0);
     for (const auto& core : {plain_core, field_core}) {
@@ -175,7 +175,7 @@ void PerDeviceRuntimeArgsChecks::unique_and_common_fields_eager() {
         }
     };
 
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     set_fields(0);
     EnqueueMeshWorkload(cq, workload, false);
     Finish(cq);
@@ -196,7 +196,7 @@ void PerDeviceRuntimeArgsChecks::same_values_keep_version() {
     const CoreCoord core{0, 0};
     const uint32_t results = results_addr();
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const auto kernel = create_kernel(program, CoreRangeSet(CoreRange(core)), results, DataMovementProcessor::RISCV_0);
     SetRuntimeArgs(program, kernel, core, default_args(core));
     SetCommonRuntimeArgs(program, kernel, default_common_args());
@@ -208,7 +208,7 @@ void PerDeviceRuntimeArgsChecks::same_values_keep_version() {
     for (uint32_t i = 0; i < num_devices; i++) {
         values[i] = 8000 + i;
     }
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     auto run_and_check = [&] {
         EnqueueMeshWorkload(cq, workload, false);
         Finish(cq);
@@ -284,7 +284,7 @@ void PerDeviceRuntimeArgsChecks::legacy_program_moved_away_and_back() {
     const CoreCoord core{0, 0};
     const uint32_t results = results_addr();
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const auto kernel = create_kernel(program, CoreRangeSet(CoreRange(core)), results, DataMovementProcessor::RISCV_0);
     SetRuntimeArgs(program, kernel, core, default_args(core));
     SetCommonRuntimeArgs(program, kernel, default_common_args());
@@ -303,7 +303,7 @@ void PerDeviceRuntimeArgsChecks::legacy_program_moved_away_and_back() {
     SetRuntimeArgsPerDevice(second, range, kernel, core, 2, 1, other);
     first.get_programs().at(range) = std::move(second.get_programs().at(range));
 
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     EnqueueMeshWorkload(cq, first, false);
     Finish(cq);
     uint32_t idx = 0;
@@ -321,7 +321,7 @@ void PerDeviceRuntimeArgsChecks::own_args_change_between_enqueues() {
     const CoreCoord core{0, 0};
     const uint32_t results = results_addr();
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const auto kernel = create_kernel(program, CoreRangeSet(CoreRange(core)), results, DataMovementProcessor::RISCV_0);
     SetRuntimeArgs(program, kernel, core, default_args(core));
     SetCommonRuntimeArgs(program, kernel, default_common_args());
@@ -337,7 +337,7 @@ void PerDeviceRuntimeArgsChecks::own_args_change_between_enqueues() {
     const auto cleared = *range.begin();
     tt::tt_metal::experimental::UnsetRuntimeArgsForDevice(workload, range, cleared, kernel, core, 4);
 
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     auto run_and_check = [&](uint32_t word0, uint32_t word4) {
         EnqueueMeshWorkload(cq, workload, false);
         Finish(cq);
@@ -367,7 +367,7 @@ void PerDeviceRuntimeArgsChecks::trace_replays_capture_time_values() {
     const CoreCoord core{0, 0};
     const uint32_t results = results_addr();
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const auto kernel = create_kernel(program, CoreRangeSet(CoreRange(core)), results, DataMovementProcessor::RISCV_0);
     SetRuntimeArgs(program, kernel, core, default_args(core));
     SetCommonRuntimeArgs(program, kernel, default_common_args());
@@ -400,7 +400,7 @@ void PerDeviceRuntimeArgsChecks::trace_replays_capture_time_values() {
         }
     };
 
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     set_fields(10000);
     EnqueueMeshWorkload(cq, workload, false);  // compiles and loads the program
     Finish(cq);
@@ -432,7 +432,7 @@ void PerDeviceRuntimeArgsChecks::field_after_kernel_without_args_on_core() {
     const uint32_t results_a = results_addr();
     const uint32_t results_b = results_a + 8192;
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const CoreRangeSet cores(CoreRange(core0, core1));
     // A reads no args on core1 (logical y >= 1).
     const auto kernel_a = create_kernel(
@@ -456,7 +456,7 @@ void PerDeviceRuntimeArgsChecks::field_after_kernel_without_args_on_core() {
             workload, range, coord, kernel_b, core1, 0, std::vector<uint32_t>{9000 + idx, 9500 + idx});
         idx++;
     }
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     EnqueueMeshWorkload(cq, workload, false);
     Finish(cq);
     // A cache-hit update of B on core1 through the program's view lands in B's words too.
@@ -484,13 +484,13 @@ void PerDeviceRuntimeArgsChecks::slot_field_removed_then_neighbour_set() {
     const MeshCoordinateRange range(mesh_device_->shape());
     const CoreCoord core{0, 0};
     const uint32_t results = results_addr();
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const auto kernel = create_kernel(program, CoreRangeSet(CoreRange(core)), results, DataMovementProcessor::RISCV_0);
     SetRuntimeArgs(program, kernel, core, default_args(core));
     SetCommonRuntimeArgs(program, kernel, default_common_args());
     MeshWorkload workload;
     workload.add_program(range, std::move(program));
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
 
     // [2, 4) first, so removing it removes a field ahead of one that stays (the removal compacts the field list).
     uint32_t idx = 0;
@@ -542,7 +542,7 @@ void PerDeviceRuntimeArgsChecks::slot_field_removed_then_neighbour_set() {
 void PerDeviceRuntimeArgsChecks::rejects_invalid_fields() {
     const MeshCoordinateRange range(mesh_device_->shape());
     const CoreCoord core{0, 0};
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const auto kernel =
         create_kernel(program, CoreRangeSet(CoreRange(core)), results_addr(), DataMovementProcessor::RISCV_0);
     SetRuntimeArgs(program, kernel, core, default_args(core));
@@ -630,7 +630,7 @@ void PerDeviceRuntimeArgsChecks::program_on_sub_range() {
     const CoreCoord core{0, 0};
     const uint32_t results = results_addr();
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const auto kernel = create_kernel(program, CoreRangeSet(CoreRange(core)), results, DataMovementProcessor::RISCV_0);
     SetRuntimeArgs(program, kernel, core, default_args(core));
     SetCommonRuntimeArgs(program, kernel, default_common_args());
@@ -640,7 +640,7 @@ void PerDeviceRuntimeArgsChecks::program_on_sub_range() {
         tt::tt_metal::experimental::SetRuntimeArgsForDevice(
             workload, range, coord, kernel, core, 4, std::vector<uint32_t>{6000 + coord[0] * 100 + coord[1]});
     }
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     EnqueueMeshWorkload(cq, workload, false);
     Finish(cq);
     for (const auto& coord : range) {
@@ -662,7 +662,7 @@ void PerDeviceRuntimeArgsChecks::trace_node_in_several_partitions() {
     const CoreCoord core{0, 0}, other_core{1, 0};
     const uint32_t results = results_addr();
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     const auto kernel = create_kernel(program, CoreRangeSet(CoreRange(core)), results, DataMovementProcessor::RISCV_0);
     SetRuntimeArgs(program, kernel, core, default_args(core));
     SetCommonRuntimeArgs(program, kernel, default_common_args());
@@ -677,7 +677,7 @@ void PerDeviceRuntimeArgsChecks::trace_node_in_several_partitions() {
         idx++;
     }
     // A plain program on the first device only, on another core.
-    Program other = CreateProgram();
+    Program other = CreateProgram(*mesh_device_);
     const auto other_kernel =
         create_kernel(other, CoreRangeSet(CoreRange(other_core)), results, DataMovementProcessor::RISCV_0);
     SetRuntimeArgs(other, other_kernel, other_core, default_args(other_core));
@@ -685,7 +685,7 @@ void PerDeviceRuntimeArgsChecks::trace_node_in_several_partitions() {
     MeshWorkload other_workload;
     other_workload.add_program(first, std::move(other));
 
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     EnqueueMeshWorkload(cq, workload, false);
     EnqueueMeshWorkload(cq, other_workload, false);
     Finish(cq);
@@ -735,7 +735,7 @@ void PerDeviceRuntimeArgsChecks::command_sequence_beyond_one_fetch() {
         return (k << 28) | (core_idx << 12) | word;
     };
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device_);
     std::array<KernelHandle, 2> kernels{};
     for (uint32_t k = 0; k < 2; k++) {
         kernels[k] = create_kernel(
@@ -812,7 +812,7 @@ void PerDeviceRuntimeArgsChecks::command_sequence_beyond_one_fetch() {
         }
     };
 
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     set_fields(1);
     EnqueueMeshWorkload(cq, workload, false);
     Finish(cq);

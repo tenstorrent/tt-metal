@@ -86,6 +86,11 @@ inline void _llk_pack_configure_addrmod_()
  * @param tile_c_dim: Tile column dimension (datums).
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  * @param num_tiles: Number of tiles processed per MOP run.
+ * @note Unlike Wormhole, no pack_dst_format, partial_face, or narrow_tile MOP arguments are needed.
+ *       Blackhole has one packer: face_r_dim/tile_c_dim select its interfaces and loop counts, while
+ *       configure_pack/set_packer_config handle BFP partial-face exponent sizing.
+ * @note The Tilize MOP unswizzles rows across two face columns, so it assumes full-width
+ *       (tile_c_dim == TILE_C_DIM) tiles.
  * @note @ref _llk_pack_configure_addrmod_ must have programmed the ADDR_MOD slots for the same pack_mode.
  */
 template <PackMode pack_mode = PackMode::Default, bool zero_output = false>
@@ -153,6 +158,7 @@ inline void _llk_pack_mop_config_(
     }
     else if constexpr (pack_mode == PackMode::Tilize)
     {
+        LLK_ASSERT(tile_c_dim == TILE_C_DIM, "Tilize pack MOP needs full-width tiles; narrow tiles pack with PackMode::Default");
         const std::uint32_t PACK_INTF_SEL_0 = 0b0101;
         const std::uint32_t PACK_INTF_SEL_1 = 0b1010;
         const std::uint32_t MOP_INNER_LOOP  = 1;
@@ -263,7 +269,7 @@ inline void _llk_pack_mop_config_(
         ckernel::ckernel_template tmp(
             MOP_OUTER_LOOP,
             MOP_INNER_LOOP,
-            lltt::replay_insn(0, replay_buf_len),
+            TT_OP_REPLAY(0, replay_buf_len, 0, 0),
             TT_OP_PACR(
                 p_pacr::CFG_CTXT_0,
                 p_pacr::NO_ROW_PAD_ZERO,
@@ -347,14 +353,6 @@ inline void _llk_pack_mop_config_(
             0,
             1));
 
-        // if (partial_face) {
-        //     tmp.set_start_op(TT_OP_PACR(p_pacr::CFG_CTXT_0, p_pacr::NO_ROW_PAD_ZERO, p_pacr::DST_ACCESS_NORMAL_MODE, ADDR_MOD_0, p_pacr::ADDR_CNT_CTXT_0,
-        //     ZERO_OUTPUT_FLAG, p_pacr::ALL_INTF_ACTIVE, 0, MEGAROW, 0, 0, 1)); // Don't close the tile, point to the next face
-        //     tmp.set_loop_op0(TT_OP_INCADCXY(p_setadc::PAC, 0, 0, 1, 0)); // Inc ch0_y+=1 (addr_mod_0 will increment by 15)
-        //     tmp.set_loop_op1(TT_OP_PACR(p_pacr::CFG_CTXT_0, p_pacr::NO_ROW_PAD_ZERO, p_pacr::DST_ACCESS_NORMAL_MODE, ADDR_MOD_1, p_pacr::ADDR_CNT_CTXT_0,
-        //     ZERO_OUTPUT_FLAG, p_pacr::ALL_INTF_ACTIVE, 0, MEGAROW, 0, 0, 1)); // Close the tile
-        // }
-
         tmp.program();
     }
 }
@@ -381,6 +379,9 @@ namespace llk_pack_internal_bh
  * @param num_tiles: Number of tiles processed per MOP run.
  * @note Init owns the packer X (datum) counter (SETADCXX): every init programs its own value, mirroring
  *       the Wormhole contract. On Blackhole the value is always a single row (FACE_C_DIM - 1).
+ * @note PackMode::Tilize with tile_c_dim < TILE_C_DIM (narrow tiles) falls back to PackMode::Default:
+ *       narrow tilize unpack already leaves the faces in row-major order, and the Tilize MOP's row
+ *       unswizzling assumes full-width tiles.
  * @note mutex_ADC has to match the value given to @ref _llk_pack_ ; guarding only one of the two
  *       leaves unguarded SETADC issues. Supported for PackMode::Default only.
  */
@@ -396,6 +397,18 @@ inline void pack_init_apply(
         !mutex_ADC || pack_mode == PackMode::Default,
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
+
+    if constexpr (pack_mode == PackMode::Tilize)
+    {
+        // Narrow tiles already leave unpack in row-major face order, so they must not go through
+        // the two-column row-unswizzling MOP.
+        if (tile_c_dim < TILE_C_DIM)
+        {
+            pack_init_apply<PackMode::Default, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(
+                pack_src_format, face_r_dim, tile_c_dim, num_faces, num_tiles);
+            return;
+        }
+    }
 
     if constexpr (!skip_addrmod_config)
     {
@@ -465,6 +478,8 @@ inline void _llk_pack_reconfig_data_format_(
  * @param relu_config: Packed relu mode and threshold configuration (0 disables relu).
  * @note For 8-bit unpack-source datums, do not use PackMode::Tilize: the Blackhole row-unswizzling workaround is skipped (and is unnecessary, as 8-bit formats
  * are unaffected by the issue).
+ * @note Establishes the ADDR_MOD_6/7 invariants (dest += 2 / zero advance) this thread's SFPU ops assume.
+ *       Any op that reprograms either slot must restore its invariant before returning.
  */
 template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
 inline void _llk_pack_hw_configure_(
@@ -481,6 +496,11 @@ inline void _llk_pack_hw_configure_(
 
     LLK_ASSERT_BLOCK(llk_assert_fp32_dest_acc_en = is_fp32_dest_acc_en);
     configure_pack<is_fp32_dest_acc_en, pack_mode>(pack_src_format, pack_dst_format, tile_size, face_r_dim, tile_c_dim, num_faces, partial_face, relu_config);
+
+    // ADDR_MOD_7 is invariant state: zero advance, so it behaves like a NOOP. SFPU ops also run from this thread.
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
+    // ADDR_MOD_6 is invariant state: dest += 2, so it behaves like dst_reg++.
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
 /**

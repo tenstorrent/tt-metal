@@ -35,7 +35,8 @@ FORCE_INLINE void noc_async_read_one_packet_impl(
     }
 
     WAYPOINT("RP2W");
-    while (!noc_cmd_buf_ready(noc, read_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, read_cmd_buf)) {
+    }
     WAYPOINT("RP2D");
 
     WAYPOINT("NAOW");
@@ -127,7 +128,8 @@ FORCE_INLINE void noc_async_write_one_packet_impl(
 
     WAYPOINT("NWPW");
     DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc, dst_noc_addr, src_local_l1_addr, size);
-    while (!noc_cmd_buf_ready(noc, write_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
+    }
     WAYPOINT("NWPD");
 
     ncrisc_noc_fast_write<noc_mode>(
@@ -192,7 +194,8 @@ FORCE_INLINE void noc_async_write_multicast_one_packet_impl(
             noc);
     }
     DEBUG_SANITIZE_NOC_MULTI_WRITE_TRANSACTION(noc, dst_noc_addr_multicast, src_local_l1_addr, size);
-    while (!noc_cmd_buf_ready(noc, write_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
+    }
     WAYPOINT("NWPD");
 
     ncrisc_noc_fast_write<noc_mode>(
@@ -316,7 +319,8 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid_impl(
     WAYPOINT("NAWW");
     RECORD_NOC_EVENT_WITH_ADDR(NocEventType::WRITE_WITH_TRID, src_local_l1_addr, dst_noc_addr, size, -1, posted, noc);
     DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc, dst_noc_addr, src_local_l1_addr, size);
-    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    while (!noc_cmd_buf_ready(noc, cmd_buf)) {
+    }
 
 #ifdef ARCH_BLACKHOLE
     // Issue https://github.com/tenstorrent/tt-metal/issues/28758: always update counter for blackhole as a temporary
@@ -395,6 +399,14 @@ FORCE_INLINE void noc_inline_dw_write_impl(
     WAYPOINT("NWID");
 }
 
+#if defined(ARCH_QUASAR)
+// AIHWE-8610: a RoCC inline multicast write reaches the wrong nodes (every node from (0,0) to the end corner without
+// the ATT; with the ATT the rectangle is lost), so Quasar refuses inline multicast. Use an L1-sourced multicast
+// write instead. Always false; templated so that a static_assert on it fires only where inline multicast is used.
+template <auto>
+inline constexpr bool noc_inline_mcast_supported = false;
+#endif
+
 template <InlineWriteDst dst_type = InlineWriteDst::DEFAULT, bool posted = false, bool flush = true>
 FORCE_INLINE void noc_inline_mcast_dw_write_impl(
     uint64_t addr,
@@ -404,6 +416,12 @@ FORCE_INLINE void noc_inline_mcast_dw_write_impl(
     uint8_t vc = NOC_MULTICAST_WRITE_VC,
     uint32_t customized_src_addr = 0,
     uint32_t num_dest = 1) {
+#if defined(ARCH_QUASAR)
+    // AIHWE-8610: a RoCC inline multicast write reaches the wrong nodes.
+    static_assert(
+        noc_inline_mcast_supported<dst_type>,
+        "noc_inline_mcast_dw_write is not supported on Quasar: use an L1-sourced multicast write");
+#endif
     WAYPOINT("NWIW");
     DEBUG_SANITIZE_NOC_MULTI_ADDR(noc, addr, 4);
     DEBUG_SANITIZE_NO_DRAM_ADDR(noc, addr, 4);

@@ -7,21 +7,24 @@ from helpers.param_config import flat_axes, parametrize
 from quasar.test_transpose_dest_quasar import (
     PERF_TRANSPOSE_DEST_COMBINATIONS,
     TRANSPOSE_DEST_FLAT_NAMES,
-)
-from quasar.test_transpose_dest_quasar import (
-    test_transpose_dest_quasar as run_transpose_dest,
+    run_transpose_dest,
 )
 
+# The WH/BH perf test has a float and an int function; split the Quasar sweep the
+# same way so the comparer pairs them by name.
+_FLOAT_COMBINATIONS = [
+    combo
+    for combo in PERF_TRANSPOSE_DEST_COMBINATIONS
+    if not combo[0].input_format.is_integer()
+]
+_INT_COMBINATIONS = [
+    combo
+    for combo in PERF_TRANSPOSE_DEST_COMBINATIONS
+    if combo[0].input_format.is_integer()
+]
 
-@pytest.mark.perf
-@pytest.mark.quasar
-@parametrize(
-    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, PERF_TRANSPOSE_DEST_COMBINATIONS),
-    run_types=PERF_RUN_TYPES_QUASAR,
-    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
-    is_perf=[True],
-)
-def test_perf_transpose_dest_quasar(
+
+def _run_perf_transpose_dest(
     perf_report,
     formats,
     dest_acc,
@@ -42,4 +45,68 @@ def test_perf_transpose_dest_quasar(
         loop_factor=loop_factor,
         is_perf=is_perf,
         perf_report=perf_report,
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, _FLOAT_COMBINATIONS),
+    run_types=PERF_RUN_TYPES_QUASAR,
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
+    is_perf=[True],
+)
+def test_perf_transpose_dest_float_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _run_perf_transpose_dest(
+        perf_report,
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        is_perf,
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, _INT_COMBINATIONS),
+    run_types=PERF_RUN_TYPES_QUASAR,
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
+    is_perf=[True],
+)
+def test_perf_transpose_dest_int_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _run_perf_transpose_dest(
+        perf_report,
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        is_perf,
     )
