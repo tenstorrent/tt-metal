@@ -64,6 +64,7 @@ from helpers.tile_constants import (
     is_mx_unsupported_tile_dims,
 )
 from helpers.tile_shape import construct_tile_shape
+from helpers.ulp import has_ulp_gate
 from helpers.utils import passed_test, result_tensor
 
 # The shared sizes run on the tiles the WH/BH sweep uses (the 1-row tiles would make them 1000+ tiles),
@@ -409,6 +410,8 @@ def test_eltwise_unary_datacopy_quasar(
         golden_tensor,
         res_tensor,
         formats.output_format,
+        # The golden matches the device bit for bit. Integers have no ULP gate.
+        max_ulp=0 if has_ulp_gate(formats.output_format) else None,
     ), "Assert against golden failed"
 
 
