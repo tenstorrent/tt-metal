@@ -2255,19 +2255,28 @@ def test_oracle_rejects_a_wrong_answer(expect_error, indices, message):
         assert_topk_exact(row, indices, 6, k=len(indices))
 
 
-@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("k", [512, 1024, 2048])
 def test_topk_large_indices_query_positions(device, k, expect_error):
     """Exact causal lengths, padding and a different metadata buffer on a cache hit."""
     pad = 2**32 - 1
     positions = [0, 1, 1025, 2050, 65537, 1049599, pad, 10239]
     scores = generate("iid", len(positions), 529920, seed=42)
+    # A partial block contains a required winner just before a stale higher score.
+    # Reversing the positions on replay moves that same bound to a different row.
+    scores[:, 1024] = 100
+    scores[:, 1025] = 200
     data = _to_device(scores, device)
+    options = {}
+    if k == 2048:
+        options.update(block_max_tensor=_maxima(device, scores), two_level_cutover=65537)
 
     def query(values):
         return ttnn.from_torch(torch.tensor([values]), dtype=ttnn.uint32, device=device)
 
     def select(metadata):
-        return ttnn.experimental.topk_large_indices(data, k=k, query_positions=metadata, key_compression_ratio=2)
+        return ttnn.experimental.topk_large_indices(
+            data, k=k, query_positions=metadata, key_compression_ratio=2, **options
+        )
 
     def check(actual, values):
         got = ttnn.to_torch(actual, dtype=torch.uint32).long()

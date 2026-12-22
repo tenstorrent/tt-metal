@@ -348,6 +348,7 @@ FORCE_INLINE void two_level_run(
     const InputAccessor& input,
     const MaxAccessor& block_max,
     uint32_t search_len,
+    const volatile tt_l1_ptr uint32_t* row_lengths,
     uint32_t first_row,
     uint32_t row_stride,
     uint32_t num_rows,
@@ -356,20 +357,23 @@ FORCE_INLINE void two_level_run(
     uint32_t split_row) {
     using namespace topk_two_level;
     const uint32_t num_whole_rows = has_split ? num_rows - 1 : num_rows;
+    // The shared extent fixes the mailbox schedule, even for a split row. Bound both the
+    // block maxima (including the recomputed partial block) and the gather by each row.
+    const auto visible = [&](uint32_t row) { return row_lengths ? row_lengths[row] : search_len; };
     CircularBuffer table_cb(tl_args::cb_table);
     // Each row's stage 2 is announced one item early, before the previous row's stage 3, so the writer builds a row's
     // table while the compute sorts the previous row's candidates: the table CB holds two tables.
     const auto whole_row_maxima = [&](uint32_t local_row) {
         const uint32_t row = first_row + local_row * row_stride;
         two_level_announce(item_maxima, row);
-        two_level_stage2(noc, input, block_max, search_len, row, 0, stage2_chunks(search_len));
+        two_level_stage2(noc, input, block_max, visible(row), row, 0, stage2_chunks(search_len));
     };
     // A table is the oldest in the table CB when its row is gathered.
     const auto gather_by_table_cb = [&](uint32_t row, uint32_t num_chunks) {
         two_level_gather(
             noc,
             input,
-            search_len,
+            visible(row),
             row,
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table_cb.get_read_ptr()),
             num_chunks,
@@ -381,7 +385,13 @@ FORCE_INLINE void two_level_run(
         const auto maxima = half_bounds({split_stage2_chunks(search_len), chunk_keys}, chunk_keys, second_half);
         two_level_announce(item_maxima_half, split_row);
         two_level_stage2(
-            noc, input, block_max, search_len, split_row, maxima.first_chunk, maxima.first_chunk + maxima.num_chunks);
+            noc,
+            input,
+            block_max,
+            visible(split_row),
+            split_row,
+            maxima.first_chunk,
+            maxima.first_chunk + maxima.num_chunks);
     }
     if (num_whole_rows > 0) {
         whole_row_maxima(0);
@@ -394,7 +404,7 @@ FORCE_INLINE void two_level_run(
             two_level_gather(
                 noc,
                 input,
-                search_len,
+                visible(split_row),
                 split_row,
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CircularBuffer(tl_args::cb_half_table).get_write_ptr()),
                 candidate_chunks / 2,
@@ -483,7 +493,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < causal_rows; ++i) {
             const uint32_t p = row_lengths[i];
             const uint32_t length = p == 0xffffffffu ? 0 : (p + 1) / (ratio ? ratio : 1);
-            row_lengths[i] = length;
+            row_lengths[i] = length < input_width ? length : input_width;
             if (length > search_len) {
                 search_len = length;
             }
@@ -568,6 +578,7 @@ void kernel_main() {
                 input,
                 block_max,
                 search_len,
+                row_lengths,
                 get_arg_val<uint32_t>(topk_core_args::reader_two_level_first_row),
                 get_common_arg_val<uint32_t>(topk_common_args::two_level_row_stride),
                 num_rows,

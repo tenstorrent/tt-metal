@@ -29,7 +29,7 @@ class FlashStage:
     records, including snapshots. It never sends host notifications itself.
     """
 
-    def __init__(self, mesh, weights: FlashCheckpoint, cache: Path, served: ServedCache):
+    def __init__(self, mesh, weights: FlashCheckpoint, cache: Path, served: ServedCache, *, two_level_cutover=None):
         self.served = served
         storage = served.bind(mesh)
         capacity = served.max_seq_len
@@ -40,7 +40,7 @@ class FlashStage:
             mesh, capacity, theta=config["compress_rope_theta"], scaling=config["rope_scaling"]
         )
         self.blocks = []
-        scratch = HistoryScratch(storage)
+        scratch = HistoryScratch(storage, two_level_cutover=two_level_cutover)
         pairs = {}
         for role in roles[:-1]:
             layer = role.layer_id

@@ -728,6 +728,13 @@ def test_private_slot_storage(monkeypatch, expect_error):
     assert cache.buffers == exports and len(exports) == 5
     assert len(private) == 28 and len(scratch) == 12
     assert len(allocations) == len(set(exports) | private | scratch) == 45
+    assert workspace.block_max is None
+    assert HistoryScratch(storage, two_level_cutover=0).block_max is None
+    large = SimpleNamespace(mesh=mesh, max_seq_len=1049600)
+    assert HistoryScratch(large).block_max is None
+    enabled = HistoryScratch(large, two_level_cutover=131072)
+    assert tuple(enabled.block_max.shape) == (1, 1, 160, 16416)
+    assert enabled.two_level_cutover == 131072
 
 
 @pytest.mark.parametrize("end", [32, 64])
