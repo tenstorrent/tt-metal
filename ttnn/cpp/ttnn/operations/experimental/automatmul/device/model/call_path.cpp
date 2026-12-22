@@ -80,7 +80,9 @@ CallPlan plan_call_route(
 // kernels support it (cost2d::hb0_ok); a chunk takes it when it prices lower. After every route and plan decision, so
 // it moves no plan: the chosen configuration gets the faster block 0 (the search prices without it)
 void hb0_pass(CallPlan& c, const WeightLayout& w, const CostEpi& epi, bool in_l1, bool out_l1) {
-    if (c.plan.mode != "2D" || c.half32) {
+    // (the kernels' scope beyond cost2d::hb0_ok's: one dense activation, no two-tensor input, column window, transpose,
+    // addcmul or output chunks)
+    if (c.plan.mode != "2D" || c.half32 || epi.kspl || epi.coff || epi.tra || epi.tern || epi.ochunk) {
         return;
     }
     const cost2d::Io io{!in_l1, !out_l1, 0, 0, 0, true, 0};
