@@ -33,7 +33,7 @@ _MIN_LAYER_ACK_GAP_S = 0.5e-3
 _RANK_SETUP = re.compile(
     r"\[pp rank (?P<rank>\d+)/(?P<ranks>\d+)\] (?:stage=(?P<stage>\d+)/(?P<stages>\d+) host_rank=\d+ )?"
     r"mesh=\((?P<rows>\d+), (?P<cols>\d+)\) "
-    r"(?:passes=\[(?P<plo>\d+), (?P<phi>\d+)\) loop_passes=\([\d, ]*\) )?"
+    r"(?:passes=\[(?P<plo>\d+), (?P<phi>\d+)\)(?P<returns>(?:\+\[\d+, \d+\))*) loop_passes=\([\d, ]*\) )?"
     r"layers=\[(?P<lo>\d+), (?P<hi>\d+)\) .*?chunk_size=(?P<chunk>\d+) forward_chunks=(?P<cpf>\d+) "
     r"max_seq_len=\d+ num_users=(?P<users>\d+) "
     r"sp=(?P<sp>\d+) tp=(?P<tp>\d+) sp_axis=(?P<axis>\d+) traced=(?P<traced>[01])"
@@ -361,6 +361,7 @@ class Stage(NamedTuple):
 
     runs: tuple
     label: str
+    revisited: bool = False
 
     @property
     def size(self):
@@ -396,7 +397,7 @@ def _stage_ranges(root):
                 passes = [p.strip() for p in loop[1].split(",") if p.strip()]
                 if passes:
                     label += f" loop {'+'.join(passes)}"
-            ranks[int(m[1])] = (stage, Stage(runs, label))
+            ranks[int(m[1])] = (stage, Stage(runs, label, ")+[" in line.split("loop_passes=")[0]))
             num_ranks = int(m[2])
     if sorted(ranks) != list(range(num_ranks)):
         return []
@@ -496,6 +497,21 @@ def _finite_median(xs):
     return statistics.median(finite) if 2 * len(finite) > len(xs) else math.nan
 
 
+def _visit_times(root, real_chunks):
+    """Median host-observed compute and receive times per visit. Each includes its final device fence."""
+    pattern = re.compile(r"\[pp rank (\d+)\] VISIT_TIMING visit=(\d+) .*?(compute_ms|transfer_ms)=([\d.]+)")
+    samples = {}
+    for line in _iter_lines(root):
+        m = pattern.search(line)
+        if m:
+            samples.setdefault((m[1], m[2], m[3]), []).append(float(m[4]))
+    medians = {}
+    for (rank, visit, key), times in samples.items():
+        if real_chunks > 0 and len(times) >= real_chunks:
+            medians.setdefault(f"rank {rank} visit {visit}", {})[key] = statistics.median(times[-real_chunks:])
+    return medians
+
+
 def _setup_from_logs(root):
     """What ran, from the runner ranks' start-up lines: stages x stage mesh, the SP axis, each stage's layers, slots,
     chunking and packing, tracing. Empty when no rank printed one."""
@@ -513,7 +529,8 @@ def _setup_from_logs(root):
     for _, r in sorted(ranks.items()):
         lo, hi = (int(r["plo"]), int(r["phi"])) if r["plo"] is not None else (int(r["lo"]), int(r["hi"]))
         key = int(r["stage"]) if r["stage"] is not None else (lo, hi)
-        per_stage.setdefault(key, hi - lo)
+        extra = sum(int(b) - int(a) for a, b in _ACK_RUN.findall(r["returns"] or ""))
+        per_stage.setdefault(key, hi - lo + extra)
     counts = list(per_stage.values())
     num_stages = int(g["stages"]) if g.get("stages") is not None else len(per_stage)
     on_ranks = f" on {g['ranks']} ranks" if str(num_stages) != g["ranks"] else ""  # (seam stages: more ranks)
@@ -568,7 +585,10 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
     if whole_chunk_acks:
         out.append("chunk_time, ttft: n/a (the runner acks each chunk in one message)")
     else:
-        _chunk_time(out, rec, spans, stages, cpf, probes((0, 50000, max_seq // 2, max_seq - chunk_size)))
+        if any(stage.revisited for stage in stages or ()):
+            out.append("chunk_time: use VISIT_TIMING (an owner's first-to-last ack includes time on other ranks)")
+        else:
+            _chunk_time(out, rec, spans, stages, cpf, probes((0, 50000, max_seq // 2, max_seq - chunk_size)))
         out.append("ttft = the request's first layer ack -> the chunk's last layer ack")
         for lbl, d in probes((50000, max_seq // 2, max_seq), skip_first_chunk=True):
             rec["chunk_index"][lbl] = d
@@ -784,6 +804,10 @@ def main():
         )
         lines += stage_lines
         rec.update(stage_rec)
+    visits = _visit_times(args.ranklogs, args.real_chunks)
+    if visits:
+        rec["visit_medians"] = visits
+        lines.extend(f"{name} {times}" for name, times in visits.items())
     if lines:
         _publish(lines, args.summary_name)
     if rec and args.real_chunks > 0:

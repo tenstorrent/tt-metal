@@ -59,6 +59,7 @@ def count_nonfinite_rows(
     chunk_size: int,
     sp_axis: int,
     tp_axis: int,
+    host_rows: tuple[int, int] | None = None,
 ) -> tuple[int, int]:
     """(non-finite rows, rows read) of cache ``layer`` (of ``num_layers`` per slot) over positions
     [0, extent) of each slot in ``slot_extents``, read chunk by chunk. A row is non-finite if any of its logical
@@ -84,7 +85,11 @@ def count_nonfinite_rows(
                 cluster_axis=sp_axis,
                 tp_axis=tp_axis,
             )
-            for device_rows in ttnn.get_device_tensors(rows):
+            chips = ttnn.get_device_tensors(rows)
+            if host_rows is not None:
+                cols = int(mesh_device.shape[1])
+                chips = chips[host_rows[0] * cols : host_rows[1] * cols]
+            for device_rows in chips:
                 values = _decode(kv, ttnn.to_torch(device_rows)).reshape(-1, kv.geometry.logical_width)
                 bad += int((~torch.isfinite(values.float())).any(dim=-1).sum())
                 total += values.shape[0]
@@ -113,3 +118,48 @@ def check_output_finite(rank: int, kv: MlaKvCache, mesh_device, **kwargs) -> Non
             if total
             else "output check read no rows: no chunk was served"
         )
+
+
+def save_glm54_snapshot(
+    path: str, kv: MlaKvCache, mesh_device, *, length: int, chunk_size: int, num_layers: int, trunk_layers: int
+) -> None:
+    """Slot zero, final trunk layer and each physical MTP level. Sample at most 128 valid rows per layer.
+
+    Read whole aligned chunks. The TP-deduplicated row-major cache linearizes its mesh as SP * tp + TP,
+    so concatenating chip shards in mesh order yields token order with the runner's SP=0, TP=1 axes.
+    """
+    if not 0 < length or not 0 < trunk_layers <= num_layers:
+        raise ValueError("snapshot requires a nonempty prompt and trunk")
+    positions = sorted(set(range(min(64, length))) | set(range(max(0, length - 64), length)))
+    samples = []
+    slot = _scalar(mesh_device, 0)
+    for chunk in sorted({p // chunk_size for p in positions}):
+        start = chunk * chunk_size
+        offset = _scalar(mesh_device, start)
+        rows = ttnn.experimental.deepseek_prefill.read_padded_kv_cache(
+            kv.storage,
+            slot,
+            offset,
+            first_layer=trunk_layers - 1,
+            num_read_layers=1 + num_layers - trunk_layers,
+            num_layers=num_layers,
+            chunk_size_global=chunk_size,
+            cluster_axis=0,
+            tp_axis=1,
+        )
+        try:
+            chips = [
+                _decode(kv, ttnn.to_torch(t)).reshape(1 + num_layers - trunk_layers, -1, kv.geometry.logical_width)
+                for t in ttnn.get_device_tensors(rows)
+            ]
+            values = torch.cat(chips, dim=1)
+            if values.shape[1] != chunk_size:
+                raise ValueError("snapshot requires every shard of the last stage on one host")
+            samples.append(values[:, [p - start for p in positions if start <= p < start + chunk_size]])
+        finally:
+            ttnn.deallocate(rows)
+    snapshot = torch.cat(samples, dim=1).float()
+    if not torch.isfinite(snapshot).all():
+        raise ValueError("non-finite trunk or MTP KV in GLM-5.4 snapshot")
+    with open(path, "xb") as file:
+        torch.save({"length": length, "positions": positions, "trunk": snapshot[0], "mtp": snapshot[1:]}, file)

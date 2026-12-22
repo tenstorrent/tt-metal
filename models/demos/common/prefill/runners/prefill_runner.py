@@ -41,7 +41,7 @@ from models.demos.common.prefill.prefill_chunk import (
     validate_media_refs,
 )
 from models.demos.common.prefill.runners import model_descriptor
-from models.demos.common.prefill.runners.hang_detector import arm_hang_detector
+from models.demos.common.prefill.runners.hang_detector import arm_hang_detector, watch_visit
 from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
 from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
 from models.demos.common.prefill.runners.layer_completion_ring_writer import (
@@ -629,7 +629,7 @@ D2D_OUTBOUND_LINK_GROUP = "d2d-outbound"
 if ADAPTER and ADAPTER.d2d_relay_default:
     os.environ.setdefault("TT_METAL_FABRIC_DISABLE_INTERMESH_VC", "0" if REVISITS else "1")
 D2D_RELAY = os.environ.get("TT_METAL_FABRIC_DISABLE_INTERMESH_VC", "0") == "1"
-if ADAPTER and ADAPTER.d2d_relay_default and not D2D_RELAY:
+if ADAPTER and ADAPTER.d2d_relay_default and not D2D_RELAY and not REVISITS:
     logger.warning(
         f"[prefill] TT_METAL_FABRIC_DISABLE_INTERMESH_VC=0: {ADAPTER.name} runs without the relay, slower than deployed"
     )
@@ -1166,7 +1166,7 @@ class _VisitIO:
             flush=True,
         )
 
-    def _receive_group(self, ready):
+    def _read_host_group(self, ready):
         count = 0
         if self.host is not None:
             while count < self.plan.depth:
@@ -1183,8 +1183,21 @@ class _VisitIO:
                 ready[0, count] = meta
                 self._store(0, count, [ids, mtp] if MTP_LEVELS else [ids])
                 count += 1
-        # Shutdown follows the final drained group. No sentinel circles back to the origin.
-        return ttnn.distributed_context_allgather_int(count)[0]
+        return count
+
+    def _receive_group(self, ready):
+        # Shutdown follows the final drained group. A malformed marker must reach every
+        # participant too, before anyone enters the first visit's collectives.
+        error = None
+        try:
+            count = self._read_host_group(ready)
+        except Exception as exc:
+            error = exc
+            count = self.plan.depth + 1
+        counts = ttnn.distributed_context_allgather_int(count)
+        if max(counts) > self.plan.depth:
+            raise RuntimeError("invalid visit group from producer") from error
+        return counts[0]
 
     def _step(self, operations, runtime, caches, ready, extents):
         send = receive = None
@@ -1204,17 +1217,16 @@ class _VisitIO:
                 if v.transit:
                     out = inputs
                 else:
-                    with _with_hang_timeout(self.mesh):
-                        out = runtime.run_visit(
-                            i,
-                            lane,
-                            [ttnn.clone(t) for t in inputs],
-                            caches,
-                            slot,
-                            start,
-                            end,
-                            provided_levels=meta.get("provided_levels", 0),
-                        )
+                    out = runtime.run_visit(
+                        i,
+                        lane,
+                        [ttnn.clone(t) for t in inputs],
+                        caches,
+                        slot,
+                        start,
+                        end,
+                        provided_levels=meta.get("provided_levels", 0),
+                    )
                 if following:
                     service, sock = self.tx[v.stage, following.stage]
                     for src, dst in zip(out, [sock.tokens, *sock.extras]):
@@ -1227,7 +1239,7 @@ class _VisitIO:
                 if D2D_TIMING:
                     ttnn.synchronize_device(self.mesh)
                     logger.info(
-                        f"[pp rank {self.rank}] visit={i} lane={lane} slot={slot} start={start} "
+                        f"[pp rank {self.rank}] VISIT_TIMING visit={i} lane={lane} slot={slot} start={start} "
                         f"compute_ms={(time.perf_counter()-stamp)*1000:.3f}"
                     )
         except Exception as exc:
@@ -1235,6 +1247,7 @@ class _VisitIO:
         # Nobody grants a receive when a peer has failed to prepare its send.
         if any(ttnn.distributed_context_allgather_int(int(error is not None))):
             raise RuntimeError(f"failed to prepare visits {operations} on rank {self.rank}") from error
+        transfer_start = time.perf_counter()
         if receive:
             link, i, lane = receive
             inbound, rx = self.rx[link]
@@ -1251,15 +1264,28 @@ class _VisitIO:
                 trace=tx.send_trace,
             )
             outbound.release_fabric_links()
-        if receive:
-            h, extras, meta = _d2d_recv(inbound, rx)
-            inbound.wait_for_fabric_links()
-            if (meta["visit"], meta["lane"]) != (i, lane):
-                raise RuntimeError(f"expected visit {i} lane {lane}, got {meta}")
-            self._store(i, lane, [h, *extras])
-            ready[i, lane] = meta
-        if send:
-            outbound.wait_for_fabric_links()
+        try:
+            if receive:
+                h, extras, meta = _d2d_recv(inbound, rx)
+                if (meta["visit"], meta["lane"]) != (i, lane):
+                    raise RuntimeError(f"expected visit {i} lane {lane}, got {meta}")
+                self._store(i, lane, [h, *extras])
+                ready[i, lane] = meta
+        except Exception as exc:
+            error = exc
+        finally:
+            if receive:
+                inbound.wait_for_fabric_links()
+            if send:
+                outbound.wait_for_fabric_links()
+        if D2D_TIMING and receive:
+            ttnn.synchronize_device(self.mesh)
+            logger.info(
+                f"[pp rank {self.rank}] VISIT_TIMING visit={i} lane={lane} "
+                f"transfer_ms={(time.perf_counter()-transfer_start)*1000:.3f}"
+            )
+        if any(ttnn.distributed_context_allgather_int(int(error is not None))):
+            raise RuntimeError(f"failed to drain visits {operations} on rank {self.rank}") from error
 
     def run(self, runtime, caches):
         prepared = False
@@ -1270,10 +1296,12 @@ class _VisitIO:
             if not count:
                 break
             if not prepared:
-                self._capture(runtime, caches)
+                with watch_visit(self.rank, "socket warm-up and capture", warmup=True):
+                    self._capture(runtime, caches)
                 prepared = True
             for operations in self.plan.rounds(count):
-                self._step(operations, runtime, caches, ready, extents)
+                with watch_visit(self.rank, operations), _with_hang_timeout(self.mesh):
+                    self._step(operations, runtime, caches, ready, extents)
             assert not ready
         ttnn.synchronize_device(self.mesh)
         return extents
@@ -2052,7 +2080,8 @@ def main() -> None:
         )
         positions = f"passes=[{first_pos}, {first_pos + num_pos}) loop_passes={loop_passes} "
         if REVISITS:
-            positions = f"visits={VISIT_PLAN.local(stage)} "
+            spans = "+".join(f"[{v.start}, {v.stop})" for v in VISIT_PLAN.local(stage))
+            positions = f"passes={spans} loop_passes={loop_passes} "
     print(
         f"[pp rank {rank}/{num_ranks}] stage={stage}/{num_stages} host_rank={layout.host_rank_of(rank)} "
         f"mesh={GLOBAL_MESH_SHAPE} {positions}layers=[{first_layer_idx}, "
@@ -2557,12 +2586,27 @@ def _serve_request(
         if output_check.enabled() and runtime.config.is_last_rank:
             kv = kv_caches.kvpe
             num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
+            snapshot = os.environ.get("PREFILL_GLM54_KV_SNAPSHOT")
+            if snapshot and ADAPTER.name == "glm_5_4":
+                length = int(os.environ["PREFILL_REQUEST_LEN"])
+                if length > extents.get(0, 0) or layout.hosts_per_stage[stage] != 1:
+                    raise ValueError("snapshot needs slot zero served on a single-host terminal stage")
+                output_check.save_glm54_snapshot(
+                    snapshot,
+                    kv,
+                    mesh_device,
+                    length=length,
+                    chunk_size=CHUNK_SIZE,
+                    num_layers=num_cache_layers,
+                    trunk_layers=runtime.config.num_layers,
+                )
             output_check.check_output_finite(
                 rank,
                 kv,
                 mesh_device,
                 layer=num_cache_layers - 1,
                 num_layers=num_cache_layers,
+                host_rows=layout.host_rows(rank, GLOBAL_MESH_SHAPE[0]),
                 slot_extents=extents,
                 chunk_size=CHUNK_SIZE,
                 sp_axis=SP_AXIS,

@@ -2133,6 +2133,7 @@ def main() -> None:
     if args.manifest:
         _apply_manifest_env(args.manifest)
     _load_env_config()
+    plan = configured_plan(os.environ, ADAPTER.name)
 
     mr_rank, world_size = _mr_config()
     if mr_rank != 0:
@@ -2184,7 +2185,6 @@ def main() -> None:
 
     retire_clock = _ChunkRetireClock()
 
-    plan = configured_plan(os.environ, ADAPTER.name)
     grouped = plan is not None and plan.revisits
     pending = []
 

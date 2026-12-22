@@ -180,7 +180,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_runner"):
                 # its verdict, "none" writes none.
                 verdict = os.environ.get("TEST_OUTPUT_CHECK", "ok")
                 last = int(os.environ.get("TEST_READY_RANKS", "4")) - 1
-                if os.environ.get("PREFILL_CHECK_OUTPUT_FINITE") == "1" and rank == last and verdict != "none":
+                terminal = int(os.environ.get("PREFILL_STAGE_HOSTS","1").split(",")[-1])
+                if rank>last-terminal and os.environ.get("PREFILL_CHECK_OUTPUT_FINITE") == "1" and verdict != "none" and str(rank) != os.environ.get("TEST_SKIP_CHECK_RANK"):
                     f.write("[pp rank %d] OUTPUT_FINITE_CHECK %s nonfinite_rows=0 rows=1\n" % (rank, verdict))
     if crash:
         # Rank 1's device times out: it leaves a traceback and an Inspector dump, then hangs in
@@ -1494,6 +1495,18 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
+    def test_glm54_ring_prelude(self):
+        result, records = self.run_harness(
+            "glm54", config="sc1_rr", hosts=self.SC4_HOSTS[:1], extra_env={"TEST_READY_RANKS": "1"}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ("runner", "producer"):
+            env = self.one_record(records, name)["env"]
+            self.assertEqual(env["PREFILL_NUM_LAYERS"], "26")
+            self.assertEqual(env["PREFILL_CHUNK_SIZE"], "2560")
+            self.assertNotIn("PREFILL_VISIT_PLAN", env)
+        self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_FUSED_RMSNORM"], "0")
+
     def test_glm54_visits(self):
         for config, hosts, ranks, plan in [
             ("sc1_4x4", self.SC4_HOSTS[:1], 2, "glm54_pp2"),
@@ -1518,6 +1531,35 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 runner = self.one_record(records, "runner")["env"]
                 self.assertEqual(runner["PREFILL_LAYER_ACK_D2H"], "0")
                 self.assertEqual(runner["PREFILL_NUM_USERS"], "1")
+
+    def test_glm54_requires_both_terminal_seam_hosts(self):
+        result, _ = self.run_harness(
+            "glm54",
+            config="sc4_rr",
+            hosts=self.SC4_HOSTS,
+            extra_env={"TEST_READY_RANKS": "12", "TEST_SKIP_CHECK_RANK": "10"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rank 10", result.stdout + result.stderr)
+
+    def test_glm54_short_snapshot(self):
+        result, records = self.run_harness(
+            "glm54",
+            config="sc1_4x4",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={
+                "TEST_READY_RANKS": "2",
+                "PREFILL_REQUEST_LEN": "5127",
+                "PREFILL_GLM54_KV_SNAPSHOT": "sample.pt",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertEqual(runner["PREFILL_GLM54_KV_SNAPSHOT"], "sample.pt")
+        producer = self.one_record(records, "producer")["env"]
+        self.assertEqual(producer["PREFILL_PRODUCER_SLOT_LENGTHS"], "5127")
+        self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "3")
+        self.assertEqual(producer["PREFILL_PRODUCER_WARMUP_CHUNKS"], "1")
 
     def test_glm54_rejects_two_placements(self):
         result, records = self.run_harness(

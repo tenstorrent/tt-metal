@@ -137,6 +137,29 @@ def test_setup_line_of_a_looped_model(tmp_path, with_stage):
     )
 
 
+def test_setup_counts_both_visits_and_timing_excludes_warmup(tmp_path):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import (
+        _setup_from_logs,
+        _stage_ranges,
+        _tail,
+        _visit_times,
+    )
+
+    suffix = "chunk_size=2560 forward_chunks=1 max_seq_len=1064960 num_users=1 sp=4 tp=4 sp_axis=0 traced=1\n"
+    (tmp_path / "stdout").write_text(
+        "[pp rank 0/2] stage=0/2 host_rank=0 mesh=(4, 4) passes=[0, 40)+[54, 68) loop_passes=(1, 2) "
+        f"layers=[0, 40) acks=[0, 40)+[104, 118) {suffix}"
+        "[pp rank 1/2] stage=1/2 host_rank=0 mesh=(4, 4) passes=[40, 54)+[68, 106) loop_passes=(1, 2) "
+        f"layers=[40, 78) acks=[40, 54)+[118, 132)+[54, 78) {suffix}"
+        + "".join(f"[pp rank 1] VISIT_TIMING visit=3 lane=0 compute_ms={t}\n" for t in (99, 1, 3))
+    )
+    assert "106 layers as 54+52" in _setup_from_logs(tmp_path)
+    stages = _stage_ranges(tmp_path)
+    assert len(stages) == 2 and all(s.revisited for s in stages)
+    assert _tail([(117, 118, 1), (118, 119, 2), (77, 78, 3), (78, 79, 4)], stages) == [(78, 79, 4)]
+    assert _visit_times(tmp_path, 2) == {"rank 1 visit 3": {"compute_ms": 2}}
+
+
 def test_stage_records_leave_out_a_rank_without_an_end_or_with_foreign_chunks(tmp_path):
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_records
 

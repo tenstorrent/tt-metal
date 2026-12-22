@@ -36,7 +36,8 @@ class _TransportProbe(TtGlm54Runtime):
         pass  # Only the socket ops are captured in this probe.
 
     def run_visit(self, index, lane, inputs, caches, slot, start, end, *, provided_levels):
-        assert (slot, start, end, provided_levels) == (lane, 0, runner.CHUNK_SIZE, 1)
+        offset = self.generation * runner.CHUNK_SIZE
+        assert (slot, start, end, provided_levels) == (lane, offset, offset + runner.CHUNK_SIZE, 1)
         visits = self.plan.visits
         if index:
             src = max(j for j in range(index) if not visits[j].transit)
@@ -75,9 +76,8 @@ class _TransportProbe(TtGlm54Runtime):
             )
         return outputs
 
-    @staticmethod
-    def _tag(index, lane, j, shard):
-        return 1 + ((index * 37 + lane * 71 + j * 23 + shard) % 251)
+    def _tag(self, index, lane, j, shard):
+        return 1 + ((self.generation * 53 + index * 37 + lane * 71 + j * 23 + shard) % 251)
 
 
 def main() -> None:
@@ -99,17 +99,23 @@ def main() -> None:
             if rank == 0:
                 io._reserve(0, [])
             io._capture(rt, None)
-            for count in (1, plan.depth, 1):
+            # A full group at each supported depth has the same rounds as a partial group
+            # of that size at maximum depth. Reuse lane zero once more after the full group.
+            for generation, count in enumerate((*range(1, plan.depth + 1), 1)):
+                rt.generation = generation
+                offset = generation * runner.CHUNK_SIZE
                 t0 = time.monotonic()
                 ready, extents = {}, {}
                 if rank == 0:
                     for lane in range(count):
-                        ready[0, lane] = dict(runner._meta_from_words([lane, 0, runner.CHUNK_SIZE]), provided_levels=1)
+                        ready[0, lane] = dict(
+                            runner._meta_from_words([lane, offset, offset + runner.CHUNK_SIZE]), provided_levels=1
+                        )
                 for operations in plan.rounds(count):
                     io._step(operations, rt, None, ready, extents)
                 assert not ready
                 if rank + 1 == n:
-                    assert extents == dict.fromkeys(range(count), runner.CHUNK_SIZE)
+                    assert extents == dict.fromkeys(range(count), offset + runner.CHUNK_SIZE)
                 print(f"rank {rank} checked {count} chunks in {time.monotonic()-t0:.3f}s", flush=True)
             ttnn.distributed_context_barrier()
         finally:
