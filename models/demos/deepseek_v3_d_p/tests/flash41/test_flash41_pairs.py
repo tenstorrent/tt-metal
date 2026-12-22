@@ -11,6 +11,7 @@ from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows, read
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, select_pairs
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ring_score import RingScore
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import declared_seq_shard_factor
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 
@@ -76,6 +77,8 @@ def _check_pair_history(mesh, cache):
 
     def run():
         cache.write(x, x[..., :128], meta)
+        assert declared_seq_shard_factor(cache.scratch.kv_shard) == 32
+        assert declared_seq_shard_factor(cache.active_keys) == 32
         select_pairs(meta, scores, positions, indices, 2)
         logits = score(q, cache.active_keys, weights, meta)
         ranked = cache.scratch.rank_and_gather(logits, positions)

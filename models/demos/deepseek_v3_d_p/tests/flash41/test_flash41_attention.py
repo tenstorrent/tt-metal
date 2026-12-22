@@ -20,6 +20,7 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.output import TtV41Output
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import declared_seq_shard_factor
 
 
 def test_output_projection_weights():
@@ -220,6 +221,8 @@ def test_sparse_owner_and_consumer(mesh_device):
 
     for _ in range(2):
         forward()
+        assert declared_seq_shard_factor(source.history.scratch.kv_shard) == 32
+        assert declared_seq_shard_factor(source.history.active_keys) == 32
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)
     try:
         outputs = forward()
