@@ -8,11 +8,11 @@ rank, and the group a ``ranks=`` list names. ``_coordinator`` forms the group's 
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence, Set as AbstractSet
+from collections.abc import Sequence, Set as AbstractSet
 
 import ttnn
 
-from ttml.common.utils import validate_int_arg
+from ttml.common.utils import NON_SEQ_ITERABLES, validate_int_arg
 
 
 def context_rank_and_size() -> tuple[int, int]:
@@ -42,7 +42,7 @@ def group_members(ranks: Sequence[int] | None, rank: int, size: int) -> tuple[in
     of the context. Raises a ``TypeError`` or ``ValueError`` without sending any message."""
     if ranks is None:
         return tuple(range(size))
-    if isinstance(ranks, (str, bytes, bytearray, memoryview, Mapping, AbstractSet)):
+    if isinstance(ranks, (*NON_SEQ_ITERABLES, AbstractSet)):
         raise TypeError(f"ranks must be a list of ranks, not {type(ranks).__name__}")
     if not isinstance(ranks, Sequence):
         raise TypeError(f"ranks must be a list of int ranks, got {ranks!r}")

@@ -39,8 +39,10 @@ def test_finite_range_and_iter_bounded_chunks(expect_error, monkeypatch):
     assert common_utils.finite_range(strided, widen_f32=True) == (np.float32(-24.0), np.float32(14.0))
 
     nc_4d = np.arange(96, dtype=np.float32).reshape(1, 1, 8, 12)[:, :, ::2, ::3]
-    chunks = list(common_utils.iter_bounded_chunks(nc_4d, 5))
-    assert chunks and all(chunk.size <= 5 for chunk in chunks)
+    # Shape (1, 1, 4, 4) -> inner stride_elems=4 > block_elems=3 exercises recursive inner-axis splitting.
+    chunks = list(common_utils.iter_bounded_chunks(nc_4d, 3))
+    assert chunks and all(chunk.size <= 3 for chunk in chunks)
+    assert any(chunk.shape[-1] < nc_4d.shape[-1] for chunk in chunks)
     np.testing.assert_array_equal(
         np.concatenate([np.ascontiguousarray(c).reshape(-1) for c in chunks]),
         np.ascontiguousarray(nc_4d).reshape(-1),

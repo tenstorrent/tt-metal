@@ -123,23 +123,18 @@ class AssignWording:
         _require_non_empty_str(self.retry, what="AssignWording.retry")
         _require_non_empty_str(self.verb, what="AssignWording.verb")
 
-    def to_partial_failure_wording(self) -> _PartialFailureWording:
-        return _PartialFailureWording(
-            op=self.op,
-            placed_items=f"{self.item_noun} were {self.past_verb}",
-            partly=self.partly,
-            retry=self.retry,
-            verb=self.verb,
-        )
-
 
 _DEFAULT_ASSIGN_WORDING = AssignWording()
 
 
-def _validate_model_roles(roles: Iterable[str] | None) -> frozenset[str]:
-    allowed = _validate_roles(roles, valid=_MODEL_ROLES, default=_MODEL_ROLES, label="model role names")
-    assert allowed is not None
-    return allowed
+def _partial_failure_wording(wording: AssignWording) -> _PartialFailureWording:
+    return _PartialFailureWording(
+        op=wording.op,
+        placed_items=f"{wording.item_noun} were {wording.past_verb}",
+        partly=wording.partly,
+        retry=wording.retry,
+        verb=wording.verb,
+    )
 
 
 def _resolve_group(ranks: Sequence[int] | None, *, preserve_single_errors: bool) -> Group:
@@ -173,18 +168,16 @@ _DEFAULT_ROLE = _DefaultRole()
 def _validate_roles(
     roles: Iterable[str] | None,
     *,
-    valid: frozenset[str] = _MODEL_ROLES,
-    default: frozenset[str] | None = None,
     label: str = "role names",
-) -> frozenset[str] | None:
+) -> frozenset[str]:
     if roles is None:
-        return default
+        return _MODEL_ROLES
     if isinstance(roles, _NON_SEQ_ITERABLES) or not isinstance(roles, Iterable):
         raise TypeError(f"roles must be an iterable of {label} or None, got {type(roles).__name__}")
     validated: set[str] = set()
     for role in roles:
-        if not isinstance(role, str) or role not in valid:
-            raise ValueError(f"roles elements must be in {sorted(valid)}, got {role!r}")
+        if not isinstance(role, str) or role not in _MODEL_ROLES:
+            raise ValueError(f"roles elements must be in {sorted(_MODEL_ROLES)}, got {role!r}")
         validated.add(role)
     if not validated:
         raise ValueError("roles must be non-empty or None")
@@ -214,13 +207,9 @@ def inspect_model(model, *, roles: Iterable[str] | None = ("param",)) -> dict[st
     that ``entries`` keeps (each value's ``TensorInfo.key`` retains it). Pure read (any subset of ranks may call it);
     refuses still-gathered FSDP modules (``CheckpointError``) so callers can validate shapes, dtypes, and layouts before
     streaming parameters."""
-    allowed = _validate_roles(roles, valid=_MODEL_ROLES)
+    allowed = _validate_roles(roles)
     check_fsdp_resharded(model)
-    return {
-        live.key[len(MODEL_PREFIX) :]: live.info
-        for live in collect_model(model)
-        if allowed is None or live.info.role in allowed
-    }
+    return {live.key[len(MODEL_PREFIX) :]: live.info for live in collect_model(model) if live.info.role in allowed}
 
 
 def _select(
@@ -379,10 +368,10 @@ def canonical_parameters(
     canonical order. One parameter is held on the host at a time. By default ``roles=("param",)`` skips buffers; pass
     ``roles=("param", "buffer")`` to include mapped buffers. This is a pure read (any subset of ranks may call it);
     FSDP modules left gathered must be resharded on every rank first."""
-    allowed = _validate_roles(roles, valid=_MODEL_ROLES)
+    allowed = _validate_roles(roles)
     wanted = _validate_names(names, preserve_order=preserve_order)
     check_fsdp_resharded(model)
-    live = [lt for lt in collect_model(model) if allowed is None or lt.info.role in allowed]
+    live = [lt for lt in collect_model(model) if lt.info.role in allowed]
     return _canonical_parameters_from_live(live, wanted, preserve_order=preserve_order)
 
 
@@ -598,7 +587,7 @@ def _place_canonical_entries(
     """Clear FSDP cached shards and place each ``(name, live_tensor, canonical_array)`` onto this rank's devices."""
     placed: list[str] = []
     local: set[tuple[int, ...]] = set()
-    partial_wording = wording.to_partial_failure_wording()
+    partial_wording = _partial_failure_wording(wording)
 
     def placed_note() -> str | None:
         if not placed:
@@ -753,7 +742,7 @@ def _assign_canonical_stream(
             resolved_wording = wording
         else:
             resolved_wording = _DEFAULT_ASSIGN_WORDING
-        allowed_roles = _validate_model_roles(roles)
+        allowed_roles = _validate_roles(roles, label="model role names")
         holding = mesh_holding() if resolved_group.subset else None
         return resolved_wording, allowed_roles, holding
 
@@ -893,11 +882,14 @@ def _assign_canonical_stream(
             )
 
         declared_targets = frozenset(plan.target_names)
+        expected_targets = plan.target_names
+        stream_index = 0
         seen_placed: set[str] = set()
         stream_crc = [0]
         check_stream_crc = resolved_group.size > 1 and streaming
 
         def resolved_stream() -> Iterator[tuple[str, LiveTensor, np.ndarray]]:
+            nonlocal stream_index
             it = iter(plan.stream())
             while True:
                 try:
@@ -910,13 +902,20 @@ def _assign_canonical_stream(
                 if check_stream_crc:
                     stream_crc[0] = _update_array_crc(stream_crc[0], raw_name, np.asarray(raw_array))
                 lt = by_name.get(raw_name)
+                if lt is not None:
+                    primary = lt.key[len(MODEL_PREFIX) :]
+                    if primary in seen_placed:
+                        del raw_array
+                        raise CheckpointError(f"{raw_name}: parameter ({primary}) yielded twice")
+                if streaming:
+                    if stream_index >= len(expected_targets) or raw_name != expected_targets[stream_index]:
+                        expected = expected_targets[stream_index] if stream_index < len(expected_targets) else "<end>"
+                        del raw_array
+                        raise CheckpointError(f"{raw_name}: yielded out of target_names order (expected {expected})")
+                    stream_index += 1
                 if lt is None:
                     del raw_array
                     continue
-                primary = lt.key[len(MODEL_PREFIX) :]
-                if primary in seen_placed:
-                    del raw_array
-                    raise CheckpointError(f"{raw_name}: parameter ({primary}) yielded twice")
                 seen_placed.add(primary)
                 # Drop this frame's reference to raw_array before yielding so _place_canonical_entries can free it.
                 box = [raw_array]

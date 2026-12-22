@@ -1127,6 +1127,11 @@ def test_f16_nonfinite_fast_path_and_reshape_canonical_array_edges(monkeypatch, 
             with expect_error(CheckpointError, "non-finite"):
                 canonical_module._check_assign_dtype("w", v1, "BF16")
         for dt in (np.float16, ml_dtypes.bfloat16):
+            f2 = np.asfortranarray(np.zeros((4, 4), dtype=dt))
+            f2[3, 3] = dt(bad_val)
+            assert f2.flags.f_contiguous and not f2.flags.c_contiguous
+            with expect_error(CheckpointError, "non-finite"):
+                canonical_module._check_assign_dtype("w", f2, "BF16")
             b2 = np.zeros((6, 6), dtype=dt)
             b2[4, 4] = dt(bad_val)
             v2 = b2[::2, ::2]
@@ -1976,3 +1981,79 @@ def test_multirank_stream_custom_wording_targets_mismatch_and_validate_fail(mult
         isinstance(e, CheckpointError) and "bad layout on rank 1" in str(e) for e in err.values()
     ), err
     assert not placed_keys
+
+
+def test_multirank_stream_refuses_out_of_order_yield_and_subset_arg_error(multirank_canonical_env, monkeypatch):
+    env = multirank_canonical_env
+    # Subset argument-check phase fails every listed rank before prepare() runs.
+    monkeypatch.setattr(canonical_module, "mesh_holding", lambda: (0, 2, 1))
+    subset_prepare_called = [False, False]
+
+    def subset_bad_roles(group, _fake):
+        env.tls.group = env.Group(group.transport, (1, 2), 3)
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: (
+                subset_prepare_called.__setitem__(group.rank, True),
+                dcp.CanonicalAssignPlan(target_names=("stage0/w",), stream=lambda: [("stage0/w", env.arr0)]),
+            )[1],
+            roles=("param",) if group.rank == 0 else ("optimizer_state",),
+            ranks=[1, 2],
+        )
+
+    _, sub_err = env.run_ranks(2, subset_bad_roles)
+    assert set(sub_err) == {0, 1} and all(
+        isinstance(e, CheckpointError) and "checking the arguments for assign_canonical" in str(e)
+        for e in sub_err.values()
+    ), sub_err
+    assert subset_prepare_called == [False, False]
+    monkeypatch.setattr(canonical_module, "mesh_holding", lambda: (0, 1, 1))
+
+    # Out-of-order stream yields are refused before _place runs on single-rank and 2-rank shared-mesh streams.
+    by_rank: dict[int, list[str]] = {0: [], 1: []}
+    monkeypatch.setattr(
+        canonical_module,
+        "collect_model",
+        lambda _m: [
+            LiveTensor(
+                key=f"model/p{i}",
+                tensor=None,
+                info=info(f"model/p{i}", env.single, (1, 1, 4, 2), Identity(), dtype="F32"),
+                fused_name=False,
+            )
+            for i in (0, 1)
+        ],
+    )
+    monkeypatch.setattr(
+        canonical_module,
+        "_place",
+        lambda lt, shards, dev, loc: by_rank[env.tls.group.rank].append(lt.key),
+    )
+
+    def single_out_of_order(group, _fake):
+        env.tls.group = group
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(
+                target_names=("p0", "p1"),
+                stream=lambda: [("p1", env.arr0), ("p0", env.arr0)],
+            ),
+        )
+
+    _, single_err = env.run_ranks(1, single_out_of_order)
+    assert set(single_err) == {0} and isinstance(single_err[0], CheckpointError)
+    assert "yielded out of target_names order" in str(single_err[0]) and by_rank[0] == []
+
+    def multirank_out_of_order(group, _fake):
+        env.tls.group = group
+        order = [("p0", env.arr0), ("p1", env.arr0)] if group.rank == 0 else [("p1", env.arr0), ("p0", env.arr0)]
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("p0", "p1"), stream=lambda: order),
+        )
+
+    _, order_err = env.run_ranks(2, multirank_out_of_order)
+    assert set(order_err) == {0, 1} and all(
+        isinstance(e, CheckpointError) and "yielded out of target_names order" in str(e) for e in order_err.values()
+    ), order_err
+    assert by_rank[1] == [], f"rank 1 placed out-of-order parameter before failing: {by_rank}"

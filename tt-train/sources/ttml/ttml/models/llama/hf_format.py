@@ -211,7 +211,8 @@ def load_from_safetensors(
 ) -> LoadResult:
     """Load a HuggingFace Llama checkpoint into *model* via ``ttml.formats.hf.load``.
 
-    Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
+    Collective under ``tt-run``, over every rank of the current context or the ranks listed in *ranks* (e.g.
+    ``ranks=[0]`` when only rank 0 owns the model).
     """
     from ttml.formats import hf as hf_format
 

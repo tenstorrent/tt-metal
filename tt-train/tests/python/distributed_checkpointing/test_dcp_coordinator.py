@@ -1290,6 +1290,7 @@ def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(
         monkeypatch.setattr(module, "mesh_holding", lambda: (0, 8, 1))
     target = str(tmp_path / "step_0000001")
     arr = np.zeros((1, 1, 4, 2), dtype=np.float32)
+    prepare_called = []
 
     def body(group, fake):
         this.group = Group(group.transport, (1, 2, 3, 4), 5)
@@ -1300,7 +1301,10 @@ def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(
             lambda: _canonical.assign_canonical(object(), {"w": arr}, ranks=[1, 2, 3, 4]),
             lambda: _canonical.assign_canonical_stream(
                 object(),
-                lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
+                lambda _s: (
+                    prepare_called.append(group.rank),
+                    dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
+                )[1],
                 ranks=[1, 2, 3, 4],
             ),
         )
@@ -1312,7 +1316,7 @@ def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(
         return refused
 
     results, errors = _run_ranks(4, body)
-    assert errors == {}
+    assert errors == {} and prepare_called == []
     for rank, refused in results.items():
         assert len(refused) == 4, (rank, refused)
         for message in refused:

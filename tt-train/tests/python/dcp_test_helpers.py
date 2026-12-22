@@ -102,7 +102,7 @@ def stub_canonical_model(
 
     def fake_collect_names(_m, include_buffers: bool = False):
         selected = [lt for lt in live_tensors if include_buffers or lt.info.role == "param"]
-        primaries = tuple(lt.key[len("model/") :] for lt in selected)
+        primaries = tuple(lt.key[len("model/") :] for lt in live_tensors if lt.info.role == "param")
         entries = [(lt.key, lt.info.live_keys, lt.key[len("model/") :]) for lt in selected]
         return primaries, dcp.alias_map(entries, "model/")
 

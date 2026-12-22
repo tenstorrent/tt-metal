@@ -372,7 +372,8 @@ def load(
       ``HfLoadPlan.slice_rows``; pass an explicit iterable (including ``()``) to override the plan.
     * *ranks*: optional rank subset under ``tt-run`` (e.g. ``ranks=[0]`` when only rank 0 owns the model).
 
-    Collective under ``tt-run``: every rank in the context must call ``load`` unless *ranks* scopes the call. When
+    Collective under ``tt-run``: every listed rank (every rank of the context when *ranks* is ``None``) must call
+    ``load`` with matching checkpoint and options. When
     running with more than one rank, ranks agree on checkpoint metadata and options before FSDP resharding and on a
     CRC32 of the streamed tensor contents after placement, and non-``CheckpointError`` errors (``TypeError``,
     ``ValueError``, ``FileNotFoundError``, ``NotADirectoryError``, ``RuntimeError``, ``OSError``) are wrapped in
