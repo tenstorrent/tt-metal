@@ -17,6 +17,13 @@ using namespace sfpi;
 namespace ckernel {
 namespace sfpu {
 
+// The two steps of _sfpu_binary_power_21f_ (below) are functions of their own, so that rpow, whose base is the same
+// in every row, runs step 1 once per call.
+sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_log2_(sfpi::vFloat base, sfpi::vFloat& absbase);
+template <bool is_fp32_dest_acc_en>
+sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_from_log2_(
+    sfpi::vFloat base, sfpi::vFloat absbase, sfpi::vFloat log2_result, sfpi::vFloat pow);
+
 /**
  * @brief Computes base raised to the power of pow (base**pow)
  *
@@ -51,13 +58,20 @@ namespace sfpu {
  */
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat pow) {
+    sfpi::vFloat absbase;
+    sfpi::vFloat log2_result = _sfpu_binary_power_21f_log2_(base, absbase);
+    return _sfpu_binary_power_21f_from_log2_<is_fp32_dest_acc_en>(base, absbase, log2_result, pow);
+}
+
+// Step 1 of _sfpu_binary_power_21f_: log2|base|, and |base| for the zero-base check of step 2.
+sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_log2_(sfpi::vFloat base, sfpi::vFloat& absbase) {
     // The algorithm works in two steps:
     // 1) Compute log2(base)
     // 2) Compute base**pow = 2**(pow * log2(base))
 
     // Step 1: Compute log2(base)
     // Normalize base to calculation range
-    sfpi::vFloat absbase = setsgn(base, 0);       // set base as positive
+    absbase = setsgn(base, 0);                    // set base as positive
     sfpi::vFloat x = sfpi::setexp(absbase, 127);  // set exp to exp bias (put base in range of 1-2)
 
     // 3rd order polynomial approx - determined using rminimax over [1,2]
@@ -69,8 +83,13 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
 
     // De-normalize to original range
     const sfpi::vFloat vConst1Ln2 = sfpi::vConstFloatPrgm0;           // vConst1Ln2 = 1.4426950408889634f;
-    sfpi::vFloat log2_result = exp_f32 + series_result * vConst1Ln2;  // exp correction: ln(1+x) + exp*ln(2)
+    return exp_f32 + series_result * vConst1Ln2;                      // exp correction: ln(1+x) + exp*ln(2)
+}
 
+// Step 2 of _sfpu_binary_power_21f_ and its special cases, from log2_result = log2|base| and absbase = |base|.
+template <bool is_fp32_dest_acc_en>
+sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_from_log2_(
+    sfpi::vFloat base, sfpi::vFloat absbase, sfpi::vFloat log2_result, sfpi::vFloat pow) {
     // Step 2: Compute base**pow = 2**(pow * log2(base))
     // If (base, exponent) => (0, +inf) or (base, exponent) => (N, -inf) then output should be 0
     // However, intermediary values can overflow, which leads to output increasing again instead of
@@ -167,6 +186,10 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     return y;
 }
 
+// The special cases of _sfpu_binary_power_f32_ (below) are a function of their own, so that rpow, which computes
+// log2|base| once per call, runs the same code per row.
+sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_special_cases_(sfpi::vFloat base, sfpi::vFloat pow, sfpi::vFloat y);
+
 /**
  * @brief base**pow on an fp32 DST.
  *
@@ -209,6 +232,11 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
 
     sfpi::vFloat y = _sfpu_pow2_df_(z_hi, z_lo);
 
+    return _sfpu_binary_power_f32_special_cases_(base, pow, y);
+}
+
+// The sign, zero-base and NaN handling of _sfpu_binary_power_f32_ (see there), applied to y = 2**(pow*log2|base|).
+sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_special_cases_(sfpi::vFloat base, sfpi::vFloat pow, sfpi::vFloat y) {
     // |pow| removes a -0 exponent: convert<vSMag16> would round trip that back to something the
     // bit-exact compare below reports as non-integer (on BH, not on WH) and gives NaN instead of 1
     // for a -0 base. Kept on WH too, where it passes only because that conversion happens to

@@ -120,14 +120,21 @@ sfpi_inline void _sfpu_log2x2_df_(sfpi::vFloat abs_base, sfpi::vFloat& th, sfpi:
 // and yl = y/2 - yh exact. Halving y keeps yh finite: rnd8(y) would round |y| >= 0x7F7F8000
 // (~3.3962e38) up to inf and make z NaN, e.g. pow(1, FLT_MAX). Both scalings are exact, so z_hi and
 // z_lo are the same as for splitting y and log2|x| directly.
-sfpi_inline void _sfpu_pow_z_df_(sfpi::vFloat abs_base, sfpi::vFloat pow, sfpi::vFloat& z_hi, sfpi::vFloat& z_lo) {
-    sfpi::vFloat th, tl;
-    _sfpu_log2x2_df_(abs_base, th, tl);
+// The second half is a function of its own: th and tl depend only on the base, so a caller whose base is the same
+// for every row (rpow) computes them once and runs only this part per row.
+sfpi_inline void _sfpu_pow_z_from_log2x2_df_(
+    sfpi::vFloat th, sfpi::vFloat tl, sfpi::vFloat pow, sfpi::vFloat& z_hi, sfpi::vFloat& z_lo) {
     sfpi::vFloat h = pow * 0.5f;
     sfpi::vFloat yh = _pow_df_rnd8_(h);
     sfpi::vFloat yl = h - yh;
     z_hi = yh * th;
     z_lo = yl * th + h * tl;
+}
+
+sfpi_inline void _sfpu_pow_z_df_(sfpi::vFloat abs_base, sfpi::vFloat pow, sfpi::vFloat& z_hi, sfpi::vFloat& z_lo) {
+    sfpi::vFloat th, tl;
+    _sfpu_log2x2_df_(abs_base, th, tl);
+    _sfpu_pow_z_from_log2x2_df_(th, tl, pow, z_hi, z_lo);
 }
 
 // 2^f for |f| <= 0.5 (plus a fraction of an ulp), coefficients in pow_df (see E1).
