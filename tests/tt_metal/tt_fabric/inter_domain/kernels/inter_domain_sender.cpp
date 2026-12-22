@@ -18,18 +18,24 @@
 //   1: a router's on the exit chip's mesh, to the exit chip and out the cable (its direction bit)
 //   2: a router's toward the exit chip's mesh, which routes the rest by the packet's domain exit
 //   3: a unicast inside one domain, with the final destination as the target and no cable override
+// HALVE_SECOND_REQUEST_PACKETS keeps the second request's byte count and halves its packet size.
 // Fused: each packet's write with an increment of the destination's semaphore.
+// Test hooks, each off at address 0: after each data packet it publishes, the run's count of them into `progress`;
+// a hold before each request but the first and before the close. With both hooks, progress[1] is the channel
+// capacity, progress[2] the free slots after publication, and each hold requires all credits back.
 void kernel_main() {
     size_t i = 0;
     const uint32_t src_addr = get_arg_val<uint32_t>(i++);
     const uint32_t header_addr = get_arg_val<uint32_t>(i++);
-    const uint32_t num_packets = get_arg_val<uint32_t>(i++);
-    const uint32_t packet_size = get_arg_val<uint32_t>(i++);
+    const uint32_t request_packets = get_arg_val<uint32_t>(i++);
+    const uint32_t request_packet_size = get_arg_val<uint32_t>(i++);
     const bool fused = get_arg_val<uint32_t>(i++) != 0;
     const uint32_t route = get_arg_val<uint32_t>(i++);
     const uint32_t exit_chip = get_arg_val<uint32_t>(i++);
     const uint32_t exit_mesh = get_arg_val<uint32_t>(i++);
     const uint32_t out_cable = get_arg_val<uint32_t>(i++);  // the cable's direction bit on the exit chip
+    auto* progress = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
+    auto* hold = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(header_addr);
     for (uint32_t w = 0; w < sizeof(PACKET_HEADER_TYPE) / sizeof(uint32_t); w++) {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header_addr)[w] = 0;
@@ -53,7 +59,23 @@ void kernel_main() {
     auto sender = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(i);
 
     sender.open();
+    if (progress != nullptr && hold != nullptr) {
+        progress[1] = sender.num_buffers_per_channel;
+    }
+    uint32_t holds = 0;
+    uint32_t published = 0;
     for (uint32_t d = 0; d < num_dsts; d++) {
+        if (d != 0 && hold != nullptr) {
+            hold[0] = ++holds;
+            noc_semaphore_wait_min(&hold[1], holds);
+        }
+#if defined(HALVE_SECOND_REQUEST_PACKETS) && HALVE_SECOND_REQUEST_PACKETS
+        const bool halve = d == 1;
+#else
+        constexpr bool halve = false;
+#endif
+        const uint32_t packet_size = halve ? request_packet_size / 2 : request_packet_size;
+        const uint32_t num_packets = halve ? request_packets * 2 : request_packets;
         const size_t a = dsts + d * dst_args;
         const uint32_t dst_x = get_arg_val<uint32_t>(a);
         const uint32_t dst_y = get_arg_val<uint32_t>(a + 1);
@@ -85,7 +107,21 @@ void kernel_main() {
             sender.wait_for_empty_write_slot();
             sender.send_payload_without_header_non_blocking_from_address(src + offset, packet_size);
             sender.send_payload_flush_blocking_from_address(header_addr, sizeof(PACKET_HEADER_TYPE));
+            if (progress != nullptr) {
+                if (hold != nullptr) {
+                    progress[2] = sender.get_num_free_write_slots();
+                }
+                *progress = ++published;
+            }
         }
+        if (progress != nullptr && hold != nullptr) {
+            while (sender.get_num_free_write_slots() != sender.num_buffers_per_channel) {
+            }
+        }
+    }
+    if (hold != nullptr) {
+        hold[0] = ++holds;
+        noc_semaphore_wait_min(&hold[1], holds);
     }
     sender.close();
 }

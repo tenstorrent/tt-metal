@@ -63,7 +63,6 @@ namespace {
 
 using namespace tt::tt_metal;
 using namespace tt::tt_fabric::internal;
-using distributed::multihost::SubcontextId;
 
 constexpr uint32_t kNumPackets = 4;  // per pair, each its domain's largest (domains' may differ)
 constexpr uint32_t kSemBytes = 16;   // a semaphore per receive slot, after the slots
@@ -96,23 +95,6 @@ uint32_t payload_of(const InterDomainMetadata& md, uint32_t header_bytes) {
         md.max_packet_size_bytes > header_bytes, "packet of {} B, header {} B", md.max_packet_size_bytes, header_bytes);
     return md.max_packet_size_bytes - header_bytes;
 }
-
-struct PortInfo {
-    uint64_t asic = 0;
-    uint64_t peer_asic = 0;
-    uint32_t chan = 0;
-    uint32_t peer_chan = 0;
-    InterDomainMetadata md{};
-    uint32_t mesh = 0, chip = 0, plane = 0;
-    uint32_t action = 0;  // its link's direction bit
-};
-struct RxInfo {
-    uint64_t asic = 0;
-    uint32_t x = 0, y = 0, addr = 0;
-    uint32_t mesh = 0, chip = 0, reserved = 0;
-};
-static_assert(sizeof(PortInfo) == 80 && std::has_unique_object_representations_v<PortInfo>);
-static_assert(sizeof(RxInfo) == 32 && std::has_unique_object_representations_v<RxInfo>);
 
 using RxMap = std::map<uint64_t, RxInfo>;
 using CableKey = std::pair<uint64_t, uint64_t>;
@@ -401,16 +383,6 @@ std::map<std::pair<uint64_t, uint32_t>, uint64_t> packets_sent_by_asic(
     return sent;
 }
 
-class AbortOnFatalFailure : public ::testing::EmptyTestEventListener {
-public:
-    void OnTestPartResult(const ::testing::TestPartResult& result) override {
-        if (result.fatally_failed()) {
-            std::fflush(nullptr);
-            std::abort();
-        }
-    }
-};
-
 // Each domain is one MPI sub-context (one process per mesh, or per host of a mesh, of its MGD); ranks exchange host
 // metadata over the world communicator.
 //   - Sanity, AllPairs: every chip of each domain sends to every chip of the other, over a cable this mesh can reach.
@@ -424,10 +396,8 @@ public:
 //   - Routes: from each exit chip to every chip of the other domain, all together, then the packets each router sent
 //     checked against VC2's routes over the domain's mesh.
 //   - RelayingPlanes: the routing plane mismatch scenarios (run_relaying_planes).
-class InterDomain : public ::testing::Test {
+class InterDomain : public InterDomainTest {
 protected:
-    inline static ::testing::TestEventListener* abort_listener_ = nullptr;
-
     DomainProtocol protocol_;
     FabricConfig fabric_ = FabricConfig::DISABLED;
     std::optional<uint8_t> routing_planes_;
@@ -451,36 +421,14 @@ protected:
     RxMap local_rx_;
     RxMap peer_rx_;
 
-    static void SetUpTestSuite() {
-        if (DistributedContext::get_world_context()->subcontext_count() >= 2) {
-            abort_listener_ = new AbortOnFatalFailure();
-            ::testing::UnitTest::GetInstance()->listeners().Append(abort_listener_);
-        }
-    }
-
-    static void TearDownTestSuite() {
-        if (abort_listener_ != nullptr) {
-            delete ::testing::UnitTest::GetInstance()->listeners().Release(abort_listener_);
-            abort_listener_ = nullptr;
-        }
-    }
-
     void SetUp() override {
-        protocol_.world = DistributedContext::get_world_context();
-        if (protocol_.world->subcontext_count() < 2) {
+        const auto world = DistributedContext::get_world_context();
+        if (world->subcontext_count() < 2) {
             GTEST_SKIP() << "needs two MPI sub-contexts: see run_inter_domain_sanity.sh";
         }
-        ASSERT_EQ(protocol_.world->subcontext_count(), 2);
-        const auto sub_id = protocol_.world->subcontext_id();
-        ASSERT_TRUE(sub_id.has_value());
-        domain_ = static_cast<uint32_t>(**sub_id);
-        ASSERT_LT(domain_, 2u);
+        protocol_ = DomainProtocol::from_world(world);
+        domain_ = protocol_.domain;
         peer_domain_ = 1u - domain_;
-        protocol_.domain = domain_;
-        protocol_.local = DistributedContext::get_current_world();
-        ASSERT_EQ(protocol_.world->local_to_world_rank(*sub_id, protocol_.local->rank()), protocol_.world->rank());
-        protocol_.peer_leader =
-            protocol_.world->local_to_world_rank(SubcontextId{static_cast<int>(peer_domain_)}, Rank{0});
         if (auto seconds = env_u32("TT_INTER_DOMAIN_DEADLINE_S")) {
             protocol_.timeout = std::chrono::seconds(*seconds);
         }
@@ -807,6 +755,8 @@ protected:
                 local_unicast,
                 dst.chip,
                 dst.mesh,
+                0,
+                0,  // test hooks off
                 0,
                 1,
                 dst.x,
@@ -1262,6 +1212,8 @@ protected:
                 0,
                 0,
                 0,
+                0,  // test hooks off
+                0,
                 1,
                 to.x,
                 to.y,
@@ -1436,6 +1388,8 @@ protected:
                         behind ? behind->chip_id : 0,
                         behind ? *behind->mesh_id : 0,
                         out_cable,
+                        0,  // test hooks off
+                        0,
                         1,  // one destination
                         to.x,
                         to.y,
@@ -2000,6 +1954,8 @@ private:
             exit.chip,
             exit.mesh,
             exit.action,
+            0,  // test hooks off
+            0,
             static_cast<uint32_t>(send.to.size())};
         const uint32_t rx_slot = slot_of(local_rx_, send.from);
         for (uint64_t to : send.to) {

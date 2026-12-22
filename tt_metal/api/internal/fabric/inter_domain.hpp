@@ -74,6 +74,10 @@ uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port);
 // A failed precondition throws std::runtime_error without modifying the port.
 // Both routers must finish initialization before either host calls. The application supplies the same nonzero
 // connection_id on both ends of the link, fresh for every attempt including retries and relaunches.
+// Before connecting, wait for all sends on the port's chip to finish. A worker may stay open if it has
+// recovered every credit and cannot publish again until both hosts confirm success. Packets published
+// after the last drain pass can reach the new peer.
+//
 // On timeout, requests ABORT and waits up to 5 s. Without acknowledgment, throws std::runtime_error with the
 // outcome unresolved. After acknowledgment, SERVICE_TRAFFIC means success even after ABORT. In DRAIN, the call
 // restores the previous peer ID and throws std::runtime_error: among others, when the peer's receiver has too few
@@ -89,6 +93,10 @@ void connect_inter_domain(
 // Requires a live router. Disables any auxiliary split and returns in DRAIN with no pending request.
 // An idle port needs no command. Otherwise waits up to `timeout` for the peer's marker unless `force` is set.
 // On timeout, forces disconnect and throws std::runtime_error if the router has not reached DRAIN within 5 s.
+//
+// Link reset preserves worker connections and returns outstanding credits. In DRAIN, the router discards
+// packets from workers and forwarding channels, returns their credits and counts them in sender_drained_packets.
+// Stop producers before a graceful disconnect.
 void disconnect_inter_domain(
     const InterDomainPort& port, bool force = false, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 

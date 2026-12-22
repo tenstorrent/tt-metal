@@ -12,7 +12,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <optional>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -30,6 +33,7 @@ using tt_metal::distributed::multihost::ContextPtr;
 using tt_metal::distributed::multihost::DistributedContext;
 using tt_metal::distributed::multihost::Rank;
 using tt_metal::distributed::multihost::RequestPtr;
+using tt_metal::distributed::multihost::SubcontextId;
 using tt_metal::distributed::multihost::Tag;
 
 enum class Lifecycle : int { Up = 100, Connected, Finished, Drained, Leaving, Disconnected, Down, Resume };
@@ -92,12 +96,80 @@ struct DomainProtocol {
     uint32_t sequence = 0;
     uint32_t epoch = 0;
     uint32_t peer_epoch = 1;
+    uint32_t step_ordinal = 0;
 
-    // Consume a sequence before any messages for a connection, including a retry on unchanged meshes.
-    void begin_attempt() {
+    // Use the current rank's tt-run sub-context as its domain and share ownership of both contexts.
+    // Requires exactly two sub-contexts in world and throws on an inconsistent rank mapping. No MPI communication.
+    static DomainProtocol from_world(const ContextPtr& world) {
+        TT_FATAL(world, "Domain protocol needs an MPI world context");
+        TT_FATAL(world->subcontext_count() == 2, "Expected two MPI sub-contexts, got {}", world->subcontext_count());
+        const auto sub_id = world->subcontext_id();
+        TT_FATAL(sub_id.has_value(), "MPI world rank {} has no sub-context ID", *world->rank());
+        const int domain = **sub_id;
+        TT_FATAL(domain == 0 || domain == 1, "MPI sub-context {} outside the domain pair", domain);
+        auto local = DistributedContext::get_current_world();
+        TT_FATAL(
+            world->local_to_world_rank(*sub_id, local->rank()) == world->rank(),
+            "MPI sub-context {} rank {} does not map to world rank {}",
+            domain,
+            *local->rank(),
+            *world->rank());
+        const auto peer_leader = world->local_to_world_rank(SubcontextId{1 - domain}, Rank{0});
+        return {
+            .world = world,
+            .local = std::move(local),
+            .peer_leader = peer_leader,
+            .domain = static_cast<uint32_t>(domain)};
+    }
+
+    // Consume a sequence and reset the step ordinal before any messages for a connection, including a retry.
+    // Returns the new sequence.
+    uint32_t begin_attempt() {
         TT_FATAL(domain < 2, "Domain {} outside the pair", domain);
         TT_FATAL(sequence < std::numeric_limits<uint32_t>::max(), "Domain {} exhausted sequence {}", domain, sequence);
         ++sequence;
+        step_ordinal = 0;
+        return sequence;
+    }
+
+    // Collective on both domains. Call after begin_attempt, with the same name (1 to 64 non-NUL bytes) on all ranks
+    // and the same value within each domain. Returns the peer value. Mismatches throw. A deadline aborts the job.
+    uint32_t step(std::string_view name, uint32_t value = 0) {
+        Step outgoing{.session = identity(), .ordinal = step_ordinal, .value = value, .name = {}};
+        TT_FATAL(
+            !name.empty() && name.size() <= outgoing.name.size() && name.find('\0') == std::string_view::npos,
+            "Domain {} step name must contain 1 to {} non-NUL bytes, got {} bytes",
+            domain,
+            outgoing.name.size(),
+            name.size());
+        TT_FATAL(sequence != 0, "Domain {} must begin an attempt before step {}", domain, name);
+        TT_FATAL(
+            step_ordinal < std::numeric_limits<uint32_t>::max(),
+            "Domain {} sequence {} exhausted step ordinals at {}",
+            domain,
+            sequence,
+            name);
+        ++step_ordinal;
+        std::ranges::copy(name, outgoing.name.begin());
+        Step incoming{};
+        const auto operation = fmt::format("step {} ({})", outgoing.ordinal, name);
+        exchange_bytes(
+            ttsl::as_writable_bytes(ttsl::Span(&outgoing, 1)),
+            ttsl::as_writable_bytes(ttsl::Span(&incoming, 1)),
+            operation,
+            Tag{202});
+        check_identity(outgoing.session, incoming.session, operation);
+        const std::string_view received_name{incoming.name.data(), incoming.name.size()};
+        const auto peer_name = received_name.substr(0, received_name.find('\0'));
+        TT_FATAL(
+            incoming.ordinal == outgoing.ordinal && incoming.name == outgoing.name,
+            "Domain {} sequence {} expected {}, received step {} ({})",
+            domain,
+            sequence,
+            operation,
+            incoming.ordinal,
+            peer_name);
+        return incoming.value;
     }
 
     // Collective locally. Two-way peers post both sends before receiving. All sends complete before return.
@@ -130,6 +202,7 @@ struct DomainProtocol {
                 exchange_bytes(
                     ttsl::as_writable_bytes(ttsl::make_span(ack)),
                     ttsl::as_writable_bytes(ttsl::make_span(peer_ack)),
+                    "lifecycle acknowledgement",
                     Tag{201});
                 TT_FATAL(
                     peer_ack == ack,
@@ -141,12 +214,12 @@ struct DomainProtocol {
                     peer_ack[1]);
             }
         } else if (send) {
-            [[maybe_unused]] auto status = send->wait();
+            complete_exchange(send, Tag{static_cast<int>(event)}, enchantum::to_string(event));
         }
     }
 
     // Collective locally. Complete the matching send before reporting malformed events.
-    // A receive timeout terminates the job while MPI still owns the receive buffer.
+    // A timeout terminates the job while MPI still owns the message buffers.
     void await(Lifecycle event, const RequestPtr& send = {}, bool* connected = nullptr) const {
         struct {
             Event message;
@@ -154,29 +227,7 @@ struct DomainProtocol {
         } result{};
         auto bytes = result.message.bytes(event);
         if (*local->rank() == 0) {
-            const auto deadline = std::chrono::steady_clock::now() + timeout;
-            auto recv = world->irecv(bytes, peer_leader, Tag{static_cast<int>(event)});
-            auto status = recv->test();
-            while (!status) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    fmt::print(
-                        stderr,
-                        "Domain {} timed out waiting for {} at sequence {}, local epoch {}, peer epoch {}\n",
-                        domain,
-                        enchantum::to_string(event),
-                        sequence,
-                        epoch,
-                        peer_epoch);
-                    std::fflush(stderr);
-                    std::abort();
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                status = recv->test();
-            }
-            result.count = status->count;
-            if (send) {
-                [[maybe_unused]] auto sent = send->wait();
-            }
+            result.count = complete_exchange(send, Tag{static_cast<int>(event)}, enchantum::to_string(event), bytes);
             if (connected && result.message.success <= 1) {
                 result.message.success &= static_cast<uint32_t>(*connected);
             }
@@ -215,28 +266,27 @@ struct DomainProtocol {
     template <class T>
         requires std::has_unique_object_representations_v<T> && std::is_default_constructible_v<T>
     std::pair<std::vector<T>, std::vector<T>> all_gather_by_domain(RecordKind kind, ttsl::Span<const T> mine) const {
+        const auto session = identity();
         std::vector<T> records;
         for (const auto& rank_records : all_gather_by_rank<T>(*local, mine)) {
             records.insert(records.end(), rank_records.begin(), rank_records.end());
         }
 
-        Header outgoing{sequence, {}, kind, records.size()};
-        outgoing.epochs[domain] = epoch;
-        outgoing.epochs[1 - domain] = peer_epoch;
+        Header outgoing{session, kind, records.size()};
         Header incoming{};
+        const auto operation = enchantum::to_string(kind);
         exchange_bytes(
-            ttsl::as_writable_bytes(ttsl::Span(&outgoing, 1)), ttsl::as_writable_bytes(ttsl::Span(&incoming, 1)));
+            ttsl::as_writable_bytes(ttsl::Span(&outgoing, 1)),
+            ttsl::as_writable_bytes(ttsl::Span(&incoming, 1)),
+            operation,
+            Tag{200});
+        check_identity(session, incoming.session, operation);
         TT_FATAL(
-            incoming.sequence == sequence && incoming.epochs == outgoing.epochs && incoming.kind == kind,
-            "Domain {} expected sequence {}, epochs ({}, {}), kind {}, received sequence {}, epochs ({}, {}), kind {}",
+            incoming.kind == kind,
+            "Domain {} sequence {} expected record kind {}, received {}",
             domain,
             sequence,
-            outgoing.epochs[0],
-            outgoing.epochs[1],
             static_cast<uint32_t>(kind),
-            incoming.sequence,
-            incoming.epochs[0],
-            incoming.epochs[1],
             static_cast<uint32_t>(incoming.kind));
         constexpr size_t max_records = std::numeric_limits<int>::max() / sizeof(T);
         TT_FATAL(
@@ -247,7 +297,11 @@ struct DomainProtocol {
             incoming.count,
             max_records);
         std::vector<T> peer(incoming.count);
-        exchange_bytes(ttsl::as_writable_bytes(ttsl::Span(records)), ttsl::as_writable_bytes(ttsl::Span(peer)));
+        exchange_bytes(
+            ttsl::as_writable_bytes(ttsl::Span(records)),
+            ttsl::as_writable_bytes(ttsl::Span(peer)),
+            operation,
+            Tag{200});
         return {std::move(records), std::move(peer)};
     }
 
@@ -263,28 +317,121 @@ private:
             return event == Lifecycle::Connected ? data : data.first(offsetof(Event, success));
         }
     };
-    struct Header {
+    struct SessionIdentity {
         uint32_t sequence;
         std::array<uint32_t, 2> epochs;
+
+        bool operator==(const SessionIdentity&) const = default;
+    };
+    struct Header {
+        SessionIdentity session;
         RecordKind kind;
         uint64_t count;
     };
-    static_assert(sizeof(Event) == 12 && sizeof(Header) == 24);
+    struct Step {
+        SessionIdentity session;
+        uint32_t ordinal;
+        uint32_t value;
+        std::array<char, 64> name;
+    };
+    static_assert(sizeof(Event) == 12 && sizeof(Header) == 24 && sizeof(Step) == 84);
 
-    // Collective within each domain. Leaders swap the two spans in matching order, including empty records.
-    void exchange_bytes(ttsl::Span<std::byte> outgoing, ttsl::Span<std::byte> incoming, Tag tag = Tag{200}) const {
+    // The attempt sequence and epochs in domain order. Throws if this domain is outside the pair.
+    SessionIdentity identity() const {
+        TT_FATAL(domain < 2, "Domain {} outside the pair", domain);
+        SessionIdentity session{sequence, {}};
+        session.epochs[domain] = epoch;
+        session.epochs[1 - domain] = peer_epoch;
+        return session;
+    }
+
+    // Throws if the received sequence or either epoch differs from the expected identity.
+    void check_identity(SessionIdentity expected, SessionIdentity received, std::string_view operation) const {
+        TT_FATAL(
+            expected == received,
+            "Domain {} {} expected sequence {}, epochs ({}, {}), received sequence {}, epochs ({}, {})",
+            domain,
+            operation,
+            expected.sequence,
+            expected.epochs[0],
+            expected.epochs[1],
+            received.sequence,
+            received.epochs[0],
+            received.epochs[1]);
+    }
+
+    // Ends the MPI job without unwinding buffers that may still belong to an outstanding request.
+    [[noreturn]] void abort_exchange(Tag tag, std::string_view operation, std::string_view error) const {
+        fmt::print(
+            stderr,
+            "Domain {} {} with leader {} (tag {}, sequence {}, local epoch {}, peer epoch {}): {}\n",
+            domain,
+            operation,
+            *peer_leader,
+            *tag,
+            sequence,
+            epoch,
+            peer_epoch,
+            error);
+        std::fflush(stderr);
+        world->abort(EXIT_FAILURE);
+        std::abort();
+    }
+
+    // Leader only. Optionally post a receive, then poll both requests within timeout. Returns bytes received, or zero
+    // for a send-only event. A timeout or transport error aborts before MPI can outlive the caller's buffers.
+    int complete_exchange(
+        const RequestPtr& send,
+        Tag tag,
+        std::string_view operation,
+        std::optional<ttsl::Span<std::byte>> incoming = std::nullopt) const {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        try {
+            auto recv = incoming ? world->irecv(*incoming, peer_leader, tag) : RequestPtr{};
+            bool sent = !send;
+            bool received = !recv;
+            int count = 0;
+            for (;;) {
+                if (!received) {
+                    if (const auto status = recv->test()) {
+                        count = status->count;
+                        received = true;
+                    }
+                }
+                if (!sent) {
+                    sent = send->test().has_value();
+                }
+                if (sent && received) {
+                    return count;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    abort_exchange(tag, operation, received ? "send timed out" : "receive timed out");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } catch (const std::exception& error) {
+            abort_exchange(tag, operation, error.what());
+        }
+    }
+
+    // Collective within each domain. Leaders swap spans, including empty records, within timeout. Every local rank
+    // receives the peer bytes after validating the size. A size mismatch throws.
+    void exchange_bytes(
+        ttsl::Span<std::byte> outgoing, ttsl::Span<std::byte> incoming, std::string_view operation, Tag tag) const {
+        int count = 0;
         if (*local->rank() == 0) {
             auto send = world->isend(outgoing, peer_leader, tag);
-            const auto received = world->irecv(incoming, peer_leader, tag)->wait();
-            [[maybe_unused]] auto status = send->wait();
-            TT_FATAL(
-                received.count == static_cast<int>(incoming.size()),
-                "Domain {} sequence {} expected {} bytes, received {}",
-                domain,
-                sequence,
-                incoming.size(),
-                received.count);
+            count = complete_exchange(send, tag, operation, incoming);
         }
+        local->broadcast(ttsl::as_writable_bytes(ttsl::Span(&count, 1)), Rank{0});
+        TT_FATAL(
+            count == static_cast<int>(incoming.size()),
+            "Domain {} sequence {} {} expected {} bytes, received {}",
+            domain,
+            sequence,
+            operation,
+            incoming.size(),
+            count);
         local->broadcast(incoming, Rank{0});
     }
 };

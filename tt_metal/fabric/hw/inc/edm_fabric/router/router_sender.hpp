@@ -276,15 +276,15 @@ struct SenderChannelState {
     [[no_unique_address]] Present<SenderChannel<CH>::worker, uint32_t, 0> connection_state =
         present<SenderChannel<CH>::worker, 0>(tt::tt_fabric::connection_interface::unused_connection_value);
     [[no_unique_address]] Present<!SenderChannel<CH>::worker, uint64_t, 1> upstream_free_slots_addr{};
-    // packets split off to the aux router (is_inter_domain_split): credited when they leave, apart from completions
-    [[no_unique_address]] Present<is_inter_domain_split, uint32_t, 3> split{};
+    // Worker credits outside the session's link counters: earlier sessions, DRAIN drops and split packets.
+    [[no_unique_address]] Present<is_inter_domain_router && SenderChannel<CH>::worker, uint32_t, 3> credit_offset{};
 };
 
-// Slots credited for split packets so far (0 where nothing splits).
+// Added to the session's returned count for the worker's absolute 32-bit credit count. Zero on other channels.
 template <size_t CH>
-FORCE_INLINE uint32_t split_of(const SenderChannelState<CH>& state) {
-    if constexpr (is_inter_domain_split) {
-        return state.split;
+FORCE_INLINE uint32_t credit_offset_of(const SenderChannelState<CH>& state) {
+    if constexpr (is_inter_domain_router && SenderChannel<CH>::worker) {
+        return state.credit_offset;
     } else {
         return 0;
     }
@@ -409,7 +409,7 @@ struct WorkerChannel {
         if (semaphore != state.connection_state) {
             const uint32_t returned =
                 (SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed) +
-                split_of(state);
+                credit_offset_of(state);
             state.connection_state = connection_event(semaphore, state.connection_state, returned);
             return true;
         }
@@ -690,7 +690,7 @@ FORCE_INLINE bool send(
 template <size_t CH>
 FORCE_INLINE void credit_slots(const SenderChannelState<CH>& state, uint32_t n, uint32_t returned) {
     if constexpr (SenderChannel<CH>::worker) {
-        WorkerChannel<CH>::credit(returned + split_of(state), WorkerChannel<CH>::connected(state));
+        WorkerChannel<CH>::credit(returned + credit_offset_of(state), WorkerChannel<CH>::connected(state));
     } else {
         ForwardingChannel<CH>::credit(state.upstream_free_slots_addr, n);
     }
@@ -739,7 +739,9 @@ FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
         state.progress.next_slot_addr =
             slot == SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr : slot + channel_buffer_size;
         increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
-        state.split = state.split + 1;
+        if constexpr (is_inter_domain_router && SenderChannel<CH>::worker) {
+            ++state.credit_offset;
+        }
         credit_slots<CH>(
             state, 1, SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
     }
@@ -906,20 +908,23 @@ FORCE_INLINE void visit_channel_with_work(
 using ForwardingChannelStates = Each<SenderChannels::forwarding_channels, SenderChannelState>;
 
 // An inter-domain router's forwarding channels' states, carried across its sessions in place: SenderChannelStates
-// names them through CarriedForwarding (a copy in and out was a memcpy). Constant-initialized: a kernel runs no
-// constructors.
-ForwardingChannelStates carried_forwarding;
-struct CarriedForwarding {
+// names them through PersistentForwardingStates (a copy in and out was a memcpy). Constant-initialized: a kernel runs
+// no constructors.
+ForwardingChannelStates persistent_forwarding_states;
+struct PersistentForwardingStates {
     template <size_t CH>
     FORCE_INLINE auto& get() {
-        return carried_forwarding.template get<CH>();
+        return persistent_forwarding_states.template get<CH>();
     }
 };
+// An inter-domain router's worker channels' states between its sessions: DRAIN serves them, each session starts from
+// them and leaves its own in them (copy_worker_channel_states), and the link reset restarts their session counts.
+Each<SenderChannels::worker_channels, SenderChannelState> persistent_worker_states;
 
 struct SenderChannelStates {
     Each<SenderChannels::serviced_vcs, SenderVcState> vcs;
-    [[no_unique_address]] std::conditional_t<is_inter_domain_router, CarriedForwarding, ForwardingChannelStates>
-        forwarding;
+    [[no_unique_address]] std::
+        conditional_t<is_inter_domain_router, PersistentForwardingStates, ForwardingChannelStates> forwarding;
     [[no_unique_address]] Each<SenderChannels::other_worker_channels, SenderChannelState> other_workers;
 
     // The VC whose send state run() carries as a loop local: the lowest VC this router sends on (channel trimming can
@@ -1267,6 +1272,33 @@ FORCE_INLINE void start_forwarding_channels(SenderChannelStates& states) {
     }
 }
 
+// An inter-domain router's worker channel states between persistent_worker_states and the session's: at a session's
+// start (TO_SESSION) each as DRAIN left it, and back when run() returns. (MASK: the worker channels left to copy.)
+template <bool TO_SESSION, uint32_t MASK = SenderChannels::worker_channels, typename LoopCopy>
+FORCE_INLINE void copy_worker_channel_states(LoopCopy& loop_copy, SenderChannelStates& states) {
+    if constexpr (MASK != 0) {
+        constexpr size_t CH = lowest_bit(MASK);
+        constexpr size_t VC = SenderChannel<CH>::vc;
+        auto& carried = persistent_worker_states.template get<CH>();
+        if constexpr (CH == SenderVc<VC>::worker_channel) {
+            auto& session = states.template progress_for<VC>(loop_copy).worker;
+            if constexpr (TO_SESSION) {
+                session = carried;
+            } else {
+                carried = session;
+            }
+        } else {
+            auto& session = states.other_workers.template get<CH>();
+            if constexpr (TO_SESSION) {
+                session = carried;
+            } else {
+                carried = session;
+            }
+        }
+        copy_worker_channel_states<TO_SESSION, without_lowest_bit(MASK)>(loop_copy, states);
+    }
+}
+
 // The sender loop: rounds of passes over the sender channels, with router commands between runs of rounds. A function
 // of its own: its code depends only on this body, and once-per-round work is out of line (router_round.hpp).
 __attribute__((noinline)) void run() {
@@ -1282,6 +1314,9 @@ __attribute__((noinline)) void run() {
             return states.loop_local_progress();
         }
     }();
+    if constexpr (is_inter_domain_router) {
+        copy_worker_channel_states</*TO_SESSION=*/true>(loop_copy, states);
+    }
     uint32_t channels_in_flight = 0;  // the channels kept in memory with packets not yet completed (or acked)
 
     SenderRound round;
@@ -1297,6 +1332,9 @@ __attribute__((noinline)) void run() {
             }
             after_round<false>(round, loop_copy, states, [] { return false; });
         }
+    }
+    if constexpr (is_inter_domain_router) {
+        copy_worker_channel_states</*TO_SESSION=*/false>(loop_copy, states);
     }
 }
 

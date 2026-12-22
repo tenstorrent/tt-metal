@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -89,6 +90,59 @@ TEST(InterDomainProtocol, ExchangeByDomain) {
         protocol.announce(Lifecycle::Connected, Reply::Required, &connected);
         EXPECT_TRUE(connected);
     }
+}
+
+TEST(InterDomainProtocol, ExchangeNamedSteps) {
+    const auto& world = DistributedContext::get_current_world();
+    if (*world->size() < 2) {
+        GTEST_SKIP() << "requires at least two MPI ranks";
+    }
+    auto protocol = split_domains(world, 1);
+    const auto value = [](uint32_t domain) { return domain == 0 ? 0u : std::numeric_limits<uint32_t>::max(); };
+    const std::string longest_name(64, 'x');
+
+    protocol.begin_attempt();
+    EXPECT_EQ(protocol.step("ready", value(protocol.domain)), value(1 - protocol.domain));
+    EXPECT_EQ(protocol.step("ready", value(1 - protocol.domain)), value(protocol.domain));
+    EXPECT_EQ(protocol.step(longest_name), 0u);
+
+    protocol.begin_attempt();
+    if (protocol.domain == 0) {
+        ++protocol.epoch;
+    } else {
+        ++protocol.peer_epoch;
+    }
+    EXPECT_EQ(protocol.step("ready", value(protocol.domain)), value(1 - protocol.domain));
+}
+
+TEST(InterDomainProtocol, RejectMismatchedNamedSteps) {
+    const auto& world = DistributedContext::get_current_world();
+    if (*world->size() < 2) {
+        GTEST_SKIP() << "requires at least two MPI ranks";
+    }
+    auto protocol = split_domains(world, 1);
+    protocol.begin_attempt();
+    EXPECT_THROW(protocol.step(protocol.domain == 0 ? "ready" : "ready-again"), std::runtime_error);
+
+    auto earlier = protocol;
+    EXPECT_EQ(protocol.step("ready"), 0u);
+    auto& unequal_ordinal = protocol.domain == 0 ? earlier : protocol;
+    EXPECT_THROW(unequal_ordinal.step("ready"), std::runtime_error);
+
+    protocol.begin_attempt();
+    auto unequal_sequence = protocol;
+    if (protocol.domain == 0) {
+        unequal_sequence.begin_attempt();
+    }
+    EXPECT_THROW(unequal_sequence.step("ready"), std::runtime_error);
+
+    auto unequal_epoch = protocol;
+    if (protocol.domain == 1) {
+        ++unequal_epoch.peer_epoch;
+    }
+    EXPECT_THROW(unequal_epoch.step("ready"), std::runtime_error);
+
+    EXPECT_EQ(protocol.step("ready"), 0u);
 }
 
 TEST(InterDomainProtocol, ReconnectOnUnchangedMeshes) {
