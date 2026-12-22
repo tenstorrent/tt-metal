@@ -67,24 +67,31 @@ constexpr std::uint32_t slot_tile(const std::uint32_t from_last)
 template <std::uint32_t K>
 constexpr std::uint32_t chunk_tile(const std::uint32_t chunk, const std::uint32_t num_chunks)
 {
-    // K 512 rows of two chunks keep the one-thread layout (survivor in tile 0, chunk 1 in tile 1): the index split
-    // writes half of tile 1 and the rest of it then holds what the one-thread kernel leaves there.
-    if constexpr (K == 512)
-    {
-        if (num_chunks == 2)
-        {
-            return chunk;
-        }
-    }
     return slot_tile<K>(num_chunks - 1 - chunk);
 }
 
-// Where chunk `chunk`'s stages 7 and 8 find the survivor.
-template <std::uint32_t K>
-constexpr std::uint32_t survivor_tile(const std::uint32_t chunk, const std::uint32_t num_chunks)
+// 32-bit Dst half containing `tile` (0 = Half A, tiles 0..3; 1 = Half B, tiles 4..7).
+constexpr std::uint32_t dst_half_32b(const std::uint32_t tile)
 {
-    return (K == 512 && num_chunks == 2) ? 0 : chunk_tile<K>(chunk, num_chunks);
+    return (tile << 6) / BIT32_DEST_REGISTER_HALF_SIZE;
 }
+
+template <std::uint32_t K>
+constexpr bool slot_halves_alternate()
+{
+    for (std::uint32_t i = 0; i < 4; ++i)
+    {
+        if (dst_half_32b(slot_tile<K>(i)) == dst_half_32b(slot_tile<K>(i + 1)))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(
+    slot_halves_alternate<512>() && slot_halves_alternate<1024>() && slot_halves_alternate<2048>(),
+    "adjacent slot_tile entries must alternate 32-bit Dst halves");
 
 // Rows from a fused chunk's tiles to the survivor of the chunk before it, modulo the 1024-row Dst address; slot_parity
 // is the chunk's from_last & 3.
@@ -99,7 +106,7 @@ constexpr int survivor_distance(const std::uint32_t slot_parity)
 template <std::uint32_t K>
 constexpr bool can_prefetch(const std::uint32_t num_chunks)
 {
-    return (num_chunks & 1) == 0 && !(K == 512 && num_chunks == 2);
+    return (num_chunks & 1) == 0;
 }
 
 // K 1024 and 2048 rows of two or more chunks run chunks 0 and 1 side by side up to stage 6 (HEAD_STEPS); slot 2 on
@@ -177,6 +184,7 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
     // A zero-chunk row posts no token, so the take at the end would hang both threads.
     LLK_ASSERT(num_chunks >= 1, "math_row needs at least one chunk");
     std::uint32_t posted = 0, taken = 0, half_release_step = 0;
+    [[maybe_unused]] std::uint32_t prev_half = 0;
     bool prev_step_busy = false, cfg_open = false, half_release_due = false;
 
     const bool paired = paired_head<K>(num_chunks);
@@ -217,10 +225,12 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
                 }
             }
             const std::uint32_t step = head ? r : c1 * STEPS_PER_CHUNK + r + slot_step0;
-            // Every SFPU part two or more steps back must be done before this copy touches its tiles.
+            const std::uint32_t tile = chunk_tile<K>(chunk, num_chunks);
+            // Every SFPU part two or more steps back must be done before this step touches its tiles.
             // Equivalent to posted - (prev_step_busy ? 1 : 0); it cannot wrap, because prev_step_busy is only
-            // set right after posted++
-            // below. The two cannot co-occur today, but a wrap here is a hang, not a wrong answer.
+            // set right after posted++ below. slot_tile keeps consecutive steps in opposite 32-bit Dst halves,
+            // preventing Blackhole SFPLOADMACRO scheduled-store collisions against same-half FPU/MOV writes.
+            LLK_ASSERT(!prev_step_busy || dst_half_32b(tile) != prev_half, "consecutive MATH/PACK steps must target opposite 32-bit Dst halves");
             const std::uint32_t need = ((paired && step == 1) || !prev_step_busy) ? posted : posted - 1;
             for (; taken < need; taken++)
             {
@@ -231,6 +241,7 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
             {
                 posted++;
                 prev_step_busy = true;
+                LLK_ASSERT_BLOCK(prev_half = dst_half_32b(tile));
                 continue;
             }
             if (stage == 0)
@@ -251,7 +262,7 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
                     half_release_due  = true;
                     half_release_step = step + 5;
                 }
-                copy_chunk(chunk, chunk_tile<K>(chunk, num_chunks));
+                copy_chunk(chunk, tile);
             }
             else
             {
@@ -270,7 +281,6 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
                     ckernel::sfpu::enter_transpose_cfg_block();
                     cfg_open = true;
                 }
-                const std::uint32_t tile = stage >= STAGES_FIRST_CHUNK ? survivor_tile<K>(chunk, num_chunks) : chunk_tile<K>(chunk, num_chunks);
                 ckernel::sfpu::_topk_xl_split_transpose_<K>(tile << 6);
             }
 
@@ -285,6 +295,7 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
             }
             posted++;
             prev_step_busy = true;
+            LLK_ASSERT_BLOCK(prev_half = dst_half_32b(tile));
         }
     }
 
@@ -296,11 +307,15 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
     if (prefetch_next)
     {
         // Stage 6 of the last chunk has read the other chunk's tiles; stages 7 and 8 stay in the survivor's bank.
+        const std::uint32_t prefetch_tile = chunk_tile<K>(0, num_chunks);
+        LLK_ASSERT(
+            dst_half_32b(prefetch_tile) != dst_half_32b(chunk_tile<K>(num_chunks - 1, num_chunks)),
+            "prefetch_next must target the opposite 32-bit Dst half from the final survivor");
         for (; taken + 2 < posted; taken++)
         {
             take_pack_token();
         }
-        copy_chunk(0, chunk_tile<K>(0, num_chunks));
+        copy_chunk(0, prefetch_tile);
         ckernel::t6_semaphore_post<ckernel::p_stall::MATH>(F2S);
     }
     for (; taken < posted; taken++)
@@ -408,14 +423,6 @@ inline __attribute__((always_inline)) void sfpu_stage_body(
                 {
                     take_math_token();
                 }
-                if constexpr (K == 512)
-                {
-                    if (num_chunks == 2)
-                    {
-                        sfpu::_topk_xl_split_merge_<K, 64 /*distance*/, true /*macros*/>(0);
-                        break;
-                    }
-                }
                 switch ((num_chunks - 1 - chunk) & 3)
                 {
                     case 1:
@@ -431,10 +438,10 @@ inline __attribute__((always_inline)) void sfpu_stage_body(
             }
             break;
         case 7:
-            sfpu::_topk_xl_split_rebuild_build_<K>(survivor_tile<K>(chunk, num_chunks) << 6, rebuild_dir);
+            sfpu::_topk_xl_split_rebuild_build_<K>(tile_offset, rebuild_dir);
             break;
         default:
-            sfpu::_topk_xl_split_columns_<K, sfpu::detail::LaneFlip::NONE>(survivor_tile<K>(chunk, num_chunks) << 6, rebuild_dir);
+            sfpu::_topk_xl_split_columns_<K, sfpu::detail::LaneFlip::NONE>(tile_offset, rebuild_dir);
             break;
     }
 }
@@ -482,9 +489,11 @@ inline __attribute__((always_inline)) void sfpu_step(
 }
 
 // PACK's steps of chunk slot c1 in decode_step's order: chunk c1's stages 0 to 4 between chunk c1 - 1's stages 5 to 8
-// (7 and 8 only for a merged chunk). pack_row takes slot 0's first token.
+// (7 and 8 only for a merged chunk). pack_row takes slot 0's first token. Internal linkage (`static inline`) lets
+// GCC specialize constant `num_chunks` without unrolling the caller's loop.
 template <std::uint32_t K>
-inline __attribute__((noinline)) void pack_slot(const std::uint32_t c1, const std::uint32_t num_chunks, const std::uint32_t first_chunk, const bool mirror_last)
+static inline __attribute__((noinline)) void pack_slot(
+    const std::uint32_t c1, const std::uint32_t num_chunks, const std::uint32_t first_chunk, const bool mirror_last)
 {
     const bool cur = c1 < num_chunks, prev = c1 > 0, prev_merged = c1 > 1;
     // Chunk c1 - 1's merge takes the token of chunk c1's stage 2.

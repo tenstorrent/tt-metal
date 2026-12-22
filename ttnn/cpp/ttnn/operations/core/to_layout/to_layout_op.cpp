@@ -19,9 +19,25 @@
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/types.hpp"
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::operations::core::CMAKE_UNIQUE_NAMESPACE {
 namespace {
+
+// True when untilize_with_unpadding from this height-sharded tensor into a height-sharded L1 output would see several
+// padded matrices straddle shards, which that path rejects.
+bool straddles_height_shards(const ttnn::Tensor& tensor, const ttnn::MemoryConfig& output_memory_config) {
+    if (tensor.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED ||
+        output_memory_config.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED ||
+        output_memory_config.buffer_type() != BufferType::L1 || !tensor.shard_spec().has_value() ||
+        tensor.logical_volume() == 0) {
+        return false;
+    }
+    const uint32_t padded_h = tensor.padded_shape()[-2];
+    const uint64_t num_matrices = tensor.physical_volume() / (uint64_t{padded_h} * tensor.padded_shape()[-1]);
+    return num_matrices > 1 && tensor.shard_spec().value().shape[0] % padded_h != 0 &&
+           tensor.logical_shape()[-2] != padded_h;
+}
 
 bool requires_padding_change(const ttnn::Tensor& tensor, ttnn::Layout layout) {
     if (layout == Layout::ROW_MAJOR) {
@@ -180,6 +196,23 @@ Tensor to_layout_impl(
             int logical_rank = tensor.logical_shape().rank();
             for (int index = -1; index >= -logical_rank; --index) {
                 output_tensor_end[index] = tensor.logical_shape()[index] - 1;
+            }
+            if (straddles_height_shards(tensor, output_memory_config)) {
+                // untilize_with_unpadding can't strip the pad rows of matrices that straddle shards into a
+                // height-sharded output, so untilize into DRAM and reshard on the input's grid with tile-high shards.
+                const auto& input_shard_spec = tensor.shard_spec().value();
+                const uint32_t width = tensor.logical_shape()[-1];
+                const uint32_t rows = tensor.logical_volume() / width;
+                const uint32_t shard_h = tt::round_up(
+                    tt::div_up(rows, input_shard_spec.num_cores()), tensor.tensor_spec().tile().get_height());
+                const MemoryConfig sharded_config(
+                    TensorMemoryLayout::HEIGHT_SHARDED,
+                    BufferType::L1,
+                    tt::tt_metal::ShardSpec(input_shard_spec.grid, {shard_h, width}, input_shard_spec.orientation));
+                return ttnn::to_memory_config(
+                    ttnn::untilize_with_unpadding(
+                        tensor, output_tensor_end, ttnn::DRAM_MEMORY_CONFIG, use_multicore_untilize, sub_core_grids),
+                    sharded_config);
             }
             return ttnn::untilize_with_unpadding(
                 tensor, output_tensor_end, output_memory_config, use_multicore_untilize, sub_core_grids);
