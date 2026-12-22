@@ -11,6 +11,12 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #if ROW_MAJOR_OUTPUT
 #include "api/compute/pack_untilize.h"
+#elif defined(INDEXED_PACK_HEADS)
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/pack.h"
+#ifdef INDEXED_RM_INPUT
+#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#endif
 #endif
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
@@ -38,7 +44,15 @@ void kernel_main() {
     // Magic CB indices are gone: each buffer is a named DFB binding. The local
     // aliases keep the LLK/FIFO call sites readable; each is the dfb:: handle,
     // which converts implicitly to a CB id at the LLK call sites.
+#ifdef INDEXED_RM_INPUT
+    // Keep the full head in the local tile buffer until its unrotated channels are packed.
+    constexpr auto in_dfb = dfb::prefix;
+    constexpr auto tail_offset = get_arg(args::prefix_Wt);
+    DataflowBuffer raw(dfb::input);
+#else
     constexpr auto in_dfb = dfb::input;
+    constexpr uint32_t tail_offset = 0;
+#endif
     constexpr auto cos_dfb = dfb::cos;
     constexpr auto sin_dfb = dfb::sin;
     constexpr auto trans_mat_dfb = dfb::trans_mat;
@@ -80,7 +94,7 @@ void kernel_main() {
     DataflowBuffer cos_interm_dfb_obj(cos_interm_dfb);
     DataflowBuffer sin_interm_dfb_obj(sin_interm_dfb);
     DataflowBuffer out_dfb_obj(out_dfb);
-#if ROW_MAJOR_OUTPUT
+#if ROW_MAJOR_OUTPUT || defined(INDEXED_PACK_HEADS)
     // Row-major output (indexed RoPE with a concat prefix): each tile row leaves as one untilized block of the
     // prefix tiles (from the reader) then the rotated ones, 32 rows of (prefix_Wt + Wt) tiles' width, for the writer.
     constexpr auto prefix_dfb = dfb::prefix;
@@ -88,7 +102,11 @@ void kernel_main() {
     constexpr auto prefix_Wt = get_arg(args::prefix_Wt);
     constexpr uint32_t row_Wt = prefix_Wt + Wt;
     static_assert(prefix_Wt % Wt == 0, "the untilize places the row in blocks of Wt tiles");
+#ifdef INDEXED_RM_INPUT
+    auto& prefix_dfb_obj = in_dfb_obj;
+#else
     DataflowBuffer prefix_dfb_obj(prefix_dfb);
+#endif
     DataflowBuffer rows_dfb_obj(rows_dfb);
 #endif
 
@@ -120,7 +138,10 @@ void kernel_main() {
             uint32_t sin_cos_row_cnt = 0;
             for (uint32_t seq_tile = seq_t_start; seq_tile < rotary_seq_t_end; ++seq_tile) {
                 // input cb wait and reserve
-                in_dfb_obj.wait_front(Wt);
+#ifdef INDEXED_RM_INPUT
+                ckl::tilize<row_Wt, dfb::input, in_dfb>(raw, in_dfb_obj, 1);
+#endif
+                in_dfb_obj.wait_front(tail_offset + Wt);
 #if RELOAD_IMPL == 1
                 sin_dfb_obj.wait_front(Wt);
                 cos_dfb_obj.wait_front(Wt);
@@ -143,7 +164,7 @@ void kernel_main() {
 #endif
                 ACQ();
                 for (uint32_t j = 0; j < Wt; ++j) {
-                    matmul_tiles(in_dfb, trans_mat_dfb, j, in1_index, j);
+                    matmul_tiles(in_dfb, trans_mat_dfb, tail_offset + j, in1_index, j);
                     pack_tile(j, rotated_in_interm_dfb, j);
                 }
                 REL();
@@ -179,10 +200,11 @@ void kernel_main() {
                         ckl::input(
                             in_dfb,
                             ckl::WaitPolicy::None,
-                            ckl::PopPolicy::AtEnd,
+                            tail_offset ? ckl::PopPolicy::None : ckl::PopPolicy::AtEnd,
                             ckl::InputTileMapping::Block,
-                            ckl::DataFormatReconfig::Disabled),
-                        sin_cos_input(cos_dfb)>{in_dfb_obj, cos_dfb_obj, 0u, sin_cos_row_cnt * Wt},
+                            ckl::DataFormatReconfig::Disabled,
+                            tail_offset ? ckl::TileAddressing::Offset : ckl::TileAddressing::Direct),
+                        sin_cos_input(cos_dfb)>{in_dfb_obj, cos_dfb_obj, tail_offset, sin_cos_row_cnt * Wt},
                     ckl::PackTile<bulk_output(cos_interm_dfb)>{cos_interm_dfb_obj});
 
                 reconfig_data_format(in_dfb, cos_interm_dfb, cos_dfb, sin_interm_dfb);
@@ -217,6 +239,39 @@ void kernel_main() {
                 rows_dfb_obj.push_back(row_Wt);
                 // Back to those formats, which the next tile row's first reconfigure starts from.
                 reconfig_data_format_srca(out_dfb, cos_interm_dfb);
+                pack_reconfig_data_format(rows_dfb, out_dfb);
+#elif defined(INDEXED_PACK_HEADS)
+                // Preserve the BF16 rounding point before typecast, including the rotated tail.
+                // Each half of DEST holds at least four tiles with either accumulator precision.
+                static_assert(row_Wt == 16 && Wt == 2);
+                if constexpr (!tail_offset) {
+                    prefix_dfb_obj.wait_front(prefix_Wt);
+                }
+                out_dfb_obj.wait_front(Wt);
+                rows_dfb_obj.reserve_back(row_Wt);
+                pack_reconfig_data_format(out_dfb, rows_dfb);
+                copy_init(prefix_dfb);
+                constexpr uint32_t block = 4;
+                for (uint32_t base = 0; base < row_Wt; base += block) {
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < block; ++i) {
+                        const uint32_t tile = base + i;
+                        if (tile < prefix_Wt) {
+                            copy_tile(prefix_dfb, tile, i);
+                        } else {
+                            copy_tile(out_dfb, tile - prefix_Wt, i);
+                        }
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < block; ++i) {
+                        pack_tile(i, rows_dfb);
+                    }
+                    tile_regs_release();
+                }
+                prefix_dfb_obj.pop_front(tail_offset ? row_Wt : prefix_Wt);
+                out_dfb_obj.pop_front(Wt);
+                rows_dfb_obj.push_back(row_Wt);
                 pack_reconfig_data_format(rows_dfb, out_dfb);
 #endif
 

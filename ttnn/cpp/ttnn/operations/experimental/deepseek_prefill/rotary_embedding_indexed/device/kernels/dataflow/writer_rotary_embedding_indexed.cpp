@@ -30,19 +30,22 @@ void kernel_main() {
     constexpr auto output_Wt = get_arg(args::output_Wt);
     constexpr auto Ht = get_arg(args::Ht);
 
-    const auto input = TensorAccessor(tensor::input);
     const auto output = TensorAccessor(tensor::output);
-    const auto concat_prefix = TensorAccessor(tensor::concat_prefix);
-#if ROW_MAJOR_OUTPUT
+#if ROW_MAJOR_OUTPUT || defined(INDEXED_PACK_HEADS)
     // Row-major output: compute hands over each tile row as 32 untilized full-width rows; each row is one output page.
     DataflowBuffer rows(dfb::rows);
+#if ROW_MAJOR_OUTPUT
     constexpr uint32_t tile_height = 32;
+#else
+    constexpr uint32_t tile_height = output_Wt;
+#endif
     // A tile row of output_Wt tiles holds tile_height rows.
     const uint32_t row_bytes = rows.get_entry_size() * output_Wt / tile_height;
     for (uint32_t batch = batch_start; batch < batch_end; ++batch) {
         for (uint32_t head = head_start; head < head_end; ++head) {
             for (uint32_t seq_tile = seq_t_start; seq_tile < seq_t_end; ++seq_tile) {
-                const uint32_t first_page = ((batch * n_heads + head) * Ht + seq_tile) * tile_height;
+                const uint32_t first_page =
+                    head_row(batch * n_heads + head, seq_tile, Ht, output_packing) * tile_height;
                 rows.wait_front(output_Wt);
                 uint32_t rows_l1_addr = rows.get_read_ptr();
                 for (uint32_t row = 0; row < tile_height; ++row) {
@@ -58,6 +61,8 @@ void kernel_main() {
     }
     noc.async_write_barrier();
 #else
+    const auto input = TensorAccessor(tensor::input);
+    const auto concat_prefix = TensorAccessor(tensor::concat_prefix);
     DataflowBuffer rotated(dfb::out);
     // "copy" is a writer-private passthrough-tile staging buffer (NoC-read tiles in, NoC-write them out):
     // a Scratchpad, not a self-loop DFB. Its former FIFO reserve/push/wait/pop each spanned the whole

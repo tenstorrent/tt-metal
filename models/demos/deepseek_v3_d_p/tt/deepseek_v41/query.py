@@ -44,7 +44,9 @@ class TtV41Query(LightweightModule):
         self.wq_b = upload_banked_projection(device, wq_b) if packed else upload_projection(device, wq_b)
         self.compute = projection_compute_config(weight_dtype=dtype)
 
-    def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    def forward(
+        self, x: ttnn.Tensor, rope: TtV41RoPE, *, row_major_output: bool = False
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Return the indexer's [1,1,S,rank] latent and rotated [1,heads,S,512] attention queries."""
         if (
             len(x.shape) != 4
@@ -61,9 +63,10 @@ class TtV41Query(LightweightModule):
         )
         if self.wq_b.dtype == ttnn.bfloat8_b:
             q = ttnn.experimental.deepseek_prefill.banked_projection(latent, self.wq_b)
-            return latent, rope.forward(q, input_heads_per_group=self.heads)
+            return latent, rope.forward(q, input_heads_per_group=self.heads, row_major_output=row_major_output)
         q = ttnn.matmul(latent, self.wq_b, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
         q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             q, num_heads=self.heads, num_kv_heads=0, transpose_k_heads=False
         )
-        return latent, rope.forward(q)
+        q = rope.forward(q)
+        return latent, ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT) if row_major_output else q

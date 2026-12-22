@@ -82,7 +82,12 @@ class TtV41Output(LightweightModule):
         scratch = ttnn.L1_MEMORY_CONFIG if tuned else None
         if tuned:
             # Write each group of eight rotated heads directly to its WO-A input in L1.
-            x = rope.inverse(x, memory_config=scratch, output_heads_per_group=self.heads // self.groups)
+            x = rope.inverse(
+                x,
+                memory_config=scratch,
+                output_heads_per_group=self.heads // self.groups,
+                pack_bfp8=self.wo_a.dtype == ttnn.bfloat8_b,
+            )
         else:
             x = rope.inverse(x)
             x = ttnn.reshape(x, (self.groups, self.heads // self.groups, rows, 512))

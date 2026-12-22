@@ -66,12 +66,11 @@ class FlashAttention:
         )
 
     def __call__(self, norm, rope, metadata, *, angles=None, positions=None):
-        latent, q = self.query(norm, rope)
+        latent, q = self.query(norm, rope, row_major_output=True)
         kv = self.kv(norm, rope)
         table, indices = self.window(kv, metadata)
         if self.owner:
             self.pairs.update(norm, latent, rope, metadata, angles, positions)
-        q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
         options = dict(
             kv_format=(
                 ttnn.transformer.SparseKVFormat.BF16 if self.pairs is None else ttnn.transformer.SparseKVFormat.ROW_BFP4
@@ -95,4 +94,4 @@ class FlashAttention:
                 stage_history=self.pairs.history.scratch.dispatching,
                 **options,
             )
-        return self.output(ttnn.to_layout(result, ttnn.TILE_LAYOUT), rope)
+        return self.output(result, rope)
