@@ -76,18 +76,22 @@ def parse_memory_section(section: str) -> Dict[str, Dict[str, float]]:
     phases = ["MODEL_CREATION", "OPTIMIZER_CREATION", "FORWARD_PASS", "BACKWARD_PASS"]
 
     for phase in phases:
-        phase_pattern = rf"--- {phase} ---\s*\n\s*DRAM: Segment Peak ([^,]+), Allocations ([^,]+), Deallocations ([^,]+), Segment Change ([^\n]+)\s*\n\s*DRAM: Cumulative Peak ([^,]+), Cumulative Current ([^\n]+)"
-        match = re.search(phase_pattern, section)
+        phase_pattern = rf"--- {phase}(?:_micro_\d+)? ---\s*\n\s*DRAM: Segment Peak ([^,]+), Allocations ([^,]+), Deallocations ([^,]+), Segment Change ([^\n]+)\s*\n\s*DRAM: Cumulative Peak ([^,]+), Cumulative Current ([^\n]+)"
+        matches = list(re.finditer(phase_pattern, section))
 
-        if match:
-            metrics[phase] = {
-                "segment_peak": parse_size_mb(match.group(1)),
-                "allocations": parse_size_mb(match.group(2)),
-                "deallocations": parse_size_mb(match.group(3)),
-                "segment_change": parse_size_mb(match.group(4)),
-                "cumulative_peak": parse_size_mb(match.group(5)),
-                "cumulative_current": parse_size_mb(match.group(6)),
-            }
+        if matches:
+            phase_metrics = [
+                {
+                    "segment_peak": parse_size_mb(match.group(1)),
+                    "allocations": parse_size_mb(match.group(2)),
+                    "deallocations": parse_size_mb(match.group(3)),
+                    "segment_change": parse_size_mb(match.group(4)),
+                    "cumulative_peak": parse_size_mb(match.group(5)),
+                    "cumulative_current": parse_size_mb(match.group(6)),
+                }
+                for match in matches
+            ]
+            metrics[phase] = max(phase_metrics, key=lambda item: item["segment_peak"])
 
     # Extract overall DRAM peak
     peak_match = re.search(r"Overall DRAM Peak:\s*([^\n,]+)", section)
