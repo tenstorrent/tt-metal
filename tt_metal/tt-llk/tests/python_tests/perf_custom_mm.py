@@ -511,8 +511,9 @@ def test_perf_custom_mm_transpose(
 # HiFi2 production shapes, each with its LoFi twin (same shape, same layout), so the cost of the second fidelity phase
 # reads directly off the pair. Blaze runs these through blaze/kernels/custom_mm_hifi2.hpp (now this LLK's HiFi2 path):
 #   kda: Kimi K3 KDA q/k/v projection, K = 7168 (kt 224), 64 columns per core (ct 2), Bfp8_b weights, fp32 DEST,
-#        1 and 8 token rows;
-#   lmh: LM head, 8-row blocks, 160 columns per core (ct 5), Bfp8_b weights, bf16 DEST; kt 112 (half of K = 7168)
+#        DefaultSplitAcc layout (as Blaze op.hpp runs it), 1 and 8 token rows;
+#   lmh: LM head, 8-row blocks, 160 columns per core (ct 5), Bfp8_b weights, bf16 DEST,
+#        DenseSplitAcc; kt 112 (half of K = 7168)
 #        keeps the 5 x kt weight tiles within the harness L1; the per-k-tile cost is the same.
 HIFI2_PERF_CASES = [
     pytest.param(
@@ -522,13 +523,14 @@ HIFI2_PERF_CASES = [
         InputOutputFormat(DataFormat.Float16_b, out_format, DataFormat.Bfp8_b),
         dest_acc,
         fidelity,
-        id=f"{name}-m{M}-k{kt}-ct{ct}-{fidelity.name}",
+        layout,
+        id=f"{name}-m{M}-k{kt}-ct{ct}-{fidelity.name}-{layout.name}",
     )
-    for name, M, kt, ct, out_format, dest_acc in (
-        ("kda", 1, 224, 2, DataFormat.Float32, DestAccumulation.Yes),
-        ("kda", 8, 224, 2, DataFormat.Float32, DestAccumulation.Yes),
-        ("lmh", 8, 112, 5, DataFormat.Float16_b, DestAccumulation.No),
-        ("lmh", 1, 112, 5, DataFormat.Float16_b, DestAccumulation.No),
+    for name, M, kt, ct, out_format, dest_acc, layout in (
+        ("kda", 1, 224, 2, DataFormat.Float32, DestAccumulation.Yes, CustomMmDestLayout.DefaultSplitAcc),
+        ("kda", 8, 224, 2, DataFormat.Float32, DestAccumulation.Yes, CustomMmDestLayout.DefaultSplitAcc),
+        ("lmh", 8, 112, 5, DataFormat.Float16_b, DestAccumulation.No, CustomMmDestLayout.DenseSplitAcc),
+        ("lmh", 1, 112, 5, DataFormat.Float16_b, DestAccumulation.No, CustomMmDestLayout.DenseSplitAcc),
     )
     for fidelity in (MathFidelity.LoFi, MathFidelity.HiFi2)
 ]
@@ -536,7 +538,9 @@ HIFI2_PERF_CASES = [
 
 @pytest.mark.perf
 @blackhole_only
-@pytest.mark.parametrize("M,kt,ct,formats,dest_acc,math_fidelity", HIFI2_PERF_CASES)
+@pytest.mark.parametrize(
+    "M,kt,ct,formats,dest_acc,math_fidelity,layout", HIFI2_PERF_CASES
+)
 @parametrize(**PERF_MEASUREMENT_AXES)
 def test_perf_custom_mm_hifi2(
     perf_report,
@@ -546,6 +550,7 @@ def test_perf_custom_mm_hifi2(
     formats,
     dest_acc,
     math_fidelity,
+    layout,
     run_types,
     loop_factor,
     is_perf,
@@ -556,7 +561,7 @@ def test_perf_custom_mm_hifi2(
         ct,
         formats,
         dest_acc,
-        layout=CustomMmDestLayout.DenseSplitAcc,
+        layout=layout,
         math_fidelity=math_fidelity,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
