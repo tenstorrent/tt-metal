@@ -15,7 +15,7 @@ using namespace ckernel;
  * @brief True when a row broadcast tile of two faces side by side, each within one FPU row group, posts both SrcB faces at once: face 1 lands
  * MAX_FPU_ROWS rows after face 0.
  *
- * The math side states the same rule as broadcast_row_one_post.
+ * The math side states the same rule as broadcast_row_one_post, and the fuser as _srcb_posts_per_tile in unpack_ab.py; the three must agree.
  *
  * @tparam BROADCAST_TYPE: Broadcast type for SrcB, values = <COL/ROW/SCALAR>
  * @param tensor_shape: Face grid and face row/column dimensions for the operand tile
@@ -95,7 +95,7 @@ inline void _llk_unpack_binary_broadcast_operands_mop_config_(
                 const std::uint32_t next_src = (face + 1u < srcb_posts) ? srcb_face_index(face + 1u) : num_faces;
                 // Math re-reads SrcB at row 0. The source increment runs after the read and
                 // lands on the next face, or on the next software tile after the last post.
-                TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, next_src - src_face /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 1 /*Set Dvalid*/);
+                TT_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, next_src - src_face /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 1 /*Set Dvalid*/);
             }
         };
 
@@ -114,8 +114,8 @@ inline void _llk_unpack_binary_broadcast_operands_mop_config_(
                         // Face 0 lands in SrcB row 0 and face 1 MAX_FPU_ROWS rows below, one dvalid for both. The source increments step L1 to the
                         // next face, then to the next software tile.
                         TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
-                        TT_UNPACR1_TILE_INC(dest_stride /*Dst Tile Idx*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 0 /*Set Dvalid*/);
-                        TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 1 /*Set Dvalid*/);
+                        TT_UNPACR1_TILE_INC(dest_stride /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 0 /*Set Dvalid*/);
+                        TT_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 1 /*Set Dvalid*/);
                     }
                     else
                     {

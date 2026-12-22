@@ -18,7 +18,10 @@ MAX_FPU_ROWS = 8
 
 
 def _srcb_posts_per_tile(compute_unit: FpuNode) -> int:
-    """SrcB posts of one broadcast tile: one for scalar and for a row tile of two faces within one FPU row group, else one per face."""
+    """SrcB posts of one broadcast tile: one for scalar and for a row tile of two faces within one FPU row group, else one per face.
+
+    The row rule is also written in unpack_row_one_post (llk_unpack_binary_broadcast_operands.h) and broadcast_row_one_post (llk_math_eltwise_binary_broadcast.h); the three must agree.
+    """
     tile_shape = compute_unit.src_a.tile_shape
     if compute_unit.broadcast_type == BroadcastType.Scalar:
         return 1

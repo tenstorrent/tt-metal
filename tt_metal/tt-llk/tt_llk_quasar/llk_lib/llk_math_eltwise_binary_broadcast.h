@@ -44,7 +44,8 @@ inline decltype(auto) broadcast_phase_major_shape(const TensorShape& tensor_shap
  * @brief True when a row broadcast tile of two faces side by side, each within one FPU row group, gets both SrcB faces in one post: face 1 sits
  * MAX_FPU_ROWS rows after face 0.
  *
- * The unpacker's per-face L1 path states the same rule when it counts its SrcB posts.
+ * The unpacker's per-face L1 path states the same rule as unpack_row_one_post when it counts its SrcB posts, and the fuser as _srcb_posts_per_tile in
+ * unpack_ab.py; the three must agree.
  *
  * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
  * @param tensor_shape: Face grid and face row/column dimensions for the operand tile
@@ -465,7 +466,8 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
         // Second face of the pass: SrcB back to the start of the face, or on to the second face of the one post.
         if constexpr (ROW_ONE_POST)
         {
-            addr_mod_t {.srca = {.incr = FPU_ROWS}, .srcb = {.incr = FPU_ROWS}, .dest = {.incr = FPU_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(ADDR_MOD_1);
+            addr_mod_t {.srca = {.incr = FPU_ROWS}, .srcb = {.incr = MAX_FPU_ROWS}, .dest = {.incr = FPU_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(
+                ADDR_MOD_1);
         }
         else
         {
@@ -598,7 +600,8 @@ template <EltwiseBinaryType ELTWISE_BINARY_TYPE, BroadcastType BROADCAST_TYPE, c
 inline void _llk_math_eltwise_binary_broadcast_init_(
     const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape& tensor_shape, bool acc_to_dest = false)
 {
-    // Row LoFi/HiFi2 reads the shape through a copy (0.8 % slower kernel without it); Column keeps the reference (HiFi3/HiFi4 up to 1.5 % slower with one).
+    // Row LoFi/HiFi2 reads the shape through a copy: the kernel is slower without it. Column reads it through the reference: a copy stops the compiler
+    // inlining its HiFi3/HiFi4 init.
     constexpr bool ROW_FALLBACK =
         BROADCAST_TYPE == BroadcastType::ROW && (MATH_FIDELITY_TYPE == ckernel::MathFidelity::LoFi || MATH_FIDELITY_TYPE == ckernel::MathFidelity::HiFi2);
     const TensorShape shape_copy = tensor_shape;
