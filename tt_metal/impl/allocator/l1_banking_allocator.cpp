@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "bank_manager.hpp"
+#include "impl/allocator/bank_layout.hpp"
+#include "impl/allocator/banked_region.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/allocator/allocator_types.hpp"
@@ -93,6 +95,8 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
 
     // If l1_small_size exists, then it gets the top of L1 (offset 0)
     // and the regular L1 region is offset just below it
+    BankLayout l1_layout;
+    BankLayout l1_small_layout;
     uint32_t bank_id = 0;
     const auto& cores = corerange_to_cores(config_->worker_grid, std::nullopt, true);
     for (const auto& logical_core : cores) {
@@ -100,12 +104,11 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
 
         if (config_->core_type_from_noc_coord_table.at(noc_core) == AllocCoreType::ComputeAndStore) {
             uint32_t remapped_bank_id = shuffled_bank_id[bank_id];
-            logical_core_to_bank_ids_[BufferType::L1].insert({logical_core, {remapped_bank_id}});
-            bank_id_to_logical_core_.insert({remapped_bank_id, logical_core});
+            l1_layout.add_bank(remapped_bank_id, logical_core);
             bank_id_to_bank_offset.insert({remapped_bank_id, 0});
             if (config_->l1_small_size > 0) {
                 // Now map the L1-small bank id
-                logical_core_to_bank_ids_[BufferType::L1_SMALL].insert({logical_core, {remapped_bank_id}});
+                l1_small_layout.add_bank(remapped_bank_id, logical_core);
                 small_bank_id_to_bank_offset.insert({remapped_bank_id, 0});
             }
             bank_id++;
@@ -121,6 +124,7 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
     uint64_t allocatable_l1_size =
         static_cast<uint64_t>(config_->worker_l1_size) - config_->l1_unreserved_base - config_->l1_small_size;
     // Assuming top down allocation for L1 buffers so the allocatable memory space is the top l1_bank_size bytes of L1
+    BankManager::AllocatorDependencies l1_deps;
     if (config_->allocator_mode == AllocatorMode::HYBRID) {
         // Build per-core dependency graph (N+1 allocators: lockstep + per-bank)
         using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
@@ -131,32 +135,23 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
             deps_map[AllocatorID{i}] = {AllocatorID{0}};
         }
         deps_map[AllocatorID{0}] = lockstep_deps;
-        BankManager::AllocatorDependencies l1_deps{deps_map};
-        // Use dram_alignment for both BankManager alignment_bytes_ and FreeListOpt min_allocation_size
-        // so that size_per_bank (from calculate_bank_size_spread) is always >= the allocator's
-        // min_allocation_size. Otherwise the HYBRID choosing logic picks addresses too close to range
-        // boundaries for the actual allocation to fit.
-        l1_manager_ = std::make_unique<BankManager>(
-            BufferType::L1,
-            bank_id_to_bank_offset,
-            allocatable_l1_size,
-            interleaved_address_limit,
-            config_->dram_alignment,
-            config_->dram_alignment,
-            config_->l1_unreserved_base,
-            config_->disable_interleaved,
-            l1_deps);
-    } else {
-        l1_manager_ = std::make_unique<BankManager>(
-            BufferType::L1,
-            bank_id_to_bank_offset,
-            allocatable_l1_size,
-            interleaved_address_limit,
-            config_->l1_alignment,
-            config_->dram_alignment,
-            config_->l1_unreserved_base,
-            config_->disable_interleaved);
+        l1_deps = BankManager::AllocatorDependencies{deps_map};
     }
+    set_region(
+        BufferType::L1,
+        BankedRegion{
+            .manager = std::make_unique<BankManager>(
+                BufferType::L1,
+                bank_id_to_bank_offset,
+                allocatable_l1_size,
+                interleaved_address_limit,
+                config_->l1_alignment,
+                config_->dram_alignment,
+                config_->l1_unreserved_base,
+                config_->disable_interleaved,
+                l1_deps),
+            .layout = std::move(l1_layout),
+        });
     log_debug(
         tt::LogMetal,
         "Configured partition params: worker_l1_size:0x{:X}, "
@@ -183,15 +178,21 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
     TT_ASSERT(
         (config_->l1_unreserved_base + config_->l1_small_size) <= config_->worker_l1_size,
         "L1 small region extends past L1 size");
-    l1_small_manager_ = std::make_unique<BankManager>(
+    // Present even with l1_small_size == 0, as a region without banks.
+    set_region(
         BufferType::L1_SMALL,
-        small_bank_id_to_bank_offset,
-        config_->l1_small_size,
-        small_interleaved_address_limit,
-        config_->l1_alignment,
-        config_->dram_alignment,
-        small_alloc_offset,
-        config_->disable_interleaved);
+        BankedRegion{
+            .manager = std::make_unique<BankManager>(
+                BufferType::L1_SMALL,
+                small_bank_id_to_bank_offset,
+                config_->l1_small_size,
+                small_interleaved_address_limit,
+                config_->l1_alignment,
+                config_->dram_alignment,
+                small_alloc_offset,
+                config_->disable_interleaved),
+            .layout = std::move(l1_small_layout),
+        });
 }
 
 L1BankingAllocator::L1BankingAllocator(const AllocatorConfig& alloc_config) : AllocatorImpl(alloc_config) {
@@ -249,7 +250,7 @@ AllocatorConfig L1BankingAllocator::generate_config(
          .l1_unreserved_base =
              static_cast<uint32_t>(align(worker_l1_unreserved_start, hal.get_alignment(HalMemType::DRAM))),
          .worker_grid = CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(logical_size.x - 1, logical_size.y - 1))),
-         .worker_l1_size = static_cast<size_t>(soc_desc.worker_l1_size),
+         .worker_l1_size = static_cast<size_t>(soc_desc.get_worker_l1_size()),
          .l1_small_size = align(l1_small_size, hal.get_alignment(HalMemType::DRAM)),
          .trace_region_size = align(trace_region_size, hal.get_alignment(HalMemType::DRAM)),
          .core_type_from_noc_coord_table = {},  // Populated later

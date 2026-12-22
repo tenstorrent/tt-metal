@@ -97,7 +97,7 @@ std::vector<tt::tt_metal::CoreCoord> metal_SocDescriptor::get_metal_dram_cores(t
     // Blackhole reserves each DRAM view's NOC0 worker endpoint for the syseng firmware; no other
     // architecture has that restriction (and future ones won't), so the exclusion is confined to this
     // one spot rather than every DRAM loop in Metal.
-    const bool exclude_noc0_endpoints = (this->arch == tt::ARCH::BLACKHOLE);
+    const bool exclude_noc0_endpoints = (this->get_arch() == tt::ARCH::BLACKHOLE);
     std::vector<tt::tt_metal::CoreCoord> dram_cores;
     const auto& umd_dram_cores = get_cores(tt::CoreType::DRAM, coord_system);
     dram_cores.reserve(umd_dram_cores.size());
@@ -203,7 +203,7 @@ size_t metal_SocDescriptor::get_physical_channel_for_dram_view(int dram_view) co
 
 size_t metal_SocDescriptor::get_channel_for_dram_view(int dram_view) const {
     const size_t physical_channel = get_physical_channel_for_dram_view(dram_view);
-    const uint32_t dram_harvesting_mask = this->harvesting_masks.dram_harvesting_mask;
+    const uint32_t dram_harvesting_mask = this->get_harvesting_masks().dram_harvesting_mask;
     TT_ASSERT(
         !is_dram_channel_harvested(dram_harvesting_mask, physical_channel),
         "dram_view={} refers to harvested physical DRAM channel {}",
@@ -424,9 +424,9 @@ std::vector<DramViewEntry> harvested_dram_views_in_translated_order(
     const tt::umd::SocDescriptor& soc_desc,
     const YAML::Node& device_descriptor_yaml,
     const std::string& descriptor_path) {
-    const uint32_t dram_harvesting_mask = soc_desc.harvesting_masks.dram_harvesting_mask;
+    const uint32_t dram_harvesting_mask = soc_desc.get_harvesting_masks().dram_harvesting_mask;
     const YAML::Node harvested_dram_views = device_descriptor_yaml["harvested_dram_views"];
-    if (dram_harvesting_mask == 0 || !harvested_dram_views || !soc_desc.noc_translation_enabled) {
+    if (dram_harvesting_mask == 0 || !harvested_dram_views || !soc_desc.get_noc_translation_enabled()) {
         return {};
     }
     const auto dram_grid = soc_desc.get_grid_size(tt::CoreType::DRAM);
@@ -545,7 +545,7 @@ size_t select_dram_endpoint_table(
 
 void metal_SocDescriptor::load_dram_metadata_from_device_descriptor(
     const std::optional<uint32_t>& mrisc_noc2axi_ports, std::optional<uint64_t> dram_view_size_limit) {
-    YAML::Node device_descriptor_yaml = YAML::LoadFile(this->device_descriptor_file_path);
+    YAML::Node device_descriptor_yaml = YAML::LoadFile(this->dram_metadata_yaml_path_);
     this->dram_view_size = device_descriptor_yaml["dram_view_size"].as<uint64_t>();
     if (dram_view_size_limit.has_value()) {
         this->dram_view_size = std::min(this->dram_view_size, *dram_view_size_limit);
@@ -570,19 +570,19 @@ void metal_SocDescriptor::load_dram_metadata_from_device_descriptor(
          "worker_endpoint",
          dram_views_in_channel_order(
              device_descriptor_yaml,
-             this->harvesting_masks.dram_harvesting_mask,
+             this->get_harvesting_masks().dram_harvesting_mask,
              get_grid_size(tt::CoreType::DRAM).x)});
     size_t selected_table = 0;
     // No telemetry means CMFW older than 19.12, which runs MRISC where the pre-relocation table expects it.
-    if (this->arch == tt::ARCH::BLACKHOLE && mrisc_noc2axi_ports.has_value()) {
+    if (this->get_arch() == tt::ARCH::BLACKHOLE && mrisc_noc2axi_ports.has_value()) {
         tables.push_back({"relocated", "relocated_eth_endpoint", "relocated_worker_endpoint", tables.front().views});
         auto harvested_views =
-            harvested_dram_views_in_translated_order(*this, device_descriptor_yaml, this->device_descriptor_file_path);
+            harvested_dram_views_in_translated_order(*this, device_descriptor_yaml, this->dram_metadata_yaml_path_);
         if (!harvested_views.empty()) {
             tables.push_back({"harvested", "eth_endpoint", "worker_endpoint", std::move(harvested_views)});
         }
         selected_table = select_dram_endpoint_table(
-            tables, device_descriptor_yaml, mrisc_noc2axi_ports.value(), this->device_descriptor_file_path);
+            tables, device_descriptor_yaml, mrisc_noc2axi_ports.value(), this->dram_metadata_yaml_path_);
     }
 
     const DramEndpointTable& table = tables[selected_table];
@@ -593,7 +593,8 @@ void metal_SocDescriptor::load_dram_metadata_from_device_descriptor(
 
 void metal_SocDescriptor::add_dram_view(
     size_t channel, const YAML::Node& dram_view, const char* eth_endpoint_key, const char* worker_endpoint_key) {
-    const size_t logical_channel = channel - harvested_before(this->harvesting_masks.dram_harvesting_mask, channel);
+    const size_t logical_channel =
+        channel - harvested_before(this->get_harvesting_masks().dram_harvesting_mask, channel);
     size_t address_offset = dram_view["address_offset"].as<size_t>();
     this->dram_core_size = std::max(this->dram_core_size, address_offset + this->dram_view_size);
 
@@ -603,7 +604,7 @@ void metal_SocDescriptor::add_dram_view(
         channel,
         eth_endpoint_key,
         worker_endpoint_key,
-        this->device_descriptor_file_path);
+        this->dram_metadata_yaml_path_);
 
     const auto eth_endpoint_ids = dram_view[eth_endpoint_key].as<std::vector<int>>();
     std::vector<tt::tt_metal::CoreCoord> eth_dram_cores;
@@ -724,8 +725,10 @@ metal_SocDescriptor::metal_SocDescriptor(
     const SocDescriptor& other,
     const tt::BoardType& /*board_type*/,
     std::optional<uint32_t> mrisc_noc2axi_ports,
+    std::optional<std::string> dram_metadata_yaml_path,
     std::optional<uint64_t> dram_view_size_limit) :
-    SocDescriptor(other) {
+    SocDescriptor(other),
+    dram_metadata_yaml_path_(std::move(dram_metadata_yaml_path).value_or(other.get_device_descriptor_file_path())) {
     this->load_dram_metadata_from_device_descriptor(mrisc_noc2axi_ports, dram_view_size_limit);
     this->generate_logical_eth_coords_mapping();
     this->generate_physical_routing_to_profiler_flat_id();

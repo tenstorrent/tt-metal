@@ -13,6 +13,7 @@
 #include <utility>
 #include <variant>
 
+#include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -240,8 +241,14 @@ std::optional<TileChoice> live_tile_choice(
 // Inf and subnormals as zero. This list and that config change together.
 bool lcm_bit_exact(tt::tt_metal::DataType dtype);
 
-// The LCM program's unfitted geometry; nullopt for a dtype lcm_bit_exact refuses, a rank below 2, equal widths, or a
-// width or height that is not a multiple of 32.
+// The format of the LCM program's DFBs: UInt16 for 16-bit data, the dtype's own format for 32-bit data.
+tt::DataFormat lcm_dfb_format(tt::tt_metal::DataType dtype);
+
+// Whether the input's device takes lcm_dfb_format (Quasar has neither UInt16 nor UInt32).
+bool lcm_format_supported(const Tensor& input);
+
+// The LCM program's unfitted geometry; nullopt for a dtype lcm_bit_exact refuses or whose lcm_dfb_format the device
+// lacks, a rank below 2, equal widths, or a width or height that is not a multiple of 32.
 std::optional<LcmPlan> lcm_tile_geometry(
     const Tensor& input, const ttnn::Shape& logical_output_shape, uint32_t grid_cores);
 

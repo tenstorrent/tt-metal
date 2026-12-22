@@ -63,9 +63,10 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(2);               // sequence length in tiles
     constexpr uint32_t q_heads = get_compile_time_arg_val(3);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // heads per group
+    constexpr uint32_t Kt = get_compile_time_arg_val(5);  // key/value sequence length in tiles; equals Ht for causal
 
     // TensorAccessor definitions with chained offsets
-    constexpr auto grad_output_args = TensorAccessorArgs<5>();
+    constexpr auto grad_output_args = TensorAccessorArgs<6>();
     constexpr auto attn_output_args = TensorAccessorArgs<grad_output_args.next_compile_time_args_offset()>();
     constexpr auto query_args = TensorAccessorArgs<attn_output_args.next_compile_time_args_offset()>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
@@ -191,8 +192,8 @@ void kernel_main() {
         const uint32_t kv_group_idx = q_head_idx / heads_per_group;
 
         // calculate the starting index of K and V to read (separate offsets due to different inner dims)
-        const uint32_t key_offset = (batch_idx * num_of_groups + kv_group_idx) * Ht * qWt;
-        const uint32_t value_offset = (batch_idx * num_of_groups + kv_group_idx) * Ht * vWt;
+        const uint32_t key_offset = (batch_idx * num_of_groups + kv_group_idx) * Kt * qWt;
+        const uint32_t value_offset = (batch_idx * num_of_groups + kv_group_idx) * Kt * vWt;
 
         // q_row_tile = position within sequence (0 to Ht-1)
         const uint32_t q_row_tile = global_row_idx % Ht;
@@ -201,12 +202,12 @@ void kernel_main() {
         // For causal mask: only read K/V tiles up to and including the diagonal
         const uint32_t num_kv_tiles_to_read = q_row_tile + 1;
 #else
-        const uint32_t num_kv_tiles_to_read = Ht;
+        const uint32_t num_kv_tiles_to_read = Kt;
 #endif
 
 #ifdef USE_ATTN_MASK
-        // Mask is (1, 1, S, S) - same mask for all batches/heads, indexed by sequence position only
-        const uint32_t mask_offset = q_row_tile * Ht;
+        // Mask is (1, 1, Sq, Sk) - same mask for all batches/heads, indexed by sequence position only
+        const uint32_t mask_offset = q_row_tile * Kt;
 #endif
 
 #ifdef COMPUTE_GRAD_QUERY
