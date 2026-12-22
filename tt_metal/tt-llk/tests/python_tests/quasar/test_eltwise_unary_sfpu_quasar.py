@@ -15,6 +15,10 @@ from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     Abs,
     Clamp,
+    Cumsum,
+    Dropout,
+    Ema,
+    EmaChain,
     Exp,
     Extremum,
     Lrelu,
@@ -24,6 +28,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ReluMin,
     Rounding,
     RoundingOp,
+    SfpuModel,
     SfpuSpec,
     Signbit,
     Square,
@@ -70,6 +75,8 @@ from helpers.sfpu_dispatch_constants import (
     DROPOUT_PROBABILITY_MAX,
     DROPOUT_SCALE,
     DROPOUT_SEED,
+    EMA_ALPHA_BITS,
+    EMA_BETA_BITS,
     HARDSHRINK_LAMBDA,
     INT_MAXMIN_SCALAR,
     RELU_MAX_THRESHOLD,
@@ -128,6 +135,7 @@ from helpers.tile_constants import (
     MAX_FACE_R_DIM,
     MAX_NUM_FACES,
 )
+from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.ulp import ulp_distance, ulp_dtype
 from helpers.utils import passed_test, result_tensor
 
@@ -1861,6 +1869,11 @@ HEAVYWEIGHT_UNARY_OPS = {
     MathOperation.ReluMax: ReluMax(RELU_MAX_THRESHOLD),
     MathOperation.Lrelu: Lrelu(),
     MathOperation.Clamp: Clamp(),
+    # p = 0, where the kernel keeps every datum and scales it.
+    MathOperation.Dropout: Dropout(DROPOUT_SCALE),
+    # Whole-tile ops, each tile with its own chain (first = true).
+    MathOperation.Cumsum: Cumsum(),
+    MathOperation.Ema: Ema(EMA_ALPHA_BITS, EMA_BETA_BITS, chain=EmaChain.TILE),
     # relu_tile runs relu_min with a zero threshold.
     MathOperation.Relu: ReluMin(0.0),
     # The rest as the function each kernel approximates, rounded once to fp32.
@@ -1944,9 +1957,15 @@ def unary_golden(
     mathop: MathOperation,
     approx_mode: ApproximationMode,
     src_A: torch.Tensor,
+    input_dimensions: List[int],
 ) -> torch.Tensor:
     """The heavyweight golden for one main-family float variant: the copy into
-    Dest, the SFPU op, and the pack."""
+    Dest, the SFPU op, and the pack.
+
+    A layout-sensitive op runs on the tiles the device gets, and its result is
+    untilized as the device's is. Those are the chains down a tile's columns,
+    whose Simplified model is bit for bit the Granular one and much faster.
+    """
     dest_format = _variant_dest_format(variant)
     golden = get_golden(
         SfpuSpec(
@@ -1956,13 +1975,25 @@ def unary_golden(
         QUASAR,
     )
     formats = variant.formats
-    return golden.run(
-        src_A,
+    tiled = mathop in LAYOUT_SENSITIVE_OPS
+    result = golden.run(
+        _tilized(src_A, input_dimensions, formats.input_format) if tiled else src_A,
         formats.input_format,
         formats.output_format,
         dest_acc=dest_format.is_32_bit(),
         dest_format=dest_format,
+        sfpu_model=SfpuModel.Simplified if tiled else SfpuModel.Granular,
     )
+    if tiled:
+        return untilize_block(result, formats.output_format, input_dimensions).flatten()
+    return result
+
+
+def _tilized(
+    values: torch.Tensor, input_dimensions: List[int], fmt: DataFormat
+) -> torch.Tensor:
+    """`values`, row major, in the tile order the device reads from L1."""
+    return tilize_block(values, input_dimensions, fmt).flatten().to(format_dict[fmt])
 
 
 def unary_max_min_golden(
@@ -2592,6 +2623,7 @@ def run_eltwise_unary_sfpu_quasar(
                         if _drops_zero_and_nan_sign(mathop, format_variant)
                         else src_A
                     ),
+                    input_dimensions,
                 )
                 if should_compute_direct_golden()
                 else None
@@ -2643,9 +2675,7 @@ def run_eltwise_unary_sfpu_quasar(
 
     is_layout_sensitive = mathop in LAYOUT_SENSITIVE_OPS
     device_src_A = (
-        get_golden_generator(TilizeGolden)(
-            src_A, input_dimensions, formats.input_format
-        )
+        _tilized(src_A, input_dimensions, formats.input_format)
         if is_layout_sensitive
         else src_A
     )
@@ -2760,9 +2790,9 @@ def run_eltwise_unary_sfpu_quasar(
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     if is_layout_sensitive:
-        res_tensor = get_golden_generator(UntilizeGolden)(
+        res_tensor = untilize_block(
             res_tensor, formats.output_format, input_dimensions
-        )
+        ).flatten()
 
     if sigmoid_edges:
         assert_sigmoid_edge_result(

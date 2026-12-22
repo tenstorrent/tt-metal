@@ -35,12 +35,15 @@ from helpers.golden_generator.heavyweight.operations import (
     BinopWithScalar,
     Chain,
     Clamp,
+    Cumsum,
     DataCopyGolden,
     DataCopySpec,
+    Dropout,
     EltwiseBinaryGolden,
     EltwiseBinaryReuseDestGolden,
     EltwiseBinarySpec,
     Ema,
+    EmaChain,
     Exp,
     Extremum,
     Fill,
@@ -3160,6 +3163,49 @@ def test_ema_transpose_dest_runs_down_the_input_rows(model):
     assert torch.equal(out, expected)
 
 
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_ema_chain_per_tile_restarts_the_carry(model):
+    """With the carry cleared at every tile, the halving from row 0 of the
+    first tile stops at its last row and the second tile is all zeros."""
+    rows = torch.zeros(64, 32, dtype=torch.float64)
+    rows[0] = 2.0
+    out = _ema(Ema(_HALF_BITS, _ONE_BITS, chain=EmaChain.TILE), rows, True, model)
+    expected = (2.0 * 0.5 ** torch.arange(32, dtype=torch.float64)).reshape(32, 1)
+    assert torch.equal(out[0], expected.expand(32, 32))
+    assert torch.equal(out[1], torch.zeros(32, 32, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_cumsum_sums_down_each_column_of_each_tile(model):
+    """Ones in every row give 1 to 32 down each column, again from 1 in the
+    second tile."""
+    out = _ema(Cumsum(), torch.ones(64, 32, dtype=torch.float64), True, model)
+    expected = torch.arange(1, 33, dtype=torch.float64).reshape(32, 1)
+    assert torch.equal(out, expected.expand(2, 32, 32))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_cumsum_carry_keeps_its_width_past_the_float16_b_store(model):
+    """1 + 2**-8 is stored as 1 in a Float16_b Dest, but the carry keeps it,
+    so another 2**-8 reaches 1 + 2**-7."""
+    rows = torch.zeros(32, 32, dtype=torch.float64)
+    rows[0] = 1.0
+    rows[1:3] = 2.0**-8
+    out = _ema(Cumsum(), rows, False, model)
+    assert torch.equal(out[0, 1], torch.ones(32, dtype=torch.float64))
+    assert torch.equal(out[0, 2], torch.full((32,), 1 + 2.0**-7, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("dest_acc", [False, True])
+def test_cumsum_models_agree(dest_acc):
+    generator = torch.Generator().manual_seed(17)
+    rows = torch.rand(64, 32, generator=generator, dtype=torch.float64) * 8 - 4
+    rows = rows.to(torch.bfloat16).double()
+    granular = _ema(Cumsum(), rows, dest_acc, SfpuModel.Granular)
+    simplified = _ema(Cumsum(), rows, dest_acc, SfpuModel.Simplified)
+    assert torch.equal(granular, simplified)
+
+
 @pytest.mark.parametrize("dest_acc", [False, True])
 @pytest.mark.parametrize("transpose", [Transpose.No, Transpose.Yes])
 def test_ema_models_agree(dest_acc, transpose):
@@ -3535,6 +3581,13 @@ def test_clamp_holds_the_high_bound_inclusive(model):
     """x below -1 is -1, x at or above 1 is 1, and a NaN passes."""
     out = _float_unary(Clamp(), [-3.0, -1.0, 0.25, 1.0, 4.0, math.nan], model=model)
     assert _bits_equal(out, [-1.0, -1.0, 0.25, 1.0, 1.0, math.nan])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_dropout_at_probability_zero_scales_every_datum(model):
+    """x * 2.0 + 0.0, so -0.0 comes out +0.0."""
+    out = _float_unary(Dropout(), [-1.5, -0.0, 3.0], model=model)
+    assert _bits_equal(out, [-3.0, 0.0, 6.0])
 
 
 def test_lrelu_on_a_float16_b_dest_truncates():
