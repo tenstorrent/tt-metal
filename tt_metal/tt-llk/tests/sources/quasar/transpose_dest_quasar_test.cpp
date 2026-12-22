@@ -290,7 +290,7 @@ inline void run_datacopy_transpose_loop(
                 {
                     _llk_math_transpose_dest_load_mop_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
                 }
-                _llk_math_transpose_dest_(dst_index + i);
+                _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
             }
             _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             if constexpr (!sync_dest)

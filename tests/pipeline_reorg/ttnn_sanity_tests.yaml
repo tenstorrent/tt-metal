@@ -150,7 +150,7 @@
       timeout: 60
   team: ttnn
   budget_type: sanity
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn pool group"
   cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/pool -xv -m "not disable_fast_runtime_mode"'
@@ -165,7 +165,7 @@
       timeout: 40
   team: ttnn
   budget_type: sanity
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn matmul group"
   cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/matmul -xv -m "not disable_fast_runtime_mode"'
