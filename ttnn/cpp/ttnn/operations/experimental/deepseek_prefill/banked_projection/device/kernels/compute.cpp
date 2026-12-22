@@ -14,13 +14,13 @@
 
 void kernel_main() {
     using namespace banked_projection;
-    constexpr Plan plan{get_compile_time_arg_val(0) != 0};
+    constexpr Plan plan{get_compile_time_arg_val(0)};
     const uint32_t width = get_arg_val<uint32_t>(0);
     const uint32_t tiles = mt * width;
 
-    // FP32 DEST holds eight tiles in full-sync mode (WQ-B: 6 + 5 or 6 + 6)
+    // FP32 DEST holds eight tiles in full-sync mode (WQ-B and Engram: 5 or 6 per part)
     // or four in half-sync mode (WO-A: 3 or 4).
-    constexpr uint32_t parts = plan.query ? 2 : 1;
+    constexpr uint32_t parts = plan.dense ? 2 : 1;
     const uint32_t first = (width + parts - 1) / parts;
     uint32_t active = first;
     compute_kernel_hw_startup<SrcOrder::Reverse>(input, weight, partial);

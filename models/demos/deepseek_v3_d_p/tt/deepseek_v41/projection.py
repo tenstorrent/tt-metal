@@ -39,9 +39,9 @@ def input_projection_160(columns: int):
 
 
 def upload_banked_projection(device, weight: torch.Tensor) -> ttnn.Tensor:
-    """Pack decoded WQ-B or grouped WO-A in the native banked_projection tile order."""
-    if weight.shape not in ((32768, 1280), (1, 8, 1024, 4096)):
-        raise ValueError("Expected WQ-B or grouped WO-A")
+    """Pack decoded WQ-B, Engram or grouped WO-A in the native banked_projection tile order."""
+    if weight.shape not in ((32768, 1280), (25600, 6144), (1, 8, 1024, 4096)):
+        raise ValueError("Expected WQ-B, Engram or grouped WO-A")
     groups = 1 if weight.ndim == 2 else 8
     lanes = 11 if groups == 1 else 10
     n, k = weight.shape[-2:]

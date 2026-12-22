@@ -79,7 +79,7 @@ def test_query_head_order_and_rotation(device):
     assert torch.equal(ttnn.to_torch(weights), -scores.T.reshape(1, 1, 64, 32) / 64)
 
 
-@pytest.mark.parametrize("groups, k, n", [(1, 1280, 32768), (8, 4096, 1024)])
+@pytest.mark.parametrize("groups, k, n", [(1, 1280, 32768), (8, 4096, 1024), (1, 6144, 25600)])
 def test_banked_projection(device, groups, k, n, expect_error):
     """Read every output column and every K tile through the actual bank and group layout."""
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import upload_banked_projection
@@ -91,7 +91,13 @@ def test_banked_projection(device, groups, k, n, expect_error):
     # Integers of this size are exact even when a face row shares one exponent.
     rng = torch.Generator().manual_seed(17)
     w = torch.randint(-16, 16, (groups, n, k), dtype=torch.int8, generator=rng)
-    expected = w[:, :, pick].permute(2, 0, 1).reshape(1, 1, 160, groups * n).float()
+    selected = w[:, :, pick]
+    if k // 32 > 160:
+        # Engram has 192 K tiles. Select one extra tile in each of the first 32 rows.
+        tail = torch.arange(160, k // 32) * 32
+        x[:, :, rows[: len(tail)], tail] = 1
+        selected[:, :, : len(tail)] += w[:, :, tail]
+    expected = selected.permute(2, 0, 1).reshape(1, 1, 160, groups * n).float()
     weight = upload_banked_projection(device, w[0] if groups == 1 else w[None])
     memory = ttnn.DRAM_MEMORY_CONFIG if groups == 1 else ttnn.L1_MEMORY_CONFIG
     for dtype in (ttnn.bfloat16, ttnn.bfloat8_b):

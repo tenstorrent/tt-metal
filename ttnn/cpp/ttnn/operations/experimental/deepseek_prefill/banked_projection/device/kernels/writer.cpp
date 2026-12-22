@@ -7,7 +7,7 @@
 
 void kernel_main() {
     using namespace banked_projection;
-    constexpr Plan plan{get_compile_time_arg_val(0) != 0};
+    constexpr Plan plan{get_compile_time_arg_val(0)};
     constexpr auto args = TensorAccessorArgs<1>();
     constexpr uint32_t bytes = get_tile_size(output);
     const auto dest = TensorAccessor(args, get_common_arg_val<uint32_t>(0), bytes);
