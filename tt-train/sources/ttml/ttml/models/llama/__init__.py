@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 import numpy as np
 import ttnn
 import ttml
-from ttml.common.utils import build_rope_params_from_config
+from ttml.common.utils import build_rope_params_from_config, round_up_to_tile, validate_positive_int
 from ttml.modules import (
     AbstractModuleBase,
     ColumnParallelLinear,
@@ -26,8 +26,6 @@ from ttml.modules import (
     ModuleList,
     VocabParallelEmbedding,
 )
-
-from ttml.common.utils import round_up_to_tile
 
 from .. import EmbeddingPlacement, RunnerType, WeightTyingType, memory_efficient_runner
 from ttml.parallel import SEQUENCE_DIM, TPStrategy, mark_partial
@@ -120,11 +118,7 @@ class LlamaConfig:
                 f"Provided num_attention_heads={self.num_attention_heads}, num_key_value_heads={self.num_key_value_heads}"
             )
         if self.intermediate_size is not None:
-            if self.intermediate_size <= 0:
-                raise ValueError(
-                    "Intermediate size must be a positive integer. "
-                    f"Provided intermediate_size={self.intermediate_size}"
-                )
+            validate_positive_int(self.intermediate_size, what="intermediate_size")
             if self.intermediate_size % ttnn.TILE_SIZE != 0:
                 raise ValueError(
                     f"Intermediate size ({self.intermediate_size}) must be a multiple of {ttnn.TILE_SIZE} "
@@ -136,10 +130,11 @@ class LlamaConfig:
     def check_tensor_parallel(self, tp_size: int) -> None:
         """Raise ``ValueError`` unless *tp_size* devices on the ``"tp"`` axis can split this model: weight tying
         needs the vocab-parallel embedding, *tp_size* must divide ``num_attention_heads``, ``num_key_value_heads``,
-        and ``intermediate_size`` with tile-aligned per-device MLP width, and ``FeatureParallel`` embeddings must
-        keep ``hidden_size // tp_size`` tile-aligned. Needs no device: ``__post_init__`` runs it at ``tp_size=1``
-        when tensor parallel is on, ``Llama.__init__`` checks the open mesh's ``"tp"`` size, and
-        ``ttml.models.check_hf`` checks before a device opens."""
+        and ``intermediate_size`` with tile-aligned per-device MLP width, ``FeatureParallel`` embeddings must keep
+        ``hidden_size // tp_size`` tile-aligned, and sequence parallelism requires ``max_position_embeddings``
+        divisible by ``32 * tp_size``. Needs no device: ``__post_init__`` runs it at ``tp_size=1`` when tensor
+        parallel is on, ``Llama.__init__`` checks the open mesh's ``"tp"`` size, and ``ttml.models.check_hf`` checks
+        before a device opens."""
         if isinstance(tp_size, bool) or not isinstance(tp_size, int) or tp_size < 1:
             raise ValueError(f"tp_size must be a positive int, got {tp_size!r}")
         if (
@@ -175,17 +170,19 @@ class LlamaConfig:
                 f"intermediate_size per device ({intermediate_size // tp_size}) must be a "
                 f"multiple of {ttnn.TILE_SIZE} so the packed gate|up halves stay tile-aligned"
             )
-        if self.embedding_placement == EmbeddingPlacement.FeatureParallel:
-            if self.hidden_size % tp_size != 0:
-                raise ValueError(
-                    f"hidden_size ({self.hidden_size}) must be divisible by TP size ({tp_size}) "
-                    "for FeatureParallel embedding."
-                )
-            if (self.hidden_size // tp_size) % ttnn.TILE_SIZE != 0:
-                raise ValueError(
-                    f"hidden_size per device ({self.hidden_size // tp_size}) must be a multiple of "
-                    f"{ttnn.TILE_SIZE} for FeatureParallel embedding."
-                )
+        if (
+            self.embedding_placement == EmbeddingPlacement.FeatureParallel
+            and (self.hidden_size // tp_size) % ttnn.TILE_SIZE != 0
+        ):
+            raise ValueError(
+                f"hidden_size per device ({self.hidden_size // tp_size}) must be a multiple of "
+                f"{ttnn.TILE_SIZE} for FeatureParallel embedding."
+            )
+        if self.tp_strategy.sequence_parallel and self.max_position_embeddings % (ttnn.TILE_SIZE * tp_size) != 0:
+            raise ValueError(
+                f"sequence_parallel requires max_position_embeddings divisible by {ttnn.TILE_SIZE}*tp_size "
+                f"(got max_position_embeddings={self.max_position_embeddings}, tp_size={tp_size})"
+            )
 
     @classmethod
     def from_hf(cls, hf_config: str | os.PathLike | Mapping, max_position_embeddings: int, **overrides) -> LlamaConfig:
