@@ -13,13 +13,14 @@
 //
 // The main loop runs in passes, so one core keeps several ports at 1 ms rounds: a pass issues every due port's reads at
 // once and waits on one barrier (phase A), pops the RX timestamp FIFOs of the ports taking a burst, one entry at a time
-// across those ports (B0), acts and writes L1 with one write barrier (B1), then sends (B2). Every port is due again at
-// the next pass, except a transmitter waiting for its next burst's time and an idle receiver, which sleeps until
-// shortly before the next burst is due. A port sends all its ready frames in one pass, in sub-rounds across the ports
-// (one frame each, then one write barrier and every port's next TX-busy read behind one read barrier), and a receiver
-// takes every frame that has landed, so a burst needs about six passes. A value that a flag guards (a frame's egress
-// stamps, the round word) is read in a later pass than the flag, never from the same read: a frame landing during a
-// read could otherwise pair a new flag with old words.
+// across those ports (B0), acts and writes L1 with one write barrier (B1), then sends (B2). Register reads that follow
+// register writes to the same tile are ordered after them on the NoC (ordered_read), so B0 and B2 wait only on reads.
+// Every port is due again at the next pass, except a transmitter waiting for its next burst's time and an idle
+// receiver, which sleeps until shortly before the next burst is due. A port sends all its ready frames in one pass, in
+// sub-rounds across the ports (one frame each, then every port's next TX-busy read behind one read barrier), and a
+// receiver takes every frame that has landed, so a burst needs about six passes. A value that a flag guards (a frame's
+// egress stamps, the round word) is read in a later pass than the flag, never from the same read: a frame landing
+// during a read could otherwise pair a new flag with old words.
 //
 // Runtime args: the port count, then per port its tile (NocXy word), its profiler control vector's L1 address, and 1 if
 // it is the link's transmitter. The kernel ends once the host has stopped every port.
@@ -103,9 +104,46 @@ struct NocTile {
         return dst;
     }
     uint32_t read(uint32_t addr) { return l1_words(read_block(addr, sizeof(uint32_t)))[0]; }
-    void write(uint32_t addr, uint32_t value) { noc_inline_dw_write<InlineWriteDst::REG>(at(addr), value); }
+    // A register write: an inline write on write_at_cmd_buf, static VC NOC_UNICAST_WRITE_VC (ordered_read's pair).
+    void write(uint32_t addr, uint32_t value) {
+        noc_inline_dw_write<InlineWriteDst::REG>(at(addr), value, 0xF, noc_index, NOC_UNICAST_WRITE_VC);
+    }
     void write_l1(uint32_t addr, uint32_t value) { noc_inline_dw_write<InlineWriteDst::L1>(at(addr), value); }
 };
+
+// Register reads that must follow this kernel's register writes to the same tile go out of the command buffer and on
+// the static VC that those writes use (noc_inline_dw_write<REG>: write_at_cmd_buf, NOC_UNICAST_WRITE_VC). Requests
+// from one initiator to one tile on one NoC and one static VC stay in order in transit and at the target NIU, where a
+// write is committed before a later read starts and register writes and reads each stay in order (tt-isa-documentation
+// NoC/Ordering.md). So a FIFO pop and the next entry's reads, or a send and the TX-busy reads after it, need no write
+// barrier between them. Using one command buffer keeps the order even with Blackhole's NIU request FIFOs enabled, which
+// order requests only within one initiator.
+// noc_inline_dw_write_impl issues on write_at_cmd_buf; a change there would silently split the initiators.
+constexpr uint32_t kOrderedBuf = write_at_cmd_buf;
+static_assert(noc_mode == DM_DEDICATED_NOC, "ordered_read counts its reads as a dedicated-NoC kernel does");
+uint32_t g_self_coordinate = 0;  // this tile's NoC coordinate field, where an ordered read's data returns
+FORCE_INLINE void ordered_read(uint64_t src, uint32_t dst, uint32_t bytes) {
+    while (!noc_cmd_buf_ready(noc_index, kOrderedBuf)) {
+    }
+    NOC_CMD_BUF_WRITE_REG(
+        noc_index,
+        kOrderedBuf,
+        NOC_CTRL,
+        NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(NOC_UNICAST_WRITE_VC));
+    NOC_CMD_BUF_WRITE_REG(noc_index, kOrderedBuf, NOC_RET_ADDR_LO, dst);
+    NOC_CMD_BUF_WRITE_REG(noc_index, kOrderedBuf, NOC_RET_ADDR_MID, 0);
+    NOC_CMD_BUF_WRITE_REG(noc_index, kOrderedBuf, NOC_RET_ADDR_COORDINATE, g_self_coordinate);
+    NOC_CMD_BUF_WRITE_REG(noc_index, kOrderedBuf, NOC_TARG_ADDR_LO, static_cast<uint32_t>(src));
+    NOC_CMD_BUF_WRITE_REG(noc_index, kOrderedBuf, NOC_TARG_ADDR_MID, 0);
+    NOC_CMD_BUF_WRITE_REG(
+        noc_index,
+        kOrderedBuf,
+        NOC_TARG_ADDR_COORDINATE,
+        static_cast<uint32_t>(src >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
+    NOC_CMD_BUF_WRITE_REG(noc_index, kOrderedBuf, NOC_AT_LEN_BE, bytes);
+    NOC_CMD_BUF_WRITE_REG(noc_index, kOrderedBuf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+    noc_reads_num_issued[noc_index] += 1;
+}
 
 // link_sync.hpp's StampSum.
 struct StampSum {
@@ -206,6 +244,8 @@ struct Port {
         return kPortBufs + index * kPortBufBytes + slot * kSlotBytes + addr % kNocAlign;
     }
     void issue(Slot slot, uint32_t addr, uint32_t bytes) { noc_async_read(tile.at(addr), land(slot, addr), bytes); }
+    // A register read ordered after this kernel's earlier register writes to the tile (ordered_read).
+    void issue_reg(Slot slot, uint32_t addr) { ordered_read(tile.at(addr), land(slot, addr), sizeof(uint32_t)); }
     uint32_t got(Slot slot, uint32_t addr) const { return l1_words(land(slot, addr))[0]; }
     uint32_t txq(uint32_t offset) const { return remote_ptp::impl::txq_addr(offset); }
 
@@ -299,7 +339,7 @@ struct Port {
             return;
         }
         const auto issue_take = [&] {
-            issue(kSFifo, eth_ptp::kRxStampStatus.addr, sizeof(uint32_t));
+            issue_reg(kSFifo, eth_ptp::kRxStampStatus.addr);
             issue(kSFrames, frame_addr(0), kBurstFrames * kFrameBytes);
         };
         if (transmitter) {
@@ -332,11 +372,14 @@ struct Port {
     // eth_txq_is_busy on Blackhole reads the command register before the status (BH-55); the two reads go out in that
     // order to the same tile. Issued in phase A, and again by B2 between its sub-rounds.
     void issue_txq() {
-        issue(kSTxqCmd, txq(ETH_TXQ_CMD), sizeof(uint32_t));
-        issue(kSTxqStatus, txq(ETH_TXQ_STATUS), sizeof(uint32_t));
+        issue_reg(kSTxqCmd, txq(ETH_TXQ_CMD));
+        issue_reg(kSTxqStatus, txq(ETH_TXQ_STATUS));
     }
+    // Busy if the command register still holds a command, as BH firmware also requires before a send, or the status
+    // bit is set.
     bool txq_busy_seen() const {
-        return ((got(kSTxqStatus, txq(ETH_TXQ_STATUS)) >> ETH_TXQ_STATUS_CMD_ONGOING_BIT) & 1u) != 0;
+        return got(kSTxqCmd, txq(ETH_TXQ_CMD)) != 0 ||
+               ((got(kSTxqStatus, txq(ETH_TXQ_STATUS)) >> ETH_TXQ_STATUS_CMD_ONGOING_BIT) & 1u) != 0;
     }
 
     // Before B0: whether this port's pending take can pop its FIFO (PortBase::take_burst's check), and the burst's
@@ -365,8 +408,8 @@ struct Port {
     }
     // B0, one FIFO entry: issue its time words' reads, then (after the barrier) add it and pop it (rx_stamp_fifo::pop).
     void issue_pop() {
-        issue(kSPopLo, eth_ptp::kRxStampTimeLo.addr, sizeof(uint32_t));
-        issue(kSPopHi, eth_ptp::kRxStampTimeHi.addr, sizeof(uint32_t));
+        issue_reg(kSPopLo, eth_ptp::kRxStampTimeLo.addr);
+        issue_reg(kSPopHi, eth_ptp::kRxStampTimeHi.addr);
     }
     void finish_pop(uint32_t entry) {
         egress.add(egress_ns[entry]);
@@ -525,6 +568,7 @@ Port g_ports[kMaxPorts];
 void kernel_main() {
     const uint32_t count = get_arg_val<uint32_t>(0);
     ASSERT(count <= kMaxPorts);
+    g_self_coordinate = static_cast<uint32_t>(NOC_XY_ADDR(my_x[noc_index], my_y[noc_index], 0) >> NOC_ADDR_COORD_SHIFT);
     for (uint32_t w = 0; w < (kDiagPorts + kMaxPorts * 32 - kDiagGlobal) / 4; w++) {
         l1_words(kDiagGlobal)[w] = 0;
     }
@@ -577,11 +621,8 @@ void kernel_main() {
         }
         if (taking != 0) {
             for (uint32_t entry = 0; entry < kBurstFrames; entry++) {
-                // The previous entry's pop writes land before this entry's reads: a read must not overtake the pop and
-                // read the same entry again.
-                if (entry != 0) {
-                    noc_async_write_barrier();
-                }
+                // The previous entry's pop writes and this entry's reads go out in that order on one command buffer
+                // and VC (ordered_read), so the pop takes effect before these reads start.
                 for (uint32_t k = 0; k < n; k++) {
                     if (g_ports[due[k]].taking) {
                         g_ports[due[k]].issue_pop();
@@ -601,9 +642,9 @@ void kernel_main() {
             g_ports[due[k]].act();
         }
         noc_async_write_barrier();
-        // B2: sends, in up to four sub-rounds across the ports, one frame per ready port each. Between sub-rounds one
-        // write barrier lands every send's command before the TX-busy reads that follow it, and those reads for every
-        // port still sending go out together behind one read barrier.
+        // B2: sends, in up to four sub-rounds across the ports, one frame per ready port each. Between sub-rounds the
+        // TX-busy reads of every port still sending go out together behind one read barrier; each port's reads follow
+        // its send's register writes in order (ordered_read), so no write barrier sits between them.
         for (uint32_t k = 0; k < n; k++) {
             if (g_ports[due[k]].stopped) {
                 running--;
@@ -622,7 +663,7 @@ void kernel_main() {
             if (more == 0) {
                 break;
             }
-            noc_async_write_barrier();
+            // Each send's register writes are ordered before the TX-busy reads that follow (ordered_read).
             for (uint32_t k = 0; k < n; k++) {
                 if (g_ports[due[k]].send_frame) {
                     g_ports[due[k]].issue_txq();
@@ -638,5 +679,14 @@ void kernel_main() {
             global[kGPassMax] = ticks;
         }
     }
+    // The atomic command buffer's return address, as noc_init left it: idle ERISC firmware sets it only at boot, and
+    // ordered_read pointed it at a landing slot. Atomics on this buffer rely on it.
+    while (!noc_cmd_buf_ready(noc_index, kOrderedBuf)) {
+    }
+    NOC_CMD_BUF_WRITE_REG(
+        noc_index,
+        kOrderedBuf,
+        NOC_RET_ADDR_LO,
+        static_cast<uint32_t>(NOC_XY_ADDR(my_x[noc_index], my_y[noc_index], MEM_NOC_ATOMIC_RET_VAL_ADDR)));
     global[kGPhase] = 4;  // done
 }
