@@ -61,9 +61,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         !tile_bank || REDUCE_DIM != ReduceDim::REDUCE_COL ||
         ckernel::math::math_fidelity_schedule<MATH_FIDELITY>(static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst))
                 .phase_count > 1;
-    // Row Max full tiles take one SrcA bank whatever tile_bank is, as the LLK inits do
+    // Row Max full tiles take one SrcA bank whatever tile_bank is, as the LLK inits do; a partial-tile build keeps the per-face stand-in
     [[maybe_unused]] const bool one_bank_row_max =
-        POOL_TYPE == PoolType::MAX && REDUCE_DIM == ReduceDim::REDUCE_ROW && ckernel::trisc::reduce_row_max_tile_bank(tensor_shape_A);
+        REDUCE_TILE_BANK && POOL_TYPE == PoolType::MAX && REDUCE_DIM == ReduceDim::REDUCE_ROW && ckernel::trisc::reduce_row_max_tile_bank(tensor_shape_A);
     // Keep the line numbers of the base file below: the profiler zone ids hash file and line
 #line 38
 
@@ -179,9 +179,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         !tile_bank || REDUCE_DIM != ReduceDim::REDUCE_COL ||
         ckernel::math::math_fidelity_schedule<MATH_FIDELITY>(static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst))
                 .phase_count > 1;
-    // Row Max full tiles take one SrcA bank whatever tile_bank is, as the LLK inits do
+    // Row Max full tiles take one SrcA bank whatever tile_bank is, as the LLK inits do; a partial-tile build keeps the per-face stand-in
     [[maybe_unused]] const bool one_bank_row_max =
-        POOL_TYPE == PoolType::MAX && REDUCE_DIM == ReduceDim::REDUCE_ROW && ckernel::trisc::reduce_row_max_tile_bank(tensor_shape_A);
+        REDUCE_TILE_BANK && POOL_TYPE == PoolType::MAX && REDUCE_DIM == ReduceDim::REDUCE_ROW && ckernel::trisc::reduce_row_max_tile_bank(tensor_shape_A);
     // Keep the line numbers of the base file below: the profiler zone ids hash file and line
 #line 108
 
