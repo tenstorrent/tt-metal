@@ -112,6 +112,41 @@ def check_source_layout(
         )
 
 
+def _as_slots(slots: Union[Slot, Sequence[Slot]]) -> Tuple[Slot, ...]:
+    """One slot or several, as a tuple."""
+    return tuple(slots) if isinstance(slots, (list, tuple)) else (slots,)
+
+
+def _joined(regs: Registers, sources: Tuple[Slot, ...]) -> bytes:
+    """The L1 buffers in `sources`, end to end."""
+    if len(sources) == 1:
+        return regs[sources[0]]
+    return b"".join(bytes(regs[slot]) for slot in sources)
+
+
+def _gathered(regs: Registers, slots: Tuple[Slot, ...]) -> torch.Tensor:
+    """The tensors in `slots`, end to end, one tile after another."""
+    if len(slots) == 1:
+        return regs[slots[0]]
+    return torch.cat([regs[slot].reshape(-1) for slot in slots])
+
+
+def _scatter(regs: Registers, slots: Tuple[Slot, ...], values: torch.Tensor) -> None:
+    """`values` back into `slots`, an equal share each."""
+    if len(slots) == 1:
+        regs[slots[0]] = values
+        return
+    for slot, tile in zip(slots, values.reshape(len(slots), -1)):
+        regs[slot] = tile
+
+
+def _slot_names(slots: Tuple[Slot, ...]) -> str:
+    """A step label: the slot, or the first and last of several."""
+    if len(slots) == 1:
+        return str(slots[0])
+    return f"{slots[0]}..{slots[-1]}"
+
+
 def is_l1_image(operand) -> bool:
     """Whether `operand` is already an L1 image, as opposed to a tensor to pack."""
     return isinstance(operand, (bytes, bytearray, memoryview))
@@ -209,6 +244,34 @@ class Golden:
         return geometry
 
     @staticmethod
+    def packs_tiles_together(cfg: OpConfig) -> bool:
+        """Whether one pack can write several output tiles. Not when an edge
+        mask is built from a bare list of row selectors, which the packer
+        reads from the first tile's row on."""
+        mask = cfg.pack.edge_mask
+        return (
+            mask is None
+            or isinstance(mask.select, int)
+            or mask.select_period is not None
+        )
+
+    @classmethod
+    def tile_groups(
+        cls, cfg: OpConfig, independent: bool = True
+    ) -> List[Tuple[int, ...]]:
+        """The output tiles a chain runs a step on at once.
+
+        Every tile together when `independent` says each tile runs the same
+        steps on its own data, as one step on all of them costs about what one
+        tile does, and the pack can write them together. A tile at a time
+        otherwise.
+        """
+        tiles = tuple(range(cfg.output_tiles))
+        if independent and cls.packs_tiles_together(cfg):
+            return [tiles]
+        return [(tile,) for tile in tiles]
+
+    @staticmethod
     def source(operand: int, tile: int = 0) -> In:
         """Register holding one tile of one operand's L1 buffer."""
         return In(operand, tile)
@@ -235,13 +298,15 @@ class Golden:
         self,
         cfg: OpConfig,
         register: Reg,
-        source: Slot,
+        source: Union[Slot, Sequence[Slot]],
         into: Slot,
         index: int,
         src_format: Optional[DataFormat],
         transpose: Transpose,
     ) -> Step:
-        """One unpack step, L1 -> `register`."""
+        """One unpack step, L1 -> `register`. Several `source` slots are read
+        as one buffer, in order."""
+        sources = _as_slots(source)
         l1_format = cfg.in_formats[index]
         fmt = src_format or self._default_src_format(cfg, index)
         geometry = self.operand_geometry(cfg.layout, cfg.geometry, index)
@@ -253,13 +318,17 @@ class Golden:
 
         def run(regs: Registers) -> None:
             regs[into] = unpack(
-                regs[source], l1_format, fmt, transpose=transpose, geometry=geometry
+                _joined(regs, sources),
+                l1_format,
+                fmt,
+                transpose=transpose,
+                geometry=geometry,
             )
 
-        name = f"l1_to_{register}({source})"
+        name = f"l1_to_{register}({_slot_names(sources)})"
         if transpose == Transpose.Yes:
             name += ".T"
-        return Step(name, run, reads=(source,), writes=(into,))
+        return Step(name, run, reads=sources, writes=(into,))
 
     def _dest_to_register(
         self,
@@ -287,7 +356,7 @@ class Golden:
     def l1_to_srcA(
         self,
         cfg: OpConfig,
-        source: Slot = In(0),
+        source: Union[Slot, Sequence[Slot]] = In(0),
         into: Slot = Reg.SRC_A,
         index: int = 0,
         src_format: Optional[DataFormat] = None,
@@ -301,7 +370,7 @@ class Golden:
     def l1_to_srcB(
         self,
         cfg: OpConfig,
-        source: Slot = In(1),
+        source: Union[Slot, Sequence[Slot]] = In(1),
         into: Slot = Reg.SRC_B,
         index: int = 1,
         src_format: Optional[DataFormat] = None,
@@ -381,14 +450,22 @@ class Golden:
         return self._dest_to_register(cfg, Reg.SRC_B, source, into, src_format)
 
     def dest_to_l1(
-        self, cfg: OpConfig, into: Slot = Out(), source: Slot = Dest()
+        self,
+        cfg: OpConfig,
+        into: Union[Slot, Sequence[Slot]] = Out(),
+        source: Union[Slot, Sequence[Slot]] = Dest(),
     ) -> Step:
-        """Pack Dest out to the L1 buffer `into`, with the packer's effects."""
+        """Pack Dest out to the L1 buffer `into`, with the packer's effects.
+
+        Several `source` tiles pack as one buffer, and several `into` slots
+        each take an equal share.
+        """
+        sources, intos = _as_slots(source), _as_slots(into)
         geometry = self.output_geometry(cfg.layout, cfg.geometry)
 
         def run(regs: Registers) -> None:
-            regs[into] = self.blocks.dest_to_l1(
-                regs[source],
+            l1 = self.blocks.dest_to_l1(
+                _gathered(regs, sources),
                 cfg.out_format,
                 cfg.dest_format,
                 relu_type=cfg.pack.relu_type,
@@ -397,8 +474,16 @@ class Golden:
                 stoch_rnd=cfg.pack.stoch_rnd,
                 geometry=geometry,
             )
+            if len(intos) == 1:
+                regs[intos[0]] = l1
+                return
+            share = len(l1) // len(intos)
+            for i, slot in enumerate(intos):
+                regs[slot] = l1[i * share : (i + 1) * share]
 
-        return Step(f"dest_to_l1({into})", run, reads=(source,), writes=(into,))
+        return Step(
+            f"dest_to_l1({_slot_names(intos)})", run, reads=sources, writes=intos
+        )
 
     def src_to_dest(
         self,
@@ -406,31 +491,36 @@ class Golden:
         fn: Callable[[Registers], torch.Tensor],
         *,
         reads: Sequence[Slot] = (Reg.SRC_A,),
-        into: Slot = Dest(),
+        into: Union[Slot, Sequence[Slot]] = Dest(),
         accumulate: bool = False,
         name: Optional[str] = None,
     ) -> Step:
         """Math from the src registers into Dest, computed by `fn`.
 
         `name` labels the step in a trace. With `accumulate` the result adds
-        onto Dest, rounding to Dest precision.
+        onto Dest, rounding to Dest precision. Several `into` tiles take
+        `fn`'s result an equal share each, in order.
         """
-
+        intos = _as_slots(into)
         # Accumulating reads Dest, so declare it for dry_run.
         declared_reads = tuple(reads)
-        if accumulate and into not in declared_reads:
-            declared_reads += (into,)
+        if accumulate:
+            declared_reads += tuple(s for s in intos if s not in declared_reads)
 
         def run(regs: Registers) -> None:
             # Subscript, so accumulating before any write raises.
-            current = regs[into] if accumulate else None
-            regs[into] = self.blocks.src_to_dest(fn(regs), cfg.dest_format, current)
+            current = _gathered(regs, intos) if accumulate else None
+            _scatter(
+                regs,
+                intos,
+                self.blocks.src_to_dest(fn(regs), cfg.dest_format, current),
+            )
 
         if name is None:
             name = f"{self.op_name}+=" if accumulate else self.op_name
         elif accumulate:
             name = f"{name}+="
-        return Step(name, run, reads=declared_reads, writes=(into,))
+        return Step(name, run, reads=declared_reads, writes=intos)
 
     # ------------------------------------------------------------------
     # Running

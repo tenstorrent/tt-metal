@@ -32,6 +32,7 @@ from helpers.golden_generator.heavyweight.operations import (
     EltwiseBinaryGolden,
     EltwiseBinaryReuseDestGolden,
     FoldLayout,
+    Golden,
     In,
     MatmulGolden,
     MatmulLayout,
@@ -49,6 +50,7 @@ from helpers.llk_params import (
     MathFidelity,
     MathOperation,
     Transpose,
+    format_dict,
 )
 from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -389,6 +391,47 @@ def test_get_golden_refuses_anything_but_a_spec(not_a_spec):
 
 # ---------------------------------------------------------------------------
 # Building a chain versus running one
+
+
+@pytest.mark.parametrize(
+    "fidelity, fmt, tile_rows_A",
+    [
+        (MathFidelity.HiFi4, DataFormat.Float16_b, 32),
+        (MathFidelity.LoFi, DataFormat.Float16_b, 32),
+        (MathFidelity.HiFi2, DataFormat.Float32, 32),
+        (MathFidelity.HiFi4, DataFormat.Float16_b, 8),
+    ],
+    ids=["hifi4", "lofi", "fp32", "tiny"],
+)
+def test_matmul_every_tile_at_once_matches_a_tile_at_a_time(
+    monkeypatch, fidelity, fmt, tile_rows_A
+):
+    """Output tiles are independent, so one step on all of them gives what a
+    step per tile does, K tile by K tile."""
+    layout = MatmulLayout(
+        rt_dim=2,
+        ct_dim=3,
+        kt_dim=2,
+        tile_dims_A=(tile_rows_A, 32),
+    )
+    generator = torch.Generator().manual_seed(37)
+    a = torch.rand(4 * tile_rows_A * 32, generator=generator) * 4 - 2
+    b = torch.rand(6 * TILE, generator=generator) * 4 - 2
+    golden = get_golden(MatmulSpec(fidelity), QUASAR)
+
+    def run():
+        return golden.run(
+            [a.to(format_dict[fmt]), b.to(format_dict[fmt])],
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            layout=layout,
+            dense_layout=tile_rows_A != 32,
+        )
+
+    batched = run()
+    monkeypatch.setattr(Golden, "packs_tiles_together", staticmethod(lambda cfg: False))
+    assert torch.equal(batched, run())
 
 
 def _int8_config(golden, tiles_per_output=1):

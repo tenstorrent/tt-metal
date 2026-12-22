@@ -317,6 +317,9 @@ class MatmulGolden(Golden):
         """Output tile ``(r, c)`` is ``sum_k A(r, k) @ B(k, c)``, folded in Dest.
 
         K tile is the outer loop, as in the kernel, and every Dest write rounds.
+        Output tiles are independent, so each step runs on all of them at
+        once: K step ``k`` unpacks ``A(r, k)`` and ``B(k, c)`` of every output
+        tile together.
         """
         self._check_register_format(cfg)
         ct, kt = cfg.layout.ct_dim, cfg.tiles_per_output
@@ -324,15 +327,21 @@ class MatmulGolden(Golden):
         # The kernel can transpose only SrcA.
         transpose = {Reg.SRC_A: self.transpose_srcA, Reg.SRC_B: Transpose.No}
         chain = Chain()
-        for out in range(cfg.output_tiles):
-            r, c = divmod(out, ct)
+        for group in self.tile_groups(cfg):
+            dests = [Dest(out) for out in group]
             for k in range(kt):
-                tile_of = (r * kt + k, k * ct + c)
+                tiles_of = [
+                    (r * kt + k, k * ct + c)
+                    for r, c in (divmod(out, ct) for out in group)
+                ]
                 chain.then(
                     *(
                         unpack[register](
                             cfg,
-                            source=self.source(operand, tile_of[operand]),
+                            source=[
+                                self.source(operand, tile_of[operand])
+                                for tile_of in tiles_of
+                            ],
                             into=register,
                             index=operand,
                             transpose=transpose[register],
@@ -340,14 +349,17 @@ class MatmulGolden(Golden):
                         for operand, register in enumerate(self.OPERAND_REGISTERS)
                     )
                 )
-                self._k_tile_steps(chain, cfg, k, Dest(out))
-            chain.then(self.dest_to_l1(cfg, into=Out(out), source=Dest(out)))
+                self._k_tile_steps(chain, cfg, k, dests)
+            chain.then(
+                self.dest_to_l1(cfg, into=[Out(out) for out in group], source=dests)
+            )
         return chain
 
     def _k_tile_steps(
-        self, chain: Chain, cfg: OpConfig, k_tile: int, dest: Dest
+        self, chain: Chain, cfg: OpConfig, k_tile: int, dest: Sequence[Dest]
     ) -> None:
-        """One Dest write per (phase, K face). Only the very first one replaces Dest."""
+        """One Dest write per (phase, K face), on every tile of `dest`. Only
+        the very first one replaces Dest."""
         # A single-K-tile chain keeps its unprefixed step names.
         prefix = f"t{k_tile}" if cfg.tiles_per_output > 1 else ""
         if self.models_fidelity(cfg):
@@ -393,7 +405,8 @@ class MatmulGolden(Golden):
     def _face_slice(
         values: torch.Tensor, index: torch.Tensor, dims: TileDims
     ) -> torch.Tensor:
-        """One operand's window of a K face, as the logical matrix to multiply.
+        """One operand's window of a K face of each tile, as the logical
+        matrices to multiply, ``(tile, row, column)``.
 
         A src register holds its tile face-ordered, so ``reshape(rows, cols)``
         is not the logical matrix: row 0 of a 32x32 tile is logical row 0
@@ -402,17 +415,19 @@ class MatmulGolden(Golden):
         :func:`k_face_indices` and carries both the rearrangement and the
         window, converting nothing, so an integer register stays integer.
         """
-        if values.numel() != dims[0] * dims[1]:
+        per_tile = dims[0] * dims[1]
+        if values.numel() % per_tile:
             raise ValueError(
-                f"a {dims[0]}x{dims[1]} tile has {dims[0] * dims[1]} datums, "
-                f"got {values.numel()}. Multi-tile operands go through "
-                f"layout=MatmulLayout(...)."
+                f"a {dims[0]}x{dims[1]} tile has {per_tile} datums, got "
+                f"{values.numel()}, which is not a whole number of tiles. "
+                f"Multi-tile operands go through layout=MatmulLayout(...)."
             )
-        return values[index]
+        return values.reshape(-1, per_tile)[:, index]
 
     @staticmethod
     def _from_tile(matrix: torch.Tensor, dims: TileDims) -> torch.Tensor:
-        """The logical result back in face order, which is how Dest holds it.
+        """Each tile of the logical result back in face order, which is how
+        Dest holds it, one tile after another.
 
         Keeps the product's own type. An integer matmul accumulates in int64
         and reaches 2**35, so casting to ``Int32`` here would wrap negative
@@ -420,7 +435,7 @@ class MatmulGolden(Golden):
         clamp into a sign flip.
         """
         _, to_face_order = face_order_permutation(dims)
-        return matrix.reshape(-1)[to_face_order]
+        return matrix.reshape(matrix.shape[0], -1)[:, to_face_order].reshape(-1)
 
     def _product(
         self,
