@@ -71,7 +71,7 @@ def _attention_outputs(case, presend: bool):
 
         with patch.object(mla, "_finish_sparse_chunked_attn", wrapper):
             free(case.forward(layer, presend=presend))
-            case.snapshot_workspace(layer)
+            case.snapshot_active_kv(layer)
     ttnn.synchronize_device(case.mesh)
     return recorded, wrong_prefix
 

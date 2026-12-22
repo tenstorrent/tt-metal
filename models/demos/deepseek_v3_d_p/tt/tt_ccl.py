@@ -502,8 +502,8 @@ class TT_CCL:
             "ring_attention_semaphores", lambda: [self._claim_attention_semaphore() for _ in range(2)]
         )
 
-    def get_window_history_semaphore(self):
-        """Only history transfers may increment this persistent tree counter."""
+    def get_sliding_window_semaphore(self):
+        """Only sliding window cache transfers may increment this persistent tree counter."""
 
         def claim():
             semaphore = self._claim_attention_semaphore()

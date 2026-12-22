@@ -91,7 +91,7 @@ class TtGlm54LoopMLA(ttMLA):
         # drops any pre-send record a pass-1 layer left for a buffer pass 2 is about to overwrite.
         # Only the pass-1 prefix is ready for the previous layer to pre-send.
         geometry = dict(
-            workspace_base=self.max_seq_len,
+            active_kv_base=self.max_seq_len,
             window=window,
             chunk_global=self.active_seq_len,
             query_rows=query_rows,
@@ -114,7 +114,7 @@ class TtGlm54LoopMLA(ttMLA):
     def _kv_send(self, storage, output, plan, part, slot):
         # Pass 1 on SC1 still uses the physical cache alone.
         if plan.max_rows > self.max_seq_len:
-            slot = dict(slot, workspace=self._sliding_window_cache.workspace)
+            slot = dict(slot, workspace=self._sliding_window_cache.active_kv)
         return super()._kv_send(storage, output, plan, part, slot)
 
     def _beside_prefetch(self, prefetch, attention):
@@ -183,7 +183,7 @@ class TtGlm54LoopMLA(ttMLA):
         if not window_prepared:
             self._sliding_window_cache.restore(metadata, local_layer)
         if writer_metadata is None:
-            writer_metadata = index.workspace_metadata(metadata)
+            writer_metadata = index.active_kv_metadata(metadata)
         self._sliding_window_cache.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
         for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
@@ -255,7 +255,7 @@ class TtGlm54LoopMLA(ttMLA):
             # Short contexts need two virtual-sized buffers. On G2 the
             # physical gather buffer would otherwise be allocated and idle.
             return self._dispatch.compact_buffer(
-                1 if parity is None else parity, self._sliding_window_cache.workspace, **self._pass2_dispatch_geometry
+                1 if parity is None else parity, self._sliding_window_cache.active_kv, **self._pass2_dispatch_geometry
             )
         dense = self._sparse_kv_gather_buffer
         if parity is None:

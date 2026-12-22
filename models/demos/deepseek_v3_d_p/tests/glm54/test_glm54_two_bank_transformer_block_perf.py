@@ -59,7 +59,7 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 NUM_LINKS = 2
 CASE = {role: f"glm_5_4-two_bank_transformer_block_{role}" for role in (*ROLES, "full")}
-# Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with history rewind outside timing.
+# Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with saved KV reset outside timing.
 # Each row lists (untraced, traced) in ms for 64k and 512k. Captures average two local runs.
 _REAL_TARGETS_MS = {
     CASE["first_full"]: {"L58-median": (7.361, 3.440, 8.046, 4.040), "L42-max": (7.398, 3.447, 9.712, 5.742)},

@@ -19,7 +19,10 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import stage_config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
-from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import replicated_uint32_scalar, reset_rows
+from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import (
+    replicated_uint32_scalar,
+    reset_rows,
+)
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
@@ -73,7 +76,7 @@ ROLES = ("first_full", *SHARED_ROLES)
 
 # Calibrated on the last GLM-5.3 1M chunk (160 queries per chip, 2,048 entries each).
 # L14 averaged 8.3k distinct rows per chip (47% of picks in chunk) and L62 averaged 46.5k (18%).
-# After sampling the current chunk, draw a fraction ``rand`` from all history and the rest from a shared pool.
+# After sampling the current chunk, draw a fraction ``rand`` from all earlier positions and the rest from a shared pool.
 TOPK_PROFILES = {
     "median": dict(chunk=0.5, rand=0.0, hot=5500),
     "max": dict(chunk=0.18, rand=0.02, hot=38000),
@@ -200,7 +203,7 @@ class TwoBankSparseSdpaPerfCase:
     stands in for the pass-2 inputs. Shared MLA Blocks use random weights.
 
     Synthetic cases use seeded inputs and weights with generated top-k or recorded
-    1M top-k. The window history is synthetic. TransformerBlocks take the raw input
+    1M top-k. The saved KV is synthetic. TransformerBlocks take the raw input
     before normalization.
     """
 
@@ -312,7 +315,7 @@ class TwoBankSparseSdpaPerfCase:
         t0 = time.perf_counter()
         # Accuracy-only mirror for an independent dense gather. Preserve the
         # exact bank-A bytes as they are seeded, then append each layer's
-        # workspace before the next layer reuses it.
+        # active KV before the next layer reuses it.
         self.dense = None
         if distinct_bank_a:
             self.dense = init_mla_kv_cache(
@@ -328,7 +331,7 @@ class TwoBankSparseSdpaPerfCase:
         self._fill_bank_a(distinct_bank_a)
         self.prefix = None
         if self.prior:
-            h = self.window.history
+            h = self.window.saved_kv
             self.prefix = seeded_kvpe_cache(
                 self.mesh,
                 1,
@@ -338,7 +341,7 @@ class TwoBankSparseSdpaPerfCase:
                 2000,
             )
             self.prefix.update_tensor_topology(h.tensor_topology())
-        self.reset_history()
+        self.reset_saved_kv()
         ttnn.synchronize_device(mesh_device)
         self._pass1_weights = None
         print(f"two-bank case bank A fill: {time.perf_counter() - t0:.1f} s ({self.profile})")
@@ -412,11 +415,11 @@ class TwoBankSparseSdpaPerfCase:
             if cache is not None:
                 self._write_rows(cache, rows, start, layers)
 
-    def snapshot_workspace(self, layer):
+    def snapshot_active_kv(self, layer):
         zero = replicated_uint32_scalar(self.mesh, 0)
         for offset in (0, CHUNK_TOKENS):
             rows = ttnn.experimental.deepseek_prefill.read_padded_kv_cache(
-                self.window.workspace,
+                self.window.active_kv,
                 zero,
                 replicated_uint32_scalar(self.mesh, offset),
                 first_layer=0,
@@ -518,10 +521,10 @@ class TwoBankSparseSdpaPerfCase:
         gc.collect()
         return natural
 
-    def reset_history(self) -> None:
+    def reset_saved_kv(self) -> None:
         """Rewind the synthetic per-layer rings without allocating while a trace is live."""
         if self.prefix is not None:
-            reset_rows(self.window.history, self.prefix)
+            reset_rows(self.window.saved_kv, self.prefix)
 
     def _step_kwargs(self, layer: int, presend: bool, **window):
         """Only pre-send to a consecutive layer reusing this pass-1 top-k set."""
@@ -572,17 +575,17 @@ class TwoBankSparseSdpaPerfCase:
         mla = self.mla_by_layer[layer]
         index = mla._two_bank
         initial = role == "first_full"
-        self.reset_history()
+        self.reset_saved_kv()
         extent = None
         if not initial:
-            extent = index.workspace_metadata(self.metadata)
+            extent = index.active_kv_metadata(self.metadata)
             # The benchmark may omit layers between groups. Only a shared receiver
             # inherits the first layer's prefix and prepared window directly.
             free(self.forward(first, writer_metadata=extent, prepare_next=True))
         entry = mla._dispatch.prefetched[shared] if role in SHARED_ROLES else None
 
         def prepare():
-            self.reset_history()
+            self.reset_saved_kv()
             if not initial:
                 self.window.restore(self.metadata, layer - self.config.loop_first_layer)
 
@@ -600,7 +603,7 @@ class TwoBankSparseSdpaPerfCase:
                 presend=role not in ("boundary", "shared_last"),
                 prepare_next=role != "shared_last",
                 window_prepared=not initial,
-                writer_metadata=index.workspace_metadata(self.metadata) if initial else extent,
+                writer_metadata=index.active_kv_metadata(self.metadata) if initial else extent,
             )
 
         if role == "full":
@@ -655,7 +658,7 @@ class TwoBankSparseSdpaPerfCase:
             patch.object(mla, "_kv_send", recording_send),
             patch.object(index, "joint_for", recording_joint_for),
             patch.object(index, "start_chunk", wraps=index.start_chunk) as start_chunk,
-            patch.object(index, "workspace_metadata", wraps=index.workspace_metadata) as writer,
+            patch.object(index, "active_kv_metadata", wraps=index.active_kv_metadata) as writer,
             patch.object(
                 ttnn.experimental,
                 "transfer_sliding_window_kv_cache",

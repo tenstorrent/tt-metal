@@ -295,7 +295,7 @@ def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
     assert acks == [106]
 
 
-def test_history_and_prefix_boundaries(monkeypatch):
+def test_sliding_window_cache_transfer_and_prefix_presend_boundaries(monkeypatch):
     from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 
     model = TtGlm54Transformer.__new__(TtGlm54Transformer)

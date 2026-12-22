@@ -278,7 +278,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 # Derive it on device once inside this forward, so each replay
                 # reads the current chunk. Host-only eager calls derive it in MLA.
                 if writer_metadata is None and kw.get("metadata") is not None:
-                    writer_metadata = layer.mla._two_bank.workspace_metadata(kw["metadata"])
+                    writer_metadata = layer.mla._two_bank.active_kv_metadata(kw["metadata"])
                 prepare_next = self._consecutive_pass2(k)
                 h, _ = layer(
                     h,

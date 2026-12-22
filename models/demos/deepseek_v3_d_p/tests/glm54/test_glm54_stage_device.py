@@ -110,7 +110,7 @@ def _cache_bits(caches: MlaKvCaches, model) -> list[torch.Tensor]:
     """Every device's copy of a stage's caches: KVPE, then the index cache if the stage has one."""
     bits = _raw(caches.kvpe.storage) + ([] if caches.index is None else _raw(caches.index))
     if model.sliding_window_cache is not None:
-        bits.extend(_raw(model.sliding_window_cache.history))
+        bits.extend(_raw(model.sliding_window_cache.saved_kv))
     return bits
 
 
@@ -244,13 +244,13 @@ def _check_sliding_window_ownership(rig):
     full = rig.rt["U"].model.sliding_window_cache
     g2 = rig.rt["G2"].model.sliding_window_cache
     assert all(rig.rt[name].model.sliding_window_cache is None for name in ("G0", "G1", "G3"))
-    assert full.workspace.buffer_address() == g2.workspace.buffer_address()
-    assert full.history.buffer_address() != g2.history.buffer_address()
+    assert full.active_kv.buffer_address() == g2.active_kv.buffer_address()
+    assert full.saved_kv.buffer_address() != g2.saved_kv.buffer_address()
 
 
 def _check_g2_completion(rig):
     """Inspect the live slot at the actual eager ack and enforce ack before FFN."""
-    from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import cache_bytes, workspace_rows
+    from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import active_kv_rows, cache_bytes
 
     model = rig.rt["G2"].model
     window = model.sliding_window_cache
@@ -258,22 +258,30 @@ def _check_g2_completion(rig):
     complete = sink.layers_completed
     pending = []
 
-    def check_history(first, last, slot, start, end):
+    def check_saved_kv(first, last, slot, start, end):
         assert not pending and last == first + 1
         layer = ACKS["G2"].index(first)
         owner, base = window.layout.entry(slot, layer)
-        history = cache_bytes(window.history, rig.mesh)
-        scratch = cache_bytes(window.workspace, rig.mesh)
+        saved = cache_bytes(window.saved_kv)
+        active = cache_bytes(window.active_kv)
         current = torch.arange(end - 128, end)
-        assert torch.equal(history[owner, base + current % 128], scratch[workspace_rows(start, current)])
+        assert_equal(
+            active[active_kv_rows(start, current)],
+            saved[owner, base + current % 128],
+            name=f"saved KV slot {slot} layer {layer} end {end}",
+        )
         if layer == 0 and start:
             owner, base = window.layout.entry(slot, 1)
             carry = torch.arange(start - 127, start)
-            assert torch.equal(history[owner, base + carry % 128], scratch[workspace_rows(start, carry)])
+            assert_equal(
+                saved[owner, base + carry % 128],
+                active[active_kv_rows(start, carry)],
+                name=f"restored KV slot {slot} layer 1 start {start}",
+            )
         pending.append(first)
         complete(first, last, slot, start, end)
 
-    sink.layers_completed = check_history
+    sink.layers_completed = check_saved_kv
     for block, ack in zip(model.layers, ACKS["G2"], strict=True):
 
         def checked_ffn(*args, expected=ack, run=block._ffn_half, **kwargs):

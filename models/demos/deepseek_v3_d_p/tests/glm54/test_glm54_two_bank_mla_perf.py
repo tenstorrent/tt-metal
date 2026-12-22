@@ -50,7 +50,7 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
-# Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with history rewind outside timing.
+# Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with saved KV reset outside timing.
 # Each row lists (untraced, traced) in ms for 64k and 512k. Captures average two local runs.
 # Synthetic rows use warm and long instead, taking the median of three runs.
 _TARGETS_MS = {
@@ -81,7 +81,7 @@ MARGIN_OVERRIDES: dict = {}
 
 
 def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5):
-    """Median device times in microseconds for restore, workspace write and paired save/restore."""
+    """Median device times in microseconds for restore, active KV write and paired save/restore."""
 
     prepare, step = case.role_steps("first_full")
 
@@ -101,7 +101,7 @@ def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int 
         for e in per_program.values()
         if any("transfer_sliding_window_kv_cache" in s for s in e["kernel_sources"])
     ]
-    # At nonzero starts the untimed history rewind is also a padded write.
+    # At nonzero starts the untimed saved KV reset is also a padded write.
     if case.prior:
         assert len(writes) == 2 * iters
         writes = writes[1::2]

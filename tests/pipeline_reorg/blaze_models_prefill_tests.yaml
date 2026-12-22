@@ -816,7 +816,7 @@
         # (the plan cases on the staged 1M top-k must run too: none may skip)
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_sparse_kv_plan.py -vvv --tb=short -rs 2>&1 | tee /tmp/glm_kv_plan.out &&
         grep -qE "[0-9]+ passed" /tmp/glm_kv_plan.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm_kv_plan.out &&
-        python3 -m pytest tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k "(test_dispatch_tier and 8x4 and full) or test_dispatch_unsupported or test_dispatch_after_reshape or test_dispatch_rejects or test_dispatch_workspace" -vvv --tb=short &&
+        python3 -m pytest tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k "(test_dispatch_tier and 8x4 and full) or test_dispatch_unsupported or test_dispatch_after_reshape or test_dispatch_rejects or test_dispatch_rebinds_kv_suffix" -vvv --tb=short &&
         models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 1 tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k "test_dispatch_tier and torus_xy and full" &&
         # (the staged 1M top-k must be there: both layers must run, none skip)
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_kv_dispatch_glm.py::test_sparse_kv_dispatch_real_topk_matches_gather -vvv --tb=short -rs 2>&1 | tee /tmp/glm_dispatch_gather.out &&
@@ -1013,7 +1013,7 @@
 # ===== GLM-5.4-744B ====================================================================================
 
 # GLM-5.4's device tests on one 8x4 Galaxy (tier-1 random weights, so no checkpoint): the damp gates, the two-bank
-# pass-2 attention with its window ring (production's scaled_fp8 window; the bf16 rows are the nightly leg below), the
+# pass-2 attention with its sliding window cache (scaled_fp8 in production; the bf16 rows are the nightly leg below), the
 # looped stack's accuracy in one test (step checks teacher-forced on the first chunk, then free-running against the CPU
 # stack reference; its determinism and trace replay are the stage placement's), the perf-only leg's output check, the
 # four-stage placement chained in process, and the G1 -> G2 loop handoff over D2D, with the device-time gate of its KV
@@ -1027,8 +1027,8 @@
 # 21 items in 1531 s (25.5 min; free-running stack 7.2 with its two CPU reference stacks, stage 4.3, loop 4.7, two-bank
 # 7.6, damp gate + handoff + output checks 1.2 min of it); the tier-1 reference stack adds ~2 min of CPU. The 40 min
 # bound covers a cold JIT; it is the shield team's first bh_sc1 leg (120 min budget, none used before).
-# The eight additional history, writer, allocation and dense semaphore cases took about 160 s
-# in total on one Galaxy, including mesh setup in separate runs. JIT and mesh reuse affect the total.
+# On one Blackhole Galaxy, six transfer cases and the traced writer took ~26 s on 8x4 and ~24 s on 4x4
+# including mesh setup. The previous five cases took ~110 s per mesh. JIT and mesh reuse affect the total.
 - name: "(GLM-5.4-744B) damp gate, two-bank attention, loop, stage placement and loop handoff accuracy 5k"
   fabric_profile: torus_xy
   cmd: |
@@ -1042,12 +1042,10 @@
       python3 -m pytest \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4-scalar]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4-per_channel]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_shared_window.py::test_history_transfer" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_shared_window.py::test_history_rejects" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_shared_window.py::test_history_determinism" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_shared_window.py::test_workspace_writer" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_window_perf.py::test_window_allocation" \
-          "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_dense_and_history_semaphores" \
+          "models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_transfer_sliding_window_kv_cache.py" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_sliding_window_cache.py::test_sliding_window_cache_traced_write_matches_scalar_write" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_sliding_window_cache.py::test_sliding_window_cache_reduces_dram_without_increasing_l1" \
+          "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_dense_attention_and_sliding_window_cache_reuse_distinct_semaphores" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_index_list[blackhole-8x4-torus-xy]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-two_slots]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-scaled_fp8]" \
@@ -1062,8 +1060,9 @@
           "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_counts_non_finite_rows[blackhole-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_time_at_the_sc4_request[blackhole-8x4]" \
           -k "not 4x4-torus-xy" -vvv --tb=short &&
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 360 --expect 5 \
-          models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_shared_window.py
+      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 360 --expect 7 \
+          models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_transfer_sliding_window_kv_cache.py \
+          models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_sliding_window_cache.py
     '
   test_type: glm54_components_suite
   test_tags: [glm_5_4, mla, block, transformer, determinism]
@@ -1119,7 +1118,7 @@
     export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k
     mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_window_perf.py::test_window_transfer_perf models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_mla_perf.py -vvv --tb=short || exit $?
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_transfer_sliding_window_kv_cache_perf.py::test_transfer_sliding_window_kv_cache_performance models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_mla_perf.py -vvv --tb=short || exit $?
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_index_perf.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate_perf.py -vvv --tb=short || exit $?
       # (the staged 1M top-k must be there: both layers must run, none skip)
       set -o pipefail  # (pytest | tee keeps the pytest status)

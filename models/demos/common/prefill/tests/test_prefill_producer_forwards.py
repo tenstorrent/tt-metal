@@ -524,7 +524,7 @@ def test_packed_shutdown_payload_has_every_mtp_block(env, monkeypatch):
     assert mtp.shape == (8, 1, 4 * producer.num_mtp_tokens(1))
 
 
-def test_multi_turn_preserves_glm54_history(env, monkeypatch, expect_error):
+def test_glm54_multi_turn_resume_requires_valid_sliding_window_cache(env, monkeypatch, expect_error):
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
     env()

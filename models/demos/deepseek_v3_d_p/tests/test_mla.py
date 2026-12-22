@@ -22,15 +22,15 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
-from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import (
+from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import (
+    active_kv_rows,
     cache_bytes,
+    make_sliding_window_cache,
     replicated_uint32_scalar,
-    reset_rows,
-    seeded_rows,
+    seed_cache,
     window_mesh_params,
-    window_state,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal, measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import RUNS, check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
@@ -1308,11 +1308,13 @@ def test_mla_chunked_perf_check(request, mesh_device, device_params, variant):
 
 
 @pytest.mark.parametrize("variant", ["kimi_k3"], indirect=True)
-@pytest.mark.parametrize("history_first", [False, True], ids=["dense-first", "history-first"])
+@pytest.mark.parametrize("cache_first", [False, True], ids=["dense-first", "cache-first"])
 @pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(), indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(600)
-def test_dense_and_history_semaphores(request, mesh_device, device_params, variant, history_first):
+def test_dense_attention_and_sliding_window_cache_reuse_distinct_semaphores(
+    request, mesh_device, device_params, variant, cache_first
+):
     """Exercise both semaphore claim orders and reuse the same live counters after the other collective."""
     mesh = mesh_device
     owner = get_tt_ccl(mesh)
@@ -1323,17 +1325,23 @@ def test_dense_and_history_semaphores(request, mesh_device, device_params, varia
             request, mesh, iters_isl=[5120], reference=None, topology=per_axis_topology(device_params["fabric_config"])
         )
 
-    if not history_first:
+    if not cache_first:
         dense()
-    state = window_state(mesh, slots=1)
-    reset_rows(state.workspace, seeded_rows(state.workspace, 47))
-    state.save(meta, 0, prepare_next=True)
-    saved = cache_bytes(state.history, mesh)
-    assert saved[0].any()
+    cache = make_sliding_window_cache(mesh, slots=1)
+    expected = cache_bytes(cache.saved_kv)
+    tail = torch.arange(32, 160)
+
+    def save_and_check(seed):
+        active = seed_cache(cache.active_kv, seed)
+        cache.save(meta, 0, prepare_next=True)
+        expected[0, tail % 128] = active[active_kv_rows(32, tail)]
+        assert_equal(expected, cache_bytes(cache.saved_kv), name=f"saved KV seed {seed}")
+
+    save_and_check(47)
     dense()
+    assert_equal(expected, cache_bytes(cache.saved_kv), name="saved KV after dense attention")
     ring = owner.get_ring_attention_semaphores()
-    assert len({ttnn.get_global_semaphore_address(s) for s in [*ring, state.semaphore]}) == 3
+    assert len({ttnn.get_global_semaphore_address(s) for s in [*ring, cache.semaphore]}) == 3
     assert owner.get_ring_attention_semaphores() is ring
-    assert owner.get_window_history_semaphore() is state.semaphore
-    state.save(meta, 0, prepare_next=True)
-    assert torch.equal(saved, cache_bytes(state.history, mesh))
+    assert owner.get_sliding_window_semaphore() is cache.semaphore
+    save_and_check(48)
