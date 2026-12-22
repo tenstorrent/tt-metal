@@ -1166,8 +1166,9 @@
         grep -qE "[0-9]+ passed" /tmp/m3_moe.out || { echo "::error::minimax_m3_moe: no test passed: $*"; exit 1; }
         ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/m3_moe.out || { echo "::error::minimax_m3_moe: skipped/failed: $*"; exit 1; }
       }
-      unset TT_VISIBLE_DEVICES TT_MESH_GRAPH_DESC_PATH
+      unset TT_VISIBLE_DEVICES
       gated python3 -m pytest "$T::test_moe_block_accuracy" "$T::test_moe_block_determinism" -k "minimax_m3-8x4" -vvv --tb=short
+      unset PREFILL_TORUS_XY_CERTIFIED
       export TT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
       export TT_MESH_GRAPH_DESC_PATH="$TT_METAL_HOME/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_sub_2x4_graph_descriptor.textproto"
       gated python3 -m pytest "$T::test_moe_block_accuracy" "$T::test_moe_block_determinism"         -k "(minimax_m3-2x4-5120-c5120 and not real and not resume) or (minimax_m3-2x4 and real1600) or (minimax_m3-2x4 and resume-real1780) or minimax_m3-2x4-4096-4xc1024-packed or minimax_m3-2x4-2048-c2048"         -vvv --tb=short
@@ -1227,8 +1228,9 @@
         grep -qE "[0-9]+ passed" /tmp/m3_moe_perf.out || { echo "::error::minimax_m3_moe_perf: no test passed: $*"; exit 1; }
         ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/m3_moe_perf.out || { echo "::error::minimax_m3_moe_perf: skipped/failed: $*"; exit 1; }
       }
-      unset TT_VISIBLE_DEVICES TT_MESH_GRAPH_DESC_PATH
+      unset TT_VISIBLE_DEVICES
       gated python3 -m pytest "$T::test_moe_block_perf" -k "minimax_m3-8x4" -vvv --tb=short
+      unset PREFILL_TORUS_XY_CERTIFIED
       export TT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
       export TT_MESH_GRAPH_DESC_PATH="$TT_METAL_HOME/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_sub_2x4_graph_descriptor.textproto"
       gated python3 -m pytest "$T::test_moe_block_perf" -k "minimax_m3-2x4" -vvv --tb=short
