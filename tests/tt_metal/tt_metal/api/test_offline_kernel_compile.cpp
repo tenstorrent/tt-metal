@@ -658,8 +658,10 @@ TEST_F(MeshDeviceFixture, RuntimeMissingPrecompiledErrorsOnPolicyError) {
 
 TEST_F(IsolatedKernelCacheMeshDeviceFixture, OfflinePrewarmReflectsEditedKernelBodyChild) {
     auto* device = this->devices_.at(0)->get_devices().at(0);
-    const auto& build_env =
-        MetalContext::instance(extract_context_id(device)).build_env_manager().get_device_build_env(device->build_id()).build_env;
+    const auto& build_env = MetalContext::instance(extract_context_id(device))
+                                .build_env_manager()
+                                .get_device_build_env(device->build_id())
+                                .build_env;
 
     ScopedTempDir source_dir("ttprewarm_probe");
     const fs::path kernel_path = source_dir.path_ / (source_dir.path_.filename().string() + ".cpp");
@@ -716,8 +718,10 @@ TEST(KernelPrewarmIsolationTest, OfflinePrewarmReflectsEditedKernelBody) {
 
 TEST_F(IsolatedKernelCacheMeshDeviceFixture, EditedKernelBodyForcesRecompileNotStaleCacheHitChild) {
     auto* device = this->devices_.at(0)->get_devices().at(0);
-    const auto& build_env =
-        MetalContext::instance(extract_context_id(device)).build_env_manager().get_device_build_env(device->build_id()).build_env;
+    const auto& build_env = MetalContext::instance(extract_context_id(device))
+                                .build_env_manager()
+                                .get_device_build_env(device->build_id())
+                                .build_env;
 
     ScopedTempDir source_dir("ttdephash_probe");
     const fs::path kernel_path = source_dir.path_ / (source_dir.path_.filename().string() + ".cpp");
