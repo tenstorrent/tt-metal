@@ -1044,13 +1044,15 @@ def _golden_function_normalize_hw(input_tensor_a, *args, **kwargs):
 ttnn.attach_golden_function(ttnn.normalize_hw, golden_function=_golden_function_normalize_hw)
 
 
-def _golden_function_rpow(input_tensor, dim, *args, **kwargs):
+def _golden_function_rpow(input_tensor, dim=None, *args, exponent=None, **kwargs):
     import torch
+
+    exponent = dim if exponent is None else exponent
 
     if integer_golden.is_unsigned_dtype(input_tensor.dtype):
         # Evaluate unsupported unsigned reverse power in int64 and restore its width.
-        return integer_golden.power(input_tensor, dim, reverse=True)
-    return torch.pow(dim, input_tensor)
+        return integer_golden.power(input_tensor, exponent, reverse=True)
+    return torch.pow(exponent, input_tensor)
 
 
 ttnn.attach_golden_function(ttnn.rpow, golden_function=_golden_function_rpow)
