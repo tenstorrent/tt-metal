@@ -401,7 +401,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
         };
         {
             DeviceZoneScopedN("SE-XROUNDS");
-            if constexpr (x_steps_cached > 2 && row_chunks > 1) {
+            if constexpr (x_steps_cached > stream_slots && row_chunks > 1) {
                 // A previous down projection may still read H. Wait for its last H
                 // page before the next segment can borrow any part of these slots.
                 cb_reserve_back(cb_h_gathered, shared_expert_h_slots * h_gathered_tiles);
@@ -456,9 +456,12 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
             // The CB write pointer tracks the H slot across chunks and padded row blocks.
             constexpr uint32_t tiles = row_tiles_per_core * max_column_pairs;
             constexpr uint32_t bytes = tiles * moe_block_tiles::kBf16TileBytes;
-            // Only the sender needs its local H. A receiver can credit the row
-            // once UNPACK has released the X pages that borrow the tail of H.
-            // With no cached prefix, drain X to retire any overlapping router buffers.
+            // This reserve is a drain fence only, with no matching push. With a cached prefix,
+            // each pass pushes a full segment (x_steps_cached slots), wrapping the write pointer
+            // to slot 0. Waiting for the prefix to be free leaves at most stream_slots outstanding.
+            // UNPACK can still read the last two slots in xin, so H can safely overwrite hall.
+            // With only streaming slots, conservatively drain all of X. Router buffers in hall
+            // have already retired by the first gate/up X pop, which also waits for W.
             constexpr uint32_t release_steps =
                 x_steps_cached > stream_slots ? x_steps_cached - stream_slots : x_steps_cached;
             cb_reserve_back(cb_x, release_steps * row_tiles_per_core * k_step_tiles);
