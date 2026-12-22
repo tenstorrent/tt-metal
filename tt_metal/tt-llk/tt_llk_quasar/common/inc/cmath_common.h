@@ -34,6 +34,15 @@ struct MathFidelitySchedule
 };
 
 /**
+ * @brief Whether a source register format carries low mantissa bits (Float16, Tf32, Float32), the bits fidelity phases 1 to 3 consume.
+ * @param format: Effective source register format.
+ */
+constexpr bool has_low_mantissa(const DataFormat format)
+{
+    return format == DataFormat::Float16 || format == DataFormat::Tf32 || format == DataFormat::Float32;
+}
+
+/**
  * @brief Resolve the issued phase count and counter increment for the source formats.
  *
  * Phase 1 needs low SrcA mantissa bits, phase 2 low SrcB bits, phase 3 both. Phases the formats cannot use are dropped.
@@ -50,9 +59,6 @@ constexpr MathFidelitySchedule math_fidelity_schedule(const DataFormat src_a_for
         fidelity == MathFidelity::LoFi || fidelity == MathFidelity::HiFi2 || fidelity == MathFidelity::HiFi3 || fidelity == MathFidelity::HiFi4,
         "Invalid math fidelity");
     constexpr std::uint32_t requested_phases = math_fidelity_phase_count(fidelity);
-
-    const auto has_low_mantissa = [](const DataFormat format)
-    { return format == DataFormat::Float16 || format == DataFormat::Tf32 || format == DataFormat::Float32; };
 
     const bool wide_a = has_low_mantissa(src_a_format);
     const bool wide_b = has_low_mantissa(src_b_format);
