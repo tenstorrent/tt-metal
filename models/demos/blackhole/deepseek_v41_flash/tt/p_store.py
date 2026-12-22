@@ -325,7 +325,10 @@ def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512, src_stri
     NT = int(ids_hdr.shape[-1])
     assert NT == HDR + int(n), (NT, n)
     n_cores = max(1, min(int(n_cores), int(n)))
-    cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(n_cores)]
+    # (> 64 cores: the grid's width, as paged_scatter_rows / scatter_lut lay them out; 8 wide reached row 10 past 80 cores (rf-pstep2
+    #  sa_b8_on [M]: PONE_STORE_SCATTER_CORES=120 -> TT_FATAL 'Persistent L1 core 0-10 is outside the worker grid'))
+    gx = 8 if n_cores <= 64 else int(dst.device().compute_with_storage_grid_size().x)
+    cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(n_cores)]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
     total = ((NT * 4 + 63) // 64) * 64 + g * int(row_b)
     cb = ttnn.CBDescriptor(
