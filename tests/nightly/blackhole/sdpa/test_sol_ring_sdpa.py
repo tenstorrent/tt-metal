@@ -62,8 +62,10 @@ def runtime():
     rt = open_ring_joint_sdpa_runtime(MESH_CONFIG, trace_region_size=TRACE_REGION_SIZE)
     grid = rt.mesh_device.compute_with_storage_grid_size()
     full_crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-    # 2 semaphores per link x 2 pooled all-gathers (KC, VC), separate from the ring K/V gather semaphores.
-    rt.pooled_ag_semaphores = [ttnn.create_global_semaphore(rt.mesh_device, full_crs, 0) for _ in range(4)]
+    # 2 semaphores per link x 2 pooled all-gathers (KC, VC) + 2 barrier semaphores (required for non-persistent
+    # all_gather_async under trace), separate from the ring K/V gather semaphores.
+    rt.pooled_ag_semaphores = [ttnn.create_global_semaphore(rt.mesh_device, full_crs, 0) for _ in range(6)]
+    ttnn.synchronize_device(rt.mesh_device)
     yield rt
     close_ring_joint_sdpa_runtime(rt)
 
