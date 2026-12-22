@@ -305,9 +305,15 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     ASSERT_EQ(is_float ? out_values.size() : output.size(), num_elements);
     // A float32 result keeps all of its bits, so one truncated to bfloat16 precision fails the float32 bound. An input
     // that comes through the FPU is held in SrcA/SrcB as TF32, 10 mantissa bits: 2 * in is then off by up to 2^-10.
-    const bool fpu_input = test_case.route == SfpuOpRoute::FpuDestAndL1ToSrcs;
-    const float rtol = is_bf16 ? 0.05f : (fpu_input ? 0.0f : 1e-5f);
-    const float atol = is_bf16 ? 0.05f : (fpu_input ? 1e-3f : 1e-6f);
+    float rtol = 1e-5f;
+    float atol = 1e-6f;
+    if (is_bf16) {
+        rtol = 0.05f;
+        atol = 0.05f;
+    } else if (test_case.route == SfpuOpRoute::FpuDestAndL1ToSrcs) {
+        rtol = 0.0f;
+        atol = 1e-3f;
+    }
     size_t mismatches = 0;
     for (size_t i = 0; i < num_elements; i++) {
         const float in_value = input.values[i];
