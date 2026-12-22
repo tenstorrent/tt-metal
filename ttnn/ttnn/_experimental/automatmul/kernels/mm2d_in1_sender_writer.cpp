@@ -943,12 +943,54 @@ void kernel_main() {
 #if AMM_HB0
                         static_assert(2 * AMM_HB0 == in1_block_h && num_blocks_inner_dim >= 2, "AMM_HB0: two parts");
                         const bool hb0_now = block == 0 && bh == 0 && bw == 0 && b == 0;
-                        if (hb0_now) {  // both parts' reads (ids 1 / 2), row-major in the slot as the loop below
+                        // part a's round: its reads landed (id 1), the receivers' ready count, its multicast and
+                        // flag; then the link is closed (the flag has left) before any further read
+                        bool hb_a_sent = false;
+                        auto hb_part_a = [&]() {
+                            noc_async_read_barrier_with_trid(1);
+#ifndef SKIP_MCAST
+                            sender_sem.wait(in1_mcast_num_dests);
+                            sender_sem.set(0);
+                            const MulticastEndpoint hb_dst;
+                            noc.async_write_multicast(
+                                CoreLocalMem<uint32_t>(static_cast<uint32_t>(in1_start_address)),
+                                hb_dst,
+                                in1_block_size_bytes / 2,
+                                in1_mcast_num_cores,
+                                {},
+                                {.noc_x_start = in1_mcast_dest_noc_start_x,
+                                 .noc_y_start = in1_mcast_dest_noc_start_y,
+                                 .noc_x_end = in1_mcast_dest_noc_end_x,
+                                 .noc_y_end = in1_mcast_dest_noc_end_y,
+                                 .addr = static_cast<uint32_t>(in1_start_address)},
+                                true);
+                            noc.async_writes_flushed();  // BH: the data leaves before the flag
+                            receiver_sem.set_multicast(
+                                noc,
+                                in1_mcast_dest_noc_start_x,
+                                in1_mcast_dest_noc_start_y,
+                                in1_mcast_dest_noc_end_x,
+                                in1_mcast_dest_noc_end_y,
+                                in1_mcast_num_cores);
+                            noc.async_writes_flushed();  // the flag has left: the link is closed
+#endif
+                            dfb_in1.push_back(in1_block_num_tiles / 2);
+                            hb_a_sent = true;
+                        };
+                        if (hb0_now) {  // part a's reads (id 1), then part b's (id 2) row by row; part a goes out as
+                                        // soon as it has landed, between two of part b's rows (not inside a link)
                             uint32_t row = in1_tensor_row_start_tile_id;
                             uint32_t dst = static_cast<uint32_t>(in1_start_address);
                             for (uint32_t h = 0; h < in1_block_h; ++h) {
                                 if (h == 0 || h == AMM_HB0) {
                                     noc_async_read_set_trid(h == 0 ? 1 : 2);
+                                }
+                                if (h >= AMM_HB0 && !hb_a_sent) {
+                                    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+                                    if (ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1)) {
+                                        hb_part_a();
+                                        noc_async_read_set_trid(2);
+                                    }
                                 }
                                 uint32_t tid = row;
                                 for (uint32_t w = 0; w < in1_block_w; ++w) {
@@ -1090,34 +1132,10 @@ void kernel_main() {
                         {
                             AMM_I1Z("I1_BAR");
 #if AMM_HB0
-                            if (hb0_now) {  // part a: its own round, then part b's reads awaited below
-                                noc_async_read_barrier_with_trid(1);
-#ifndef SKIP_MCAST
-                                sender_sem.wait(in1_mcast_num_dests);
-                                sender_sem.set(0);
-                                const MulticastEndpoint hb_dst;
-                                noc.async_write_multicast(
-                                    CoreLocalMem<uint32_t>(static_cast<uint32_t>(in1_start_address)),
-                                    hb_dst,
-                                    in1_block_size_bytes / 2,
-                                    in1_mcast_num_cores,
-                                    {},
-                                    {.noc_x_start = in1_mcast_dest_noc_start_x,
-                                     .noc_y_start = in1_mcast_dest_noc_start_y,
-                                     .noc_x_end = in1_mcast_dest_noc_end_x,
-                                     .noc_y_end = in1_mcast_dest_noc_end_y,
-                                     .addr = static_cast<uint32_t>(in1_start_address)},
-                                    true);
-                                noc.async_writes_flushed();  // BH: the data leaves before the flag
-                                receiver_sem.set_multicast(
-                                    noc,
-                                    in1_mcast_dest_noc_start_x,
-                                    in1_mcast_dest_noc_start_y,
-                                    in1_mcast_dest_noc_end_x,
-                                    in1_mcast_dest_noc_end_y,
-                                    in1_mcast_num_cores);
-#endif
-                                dfb_in1.push_back(in1_block_num_tiles / 2);
+                            if (hb0_now) {  // part a's round (if it did not go out between part b's rows), part b's reads
+                                if (!hb_a_sent) {
+                                    hb_part_a();
+                                }
                                 noc_async_read_barrier_with_trid(2);
                                 hb_off = in1_block_size_bytes / 2;
                                 hb_push = in1_block_num_tiles / 2;

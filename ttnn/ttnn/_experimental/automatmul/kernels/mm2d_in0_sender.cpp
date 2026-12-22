@@ -462,7 +462,7 @@ void kernel_main() {
             hb0_read(l1, 0);
             hb0_read(l1, 1);
             {
-                DeviceZoneScopedN("I0_HBA");
+                DeviceZoneScopedN("I0_HB0_PARTA");
                 noc_async_read_barrier_with_trid(1);
             }
 #ifndef SKIP_MCAST
