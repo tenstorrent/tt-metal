@@ -4,7 +4,6 @@
 
 """Smoke tests for ttml.datasets and ttml.trainers (only the checkpoint round trip needs a device)."""
 
-import pickle
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,6 +14,7 @@ import ttnn
 
 from ttml.datasets.dataloader import Batch, TTMLDataloader
 from ttml.datasets.hf_dataloader import InMemoryDataloader, sft_collate_fn
+from tp_block import device_slices, fresh_tp
 
 
 # ---------------------------------------------------------------------------
@@ -347,90 +347,6 @@ def test_sft_trainer_deprecated_lr_schedule(monkeypatch, expect_error):
         _stepped_lrs(monkeypatch, lr_lambda=lambda step: 1.0, lr_schedule=lambda step: 1.0)
 
 
-def test_save_checkpoint_gathers_sharded_parameters(monkeypatch, tmp_path):
-    """A tensor-parallel parameter is saved gathered by its label, not as one device's shard."""
-    from ttml.trainers import SFTConfig, SFTTrainer
-
-    full = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
-    shard = full[:, :, :2]
-
-    class _ShardedTensor:
-        tensor = None
-
-        def __init__(self):
-            self.tensor = self
-
-        def shape(self):
-            return shard.shape
-
-        def to_numpy(self, dtype=None, composer=None):
-            return shard
-
-    class _Sharding:
-        global_shape = list(full.shape)
-
-        def gather(self, tensor, verify_replicas=False):
-            assert verify_replicas
-            return full
-
-    monkeypatch.setattr(ttml.Sharding, "from_tensor", classmethod(lambda cls, tensor: _Sharding()))
-
-    trainer = object.__new__(SFTTrainer)
-    trainer.config = SFTConfig(checkpoint_dir=str(tmp_path))
-    trainer._checkpoint_saver = None
-    trainer.model = SimpleNamespace(parameters=lambda: {"w": _ShardedTensor()})
-    trainer.step = 3
-
-    trainer._save_checkpoint()
-
-    with open(tmp_path / "step_3.pkl", "rb") as f:
-        ckpt = pickle.load(f)
-    assert ckpt["step"] == 3
-    np.testing.assert_array_equal(ckpt["model_state"]["w"], full)
-
-
-@pytest.mark.parametrize(
-    "shards, mapped, refused",
-    [([1, 1, 2], True, False), ([1, 1, 1], False, True), (None, False, False)],
-    ids=["same_layout", "other_layout", "no_recorded_layout"],
-)
-def test_load_checkpoint_checks_the_recorded_layout(monkeypatch, tmp_path, expect_error, shards, mapped, refused):
-    """A live tensor-parallel parameter takes a checkpoint of the same layout and refuses any other."""
-    from ttml.trainers import SFTTrainer
-
-    arr = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
-    ckpt = {"step": 5, "model_state": {"w": arr}}
-    if shards is not None:
-        ckpt["shards"] = {"w": shards}
-    with open(tmp_path / "step_5.pkl", "wb") as f:
-        pickle.dump(ckpt, f)
-    mapper = object()
-    calls = []
-
-    class _Sharding:
-        global_shape = [2, 3, 4]
-
-        def derive_mapper(self):
-            return mapper
-
-    monkeypatch.setattr(ttml.Sharding, "from_tensor", classmethod(lambda cls, tensor: _Sharding()))
-    monkeypatch.setattr(ttml.autograd, "assign_numpy", lambda tensor, array, **kw: calls.append(kw["mapper"]))
-
-    param = SimpleNamespace(shape=lambda: [2, 3, 2])
-    trainer = object.__new__(SFTTrainer)
-    trainer._checkpoint_loader = None
-    trainer.model = SimpleNamespace(parameters=lambda: {"w": param})
-    trainer.step = 0
-
-    if refused:
-        with expect_error(ValueError, "different tensor-parallel layout"):
-            trainer.load_checkpoint(str(tmp_path / "step_5.pkl"))
-        assert calls == []
-    else:
-        assert trainer.load_checkpoint(str(tmp_path / "step_5.pkl")) == 5
-        assert calls == [mapper if mapped else None]
-
-
 @pytest.mark.requires_device
 def test_checkpoint_round_trip_on_one_device(monkeypatch, tmp_path):
     """The default saver and loader restore a real parameter's values (needs a device)."""
@@ -458,3 +374,41 @@ def test_checkpoint_round_trip_on_one_device(monkeypatch, tmp_path):
 
     for name, array in read().items():
         np.testing.assert_array_equal(array, saved[name])
+
+
+@pytest.mark.requires_device
+def test_checkpoint_round_trip_tensor_parallel(monkeypatch, tmp_path, tp_mesh):
+    """The default saver and loader restore every device's slice of a tensor-parallel block."""
+    from ttml.trainers import SFTConfig, SFTTrainer
+
+    monkeypatch.undo()  # this test builds real modules, so drop the device-free Tensor stub
+
+    def trainer_for(model):
+        trainer = object.__new__(SFTTrainer)
+        trainer.config = SFTConfig(checkpoint_dir=str(tmp_path))
+        trainer._checkpoint_saver = None
+        trainer._checkpoint_loader = None
+        trainer.model = model
+        trainer.step = 0
+        return trainer
+
+    def read(params):
+        return {name: device_slices(p.get_value(ttml.autograd.PreferredPrecision.NATIVE)) for name, p in params.items()}
+
+    model, params, _ = fresh_tp(64)
+    saver = trainer_for(model)
+    saver.step = 2
+    saver._save_checkpoint()
+    saved = read(params)
+
+    restored_model, restored_params, _ = fresh_tp(64)
+    before = read(restored_params)
+    assert any(
+        not np.array_equal(a, b) for name in saved for a, b in zip(saved[name], before[name])
+    ), "the fresh block already equals the saved one"
+
+    assert trainer_for(restored_model).load_checkpoint(str(tmp_path / "step_2.pkl")) == 2
+
+    for name, slices in read(restored_params).items():
+        for device, (got, expected) in enumerate(zip(slices, saved[name], strict=True)):
+            np.testing.assert_array_equal(got, expected, err_msg=f"{name} on device {device}")

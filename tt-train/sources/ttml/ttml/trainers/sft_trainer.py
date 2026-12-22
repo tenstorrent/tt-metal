@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import os
-import pickle
 import sys
 import warnings
 from dataclasses import dataclass, replace
@@ -24,17 +23,12 @@ from tqdm import tqdm
 logger = logging.getLogger(__name__)
 
 import ttml
+from ttml import checkpointing
 from ttml.common.profiler_utils import profiler_marker
 from ttml.common.schedulers import LambdaScheduler, linear_warmup_lambda
 from ttml.common.utils import apply_precision, no_grad
 from ttml.datasets import Batch, TTMLDataloader
 from ttml.trainers.callback import TrainerCallback
-
-
-def _shards_per_dim(param) -> list[int]:
-    """How many shards each dim of ``param`` is split into across the mesh."""
-    global_shape = ttml.Sharding.from_tensor(param).global_shape
-    return [whole // local for whole, local in zip(global_shape, param.shape())]
 
 
 @dataclass
@@ -172,8 +166,8 @@ class SFTTrainer:
                 argument to ``model(input_ids, mask)``.  ``None`` (default)
                 lets the model generate a causal mask on the fly.
             checkpoint_saver: Optional ``(trainer, path) -> None`` that
-                replaces the default thin save (which stores only
-                ``{step, model_state}``).  Caller is free to serialise
+                replaces the default thin save (which stores only the
+                model parameters and the step).  Caller is free to serialise
                 tokenizer, configs, RNG, etc.
             checkpoint_loader: Optional ``(trainer, path) -> int`` that
                 restores ``model.parameters()`` from ``path`` and returns
@@ -430,9 +424,8 @@ class SFTTrainer:
     def _save_checkpoint(self) -> None:
         """Persist a checkpoint via ``checkpoint_saver`` (or the default).
 
-        The default saver stores ``{step, model_state}`` (each model parameter
-        gathered to its full array by its topology label, as FLOAT32) plus
-        ``shards``, the number of shards per dim of each parameter.  When
+        The default saver is :func:`ttml.checkpointing.save_checkpoint` with the
+        model parameters and ``{"step": step}`` as the header.  When
         ``checkpoint_saver`` was provided to
         ``__init__`` it is called instead — callers use this hook to embed
         tokenizers, configs, RNG state, etc.
@@ -454,30 +447,14 @@ class SFTTrainer:
             self._checkpoint_saver(self, path)
             return
 
-        state = {}
-        shards = {}
-        for name, param in self.model.parameters().items():
-            tensor = param.tensor if hasattr(param, "tensor") else param
-            # Gather by the parameter's own topology label: replicated axes keep one copy and a
-            # tensor-parallel axis concatenates its shards along the sharded dim. verify_replicas
-            # refuses a label whose replicas differ, instead of saving one device's shard.
-            gathered = ttml.Sharding.from_tensor(tensor).gather(tensor, verify_replicas=True)
-            state[name] = np.asarray(gathered, dtype=np.float32)
-            shards[name] = _shards_per_dim(tensor)
-
-        with open(path, "wb") as f:
-            pickle.dump({"step": self.step, "model_state": state, "shards": shards}, f)
+        checkpointing.save_checkpoint(path, header={"step": self.step}, model_params=self.model.parameters())
 
     def load_checkpoint(self, path: str) -> int:
         """Restore training state from a checkpoint and advance ``self.step``.
 
-        Delegates to ``checkpoint_loader`` if one was supplied; otherwise reads
-        the default ``{step, model_state}`` format and loads parameters with
-        ``ttml.autograd.assign_numpy``, in the dtype each is stored in.  Returns
-        the step the checkpoint was taken at.  A checkpoint whose parameters
-        were sharded differently from the live ones is refused: fused weights
-        such as Llama's ``qkv_linear`` change row order with the
-        tensor-parallel size.
+        Delegates to ``checkpoint_loader`` if one was supplied; otherwise restores
+        the model parameters with :func:`ttml.checkpointing.load_checkpoint`.
+        Returns the step the checkpoint was taken at.
         Call before :meth:`train` — the loop iterates from ``self.step`` to
         ``cfg.max_steps`` so resume picks up exactly where the run stopped.
         """
@@ -486,25 +463,8 @@ class SFTTrainer:
             self.step = step
             return step
 
-        with open(path, "rb") as f:
-            ckpt = pickle.load(f)
-        step = int(ckpt["step"])
-        model_state = ckpt["model_state"]
-
-        params = self.model.parameters()
-        names = [name for name in model_state if name in params]
-        saved_shards = ckpt.get("shards")  # absent from checkpoints written before it was recorded
-        if saved_shards is not None:
-            mismatched = [name for name in names if saved_shards[name] != _shards_per_dim(params[name])]
-            if mismatched:
-                raise ValueError(
-                    f"{path} was saved with a different tensor-parallel layout for {mismatched}; "
-                    "load it with the tensor-parallel size it was saved with"
-                )
-        for name in names:
-            param = params[name]
-            mapper = None if saved_shards is None else ttml.Sharding.from_tensor(param).derive_mapper()
-            ttml.autograd.assign_numpy(param, model_state[name], mapper=mapper)
+        header = checkpointing.load_checkpoint(path, model_params=self.model.parameters())
+        step = int(header["step"])
 
         self.step = step
         return step
