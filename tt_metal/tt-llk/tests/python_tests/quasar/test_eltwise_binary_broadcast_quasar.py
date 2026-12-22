@@ -394,13 +394,13 @@ def test_eltwise_binary_broadcast_quasar(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
 
-    # The Float32 gate above (rtol and atol 0.05) accepts a column multiply that dropped one fidelity phase: that moves a result by
-    # less than the gate. For the column HiFi3 and HiFi4 Float32 multiplies the result must also sit no farther from the golden of its own
+    # The Float32 gate above (rtol and atol 0.05) accepts a column or row multiply that dropped one fidelity phase: that moves a result by
+    # less than the gate. For the column and row HiFi3 and HiFi4 Float32 multiplies the result must also sit no farther from the golden of its own
     # fidelity than from the golden with one phase fewer (equal when the data gives the last phase no effect).
     one_phase_fewer = _FIDELITY_ONE_PHASE_FEWER.get(math_fidelity)
     if (
         mathop == MathOperation.Elwmul
-        and broadcast_type == BroadcastType.Column
+        and broadcast_type in (BroadcastType.Column, BroadcastType.Row)
         and one_phase_fewer is not None
         and formats.input_format == DataFormat.Float32
         and formats.input_format_B == DataFormat.Float32
@@ -425,7 +425,7 @@ def test_eltwise_binary_broadcast_quasar(
     ],
     dest_acc=[DestAccumulation.Yes],
     mathop=[MathOperation.Elwmul],
-    broadcast_type=[BroadcastType.Column],
+    broadcast_type=[BroadcastType.Column, BroadcastType.Row],
     math_fidelity=[MathFidelity.HiFi3, MathFidelity.HiFi4],
     dest_sync=[DestSync.Half],
     unpack_to_dest=[False],
@@ -457,7 +457,7 @@ def test_eltwise_binary_broadcast_mixed_formats_quasar(
     run_types,
     loop_factor,
 ):
-    """HiFi3 and HiFi4 column multiplies whose two sources have different register formats, so the schedule has two fidelity phases (a wide SrcA with a narrow SrcB, or the reverse with a phase step of two)."""
+    """HiFi3 and HiFi4 column and row multiplies whose two sources have different register formats, so the schedule has two fidelity phases (a wide SrcA with a narrow SrcB, or the reverse with a phase step of two)."""
     test_eltwise_binary_broadcast_quasar(
         formats,
         dest_acc,
