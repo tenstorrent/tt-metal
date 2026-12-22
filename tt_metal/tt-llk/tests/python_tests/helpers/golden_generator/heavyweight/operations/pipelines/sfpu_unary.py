@@ -11,12 +11,14 @@ the ``ckernel_sfpu_*.h`` kernels of Quasar run them.
 ``ckernel_sfpu_signbit.h``, ``ckernel_sfpu_comp.h``,
 ``ckernel_sfpu_rounding_ops.h``, ``ckernel_sfpu_relu.h`` and
 ``ckernel_sfpu_clamp.h``, all exact on fp32 values.
+``MathFunction`` is every other float unary kernel of the main family, as the
+function it approximates, rounded once to fp32.
 """
 
 import struct
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, ClassVar, Sequence
+from typing import TYPE_CHECKING, Callable, ClassVar, Dict, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
@@ -36,6 +38,7 @@ from ...data_transfer_blocks.units.sfpu import (
     SfpuReg,
     VectorUnit,
     _mad,
+    _to_bf16,
     _to_fp32,
     _wrap_int32,
     flush_to_zero,
@@ -510,17 +513,164 @@ class Clamp(_FloatDestOp):
         _write_values(vu, self)
 
 
+class UnaryFunction(Enum):
+    """The function a float unary kernel approximates."""
+
+    RSQRT = auto()
+    RECIPROCAL = auto()
+    SQRT = auto()
+    LOG = auto()
+    LOG2 = auto()
+    LOG10 = auto()
+    ERFINV = auto()
+    TANH = auto()
+    SIGMOID = auto()
+    SILU = auto()
+    HARDMISH = auto()
+    MISH = auto()
+    TANHSHRINK = auto()
+    SOFTPLUS = auto()
+    SOFTSIGN = auto()
+    I0 = auto()
+    ERF = auto()
+    ERFC = auto()
+    DIGAMMA = auto()
+    SIN = auto()
+    COS = auto()
+    TAN = auto()
+    ACOSH = auto()
+    ASINH = auto()
+    ATANH = auto()
+    ATAN = auto()
+    ASIN = auto()
+    ACOS = auto()
+    GELU = auto()
+
+
+def _i0(x: torch.Tensor) -> torch.Tensor:
+    """I0, which is even and unbounded, so infinite at an infinity, where
+    torch gives NaN."""
+    return torch.where(torch.isinf(x), float("inf"), torch.special.i0(x))
+
+
+def _hardmish(x: torch.Tensor) -> torch.Tensor:
+    """x * clamp(0.5 * x + 1, 0, 1), each MAD rounded to fp32 as the kernel
+    computes it."""
+    scale = _mad(0.5, x, torch.ones_like(x)).clamp(0.0, 1.0)
+    return _mad(x, scale)
+
+
+def _gelu(x: torch.Tensor) -> torch.Tensor:
+    """x * Phi(x), as 0.5 * x * erfc(-x / sqrt(2)), which does not cancel to
+    zero in the negative tail."""
+    return 0.5 * x * torch.special.erfc(-x / 2.0**0.5)
+
+
+#: Each function on float64, and whether the kernel rounds its result to the
+#: nearest bf16 for a Float16_b Dest, where the others leave the truncating
+#: store to drop the low bits.
+_FUNCTIONS: Dict[UnaryFunction, Tuple[Callable[[torch.Tensor], torch.Tensor], bool]] = {
+    UnaryFunction.RSQRT: (torch.rsqrt, True),
+    UnaryFunction.RECIPROCAL: (torch.reciprocal, False),
+    UnaryFunction.SQRT: (torch.sqrt, False),
+    UnaryFunction.LOG: (torch.log, True),
+    UnaryFunction.LOG2: (torch.log2, True),
+    UnaryFunction.LOG10: (torch.log10, True),
+    UnaryFunction.ERFINV: (torch.erfinv, False),
+    UnaryFunction.TANH: (torch.tanh, True),
+    UnaryFunction.SIGMOID: (torch.sigmoid, False),
+    UnaryFunction.SILU: (torch.nn.functional.silu, False),
+    UnaryFunction.HARDMISH: (_hardmish, True),
+    UnaryFunction.MISH: (torch.nn.functional.mish, True),
+    UnaryFunction.TANHSHRINK: (lambda x: x - torch.tanh(x), True),
+    UnaryFunction.SOFTPLUS: (torch.nn.functional.softplus, True),
+    UnaryFunction.SOFTSIGN: (torch.nn.functional.softsign, False),
+    UnaryFunction.I0: (_i0, False),
+    UnaryFunction.ERF: (torch.erf, True),
+    UnaryFunction.ERFC: (torch.erfc, False),
+    UnaryFunction.DIGAMMA: (torch.digamma, False),
+    UnaryFunction.SIN: (torch.sin, True),
+    UnaryFunction.COS: (torch.cos, True),
+    UnaryFunction.TAN: (torch.tan, True),
+    UnaryFunction.ACOSH: (torch.acosh, True),
+    UnaryFunction.ASINH: (torch.asinh, True),
+    UnaryFunction.ATANH: (torch.atanh, True),
+    UnaryFunction.ATAN: (torch.atan, True),
+    UnaryFunction.ASIN: (torch.asin, True),
+    UnaryFunction.ACOS: (torch.acos, True),
+    UnaryFunction.GELU: (_gelu, True),
+}
+
+
+@dataclass(frozen=True)
+class MathFunction(_FloatDestOp):
+    """A float unary kernel as the function it approximates: computed on the
+    loaded value in float64 and rounded once to fp32.
+
+    The kernels' polynomials and tables are not modelled, as for
+    SFPNONLINEAR's exponential, so a result is the correctly rounded fp32 of
+    the function rather than the kernel's approximation of it. For a
+    Float16_b Dest, the kernels that round to the nearest bf16 before the
+    store do so here too, and the others leave the store to truncate.
+    Granular writes the same value into the loaded register.
+    """
+
+    function: UnaryFunction
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        fn, _ = _FUNCTIONS[self.function]
+        return flush_to_zero(_to_fp32(fn(x.to(torch.float64))))
+
+    def _rounded(self, x: torch.Tensor, dest_format: DataFormat) -> torch.Tensor:
+        """The result as the kernel hands it to the store."""
+        if self.function == UnaryFunction.GELU and dest_format == DataFormat.Float16_b:
+            # On a 16-bit Dest the kernel's contract is torch's bf16 gelu,
+            # which saturates to 0 below about -5.5.
+            return torch.nn.functional.gelu(x.to(torch.bfloat16)).to(torch.float64)
+        value = self.values(x)
+        if dest_format == DataFormat.Float16_b and _FUNCTIONS[self.function][1]:
+            value = _to_bf16(value, nearest=True)
+        return value
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        dest_values: torch.Tensor,
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The function of one Dest tile holding `dest_format`, as the new
+        Dest."""
+        if dest_format not in _FLOAT_FORMATS:
+            raise ValueError(
+                f"{self.function.name} on a {dest_format} Dest is not modelled"
+            )
+        if model == SfpuModel.Simplified:
+            x = dest_values.to(torch.float64)
+            return _simplified_store(self._rounded(x, dest_format), dest_format)
+        name = self.function.name.lower()
+        dst, vu, addr = _start(blocks, dest_values, dest_format, geometry, name)
+        vu.sfpload(_L0, Mod0.SRCB, addr)
+        value = self._rounded(vu.lreg[_L0], dest_format)
+        vu._write(_L0, value, vu.lane_enabled())  # pylint: disable=protected-access
+        vu.sfpstore(_L0, Mod0.SRCB, addr)
+        return dst.read_values(dest_format, dest_values.numel())
+
+
 __all__ = [
     "Abs",
     "Clamp",
     "Exp",
     "Lrelu",
+    "MathFunction",
     "Negative",
     "ReluMax",
     "ReluMin",
     "Rounding",
     "RoundingOp",
     "Signbit",
+    "UnaryFunction",
     "ZeroComp",
     "ZeroCompare",
     "exp_fp32_accurate",

@@ -48,6 +48,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Lerp,
     Lrelu,
     Mac,
+    MathFunction,
     MatmulGolden,
     MatmulLayout,
     MatmulSpec,
@@ -74,6 +75,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Square,
     Swiglu,
     Typecast,
+    UnaryFunction,
     Welfords,
     WelfordsLayout,
     WelfordsSlot,
@@ -3573,6 +3575,69 @@ def test_float_unary_refuses_an_int_dest():
         ValueError, match="Abs on a"
     ):
         get_golden(SfpuSpec(Abs(), unpack_to_dest=True), QUASAR).run(
+            torch.ones(1024, dtype=torch.int32),
+            DataFormat.Int32,
+            DataFormat.Int32,
+            dest_acc=True,
+        )
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize("function", list(UnaryFunction), ids=lambda f: f.name)
+def test_math_function_models_agree(function, fmt):
+    """Granular and Simplified give the same tile."""
+    torch.manual_seed(0)
+    values = (torch.rand(1024) * 1.8 - 0.9).tolist()
+    op = MathFunction(function)
+    granular = _float_unary(op, values, fmt, SfpuModel.Granular)
+    simplified = _float_unary(op, values, fmt, SfpuModel.Simplified)
+    assert _bits_equal(granular, simplified)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_math_function_is_the_correctly_rounded_fp32(model):
+    """sqrt(2) rounded once to fp32."""
+    out = _float_unary(MathFunction(UnaryFunction.SQRT), [2.0], model=model)
+    assert out.tolist() == [float(torch.tensor(2.0**0.5, dtype=torch.float32))]
+
+
+@pytest.mark.parametrize(
+    "function, nearest",
+    [(UnaryFunction.SQRT, False), (UnaryFunction.SIN, True)],
+    ids=lambda v: v.name if isinstance(v, UnaryFunction) else None,
+)
+def test_math_function_bf16_rounding_follows_the_kernel(function, nearest):
+    """On a Float16_b Dest a kernel that rounds to the nearest bf16 does, and
+    the others leave the store to truncate."""
+    x = float(torch.tensor(1.3).to(torch.bfloat16))
+    exact = {UnaryFunction.SQRT: x**0.5, UnaryFunction.SIN: math.sin(x)}[function]
+    fp32 = torch.tensor(exact, dtype=torch.float32)
+    truncated = float((fp32.view(torch.int32) & ~0xFFFF).view(torch.float32))
+    rounded = float(fp32.to(torch.bfloat16))
+    out = _float_unary(MathFunction(function), [x], DataFormat.Float16_b)
+    assert out.tolist() == [rounded if nearest else truncated]
+
+
+def test_math_function_i0_of_an_infinity_is_infinite():
+    """I0 is even and unbounded, where torch gives NaN."""
+    out = _float_unary(MathFunction(UnaryFunction.I0), [math.inf, -math.inf])
+    assert out.tolist() == [math.inf, math.inf]
+
+
+def test_math_function_hardmish_runs_the_kernel_mads():
+    """x * clamp(0.5 * x + 1, 0, 1): zero below -2, x above 0."""
+    out = _float_unary(MathFunction(UnaryFunction.HARDMISH), [-3.0, -1.0, 2.0])
+    assert out.tolist() == [-0.0, -0.5, 2.0]
+
+
+def test_math_function_refuses_an_int_dest():
+    """The float kernels are modelled on Float32 and Float16_b only."""
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="SQRT on a"
+    ):
+        get_golden(
+            SfpuSpec(MathFunction(UnaryFunction.SQRT), unpack_to_dest=True), QUASAR
+        ).run(
             torch.ones(1024, dtype=torch.int32),
             DataFormat.Int32,
             DataFormat.Int32,

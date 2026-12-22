@@ -15,7 +15,9 @@ from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     Abs,
     Clamp,
+    Exp,
     Lrelu,
+    MathFunction,
     Negative,
     ReluMax,
     ReluMin,
@@ -25,6 +27,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Signbit,
     Square,
     Typecast,
+    UnaryFunction,
     ZeroComp,
     ZeroCompare,
     get_golden,
@@ -1856,7 +1859,45 @@ HEAVYWEIGHT_UNARY_OPS = {
     MathOperation.ReluMax: ReluMax(RELU_MAX_THRESHOLD),
     MathOperation.Lrelu: Lrelu(),
     MathOperation.Clamp: Clamp(),
+    # The rest as the function each kernel approximates, rounded once to fp32.
+    MathOperation.Rsqrt: MathFunction(UnaryFunction.RSQRT),
+    MathOperation.Reciprocal: MathFunction(UnaryFunction.RECIPROCAL),
+    MathOperation.Sqrt: MathFunction(UnaryFunction.SQRT),
+    MathOperation.Log: MathFunction(UnaryFunction.LOG),
+    MathOperation.LogWithBase: MathFunction(UnaryFunction.LOG2),
+    MathOperation.Log10: MathFunction(UnaryFunction.LOG10),
+    MathOperation.Erfinv: MathFunction(UnaryFunction.ERFINV),
+    MathOperation.Tanh: MathFunction(UnaryFunction.TANH),
+    MathOperation.Sigmoid: MathFunction(UnaryFunction.SIGMOID),
+    MathOperation.Silu: MathFunction(UnaryFunction.SILU),
+    MathOperation.Hardmish: MathFunction(UnaryFunction.HARDMISH),
+    MathOperation.Mish: MathFunction(UnaryFunction.MISH),
+    MathOperation.Tanhshrink: MathFunction(UnaryFunction.TANHSHRINK),
+    MathOperation.Softplus: MathFunction(UnaryFunction.SOFTPLUS),
+    MathOperation.Softsign: MathFunction(UnaryFunction.SOFTSIGN),
+    MathOperation.I0: MathFunction(UnaryFunction.I0),
+    MathOperation.Erf: MathFunction(UnaryFunction.ERF),
+    MathOperation.Erfc: MathFunction(UnaryFunction.ERFC),
+    MathOperation.Digamma: MathFunction(UnaryFunction.DIGAMMA),
+    MathOperation.Sin: MathFunction(UnaryFunction.SIN),
+    MathOperation.Cos: MathFunction(UnaryFunction.COS),
+    MathOperation.Tan: MathFunction(UnaryFunction.TAN),
+    MathOperation.Acosh: MathFunction(UnaryFunction.ACOSH),
+    MathOperation.Asinh: MathFunction(UnaryFunction.ASINH),
+    MathOperation.Atanh: MathFunction(UnaryFunction.ATANH),
+    MathOperation.Atan: MathFunction(UnaryFunction.ATAN),
+    MathOperation.Asin: MathFunction(UnaryFunction.ASIN),
+    MathOperation.Acos: MathFunction(UnaryFunction.ACOS),
+    MathOperation.Gelu: MathFunction(UnaryFunction.GELU),
 }
+
+
+def _heavyweight_unary_op(mathop: MathOperation, approx_mode: ApproximationMode):
+    """The heavyweight op of `mathop`. Exp is the only one whose path the
+    approximation mode picks."""
+    if mathop == MathOperation.Exp:
+        return Exp(approx_mode)
+    return HEAVYWEIGHT_UNARY_OPS[mathop]
 
 
 def _variant_dest_format(variant: QuasarSfpuVariant) -> DataFormat:
@@ -1880,7 +1921,7 @@ def _heavyweight_unary(mathop: MathOperation, variant: QuasarSfpuVariant) -> boo
     """
     dest_format = _variant_dest_format(variant)
     return (
-        mathop in HEAVYWEIGHT_UNARY_OPS
+        (mathop in HEAVYWEIGHT_UNARY_OPS or mathop == MathOperation.Exp)
         and format_dict[variant.formats.input_format].is_floating_point
         and dest_format in (DataFormat.Float32, DataFormat.Float16_b)
         and not (
@@ -1890,13 +1931,19 @@ def _heavyweight_unary(mathop: MathOperation, variant: QuasarSfpuVariant) -> boo
 
 
 def unary_golden(
-    variant: QuasarSfpuVariant, mathop: MathOperation, src_A: torch.Tensor
+    variant: QuasarSfpuVariant,
+    mathop: MathOperation,
+    approx_mode: ApproximationMode,
+    src_A: torch.Tensor,
 ) -> torch.Tensor:
     """The heavyweight golden for one main-family float variant: the copy into
     Dest, the SFPU op, and the pack."""
     dest_format = _variant_dest_format(variant)
     golden = get_golden(
-        SfpuSpec(HEAVYWEIGHT_UNARY_OPS[mathop], unpack_to_dest=variant.unpack_to_dest),
+        SfpuSpec(
+            _heavyweight_unary_op(mathop, approx_mode),
+            unpack_to_dest=variant.unpack_to_dest,
+        ),
         QUASAR,
     )
     formats = variant.formats
@@ -2504,6 +2551,7 @@ def run_eltwise_unary_sfpu_quasar(
                 unary_golden(
                     format_variant,
                     mathop,
+                    approx_mode,
                     (
                         _elwadd_datacopy_dest_image(src_A)
                         if _drops_zero_and_nan_sign(mathop, format_variant)
