@@ -95,6 +95,187 @@ sfpi_inline sfpi::vFloat calculate_sfpu_binary_power(sfpi::vFloat base, sfpi::vF
     return result;
 }
 
+#ifndef DISABLE_SFPLOADMACRO
+// True when calculate_sfpu_binary_load_macro serves the call: ADD, SUB, RSUB or MUL with no software step between
+// the multiply-add and the store. Programming the macro and keeping the slots behind the last row free costs 10
+// instructions per call and the rows save 3 or 4 each, so a call of fewer than 4 rows keeps the sfpi body.
+template <BinaryOp BINOP, int ITERATIONS, bool software_rounding>
+inline constexpr bool binary_arith_uses_load_macro =
+    (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL) &&
+    !software_rounding && ITERATIONS >= 4;
+
+// ADD, SUB, RSUB and MUL as one multiply-add per row, scheduled by SFPLOADMACRO.
+//
+// Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
+//
+// The output is one of the inputs (2 instructions per row). b is the input that is also the output:
+//
+// t | Load | Simple | MAD                  | Round | Store   |
+// - | ---- | ------ | -------------------- | ----- | ------- |
+// 0 |  a   |        |                      |       |         |
+// 1 | [b]  |        |                      |       |         |
+// 0 | ...  |        | [b] L16 = op(a, [b]) |       |         |
+// 1 | ...  |        |                      |       |         |
+// 0 | ...  |        |                      |       | [b] L16 |
+//
+// Otherwise (3 instructions per row). a is in0 and b is in1. The third instruction loads the output row into a
+// only because a scheduled store writes to the address of its own SFPLOADMACRO; the value it loads is not used and
+// lands when the multiply-add has read a:
+//
+// t | Load | Simple | MAD                  | Round | Store   |
+// - | ---- | ------ | -------------------- | ----- | ------- |
+// 0 |  a   |        |                      |       |         |
+// 1 | [b]  |        |                      |       |         |
+// 2 | [a]  |        | [b] L16 = op(a, [b]) |       |         |
+// 0 | ...  |        |                      |       |         |
+// 1 | ...  |        |                      |       | [a] L16 |
+//
+// The multiply-add is the word the sfpi body issues, with the same operand in each of VA, VB and VC, so the
+// result is the same for every input. A scheduled instruction takes the loaded register as VB or as VC, never as
+// VA; MUL has in0 in VA, so MUL with the output on in0 takes the 3-instruction form.
+//
+// Every scheduled instruction counts cycles from its own SFPLOADMACRO: the multiply-add runs in the next slot and
+// the store late enough to read LReg[16] after the multiply-add wrote it and before the multiply-add of the next
+// row does. Neither depends on when the following instructions are issued. The body issues only SFPLOAD,
+// SFPLOADMACRO and SFPNOP, which no scheduled instruction can displace.
+//
+// The macro is programmed here, on every call, and not by the init: add/sub/rsub/mul_binary_tile_init() program
+// nothing, and callers rely on that (one init serving several of these ops, or a call with no init of its own).
+// A call leaves sequence registers 0 (and 1), instruction template 0, Misc, LReg[0], LReg[1], LReg[16] and replay
+// slots 0..2 changed: a kernel that uses SFPLOADMACRO or recorded replay slots has to be initialised again after
+// it. Loads and stores use ADDR_MOD_7 (no step) and ADDR_MOD_6 (dest += 2) as the hw configure leaves them.
+template <BinaryOp BINOP, int ITERATIONS>
+inline void calculate_sfpu_binary_load_macro(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    static_assert(
+        binary_arith_uses_load_macro<BINOP, ITERATIONS, false /*software_rounding*/>,
+        "SFPLOADMACRO form: ADD/SUB/RSUB/MUL over at least 4 rows");
+
+    constexpr std::uint32_t a = p_sfpu::LREG0;
+    constexpr std::uint32_t b = p_sfpu::LREG1;
+
+    const std::uint32_t offset0 = (dst_index_in0 * 32) << 1;
+    const std::uint32_t offset1 = (dst_index_in1 * 32) << 1;
+    const std::uint32_t offset2 = (dst_index_out * 32) << 1;
+
+    // Where the sfpi body has each input in its multiply-add:
+    //   ADD     1.0 * in0  + in1    in0 = VB, in1 = VC
+    //   SUB   -(1.0 * in1) + in0    in0 = VC, in1 = VB
+    //   RSUB  -(1.0 * in0) + in1    in0 = VB, in1 = VC
+    //   MUL     in0 * in1  + 0      in0 = VA, in1 = VB
+    // in0 is VB for ADD and RSUB, in1 for SUB and MUL; a scheduled instruction can take in0 except for MUL.
+    constexpr bool in1_is_vb = BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL;
+    constexpr bool in0_can_be_scheduled = BINOP != BinaryOp::MUL;
+
+    // Sequence bytes: bit 7 = the loaded register is VB (clear: VC), bit 6 = the result goes to LReg[16] (store:
+    // the source is LReg[16]), bits 5:3 = delay, bits 2:0 = 4 + template index (store: 3 = SFPSTORE).
+    constexpr std::uint32_t mad_bits_vb = 0x80 | 0x40 | (0 << 3) | 4;
+    constexpr std::uint32_t mad_bits_vc = 0x00 | 0x40 | (0 << 3) | 4;
+
+    if (dst_index_out == dst_index_in1 || (in0_can_be_scheduled && dst_index_out == dst_index_in0)) {
+        // b is the input that is also the output and a is the other input. Written without a branch on which of
+        // the two it is, so that both cases share one copy of the code below.
+        const std::uint32_t out_is_in1 = dst_index_out == dst_index_in1;
+        const std::uint32_t offset_a = offset0 + offset1 - offset2;
+        const std::uint32_t offset_b = offset2;
+        const std::uint32_t b_is_vb = in1_is_vb ? out_is_in1 : out_is_in1 ^ 1;
+        const std::uint32_t mad_bits = mad_bits_vc | (b_is_vb * (mad_bits_vb ^ mad_bits_vc));
+
+        // Macro 0: multiply-add in the slot after the load, result to LReg[16]; store of LReg[16] two slots later.
+        constexpr std::uint32_t simple_bits = 0;
+        constexpr std::uint32_t round_bits = 0;
+        constexpr std::uint32_t store_bits = 0x00 | 0x40 | (2 << 3) | 3;
+        TT_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 0, 0);
+
+        // Misc: {
+        //   StoreMod0: DEFAULT,
+        //   UsesLoadMod0ForStore: {1},
+        //   UnitDelayKind: {0}, (every unit counts cycles)
+        // }
+        TTI_SFPCONFIG(0x010, 8, 1);
+
+        // InstructionTemplate[0]: the multiply-add. The scheduled copy takes b in place of VB or VC.
+        if constexpr (BINOP == BinaryOp::MUL) {
+            TTI_SFPMUL(a, a, p_sfpu::LCONST_0, 12, 0);
+        } else {
+            TTI_SFPADD(p_sfpu::LCONST_1, a, a, 12, BINOP == BinaryOp::ADD ? 0 : 1);  // mod1 bit 0: -(VA * VB)
+        }
+
+        // With the template write and the first SFPLOAD, four instructions between the sequence and Misc writes
+        // and the first SFPLOADMACRO.
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+
+        load_replay_buf(0, 2, [offset_a, offset_b] {
+            TT_SFPLOAD(a, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_a);
+            TT_SFPLOADMACRO((0 << 2) | (b & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_b | (b >> 2));
+        });
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            TTI_REPLAY(0, 2, 0, 0);
+        }
+
+        // The last multiply-add runs in the first slot behind its SFPLOADMACRO and the last store in the third.
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+    } else {
+        // Macro 1: store of LReg[16] in the second slot behind the load.
+        {
+            constexpr std::uint32_t simple_bits = 0;
+            constexpr std::uint32_t mad_bits = 0;
+            constexpr std::uint32_t round_bits = 0;
+            constexpr std::uint32_t store_bits = 0x00 | 0x40 | (1 << 3) | 3;
+            TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+            TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+            TTI_SFPCONFIG(0, 4 + 1, 0);
+        }
+
+        // Macro 0: multiply-add in the slot after the load, result to LReg[16]. No store.
+        {
+            constexpr std::uint32_t simple_bits = 0;
+            constexpr std::uint32_t mad_bits = in1_is_vb ? mad_bits_vb : mad_bits_vc;
+            TTI_SFPCONFIG((mad_bits << 8) | simple_bits, 4 + 0, 1);
+        }
+
+        // Misc: {
+        //   StoreMod0: DEFAULT,
+        //   UsesLoadMod0ForStore: {1,1},
+        //   UnitDelayKind: {0,0}, (every unit counts cycles)
+        // }
+        TTI_SFPCONFIG(0x030, 8, 1);
+
+        // InstructionTemplate[0]: the multiply-add. The scheduled copy takes b in place of VB or VC.
+        if constexpr (BINOP == BinaryOp::MUL) {
+            TTI_SFPMUL(a, a, p_sfpu::LCONST_0, 12, 0);
+        } else {
+            TTI_SFPADD(p_sfpu::LCONST_1, a, a, 12, BINOP == BinaryOp::ADD ? 0 : 1);  // mod1 bit 0: -(VA * VB)
+        }
+
+        // With the template write and the first SFPLOAD, four instructions between the sequence and Misc writes
+        // and the first SFPLOADMACRO.
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+
+        load_replay_buf(0, 3, [offset0, offset1, offset2] {
+            TT_SFPLOAD(a, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset0);
+            TT_SFPLOADMACRO((0 << 2) | (b & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset1 | (b >> 2));
+            TT_SFPLOADMACRO((1 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset2 | (a >> 2));
+        });
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            TTI_REPLAY(0, 3, 0, 0);
+        }
+
+        // The last store runs in the second slot behind its SFPLOADMACRO.
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+    }
+}
+#endif  // DISABLE_SFPLOADMACRO
+
 template <
     bool APPROXIMATION_MODE,
     BinaryOp BINOP,
@@ -104,6 +285,16 @@ template <
 inline void calculate_sfpu_binary(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+#ifndef DISABLE_SFPLOADMACRO
+    // ADD, SUB and RSUB with NearestEven on a 16-bit Dest round in software before the store (below), so they
+    // keep the sfpi body. MUL is never rounded here.
+    constexpr bool round_to_bf16_rne =
+        BINOP != BinaryOp::MUL && !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
+    if constexpr (binary_arith_uses_load_macro<BINOP, ITERATIONS, round_to_bf16_rne>) {
+        calculate_sfpu_binary_load_macro<BINOP, ITERATIONS>(dst_index_in0, dst_index_in1, dst_index_out);
+        return;
+    }
+#endif
     // XLOGY: the log body's two polynomial constants are bound here and held in LREGs across the
     // loop; as literals inside the loop they would be re-materialised on every row.
     // Declared for every op but loaded only for XLOGY: sfpi does not drop an unused SFPLOADI.
@@ -220,6 +411,13 @@ inline void calculate_sfpu_binary(
 template <bool APPROXIMATION_MODE, BinaryOp BINOP, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_binary_mul(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+#ifndef DISABLE_SFPLOADMACRO
+    // A 16-bit Dest rounds the product to bf16 in software and stores x * 0 as +0, so it keeps the sfpi body.
+    if constexpr (binary_arith_uses_load_macro<BinaryOp::MUL, ITERATIONS, !is_fp32_dest_acc_en>) {
+        calculate_sfpu_binary_load_macro<BinaryOp::MUL, ITERATIONS>(dst_index_in0, dst_index_in1, dst_index_out);
+        return;
+    }
+#endif
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
     for (int d = 0; d < ITERATIONS; d++) {
