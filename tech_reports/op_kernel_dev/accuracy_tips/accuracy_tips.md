@@ -139,7 +139,7 @@ With changes:
 <img src="images/error_after.png" style="width:600px;"/>
 
 # Welford-Compatible Mean and Variance Paths
-LayerNorm and GroupNorm require the mean and variance per layer or group. Their `use_welford` option is retained as a compatibility name; it no longer selects one algorithm or guarantees full FP32 operand precision. The shifted two-pass SFPU backend preserves FP32 inputs and accumulates statistics in FP32. The selectors can also choose the tile/FPU backend, including for Blackhole sharded LayerNorm and GroupNorm with spatial padding. On that backend, FP32 operands pass through TF32 SrcA/SrcB even when destination accumulation is FP32, so low-order variation around a large offset can be lost. Backend selection depends on architecture, layout, destination precision and calibrated performance policy. Distributed LayerNorm continues to use an online Welford merge protocol.
+LayerNorm requires the mean and variance per layer. Its `use_welford` option is retained as a compatibility name; it no longer selects one algorithm or guarantees full FP32 operand precision. The shifted two-pass SFPU backend preserves FP32 inputs and accumulates statistics in FP32. The LayerNorm selector can also choose the tile/FPU backend, including for Blackhole sharded LayerNorm. On that backend, FP32 operands pass through TF32 SrcA/SrcB even when destination accumulation is FP32, so low-order variation around a large offset can be lost. Backend selection depends on architecture, layout, destination precision and calibrated performance policy. Distributed LayerNorm continues to use an online Welford merge protocol. GroupNorm uses a unified shifted two-pass implementation with FP32 statistics accumulation—preferring an SFPU shift for FP32 inputs and falling back to an FPU/TF32 shift for interleaved FP32 inputs when the SFPU plan exceeds L1—so callers do not pass `use_welford`.
 
 The online Welford algorithm accumulates the mean and variance in lockstep. See: https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Welford's_online_algorithm. Specifically, the sample mean of the first $n$ elements:
 
@@ -179,13 +179,7 @@ program_config = ttnn.LayerNormDefaultProgramConfig(<other configs>, use_welford
 program_config=ttnn.LayerNormShardedMultiCoreProgramConfig(<other configs>, use_welford=True)
 ```
 
-GroupNorm (specified as boolean input to `ttnn.group_norm`):
-
-```python
-output_tensor = ttnn.group_norm(<other inputs>, use_welford=True)
-```
-
-GroupNorm's shifted two-pass kernel accumulates each local group with a compile-time-known population, so its final scaling uses a reciprocal constant and needs no reciprocals tensor. LayerNorm's blockwise SFPU kernels also combine statistics from successive blocks: they look up reciprocals for the block population, the accumulated population (including a partial final block) and the final width. Distributed LayerNorm additionally uses reciprocals for online Welford updates. These LayerNorm kernels retain the lookup table to avoid runtime division; the compact interleaved SFPU kernel and the tile-reduction kernels do not consume it. Replacing the blockwise lookups with compile-time merge weights would require a separate kernel change, rather than simply removing the tensor. Callers selecting a kernel that consumes the table must supply it as follows:
+GroupNorm always runs its shifted two-pass FP32-accumulated path without any `use_welford` flag or reciprocals tensor (passing `use_welford` is deprecated and ignored). LayerNorm's blockwise SFPU kernels also combine statistics from successive blocks: they look up reciprocals for the block population, the accumulated population (including a partial final block) and the final width. Distributed LayerNorm additionally uses reciprocals for online Welford updates. These LayerNorm kernels retain the lookup table to avoid runtime division; the compact interleaved SFPU kernel and the tile-reduction kernels do not consume it. Replacing the blockwise lookups with compile-time merge weights would require a separate kernel change, rather than simply removing the tensor. Callers selecting a kernel that consumes the table must supply it as follows:
 
 LayerNorm:
 

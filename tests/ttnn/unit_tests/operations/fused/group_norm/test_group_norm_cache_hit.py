@@ -10,12 +10,14 @@ its own output against torch and the cache holds a single program.
 import pytest
 import torch
 import ttnn
+from tt_py_test_utils_common.determinism_report import assert_deterministic
 
 from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import (
     TOLERANCES,
     block_shard_memory_config,
     check_output,
     create_ttnn_input_tensor,
+    shard_config,
     torch_group_norm,
 )
 
@@ -23,9 +25,11 @@ from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils imp
 EPSILONS = (1.0, 1e-5, 1.0)
 
 CASES = [
-    pytest.param((1, 1, 256, 640), 32, None, ttnn.TILE_LAYOUT, id="interleaved_tile"),
+    pytest.param((1, 1, 256, 640), 32, None, ttnn.TILE_LAYOUT, id="interleaved_tile", marks=pytest.mark.merge_gate),
     pytest.param((1, 1, 1024, 1280), 32, (8, 8), ttnn.TILE_LAYOUT, id="block_sharded_tile_8x8"),
-    pytest.param((1, 1, 1024, 1280), 32, (8, 8), ttnn.ROW_MAJOR_LAYOUT, id="block_sharded_rm_8x8"),
+    pytest.param(
+        (1, 1, 1024, 1280), 32, (8, 8), ttnn.ROW_MAJOR_LAYOUT, id="block_sharded_rm_8x8", marks=pytest.mark.merge_gate
+    ),
 ]
 
 
@@ -116,3 +120,44 @@ def test_affine_presence_is_a_separate_program(device, shape, num_groups, grid, 
         ttnn.deallocate(tt_output)
         ttnn.deallocate(tt_input)
     assert device.num_program_cache_entries() == 2
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["dram_tile", "height_sharded_tile", "block_sharded_rm", "block_sharded_rm_inplace"],
+)
+def test_group_norm_deterministic(device, mode):
+    """Repeated runs on identical inputs must produce bit-identical output across DRAM, sharded, and in-place paths."""
+    torch.manual_seed(0)
+    shape, num_groups = (1, 1, 256, 128), 8
+    C = shape[-1]
+    layout = ttnn.ROW_MAJOR_LAYOUT if "rm" in mode else ttnn.TILE_LAYOUT
+    inplace = mode.endswith("_inplace")
+    if mode == "dram_tile":
+        mem = ttnn.DRAM_MEMORY_CONFIG
+    elif mode == "height_sharded_tile":
+        mem = shard_config(
+            (64, C), (4, 1), ttnn.TensorMemoryLayout.HEIGHT_SHARDED, layout=layout, dtype=ttnn.bfloat16, device=device
+        )
+    else:
+        mem = block_shard_memory_config(shape, (2, 2), layout=layout, dtype=ttnn.bfloat16, device=device)
+
+    x = torch.randn(shape, dtype=torch.bfloat16)
+    _, _, tt_gamma, tt_beta = _affine(C, device, seed=0)
+
+    def run_once():
+        tt_in = create_ttnn_input_tensor(x, device, dtype=ttnn.bfloat16, layout=layout, memory_config=mem)
+        return ttnn.group_norm(
+            tt_in, num_groups, weight=tt_gamma, bias=tt_beta, epsilon=1e-5, memory_config=mem, inplace=inplace
+        )
+
+    out1 = run_once()
+    out2 = run_once()
+    assert_deterministic(
+        ttnn.group_norm,
+        (shape, num_groups),
+        {"mode": mode, "inplace": inplace},
+        out1,
+        out2,
+        run_once,
+    )

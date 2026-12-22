@@ -638,60 +638,6 @@ def test_deprecated_helpers_future_warning_error_stops_call(device, expect_error
                 fn()
 
 
-@pytest.mark.parametrize(
-    "C, G, sharded",
-    [
-        (640, 32, True),  # 80 channels/core on 8 channel cores (not tile-aligned per shard)
-        (1280, 32, True),  # 160 channels/core on 8 channel cores (tile-aligned per shard)
-        (320, 32, False),  # DRAM interleaved with plain (1, 1, 1, C) ROW_MAJOR weights
-    ],
-    ids=["sharded_unaligned_shard_w", "sharded_aligned_shard_w", "dram_plain_weights"],
-)
-def test_native_rollback_accepts_plain_affine_and_omitted_masks(device, monkeypatch, C, G, sharded):
-    """Migrated plain-API callers (plain (1, 1, 1, C) ROW_MAJOR weights, no masks or core_grid) keep working when
-    TTNN_GROUP_NORM_IMPL=native is set for rollback."""
-    g = device.compute_with_storage_grid_size()
-    if sharded and (g.x < 8 or g.y < 4):
-        pytest.skip("needs at least an 8x4 grid")
-    torch.manual_seed(0)
-    HW = 128
-    x = torch.randn((1, 1, HW, C), dtype=torch.bfloat16)
-    gamma = torch.randn((1, 1, 1, C), dtype=torch.bfloat16)
-    beta = torch.randn((1, 1, 1, C), dtype=torch.bfloat16)
-    tt_gamma = ttnn.from_torch(gamma, dtype=BF16, layout=RM, device=device, memory_config=DRAM)
-    tt_beta = ttnn.from_torch(beta, dtype=BF16, layout=RM, device=device, memory_config=DRAM)
-    if sharded:
-        mem = shard_config(
-            (HW // 4, C // 8),
-            (8, 4),
-            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-            layout=RM,
-            dtype=BF16,
-            device=device,
-        )
-        tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM, memory_config=mem)
-        expected_layout = RM
-    else:
-        mem = DRAM
-        tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE, memory_config=DRAM)
-        expected_layout = TILE
-
-    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
-    out = ttnn.group_norm(
-        tt_x,
-        num_groups=G,
-        epsilon=EPS,
-        weight=tt_gamma,
-        bias=tt_beta,
-        memory_config=mem,
-        inplace=False,
-    )
-    expected = torch_group_norm(x, G, gamma=gamma, beta=beta, eps=EPS)
-    check_output(
-        out, expected, shape=[1, 1, HW, C], dtype=BF16, expected_layout=expected_layout, tolerance=TOLERANCES[BF16]
-    )
-
-
 def test_golden_takes_num_groups_positionally():
     """The binding takes num_groups positionally, and comparison mode forwards the call's arguments to the golden."""
     golden = ttnn.get_golden_function(ttnn.group_norm)

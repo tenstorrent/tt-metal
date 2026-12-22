@@ -9,12 +9,8 @@ import ttnn
 from tt_py_test_utils_common.utils_for_testing import assert_numeric_metrics
 
 
-def run_sdxl_base_group_norm_test(
-    device, N, C, H, W, use_welford, layout, inplace, specify_grid=True, perf_test_mode=False
-):
+def run_sdxl_base_group_norm_test(device, N, C, H, W, layout, inplace, perf_test_mode=False):
     num_groups = 32  #  always 32 for SDXL Base
-    if layout == ttnn.TILE_LAYOUT and inplace:
-        pytest.skip("Tile layout requires non-inplace tensors.")
     torch.manual_seed(0)
     if device.core_grid.y == 7:
         pytest.skip()
@@ -26,7 +22,7 @@ def run_sdxl_base_group_norm_test(
 
     if not perf_test_mode:
         # Execute torch group_norm
-        torch_output_tensor = torch.nn.functional.group_norm(torch_input_tensor, num_groups)
+        torch_output_tensor = torch.nn.functional.group_norm(torch_input_tensor, num_groups, eps=1e-12)
         torch_output_tensor = torch_output_tensor.permute(0, 2, 3, 1).view(N, 1, W * H, C)
 
     # Generate ttnn tensor
@@ -58,36 +54,26 @@ def run_sdxl_base_group_norm_test(
         tt_output_tensor = ttnn.from_device(tt_output_tensor)
         tt_output_tensor = ttnn.to_torch(tt_output_tensor)
 
-        if use_welford:
-            pcc_threshold = 0.9995
-            rtol = 0.14
-            atol = 0.085
-            frobenius_threshold = 0.04
-        else:
-            pcc_threshold = 0.9999
-            rtol = 0.065
-            atol = 0.065
-            frobenius_threshold = 0.04
         assert_numeric_metrics(
             torch_output_tensor,
             tt_output_tensor,
-            pcc_threshold=pcc_threshold,
-            rtol=rtol,
-            atol=atol,
-            frobenius_threshold=frobenius_threshold,
+            pcc_threshold=0.9999,
+            rtol=0.065,
+            atol=0.065,
+            frobenius_threshold=0.04,
         )
 
 
-def run_sdxl_base_group_norm(device, input_shape, use_welford, specify_grid=True, perf_test_mode=False):
-    # Only one test case has C == 512, which has TILE_LAYOUT and inplace False
-    # ALL other inputs have ROW_MAJOR_LAYOUT and inplace True
+def run_sdxl_base_group_norm(device, input_shape, perf_test_mode=False):
+    # C == 512 uses TILE layout out of place; all other SDXL shapes use ROW_MAJOR in place.
     N, C, H, W = input_shape
     layout = ttnn.TILE_LAYOUT if C == 512 else ttnn.ROW_MAJOR_LAYOUT
     inplace = layout != ttnn.TILE_LAYOUT
-    run_sdxl_base_group_norm_test(device, N, C, H, W, use_welford, layout, inplace, specify_grid, perf_test_mode)
+    run_sdxl_base_group_norm_test(device, N, C, H, W, layout, inplace, perf_test_mode)
 
 
-def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=True, perf_test_mode=False):
+def run_sdxl_base_group_norm_negative_mask(device, input_shape, perf_test_mode=False):
+    """Block-sharded ROW_MAJOR affine group_norm at an SDXL shape (name kept for perf-suite callers)."""
     num_groups = 32  #  always 32 for SDXL Base 1024x1024
     N, C, H, W = input_shape
     torch.manual_seed(0)
@@ -106,7 +92,7 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
     if not perf_test_mode:
         # Execute torch group_norm
         torch_output_tensor = torch.nn.functional.group_norm(
-            torch_input_tensor, num_groups, weight=torch_weight, bias=torch_bias
+            torch_input_tensor, num_groups, weight=torch_weight, bias=torch_bias, eps=1e-12
         )
         torch_output_tensor = torch_output_tensor.permute(0, 2, 3, 1).view(N, 1, W * H, C)
 
