@@ -1148,7 +1148,7 @@ def test_reduce_block_accumulate_reload_correctness(device):
                 rel = (got - golden).abs().max().item() / scale
                 tag = f"{dim}/cnt={cnt}/{reload}/u2d={int(u2d)}"
                 logger.info(f"reload {tag:40s} rel_err={rel:.3e}")
-                if reload in ("copy_pairs", "copy_uniform", "copy_sfpu", "copy_zero") and not (rel < 0.02):
+                if reload in ("copy_pairs", "copy_sfpu") and not (rel < 0.02):
                     safe_failures.append(f"{tag}: rel {rel:.3e}")
     assert not safe_failures, "CopySeed modes must be correct for ANY accumulator (incl. U2D):\n" + "\n".join(
         safe_failures
@@ -1157,9 +1157,8 @@ def test_reduce_block_accumulate_reload_correctness(device):
 
 def test_reduce_block_accumulate_reload_perf(device):
     """Reload-mode PERF bake-off (device ns per chunked reduce). Measures FoldViaAdd / CopySeedPairs /
-    CopySeedUniform on a Default accumulator, plus CopySeedPairs on an UnpackToDestFp32 accumulator, across
-    odd/even and narrow/wide reduce counts. Answers: is FoldViaAdd meaningfully faster than the safe CopySeed
-    for a Default accumulator (worth keeping as an opt-in)? Correctness is gated elsewhere; this is ns only."""
+    CopySeedSfpuAdd on a Default accumulator, plus CopySeedPairs / CopySeedSfpuAdd on an UnpackToDestFp32
+    accumulator, across odd/even and narrow/wide reduce counts. Correctness is gated elsewhere; this is ns only."""
     trials = _int("REDBLK_TRIALS", "5")
     ki = _int("REDBLK_KERNEL_ITERS", "200")
     num_chunks = _int("REDBLK_CHUNKS", "4")
@@ -1178,12 +1177,9 @@ def test_reduce_block_accumulate_reload_perf(device):
     modes = [
         ("fold", False),
         ("copy_pairs", False),
-        ("copy_uniform", False),
         ("copy_sfpu", False),
-        ("copy_zero", False),
         ("copy_pairs", True),
         ("copy_sfpu", True),
-        ("copy_zero", True),
     ]
     inputs = {(d, h, w): _make_input_sum(device, d, h, w, 1, num_chunks)[0] for d, h, w in cases}
     runners = {}
@@ -1212,23 +1208,22 @@ def test_reduce_block_accumulate_reload_perf(device):
         f"box={socket.gethostname()}  arch={_arch_label(device)}  N={trials} (median)  kernel-iters={ki}  "
         f"num_chunks={num_chunks}  fp32 accum",
         "ns = median device-kernel ns per chunked reduce. fold = FoldViaAdd (Default only); cp = CopySeedPairs; "
-        "cu = CopySeedUniform; cs = CopySeedSfpuAdd; (U2D) suffix = UnpackToDestFp32 accumulator (lossless).",
+        "cs = CopySeedSfpuAdd; (U2D) suffix = UnpackToDestFp32 accumulator (lossless).",
         "",
-        "| dim | cnt | par | fold ns | cp (×) | cu (×) | cs (×) | cp(U2D) (×) | cs(U2D) (×) |",
-        "|---|---:|---|---:|---:|---:|---:|---:|---:|",
+        "| dim | cnt | par | fold ns | cp (×) | cs (×) | cp(U2D) (×) | cs(U2D) (×) |",
+        "|---|---:|---|---:|---:|---:|---:|---:|",
     ]
     for d, h, w in cases:
         cnt = w if d == "row" else h
         par = "odd" if cnt & 1 else "even"
         f = med(d, h, w, "fold", False)
         cp = med(d, h, w, "copy_pairs", False)
-        cu = med(d, h, w, "copy_uniform", False)
         cs = med(d, h, w, "copy_sfpu", False)
         cpu = med(d, h, w, "copy_pairs", True)
         csu = med(d, h, w, "copy_sfpu", True)
         lines.append(
-            f"| {d} | {cnt} | {par} | {f:.0f} | {cp:.0f} ({cp / f:.2f}×) | {cu:.0f} ({cu / f:.2f}×) | "
-            f"{cs:.0f} ({cs / f:.2f}×) | {cpu:.0f} ({cpu / f:.2f}×) | {csu:.0f} ({csu / f:.2f}×) |"
+            f"| {d} | {cnt} | {par} | {f:.0f} | {cp:.0f} ({cp / f:.2f}×) | {cs:.0f} ({cs / f:.2f}×) | "
+            f"{cpu:.0f} ({cpu / f:.2f}×) | {csu:.0f} ({csu / f:.2f}×) |"
         )
     report = "\n".join(lines) + "\n"
     logger.info("\n" + report)
@@ -1237,9 +1232,8 @@ def test_reduce_block_accumulate_reload_perf(device):
         logger.info(
             f"RELOAD-PERF {d:6s} cnt={cnt} {'odd ' if cnt & 1 else 'even'}  "
             f"fold={med(d, h, w, 'fold', False):.0f}  cp={med(d, h, w, 'copy_pairs', False):.0f}  "
-            f"cu={med(d, h, w, 'copy_uniform', False):.0f}  cs={med(d, h, w, 'copy_sfpu', False):.0f}  "
-            f"cz={med(d, h, w, 'copy_zero', False):.0f}  cp_U2D={med(d, h, w, 'copy_pairs', True):.0f}  "
-            f"cs_U2D={med(d, h, w, 'copy_sfpu', True):.0f}  cz_U2D={med(d, h, w, 'copy_zero', True):.0f} ns"
+            f"cs={med(d, h, w, 'copy_sfpu', False):.0f}  cp_U2D={med(d, h, w, 'copy_pairs', True):.0f}  "
+            f"cs_U2D={med(d, h, w, 'copy_sfpu', True):.0f} ns"
         )
     if report_path := os.environ.get("REDBLK_RELOAD_REPORT"):
         Path(report_path).write_text(report)

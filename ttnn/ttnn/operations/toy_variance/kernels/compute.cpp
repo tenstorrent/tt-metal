@@ -58,10 +58,9 @@ void kernel_main() {
     constexpr auto bin_block_shape = ckl::IterationShape::grid(Ht, BLOCK_SIZE);
 
     // For non-tile-aligned W: select the partial scaler tile (idx 1) on the last W-tile. Only the
-    // LAST block holds that tile, so the partial scaler is passed on the last block and ::none() on
+    // LAST block holds that tile, so the partial mode is passed on the last block and ::None on
     // every earlier one.
-    constexpr auto partial_scaler =
-        HAS_PARTIAL_W ? ckl::ReducePartialScaler::with_partial() : ckl::ReducePartialScaler::none();
+    constexpr auto partial_mode = ckl::reduce_partial_mode(ckl::ReduceAlgorithm::Native, HAS_PARTIAL_W);
 
     // ---------- Pass 1: streaming mean ----------
     // Scaler = 1/N (with partial-scaler-zeroed padded positions) converts SUM into mean. One
@@ -69,11 +68,14 @@ void kernel_main() {
     for (uint32_t b = 0; b < NUM_BLOCKS; ++b) {
         const bool is_last = (b + 1 == NUM_BLOCKS);
         ckl::reduce<ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW, dfb::in_tiles, dfb::scaler, dfb::mean>(
+            dfb_in_tiles,
+            dfb_scaler,
+            dfb_mean,
             reduce_block_shape,
             ckl::ReduceInputMemoryLayout::contiguous(),
-            ckl::Accumulate::at(dfb::mean, b),
+            ckl::Accumulate::at(dfb_mean, b),
             ckl::NoOp{},
-            is_last ? partial_scaler : ckl::ReducePartialScaler::none());
+            is_last ? partial_mode : ckl::ReducePartialMode::None);
     }
 
     // ---------- Pass 2: streaming variance via (x - mean)^2 ----------
@@ -99,7 +101,7 @@ void kernel_main() {
             bin_block_shape, dfb_centered_sq, dfb_centered_sq);
 
         const bool is_last = (b + 1 == NUM_BLOCKS);
-        const auto block_scaler = is_last ? partial_scaler : ckl::ReducePartialScaler::none();
+        const auto block_partial_mode = is_last ? partial_mode : ckl::ReducePartialMode::None;
 
         if constexpr (COMPUTE_STD_DEV) {
             if (is_last) {
@@ -109,14 +111,17 @@ void kernel_main() {
                     dfb::centered_sq,
                     dfb::scaler,
                     dfb::variance>(
+                    dfb_centered_sq,
+                    dfb_scaler,
+                    dfb_variance,
                     reduce_block_shape,
                     ckl::ReduceInputMemoryLayout::contiguous(),
-                    ckl::Accumulate::at(dfb::variance, b),
+                    ckl::Accumulate::at(dfb_variance, b),
                     [](uint32_t dst) {
                         sqrt_tile_init();
                         sqrt_tile(dst);
                     },
-                    block_scaler);
+                    block_partial_mode);
                 continue;
             }
         }
@@ -127,11 +132,14 @@ void kernel_main() {
             dfb::centered_sq,
             dfb::scaler,
             dfb::variance>(
+            dfb_centered_sq,
+            dfb_scaler,
+            dfb_variance,
             reduce_block_shape,
             ckl::ReduceInputMemoryLayout::contiguous(),
-            ckl::Accumulate::at(dfb::variance, b),
+            ckl::Accumulate::at(dfb_variance, b),
             ckl::NoOp{},
-            block_scaler);
+            block_partial_mode);
     }
 
     // dfb::mean was held across pass 2 (Upfront wait, no pop) -- release it now.

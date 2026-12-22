@@ -219,7 +219,7 @@ ckl::eltwise_chain<ckl::SetupOwner::Caller>(
 rejected there); a 2D walk uses `grid(H, W)` with `TileAddressing::Strided` + a `StridedTileRange{base,
 row_stride}` per operand. **Odd N does not tile into halves.** For the specific case of summing tiles that
 are ALREADY reduced (per-core partials from an earlier `REDUCE_ROW`), `reduce_helpers_compute.hpp` does it
-for you — `ReduceAlgorithm::AccumulateViaAdd` + `ReduceWithinTile::Skip`.
+for you — `ReduceAlgorithm::TileSum` + `ReduceWithinTile::Skip`.
 
 ## ⭐⭐ T2 — [`compute_fusion`](compute_fusion/README.md)
 **Concept:** fusing a small expression through DEST vs. computing it as separate helper calls that
