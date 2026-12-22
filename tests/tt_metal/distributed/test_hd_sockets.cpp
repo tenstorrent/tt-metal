@@ -108,7 +108,7 @@ void drive_h2d_socket(
         for (uint32_t j = 0; j < num_writes; j += pages_per_write) {
             uint32_t* src = src_vec.data() + (j * page_size_words);
             const uint32_t pages = std::min(pages_per_write, num_writes - j);
-            if (j % (2 * pages_per_write) == 0) {
+            if (pages_per_write == 1 || j % (2 * pages_per_write) == 0) {
                 input_socket.write(src, pages);
             } else {
                 while (!experimental::detail::try_write(input_socket, src, pages)) {
@@ -764,14 +764,16 @@ TEST_F(H2DSocketSingleDeviceFixture, H2DSocketMultiPageWriteAcrossFifoEnd) {
     if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
         GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
     }
-    // A FIFO of 4 pages written 3 pages at a time: most writes continue at the start of the FIFO.
+    // A FIFO of 4 pages written 3 pages at a time: most writes continue at the start of the FIFO. The second size is
+    // not a multiple of the page size, so the ring ends half a page before the FIFO does.
     constexpr uint32_t kPageSize = 1024;
-    constexpr uint32_t kFifoSize = 4 * kPageSize;
     constexpr uint32_t kDataSize = 12 * kPageSize;
     const MeshCoreCoord recv_core(MeshCoordinate(0, 0), CoreCoord(0, 0));
     for (auto h2d_mode : {H2DMode::HOST_PUSH, H2DMode::DEVICE_PULL}) {
-        auto input_socket = H2DSocket(mesh_device_, recv_core, BufferType::L1, kFifoSize, h2d_mode);
-        drive_h2d_socket(mesh_device_, input_socket, kPageSize, kDataSize, 4, recv_core, 3);
+        for (const uint32_t fifo_size : {4 * kPageSize, 4 * kPageSize + kPageSize / 2}) {
+            auto input_socket = H2DSocket(mesh_device_, recv_core, BufferType::L1, fifo_size, h2d_mode);
+            drive_h2d_socket(mesh_device_, input_socket, kPageSize, kDataSize, 4, recv_core, 3);
+        }
     }
 }
 
