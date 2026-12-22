@@ -418,8 +418,9 @@ class TTDiffusionConditioning(Module):
         ttnn.deallocate(single_norm)
 
         # Unsqueeze dim=-3 -> [..., 1, N, c_s] (outer dim before tile dims, stays TILE_LAYOUT).
-        s_lead = tuple(int(d) for d in single_proj.shape[:-2])
-        n_tokens = int(single_proj.shape[-2])
+        s_shape = tuple(int(d) for d in single_proj.shape)
+        s_lead = s_shape[:-2]
+        n_tokens = s_shape[-2]
         single_exp = ttnn.reshape(single_proj, (*s_lead, 1, n_tokens, self.c_s))
 
         # Noise conditioning: [..., N_sample, 1, c_s]
