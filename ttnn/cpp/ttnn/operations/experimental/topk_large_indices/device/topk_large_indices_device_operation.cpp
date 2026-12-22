@@ -131,9 +131,9 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
         TT_FATAL(m.layout() == Layout::ROW_MAJOR, "topk_large_indices valid_length_tensor must be ROW_MAJOR");
         if (attrs.causal_ratio) {
             TT_FATAL(
-                num_rows <= 4096 && m.logical_volume() == num_rows && m.logical_shape()[-1] == num_rows &&
+                m.logical_volume() == num_rows && m.logical_shape()[-1] == num_rows &&
                     m.buffer()->page_size() == num_rows * sizeof(uint32_t),
-                "topk_large_indices query_positions must hold one packed row of up to 4096 positions, one per query");
+                "topk_large_indices query_positions must hold one packed row of positions, one per query");
         } else {
             TT_FATAL(
                 m.logical_volume() == 1,

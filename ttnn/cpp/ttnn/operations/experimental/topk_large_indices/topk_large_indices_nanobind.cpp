@@ -51,7 +51,7 @@ void bind_topk_large_indices(nb::module_& mod) {
 
         Causal selection:
             * query_positions is one packed UINT32 ROW_MAJOR DRAM row of absolute positions, one per flattened
-              input row (up to 4096). A query at p can see the first min(width, (p+1)//key_compression_ratio)
+              input row. Each worker stores the positions in L1. A query at p can see the first min(width, (p+1)//key_compression_ratio)
               columns. UINT32_MAX denotes padding and returns only sentinel indices.
             * key_compression_ratio defaults to 1. Other length bounds are incompatible with query_positions.
             * With block_max_tensor, the longest visible prefix on this device determines the cutover on each

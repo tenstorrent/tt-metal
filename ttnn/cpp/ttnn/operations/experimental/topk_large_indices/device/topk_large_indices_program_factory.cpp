@@ -12,6 +12,7 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
 
+#include <limits>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -382,7 +383,12 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     const uint32_t causal_rows = operation_attributes.causal_ratio ? num_rows : 0;
     if (compute_mailbox) {
         // The reader retains the query positions beyond the single 64-byte mailbox.
-        const uint32_t meta_bytes = 64 + tt::round_up(causal_rows * 4, 64);
+        const uint64_t position_bytes = static_cast<uint64_t>(causal_rows) * sizeof(uint32_t);
+        const uint64_t required_bytes = 64 + tt::round_up(position_bytes, 64);
+        TT_FATAL(
+            required_bytes <= std::numeric_limits<uint32_t>::max(),
+            "topk_large_indices metadata CB size exceeds uint32_t");
+        const auto meta_bytes = static_cast<uint32_t>(required_bytes);
         auto meta_cb_config = tt::tt_metal::CircularBufferConfig(meta_bytes, {{cb_meta, tt::DataFormat::UInt32}})
                                   .set_page_size(cb_meta, meta_bytes);
         tt::tt_metal::CreateCircularBuffer(program, all_cores, meta_cb_config);
