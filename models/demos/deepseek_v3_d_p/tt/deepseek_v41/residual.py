@@ -62,9 +62,10 @@ class FlashResidual:
             if tuple(rows.shape) != (1, 1, 160, 6144) or rows.dtype != ttnn.bfloat8_b:
                 raise ValueError("Expected 160 local tokens with 24 block-float embedding rows each")
             local = ttnn.reshape(ttnn.typecast(rows, ttnn.bfloat16), (160, 6144))
-            streams, pre = self.engram(local, streams, pre)
+            projected, gates = self.engram.project_and_gate(local, streams)
+            streams, x, mixes = self.attention.engram_norm(streams, projected, gates, pre, self.attn_norm.weight)
+            prepared = x, mixes
 
-        # On entry and after Engram, the incoming pre has not yet been consumed.
         if prepared is None:
             collapsed = mhc_collapse(streams, pre, self.attention.n)
             x = self.attn_norm(ttnn.typecast(collapsed, ttnn.bfloat16))

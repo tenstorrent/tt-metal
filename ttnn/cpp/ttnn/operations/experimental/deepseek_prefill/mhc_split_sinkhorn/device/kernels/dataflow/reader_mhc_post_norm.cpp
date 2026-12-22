@@ -12,24 +12,30 @@ void kernel_main() {
     constexpr auto bf = TensorAccessorArgs<fp.next_compile_time_args_offset()>();
     const auto x = TensorAccessor(fp, get_arg_val<uint32_t>(0));
     const auto h = TensorAccessor(bf, get_arg_val<uint32_t>(1));
-    const auto fn = TensorAccessor(fp, get_arg_val<uint32_t>(5));
-    const auto scale = TensorAccessor(bf, get_arg_val<uint32_t>(6));
-    const uint32_t row = get_arg_val<uint32_t>(7);
-    const uint32_t start = get_arg_val<uint32_t>(8) * block_width;
-    const uint32_t count = get_arg_val<uint32_t>(9);
-    cb_reserve_back(raw, 3);
-    for (uint32_t i = 0; i < 3; ++i) {
-        const auto tensor = TensorAccessor(fp, get_arg_val<uint32_t>(2 + i));
+    const auto fn = TensorAccessor(fp, get_arg_val<uint32_t>(4));
+    const auto scale = TensorAccessor(bf, get_arg_val<uint32_t>(5));
+    const uint32_t row = get_arg_val<uint32_t>(6);
+    const uint32_t start = get_arg_val<uint32_t>(7) * block_width;
+    const uint32_t count = get_arg_val<uint32_t>(8);
+    constexpr bool engram = get_named_compile_time_arg_val("engram");
+    constexpr uint32_t raw_tiles = engram ? 2 : 3;
+    // Read [post, comb, pre] or just [gate, pre]. The optional comb is the last argument.
+    constexpr uint32_t args[] = {2, engram ? 3u : 9u, 3};
+    cb_reserve_back(raw, raw_tiles);
+    for (uint32_t i = 0; i < raw_tiles; ++i) {
+        const auto tensor = TensorAccessor(fp, get_arg_val<uint32_t>(args[i]));
         noc_async_read(tensor.get_noc_addr(row), get_write_ptr(raw) + 4096 * i, 4096);
     }
     noc_async_read_barrier();
-    cb_push_back(raw, 3);
+    cb_push_back(raw, raw_tiles);
 
     // One block fits in each FIFO. Issue independent reads for every stream.
+    // Engram stores the shared value after four keys in each projected row.
+    const uint32_t value_row = engram ? row * (n + 1) + n : row;
     cb_reserve_back(streams, n * count);
     cb_reserve_back(sublayer, count);
     for (uint32_t c = 0; c < count; ++c) {
-        noc_async_read(h.get_noc_addr(row * cols + start + c), get_write_ptr(sublayer) + 2048 * c, 2048);
+        noc_async_read(h.get_noc_addr(value_row * cols + start + c), get_write_ptr(sublayer) + 2048 * c, 2048);
         for (uint32_t i = 0; i < n; ++i) {
             noc_async_read(
                 x.get_noc_addr((row * n + i) * cols + start + c), get_write_ptr(streams) + 4096 * (n * c + i), 4096);
