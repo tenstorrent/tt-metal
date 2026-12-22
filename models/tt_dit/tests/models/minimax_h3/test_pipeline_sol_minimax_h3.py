@@ -172,7 +172,8 @@ def _run_t2va_case(
     if trace_denoise:
         create_kwargs["trace_denoise"] = True
         create_kwargs["bucket_denoise"] = True if bucket_denoise is None else bucket_denoise
-        create_kwargs["bucket_ladder"] = bucket_ladder or (RUNG_5S_16X9,)
+        if bucket_ladder is not None:
+            create_kwargs["bucket_ladder"] = bucket_ladder
         create_kwargs["dynamic_length"] = False
         create_kwargs["use_persistent_ccl_buffers"] = True
     elif dynamic_length is not None:
@@ -323,7 +324,6 @@ def test_sol_t2va_5s_traced(mesh_device, reset_seeds):
         duration_s=5,
         trace_denoise=True,
         bucket_denoise=True,
-        bucket_ladder=(RUNG_5S_16X9,),
     )
 
 
