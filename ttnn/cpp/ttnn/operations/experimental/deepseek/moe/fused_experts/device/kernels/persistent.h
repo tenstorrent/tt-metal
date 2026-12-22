@@ -96,6 +96,15 @@ constexpr uint32_t kFeHdrHits = 8;
 // the first piece; the next iteration's header multicast comes only after this core is done.
 constexpr uint32_t kFeHdrPieceFlags = 12;
 constexpr uint32_t kFeHdrWords = 16;
+// The banked path (banked_reader.cpp): its helper cores are this many sets of 4 (one per I-tile), and expert slot e
+// (0 the shared expert, 1 + h hit h) is set e % kFeHelperSets's in wave e / kFeHelperSets. One row's 9 slots are one
+// wave; 8 rows' 65 at most are 8.
+constexpr uint32_t kFeHelperSets = 9;
+constexpr uint32_t kFeMaxHelperWaves = 8;
+// On a helper core, past the go words: one word per wave, the cumulative count of bank partials landed in the wave's
+// part of cb_hin (one counter for all waves could not tell a bank's early next-wave partial from a late one of this
+// wave). The helper clears them at the stop, as the go words.
+constexpr uint32_t kFeHelperWaveWord = 24;
 // Then the go words, one per RISC of a worker core: BRISC, NCRISC, TRISC0-2.
 constexpr uint32_t kFeGoWords = 5;
 // Then, on the control core, each iteration's requester, for the root's output kernel. The control core
@@ -174,6 +183,25 @@ FORCE_INLINE uint32_t fe_wait_hits(uint32_t iter) {
         v = *word;
     } while ((v >> 8) != iter + 1u);
     return v & 0xFFu;
+}
+
+// The banked path's hits of iteration `iter`: a one-row request's picks are distinct, always `max_hits` (its top_k), so
+// nothing waits; several rows' union is the route merge's count.
+template <uint32_t batch>
+FORCE_INLINE uint32_t fe_banked_hits(uint32_t iter, uint32_t max_hits) {
+    if constexpr (batch == 1u) {
+        return max_hits;
+    } else {
+        return fe_wait_hits(iter);
+    }
+}
+
+// Whether helper set `set` has an expert slot in wave `wave` of iteration `iter`. The shared expert's (slot 0) does not
+// wait for the hits.
+template <uint32_t batch>
+FORCE_INLINE bool fe_helper_has_slot(uint32_t iter, uint32_t max_hits, uint32_t set, uint32_t wave) {
+    const uint32_t e = wave * kFeHelperSets + set;
+    return e == 0u || e <= fe_banked_hits<batch>(iter, max_hits);
 }
 
 // Expert group `group`'s share of `hits` hits dealt round robin over `groups` groups (hit h to group h % groups).

@@ -68,7 +68,9 @@ struct PersistentMoeRequestParams {
 };
 
 struct PersistentMoeRequestInputs {
-    Tensor input;                   // the [1, D] bf16 ROW_MAJOR row, interleaved
+    // The bf16 row: [1, rows * D] ROW_MAJOR, interleaved (several rows: their (rows x 32) tiles' elements in order), or
+    // [1, 1, rows, D] in (rows x 32) tiles, any memory. The output is in its spec.
+    Tensor input;
     std::optional<Tensor> streams;  // [1, 1, hc, D] bf16 ROW_MAJOR, L1 WIDTH_SHARDED over the partials' cores
     std::optional<Tensor> post;     // [1, 1, hc, 1] bf16 TILE
     std::optional<Tensor> comb;     // [1, 1, hc, hc] bf16 TILE

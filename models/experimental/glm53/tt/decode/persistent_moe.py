@@ -27,8 +27,9 @@ What differs from DeepSeek, all for GLM's shapes on Wormhole's 8x9 worker grid:
   zero and their bias -1e9, so they are never picked; their weights alias expert 0.
 * The shared expert is laid out as DeepSeek's ``FusedSharedExpert`` (the op reads it with its own readers): bf8,
   gate/up in whole-K ``[D, 64]`` shards, down one tile row a shard; its 4 I-tiles go one to each of the 4 groups.
-* Requests are blocks of 1, 2 or 4 token rows (``rows``); a block travels as its ``(rows x 32)`` tiles
-  (:func:`tile_rows`). The fp32 router has no native one-row mode, so a launch serves one block size
+* Requests are blocks of 1, 2, 4 or 8 token rows (``rows``), each routed on its own, the union of their picks run once;
+  a block travels as its ``(rows x 32)`` tiles (:func:`tile_rows`), and a verify step's ``[1, 1, rows, D]`` tensor in
+  those tiles is a request as it is (:meth:`GLM53PersistentMoE.request`). The fp32 router has no native one-row mode, so a launch serves one block size
   (``DEEPSEEK_V41_MOE_NATIVE_ONE_ROW=0`` is set here, before the op reads it).
 
 Once launched, the MoE mesh's cores belong to the op until :meth:`GLM53PersistentMoE.stop`.
@@ -66,6 +67,7 @@ GRID_Y = 8
 DOWN_CORES_PER_EXPERT = 2 * GRID_Y
 ALL_REDUCE_AXES = (1, 0)
 PAD_BIAS = -1.0e9
+BLOCK_ROWS = (1, 2, 4, 8)  # the token rows a server can be launched for
 
 
 def replica_grid(mesh) -> ttnn.CoreRangeSet:
@@ -380,8 +382,8 @@ class GLM53PersistentMoE:
         single_senders: Sequence[bool] | None = None,
         num_links: int = 2,
     ):
-        if rows not in (1, 2, 4):
-            raise ValueError(f"a request block takes 1, 2 or 4 rows, got {rows}")
+        if rows not in BLOCK_ROWS:
+            raise ValueError(f"a request block takes {BLOCK_ROWS} rows, got {rows}")
         if not layers:
             raise ValueError("the persistent MoE needs at least one layer")
         self.moe_mesh = moe_mesh
@@ -570,7 +572,8 @@ class GLM53PersistentMoE:
 
     def request(self, requester: int, layer: int, tensor=None):
         """Dispatches ``requester``'s request for ``layer`` without waiting: returns the reduced block, ``[1, 1, 1,
-        rows * D]`` in ``tensor``'s spec (``(rows x 32)`` tiles for several rows), on every requester chip."""
+        rows * D]`` in ``tensor``'s spec (``(rows x 32)`` tiles for several rows), on every requester chip. ``tensor`` may
+        also be the block as ``[1, 1, rows, D]`` TILE in ``(rows x 32)`` tiles, in any memory; so is the result then."""
         return self._send(requester, self.table_rows[layer], tensor)
 
     def _send(self, requester: int, row: int, tensor=None):
@@ -655,9 +658,15 @@ class MoEService:
     ``moe_mesh`` (8x2, the column layout), and decode stage ``k`` (on ``request_meshes[k]``, an 8x1 column beside it)
     requests them as requester ``k``. Built in two steps: the stages are built first (their served layers hold a
     :class:`ServedMoE`, no expert weights), then :meth:`launch` uploads the served layers and starts the op -- before
-    the stages' warm-up, which runs the requests eagerly."""
+    the stages' warm-up, which runs the requests eagerly.
 
-    def __init__(self, moe_mesh, request_meshes: Sequence, layer_ids):
+    ``rows``: the token rows of every request, the stages' tokens per step -- 1 for plain decode, T for a verify step of
+    T tokens (2, 4 or 8). One launch serves one block size."""
+
+    def __init__(self, moe_mesh, request_meshes: Sequence, layer_ids, rows: int = 1):
+        if rows not in BLOCK_ROWS:
+            raise ValueError(f"a request block takes {BLOCK_ROWS} rows, got {rows}")
+        self.rows = rows
         for k, v in REQUEST_ENV.items():
             os.environ.setdefault(k, v)
         self.moe_mesh = moe_mesh
@@ -718,7 +727,7 @@ class MoEService:
             top_k=cfg.num_experts_per_tok,
             routed_scaling_factor=cfg.routed_scaling_factor,
             swiglu_limit=cfg.swiglu_limit,
-            rows=1,
+            rows=self.rows,
             single_senders=[False] * len(self.request_meshes),
             num_links=SERVICE_LINKS,
         )
@@ -735,7 +744,8 @@ class MoEService:
 
 class ServedMoE:
     """A decoder layer's MoE on the :class:`MoEService`: ``decode_row(m)`` -> the whole MoE output (already summed
-    over the server's chips), in ``m``'s spec. One-row decode only."""
+    over the server's chips), in ``m``'s spec; ``decode_rows(m)`` the same for a verify step's block of the service's
+    ``rows`` rows."""
 
     served = True
     single_op = True
@@ -744,4 +754,9 @@ class ServedMoE:
         self.service, self.requester, self.layer = service, requester, layer
 
     def decode_row(self, m: ttnn.Tensor) -> ttnn.Tensor:
+        return self.service.request(self.requester, self.layer, m)
+
+    def decode_rows(self, m: ttnn.Tensor) -> ttnn.Tensor:
+        """``m`` the normed rows ``[1, 1, T, D]`` in ``[T, 32]`` tiles."""
+        assert m.shape[-2] == self.service.rows, f"{m.shape[-2]} rows to a server of {self.service.rows}-row blocks"
         return self.service.request(self.requester, self.layer, m)

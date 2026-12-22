@@ -34,7 +34,9 @@
 // Compile-time args:
 //   0: request socket config address   1: row_bytes (the input's)   2: max_payload (fabric packet bytes)   3: cb_page
 //   4: page_row_bytes (the socket page's row: row_bytes, or a block's)   5: block_rows (page_row_bytes / row_bytes)
-//   6: native (a one-row request to a block op sends its plain row)   7+: TensorAccessorArgs(input)
+//   6: native (a one-row request to a block op sends its plain row)   7: input_run_bytes, 8: input_run_pages (the
+//   input's bytes and pages that lie together: the row's one page, or the tiles of a shard of a block in (rows x 32)
+//   tiles, whose pages in order are the row)   9+: TensorAccessorArgs(input)
 //
 // Runtime args:
 //   0: layer   1: input address   2: send_start (0 on the main core)   3: send_bytes   4: num_partners (main core;
@@ -49,7 +51,9 @@ void kernel_main() {
     constexpr uint32_t page_row_bytes = get_compile_time_arg_val(4);
     constexpr uint32_t block_rows = get_compile_time_arg_val(5);
     constexpr bool native = get_compile_time_arg_val(6) != 0;
-    constexpr auto input_args = TensorAccessorArgs<7>();
+    constexpr uint32_t input_run_bytes = get_compile_time_arg_val(7);
+    constexpr uint32_t input_run_pages = get_compile_time_arg_val(8);
+    constexpr auto input_args = TensorAccessorArgs<9>();
     constexpr uint32_t kHdrBytes = 64;
     constexpr uint32_t page_bytes = kHdrBytes + page_row_bytes;
     // What the page carries: a native one-row request's header and plain row, else the whole page.
@@ -80,9 +84,20 @@ void kernel_main() {
         routes[r] = read_d2d_route(arg_idx);
     }
     const uint32_t page_l1 = get_write_ptr(cb_page);
+    // Bytes [start, start + bytes) of the row, over the input's runs.
+    auto read_row = [&](uint32_t start, uint32_t bytes, uint32_t dst) {
+        while (bytes > 0u) {
+            const uint32_t offset = start % input_run_bytes;
+            const uint32_t n = bytes < input_run_bytes - offset ? bytes : input_run_bytes - offset;
+            noc_async_read(input.get_noc_addr(start / input_run_bytes * input_run_pages, offset), dst, n);
+            start += n;
+            dst += n;
+            bytes -= n;
+        }
+    };
     // The row's read goes out first, overlapping the fabric connection's open.
     if (send_start > 0u) {
-        noc_async_read(input.get_noc_addr(0) + (send_start - kHdrBytes), page_l1 + send_start, send_bytes);
+        read_row(send_start - kHdrBytes, send_bytes, page_l1 + send_start);
     } else if constexpr (block_rows > 1u && !native) {
         const uint64_t src = input.get_noc_addr(0);
         for (uint32_t c = 0; c < row_bytes / kFaceRowBytes; ++c) {
@@ -90,7 +105,7 @@ void kernel_main() {
                 src + c * kFaceRowBytes, page_l1 + kHdrBytes + c * block_rows * kFaceRowBytes, kFaceRowBytes);
         }
     } else {
-        noc_async_read(input.get_noc_addr(0), page_l1 + kHdrBytes, send_bytes - kHdrBytes);
+        read_row(0u, send_bytes - kHdrBytes, page_l1 + kHdrBytes);
     }
     tt::tt_fabric::RoutingPlaneConnectionManager request_connection;
     open_connections(request_connection, 1, arg_idx);

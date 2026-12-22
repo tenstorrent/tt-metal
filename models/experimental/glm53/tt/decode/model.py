@@ -304,7 +304,9 @@ class GLM53DecodeStage:
         if last and mtp_src is not None:
             from models.experimental.glm53.tt.decode.mtp import GLM53MTP
 
-            self.mtp = GLM53MTP(ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify)
+            self.mtp = GLM53MTP(
+                ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify, moe_service=moe_service
+            )
         assert block or not verify or not self.tail or self.mtp is not None, "the verify step drafts with the MTP head"
         if block and last:
             k = block - 1
@@ -572,7 +574,18 @@ class GLM53MTPStage:
     first, last, tail, mtp_next = False, True, True, False
     mirror = export = None
 
-    def __init__(self, ctx: TPContext, cfg, mtp_src, model_src, cache_dir, *, max_seq: int, verify: bool = False):
+    def __init__(
+        self,
+        ctx: TPContext,
+        cfg,
+        mtp_src,
+        model_src,
+        cache_dir,
+        *,
+        max_seq: int,
+        verify: bool = False,
+        moe_service=None,
+    ):
         from models.experimental.glm53.tt.decode.mtp import GLM53MTP
 
         self.ctx, self.cfg, self.verify = ctx, cfg, verify
@@ -585,7 +598,9 @@ class GLM53MTPStage:
         self.lm_head = load("lm_head", lambda: model_src.lm_head().t(), dtype=LM_HEAD_DTYPE, shard_dim=-1)
         self.vocab_local = self.lm_head.shape[-1]
         self.vocab_offset, _ = argmax_constants(ctx, self.vocab_local)
-        self.mtp = GLM53MTP(ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify)
+        self.mtp = GLM53MTP(
+            ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify, moe_service=moe_service
+        )
         self.layers.append(self.mtp.layer)
 
     def next_packet(

@@ -73,8 +73,24 @@ struct RequestPage {
     uint32_t payload_bytes;   // the bytes sent: the page, or a native request's header and row
 };
 
+// The input's bytes: its one ROW_MAJOR page, or all its (rows x 32) tiles, which in page order are the block's page.
+uint32_t input_row_bytes(const Tensor& input) {
+    return static_cast<uint32_t>(input.buffer()->num_pages() * input.buffer()->page_size());
+}
+
+// The pages of `row` (an input or output) that lie back to back in one bank, moved in one NoC transfer: a width-sharded
+// tile row's shard, else one page.
+uint32_t run_pages(const Tensor& row) {
+    const auto& mem = row.memory_config();
+    if (row.layout() != Layout::TILE || mem.memory_layout() != TensorMemoryLayout::WIDTH_SHARDED ||
+        !row.shard_spec().has_value()) {
+        return 1u;
+    }
+    return row.shard_spec()->shape[1] / row.tensor_spec().tile().get_width();
+}
+
 RequestPage request_page(const PersistentMoeRequestParams& attributes, const Tensor& input) {
-    const uint32_t row_bytes = input.buffer()->page_size();
+    const uint32_t row_bytes = input_row_bytes(input);
     const uint32_t page_bytes = attributes.request_socket.get_config().socket_mem_config.fifo_size;
     TT_FATAL(
         page_bytes > kRequestHeaderBytes && (page_bytes - kRequestHeaderBytes) % row_bytes == 0,
@@ -321,16 +337,35 @@ void PersistentMoeRequestDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& tensors) {
     const auto& input = tensors.input;
     TT_FATAL(input.storage_type() == StorageType::DEVICE, "persistent_moe_request: the input must be on device");
-    TT_FATAL(
-        input.layout() == Layout::ROW_MAJOR && input.dtype() == DataType::BFLOAT16 &&
-            input.logical_shape().volume() == input.logical_shape()[-1] && input.buffer()->num_pages() == 1,
-        "persistent_moe_request: the input must be one ROW_MAJOR bfloat16 row, got {} {} {}",
-        input.logical_shape(),
-        input.layout(),
-        input.dtype());
-    TT_FATAL(
-        input.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
-        "persistent_moe_request: the input must be interleaved");
+    if (input.layout() == Layout::TILE) {
+        // A block as its rows' (rows x 32) tiles: one tile row, unpadded, any memory.
+        const auto& tile = input.tensor_spec().tile();
+        TT_FATAL(
+            !hc_post(tensors) && input.dtype() == DataType::BFLOAT16 && tile.get_width() == 32 &&
+                tile.get_height() <= 8 && input.logical_shape()[-2] == tile.get_height() &&
+                input.logical_shape().volume() == input.logical_shape()[-2] * input.logical_shape()[-1] &&
+                static_cast<uint64_t>(input_row_bytes(input)) == input.logical_shape().volume() * 2u,
+            "persistent_moe_request: a TILE input must be one bfloat16 row of (rows x 32) tiles, up to 8 rows (and no "
+            "streams), got {} {} in {} x {} tiles",
+            input.logical_shape(),
+            input.dtype(),
+            tile.get_height(),
+            tile.get_width());
+        TT_FATAL(
+            request_page(attributes, input).block_rows == 1u,
+            "persistent_moe_request: a TILE input must be the op's whole block of rows");
+    } else {
+        TT_FATAL(
+            input.dtype() == DataType::BFLOAT16 && input.logical_shape().volume() == input.logical_shape()[-1] &&
+                input.buffer()->num_pages() == 1,
+            "persistent_moe_request: the input must be one ROW_MAJOR bfloat16 row, got {} {} {}",
+            input.logical_shape(),
+            input.layout(),
+            input.dtype());
+        TT_FATAL(
+            input.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+            "persistent_moe_request: a ROW_MAJOR input must be interleaved");
+    }
     auto* mesh = input.device();
     TT_FATAL(
         attributes.request_socket.get_socket_endpoint_type() == SocketEndpoint::SENDER &&
@@ -342,7 +377,7 @@ void PersistentMoeRequestDeviceOperation::validate_on_program_cache_miss(
             partials.memory_config().buffer_type() == BufferType::L1 &&
             partials.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED,
         "persistent_moe_request: partials must be an L1 HEIGHT_SHARDED tensor on the input's mesh");
-    partials_layout(attributes, input.buffer()->page_size(), request_page(attributes, input).block_rows);
+    partials_layout(attributes, input_row_bytes(input), request_page(attributes, input).block_rows);
     if (hc_post(tensors)) {
         validate_hc_post(attributes, tensors);
     } else {
@@ -386,7 +421,7 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
     const auto& coord = *mesh_dispatch_coordinate;
     // Every chip sums the partials it receives; only a chip that sends on the request socket sends the page.
     const auto endpoints = request_endpoints(attributes, coord);
-    const uint32_t row_bytes = input.buffer()->page_size();
+    const uint32_t row_bytes = input_row_bytes(input);
     const bool stop = attributes.layer == kRequestStopLayer;
     ProgramDescriptor desc;
     if (endpoints.has_value()) {
@@ -430,6 +465,8 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
             page.page_row_bytes,
             page.block_rows,
             page.native ? 1u : 0u,
+            static_cast<uint32_t>(input.buffer()->page_size()) * run_pages(input),
+            run_pages(input),
         };
         TensorAccessorArgs(*input.buffer()).append_to(ct_args);
         KernelDescriptor kernel;
@@ -666,7 +703,14 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
         }
     } else {
         add_cb(cb_out, tiles_per_part, tt::DataFormat::Float16_b);
-        std::vector<uint32_t> sum_ct_args = {layout.num_slots, layout.part_bytes, cb_in, cb_out, tiles_per_part};
+        std::vector<uint32_t> sum_ct_args = {
+            layout.num_slots,
+            layout.part_bytes,
+            cb_in,
+            cb_out,
+            tiles_per_part,
+            static_cast<uint32_t>(output.buffer()->page_size()) * run_pages(output),
+            run_pages(output)};
         TensorAccessorArgs(*output.buffer()).append_to(sum_ct_args);
         sum_reader.kernel_source =
             "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/fused_experts/device/kernels/dataflow/"
@@ -719,8 +763,7 @@ void PersistentMoeRequestDeviceOperation::MultiCore::override_runtime_arguments(
         }
         sum_kernel = 1;
     }
-    const auto layout =
-        partials_layout(attributes, input.buffer()->page_size(), request_page(attributes, input).block_rows);
+    const auto layout = partials_layout(attributes, input_row_bytes(input), request_page(attributes, input).block_rows);
     for (const auto& c : layout.sum_cores) {
         auto& reader_args = tt::tt_metal::GetRuntimeArgs(program, sum_kernel, c);
         reader_args[0] = skip;

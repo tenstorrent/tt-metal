@@ -473,10 +473,12 @@ ProgramDescriptor build_program_descriptor(
     const uint32_t row_links = all_reduce != nullptr ? all_reduce->num_links : 1u;
     const uint32_t narrow_router_parts = grid.x > row_links + 4u ? std::min<uint32_t>(4u, grid.x - 3u - row_links) : 1u;
     // Banked path: the grid's roles. Bank b's reader sits next to the bank's NoC endpoint (measured; banks 0 and 5
-    // sit on the router row, so one row up); the (num_routed + 1) * 4 helpers take the next cores in row order, and
+    // sit on the router row, so one row up); the 9 x 4 helpers take the next cores in row order, and
     // the sharded router's partial cores kBankedRouterParts of the rest (K slices of 16 tiles, where the router
     // row's 3 parts take 64), so the router row keeps just the reducer and the route merge.
     constexpr uint32_t kBankedBanks = 12;
+    constexpr uint32_t kBankedHelperSets = 9;  // persistent.h kFeHelperSets
+    const uint32_t banked_waves = tt::div_up(num_routed + 1u, kBankedHelperSets);
     // TT_FE_ROUTER_PARTS: the banked router's partial count (default 6; K slices of 192 / n tiles).
     const uint32_t kBankedRouterParts = std::getenv("TT_FE_ROUTER_PARTS") != nullptr
                                             ? static_cast<uint32_t>(std::atoi(std::getenv("TT_FE_ROUTER_PARTS")))
@@ -498,7 +500,9 @@ ProgramDescriptor build_program_descriptor(
     std::vector<CoreCoord> banked_router_cores;
     std::vector<CoreCoord> banked_spare_cores;  // grid cores left idle by the banked roles
     if (banked) {
-        const uint32_t num_helpers = (num_routed + 1u) * 4u;
+        // kFeHelperSets (persistent.h) sets of 4: one row's 9 expert slots each have their own; several rows' slots
+        // take the sets in turn, in waves.
+        const uint32_t num_helpers = kBankedHelperSets * 4u;
         for (uint32_t y = 0; y < GRID_Y; ++y) {
             for (uint32_t x = 0; x < GRID_X; ++x) {
                 const CoreCoord c{x, y};
@@ -887,7 +891,7 @@ ProgramDescriptor build_program_descriptor(
     // its slot locally and writes it to the leader's copy.
     const uint32_t router_cand_offset = (scratch_l1_offset + scratch_bytes + 63u) & ~63u;
     // The persistent op's several rows: each row's top_k in turn.
-    const uint32_t router_cand_slot_bytes = run_router ? (batch * top_k * 3u * 4u + 63u) & ~63u : 0u;
+    const uint32_t router_cand_slot_bytes = run_router ? fused_experts_cand_slot_bytes(batch, top_k) : 0u;
     const uint32_t routing_used_bytes =
         run_router ? router_cand_offset + num_router_cores * router_cand_slot_bytes : scratch_l1_offset + scratch_bytes;
     // The persistent leader reads the layer's E gate_up then E down addresses here (a DRAM read, so
@@ -1537,9 +1541,9 @@ ProgramDescriptor build_program_descriptor(
             }}},
         });
     }
-    // Banked path CBs (see banked_reader.cpp): the bank cores' gate/up K-partials (fp32 one-row), the activation
-    // tiles every helper sends every bank core, the shared expert's weight chunks, a helper's weight tile, the bank
-    // output / helper activation, and a helper's 12 banks' partial pairs.
+    // Banked path CBs (see banked_reader.cpp), in (rows x 32) tiles: the bank cores' gate/up K-partials (fp32), the
+    // activation tiles every helper sends every bank core, the shared expert's weight chunks, a helper's weight tile,
+    // the bank output / helper activation, and a helper's 12 banks' partial pairs, a set per wave.
     constexpr uint32_t cb_bpart = CBIndex::c_26;
     constexpr uint32_t cb_bact = CBIndex::c_27;
     constexpr uint32_t cb_bws = CBIndex::c_28;
@@ -1548,11 +1552,24 @@ ProgramDescriptor build_program_descriptor(
     constexpr uint32_t cb_bhin = CBIndex::c_31;
     if (banked) {
         TT_FATAL(has_shared, "fused_experts banked: needs the shared expert");
-        const tt::tt_metal::Tile one_row_tile({1u, tt::constants::TILE_WIDTH});
-        const TileDescriptor one_row_desc(one_row_tile);
-        const uint32_t f32_bytes = one_row_tile.get_tile_size(tt::DataFormat::Float32);
-        const uint32_t bf16_bytes = one_row_tile.get_tile_size(tt::DataFormat::Float16_b);
-        auto one_row_cb = [&](uint32_t index, tt::DataFormat df, uint32_t pages, uint32_t bytes) {
+        // The group path's activation, staging, reduce and shared-weight CBs have no user here, and grow with the rows
+        // (over 300 KB a core at 8).
+        const auto unused = [&](const CBDescriptor& cb) {
+            const uint32_t index = cb.format_descriptors.front().buffer_index;
+            return index >= static_cast<uint32_t>(cb_out) && index <= static_cast<uint32_t>(cb_shared_down);
+        };
+        desc.cbs.erase(std::remove_if(desc.cbs.begin(), desc.cbs.end(), unused), desc.cbs.end());
+        if (batch > 1u) {
+            // The other CBs grow with the rows: the routed weights keep two experts' gate/up (8 chunks of 32 tiles).
+            for (auto& cb : desc.cbs) {
+                if (cb.format_descriptors.front().buffer_index == static_cast<uint32_t>(cb_weights)) {
+                    cb.total_size = std::min<uint32_t>(cb.total_size, 8u * 32u * weight_tile_bytes);
+                }
+            }
+        }
+        const uint32_t f32_bytes = input_tile.get_tile_size(tt::DataFormat::Float32);
+        const uint32_t bf16_bytes = input_tile.get_tile_size(tt::DataFormat::Float16_b);
+        auto rows_cb = [&](uint32_t index, tt::DataFormat df, uint32_t pages, uint32_t bytes) {
             desc.cbs.push_back(CBDescriptor{
                 .total_size = pages * bytes,
                 .core_ranges = all_cores,
@@ -1560,15 +1577,34 @@ ProgramDescriptor build_program_descriptor(
                     .buffer_index = index,
                     .data_format = df,
                     .page_size = bytes,
-                    .tile = one_row_desc,
+                    .tile = input_tile_desc,
                 }}},
             });
         };
-        one_row_cb(cb_bpart, tt::DataFormat::Float32, 16u, f32_bytes);
-        one_row_cb(cb_bact, tt::DataFormat::Float16_b, (num_routed + 1u) * 4u, bf16_bytes);
-        one_row_cb(cb_bhw, tt::DataFormat::Float16_b, 2u, bf16_bytes);
-        one_row_cb(cb_bout, tt::DataFormat::Float16_b, 16u, bf16_bytes);
-        one_row_cb(cb_bhin, tt::DataFormat::Float32, 2u * kBankedBanks, f32_bytes);
+        rows_cb(cb_bpart, tt::DataFormat::Float32, 16u, f32_bytes);
+        rows_cb(cb_bhw, tt::DataFormat::Float16_b, 2u, bf16_bytes);
+        rows_cb(cb_bout, tt::DataFormat::Float16_b, 16u, bf16_bytes);
+        // One region for both: only the bank cores fill cb_bact and only the helpers cb_bhin, each from its start every
+        // iteration, and the other role only takes the address, which every core shares.
+        const uint32_t landing_bytes = tt::align(
+            std::max((num_routed + 1u) * 4u * bf16_bytes, banked_waves * 2u * kBankedBanks * f32_bytes), f32_bytes);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = landing_bytes,
+            .core_ranges = all_cores,
+            .format_descriptors =
+                {{CBFormatDescriptor{
+                      .buffer_index = cb_bact,
+                      .data_format = tt::DataFormat::Float16_b,
+                      .page_size = bf16_bytes,
+                      .tile = input_tile_desc,
+                  },
+                  CBFormatDescriptor{
+                      .buffer_index = cb_bhin,
+                      .data_format = tt::DataFormat::Float32,
+                      .page_size = f32_bytes,
+                      .tile = input_tile_desc,
+                  }}},
+        });
         TT_FATAL(
             shared_gate_up_tile_bytes == shared_down_tile_bytes,
             "fused_experts banked: shared gate/up and down must share a dtype");
@@ -2590,26 +2626,24 @@ ProgramDescriptor build_program_descriptor(
     } else {
         // ---- Banked path: reader (RISCV_0, NoC 0), compute and writer (RISCV_1, NoC 1) on every grid core. ----
         TT_FATAL(
-            persistent != nullptr && fuse_ar && batch == 1u && k_tiles == kBankedBanks * 16u && i_tiles == 4u &&
-                num_routed == 8u && group_experts > 1u && input_tile_h == 1u &&
+            persistent != nullptr && fuse_ar && banked_waves <= 8u && k_tiles == kBankedBanks * 16u && i_tiles == 4u &&
+                num_routed == 8u * batch && group_experts > 1u && input_tile_h == batch &&
                 kBankedBanks % all_reduce->num_links == 0u &&
                 static_cast<uint32_t>(device->num_dram_channels()) == kBankedBanks,
-            "fused_experts banked: needs the persistent one-row op with the reduce, 12 DRAM banks, K = 192 tiles, "
-            "I = 4 tiles, 8 routed experts");
+            "fused_experts banked: needs the persistent op with the reduce, up to 8 rows in (rows x 32) tiles, 12 DRAM "
+            "banks, K = 192 tiles, I = 4 tiles, 8 routed experts a row");
         TT_FATAL(
             down_tile_bytes == weight_tile_bytes && weights_cb_bytes % (32u * weight_tile_bytes) == 0u &&
                 weights_cb_bytes >= 8u * 32u * weight_tile_bytes,
             "fused_experts banked: routed gate/up and down share a dtype and cb_weights holds whole 32-tile chunks");
         const uint32_t banks_per_link = kBankedBanks / all_reduce->num_links;
-        const uint32_t out_one_row_bytes =
-            tt::tt_metal::Tile({1u, tt::constants::TILE_WIDTH}).get_tile_size(tt::DataFormat::Float16_b);
-        const uint32_t part_one_row_bytes =
-            tt::tt_metal::Tile({1u, tt::constants::TILE_WIDTH}).get_tile_size(tt::DataFormat::Float32);
+        const uint32_t bank_out_tile_bytes = input_tile.get_tile_size(tt::DataFormat::Float16_b);
+        const uint32_t bank_part_tile_bytes = input_tile.get_tile_size(tt::DataFormat::Float32);
         const uint32_t half_bytes = ar_cores_per_link *
                                     (operation_attributes.output_memory_config.shard_spec()->shape[1] / TILE_DIM) *
                                     out_tile_bytes;
         TT_FATAL(
-            half_bytes == banks_per_link * 16u * out_one_row_bytes && out_tile_bytes == out_one_row_bytes,
+            half_bytes == banks_per_link * 16u * bank_out_tile_bytes && out_tile_bytes == bank_out_tile_bytes,
             "fused_experts banked: a link's staging half ({} B) must hold its {} banks' 16 output tiles",
             half_bytes,
             banks_per_link);
@@ -2646,7 +2680,6 @@ ProgramDescriptor build_program_descriptor(
             shared_gate_up_tile_bytes,
             num_routed,
             static_cast<uint32_t>(cb_bhin),
-            sem_gather_id,
             static_cast<uint32_t>(cb_bhw),
             num_weights,
             batch,
@@ -2699,7 +2732,8 @@ ProgramDescriptor build_program_descriptor(
             num_routed,
             limit_bits,
             shared_limit_bits,
-            kBankedBanks};
+            kBankedBanks,
+            batch};
         if (const char* dbg = std::getenv("TT_FUSED_EXPERTS_BANKED_DEBUG")) {
             b_compute.defines.emplace_back("FE_B_DEBUG", dbg);
         }
@@ -2722,14 +2756,14 @@ ProgramDescriptor build_program_descriptor(
             sem_bcast_id,
             static_cast<uint32_t>(cb_bout),
             static_cast<uint32_t>(cb_bhin),
-            sem_gather_id,
+            batch,
             sem_ar_ready_id,
             num_routed,
             half_bytes,
             kBankedBanks,
             banks_per_link,
-            part_one_row_bytes,
-            out_one_row_bytes};
+            bank_part_tile_bytes,
+            bank_out_tile_bytes};
         b_writer.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1};
 
         for (uint32_t y = 0; y < GRID_Y; ++y) {
@@ -3732,7 +3766,7 @@ tt::tt_metal::WorkloadDescriptor FusedExpertsDeviceOperation::MultiCoreAllReduce
         // merge's ring (see cand_slots_addr): whole slots more for them, and one for the source ring and alignment.
         const uint32_t slot_bytes = static_cast<uint32_t>(shard.shape[0] * shard.shape[1] * output.element_size());
         const uint32_t cand_slot_bytes =
-            tt::align(fused_experts_input_rows(input) * operation_attributes.top_k * 12u, 64u);
+            fused_experts_cand_slot_bytes(fused_experts_input_rows(input), operation_attributes.top_k);
         const uint32_t cand_bytes = static_cast<uint32_t>(persistent->input_socket_config_addresses.size()) *
                                         persistent->num_chips * cand_slot_bytes +
                                     16u * 64u;

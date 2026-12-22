@@ -17,7 +17,8 @@
 //
 // Compile-time args:
 //   0: num_slots (the op's chips)   1: part_bytes   2: cb_in (over the slots)   3: cb_out   4: tiles_per_part
-//   5+: TensorAccessorArgs(output)
+//   5: output_run_bytes, 6: output_run_pages (the output's bytes and pages that lie together: the row's one page, or
+//   the tiles of a shard of a block in (rows x 32) tiles)   7+: TensorAccessorArgs(output)
 //
 // Runtime args:
 //   0: skip (a stop request, which gets no partials)   1: partials buffer address   2: output address
@@ -29,7 +30,9 @@ void kernel_main() {
     constexpr uint32_t cb_in = get_compile_time_arg_val(2);
     constexpr uint32_t cb_out = get_compile_time_arg_val(3);
     constexpr uint32_t tiles_per_part = get_compile_time_arg_val(4);
-    constexpr auto output_args = TensorAccessorArgs<5>();
+    constexpr uint32_t output_run_bytes = get_compile_time_arg_val(5);
+    constexpr uint32_t output_run_pages = get_compile_time_arg_val(6);
+    constexpr auto output_args = TensorAccessorArgs<7>();
 
     if (get_arg_val<uint32_t>(0) != 0u) {
         return;
@@ -77,7 +80,16 @@ void kernel_main() {
     {
         DeviceZoneScopedN("MOE_SUM_WRITE");
         cb_wait_front(cb_out, tiles_per_part);
-        noc_async_write(get_read_ptr(cb_out), output.get_noc_addr(0, part * part_bytes), part_bytes);
+        uint32_t src = get_read_ptr(cb_out);
+        uint32_t start = part * part_bytes;
+        for (uint32_t left = part_bytes; left > 0u;) {
+            const uint32_t offset = start % output_run_bytes;
+            const uint32_t n = left < output_run_bytes - offset ? left : output_run_bytes - offset;
+            noc_async_write(src, output.get_noc_addr(start / output_run_bytes * output_run_pages, offset), n);
+            src += n;
+            start += n;
+            left -= n;
+        }
         noc_async_write_barrier();
         cb_pop_front(cb_out, tiles_per_part);
     }

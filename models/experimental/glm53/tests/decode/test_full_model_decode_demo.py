@@ -85,7 +85,10 @@ STAGE_RANKS = os.environ.get("GLM53_STAGE_RANKS")
 # (tt/decode/persistent_moe.MoEService) on the 8x2 block of mesh columns 1-2 of each rank of GLM53_PMOE_RANKS
 # (default "0"; e.g. "0,1"), whose stages are then the TP8 attention columns 0 and 3 beside it (two stage slots, not
 # four). A server rank's MoE layers not in GLM53_PMOE_LAYERS stay in their stage. The served layers' routed experts
-# come from the server cache (tools/fill_pmoe_cache.py). Plain one-row decode only.
+# come from the server cache (tools/fill_pmoe_cache.py). Plain one-row decode, or verify steps, whose rows are then the
+# server's request blocks: the MTP's two (GLM53_MTP=1) or GLM53_BLOCK=2, 4 or 8. Include layer 78 to serve the MTP
+# head's MoE too. With the server the MTP head goes on the model's last stage (GLM53_MTP_STAGE=0), which needs no column
+# of its own: one sequence passes the stages one after another, so a stage of its own would not make it faster.
 PMOE_LAYERS = os.environ.get("GLM53_PMOE_LAYERS", "")
 PMOE_RANKS = [int(r) for r in os.environ.get("GLM53_PMOE_RANKS", "0").split(",")]
 PROMPT = "Write a short paragraph explaining why the sky is blue, for a curious ten year old."
@@ -194,10 +197,10 @@ def make_moe_service(galaxy, column_stages):
     (the attention columns 0 and 3, its requesters)."""
     from models.experimental.glm53.tt.decode import persistent_moe as pm
 
-    assert TP == 8 and not (MTP or BLOCK or DRAFTER), "the MoE server runs with TP8 plain decode stages"
+    assert TP == 8 and not DRAFTER, "the MoE server runs with TP8 stages, and not beside the drafter's"
     moe_mesh = galaxy.create_submesh(ttnn.MeshShape(*pm.COLS_MOE_SHAPE), ttnn.MeshCoordinate(*pm.COLS_MOE_OFFSET))
     slots = [column_stages[c] for c in pm.COLS_REQUESTER_COLUMNS]
-    return pm.MoEService(moe_mesh, slots, _layer_set(PMOE_LAYERS)), slots
+    return pm.MoEService(moe_mesh, slots, _layer_set(PMOE_LAYERS), rows=BLOCK or (2 if VERIFY else 1)), slots
 
 
 def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNamespace:
@@ -214,6 +217,7 @@ def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNam
     n_stages = n_model + MTP_STAGE + bool(DRAFTER)
     stage_ranks, rank = assign_stages(n_stages, len(stages))
     mine = [s for s, r in enumerate(stage_ranks) if r == rank]
+    is_last = n_stages - 1 in mine
     headers = shard_headers(SNAPSHOT)
     model_src = ModelSource(SNAPSHOT)
 
@@ -233,7 +237,16 @@ def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNam
         elif s == n_model:  # the MTP stage
             layer_ids = [cfg.mtp_layer_idx]
             pipe.append(
-                GLM53MTPStage(TPContext(stages[k]), cfg, mtp_src(), model_src, PP_CACHE, max_seq=max_seq, verify=VERIFY)
+                GLM53MTPStage(
+                    TPContext(stages[k]),
+                    cfg,
+                    mtp_src(),
+                    model_src,
+                    PP_CACHE,
+                    max_seq=max_seq,
+                    verify=VERIFY,
+                    moe_service=moe_service,
+                )
             )
         else:
             layer_ids = split[s]
@@ -264,16 +277,17 @@ def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNam
         )
     logger.info(f"model built in {time.perf_counter() - t0:.0f} s")
     if moe_service is not None:  # launched after the stages are built, before their warm-up requests it
-        served = [i for s in mine if s < n_model for i in split[s] if cfg.is_moe(i) and moe_service.serves(i)]
+        layers = [i for s in mine if s < n_model for i in split[s]]
+        if MTP and is_last:
+            layers.append(cfg.mtp_layer_idx)
+        served = [i for i in layers if cfg.is_moe(i) and moe_service.serves(i)]
         moe_service.layer_ids = served
         moe_service.launch(cfg, lambda i: LayerSource(i, SNAPSHOT, headers), PP_CACHE)
 
     t0 = time.perf_counter()
     dec = GLM53TracedDecoder(pipe, max_seq, stage_ranks if len(set(stage_ranks)) > 1 else None)
     logger.info(f"warm-up + trace capture: {time.perf_counter() - t0:.1f} s")
-    return SimpleNamespace(
-        dec=dec, cfg=cfg, split=split, n_stages=n_stages, stage_ranks=stage_ranks, is_last=n_stages - 1 in mine
-    )
+    return SimpleNamespace(dec=dec, cfg=cfg, split=split, n_stages=n_stages, stage_ranks=stage_ranks, is_last=is_last)
 
 
 def stage_layers(cfg, n_layers: int, per_stage: int, full_starts: bool) -> list[list[int]]:

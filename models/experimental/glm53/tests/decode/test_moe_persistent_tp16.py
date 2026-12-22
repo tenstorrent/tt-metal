@@ -9,7 +9,10 @@ a bf8 shared expert) on the 3x4 MoE submesh at row 5, one 1x4 requester at row 4
 all 256, and the reference does the same aliasing). Each step's block of rows goes to a layer; the output must match
 torch on the same routing.
 
-    GLM53_PMOE_ROWS=1,2,4  GLM53_PMOE_STEPS=6  GLM53_PMOE_TIMING=100 (back-to-back host-loop latency per request)
+Several rows are sent both as the flat request row and as a verify step holds them (``[1, 1, rows, D]`` in (rows x 32)
+tiles, WIDTH_SHARDED in L1: ``common.verify_mem``); the two responses must be identical.
+
+    GLM53_PMOE_ROWS=1,2,4,8  GLM53_PMOE_STEPS=6  GLM53_PMOE_TIMING=100 (back-to-back host-loop latency per request)
     GLM53_PMOE_TRACE=50 (latency per request from a captured trace of 50 requests: no host dispatch)
 """
 
@@ -21,6 +24,7 @@ import torch
 import ttnn
 from loguru import logger
 
+from models.experimental.glm53.tt.common import TPContext, verify_mem
 from models.experimental.glm53.tt.decode import persistent_moe as pm
 
 D = 6144
@@ -90,6 +94,20 @@ class _Layer:
         return out.float(), ids
 
 
+def _verify_block(mesh, x):
+    """``x`` [rows, D] on ``mesh`` as a verify step's normed rows."""
+    rows = x.shape[0]
+    return ttnn.from_torch(
+        x.reshape(1, 1, rows, D),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        tile=ttnn.Tile([rows, 32]),
+        device=mesh,
+        memory_config=verify_mem(TPContext(mesh), D, rows),
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
 @pytest.mark.timeout(7200)
 @pytest.mark.parametrize(
     "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_2D, "trace_region_size": 8 << 20}], indirect=True
@@ -136,6 +154,15 @@ def test_moe_persistent_tp16(mesh_device, rows):
             out = server.request(req, layer)
             got = server.block_of(out).float()
             ttnn.deallocate(out)
+            if rows > 1:
+                block = _verify_block(request_meshes[req], x)
+                out = server.request(req, layer, tensor=block)
+                assert out.memory_config() == block.memory_config() and tuple(out.shape) == (1, 1, rows, D)
+                for c, t in enumerate(ttnn.get_device_tensors(out)):
+                    tiled = ttnn.to_torch(t).float().reshape(rows, D)
+                    assert torch.equal(tiled, got), f"step {s} chip {c}: the tiled request's response differs"
+                ttnn.deallocate(out)
+                ttnn.deallocate(block)
             want, ids = host_layers[layer].reference(x)
             pccs = [_pcc(want[r], got[r]) for r in range(rows)]
             if (dump := os.environ.get("GLM53_PMOE_DUMP")) is not None:
@@ -181,11 +208,13 @@ def test_moe_persistent_tp16(mesh_device, rows):
             us = (time.perf_counter() - t0) / TIMING * 1e6
             report.append(f"{rows} row(s): {us:.1f} us per request (host loop, back to back)")
             logger.info(report[-1])
-        if TRACE:
+        for tiled in ((False, True) if rows > 1 else (False,)) if TRACE else ():
             # TRACE requests captured into one trace on the requester, replayed: device time without host dispatch
             mesh = request_meshes[0]
+            block = _verify_block(mesh, torch.randn(rows, D)) if tiled else None
             tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-            outs = [server.request(0, i % NUM_LAYERS) for i in range(TRACE)]
+            for i in range(TRACE):  # freed in the trace, as a step frees each layer's output
+                ttnn.deallocate(server.request(0, i % NUM_LAYERS, tensor=block))
             ttnn.end_trace_capture(mesh, tid, cq_id=0)
             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
             reps = 5
@@ -195,9 +224,11 @@ def test_moe_persistent_tp16(mesh_device, rows):
             ttnn.synchronize_device(mesh)
             us = (time.perf_counter() - t0) / (reps * TRACE) * 1e6
             ttnn.release_trace(mesh, tid)
-            for o in outs:
-                ttnn.deallocate(o)
-            report.append(f"{rows} row(s): {us:.1f} us per request (traced, {TRACE} per trace)")
+            if block is not None:
+                ttnn.deallocate(block)
+            report.append(
+                f"{rows} row(s): {us:.1f} us per request (traced, {TRACE} per trace{', verify rows' if tiled else ''})"
+            )
             logger.info(report[-1])
     finally:
         server.stop()
