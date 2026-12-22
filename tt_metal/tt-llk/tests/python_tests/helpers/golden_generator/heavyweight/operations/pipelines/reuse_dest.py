@@ -115,7 +115,8 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
             dest = Dest(out)
             # The seed is at the output's own index, the stream walks the block.
             block, in_block = divmod(out, output_tiles_in_block)
-            # The kernel seeds through SrcA with an A2D datacopy.
+            # The kernel seeds through SrcA with an A2D datacopy, a MOV like
+            # the datacopy op's.
             chain.then(
                 self.l1_to_srcA(cfg, source=self.source(0, out)),
                 self.src_to_dest(
@@ -124,6 +125,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                     reads=(Reg.SRC_A,),
                     into=dest,
                     name="datacopy(A2D)",
+                    mov=True,
                 ),
             )
             for tile in range(inner_dim):
