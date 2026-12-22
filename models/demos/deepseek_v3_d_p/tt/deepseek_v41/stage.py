@@ -59,7 +59,7 @@ class FlashStage:
             source = None if role.topk_source is None else pairs[role.topk_source]
             attention = FlashAttention(mesh, weights, layer, storage, pairs=source, owner=role.runs_indexer)
             experts = SharedFlashExperts(mesh, weights, layer, config, cache)
-            residual = FlashResidual(mesh, weights, role, config, attn_norm=attention.norm, ffn_norm=experts.norm)
+            residual = FlashResidual(mesh, weights, role, config)
             self.blocks.append((residual, attention, experts))
         self.head = TerminalKV(mesh, weights, roles[-1], config)
         logger.info("Loaded twenty full Flash blocks and the layer 20 KV head")
@@ -77,14 +77,14 @@ class FlashStage:
             rope = sliding if layer < 2 else compressed
 
             def attend(x):
-                return attention.normalized(x, rope, metadata, angles=self.compressed, positions=positions)
+                return attention(x, rope, metadata, angles=self.compressed, positions=positions)
 
             streams, pre, prepared = residual(
                 streams,
                 pre,
                 rows=rows.get(layer),
                 attention=attend,
-                ffn=lambda x: experts.normalized(x, expert_input),
+                ffn=lambda x: experts(x, expert_input),
                 prepared=prepared,
                 following=following,
             )

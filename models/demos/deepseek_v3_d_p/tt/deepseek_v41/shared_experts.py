@@ -8,7 +8,6 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConf
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
 from .expert_cache import expert_cache
-from .norm import TtLocalRmsNorm
 
 
 def _exchange(tensor, source, target):
@@ -24,7 +23,7 @@ def _exchange(tensor, source, target):
 
 
 class SharedFlashExperts:
-    """Normalize locally, borrow main's router, planner, dispatch, experts and combine, then restore full rows."""
+    """Borrow main's router, planner, dispatch, experts and combine, then restore full rows."""
 
     def __init__(self, mesh, weights, layer, config, cache):
         if tuple(mesh.shape) != (8, 4) or tuple(
@@ -48,8 +47,6 @@ class SharedFlashExperts:
             FlashConfig.ROUTE_SCALE,
         ):
             raise ValueError("Expected Flash 1017 expert dimensions on an 8 by 4 Galaxy")
-        name = f"layers.{layer}.ffn_norm.weight"
-        self.norm = TtLocalRmsNorm(mesh, weight=weights.load(name)[name].bfloat16(), norm_eps=config["rms_norm_eps"])
         self.ffn = TtMoEBlockFfn(
             mesh,
             FlashConfig,
@@ -59,13 +56,10 @@ class SharedFlashExperts:
             options=MoEBlockFfnOptions(combine_snap=2.0**-15),
         )
 
-    def normalized(self, x, span):
-        if tuple(x.shape) != (1, 1, 160, HIDDEN):
-            raise ValueError("Expected full hidden rows for 160 tokens per chip")
+    def __call__(self, norm, span):
+        if tuple(norm.shape) != (1, 1, 160, HIDDEN) or norm.dtype != ttnn.bfloat16:
+            raise ValueError("Expected normalized BF16 hidden rows for 160 tokens per chip")
         # FlashInput has already undone rotation. Pass the relative live span.
-        split = _exchange(x, 2, 3)
+        split = _exchange(norm, 2, 3)
         y = self.ffn(split, forward_metadata=span)
         return _exchange(y, 3, 2)
-
-    def __call__(self, x, span):
-        return self.normalized(self.norm(ttnn.typecast(x, ttnn.bfloat16)), span)

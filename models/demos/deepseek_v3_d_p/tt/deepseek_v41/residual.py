@@ -19,7 +19,7 @@ class FlashResidual:
     updates the four streams before attention without changing the incoming mix.
     """
 
-    def __init__(self, mesh, checkpoint, role, text_config, *, attn_norm, ffn_norm):
+    def __init__(self, mesh, checkpoint, role, text_config):
         if role.kv_only:
             raise ValueError("The terminal KV head does not update residuals")
         cfg = MHCConfig(
@@ -36,8 +36,12 @@ class FlashResidual:
             weights = checkpoint.load(*names)
             return TtMHCWrap(mesh, cfg, *(weights[name] for name in names))
 
-        self.attn_norm = attn_norm
-        self.ffn_norm = ffn_norm
+        def norm(step):
+            key = prefix + f"{step}_norm.weight"
+            return TtLocalRmsNorm(mesh, weight=checkpoint.load(key)[key].bfloat16(), norm_eps=cfg.norm_eps)
+
+        self.attn_norm = norm("attn")
+        self.ffn_norm = norm("ffn")
         self.attention = mix("attn")
         self.ffn = mix("ffn")
         self.engram = None
@@ -67,10 +71,10 @@ class FlashResidual:
             coefficients = self.attention.hc_mixes(streams)
         else:
             x, mixes = prepared
-            coefficients = self.attention._split_sinkhorn(mixes)
+            coefficients = self.attention.split_sinkhorn(mixes)
 
-        streams, x, mixes = self._advance(streams, attention(x), coefficients, self.ffn, self.ffn_norm)
-        coefficients = self.ffn._split_sinkhorn(mixes)
+        streams, x, mixes = self.ffn.post_norm(streams, attention(x), coefficients, self.ffn_norm.weight)
+        coefficients = self.ffn.split_sinkhorn(mixes)
         h = ffn(x)
         pre, post, comb = coefficients
         if following is None or following.engram is not None:
@@ -80,17 +84,8 @@ class FlashResidual:
             )
             return streams, pre, None
 
-        streams, x, mixes = self._advance(streams, h, coefficients, following.attention, following.attn_norm)
+        streams, x, mixes = following.attention.post_norm(streams, h, coefficients, following.attn_norm.weight)
         return streams, pre, (x, mixes)
-
-    @staticmethod
-    def _advance(streams, h, coefficients, following, norm):
-        # The current mix's pre collapses the updated streams. The following
-        # projection reads those same streams to produce the next set of mixes.
-        pre, post, comb = coefficients
-        return ttnn.experimental.deepseek_prefill.mhc_post_norm(
-            streams, h, post, comb, pre, following.fn_T, norm.weight, norm.eps
-        )
 
 
 class TerminalKV:
