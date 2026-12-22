@@ -5,6 +5,8 @@ set(TTNN_OP_EXPERIMENTAL_ISIN_API_HEADERS isin.hpp)
 
 set(TTNN_OP_EXPERIMENTAL_ISIN_SRCS
     device/isin_device_operation.cpp
+    device/isin_sfpu_program_factory.cpp
+    device/isin_map_program_factory.cpp
     device/isin_program_factory.cpp
     isin.cpp
 )
