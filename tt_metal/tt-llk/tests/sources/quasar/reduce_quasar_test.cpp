@@ -150,7 +150,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         const auto alu_format =
             reduce_moves_dest_to_src<POOL_TYPE, REDUCE_DIM>() ? ckernel::math::dest_src_format<is_fp32_dest_acc_en>(math_format) : math_format;
         _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(alu_format, alu_format);
-        _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(math_format, math_format, tensor_shape_A);
+        _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, DENSE_TILES>(math_format, math_format, tensor_shape_A);
         PROFILER_SYNC();
     }
     {
@@ -220,8 +220,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
-    constexpr std::uint32_t max_tiles_dest    = is_fp32_dest_acc_en ? 4 : 8;
-    const std::uint32_t output_tile_cnt       = IS_REDUCE_TO_ONE ? 1 : TILE_CNT;
+    const ckernel::TensorShape tensor_shape_dense =
+        REDUCE_DIM == ckernel::ReduceDim::REDUCE_COL
+            ? (tensor_shape_A.num_faces_c_dim == 2 ? ckernel::TensorShape {1, FACE_C_DIM, 1, 2} : ckernel::TensorShape {FACE_R_DIM, FACE_C_DIM, 1, 1})
+        : REDUCE_DIM == ckernel::ReduceDim::REDUCE_ROW ? ckernel::TensorShape {FACE_R_DIM, FACE_C_DIM, tensor_shape_A.num_faces_r_dim, 1}
+                                                       : ckernel::TensorShape {FACE_R_DIM, FACE_C_DIM, 1, 1};
+    const ckernel::TensorShape tensor_shape_out = DENSE_TILES ? tensor_shape_dense : tensor_shape_A;
+    constexpr std::uint32_t max_tiles_dest      = is_fp32_dest_acc_en ? 4 : 8;
+    const std::uint32_t output_tile_cnt         = IS_REDUCE_TO_ONE ? 1 : TILE_CNT;
 
     constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
@@ -232,9 +238,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape_A, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape_out, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_init_(bfd_pack, tensor_shape_A, 1 /*num_tiles_per_pack*/);
+        _llk_pack_init_(bfd_pack, tensor_shape_out, 1 /*num_tiles_per_pack*/);
     }
     {
         START_PERF_MEASURE("INIT")
@@ -245,7 +251,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_zero_dest_dvalid_handshake_for_pack();
         }
 
-        _llk_pack_reduce_mask_config_<REDUCE_DIM>(tensor_shape_A);
+        _llk_pack_reduce_mask_config_<REDUCE_DIM>(tensor_shape_out);
         PROFILER_SYNC();
     }
     {
@@ -266,7 +272,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
                     {
-                        _llk_pack_(block_tile, block_start + block_tile, tensor_shape_A);
+                        _llk_pack_(block_tile, block_start + block_tile, tensor_shape_out);
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
