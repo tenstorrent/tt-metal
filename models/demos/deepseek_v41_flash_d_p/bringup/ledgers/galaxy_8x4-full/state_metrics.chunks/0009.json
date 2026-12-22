@@ -1482,6 +1482,15 @@
   "top5_overlap": 1.0,
   "top5_overlap_limit": 0.994286
  },
+ "KC.3": {
+  "b2b_wall_ms_p1024000_tagentic_cc": 73.7,
+  "b2b_wall_ms_p131072_tagentic_cc": 63.5,
+  "b2b_wall_ms_p139264_tagentic_cc": 63.7,
+  "b2b_wall_ms_p262144_tagentic_cc": 66.4,
+  "b2b_wall_ms_p51200_tagentic_cc": 63.2,
+  "b2b_wall_ms_p524288_tagentic_cc": 68.0,
+  "b2b_wall_ms_p786432_tagentic_cc": 70.8
+ },
  "MK.1": {
   "determinism_max_abs_diff": 0.0
  },

@@ -1046,3 +1046,4 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   (isinstance) skipped it and the load's snapshot stood. Now matched by class name too, selftest. Classified framework,
   resumed: determinism / last rung / contract kept; the 5k ladder runs (05:29, decode: 0-19 full, 20 kv-only),
   new runner process: host RAM 129 GB available after load.
+- 05:38 KC.2 PASS -> 40b3d7f3b99 (5k ladder 534 s). KC.3 (5k ladder, fused off) started; runner holds the 5120 model: host RAM 131 GB available.
