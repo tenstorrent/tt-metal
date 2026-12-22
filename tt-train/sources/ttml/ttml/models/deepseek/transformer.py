@@ -10,6 +10,21 @@ import ttml
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LinearLayer, Parameter, RowParallelLinear
 from ttml.modules.linear import replicate_for_tp, sum_tp_partials
 
+# The gated activations of the SwiGLU MLPs: "silu" (h = silu(gate) * up) or "swigluoai"
+# (h = (clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit)), and swigluoai's default
+# constants (MiniMax-M3.1's).
+GLU_ACTIVATIONS = ("silu", "swigluoai")
+SWIGLUOAI_ALPHA = 1.702
+SWIGLUOAI_LIMIT = 7.0
+
+
+def check_glu_activation(value: str, name: str) -> str:
+    """``value`` lower-cased if it is one of :data:`GLU_ACTIVATIONS`, else a ValueError naming the setting ``name``."""
+    value = str(value).lower()
+    if value not in GLU_ACTIVATIONS:
+        raise ValueError(f"{name}={value!r} is not supported: use {' or '.join(map(repr, GLU_ACTIVATIONS))}.")
+    return value
+
 
 class RMSNormLayer(AbstractModuleBase):
     """Root Mean Square Layer Normalization."""
@@ -24,10 +39,23 @@ class RMSNormLayer(AbstractModuleBase):
 
 
 class DeepSeekMLP(AbstractModuleBase):
-    """SwiGLU feed-forward network: w2(silu(w1(x)) * w3(x))."""
+    """SwiGLU feed-forward network: w2(act(w1(x), w3(x))), with act SiLU gating (silu(w1(x)) * w3(x), the default)
+    or swigluoai with constants ``alpha`` and ``limit`` (see :data:`GLU_ACTIVATIONS`)."""
 
-    def __init__(self, dim: int, inter_dim: int, *, tp_axis_name: str | None = None) -> None:
+    def __init__(
+        self,
+        dim: int,
+        inter_dim: int,
+        *,
+        tp_axis_name: str | None = None,
+        activation: str = "silu",
+        alpha: float = SWIGLUOAI_ALPHA,
+        limit: float = SWIGLUOAI_LIMIT,
+    ) -> None:
         super().__init__()
+        self.activation = check_glu_activation(activation, "activation")
+        self.alpha = float(alpha)
+        self.limit = float(limit)
         self._tp_axis = None
         if tp_axis_name is not None:
             self._tp_axis = ttml.mesh().axis_index(tp_axis_name)
@@ -64,6 +92,9 @@ class DeepSeekMLP(AbstractModuleBase):
             self.w1.weight.tensor,
             self.w2.weight.tensor,
             self.w3.weight.tensor,
+            activation=self.activation,
+            alpha=self.alpha,
+            limit=self.limit,
         )
 
     def forward(self, x: ttml.autograd.Tensor) -> ttml.autograd.Tensor:

@@ -4,10 +4,14 @@
 
 #include "ops/swiglu_op.hpp"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <xtensor-blas/xlinalg.hpp>
@@ -16,6 +20,7 @@
 #include "core/random.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/ops/swiglu_elemwise_bw/swiglu_elemwise_bw.hpp"
+#include "test_utils/glu_reference.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 #include "test_utils/relative_l2.hpp"
@@ -51,9 +56,47 @@ protected:
 
 namespace {
 
+// swigluoai with M3.1's constants (GluActivation's defaults).
+const ttml::metal::GluActivation kSwigluOai{.kind = ttml::metal::GluActivationKind::SwigluOai};
+
+// Sets an environment variable for one scope and restores its earlier value on the way out, also when a test throws.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : m_name(name) {
+        if (const char* previous = std::getenv(name); previous != nullptr) {
+            m_previous = previous;
+        }
+        setenv(name, value, /*overwrite=*/1);
+    }
+    ~ScopedEnv() {
+        if (m_previous.has_value()) {
+            setenv(m_name, m_previous->c_str(), /*overwrite=*/1);
+        } else {
+            unsetenv(m_name);
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    const char* m_name;
+    std::optional<std::string> m_previous;
+};
+
+// act(linear1, gate) element by element, from test_utils::glu_reference in float64. In ops::swiglu's names, linear1 =
+// x @ w1^T goes through the activation and gate = x @ w3^T is the other branch.
+xt::xarray<float> glu_h(
+    const xt::xarray<float>& linear1, const xt::xarray<float>& gate, const ttml::metal::GluActivation& activation) {
+    xt::xarray<float> h = xt::empty_like(linear1);
+    for (size_t i = 0; i < linear1.size(); ++i) {
+        h.flat(i) = static_cast<float>(ttml::test_utils::glu_reference(activation, linear1.flat(i), gate.flat(i)).h);
+    }
+    return h;
+}
+
 /**
  * Reference implementation of SwiGLU forward pass using xtensor
- * SwiGLU(x, w1, w2, w3) = (silu(x @ w1) * (x @ w3)) @ w2
+ * SwiGLU(x, w1, w2, w3) = act(x @ w1, x @ w3) @ w2, act = SiLU gating
  *
  * @param x  Input tensor [B, N, S, C]
  * @param w1 Weight tensor [1, 1, C, H]
@@ -62,26 +105,22 @@ namespace {
  * @return   SwiGLU activation result [B, N, S, C]
  */
 xt::xarray<float> swiglu_forward_reference(
-    const xt::xarray<float>& x, const xt::xarray<float>& w1, const xt::xarray<float>& w2, const xt::xarray<float>& w3) {
+    const xt::xarray<float>& x,
+    const xt::xarray<float>& w1,
+    const xt::xarray<float>& w2,
+    const xt::xarray<float>& w3) {
     // Strip the first two singleton dimensions from weight tensors:
     auto w1_mat = xt::squeeze(w1, {0, 1});  // [C, H]
     auto w2_mat = xt::squeeze(w2, {0, 1});  // [H, C]
     auto w3_mat = xt::squeeze(w3, {0, 1});  // [C, H]
 
     // x @ w1: -> [B, N, S, H]
-    auto xw1 = xt::linalg::tensordot(x, w1_mat, {3}, {0});
+    auto xw1 = xt::xarray<float>(xt::linalg::tensordot(x, w1_mat, {3}, {0}));
     // x @ w3: -> [B, N, S, H]
-    auto xw3 = xt::linalg::tensordot(x, w3_mat, {3}, {0});
-
-    // SiLU activation: z * sigmoid(z)
-    // Note: Must return xt::xarray to force evaluation, not a lazy expression
-    auto silu = [](const xt::xarray<float>& t) -> xt::xarray<float> {
-        auto sigmoid = 1.0f / (1.0f + xt::exp(-t));
-        return t * sigmoid;
-    };
+    auto xw3 = xt::xarray<float>(xt::linalg::tensordot(x, w3_mat, {3}, {0}));
 
     // Gate: [B, N, S, H]
-    auto gated = silu(xw1) * xw3;
+    auto gated = glu_h(xw1, xw3, ttml::metal::GluActivation{});
 
     // gated @ w2: -> [B, N, S, C]
     return xt::linalg::tensordot(gated, w2_mat, {3}, {0});
@@ -183,15 +222,17 @@ static void CompareKernelVsReferenceWithShape(const std::vector<uint32_t>& input
 }
 
 std::pair<xt::xarray<float>, xt::xarray<float>> swiglu_elemwise_bw_reference(
-    const xt::xarray<float>& gate, const xt::xarray<float>& up, const xt::xarray<float>& dL_dh) {
-    auto sigmoid = 1.0f / (1.0f + xt::exp(-gate));
-    auto swished = gate * sigmoid;
-
-    xt::xarray<float> dup = swished * dL_dh;
-    auto dL_dswished = up * dL_dh;
-    auto silu_grad = sigmoid * (1.0f + gate * (1.0f - sigmoid));
-    xt::xarray<float> dgate = dL_dswished * silu_grad;
-
+    const xt::xarray<float>& gate,
+    const xt::xarray<float>& up,
+    const xt::xarray<float>& dL_dh,
+    const ttml::metal::GluActivation& activation = {}) {
+    xt::xarray<float> dgate = xt::empty_like(gate);
+    xt::xarray<float> dup = xt::empty_like(up);
+    for (size_t i = 0; i < gate.size(); ++i) {
+        const auto element = ttml::test_utils::glu_reference(activation, gate.flat(i), up.flat(i));
+        dgate.flat(i) = static_cast<float>(dL_dh.flat(i) * element.dh_dgate);
+        dup.flat(i) = static_cast<float>(dL_dh.flat(i) * element.dh_dup);
+    }
     return {dgate, dup};
 }
 
@@ -218,18 +259,17 @@ SwigluBackwardReference build_swiglu_backward_reference(
     const xt::xarray<float>& input,
     const xt::xarray<float>& w1,
     const xt::xarray<float>& w2,
-    const xt::xarray<float>& w3) {
+    const xt::xarray<float>& w3,
+    const ttml::metal::GluActivation& activation) {
     // ops::swiglu uses matmul(x, w*, false, true), so linear projections use w*.T
     auto linear1 = xt::xarray<float>(xt::linalg::tensordot(input, xt::transpose(w1), {3}, {0}));
     auto gate = xt::xarray<float>(xt::linalg::tensordot(input, xt::transpose(w3), {3}, {0}));
-    auto sigmoid = 1.0f / (1.0f + xt::exp(-linear1));
-    auto swished = linear1 * sigmoid;
-    auto gated = swished * gate;
+    auto gated = glu_h(linear1, gate, activation);
     auto out = xt::xarray<float>(xt::linalg::tensordot(gated, xt::transpose(w2), {3}, {0}));
 
     auto dL_dout = xt::ones_like(out);
     auto dL_dprod = xt::xarray<float>(xt::linalg::tensordot(dL_dout, w2, {3}, {0}));
-    auto [dL_dlinear1, dL_dgate] = swiglu_elemwise_bw_reference(linear1, gate, dL_dprod);
+    auto [dL_dlinear1, dL_dgate] = swiglu_elemwise_bw_reference(linear1, gate, dL_dprod, activation);
 
     auto dL_dx_from_w1 = xt::xarray<float>(xt::linalg::tensordot(dL_dlinear1, w1, {3}, {0}));
     auto dL_dx_from_w3 = xt::xarray<float>(xt::linalg::tensordot(dL_dgate, w3, {3}, {0}));
@@ -255,11 +295,60 @@ SwigluBackwardReference build_swiglu_backward_reference(
         .dL_dw3 = std::move(dL_dw3)};
 }
 
-void CompareSwiGLUBackwardAgainstReference(const std::vector<uint32_t>& input_shape, uint32_t hidden_dim) {
+// ops::swiglu's output and its four gradients (dL/dout = 1), and swiglu_elemwise_bw run on the reference's own
+// intermediates, against the reference. w1 and w3 are [H, D], w2 is [D, H].
+void CompareSwiGLUBackward(
+    const xt::xarray<float>& input_data,
+    const xt::xarray<float>& w1_data,
+    const xt::xarray<float>& w2_data,
+    const xt::xarray<float>& w3_data,
+    const ttml::metal::GluActivation& activation) {
+    using namespace ttml;
+
+    auto* device = &autograd::ctx().get_device();
+    auto ref = build_swiglu_backward_reference(input_data, w1_data, w2_data, w3_data, activation);
+
+    // Full op run (forward + full backward grads)
+    auto x = autograd::create_tensor(core::from_xtensor(input_data, device), /*requires_grad=*/true);
+    auto w1 = autograd::create_tensor(core::from_xtensor(w1_data, device), /*requires_grad=*/true);
+    auto w2 = autograd::create_tensor(core::from_xtensor(w2_data, device), /*requires_grad=*/true);
+    auto w3 = autograd::create_tensor(core::from_xtensor(w3_data, device), /*requires_grad=*/true);
+
+    auto out = ops::swiglu(x, w1, w2, w3, /*dropout_prob=*/0.0F, activation);
+    auto out_kernel = core::to_xtensor(out->get_value());
+    out->set_grad(core::ones_like(out->get_value()));
+    out->backward();
+
+    auto dx_kernel = core::to_xtensor(x->get_grad());
+    auto dw1_kernel = core::to_xtensor(w1->get_grad());
+    auto dw2_kernel = core::to_xtensor(w2->get_grad());
+    auto dw3_kernel = core::to_xtensor(w3->get_grad());
+    autograd::ctx().reset_graph();
+
+    // Elemwise BW kernel run on the same reference intermediates.
+    auto linear1_tt = core::from_xtensor(ref.linear1, device);
+    auto gate_tt = core::from_xtensor(ref.gate, device);
+    auto dL_dprod_tt = core::from_xtensor(ref.dL_dprod, device);
+    auto elemwise_result = metal::swiglu_elemwise_bw(linear1_tt, gate_tt, dL_dprod_tt, activation);
+    auto dL_dlinear1_kernel = core::to_xtensor(elemwise_result.dgate);
+    auto dL_dgate_kernel = core::to_xtensor(elemwise_result.dup);
+
+    const float tol = 1e-2f;
+    EXPECT_LT(test_utils::relative_l2(out_kernel, ref.out), tol) << "forward mismatch";
+    EXPECT_LT(test_utils::relative_l2(dL_dlinear1_kernel, ref.dL_dlinear1), tol)
+        << "swiglu_elemwise_bw dL_dlinear1 mismatch";
+    EXPECT_LT(test_utils::relative_l2(dL_dgate_kernel, ref.dL_dgate), tol) << "swiglu_elemwise_bw dL_dgate mismatch";
+    EXPECT_LT(test_utils::relative_l2(dx_kernel, ref.dL_dx), tol) << "dL/dx mismatch";
+    EXPECT_LT(test_utils::relative_l2(dw1_kernel, ref.dL_dw1), tol) << "dL/dW1 mismatch";
+    EXPECT_LT(test_utils::relative_l2(dw2_kernel, ref.dL_dw2), tol) << "dL/dW2 mismatch";
+    EXPECT_LT(test_utils::relative_l2(dw3_kernel, ref.dL_dw3), tol) << "dL/dW3 mismatch";
+}
+
+void CompareSwiGLUBackwardAgainstReference(
+    const std::vector<uint32_t>& input_shape, uint32_t hidden_dim, const ttml::metal::GluActivation& activation = {}) {
     using namespace ttml;
 
     auto& rng = autograd::ctx().get_generator();
-    auto* device = &autograd::ctx().get_device();
 
     const uint32_t input_dim = input_shape.back();
     const float act_std = 1.0f;
@@ -282,42 +371,7 @@ void CompareSwiGLUBackwardAgainstReference(const std::vector<uint32_t>& input_sh
     core::parallel_generate<float>(
         w3_data, [w13_std]() { return std::normal_distribution<float>(0.0f, w13_std); }, rng());
 
-    auto ref = build_swiglu_backward_reference(input_data, w1_data, w2_data, w3_data);
-
-    // Full op run (forward + full backward grads)
-    auto x = autograd::create_tensor(core::from_xtensor(input_data, device), /*requires_grad=*/true);
-    auto w1 = autograd::create_tensor(core::from_xtensor(w1_data, device), /*requires_grad=*/true);
-    auto w2 = autograd::create_tensor(core::from_xtensor(w2_data, device), /*requires_grad=*/true);
-    auto w3 = autograd::create_tensor(core::from_xtensor(w3_data, device), /*requires_grad=*/true);
-
-    auto out = ops::swiglu(x, w1, w2, w3, /*dropout_prob=*/0.0F);
-    auto out_kernel = core::to_xtensor(out->get_value());
-    out->set_grad(core::ones_like(out->get_value()));
-    out->backward();
-
-    auto dx_kernel = core::to_xtensor(x->get_grad());
-    auto dw1_kernel = core::to_xtensor(w1->get_grad());
-    auto dw2_kernel = core::to_xtensor(w2->get_grad());
-    auto dw3_kernel = core::to_xtensor(w3->get_grad());
-    autograd::ctx().reset_graph();
-
-    // Elemwise BW kernel run on the same reference intermediates.
-    auto linear1_tt = core::from_xtensor(ref.linear1, device);
-    auto gate_tt = core::from_xtensor(ref.gate, device);
-    auto dL_dprod_tt = core::from_xtensor(ref.dL_dprod, device);
-    auto elemwise_result = metal::swiglu_elemwise_bw(linear1_tt, gate_tt, dL_dprod_tt);
-    auto dL_dlinear1_kernel = core::to_xtensor(elemwise_result.dgate);
-    auto dL_dgate_kernel = core::to_xtensor(elemwise_result.dup);
-
-    const float tol = 1e-2f;
-    EXPECT_LT(test_utils::relative_l2(out_kernel, ref.out), tol) << "forward mismatch";
-    EXPECT_LT(test_utils::relative_l2(dL_dlinear1_kernel, ref.dL_dlinear1), tol)
-        << "swiglu_elemwise_bw dL_dlinear1 mismatch";
-    EXPECT_LT(test_utils::relative_l2(dL_dgate_kernel, ref.dL_dgate), tol) << "swiglu_elemwise_bw dL_dgate mismatch";
-    EXPECT_LT(test_utils::relative_l2(dx_kernel, ref.dL_dx), tol) << "dL/dx mismatch";
-    EXPECT_LT(test_utils::relative_l2(dw1_kernel, ref.dL_dw1), tol) << "dL/dW1 mismatch";
-    EXPECT_LT(test_utils::relative_l2(dw2_kernel, ref.dL_dw2), tol) << "dL/dW2 mismatch";
-    EXPECT_LT(test_utils::relative_l2(dw3_kernel, ref.dL_dw3), tol) << "dL/dW3 mismatch";
+    CompareSwiGLUBackward(input_data, w1_data, w2_data, w3_data, activation);
 }
 
 }  // namespace
@@ -443,6 +497,27 @@ TEST_F(SwiGLUForwardTest, ShapeMismatch_W2WrongDimensions) {
     testing::internal::GetCapturedStdout();
 }
 
+// TTML_SWIGLU_FORCE_COMPOSITE switches swiglu to swiglu_composite, which computes SiLU only: swigluoai has to fail
+// there rather than run as SiLU.
+TEST_F(SwiGLUForwardTest, ForcedCompositeRejectsSwigluOai) {
+    using namespace ttml;
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    const ScopedEnv force_composite("TTML_SWIGLU_FORCE_COMPOSITE", "1");
+
+    auto* device = &autograd::ctx().get_device();
+    auto ones = [device](const std::vector<size_t>& shape) {
+        return autograd::create_tensor(core::from_xtensor(xt::xarray<float>(xt::ones<float>(shape)), device));
+    };
+    auto x = ones({1, 1, 32, 32});
+    auto w1 = ones({32, 32});
+    auto w2 = ones({32, 32});
+    auto w3 = ones({32, 32});
+    EXPECT_THAT(
+        [&] { (void)ops::swiglu(x, w1, w2, w3, /*dropout_prob=*/0.0F, kSwigluOai); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("TTML_SWIGLU_FORCE_COMPOSITE runs SiLU only")));
+}
+
 // ============================================================================
 // Section 3: Backward suite (SwiGLUBackwardTest)
 // ============================================================================
@@ -461,6 +536,48 @@ TEST_F(SwiGLUBackwardTest, BackwardAccuracy_2x1x32x128) {
 }
 TEST_F(SwiGLUBackwardTest, BackwardAccuracy_4x1x64x256) {
     CompareSwiGLUBackwardAgainstReference({4, 1, 64, 256}, 256);
+}
+
+// swigluoai at M3.1's constants on the random values above, where its clamps at +-7 are out of reach.
+TEST_F(SwiGLUBackwardTest, SwigluOai_BackwardAccuracy_2x1x32x128) {
+    CompareSwiGLUBackwardAgainstReference({2, 1, 32, 128}, 128, kSwigluOai);
+}
+
+// swigluoai with other constants on values beyond and exactly at both limits. Every input row is a single 1, so
+// linear1 and gate are columns of w1 and w3, exact on the device: bf16 rounding cannot move a value across a limit.
+TEST_F(SwiGLUBackwardTest, SwigluOai_ClampedValues_1x1x64x64) {
+    using namespace ttml;
+
+    constexpr float kLimit = 4.0F;
+    const metal::GluActivation activation{.kind = metal::GluActivationKind::SwigluOai, .alpha = 1.0F, .limit = kLimit};
+    constexpr uint32_t kRows = 64U;
+    constexpr uint32_t kDim = 64U;
+    constexpr uint32_t kHidden = 64U;
+
+    xt::xarray<float> input = xt::zeros<float>({1U, 1U, kRows, kDim});
+    for (uint32_t row = 0; row < kRows; ++row) {
+        input(0U, 0U, row, row % kDim) = 1.0F;
+    }
+    auto& rng = autograd::ctx().get_generator();
+    const std::vector<uint32_t> w13_shape = {kHidden, kDim};  // [H, D]
+    const std::vector<uint32_t> w2_shape = {kDim, kHidden};   // [D, H]
+    auto w1 = test_utils::round_to_bf16(test_utils::make_uniform_xarray<float>(w13_shape, -6.0F, 6.0F, rng()));
+    auto w3 = test_utils::round_to_bf16(test_utils::make_uniform_xarray<float>(w13_shape, -6.0F, 6.0F, rng()));
+    auto w2 = test_utils::round_to_bf16(test_utils::make_uniform_xarray<float>(w2_shape, -0.25F, 0.25F, rng()));
+    // Gates exactly at the limit (hidden unit 0), ups exactly at the limit and at minus the limit (units 1 and 2).
+    xt::view(w1, 0, xt::all()) = kLimit;
+    xt::view(w3, 1, xt::all()) = kLimit;
+    xt::view(w3, 2, xt::all()) = -kLimit;
+    // Each clamp acts on more than 1% of the elements, or a missing one would pass unnoticed.
+    const auto share = [](const xt::xarray<float>& values, const auto& predicate) {
+        return static_cast<double>(std::count_if(values.begin(), values.end(), predicate)) /
+               static_cast<double>(values.size());
+    };
+    ASSERT_GT(share(w1, [](float value) { return value > kLimit; }), 0.01) << "gates above the limit";
+    ASSERT_GT(share(w3, [](float value) { return value > kLimit; }), 0.01) << "ups above the limit";
+    ASSERT_GT(share(w3, [](float value) { return value < -kLimit; }), 0.01) << "ups below minus the limit";
+
+    CompareSwiGLUBackward(input, w1, w2, w3, activation);
 }
 TEST_F(SwiGLUBackwardTest, NIGHTLY_BackwardAccuracy_2x1x128x512) {
     CompareSwiGLUBackwardAgainstReference({2, 1, 128, 512}, 512);

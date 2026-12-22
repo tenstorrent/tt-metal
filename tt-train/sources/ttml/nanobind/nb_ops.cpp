@@ -790,12 +790,28 @@ void py_module(nb::module_& m) {
         auto py_swiglu = static_cast<nb::module_>(m.attr("swiglu"));
         py_swiglu.def(
             "swiglu",
-            &ttml::ops::swiglu,
+            [](const ttml::autograd::TensorPtr& tensor,
+               const ttml::autograd::TensorPtr& w1,
+               const ttml::autograd::TensorPtr& w2,
+               const ttml::autograd::TensorPtr& w3,
+               const float dropout_prob,
+               const std::string& activation,
+               const float alpha,
+               const float limit) {
+                return ttml::ops::swiglu(
+                    tensor, w1, w2, w3, dropout_prob, ttml::metal::glu_activation_from_name(activation, alpha, limit));
+            },
             nb::arg("tensor"),
             nb::arg("w1"),
             nb::arg("w2"),
             nb::arg("w3"),
-            nb::arg("dropout_prob") = 0.0F);
+            nb::arg("dropout_prob") = 0.0F,
+            nb::arg("activation") = "silu",
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
+            "w2(act(gate, up)) with gate = w1(tensor) and up = w3(tensor), and act \"silu\" (SiLU(gate) * up) or\n"
+            "\"swigluoai\" ((clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit));\n"
+            "alpha and limit are read for \"swigluoai\" only.");
     }
 
     {
