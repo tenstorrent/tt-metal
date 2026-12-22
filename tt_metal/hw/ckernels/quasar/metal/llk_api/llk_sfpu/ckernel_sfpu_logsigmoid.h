@@ -73,7 +73,7 @@ inline void calculate_logsigmoid(
                 sfpi::vConstFloatPrgm1,
                 sfpi::vConstFloatPrgm2);
         }
-        v_endif;
+        v_endif
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
         sfpi::dst_reg++;
     }
