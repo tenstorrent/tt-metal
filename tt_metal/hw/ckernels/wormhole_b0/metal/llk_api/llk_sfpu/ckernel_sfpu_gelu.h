@@ -404,6 +404,36 @@ sfpi_inline sfpi::vFloat _sfpu_gelu_tanh_u_() {
 
 template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_gelu_tanh() {
+    // With a 16-bit DEST (bfloat16) the input is too coarse for the cancellation-free path to be worth its device
+    // time: keep the single tanh sum.
+    if constexpr (!is_fp32_dest_acc_en) {
+        constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+        constexpr float GELU_TANH_K = 0.044715f;
+
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+
+            sfpi::vFloat x2 = x * x;
+            sfpi::vFloat p = GELU_TANH_K * x2 + 1.0f;
+            sfpi::vFloat q = x * p;
+            sfpi::vFloat u = SQRT_2_OVER_PI * q;
+            sfpi::vFloat t = _sfpu_tanh_fp32_accurate_(u);
+
+            // reload due to register pressure
+            x = sfpi::dst_reg[0];
+            sfpi::vFloat result = sfpi::copysgn(sfpi::vFloat(0.0f), x);
+
+            sfpi::vFloat half_x = 0.5f * x;
+            result = half_x * t + half_x;
+
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+
+            sfpi::dst_reg[0] = result;
+            sfpi::dst_reg++;
+        }
+        return;
+    }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
@@ -428,10 +458,6 @@ inline void calculate_gelu_tanh() {
         x = sfpi::dst_reg[0];
         v_if(sfpi::as<sfpi::vInt>(sfpi::abs(x)) > 0x7F800000) { result = x; }
         v_endif;
-
-        if constexpr (!is_fp32_dest_acc_en) {
-            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-        }
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }

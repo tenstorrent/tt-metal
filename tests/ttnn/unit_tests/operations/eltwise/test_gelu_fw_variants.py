@@ -45,6 +45,8 @@ _VARIANTS = {
 # Tanh negative tail:
 #   Held to the same ULP bound as every other input. Below x = -10.06 the exact
 #   result is subnormal, which the device flushes, so it must be zero there.
+#   Exception: Wormhole bfloat16 keeps the single tanh sum for speed, so its
+#   tail is checked against torch with an absolute-error bound.
 _THRESHOLDS = {
     ("accurate", "bf16"): (128, []),
     ("accurate", "fp32"): (1_000_000_000, []),
@@ -53,6 +55,9 @@ _THRESHOLDS = {
     ("tanh", "bf16"): (0, [-4.625, -4.8125]),
     ("tanh", "fp32"): (400, []),
 }
+
+_TANH_TAIL_OUTPUT_THRESHOLD = 5.0e-3
+_TANH_TAIL_ABS_TOLERANCE = 5.0e-7
 
 # Tile-aligned input grid size. 256x256 = 65536 elements, 8x8 tiles.
 _GRID = (256, 256)
@@ -130,7 +135,8 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     # Reference: compute in FP32 from the dtype-quantised input, then round to the
     # input dtype. For both BF16 and FP32 we use torch's FP32 path as the reference.
     expected = torch.nn.functional.gelu(input_tensor.float(), approximate=torch_approximate).to(torch_dtype)
-    if variant_name == "tanh":
+    short_tanh_tail = variant_name == "tanh" and dtype_name == "bf16" and not is_blackhole()
+    if variant_name == "tanh" and not short_tanh_tail:
         # torch's float32 0.5 * x * (1 + tanh(u)) cancels for x < -3, so use the cancellation-free
         # x / (1 + exp(-2u)) in float64 as the reference.
         x64 = input_tensor.double()
@@ -163,10 +169,14 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     FTZ_INPUT_THRESHOLD = 2.0**-125  # ~2.35e-38
     ftz_safe = input_tensor.abs() >= FTZ_INPUT_THRESHOLD
     assertable = valid & ftz_safe
-    if variant_name == "tanh":
+    if variant_name == "tanh" and not short_tanh_tail:
         subnormal_output = assertable & (expected.abs().float() < 2.0**-126)
         assert (actual.float()[subnormal_output].abs() <= 2.0**-126).all()
         assertable = assertable & ~subnormal_output
+    if short_tanh_tail:
+        tail = assertable & (input_tensor < 0) & (expected.abs().float() < _TANH_TAIL_OUTPUT_THRESHOLD)
+        assert (actual.float() - expected.float()).abs()[tail].max() <= _TANH_TAIL_ABS_TOLERANCE
+        assertable = assertable & ~tail
 
     # Log max/mean ULP and the single worst offender for the assertable set.
     assertable_ulps = ulps[assertable]
@@ -443,14 +453,16 @@ def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
     The float32 bound is the rounding of u, which the exponent amplifies by 2 * |u| (up to ~76 here).
     Below x = -10.06 the exact result is subnormal, so there is nothing left to compare.
 
-    float32 runs the float32 kernel on both architectures. bfloat16 runs it on Wormhole only: with a 16-bit
-    DEST Blackhole takes calculate_gelu_tanh_bf16, so there this case checks that kernel instead.
+    float32 runs the float32 kernel on both architectures. bfloat16 is checked on Blackhole only, where it takes
+    calculate_gelu_tanh_bf16; Wormhole bfloat16 keeps the single tanh sum.
 
     | dtype | check                                    |
     |-------|------------------------------------------|
     | fp32  | relative error <= 2e-5                   |
     | bf16  | <= 1 ULP from the correctly rounded value |
     """
+    if torch_dtype == torch.bfloat16 and not is_blackhole():
+        pytest.skip("Wormhole bfloat16 keeps the single tanh sum")
     x = torch.linspace(-9.5, -1.0, 1024, dtype=torch_dtype)
     if torch_dtype == torch.float32:
         # The exponential is subnormal here but its product with x is still normal.
