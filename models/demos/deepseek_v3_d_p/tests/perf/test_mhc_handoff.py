@@ -1,15 +1,18 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""V4.1 Flash mHC, one 160-token slice with an identity sublayer on one Blackhole."""
+"""V4.1 Flash mHC, one real 160-token attention-to-FFN transition on one Blackhole."""
 
+import os
 from math import prod
+from pathlib import Path
 
 import pytest
-import torch
+from safetensors import safe_open
 
 import ttnn
 from models.common.utility_functions import run_for_blackhole
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free, time_untraced
@@ -22,30 +25,52 @@ pytestmark = [run_for_blackhole(), pytest.mark.use_module_device]
 
 @pytest.fixture
 def handoff(device):
-    cfg = MHCConfig(dim=5120, norm_eps=1e-20)
-    tokens, width = 160, cfg.n * cfg.dim
-    rng = torch.Generator().manual_seed(41)
-    fn = torch.randn(cfg.mix_hc, width, generator=rng) * 0.02
-    base = torch.randn(cfg.mix_hc, generator=rng)
-    wrap = TtMHCWrap(device, cfg, fn, base, torch.full((3,), 0.1))
+    if not os.getenv("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Set DSV41_GOLDEN_CHUNK and DSV41_HF for Flash checkpoint timing")
+    checkpoint = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
+    checkpoint.verify_revision()
+    text = checkpoint.text
+    cfg = MHCConfig(
+        dim=text["hidden_size"],
+        n=text["hc_mult"],
+        sinkhorn_iters=text["hc_sinkhorn_iters"],
+        eps=text["hc_eps"],
+        norm_eps=text["rms_norm_eps"],
+    )
+    keys = [f"layers.2.{key}" for key in ("hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale", "ffn_norm.weight")]
+    weights = checkpoint.load(*keys)
+    wrap = TtMHCWrap(device, cfg, *(weights[key] for key in keys[:3]))
 
-    def upload(tensor):
-        return ttnn.from_torch(tensor, layout=ttnn.TILE_LAYOUT, device=device, dtype=ttnn.float32)
+    def upload(tensor, dtype=ttnn.float32):
+        rows = tensor.contiguous().reshape(1, 1, -1, tensor.shape[-1])
+        return ttnn.from_torch(rows, layout=ttnn.TILE_LAYOUT, device=device, dtype=dtype)
 
-    streams = upload(torch.randn(1, 1, tokens, width, generator=rng))
-    carry = upload(torch.rand(1, 1, tokens, cfg.n, generator=rng))
+    gamma = upload(weights[keys[3]].bfloat16(), ttnn.bfloat16)
+    tokens = 160
+    with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_02.safetensors", framework="pt") as taps:
+        streams = upload(taps.get_slice("in")[:tokens, : cfg.n * cfg.dim])
+        h = upload(taps.get_slice("attn_out")[:tokens].bfloat16(), ttnn.bfloat16)
+        coefficients = tuple(upload(t) for t in taps.get_slice("attn_hc")[:tokens].split([4, 4, 16], dim=-1))
 
     def step():
-        return wrap.forward_with_pre(streams, carry, lambda hidden: hidden)
+        updated, normalized, mixes = wrap.post_norm(streams, h, coefficients, gamma)
+        return updated, normalized, *wrap.split_sinkhorn(mixes)
 
-    # Mandatory FP32 traffic for a fused block. Read parameters once and read and
-    # write both states once. Include tile padding but exclude intermediate spills.
-    def elements(t):
-        return prod(t.padded_shape)
-
-    payload = 4 * (elements(wrap.fn_T) + elements(wrap.consts) + 2 * (elements(streams) + elements(carry)))
-    yield step, payload
-    free([streams, carry, wrap.fn_T, wrap.consts])
+    # DRAM payload scheduled by reader/writer_mhc_post_norm and the interleaved Sinkhorn kernels.
+    # Each 32-token row reads the projection, only the live BF16 gamma row and one set of
+    # constants. Every 256-channel block reads all three coefficient tiles for its row.
+    row_tiles = tokens // 32
+    blocks = cfg.dim // 256
+    coefficient_elements = sum(prod(t.padded_shape) for t in coefficients)
+    fp32 = (
+        2 * prod(streams.padded_shape)
+        + row_tiles * (prod(wrap.fn_T.padded_shape) + prod(wrap.consts.padded_shape))
+        + (blocks + 1) * coefficient_elements  # Repeated reads plus three Sinkhorn outputs.
+        + 2 * tokens * 32  # Padded 24-wide logits written and read back.
+    )
+    bf16 = 2 * prod(h.padded_shape) + row_tiles * cfg.dim
+    yield step, 4 * fp32 + 2 * bf16
+    free([streams, h, *coefficients, gamma, wrap.fn_T, wrap.consts])
 
 
 def test_mhc_performance(device, handoff, request, capsys):
@@ -60,17 +85,19 @@ def test_mhc_performance(device, handoff, request, capsys):
     with TracedStep(device, step) as traced:
         traced.capture()
         replay = [time_traced(traced)[0] for _ in range(10)]
-        for name, ref, got in zip(("streams", "carry"), expected, traced.output, strict=True):
+        for name, ref, got in zip(
+            ("streams", "normalized", "pre", "post", "comb"), expected, traced.output, strict=True
+        ):
             assert_equal(ref, ttnn.to_torch(got), name=name, bitwise=True)
 
     # Blackhole peak DRAM GB/s from ttnn/core/operation.cpp. These ratios compare
-    # the compulsory I/O floor with synchronized wall time, including dispatch.
+    # scheduled payload (excluding NoC scratch transfers) with wall time including dispatch.
     floor_ms = payload / (512 * 1e6)
     samples = {"eager": eager, "traced": replay}
     with capsys.disabled():
         for mode, times in samples.items():
             print(
                 f"mHC 160 {mode}, CPU clock {clock.status}, synchronized ms {times}, "
-                f"{payload} B compulsory I/O, DRAM floor {floor_ms:.6f} ms, "
+                f"{payload} B scheduled DRAM I/O, DRAM floor {floor_ms:.6f} ms, "
                 f"effective peak fraction {floor_ms / min(times):.2%}"
             )
