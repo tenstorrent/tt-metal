@@ -271,24 +271,32 @@ class Golden:
         return layout
 
     @staticmethod
-    def tile_groups(cfg: OpConfig, independent: bool = True) -> List[Tuple[int, ...]]:
-        """The output tiles a chain runs a step on at once.
-
-        Every tile together when `independent` says each tile runs the same
-        steps on its own data, as one step on all of them costs about what one
-        tile does. A tile at a time otherwise, and whenever the packer works
-        across tiles: an L1 accumulation adds onto each tile's own L1, and an
-        edge mask built from a bare list of row selectors reads it from the
-        first tile's row on.
-        """
-        tiles = tuple(range(cfg.output_tiles))
+    def packs_tiles_together(cfg: OpConfig) -> bool:
+        """Whether one pack can write several output tiles. Not when the
+        packer works per tile: an L1 accumulation adds onto each tile's own
+        L1, and an edge mask built from a bare list of row selectors reads it
+        from the first tile's row on."""
         mask = cfg.pack.edge_mask
         per_tile_mask = (
             mask is not None
             and not isinstance(mask.select, int)
             and mask.select_period is None
         )
-        if independent and cfg.pack.l1_acc == L1Accumulation.No and not per_tile_mask:
+        return cfg.pack.l1_acc == L1Accumulation.No and not per_tile_mask
+
+    @classmethod
+    def tile_groups(
+        cls, cfg: OpConfig, independent: bool = True
+    ) -> List[Tuple[int, ...]]:
+        """The output tiles a chain runs a step on at once.
+
+        Every tile together when `independent` says each tile runs the same
+        steps on its own data, as one step on all of them costs about what one
+        tile does, and the pack can write them together. A tile at a time
+        otherwise.
+        """
+        tiles = tuple(range(cfg.output_tiles))
+        if independent and cls.packs_tiles_together(cfg):
             return [tiles]
         return [(tile,) for tile in tiles]
 

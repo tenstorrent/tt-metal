@@ -537,13 +537,7 @@ def test_running_every_tile_at_once_matches_a_tile_at_a_time(
         )
 
     batched = run()
-    monkeypatch.setattr(
-        Golden,
-        "tile_groups",
-        staticmethod(
-            lambda cfg, independent=True: [(t,) for t in range(cfg.output_tiles)]
-        ),
-    )
+    monkeypatch.setattr(Golden, "packs_tiles_together", staticmethod(lambda cfg: False))
     assert torch.equal(batched, run())
 
 
@@ -572,13 +566,7 @@ def test_reducing_every_tile_at_once_matches_a_tile_at_a_time(
         )
 
     batched = run()
-    monkeypatch.setattr(
-        Golden,
-        "tile_groups",
-        staticmethod(
-            lambda cfg, independent=True: [(t,) for t in range(cfg.output_tiles)]
-        ),
-    )
+    monkeypatch.setattr(Golden, "packs_tiles_together", staticmethod(lambda cfg: False))
     assert torch.equal(batched, run())
 
 
