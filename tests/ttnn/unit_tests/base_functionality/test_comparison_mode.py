@@ -143,6 +143,17 @@ def test_reduction_goldens_match_ttnn_output_contracts():
     assert torch.equal(argmax_output, torch.tensor([0, 1]))
 
 
+def test_topk_golden_returns_sorted_values_for_sorted_false():
+    input_tensor = torch.arange(128, dtype=torch.float32).reshape(1, 128).expand(32, 128).contiguous()
+    golden = ttnn.get_golden_function(ttnn.topk)
+
+    for largest in (True, False):
+        values, indices = golden(input_tensor, 32, dim=-1, largest=largest, sorted=False)
+        expected_values, expected_indices = torch.topk(input_tensor, 32, dim=-1, largest=largest, sorted=True)
+        assert torch.equal(values, expected_values)
+        assert torch.equal(indices, expected_indices)
+
+
 def test_batch_norm_golden_accepts_ttnn_channel_shapes_and_one_running_stat():
     input_tensor = torch.randn(2, 3, 4, 4)
     running_mean = torch.zeros(1, 3, 1, 1)
