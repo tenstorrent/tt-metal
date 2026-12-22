@@ -1514,9 +1514,15 @@ __attribute__((noinline, optimize("Os"))) static bool issue_stream_write_noc1(Tr
 FORCE_INLINE void issue_writes(
     TransactionRing& txn_ring, const BounceArena& bounce_arena, DmaInFlight& dma, uint32_t done_changed) {
     uint32_t hw_dma_reads = ~0u;
+    bool krow_issued = false;
     while (txn_ring.has_reading()) {
         const uint32_t trid = txn_ring.oldest_reading_trid();
         Transaction& t = transactions[trid];
+        // A second KRowMajor chunk waits for the next tick: issuing it in this
+        // pass costs KRowMajor more control time per chunk than it saves.
+        if (krow_issued && t.krow_rows != 0u) {
+            break;
+        }
         if (t.dma_read_pending) {
             if (hw_dma_reads == ~0u) {
                 if (dma.read_started) {
@@ -1561,7 +1567,11 @@ FORCE_INLINE void issue_writes(
                 if (!issue_krow_scatter_write(trid, t, txn_ring, wait_depart)) {
                     break;
                 }
-                break;
+                // Keep going rather than end the pass, so other clients' ready
+                // writes don't wait a tick behind KRowMajor (a lone KRowMajor
+                // client is faster if the pass ends here).
+                krow_issued = true;
+                continue;
             }
             if constexpr (noc_index != 0) {
                 if (__builtin_expect(t.stream_noc != 0u, 0)) {
