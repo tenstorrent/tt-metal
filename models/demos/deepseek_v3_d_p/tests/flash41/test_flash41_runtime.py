@@ -62,11 +62,13 @@ def test_stage_order(monkeypatch):
     stage.compressed = lambda positions: True
 
     def block(i):
-        def residual(x, pre, *, rows, attention, ffn):
+        def residual(x, pre, *, rows, attention, ffn, prepared, following):
             assert x == pre == i
+            assert prepared == (None if i in (0, 1, 14) else i)
+            assert following is (stage.blocks[i + 1][0] if i < 19 else None)
             assert rows == (i if i in (1, 14) else None)
             assert ffn(attention(x)) == i + 1
-            return x + 1, pre + 1
+            return x + 1, pre + 1, None if i in (0, 13, 19) else i + 1
 
         def attention(x, rope, meta, **kwargs):
             assert rope == (i >= 2)
@@ -78,8 +80,11 @@ def test_stage_order(monkeypatch):
             events.append(("experts", i))
             return x + 1
 
-        attention.window = SimpleNamespace(cache=i)
-        return residual, attention, experts
+        return (
+            residual,
+            SimpleNamespace(normalized=attention, window=SimpleNamespace(cache=i)),
+            SimpleNamespace(normalized=experts),
+        )
 
     stage.blocks = [block(i) for i in range(20)]
     stage.head = lambda x, pre, angles, pos: (x, pre)

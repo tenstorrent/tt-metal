@@ -68,6 +68,9 @@ class FlashAttention:
 
     def __call__(self, x, rope, metadata, *, angles=None, positions=None):
         norm = self.norm(ttnn.typecast(x, ttnn.bfloat16))
+        return self.normalized(norm, rope, metadata, angles=angles, positions=positions)
+
+    def normalized(self, norm, rope, metadata, *, angles=None, positions=None):
         latent, q = self.query(norm, rope)
         kv = self.kv(norm, rope)
         table, indices = self.window(kv, metadata)
