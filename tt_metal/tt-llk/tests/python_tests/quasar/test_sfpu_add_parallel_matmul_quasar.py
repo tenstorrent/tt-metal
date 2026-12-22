@@ -15,8 +15,16 @@ import pytest
 import torch
 from helpers.data_format_inference import data_formats
 from helpers.format_config import DataFormat, FormatConfig
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    Add,
+    MatmulLayout,
+    MatmulSpec,
+    SfpuSpec,
+    get_golden,
+)
 from helpers.golden_generators import (
-    BinarySFPUGolden,
+    TILE_DIM,
     MatmulGolden,
     get_golden_generator,
     quantize_mx_tensor_chunked,
@@ -51,7 +59,7 @@ from helpers.stimuli_generator import (
     format_elem_max,
     generate_stimuli,
 )
-from helpers.test_config import TestConfig
+from helpers.test_config import TestConfig, skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
@@ -71,6 +79,7 @@ from helpers.test_variant_parameters import (
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test
 from quasar.test_matmul_quasar import (
+    heavyweight_golden_applies,
     matmul_transpose_modes,
     transpose_matmul_b_golden,
 )
@@ -171,6 +180,95 @@ PARALLEL_MATMUL_ADD_FLAT_NAMES = (
 PARALLEL_MATMUL_ADD_COMBINATIONS = generate_parallel_matmul_add_combinations(
     SFPU_ADD_FORMATS
 )
+
+
+def _add_golden(src_add_in0, src_add_in1, formats, dest_acc):
+    """in0 + in1, as SrcS adds each slice, from the heavyweight golden."""
+    return get_golden(SfpuSpec(Add(), unpack_to_srcs=True), QUASAR).run(
+        [src_add_in0, src_add_in1],
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_acc,
+    )
+
+
+def _matmul_golden(formats, dest_acc, transpose, operand_A, operand_B, matmul_dims):
+    """The packed matmul tiles. The heavyweight golden covers what it covers in
+    test_matmul_quasar.py, and the rest (MX inputs, a B face transpose) still falls back
+    to MatmulGolden there, as it does here."""
+    src_A, tilized_A, input_A_dimensions = operand_A
+    src_B, tilized_B, input_B_dimensions, tile_cnt_B = operand_B
+    formats_config = data_formats(
+        input_format=formats.input_format,
+        input_format_B=formats.input_format,
+        output_format=formats.output_format,
+        is_fp32_dest_acc_en=dest_acc,
+        num_iterations=1,
+        unpacking_to_dest=False,
+        unpacking_to_srcs=True,
+    )[0]
+    if heavyweight_golden_applies(
+        formats=formats,
+        transpose=transpose,
+        input_A_tile_dimensions=(TILE_DIM, TILE_DIM),
+        input_B_tile_dimensions=(TILE_DIM, TILE_DIM),
+    ):
+        operand_formats = [formats.input_format, formats.input_format]
+        return get_golden(MatmulSpec(MathFidelity.LoFi), QUASAR).run(
+            [tilized_A.flatten(), tilized_B.flatten()],
+            operand_formats,
+            formats.output_format,
+            layout=MatmulLayout(
+                rt_dim=matmul_dims.rt_dim,
+                ct_dim=matmul_dims.ct_dim,
+                kt_dim=matmul_dims.kt_dim,
+            ),
+            dest_acc=dest_acc == DestAccumulation.Yes,
+            # A Float32 input does not name its own register family, so a 16-bit Dest
+            # needs the format the harness configured.
+            dest_format=(
+                None
+                if dest_acc == DestAccumulation.Yes
+                else formats_config.unpack_A_dst
+            ),
+        )
+
+    src_A_golden = src_A
+    src_B_golden = src_B
+    if formats.input_format.is_mx_format():
+        tilized_A_golden = quantize_mx_tensor_chunked(
+            tilized_A.flatten().to(torch.bfloat16), formats.input_format
+        ).reshape(tilized_A.shape)
+        tilized_B_golden = quantize_mx_tensor_chunked(
+            tilized_B.flatten().to(torch.bfloat16), formats.input_format
+        ).reshape(tilized_B.shape)
+        src_A_golden = untilize_block(
+            tilized_A_golden,
+            stimuli_format=formats.input_format,
+            dimensions=input_A_dimensions,
+        )
+        src_B_golden = untilize_block(
+            tilized_B_golden,
+            stimuli_format=formats.input_format,
+            dimensions=input_B_dimensions,
+        )
+    if transpose == Transpose.Yes:
+        src_B_golden = transpose_matmul_b_golden(
+            src_B_golden, formats.input_format, tile_cnt_B, input_B_dimensions
+        )
+    return get_golden_generator(MatmulGolden)(
+        src_A_golden,
+        src_B_golden,
+        formats.output_format,
+        MathFidelity.LoFi,
+        input_A_dimensions=input_A_dimensions,
+        input_B_dimensions=input_B_dimensions,
+        tilize=True,
+        input_A_format=formats.input_format,
+        input_B_format=formats.input_format,
+        math_format=formats_config.pack_src,
+        dest_acc=dest_acc,
+    )
 
 
 def _repeated_run_combinations(format_filter):
@@ -301,72 +399,6 @@ def test_sfpu_add_parallel_matmul_quasar(
 
     torch_format = format_dict[formats.output_format]
 
-    if not is_perf:
-        formats_config = data_formats(
-            input_format=formats.input_format,
-            input_format_B=formats.input_format,
-            output_format=formats.output_format,
-            is_fp32_dest_acc_en=dest_acc,
-            num_iterations=1,
-            unpacking_to_dest=False,
-            unpacking_to_srcs=True,
-        )[0]
-        pack_src_format = formats_config.pack_src
-
-        src_A_golden = src_A
-        src_B_golden = src_B
-        if formats.input_format.is_mx_format():
-            tilized_A_golden = quantize_mx_tensor_chunked(
-                tilized_A.flatten().to(torch.bfloat16), formats.input_format
-            ).reshape(tilized_A.shape)
-            tilized_B_golden = quantize_mx_tensor_chunked(
-                tilized_B.flatten().to(torch.bfloat16), formats.input_format
-            ).reshape(tilized_B.shape)
-            src_A_golden = untilize_block(
-                tilized_A_golden,
-                stimuli_format=formats.input_format,
-                dimensions=input_A_dimensions,
-            )
-            src_B_golden = untilize_block(
-                tilized_B_golden,
-                stimuli_format=formats.input_format,
-                dimensions=input_B_dimensions,
-            )
-        if unpack_transpose_faces == Transpose.Yes:
-            src_B_golden = transpose_matmul_b_golden(
-                src_B_golden, formats.input_format, tile_cnt_B, input_B_dimensions
-            )
-
-        generate_matmul_golden = get_golden_generator(MatmulGolden)
-        golden_matmul = generate_matmul_golden(
-            src_A_golden,
-            src_B_golden,
-            formats.output_format,
-            MathFidelity.LoFi,
-            input_A_dimensions=input_A_dimensions,
-            input_B_dimensions=input_B_dimensions,
-            tilize=True,
-            input_A_format=formats.input_format,
-            input_B_format=formats.input_format,
-            math_format=pack_src_format,
-            dest_acc=dest_acc,
-        )
-        generate_add_golden = get_golden_generator(BinarySFPUGolden)
-        golden_add = generate_add_golden(
-            MathOperation.SfpuElwadd,
-            torch.cat([src_add_in0, src_add_in1]),
-            0,  # src1_idx: first tile of A
-            tile_cnt_add,  # src2_idx: first tile of B
-            0,  # dst_idx: write result starting at tile 0
-            tile_cnt_add * 32,  # num_iterations: 32 rows per tile
-            [add_input_dimensions[0] * 2, add_input_dimensions[1]],
-            formats.output_format,
-            skip_tilize=True,
-            input_format=formats.input_format,
-        )[
-            : src_add_in0.numel()
-        ]  # Extract only the result region (A's tiles)
-
     num_faces = 4
 
     stimuli = StimuliConfig(
@@ -433,7 +465,17 @@ def test_sfpu_add_parallel_matmul_quasar(
         configuration.run(perf_report)
         return
 
+    skip_if_direct_golden_unsupported("the heavyweight golden")
     outcome = configuration.run()
+    golden_add = _add_golden(src_add_in0, src_add_in1, formats, dest_acc)
+    golden_matmul = _matmul_golden(
+        formats,
+        dest_acc,
+        unpack_transpose_faces,
+        (src_A, tilized_A, input_A_dimensions),
+        (src_B, tilized_B, input_B_dimensions, tile_cnt_B),
+        matmul_dims,
+    )
 
     res_add = torch.tensor(outcome.result, dtype=torch_format)
     res_matmul = torch.tensor(
