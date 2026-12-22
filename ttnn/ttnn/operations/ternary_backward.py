@@ -12,14 +12,16 @@ import ttnn
 __all__ = []
 
 
-def _golden_function(grad_tensor, input_tensor, tensor1_tensor, tensor2_tensor, value, *args, **kwargs):
+def _golden_function(
+    grad_tensor, input_tensor, tensor1_tensor, tensor2_tensor, value=None, *args, alpha=None, **kwargs
+):
     import torch
 
     input_tensor.retain_grad()
     tensor1_tensor.retain_grad()
     tensor2_tensor.retain_grad()
 
-    pyt_y = torch.addcmul(input_tensor, tensor1_tensor, tensor2_tensor, value=value)
+    pyt_y = torch.addcmul(input_tensor, tensor1_tensor, tensor2_tensor, value=alpha if value is None else value)
 
     pyt_y.backward(gradient=grad_tensor)
 
@@ -30,14 +32,16 @@ def _golden_function(grad_tensor, input_tensor, tensor1_tensor, tensor2_tensor, 
 ttnn.attach_golden_function(ttnn.addcmul_bw, golden_function=_golden_function)
 
 
-def _golden_function(grad_tensor, input_tensor, tensor1_tensor, tensor2_tensor, value, *args, **kwargs):
+def _golden_function(
+    grad_tensor, input_tensor, tensor1_tensor, tensor2_tensor, value=None, *args, alpha=None, **kwargs
+):
     import torch
 
     input_tensor.retain_grad()
     tensor1_tensor.retain_grad()
     tensor2_tensor.retain_grad()
 
-    pyt_y = torch.addcdiv(input_tensor, tensor1_tensor, tensor2_tensor, value=value)
+    pyt_y = torch.addcdiv(input_tensor, tensor1_tensor, tensor2_tensor, value=alpha if value is None else value)
 
     pyt_y.backward(gradient=grad_tensor)
 
