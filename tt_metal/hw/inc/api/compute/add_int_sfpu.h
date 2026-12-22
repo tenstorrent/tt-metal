@@ -70,6 +70,9 @@ ALWI void add_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 ALWI void add_int_tile_init() {
 #if defined(ARCH_QUASAR)
     MATH((llk_math_eltwise_binary_sfpu_add_int_init()));
+#elif defined(ARCH_BLACKHOLE)
+    // Programs the load macros add_int_tile runs on.
+    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::_init_add_int_)));
 #else
     MATH((SFPU_BINARY_INIT(unused)));
 #endif

@@ -10,6 +10,7 @@
 #include "ckernel.h"
 #include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_int_add_sub_loadmacro.h"
 #include "sfpi.h"
 
 namespace ckernel {
@@ -52,6 +53,7 @@ inline void _sub_int_(
             sfpi::dst_reg++;
         }
     } else {
+#ifdef DISABLE_SFPLOADMACRO
         // UINT16 loads as U16; INT32 and INT32_2S_COMP (no-op on Blackhole) load as I32.
         constexpr sfpi::DataLayout layout =
             (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
@@ -67,7 +69,24 @@ inline void _sub_int_(
             sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = a - b;
             sfpi::dst_reg++;
         }
+#else
+        // out = in0 - in1 with two issued instructions per row when the output tile is one of the input
+        // tiles, three otherwise: the SFPIADD and the store are scheduled by SFPLOADMACRO, and the last
+        // load of the row steps Dest (ADDR_MOD_6). See ckernel_sfpu_int_add_sub_loadmacro.h.
+        // UINT16 loads and stores as UINT16; INT32 and INT32_2S_COMP (no-op on Blackhole) as INT32.
+        constexpr InstrModLoadStore mod0 =
+            (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? InstrModLoadStore::UINT16 : InstrModLoadStore::INT32;
+        _int_add_sub_loadmacro_rows_<mod0, ITERATIONS>(dst_index_in0, dst_index_in1, dst_index_out);
+#endif
     }
+}
+
+// Programs the load macros of the two's complement path of _sub_int_. Must run before _sub_int_, on the
+// same thread, with no init of another SFPLOADMACRO kernel in between.
+inline void _init_sub_int_() {
+#ifndef DISABLE_SFPLOADMACRO
+    _init_int_add_sub_loadmacro_<INT_ADD_SUB_LOADMACRO_SUB>();
+#endif
 }
 
 }  // namespace sfpu
