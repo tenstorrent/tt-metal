@@ -58,13 +58,21 @@ def load_peft(
     ranks: Sequence[int] | None = None,
 ) -> None:
     """Load the PEFT adapter in *adapter_dir* into the LoRA layers of the live *model*, the inverse of
-    :func:`export_peft`. Every check runs before any parameter is written.
+    :func:`export_peft`. Every check runs before any parameter is written:
+
+    - **Before FSDP resharding (``prepare``):** path/file existence, ``adapter_config.json``, tensor keys/shapes/dtypes,
+      finiteness (NaN/Inf), shared-A equality, and cross-rank agreement (config, spec, and per-tensor CRC32). Failures
+      here leave gathered FSDP state untouched.
+    - **After FSDP resharding, before any write (``validate_model``):** live parameter presence, stored dtype
+      (``BF16``/``F32``), TP ``fused_segments`` layout, and ``F32 -> BF16`` narrowing overflow against each parameter's
+      live stored dtype. Failures here leave all parameter values untouched, though gathered FSDP modules have been
+      resharded.
 
     Collective under ``tt-run``: every rank in the context must call ``load_peft`` unless *ranks* scopes the call
-    (e.g. ``ranks=[0]`` when only rank 0 owns the model). Every participating rank reads *adapter_dir* directly, so in
-    multi-host runs *adapter_dir* must be on a shared filesystem or replicated identically on every host."""
+    (e.g. ``ranks=[0]`` when only rank 0 owns the model). Every participating rank reads *adapter_dir* directly once, so
+    in multi-host runs *adapter_dir* must be on a shared filesystem or replicated identically on every host."""
 
-    def prepare(stack: ExitStack) -> dcp.CanonicalAssignPlan:
+    def prepare(_stack: ExitStack) -> dcp.CanonicalAssignPlan:
         from safetensors import safe_open
 
         if not isinstance(spec, FormatSpec):
@@ -91,10 +99,8 @@ def load_peft(
         layers = lora_layers(model, spec)
         _check_config(config, layers, base_model_name_or_path)
 
-        handle = stack.enter_context(safe_open(str(weights_path), framework="np"))
-        raw_keys = _normalize_peft_key_map(handle.keys())
         expected_shapes: dict[str, tuple[int, int]] = {}
-        shared_a_owner: dict[str, tuple[LoraLayer, list[str], int]] = {}
+        shared_a_owner: dict[str, tuple[LoraLayer, list[str]]] = {}
         for layer in layers:
             in_features = layer.rule.target.tensors[0].shape[1]
             adapted_refs = [ref for ref, has in zip(layer.rule.target.tensors, layer.adapted, strict=True) if has]
@@ -106,59 +112,55 @@ def load_peft(
                 expected_shapes[key_a] = (layer.rank, in_features)
                 expected_shapes[key_b] = (ref.shape[0], layer.rank)
                 if shared_names:
-                    shared_a_owner[key_a] = (layer, shared_names, len(shared_names))
+                    shared_a_owner[key_a] = (layer, shared_names)
 
-        missing = sorted(expected_shapes.keys() - raw_keys.keys())
-        unexpected = sorted(raw_keys.keys() - expected_shapes.keys())
-        if missing or unexpected:
-            raise ValueError(
-                f"the adapter's tensors are not the model's LoRA layers' (missing {missing[:4]}, "
-                f"unexpected {unexpected[:4]})"
-            )
-
-        # Single-pass validation: check dtype, shape, finiteness, BF16 range, shared-A equality, and per-tensor CRC32
-        # before any FSDP reshard so divergent adapter bytes across ranks fail atomically with zero device mutation.
+        # Single-pass read and validation: check dtype, shape, finiteness, BF16 range, shared-A equality, and
+        # per-tensor CRC32 before any FSDP reshard, retaining the validated arrays for stream() so the adapter file
+        # is never read twice (and cannot change between prepare() and placement).
         manifest: list[tuple[str, str, str, tuple[int, ...], int]] = []
         bf16_overflows: set[str] = set()
-        shared_a_first: dict[str, tuple[np.ndarray, int]] = {}
-        for norm_key in sorted(expected_shapes):
-            raw_key = raw_keys[norm_key]
-            header = handle.get_slice(raw_key)
-            stored_dtype = str(header.get_dtype())
-            if stored_dtype not in FLOAT_DTYPES:
-                allowed = ", ".join(FLOAT_DTYPES)
-                raise ValueError(f"{raw_key}: stored as {stored_dtype}; only {allowed} PEFT adapters load")
-            shape = tuple(int(d) for d in header.get_shape())
-            if shape != expected_shapes[norm_key]:
+        validated_tensors: dict[str, np.ndarray] = {}
+        shared_a_first: dict[str, str] = {}
+        with safe_open(str(weights_path), framework="np") as handle:
+            raw_keys = _normalize_peft_key_map(handle.keys())
+            missing = sorted(expected_shapes.keys() - raw_keys.keys())
+            unexpected = sorted(raw_keys.keys() - expected_shapes.keys())
+            if missing or unexpected:
                 raise ValueError(
-                    f"{norm_key}: has shape {shape}, the model's adapter needs {expected_shapes[norm_key]}"
+                    f"the adapter's tensors are not the model's LoRA layers' (missing {missing[:4]}, "
+                    f"unexpected {unexpected[:4]})"
                 )
-            value = _check_peft_array_dtype(norm_key, handle.get_tensor(raw_key))
-            if not np.isfinite(value).all():
-                raise ValueError(f"{norm_key}: adapter contains non-finite values (NaN or Inf)")
-            if stored_dtype == "F32" and value.size > 0:
-                lo, hi = float(value.min()), float(value.max())
-                if not range_fits_dtype(lo, hi, BF16_DTYPE):
-                    bf16_overflows.add(norm_key)
-            crc = 0 if value.size == 0 else zlib.crc32(np.ascontiguousarray(value).reshape(-1).view(np.uint8))
-            manifest.append((norm_key, raw_key, stored_dtype, shape, crc))
-            if norm_key in shared_a_owner:
-                owner_layer, shared_names, total = shared_a_owner[norm_key]
-                if owner_layer.a not in shared_a_first:
-                    shared_a_first[owner_layer.a] = (value, total - 1)
-                else:
-                    first_a, remaining = shared_a_first[owner_layer.a]
-                    if not np.array_equal(first_a, value):
+            for norm_key in sorted(expected_shapes):
+                raw_key = raw_keys[norm_key]
+                header = handle.get_slice(raw_key)
+                stored_dtype = str(header.get_dtype())
+                if stored_dtype not in FLOAT_DTYPES:
+                    allowed = ", ".join(FLOAT_DTYPES)
+                    raise ValueError(f"{raw_key}: stored as {stored_dtype}; only {allowed} PEFT adapters load")
+                shape = tuple(int(d) for d in header.get_shape())
+                if shape != expected_shapes[norm_key]:
+                    raise ValueError(
+                        f"{norm_key}: has shape {shape}, the model's adapter needs {expected_shapes[norm_key]}"
+                    )
+                value = _check_peft_array_dtype(norm_key, handle.get_tensor(raw_key))
+                if not np.isfinite(value).all():
+                    raise ValueError(f"{norm_key}: adapter contains non-finite values (NaN or Inf)")
+                if stored_dtype == "F32" and value.size > 0:
+                    lo, hi = float(value.min()), float(value.max())
+                    if not range_fits_dtype(lo, hi, BF16_DTYPE):
+                        bf16_overflows.add(norm_key)
+                crc = 0 if value.size == 0 else zlib.crc32(np.ascontiguousarray(value).reshape(-1).view(np.uint8))
+                manifest.append((norm_key, raw_key, stored_dtype, shape, crc))
+                if norm_key in shared_a_owner:
+                    owner_layer, shared_names = shared_a_owner[norm_key]
+                    first_key = shared_a_first.setdefault(owner_layer.a, norm_key)
+                    if first_key != norm_key and not np.array_equal(validated_tensors[first_key], value):
                         raise ValueError(
                             f"{shared_names}: the adapter has a different A per projection, but {owner_layer.a} is "
                             f"one A for all of them; load it into a model with LoraBlocks on this layer "
                             f"(target_blocks)"
                         )
-                    if remaining <= 1:
-                        del shared_a_first[owner_layer.a]
-                    else:
-                        shared_a_first[owner_layer.a] = (first_a, remaining - 1)
-            del value
+                validated_tensors[norm_key] = value
 
         logical_dir = os.path.abspath(os.fspath(adapter_path))
         layer_sig = [
@@ -204,7 +206,7 @@ def load_peft(
                     if not has_adapter:
                         continue
                     for key in peft_keys(ref.name):
-                        layer_tensors[key] = np.asarray(handle.get_tensor(raw_keys[key]))
+                        layer_tensors[key] = validated_tensors.pop(key)
                 a, b = peft_to_lora(layer_tensors, layer)
                 del layer_tensors
                 yield layer.a, a
