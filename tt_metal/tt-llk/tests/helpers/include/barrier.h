@@ -126,7 +126,7 @@ __attribute__((always_inline)) inline void flip(std::uint8_t sem)
 // left: unpack clears them before it releases the others.
 inline void reset_semaphores()
 {
-#if defined(LLK_PROFILER) && !defined(TT_METAL_TTSIM) // only the perf zones' rendezvous uses them; ttsim models no semaphore reads
+#if defined(LLK_PROFILER) // only the perf zones' rendezvous uses them
     for (std::uint8_t sem = ARRIVE_SEM; sem <= release_sem_of(NUM_THREADS - 2); ++sem)
     {
         while (detail::settled(ckernel::semaphore_read(sem)) != 0)
