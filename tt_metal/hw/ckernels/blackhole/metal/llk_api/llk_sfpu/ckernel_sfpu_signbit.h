@@ -27,10 +27,16 @@ inline void calculate_signbit() {
     constexpr int offset = 0;
 
 #ifndef DISABLE_SFPLOADMACRO
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        int a = d & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
-        TT_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset | (a >> 2));
+    // Rows alternate between LREG0 and LREG1. Two rows per pass, so that every word is a compile-time constant
+    // and the loop unrolls for any ITERATIONS. A call with ITERATIONS = 32 walks a whole tile: ADDR_MOD_6 on the
+    // SFPLOADMACRO steps Dest by one row per word, which carries across the face boundaries.
+#pragma GCC unroll 16
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset);
+        TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset);
+    }
+    if constexpr (ITERATIONS & 1) {
+        TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset);
     }
     TTI_SFPNOP;
     TTI_SFPNOP;
@@ -60,7 +66,7 @@ inline void calculate_signbit_int32() {
     constexpr int offset = 0;
 
 #ifndef DISABLE_SFPLOADMACRO
-#pragma GCC unroll 8
+#pragma GCC unroll 32
     for (int d = 0; d < ITERATIONS; d++) {
         constexpr int a = p_sfpu::LREG0;
         TTI_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::INT32, ADDR_MOD_6, offset | (a >> 2));
