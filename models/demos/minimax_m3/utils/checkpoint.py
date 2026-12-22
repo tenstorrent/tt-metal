@@ -244,3 +244,54 @@ def check_supported_quantization(quant_cfg) -> None:
 
 def _as_list(v):
     return list(v) if isinstance(v, (list, tuple)) else v
+
+
+_WEIGHT_MAP_CACHE: dict[str, dict] = {}
+
+
+def load_moe_nonrouted_weights(layer_idx: int, weights_path=None) -> dict:
+    """Load one MoE layer's non-routed weights (router gate + centered correction bias + shared expert)
+    directly from the safetensors checkpoint as float32 tensors for TtMoEBlockFfn. Handles both bf16 (M3)
+    and MXFP8 (M3.1) checkpoints via ``iter_dequantized``."""
+    import json
+    import os
+    from pathlib import Path
+
+    from safetensors import safe_open
+
+    from models.demos.minimax_m3.utils.model_variant import checkpoint_dir_env, select_variant
+
+    ckpt = Path(weights_path or checkpoint_dir_env() or select_variant().weights_dir)
+    ckpt_key = str(ckpt)
+    weight_map = _WEIGHT_MAP_CACHE.get(ckpt_key)
+    if weight_map is None:
+        with (ckpt / "model.safetensors.index.json").open(encoding="utf-8") as f:
+            weight_map = json.load(f)["weight_map"]
+        _WEIGHT_MAP_CACHE[ckpt_key] = weight_map
+
+    prefix = f"language_model.model.layers.{layer_idx}.block_sparse_moe."
+    wanted_prefixes = (
+        prefix + "gate.",
+        prefix + "e_score_correction_bias",
+        prefix + "shared_experts.",
+    )
+    keys = [k for k in weight_map if k.startswith(wanted_prefixes)]
+    assert keys, f"MoE block: no {prefix}{{gate,e_score_correction_bias,shared_experts}} keys in {ckpt}"
+
+    handles = {}
+
+    def get(key):
+        shard = weight_map[key]
+        if shard not in handles:
+            handles[shard] = safe_open(os.path.join(ckpt_key, shard), framework="pt")
+        return handles[shard].get_tensor(key)
+
+    tensors = {k[len(prefix) :]: t.float() for k, t in iter_dequantized(keys, get)}
+    bias = tensors.get("e_score_correction_bias")
+    return {
+        "router_weight": tensors["gate.weight"].contiguous(),
+        "router_bias": None if bias is None else centered_correction_bias(bias).contiguous(),
+        "gate": tensors["shared_experts.gate_proj.weight"].contiguous(),
+        "up": tensors["shared_experts.up_proj.weight"].contiguous(),
+        "down": tensors["shared_experts.down_proj.weight"].contiguous(),
+    }

@@ -227,8 +227,10 @@ class TtMoEBlockFfn:
         cache_path=None,
         state_dict=None,
         options: Optional[MoEBlockFfnOptions] = None,
+        cache_layer_idx: Optional[int] = None,
     ):
         self.mesh, self.layer_idx, self.hf_config = mesh_device, int(layer_idx), hf_config
+        self.cache_layer_idx = self.layer_idx if cache_layer_idx is None else int(cache_layer_idx)
         self.options = options or MoEBlockFfnOptions()
         self.cache = Path(cache_path) if cache_path is not None else None
         # (a TtPrefillBlock state dict holding the MoE's host weights - gate_weights, shared_expert_weights,
@@ -390,7 +392,7 @@ class TtMoEBlockFfn:
             srcs = (
                 sources(range(e0, e1))
                 if sources is not None
-                else device_sources(self.mesh, self.layer_idx, epc, cache, experts=range(e0, e1))
+                else device_sources(self.mesh, self.cache_layer_idx, epc, cache, experts=range(e0, e1))
             )
             t2 = time.time()
             for n, (rows, fm) in sub.items():

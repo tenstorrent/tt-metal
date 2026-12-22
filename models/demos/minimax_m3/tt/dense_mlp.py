@@ -21,8 +21,7 @@ from models.demos.minimax_m3.utils.substate import substate
 
 from .attention.operations import assert_sharded_residual_unpadded
 from .compute_configs import matmul_compute_config
-from .moe.activation import apply_swiglu_fused, swiglu
-from .moe.shared_overlap import shared_expert_program_configs
+from .moe.activation import swiglu
 from .residual import use_sharded_residual
 
 
@@ -88,17 +87,9 @@ class DenseMLP:
     def __call__(self, x):
         return self.reduce(self.partial(x))
 
-    def partial(self, x, sub_device=None, keep_alive=None):
+    def partial(self, x):
         """down(swiglu(gate(x), up(x))) before the TP collective: each TP device's partial sum over its
-        intermediate shard.
-
-        sub_device: None -> ops pick their own grid. (SubDeviceId, CoreRangeSet) -> every op is confined to
-        that sub-device (2D matmul configs sized to its grid), for running concurrently with work on
-        another sub-device. Nothing is freed then: gate / up / act go to keep_alive, which the caller frees
-        once the sub-device manager is cleared.
-        """
-        if sub_device is not None:
-            return self._partial_on_sub_device(x, sub_device, keep_alive)
+        intermediate shard."""
         cfg = matmul_compute_config(self.mesh_device)
         with zone("gate_up_proj", FINE):
             gate = ttnn.linear(x, self.gate_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
@@ -108,24 +99,6 @@ class DenseMLP:
         with zone("down_proj", FINE):
             out = ttnn.linear(act, self.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
         act.deallocate(True)
-        return out
-
-    def _partial_on_sub_device(self, x, sub_device, keep_alive):
-        assert keep_alive is not None, "a sub-device partial must hand its intermediates to keep_alive"
-        sd_id, cores = sub_device
-        gate_cfg, up_cfg, down_cfg = shared_expert_program_configs(cores, x, self.gate_proj, self.down_proj)
-        # A program_config alone drops the matmul default to LoFi, so precise matmuls pass their config explicitly.
-        kw = dict(
-            dtype=ttnn.bfloat16, compute_kernel_config=matmul_compute_config(self.mesh_device), sub_device_id=sd_id
-        )
-        with zone("gate_up_proj", FINE):
-            gate = ttnn.linear(x, self.gate_proj, program_config=gate_cfg, **kw)
-            up = ttnn.linear(x, self.up_proj, program_config=up_cfg, **kw)
-        with zone("swiglu", FINE):
-            act = apply_swiglu_fused(gate, up, self.swiglu_cfg, sub_core_grids=cores)
-        with zone("down_proj", FINE):
-            out = ttnn.linear(act, self.down_proj, program_config=down_cfg, **kw)
-        keep_alive.extend((gate, up, act))
         return out
 
     def reduce(self, out):

@@ -16,7 +16,6 @@ from models.tt_transformers.tt.common import rope_scaling_model_factory
 from models.tt_transformers.tt.rope import RotarySetup
 
 from .layer import DecoderLayer
-from .moe import shared_overlap
 from .parallel_embedding import TtParallelEmbedding, cache_name_for, embed_shard_2d
 from .residual import norm_mode, use_sharded_residual
 from .rms_norm import RMSNorm
@@ -343,10 +342,10 @@ class Model:
         return args
 
     def release_sub_device_managers(self):
-        """Remove the MoE overlap sub-device manager (tt/moe/shared_overlap.py). Call before closing the
-        mesh: a manager left registered at close can segfault the teardown. Idempotent; a later forward
-        re-creates it."""
-        shared_overlap.release(self.mesh_device)
+        """Release cached MoEBlock resources (L1_SMALL words, arena, DRAM) before closing the mesh."""
+        from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
+
+        release_blocks(self.mesh_device)
 
     def _forward_layers_and_head(
         self,
