@@ -97,9 +97,10 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
             !attrs.has_block_cyclic() && !attrs.has_indexed_kv_cache(),
             "sparse_sdpa_two_source requires natural-order, batch-one sources");
         TT_FATAL(
-            attrs.kv_format == transformer::SparseKVFormat::BF16 && q.dtype() == DataType::BFLOAT16 &&
-                kv.dtype() == DataType::BFLOAT16 && history.dtype() == DataType::BFLOAT16,
-            "sparse_sdpa_two_source: q, window and history must be BF16");
+            q.dtype() == DataType::BFLOAT16 && history.dtype() == kv.dtype() &&
+                (attrs.kv_format == transformer::SparseKVFormat::BF16 ||
+                 (attrs.has_scaled_kv() && K_DIM > attrs.v_dim)),
+            "sparse_sdpa_two_source: expected BF16 q and matching BF16 or scaled FP8 sources with a RoPE field");
         TT_FATAL(
             history.storage_type() == StorageType::DEVICE && history.is_allocated() && history.device() == q.device(),
             "sparse_sdpa_two_source: history must be allocated on the same device as q");
@@ -109,9 +110,9 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
             "sparse_sdpa_two_source: window and history must be interleaved DRAM");
         const auto hs = history.logical_shape();
         TT_FATAL(
-            hs.rank() == 4 && hs[0] == 1 && hs[1] == 1 && hs[2] > 0 && hs[3] == K_DIM,
+            hs.rank() == 4 && hs[0] == 1 && hs[1] == 1 && hs[2] > 0 && hs[3] == expected_kv_width,
             "sparse_sdpa_two_source: history must have shape [1,1,T,{}] with T > 0 (got {})",
-            K_DIM,
+            expected_kv_width,
             hs);
         TT_FATAL(
             history.layout() == Layout::ROW_MAJOR && history.padded_shape() == hs,

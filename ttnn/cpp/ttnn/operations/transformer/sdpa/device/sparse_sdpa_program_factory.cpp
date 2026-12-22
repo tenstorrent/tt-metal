@@ -329,8 +329,9 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     // kv's rows: the cache, or a dispatch buffer's capacity (at least the rows the picks span).
     const uint32_t kv_rows = t.kv.logical_shape()[2];
     const uint32_t shift = ks::block_shift(kv_rows);
+    // Staging copies contiguous runs from one base. Two-source gathers resolve the base per pick.
     const bool can_stage =
-        !t.kv.memory_config().is_sharded() &&
+        !t.history && !t.kv.memory_config().is_sharded() &&
         attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES &&
         ks::supported(bc, chunk_local, banks) && (kv_rows >> shift) > 0;
     const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;

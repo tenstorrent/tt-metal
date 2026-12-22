@@ -374,11 +374,13 @@ template <
     bool FusedDequant,
     uint32_t PackedRowBytes,
     uint32_t LatentRowBytes,
+    uint32_t WindowRows,
     typename Stage,
     typename Accessor>
 FORCE_INLINE void gather_scaled_rows(
     Noc& noc,
     const Accessor& kv,
+    const Accessor& history,
     const Stage& stage,
     uint32_t dst_l1,
     volatile tt_l1_ptr uint32_t* idx_ptr,
@@ -399,8 +401,14 @@ FORCE_INLINE void gather_scaled_rows(
             PackedRowBytes,
             LatentRowBytes>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
     } else {
-        trid_ring_gather<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap, tuning::SCALED_K_TRID_RING>(
-            noc, kv, kv, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
+        trid_ring_gather<
+            BlockCyclic,
+            ChunkLocal,
+            Sp,
+            ShardStrideGap,
+            SlabStrideGap,
+            tuning::SCALED_K_TRID_RING,
+            WindowRows>(noc, kv, history, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
         scatter_packed_scales<scale_block_count(LatentRowBytes), FusedDequant>(
             dst_l1, scale_tiles_l1, lo, hi, PackedRowBytes, LatentRowBytes);
     }

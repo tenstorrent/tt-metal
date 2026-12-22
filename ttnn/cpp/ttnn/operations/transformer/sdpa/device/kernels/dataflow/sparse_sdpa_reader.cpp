@@ -94,7 +94,7 @@ constexpr uint32_t cb_kack = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg
 constexpr uint32_t stage_pages = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_PAGES);
 constexpr bool staging = stage_pages > 0;
 constexpr uint32_t window_rows = get_named_compile_time_arg_val("window_rows");
-static_assert(window_rows == 0 || (!staging && !scaled_kv && !block_cyclic && kv_elem_bytes == sizeof(uint16_t)));
+static_assert(window_rows == 0 || (!staging && !block_cyclic && (scaled_kv || kv_elem_bytes == sizeof(uint16_t))));
 constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_CORES);
 constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_STAGE);
 constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_BANKS);
@@ -219,6 +219,7 @@ template <typename Kv>
 struct KGather {
     Noc& noc;
     const Kv& kv;
+    const Kv& history;
     const Stage& stage;
     experimental::CB& k_cb;
     experimental::CB& scale_bcast_cb;
@@ -268,8 +269,9 @@ struct KGather {
             bc_slab_stride_gap,
             fused_dequant,
             packed_row_bytes,
-            latent_row_bytes>(
-            noc, kv, stage, k_write_ptr, idx_ptr, slab_base, split, rows, kv_page_offset, scale_write_ptr);
+            latent_row_bytes,
+            window_rows>(
+            noc, kv, history, stage, k_write_ptr, idx_ptr, slab_base, split, rows, kv_page_offset, scale_write_ptr);
         if (!solo) {
             kack_cb.wait_front(1);
             kack_cb.pop_front(1);
@@ -331,7 +333,7 @@ void kernel_main() {
         setup_gathers(nullptr);
     }
     const KGather<decltype(kv)> k_gather{
-        noc, kv, stage, k_cb, scale_bcast_cb, kreq_cb, kack_cb, idx_ptr, kv_batch_page_offset};
+        noc, kv, history, stage, k_cb, scale_bcast_cb, kreq_cb, kack_cb, idx_ptr, kv_batch_page_offset};
 
     // Segments: [HEAD (split-K)] FULL tokens [TAIL (split-K)]; without split-K only FULL tokens.
     const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;

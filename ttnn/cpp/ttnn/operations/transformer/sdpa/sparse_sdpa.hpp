@@ -77,7 +77,7 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
 
-// BF16 sparse SDPA over two independent interleaved DRAM tensors in natural order.
+// Sparse SDPA over two interleaved DRAM tensors in natural order, both BF16 or both scaled FP8.
 // Logical row i addresses window[i] for i < W, otherwise history[i - W], where
 // W = window.logical_shape()[2]. The same index and mask preconditions apply to
 // the combined row range. Neither source is copied or concatenated.

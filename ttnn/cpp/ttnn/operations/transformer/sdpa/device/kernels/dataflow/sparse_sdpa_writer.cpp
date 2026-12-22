@@ -61,7 +61,7 @@ constexpr uint32_t cb_recv_sum = get_compile_time_arg_val(sparse_sdpa::writer_ct
 constexpr uint32_t cb_merge_ctrl = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_MERGE_CTRL);
 constexpr bool staging = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_PAGES) > 0;
 constexpr uint32_t window_rows = get_named_compile_time_arg_val("window_rows");
-static_assert(window_rows == 0 || (!staging && !scaled_kv && !block_cyclic && kv_elem_bytes == sizeof(uint16_t)));
+static_assert(window_rows == 0 || (!staging && !block_cyclic && (scaled_kv || kv_elem_bytes == sizeof(uint16_t))));
 constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_CORES);
 constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_STAGE);
 constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_BANKS);
@@ -280,8 +280,9 @@ void kernel_main() {
                     bc_slab_stride_gap,
                     fused_dequant,
                     packed_row_bytes,
-                    latent_row_bytes>(
-                    noc, kv, stage, dst_l1, idx_ptr, base, 0, split, kv_batch_page_offset, scale_dst_l1);
+                    latent_row_bytes,
+                    window_rows>(
+                    noc, kv, history, stage, dst_l1, idx_ptr, base, 0, split, kv_batch_page_offset, scale_dst_l1);
             } else {
                 sparse_sdpa::trid_ring_gather<
                     block_cyclic,
