@@ -392,7 +392,10 @@ def test_load_peft_stream_guards_dtypes_and_atomicity(tmp_path, monkeypatch, exp
     with expect_error(ValueError, "supports BF16, F32"):
         load_peft(fake_model, spec, adapter_dir, base_model_name_or_path="base")
 
-    # 4. Unprefixed keys and non-constant BF16 / FP16 adapters preserve RopePermute and exact bit values.
+    # 4. Unprefixed keys and non-constant BF16 / FP16 adapters preserve RopePermute, exact bit values, and single-pass I/O.
+    import safetensors
+
+    real_safe_open = safetensors.safe_open
     for tag, dt, strip_prefix in (
         ("unprefixed_f32", np.float32, True),
         ("bf16", ml_dtypes.bfloat16, False),
@@ -407,14 +410,40 @@ def test_load_peft_stream_guards_dtypes_and_atomicity(tmp_path, monkeypatch, exp
         save_file(out_tensors, str(sub / ADAPTER_WEIGHTS_NAME))
         captured: dict[str, np.ndarray] = {}
         seen_ranks: list = []
+        read_counts: dict[str, int] = {}
+
+        class _CountingHandle:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+            def keys(self):
+                return self._inner.keys()
+
+            def get_slice(self, key):
+                return self._inner.get_slice(key)
+
+            def get_tensor(self, key):
+                read_counts[key] = read_counts.get(key, 0) + 1
+                return self._inner.get_tensor(key)
+
         _mock_stream(
             make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="BF16"),
             make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="BF16"),
             captured=captured,
             seen_ranks=seen_ranks,
         )
-        load_peft(fake_model, spec, sub, base_model_name_or_path="base", ranks=[0])
+        with monkeypatch.context() as mp:
+            mp.setattr(safetensors, "safe_open", lambda p, **kw: _CountingHandle(real_safe_open(p, **kw)))
+            load_peft(fake_model, spec, sub, base_model_name_or_path="base", ranks=[0])
         assert seen_ranks == [[0]]
+        assert read_counts == {k: 1 for k in out_tensors}, f"expected single read per tensor, got {read_counts}"
         np.testing.assert_array_equal(captured[layer.a], a_arr)
         np.testing.assert_array_equal(captured[layer.b], b_arr)
 
@@ -533,20 +562,21 @@ def test_load_peft_multirank_loopback_catches_spec_and_byte_disagreement(tmp_pat
 
     tls = threading.local()
     reshards = [0, 0]
+    placed = [0, 0]
 
     monkeypatch.setattr(
         canonical_mod,
         "current_group",
-        lambda ranks=None: Group(LoopbackTransport(tls.rank), (tls.rank,), tls.group.size)
-        if ranks == [tls.rank]
-        else tls.group,
+        lambda ranks=None: (
+            Group(LoopbackTransport(tls.rank), (tls.rank,), tls.group.size) if ranks == [tls.rank] else tls.group
+        ),
     )
     monkeypatch.setattr(canonical_mod, "mesh_holding", lambda: (0, 1, 1))
     monkeypatch.setattr(canonical_mod, "collect_model", lambda _m: fake_live)
     monkeypatch.setattr(canonical_mod, "mesh_device", lambda: SimpleNamespace(shape=(1,)))
     monkeypatch.setattr(canonical_mod, "local_coords", lambda: [(0,)])
     monkeypatch.setattr(canonical_mod, "check_label_unchanged", lambda *_a, **_kw: None)
-    monkeypatch.setattr(canonical_mod, "_place", lambda *_a, **_kw: None)
+    monkeypatch.setattr(canonical_mod, "_place", lambda *_a, **_kw: placed.__setitem__(tls.rank, placed[tls.rank] + 1))
 
     def _reshard(_m):
         reshards[tls.rank] += 1
@@ -590,6 +620,39 @@ def test_load_peft_multirank_loopback_catches_spec_and_byte_disagreement(tmp_pat
     _, fail_err = _run([spec_a, spec_a], [adapter_dir, tmp_path / "missing"])
     assert set(fail_err) == {0, 1} and all(isinstance(v, dcp.CheckpointError) for v in fail_err.values())
     assert reshards == [0, 0]
+
+    from safetensors.numpy import load_file, save_file
+
+    reshards[:] = [0, 0]
+    placed[:] = [0, 0]
+    nan_dir = tmp_path / "adapter_nan"
+    nan_dir.mkdir()
+    (nan_dir / ADAPTER_CONFIG_NAME).write_bytes((adapter_dir / ADAPTER_CONFIG_NAME).read_bytes())
+    raw_tensors = load_file(str(adapter_dir / ADAPTER_WEIGHTS_NAME))
+    b_key = next(k for k in sorted(raw_tensors) if k.endswith(".lora_B.weight"))
+    nan_tensor = raw_tensors[b_key].copy()
+    nan_tensor[0, 0] = np.nan
+    save_file({**raw_tensors, b_key: nan_tensor}, str(nan_dir / ADAPTER_WEIGHTS_NAME))
+    _, nan_err = _run([spec_a, spec_a], [nan_dir, nan_dir])
+    assert set(nan_err) == {0, 1} and all(
+        isinstance(v, dcp.CheckpointError) and "non-finite" in str(v) for v in nan_err.values()
+    )
+    assert reshards == [0, 0] and placed == [0, 0]
+
+    # Post-reshard validate_model failure (F32 -> BF16 overflow) reshards as documented but writes zero parameters.
+    reshards[:] = [0, 0]
+    placed[:] = [0, 0]
+    ovf_dir = tmp_path / "adapter_ovf"
+    ovf_dir.mkdir()
+    (ovf_dir / ADAPTER_CONFIG_NAME).write_bytes((adapter_dir / ADAPTER_CONFIG_NAME).read_bytes())
+    ovf_tensor = raw_tensors[b_key].copy()
+    ovf_tensor[0, 0] = np.float32(3.4e38)
+    save_file({**raw_tensors, b_key: ovf_tensor}, str(ovf_dir / ADAPTER_WEIGHTS_NAME))
+    _, ovf_err = _run([spec_a, spec_a], [ovf_dir, ovf_dir])
+    assert set(ovf_err) == {0, 1} and all(
+        isinstance(v, dcp.CheckpointError) and "overflows to non-finite" in str(v) for v in ovf_err.values()
+    )
+    assert reshards == [1, 1] and placed == [0, 0]
 
     reshards[:] = [0, 0]
 

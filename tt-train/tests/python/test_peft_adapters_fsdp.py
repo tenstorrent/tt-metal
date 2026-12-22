@@ -94,17 +94,55 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
         assert_same_adapter_dir(fsdp_out, offline_out)
 
         # Mutate adapters, gather again via forward, and verify load_peft error-atomicity + reshard + bit-exact restore.
-        randomize_adapters(lora, layers, seed=202)
+        mutated = randomize_adapters(lora, layers, seed=202)
         _forward_tokens(lora)
         for block in model.blocks:
             assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
             assert block._fsdp_state._cached_shards, "precondition"
 
+        # Pre-reshard failures (missing path, NaN weight) leave gathered FSDP state untouched.
         with expect_error(FileNotFoundError, "does not exist"):
             load_peft(lora, spec, tmp_path / "missing_adapter", base_model_name_or_path="base")
         for block in model.blocks:
             assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED
             assert block._fsdp_state._cached_shards
+
+        from safetensors.numpy import load_file, save_file
+        from ttml.formats.peft import ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME
+
+        bad_tensors = load_file(str(fsdp_out / ADAPTER_WEIGHTS_NAME))
+        b_key = next(k for k in sorted(bad_tensors) if k.endswith(".lora_B.weight"))
+        nan_dir = tmp_path / "nan_adapter"
+        nan_dir.mkdir()
+        (nan_dir / ADAPTER_CONFIG_NAME).write_bytes((fsdp_out / ADAPTER_CONFIG_NAME).read_bytes())
+        nan_arr = bad_tensors[b_key].astype(np.float32)
+        nan_arr[0, 0] = np.nan
+        save_file({**bad_tensors, b_key: nan_arr}, str(nan_dir / ADAPTER_WEIGHTS_NAME))
+        with expect_error(ValueError, "non-finite"):
+            load_peft(lora, spec, nan_dir, base_model_name_or_path="base")
+        for block in model.blocks:
+            assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED
+            assert block._fsdp_state._cached_shards
+
+        # Post-reshard validate_model failure (F32 -> BF16 overflow) reshards as documented but writes no weights.
+        ovf_dir = tmp_path / "ovf_adapter"
+        ovf_dir.mkdir()
+        (ovf_dir / ADAPTER_CONFIG_NAME).write_bytes((fsdp_out / ADAPTER_CONFIG_NAME).read_bytes())
+        ovf_arr = bad_tensors[b_key].astype(np.float32)
+        ovf_arr[0, 0] = np.float32(3.4e38)
+        save_file({**bad_tensors, b_key: ovf_arr}, str(ovf_dir / ADAPTER_WEIGHTS_NAME))
+        with expect_error(ValueError, "overflows to non-finite"):
+            load_peft(lora, spec, ovf_dir, base_model_name_or_path="base")
+        for block in model.blocks:
+            assert block._fsdp_state.sharded_state == _ShardedState.SHARDED
+            assert not block._fsdp_state._cached_shards
+        assert_same_tensors(dict(dcp.canonical_parameters(lora, names=list(mutated))), mutated)
+
+        # Re-gather via forward and verify a valid load_peft reshards and restores weights bit-for-bit.
+        _forward_tokens(lora)
+        for block in model.blocks:
+            assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+            assert block._fsdp_state._cached_shards, "precondition"
 
         load_peft(lora, spec, fsdp_out, base_model_name_or_path="base")
         for block in model.blocks:
