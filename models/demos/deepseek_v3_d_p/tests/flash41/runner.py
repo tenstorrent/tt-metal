@@ -39,9 +39,13 @@ def flash_runner(width=1, capacity=None, *, trace=True):
         yield runner, producer
 
 
-def poison_padding(producer, pushes, rows):
-    """Change only padding in the real producer's packed H2D payload."""
+def forward_payload(producer, pushes, pools, *, poison):
+    """Use the producer's wire order for both padding offsets and layer notifications."""
+    rows, mtp, metadata = producer._forward_payload(pushes, pools.__getitem__)
     ordered = producer._partial_runs_last(pushes)
+    calls = [(p.slot_id, p.actual_start, p.actual_end) for p in ordered]
+    if not poison:
+        return (rows, mtp, metadata), calls
     size = producer.CHUNK_SIZE
     masks = []
     starts = []
@@ -50,13 +54,13 @@ def poison_padding(producer, pushes, rows):
         used = ordered[i].actual_end - start if i < len(ordered) else 0
         starts.append(start)
         masks.append([0] * used + [120000 + i] * (size - used))
-    poison = producer._h2d_forward_rows(masks, starts)
-    padding = poison != 0
+    poisoned_rows = producer._h2d_forward_rows(masks, starts)
+    padding = poisoned_rows != 0
     assert padding.sum() == rows.size - sum(p.actual_end - p.actual_start for p in pushes)
     result = rows.copy()
-    result[padding] = poison[padding]
+    result[padding] = poisoned_rows[padding]
     assert ((rows != result) == padding).all()
-    return result
+    return (result, mtp, metadata), calls
 
 
 def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None, poison=False):
@@ -81,7 +85,11 @@ def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None, poison=
 
         pools = [prompt.tolist() for prompt in prompts]
 
+        calls = []
+        assert producer.NUM_ACK_LAYERS == 40
+
         def push(index):
+            nonlocal calls
             if index == len(forwards):
                 payload = producer._shutdown_payload()
             else:
@@ -89,10 +97,7 @@ def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None, poison=
                     producer.ChunkPush(slot, start // runner.CHUNK_SIZE, start, end, end)
                     for slot, start, end in forwards[index]
                 ]
-                payload = producer._forward_payload(pushes, pools.__getitem__)
-                if poison:
-                    rows, mtp, metadata = payload
-                    payload = poison_padding(producer, pushes, rows), mtp, metadata
+                payload, calls = forward_payload(producer, pushes, pools, poison=poison)
             producer._push(service, service.payload_size_bytes(), *payload)
 
         # Keep only one transfer in flight, including the shutdown sentinel.
@@ -100,15 +105,15 @@ def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None, poison=
         index = 0
         forward = runtime.prefill_forward
 
-        def checked_forward(*args, **kwargs):
+        def checked_forward(input_tensor, kv_cache, chunks, **kwargs):
             nonlocal index
-            calls = forwards[index]
+            assert [(c.slot_id, c.actual_start, c.actual_end) for c in chunks if not c.is_empty] == calls
             selected = runtime.traces[len(calls), runtime._use_dispatch(start for _, start, _ in calls)]
             with (
                 patch.object(selected, "replay", wraps=selected.replay) as replay,
                 patch.object(runner.ttnn, "execute_trace", wraps=runner.ttnn.execute_trace) as execute,
             ):
-                forward(*args, **kwargs)
+                forward(input_tensor, kv_cache, chunks, **kwargs)
                 if runtime.overlap is None:
                     replay.assert_called_once_with()
                     execute.assert_called_once()
