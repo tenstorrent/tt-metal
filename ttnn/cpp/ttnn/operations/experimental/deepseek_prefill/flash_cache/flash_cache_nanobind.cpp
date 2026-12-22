@@ -34,7 +34,7 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("indices").noconvert() = nb::none());
     ttnn::bind_function<"stage_flash_history", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Commit 2560 incoming BF16 pair rows by stripe and stage the selected slot's local prefix. "
+        "Commit 2560 BF16 index or KV rows or 320-byte packed KV rows by stripe and stage the slot prefix. "
         "Capacity counts logical pairs. Prefix is a device scalar for high_bw_all_gather.",
         &stage_flash_history,
         nb::arg("record").noconvert(),
