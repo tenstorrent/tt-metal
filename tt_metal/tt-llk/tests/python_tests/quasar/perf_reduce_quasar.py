@@ -80,6 +80,7 @@ def _run_reduce_quasar_perf(
         is_perf=is_perf,
         perf_report=perf_report,
         input_dimensions=perf_input_dimensions(tile_dimensions, tile_cnt),
+        dense_tiles=False,
     )
 
 

@@ -2186,7 +2186,7 @@ void noc_semaphore_wait_min(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val)
  *
  * | Argument  | Description                             | Type     | Valid Range        |Required |
  * |-----------|-----------------------------------------|----------|--------------------|---------|
- * | sem_addr  | Semaphore address in local L1 memory    | uint32_t | 0..1MB             | True    |
+ * | sem_addr  | Semaphore address in local L1 memory    | volatile uint32_t* | 0..1MB   | True    |
  * | val       | Value to set the semaphore to           | uint32_t | Any uint32_t value | True    |
  */
 // clang-format on
