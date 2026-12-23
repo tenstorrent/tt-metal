@@ -18,8 +18,9 @@
 
 namespace {
 constexpr uint32_t cb_out = 14;
-constexpr uint32_t head_tiles = 4, qk_heads = 4, qk_groups = 8, value_heads_per_key_head = 3;
-constexpr uint32_t value_tiles = 48, tile_rows = 32, face_elements = 256, face_columns = 16, bf16_tile_bytes = 2048;
+constexpr uint32_t head_tiles = 4, qk_heads = GDN_QK_HEADS, qk_groups = GDN_QK_GROUPS, value_heads_per_key_head = 3;
+constexpr uint32_t value_tiles = GDN_VALUE_TILES, tile_rows = 32, face_elements = 256, face_columns = 16,
+                   bf16_tile_bytes = 2048;
 
 constexpr uint32_t face_element(uint32_t row, uint32_t col) {
     return ((row >> 4) * 2 + (col >> 4)) * face_elements + (row & 15) * face_columns + (col & 15);

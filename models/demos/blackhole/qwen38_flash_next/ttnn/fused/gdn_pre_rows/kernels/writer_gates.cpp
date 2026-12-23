@@ -20,7 +20,7 @@
 
 namespace {
 constexpr uint32_t cb_beta = 23, cb_g = 24, cb_sig = 25, cb_col = 26;
-constexpr uint32_t head_tiles = 4, value_heads = 12, value_tiles = 48;
+constexpr uint32_t head_tiles = 4, value_heads = GDN_HEADS, value_tiles = GDN_VALUE_TILES;
 constexpr uint32_t tile_rows = 32, face_elements = 256, face_columns = 16, bf16_tile_bytes = 2048,
                    fp32_tile_bytes = 4096;
 

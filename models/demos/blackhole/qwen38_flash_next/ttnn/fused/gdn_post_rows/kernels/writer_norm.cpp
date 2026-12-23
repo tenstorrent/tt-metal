@@ -24,8 +24,8 @@ namespace {
 constexpr uint32_t cb_proj = 5, cb_out = 16, cb_hist = 17;
 constexpr uint32_t tile_rows = 32;
 constexpr uint32_t head_tiles = 4;    // 128 / 32
-constexpr uint32_t value_tiles = 48;  // 1536 / 32
-constexpr uint32_t history_heads = 10;
+constexpr uint32_t value_tiles = GDN_VALUE_TILES;
+constexpr uint32_t history_heads = GDN_HISTORY_HEADS;
 constexpr uint32_t history_columns = 8;
 constexpr uint32_t history_rows = 3;
 constexpr uint32_t bf16_tile_bytes = 2048;

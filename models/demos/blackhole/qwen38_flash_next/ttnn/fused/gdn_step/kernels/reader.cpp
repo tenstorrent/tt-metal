@@ -4,11 +4,13 @@
 // Per (lane, head) item: the projection's q/k/v/z/a/b tiles, the three older conv ring slots' q/k/v tiles, the four
 // taps' q/k/v tiles (tile-major: cb_s holds tile t's three slots at 3t.., cb_t its four taps at 4t.., pushed per
 // tile), the head's dt_bias / neg_exp_A tiles, the lane's state tiles, and the lane's row mask; writes
-// the projection's q/k/v tiles into the newest ring slot.  Tile ids: q 4(h/3)+c, k 16+4(h/3)+c, v 32+4h+c,
-// z 80+4h+c, a 128, b 129 (one tile row of the [1,1,rows,4160] projection); state ((lane*12+h)*16 + t).
-// Compile-time args: 0 rows; then TensorAccessorArgs of projected, slot0, slot1, slot2, tap0..tap3, dtna, norm,
-// state, newest.  Runtime args: 0 projected, 1-3 slots, 4-7 taps, 8 dtna, 9 norm, 10 state, 11 newest addresses,
-// 12 items, then (lane, head) pairs.
+// the projection's q/k/v tiles into the newest ring slot.  Tile ids: q 4(h/3)+c, k K_TILE0+4(h/3)+c, v V_TILE0+4h+c,
+// z Z_TILE0+4h+c, A_TILE, B_TILE (one tile row of the [1,1,rows,PROJECTION_WIDTH] projection); state
+// ((lane*HEADS+h)*16 + t).  The per-item reads of lane-row tiles (projection, ring slots, z, a, b) move only the
+// lane's row, the taps only row 0 (used as a row broadcast); the newest slot is written one row per item.
+// Compile-time args: 0 rows, 1 HEADS, 2 K_TILE0, 3 V_TILE0, 4 Z_TILE0, 5 A_TILE, 6 B_TILE; then TensorAccessorArgs of
+// projected, slot0, slot1, slot2, tap0..tap3, dtna, norm, state, newest.  Runtime args: 0 projected, 1-3 slots, 4-7
+// taps, 8 dtna, 9 norm, 10 state, 11 newest addresses, 12 items, then (lane, head) pairs.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -19,8 +21,11 @@
 namespace {
 constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 5, cb_w = 6, cb_state = 7;
 constexpr uint32_t cb_mask = 8, cb_scaler = 9;
-constexpr uint32_t value_heads = 12, head_tiles = 4, qkv_tiles = 12, head_state_tiles = 16;
-constexpr uint32_t k_tile0 = 16, v_tile0 = 32, z_tile0 = 80, a_tile = 128, b_tile = 129;
+constexpr uint32_t head_tiles = 4, qkv_tiles = 12, head_state_tiles = 16;
+constexpr uint32_t value_heads = get_compile_time_arg_val(1);
+constexpr uint32_t k_tile0 = get_compile_time_arg_val(2), v_tile0 = get_compile_time_arg_val(3);
+constexpr uint32_t z_tile0 = get_compile_time_arg_val(4), a_tile = get_compile_time_arg_val(5);
+constexpr uint32_t b_tile = get_compile_time_arg_val(6);
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_elements = 256;
 
 constexpr uint32_t face_element(uint32_t row, uint32_t col) {
@@ -39,6 +44,26 @@ void read_pages(uint32_t cb_id, const Accessor& tensor, const uint32_t* page_ids
     }
 }
 
+// bf16 TILE page, row `row` only: two 32 B pieces (face 0|1 or 2|3), to the same offsets (from `dst_offset`) in `dst`.
+template <typename Accessor, typename Dst>
+FORCE_INLINE void read_row(
+    const Noc& noc, const Accessor& tensor, uint32_t page, const Dst& dst, uint32_t dst_offset, uint32_t row) {
+    const uint32_t offset = (row >> 4) * 1024 + (row & 15) * 32;
+    noc.async_read(tensor, dst, 32, {.page_id = page, .offset_bytes = offset}, {.offset_bytes = dst_offset + offset});
+    noc.async_read(
+        tensor, dst, 32, {.page_id = page, .offset_bytes = offset + 512}, {.offset_bytes = dst_offset + offset + 512});
+}
+
+// The same two pieces of row `row` of the L1 tile at `src_offset` of `src`, to page `page` of `tensor`.
+template <typename Accessor, typename Src>
+FORCE_INLINE void write_row(
+    const Noc& noc, const Accessor& tensor, uint32_t page, const Src& src, uint32_t src_offset, uint32_t row) {
+    const uint32_t offset = (row >> 4) * 1024 + (row & 15) * 32;
+    noc.async_write(src, tensor, 32, {.offset_bytes = src_offset + offset}, {.page_id = page, .offset_bytes = offset});
+    noc.async_write(
+        src, tensor, 32, {.offset_bytes = src_offset + offset + 512}, {.page_id = page, .offset_bytes = offset + 512});
+}
+
 void fill_words(uint32_t l1_addr, uint32_t words, uint32_t value) {
     CoreLocalMem<volatile uint32_t> dst(l1_addr);
     for (uint32_t k = 0; k < words; ++k) {
@@ -53,8 +78,8 @@ struct ConvInputs {
     uint32_t taps;       // cb_t: four taps per tile, tile-major
 };
 
-// Issues (without a barrier) tile `tile`'s conv input group: page `page` of the projection, of the three older ring
-// slots and of the four taps.
+// Issues (without a barrier) tile `tile`'s conv input group: row `lane` of page `page` of the projection and of the
+// three older ring slots, row 0 of page `page` of the four taps.
 template <
     typename Projected,
     typename Slot0,
@@ -67,6 +92,7 @@ template <
 void read_conv_group(
     uint32_t page,
     uint32_t tile,
+    uint32_t lane,
     const ConvInputs& conv_l1,
     const Projected& projected,
     const Slot0& slot0,
@@ -78,54 +104,15 @@ void read_conv_group(
     const Tap3& tap3) {
     const Noc noc;
     const CoreLocalMem<uint32_t> projected_l1(conv_l1.projected), slots_l1(conv_l1.slots), taps_l1(conv_l1.taps);
-    noc.async_read(
-        projected,
-        projected_l1,
-        projected.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = tile * bf16_tile_bytes});
-    noc.async_read(
-        slot0,
-        slots_l1,
-        slot0.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (3 * tile + 0) * bf16_tile_bytes});
-    noc.async_read(
-        slot1,
-        slots_l1,
-        slot1.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (3 * tile + 1) * bf16_tile_bytes});
-    noc.async_read(
-        slot2,
-        slots_l1,
-        slot2.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (3 * tile + 2) * bf16_tile_bytes});
-    noc.async_read(
-        tap0,
-        taps_l1,
-        tap0.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (4 * tile + 0) * bf16_tile_bytes});
-    noc.async_read(
-        tap1,
-        taps_l1,
-        tap1.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (4 * tile + 1) * bf16_tile_bytes});
-    noc.async_read(
-        tap2,
-        taps_l1,
-        tap2.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (4 * tile + 2) * bf16_tile_bytes});
-    noc.async_read(
-        tap3,
-        taps_l1,
-        tap3.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (4 * tile + 3) * bf16_tile_bytes});
+    read_row(noc, projected, page, projected_l1, tile * bf16_tile_bytes, lane);
+    read_row(noc, slot0, page, slots_l1, (3 * tile + 0) * bf16_tile_bytes, lane);
+    read_row(noc, slot1, page, slots_l1, (3 * tile + 1) * bf16_tile_bytes, lane);
+    read_row(noc, slot2, page, slots_l1, (3 * tile + 2) * bf16_tile_bytes, lane);
+    // taps are one row (row 0, used as a row broadcast)
+    read_row(noc, tap0, page, taps_l1, (4 * tile + 0) * bf16_tile_bytes, 0);
+    read_row(noc, tap1, page, taps_l1, (4 * tile + 1) * bf16_tile_bytes, 0);
+    read_row(noc, tap2, page, taps_l1, (4 * tile + 2) * bf16_tile_bytes, 0);
+    read_row(noc, tap3, page, taps_l1, (4 * tile + 3) * bf16_tile_bytes, 0);
 }
 }  // namespace
 
@@ -145,7 +132,7 @@ void kernel_main() {
     const uint32_t newest_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t items = get_arg_val<uint32_t>(arg++);
 
-    constexpr auto projected_args = TensorAccessorArgs<1>();
+    constexpr auto projected_args = TensorAccessorArgs<7>();
     constexpr auto slot0_args = TensorAccessorArgs<projected_args.next_compile_time_args_offset()>();
     constexpr auto slot1_args = TensorAccessorArgs<slot0_args.next_compile_time_args_offset()>();
     constexpr auto slot2_args = TensorAccessorArgs<slot1_args.next_compile_time_args_offset()>();
@@ -172,6 +159,15 @@ void kernel_main() {
     const auto newest = TensorAccessor(newest_args, newest_addr);
 
     const Noc noc;
+
+    // The row reads fill one row per page (lane rows; taps: row 0): every page of the changed CBs starts as finite
+    // zeros (CB sizes from CBS in __init__.py: P 12, S 36, T 48, Z 4, AB 2 bf16 pages).
+    noc.async_write_zeros(CircularBuffer(cb_p), 12 * bf16_tile_bytes, {.offset_bytes = 0});
+    noc.async_write_zeros(CircularBuffer(cb_s), 36 * bf16_tile_bytes, {.offset_bytes = 0});
+    noc.async_write_zeros(CircularBuffer(cb_t), 48 * bf16_tile_bytes, {.offset_bytes = 0});
+    noc.async_write_zeros(CircularBuffer(cb_z), 4 * bf16_tile_bytes, {.offset_bytes = 0});
+    noc.async_write_zeros(CircularBuffer(cb_ab), 2 * bf16_tile_bytes, {.offset_bytes = 0});
+    noc.write_zeros_l1_barrier();
 
     {
         const uint32_t norm_pages[head_tiles] = {0, 1, 2, 3};
@@ -208,19 +204,15 @@ void kernel_main() {
             .projected = CircularBuffer(cb_p).get_write_ptr(),
             .slots = CircularBuffer(cb_s).get_write_ptr(),
             .taps = CircularBuffer(cb_t).get_write_ptr()};
-        read_conv_group(qkv_pages[0], 0, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+        read_conv_group(qkv_pages[0], 0, lane, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
         for (uint32_t t = 0; t < qkv_tiles; ++t) {
             if (t + 1 < qkv_tiles) {
                 read_conv_group(
-                    qkv_pages[t + 1], t + 1, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+                    qkv_pages[t + 1], t + 1, lane, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
             }
             noc.async_read_barrier();  // groups <= t + 1 landed; group t goes to the compute, P[t] to the newest slot
-            noc.async_write(
-                CoreLocalMem<uint32_t>(conv_l1.projected),
-                newest,
-                newest.get_aligned_page_size(),
-                {.offset_bytes = t * bf16_tile_bytes},
-                {.page_id = qkv_pages[t]});
+            // only lane's row of P is valid
+            write_row(noc, newest, qkv_pages[t], CoreLocalMem<uint32_t>(conv_l1.projected), t * bf16_tile_bytes, lane);
             CircularBuffer(cb_p).push_back(1);
             CircularBuffer(cb_s).push_back(3);
             CircularBuffer(cb_t).push_back(4);
@@ -230,9 +222,13 @@ void kernel_main() {
         for (uint32_t c = 0; c < head_tiles; ++c) {
             z_pages[c] = z_tile0 + head * head_tiles + c;
         }
-        read_pages(cb_z, projected, z_pages, head_tiles, bf16_tile_bytes);
-        const uint32_t ab_pages[2] = {a_tile, b_tile};
-        read_pages(cb_ab, projected, ab_pages, 2, bf16_tile_bytes);
+        CircularBuffer(cb_z).reserve_back(head_tiles);
+        for (uint32_t c = 0; c < head_tiles; ++c) {
+            read_row(noc, projected, z_pages[c], CircularBuffer(cb_z), c * bf16_tile_bytes, lane);
+        }
+        CircularBuffer(cb_ab).reserve_back(2);
+        read_row(noc, projected, a_tile, CircularBuffer(cb_ab), 0, lane);
+        read_row(noc, projected, b_tile, CircularBuffer(cb_ab), bf16_tile_bytes, lane);
         const uint32_t dtna_pages[2] = {head, value_heads + head};
         read_pages(cb_dtna, dtna, dtna_pages, 2, fp32_tile_bytes);
         uint32_t state_pages[head_state_tiles];

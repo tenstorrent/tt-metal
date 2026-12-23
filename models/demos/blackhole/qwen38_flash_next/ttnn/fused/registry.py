@@ -65,18 +65,20 @@ TP8_READY: frozenset[str] = frozenset(
         "greedy_tail",
         "shared_expert",
         "moe_dense",
+        "gdn_step",
         "gr_read",
         "ple",
         "gr_recip_last",
         "row_reduce",
         "row_gather",
+        "gdn_rows_wrap",  # BITWISE with the chain at 5 rows on 1x8: tests/test_gdn_rows_wrap_tp8_device.py
     }
 )
 
 # Also serves gdn_rows_scan at TP=8 (COMPONENT class; its kernels
 # take the per-device head count and projection tile offsets as compile-time args).  The verify-path gate
 # (--agreement-verify, accept 4,2,0,3,1) scores 0.9543 top1 / 0.0541 KL with it against 0.9515 / 0.0547 without.
-MTP_ROWS_TP8: frozenset[str] = frozenset({})
+MTP_ROWS_TP8: frozenset[str] = frozenset({"gdn_rows_scan"})
 
 
 @dataclass(frozen=True)

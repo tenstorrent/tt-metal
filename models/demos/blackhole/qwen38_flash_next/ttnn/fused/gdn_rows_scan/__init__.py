@@ -22,7 +22,17 @@ from .. import program as fp
 from .. import gdn_rows_wrap as wrap
 from .. import gdn_step
 from .. import gr_read
-from ..gdn_step import A_COLUMN, B_COLUMN, HEAD_DIM, HEADS, PROJECTION_WIDTH, QKV_WIDTH, STATE_TILES, VALUE_WIDTH
+from ..gdn_step import (
+    A_COLUMN,
+    B_COLUMN,
+    HEAD_DIM,
+    HEADS,
+    PROJECTION_WIDTH,
+    QK_WIDTH,
+    QKV_WIDTH,
+    STATE_TILES,
+    VALUE_WIDTH,
+)
 from ..registry import COMPONENT, FusedKernel, enabled, register
 
 NAME = "gdn_rows_scan"
@@ -60,6 +70,20 @@ BF16, FP32 = ttnn.bfloat16, ttnn.float32
 CB_STATE, CB_SNEW, CB_OUTS, CB_SNEWC, CB_OROWS, CB_OBF = 7, 24, 25, 30, 29, 31
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
 FP32_COPY_CBS = (5, 7, 18, 19, 21, 22, 30)
+
+
+def dims_defines() -> list[tuple[str, str]]:
+    """The kernels' per-device dimensions as compile-time defines, from the TP size (TP=4: 12 value heads, K / V / Z / A / B
+    tile offsets 16 / 32 / 80 / 128 / 129; TP=8: 6 heads, 8 / 16 / 40 / 64 / 65)."""
+
+    return [
+        ("SCAN_HEADS", str(HEADS)),
+        ("SCAN_K_TILE0", str(QK_WIDTH // TILE)),
+        ("SCAN_V_TILE0", str(2 * QK_WIDTH // TILE)),
+        ("SCAN_Z_TILE0", str(QKV_WIDTH // TILE)),
+        ("SCAN_A_TILE", str(A_COLUMN // TILE)),
+        ("SCAN_B_TILE", str(B_COLUMN // TILE)),
+    ]
 
 
 def cb_table(rows: int, vbt: int) -> tuple[tuple[int, object, int], ...]:
@@ -487,9 +511,33 @@ class LaneBuffers:
 
     __slots__ = ("prefix", "constants", "gated_memory_config", "lanes", "rows", "is_view")
 
-    def __init__(self, *, prefix, constants, gated_memory_config, lanes: int, rows: int):
+    def __init__(self, *, prefix, constants, gated_memory_config, lanes: int, rows: int, is_view: bool = False):
         self.prefix, self.constants, self.gated_memory_config = prefix, constants, gated_memory_config
         self.lanes, self.rows = int(lanes), int(rows)
+        self.is_view = bool(is_view)
+
+    def view(self, lanes: int, prefix) -> "LaneBuffers":
+        """The buffers of a ``lanes``-lane width view: ``prefix`` is the caller's lane-prefix alias of this buffer's
+        prefix states (``[lanes * rows, 12, 128, 128]``, the same device buffer); the constants are shared.  The view
+        never frees ``prefix``: it is a reference into this buffer, and freeing it would free this buffer."""
+
+        if self.is_view:
+            raise ValueError("a lanes-form buffer view cannot be viewed again")
+        lanes = int(lanes)
+        if not 1 <= lanes < self.lanes:
+            raise ValueError(f"a lanes-form buffer view takes 1 <= lanes < {self.lanes}, got {lanes}")
+        if tuple(prefix.shape) != lanes_prefix_shape(lanes, self.rows):
+            raise ValueError(
+                f"{NAME} lanes view prefix must be {lanes_prefix_shape(lanes, self.rows)}, got {tuple(prefix.shape)}"
+            )
+        return LaneBuffers(
+            prefix=prefix,
+            constants=self.constants,
+            gated_memory_config=self.gated_memory_config,
+            lanes=lanes,
+            rows=self.rows,
+            is_view=True,
+        )
 
     def deallocate(self) -> None:
         _release(self.prefix)

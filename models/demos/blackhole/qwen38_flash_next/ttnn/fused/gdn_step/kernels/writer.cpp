@@ -3,8 +3,8 @@
 //
 // Per (lane, head) item: the 16 new state tiles to the lane's state and the head's 4 gated tiles to the output (whole
 // tiles when rows == 1, else only the lane's row of each tile).
-// Compile-time args: 0 rows; then TensorAccessorArgs of state and out.  Runtime args: 0 state, 1 out addresses, then
-// items, then (lane, head) pairs.
+// Compile-time args: 0 rows, 1 HEADS; then TensorAccessorArgs of state and out.  Runtime args: 0 state, 1 out
+// addresses, then items, then (lane, head) pairs.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -13,13 +13,14 @@
 
 namespace {
 constexpr uint32_t cb_outs = 25, cb_outg = 26;
-constexpr uint32_t value_heads = 12, head_tiles = 4, head_state_tiles = 16;
+constexpr uint32_t value_heads = get_compile_time_arg_val(1);
+constexpr uint32_t head_tiles = 4, head_state_tiles = 16;
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_bytes = 512, half_row_bytes = 32;
 }  // namespace
 
 void kernel_main() {
     constexpr uint32_t rows = get_compile_time_arg_val(0);
-    constexpr auto state_args = TensorAccessorArgs<1>();
+    constexpr auto state_args = TensorAccessorArgs<2>();
     constexpr auto out_args = TensorAccessorArgs<state_args.next_compile_time_args_offset()>();
     uint32_t arg = 0;
     const uint32_t state_addr = get_arg_val<uint32_t>(arg++);

@@ -37,7 +37,15 @@
 
 using namespace ckernel;
 
+// Multi-user pack: see reader_qkv.cpp (host define SEG_CHUNKS; undefined = only tile row 0 starts from the history
+// tile).
+#ifndef SEG_CHUNKS
+#define SEG_CHUNKS 0
+#endif
+
 namespace {
+constexpr uint32_t segment_chunks = SEG_CHUNKS;
+constexpr bool segment_start(uint32_t chunk) { return segment_chunks == 0 ? chunk == 0 : chunk % segment_chunks == 0; }
 constexpr uint32_t cb_in = 0, cb_sel = 1, cb_tap = 2, cb_tapfull = 3, cb_shift = 4, cb_conv = 5, cb_x = 6;
 constexpr uint32_t cb_xmm2 = 7, cb_scaler = 8, cb_eps = 9, cb_scale = 10, cb_ex2 = 11, cb_ex2pe = 12;
 constexpr uint32_t cb_unit = 13, cb_out = 14, cb_mask = 15, cb_maskfull = 16;
@@ -45,7 +53,7 @@ constexpr uint32_t cb_unit = 13, cb_out = 14, cb_mask = 15, cb_maskfull = 16;
 constexpr uint32_t head_tiles = 4;  // 128 / 32: Wt of the q/k norm
 constexpr uint32_t conv_taps = 4;
 constexpr uint32_t history_rows = 3;  // the three shifted taps
-constexpr uint32_t qk_heads = 4, qk_groups = 8;
+constexpr uint32_t qk_heads = GDN_QK_HEADS, qk_groups = GDN_QK_GROUPS;
 constexpr uint32_t tap_tiles = conv_taps * head_tiles;
 constexpr uint32_t window_tiles = 2 * head_tiles;  // cb_in: the previous tile row at 0..3, this one at 4..7
 constexpr uint32_t select_current = 0, select_previous = 1, select_history = 2, select_kinds = 3;
@@ -84,7 +92,7 @@ ALWI void shifted_taps(uint32_t chunk, uint32_t column_tile) {
     CircularBuffer(cb_shift).reserve_back(history_rows);
     for (uint32_t tap = 0; tap < history_rows; ++tap) {
         const uint32_t shift = history_rows - tap;
-        const uint32_t before = select_index(chunk == 0 ? select_history : select_previous, shift);
+        const uint32_t before = select_index(segment_start(chunk) ? select_history : select_previous, shift);
         tile_regs_acquire();
         matmul_tiles(cb_sel, cb_in, before, column_tile, dst0);
         matmul_tiles(cb_sel, cb_in, select_index(select_current, shift), head_tiles + column_tile, dst0);

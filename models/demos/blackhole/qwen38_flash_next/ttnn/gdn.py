@@ -11,7 +11,7 @@ gate is ``sigmoid(z)`` (Qwen3.6 uses ``silu(z)``); the row-parallel output is re
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +24,13 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
     is_slab_rows,
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
+    same_buffer,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     DENSE_DTYPE_TAGS,
@@ -43,9 +45,9 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     validate_dram_sharded_weight,
     weight_layout_tag,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mm_stream as fused_mm_stream
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fused_program
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense
-
-TP_SIZE = 4
 
 TP_AXIS = 1
 HIDDEN_SIZE = 2560
@@ -144,6 +146,35 @@ def rows_window_select_tiles(rows: int) -> dict[str, torch.Tensor]:
     }
 
 
+def pad_input_images(rows: int, real_rows: int | None = None) -> dict[str, torch.Tensor]:
+    """Host images of the padded-pass inputs of a 128-row chunk or a slab (``rows`` kernel rows, the first
+    ``real_rows`` real, the rest padding; ``None``: every row real, the full pass).
+
+    ``row_mask`` ``[1, 1, T, 1]`` FP32 (1.0 real, 0.0 pad) multiplies beta and the log decay of the chain forms, which
+    makes every pad row an identity update of the recurrent state (beta = 0, g = 0: no delta, decay exp(0) = 1);
+    ``row_mask_c`` is the same mask in the chunk prims' ``[12, T / 32, 32, 1]`` page layout (the fused slab body).
+    ``history_select`` is the exact 0/1 matrix of the next FIR history, the three real rows before the first pad row:
+    the 128-row form picks them out of its ``[history tile | qkv]`` window (``[32, 32 + T]``, the form of
+    ``history_select_full`` with ``real_rows`` for ``T``), the slab out of the projection's q|k|v rows (``[32, T]``;
+    ``real_rows >= CONV_HISTORY_ROWS``)."""
+
+    real = rows if real_rows is None else real_rows
+    if not CONV_HISTORY_ROWS <= real <= rows:
+        raise ValueError(f"a padded pass needs {CONV_HISTORY_ROWS}..{rows} real rows, got {real_rows!r}")
+    keep = (torch.arange(rows) < real).float()
+    slab = is_slab_rows(rows)
+    select = torch.zeros(CHUNK_SIZE, rows if slab else CHUNK_SIZE + rows)
+    for index in range(CONV_HISTORY_ROWS):
+        select[index, real - CONV_HISTORY_ROWS + index if slab else _window_buffer_row(real + index)] = 1.0
+    return {
+        "row_mask": keep.reshape(1, 1, rows, 1),
+        "row_mask_c": keep.reshape(1, rows // CHUNK_SIZE, CHUNK_SIZE, 1)
+        .expand(VALUE_HEADS_PER_DEVICE, -1, -1, -1)
+        .contiguous(),
+        "history_select": select.reshape(1, 1, *select.shape),
+    }
+
+
 def pack_projection_columns(shards) -> torch.Tensor:
     """Pack the four device-local ``[q|k|v|z|a|b]`` streams into one ``[1,1,K,4*N]`` linear weight.
 
@@ -189,6 +220,8 @@ def _deallocate(*tensors) -> None:
         if key in seen:
             continue
         seen.add(key)
+        if fused_program.is_pinned(tensor):  # the shared zero-padded tensor stays
+            continue
         ttnn.deallocate(tensor)
 
 
@@ -354,7 +387,7 @@ def _cache_directory(
         / f"index-{INDEX_SHA256}"
         / checkpoint.config.config_sha256
         / f"tt-metal-{tt_metal_sha}"
-        / f"mesh-1x4-physical-{physical}"
+        / f"mesh-1x{TP_SIZE}-physical-{physical}"
         / f"layer-{layer_index:02d}"
     )
     path.mkdir(parents=True, exist_ok=True)
@@ -614,6 +647,26 @@ class Qwen38TTNNGDNState:
     # checks hold exactly as on a state of that width, while no lifecycle op may reach the parent's buffers.
     lane_alias: bool = False
 
+    @property
+    def stored_lanes(self) -> int:
+        return self.storage_lanes or self.batch_size
+
+    @property
+    def is_view(self) -> bool:
+        return self.stored_lanes != self.batch_size
+
+    def _refuse_view(self, what: str) -> None:
+        if self.is_view:
+            raise RuntimeError(
+                f"GDN state {what} ({self.batch_size} of {self.stored_lanes} lanes) "
+                "is a bucket view; use the parent state"
+            )
+        if self.lane_alias:
+            raise RuntimeError(
+                f"GDN state {what} ({self.batch_size} lanes) is an MTP lane width view whose tensors alias the "
+                "parent's buffers (a deallocate frees the parent); use the parent state"
+            )
+
     @classmethod
     def allocate(
         cls,
@@ -622,6 +675,7 @@ class Qwen38TTNNGDNState:
         *,
         layer_index: int,
         batch_size: int = 1,
+        fixed_phase: bool = False,
     ) -> "Qwen38TTNNGDNState":
         mesh_contract.validate_mesh(mesh_device)
         batch_size = require_lane_count(batch_size, label="GDN state batch size")
@@ -663,6 +717,7 @@ class Qwen38TTNNGDNState:
                 zero_conv=allocate_conv("GDN zero conv source"),
                 mesh_contract=mesh_contract,
                 batch_size=batch_size,
+                fixed_phase=fixed_phase,
             )
             result.validate()
             return result
@@ -671,7 +726,10 @@ class Qwen38TTNNGDNState:
             raise
 
     def validate(self) -> None:
-        batch = require_lane_count(self.batch_size, label="GDN state batch size", error_type=RuntimeError)
+        require_lane_count(self.batch_size, label="GDN state batch size", error_type=RuntimeError)
+        batch = require_lane_count(self.stored_lanes, label="GDN state stored lanes", error_type=RuntimeError)
+        if batch < self.batch_size:
+            raise RuntimeError(f"GDN state stores {batch} lanes, fewer than its batch size {self.batch_size}")
         if len(self.conv) != CONV_KERNEL_SIZE:
             raise RuntimeError(f"GDN state requires {CONV_KERNEL_SIZE} conv buffers, got {len(self.conv)}")
         owned = (self.recurrent, *self.conv, self.zero_recurrent, self.zero_conv)
@@ -696,14 +754,32 @@ class Qwen38TTNNGDNState:
     def conv_window(self) -> tuple[Any, Any, Any, Any]:
         """FIR operands for the next token, oldest first; the last slot receives that token."""
 
+        if self.fixed_phase:
+            return (self.conv[1], self.conv[2], self.conv[3], self.conv[0])
         return tuple(self.conv[(self.conv_phase + 1 + index) % CONV_KERNEL_SIZE] for index in range(CONV_KERNEL_SIZE))
 
     def advance_conv_window(self) -> None:
+        if self.fixed_phase:
+            return
         self.conv_phase = (self.conv_phase + 1) % CONV_KERNEL_SIZE
+
+    def shift_conv_window(self) -> None:
+        """Fixed-phase mode only: after the step read the window and landed the token in ``conv[0]``, shift the
+        register in place (``conv[1] <- conv[2]``, ``conv[2] <- conv[3]``, ``conv[3] <- conv[0]``, in that order so
+        no source is overwritten first); every address stays fixed, so the copies are trace safe.  A no-op on the
+        ring-phase state."""
+
+        if not self.fixed_phase:
+            return
+        conv = self.conv
+        _copy_inplace(conv[2], conv[1], label="GDN conv shift 1<-2")
+        _copy_inplace(conv[3], conv[2], label="GDN conv shift 2<-3")
+        _copy_inplace(conv[0], conv[3], label="GDN conv shift 3<-0")
 
     def reset_inplace(self) -> None:
         """Zero all state without changing any address (trace safe)."""
 
+        self._refuse_view("reset_inplace")
         self.validate()
         _copy_inplace(self.zero_recurrent, self.recurrent, label="GDN recurrent reset")
         for index, tensor in enumerate(self.conv):
@@ -713,6 +789,7 @@ class Qwen38TTNNGDNState:
     def allocate_snapshot(self) -> Qwen38TTNNGDNSnapshot:
         """Allocate one persistent capture target for commit/rollback."""
 
+        self._refuse_view("allocate_snapshot")
         recurrent = ttnn.empty_like(
             self.recurrent,
             dtype=ttnn.float32,
@@ -768,6 +845,7 @@ class Qwen38TTNNGDNState:
             _deallocate(recurrent_keep, conv_keep)
 
     def capture_into(self, snapshot: Qwen38TTNNGDNSnapshot) -> None:
+        self._refuse_view("capture_into")
         if snapshot.layer_index != self.layer_index:
             raise ValueError(
                 f"cannot capture layer {self.layer_index} state into layer {snapshot.layer_index} snapshot"
@@ -780,6 +858,7 @@ class Qwen38TTNNGDNState:
         snapshot.captured = True
 
     def restore_from(self, snapshot: Qwen38TTNNGDNSnapshot) -> None:
+        self._refuse_view("restore_from")
         if snapshot.layer_index != self.layer_index:
             raise ValueError(
                 f"cannot restore layer {snapshot.layer_index} snapshot into layer {self.layer_index} state"
@@ -793,6 +872,7 @@ class Qwen38TTNNGDNState:
         self.conv_phase = snapshot.conv_phase
 
     def deallocate(self) -> None:
+        self._refuse_view("deallocate")
         _deallocate(self.recurrent, *self.conv, self.zero_recurrent, self.zero_conv)
 
 
@@ -841,6 +921,22 @@ def chunk_constant_tiles() -> dict[str, torch.Tensor]:
 
 
 @dataclass(frozen=True)
+class Qwen38TTNNGDNPadInputs:
+    """The host-written inputs that let one trace of the 128-row chunk or a slab serve a padded last pass
+    (:func:`pad_input_images`; :meth:`Qwen38TTNNTextModel.write_chunk_pad` writes them between replays, so one
+    trace serves every real-row count).  ``row_mask`` / ``row_mask_c`` zero beta and the log decay of the pad rows;
+    ``history_select`` picks the next FIR history out of the real rows.  ``row_mask_c`` and the slab's own
+    ``history_select`` exist for a slab only: the 128-row form reads ``history_select_full`` (the same tensor)."""
+
+    row_mask: Any  # [1, 1, T, 1] FP32
+    history_select: (
+        Any  # [1, 1, 32, 32 + T] BF16 (128 rows: the constants' history_select_full) or [1, 1, 32, T] (slab)
+    )
+    row_mask_c: Any = None  # [12, T / 32, 32, 1] FP32, slab only
+    owns_history_select: bool = True
+
+
+@dataclass(frozen=True)
 class Qwen38TTNNGDNRowsConstants:
     """Read-only device tensors shared by every GDN layer's ``rows``-row path (one set per row count).
 
@@ -871,6 +967,8 @@ class Qwen38TTNNGDNRowsConstants:
     # verify-rows wrap (``fused.gdn_rows_wrap``) runs; None otherwise. Its commit masks ``beta_c`` / ``g_c`` element
     # for element.
     arange_c: Any = None
+    # The padded-pass inputs of the 128-row and slab forms (None on the 32-row form, which pads through its accept scalar).
+    pad: Qwen38TTNNGDNPadInputs | None = None
 
     @property
     def window_rows(self) -> int:
@@ -895,6 +993,30 @@ class Qwen38TTNNGDNRowsConstants:
             return tensor
 
         try:
+            pad = None
+            history_select_full = (
+                None
+                if slab
+                else upload(
+                    selects["history_select_full"].reshape(1, 1, CHUNK_SIZE, window_rows),
+                    ttnn.bfloat16,
+                    "history select full",
+                )
+            )
+            if tile_rows != CHUNK_SIZE:
+                images = pad_input_images(rows)
+                pad = Qwen38TTNNGDNPadInputs(
+                    row_mask=upload(images["row_mask"], ttnn.float32, "pad row mask"),
+                    history_select=(
+                        upload(images["history_select"], ttnn.bfloat16, "slab pad history select")
+                        if slab
+                        else history_select_full
+                    ),
+                    row_mask_c=(
+                        upload(images["row_mask_c"], ttnn.float32, "pad row mask (prim layout)") if slab else None
+                    ),
+                    owns_history_select=slab,
+                )
             return cls(
                 rows=rows,
                 tile_rows=tile_rows,
@@ -925,15 +1047,7 @@ class Qwen38TTNNGDNRowsConstants:
                     ttnn.bfloat16,
                     "history select stack",
                 ),
-                history_select_full=(
-                    None
-                    if slab
-                    else upload(
-                        selects["history_select_full"].reshape(1, 1, CHUNK_SIZE, window_rows),
-                        ttnn.bfloat16,
-                        "history select full",
-                    )
-                ),
+                history_select_full=history_select_full,
                 qk_expand=upload(
                     selects["qk_expand"].reshape(1, 1, QK_WIDTH_PER_DEVICE, VALUE_WIDTH_PER_DEVICE),
                     ttnn.bfloat16,
@@ -963,6 +1077,7 @@ class Qwen38TTNNGDNRowsConstants:
                     packer_l1_acc=False,
                 ),
                 mesh_contract=mesh_contract,
+                pad=pad,
             )
         except BaseException:
             _deallocate(*uploaded)
@@ -985,6 +1100,15 @@ class Qwen38TTNNGDNRowsConstants:
             self.ones,
             self.masks,
             *(() if self.arange_c is None else (self.arange_c,)),
+            *(
+                ()
+                if self.pad is None
+                else (
+                    self.pad.row_mask,
+                    *((self.pad.history_select,) if self.pad.owns_history_select else ()),
+                    *(() if self.pad.row_mask_c is None else (self.pad.row_mask_c,)),
+                )
+            ),
         )
 
 
@@ -1396,6 +1520,50 @@ class Qwen38TTNNGDNLaneRowsState:
     # True on an MTP lane width view (:meth:`width_view`): the tensors alias the parent's buffers, never freed here.
     lane_alias: bool = False
 
+    def width_view(
+        self, lanes: int, lane_constants: Qwen38TTNNGDNLaneRowsConstants, alias
+    ) -> "Qwen38TTNNGDNLaneRowsState":
+        """The first ``lanes`` lanes of this state as lane-prefix aliases of the same buffers.
+
+        ``alias(tensor, *, lane_dim, per_lane=1)`` returns the ``lanes``-lane prefix alias of a tensor of this state
+        (``mtp_lanes.lane_prefix_view`` with the widths bound).  ``lane_constants`` are the ``(lanes, rows)`` constants
+        of the view (built per width); the rows constants and the projected ``qkv`` tile are the parent's.  Needs the
+        verify-rows fold's lanes buffers (the composed commit lands in the same aliases only through the fold): a
+        state without them (``QWEN38_FUSED_OFF=gdn_rows_scan``) is refused."""
+
+        if self.lane_alias:
+            raise ValueError("a GDN lane rows width view cannot be viewed again")
+        if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes < self.lanes:
+            raise ValueError(f"a GDN lane rows width view takes 1 <= lanes < {self.lanes}, got {lanes!r}")
+        if lane_constants.lanes != lanes or lane_constants.rows != self.constants.rows:
+            raise ValueError(
+                f"GDN lane rows view constants are {lane_constants.lanes} x {lane_constants.rows}, "
+                f"the view is {lanes} x {self.constants.rows}"
+            )
+        buffers = fused.gdn_rows_scan.lane_buffers_of(self)
+        if buffers is None:
+            raise RuntimeError(
+                "a GDN lane rows width view needs the verify-rows fold's lanes buffers "
+                "(QWEN38_FUSED_OFF=gdn_rows_scan runs the composed commit, which has no width view)"
+            )
+        rows = self.constants.rows
+        view = replace(
+            self,
+            lanes=lanes,
+            lane_constants=lane_constants,
+            history=alias(self.history, lane_dim=1),
+            qkv_lanes=alias(self.qkv_lanes, lane_dim=2, per_lane=CHUNK_SIZE),
+            q=alias(self.q, lane_dim=0),
+            k=alias(self.k, lane_dim=0),
+            v=alias(self.v, lane_dim=1),
+            beta=alias(self.beta, lane_dim=1),
+            g=alias(self.g, lane_dim=1),
+            scan_buffers=buffers.view(lanes, alias(buffers.prefix, lane_dim=0, per_lane=rows)),
+            lane_alias=True,
+        )
+        view.validate()
+        return view
+
     @classmethod
     def allocate(
         cls,
@@ -1656,7 +1824,11 @@ class Qwen38TTNNGDN:
             mesh_device, HIDDEN_SIZE, PROJECTION_WIDTH_PER_DEVICE, num_cores=8, num_workers_per_dram_bank=workers
         )
         self.out_proj_act_memory_config, self.out_proj_program_config = dram_sharded_matmul_configs(
-            mesh_device, VALUE_WIDTH_PER_DEVICE, HIDDEN_SIZE, num_cores=16, num_workers_per_dram_bank=workers
+            mesh_device,
+            VALUE_WIDTH_PER_DEVICE,
+            HIDDEN_SIZE,
+            num_cores=64 // TP_SIZE,
+            num_workers_per_dram_bank=workers,
         )
         # Recurrent step kernels: the qualified configuration of the shared FLA
         # decode step for K = V = 128 (HiFi2, FP32 accumulation).  Changing any
@@ -1747,9 +1919,8 @@ class Qwen38TTNNGDN:
         self.mesh_contract.validate_tensor(hidden_sharded, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
         # The gather writes the in-projection's eight-core activation layout;
         # the tensor stays allocated through the layer (20 KB per core).
-        full_hidden = ttnn.all_gather(
+        full_hidden = fused.resolve_admitted("row_gather")(
             hidden_sharded,
-            dim=3,
             cluster_axis=TP_AXIS,
             memory_config=self.in_proj_act_memory_config,
         )
@@ -1760,15 +1931,19 @@ class Qwen38TTNNGDN:
     def _project(self, full_hidden):
         """Project the gathered hidden row into one L1 row tile ``[1,1,1,4160]`` = q|k|v|z|a|b, a and b tile-aligned."""
 
-        projected_ws = ttnn.linear(
-            full_hidden,
-            self.weights.qkvzab,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.in_proj_program_config,
-            compute_kernel_config=self.projection_compute_config,
-        )
-        projected = ttnn.to_memory_config(projected_ws, ttnn.L1_MEMORY_CONFIG)
-        _deallocate(projected_ws)
+        with fused_program.pinned_scope():  # the streamed matmul writes row 0 only: dead rows stay the pinned zeros
+            projected_ws = fused_mm_stream.linear(
+                full_hidden,
+                self.weights.qkvzab,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=self.in_proj_program_config,
+                compute_kernel_config=self.projection_compute_config,
+            )
+        if fused.registry.enabled("gdn_step"):  # x55 -0.10 ms
+            projected = projected_ws  # gdn_step reads the matmul's L1 width shards by page id: no ShardedToInterleaved
+        else:
+            projected = ttnn.to_memory_config(projected_ws, ttnn.L1_MEMORY_CONFIG)
+            _deallocate(projected_ws)
         self.mesh_contract.validate_tensor(projected, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         _require_shape(projected, (1, 1, 1, PROJECTION_WIDTH_PER_DEVICE), label="GDN fused projection")
         return projected
@@ -2001,7 +2176,7 @@ class Qwen38TTNNGDN:
         return gated
 
     def _out_project(self, gated, full_hidden):
-        partial_ws = ttnn.linear(
+        partial_ws = fused_mm_stream.linear(
             gated,
             self.weights.out,
             memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
@@ -2015,12 +2190,10 @@ class Qwen38TTNNGDN:
             replicated_reference=full_hidden,
             expected_shape=(1, 1, 1, HIDDEN_SIZE),
         )
-        output = ttnn.reduce_scatter(
+        output = fused.row_reduce.row_reduce_or_reduce_scatter(
             partial_ws,
-            dim=3,
             cluster_axis=TP_AXIS,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
         )
         _deallocate(partial_ws)
         self.mesh_contract.mark_collective_shard(
@@ -2088,6 +2261,31 @@ class Qwen38TTNNGDN:
         return Qwen38TTNNGDNState.allocate(
             self.mesh_device, self.mesh_contract, layer_index=self.weights.layer_index, batch_size=lanes
         )
+
+    def lane_state_view(self, state: Qwen38TTNNGDNState, lanes: int, alias) -> Qwen38TTNNGDNState:
+        """The first ``lanes`` lanes of an MTP lane state as lane-prefix aliases of the same buffers (the recurrent
+        state, the four ring slots and the two zero sources; the MTP lane rows path reads and writes only the
+        recurrent state).  ``alias(tensor, *, lane_dim, per_lane=1)`` is ``mtp_lanes.lane_prefix_view`` with the widths
+        bound.  The view refuses every lifecycle op (:meth:`Qwen38TTNNGDNState._refuse_view`)."""
+
+        self._validate_lane_state(state)
+        if state.is_view or state.lane_alias or state.fixed_phase:
+            raise ValueError(
+                "an MTP lane width view takes the ring-phase parent state, not a view or a fixed-phase one"
+            )
+        if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes < state.batch_size:
+            raise ValueError(f"an MTP lane width view takes 1 <= lanes < {state.batch_size}, got {lanes!r}")
+        view = replace(
+            state,
+            batch_size=lanes,
+            recurrent=alias(state.recurrent, lane_dim=0),
+            conv=tuple(alias(slot, lane_dim=2) for slot in state.conv),
+            zero_recurrent=alias(state.zero_recurrent, lane_dim=0),
+            zero_conv=alias(state.zero_conv, lane_dim=2),
+            lane_alias=True,
+        )
+        view.validate()
+        return view
 
     def _validate_lane_state(self, state: Qwen38TTNNGDNState) -> int:
         if state.layer_index != self.weights.layer_index:
@@ -2456,12 +2654,15 @@ class Qwen38TTNNGDN:
         _require_shape(padded, (1, 1, tile_rows, HIDDEN_SIZE_PER_DEVICE), label="GDN rows padded input")
         # One tile lands in the in-proj activation shard; the long chunk's four tiles are gathered
         # interleaved and moved into that shard one tile at a time by the projection.
-        full_hidden = ttnn.all_gather(
-            padded,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=self.in_proj_act_memory_config if tile_rows == CHUNK_SIZE else ttnn.DRAM_MEMORY_CONFIG,
-        )
+        gather_memory = self.in_proj_act_memory_config if tile_rows == CHUNK_SIZE else ttnn.DRAM_MEMORY_CONFIG
+        if tile_rows == CHUNK_SIZE and 2 < rows < CHUNK_SIZE:
+            # the verify rows (3..8 live rows of the zero-padded tile): the fused row gather moves only the live rows and
+            # writes zeros into the rest of every gathered tile page; the stock gather otherwise (outside its contract)
+            full_hidden = fused.resolve_admitted("row_gather")(
+                padded, cluster_axis=TP_AXIS, memory_config=gather_memory, live_rows=rows
+            )
+        else:
+            full_hidden = ttnn.all_gather(padded, dim=3, cluster_axis=TP_AXIS, memory_config=gather_memory)
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         _require_shape(full_hidden, (1, 1, tile_rows, HIDDEN_SIZE), label="GDN rows gathered hidden")
         return full_hidden
@@ -2734,6 +2935,10 @@ class Qwen38TTNNGDN:
                 self, rows_state, wrap, initial_state, None if committed_mask is None else committed_mask_c
             )
             return self._validate_chunk_rows(output, final_state, rows_state, initial_state, tile_rows)
+        if committed_mask is None and constants.pad is not None:
+            # The 128-row chunk and the slab chain: the host-written row mask zeroes beta and g of a padded pass's pad
+            # rows (all ones on a full pass: x * 1.0 is exact, so a full pass is bitwise what it was without it).
+            committed_mask = constants.pad.row_mask
         if committed_mask is None:
             beta, g, masked = rows_state.beta, rows_state.g, ()
         else:
@@ -2834,7 +3039,7 @@ class Qwen38TTNNGDN:
             _deallocate(normalized, sigmoid_bf16)
             self.mesh_contract.validate_tensor(gated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
             _require_shape(gated, (1, 1, tile_rows, VALUE_WIDTH_PER_DEVICE), label="GDN rows sigmoid-gated output")
-            output = self._out_proj_tile(gated, full_hidden)
+            output = self._out_proj_tile(gated, full_hidden, live_rows=rows)
         elif is_slab_rows(tile_rows):
             # The slab: the head-major output folded to token-major rows as twelve whole-tile head slices
             # concatenated on the width (no padded token-major intermediate), gated interleaved, one 2D-multicast
@@ -2933,8 +3138,14 @@ class Qwen38TTNNGDN:
         _require_shape(rows_state.output, (1, 1, rows, HIDDEN_SIZE_PER_DEVICE), label="GDN rows output")
         return rows_state.output
 
-    def _out_proj_tile(self, gated_tile, full_hidden):
-        """The 1-row out-proj on one gated 32-row tile in the out-proj activation shard, reduce-scattered."""
+    def _out_proj_tile(self, gated_tile, full_hidden, live_rows: int | None = None):
+        """The out-proj on one gated 32-row tile in the out-proj activation shard, reduce-scattered.
+
+        ``live_rows`` (the verify rows body: R = k + 1 real rows of the tile): when the fused ``row_reduce`` admits the
+        first R rows of the partial, it reduces a slice ``[1,1,R,2560]`` of the sixteen-core partial (only the live
+        rows cross the fabric) and the output comes back as the ``[1,1,32,320]`` tile with rows R..31 zeroed in place (an
+        in-place pad whose result is a view of the reduce output: never deallocate the reduce output, only the result).
+        Otherwise the 32-row reduce-scatter (rows past R: exact zeros of the zero q rows)."""
 
         partial_ws = ttnn.linear(
             gated_tile,
@@ -2949,14 +3160,38 @@ class Qwen38TTNNGDN:
             replicated_reference=full_hidden,
             expected_shape=(1, 1, CHUNK_SIZE, HIDDEN_SIZE),
         )
-        output = ttnn.reduce_scatter(
-            partial_ws,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(partial_ws)
+        if live_rows is not None and live_rows < CHUNK_SIZE and fused.row_reduce.admits_rows(partial_ws, live_rows):
+            # a metadata view cannot drop rows (reshape keeps the volume): the first R rows are one slice copy
+            live = ttnn.slice(
+                partial_ws, (0, 0, 0, 0), (1, 1, live_rows, HIDDEN_SIZE), memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            reduced = fused.row_reduce.row_reduce(live, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            aliased = same_buffer(live, partial_ws)
+            _deallocate(partial_ws)
+            if not aliased:
+                _deallocate(live)
+            self.mesh_contract.mark_collective_shard(
+                reduced,
+                replicated_reference=full_hidden,
+                shard_dim=3,
+                expected_local_shape=(1, 1, live_rows, HIDDEN_SIZE_PER_DEVICE),
+            )
+            output = ttnn.pad(
+                reduced,
+                [(0, 0), (0, 0), (0, CHUNK_SIZE - live_rows), (0, 0)],
+                0.0,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            output.update_tensor_topology(reduced.tensor_topology())
+        else:
+            output = ttnn.reduce_scatter(
+                partial_ws,
+                dim=3,
+                cluster_axis=TP_AXIS,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                topology=self.collective_topology,
+            )
+            _deallocate(partial_ws)
         self.mesh_contract.mark_collective_shard(
             output,
             replicated_reference=full_hidden,
@@ -3192,32 +3427,15 @@ class Qwen38TTNNGDN:
             _copy_inplace(final_state, state.recurrent, label="GDN rows committed state")
             _deallocate(final_state)
         if is_slab_rows(rows_state.constants.tile_rows):
-            # The last three new rows into history rows 0..2 (rows 3..31 zero) by row shifts: the last row tile
-            # untilized, its rows 29..31 sliced, padded to a tile, tilized, copied into the persistent history.
-            dram = ttnn.DRAM_MEMORY_CONFIG
-            tile_rows = rows_state.constants.tile_rows
-            last_tile = ttnn.slice(
+            # The last three real rows into history rows 0..2 (rows 3..31 zero): one exact 0/1 selection of the qkv
+            # rows with the host-written pad select (the last three rows on a full pass).
+            self._select_rows(
+                rows_state.constants.pad.history_select,
                 rows_state.qkv,
-                (0, 0, tile_rows - CHUNK_SIZE, 0),
-                (1, 1, tile_rows, QKV_WIDTH_PER_DEVICE),
-                memory_config=dram,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                label="GDN slab history select",
+                output_tensor=rows_state.history,
             )
-            last_rm = ttnn.to_layout(last_tile, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
-            _deallocate(last_tile)
-            tail = ttnn.slice(
-                last_rm,
-                (0, 0, CHUNK_SIZE - CONV_HISTORY_ROWS, 0),
-                (1, 1, CHUNK_SIZE, QKV_WIDTH_PER_DEVICE),
-                memory_config=dram,
-            )
-            _deallocate(last_rm)
-            padded = ttnn.pad(
-                tail, [(0, 0), (0, 0), (0, CHUNK_SIZE - CONV_HISTORY_ROWS), (0, 0)], 0.0, memory_config=dram
-            )
-            history = ttnn.to_layout(padded, ttnn.TILE_LAYOUT, memory_config=dram)
-            _require_shape(history, (1, 1, CHUNK_SIZE, QKV_WIDTH_PER_DEVICE), label="GDN slab history tile")
-            _copy_inplace(history, rows_state.history, label="GDN slab history")
-            _deallocate(history, padded, tail)
         else:
             window = self._conv_window_rows(rows_state)
             self._select_rows(
@@ -3446,8 +3664,13 @@ class Qwen38TTNNGDN:
         head_rows_bf16 = ttnn.typecast(head_rows, ttnn.bfloat16, memory_config=l1)
         _deallocate(recurrent_output)
         _retag_head_shard_after_reshape(head_rows_bf16, reference=z, shard_dim=1)
+        # the single stream's norm config, so a lane is bitwise the single stream
         normalized_heads = ttnn.rms_norm(
-            head_rows_bf16, weight=self.weights.norm, epsilon=RMS_NORM_EPS, memory_config=l1
+            head_rows_bf16,
+            weight=self.weights.norm,
+            epsilon=RMS_NORM_EPS,
+            memory_config=l1,
+            compute_kernel_config=self.norm_compute_config,
         )
         _deallocate(head_rows_bf16)
         _require_shape(
@@ -3592,22 +3815,26 @@ def validate_gdn_static_contract() -> None:
         "CONV_KERNEL_SIZE": CONV_KERNEL_SIZE,
         "QK_REPEAT_FACTOR": QK_REPEAT_FACTOR,
     }
+    qk_heads = 16 // TP_SIZE
+    value_heads = 48 // TP_SIZE
+    qkv_width = 2 * qk_heads * 128 + value_heads * 128
+    a_column = qkv_width + value_heads * 128
     expected = {
-        "TP_SIZE": 4,
+        "TP_SIZE": TP_SIZE,
         "HIDDEN_SIZE": 2560,
-        "HIDDEN_SIZE_PER_DEVICE": 640,
+        "HIDDEN_SIZE_PER_DEVICE": 2560 // TP_SIZE,
         "QK_HEADS": 16,
-        "QK_HEADS_PER_DEVICE": 4,
+        "QK_HEADS_PER_DEVICE": qk_heads,
         "VALUE_HEADS": 48,
-        "VALUE_HEADS_PER_DEVICE": 12,
+        "VALUE_HEADS_PER_DEVICE": value_heads,
         "HEAD_DIM": 128,
         "QKV_WIDTH": 10240,
-        "QKV_WIDTH_PER_DEVICE": 2560,
-        "VALUE_WIDTH_PER_DEVICE": 1536,
-        "QKVZAB_WIDTH_PER_DEVICE": 4120,
-        "A_COLUMN": 4096,
-        "B_COLUMN": 4128,
-        "PROJECTION_WIDTH_PER_DEVICE": 4160,
+        "QKV_WIDTH_PER_DEVICE": qkv_width,
+        "VALUE_WIDTH_PER_DEVICE": value_heads * 128,
+        "QKVZAB_WIDTH_PER_DEVICE": a_column + 2 * value_heads,
+        "A_COLUMN": a_column,
+        "B_COLUMN": a_column + 32,
+        "PROJECTION_WIDTH_PER_DEVICE": a_column + 64,
         "CONV_KERNEL_SIZE": 4,
         "QK_REPEAT_FACTOR": 3,
     }
