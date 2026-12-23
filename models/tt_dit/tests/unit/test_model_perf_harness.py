@@ -427,9 +427,9 @@ def test_steps_compose_as_run_does(tmp_path):
     comparison = {"acc.pcc": {"low": 0.999}}
     reference = make_reference(test, comparison)
 
-    ran = harness.run_model(reference.reference_model_spec)
-    assert ran.spec is reference.reference_model_spec and ran.output.tensor is not None
-    harness.save_run(ran, tmp_path / "ref", {"commit": "abc"})
+    reference_output = harness.run_model(reference.reference_model_spec)
+    assert reference_output.spec is reference.reference_model_spec and reference_output.output.tensor is not None
+    harness.save_run(reference_output, tmp_path / "ref", {"commit": "abc"})
     harness.save_run(harness.run_model(test), tmp_path / "test")
     loaded_reference, meta = harness.load_run(tmp_path / "ref")
     loaded_test, _ = harness.load_run(tmp_path / "test")

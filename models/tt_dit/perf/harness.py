@@ -167,25 +167,27 @@ def run(
                 reference, rerun=rerun_reference, commit=result.info["commit"]
             )
         logger.info(f"running test {test.id}")
-        tested = run_model(test)
-        result.info["accuracy_mode_resolved"] = {"test": tested.accuracy_mode_resolved}
+        test_output = run_model(test)
+        result.info["accuracy_mode_resolved"] = {"test": test_output.accuracy_mode_resolved}
 
         # Metrics with the device closed.
         try:
-            save_run(tested, result.output_dir, _run_meta(result))
-            if tested.output.kind != "tensor":
+            save_run(test_output, result.output_dir, _run_meta(result))
+            if test_output.output.kind != "tensor":
                 result.info["artifacts"] = {
-                    "outputs": [str(result.output_dir / f"output_{i}.mp4") for i in range(len(tested.output.clips))]
+                    "outputs": [
+                        str(result.output_dir / f"output_{i}.mp4") for i in range(len(test_output.output.clips))
+                    ]
                 }
         except Exception as e:  # noqa: BLE001 -- a missing encoder must not lose the measurements
             logger.warning(f"could not save the outputs to {result.output_dir}: {e}")
-        reference_free_test_scores = score_reference_free(test, tested.output, result.output_dir)
+        reference_free_test_scores = score_reference_free(test, test_output.output, result.output_dir)
         if reference_free_test_scores.scorer is not None:
             result.info["scorer"] = reference_free_test_scores.scorer
         scores = [reference_free_test_scores]
         proposals = {"proposed_perf_spec.json": bounds.propose(test.perf_spec, reference_free_test_scores.values)}
         if reference is not None:
-            reference_based_test_scores = score_comparison(reference, reference_output, tested.output)
+            reference_based_test_scores = score_comparison(reference, reference_output.output, test_output.output)
             scores.append(reference_based_test_scores)
             proposals.update(_proposed_reference(reference, reference_based_test_scores))
         finish_result(result, scores, proposals=proposals if generate_baseline else None)
@@ -216,17 +218,17 @@ def compare_results(
         "reference_run": str(reference_dir),
     }
     with _recorded(result):
-        reference_run, reference_meta = load_run(reference_dir)
-        test_run, test_meta = load_run(test_dir)
-        result.test_id, result.reference_id = test_run.spec.id, reference_run.spec.id
-        reference = ReferenceBasedModelPerfSpec(reference_run.spec, test_run.spec, reference_perf_spec)
+        reference_output, reference_meta = load_run(reference_dir)
+        test_output, test_meta = load_run(test_dir)
+        result.test_id, result.reference_id = test_output.spec.id, reference_output.spec.id
+        reference = ReferenceBasedModelPerfSpec(reference_output.spec, test_output.spec, reference_perf_spec)
         result.info["reference_source"] = {"from": "run", "path": str(reference_dir), **_brief(reference_meta)}
         result.info["test_source"] = {"from": "run", "path": str(test_dir), **_brief(test_meta)}
         result.info["accuracy_mode_resolved"] = {
-            "reference": reference_run.accuracy_mode_resolved,
-            "test": test_run.accuracy_mode_resolved,
+            "reference": reference_output.accuracy_mode_resolved,
+            "test": test_output.accuracy_mode_resolved,
         }
-        reference_based_test_scores = score_comparison(reference, reference_run.output, test_run.output)
+        reference_based_test_scores = score_comparison(reference, reference_output.output, test_output.output)
         proposals = _proposed_reference(reference, reference_based_test_scores)
         finish_result(result, [reference_based_test_scores], proposals=proposals if generate_baseline else None)
     return result
@@ -316,7 +318,7 @@ def get_reference(
     *,
     rerun: bool = False,
     commit: str | None = None,
-) -> tuple[Output, dict[str, Any]]:
+) -> tuple[ModelOutput, dict[str, Any]]:
     """The reference model's output and where it came from: the cache, or with `rerun` a fresh run, stored
     in the cache and read back from it (as later runs will read it)."""
     test, reference = reference.test_model_spec, reference.reference_model_spec
@@ -328,18 +330,18 @@ def get_reference(
             raise cache.ReferenceNotCached(
                 f"no usable cached reference for {reference.id}: {e}; run once with --rerun_reference"
             ) from e
-        return cached.output, {"from": "cache", "path": str(directory), **_brief(meta)}
+        return cached, {"from": "cache", "path": str(directory), **_brief(meta)}
     if is_tt_machine(reference.machine_spec) and reference.machine_spec["name"] != test.machine_spec["name"]:
         raise machine.MachineMismatch(
             f"cannot rerun reference on {reference.machine_spec['name']} from a "
             f"{test.machine_spec['name']} run; run it on its own machine"
         )
     logger.info(f"running reference {reference.id}")
-    ran = run_model(reference)
+    reference_output = run_model(reference)
     meta = {"commit": commit, "created": _now()}
-    _save_replacing(ran, directory, meta)
+    _save_replacing(reference_output, directory, meta)
     stored, _ = load_run(directory)
-    return stored.output, {"from": "run", "path": str(directory), **_brief(meta)}
+    return stored, {"from": "run", "path": str(directory), **_brief(meta)}
 
 
 def _save_replacing(model_output: ModelOutput, directory: Path, meta: dict[str, Any]) -> None:
