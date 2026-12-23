@@ -26,7 +26,7 @@ NEIGHBOR_EXCHANGE_DEVICE_PARAMS = {
 
 
 def _run_all_gather_async(mesh_device, enable_trace, num_buffers_per_channel=8):
-    # FabricMuxConfig, ProgramDescriptor factory.
+    # FabricMuxSpec (V1), Metal 2.0 factory.
     run_all_gather_impl(
         mesh_device,
         ag_output_shape=[1, 1, 256, 2048],
