@@ -25,8 +25,10 @@ namespace ckernel::sfpu {
 //   t < 0 ? | y = y1 * (2 - in2 * y1) - 0 | end of the condition
 //   store the row before | load in0 | in1 * value * y + in0
 //
-// Only the last Newton-Raphson step is under the condition: its first SFPMAD writes a temporary that nothing else
-// reads, so issuing it for every lane changes no result and lets `in1 * value` separate it from y1.
+// `2 - in2 * y1`, the first SFPMAD of the second Newton-Raphson step, runs for every lane in this copy, ahead of
+// the t < 0 check; sfpu_reciprocal_iter issues it under the condition. Only the SFPMAD behind it, which writes y,
+// is under the condition here. The first one writes a temporary that nothing else reads, so issuing it for every
+// lane changes no result and lets `in1 * value` separate it from y1.
 // The store steps Dest to this row through ADDR_MOD_6 (dest += 2), which replaces the dst_reg++ of each row; in2
 // and in1 are loaded before it, from one row ahead.
 // neg_zero is the -0.0 addend of the Newton-Raphson steps. FIRST_ROW loads it, behind the first SFPMAD, and it
@@ -75,6 +77,7 @@ inline void calculate_addcdiv(
     static_assert(
         data_format == DataFormat::Float32 || data_format == DataFormat::Float16_b,
         "Unsupported data format for calculate_addcdiv(). Supported data formats are: Float32, Float16_b");
+    static_assert(ITERATIONS >= 1, "calculate_addcdiv() handles the first row and the last store outside the loop");
 
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr uint dst_tile_size_sfpi = 32;
@@ -88,10 +91,12 @@ inline void calculate_addcdiv(
     // result after the loop.
     sfpi::vFloat result;
     sfpi::vFloat neg_zero;
-    _addcdiv_row_<is_fp32_dest_acc_en, true>(off_in0, off_in1, off_in2, off_out, result, value_float, neg_zero);
+    _addcdiv_row_<is_fp32_dest_acc_en, true /*FIRST_ROW*/>(
+        off_in0, off_in1, off_in2, off_out, result, value_float, neg_zero);
 #pragma GCC unroll 8
     for (int d = 1; d < ITERATIONS; d++) {
-        _addcdiv_row_<is_fp32_dest_acc_en, false>(off_in0, off_in1, off_in2, off_out, result, value_float, neg_zero);
+        _addcdiv_row_<is_fp32_dest_acc_en, false /*FIRST_ROW*/>(
+            off_in0, off_in1, off_in2, off_out, result, value_float, neg_zero);
     }
     if constexpr (!is_fp32_dest_acc_en) {
         result = float32_to_bf16_rne(result);

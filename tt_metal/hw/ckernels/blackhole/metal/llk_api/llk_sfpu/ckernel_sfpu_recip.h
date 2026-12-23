@@ -17,6 +17,8 @@ namespace ckernel {
 namespace sfpu {
 // Computes the reciprocal of a floating point value x.
 // normalized=true requires a finite input with magnitude in [1, 2).
+// The two Newton-Raphson steps below are also written out by hand in kernels that place other work between them
+// (grep the llk_sfpu directory for "sfpu_reciprocal_iter<2>, written out"). A change here must be repeated there.
 template <int max_iter = 2, bool normalized = false>
 sfpi_inline sfpi::vFloat sfpu_reciprocal_iter(const sfpi::vFloat x) {
     // sfpi::approx_recip(x) will return ±0 for x = ±inf or x ≥ ±2**126, and ±inf for x = ±0.
