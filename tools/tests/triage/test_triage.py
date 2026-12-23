@@ -355,31 +355,22 @@ def cause_hang_with_app(request):
         # Serving the simulated chip over sockets has been opt-in since #60565, and wait_for_simulated_hang attaches
         # to that server. It also turns on -g for the kernels on a simulator, which the callstack tests need.
         env["TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS"] = "1"
-    proc = subprocess.Popen(
-        cmd + args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env={**env, **app_configuration.get("env", {})},
-        # On a simulator the app needs exactly one SIGINT, the one the finally below sends, to tear down and release the
-        # simulator: a second one kills it before it does. In a session of its own, a Ctrl-C reaches only pytest.
-        start_new_session=on_simulator,
-    )
 
-    output = AppOutput(proc, SIMULATOR_LAUNCH_MARKER if on_simulator else "Device timeout detected as expected.")
     # While a simulator app runs, take SIGINT, SIGTERM and SIGHUP, unless someone else handles them, and raise a
     # KeyboardInterrupt for them, so that the cleanup below stops the app. In its own session the app gets none of the
     # signals sent to pytest's process group, and SIGTERM and SIGHUP would kill pytest without stopping it, leaving it,
-    # or the simulator job it started, running. Hold the signals during the cleanup, which an interrupt would cut short,
-    # and raise one that came meanwhile afterwards. Otherwise raise one per INTERRUPT_REPEAT_SECONDS: `timeout` sends
-    # each signal to pytest and to its group, and passes a terminal's Ctrl-C on to both again, and a second
-    # KeyboardInterrupt on its way to the cleanup could cut it short. A signal that comes later raises another, in case
-    # triage swallowed the first; shouldstop ends the session after the current test even if every one is swallowed.
+    # or the simulator job it started, running. Hold the signals while the app starts and during the cleanup, which an
+    # interrupt would cut short, and raise one that came meanwhile afterwards. Otherwise raise one per
+    # INTERRUPT_REPEAT_SECONDS: `timeout` sends each signal to pytest and to its group, and passes a terminal's Ctrl-C
+    # on to both again, and a second KeyboardInterrupt on its way to the cleanup could cut it short. A signal that comes
+    # later raises another, in case triage swallowed the first; shouldstop ends the session after the current test even
+    # if every one is swallowed.
     taken_signals = {
         signum: default for signum, default in INTERRUPT_SIGNALS if on_simulator and signal.getsignal(signum) is default
     }
     interrupted = False
     interrupt_raised_at = None
-    holding_interrupts = False
+    holding_interrupts = True
 
     def take_interrupt(signum, frame):
         nonlocal interrupted, interrupt_raised_at
@@ -392,9 +383,27 @@ def cause_hang_with_app(request):
             interrupt_raised_at = now
             raise KeyboardInterrupt
 
+    proc = None
+    output = None
     try:
         for signum in taken_signals:
             signal.signal(signum, take_interrupt)
+        proc = subprocess.Popen(
+            cmd + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**env, **app_configuration.get("env", {})},
+            # On a simulator the app needs exactly one SIGINT, the one the finally below sends, to tear down and
+            # release the simulator: a second one kills it before it does. In a session of its own, a Ctrl-C reaches
+            # only pytest.
+            start_new_session=on_simulator,
+        )
+        output = AppOutput(proc, SIMULATOR_LAUNCH_MARKER if on_simulator else "Device timeout detected as expected.")
+        holding_interrupts = False
+        if interrupted:
+            interrupt_raised_at = time.monotonic()
+            raise KeyboardInterrupt
+
         expected_results = app_configuration.get("expected_results", {})
         if on_simulator:
             request.cls.exalens_context = wait_for_simulated_hang(app, expected_results, proc, output)
@@ -434,19 +443,21 @@ def cause_hang_with_app(request):
     finally:
         holding_interrupts = True
         try:
-            # Clean up the hung application
-            proc.send_signal(signal.SIGINT)
-            try:
-                proc.wait(timeout=APP_SHUTDOWN_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            if proc is not None:
+                # Clean up the hung application
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=APP_SHUTDOWN_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
         finally:
             # SIGINT last, so that no KeyboardInterrupt cuts this short; the app is gone, so SIGTERM and SIGHUP can now
             # kill pytest without leaving it behind.
             for signum, default in reversed(taken_signals.items()):
                 signal.signal(signum, default)
-        output.print()
+        if output is not None:
+            output.print()
         if interrupted and interrupt_raised_at is None:
             raise KeyboardInterrupt
 
