@@ -235,10 +235,8 @@ class Flux2Transformer(Module):
         row_capacity: int | None = None,
     ) -> None:
         """`row_capacity` is the largest per-device row count of the single
-        blocks' input (spatial, reference and prompt tokens, a multiple of 32),
-        which no other stream exceeds. With it, the norms and the attention's
-        head split and merge take the row count at run time, so a new image size
-        compiles none of them; None keeps one program per row count."""
+        blocks' input (spatial, reference and prompt tokens), which no other
+        stream exceeds; None keeps one program per row count."""
         super().__init__()
 
         inner_dim = num_attention_heads * attention_head_dim
