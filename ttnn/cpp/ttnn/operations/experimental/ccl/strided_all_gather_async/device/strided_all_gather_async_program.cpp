@@ -92,6 +92,49 @@ uint32_t strided_default_workers(
         num_links);
 }
 
+uint32_t strided_all_gather_num_workers_per_direction(
+    const MeshDevice& mesh_device,
+    ttnn::ccl::Topology topology,
+    uint32_t output_data_size_bytes,
+    uint32_t num_links,
+    uint32_t ring_size,
+    std::optional<uint32_t> num_workers_per_direction_opt) {
+    return num_workers_per_direction_opt.value_or(strided_default_workers(
+        mesh_device,
+        topology,
+        output_data_size_bytes,
+        num_links,
+        ring_size,
+        kStridedAllGatherDirectionsPerLink,
+        kStridedAllGatherMuxCoresPerDirection));
+}
+
+std::vector<std::vector<uint32_t>> strided_all_gather_device_chunk_widths(
+    uint32_t input_tensor_Wt, uint32_t output_tensor_Wt, uint32_t mm_block_wt, uint32_t ring_size) {
+    std::vector<std::vector<uint32_t>> device_chunk_widths(ring_size);
+    const uint32_t K_blocks = tt::div_up(output_tensor_Wt, mm_block_wt);
+
+    uint32_t curr_device = 0;
+    uint32_t curr_device_end = input_tensor_Wt - 1;
+    for (uint32_t k_block_iter = 0; k_block_iter < K_blocks; k_block_iter++) {
+        const uint32_t curr_k_block_start = k_block_iter * mm_block_wt;
+        const uint32_t curr_k_block_end = ((k_block_iter + 1) * mm_block_wt) - 1;
+        if (curr_k_block_end <= curr_device_end) {
+            device_chunk_widths[curr_device].push_back(curr_k_block_end - curr_k_block_start + 1);
+        } else {
+            device_chunk_widths[curr_device].push_back(curr_device_end - curr_k_block_start + 1);
+            if (curr_device + 1 < ring_size) {
+                device_chunk_widths[curr_device + 1].push_back(curr_k_block_end - curr_device_end);
+            }
+        }
+        if (curr_k_block_end >= curr_device_end) {
+            curr_device++;
+            curr_device_end = (curr_device + 1) * input_tensor_Wt - 1;
+        }
+    }
+    return device_chunk_widths;
+}
+
 }  // namespace detail
 
 namespace {
@@ -104,8 +147,8 @@ namespace CMAKE_UNIQUE_NAMESPACE {
 //   then one matmul-signal aggregator per direction (fused op, when the aggregators are in use),
 //   then the fabric mux kernels, whose count differs per device.
 namespace strided_all_gather_async_layout {
-constexpr uint32_t kNumDirectionsPerLink = 2;
-constexpr uint32_t kNumMuxCoresPerDirectionPerLink = 1;
+constexpr uint32_t kNumDirectionsPerLink = detail::kStridedAllGatherDirectionsPerLink;
+constexpr uint32_t kNumMuxCoresPerDirectionPerLink = detail::kStridedAllGatherMuxCoresPerDirection;
 
 // Reader runtime args: [0] input address, [1] output address, ..., [9] out-ready semaphore address.
 constexpr uint32_t kReaderInputAddrArg = 0;
@@ -134,26 +177,6 @@ uint32_t aggregator_kernel_index(
     return first_kernel_index + (2 * num_links * kNumDirectionsPerLink * num_workers_per_direction) + dir;
 }
 }  // namespace strided_all_gather_async_layout
-
-// Workers per direction per link. Shared by the descriptor build and the cache-hit patch so both see the
-// same kernel layout.
-uint32_t strided_all_gather_async_num_workers_per_direction(
-    const MeshDevice& mesh_device,
-    ttnn::ccl::Topology topology,
-    uint32_t output_data_size_bytes,
-    uint32_t num_links,
-    uint32_t ring_size,
-    std::optional<uint32_t> num_workers_per_direction_opt) {
-    namespace layout = strided_all_gather_async_layout;
-    return num_workers_per_direction_opt.value_or(detail::strided_default_workers(
-        mesh_device,
-        topology,
-        output_data_size_bytes,
-        num_links,
-        ring_size,
-        layout::kNumDirectionsPerLink,
-        layout::kNumMuxCoresPerDirectionPerLink));
-}
 
 constexpr const char* strided_all_gather_reader_kernel_path =
     "ttnn/cpp/ttnn/operations/experimental/ccl/strided_all_gather_async/device/kernels/minimal_default_reader.cpp";
@@ -280,7 +303,7 @@ void strided_all_gather_async_patch_runtime_args(
     const uint32_t output_address = output_buffer->address();
 
     const uint32_t num_links = attributes.num_links;
-    const uint32_t num_workers_per_direction = strided_all_gather_async_num_workers_per_direction(
+    const uint32_t num_workers_per_direction = detail::strided_all_gather_num_workers_per_direction(
         *mesh_device,
         attributes.topology,
         output_buffer->size(),
@@ -389,7 +412,7 @@ void strided_all_gather_async_minimal_default_helper(
     // Get worker cores
     // 2 senders (reader + writer) per direction (forward, reverse_order) per link
     uint32_t output_data_size_bytes = output_buffer->size();
-    uint32_t num_workers_per_direction = strided_all_gather_async_num_workers_per_direction(
+    uint32_t num_workers_per_direction = detail::strided_all_gather_num_workers_per_direction(
         *mesh_device, topology, output_data_size_bytes, num_links, ring_size, num_workers_per_direction_opt);
     uint32_t num_cores_per_link = detail::strided_all_gather_async_core_count_per_link(
         num_workers_per_direction, num_directions_per_link, num_mux_cores_per_direction_per_link);
@@ -605,38 +628,14 @@ void strided_all_gather_async_minimal_default_helper(
 
     // KERNEL CREATION
     /* All gather fusion */
-    std::vector<std::vector<uint32_t>> device_chunk_widths(ring_size);
-    std::vector<uint32_t> device_k_block_counts(ring_size, 0);
-    uint32_t padded_K_tiles = tt::round_up(output_tensor_Wt, mm_block_wt_val);
-    uint32_t K_blocks = padded_K_tiles / mm_block_wt_val;
-
-    uint32_t curr_device = 0;
-    uint32_t curr_device_end = input_tensor_Wt - 1;
+    const auto device_chunk_widths =
+        detail::strided_all_gather_device_chunk_widths(input_tensor_Wt, output_tensor_Wt, mm_block_wt_val, ring_size);
+    std::vector<uint32_t> device_k_block_counts;
+    device_k_block_counts.reserve(ring_size);
     uint32_t device_max_chunks = 0;
-    for (uint32_t k_block_iter = 0; k_block_iter < K_blocks; k_block_iter++) {
-        uint32_t curr_k_block_start = k_block_iter * mm_block_wt_val;
-        uint32_t curr_k_block_end = ((k_block_iter + 1) * mm_block_wt_val) - 1;
-        if (curr_k_block_end < curr_device_end) {
-            device_k_block_counts[curr_device]++;
-            device_chunk_widths[curr_device].push_back(curr_k_block_end - curr_k_block_start + 1);
-        } else if (curr_k_block_end == curr_device_end) {
-            device_k_block_counts[curr_device]++;
-            device_chunk_widths[curr_device].push_back(curr_k_block_end - curr_k_block_start + 1);
-            curr_device++;
-            curr_device_end = (curr_device + 1) * input_tensor_Wt - 1;
-        } else if (curr_k_block_end > curr_device_end) {
-            device_k_block_counts[curr_device]++;
-            device_chunk_widths[curr_device].push_back(curr_device_end - curr_k_block_start + 1);
-            if (curr_device + 1 < ring_size) {
-                device_k_block_counts[curr_device + 1]++;
-                device_chunk_widths[curr_device + 1].push_back(curr_k_block_end - curr_device_end);
-            }
-            curr_device++;
-            curr_device_end = (curr_device + 1) * input_tensor_Wt - 1;
-        }
-    }
-    for (uint32_t d = 0; d < ring_size; d++) {
-        device_max_chunks = std::max(device_max_chunks, (uint32_t)device_chunk_widths[d].size());
+    for (const auto& chunk_widths : device_chunk_widths) {
+        device_k_block_counts.push_back(chunk_widths.size());
+        device_max_chunks = std::max(device_max_chunks, static_cast<uint32_t>(chunk_widths.size()));
     }
 
     if (fuse_op) {
