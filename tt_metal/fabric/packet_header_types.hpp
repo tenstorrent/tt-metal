@@ -117,7 +117,7 @@ inline constexpr auto ROUTER_RING_BUFFER_PACKET_HEADER_TYPES =
     }(std::make_index_sequence<PKT_HDR_1D_EXTENSION_WORDS.size()>{},
       std::make_index_sequence<PKT_HDR_2D_ROUTE_BUFFER_SIZES.size()>{});
 
-inline constexpr const auto& PACKET_HEADER_TYPES = ROUTER_RING_BUFFER_PACKET_HEADER_TYPES;
+inline constexpr auto PACKET_HEADER_TYPES = ROUTER_RING_BUFFER_PACKET_HEADER_TYPES;
 
 }  // namespace detail
 
