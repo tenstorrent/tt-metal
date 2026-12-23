@@ -26,7 +26,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
-#ifdef DSMC_REDUCE
+#if defined(DSMC_REDUCE) || defined(DSMC_FUSED_SWIGLU)
 #include "api/compute/eltwise_binary.h"
 #endif
 
@@ -117,6 +117,40 @@ void compute_multirow(uint32_t nc, uint32_t rows, uint32_t nblk, uint32_t rot, u
     const uint32_t nown = nc;
     source.wait_front(MT * NCP);
 #endif
+#ifdef DSMC_FUSED_SWIGLU
+    const uint32_t half = nown / 2;
+    const uint32_t out_stride = MAXOWN / 2;
+    out.reserve_back(MT * out_stride);
+    reconfig_data_format_srca(dfb::w0, source_id);
+    reconfig_data_format_srcb(dfb::x, source_id);
+    pack_reconfig_data_format(dfb::out);
+    for (uint32_t m = 0; m < MT; ++m) {
+        for (uint32_t n0 = 0; n0 < half; n0 += DST_TILES) {
+            const uint32_t width = (half - n0) < DST_TILES ? (half - n0) : DST_TILES;
+            tile_regs_acquire();
+            copy_init(source_id);
+            for (uint32_t n = 0; n < width; ++n) {
+                copy_tile(source_id, m * source_stride + n0 + n, n);
+            }
+            silu_tile_init();
+            for (uint32_t n = 0; n < width; ++n) {
+                silu_tile(n);
+            }
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(source_id);
+            for (uint32_t n = 0; n < width; ++n) {
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    source_id, m * source_stride + half + n0 + n, n);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t n = 0; n < width; ++n) {
+                pack_tile<true>(n, dfb::out, m * out_stride + n0 + n);
+            }
+            tile_regs_release();
+        }
+    }
+    out.push_back(MT * out_stride);
+#else
     out.reserve_back(MT * MAXOWN);
     reconfig_data_format_srca(dfb::w0, source_id);
     reconfig_data_format_srcb(dfb::x, source_id);
@@ -147,6 +181,7 @@ void compute_multirow(uint32_t nc, uint32_t rows, uint32_t nblk, uint32_t rot, u
         }
     }
     out.push_back(MT * MAXOWN);
+#endif
 #ifdef DSMC_REDUCE
     source.pop_front(CK * MT * MAXOWN);
 #else
@@ -181,7 +216,7 @@ void kernel_main() {
     static_assert(MT == 1, "multiple tile rows require the streaming schedule");
 
 #ifndef DSMC_REDUCE
-#ifdef DSMC_L1ACC
+#if defined(DSMC_L1ACC) || defined(DSMC_FUSED_SWIGLU)
     DataflowBuffer dfb_acc(dfb::acc);
     constexpr uint32_t sink = dfb::acc;
     dfb_acc.reserve_back(MAXOWN);
@@ -190,8 +225,16 @@ void kernel_main() {
     dfb_out.reserve_back(MAXOWN);
 #endif
     pack_reconfig_data_format(sink);
+#ifdef DSMC_FUSED_SWIGLU
+    // Pipelined P==2 SwiGLU: run silu(gate) right after q==0 while stream0/1 prefetch q==1 from DRAM,
+    // so after q==1 only a single FPU mul_tiles(silu_gate, up) -> dfb::out is exposed.
+    const bool pipe_swiglu = (P == 2) && (nc == MAXOWN) && ((nc & 1) == 0) && ((nc / 2) <= DST_TILES);
+#else
+    constexpr bool pipe_swiglu = false;
+#endif
     for (uint32_t q = 0; q < P; q++) {
         const uint32_t qa = nc * q / P, ncq = nc * (q + 1) / P - qa;
+        const uint32_t acc_off = pipe_swiglu ? (nc / 2) : qa;
         matmul_block_init(dfb::x, dfb::w0, false, ncq, 1, 1);
 #ifndef DSMC_L1ACC
         tile_regs_acquire();
@@ -225,21 +268,151 @@ void kernel_main() {
                 tile_regs_wait();
                 pack_reconfig_l1_acc(p >= G ? 1 : 0);
                 for (uint32_t jj = 0; jj < ncq; jj++) {
-                    pack_tile<true>(jj, dfb::acc, qa + jj);
+                    pack_tile<true>(jj, dfb::acc, acc_off + jj);
                 }
                 tile_regs_release();
             }
 #endif
         }
 #ifndef DSMC_L1ACC
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t jj = 0; jj < ncq; jj++) {
-            pack_tile<true>(jj, dfb::out, qa + jj);
+#ifdef DSMC_FUSED_SWIGLU
+        if (pipe_swiglu && q == 0) {
+            // Gate is already in DST: apply silu in-place and pack to acc[0..half-1]!
+            silu_tile_init();
+            for (uint32_t jj = 0; jj < ncq; jj++) {
+                silu_tile(jj);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t jj = 0; jj < ncq; jj++) {
+                pack_tile<true>(jj, dfb::acc, jj);
+            }
+            tile_regs_release();
+            dfb_acc.push_back(MAXOWN);
+            dfb_acc.wait_front(MAXOWN);
+        } else if (pipe_swiglu && q == 1) {
+            // Up is already in DST: multiply in-place by silu(gate) from acc[0..half-1] and pack directly to dfb::out!
+            reconfig_data_format_srca(dfb::w0, dfb::acc);
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb::acc);
+            for (uint32_t jj = 0; jj < ncq; jj++) {
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb::acc, jj, jj);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            dfb_out.reserve_back(MAXOWN / 2);
+            pack_reconfig_data_format(dfb::out);
+            for (uint32_t jj = 0; jj < ncq; jj++) {
+                pack_tile<true>(jj, dfb::out, jj);
+            }
+            tile_regs_release();
+            dfb_acc.pop_front(MAXOWN);
+            dfb_out.push_back(MAXOWN / 2);
+        } else
+#endif
+        {
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t jj = 0; jj < ncq; jj++) {
+                pack_tile<true>(jj, sink, qa + jj);
+            }
+            tile_regs_release();
         }
-        tile_regs_release();
+#else
+#ifdef DSMC_FUSED_SWIGLU
+        if (pipe_swiglu && q == 0) {
+            const uint32_t half = nc / 2;
+            pack_reconfig_l1_acc(0);
+            dfb_acc.push_back(MAXOWN);
+            dfb_acc.wait_front(MAXOWN);
+            reconfig_data_format_srca(dfb::w0, dfb::acc);
+            reconfig_data_format_srcb(dfb::x, dfb::acc);
+            tile_regs_acquire();
+            copy_init(dfb::acc);
+            for (uint32_t jj = 0; jj < half; jj++) {
+                copy_tile(dfb::acc, half + jj, jj);
+            }
+            silu_tile_init();
+            for (uint32_t jj = 0; jj < half; jj++) {
+                silu_tile(jj);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            dfb_acc.pop_front(MAXOWN);
+            dfb_acc.reserve_back(MAXOWN);
+            for (uint32_t jj = 0; jj < half; jj++) {
+                pack_tile<true>(jj, dfb::acc, jj);
+            }
+            tile_regs_release();
+            reconfig_data_format_srca(dfb::acc, dfb::w0);
+            reconfig_data_format_srcb(dfb::acc, dfb::x);
+        }
+#endif
 #endif
     }
+#ifdef DSMC_FUSED_SWIGLU
+    if (pipe_swiglu) {
+#ifdef DSMC_L1ACC
+        const uint32_t half = nc / 2;
+        const uint32_t out_tiles = MAXOWN / 2;
+        pack_reconfig_l1_acc(0);
+        dfb_acc.push_back(MAXOWN);
+        dfb_acc.wait_front(MAXOWN);
+        dfb_out.reserve_back(out_tiles);
+        reconfig_data_format_srca(dfb::w0, dfb::acc);
+        reconfig_data_format_srcb(dfb::x, dfb::acc);
+        pack_reconfig_data_format(dfb::out);
+        tile_regs_acquire();
+        mul_init(dfb::acc, dfb::acc);
+        for (uint32_t j = 0; j < half; j++) {
+            mul_tiles(dfb::acc, dfb::acc, j, half + j, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < half; j++) {
+            pack_tile<true>(j, dfb::out, j);
+        }
+        tile_regs_release();
+        dfb_acc.pop_front(MAXOWN);
+        dfb_out.push_back(out_tiles);
+#endif
+    } else {
+#ifdef DSMC_L1ACC
+        pack_reconfig_l1_acc(0);
+#endif
+        const uint32_t half = nc / 2;
+        const uint32_t out_tiles = MAXOWN / 2;
+        dfb_acc.push_back(MAXOWN);
+        dfb_acc.wait_front(MAXOWN);
+        dfb_out.reserve_back(out_tiles);
+        reconfig_data_format_srca(dfb::w0, dfb::acc);
+        reconfig_data_format_srcb(dfb::x, dfb::acc);
+        pack_reconfig_data_format(dfb::out);
+        for (uint32_t j0 = 0; j0 < half; j0 += DST_TILES) {
+            const uint32_t m = (half - j0) < DST_TILES ? (half - j0) : DST_TILES;
+            tile_regs_acquire();
+            copy_init(dfb::acc);
+            for (uint32_t j = 0; j < m; j++) {
+                copy_tile(dfb::acc, j0 + j, j);
+            }
+            silu_tile_init();
+            for (uint32_t j = 0; j < m; j++) {
+                silu_tile(j);
+            }
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb::acc);
+            for (uint32_t j = 0; j < m; j++) {
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb::acc, half + j0 + j, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < m; j++) {
+                pack_tile<true>(j, dfb::out, j0 + j);
+            }
+            tile_regs_release();
+        }
+        dfb_acc.pop_front(MAXOWN);
+        dfb_out.push_back(out_tiles);
+    }
+#else
 #ifdef DSMC_L1ACC
     pack_reconfig_l1_acc(0);
     dfb_acc.push_back(MAXOWN);
@@ -265,6 +438,7 @@ void kernel_main() {
     dfb_acc.pop_front(MAXOWN);
 #endif
     dfb_out.push_back(MAXOWN);
+#endif
 #else
     static_assert(P == 1, "column passes need CK == 1");
     DataflowBuffer dfb_part(dfb::part);

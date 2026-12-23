@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
@@ -18,6 +19,7 @@ void kernel_main() {
     // bit-identical to it. With fp32_dest_acc the sum is not rounded to bf16 before the add, so the result can differ.
     constexpr bool fuse_residual = get_arg(args::fuse_residual) != 0;
     constexpr uint32_t cb_residual = fuse_residual ? uint32_t{*dfb::get_token_if_present<"residual">()} : 0u;
+    constexpr bool mixed_res_df = get_arg(args::mixed_res_df) != 0;
 
     const uint32_t has_work = get_arg(args::has_work);
     if (has_work == 0) {
@@ -51,6 +53,9 @@ void kernel_main() {
         uint32_t num_tiles_to_pack = std::min(max_dst_tiles, block_num_tiles - block_num_tiles_cnt);
         if constexpr (fuse_residual) {
             if (p > 0) {
+                if constexpr (mixed_res_df) {
+                    reconfig_data_format_srca(cb_residual, cb_in0);
+                }
                 add_init(cb_in0, cb_in1, true);  // the residual add below reprogrammed unpack/math
             }
         }
@@ -72,6 +77,9 @@ void kernel_main() {
         if constexpr (fuse_residual) {
             // DEST_TO_SRCB: sum (DST) -> SrcB, residual (CB) -> SrcA, i.e. residual + sum, the same
             // operand order as the unfused ttnn.add(residual, all_reduce_out).
+            if constexpr (mixed_res_df) {
+                reconfig_data_format_srca(cb_in0, cb_residual);
+            }
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_residual);
             for (uint32_t i = 0; i < num_tiles_to_pack; ++i) {
                 add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_residual, p * max_dst_tiles + i, i);

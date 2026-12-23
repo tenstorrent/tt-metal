@@ -377,31 +377,40 @@ void kernel_main() {
         DataflowBuffer dfb_out(dfb::out);
         const TensorAccessor out_acc(tensor::output);
         const ShardView out(out_acc);  // output shard s holds columns [s * OW, (s + 1) * OW)
-        dfb_out.wait_front(MT * MAXOWN);
+#ifdef DSMC_FUSED_SWIGLU
+        const uint32_t out_stride = MAXOWN / 2;
+        const uint32_t out_count = nown / 2;
+        const uint32_t out_col0 = (bank * Nbt + o0) / 2;
+#else
+        const uint32_t out_stride = MAXOWN;
+        const uint32_t out_count = nown;
+        const uint32_t out_col0 = bank * Nbt + o0;
+#endif
+        dfb_out.wait_front(MT * out_stride);
         const uint32_t l1 = dfb_out.get_read_ptr();
         const uint8_t noc_id = noc.get_noc_id();
         // Columns from OCAP on are padding. Each output shard is looked up once and reused across M rows.
         // OCAP is a multiple of OW, so a run that starts inside a shard stays inside it.
-        for (uint32_t i = 0; i < nown;) {
-            const uint32_t n = bank * Nbt + o0 + i;
+        for (uint32_t i = 0; i < out_count;) {
+            const uint32_t n = out_col0 + i;
             if (n >= OCAP) {
                 break;
             }
             const uint32_t offset = n % OW;
-            const uint32_t run = (OW - offset) < (nown - i) ? OW - offset : nown - i;
+            const uint32_t run = (OW - offset) < (out_count - i) ? OW - offset : out_count - i;
             const auto out_shard = out.shard(n / OW, noc_id);
             for (uint32_t m = 0; m < MT; ++m) {
                 noc.async_write(
                     CoreLocalMem<uint32_t>(l1),
                     out_shard,
                     run * OT,
-                    {.offset_bytes = (m * MAXOWN + i) * OT},
+                    {.offset_bytes = (m * out_stride + i) * OT},
                     {.offset_bytes = ((cm * MT + m) * OW + offset) * OT});
             }
             i += run;
         }
         noc.async_write_barrier();
-        dfb_out.pop_front(MT * MAXOWN);
+        dfb_out.pop_front(MT * out_stride);
     }
 #ifdef DSMC_REDUCE
     noc.async_atomic_barrier();

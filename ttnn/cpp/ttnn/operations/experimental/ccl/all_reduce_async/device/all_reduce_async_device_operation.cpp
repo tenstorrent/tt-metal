@@ -151,10 +151,11 @@ void AllReduceAsyncDeviceOperation::validate_on_program_cache_miss(
             input_tensor.tensor_spec().tile().get_height(),
             input_tensor.tensor_spec().tile().get_width());
         TT_FATAL(
-            residual.dtype() == input_tensor.dtype(),
-            "Fused residual dtype {} must match the input dtype {} (it is unpacked with the reduction CB format)",
+            residual.dtype() == input_tensor.dtype() || residual.dtype() == args.dtype,
+            "Fused residual dtype {} must match either the input dtype {} or output dtype {}",
             residual.dtype(),
-            input_tensor.dtype());
+            input_tensor.dtype(),
+            args.dtype);
         TT_FATAL(
             residual.padded_shape() == input_tensor.padded_shape(),
             "Fused residual padded shape {} must match the input padded shape {}",

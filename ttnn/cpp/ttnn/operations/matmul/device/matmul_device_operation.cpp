@@ -1748,6 +1748,11 @@ void validate_matmul_dram_sharded_config(
             "{}: input B must be in DRAM",
             config_name);
     } else {
+        TT_FATAL(
+            !program_config.fused_swiglu,
+            "{}: fused_swiglu requires the qualifying multi-core DRAM-sharded pipeline "
+            "(use_multicore_pipeline=true, num_workers_per_dram_bank>=2, no bias/fused_activation)",
+            config_name);
         if (program_config.use_multicore_pipeline) {
             // Opted in but not qualifying: the single-reader program, with the reader checks that
             // validate_matmul_compute_grid_and_per_core_dims skips for an opted-in config.
@@ -3174,8 +3179,19 @@ MatmulDeviceOperation::spec_return_value_t MatmulDeviceOperation::compute_output
                         per_core_N,
                         tile_width_ratio);
 
+                    auto out_shape = output_shape;
+                    auto N_out = N;
+                    if (program_config.fused_swiglu) {
+                        TT_FATAL(
+                            N % 2 == 0 && out_shape[-1] % 2 == 0,
+                            "fused_swiglu requires even N tiles ({}) and even output width ({})",
+                            N,
+                            out_shape[-1]);
+                        N_out = N / 2;
+                        out_shape[-1] /= 2;
+                    }
                     uint32_t num_blocks_y = ((M - 1) / per_core_M) + 1;
-                    uint32_t num_blocks_x = ((N - 1) / per_core_N) + 1;
+                    uint32_t num_blocks_x = ((N_out - 1) / per_core_N) + 1;
                     uint32_t num_cores = num_blocks_x * num_blocks_y;
                     auto grid_size = input_tensor_a.device()->compute_with_storage_grid_size();
                     CoreRangeSet all_cores = num_cores_to_corerangeset(num_cores, grid_size, true);
@@ -3188,7 +3204,7 @@ MatmulDeviceOperation::spec_return_value_t MatmulDeviceOperation::compute_output
                         attributes.output_mem_config.buffer_type(),
                         shard_spec);
                     return {tt::tt_metal::TensorSpec(
-                        output_shape,
+                        out_shape,
                         TensorLayout(
                             attributes.output_dtype.value(), PageConfig(output_layout, output_tile), mem_config))};
                 } else if constexpr (std::is_same_v<

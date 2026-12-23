@@ -87,6 +87,10 @@ struct MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig {
     // bank run the multi-core pipeline; a call that does not qualify keeps the behaviour above and its
     // validation (num_workers_per_dram_bank > 1 is then Blackhole only).
     bool use_multicore_pipeline = false;
+    // Fuse SwiGLU (silu(gate) * up) inside the multi-core DRAM-sharded pipeline.
+    // Expects each worker's N columns to be laid out as [gate_cols (nc/2), up_cols (nc/2)],
+    // and halves the output width to N/2 directly in the output L1 width-sharded tensor.
+    bool fused_swiglu = false;
 };
 
 struct MatmulMultiCoreReuseMultiCastBatchedDRAMShardedProgramConfig {

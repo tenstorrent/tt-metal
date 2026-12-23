@@ -214,16 +214,19 @@ GlobalSemaphoreBinding semaphore_binding() {
 
 // The reduction kernel's hardware config, as the legacy ComputeConfigDescriptor set it; its FP32 operands keep the
 // legacy default unpack mode.
-ComputeHardwareConfig reduction_hw_config(bool fp32_dest_acc, tt::DataFormat operand_df, bool fuse_residual) {
+ComputeHardwareConfig reduction_hw_config(
+    bool fp32_dest_acc, tt::DataFormat operand_df, bool fuse_residual, tt::DataFormat res_df) {
     // fp32 dest accumulation -> ring sum independent of ETH arrival order.
     ComputeHardwareConfig hw{
         .fpu_math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
         .sfpu_precision_mode = tt::tt_metal::Precision::Precise,
         .enable_32_bit_dest = fp32_dest_acc,
         .double_buffer_dest = !fp32_dest_acc};
-    if (fp32_dest_acc && operand_df == tt::DataFormat::Float32) {
-        hw.unpack_modes[REDUCTION_DFB] = tt::tt_metal::UnpackMode::UnpackToSrc;
-        if (fuse_residual) {
+    if (fp32_dest_acc) {
+        if (operand_df == tt::DataFormat::Float32) {
+            hw.unpack_modes[REDUCTION_DFB] = tt::tt_metal::UnpackMode::UnpackToSrc;
+        }
+        if (fuse_residual && res_df == tt::DataFormat::Float32) {
             hw.unpack_modes[RESIDUAL_DFB] = tt::tt_metal::UnpackMode::UnpackToSrc;
         }
     }
@@ -472,15 +475,17 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_one_shot_pr
             .borrowed_from = OUTPUT},
     };
     const bool fuse_residual = tensor_args.residual_tensor.has_value();
+    tt::DataFormat res_df = in_df;
     if (fuse_residual) {
         const auto& residual_tensor = tensor_args.residual_tensor.value();
+        res_df = tt::tt_metal::datatype_to_dataformat_converter(residual_tensor.dtype());
         spec.tensor_parameters.push_back(TensorParameter{.unique_id = RESIDUAL, .spec = residual_tensor.tensor_spec()});
         run_args.tensor_args.emplace(RESIDUAL, residual_tensor.mesh_tensor());
         spec.dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = RESIDUAL_DFB,
-            .entry_size = residual_tensor.tensor_spec().tile().get_tile_size(in_df),
+            .entry_size = residual_tensor.tensor_spec().tile().get_tile_size(res_df),
             .num_entries = chunk_tiles,
-            .data_format_metadata = in_df,
+            .data_format_metadata = res_df,
             .borrowed_from = RESIDUAL});
     }
 
@@ -525,10 +530,12 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_one_shot_pr
         .unique_id = REDUCTION,
         .source = kernel_dir + "compute/reduction.cpp",
         .dfb_bindings = std::move(reduction_dfbs),
-        .compile_time_args = {{"fuse_residual", static_cast<uint32_t>(fuse_residual)}},
+        .compile_time_args =
+            {{"fuse_residual", static_cast<uint32_t>(fuse_residual)},
+             {"mixed_res_df", static_cast<uint32_t>(fuse_residual && res_df != in_df)}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"has_work"}, .common_runtime_arg_names = {"num_blocks", "block_num_tiles"}},
-        .hw_config = reduction_hw_config(operation_attributes.fp32_dest_acc, in_df, fuse_residual),
+        .hw_config = reduction_hw_config(operation_attributes.fp32_dest_acc, in_df, fuse_residual, res_df),
     };
     KernelSpec reader{
         .unique_id = READER,
@@ -998,15 +1005,17 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
 
     /* fused residual DFB: the residual tensor's own L1 shards (same shard spec as the output), read in place */
     const bool fuse_residual = tensor_args.residual_tensor.has_value();
+    tt::DataFormat res_df = df;
     if (fuse_residual) {
         const auto& residual_tensor = tensor_args.residual_tensor.value();
+        res_df = tt::tt_metal::datatype_to_dataformat_converter(residual_tensor.dtype());
         spec.tensor_parameters.push_back(TensorParameter{.unique_id = RESIDUAL, .spec = residual_tensor.tensor_spec()});
         run_args.tensor_args.emplace(RESIDUAL, residual_tensor.mesh_tensor());
         spec.dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = RESIDUAL_DFB,
-            .entry_size = residual_tensor.tensor_spec().tile().get_tile_size(df),
+            .entry_size = residual_tensor.tensor_spec().tile().get_tile_size(res_df),
             .num_entries = output_tensor_shard_num_pages,
-            .data_format_metadata = df,
+            .data_format_metadata = res_df,
             .borrowed_from = RESIDUAL,
         });
     }
@@ -1047,10 +1056,12 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
         .unique_id = REDUCTION,
         .source = kernel_dir + "compute/reduction.cpp",
         .dfb_bindings = std::move(reduction_dfbs),
-        .compile_time_args = {{"fuse_residual", static_cast<uint32_t>(fuse_residual)}},
+        .compile_time_args =
+            {{"fuse_residual", static_cast<uint32_t>(fuse_residual)},
+             {"mixed_res_df", static_cast<uint32_t>(fuse_residual && res_df != df)}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"has_work"}, .common_runtime_arg_names = {"num_blocks", "block_num_tiles"}},
-        .hw_config = reduction_hw_config(operation_attributes.fp32_dest_acc, df, fuse_residual),
+        .hw_config = reduction_hw_config(operation_attributes.fp32_dest_acc, df, fuse_residual, res_df),
     });
 
     // Reader

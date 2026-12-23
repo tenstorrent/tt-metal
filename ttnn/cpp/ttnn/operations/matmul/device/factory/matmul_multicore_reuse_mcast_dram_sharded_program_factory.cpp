@@ -1322,7 +1322,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_mult
     tt::DataFormat in0_data_format,
     tt::DataFormat in1_data_format,
     tt::DataFormat output_data_format,
-    const tt::tt_metal::distributed::MeshCoordinate& coord) {
+    const tt::tt_metal::distributed::MeshCoordinate& coord,
+    bool fused_swiglu = false) {
     const auto arch = device.arch();
     // Blackhole: both data-movement RISCs read the weight. Wormhole: one NOC_0 stream (a second stream
     // over NOC_1 from the same core lowers the bank's bandwidth there).
@@ -1334,7 +1335,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_mult
     // the same format.
     const bool fp32_dest = compute_hw.enable_32_bit_dest;
     constexpr uint32_t l1acc_k_tiles = 8;
-    const tt::DataFormat part_format = fp32_dest ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat part_format =
+        (fp32_dest && !fused_swiglu) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     const uint32_t depth = two_streams ? 3 : 5;  // weight blocks in flight per stream
     constexpr uint32_t x_lookahead = 6;          // activation blocks in flight ahead of the weight stream
 
@@ -1388,6 +1390,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_mult
     const uint32_t P = streaming ? 1u : div_up(ncmax, dst_tiles);
     const uint32_t ncp = div_up(ncmax, P);
     TT_FATAL(CK == 1 || P == 1, "num_workers_per_dram_bank: K row groups need a single column pass");
+    if (fused_swiglu) {
+        TT_FATAL(CK == 1, "fused_swiglu requires CK == 1 (got {})", CK);
+        TT_FATAL(
+            Nbt % CN == 0 && (Nbt / CN) % 2 == 0,
+            "fused_swiglu requires each worker to own an even number of columns (Nbt={}, CN={})",
+            Nbt,
+            CN);
+    }
     // Every core needs work in every pass, or the pass waits on a weight block nobody streams.
     TT_FATAL(
         Nbt / CN >= P,
@@ -1509,12 +1519,16 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_mult
     }
     // Final conversion/reduction reads each source tile before overwriting its
     // storage with the equal-or-smaller output. All views reset on program entry.
-    const bool alias_output = streaming && part_tile_size % out_tile_size == 0;
+    const bool use_acc = (streaming || !fp32_dest || fused_swiglu) && CK == 1;
+    const bool alias_output = !fused_swiglu && streaming && part_tile_size % out_tile_size == 0;
     const uint32_t alias_tiles = (CK > 1 ? CK : 1u) * Mt * max_own;
+    const uint32_t out_entries =
+        fused_swiglu ? Mt * (max_own / 2)
+                     : (alias_output ? alias_tiles * (part_tile_size / out_tile_size) : Mt * max_own);
     DataflowBufferSpec out_spec{
         .unique_id = OUT_DFB,
         .entry_size = out_tile_size,
-        .num_entries = alias_output ? alias_tiles * (part_tile_size / out_tile_size) : Mt * max_own,
+        .num_entries = out_entries,
         .data_format_metadata = output_data_format,
         .tile_format_metadata = output_tile,
     };
@@ -1522,7 +1536,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_mult
         out_spec.advanced_options.alias_with.push_back(CK > 1 ? RECV_DFB : ACC_DFB);
     }
     dataflow_buffers.push_back(std::move(out_spec));
-    if ((streaming || !fp32_dest) && CK == 1) {
+    if (use_acc) {
         DataflowBufferSpec acc_spec{
             .unique_id = ACC_DFB,
             .entry_size = part_tile_size,
@@ -1618,6 +1632,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_mult
         }
         if (stream1) {
             defines["DSMC_STREAM1"] = "1";
+            if (fused_swiglu) {
+                defines["DSMC_FUSED_SWIGLU"] = "1";
+            }
             k.compile_time_args.insert({"XT", x_tile_size});
             k.compile_time_args.insert({"SW", x_shard_w});
             k.compile_time_args.insert({"XL", x_lookahead});
@@ -1661,8 +1678,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_mult
     if (CK > 1) {
         compute_hw.unpack_modes.insert({RECV_DFB, UnpackMode::UnpackToSrc});
     }
-    if ((streaming || !fp32_dest) && CK == 1) {
-        compute_hw.unpack_modes.insert({ACC_DFB, fp32_dest ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc});
+    if (use_acc) {
+        compute_hw.unpack_modes.insert(
+            {ACC_DFB, (fp32_dest && !fused_swiglu) ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc});
     }
     KernelSpec compute{
         .unique_id = COMPUTE,
@@ -1689,11 +1707,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_mult
     if (two_streams) {
         compute.compiler_options.defines["DSMC_TWO_STREAMS"] = "1";
     }
+    if (fused_swiglu) {
+        compute.compiler_options.defines["DSMC_FUSED_SWIGLU"] = "1";
+    }
     if (!fp32_dest) {
         compute.compiler_options.defines["DSMC_L1ACC"] = "1";
         compute.compile_time_args.insert({"G", div_up(l1acc_k_tiles, KB)});
     }
-    if ((streaming || !fp32_dest) && CK == 1) {
+    if (use_acc) {
         compute.dfb_bindings.push_back(
             DFBBinding{.dfb_spec_name = ACC_DFB, .accessor_name = "acc", .endpoint_type = DFBEndpointType::PRODUCER});
         compute.dfb_bindings.push_back(
@@ -1907,7 +1928,8 @@ ttnn::device_operation::ProgramArtifacts create_dram_sharded_artifacts(
             in0_data_format,
             in1_data_format,
             output_data_format,
-            coord);
+            coord,
+            program_config.fused_swiglu);
     }
 
     TT_FATAL(Kt % in0_block_w == 0, "Kt ({}) must be divisible by in0_block_w ({})", Kt, in0_block_w);
