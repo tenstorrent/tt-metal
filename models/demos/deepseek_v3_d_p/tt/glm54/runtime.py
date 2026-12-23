@@ -14,6 +14,7 @@ G1 returns fresh handoff buffers per chunk and G2 takes the received segments as
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import Optional
 
 import ttnn
@@ -47,6 +48,14 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._loop_sender = None
         self._loop_handoff_in = None
         super().__init__(mesh_device, hf_config, state_dict, config)
+
+    def _mtp_config_and_cache(self, k: int):
+        if getattr(self.hf_config, "model_type", None) != "glm_loop_text":
+            return super()._mtp_config_and_cache(k)
+
+        from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
+
+        return MTPConfig.from_hf_config(self.hf_config, num_levels=k), Path(self.config.weight_cache_path) / "mtp"
 
     def _new_model(self, **kwargs):
         # The gates are host bf16 weights, never in the TTNN cache; they join the (cache-only) state dict here, after

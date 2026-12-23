@@ -190,7 +190,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
             k: TtDampGate(
                 self.mesh_device,
                 gate_weights[k - 1],
-                eps=config.rms_norm_eps,
+                eps=getattr(config, "loop_gate_eps", config.rms_norm_eps),
                 tp_axis=tp_axis,
                 num_links=num_links,
                 topology=tp_topology,
