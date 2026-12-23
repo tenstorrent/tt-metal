@@ -816,19 +816,33 @@ def test_matmul_k_tiles_are_outermost_and_only_the_first_write_replaces():
 
 
 def test_a_16_bit_dest_rounds_between_k_tiles():
-    """A 16-bit Dest rounds between K tiles, so it differs from rounding once."""
+    """A 16-bit Dest rounds after each K tile.
+
+    LoFi is one phase, and the second K face of each tile is zero, so each K
+    tile is one rounding write and the golden must match the reference
+    exactly. The reference differs from rounding once, so a golden that kept
+    Dest wide until the last K tile fails."""
     torch.manual_seed(1)
-    a = torch.rand(32, 64).bfloat16().float()
-    b = torch.rand(64, 32).bfloat16().float()
+    kt = 2
+    a = torch.rand(32, kt * 32).bfloat16().float()
+    for k in range(kt):
+        a[:, k * 32 + 16 : (k + 1) * 32] = 0
+    b = torch.rand(kt * 32, 32).bfloat16().float()
     out = MatmulGolden(MathFidelity.LoFi, arch=QUASAR).run(
         [_tilize_grid(a), _tilize_grid(b)],
         DataFormat.Float16_b,
         DataFormat.Float16_b,
-        layout=MatmulLayout(kt_dim=2),
+        layout=MatmulLayout(kt_dim=kt),
     )
     got = _untilize_grid(out.flatten(), 32, 32)
+    per_k_tile = torch.zeros(32, 32, dtype=torch.float64)
+    for k in range(kt):
+        span = slice(k * 32, (k + 1) * 32)
+        partial = a[:, span].double() @ b[span, :].double()
+        per_k_tile = (per_k_tile + partial).float().bfloat16().double()
     once = (a.double() @ b.double()).float().bfloat16().float()
-    assert not torch.equal(got, once), "K tiles were summed before rounding"
+    assert not torch.equal(per_k_tile.float(), once), "stimuli never round mid-K"
+    assert torch.equal(got, per_k_tile.float())
 
 
 def test_matmul_refuses_operands_that_do_not_fit_the_layout():
