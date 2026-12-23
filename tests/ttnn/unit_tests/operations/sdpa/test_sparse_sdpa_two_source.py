@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import to_dev
+from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import kv_staging_supported, to_dev
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
 pytestmark = pytest.mark.use_module_device({"trace_region_size": 8 << 20})
@@ -85,10 +85,11 @@ def test_sparse_sdpa_two_source_exact(device):
 
     # Switch policies on the same allocations. Staging must see B's second
     # whole block on a cache hit and never reuse a prior trace's row data.
+    expected_programs = 3 if kv_staging_supported(device) else 2
     for stage in (True, False, True):
         check(run(a, stage=stage), expected_a)
         check(run(b, stage=stage), expected_b)
-        assert device.num_program_cache_entries() == 3
+        assert device.num_program_cache_entries() == expected_programs
 
     trace = ttnn.begin_trace_capture(device, cq_id=0)
     try:
@@ -113,17 +114,23 @@ def test_sparse_sdpa_two_source_invalid_history(device, expect_error):
     q = to_dev(torch.zeros(1, 32, 1, 64), device, ttnn.bfloat16)
     window = to_dev(torch.zeros(1, 1, 32, 64), device, ttnn.bfloat16)
     ids = to_dev(torch.arange(32).int().reshape(1, 1, 1, 32), device, ttnn.uint32)
-    with expect_error(RuntimeError, "stage_history"):
-        ttnn.transformer.sparse_sdpa_two_source(
+
+    def run(history, *, stage_history=False):
+        return ttnn.transformer.sparse_sdpa_two_source(
             q,
             window,
-            window,
+            history,
             ids,
             64,
             kv_format=ttnn.transformer.SparseKVFormat.BF16,
             k_chunk_size=32,
-            stage_history=True,
+            stage_history=stage_history,
         )
+
+    # Warm the valid program so invalid non-hashed history properties exercise cache-hit validation.
+    run(window)
+    with expect_error(RuntimeError, "stage_history"):
+        run(window, stage_history=True)
     for history in (
         to_dev(torch.zeros(1, 1, 32, 32), device, ttnn.bfloat16),
         to_dev(torch.zeros(1, 1, 32, 64), device, ttnn.float32),
@@ -131,6 +138,4 @@ def test_sparse_sdpa_two_source_invalid_history(device, expect_error):
         ttnn.to_memory_config(window, ttnn.L1_MEMORY_CONFIG),
     ):
         with expect_error(RuntimeError, "sparse_sdpa_two_source"):
-            ttnn.transformer.sparse_sdpa_two_source(
-                q, window, history, ids, 64, kv_format=ttnn.transformer.SparseKVFormat.BF16, k_chunk_size=32
-            )
+            run(history)
