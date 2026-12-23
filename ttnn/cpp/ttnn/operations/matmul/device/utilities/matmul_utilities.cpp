@@ -106,6 +106,15 @@ uint32_t get_max_l1_space(const ttnn::Tensor& input_tensor_a) {
     return static_cast<uint32_t>(ttnn::operations::core::available_program_l1_capacity(input_tensor_a.device()));
 }
 
+uint32_t get_fixed_l1_budget(const ttnn::Tensor& input_tensor_a) {
+    const auto* device = input_tensor_a.device();
+    // available_program_l1_capacity with nothing occupied: the lowest occupied address is the end of L1
+    return static_cast<uint32_t>(ttnn::operations::core::available_program_l1_capacity(
+        device->l1_size_per_core(),
+        device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1),
+        device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1)));
+}
+
 bool is_input_batched(const ttnn::Shape& shape) {
     if (shape.rank() < 2) [[unlikely]] {
         return false;
