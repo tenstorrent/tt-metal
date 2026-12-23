@@ -4,11 +4,11 @@
 
 #pragma once
 
-// Shared single-core, classic-circular-buffer program runners for the id-free (2.0) compute-API golden tests.
+// Shared single-core, classic-circular-buffer program runners for the Blackhole custom-op golden tests.
 // Each runner builds a one-core program that streams tiles through a compute kernel (selected by path) and
-// returns the raw device output; the caller validates it against a host-computed golden. These are the proven
-// harnesses the 2.0 kernels were authored against (c_0[/c_1] in via reader_unary/reader_binary, c_16 out via
-// writer_unary), factored out of test_fp8_typecast.cpp so every llk home test file can reuse them.
+// returns the raw device output; the caller validates it against a host-computed golden (c_0[/c_1] in via
+// reader_unary/reader_binary, c_16 out via writer_unary). The standard ops of the compute API 2.0 are tested
+// in test_compute_api_2_0_*.cpp instead.
 
 #include <cstdint>
 #include <map>
@@ -29,8 +29,6 @@ using std::vector;
 // Run a single-input datacopy-style kernel (c_0 -> c_16). The unpacker reads input_fmt, the packer writes
 // output_fmt, so a format mismatch performs an implicit typecast. fp32_dest_acc_en selects Dest 32-bit mode.
 // cb_depth_tiles must be >= any block size the kernel keeps resident (a 1-tile CB deadlocks wait_front(BLOCK)).
-// unpack_to_dest_fp32 marks c_0 UnpackToDestFp32 (Blackhole: needed for a Float32 unpack-to-Dest source, else the
-// host programs the unpacker's output format as Tf32).
 inline vector<std::uint32_t> run_unary(
     distributed::MeshDevice& mesh_device,
     tt::DataFormat input_fmt,
@@ -39,8 +37,7 @@ inline vector<std::uint32_t> run_unary(
     std::uint32_t num_tiles,
     bool fp32_dest_acc_en,
     const std::string& compute_kernel,
-    std::uint32_t cb_depth_tiles = 1,
-    bool unpack_to_dest_fp32 = false) {
+    std::uint32_t cb_depth_tiles = 1) {
     Program program = CreateProgram(mesh_device);
     CoreCoord core = {0, 0};
 
@@ -78,18 +75,11 @@ inline vector<std::uint32_t> run_unary(
         core,
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
 
-    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    if (unpack_to_dest_fp32) {
-        unpack_to_dest_mode[tt::CBIndex::c_0] = UnpackToDestMode::UnpackToDestFp32;
-    }
     CreateKernel(
         program,
         compute_kernel,
         core,
-        ComputeConfig{
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .unpack_to_dest_mode = unpack_to_dest_mode,
-            .compile_args = {num_tiles}});
+        ComputeConfig{.fp32_dest_acc_en = fp32_dest_acc_en, .compile_args = {num_tiles}});
 
     auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, src_buffer, src_vec, /*blocking=*/true);

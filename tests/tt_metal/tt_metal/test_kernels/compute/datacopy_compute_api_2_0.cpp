@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quasar 2.0 datacopy: in DFB -> copy (FPU datacopy or unpack-to-dest) -> Dest -> pack -> out DFB, using only the
-// id-free 2.0 compute API. Every op init runs before its op, every Dest use is a legacy tile_regs_acquire / commit /
-// wait / release section, and the copy/pack TDMA sits between each wait/reserve and its pop/push.
+// 2.0 datacopy (Quasar and Blackhole): in DFB -> copy (FPU datacopy or unpack-to-dest) -> Dest -> pack -> out DFB,
+// using only the id-free 2.0 compute API. Every op init runs before its op, every Dest use is a legacy
+// tile_regs_acquire / commit / wait / release section, and the copy/pack TDMA sits between each wait/reserve and its
+// pop/push.
 //
 // The copy path: copy_direct_to_dest_* (unpack-to-dest, under one experimental::tile_regs_borrow per block) for a
 // Float32 input at 32-bit Dest, copy_src_to_dest_* (FPU datacopy) otherwise. Compile-time args: num_tiles (per compute
@@ -14,6 +15,10 @@
 // runtime arg skip: 1 = before compute_kernel_hw_startup, 2 = right after it, 3 = after one copied + packed section,
 // inside a second section after its copy; 0 = one run. 20 = one run packed with ReLU (pack_init<Relu::Zero>), 21 = one
 // run with each section packed twice to the same output tiles, the second time with L1 accumulation on (out = 2 x in).
+// 40 = one run through the tile forms (copy_src_to_dest_tile / copy_direct_to_dest_tile and pack_tile per tile).
+// Blackhole only: 41 = one run with reconfig_data_format_srca(in0) before every section's copy; 42 = one run that
+// transposes each tile (tiles_per_section 1): transpose_init / transpose_tile, or for a Float32 input at a 32-bit Dest
+// the copy to Dest followed by the legacy Dest-only transpose_dest.
 // LTA (host define): in0 / out0 are resident L1 tensors read through LocalTensorAccessor, with no DFBs and no DM
 // kernels; one run of num_tiles / tiles_per_section full sections (mode is ignored).
 // 30 (host define MID) = compute -> compute: per section, in0 -> copy -> pack -> the self-loop DFB mid, then
@@ -28,6 +33,11 @@
 #include "api/compute/experimental/2_0/hw_startup.h"
 #include "api/compute/experimental/2_0/pack.h"
 #include "api/compute/experimental/2_0/tile_move_copy.h"
+#ifndef ARCH_QUASAR
+#include "api/compute/experimental/2_0/reconfig_data_format.h"
+#include "api/compute/experimental/2_0/transpose.h"
+#include "api/compute/transpose_dest.h"
+#endif
 #include "tests/tt_metal/tt_metal/test_kernels/compute/compute_api_2_0_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/llk_operand_from_tokens.h"
@@ -38,6 +48,47 @@
 namespace ex = ckernel::experimental;
 
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
+constexpr std::uint32_t MODE = get_arg(args::mode);
+
+// N tiles of `in` into Dest[0 .. N): the block copy, or what MODE 40 - 42 put in its place.
+template <std::uint32_t N, typename In>
+void copy_to_dest(In in) {
+    if constexpr (MODE == 40) {
+        if constexpr (DIRECT<In>) {
+            ex::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+        }
+        for (std::uint32_t i = 0; i < N; ++i) {
+            if constexpr (DIRECT<In>) {
+                ex::copy_direct_to_dest_tile(in, i, i);
+            } else {
+                ex::copy_src_to_dest_tile(in, i, i);
+            }
+        }
+        if constexpr (DIRECT<In>) {
+            ex::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+        }
+        return;
+    }
+#ifndef ARCH_QUASAR
+    if constexpr (MODE == 41) {
+        ex::reconfig_data_format_srca(in);
+    } else if constexpr (MODE == 42) {
+        static_assert(N == 1);
+        if constexpr (DIRECT<In>) {
+            // A 32-bit register format does not fit SrcA: unpack to Dest, then transpose there. transpose_dest_init
+            // reprograms math, so the copy is re-inited per tile.
+            copy_init(in);
+            copy_block<1>(in, 0);
+            transpose_dest_init<true /*is_32bit*/, true /*transpose_of_faces*/>();
+            transpose_dest<true /*is_32bit*/, true /*transpose_of_faces*/>(0);
+        } else {
+            ex::transpose_tile(in, 0, 0);
+        }
+        return;
+    }
+#endif
+    copy_block<N>(in, 0);
+}
 
 // One Dest section of N tiles: in DFB -> copy -> Dest -> pack -> out DFB. L1_ACC: pack it again, accumulating.
 template <std::uint32_t N, typename In, typename Out, bool L1_ACC = false, typename DfbIn, typename DfbOut>
@@ -45,10 +96,16 @@ void copy_section(DfbIn& in, DfbOut& out) {
     in.wait_front(N);
     out.reserve_back(N);
     ckernel::tile_regs_acquire();
-    copy_block<N>(in.template front<In>(), 0);
+    copy_to_dest<N>(in.template front<In>());
     ckernel::tile_regs_commit();
     ckernel::tile_regs_wait();
-    ex::pack_block<N, 1>(out.template back<Out>(), 0);
+    if constexpr (MODE == 40) {
+        for (std::uint32_t i = 0; i < N; ++i) {
+            ex::pack_tile(out.template back<Out>(), i, i);
+        }
+    } else {
+        ex::pack_block<N, 1>(out.template back<Out>(), 0);
+    }
 #ifdef ARCH_QUASAR  // L1 accumulation is Quasar-only in 2.0 (Blackhole skips mode 21)
     if constexpr (L1_ACC) {
         ex::pack_reconfig_l1_acc(true);
@@ -83,7 +140,13 @@ template <
 void copy_sections(DfbIn& in, DfbOut& out) {
     constexpr std::uint32_t B = block<NumTiles>();
     static_assert(NumTiles % B == 0);
-    copy_init(in.template front<In>());
+    if constexpr (MODE == 42 && !DIRECT<In>) {
+#ifndef ARCH_QUASAR
+        ex::transpose_init(in.template front<In>());
+#endif
+    } else {
+        copy_init(in.template front<In>());
+    }
 #ifdef ARCH_QUASAR  // packer ReLU is Quasar-only in 2.0 (Blackhole skips mode 20)
     ex::pack_init<RELU ? ex::Relu::Zero : ex::Relu::None>(out.template back<Out>());
 #else
@@ -151,19 +214,18 @@ void kernel_main() {
     using In0 = LLKOperandFrom<dfb::in0>;
     using Out0 = LLKOperandFrom<dfb::out0>;
     constexpr std::uint32_t num_tiles = get_arg(args::num_tiles);
-    constexpr std::uint32_t mode = get_arg(args::mode);
 
     DataflowBuffer in0(dfb::in0);
     DataflowBuffer out0(dfb::out0);
     [[maybe_unused]] const std::uint32_t skip = get_arg(args::skip);
-    if constexpr (mode == 12) {
+    if constexpr (MODE == 12) {
         if (skip == 1) {
             return;
         }
     }
     ckernel::compute_kernel_hw_startup(in0.template front<In0>(), out0.template back<Out0>());
 
-    if constexpr (mode == 12) {
+    if constexpr (MODE == 12) {
         if (skip == 3) {
             copy_sections<TPS, In0, Out0>(in0, out0);
             copy_init(in0.template front<In0>());
@@ -175,11 +237,11 @@ void kernel_main() {
         if (skip == 0) {
             copy_sections<num_tiles, In0, Out0>(in0, out0);
         }
-    } else if constexpr (mode == 6) {
+    } else if constexpr (MODE == 6) {
         copy_sections<3 * TPS, In0, Out0>(in0, out0);
         copy_sections<5 * TPS, In0, Out0>(in0, out0);
         copy_sections<3 * TPS, In0, Out0>(in0, out0);
-    } else if constexpr (mode == 7) {
+    } else if constexpr (MODE == 7) {
 #if NUM_IN > 1 && NUM_OUT > 1
         using In1 = LLKOperandFrom<dfb::in1>;
         using Out1 = LLKOperandFrom<dfb::out1>;
@@ -188,7 +250,7 @@ void kernel_main() {
         copy_sections<num_tiles / 2, In0, Out0>(in0, out0);
         copy_sections<num_tiles / 2, In1, Out1>(in1, out1);
 #endif
-    } else if constexpr (mode == 30) {
+    } else if constexpr (MODE == 30) {
 #ifdef MID
         using MidOut = LLKOperandFrom<dfb::mid_out>;
         using MidIn = LLKOperandFrom<dfb::mid_in>;
@@ -204,9 +266,9 @@ void kernel_main() {
             copy_section<TPS, MidIn, Out0>(mid_in, out0);
         }
 #endif
-    } else if constexpr (mode == 20) {
+    } else if constexpr (MODE == 20) {
         copy_sections<num_tiles, In0, Out0, /*RELU=*/true>(in0, out0);
-    } else if constexpr (mode == 21) {
+    } else if constexpr (MODE == 21) {
         copy_sections<num_tiles, In0, Out0, /*RELU=*/false, /*L1_ACC=*/true>(in0, out0);
     } else {
         copy_sections<num_tiles, In0, Out0>(in0, out0);
