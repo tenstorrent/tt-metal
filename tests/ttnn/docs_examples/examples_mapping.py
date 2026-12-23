@@ -476,6 +476,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.global_avg_pool2d": pooling.test_global_avg_pool2d,
     "ttnn.max_pool2d": pooling.test_max_pool2d,
     "ttnn.avg_pool2d": pooling.test_avg_pool2d,
+    "ttnn.adaptive_avg_pool2d": pooling.test_adaptive_avg_pool2d,
     # Vision
     # "ttnn.upsample": vision.test_upsample, # Lack of example
     # KV Cache
