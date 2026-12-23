@@ -957,7 +957,6 @@ public:
                                  ? phys_device_to_thread_id_[device_idx.value()]
                                  : (thread_idx_.fetch_add(1, std::memory_order_relaxed) % num_workers_);
         completion_.add();
-        note_last_caller_cpu(sched_getcpu());
         workers_[thread_id]->enqueue(std::move(f));
     }
 
@@ -1025,6 +1024,9 @@ public:
 
     void wait() override {
         thread_idx_.store(0, std::memory_order_relaxed);  // Reset thread_idx for next call without Device ID specified.
+        // Once per batch rather than per enqueue: the workers of this batch see the hint from the last one, which is
+        // right as long as the caller stays on its CPU.
+        note_last_caller_cpu(sched_getcpu());
         completion_.wait();
         // Rethrow the first exception in the calling thread. Several threads may wait at once.
         std::exception_ptr exception;
@@ -1102,7 +1104,7 @@ private:
     alignas(64) std::atomic<uint64_t> published_ = 0;
     // Published word of the last parallel_for with AfterFanOut::Park: workers that last saw it park without polling.
     alignas(64) std::atomic<uint64_t> spin_window_closed_at_ = UINT64_MAX;
-    // CPU of the last thread to enqueue or call parallel_for: a worker bound to it parks instead of spinning.
+    // CPU of the last thread to call wait() or parallel_for: a worker bound to it parks instead of spinning.
     alignas(64) std::atomic<int> last_caller_cpu_ = -1;
     // Worker by physical device id; NO_WORKER for a device without one.
     static constexpr uint32_t NO_WORKER = UINT32_MAX;
