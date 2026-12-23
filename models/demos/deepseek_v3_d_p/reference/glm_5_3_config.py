@@ -36,27 +36,11 @@ class GLM53Config:
     # MoEBlockConfig.words_slab_bytes) + 64 B allocator alignment. Was 1536 on TtMoe.
     L1_SMALL_SIZE = 5696
     MOE_INTERMEDIATE_SIZE = 2048  # MoE FFN hidden dimension
-    # Routed-expert hybrid split: experts with <= this many active tokens go to
-    # moe_fused_swiglu, the rest to unified_routed_expert_moe. The crossover is a function of the
-    # routed-expert matmul shape, expert count and activation (6144x2048, 256 experts, top-8, no
-    # pre-projection, SiLU). Re-measure if any of those change.
-    ROUTED_EXPERT_HYBRID_TOKEN_THRESHOLD = 320
-    # Opts this model into TtMoe's routed expert / combine_fabric2d overlap (Blackhole, traced and untraced). Every
-    # config that does not name it runs the routed expert then combine as separate ops.
-    ROUTED_EXPERT_COMBINE_OVERLAP = True
-    # Whether to use the fabric2d-optimized dispatch and combine ops in MoE
-    # True = use them if the mesh allows, False = use older ops
-    MOE_FABRIC2D_TRANSPORT = True
     INTERMEDIATE_SIZE = 12288  # Dense FFN hidden dimension
 
     # MoE configuration
     NUM_ROUTED_EXPERTS = 256
     NUM_EXPERTS_PER_TOKEN = 8
-    # Depth of the MoE forwarding buffers, in pages per channel. Before #63483 combine_fabric2d's depth scaled with
-    # the tokens a chip holds: about 66 pages at one 5,120-token chunk on 8x4, about 267 for a packed forward of four
-    # (2,560 rows a chip). At 64, packed 8x4 forwards hang in combine_fabric2d (one TP column never finishes the
-    # routed expert / combine op), so this keeps the depth packed forwards had.
-    MOE_FWD_VC_PAGES = 256
     NUM_SHARED_EXPERTS = 1
     NUM_EXPERT_GROUPS = 1
     NUM_LIMITED_GROUPS = 1

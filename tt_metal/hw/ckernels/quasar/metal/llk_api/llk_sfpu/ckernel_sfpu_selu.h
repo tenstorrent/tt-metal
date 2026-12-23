@@ -29,7 +29,7 @@ inline void calculate_selu(uint32_t scale, uint32_t alpha) {
         sfpi::vFloat result = scale_alpha * expm1_cw_clamped(x);
 
         v_if(x >= 0.0f) { result = scale_val * x; }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);

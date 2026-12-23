@@ -59,6 +59,8 @@ dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or sma
  * @tparam dense: True to pack two tiles into one 32x32 dest region using all interfaces; requires num_faces == 2 and even block_ct_dim.
  * @param face_r_dim: Number of rows per face.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @note Wormhole passes row_num_datums to its MOP. Blackhole programs that datum count directly in
+ *       the PAC X counter in _llk_pack_untilize_init_, so the MOP only needs the face geometry.
  * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots.
  */
 template <std::uint32_t block_ct_dim, bool narrow_row = false, bool dense = false>
@@ -263,6 +265,9 @@ inline void _llk_pack_untilize_init_(
  * @param address: L1 destination base address for the block.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  * @param tile_dst_rt_offset: Runtime row-tile offset into the destination register.
+ * @note Wormhole passes pack_dst_format here to program per-packer destination offsets. Blackhole's
+ *       single packer uses a linear L1 stream: init already encoded the format in its per-row stride,
+ *       and the replay buffer applies that stride after each row.
  * @note Call @ref _llk_pack_untilize_init_ with matching template/runtime args before this function, and
  *       @ref _llk_pack_untilize_uninit_ once all untilize-pack calls are complete.
  */
@@ -286,7 +291,6 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
     For input widths greater than 8 tiles, input is split into blocks of equal sizes,
     each block the size of block_ct_dim. This function is called for each block.
     */
-    // program_packer_untilized_destination<block_ct_dim, full_ct_dim, diagonal>(address, pack_dst_format);
     program_packer_destination(address);
     const std::uint32_t num_faces_per_rdim_tile = (num_faces > 2) ? 2 : 1;
 
