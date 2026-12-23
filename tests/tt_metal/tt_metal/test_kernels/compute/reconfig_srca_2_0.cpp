@@ -6,7 +6,7 @@
 
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"                   // legacy copy_tile OP (the copy-into-DST op stays CB-id)
-#include "api/compute/experimental/2_0/tile_move_copy.h"  // id-free copy_init
+#include "api/compute/experimental/2_0/tile_move_copy.h"  // id-free copy_src_to_dest_init
 #include "api/compute/experimental/2_0/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
 #include "tests/tt_metal/tt_metal/test_kernels/compute/cb_operand_helpers.h"
@@ -29,7 +29,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup(tt::CBIndex::c_0, tt::CBIndex::c_16);
     // Id-free copy-into-DST init from the input CB (c_0); the copy_tile OP below stays the legacy CB-id call.
-    experimental::copy_init(InOp(in_cb.read_address()));
+    experimental::copy_src_to_dest_init(InOp(in_cb.read_address()));
 
     for (std::uint32_t b = 0; b < per_core_tile_cnt; ++b) {
         tile_regs_acquire();
