@@ -1309,17 +1309,21 @@ void compile(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& wo
     }
     // Slow dispatch launches each program on its own (slow_dispatch::LaunchProgramAsync), compiling and laying it out
     // on the first device it runs on and reusing that on the others. Do the same on the first local device.
-    std::vector<std::pair<tt::tt_metal::Device*, Program*>> preparations;
+    struct Preparation {
+        tt::tt_metal::Device* device;
+        Program* program;
+    };
+    std::vector<Preparation> preparations;
     for (auto& [device_range, program] : workload.get_programs()) {
         for (const auto& coord : device_range) {
             if (mesh_device.is_local(coord)) {
-                preparations.emplace_back(mesh_device.impl().get_device(coord), &program);
+                preparations.push_back({mesh_device.impl().get_device(coord), &program});
                 break;
             }
         }
     }
     mesh_device.impl().parallel_for_on_thread_pool(preparations.size(), [&preparations](size_t i) {
-        slow_dispatch::PrepareProgram(*preparations[i].first, *preparations[i].second);
+        slow_dispatch::PrepareProgram(*preparations[i].device, *preparations[i].program);
     });
 }
 

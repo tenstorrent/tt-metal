@@ -267,8 +267,8 @@ TEST_F(MeshWorkloadTestSuite, ProgramPreparationRejectsReuseOnAnotherMeshDevice)
     EXPECT_NO_THROW(experimental::program_preparation::prepare(*submeshes[0], workload));
 }
 
-// program_preparation::compile prepares each program of a slow-dispatch workload on its first local device, those of
-// different programs in parallel on the mesh's thread pool.
+// In slow dispatch, program_preparation::compile prepares each program on its first local device, different programs in
+// parallel on the mesh's thread pool.
 class ProgramPreparationSlowDispatchTest : public MeshDeviceFixtureBase {
 protected:
     static constexpr const char* kKernel = "tests/tt_metal/tt_metal/test_kernels/misc/runtime_args_kernel.cpp";
