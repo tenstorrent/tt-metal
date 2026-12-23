@@ -273,9 +273,9 @@ def experimental_get_memory_usage_by_owner(device):
     """Experimental: the live device buffers of ``device`` grouped by owner and buffer type.
 
     Each entry has ``owner`` (``""`` for buffers allocated with no owner set), ``buffer_type``, ``num_buffers``,
-    ``total_bytes`` (summed over all banks) and ``bytes_per_bank`` (the owner's largest footprint in any one bank:
-    per core for L1, per channel for DRAM; it counts what the allocator reserves, which rounds each buffer's per-bank
-    size up to the DRAM alignment). Buffers from the global allocator, the active sub-device manager's
+    ``total_bytes`` (summed over all banks) and ``bytes_per_bank`` (an upper bound on the owner's largest footprint in
+    any one bank: per core for L1, per channel for DRAM; it counts what the allocator reserves, which rounds each
+    buffer's per-bank size up to the DRAM alignment). Buffers from the global allocator, the active sub-device manager's
     allocators and each chip's own allocator (per-core L1 buffers) are included. A buffer on a multi-chip mesh counts
     once, with its size on one chip.
     """

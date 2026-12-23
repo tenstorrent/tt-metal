@@ -42,42 +42,42 @@ std::shared_ptr<const std::string> current_memory_owner_handle() {
     return memory_owner_stack.empty() ? nullptr : memory_owner_stack.back().owner;
 }
 
-void AllocatorImpl::accumulate_memory_usage_by_owner(MemoryUsageAccumulator& usage) const {
+std::map<AllocatorImpl::MemoryUsageKey, DeviceAddr> AllocatorImpl::accumulate_memory_usage_by_owner(
+    MemoryUsageAccumulator& usage) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    // Per-core bytes are summed per allocator (one chip) and then the largest core is kept.
+    // A lockstep buffer reserves its address range in every bank of this allocator, so it adds to every bank. A
+    // per-core buffer reserves only its own cores, each at its own address, so only the busiest core counts.
+    std::map<MemoryUsageKey, DeviceAddr> busiest_bank_bytes;
     std::map<MemoryUsageKey, std::unordered_map<CoreCoord, DeviceAddr>> per_core_bytes;
     for (const Buffer* buffer : allocated_buffers_) {
         const MemoryUsageKey key{owner_name(buffer->impl().memory_owner_), buffer->buffer_type()};
-        auto& entry = usage.entries[key];
         // What the allocator reserves in each bank, which can exceed the buffer's own per-bank size: small L1 buffers
         // are rounded up to the DRAM alignment.
         const DeviceAddr size_per_bank =
             region(buffer->buffer_type()).manager->reserved_size_per_bank(buffer->aligned_size_per_bank());
-        const bool per_core = buffer->impl().per_core_allocation_;
-        if (per_core) {
-            // Per-core buffers occupy only their own cores, each at its own address.
+        if (buffer->impl().per_core_allocation_) {
             auto& cores = per_core_bytes[key];
             for (const auto& [core, address] : buffer->impl().per_core_addresses_) {
                 cores[core] += size_per_bank;
             }
+        } else {
+            busiest_bank_bytes[key] += size_per_bank;
         }
         // The chips' buffers of a per-core mesh buffer share its unique id: count it once.
-        if (!usage.counted_buffer_ids.insert(buffer->unique_id()).second) {
-            continue;
-        }
-        entry.num_buffers++;
-        entry.total_bytes += buffer->aligned_size();
-        if (!per_core) {
-            // A lockstep buffer reserves its address range in every bank.
-            entry.lockstep_bytes_per_bank += size_per_bank;
+        if (usage.counted_buffer_ids.insert(buffer->unique_id()).second) {
+            auto& entry = usage.entries[key];
+            entry.num_buffers++;
+            entry.total_bytes += buffer->aligned_size();
         }
     }
     for (const auto& [key, cores] : per_core_bytes) {
-        auto& entry = usage.entries[key];
+        DeviceAddr busiest_core_bytes = 0;
         for (const auto& [core, bytes] : cores) {
-            entry.largest_per_core_bytes = std::max(entry.largest_per_core_bytes, bytes);
+            busiest_core_bytes = std::max(busiest_core_bytes, bytes);
         }
+        busiest_bank_bytes[key] += busiest_core_bytes;
     }
+    return busiest_bank_bytes;
 }
 
 namespace experimental {
@@ -115,11 +115,26 @@ void pop_memory_owner(uint64_t scope_id) {
 
 std::string current_memory_owner() { return owner_name(current_memory_owner_handle()); }
 
-std::vector<MemoryUsageByOwner> memory_usage_by_owner(const std::vector<AllocatorImpl*>& allocators) {
+std::vector<MemoryUsageByOwner> memory_usage_by_owner(const MemoryUsageAllocators& allocators) {
     AllocatorImpl::MemoryUsageAccumulator usage;
-    for (const auto* allocator : allocators) {
-        allocator->accumulate_memory_usage_by_owner(usage);
-    }
+    // The allocators of one group cover disjoint banks (sub-devices have disjoint cores, chips are separate), so an
+    // owner's use of a bank is at most its use in the group's busiest bank. The groups' buffers can share a bank, at
+    // different addresses, so their busiest banks add up. That is an upper bound: they may be different banks.
+    const auto add_group = [&usage](const std::vector<AllocatorImpl*>& group) {
+        std::map<AllocatorImpl::MemoryUsageKey, DeviceAddr> busiest_bank_bytes;
+        for (const AllocatorImpl* allocator : group) {
+            for (const auto& [key, bytes] : allocator->accumulate_memory_usage_by_owner(usage)) {
+                DeviceAddr& busiest = busiest_bank_bytes[key];
+                busiest = std::max(busiest, bytes);
+            }
+        }
+        for (const auto& [key, bytes] : busiest_bank_bytes) {
+            usage.entries[key].bytes_per_bank += bytes;
+        }
+    };
+    add_group({allocators.global});
+    add_group(allocators.sub_devices);
+    add_group(allocators.chips);
     // The map orders the entries by owner, then buffer type.
     std::vector<MemoryUsageByOwner> result;
     result.reserve(usage.entries.size());
@@ -129,7 +144,7 @@ std::vector<MemoryUsageByOwner> memory_usage_by_owner(const std::vector<Allocato
             .buffer_type = key.second,
             .num_buffers = entry.num_buffers,
             .total_bytes = entry.total_bytes,
-            .bytes_per_bank = entry.lockstep_bytes_per_bank + entry.largest_per_core_bytes,
+            .bytes_per_bank = entry.bytes_per_bank,
         });
     }
     return result;

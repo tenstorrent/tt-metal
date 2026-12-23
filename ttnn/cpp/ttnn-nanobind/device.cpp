@@ -228,7 +228,7 @@ void py_device_module_types(nb::module_& m_device) {
         .def_ro(
             "bytes_per_bank",
             &MemoryUsageByOwner::bytes_per_bank,
-            "Largest footprint in any one bank: per core for L1, per channel for DRAM")
+            "Upper bound on the largest footprint in any one bank: per core for L1, per channel for DRAM")
         .def("__repr__", [](const MemoryUsageByOwner& self) {
             return fmt::format(
                 "MemoryUsageByOwner(owner='{}', buffer_type={}, num_buffers={}, total_bytes={}, bytes_per_bank={})",

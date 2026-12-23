@@ -370,13 +370,18 @@ void MeshDeviceImpl::push_corruptible_allocation_scope() {
 void MeshDeviceImpl::pop_corruptible_allocation_scope() { tt::tt_metal::pop_corruptible_allocation_scope(); }
 
 std::vector<tt::tt_metal::experimental::MemoryUsageByOwner> MeshDeviceImpl::get_memory_usage_by_owner() const {
+    // The global allocator, then those of the active sub-device manager.
+    const std::vector<AllocatorImpl*> mesh_allocators = this->trace_allocators();
+    tt::tt_metal::experimental::MemoryUsageAllocators allocators{
+        .global = mesh_allocators.front(),
+        .sub_devices = std::vector<AllocatorImpl*>(mesh_allocators.begin() + 1, mesh_allocators.end()),
+    };
     // Per-core buffers (experimental_set_per_core_allocation) are allocated by each chip's own allocator, which the
     // mesh's allocators do not see.
-    std::vector<AllocatorImpl*> allocators = this->trace_allocators();
     for (IDevice* device : this->get_devices()) {
         AllocatorImpl* chip_allocator = device->allocator_impl().get();
-        if (std::find(allocators.begin(), allocators.end(), chip_allocator) == allocators.end()) {
-            allocators.push_back(chip_allocator);
+        if (std::find(mesh_allocators.begin(), mesh_allocators.end(), chip_allocator) == mesh_allocators.end()) {
+            allocators.chips.push_back(chip_allocator);
         }
     }
     return tt::tt_metal::experimental::memory_usage_by_owner(allocators);

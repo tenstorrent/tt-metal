@@ -169,15 +169,15 @@ public:
     struct MemoryUsageEntry {
         size_t num_buffers = 0;
         DeviceAddr total_bytes = 0;
-        DeviceAddr lockstep_bytes_per_bank = 0;
-        // Largest per-core sum on any one chip's allocator.
-        DeviceAddr largest_per_core_bytes = 0;
+        DeviceAddr bytes_per_bank = 0;
     };
     struct MemoryUsageAccumulator {
         std::map<MemoryUsageKey, MemoryUsageEntry> entries;
         std::unordered_set<size_t> counted_buffer_ids;
     };
-    void accumulate_memory_usage_by_owner(MemoryUsageAccumulator& usage) const;
+    // Counts this allocator's live buffers into `usage` (not their bytes_per_bank) and returns, per owner and buffer
+    // type, the bytes they reserve in this allocator's busiest bank.
+    std::map<MemoryUsageKey, DeviceAddr> accumulate_memory_usage_by_owner(MemoryUsageAccumulator& usage) const;
 
     // Device-global L1 arena for allocations that outlive individual programs.
     PersistentL1Arena& persistent_l1() { return persistent_l1_; }
@@ -262,7 +262,17 @@ private:
 
 namespace experimental {
 struct MemoryUsageByOwner;
-std::vector<MemoryUsageByOwner> memory_usage_by_owner(const std::vector<AllocatorImpl*>& allocators);
+// The allocators of a mesh device whose live buffers memory_usage_by_owner reports, grouped by the banks they cover.
+struct MemoryUsageAllocators {
+    // The global allocator: every bank of every chip.
+    AllocatorImpl* global = nullptr;
+    // The active sub-device manager's: each covers its own sub-device's cores, which no other one has, in an L1 range
+    // the global allocator leaves free.
+    std::vector<AllocatorImpl*> sub_devices;
+    // Each local chip's own allocator, which holds per-core buffers at addresses the lockstep ones leave free.
+    std::vector<AllocatorImpl*> chips;
+};
+std::vector<MemoryUsageByOwner> memory_usage_by_owner(const MemoryUsageAllocators& allocators);
 }  // namespace experimental
 
 // Process-wide and thread-local implementation state used by the trace allocation diagnostics layer.
