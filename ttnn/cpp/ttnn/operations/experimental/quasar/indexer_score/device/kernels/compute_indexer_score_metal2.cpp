@@ -13,6 +13,7 @@
 #include "indexer_schedule.hpp"
 
 #include <cstdint>
+#include <optional>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
 #include "api/compute/bcast.h"
@@ -21,8 +22,8 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/reduce.h"            // block-max-pool: PoolType / ReduceDim enums
-#include "api/compute/reduce_custom.h"     // block-max-pool: batched reduce_block_max_row (scaler-resident)
+#include "api/compute/reduce.h"         // block-max-pool: PoolType / ReduceDim enums
+#include "api/compute/reduce_custom.h"  // block-max-pool: batched reduce_block_max_row (scaler-resident)
 #include "api/dataflow/dataflow_buffer.h"
 
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
@@ -106,9 +107,8 @@ inline void emit_qk_matmul_block(uint32_t head_in_group, uint32_t q_row, uint32_
 }
 
 /** One matmul-phase DEST pass: act(q-row q_row @ k-col k_col^T) block-packed into cb_qk front. */
-template <uint32_t q_cb, uint32_t k_cb, uint32_t qk_cb>
-void matmul_relu_pass(uint32_t head_in_group, uint32_t q_row, uint32_t k_col) {
-    DataflowBuffer qk(qk_cb);
+template <uint32_t q_cb, uint32_t k_cb, uint32_t qk_cb, typename QkDFB>
+void matmul_relu_pass(QkDFB& qk, uint32_t head_in_group, uint32_t q_row, uint32_t k_col) {
     emit_qk_matmul_block<q_cb, k_cb>(head_in_group, q_row, k_col);
     qk.reserve_back(heads_per_dest_pass);
     tile_regs_wait();
@@ -139,9 +139,8 @@ inline void set_mul_mode() {
 
 /** Mul+accumulate `chunk_heads` resident heads via hw MAC: dst0 += sum_h qk[h]*w[w_base+h], packed once
  *  to acc_cb[acc_slot]. `first` overwrites the slot (l1_acc off); later chunks L1-accumulate. */
-template <uint32_t qk_cb, uint32_t w_cb, uint32_t acc_cb>
-void mul_accum_chunk(uint32_t w_base, uint32_t chunk_heads, bool first, uint32_t acc_slot) {
-    DataflowBuffer qk(qk_cb);
+template <uint32_t qk_cb, uint32_t w_cb, uint32_t acc_cb, typename QkDFB>
+void mul_accum_chunk(QkDFB& qk, uint32_t w_base, uint32_t chunk_heads, bool first, uint32_t acc_slot) {
     qk.wait_front(chunk_heads);
     tile_regs_acquire();
     for (uint32_t head = 0; head < chunk_heads; ++head) {
@@ -184,9 +183,8 @@ inline void set_mul_mode_custom() {
 
 /** Per-column (qk_col_batch==1) head reduction for tile (q_row, k_col): acc_cb[acc_slot] =
  *  sum_h act(q[h,q_row].k[k_col]^T)*w[h,q_row], MAC'd in DEST per chunk, L1-acc only across chunks. */
-template <uint32_t acc_cb>
-inline void accumulate_heads(uint32_t q_row, uint32_t k_col, uint32_t acc_slot) {
-    DataflowBuffer q(cb_q);
+template <uint32_t acc_cb, typename QDFB, typename QkDFB>
+inline void accumulate_heads(QDFB& q, QkDFB& qk, uint32_t q_row, uint32_t k_col, uint32_t acc_slot) {
     bool first = true;
     for (uint32_t group_start = 0; group_start < num_heads; group_start += heads_per_group) {
         if constexpr (stream_heads) {
@@ -198,12 +196,12 @@ inline void accumulate_heads(uint32_t q_row, uint32_t k_col, uint32_t acc_slot) 
             const uint32_t chunk_end = chunk + qk_batch_heads;
             set_matmul_mode<cb_q, cb_k, cb_qk>();
             for (uint32_t head = chunk; head < chunk_end; head += heads_per_dest_pass) {
-                matmul_relu_pass<cb_q, cb_k, cb_qk>(head, q_row, k_col);
+                matmul_relu_pass<cb_q, cb_k, cb_qk>(qk, head, q_row, k_col);
             }
             set_mul_mode<cb_qk, cb_w, acc_cb>();
             // w is laid out [q_tiles_per_unit][num_heads] (see reader read_w_group)
             const uint32_t w_base = q_row * num_heads + group_start + chunk;
-            mul_accum_chunk<cb_qk, cb_w, acc_cb>(w_base, qk_batch_heads, first, acc_slot);
+            mul_accum_chunk<cb_qk, cb_w, acc_cb>(qk, w_base, qk_batch_heads, first, acc_slot);
             first = false;
         }
         if constexpr (stream_heads) {
@@ -243,9 +241,9 @@ inline void stamp_mask_tile(uint32_t slot, uint32_t k_tile, uint32_t partial_til
 
 /** PHASE 1 -- fill cb_qk HEAD-MAJOR with act(q[:,q_row].k[col_base..]^T) for one k-col batch of q_row.
  *  One set_matmul_mode for the batch, one cb_qk reserve/push. */
-inline void matmul_phase(uint32_t r, uint32_t col_base, uint32_t cols, uint32_t head_base) {
+template <typename QkDFB>
+inline void matmul_phase(QkDFB& qk, uint32_t r, uint32_t col_base, uint32_t cols, uint32_t head_base) {
     const uint32_t batch_tiles = cols * reduce_heads;
-    DataflowBuffer qk(cb_qk);
     set_matmul_mode<cb_q, cb_k, cb_qk>();
     qk.reserve_back(batch_tiles);
     for (uint32_t col_in_batch = 0; col_in_batch < cols; ++col_in_batch) {
@@ -262,14 +260,15 @@ inline void matmul_phase(uint32_t r, uint32_t col_base, uint32_t cols, uint32_t 
  *  bcast-col MUL. Per ct_dim-col sub-batch, one dest acquire holds the col accumulators; each head is one
  *  unpack context (w[h] once + ct_dim cols) MAC'ing onto dest[0..n_cols), so unpack-context sync is per
  *  head, not per (col, head). cb_qk is head-major; whole batch shares one set_mul_mode (w col-independent). */
-inline void mul_phase(uint32_t r, uint32_t slot_base, uint32_t col_base, uint32_t cols, uint32_t head_base) {
+template <typename QkDFB, typename WDFB>
+inline void mul_phase(
+    QkDFB& qk, WDFB& w, uint32_t r, uint32_t slot_base, uint32_t col_base, uint32_t cols, uint32_t head_base) {
     const uint32_t batch_tiles = cols * reduce_heads;
     // gate per (head, row); this group's heads are [head_base, +reduce_heads) of row r.
     const uint32_t w_base = r * num_heads + head_base;
     // gates used only here: wait now (after the matmuls) so the reader reads w behind the latency-critical
     // q/k. Cumulative -> no-op once the resident group is in.
-    DataflowBuffer qk(cb_qk);
-    DataflowBuffer(cb_w).wait_front(w_group_tiles);  // gates popped in kernel_main
+    w.wait_front(w_group_tiles);  // gates popped in kernel_main
     set_mul_mode_custom<cb_qk, cb_w, cb_acc_strip>();
     qk.wait_front(batch_tiles);
     for (uint32_t sub_base = 0; sub_base < cols; sub_base += mul_ct_dim) {
@@ -290,18 +289,19 @@ inline void mul_phase(uint32_t r, uint32_t slot_base, uint32_t col_base, uint32_
 
 /** PHASE 1+2 fallback for head-streaming / KC==1 (qk_col_batch == 1): each k-col runs accumulate_heads
  *  (matmul + STANDARD bcast-mul per head group). Reads cb_w by index, so wait the gates here. */
-inline void accumulate_row_streaming(uint32_t q_row, uint32_t slot_base) {
-    DataflowBuffer(cb_w).wait_front(w_group_tiles);
+template <typename QDFB, typename WDFB, typename QkDFB>
+inline void accumulate_row_streaming(QDFB& q, WDFB& w, QkDFB& qk, uint32_t q_row, uint32_t slot_base) {
+    w.wait_front(w_group_tiles);
     for (uint32_t k_col = 0; k_col < k_tiles_per_unit; ++k_col) {
-        accumulate_heads<cb_acc_strip>(q_row, k_col, slot_base + k_col);
+        accumulate_heads<cb_acc_strip>(q, qk, q_row, k_col, slot_base + k_col);
     }
 }
 
 /** Streaming pad: a phantom band carries no k/output -- it only keeps the row's q-mcast in lockstep (the
  *  reader re-issues the band-independent q reads on short columns). Drain exactly the q blocks the reader
  *  pushed for one band -- QC*KC tiles x (Hi/HB) head groups -- without compute. Mirrors the reader's loop. */
-inline void drain_phantom_band_q() {
-    DataflowBuffer q(cb_q);
+template <typename QDFB>
+inline void drain_phantom_band_q(QDFB& q) {
     for (uint32_t tile_idx = 0; tile_idx < q_tiles_per_unit * k_tiles_per_unit; ++tile_idx) {
         for (uint32_t group_start = 0; group_start < num_heads; group_start += heads_per_group) {
             q.wait_front(q_group_tiles);
@@ -313,9 +313,8 @@ inline void drain_phantom_band_q() {
 /** Fused single-head: scale resident q in place by gate w (per-query, bcast over head-dim).
  *  q tile (head_base, row r, dim d) *= w[r, head_base]. One mul per q-tile instead of the per-output
  *  gate-mul over KC columns. */
-inline void scale_q_by_w_inplace(uint32_t head_base) {
-    DataflowBuffer q(cb_q);
-    DataflowBuffer w(cb_w);
+template <typename QDFB, typename WDFB>
+inline void scale_q_by_w_inplace(QDFB& q, WDFB& w, uint32_t head_base) {
     q.wait_front(q_group_tiles);
     w.wait_front(w_group_tiles);
     pack_relu_config(ReluConfig::none());
@@ -382,10 +381,8 @@ inline void matmul_cols_to_acc(uint32_t head, uint32_t r, uint32_t c_base, uint3
  *  into one acquire (one DEST reg per block), cutting acquire/release ~blocks_per_unit x. reduce_init's
  *  packer mask puts each block's per-query max in col 0 (writer reads col 0). Requires
  *  blocks_per_unit <= DEST cap (8 half-sync); fall back to the library reduce when it exceeds that. */
-template <uint32_t acc_cb, uint32_t scaler_cb, uint32_t out_cb>
-inline void block_max_pool_batched(uint32_t unit_strip) {
-    DataflowBuffer acc(acc_cb);
-    DataflowBuffer out(out_cb);
+template <uint32_t acc_cb, uint32_t scaler_cb, uint32_t out_cb, typename AccDFB, typename OutDFB>
+inline void block_max_pool_batched(AccDFB& acc, OutDFB& out, uint32_t unit_strip) {
     acc.wait_front(unit_strip);
     // One reduce_block_max_row per block folds block_tiles k-tiles into DEST[b] in one call, the 1.0
     // scaler resident in srcB across the block_tiles GMPOOL-MAX ops -- killing the per-reduce_tile
@@ -473,13 +470,18 @@ void kernel_main() {
     // Mask tiles and the 1.0 reduce-MAX scaler stay resident for the whole kernel; popped after the group loop.
     DataflowBuffer mask(cb_mask);
     mask.wait_front(num_mask_tiles);
+    std::optional<DataflowBufferAnyPattern> scaler_dfb;
     if constexpr (block_pool) {
-        DataflowBuffer(cb_scaler).wait_front(1);
+        scaler_dfb.emplace(cb_scaler);
+        scaler_dfb->wait_front(1);
     }
 
     DataflowBuffer k(cb_k);
     DataflowBuffer acc(cb_acc_strip);
     DataflowBuffer q(cb_q);
+    DataflowBuffer w(cb_w);
+    DataflowBuffer qk(cb_qk);
+    DataflowBuffer out(cb_out_strip);
 
     WorkUnitSpan span;
     span.set_valid_k_len_tiles(kv_len_tiles);
@@ -500,7 +502,7 @@ void kernel_main() {
             const uint32_t k_tiles_in_unit = span.k_tiles();
             if constexpr (stream_heads) {
                 if (band >= num_bands) {
-                    drain_phantom_band_q();  // q-mcast rendezvous only; no compute/output
+                    drain_phantom_band_q(q);  // q-mcast rendezvous only; no compute/output
                     continue;
                 }
             }
@@ -509,7 +511,7 @@ void kernel_main() {
             // q-mcast block per band, so drain it to keep the row rendezvous in lockstep.
             if (k_tiles_in_unit == 0) {
                 if constexpr (stream_heads) {
-                    drain_phantom_band_q();
+                    drain_phantom_band_q(q);
                 }
                 continue;
             }
@@ -523,7 +525,7 @@ void kernel_main() {
             if constexpr (fuse_single) {
                 if (band == 0) {
                     for (uint32_t g = 0; g < num_out_groups; ++g) {
-                        scale_q_by_w_inplace(g * reduce_heads);
+                        scale_q_by_w_inplace(q, w, g * reduce_heads);
                     }
                 }
             }
@@ -586,12 +588,12 @@ void kernel_main() {
                                 const uint32_t cols = (col_base + qk_col_batch <= k_tiles_per_unit)
                                                           ? qk_col_batch
                                                           : (k_tiles_per_unit - col_base);
-                                matmul_phase(q_row, col_base, cols, head_base);          // act(q.kT)->cb_qk
-                                mul_phase(q_row, slot_base, col_base, cols, head_base);  // gate-mul + reduce
+                                matmul_phase(qk, q_row, col_base, cols, head_base);             // act(q.kT)->cb_qk
+                                mul_phase(qk, w, q_row, slot_base, col_base, cols, head_base);  // gate-mul + reduce
                             }
                         } else {
                             // head-streaming / KC==1 fallback (all heads -> one plane; G==1 only).
-                            accumulate_row_streaming(q_row, slot_base);
+                            accumulate_row_streaming(q, w, qk, q_row, slot_base);
                         }
 
                         stamp_masked_suffix(
@@ -614,7 +616,7 @@ void kernel_main() {
                     // Batch all blocks of a q-row into one DEST acquire when they fit (<= 8 half-sync);
                     // else the library reduce (one acquire per block).
                     if constexpr (blocks_per_unit <= 8) {
-                        block_max_pool_batched<cb_acc_strip, cb_scaler, cb_out_strip>(unit_strip);
+                        block_max_pool_batched<cb_acc_strip, cb_scaler, cb_out_strip>(acc, out, unit_strip);
                     } else {
                         compute_kernel_lib::reduce<
                             PoolType::MAX,
@@ -623,13 +625,17 @@ void kernel_main() {
                             cb_scaler,
                             cb_out_strip,
                             compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop>(
+                            acc,
+                            *scaler_dfb,
+                            out,
                             compute_kernel_lib::ReduceInputBlockShape::of(
                                 /*rows = blocks/row */ blocks_per_unit,
                                 /*cols = tiles/block */ block_tiles,
                                 /*batches = q-rows */ q_tiles_per_unit));
                     }
                 } else {
-                    compute_kernel_lib::untilize<k_tiles_per_unit, cb_acc_strip, cb_out_strip>(q_tiles_per_unit);
+                    compute_kernel_lib::untilize<k_tiles_per_unit, cb_acc_strip, cb_out_strip>(
+                        acc, out, q_tiles_per_unit);
                 }
             }
 
@@ -637,7 +643,7 @@ void kernel_main() {
         }
         // Group's units are done: release its resident q/w block. The reader always pushes the group; when every
         // unit is kv-empty, no compute path dereferences q/w, so pop_front returns that credit without a wait.
-        DataflowBuffer(cb_w).pop_front(w_group_tiles);  // gates waited in the mul/scale phase
+        w.pop_front(w_group_tiles);  // gates waited in the mul/scale phase
         if constexpr (!stream_heads) {
             q.pop_front(q_group_tiles);
         }
@@ -645,6 +651,6 @@ void kernel_main() {
     // A Quasar DFB must be drained before the kernel exits.
     mask.pop_front(num_mask_tiles);
     if constexpr (block_pool) {
-        DataflowBuffer(cb_scaler).pop_front(1);
+        scaler_dfb->pop_front(1);
     }
 }

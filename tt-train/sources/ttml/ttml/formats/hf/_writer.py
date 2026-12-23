@@ -24,15 +24,21 @@ import struct
 import sys
 import tempfile
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import ml_dtypes
 import numpy as np
 import ttnn
 
 import ttml.distributed_checkpointing as dcp
+from ttml.common.utils import (
+    BF16_DTYPE as _BF16,
+    STORED_FLOAT_DTYPES as _STORED_FLOAT_DTYPES,
+    finite_range,
+    native_dtype as _native_dtype,
+    range_fits_dtype,
+)
 from ttml.formats import CustomTransform, PathLike, WeightRule, apply_to_target, check_canonical_shape
 
 from ._spec import (
@@ -44,6 +50,7 @@ from ._spec import (
     chain_config_patchers,
     check_fused_layout,
     check_spec_kind,
+    read_hf_config,
     resolve_rule_primaries,
     resolve_spec,
 )
@@ -67,19 +74,10 @@ WEIGHTS_NAME = "model.safetensors"
 WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
 
 _MODEL_PREFIX = "model/"
-_BF16 = np.dtype(ml_dtypes.bfloat16)
-_STORED_DTYPE_NAMES: Mapping[str, np.dtype] = {
-    "BF16": _BF16,
-    "F32": np.dtype(np.float32),
-}
+_STORED_DTYPE_NAMES: Mapping[str, np.dtype] = {tag: HF_FLOAT_DTYPES[tag] for tag in _STORED_FLOAT_DTYPES}
 _SAFETENSORS_DTYPE_TAGS: Mapping[np.dtype, str] = {dt: tag for tag, dt in HF_FLOAT_DTYPES.items()}
 _EXPORT_DTYPES = frozenset(HF_FLOAT_DTYPES.values())
-_RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
 _INT_RE = re.compile(r"([0-9]+)")
-
-
-def _native_dtype(dt: np.dtype) -> np.dtype:
-    return dt if dt.byteorder in ("=", "|") else dt.newbyteorder("=")
 
 
 _SHARD_SIZE_UNITS: Mapping[str, int] = {"TB": 10**12, "GB": 10**9, "MB": 10**6, "KB": 10**3}
@@ -133,8 +131,6 @@ def _save_safetensors_streaming(
         header["__metadata__"] = dict(metadata)
     offset = 0
     for name, raw in tensors.items():
-        if name == "__metadata__":
-            raise ValueError("'__metadata__' is reserved by the safetensors format and cannot be a tensor name")
         native = _native_dtype(raw.dtype)
         tag = _SAFETENSORS_DTYPE_TAGS.get(native)
         if tag is None:
@@ -180,43 +176,6 @@ def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dt
     return next(iter(stored))
 
 
-def _finite_range_blocks(value: np.ndarray, *, widen_f32: bool) -> tuple[Any, Any]:
-    """Finite min and max of a non-empty float array computed in ``_RANGE_BLOCK`` chunks to cap temporary memory."""
-    lo = hi = None
-    if value.flags.c_contiguous or value.flags.f_contiguous:
-        flat = value.ravel(order="K")
-        blocks = (flat[s : s + _RANGE_BLOCK] for s in range(0, value.size, _RANGE_BLOCK))
-    elif value.ndim >= 2:
-        row_elems = max(1, value.size // value.shape[0])
-        step = max(1, _RANGE_BLOCK // row_elems)
-        blocks = (np.ascontiguousarray(value[s : s + step]) for s in range(0, value.shape[0], step))
-    else:
-        flat = np.ascontiguousarray(value)
-        blocks = (flat[s : s + _RANGE_BLOCK] for s in range(0, flat.size, _RANGE_BLOCK))
-    for raw_blk in blocks:
-        blk = raw_blk.astype(np.float32) if widen_f32 else raw_blk
-        blo, bhi = blk.min(), blk.max()
-        if not (np.isfinite(blo) and np.isfinite(bhi)):
-            finite = blk[np.isfinite(blk)]
-            if finite.size == 0:
-                continue
-            blo, bhi = finite.min(), finite.max()
-        if lo is None or blo < lo:
-            lo = blo
-        if hi is None or bhi > hi:
-            hi = bhi
-    return lo, hi
-
-
-def _finite_range_f32_blocks(value: np.ndarray) -> tuple[np.float32 | None, np.float32 | None]:
-    """Finite min and max of a non-empty 2-byte float array computed in float32 blocks.
-
-    NumPy's reductions on ``ml_dtypes.bfloat16`` are unvectorised (~25x slower than casting); widening to float32 is
-    exact and bounds temporary memory to ``_RANGE_BLOCK`` elements.
-    """
-    return _finite_range_blocks(value, widen_f32=True)
-
-
 def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarray:
     """Cast *value* to *target*, refusing non-real dtypes and narrowing casts that overflow finite values."""
     native = _native_dtype(value.dtype)
@@ -231,18 +190,13 @@ def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarr
     if value.size > 0 and can_overflow:
         with np.errstate(over="ignore", invalid="ignore"):
             if is_float and native.itemsize == 2:
-                lo, hi = _finite_range_f32_blocks(value)
+                lo, hi = finite_range(value, widen_f32=True)
             else:
                 lo, hi = value.min(), value.max()
                 if is_float and not (np.isfinite(lo) and np.isfinite(hi)):
-                    lo, hi = _finite_range_blocks(value, widen_f32=False)
-            if lo is not None:
-                cast_lo = np.asarray(lo).astype(target)
-                cast_hi = np.asarray(hi).astype(target)
-                if not (np.isfinite(cast_lo) and np.isfinite(cast_hi)):
-                    raise ValueError(
-                        f"{name}: converting {value.dtype} tensor to {target} overflows to non-finite values"
-                    )
+                    lo, hi = finite_range(value, widen_f32=False)
+            if lo is not None and not range_fits_dtype(lo, hi, target):
+                raise ValueError(f"{name}: converting {value.dtype} tensor to {target} overflows to non-finite values")
     with np.errstate(over="ignore", invalid="ignore"):
         return value.astype(target, copy=False)
 
@@ -330,10 +284,6 @@ def _validate_export(
     return _export_dtype(dtype, stored)
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"config.json contains non-standard JSON constant {token!r}")
-
-
 def _prepare_config_json(
     source_config: Path,
     written: np.dtype,
@@ -344,9 +294,7 @@ def _prepare_config_json(
     """Read, sync, and serialize ``config.json`` up front so malformed JSON or patcher errors fail before any parameter
     is read. Returns the serialized JSON text when the config changed, or ``None`` when the source file can be copied
     verbatim."""
-    original = json.loads(source_config.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
-    if not isinstance(original, dict):
-        raise ValueError(f"config.json must contain a JSON object, got {type(original).__name__}")
+    original = read_hf_config(source_config)
     patched = copy.deepcopy(original)
     dtype_name = HF_DTYPE_NAMES[written]
     if "torch_dtype" in patched or "dtype" not in patched:
@@ -461,6 +409,8 @@ def _write(
     written = _export_dtype(dtype, set())
     if not isinstance(spec, HfSpec):
         raise TypeError(f"spec must be an HfSpec, got {type(spec).__name__}")
+    if spec.check_export is not None:
+        spec.check_export()
     resolved_patch = chain_config_patchers(spec.patch_hf_config, patch_hf_config)
 
     rules = spec.rules
@@ -711,6 +661,40 @@ def write(
     )
 
 
+def _export_from_entries(
+    entries: Mapping[str, Any],
+    spec: HfSpecLike | None,
+    out_dir: PathLike,
+    make_stream: Callable[[tuple[str, ...]], Iterable[tuple[str, np.ndarray]]],
+    *,
+    source: str,
+    caller: str,
+    dtype: np.dtype | type | None,
+    hf_source_dir: PathLike | None,
+    max_shard_size: int | str,
+    patch_hf_config: ConfigPatcher | None,
+    model: Any | None = None,
+) -> Path:
+    resolved = resolve_spec(spec, tuple(entries), model=model)
+    if resolved.check_export is not None:
+        resolved.check_export()
+    written = _validate_export(resolved.rules, entries, dtype, source=source, caller=caller)
+    ordered_spec = HfSpec(
+        rules=_order_rules(resolved.rules),
+        patch_hf_config=resolved.patch_hf_config,
+    )
+    return _write(
+        make_stream(ordered_spec.ttml_names),
+        ordered_spec,
+        out_dir,
+        dtype=written,
+        hf_source_dir=hf_source_dir,
+        max_shard_size=max_shard_size,
+        patch_hf_config=patch_hf_config,
+        warn_stacklevel=5,
+    )
+
+
 def export(
     model: Any,
     out_dir: PathLike,
@@ -736,21 +720,20 @@ def export(
     _check_rank_zero("export")
     check_spec_kind(model, spec)
     infos = dcp.inspect_model(model, roles=("param",))
-    resolved = resolve_spec(spec, tuple(infos), model=model)
-    written = _validate_export(resolved.rules, infos, dtype, source="model", caller="export")
-    ordered_spec = HfSpec(
-        rules=_order_rules(resolved.rules),
-        patch_hf_config=resolved.patch_hf_config,
-    )
-    ordered_names = ordered_spec.ttml_names
-    return _write(
-        dcp.canonical_parameters(model, names=ordered_names, roles=("param",), preserve_order=True),
-        ordered_spec,
+    return _export_from_entries(
+        infos,
+        spec,
         out_dir,
-        dtype=written,
+        lambda ordered_names: dcp.canonical_parameters(
+            model, names=ordered_names, roles=("param",), preserve_order=True
+        ),
+        source="model",
+        caller="export",
+        dtype=dtype,
         hf_source_dir=hf_source_dir,
         max_shard_size=max_shard_size,
         patch_hf_config=patch_hf_config,
+        model=model,
     )
 
 
@@ -780,18 +763,16 @@ def export_from_checkpoint(
         for key, entry in index.entries.items()
         if key.startswith(_MODEL_PREFIX) and entry.role == "param"
     }
-    resolved = resolve_spec(spec, tuple(params))
-    written = _validate_export(resolved.rules, params, dtype, source="checkpoint", caller="export_from_checkpoint")
-    ordered_spec = HfSpec(
-        rules=_order_rules(resolved.rules),
-        patch_hf_config=resolved.patch_hf_config,
-    )
-    ordered_names = ordered_spec.ttml_names
-    return _write(
-        dcp.iter_canonical(str(ckpt_dir), role="param", names=ordered_names, preserve_order=True, index=index),
-        ordered_spec,
+    return _export_from_entries(
+        params,
+        spec,
         out_dir,
-        dtype=written,
+        lambda ordered_names: dcp.iter_canonical(
+            str(ckpt_dir), role="param", names=ordered_names, preserve_order=True, index=index
+        ),
+        source="checkpoint",
+        caller="export_from_checkpoint",
+        dtype=dtype,
         hf_source_dir=hf_source_dir,
         max_shard_size=max_shard_size,
         patch_hf_config=patch_hf_config,

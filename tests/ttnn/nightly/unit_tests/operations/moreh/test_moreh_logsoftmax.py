@@ -52,19 +52,22 @@ def run_moreh_logsoftmax_test(
 
     torch_output = F.log_softmax(torch_input, dim)
 
-    if optional_output_tensor == True:
-        optional_output = ttnn.from_torch(torch_input, dtype=ttnn_dtype, layout=layout, device=device)
-        ttnn_output = ttnn.operations.moreh.logsoftmax(ttnn_input, dim, output_tensor=optional_output)
-    elif compute_kernel_options is not None:
-        compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
-        if strategy is None:
-            ttnn_output = ttnn.operations.moreh.logsoftmax(ttnn_input, dim, compute_kernel_config=compute_kernel_config)
+    with pytest.warns(FutureWarning, match="moreh_logsoftmax"):
+        if optional_output_tensor == True:
+            optional_output = ttnn.from_torch(torch_input, dtype=ttnn_dtype, layout=layout, device=device)
+            ttnn_output = ttnn.operations.moreh.logsoftmax(ttnn_input, dim, output_tensor=optional_output)
+        elif compute_kernel_options is not None:
+            compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
+            if strategy is None:
+                ttnn_output = ttnn.operations.moreh.logsoftmax(
+                    ttnn_input, dim, compute_kernel_config=compute_kernel_config
+                )
+            else:
+                ttnn_output = ttnn.operations.moreh.logsoftmax(
+                    ttnn_input, dim, compute_kernel_config=compute_kernel_config, strategy=strategy
+                )
         else:
-            ttnn_output = ttnn.operations.moreh.logsoftmax(
-                ttnn_input, dim, compute_kernel_config=compute_kernel_config, strategy=strategy
-            )
-    else:
-        ttnn_output = ttnn.operations.moreh.logsoftmax(ttnn_input, dim, strategy=strategy)
+            ttnn_output = ttnn.operations.moreh.logsoftmax(ttnn_input, dim, strategy=strategy)
 
     ttnn_output = ttnn.to_torch(ttnn_output).to(torch_dtype)
 
@@ -105,21 +108,24 @@ def run_moreh_logsoftmax_backward_test(
 
     torch_y.backward(torch_dy)
 
-    if optional_output_tensor == True:
-        optional_output = ttnn.from_torch(torch_dy, dtype=ttnn_dtype, layout=layout, device=device)
-        ttnn_output = ttnn.operations.moreh.logsoftmax_backward(ttnn_y, ttnn_dy, dim, input_grad_tensor=optional_output)
-    elif compute_kernel_options is not None:
-        compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
-        if strategy is None:
+    with pytest.warns(FutureWarning, match="moreh_logsoftmax_backward"):
+        if optional_output_tensor == True:
+            optional_output = ttnn.from_torch(torch_dy, dtype=ttnn_dtype, layout=layout, device=device)
             ttnn_output = ttnn.operations.moreh.logsoftmax_backward(
-                ttnn_y, ttnn_dy, dim, compute_kernel_config=compute_kernel_config
+                ttnn_y, ttnn_dy, dim, input_grad_tensor=optional_output
             )
+        elif compute_kernel_options is not None:
+            compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
+            if strategy is None:
+                ttnn_output = ttnn.operations.moreh.logsoftmax_backward(
+                    ttnn_y, ttnn_dy, dim, compute_kernel_config=compute_kernel_config
+                )
+            else:
+                ttnn_output = ttnn.operations.moreh.logsoftmax_backward(
+                    ttnn_y, ttnn_dy, dim, compute_kernel_config=compute_kernel_config, strategy=strategy
+                )
         else:
-            ttnn_output = ttnn.operations.moreh.logsoftmax_backward(
-                ttnn_y, ttnn_dy, dim, compute_kernel_config=compute_kernel_config, strategy=strategy
-            )
-    else:
-        ttnn_output = ttnn.operations.moreh.logsoftmax_backward(ttnn_y, ttnn_dy, dim, strategy=strategy)
+            ttnn_output = ttnn.operations.moreh.logsoftmax_backward(ttnn_y, ttnn_dy, dim, strategy=strategy)
 
     ttnn_output = ttnn.to_torch(ttnn_output).to(torch_dtype)
 
@@ -553,7 +559,8 @@ def test_logsoftmax_bfloat8_b_intermediates(shape, dim, strategy, device):
     rounded = ttnn.to_torch(ttnn.from_torch(torch_output, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()
     rounding_floor = (rounded - torch_output).abs().max()
 
-    ttnn_output = ttnn.to_torch(ttnn.operations.moreh.logsoftmax(ttnn_input, dim, strategy=strategy)).float()
+    with pytest.warns(FutureWarning, match="moreh_logsoftmax"):
+        ttnn_output = ttnn.to_torch(ttnn.operations.moreh.logsoftmax(ttnn_input, dim, strategy=strategy)).float()
 
     passing, out = comp_allclose_and_pcc(torch_output, ttnn_output, rtol=0, atol=4.5 * rounding_floor)
     logger.debug(out)
