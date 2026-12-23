@@ -25,8 +25,7 @@ def compute_pcc(torch_out, ttnn_out):
     mean_t, mean_n = torch_flat.mean(), ttnn_flat.mean()
     diff_t, diff_n = torch_flat - mean_t, ttnn_flat - mean_n
     return (
-        (diff_t * diff_n).sum()
-        / (torch.sqrt((diff_t**2).sum()) * torch.sqrt((diff_n**2).sum()) + 1e-12)
+        (diff_t * diff_n).sum() / (torch.sqrt((diff_t**2).sum()) * torch.sqrt((diff_n**2).sum()) + 1e-12)
     ).item()
 
 
@@ -113,9 +112,7 @@ def sweep_gated_attention(device, seq_lens, warmup=2, iterations=3, batch_size=2
 def sweep_gated_deltanet(device, seq_lens, chunk_size=64, warmup=2, iterations=3):
     from torch_functional.gated_deltanet import gated_deltanet_forward
     from tt.ttnn_gated_deltanet import gated_deltanet_forward_ttnn
-    from models.experimental.gated_attention_gated_deltanet.tests.test_gated_deltanet import (
-        make_gated_deltanet_params,
-    )
+    from models.experimental.gated_attention_gated_deltanet.tests.test_gated_deltanet import make_gated_deltanet_params
 
     header = f"{'T':>7} | {'Torch (ms)':>11} | {'TTNN (ms)':>11} | {'Speedup':>8} | {'PCC':>10}"
     sep = "-" * len(header)
@@ -137,9 +134,7 @@ def sweep_gated_deltanet(device, seq_lens, chunk_size=64, warmup=2, iterations=3
             torch_times = []
             for _ in range(iterations):
                 t0 = time.perf_counter()
-                torch_out, _ = gated_deltanet_forward(
-                    **params, mode=torch_mode, chunk_size=chunk_size
-                )
+                torch_out, _ = gated_deltanet_forward(**params, mode=torch_mode, chunk_size=chunk_size)
                 torch_times.append(time.perf_counter() - t0)
             torch_min = min(torch_times)
 
@@ -188,9 +183,7 @@ def sweep_gated_deltanet(device, seq_lens, chunk_size=64, warmup=2, iterations=3
 
             pcc = compute_pcc(torch_out, ttnn_out)
             speedup = torch_min / ttnn_min
-            print(
-                f"{T:>7} | {torch_min*1000:>10.2f}ms | {ttnn_min*1000:>10.2f}ms | {speedup:>7.2f}x | {pcc:>10.6f}"
-            )
+            print(f"{T:>7} | {torch_min*1000:>10.2f}ms | {ttnn_min*1000:>10.2f}ms | {speedup:>7.2f}x | {pcc:>10.6f}")
 
             del ttnn_out, ttnn_params
             ttnn.synchronize_device(device)
@@ -206,37 +199,14 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--module",
-        choices=["attention", "deltanet"],
-        default=None,
-        help="Run only one module (default: both)",
+        "--module", choices=["attention", "deltanet"], default=None, help="Run only one module (default: both)"
     )
     parser.add_argument(
-        "--max-t",
-        type=int,
-        default=None,
-        help="Max sequence length (default: 4096 for attention, 32768 for deltanet)",
+        "--max-t", type=int, default=None, help="Max sequence length (default: 4096 for attention, 32768 for deltanet)"
     )
     args = parser.parse_args()
 
-    all_seq_lens = [
-        1,
-        2,
-        4,
-        8,
-        16,
-        32,
-        64,
-        128,
-        256,
-        512,
-        1024,
-        2048,
-        4096,
-        8192,
-        16384,
-        32768,
-    ]
+    all_seq_lens = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
 
     device = ttnn.open_device(device_id=0, l1_small_size=16384)
     try:
