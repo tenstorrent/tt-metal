@@ -27,7 +27,7 @@ constexpr std::uint32_t bfp8_tile_words  = 68;
 constexpr std::uint32_t b_words_per_call = kt_per_call * CT_DIM * bfp8_tile_words;
 constexpr std::uint32_t meta_bytes_per_call =
     ((kt_per_call * CT_DIM + COMPRESSED_META_SLOTS_PER_WORD - 1) / COMPRESSED_META_SLOTS_PER_WORD) * sizeof(std::uint32_t);
-static_assert(kt_per_call * num_calls == KT_DIM && kt_per_call % 2 == 0, "each call needs an even share of the K tiles");
+static_assert(kt_per_call * num_calls == KT_DIM, "each call needs an equal share of the K tiles");
 
 // Perf runs copy compile-time metadata locally before the profiler rendezvous.
 inline void initialize_perf_compressed_meta(const std::uint32_t meta_base)
@@ -115,12 +115,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 // An in0 tile is 2 faces x in0_face_r_dim rows x 16 Float16_b datums = 4 * in0_face_r_dim 16-byte words.
+                const std::uint32_t in0_tile_words = 4 * in0_face_r_dim;
                 for (std::uint32_t call = 0; call < num_calls; call++)
                 {
-                    _llk_unpack_AB_compressed_custom_mm_(
+                    _llk_unpack_AB_compressed_custom_mm_walks_(
                         L1_ADDRESS(buffer_B[0]) + call * b_words_per_call,
-                        L1_ADDRESS(buffer_A[0]) + call * kt_per_call * 4 * in0_face_r_dim,
+                        L1_ADDRESS(buffer_A[0]) + call * kt_per_call * in0_tile_words,
                         buffer_C[0] + call * meta_bytes_per_call,
+                        in0_tile_words,
                         kt_per_call,
                         CT_DIM);
                     if constexpr (CUSTOM_MM_REARM)

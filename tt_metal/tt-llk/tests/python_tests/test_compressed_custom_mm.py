@@ -9,7 +9,7 @@
 # (llk_math_compressed_custom_mm.h / llk_unpack_AB_compressed_custom_mm.h header banners):
 #   in0 tile shape: [{1, 2, 4, 8}, 32]   (partial-row tile -> SrcB, bf16, reused across output width)
 #   in1 tile shape: [32, 32]             (full tile -> SrcA, BFP-compressed: Bfp8_b / Bfp4_b / Bfp2_b)
-#   rt_dim: 1;  ct_dim: 1..16;  kt_dim: even 2..256;  fidelity: LoFi only;  throttle: not supported
+#   rt_dim: 1;  ct_dim: 1 to 64;  kt_dim: 1 or more;  fidelity: LoFi only;  throttle: not supported
 #
 # Same two layout facts as custom_mm, and for the same reason -- these are the SAME primitives the silicon-validated
 # test_matmul_custom_compressed.py drives, so this test now mirrors its host side:

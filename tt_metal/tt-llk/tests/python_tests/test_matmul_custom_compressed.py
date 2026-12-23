@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import torch
 from conftest import blackhole_only
 from helpers.compressed_utils import (
     DEEPSEEK_T420,
@@ -13,6 +14,7 @@ from helpers.compressed_utils import (
     generate_exact_assignment,
     run_compressed,
 )
+from helpers.custom_mm_utils import face_walk_operands, face_walk_starts
 from helpers.llk_params import CustomMmDestLayout, DestSync
 from helpers.param_config import parametrize
 from helpers.test_variant_parameters import CUSTOM_MM_CALLS
@@ -53,12 +55,14 @@ def run_tile_compressed(
     dest_sync=DestSync.Half,
     compression_case=None,
     *,
+    operands=None,
+    dense_in0=False,
     is_perf=False,
     perf_report=None,
     run_types=None,
     loop_factor=1,
 ):
-    run_compressed(
+    return run_compressed(
         M,
         K,
         N,
@@ -74,6 +78,9 @@ def run_tile_compressed(
         dest_layout=dest_layout,
         dest_sync=dest_sync,
         compression_case=compression_case,
+        operands=operands,
+        dense_in0=dense_in0,
+        even_kt=False,  # FACE_WALK_CASES holds odd kt_dim
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,
@@ -106,7 +113,7 @@ EXT_SHAPES = [
     (1, 2048, 32),  #  64x 1
     (1, 3584, 32),  # 112x 1
     # (1, 7168, 160), # 224x 5
-    # (1, 8192, 64),  # 256x 2: kt_dim 256 exceeds the unpacker's kt_dim <= 254 cap (tt-metal#66522)
+    (1, 8192, 64),  # 256x 2
     # (8,  256, 512), #   8x16
     # (8,  512, 512), #  16x16
     (8, 576, 256),  #  18x 8
@@ -263,18 +270,85 @@ def test_matmul_custom_compressed_wide(M, K, N, dest_layout, dest_sync):
 
 
 # ---------------------------------------------------------------------------
+# SrcB face walks.
+#
+# One SrcB base address covers CUSTOM_MM_MAX_KT_PER_WALK (255) k-tiles, so the unpacker splits a longer
+# kt_dim into near-equal walks and moves the base between them, part-way through the metadata stream.
+# One walk (254, and 255, the longest), two (256, 260, and 510 = 2 x 255), three (511, 512) and four
+# (766). At kt = 260 the second walk starts on a metadata word; in the others it starts inside one.
+# kt = 1 and 3 are the shortest odd kt_dim, checked the same exact way.
+
+FACE_WALK_CASES = [
+    pytest.param(M, kt, ct, id=f"m{M}-k{kt}-ct{ct}")
+    for M, kt, ct in (
+        (8, 1, 2),
+        (4, 3, 4),
+        (8, 254, 1),
+        (8, 255, 1),
+        (8, 256, 1),
+        (2, 256, 1),
+        (1, 256, 3),
+        (4, 260, 1),
+        (4, 510, 1),
+        (8, 511, 1),
+        (8, 512, 1),
+        (1, 766, 1),
+    )
+]
+
+
+def face_walk_assignment(torch_a, kt, ct):
+    """Random formats over all four codes, fixed up on the k-tiles whose activations are nonzero.
+
+    Those k-tiles are the only ones that reach the output, so none of their weight tiles may be a zero
+    tile. The exception is the first tile of each later walk at ct > 1: it is a zero tile, so that walk
+    starts on the tile that unpacks activations without weights, and the k-tile's other tiles check it.
+    """
+    assignment = assign_random(
+        kt * DEFAULT_TILE_R_DIM,
+        ct * DEFAULT_TILE_C_DIM,
+        ("bfp8", "bfp4", "bfp2", "bfp0"),
+        COMPRESSION_GRANULARITY,
+    )
+    nonzero = [FMT_CODE[f] for f in ("bfp8", "bfp4", "bfp2")]
+    active_columns = torch_a.ne(0).any(dim=0).nonzero().flatten().tolist()
+    for k in sorted({column // DEFAULT_TILE_R_DIM for column in active_columns}):
+        for c in range(ct):
+            if assignment[k * ct + c] == FMT_CODE["bfp0"]:
+                assignment[k * ct + c] = nonzero[(k + c) % len(nonzero)]
+    if ct > 1:
+        for walk_start in face_walk_starts(kt)[1:]:
+            assignment[walk_start * ct] = FMT_CODE["bfp0"]
+    return assignment
+
+
+@blackhole_only
+@pytest.mark.parametrize("M,kt,ct", FACE_WALK_CASES)
+def test_matmul_custom_compressed_face_walk(M, kt, ct):
+    """kt_dim from 1 to past one SrcB face walk, compared exactly against A @ dequantized B."""
+    torch_a, torch_b = face_walk_operands(M, kt, ct)
+    res, b_dequant = run_tile_compressed(
+        M,
+        kt * DEFAULT_TILE_R_DIM,
+        ct * DEFAULT_TILE_C_DIM,
+        face_walk_assignment(torch_a, kt, ct),
+        operands=(torch_a, torch_b),
+        dense_in0=True,
+    )
+    golden = (torch_a @ b_dequant.to(torch.float32)).to(res.dtype)
+    assert torch.equal(res, golden), (
+        f"compressed custom_mm kt={kt}: {(res != golden).sum().item()} of {res.numel()} "
+        "outputs differ from the exact golden"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Metadata-word boundary.
 #
-# The unpacker walks the format metadata 10 tile indices per u32
-# (llk_unpack_AB_compressed_custom_mm.h): full_iters = kt*ct / 10 whole words, then a
-# remainder word for the leftover kt*ct % 10 tiles. encode_meta above sizes the buffer
-# at ceil(kt*ct / 10) words to match, so when kt*ct is an exact multiple of 10 there is
-# no remainder word at all -- the buffer ends after full_iters.
-#
-# That is the case the kernel used to read one word past (fixed on this branch: the
-# remainder load is now guarded on rem_iters != 0). Nothing else reaches it: every shape
-# in SHAPES has kt*ct in {2,4,8,16,28,32,56,64,112,128,192,224,448,512}, none divisible
-# by 10. Hence this test.
+# The unpacker reads the format metadata 10 tiles per u32 (llk_unpack_AB_compressed_custom_mm.h) and
+# encode_meta sizes the buffer at ceil(kt*ct / 10) words, so when kt*ct is a multiple of 10 the last
+# word is full and no word follows it. No shape in SHAPES has kt*ct divisible by 10; these do, at one
+# and two metadata words.
 
 
 METADATA_WORD_BOUNDARY_SHAPES = [
@@ -290,18 +364,12 @@ METADATA_WORD_BOUNDARY_SHAPES = [
     formats=SINGLE_FORMATS,
 )
 def test_matmul_custom_compressed_metadata_word_boundary(shape, formats):
-    """kt*ct an exact multiple of 10 -> no remainder metadata word.
+    """kt*ct an exact multiple of 10, so the metadata ends on a full word.
 
-    Be clear about what this does and does not catch. It does **not** detect the
-    out-of-bounds read itself, and cannot: at rem_iters == 0 the remainder loop never
-    runs, so the word loaded from past the buffer is never used, and the result is
-    unaffected by construction. Verified rather than assumed -- these six variants pass
-    against the unguarded kernel too. Catching that read needs a memory-safety check on
-    L1, not a golden comparison.
-
-    What it does buy is coverage of the exact-multiple shape class, which nothing else
-    reached, so a future change to the metadata walk that mishandles it -- consuming a
-    stale word, or dropping the final group of 10 tiles -- fails here on the golden.
+    A golden comparison cannot detect a read past the metadata buffer: a word that is loaded but
+    not used leaves the result unchanged. What this covers is the exact-multiple shape class at
+    small kt, so a metadata walk that consumes a stale word or drops the final group of 10 tiles
+    fails on the golden.
     """
     M, K, N = shape
     assignment = assign_clustered(K, N, formats, COMPRESSION_GRANULARITY)

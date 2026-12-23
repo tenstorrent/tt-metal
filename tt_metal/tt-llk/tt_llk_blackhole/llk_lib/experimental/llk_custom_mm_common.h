@@ -96,4 +96,8 @@ constexpr std::uint32_t custom_mm_replay_buf_len(const std::uint32_t operandB_fa
 // in the final one. DEST capacity usually bounds it first.
 constexpr std::uint32_t CUSTOM_MM_MAX_CT_DIM = 34;
 
+// Most k-tiles one SrcB base address covers: k-tile k reads faces k and k + 1 of an 8-bit Y + 8-bit Z face index,
+// which reaches face 255 + 255 = 510, so k-tile 255 would need face 511 and alias.
+constexpr std::uint32_t CUSTOM_MM_MAX_KT_PER_WALK = 255;
+
 } // namespace ckernel

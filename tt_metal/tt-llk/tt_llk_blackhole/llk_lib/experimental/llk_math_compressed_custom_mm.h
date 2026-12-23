@@ -25,7 +25,7 @@ using namespace ckernel::math;
 // rt_dim: 1
 // ct_dim: any integer from 1 to 64, as long as the ct_dim output tiles fit in the DEST sync region
 //         (custom_mm_tile_rows of the CustomMmDestLayout each); nothing else bounds it
-// kt_dim: even number from 2 to 256 (inclusive)
+// kt_dim: any integer of 1 or more
 // fidelity: LoFi only
 // throttle: not supported
 
@@ -87,7 +87,8 @@ inline void _llk_math_compressed_custom_mm_init_()
  *                16 Dense or 8 Default tiles in a 16-bit SyncHalf DEST, twice that in SyncFull, half with fp32.
  * @note Call @ref _llk_math_compressed_custom_mm_init_ first.
  * @note Callers that know the DEST sync mode should also assert @ref custom_mm_fits_dest.
- * @note On the unpack thread, pair with @ref _llk_unpack_AB_compressed_custom_mm_.
+ * @note On the unpack thread, pair with @ref _llk_unpack_AB_compressed_custom_mm_ or
+ *       @ref _llk_unpack_AB_compressed_custom_mm_walks_.
  */
 template <CustomMmDestLayout layout = CustomMmDestLayout::Default>
 inline void _llk_math_compressed_custom_mm_(
