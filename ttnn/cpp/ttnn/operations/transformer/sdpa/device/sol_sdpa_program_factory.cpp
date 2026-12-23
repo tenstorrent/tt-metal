@@ -187,7 +187,6 @@ struct SolCbLayout {
     uint32_t out = 0;
     uint32_t identity_scale_in = 0;
     uint32_t col_identity = 0;
-    uint32_t sum_identity = 0;
     uint32_t recip_scratch = 0;
     uint32_t q_avg_row = 0;
     uint32_t proxy_scores = 0;
@@ -323,7 +322,6 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.out = tile_cb(DHt, out_tile_size, out_df);
         l.identity_scale_in = tile_cb(1u, bf16_tile_size, bf16_df);
         l.col_identity = tile_cb(1u, bf16_tile_size, bf16_df);
-        l.sum_identity = tile_cb(1u, bf16_tile_size, bf16_df);
         l.recip_scratch = tile_cb(1u, bf16_tile_size, bf16_df);
         l.q_avg_row = tile_cb(4u, bf16_tile_size, bf16_df);
         l.proxy_scores = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
@@ -587,7 +585,6 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"cb_out", cbs.out},
         {"cb_identity_scale_in", cbs.identity_scale_in},
         {"cb_col_identity", cbs.col_identity},
-        {"cb_sum_identity", cbs.sum_identity},
         {"cb_recip_scratch", cbs.recip_scratch},
         {"cb_q_avg_row", cbs.q_avg_row},
         {"cb_proxy_scores", cbs.proxy_scores},

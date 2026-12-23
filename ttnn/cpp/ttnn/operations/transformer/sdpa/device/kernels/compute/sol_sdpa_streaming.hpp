@@ -21,7 +21,7 @@
 #include "api/dataflow/circular_buffer.h"
 
 #ifdef ARCH_BLACKHOLE
-constexpr uint32_t MIN_BLOCKED_PACK_TILES = 4;
+constexpr uint32_t MIN_BLOCKED_PACK_TILES = 2;
 #else
 constexpr uint32_t MIN_BLOCKED_PACK_TILES = 8;
 #endif
@@ -369,6 +369,7 @@ template <
     uint32_t kMaxMembers,
     uint32_t cb_qkt_im,
     uint32_t cb_v_in,
+    uint32_t cb_sum_in,
     uint32_t cb_prev_out>
 static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, kMaxMembers>& st, const bool final) {
     if (st.uu > 0) {
@@ -381,15 +382,76 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         for (uint32_t i = 0; i < st.uu_tiles; ++i) {
             exp_packthread_tile<true, false, InputClamping::None, iterations>(i, vector_mode_exp);
         }
-        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-        sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
-        PACK((llk_pack_relu_config(ReluConfig::none())));
 #else
         for (uint32_t i = 0; i < st.uu_tiles; ++i) {
             sol_exp_21f_packthread_tile(i);
         }
+#endif
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-        sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
+
+        // 1. Pack P into cb_qkt_im (inlined pack_tile<true> on S5 hot path).
+        {
+            uint32_t dst = 0;
+            for (uint32_t u = 0; u < st.uu; ++u) {
+                const uint32_t cw = st.unit_cw[u];
+                const bool blocked = should_use_blocked_pack_width(cw);
+                const uint32_t want = blocked ? cw : 1u;
+                if (want != st.pk_w) {
+                    configure_pack_width(cb_qkt_im, want);
+                    st.pk_w = want;
+                }
+                const uint32_t g = st.unit_g[u];
+                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                    const uint32_t idx = st.off[g] + r * st.W[g] + st.unit_c0[u];
+                    if (blocked) {
+                        pack_tile<true>(dst, cb_qkt_im, idx);
+                        dst += cw;
+                    } else {
+                        for (uint32_t c = 0; c < cw; ++c) {
+                            pack_tile<true>(dst++, cb_qkt_im, idx + c);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Packer L1-accumulate P directly into Float32 cb_sum_in (eliminates S6b P@I matmul).
+        //    Runs while ReluConfig::zero() is still active under EXP_APPROX_MODE.
+        {
+            sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_sum_in>();
+            if (st.pk_w != 1u) {
+                configure_single_tile_pack(cb_sum_in);
+                st.pk_w = 1u;
+            }
+            bool acc_on = false;
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            uint32_t dst = 0;
+            for (uint32_t u = 0; u < st.uu; ++u) {
+                const uint32_t cw = st.unit_cw[u];
+                const uint32_t c0 = st.unit_c0[u];
+                const uint32_t g = st.unit_g[u];
+                const uint32_t slot = st.slots[g];
+                const bool slot_was_init = ((st.initialized_mask >> slot) & 1u) != 0u;
+                const uint32_t out_row0 = slot * Sq_chunk_t;
+                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                    for (uint32_t c = 0; c < cw; ++c) {
+                        const bool need_acc = slot_was_init || (c0 > 0u) || (c > 0u);
+                        if (need_acc != acc_on) {
+                            PACK((llk_pack_reconfig_l1_acc(need_acc ? 1 : 0)));
+                            acc_on = need_acc;
+                        }
+                        pack_tile<true>(dst++, cb_sum_in, out_row0 + r);
+                    }
+                }
+            }
+            if (acc_on) {
+                PACK((llk_pack_reconfig_l1_acc(0)));
+            }
+            sdpa_maybe_pack_reconfig_data_format<cb_sum_in, cb_qkt_im>();
+        }
+
+#if EXP_APPROX_MODE
+        PACK((llk_pack_relu_config(ReluConfig::none())));
 #endif
         if (st.batch_completes) {
             PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
@@ -589,7 +651,6 @@ template <
     uint32_t cb_v_in,
     uint32_t cb_qkt_im,
     uint32_t cb_identity_scale_in,
-    uint32_t cb_sum_identity,
     uint32_t cb_max_scratch,
     uint32_t cb_exp_max_diff,
     uint32_t cb_max_in,
@@ -873,7 +934,6 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 #else
     sol_exp_21f_packthread_init<scale_fp32>(apply_col_bias);
 #endif
-    CircularBuffer(cb_sum_identity).wait_front(1);
     {
         constexpr auto s5_flush = sol_s5_flush<
             Sq_chunk_t,
@@ -885,6 +945,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             kMaxGroupSlots,
             cb_qkt_im,
             cb_v_in,
+            cb_sum_in,
             cb_prev_out>;
         for (uint32_t g = 0; g < n_slots; ++g) {
             const uint32_t w = W[g];
@@ -924,50 +985,9 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         s5_flush(st, true);
     }
     v_waited = st.v_waited;
-
-    // ---- S6b: row sums P @ I into Float32 cb_sum_in ----
-    sdpa_maybe_reconfig_data_format<cb_v_in, cb_sum_identity, cb_qkt_im, cb_qkt_im>();
-    sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_sum_in>();
-    configure_single_tile_pack(cb_sum_in);
-    {
-        uint32_t rs_stride = 0;
-        for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
-            const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
-            tile_regs_acquire();
-            for (uint32_t gg = 0; gg < n_g; ++gg) {
-                const uint32_t g = g0 + gg;
-                if (W[g] != rs_stride) {
-                    sol_pv_mm_setup(cb_qkt_im, cb_sum_identity, false, 1, Sq_chunk_t, W[g]);
-                    rs_stride = W[g];
-                }
-                for (uint32_t c = 0; c < W[g]; ++c) {
-                    sol_matmul_block(
-                        cb_qkt_im, cb_sum_identity, sidx(g, 0, c), 0, gg * Sq_chunk_t, false, 1, Sq_chunk_t, W[g]);
-                }
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            bool acc_on = false;
-            PACK((llk_pack_reconfig_l1_acc(0)));
-            for (uint32_t gg = 0; gg < n_g; ++gg) {
-                const bool acc = slot_init(g0 + gg);
-                if (acc != acc_on) {
-                    PACK((llk_pack_reconfig_l1_acc(acc ? 1 : 0)));
-                    acc_on = acc;
-                }
-                const uint32_t out_row0 = slots[g0 + gg] * Sq_chunk_t;
-                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                    sdpa_pack_tile_ooo(gg * Sq_chunk_t + r, cb_sum_in, out_row0 + r);
-                }
-            }
-            if (acc_on) {
-                PACK((llk_pack_reconfig_l1_acc(0)));
-            }
-            tile_regs_release();
-        }
+    if (st.mm_fmt) {
+        sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
     }
-    sdpa_maybe_reconfig_data_format<cb_sum_identity, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
-    sdpa_maybe_pack_reconfig_data_format<cb_sum_in, cb_qkt_im>();
 
     CircularBuffer(cb_max_scratch).pop_front(kGroupStatsCap);
     CircularBuffer(cb_exp_max_diff).pop_front(kGroupStatsCap);
@@ -976,7 +996,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
 }
 
-// Step 4 exact batch group step: S1 (Q @ K^T) -> optional key_bias -> S2..S6b (sol_softmax_pv_from_qkt).
+// Step 4 exact batch group step: S1 (Q @ K^T) -> optional key_bias -> S2..S6 (sol_softmax_pv_from_qkt).
 template <
     uint32_t Sq_chunk_t,
     uint32_t DHt,
@@ -987,7 +1007,6 @@ template <
     uint32_t cb_v_in,
     uint32_t cb_qkt_im,
     uint32_t cb_identity_scale_in,
-    uint32_t cb_sum_identity,
     uint32_t cb_max_scratch,
     uint32_t cb_exp_max_diff,
     uint32_t cb_max_in,
@@ -1102,7 +1121,6 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
         cb_v_in,
         cb_qkt_im,
         cb_identity_scale_in,
-        cb_sum_identity,
         cb_max_scratch,
         cb_exp_max_diff,
         cb_max_in,
@@ -1130,7 +1148,6 @@ template <
     uint32_t cb_v_in,
     uint32_t cb_qkt_im,
     uint32_t cb_identity_scale_in,
-    uint32_t cb_sum_identity,
     uint32_t cb_max_scratch,
     uint32_t cb_exp_max_diff,
     uint32_t cb_max_in,
@@ -1294,7 +1311,6 @@ void sol_process_pooled_chunk(
                 cb_v_in,
                 cb_qkt_im,
                 cb_identity_scale_in,
-                cb_sum_identity,
                 cb_max_scratch,
                 cb_exp_max_diff,
                 cb_max_in,
@@ -1433,7 +1449,6 @@ void sol_process_pooled_chunk(
                     cb_v_in,
                     cb_qkt_im,
                     cb_identity_scale_in,
-                    cb_sum_identity,
                     cb_max_scratch,
                     cb_exp_max_diff,
                     cb_max_in,

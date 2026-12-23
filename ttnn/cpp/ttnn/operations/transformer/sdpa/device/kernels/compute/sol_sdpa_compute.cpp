@@ -44,7 +44,6 @@ void kernel_main() {
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t cb_identity_scale_in = get_named_compile_time_arg_val("cb_identity_scale_in");
     constexpr uint32_t cb_col_identity = get_named_compile_time_arg_val("cb_col_identity");
-    constexpr uint32_t cb_sum_identity = get_named_compile_time_arg_val("cb_sum_identity");
     constexpr uint32_t cb_recip_scratch = get_named_compile_time_arg_val("cb_recip_scratch");
     constexpr uint32_t cb_q_avg_row = get_named_compile_time_arg_val("cb_q_avg_row");
     constexpr uint32_t cb_proxy_scores = get_named_compile_time_arg_val("cb_proxy_scores");
@@ -83,7 +82,6 @@ void kernel_main() {
     // Constant tiles generated once by Writer.
     CircularBuffer(cb_identity_scale_in).wait_front(1);
     CircularBuffer(cb_col_identity).wait_front(1);
-    CircularBuffer(cb_sum_identity).wait_front(1);
     CircularBuffer(cb_q_avg_row).wait_front(4);
 
     uint32_t logical_n = logical_n_ct;
@@ -153,7 +151,6 @@ void kernel_main() {
                             cb_v_in,
                             cb_qkt_im,
                             cb_identity_scale_in,
-                            cb_sum_identity,
                             cb_max_scratch,
                             cb_exp_max_diff,
                             cb_max_in,
@@ -188,7 +185,6 @@ void kernel_main() {
                             cb_v_in,
                             cb_qkt_im,
                             cb_identity_scale_in,
-                            cb_sum_identity,
                             cb_max_scratch,
                             cb_exp_max_diff,
                             cb_max_in,
