@@ -51,25 +51,28 @@ constexpr bool PERF_PACK_SECTION_RELEASE = false;
 #endif
 
 // The run types whose source mock goes through the MOP expander: on Wormhole, MATH_ISOLATE's unpack mock and
-// UNPACK_ISOLATE's math mock. Every other caller (other run types, Blackhole, Quasar) keeps the RISC-V loop mocks below.
+// UNPACK_ISOLATE's math mock. On Blackhole, MATH_ISOLATE's unpack mock (UNPACK_ISOLATE math stand-in keeps the
+// Wormhole-only unpack-to-dest invariant, PR #64853). Every other caller keeps the RISC-V loop mocks below.
 template <PerfRunType RUN_TYPE>
 constexpr bool perf_mock_mop()
 {
 #if defined(ARCH_WORMHOLE)
     return RUN_TYPE == PerfRunType::UNPACK_ISOLATE || RUN_TYPE == PerfRunType::MATH_ISOLATE;
+#elif defined(ARCH_BLACKHOLE)
+    return RUN_TYPE == PerfRunType::MATH_ISOLATE;
 #else
     return false;
 #endif
 }
 
-#if defined(ARCH_WORMHOLE)
+#if defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)
 #include "ckernel_template.h"
 
-// Wormhole isolate mocks: the partner that feeds (unpack mock) or drains (math mock) the measured thread hands its
+// Wormhole and Blackhole isolate mocks: the partner that feeds (unpack mock) or drains (math mock) the measured thread hands its
 // source handshakes to its own MOP expander: up to 128 per MOP (template 0), or a whole burst and run pattern in a few MOPs
 // (template 1 with the burst in the replay buffer). Its RISC-V pushes a few instructions per MOP rather than looping once
-// per handshake, so the measured thread waits only for the handshakes themselves. A handshake is the same STALLWAIT +
-// SETDVALID / CLEARDVALID pair as in the RISC-V loop mocks below.
+// per handshake, so the measured thread waits only for the handshakes themselves. A handshake is STALLWAIT + SETDVALID /
+// CLEARDVALID on Wormhole, or UNPACR_NOP (producer) on Blackhole per PR #70310.
 namespace llk_perf_mock
 {
 // The sources one handshake gives (SETDVALID) or takes back (CLEARDVALID): bit 0 SrcA, bit 1 SrcB
@@ -101,13 +104,53 @@ static_assert(ckernel::p_stall::SRCB_CLR == ckernel::p_stall::SRCA_CLR << 1 && c
 template <bool PRODUCE>
 constexpr std::uint32_t wait_op(const std::uint32_t srcs)
 {
-    return TT_OP_STALLWAIT(stall_unit<PRODUCE>(), srcs * src_a_condition<PRODUCE>());
+#if defined(ARCH_BLACKHOLE)
+    if constexpr (PRODUCE)
+    {
+        using nop = ckernel::p_unpacr_nop;
+        return (srcs & SRC_A) ? TT_OP_UNPACR_NOP(
+                                    ckernel::p_srcs::SrcA,
+                                    0 /*Stream_Id*/,
+                                    0 /*Msg_Clr_Cnt*/,
+                                    nop::SET_DVALID,
+                                    0 /*Clr_to1_fmt_Ctrl*/,
+                                    nop::WAIT_LIKE_UNPACR,
+                                    0 /*Bank_Clr_Ctrl*/,
+                                    0 /*Src_ClrVal_Ctrl*/,
+                                    nop::UNP_ZEROSRC)
+                              : TT_OP_NOP;
+    }
+    else
+#endif
+    {
+        return TT_OP_STALLWAIT(stall_unit<PRODUCE>(), srcs * src_a_condition<PRODUCE>());
+    }
 }
 
 template <bool PRODUCE>
 constexpr std::uint32_t flip_op(const std::uint32_t srcs)
 {
-    return PRODUCE ? TT_OP_SETDVALID(srcs) : TT_OP_CLEARDVALID(srcs, 0);
+#if defined(ARCH_BLACKHOLE)
+    if constexpr (PRODUCE)
+    {
+        using nop = ckernel::p_unpacr_nop;
+        return (srcs & SRC_B) ? TT_OP_UNPACR_NOP(
+                                    ckernel::p_srcs::SrcB,
+                                    0 /*Stream_Id*/,
+                                    0 /*Msg_Clr_Cnt*/,
+                                    nop::SET_DVALID,
+                                    0 /*Clr_to1_fmt_Ctrl*/,
+                                    nop::WAIT_LIKE_UNPACR,
+                                    0 /*Bank_Clr_Ctrl*/,
+                                    0 /*Src_ClrVal_Ctrl*/,
+                                    nop::UNP_ZEROSRC)
+                              : TT_OP_NOP;
+    }
+    else
+#endif
+    {
+        return PRODUCE ? TT_OP_SETDVALID(srcs) : TT_OP_CLEARDVALID(srcs, 0);
+    }
 }
 
 // Template 0 with one handshake per iteration, of kind0 where the zmask bit is 0 and of kind1 where it is 1, and the
@@ -354,11 +397,11 @@ inline void srcb_reuse(const std::uint32_t a_count, std::uint32_t periods)
 #endif
 
 // eltwise_binary_test.cpp's source mock as one stream: COL reuses a SrcB per face row, SCALAR per tile, NONE and ROW hand
-// over both sources per face. Wormhole isolate mocks only.
+// over both sources per face. Wormhole and Blackhole isolate mocks only.
 template <bool PRODUCE, ckernel::BroadcastType BTYPE>
 inline void _perf_mock_binary_(const std::uint32_t tiles, const std::uint32_t num_faces_r, const std::uint32_t num_faces_c)
 {
-#if defined(ARCH_WORMHOLE)
+#if defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)
     if constexpr (BTYPE == ckernel::BroadcastType::COL)
     {
         llk_perf_mock::srcb_reuse<PRODUCE>(num_faces_c, tiles * num_faces_r);
@@ -375,11 +418,11 @@ inline void _perf_mock_binary_(const std::uint32_t tiles, const std::uint32_t nu
 }
 
 // periods x (one SrcB handshake and a_count SrcA ones), the producer giving B first and the consumer taking it back last.
-// Wormhole isolate mocks only.
+// Wormhole and Blackhole isolate mocks only.
 template <bool PRODUCE>
 inline void _perf_mock_srcb_reuse_(const std::uint32_t a_count, const std::uint32_t periods)
 {
-#if defined(ARCH_WORMHOLE)
+#if defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)
     llk_perf_mock::srcb_reuse<PRODUCE>(a_count, periods);
 #endif
 }
@@ -525,11 +568,11 @@ inline void _perf_math_loop_clear_valid(std::uint32_t iterations)
     }
 }
 
-// iterations source handshakes for the run type RUN_TYPE: one MOP stream on Wormhole isolate runs, else the RISC-V loop
+// iterations source handshakes for the run type RUN_TYPE: one MOP stream on Wormhole and Blackhole isolate runs, else the RISC-V loop
 template <bool set_a, bool set_b, PerfRunType RUN_TYPE>
 inline void _perf_unpack_stream_set_valid(std::uint32_t iterations)
 {
-#if defined(ARCH_WORMHOLE)
+#if defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)
     if constexpr (perf_mock_mop<RUN_TYPE>())
     {
         return llk_perf_mock::run<true>((set_b ? llk_perf_mock::SRC_B : 0) | (set_a ? llk_perf_mock::SRC_A : 0), iterations);
@@ -541,7 +584,7 @@ inline void _perf_unpack_stream_set_valid(std::uint32_t iterations)
 template <bool clear_a, bool clear_b, PerfRunType RUN_TYPE>
 inline void _perf_math_stream_clear_valid(std::uint32_t iterations)
 {
-#if defined(ARCH_WORMHOLE)
+#if defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)
     if constexpr (perf_mock_mop<RUN_TYPE>())
     {
         return llk_perf_mock::run<false>((clear_b ? llk_perf_mock::SRC_B : 0) | (clear_a ? llk_perf_mock::SRC_A : 0), iterations);
@@ -550,11 +593,11 @@ inline void _perf_math_stream_clear_valid(std::uint32_t iterations)
     _perf_math_loop_clear_valid<clear_a, clear_b>(iterations);
 }
 
-// periods x (paired handshakes of both sources, then b_only SrcB ones): one MOP stream on Wormhole isolate runs, else the RISC-V loop
+// periods x (paired handshakes of both sources, then b_only SrcB ones): one MOP stream on Wormhole and Blackhole isolate runs, else the RISC-V loop
 template <PerfRunType RUN_TYPE>
 inline void _perf_unpack_stream_ab_then_b(const std::uint32_t paired, const std::uint32_t b_only, const std::uint32_t periods)
 {
-#if defined(ARCH_WORMHOLE)
+#if defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)
     if constexpr (perf_mock_mop<RUN_TYPE>())
     {
         return llk_perf_mock::ab_then_b<true>(paired, b_only, periods);
@@ -570,7 +613,7 @@ inline void _perf_unpack_stream_ab_then_b(const std::uint32_t paired, const std:
 template <PerfRunType RUN_TYPE>
 inline void _perf_math_stream_ab_then_b(const std::uint32_t paired, const std::uint32_t b_only, const std::uint32_t periods)
 {
-#if defined(ARCH_WORMHOLE)
+#if defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)
     if constexpr (perf_mock_mop<RUN_TYPE>())
     {
         return llk_perf_mock::ab_then_b<false>(paired, b_only, periods);
@@ -592,6 +635,7 @@ inline void _perf_math_stream_ab_then_b(const std::uint32_t paired, const std::u
 inline void _perf_math_unpack_to_dest_handshakes(
     const std::uint32_t loops, const std::uint32_t tiles, const std::uint32_t dst_count, const std::uint32_t dst_first = 0)
 {
+#if defined(ARCH_WORMHOLE)
     for (std::uint32_t loop = 0; loop < loops; ++loop)
     {
         for (std::uint32_t tile = 0; tile < tiles; ++tile)
@@ -601,6 +645,12 @@ inline void _perf_math_unpack_to_dest_handshakes(
             ckernel::math::math_unpack_to_dest_tile_ready();
         }
     }
+#else
+    (void)loops;
+    (void)tiles;
+    (void)dst_count;
+    (void)dst_first;
+#endif
 }
 #endif
 
