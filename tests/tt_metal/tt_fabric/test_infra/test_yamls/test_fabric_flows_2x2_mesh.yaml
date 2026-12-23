@@ -1,0 +1,57 @@
+# One- and two-sender flows on a 2x2 mesh.
+Tests:
+  - name: "OneHopE"
+    benchmark_mode: true
+    sync: true
+    top_level_iterations: 2
+    fabric_setup: {topology: Mesh}
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults: {ftype: unicast, ntype: unicast_write, num_links: 1, num_packets: 50000}
+    senders:
+      - device: [0, [0, 0]]
+        patterns:
+          - destination: {device: [0, [0, 1]]}
+
+  - name: "OneHopS"
+    benchmark_mode: true
+    sync: true
+    top_level_iterations: 2
+    fabric_setup: {topology: Mesh}
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults: {ftype: unicast, ntype: unicast_write, num_links: 1, num_packets: 50000}
+    senders:
+      - device: [0, [0, 0]]
+        patterns:
+          - destination: {device: [0, [1, 0]]}
+
+  - name: "Corner"
+    benchmark_mode: true
+    sync: true
+    top_level_iterations: 2
+    fabric_setup: {topology: Mesh}
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults: {ftype: unicast, ntype: unicast_write, num_links: 1, num_packets: 50000}
+    senders:
+      - device: [0, [0, 0]]
+        patterns:
+          - destination: {device: [0, [1, 1]]}
+
+  - name: "CornerShared"
+    benchmark_mode: true
+    sync: true
+    top_level_iterations: 2
+    fabric_setup: {topology: Mesh}
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults: {ftype: unicast, ntype: unicast_write, num_links: 1, num_packets: 50000}
+    senders:
+      - device: [0, [0, 0]]
+        patterns:
+          - destination: {device: [0, [1, 1]]}
+      - device: [0, [1, 0]]
+        patterns:
+          - destination: {device: [0, [1, 1]]}
+

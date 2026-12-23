@@ -38,10 +38,26 @@
   upload_benchmarks: true
 
 - name: BH ubench - Fabric BW && Latency
-  cmd: TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml
+  # TEMPORARY, not for merge: routers from the stock builder (st), sized per router up to
+  # their targets (old), and with the slots left over shared out (new); router telemetry off.
+  # A rate outside the golden band fails a run, so every run is kept and the job fails only when one has no results.
+  cmd: |
+    export TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 TT_FABRIC_NO_BW_TELEMETRY=1
+    Y=./tests/tt_metal/tt_fabric/test_infra/test_yamls; missing=0; n=0
+    for arm in st old new new old st; do
+      n=$((n+1)); unset TT_METAL_FABRIC_GRAPH_BUILDER TT_FDP_STOP_AT_TARGET; [ $arm = st ] || export TT_METAL_FABRIC_GRAPH_BUILDER=1; [ $arm != old ] || export TT_FDP_STOP_AT_TARGET=1
+      for y in test_fabric_flows_2x2_mesh test_fabric_ubench_at_least_2x2_mesh; do
+        d=generated/fabric/$n-$arm-$y; mkdir -p $d; rm -f generated/fabric/*.csv; rc=0
+        timeout 900 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config $Y/$y.yaml > $d/log.txt 2>&1 || rc=$?
+        cp generated/fabric/*.csv $d/ || missing=1
+        echo "$n $arm $y rc=$rc sized=$(grep -c 'routers sized per router' $d/log.txt) stop=$(grep -c 'stops at the targets' $d/log.txt) telemetry=$(grep -c 'Telemetry from MeshCoordinate' $d/log.txt) $(grep -o 'Tests: [0-9]* executed, [0-9]* failed' $d/log.txt)"
+        [ $rc != 124 ] || { echo "timed out"; exit 1; }
+      done
+    done
+    exit $missing
   skus:
     bh_quietbox_2:
-      timeout: 10
+      timeout: 60
   team: scaleout
   budget_type: perf
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
