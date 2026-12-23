@@ -3,7 +3,10 @@
 
 """Selective CPU reads from the official GLM-5.4 MXFP8 checkpoint."""
 
+import hashlib
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -26,15 +29,48 @@ class GLM54Checkpoint:
         self.quantization_config = quant
         self.keys = checkpoint_keys(self.path)
 
-    def generation(self) -> dict:
-        """Identify the generation of every input used by a local, resumable conversion."""
+    def _source_files(self) -> set[str]:
         index = self.path / "model.safetensors.index.json"
-        files = {"config.json", index.name, *json.loads(index.read_text())["weight_map"].values()}
-        generations = {}
-        for name in sorted(files):
+        return {"config.json", index.name, *json.loads(index.read_text())["weight_map"].values()}
+
+    def _digest(self, name: str) -> str:
+        path = self.path / name
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(8 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def generation(self) -> dict:
+        """Bind a cache to the contents of config, index and all shards, with cheap local generation checks."""
+        names = sorted(self._source_files())
+        files = {}
+        for name in names:
             stat = (self.path / name).stat()
-            generations[name] = [stat.st_ino, stat.st_size, stat.st_ctime_ns]
-        return {"version": 1, "checkpoint": str(self.path.resolve()), "files": generations}
+            files[name] = [stat.st_ino, stat.st_ctime_ns, stat.st_size]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for name, digest in zip(names, pool.map(self._digest, names)):
+                files[name].append(digest)
+        return {"version": 1, "filesystem": os.statvfs(self.path).f_fsid, "files": files}
+
+    def assert_generation(self, record: dict) -> None:
+        """Check file generations on the same mount; verify content hashes on copied snapshots."""
+        if record.get("version") != 1 or set(record.get("files", {})) != self._source_files():
+            raise ValueError("GLM-5.4 checkpoint files differ from the prepared cache")
+        same_fs = record["filesystem"] == os.statvfs(self.path).f_fsid
+        changed = []
+        for name, (inode, ctime, size, _) in record["files"].items():
+            stat = (self.path / name).stat()
+            if stat.st_size != size:
+                raise ValueError(f"GLM-5.4 checkpoint {name} differs from the prepared cache")
+            if not same_fs or (stat.st_ino, stat.st_ctime_ns) != (inode, ctime):
+                changed.append(name)
+        # A copied checkpoint can retain the download metadata and original mtime even if
+        # bytes have since changed. Only actual digests establish cross-filesystem equivalence.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for name, digest in zip(changed, pool.map(self._digest, changed)):
+                if digest != record["files"][name][3]:
+                    raise ValueError(f"GLM-5.4 checkpoint {name} differs from the prepared cache")
 
     def tensors(self, names: dict[str, str], *, dtype: torch.dtype | None = None) -> dict[str, torch.Tensor]:
         """Read each requested tensor together with its scale, preserving unquantized dtypes by default."""

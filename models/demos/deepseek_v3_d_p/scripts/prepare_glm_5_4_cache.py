@@ -85,14 +85,14 @@ def build(checkpoint_dir: Path, cache_root: Path) -> Path:
                 raise ValueError("GLM-5.4 SC4 stages require a mock 32-chip Blackhole Galaxy")
             work = destination.parent / ("." + destination.name + ".incomplete")
             work.mkdir(exist_ok=True)
-            generation = checkpoint.generation()
             identity = work / "source.json"
             if identity.exists():
-                if json.loads(identity.read_text()) != generation:
-                    raise ValueError(f"Checkpoint changed since conversion began at {work}; use a new cache root")
+                generation = json.loads(identity.read_text())
+                checkpoint.assert_generation(generation)
             else:
                 if any(work.iterdir()):
                     raise ValueError(f"Missing checkpoint identity in nonempty work directory {work}")
+                generation = checkpoint.generation()
                 identity.write_text(json.dumps(generation))
 
             def embedding_and_head(part: Path) -> None:
@@ -124,8 +124,7 @@ def build(checkpoint_dir: Path, cache_root: Path) -> Path:
 
                 build_part(work, f"layer_{idx}", write_layer)
 
-            if generation != checkpoint.generation():
-                raise ValueError("Checkpoint changed during conversion; use a new cache root")
+            checkpoint.assert_generation(generation)
             # Hard links assemble the runtime's flat layout without duplicating the weight data.
             with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".publish-") as temporary:
                 cache = Path(temporary) / destination.name

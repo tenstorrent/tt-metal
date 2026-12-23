@@ -5,6 +5,7 @@
 
 import json
 import os
+import shutil
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -129,3 +130,33 @@ def test_glm54_mxfp8_scales_are_biased_exponents_per_row_and_32_columns(tmp_path
     assert weight.dtype == torch.bfloat16
     assert weight[0, [0, 31, 32]].tolist() == [-0.0087890625, 2**-15, 1.0]
     assert weight[1, [0, 31, 32]].tolist() == [2.0, 2.0, 0.5]
+
+
+def test_glm54_cache_matches_checkpoint_contents_across_copies(tmp_path, expect_error):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
+
+    original = tmp_path / "original"
+    original.mkdir()
+    write_shards(original, {"weights.safetensors": {"w": torch.ones(2)}})
+    (original / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "glm_loop",
+                "text_config": {},
+                "quantization_config": {"quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [1, 32]},
+            }
+        )
+    )
+    source = GLM54Checkpoint(original)
+    identity = source.generation()
+    source.assert_generation(identity)
+    copied = tmp_path / "copy"
+    shutil.copytree(original, copied)
+    replica = GLM54Checkpoint(copied)
+    replica.assert_generation(identity)
+    shard = copied / "weights.safetensors"
+    with shard.open("r+b") as stream:
+        stream.seek(-1, 2)
+        stream.write(b"\0")
+    with expect_error(ValueError, "checkpoint weights.safetensors differs"):
+        replica.assert_generation(identity)
