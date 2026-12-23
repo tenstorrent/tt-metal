@@ -600,8 +600,16 @@ std::vector<std::optional<Plan2D>> plan_2d_multi(
     // PLAN2 (DESIGN.md 2.117): the workers are the planner's pool (plan_pool.hpp: kept between calls, so their
     // thread-local memos stay warm), not threads started per call; the same count and the same jobs
     const size_t m = std::min<size_t>(nth, jobs.size() + (alongside ? 1 : 0));
-    // (alongside: the caller's own work (price_ag: the split path's plan), on the calling thread)
-    plan_pool::par_tasks(unsigned(m > 0 ? m - 1 : 0), work, alongside);
+    // (alongside: the caller's own work (price_ag: the split path's plan), on the calling thread, also on its own thread
+    // only: the searches are the parallel work, and its own speculation took workers from them in a long-lived process)
+    std::function<void()> along;
+    if (alongside) {
+        along = [&] {
+            const plan_pool::NestedScope nested;
+            alongside();
+        };
+    }
+    plan_pool::par_tasks(unsigned(m > 0 ? m - 1 : 0), work, along);
     std::vector<std::optional<Plan2D>> out(as.size());
     for (size_t i = 0; i < as.size(); ++i) {
         // GCL13: an alias takes its source's jobs whose ibw it lists, in the same order and by the same rule
