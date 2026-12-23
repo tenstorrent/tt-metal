@@ -2002,8 +2002,9 @@ jobs:
               text: $text
             }')
 
-          # A mention of someone outside the channel does not notify them.
-          python3 .github/scripts/codeowners_slack.py invite --channel "$SLACK_CHANNEL" --users "$PINGED_SLACK_IDS"
+          # A mention of someone outside the channel does not notify them. The author notes can mention more users.
+          NOTE_SLACK_IDS=$(python3 -c 'import re, sys; print(",".join(re.findall(r"<@([A-Z0-9]+)>", sys.stdin.read())))' <<< "$AUTHOR_NOTES")
+          python3 .github/scripts/codeowners_slack.py invite --channel "$SLACK_CHANNEL" --users "$PINGED_SLACK_IDS,$NOTE_SLACK_IDS"
 
           echo "Sending direct ping to Slack..."
           SLACK_RESPONSE=$(curl -s --max-time 30 -X POST \

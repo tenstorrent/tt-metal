@@ -312,12 +312,12 @@ class SlackDirectory:
         live = [u for u in self.users if not u.get("deleted")]
         gone = [u for u in self.users if u.get("deleted")]
         # Exact matches in both pools come before any word-by-word guess: a leaver with an exact deactivated
-        # profile must not resolve to a live colleague who merely shares a first name.
+        # profile must not resolve to a live colleague who merely shares a first name. A deactivated account is
+        # only ever matched exactly, so a shared first name never marks a current owner as a leaver.
         return (
             self._match_in(login, live, fuzzy=False)
             or self._match_in(login, gone, fuzzy=False)
             or self._match_in(login, live, fuzzy=True)
-            or self._match_in(login, gone, fuzzy=True)
         )
 
     def _match_in(self, login: str, users: list[dict], fuzzy: bool) -> dict | None:
@@ -327,7 +327,8 @@ class SlackDirectory:
         # resolve to a different person here than in the ping itself.
         if not users:
             return None
-        full_name = self.full_name(login)
+        # As in the workflow, a GitHub account with no full name is matched by its login instead.
+        full_name = self.full_name(login) or login
         if fuzzy:
             return self._match_words(full_name, users)
         if full_name:
