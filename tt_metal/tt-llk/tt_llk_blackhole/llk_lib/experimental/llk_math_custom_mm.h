@@ -278,14 +278,29 @@ inline void custom_mm_configure_hifi2_addrmod(const bool phase1_scratch = false)
         .set(ADDR_MOD_3); // Next inner dimension, resets everything, back to fidelity phase 0
 
     constexpr std::int16_t scratch_incr = static_cast<std::int16_t>(CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET - 24);
-    addr_mod_t {
-        .srca     = {.incr = 0, .clr = 1, .cr = 0},
-        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
-        .dest     = {.incr = static_cast<std::int16_t>(phase1_scratch ? scratch_incr : 0), .clr = 0, .cr = static_cast<std::uint8_t>(phase1_scratch ? 0 : 1)},
-        .fidelity = {.incr = 1, .clr = 0},
+    // phase1_scratch is a runtime value in a kernel (it depends on the ALU_ACC_CTRL read and on ct_dim), and SETC16
+    // encodes the address mode as an immediate, so each branch sets compile-time fields.
+    if (phase1_scratch)
+    {
+        addr_mod_t {
+            .srca     = {.incr = 0, .clr = 1, .cr = 0},
+            .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+            .dest     = {.incr = scratch_incr, .clr = 0, .cr = 0},
+            .fidelity = {.incr = 1, .clr = 0},
+        }
+            .set(ADDR_MOD_4); // Back to the start of the tile in SrcA and SrcB, next fidelity phase; DEST from +24 on to
+                              // the phase-1 scratch rows (+256) with CR left at the tile start
     }
-        .set(ADDR_MOD_4); // Back to the start of the tile in SrcA and SrcB, next fidelity phase; DEST to the tile start,
-                          // or from +24 on to the phase-1 scratch rows (+256) with CR left at the tile start
+    else
+    {
+        addr_mod_t {
+            .srca     = {.incr = 0, .clr = 1, .cr = 0},
+            .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+            .dest     = {.incr = 0, .clr = 0, .cr = 1},
+            .fidelity = {.incr = 1, .clr = 0},
+        }
+            .set(ADDR_MOD_4); // Back to the start of the tile in SrcA, SrcB and DEST, next fidelity phase
+    }
 
     addr_mod_t {
         .srca     = {.incr = 0, .clr = 1, .cr = 0},
