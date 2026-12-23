@@ -632,9 +632,10 @@ def test_eltwise_deterministic_and_correct(device, spec, dtype):
         got_torch = ttnn.to_torch(got)
         stats.golden_compares += 1
         try:
-            # PCC would pass an integer op that is consistently off (-x for ~x) or a nextafter that returns its
-            # input, so those compare exactly: nextafter where the source and the result are finite and normal.
-            if want.dtype == torch.int32:
+            # PCC would pass an integer op that is consistently off (-x for ~x), a rounding op or a nextafter that
+            # returns its input, so those compare exactly: nextafter where the source and the result are finite
+            # and normal.
+            if want.dtype == torch.int32 or spec.name in ("ceil", "floor", "trunc"):
                 assert torch.equal(got_torch, want), "differs from the golden"
             elif spec.name == "nextafter":
                 source = torch_operands[0]
