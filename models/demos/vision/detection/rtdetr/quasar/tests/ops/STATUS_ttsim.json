@@ -1,0 +1,922 @@
+{
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[backbone_468-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[backbone_468_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[backbone_468_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[backbone_468_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[decoder_298-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[decoder_298_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[decoder_325-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[decoder_610-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[encoder_353-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[encoder_353_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[encoder_353_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[encoder_470-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[encoder_470_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[encoder_470_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[encoder_701-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_add.py::test_add[model_345-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_addcmul.py::test_addcmul[decoder_386-device_params0]": [
+"failed",
+"killed the process: [38973] ERROR: UnsupportedFunctionality: sfpu_dest_mode: fmt=255",
+"ttnn.addcmul"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_avg_pool2d.py::test_avg_pool2d[backbone_533-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.avg_pool2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_avg_pool2d.py::test_avg_pool2d[backbone_533_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.avg_pool2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_avg_pool2d.py::test_avg_pool2d[backbone_533_3-device_params0]": [
+"failed",
+"killed the process: [126424] ERROR: UnsupportedFunctionality: tile_counter_write_local: post: tile counter overflowed capacity",
+"ttnn.experimental.quasar.avg_pool2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_concat.py::test_concat[encoder_233-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_concat.py::test_concat[encoder_233_2-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_concat.py::test_concat[encoder_269-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_concat.py::test_concat[model_299-device_params0]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_10-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_11-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_12-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_13-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_14-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_15-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_16-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_17-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_18-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_19-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_20-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_21-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_22-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_23-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_24-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_25-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_26-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_27-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_28-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_29-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_30-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_31-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_32-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_33-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_34-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_35-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_36-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_37-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_38-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_39-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_4-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_40-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_41-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_42-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_43-device_params0]": [
+"failed",
+"RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp:6708: fused_activation.value().op_type == UnaryOpType::RELU\ninfo:\nQuasar 1D matmul fused activation only supports RELU (packer); packer-thread SFPU activations (SFPU_ACTIVATION) are not supported.",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_44-device_params0]": [
+"failed",
+"RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.cpp:6708: fused_activation.value().op_type == UnaryOpType::RELU\ninfo:\nQuasar 1D matmul fused activation only supports RELU (packer); packer-thread SFPU activations (SFPU_ACTIVATION) are not supported.",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_5-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_6-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_7-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_8-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_conv2d.py::test_conv2d[backbone_709_9-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.conv2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_embedding.py::test_embedding[model_361-device_params0]": [
+"xfail",
+"Input must be UINT32 or BFLOAT16",
+"ttnn.embedding"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_embedding.py::test_embedding[model_368-device_params0]": [
+"xfail",
+"Input must be UINT32 or BFLOAT16",
+"ttnn.embedding"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_grid_sample.py::test_grid_sample[decoder_274-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.grid_sample"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_grid_sample.py::test_grid_sample[decoder_274_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.grid_sample"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_grid_sample.py::test_grid_sample[decoder_274_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.grid_sample"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_layer_norm.py::test_layer_norm[decoder_487-device_params0]": [
+"passed",
+"",
+"ttnn.layer_norm"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_layer_norm.py::test_layer_norm[encoder_607-device_params0]": [
+"passed",
+"",
+"ttnn.layer_norm"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_layer_norm.py::test_layer_norm[model_314-device_params0]": [
+"passed",
+"",
+"ttnn.layer_norm"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_101-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_107-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_330-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_347-device_params0]": [
+"failed",
+"RuntimeError: TT_THROW @ ttnn/cpp/ttnn/operations/experimental/quasar/binary_ng/device/binary_ng_device_operation.cpp:1004: tt::exception\ninfo:\nttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::BFLOAT16 Layout::TILE, broadcast ROW_B. On Quasar the native factory runs what its gate admits; TTNN_QSR_NATIVE=0 selects the deprecated Metal 2.0 factory instead, which refuses a float32 subtile broadcast and a DRAM shard. Unsupported cases include mixed a and b dtypes (except bf16 with MX, and float32 with bf16 in add, subtract, multiply, divide, maximum and minimum, where only the float32 operand may take a subtile broadcast), int32, row-major layout, where with a scalar unless its condition and value are bf16 of one shape and interleaved, quantization, zero volume, an op or format that the native gate does not admit, and TTNN_QSR_* thread counts that break a ring's ratio, or that put more reader than compute threads beside a COL, SCALAR or scalar operand. On Wormhole or Blackhole, use the production ttnn op.",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_358-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_403-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_56-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_56_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_613-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_63-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[decoder_63_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[encoder_703-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[encoder_703_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[encoder_757-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[encoder_764-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[model_322-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[model_325-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_linear.py::test_linear[model_339-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_max.py::test_max[model_347-device_params0]": [
+"passed",
+"",
+"ttnn.max"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_max_pool2d.py::test_max_pool2d[backbone_229-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.max_pool2d"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_multiply.py::test_multiply[decoder_225-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.multiply"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_multiply.py::test_multiply[decoder_291-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.multiply"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_multiply.py::test_multiply[model_308-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.multiply"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_permute.py::test_permute[backbone_220-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_permute.py::test_permute[decoder_210-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_permute.py::test_permute[decoder_226-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_permute.py::test_permute[decoder_243-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_permute.py::test_permute[decoder_305-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_permute.py::test_permute[encoder_708-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_permute.py::test_permute[encoder_708_2-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_permute.py::test_permute[encoder_720-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_permute.py::test_permute[encoder_720_2-device_params0]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_211-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_227-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_244-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_258-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_258_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_258_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_263-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_269-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_286-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_293-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_304-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_306-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_335-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_353-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_363-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_368-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[decoder_377-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_176-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_176_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_188-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_188_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_552-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_560-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_707-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_707_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_721-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[encoder_721_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[model_297-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_reshape.py::test_reshape[model_297_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_scaled_dot_product_attention.py::test_scaled_dot_product_attention[encoder_716-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.transformer.scaled_dot_product_attention"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_scaled_dot_product_attention.py::test_scaled_dot_product_attention[encoder_716_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.transformer.scaled_dot_product_attention"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_sigmoid.py::test_sigmoid[decoder_593-device_params0]": [
+"passed",
+"",
+"ttnn.sigmoid"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_slice.py::test_slice[decoder_375-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_slice.py::test_slice[decoder_376-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_slice.py::test_slice[model_357-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_slice.py::test_slice[model_389-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_slice.py::test_slice[model_390-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_softmax.py::test_softmax[decoder_367-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.softmax"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_split.py::test_split[decoder_218-device_params0]": [
+"passed",
+"",
+"ttnn.split"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_split.py::test_split[decoder_237-device_params0]": [
+"passed",
+"",
+"ttnn.split"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_split.py::test_split[decoder_254-device_params0]": [
+"passed",
+"",
+"ttnn.split"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_squeeze.py::test_squeeze[model_389-device_params0]": [
+"passed",
+"",
+"ttnn.squeeze"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_squeeze.py::test_squeeze[model_390-device_params0]": [
+"passed",
+"",
+"ttnn.squeeze"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_stack.py::test_stack[decoder_623-device_params0]": [
+"passed",
+"",
+"ttnn.stack"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_stack.py::test_stack[decoder_624-device_params0]": [
+"passed",
+"",
+"ttnn.stack"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_stack.py::test_stack[decoder_625-device_params0]": [
+"passed",
+"",
+"ttnn.stack"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_subtract.py::test_subtract[decoder_225-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.subtract"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_sum.py::test_sum[decoder_292-device_params0]": [
+"failed",
+"RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:678: !(is_gen2_arch(arch) && self_loop_kernel->is_data_movement_kernel())\ninfo:\nDataflowBuffer 'clear_value' is self-looped by data-movement kernel 'reader' (bound as both PRODUCER and CONSUMER). Self-loop DFBs are not supported for data-movement kernels on Gen2 architectures. Consider using a scratchpad or LocalTensorAccessor instead.",
+"ttnn.sum"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[decoder_212-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[decoder_231-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[decoder_248-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[decoder_307-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[encoder_173-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[encoder_173_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[encoder_173_3-device_params0]": [
+"failed",
+"RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:678: !(is_gen2_arch(arch) && self_loop_kernel->is_data_movement_kernel())\ninfo:\nDataflowBuffer 'out_sharded' is self-looped by data-movement kernel 'writer' (bound as both PRODUCER and CONSUMER). Self-loop DFBs are not supported for data-movement kernels on Gen2 architectures. Consider using a scratchpad or LocalTensorAccessor instead.",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[encoder_229-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[encoder_229_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[encoder_231-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[encoder_548-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[model_300-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_layout.py::test_to_layout[model_348-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[backbone_299-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[backbone_299_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[backbone_299_3-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[decoder_221-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[decoder_239-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[encoder_174-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[encoder_174_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[encoder_230-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[encoder_544-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_topk_large_indices.py::test_topk_large_indices[model_354-device_params0]": [
+"failed",
+"RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/quasar/topk_large_indices/device/topk_large_indices_device_operation.cpp:31: arch == tt::ARCH::BLACKHOLE\ninfo:\ntopk_large_indices is only supported on Blackhole architecture, got quasar",
+"ttnn.experimental.quasar.topk_large_indices"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_typecast.py::test_typecast[decoder_374-device_params0]": [
+"passed",
+"",
+"ttnn.typecast"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_typecast.py::test_typecast[model_356-device_params0]": [
+"failed",
+"RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch)\ninfo:\nDFB 'in' has data format 'UInt32' which is not supported on architecture quasar",
+"ttnn.typecast"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_unsqueeze.py::test_unsqueeze[decoder_596-device_params0]": [
+"passed",
+"",
+"ttnn.unsqueeze"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_upsample.py::test_upsample[encoder_178-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.upsample"
+],
+"models/demos/vision/detection/rtdetr/quasar/tests/ops/test_upsample.py::test_upsample[encoder_178_2-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.upsample"
+]
+}

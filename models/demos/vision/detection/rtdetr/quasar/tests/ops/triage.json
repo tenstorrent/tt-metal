@@ -1,0 +1,101 @@
+[
+  {
+    "platform": "ttsim",
+    "op": "conv2d",
+    "error": "matmul fused activation only supports RELU",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "A 1x1 conv with SILU runs as a matmul with the activation fused, and the Quasar matmul factories fuse only RELU, in the packer (matmul_multicore_reuse_mcast_1d_program_factory.cpp:5662).",
+    "fix": "Add the SFPU fused activation to the Quasar matmul kernels, or have the Quasar conv2d run a non-RELU activation as its own op after the matmul.",
+    "evidence": "the TT_FATAL the error names; the 3x3 SILU convs, which do not run as a matmul, pass"
+  },
+  {
+    "platform": "ttsim",
+    "op": "to_layout",
+    "error": "'out_sharded' is self-looped by data-movement kernel",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The sharded-output untilize binds its borrowed output shard as producer and consumer of the writer (untilize_with_unpadding_multi_core_sharded_program_factory.cpp), and Quasar refuses a self-looped buffer on a data-movement kernel (dfb.cpp:672).",
+    "fix": "Give the writer the output shard through a LocalTensorAccessor instead of a dataflow buffer with no consumer.",
+    "evidence": "both bindings in the factory's out_sharded branch and the check's message, which proposes that fix"
+  },
+  {
+    "platform": "blackhole",
+    "op": "softmax",
+    "error": "DM threads, but the target architecture does not support multi-threaded kernels",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar softmax runs its reader and writer on several DM threads, which only Quasar has; Blackhole rejects the kernels. Not a Quasar gap.",
+    "fix": "None needed for Quasar. On Blackhole the model runs softmax on the host (RTDETR_HOST_FALLBACK=1).",
+    "evidence": "the error names the kernel spec check; the same case passes on ttsim"
+  },
+  {
+    "op": "embedding",
+    "error": "Input must be UINT32 or BFLOAT16",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "ttnn.embedding refuses int32 indices (embedding_device_operation.cpp:55). The model's indices are int32, as Quasar has no uint32.",
+    "fix": "Accept INT32 indices in embedding: its readers take any index that is not bfloat16 as a 32-bit integer.",
+    "evidence": "the validation line the error names; EmbeddingsIndexType in embeddings_rm_program_factory.cpp:240"
+  },
+  {
+    "platform": "ttsim",
+    "op": "typecast",
+    "error": "data format 'UInt32' which is not supported on architecture quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The cast reads the uint32 indices topk_large_indices returns, and Quasar has no uint32 dataflow buffer (dfb.cpp:164, is_supported_quasar).",
+    "fix": "Return INT32 indices from the Quasar topk_large_indices; the model's typecast then goes away.",
+    "evidence": "model.py:356 is the only uint32 tensor of the model; tt_backend_api_types.cpp is_supported_quasar"
+  },
+  {
+    "platform": "ttsim",
+    "op": "topk_large_indices",
+    "error": "only supported on Blackhole",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The fork's validation accepts only Blackhole (topk_large_indices_device_operation.cpp:31).",
+    "fix": "Port topk_large_indices to Quasar, with INT32 output indices.",
+    "evidence": "the validation line the error names"
+  },
+  {
+    "platform": "ttsim",
+    "op": "linear",
+    "error": "binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::BFLOAT16",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "On Quasar a linear without a 1D or DRAM-sharded program config adds the bias through the binary add (matmul.cpp get_post_process_bias). With dtype=float32 that add is float32 + bfloat16 with the bfloat16 bias row-broadcast, and the native binary gate lets only the float32 operand broadcast.",
+    "fix": "Typecast the bias to the output dtype before that add, or let the bfloat16 operand broadcast in the native binary factory.",
+    "evidence": "the gate's message (binary_ng_device_operation.cpp select_program_factory); decoder.py:347 calls linear with dtype=ttnn.float32"
+  },
+  {
+    "platform": "ttsim",
+    "op": "sum",
+    "error": "self-looped by data-movement kernel",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "ttnn.sum has no Quasar fork; the mainline reduce H factory's row-major path binds the reader's clear_value dataflow buffer as producer and consumer, and Quasar refuses a self-looped buffer on a data-movement kernel (dfb.cpp:678).",
+    "fix": "Bind a Quasar sum, or keep that identity tile in a scratchpad instead of a self-looped buffer.",
+    "evidence": "reduce_op_multi_core_h_program_factory.cpp: CLEAR_VALUE_DFB bound twice on the reader"
+  },
+  {
+    "platform": "ttsim",
+    "op": "addcmul",
+    "error": "sfpu_dest_mode: fmt=255",
+    "area": "LLK",
+    "verified": false,
+    "cause": "The SFPU reads Dest while its format is unset (255): nothing recorded a format for the bank it uses (ttsim tensix.cpp sfpu_dest_mode).",
+    "fix": "Find which step of the float32 broadcast addcmul (ternary_addc_ops_sfpu_bcast.cpp) leaves Dest's format unset, starting with its three copy_tile inits.",
+    "evidence": "fails the same on ttsim 20635b9c and on the release v1.19.0, so not a ttsim regression; the kernel was not bisected"
+  },
+  {
+    "platform": "ttsim",
+    "op": "avg_pool2d",
+    "error": "tile counter overflowed capacity",
+    "area": "ttnn op",
+    "verified": false,
+    "cause": "A kernel posts more tiles to a dataflow buffer than it holds (ttsim tensix.cpp tile_counter_write_local); hardware would overwrite unread tiles. Only the 1024-channel call does it; the 256- and 512-channel calls pass.",
+    "fix": "Find the buffer in the Quasar pool factory (pool_multi_core_program_factory.cpp) whose size does not follow the channel count, and size it for the posted block.",
+    "evidence": "fails the same on ttsim 20635b9c and on the release v1.19.0, so not a ttsim regression; the buffer was not identified"
+  }
+]
