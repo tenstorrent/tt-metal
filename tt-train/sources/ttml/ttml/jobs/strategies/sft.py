@@ -17,7 +17,7 @@ A config selects SFT when its ``training_config`` has an ``sft_config`` block:
         eval_on_end: true         # and after the last
         checkpoint: {format: peft, save_last: true, resume_state: false, keep_last: 2}   # unset: no checkpoints
 
-Unknown keys in it are refused. ``SFTStrategy`` registers with :mod:`ttml.jobs.strategy` so :class:`TrainingJob`
+Unknown keys in it are refused. ``SFTStrategy`` registers with :mod:`ttml.jobs.strategies` so :class:`TrainingJob`
 orchestrates SFT through the generic strategy contract.
 """
 
@@ -30,9 +30,10 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Optional, Seq
 
 from pydantic import Field, ValidationError
 
-from ._block import Block, NonEmptyStr, OptionalNonEmptyStr, StrictBool, StrictInt
-from .checkpoint import Checkpoints, CheckpointSettings, optimizer_identity, precision_identity
-from .config import (
+from .._block import Block, NonEmptyStr, OptionalNonEmptyStr, StrictBool, StrictInt
+from .._registry import Registry
+from ..checkpoint import Checkpoints, CheckpointSettings, optimizer_identity, precision_identity
+from ..config import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_CHECKPOINT_DIR,
     DEFAULT_SAVE_INTERVAL,
@@ -48,16 +49,15 @@ from .config import (
     run_length,
     training_block,
 )
-from .data import DataSettings, build_dataset_provider, check_dataset_provider, load_examples
-from .device import plan_mesh
-from .model import LoraSettings, ModelSettings, build_model_provider, check_model_provider
-from .registry import Registry
-from .strategy import PreparedRun, register_strategy
+from ..data import DataSettings, build_dataset_provider, check_dataset_provider, load_examples
+from ..device import plan_mesh
+from ..model import LoraSettings, ModelSettings, build_model_provider, check_model_provider
+from . import PreparedRun, register_strategy
 
 if TYPE_CHECKING:
-    from .data import Examples
-    from .device import MeshPlan
-    from .model import BuiltModel
+    from ..data import Examples
+    from ..device import MeshPlan
+    from ..model import BuiltModel
 
 logger = logging.getLogger(__name__)
 
@@ -349,7 +349,7 @@ def build_trainer(
 
 
 class SFTStrategy:
-    """Built-in ``sft`` :class:`~ttml.jobs.strategy.JobStrategy` backed by :class:`ttml.trainers.SFTTrainer`."""
+    """Built-in ``sft`` :class:`~ttml.jobs.strategies.JobStrategy` backed by :class:`ttml.trainers.SFTTrainer`."""
 
     name = "sft"
     config_key = "sft_config"

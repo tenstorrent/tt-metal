@@ -22,9 +22,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol, Sequence
 
 if TYPE_CHECKING:
-    from .checkpoint import Checkpoints
-    from .device import MeshPlan
-    from .model import BuiltModel
+    from ..checkpoint import Checkpoints
+    from ..device import MeshPlan
+    from ..model import BuiltModel
 
 
 @dataclass

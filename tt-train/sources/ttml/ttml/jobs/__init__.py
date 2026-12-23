@@ -15,9 +15,8 @@
 
 A run's config is the YAML ``train.py`` and the GRPO examples read (``training_config``, ``device_config``,
 ``transformer_config``), with a registered strategy block in ``training_config`` (``sft_config`` is built in).
-``ttml.jobs.config`` describes it; ``read_config`` reads it into the run's settings with no device. Each component is
-a module of its own (``strategy``, ``model``, ``device``, ``data``, ``checkpoint``, ``sft``), and components a model
-bring-up or service adds are registered by name:
+``ttml.jobs.config`` describes it; ``read_config`` reads it into the run's settings with no device. Each component is a module of its own (``job``, ``callbacks``, ``config``, ``device``, ``checkpoint``, ``model``,
+``data``, ``plugins``, and ``strategies/``), and components a model bring-up or service adds are registered by name:
 
 - a training strategy (e.g. GRPO, or a fused model+loss trainer): ``register_strategy``;
 - a model provider: ``register_model_provider``;
@@ -51,8 +50,8 @@ from .model import (
     register_model_provider,
 )
 from .plugins import PluginError, load_plugins, loaded_plugins, registered_components
-from .sft import LossContext, LossSettings, SFTSettings, loss_names, register_loss
-from .strategy import JobStrategy, PreparedRun, register_strategy, strategy_names
+from .strategies import JobStrategy, PreparedRun, register_strategy, strategy_names
+from .strategies.sft import LossContext, LossSettings, SFTSettings, loss_names, register_loss
 
 __all__ = [
     "BuiltModel",

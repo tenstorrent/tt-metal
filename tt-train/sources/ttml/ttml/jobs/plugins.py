@@ -145,10 +145,9 @@ def registered_components() -> dict[str, list[str]]:
     """What a config can name now, by component kind: for a service's log, say."""
     import ttml
 
-    from . import sft
     from .data import dataset_provider_names
     from .model import model_provider_names
-    from .strategy import strategy_names
+    from .strategies import sft, strategy_names
 
     return {
         "strategies": strategy_names(),

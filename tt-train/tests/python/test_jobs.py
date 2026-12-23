@@ -101,9 +101,9 @@ def registries():
     """Every registry as the test found it, afterwards: what a test registers doesn't outlive it."""
     model = importlib.import_module("ttml.jobs.model")
     data = importlib.import_module("ttml.jobs.data")
-    sft = importlib.import_module("ttml.jobs.sft")
+    sft = importlib.import_module("ttml.jobs.strategies.sft")
     plugins = importlib.import_module("ttml.jobs.plugins")
-    strategy = importlib.import_module("ttml.jobs.strategy")
+    strategy = importlib.import_module("ttml.jobs.strategies")
     saved = [
         (model._MODEL_PROVIDERS._factories, dict(model._MODEL_PROVIDERS._factories)),
         (data._DATASET_PROVIDERS._factories, dict(data._DATASET_PROVIDERS._factories)),
@@ -531,7 +531,7 @@ def test_an_unknown_component_is_refused_before_a_device_opens(hf_dir, change, m
 
 def test_cheap_checks_fail_before_model_provider_runs(monkeypatch, expect_error):
     """Typos in optimizer/loss/provider/DP batch fail before build_model_provider touches disk or downloads weights."""
-    sft_mod = importlib.import_module("ttml.jobs.sft")
+    sft_mod = importlib.import_module("ttml.jobs.strategies.sft")
     called = []
     monkeypatch.setattr(sft_mod, "build_model_provider", lambda *a, **kw: called.append(a))
 
@@ -697,7 +697,7 @@ def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(monkeyp
         def load_checkpoint(self, path):
             raise RuntimeError("corrupt checkpoint chunk")
 
-    sft_mod = importlib.import_module("ttml.jobs.sft")
+    sft_mod = importlib.import_module("ttml.jobs.strategies.sft")
     monkeypatch.setattr(sft_mod, "plan_mesh", lambda *_: FakeMesh())
     monkeypatch.setattr(sft_mod, "build_model_provider", lambda *_: FakeModelProvider())
     monkeypatch.setattr(sft_mod.Checkpoints, "find_resume", lambda *_: "/fake/ckpt-step-2")
@@ -936,8 +936,8 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
     from ttml.jobs.data import DataSettings, load_examples
     from ttml.jobs.device import plan_mesh
     from ttml.jobs.model import HfModelProvider, ModelSettings, runner_overrides
-    from ttml.jobs.registry import Registry
-    from ttml.jobs.sft import _pad_token_id
+    from ttml.jobs._registry import Registry
+    from ttml.jobs.strategies.sft import _pad_token_id
 
     # InMemoryProvider & load_examples guards.
     with expect_error(TypeError, "sequence of examples"):
@@ -980,8 +980,8 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
         "losses",
         "optimizers",
     }
-    assert ttml.jobs.register_loss is importlib.import_module("ttml.jobs.sft").register_loss
-    assert ttml.jobs.loss_names is importlib.import_module("ttml.jobs.sft").loss_names
+    assert ttml.jobs.register_loss is importlib.import_module("ttml.jobs.strategies.sft").register_loss
+    assert ttml.jobs.loss_names is importlib.import_module("ttml.jobs.strategies.sft").loss_names
 
 
 def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, monkeypatch, expect_error):
@@ -1514,7 +1514,7 @@ import numpy as np
 import ttml
 from ttml.jobs import InMemoryProvider, register_dataset_provider, register_model_provider
 from ttml.jobs.model import HfModelProvider
-from ttml.jobs.sft import register_loss
+from ttml.jobs.strategies.sft import register_loss
 
 calls = []
 
