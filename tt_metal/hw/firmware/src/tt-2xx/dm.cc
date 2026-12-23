@@ -327,6 +327,21 @@ inline void signal_dispatch_core_done(volatile tt_l1_ptr go_msg_t* go_message, u
     }
 }
 
+#if defined(WATCHER_ENABLED)
+#define WATCHER_ONLY_NOINLINE __attribute__((noinline))
+#else
+#define WATCHER_ONLY_NOINLINE __attribute__((always_inline))
+#endif
+
+WATCHER_ONLY_NOINLINE inline uintptr_t tensix_firmware_config_init(uint32_t hartid) {
+    return firmware_config_init(mailboxes, ProgrammableCoreType::TENSIX, hartid);
+}
+
+WATCHER_ONLY_NOINLINE inline void subordinate_setup_local_dfb_interfaces(
+    uint32_t tt_l1_ptr* dfb_l1_base, uint32_t num_local_dfbs) {
+    setup_local_dfb_interfaces(dfb_l1_base, num_local_dfbs);
+}
+
 extern "C" uint32_t _start1() {
     configure_csr();
     // Raw read: hw_thread_idx has not been filled yet, and do_thread_crt1() below zeroes the .tbss
@@ -486,7 +501,7 @@ extern "C" uint32_t _start1() {
                 //     { subordinate_sync.dm1 = RUN_SYNC_MSG_LOAD;
                 // }
                 // Copies from L1 to IRAM on chips where NCRISC has IRAM
-                uintptr_t kernel_config_base = firmware_config_init(mailboxes, ProgrammableCoreType::TENSIX, hartid);
+                uintptr_t kernel_config_base = tensix_firmware_config_init(hartid);
 
                 // Initialize wait for kernels
                 for (uint32_t i = 0; i < MaxNumKernels; i++) {
@@ -613,7 +628,7 @@ extern "C" uint32_t _start1() {
         uint32_t launch_msg_rd_ptr = mailboxes->launch_msg_rd_ptr;
         launch_msg_t* launch_msg = &(mailboxes->launch[launch_msg_rd_ptr]);
 
-        uintptr_t kernel_config_base = firmware_config_init(mailboxes, ProgrammableCoreType::TENSIX, hartid);
+        uintptr_t kernel_config_base = tensix_firmware_config_init(hartid);
         int index = hartid;
 
         uintptr_t kernel_lma =
@@ -629,7 +644,7 @@ extern "C" uint32_t _start1() {
             continue;
         }
 
-        setup_local_dfb_interfaces(dfb_l1_base, num_local_dfbs);
+        subordinate_setup_local_dfb_interfaces(dfb_l1_base, num_local_dfbs);
 
         my_relative_x_ = my_logical_x_ - launch_msg->kernel_config.sub_device_origin_x;
         my_relative_y_ = my_logical_y_ - launch_msg->kernel_config.sub_device_origin_y;
