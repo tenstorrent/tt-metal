@@ -3473,12 +3473,12 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
         {
             return;
         }
-        // ADD names its op type itself, below.
+        // ADD names its op type itself, below. A quant-family op has its own tags (quant_op_tag) and returned above.
         if constexpr (OP != BinaryOp::ADD)
         {
             static_assert(
                 is_op_tag<decltype(binary_float_op_tag<OP, APPROXIMATION_MODE, dst_rounding_mode>())> ||
-                    is_op_tag<decltype(binary_int32_op_tag<OP, SIGN_MAGNITUDE_FORMAT>())>,
+                    is_op_tag<decltype(binary_int32_op_tag<OP, SIGN_MAGNITUDE_FORMAT>())> || quasar_binary_op_is_quant(OP),
                 "SFPU_OP_TYPES: this op has no op type, the build would run its named kernel");
             LLK_ASSERT(false, "SFPU_OP_TYPES: the op has no op type on this Dest family");
             return;
