@@ -35,6 +35,27 @@ struct StridedAllGatherAsyncProgramFactory {
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
+// Shared by StridedAllGatherAsyncProgramFactory and strided_all_gather_async_minimal_default_helper.
+namespace detail {
+
+inline constexpr uint32_t kStridedAllGatherDirectionsPerLink = 2;
+inline constexpr uint32_t kStridedAllGatherMuxCoresPerDirection = 1;
+
+// Workers per direction per link: the caller's count, or a default for the data size and the available cores.
+uint32_t strided_all_gather_num_workers_per_direction(
+    const MeshDevice& mesh_device,
+    ttnn::ccl::Topology topology,
+    uint32_t output_data_size_bytes,
+    uint32_t num_links,
+    uint32_t ring_size,
+    std::optional<uint32_t> num_workers_per_direction_opt);
+
+// Per device, the widths in tiles of the chunks its slice is cut into at the matmul's K-block boundaries.
+std::vector<std::vector<uint32_t>> strided_all_gather_device_chunk_widths(
+    uint32_t input_tensor_Wt, uint32_t output_tensor_Wt, uint32_t mm_block_wt, uint32_t ring_size);
+
+}  // namespace detail
+
 // Appends the strided all-gather kernels, CBs and semaphores to `desc`, which may already hold a parent
 // op's entries (the fused matmul). The first appended kernel lands at desc.kernels.size() on entry.
 void strided_all_gather_async_minimal_default_helper(
