@@ -36,6 +36,7 @@
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/experimental/ccl/ring_attention_all_gather_async/device/ring_attention_all_gather_async_multi_core_with_workers_program_factory.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_id_sequencer.hpp"
+#include "ttnn/operations/transformer/sdpa/device/kernels/sol_sdpa_work.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_fusion.hpp"
 
 using namespace tt::tt_metal;
@@ -62,8 +63,8 @@ constexpr uint32_t kAllGatherWriterBackwardKernelIndex =
 constexpr uint32_t kSolBlockTiles = 2;          // 64 tokens
 constexpr uint32_t kSolBlockTokens = 64;        // kSolBlockTiles * 32
 constexpr uint32_t kSolPooledChunkTiles = 4;    // C_t = 4 -> C = 128 pooled blocks per chunk
-constexpr uint32_t kSolMaxExactBlocks = 4;      // up to 4 exact blocks per batch
-constexpr uint32_t kSolMaxExactTiles = 8;       // kSolMaxExactBlocks * kSolBlockTiles
+constexpr uint32_t kSolMaxExactBlocks = 8;      // up to 8 exact blocks per batch (16 tiles = 512 tokens)
+constexpr uint32_t kSolMaxExactTiles = 16;      // kSolMaxExactBlocks * kSolBlockTiles
 constexpr uint32_t kSolMaxResidentSlots = 32;   // cap resident Q-block slots per pass
 constexpr uint32_t kSolMinProxyGroupSlots = 2;  // minimum Step 1+3 sub-group width
 constexpr uint32_t kSolBiasTableWords = 33;     // 65 bf16 entries (len = 0..64), 2 per uint32
@@ -135,13 +136,14 @@ struct CoreAssignment {
     uint32_t q_start = 0;
     uint32_t q_stride = 1;
     uint32_t max_q_per_head = 0;
+    uint32_t waves_per_pass = 1;
 };
 
 CoreAssignment assign_core_work(uint32_t core_idx, uint32_t num_cores, uint32_t NH, uint32_t nb) {
     CoreAssignment a{};
     if (num_cores >= NH) {
-        // Head-grouped cyclic Q-block assignment: head h owns G_h cores, core g in [0, G_h) owns
-        // local Q blocks qb = g, g + G_h, g + 2*G_h, ... (< nb).
+        // Head-grouped wave-contiguous Q-block assignment: head h owns G_h cores, and each pass
+        // deals balanced contiguous subchunks across the G_h cores (see sol_sdpa_work.hpp).
         const uint32_t base_g = num_cores / NH;
         const uint32_t rem = num_cores % NH;
         const uint32_t split = rem * (base_g + 1u);
@@ -162,7 +164,7 @@ CoreAssignment assign_core_work(uint32_t core_idx, uint32_t num_cores, uint32_t 
         a.head_stride = NH;  // single head per core
         a.q_start = g_idx;
         a.q_stride = g_size;
-        a.max_q_per_head = (g_idx < nb) ? (1u + (nb - 1u - g_idx) / g_size) : 0u;
+        a.max_q_per_head = (nb > 0u) ? ((nb + g_size - 1u) / g_size) : 0u;
     } else {
         // More heads than cores: core c owns heads h = c, c + num_cores, ... and all their Q blocks.
         a.head_start = core_idx;
@@ -195,6 +197,7 @@ struct SolCbLayout {
     uint32_t route_plan = 0;
     uint32_t thresholds = 0;
     uint32_t meta = 0;
+    uint32_t mcast_union = 0;
     uint32_t exact_mask = std::numeric_limits<uint32_t>::max();
 };
 
@@ -295,16 +298,26 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         has_exact_block_mask ? static_cast<uint32_t>(tensor_args.exact_block_mask->buffer()->page_size()) : 0u;
     const uint32_t exact_mask_cb_bytes = has_exact_block_mask ? tt::round_up(exact_mask_bytes, 64u) : 0u;
 
-    const uint32_t kv_slot_tiles = kSolMaxExactTiles * DHt;
     const uint32_t q_block_tiles = kSolBlockTiles * DHt;
+    uint32_t max_g_size = 1u;
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        max_g_size = std::max(max_g_size, assignments[c].q_stride);
+    }
+    const uint32_t mcast_union_bytes = tt::round_up(max_g_size * 16u, 64u);
 
-    const auto lay_out_cbs =
-        [&](uint32_t slots, uint32_t pg_slots, uint32_t mg_slots, const auto& alloc) -> SolCbLayout {
+    const auto lay_out_cbs = [&](uint32_t slots,
+                                 uint32_t pg_slots,
+                                 uint32_t mg_slots,
+                                 uint32_t max_exact_blks,
+                                 uint32_t kv_buf_mult,
+                                 const auto& alloc) -> SolCbLayout {
         const auto tile_cb = [&](uint32_t num_tiles, uint32_t tile_bytes, tt::DataFormat fmt) {
             return alloc(tile_bytes, num_tiles, fmt);
         };
+        const uint32_t max_exact_tiles = max_exact_blks * kSolBlockTiles;
+        const uint32_t kv_slot_tiles = max_exact_tiles * DHt;
         const uint32_t qk_cap =
-            std::max(pg_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+            std::max(pg_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * max_exact_tiles);
         const uint32_t stats_cap = slots * kSolBlockTiles;
         const uint32_t group_stats_cap = mg_slots * kSolBlockTiles;
         const uint32_t out_cap = slots * q_block_tiles;
@@ -312,11 +325,11 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
 
         SolCbLayout l{};
         l.q_in = tile_cb(slots * q_block_tiles, q_tile_size, q_df);
-        l.kt_in = tile_cb(2u * kv_slot_tiles, k_tile_size, k_df);
-        l.v_in = tile_cb(2u * kv_slot_tiles, v_tile_size, v_df);
+        l.kt_in = tile_cb(kv_buf_mult * kv_slot_tiles, k_tile_size, k_df);
+        l.v_in = tile_cb(kv_buf_mult * kv_slot_tiles, v_tile_size, v_df);
         l.qkt_im = tile_cb(qk_cap, bf16_tile_size, bf16_df);
         // Keep prev_out in FP32 when fp32_dest_acc_en is enabled (lossless bf16/HiFi2 long-seq L1-acc, RMSE~0.005-0.007)
-        // and compact to BF16 when fp32_dest_acc_en is off (bf8/LoFi: unlocks 1-pass at 10s and 3-pass at sc_32768).
+        // and compact to BF16 when fp32_dest_acc_en is off (bf8/LoFi: unlocks 1-pass at 10s/15s and 3-pass at sc_32768).
         const tt::DataFormat prev_out_df = fp32_dest_acc_en ? state_df : bf16_df;
         const uint32_t prev_out_tile_size = fp32_dest_acc_en ? state_tile_size : bf16_tile_size;
         l.prev_out = tile_cb(out_cap, prev_out_tile_size, prev_out_df);
@@ -331,10 +344,11 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.q_avg_row = tile_cb(4u, bf16_tile_size, bf16_df);
         l.proxy_scores = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
         l.pooled_bias = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
-        l.key_bias = tile_cb(kSolMaxExactBlocks, bf16_tile_size, bf16_df);
+        l.key_bias = tile_cb(kv_buf_mult * max_exact_blks, bf16_tile_size, bf16_df);
         l.route_plan = alloc(route_plan_bytes, 1u, tt::DataFormat::UInt32);
         l.thresholds = alloc(thresholds_cb_bytes, 1u, tt::DataFormat::UInt32);
         l.meta = alloc(64u, 1u, tt::DataFormat::UInt32);
+        l.mcast_union = alloc(mcast_union_bytes, 1u, tt::DataFormat::UInt32);
         if (has_exact_block_mask) {
             l.exact_mask = alloc(exact_mask_cb_bytes, 1u, tt::DataFormat::UInt32);
         }
@@ -342,13 +356,19 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     };
 
     const uint64_t cb_alignment = mesh_device->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
-    const auto cb_bytes_for_cfg = [&](uint32_t slots, uint32_t pg_slots, uint32_t mg_slots) -> uint64_t {
+    const auto cb_bytes_for_cfg = [&](uint32_t slots,
+                                      uint32_t pg_slots,
+                                      uint32_t mg_slots,
+                                      uint32_t max_exact_blks,
+                                      uint32_t kv_buf_mult) -> uint64_t {
         uint64_t bytes = 0;
         uint32_t idx = 0;
         lay_out_cbs(
             slots,
             pg_slots,
             mg_slots,
+            max_exact_blks,
+            kv_buf_mult,
             [&](uint32_t page_size_bytes, uint32_t num_pages, tt::DataFormat) -> uint32_t {
                 bytes += tt::align(static_cast<uint64_t>(page_size_bytes) * num_pages, cb_alignment);
                 return idx++;
@@ -365,12 +385,14 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint64_t cap_from_avail = avail_l1 > kPostCacheHeadroom ? avail_l1 - kPostCacheHeadroom : 0u;
     const uint64_t usable_l1 = std::min(cap_from_total, cap_from_avail);
 
-    // First maximize resident_slots (minimize Q passes) using minimal Step 1+3 sub-group width.
+    // First maximize resident_slots (minimize Q passes using early-pop 1x KV & minimal Step 1+3 sub-group width),
+    // then upgrade to 2x KV double-buffering whenever it fits without adding a Q pass, then widen Step 1+3/Step 4 groups.
     const uint32_t max_candidate_slots = std::min(kSolMaxResidentSlots, std::max(1u, max_q_per_core_per_head));
+    const uint32_t max_exact_blocks = kSolMaxExactBlocks;
     uint32_t fit_slots = max_candidate_slots;
     while (fit_slots > 0) {
         const uint32_t min_pg = std::min(fit_slots, kSolMinProxyGroupSlots);
-        if (cb_bytes_for_cfg(fit_slots, min_pg, min_pg) <= usable_l1) {
+        if (cb_bytes_for_cfg(fit_slots, min_pg, min_pg, max_exact_blocks, 1u) <= usable_l1) {
             break;
         }
         --fit_slots;
@@ -378,41 +400,50 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     TT_FATAL(
         fit_slots > 0,
         "SolSDPA CBs require {} B for 1 resident slot, exceeding usable L1 {} B (avail {}, total {})",
-        cb_bytes_for_cfg(1, 1, 1),
+        cb_bytes_for_cfg(1, 1, 1, max_exact_blocks, 1u),
         usable_l1,
         avail_l1,
         total_l1);
 
-    // Tighten resident_slots to the actual balanced pass width so leftover L1 can widen Step 1+3/Step 4 groups.
+    // Tighten resident_slots to the actual balanced pass width so leftover L1 can upgrade KV buffering & group width.
     uint32_t resident_slots = fit_slots;
     if (max_q_per_core_per_head > 0) {
         const uint32_t num_passes = tt::div_up(max_q_per_core_per_head, fit_slots);
         resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, num_passes));
     }
 
-    // Widen proxy_group_slots as far as remaining L1 allows (balanced across resident_slots).
     const uint32_t min_pg = std::min(resident_slots, kSolMinProxyGroupSlots);
+    const uint32_t kv_buf_mult =
+        (cb_bytes_for_cfg(resident_slots, min_pg, min_pg, max_exact_blocks, 2u) <= usable_l1) ? 2u : 1u;
+
+    // Widen proxy_group_slots as far as remaining L1 allows (balanced across resident_slots).
     uint32_t fit_pg = resident_slots;
-    while (fit_pg > min_pg && cb_bytes_for_cfg(resident_slots, fit_pg, fit_pg) > usable_l1) {
+    while (fit_pg > min_pg && cb_bytes_for_cfg(resident_slots, fit_pg, fit_pg, max_exact_blocks, kv_buf_mult) > usable_l1) {
         --fit_pg;
     }
     const uint32_t num_pg_groups = tt::div_up(resident_slots, fit_pg);
     const uint32_t proxy_group_slots = std::min(fit_pg, tt::div_up(resident_slots, num_pg_groups));
+    const uint32_t max_exact_tiles = max_exact_blocks * kSolBlockTiles;
     const uint32_t qk_cap =
-        std::max(proxy_group_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+        std::max(proxy_group_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * max_exact_tiles);
 
     // Widen max_group_slots (for Step 4 exact grouping) up to min(resident_slots, qk_cap / Sq_chunk_t).
     const uint32_t max_mg_candidate = std::min(resident_slots, qk_cap / kSolBlockTiles);
     uint32_t max_group_slots = max_mg_candidate;
     while (max_group_slots > proxy_group_slots &&
-           cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots) > usable_l1) {
+           cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, kv_buf_mult) >
+               usable_l1) {
         --max_group_slots;
+    }
+
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        assignments[c].waves_per_pass = 1u;
     }
 
     log_debug(
         tt::LogOp,
         "SolSDPA: H={}, R={}, D={}, nb={}, nb_pad={}, ring_size={}, resident_slots={}, proxy_group_slots={}, "
-        "max_group_slots={}, qk_cap={}, CBs={} B / {} B",
+        "max_group_slots={}, max_exact_blocks={}, kv_buf_mult={}, qk_cap={}, CBs={} B / {} B",
         NH,
         R,
         D,
@@ -422,8 +453,10 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         resident_slots,
         proxy_group_slots,
         max_group_slots,
+        max_exact_blocks,
+        kv_buf_mult,
         qk_cap,
-        cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots),
+        cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, kv_buf_mult),
         usable_l1);
 
     // Allocate CBs on worker cores.
@@ -441,7 +474,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         });
         return cb_index;
     };
-    const SolCbLayout cbs = lay_out_cbs(resident_slots, proxy_group_slots, max_group_slots, allocate_cb);
+    const SolCbLayout cbs =
+        lay_out_cbs(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, kv_buf_mult, allocate_cb);
 
     // Ring fused-op signaler (ONLY when ring_size > 1).
     std::optional<ttnn::prim::RingSDPAFusedOpSignaler> sdpa_fused_op_signaler = std::nullopt;
@@ -482,6 +516,29 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         sdpa_fused_op_signaler->split_forwarding_enabled =
             (ag.topology == ttnn::ccl::Topology::Ring) && (ag.ring_size % 2 == 0) && (ag.ring_size > 2);
     }
+
+    // Head-group K/V NoC multicast semaphores (ack on leader, recv on followers, valid=1 constant).
+    const uint32_t mcast_ack_sem_id = static_cast<uint32_t>(desc.semaphores.size());
+    desc.semaphores.push_back(SemaphoreDescriptor{
+        .id = mcast_ack_sem_id,
+        .core_type = tt::CoreType::WORKER,
+        .core_ranges = core_grid_set,
+        .initial_value = 0,
+    });
+    const uint32_t mcast_recv_sem_id = static_cast<uint32_t>(desc.semaphores.size());
+    desc.semaphores.push_back(SemaphoreDescriptor{
+        .id = mcast_recv_sem_id,
+        .core_type = tt::CoreType::WORKER,
+        .core_ranges = core_grid_set,
+        .initial_value = 0,
+    });
+    const uint32_t mcast_valid_sem_id = static_cast<uint32_t>(desc.semaphores.size());
+    desc.semaphores.push_back(SemaphoreDescriptor{
+        .id = mcast_valid_sem_id,
+        .core_type = tt::CoreType::WORKER,
+        .core_ranges = core_grid_set,
+        .initial_value = 1,
+    });
 
     // Identity scalar (1.0f in bf16) and pooled bias table (ln(len)/scale in bf16, -30000 for len 0).
     const bfloat16 bfloat_identity_scalar(1.0f);
@@ -553,8 +610,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"Sq_chunk_t", kSolBlockTiles},
         {"block_tiles", kSolBlockTiles},
         {"pooled_chunk_t", kSolPooledChunkTiles},
-        {"max_exact_blocks", kSolMaxExactBlocks},
-        {"max_exact_tiles", kSolMaxExactTiles},
+        {"max_exact_blocks", max_exact_blocks},
+        {"max_exact_tiles", max_exact_tiles},
         {"q_local_padded_Nt", q_local_padded_Nt},
         {"gathered_padded_Nt", gathered_padded_Nt},
         {"nb", nb},
@@ -600,7 +657,11 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"cb_route_plan", cbs.route_plan},
         {"cb_thresholds", cbs.thresholds},
         {"cb_meta", cbs.meta},
+        {"cb_mcast_union", cbs.mcast_union},
         {"cb_exact_mask", has_exact_block_mask ? cbs.exact_mask : cbs.meta},
+        {"mcast_ack_sem_id", mcast_ack_sem_id},
+        {"mcast_recv_sem_id", mcast_recv_sem_id},
+        {"mcast_valid_sem_id", mcast_valid_sem_id},
     };
 
     // Kernel defines (matching sdpa_streaming_common.hpp expectations).
@@ -695,6 +756,88 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         compute_kernel.emplace_common_runtime_args(compute_common);
     }
 
+    // Compute head-group K/V NoC multicast rectangles for DRAM-heavy K/V formats (bf16/fp16, >= 2048 B/tile).
+    // For compact bf8 K/V (1088 B/tile), per-core 2x double-buffered DRAM reads avoid lockstep group sync.
+    struct McastCoreConfig {
+        uint32_t enabled = 0;
+        uint32_t is_leader = 0;
+        uint32_t leader_x = 0;
+        uint32_t leader_y = 0;
+        uint32_t seg_x0[2] = {0, 0};
+        uint32_t seg_y0[2] = {0, 0};
+        uint32_t seg_x1[2] = {0, 0};
+        uint32_t seg_y1[2] = {0, 0};
+        uint32_t seg_ndests[2] = {0, 0};
+    };
+    std::vector<McastCoreConfig> mcast_cfgs(num_cores);
+    const bool allow_kv_mcast = (k_tile_size >= bf16_tile_size);
+    if (allow_kv_mcast && num_cores >= NH && nb > 0u) {
+        uint32_t c0 = 0;
+        while (c0 < num_cores) {
+            const uint32_t g_size = assignments[c0].q_stride;
+            if (g_size >= 2u && c0 + g_size <= num_cores) {
+                const uint32_t n_passes = sol_work::compute_head_n_passes(nb, g_size, resident_slots);
+                bool ok = (n_passes > 0u);
+                for (uint32_t g = 0; g < g_size && ok; ++g) {
+                    for (uint32_t p = 0; p < n_passes; ++p) {
+                        if (sol_work::compute_pass_q_count(nb, g, g_size, n_passes, 1u, p) == 0u) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                // Group follower cores c = c0 + 1 .. c0 + g_size - 1 into horizontal contiguous segments.
+                struct Seg {
+                    CoreCoord p0;
+                    CoreCoord p1;
+                    uint32_t n = 0;
+                };
+                std::vector<Seg> segs;
+                if (ok) {
+                    uint32_t f = c0 + 1u;
+                    while (f < c0 + g_size) {
+                        const uint32_t row_y = f / grid_size.x;
+                        const uint32_t x_lo = f % grid_size.x;
+                        uint32_t f_end = f;
+                        while (f_end + 1u < c0 + g_size && (f_end + 1u) / grid_size.x == row_y) {
+                            ++f_end;
+                        }
+                        const uint32_t x_hi = f_end % grid_size.x;
+                        const CoreCoord p0 = mesh_device->worker_core_from_logical_core({x_lo, row_y});
+                        const CoreCoord p1 = mesh_device->worker_core_from_logical_core({x_hi, row_y});
+                        if (p0.x > p1.x || p0.y != p1.y) {
+                            ok = false;
+                            break;
+                        }
+                        segs.push_back(Seg{p0, p1, x_hi - x_lo + 1u});
+                        f = f_end + 1u;
+                    }
+                }
+                if (ok && !segs.empty() && segs.size() <= 2u) {
+                    const CoreCoord leader_phys =
+                        mesh_device->worker_core_from_logical_core({c0 % grid_size.x, c0 / grid_size.x});
+                    for (uint32_t g = 0; g < g_size; ++g) {
+                        auto& mc = mcast_cfgs[c0 + g];
+                        mc.enabled = 1u;
+                        mc.is_leader = (g == 0u) ? 1u : 0u;
+                        mc.leader_x = static_cast<uint32_t>(leader_phys.x);
+                        mc.leader_y = static_cast<uint32_t>(leader_phys.y);
+                        if (g == 0u) {
+                            for (size_t s = 0; s < segs.size(); ++s) {
+                                mc.seg_x0[s] = static_cast<uint32_t>(segs[s].p0.x);
+                                mc.seg_y0[s] = static_cast<uint32_t>(segs[s].p0.y);
+                                mc.seg_x1[s] = static_cast<uint32_t>(segs[s].p1.x);
+                                mc.seg_y1[s] = static_cast<uint32_t>(segs[s].p1.y);
+                                mc.seg_ndests[s] = segs[s].n;
+                            }
+                        }
+                    }
+                }
+            }
+            c0 += std::max(1u, g_size);
+        }
+    }
+
     // Per-core runtime args.
     std::vector<uint32_t> reader_signaler_args;
     if (ring_size > 1) {
@@ -703,6 +846,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     for (uint32_t c = 0; c < num_cores; ++c) {
         const CoreCoord core = {c % grid_size.x, c / grid_size.x};
         const auto& a = assignments[c];
+        const auto& mc = mcast_cfgs[c];
 
         KernelDescriptor::RTArgList r_args;
         r_args.push_back(c);
@@ -710,6 +854,21 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         r_args.push_back(a.head_stride);
         r_args.push_back(a.q_start);
         r_args.push_back(a.q_stride);
+        r_args.push_back(a.waves_per_pass);
+        r_args.push_back(mc.enabled);
+        r_args.push_back(mc.is_leader);
+        r_args.push_back(mc.leader_x);
+        r_args.push_back(mc.leader_y);
+        r_args.push_back(mc.seg_x0[0]);
+        r_args.push_back(mc.seg_y0[0]);
+        r_args.push_back(mc.seg_x1[0]);
+        r_args.push_back(mc.seg_y1[0]);
+        r_args.push_back(mc.seg_ndests[0]);
+        r_args.push_back(mc.seg_x0[1]);
+        r_args.push_back(mc.seg_y0[1]);
+        r_args.push_back(mc.seg_x1[1]);
+        r_args.push_back(mc.seg_y1[1]);
+        r_args.push_back(mc.seg_ndests[1]);
         if (ring_size > 1) {
             r_args.append(reader_signaler_args);
         }
@@ -720,6 +879,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         w_args.push_back(a.head_stride);
         w_args.push_back(a.q_start);
         w_args.push_back(a.q_stride);
+        w_args.push_back(a.waves_per_pass);
         writer_kernel.emplace_runtime_args(core, w_args);
 
         KernelDescriptor::RTArgList c_args;
@@ -727,6 +887,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         c_args.push_back(a.head_stride);
         c_args.push_back(a.q_start);
         c_args.push_back(a.q_stride);
+        c_args.push_back(a.waves_per_pass);
         compute_kernel.emplace_runtime_args(core, c_args);
     }
 
