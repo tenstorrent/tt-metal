@@ -132,9 +132,13 @@ D2H and indices records keep their sizes.
   positions). A ref names the whole item even when only part of it falls in the chunk: an item that spans several
   chunks has a ref in each, and the runtime replaces only the positions inside its own chunk. A video has one ref per
   segment in each chunk the segment overlaps.
-- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with `PREFILL_MTP_LEVELS > 0`
-  or `PREFILL_DFLASH=1`, above what one H2D socket page holds, and with a first stage on more than one host
-  (`PREFILL_STAGE_HOSTS`). With `PREFILL_USE_TRACE=1` it also needs `supports_traced_media` (step 6 below).
+- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with `PREFILL_DFLASH=1`,
+  above what one H2D socket page holds, and with a first stage on more than one host (`PREFILL_STAGE_HOSTS`). With
+  `PREFILL_USE_TRACE=1` it also needs `supports_traced_media` (step 6 below).
+- **MTP.** With `PREFILL_MTP_LEVELS > 0` (GLM-5.4 is the only model with both today) the MTP layer takes the token
+  embeddings at the media positions: its union is built from the token ids (on a pipeline's last rank, from the ids
+  the first rank forwards). Every first rank's input is then the union's trunk, already embedded, so the splice must
+  write a new tensor: on a single rank the MTP layer reads that trunk after the layers.
 
 ## Integration steps
 

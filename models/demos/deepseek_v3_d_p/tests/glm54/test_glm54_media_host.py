@@ -115,7 +115,6 @@ def _runtime(reader=True, **config):
         ({"is_first_rank": False}, "first rank only"),
         ({"reader": False}, "media_embedding_reader"),
         ({"use_trace": True}, "eagerly only"),
-        ({"mtp_levels": 1}, "MTP"),
     ],
 )
 def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match):
@@ -124,15 +123,22 @@ def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match
 
 
 @pytest.mark.parametrize(
-    "config", [{"reader": False}, {"is_first_rank": False}, {"use_trace": True}, {"mtp_levels": 1}, {}]
+    "config, warms",
+    [
+        ({"reader": False}, False),
+        ({"is_first_rank": False}, False),
+        ({"use_trace": True}, False),
+        ({"mtp_levels": 1}, True),
+        ({}, True),
+    ],
 )
-def test_runtime_warms_the_splice_only_where_it_splices(config):
+def test_runtime_warms_the_splice_only_where_it_splices(config, warms):
     runtime = _runtime(**config)
     runtime._warm_media()
-    if config:
-        runtime.model.warm_media.assert_not_called()
-    else:  # one image over a whole SP rank's 32 positions
+    if warms:  # one image over a whole SP rank's 32 positions
         runtime.model.warm_media.assert_called_once_with([MediaRef(0, 0, 32, stub_media_key(32, 0))], 64)
+    else:
+        runtime.model.warm_media.assert_not_called()
 
 
 def test_runtime_sends_chunk_failures_to_either_sink(monkeypatch):
@@ -166,8 +172,9 @@ def test_release_trace_closes_the_reader_once(monkeypatch, expect_error, failing
     assert released == [runtime, runtime]
 
 
-def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error):
-    runtime = _runtime()
+@pytest.mark.parametrize("mtp_levels", [0, 1])
+def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, mtp_levels):
+    runtime = _runtime(mtp_levels=mtp_levels)
     seen = []
 
     def forward(self, *args, **kwargs):
