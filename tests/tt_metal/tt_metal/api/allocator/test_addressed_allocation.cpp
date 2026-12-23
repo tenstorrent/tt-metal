@@ -15,6 +15,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <thread>
@@ -26,6 +27,8 @@
 #include <enchantum/enchantum.hpp>
 #include <gtest/gtest.h>
 
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/addressed_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/experimental/allocator.hpp>
@@ -33,13 +36,18 @@
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
+#include <tt-metalium/experimental/program_preparation.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 #include "distributed/mesh_buffer_placement.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -537,6 +545,92 @@ TEST_F(AddressedAllocationTest, DramBuffersTakeTheGivenAddress) {
         &mesh);
     EXPECT_EQ(sharded->address(), base + 3 * kPage);
     EXPECT_EQ(sharded->get_device_buffer(kDevice)->address(), base + 3 * kPage);
+}
+
+// Kernels reach buffers at given addresses. Each of two cores copies a page of the source, in DRAM or in the other
+// core's L1, to its own page of a per-core buffer, and from there to a page of a DRAM buffer.
+TEST_F(AddressedAllocationTest, KernelsReadAndWriteBuffersAtTheGivenAddresses) {
+    auto& mesh = *this->devices_[0];
+    auto* device = mesh.impl().get_devices()[0];
+    auto& queue = mesh.mesh_command_queue(0);
+    const bool runs_kernels = MetalContext::instance().get_cluster().get_target_device_type() != tt::TargetDevice::Mock;
+    constexpr size_t kWords = kPage / sizeof(uint32_t);
+    const std::array<CoreCoord, 2> cores{kCore0, kCore1};
+
+    // None of the addresses is the one first fit gives: the bottom of the free DRAM, the top of the free L1.
+    const DeviceAddr dram = dram_on(mesh, 4)->address();
+    const DeviceAddr l1 = free_l1(device, 4);
+    const std::array<DeviceAddr, 2> landings{l1 + kPage, l1 + 2 * kPage};
+
+    // One page on each core, as an accessor needs it described.
+    BufferShardingArgs l1_args(
+        BufferDistributionSpec(Shape({2, 1}), Shape({1, 1}), std::vector<CoreCoord>(cores.begin(), cores.end())));
+    addressed::set_allocation_address(l1_args, l1);
+    auto l1_source = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = 2 * kPage},
+        distributed::DeviceLocalBufferConfig{
+            .page_size = kPage, .buffer_type = BufferType::L1, .sharding_args = l1_args},
+        &mesh);
+    auto dram_source = dram_on(mesh, 1, dram + kPage);
+    auto destination = dram_on(mesh, 1, dram + 3 * kPage);
+    auto landing_args = two_core_args(/*per_core_allocation=*/true);
+    addressed::set_per_core_allocation_addresses(landing_args, {{kCore0, landings[0]}, {kCore1, landings[1]}});
+    auto landing = create(device, landing_args, 2);
+
+    uint32_t next_word = 0xA0000000;
+    for (const auto& source : {dram_source, l1_source}) {
+        SCOPED_TRACE(source == l1_source ? "source in L1" : "source in DRAM");
+        std::vector<uint32_t> data(source->size() / sizeof(uint32_t));
+        std::iota(data.begin(), data.end(), next_word);
+        next_word += data.size();
+        distributed::WriteShard(queue, source, data, kDevice, /*blocking=*/true);
+
+        std::vector<uint32_t> compile_args;
+        TensorAccessorArgs(*source).append_to(compile_args);
+        TensorAccessorArgs(*destination).append_to(compile_args);
+        Program program = CreateProgram();
+        const KernelHandle kernel = CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/api/allocator/kernels/copy_page.cpp",
+            CoreRange(kCore0, kCore1),
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = NOC::RISCV_0_default,
+                .compile_args = compile_args});
+        for (uint32_t i = 0; i < cores.size(); i++) {
+            SetRuntimeArgs(
+                program,
+                kernel,
+                cores[i],
+                {static_cast<uint32_t>(source->address()),
+                 1 - i,
+                 static_cast<uint32_t>(landings[i]),
+                 static_cast<uint32_t>(destination->address()),
+                 i});
+        }
+        distributed::MeshWorkload workload;
+        workload.add_program(distributed::MeshCoordinateRange(mesh.shape()), std::move(program));
+        experimental::program_preparation::compile(mesh, workload);
+        if (!runs_kernels) {
+            continue;
+        }
+        distributed::EnqueueMeshWorkload(queue, workload, /*blocking=*/true);
+
+        std::vector<uint32_t> written;
+        distributed::ReadShard(queue, written, destination, kDevice);
+        for (uint32_t i = 0; i < cores.size(); i++) {
+            const auto page = data.begin() + ((1 - i) * kWords);
+            const std::vector<uint32_t> expected(page, page + kWords);
+            std::vector<uint32_t> landed;
+            detail::ReadFromDeviceL1(device, cores[i], static_cast<uint32_t>(landings[i]), kPage, landed);
+            EXPECT_EQ(landed, expected) << "landing on " << cores[i].str();
+            EXPECT_TRUE(std::equal(expected.begin(), expected.end(), written.begin() + (i * kWords)))
+                << "destination page " << i;
+        }
+    }
+    if (!runs_kernels) {
+        GTEST_SKIP() << "A mock device runs no kernels";
+    }
 }
 
 // A refused DRAM request names what holds the range, at its address or overlapping it, and allocates nothing; the range
