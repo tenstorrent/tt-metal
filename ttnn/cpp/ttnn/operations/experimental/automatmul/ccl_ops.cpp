@@ -873,7 +873,10 @@ std::vector<std::pair<std::string, double>> ccl_prices(
         const bool tr = p.plan && !p.plan->chunks.empty() && p.plan->chunks[0].cfg.tr;
         return {{"fused", p.fused},       {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
                 {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk},       {"tr", tr ? 1.0 : 0.0},
-                {"mc", p.mc ? 1.0 : 0.0}, {"kbw", double(p.kbw)}};
+                {"mc", p.mc ? 1.0 : 0.0}, {"kbw", double(p.kbw)},
+                // GCL16 (DESIGN.md 2.117): the forwarding granularity price_ag chose (0 per K block, 1 per chunk; -1 the
+                // packet-count rule's, not priced)
+                {"segk", double(p.segk)}};
     }
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);

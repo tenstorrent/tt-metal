@@ -357,7 +357,7 @@ double cred_ret_cyc(const Geometry& die, int noc, const AGroup& g) {
     return noc::C_ATOM_ISS + noc::lat_oneway(h);
 }
 
-// PLAN2 (DESIGN.md 2.117): the forward rounds' routes (reader core -> its NoC0 links to its partners, partner count), in
+// PLAN2 (DESIGN.md 2.118): the forward rounds' routes (reader core -> its NoC0 links to its partners, partner count), in
 // pl.readers order, and per route and link (set order) the other routes holding that link (routes order): clock-free,
 // built once per plan (the closed form's link loads looked every link up in every route, per round and clock iteration)
 }  // namespace
@@ -1732,7 +1732,7 @@ void Sim::closed() {
     }
     // a member's compute end at window wl: the latest over its arrivals X_j (activation, weight) of X_j plus the
     // compute from window j to wl (taken at the lines' ends and break points), and its slot loop
-    // PLAN2 (DESIGN.md 2.117): members by index (members order), candidate windows as a sorted vector, the memos as
+    // PLAN2 (DESIGN.md 2.118): members by index (members order), candidate windows as a sorted vector, the memos as
     // vectors, A / ce_at as member functions of a local context (no std::function, no per-call containers): the same
     // terms in the same order as before
     struct MInfo {

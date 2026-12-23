@@ -1270,7 +1270,7 @@ std::array<double, 8> credit_extra(
 struct RuleMemo {
     noc::RulePrep prep;  // the rule R walk's structure over the weight responses' routes
     std::map<double, std::vector<double>> by_cap;  // the cap rounded to 1/256 B/clk -> rates
-    // PLAN2 (DESIGN.md 2.117): the planner's threads share a plan's memo (the BANDS walk's estimates run on any of
+    // PLAN2 (DESIGN.md 2.118): the planner's threads share a plan's memo (the BANDS walk's estimates run on any of
     // them): by_cap is read and filled under mu (entries are never dropped, so a found entry stays valid)
     std::mutex mu;
 };

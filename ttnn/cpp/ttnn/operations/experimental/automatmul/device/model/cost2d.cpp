@@ -6055,7 +6055,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     };
     std::map<Key, std::optional<Choice>> memo;
     std::map<Key, std::optional<double>> memo_b;
-    // PLAN2 (DESIGN.md 2.117): choose_state results computed ahead on the planner's threads, keyed by the chunk and the
+    // PLAN2 (DESIGN.md 2.118): choose_state results computed ahead on the planner's threads, keyed by the chunk and the
     // exact bound (choose_state is a function of the chunk's state, the bound and act_cyc: its cached per-entry values
     // are the same whenever they are computed), filled by the uneven splits' speculation below
     struct SpecKey {
@@ -6191,7 +6191,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     };
     // Chunking (DESIGN §2.4): for 1-4 N chunks, the fewest even M chunks (up to 8) where every chunk has a config
     // that fits L1; each chunk is its own program, so a split's price is the SUM of its chunks' prices.
-    // PLAN2 (DESIGN.md 2.117): the splits are listed first (feasibility only) and tried in the same order as before
+    // PLAN2 (DESIGN.md 2.118): the splits are listed first (feasibility only) and tried in the same order as before
     std::vector<std::pair<Part, Part>> splits;
     std::vector<std::pair<int64_t, std::pair<Part, Part>>> fewest;
     for (int64_t nn = 1; nn <= ((kw.one_chunk || kw.ochunk) ? 1 : 4); ++nn) {  // (GCL4 C8: one N part)
@@ -6270,7 +6270,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     for (size_t i = 0; i < n_fewest; ++i) {
         try_split(splits[i].first, splits[i].second);
     }
-    // PLAN2 (DESIGN.md 2.117): the uneven splits' chooses computed ahead. Each split's chain is replayed on the
+    // PLAN2 (DESIGN.md 2.118): the uneven splits' chooses computed ahead. Each split's chain is replayed on the
     // planner's threads as try_split would run it if the cap stayed where the fewest splits left it (no uneven split
     // improving the best, the usual case): its chunks' least bounds, then each chunk's choose at the bound try_split
     // would give it (the same expression in the same order). The results go to spec_res by (chunk, exact bound); the

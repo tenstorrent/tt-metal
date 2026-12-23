@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// PLAN2 (DESIGN.md 2.117): the planner's worker threads, shared by its searches. A search hands the pool work whose
+// PLAN2 (DESIGN.md 2.118): the planner's worker threads, shared by its searches. A search hands the pool work whose
 // results do not depend on the thread or the order it runs in (pure functions of their inputs: the price of a candidate,
 // its bound), and combines them on the calling thread in its own fixed order, so a plan is the same at any thread count
 // (env AMM_PLAN_THREADS; 1: the calling thread only).

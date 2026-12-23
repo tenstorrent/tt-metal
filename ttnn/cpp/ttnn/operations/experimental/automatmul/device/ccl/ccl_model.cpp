@@ -597,7 +597,7 @@ std::vector<std::optional<Plan2D>> plan_2d_multi(
     if (const char* e = std::getenv("AMM_PLAN_THREADS"); e != nullptr && *e) {
         nth = unsigned(std::clamp(std::atoi(e), 1, 16));
     }
-    // PLAN2 (DESIGN.md 2.117): the workers are the planner's pool (plan_pool.hpp: kept between calls, so their
+    // PLAN2 (DESIGN.md 2.118): the workers are the planner's pool (plan_pool.hpp: kept between calls, so their
     // thread-local memos stay warm), not threads started per call; the same count and the same jobs
     const size_t m = std::min<size_t>(nth, jobs.size() + (alongside ? 1 : 0));
     // (alongside: the caller's own work (price_ag: the split path's plan), on the calling thread, also on its own thread
@@ -1435,7 +1435,13 @@ AgPrice price_ag(
     // per K block pays a bubble per forwarded segment. The cheaper fused price wins (the rule's on a tie). 298182
     // (l70_ff2, ring of 4, S 512 / 1024 bf16, 1024 bf8): per K block 82.0 / 130.0 / 116.1 vs per chunk 85.1 / 153.3 /
     // 121.2 us. Debug hook CCL_SEGK (the kernels' granularity forced) leaves the price at the rule's
-    const bool seg_priced = ring != nullptr && ring->f2d && ring->ring && ilv == 2 && !debug::get("CCL_SEGK");
+    // GCL16 (DESIGN.md 2.117): also on a Galaxy's 1D ring of 4 (FABRIC_1D_RING: bubble flow control, X2's programs, the
+    // same forwarding as the torus ring's). QB2's 1D ring keeps the 48-packet rule (its folded wrap links without bubble
+    // flow control; the per-K-block bubble measured ~2 us there, §2.17). Debug hook CCL_SEG1D=0: torus only (A / B)
+    const bool seg_g1 = ring != nullptr && ring->galaxy && !ring->f2d && ring4(*ring) && ring->bfc &&
+                        debug::get_or("CCL_SEG1D", "1") != "0";
+    const bool seg_priced =
+        ring != nullptr && (ring->f2d || seg_g1) && ring->ring && ilv == 2 && !debug::get("CCL_SEGK");
     auto fused_best1 = [&](const Plan2D& pl, AgPrice& o, bool mc) {
         fused_of(pl, o, mc, -1);
         if (seg_priced && !mc && o.fused < INF) {

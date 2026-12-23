@@ -179,7 +179,7 @@ std::vector<int> phys_cols(const Geo& g) {
 
 // a small pure-function memo (the Python's lru_caches). PLAN1 (planning time): looked up by a tuple of references
 // (std::forward_as_tuple; the same element comparisons as K's), so a hit copies no Geo / Segs vectors; K is built only
-// on a miss. PLAN2 (DESIGN.md 2.117): process-wide (each use is a function of its key only), shared by the planner's
+// on a miss. PLAN2 (DESIGN.md 2.118): process-wide (each use is a function of its key only), shared by the planner's
 // threads, each value computed once: the first thread to miss a key computes it outside the lock, the others wait for
 // it (a failed computation is not kept: its exception goes to the threads waiting on it, the next miss computes again)
 template <typename K, typename V>
@@ -1503,7 +1503,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
     }
     // AMM_1D_PCN: a process environment switch (not a _debug.py hook): only this slice width (forced-config A / B runs)
     const char* pcn_only = std::getenv("AMM_1D_PCN");  // debug hook: only this slice width
-    {  // PLAN2 (DESIGN.md 2.117): the slice layouts the loop below reads, filled ahead on the planner's threads (the memo
+    {  // PLAN2 (DESIGN.md 2.118): the slice layouts the loop below reads, filled ahead on the planner's threads (the memo
        // is process-wide; a layout is a function of its key; a failed one is not kept and fails again below)
         std::vector<std::tuple<int64_t, Place, bool>> keys;
         const std::vector<Place> places = kw.w_interleaved ? std::vector<Place>{Place::Blind} : kw.places;
@@ -2059,7 +2059,7 @@ IlStream il_rr_merge(const std::array<const IlStream*, 3>& in) {
     return o;
 }
 
-// PLAN2 (DESIGN.md 2.117): a layout's il readers, process-wide (one per layout, every ibw)
+// PLAN2 (DESIGN.md 2.118): a layout's il readers, process-wide (one per layout, every ibw)
 std::shared_ptr<const IlReaders> il_readers_memo(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb) {
     using KR = std::tuple<Geo, int64_t, int64_t, int64_t>;
     static Memo<KR, IlReaders> memo;
@@ -4381,7 +4381,7 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
     for (auto& c : candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, kw)) {
         cands.emplace_back(0.0, std::move(c));
     }
-    // PLAN2 (DESIGN.md 2.117): each candidate's bound (a function of the candidate) on the planner's threads
+    // PLAN2 (DESIGN.md 2.118): each candidate's bound (a function of the candidate) on the planner's threads
     // (in an order that interleaves the slice layouts, so the threads fill different layouts' memos at once)
     std::vector<size_t> perm(cands.size());
     {
@@ -4453,7 +4453,7 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
         }
         return r;
     };
-    // PLAN2 (DESIGN.md 2.117): the prices computed ahead on the planner's threads (plan_pool::Ahead), the walk below as
+    // PLAN2 (DESIGN.md 2.118): the prices computed ahead on the planner's threads (plan_pool::Ahead), the walk below as
     // before
     std::vector<size_t> ord;  // the candidates the walk prices (the il ones go to il_req_refine), in bound order
     std::vector<size_t> pos(cands.size(), 0);

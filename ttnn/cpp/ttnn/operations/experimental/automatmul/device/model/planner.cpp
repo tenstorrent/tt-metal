@@ -374,7 +374,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             cost2d::CandKw kn = kw;
             kn.il = true;
             kn.out_perm = 0;
-            // PLAN2 (DESIGN.md 2.117): the two searches take the same bound and nothing from each other: both on the
+            // PLAN2 (DESIGN.md 2.118): the two searches take the same bound and nothing from each other: both on the
             // planner's threads, then the same choice
             plan_pool::par_for(2, [&](size_t i) {
                 if (i == 0) {
@@ -740,7 +740,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     bool others = others0 || (tiles_only && fnone);  // NAT: 1D / 2D at any M for a weight read tile by tile
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> order;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::tuple<double, Detail, BandsVariant, bands::Shape5>> st;
-    // PLAN2 (DESIGN.md 2.117): the estimates computed ahead on the planner's threads (plan_pool::Ahead; BANDS_XP=0's
+    // PLAN2 (DESIGN.md 2.118): the estimates computed ahead on the planner's threads (plan_pool::Ahead; BANDS_XP=0's
     // walk prices plan_others inside it: the calling thread only). estimate_plan is a function of (w, epi, the job's
     // plan); the plan's rate memo (PlanRates, built by lower_bound here) is shared under its own lock (cost_bands.cpp
     // RuleMemo), its credit entry is read only
