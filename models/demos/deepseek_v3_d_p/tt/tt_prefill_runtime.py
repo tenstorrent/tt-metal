@@ -522,6 +522,7 @@ class TtPrefillRuntime:
                 owns_indexer=resolve_has_indexer(self.hf_config)
                 and not indexer_layer_is_reused(self.hf_config, mtp_cfg.mtp_layer_idx),
                 moe_impl=self.config.moe_impl,
+                routed_expert_weights_dtype=self.config.routed_expert_weights_dtype,
             )
             init_checker(eff)
         mtp_state_dict = {"mtp": {}, "layer": {}}

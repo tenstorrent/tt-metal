@@ -309,6 +309,29 @@ def test_ttmoe_reads_a_block_built_layer_from_the_checkpoint(monkeypatch, tmp_pa
     assert load(KimiK31Config, "ttmoe") == whole
 
 
+def test_bf8_experts_are_looked_for_and_read_alone(monkeypatch, tmp_path):
+    """A marker does not record the experts' precision: a layer built at bfp4 is incomplete for bfp8, and gets only its
+    experts from the checkpoint."""
+    monkeypatch.setattr(kimi_k3_weights, "load_layer_state_dict", lambda *a, **k: pytest.fail("read the whole layer"))
+    monkeypatch.setattr(kimi_k3_weights, "load_routed_expert_weights", lambda *a, **k: "experts")
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    preflight = dict(first_layer_idx=_MLA_LAYER, num_layers=1, model_cfg=KimiK3Config, experts_per_chip=2)
+    bf8 = dict(routed_expert_weights_dtype=ttnn.bfloat8_b)
+    load = lambda: load_layer_state_dict_cached(tmp_path, _MLA_LAYER, tmp_path, experts_per_chip=2, **bf8)  # noqa: E731
+    assert TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight, routed_expert_weights_dtype=ttnn.bfloat4_b)
+    names = [
+        f"layer_{_MLA_LAYER}.routed_expert.local_{le}_{proj}_dtype_BFLOAT8_B_layout_TILE.tensorbin"
+        for le in range(2)
+        for proj in ("gate", "up", "down")
+    ]
+    for name in names:
+        assert not TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight, **bf8)
+        assert load() == {"routed_expert_weights": "experts"}
+        (tmp_path / name).touch()
+    assert TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight, **bf8)
+    assert load() == {}
+
+
 # --- One directory listing per check ---------------------------------------------------------
 #
 # The preflight answers from one FastCacheChecker listing instead of a Path.glob per tensorbin per layer (a full

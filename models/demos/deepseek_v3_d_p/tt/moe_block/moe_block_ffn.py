@@ -11,7 +11,7 @@ Built by a prefill block (kimi_k3/block.py, tt_prefill_block.py) whose model's a
 Everything model-specific comes from that adapter: the dims from its model_config's fields (moe_impl.moe_block_dims);
 per layer, the gate (rows permuted to the block's expert order), the shared expert and a latent MoE's latent pair from
 its checkpoint (adapter.moe_block_nonrouted_weights); the routed experts laid out on the device from TtMoe's bfp4 ttnn
-cache (cache_path, else adapter.moe_block_routed_cache) by flat_gather.
+cache (cache_path, else adapter.moe_block_routed_cache) by flat_gather. Weights given as a state dict: TtMoEBlockFfn.
 
 Expert order: TtMoe holds checkpoint expert gtab[group, chip, le] in slot le of a chip (ExpertMapping, column-major;
 group / chip the chip's coordinates off / along the SP axis); the block's chip n (block_order_perm) holds expert
@@ -102,11 +102,14 @@ class MoEBlockFfnOptions:
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
     sp_axis: the mesh axis SP runs on (1: the 4x4 tray-half stage, SP on the axis-1 ring, TP on the axis-0 line); the
-        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis)."""
+        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis).
+    routed_weights_dtype: the routed experts' weights, bfloat4_b or bfloat8_b: the files written and read, and what the
+        block runs on; None: bfloat4_b."""
 
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
+    routed_weights_dtype: Optional[ttnn.DataType] = None
 
 
 @dataclass
@@ -165,19 +168,7 @@ def block_order_perm(mesh, epc, sp_axis: int = 0) -> torch.Tensor:
     return torch.tensor(perm, dtype=torch.long)
 
 
-def host_weights(mesh, dims, layer_idx: int, adapter, hf_config=None, sp_axis: int = 0):
-    """The layer's non-routed weights (the model adapter's moe_block_nonrouted_weights) in the block's expert order:
-    dict of float32 torch tensors (router weight / bias, shared gate / up / down, a latent MoE's latent down / up /
-    norm). router_bias: the score correction bias; a model whose router has none leaves it out (or None)."""
-    R, C = tuple(mesh.shape)
-    perm = block_order_perm(mesh, dims.num_experts // (R * C), sp_axis)
-    w = adapter.moe_block_nonrouted_weights(layer_idx, hf_config)
-    for k in ("router_weight", "router_bias"):
-        if w.get(k) is not None:
-            w[k] = w[k][perm].contiguous()
-    return w
-
-
+_NONROUTED_KEYS = ("gate_weights", "shared_expert_weights", "latent_weights")  # (of a TtPrefillBlock state dict)
 _CACHE_LISTINGS: dict = {}  # cache dir -> {tensor name: tensorbin}: one directory listing a dir, not one glob a file
 _ROUTED_DTYPE_TAG = {ttnn.bfloat4_b: "BFLOAT4_B", ttnn.bfloat8_b: "BFLOAT8_B"}
 
@@ -286,7 +277,28 @@ class RoutedExpertCache:
 
 
 class TtMoEBlockFfn:
-    """One MoE layer on the shared MoE block: __call__(ffn_norm's x [1, 1, S/SP, H/TP]) -> [1, 1, S/SP, H/TP]."""
+    """One MoE layer on the shared MoE block: __call__(ffn_norm's x [1, 1, S/SP, H/TP]) -> [1, 1, S/SP, H/TP].
+
+    Where the layer's weights come from:
+
+        given                     routed experts                              router, shared expert, latent pair
+        cache_path                its files                                   the checkpoint
+        state_dict                the state dict; nothing is written          the state dict
+        cache_path + state_dict   the cache's files, the missing ones first   the state dict
+                                  written from the state dict
+        neither                   the files of the adapter's default cache    the checkpoint
+                                  (moe_block_routed_cache)
+
+    - A file already in the cache always wins over the state dict's experts: it is never overwritten or compared (a log
+      line says so). To run other experts, pass them without a cache_path or with an empty folder. The files do not
+      record their source, so never give a shared cache_path with synthetic weights: later runs load them as real.
+    - Whatever a state dict lacks of the router, shared expert and latent pair comes from the checkpoint. The adapter
+      finds that by environment variable (its moe_block_nonrouted_weights), not from cache_path or the state dict.
+    - A missing expert file is an error at the first call: the block never reads experts from the checkpoint. The runtime
+      checks the cache at start-up and passes the missing experts in, or refuses to start.
+
+    cache_path is a folder. Its files are named by layer_idx, or by cache_layer_idx_override for a model that names them
+    otherwise; options.routed_weights_dtype is their precision."""
 
     def __init__(
         self,
@@ -303,22 +315,31 @@ class TtMoEBlockFfn:
     ):
         self.mesh, self.layer_idx, self.hf_config = mesh_device, int(layer_idx), hf_config
         self.options = options or MoEBlockFfnOptions()
+        self.routed_dtype = self.options.routed_weights_dtype or ttnn.bfloat4_b
+        assert self.routed_dtype in _ROUTED_DTYPE_TAG, f"MoE block: {self.routed_dtype} routed experts (bfp4 or bfp8)"
         self._file_layer_idx = self.layer_idx if cache_layer_idx_override is None else int(cache_layer_idx_override)
         # (everything model-specific comes from the model's adapter: moe_impl.py)
         self.adapter = model_adapter(model_cfg)
         self.dims, self.act = moe_block_dims(model_cfg)
         self.words_slab = moe_block_words_slab(model_cfg)
         self.expert_cache = self._expert_cache(cache_path) if cache_path is not None else None
-        # (a TtPrefillBlock state dict holding the MoE's host weights - gate_weights, shared_expert_weights,
-        # routed_expert_weights, K3: latent_weights. When a cache_path is given, persist any missing routed-expert
-        # tensorbins immediately and drop the reference so _LazyLayers frees this layer's host tensors before loading
-        # the next layer instead of pinning every layer's experts in host RAM.)
-        has_routed_sd = bool(state_dict and state_dict.get("routed_expert_weights") is not None)
-        if has_routed_sd and self.expert_cache is not None:
-            self.expert_cache.write_missing(state_dict["routed_expert_weights"])
-            self.host_sd = None
-        else:
-            self.host_sd = state_dict if has_routed_sd else None
+        state_dict = state_dict or {}
+        experts = state_dict.get("routed_expert_weights")
+        self._host_experts = None  # (the experts to upload from the host: only without a cache)
+        if self.expert_cache is None:
+            self._host_experts = experts
+        elif experts is not None:
+            # (written now and not kept, so _LazyLayers frees this layer's experts before it reads the next layer's:
+            # holding every layer's took the host out of memory, #70244)
+            total = self.expert_cache.experts_per_chip * len(RoutedExpertCache.PROJECTIONS)
+            written = self.expert_cache.write_missing(experts)
+            if written < total:
+                logger.info(
+                    f"MoE block layer {self.layer_idx}: {total - written} of {total} routed-expert files were already "
+                    f"in {self.expert_cache.folder} and are used as they are, not the state dict's experts"
+                )
+        # (small next to the experts, and needed again for every head layout: kept)
+        self.host_sd = {k: state_dict[k] for k in _NONROUTED_KEYS if state_dict.get(k) is not None}
         # (this layer's weights in the ops' layouts, made at the first call that needs them: each part kept by what its
         # layout depends on - _packing - so a block with another plan gets weights laid out for it)
         self._heads: dict = {}  # head packing key -> MoEHeadWeights
@@ -330,7 +351,12 @@ class TtMoEBlockFfn:
 
     def _expert_cache(self, folder) -> RoutedExpertCache:
         return RoutedExpertCache(
-            self.mesh, folder, self._file_layer_idx, self.dims.num_experts, sp_axis=self.options.sp_axis
+            self.mesh,
+            folder,
+            self._file_layer_idx,
+            self.dims.num_experts,
+            sp_axis=self.options.sp_axis,
+            dtype=self.routed_dtype,
         )
 
     def _block(self, chunk, forward_chunks: int = 1):
@@ -356,6 +382,7 @@ class TtMoEBlockFfn:
             # (the model's slab, the one its mesh opened L1_SMALL for: moe_impl.moe_block_words_slab)
             cfg.words_slab_bytes = self.words_slab
             dtypes = moe_block_utils.MoEDtypes()
+            dtypes.routed_weights = self.routed_dtype
             t0 = time.time()
             res = moe_block_utils.MoEBlockResources(self.mesh, self.dims, cfg, dtypes)
             block = MoEBlock(
@@ -455,7 +482,7 @@ class TtMoEBlockFfn:
             )
         shapes = fw.flat_weight_shapes(Hr, I, epc, lay)
         dst = {
-            n: fw.uninitialized_bank_sharded(*shapes[n], lay["dram_banks"], ttnn.bfloat4_b, self.mesh)
+            n: fw.uninitialized_bank_sharded(*shapes[n], lay["dram_banks"], self.routed_dtype, self.mesh)
             for n in ("w_gu", "w_d")
         }
         if sources is not None:
@@ -503,12 +530,12 @@ class TtMoEBlockFfn:
 
     def _host_sources(self, experts):
         """The state dict's routed experts as flat_gather's plain sources (RoutedExpertCache.load's layout): per local expert le
-        and projection, chip n's expert n * epc + le transposed to [in, out], bfp4 in DRAM - a batch of experts at a
+        and projection, chip n's expert n * epc + le transposed to [in, out], routed_dtype in DRAM - a batch of experts at a
         time, so the host holds one projection of every chip at once (not the layer packed)."""
         R, C = tuple(self.mesh.shape)
         N = R * C
         epc = self.dims.num_experts // N
-        rw = self.host_sd["routed_expert_weights"]
+        rw = self._host_experts
         E = self.dims.num_experts
         assert len(rw) == E, f"MoE block: {len(rw)} routed experts in the state dict, the model has {E}"
         same = N > 1 and all(rw[n * epc + i] is rw[i] for n in range(1, N) for i in range(epc))
@@ -524,7 +551,7 @@ class TtMoEBlockFfn:
                 srcs.append(
                     ttnn.from_torch(
                         x,
-                        dtype=ttnn.bfloat4_b,
+                        dtype=self.routed_dtype,
                         layout=ttnn.TILE_LAYOUT,
                         device=self.mesh,
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -534,50 +561,42 @@ class TtMoEBlockFfn:
                 del x
         return srcs
 
-    def _host_sd_weights(self):
-        """The non-routed weights from the state dict (the model's expert order: no permutation), as host_weights.
+    def _nonrouted_weights(self):
+        """The router, shared expert and latent pair as float32 torch tensors (router weight / bias, shared gate / up /
+        down, a latent MoE's latent down / up / norm): each from the state dict when it was given, else from the
+        checkpoint (the adapter's moe_block_nonrouted_weights, which finds it by environment variable). router_bias:
+        None for a router without a score correction bias.
 
-        Falls back to the adapter (`moe_block_nonrouted_weights`) for any category absent from a partial state dict
-        (e.g. a cache rebuild where gate or shared-expert weights were not loaded into `state_dict`)."""
-        sd = self.host_sd
-        g, s = sd.get("gate_weights"), sd.get("shared_expert_weights")
-        lat = sd.get("latent_weights")
-        need_fallback = g is None or s is None or (self.dims.latent_dim is not None and lat is None)
-        fb = None
-        if need_fallback:
-            assert self.adapter is not None, (
-                "MoE block: partial state_dict missing gate_weights / shared_expert_weights "
-                "and no model adapter available to fall back to"
-            )
-            fb = self.adapter.moe_block_nonrouted_weights(self.layer_idx, self.hf_config)
+        The router's rows follow the experts: the cache holds them in TtMoe's order (block_order_perm), the state
+        dict's own are uploaded in checkpoint order."""
+        g, s, lat = (self.host_sd.get(k) for k in _NONROUTED_KEYS)
+        latent = self.dims.latent_dim is not None
         w = {}
+        if g is None or s is None or (latent and lat is None):
+            assert self.adapter is not None, (
+                "MoE block: no gate_weights / shared_expert_weights / latent_weights in the state dict and no model "
+                "adapter to read them from the checkpoint"
+            )
+            w = dict(self.adapter.moe_block_nonrouted_weights(self.layer_idx, self.hf_config))
+            assert (
+                not latent or lat is not None or "latent_down" in w
+            ), "MoE block: a latent model without latent weights"
         if g is not None:
-            bias = g.get("e_score_correction_bias")  # (absent: a router without a score correction bias)
+            bias = g.get("e_score_correction_bias")
             w["router_weight"] = g["weight"].float().contiguous()
             w["router_bias"] = None if bias is None else bias.float().contiguous()
-        else:
-            w["router_weight"] = fb["router_weight"].float().contiguous()
-            w["router_bias"] = None if fb.get("router_bias") is None else fb["router_bias"].float().contiguous()
         if s is not None:
             w.update(gate=s["gate_proj"].float(), up=s["up_proj"].float(), down=s["down_proj"].float())
-        else:
-            w.update(gate=fb["gate"].float(), up=fb["up"].float(), down=fb["down"].float())
-        if self.dims.latent_dim is not None:
-            if lat is not None:
-                w.update(
-                    latent_down=lat["down_proj"].float(),
-                    latent_up=lat["up_proj"].float(),
-                    latent_norm=lat["norm"].float(),
-                )
-            else:
-                assert (
-                    fb is not None and "latent_down" in fb
-                ), "MoE block: a latent model's state dict without latent_weights"
-                w.update(
-                    latent_down=fb["latent_down"].float(),
-                    latent_up=fb["latent_up"].float(),
-                    latent_norm=fb["latent_norm"].float(),
-                )
+        if latent and lat is not None:
+            w.update(
+                latent_down=lat["down_proj"].float(), latent_up=lat["up_proj"].float(), latent_norm=lat["norm"].float()
+            )
+        if self._host_experts is None:
+            R, C = tuple(self.mesh.shape)
+            perm = block_order_perm(self.mesh, self.dims.num_experts // (R * C), self.options.sp_axis)
+            for k in ("router_weight", "router_bias"):
+                if w.get(k) is not None:
+                    w[k] = w[k][perm].contiguous()
         return w
 
     def _router_bias(self, bias):
@@ -606,30 +625,24 @@ class TtMoEBlockFfn:
         head, w_up = self._heads.get(head_key), self._w_up
         need_host = head is None or (self.dims.latent_dim is not None and w_up is None)
         fut, pool = None, None
-        if need_host and self.host_sd is None:
+        if need_host and self._host_experts is None:
             # (the checkpoint read + dequant on a thread while the routed experts' tensorbins load: ~9 s of a K3
             # layer's ~50 s hidden behind the NFS-bound reads)
             from concurrent.futures import ThreadPoolExecutor
 
             pool = ThreadPoolExecutor(max_workers=1)
-            fut = pool.submit(
-                host_weights,
-                self.mesh,
-                self.dims,
-                self.layer_idx,
-                self.adapter,
-                self.hf_config,
-                self.options.sp_axis,
-            )
+            fut = pool.submit(self._nonrouted_weights)
         routed = self._routed_w.get(routed_key)
         if routed is None:
             routed = (
-                self._routed(block, sources=self._host_sources) if self.host_sd is not None else self._routed(block)
+                self._routed(block, sources=self._host_sources)
+                if self._host_experts is not None
+                else self._routed(block)
             )
             self._routed_w[routed_key] = routed
         t1 = time.time()
         if need_host:
-            w = self._host_sd_weights() if self.host_sd is not None else fut.result()
+            w = fut.result() if fut is not None else self._nonrouted_weights()
             if pool is not None:
                 pool.shutdown()
             w["router_bias"] = self._router_bias(w.get("router_bias"))

@@ -481,8 +481,8 @@ class TtPrefillBlock(LightweightModule):
                 layer_idx,
                 hf_config=config,
                 cache_path=weight_cache_path,
-                state_dict=state_dict,  # (host MoE weights, when the caller gives them: the synthetic-weight tests)
-                options=MoEBlockFfnOptions(sp_axis=sp_axis),
+                state_dict=state_dict,  # (which weights are used with a cache_path too: TtMoEBlockFfn)
+                options=MoEBlockFfnOptions(sp_axis=sp_axis, routed_weights_dtype=routed_expert_weights_dtype),
             )
         elif self.is_moe:
             self.ffn = self._build_moe(

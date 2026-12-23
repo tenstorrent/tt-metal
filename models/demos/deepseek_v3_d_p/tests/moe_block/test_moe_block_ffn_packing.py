@@ -233,65 +233,89 @@ def test_softmax_router_refuses_a_bias(ops, expect_error):
     assert not ops.heads
 
 
-def test_cold_cache_writes_routed_tensorbins_and_drops_host_sd(ops, monkeypatch, tmp_path):
-    """When cache_path and routed_expert_weights are both given, __init__ writes missing tensorbins and drops host_sd
-    so _LazyLayers frees this layer's host tensors before loading the next layer (#70244)."""
-    written = []
-    routed_sources = []
+class _Checkpoint:
+    """An adapter whose checkpoint holds `sd`'s router, shared expert and latent pair; counts the reads."""
 
-    def fake_write(self, weights):
-        written.append((self.file_layer_idx, len(weights), self.folder, self.sp_axis))
-        return len(weights)
+    def __init__(self, sd):
+        self.sd, self.reads = sd, 0
 
-    orig_routed = mbf.TtMoEBlockFfn._routed
+    def moe_block_nonrouted_weights(self, layer_idx, hf_config=None):
+        self.reads += 1
+        g, s, lat = self.sd["gate_weights"], self.sd["shared_expert_weights"], self.sd.get("latent_weights")
+        w = dict(router_weight=g["weight"], router_bias=g["e_score_correction_bias"])
+        w.update(gate=s["gate_proj"], up=s["up_proj"], down=s["down_proj"])
+        if lat is not None:
+            w.update(latent_down=lat["down_proj"], latent_up=lat["up_proj"], latent_norm=lat["norm"])
+        return w
 
-    def spy_routed(self, block, sources=None):
-        routed_sources.append(sources)
-        return orig_routed(self, block, sources=sources)
 
-    monkeypatch.setattr(mbf.RoutedExpertCache, "write_missing", fake_write)
-    monkeypatch.setattr(mbf.TtMoEBlockFfn, "_routed", spy_routed)
+PERM = torch.arange(E).flip(0)  # (stands in for the cached experts' order, block_order_perm)
+GIVEN = {"none": (), "router": ("gate_weights",), "all": ("gate_weights", "shared_expert_weights", "latent_weights")}
 
-    sd = _sd(False)
-    partial_sd = {"routed_expert_weights": sd["routed_expert_weights"]}
-    adapter = SimpleNamespace(
-        moe_block_nonrouted_weights=lambda layer_idx, hf_config=None: {
-            "router_weight": sd["gate_weights"]["weight"].float(),
-            "router_bias": sd["gate_weights"]["e_score_correction_bias"].float(),
-            "gate": sd["shared_expert_weights"]["gate_proj"].float(),
-            "up": sd["shared_expert_weights"]["up_proj"].float(),
-            "down": sd["shared_expert_weights"]["down_proj"].float(),
-        }
-    )
+
+@pytest.mark.parametrize("latent", [False, True], ids=["glm", "k3-latent"])
+@pytest.mark.parametrize("given", GIVEN)
+@pytest.mark.parametrize("experts", [False, True], ids=["no_experts", "experts"])
+@pytest.mark.parametrize("cached", [False, True], ids=["no_cache", "cache"])
+def test_which_weights_are_used(ops, monkeypatch, tmp_path, cached, experts, given, latent):
+    """TtMoEBlockFfn's table: the experts from the cache whenever there is one (cache_path, else the adapter's default),
+    the rest from the state dict where it has it and from the checkpoint where it does not; the router's rows in the
+    experts' order. The state dict and the checkpoint hold different weights."""
+    sd = _sd(latent)
+    checkpoint = {k: v if k == "routed_expert_weights" else {n: t + 1 for n, t in v.items()} for k, v in sd.items()}
+    adapter = _Checkpoint(checkpoint)
     monkeypatch.setattr(mbf, "model_adapter", lambda cfg: adapter)
-    monkeypatch.setattr(mbf, "block_order_perm", lambda mesh, epc, sp_axis=0: torch.arange(E, dtype=torch.long))
+    monkeypatch.setattr(mbf, "block_order_perm", lambda mesh, epc, sp_axis=0: PERM)
+    written, used, made = [], [], {}
+    monkeypatch.setattr(mbf.RoutedExpertCache, "write_missing", lambda self, w: written.append(w) or 0)
+    fake_routed = mbf.TtMoEBlockFfn._routed
+    monkeypatch.setattr(
+        mbf.TtMoEBlockFfn,
+        "_routed",
+        lambda self, block, sources=None: used.append(sources) or fake_routed(self, block, sources),
+    )
+    nonrouted = mbf.TtMoEBlockFfn._nonrouted_weights
+    monkeypatch.setattr(
+        mbf.TtMoEBlockFfn, "_nonrouted_weights", lambda self: made.update(nonrouted(self)) or dict(made)
+    )
 
+    state = {k: sd[k] for k in GIVEN[given] if k in sd}
+    if experts:
+        state["routed_expert_weights"] = sd["routed_expert_weights"]
     ffn = mbf.TtMoEBlockFfn(
-        SimpleNamespace(shape=(8, 4)), _cfg(False), layer_idx=3, cache_path=tmp_path, state_dict=partial_sd
+        SimpleNamespace(shape=(8, 4)),
+        _cfg(latent),
+        layer_idx=3,
+        cache_path=tmp_path if cached else None,
+        state_dict=state or None,
     )
-    assert ffn.host_sd is None, "host_sd must be dropped immediately after persisting routed tensorbins"
-    assert written == [(3, E, tmp_path, 0)]
-    w = ffn._weights(_block(_lay()))
-    assert w.head is not None and routed_sources == [None]
+    assert "routed_expert_weights" not in ffn.host_sd
+    assert (ffn._host_experts is not None) == (experts and not cached), "the experts stay on the host next to a cache"
+    assert len(written) == (experts and cached)
+    ffn._weights(_block(_lay()))
+    from_host = experts and not cached
+    assert (used[0] is not None) == from_host
+
+    order = slice(None) if from_host else PERM
+    router = (sd if given != "none" else checkpoint)["gate_weights"]
+    assert torch.equal(made["router_weight"], router["weight"][order])
+    assert torch.equal(made["router_bias"], router["e_score_correction_bias"][order])
+    rest = sd if given == "all" else checkpoint
+    assert torch.equal(made["gate"], rest["shared_expert_weights"]["gate_proj"])
+    assert torch.equal(made["down"], rest["shared_expert_weights"]["down_proj"])
+    if latent:
+        assert torch.equal(made["latent_up"], rest["latent_weights"]["up_proj"])
+    assert adapter.reads == (given != "all"), "the checkpoint was read for weights the state dict has"
 
 
-def test_partial_host_sd_falls_back_to_adapter_without_keyerror(ops, monkeypatch):
-    """Without a cache_path, a partial host_sd missing gate_weights/shared_expert_weights falls back to the adapter."""
-    sd = _sd(False)
-    partial_sd = {"routed_expert_weights": sd["routed_expert_weights"]}
-    adapter = SimpleNamespace(
-        moe_block_nonrouted_weights=lambda layer_idx, hf_config=None: {
-            "router_weight": sd["gate_weights"]["weight"].float(),
-            "router_bias": sd["gate_weights"]["e_score_correction_bias"].float(),
-            "gate": sd["shared_expert_weights"]["gate_proj"].float(),
-            "up": sd["shared_expert_weights"]["up_proj"].float(),
-            "down": sd["shared_expert_weights"]["down_proj"].float(),
-        }
+def test_state_dict_and_cache_need_no_adapter(ops, monkeypatch, tmp_path):
+    """A full state dict with a cache (synthetic weights, a config no adapter names) reads no checkpoint."""
+    monkeypatch.setattr(mbf, "block_order_perm", lambda mesh, epc, sp_axis=0: PERM)
+    monkeypatch.setattr(mbf.RoutedExpertCache, "write_missing", lambda self, w: 0)
+    ffn = mbf.TtMoEBlockFfn(
+        SimpleNamespace(shape=(8, 4)), _cfg(True), layer_idx=3, cache_path=tmp_path, state_dict=_sd(True)
     )
-    monkeypatch.setattr(mbf, "model_adapter", lambda cfg: adapter)
-    ffn = mbf.TtMoEBlockFfn(SimpleNamespace(shape=(8, 4)), _cfg(False), layer_idx=1, state_dict=partial_sd)
-    w = ffn._weights(_block(_lay()))
-    assert w.head is not None and len(ops.heads) == 1
+    assert ffn.adapter is None and ffn._weights(_block(_lay())).head is not None
 
 
 @pytest.fixture
@@ -331,12 +355,15 @@ def test_expert_files_are_read_under_the_name_they_are_written(ops, files, tmp_p
     """Layer 5's files are layer_5's by default (GLM-5.3, Kimi-K3) and layer_0's with the override (MiniMax-M3's folder a
     layer), written and read alike; a partial set gets only its missing files."""
     ffn = mbf.TtMoEBlockFfn(
-        SimpleNamespace(shape=(4, 4)), _cfg(False), layer_idx=5, cache_path=tmp_path, cache_layer_idx_override=override
+        SimpleNamespace(shape=(4, 4)),
+        _cfg(False),
+        layer_idx=5,
+        cache_path=tmp_path,
+        cache_layer_idx_override=override,
+        options=mbf.MoEBlockFfnOptions(routed_weights_dtype=dtype),
     )
     assert ffn.layer_idx == 5, "the override moved the layer the router and shared expert are read from"
     cache = ffn.expert_cache
-    if dtype != cache.dtype:
-        cache = mbf.RoutedExpertCache(cache.mesh, cache.folder, cache.file_layer_idx, E, dtype=dtype)
     assert cache.write_missing(_experts()) == 6  # (32 experts on 16 chips: 2 a chip, 3 projections)
     names = [
         f"layer_{number}.routed_expert.local_{le}_{proj}_dtype_{dtype.name}_layout_TILE.tensorbin"
