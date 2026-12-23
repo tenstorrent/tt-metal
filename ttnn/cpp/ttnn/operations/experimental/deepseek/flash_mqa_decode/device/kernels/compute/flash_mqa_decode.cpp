@@ -29,6 +29,8 @@ void kernel_main() {
     constexpr uint32_t cb_q_in = get_named_compile_time_arg_val("cb_q_in");
     constexpr uint32_t cb_q_rm = get_named_compile_time_arg_val("cb_q_rm");
     constexpr uint32_t cb_k_in = get_named_compile_time_arg_val("cb_k_in");
+    constexpr bool kv_rm = get_named_compile_time_arg_val("kv_rm") == 1;  // K / V rows arrive ROW_MAJOR
+    constexpr uint32_t cb_k_rm = get_named_compile_time_arg_val("cb_k_rm");
     constexpr uint32_t cb_mask = get_named_compile_time_arg_val("cb_mask");
     constexpr uint32_t cb_ms_in = get_named_compile_time_arg_val("cb_ms_in");
     constexpr uint32_t cb_out_in = get_named_compile_time_arg_val("cb_out_in");
@@ -67,6 +69,10 @@ void kernel_main() {
 
     if constexpr (!io_tile) {
         compute_kernel_lib::tilize<DHt, cb_q_rm, cb_q_in>(1);
+    }
+    if constexpr (kv_rm) {
+        // All of this core's chunks (cb_k_in holds them) as they land: the attention below keeps DEST to itself.
+        compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(block_chunks * Sk_chunk_t);
     }
 
     reconfig_full_operand(cb_k_in, cb_q_in);

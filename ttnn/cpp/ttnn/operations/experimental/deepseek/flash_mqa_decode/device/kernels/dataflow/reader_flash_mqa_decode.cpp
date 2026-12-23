@@ -26,6 +26,9 @@ void kernel_main() {
     constexpr uint32_t rope_tiles = get_named_compile_time_arg_val("rope_tiles");
     constexpr uint32_t cb_q_rm = get_named_compile_time_arg_val("cb_q_rm");
     constexpr uint32_t cb_k_in = get_named_compile_time_arg_val("cb_k_in");
+    constexpr bool kv_rm = get_named_compile_time_arg_val("kv_rm") == 1;  // kv's rows ROW_MAJOR: compute tilizes them
+    constexpr uint32_t kv_row_bytes = get_named_compile_time_arg_val("kv_row_bytes");
+    constexpr uint32_t cb_k_rm = get_named_compile_time_arg_val("cb_k_rm");
     constexpr uint32_t cb_mask = get_named_compile_time_arg_val("cb_mask");
     constexpr uint32_t cb_lengths = get_named_compile_time_arg_val("cb_lengths");
     constexpr uint32_t cb_lengths_scratch = get_named_compile_time_arg_val("cb_lengths_scratch");
@@ -139,6 +142,18 @@ void kernel_main() {
             cb_push_back(cb_mask, 1);
         }
 
+        if constexpr (kv_rm) {
+            uint32_t page = ring_first_tile_row * 32 + chunk.first_row;
+            cb_reserve_back(cb_k_rm, k_chunk_tiles);
+            uint32_t rm_l1 = get_write_ptr(cb_k_rm);
+            for (uint32_t r = 0; r < k_chunk_size; ++r) {
+                noc_async_read(kv_reader.get_noc_addr(page++), rm_l1, kv_row_bytes);
+                rm_l1 += kv_row_bytes;
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_k_rm, k_chunk_tiles);
+            continue;
+        }
         cb_reserve_back(cb_k_in, k_chunk_tiles);
         uint32_t k_l1 = get_write_ptr(cb_k_in);
         const uint32_t k_tile_bytes = get_tile_size(cb_k_in);

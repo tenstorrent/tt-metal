@@ -91,6 +91,8 @@ if "GLM_ATTN_WDT_IDX" not in os.environ and "GLM_ATTN_WDT_Q_B" in os.environ:
 # weights (qkv_a, q_b, W_uk, the indexer's wq_b) stay in DRAM. A profiling option: ~9 MB / layer / chip of L1 at TP8.
 ATTN_L1_W = os.environ.get("GLM_ATTN_L1_W", "0") not in ("0", "", "false")
 FLASH_MQA_K_CHUNK = 64
+# GLM_FLASH_MQA_RM_KV=0: the verify step tilizes the selected rows in an op of its own before flash_mqa_decode
+FLASH_MQA_RM_KV = os.environ.get("GLM_FLASH_MQA_RM_KV", "1") not in ("0", "", "false")
 FLASH_MQA_S_BLOCKS = 8
 # The value up-projection as one wide matmul (flash_mqa path): o_lat [h rows, kv_lora] @ [kv_lora, h * v] (every head's
 # W_uv side by side) on 64 cores, then each row keeps its own head's columns and the rows are summed into the [1, h * v]
@@ -958,7 +960,8 @@ class GLM53MLADecode:
             output_tensor=self.selected_v,
             output_row_stride=self.topk,
         )
-        kv = ttnn.to_layout(self.selected_v, TL)  # [1, 1, T * topk, kv_lora + rope]
+        # [1, 1, T * topk, kv_lora + rope]: the select's ROW_MAJOR rows, which flash_mqa_decode tilizes as it reads them
+        kv = self.selected_v if FLASH_MQA_RM_KV else ttnn.to_layout(self.selected_v, TL)
         o_lat = ttnn.experimental.deepseek.flash_mqa_decode(
             self.q_mqa_v,
             kv,
@@ -971,7 +974,8 @@ class GLM53MLADecode:
             memory_config=self.uv_v.a_mem(t),
             compute_kernel_config=self.flash_mqa_ckc,
         )  # [1, h, T, kv_lora] in [T, 32] tiles, written as W_uv's A: [h * T, kv_lora] WIDTH_SHARDED in L1
-        ttnn.deallocate(kv)
+        if not FLASH_MQA_RM_KV:
+            ttnn.deallocate(kv)
         # per head o_lat[h] @ W_uv[h], folded to the token-major [T, h * vd] row and multicast to o_proj's cores
         o = self.uv_v(o_lat, output_core_grid=self.o_v.b_grid)
         ttnn.deallocate(o_lat)

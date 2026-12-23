@@ -24,7 +24,8 @@ void bind_flash_mqa_decode(::nanobind::module_& mod) {
 
         Args:
             q (ttnn.Tensor): ``[1, 1, heads, head_dim]`` bfloat16 row-major; heads a multiple of 8.
-            kv (ttnn.Tensor): ``[1, 1, rows, head_dim]`` TILE bfloat16 / bfloat8_b; rows a multiple of
+            kv (ttnn.Tensor): ``[1, 1, rows, head_dim]`` TILE bfloat16 / bfloat8_b, or (without new_kv and
+                selected_kv) ROW_MAJOR bfloat16, which the op tilizes; rows a multiple of
                 ``k_chunk_size``.
             lengths (ttnn.Tensor): row-major int32 whose first row starts with
                 ``[ring_valid, selected_valid]`` and, optionally, ``ring_first_row`` and then
