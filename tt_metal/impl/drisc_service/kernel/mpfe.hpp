@@ -61,28 +61,17 @@ __attribute__((noinline, optimize("Os"))) void mpfe_apply_weight(uint32_t idx, u
     mpfe_cur_weight[idx] = static_cast<uint8_t>(observed);
 }
 
-// Read-check managed MPFE ports at boot; write 0 only if hardware is non-zero (e.g. after a crashed/hung prior run).
+// Set the managed MPFE ports to the default at boot, since a crashed or hung run may have left a weight behind. Doesn't
+// check first: another endpoint's register read can corrupt ours (SYSIP-400), and only mpfe_apply_weight() verifies.
 // A seat with mpfe_ports == {0, 0, 0} (the NoC1-endpoint-tile seat) makes no MC access and leaves header.mpfe_status
 // zero.
-__attribute__((noinline, optimize("Os"))) void mpfe_boot_check() {
+__attribute__((noinline, optimize("Os"))) void mpfe_boot_reset() {
     for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
-        const uint8_t port = command_block->header.mpfe_ports[idx];
-        mpfe_ports[idx] = port;
-        mpfe_cur_weight[idx] = 0;
+        mpfe_ports[idx] = command_block->header.mpfe_ports[idx];
+        mpfe_cur_weight[idx] = GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT;
         mpfe_status_word[idx] = 0;
-        if (!is_managed_mpfe_port(port)) {
-            command_block->header.mpfe_status[idx] = 0;
-            continue;
-        }
-        const uint32_t observed = gddr_mc_read_mpfe_weight(port);
-        mpfe_cur_weight[idx] = static_cast<uint8_t>(observed);
-        mpfe_status_word[idx] =
-            ((static_cast<uint32_t>(port) & abi::MPFE_STATUS_PORT_MASK) << abi::MPFE_STATUS_PORT_SHIFT) |
-            (observed & abi::MPFE_STATUS_OBSERVED_MASK);
-        command_block->header.mpfe_status[idx] = mpfe_status_word[idx];
-        if (observed != GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT) {
-            mpfe_apply_weight(idx, GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT);
-        }
+        command_block->header.mpfe_status[idx] = 0;
+        mpfe_apply_weight(idx, GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT);
     }
 }
 
