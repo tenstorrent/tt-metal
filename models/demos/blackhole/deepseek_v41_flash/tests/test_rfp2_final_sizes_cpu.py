@@ -260,10 +260,16 @@ def _on(env, apc=True):
 
 # (the minimal 3072 key set, + each one's +fin: 18 keys. The 5 cold bodies of the brief minus +s0 / +s64: a span < 128 runs on the lane)
 KEYS_3072 = [
-    "zone_cold+out r0", "zone_p_cold+out r0", "zone_p_cold+out+pin r0",
-    "zone_p+out r0", "zone_p+out+pin r0", "zone_p@1024+out r64", "zone_p@1024+out+pin r64", "zone_p@2048+out r128",
+    "zone_cold+out r0",
+    "zone_p_cold+out r0",
+    "zone_p_cold+out+pin r0",
+    "zone_p@2560+out+pin r64",
+    "zone_p@1024+out+pin r64",
     "zone_p@2048+out+pin r128",
-]  # fmt: skip
+    "zone_p@512+out+pin r128",
+    "zone_p@1536+out+pin r0",
+    "zone_p+out+pin r0",
+]  # fmt: skip  (the six hit classes' +pin finals in szon_b4's served-ask order)
 
 
 def test_size_lists_and_key_plan(env):
@@ -273,7 +279,10 @@ def test_size_lists_and_key_plan(env):
     assert be._size_requests() == (3072, 2560, 2600)
     assert all(be._request_size(0, n) == S3 for n in be._size_requests())
     cap = be._size_hits()
-    assert cap == [(h, h + s) for h in (3072, 1024, 2048) for s in (2048, 2000)]  # (the aligned class first)
+    assert cap == [
+        (h, h + 2000) for h in (2560, 1024, 2048, 512, 1536, 3072)
+    ]  # (every class's +pin final, by served asks)
+    assert [(h % S3, h % 192) for h, _ in cap] == [(2560, 64), (1024, 64), (2048, 128), (512, 128), (1536, 0), (0, 0)]
     assert all(be._request_size(h, n) == S3 for h, n in cap)
     warm = be._size_hits(grid=512)
     assert sorted({h % S3 for h, _ in warm}) == list(range(0, S3, 512)) and set(cap) <= set(warm) and len(warm) == 12
@@ -287,11 +296,26 @@ def test_size_lists_and_key_plan(env):
         be._request_size(h, n) == CH for h, n in be._main_hits()
     )
     env.delenv("DSV41_PONE_APC")  # (no APC: no tap, no pin keys)
-    assert [k for k in be._size_key_plan(S3) if "pin" in k] == [] and len(be._size_key_plan(S3)) == 10
+    assert [k for k in be._size_key_plan(S3) if "pin" in k] == [] and len(be._size_key_plan(S3)) == 16
     env.setenv("PONE_P_TRACE_START_CLASS_SIZES", "1024")  # (no start classes at 3072: the aligned class only)
-    assert be._size_hits() == [(3072, 5120), (3072, 5072)] and len(be._size_key_plan(S3)) == 6
+    assert be._size_hits() == [(3072, 5072)] and len(be._size_key_plan(S3)) == 6
     env.setenv("PONE_P_TRACE_B", "0")
     assert be._size_key_plan(S3) == []  # (no final keys at all without trace B)
+
+
+def test_size_hit_classes_override(env, expect_error):
+    _on(env)
+    ft, m, p, st, tl, be = mk_sizes()
+    env.setenv("DSV41_RFP2_SIZE_HIT_CLASSES", "2560/pin,0/nopin,2560/pin,512")
+    assert be._size_hit_classes(S3) == [(2560, True), (0, False), (512, True)]
+    assert be._size_hits() == [(2560, 4560), (3072, 5120), (512, 2512)]
+    assert be._size_key_plan(S3)[6:] == [
+        "zone_p@2560+out+pin r64", "zone_p@2560+out+pin+fin r64", "zone_p+out r0", "zone_p+out+fin r0",
+        "zone_p@512+out+pin r128", "zone_p@512+out+pin+fin r128",
+    ]  # fmt: skip
+    env.setenv("DSV41_RFP2_SIZE_HIT_CLASSES", "1000/pin")
+    with expect_error(ValueError, "512 grid"):
+        be._size_hit_classes(S3)
 
 
 def test_boot_warm_builds_every_3072_class(env, bringup_stub):
@@ -345,15 +369,15 @@ def test_capture_pass_runs_the_3072_keys_after_main_hits(env, bringup_stub):
     )  # (the hit keys first: the budget rule)
     assert p.runtime.ptraces.frozen
     sz = be.stats["size_traces"]
-    assert sz["planned"] == {S3: 10} and sz["need_mib_bank"] == pytest.approx(
-        10 * 0.773
+    assert sz["planned"] == {S3: 16} and sz["need_mib_bank"] == pytest.approx(
+        16 * 0.773
     )  # (no APC: the 18 minus the 4 +pin pairs)
 
 
 def test_capture_pass_fails_clearly_when_the_keys_do_not_fit(env, bringup_stub, expect_error):
     _on(env, apc=False)
     ft, m, p, st, tl, be = mk_sizes()
-    with expect_error(RuntimeError, r"DSV41_RFP2_FINAL_SIZES=3072: 10 trace keys need 7\.7 MiB/bank.*short by 5\.7"):
+    with expect_error(RuntimeError, r"DSV41_RFP2_FINAL_SIZES=3072: 16 trace keys need 12\.4 MiB/bank.*short by 10\.4"):
         _capture(be, p, free=6.0, dram=80.0)
     assert p.runtime.ptraces.frozen  # (the pass still ends frozen)
 
@@ -363,7 +387,7 @@ def test_hits_fill_the_region_first_then_the_3072_keys_fail_the_boot(env, bringu
     no 3072 key captured, every hit kept"""
     _on(env, apc=False)
     ft, m, p, st, tl, be = mk_sizes()
-    with expect_error(RuntimeError, r"10 trace keys need 7\.7 MiB/bank .*has 9\.0 MiB/bank free.*short by 2\.7"):
+    with expect_error(RuntimeError, r"16 trace keys need 12\.4 MiB/bank .*has 9\.0 MiB/bank free.*short by 7\.4"):
         rt = p.runtime
         rt.ptraces, rt.ptrace_capture, rt.ptrace_why = KeySet(), False, {}
         seen = []

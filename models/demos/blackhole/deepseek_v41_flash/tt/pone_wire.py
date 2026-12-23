@@ -638,15 +638,16 @@ def compose_env(environ=None, log=print):
 
 # ---- DSV41_RFP2_FINAL_SIZES (rel11 rf-pstep2 option A, default off): one more traced final size ------------------------------------------
 # Off (empty): every list and check below is the two-size one, unchanged. "3072": P serves 1024 (the lane), 3072 and 5120; a request runs the
-# smallest size its computed span fits (pone_driver.request_size), so a 3072 request is ONE final chunk. Its traces are the minimal set
-# (PoneBackend._size_key_plan), each with its +fin, 18 keys at 3072:
+# smallest size its computed span fits (pone_driver.request_size), so a 3072 request is ONE final chunk. Its traces (PoneBackend._size_key_plan),
+# each with its +fin, 18 keys at 3072:
 #   cold  (junk n = 3072 / 2560 / 2600):  zone_cold+out r0, zone_p_cold+out r0, zone_p_cold+out+pin r0
-#   hits  (h = 3072 / 1024 / 2048 on the 1024 grid, suffix 2048 / 2000; START_CLASS keys at 3072: ring = h mod 192 = 0 / 64 / 128):
-#         zone_p+out r0, zone_p+out+pin r0, zone_p@1024+out r64, zone_p@1024+out+pin r64, zone_p@2048+out r128, zone_p@2048+out+pin r128
-# Not captured: zone_p_cold+out+s0 / +s64 (a span < 128 always runs on the lane), the off-grid hits @512 / @1536 / @2560 and a full-span
-# zone@q hit (eager, as 5120's off-grid finals before DSV41_PFOPT_HIT_TRACES; the boot warm still builds their programs). The keys are captured
-# last, after the main size's APC-hit keys (which keep their free_min stop); when what is left of the trace region cannot hold all of them the
-# boot fails (check_size_trace_budget) instead of dropping any.
+#   hits  (SIZE_HIT_CLASSES: a hit at h runs class q = h mod 3072, ring h mod 192, determined by q since 3072 = 16 x 192): the +pin finals
+#         of all six classes, in served-ask order: zone_p@2560+out+pin r64, zone_p@1024+out+pin r64, zone_p@2048+out+pin r128,
+#         zone_p@512+out+pin r128, zone_p@1536+out+pin r0, zone_p+out+pin r0
+# Not captured: zone_p_cold+out+s0 / +s64 (a span < 128 always runs on the lane), the non-pin hit finals (the tip at the end: n % 512 == 0)
+# and a full-span zone@q hit (eager; the boot warm still builds their programs). The keys are captured last, after the main size's APC-hit
+# keys (which keep their free_min stop); when what is left of the trace region cannot hold all of them the boot fails
+# (check_size_trace_budget) instead of dropping any.
 
 
 def apply_final_sizes(env, log=print):
@@ -2148,11 +2149,38 @@ class PoneBackend:
         tip S - 512 inside); () when off"""
         return tuple(n for S in self._added() for n in (S, S - 512, S - 472) if self._request_size(0, n) == S)
 
-    def _size_hits(self, grid=1024):
-        """[(h, n)] of the added sizes' APC-hit junk requests: one h per start class (h mod S) on ``grid``, the aligned class first, each with
-        SIZE_HIT_SUFFIX. grid 1024 (the capture pass): the classes whose keys are planned, 0 / 1024 / 2048 at 3072 (rings 0 / 64 / 128); grid
-        512 (the boot warm): every class, so an off-grid hit's eager chunk finds its programs built. Needs what a lane hit needs (_lane_hits);
-        without start classes at S only the aligned class keys. [] when off"""
+    # (the capture pass's hit classes at an added size S, "q/pin" or "q/nopin" in capture order: q = h mod S on the 512 grid, its ring
+    #  h mod 192 follows from q (3072 = 16 x 192): @0 r0, @512 r128, @1024 r64, @1536 r0, @2048 r128, @2560 r64. Default at 3072: the six
+    #  classes' +pin finals (a hit's tip floor512(n) is almost always inside its final chunk), ordered by the served B=4 asks
+    #  (szon_b4 [M], 118 finals at 3072: @2560 27, @1024 25, @2048 19, @512 16, @1536 16, @0 14; no non-pin zone_p final asked).
+    #  DSV41_RFP2_SIZE_HIT_CLASSES overrides, e.g. "2560/pin,1024/pin,0/nopin")
+    SIZE_HIT_CLASSES = {3072: ("2560/pin", "1024/pin", "2048/pin", "512/pin", "1536/pin", "0/pin")}
+
+    def _size_hit_classes(self, S):
+        """[(q, pin)] the capture pass's hit classes at added size S (SIZE_HIT_CLASSES, DSV41_RFP2_SIZE_HIT_CLASSES; another S: every
+        class on the 512 grid, +pin, ascending)"""
+        v = os.environ.get("DSV41_RFP2_SIZE_HIT_CLASSES", "").strip()
+        spec = [x.strip() for x in v.split(",") if x.strip()] if v else list(self.SIZE_HIT_CLASSES.get(int(S), ()))
+        if not spec:
+            spec = [f"{q}/pin" for q in range(0, int(S), 512)]
+        out = []
+        for x in spec:
+            q, _, kind = x.partition("/")
+            q, kind = int(q), (kind or "pin")
+            if kind not in ("pin", "nopin") or q % 512 or not 0 <= q < int(S):
+                raise ValueError(
+                    f"DSV41_RFP2_SIZE_HIT_CLASSES: {x!r} is not q/pin or q/nopin with q = h mod {S} on the 512 grid"
+                )
+            if (q, kind == "pin") not in out:
+                out.append((q, kind == "pin"))
+        return out
+
+    def _size_hits(self, grid=None):
+        """[(h, n)] of the added sizes' APC-hit junk requests. grid None (the capture pass): one request a planned class
+        (_size_hit_classes, in its order): h = the smallest position of class q (q, or S for q 0), suffix 2000 for a +pin final (the tip
+        h + 1536 inside the chunk), 2048 without (the tip at the end). grid 512 (the boot warm): every class on the grid with both suffixes,
+        so an eager hit of any class finds its programs built. Needs what a lane hit needs (_lane_hits); without start classes at S only
+        the aligned class. [] when off"""
         from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
         from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import part_layers
         from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PTS
@@ -2165,14 +2193,16 @@ class PoneBackend:
         maxp = int(self.p.runtime.config.max_seq_len)
         out = []
         for S in self._added():
-            classes = os.environ.get("PONE_P_TRACE_START_CLASS", "0") == "1" and PTS.start_class_on(S)
-            hs = [S] + [h for h in range(int(grid), S, int(grid)) if classes or int(grid) < 1024]
-            out += [
-                (h, h + s)
-                for h in hs
-                for s in self.SIZE_HIT_SUFFIX
-                if h + s <= maxp and self._request_size(h, h + s) == S
-            ]
+            if grid is not None:  # (the boot warm: every class, both suffixes)
+                pairs = [(h, h + s) for h in [S] + list(range(int(grid), S, int(grid))) for s in self.SIZE_HIT_SUFFIX]
+            else:
+                classes = os.environ.get("PONE_P_TRACE_START_CLASS", "0") == "1" and PTS.start_class_on(S)
+                pairs = [
+                    (q or S, (q or S) + (2000 if pin else 2048))
+                    for q, pin in self._size_hit_classes(S)
+                    if classes or q == 0
+                ]
+            out += [(h, n) for h, n in pairs if n <= maxp and self._request_size(h, n) == S]
         return out
 
     def _size_key_plan(self, S):
@@ -2254,7 +2284,7 @@ class PoneBackend:
         self.warm(user, sizes=self._size_requests(), park=False)
         eng, self.engram = self.engram, False
         try:
-            self._warm_size_hits(user, halos, grid=1024, prefix_capture=False)
+            self._warm_size_hits(user, halos, grid=None, prefix_capture=False)
             self._drop_halos(user)
         finally:
             self.engram = eng
