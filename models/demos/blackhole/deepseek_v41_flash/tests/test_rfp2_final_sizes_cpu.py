@@ -495,3 +495,56 @@ def test_added_size_words_slab(env, expect_error):
         5120: (1890, 2304),
         1024: (1700, 2304),
     }
+
+
+def test_head_share_layout(env):
+    """DSV41_RFP2_SIZE_HEAD_SHARE: the added size's MoE config takes the main (5120) block's planned head layout (headshare libs'
+    MoEBlockConfig.head_* fields), so its _head_key equals the main block's and at_chunk shares the head weights"""
+    import types as _t
+
+    from models.demos.deepseek_v41_flash_d_p.tt import moe_block_v2_adapter as MBA
+
+    mesh, other = object(), object()
+    lay = _t.SimpleNamespace(engine_rows=8, row_tiles_per_core=1, row_chunks=5, k_step_tiles=5, engine_columns=9)
+    seen = []
+
+    def plan(res, dtypes, acc):
+        seen.append(res)
+        return _t.SimpleNamespace(planned=[_t.SimpleNamespace(layout=lay)], __bool__=lambda s: True)
+
+    fake = _t.SimpleNamespace(plan_moe_head=plan)
+    env.setattr(MBA, "_mb", lambda: fake)
+
+    def blk(name):
+        return _t.SimpleNamespace(resources=name, dtypes=None, accumulators=2)
+
+    env.setattr(MBA, "_BLOCKS", {
+        (id(mesh), 5120, 0, 0): (mesh, "r5120", blk("r5120")), (id(mesh), 1024, 0, 0): (mesh, "r1024", blk("r1024")),
+        (id(other), 5120, 0, 0): (other, "o5120", blk("o5120")), (id(mesh), 5120, 0, 40): (mesh, "ring40", blk("ring40")),
+    })  # fmt: skip
+    assert MBA.head_share_layout(3072, mesh, 0, 0) is None  # (off)
+    env.setenv("DSV41_RFP2_FINAL_SIZES", "3072")
+    env.setenv("DSV41_RFP2_SIZE_HEAD_SHARE", "1")
+    like = MBA.head_share_layout(3072, mesh, 0, 0)
+    assert like == {
+        "head_engine_rows": 8,
+        "head_row_tiles_per_core": 1,
+        "head_k_step_tiles": 5,
+        "head_engine_columns": 9,
+    }
+    assert seen == ["r5120"]  # (the main block of this mesh, pieces and ring source)
+    assert MBA.head_share_layout(1024, mesh, 0, 0) is None  # (the lane is not an added size)
+    assert MBA.head_share_layout(3072, object(), 0, 0) is None  # (no main block on that mesh)
+
+    class Cfg:
+        chunk_tokens = 3072
+        head_engine_rows = head_row_tiles_per_core = head_k_step_tiles = head_engine_columns = 0
+
+    c = Cfg()
+    assert MBA.apply_head_layout(c, like) and (c.head_engine_rows, c.head_k_step_tiles, c.head_engine_columns) == (
+        8,
+        5,
+        9,
+    )
+    stock = _t.SimpleNamespace(chunk_tokens=3072)
+    assert not MBA.apply_head_layout(stock, like) and not hasattr(stock, "head_k_step_tiles")  # (stock libs: unchanged)

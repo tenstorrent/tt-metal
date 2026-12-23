@@ -90,6 +90,59 @@ def added_size_words_slab(chunk, environ=None, mesh=None):
     return b
 
 
+HEAD_LAYOUT_FIELDS = (  # (HeadLayout field, MoEBlockConfig field): the head planner's "like" constraint (headshare a3d4a063f6b)
+    ("engine_rows", "head_engine_rows"),
+    ("row_tiles_per_core", "head_row_tiles_per_core"),
+    ("k_step_tiles", "head_k_step_tiles"),
+    ("engine_columns", "head_engine_columns"),
+)
+
+
+def head_share_on(chunk, environ=None) -> bool:
+    """DSV41_RFP2_SIZE_HEAD_SHARE=1 (default off) and ``chunk`` is a DSV41_RFP2_FINAL_SIZES size"""
+    env = os.environ if environ is None else environ
+    added = {int(x) for x in env.get("DSV41_RFP2_FINAL_SIZES", "").split(",") if x.strip()}
+    return env.get("DSV41_RFP2_SIZE_HEAD_SHARE", "0") == "1" and int(chunk) in added
+
+
+def head_share_layout(chunk, mesh, pieces, ring, environ=None):
+    """DSV41_RFP2_SIZE_HEAD_SHARE: {field: value} of the main size's planned head layout (the largest block already built on ``mesh``
+    with the same x pieces and ring source, larger than ``chunk``: P builds the main size first, p7_inproc.size_build_order), for an added
+    size's MoEBlockConfig. With it the 3072 head plans 9x8 / 1 row tile / 3 row chunks / K 5 (5120's K step, not its own 10), its
+    _head_key equals the main block's and at_chunk shares the main block's prepared head weights (~24.8 MiB/bank [E]). None when off,
+    when no main block is built, or when the main block plans no head layout"""
+    if not head_share_on(chunk, environ):
+        return None
+    mains = [
+        (k[1], v)
+        for k, v in list(_BLOCKS.items())
+        if v[0] is mesh and k[2] == pieces and k[3] == ring and int(k[1]) > int(chunk)
+    ]
+    if not mains:
+        return None
+    _c, (_m, _res, blk) = max(mains, key=lambda x: x[0])
+    mb = _mb() if hasattr(_mb(), "plan_moe_head") else ttnn.experimental.moe_block
+    fit = mb.plan_moe_head(blk.resources, blk.dtypes, blk.accumulators)
+    if not fit or not len(fit.planned):
+        return None
+    lay = fit.planned[0].layout
+    return {cf: int(getattr(lay, lf)) for lf, cf in HEAD_LAYOUT_FIELDS}
+
+
+def apply_head_layout(cfg, like) -> bool:
+    """set the head planner's layout constraint on ``cfg`` (MoEBlockConfig); False (and nothing set) on libs without the fields, so a
+    stock build runs as before and at_chunk keeps the size's own head weights"""
+    if not all(hasattr(cfg, cf) for _lf, cf in HEAD_LAYOUT_FIELDS):
+        logger.warning(
+            "DSV41_RFP2_SIZE_HEAD_SHARE: this ttnn build has no MoEBlockConfig.head_* fields (headshare libs): own head weights"
+        )
+        return False
+    for cf, v in like.items():
+        setattr(cfg, cf, int(v))
+    logger.info(f"MOE_BLOCK_V2 chunk={cfg.chunk_tokens}: head layout constrained to the main size's {like}")
+    return True
+
+
 def words_slabs(mesh=None) -> dict:
     """{chunk: (words_slab_used, words_slab_capacity)} of the MoE blocks built (on ``mesh``; None: any), bytes a core"""
     out = {}
@@ -332,6 +385,11 @@ class TtMoEBlockV2Layer:
                 slab is not None
             ):  # (DSV41_RFP2_SIZE_WORDS_SLAB: an added P size's persistent words slab, trimmed; L1_SMALL is full)
                 cfg.words_slab_bytes = slab
+            like = head_share_layout(self.chunk, self.mesh, key[2], self.ring)
+            if (
+                like is not None
+            ):  # (DSV41_RFP2_SIZE_HEAD_SHARE: the main size's head layout, so at_chunk shares its head weights)
+                apply_head_layout(cfg, like)
             t0 = time.time()
             pin = combine_arena.pin_from_env()
             res = mb.MoEBlockResources(self.mesh, self.dims, cfg, self.dtypes)
