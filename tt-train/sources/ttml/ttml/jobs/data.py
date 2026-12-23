@@ -6,14 +6,16 @@
 
 A dataset provider turns the data settings into tokenized examples: dicts with ``input_ids`` and ``labels``
 (``-100`` where the loss is not taken), the format ``ttml.datasets.sft_collate_fn`` batches.
-``training_config.sft_config.data.provider`` names one that ``register_dataset_provider`` registered; ``Training`` can
-also be handed a provider object (a test, or a service with its own data).
+``training_config.sft_config.data.provider`` names one that ``register_dataset_provider`` registered; ``TrainingJob``
+can also be handed a provider object (a test, or a service with its own data).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
+
+from ttml.common.utils import NON_SEQ_ITERABLES
 
 from .registry import Registry
 
@@ -34,8 +36,7 @@ class DataSettings:
 
 
 class DatasetProvider(Protocol):
-    """Tokenized training and validation examples for a run. A provider may also have ``metadata()``: what a
-    checkpoint records about the data (``dataset_metadata.json``)."""
+    """Tokenized training and validation examples for a run."""
 
     def train_examples(self) -> Sequence[Example]:
         ...
@@ -57,6 +58,11 @@ def dataset_provider_names() -> list[str]:
     return _DATASET_PROVIDERS.names()
 
 
+def check_dataset_provider(name: str) -> None:
+    """Refuse an unregistered dataset provider name before downloading models or opening a device."""
+    _DATASET_PROVIDERS.get(name)
+
+
 def build_dataset_provider(settings: DataSettings, tokenizer: Any, max_sequence_length: int) -> DatasetProvider:
     """The provider ``settings.provider`` names, given its options."""
     return _DATASET_PROVIDERS.get(settings.provider)(dict(settings.options), tokenizer, max_sequence_length)
@@ -66,9 +72,17 @@ class InMemoryProvider:
     """Examples already tokenized, in memory."""
 
     def __init__(self, train: Sequence[Example], validation: Optional[Sequence[Example]] = None) -> None:
-        if not train:
+        if isinstance(train, NON_SEQ_ITERABLES):
+            raise TypeError(f"InMemoryProvider train must be a sequence of examples, not {type(train).__name__}")
+        if validation is not None and isinstance(validation, NON_SEQ_ITERABLES):
+            raise TypeError(
+                f"InMemoryProvider validation must be a sequence of examples or None, not {type(validation).__name__}"
+            )
+        train_list = list(train)
+        if not train_list:
             raise ValueError("InMemoryProvider needs at least one training example")
-        self._train, self._validation = list(train), (list(validation) if validation else None)
+        self._train = train_list
+        self._validation = list(validation) if validation else None
 
     def train_examples(self) -> Sequence[Example]:
         return self._train
