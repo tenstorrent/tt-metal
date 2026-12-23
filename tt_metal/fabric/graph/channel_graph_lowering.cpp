@@ -156,7 +156,7 @@ void legacy_stock_sender_counts(ChannelGraph& cg, const WiringOptions& options) 
     }
 }
 
-void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const RingQueries& ring_queries) {
+void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options) {
     const auto& g = cg.logical;
     std::map<RouterIndex, std::vector<LegacySlot*>> legacy;
     for (auto& slot : cg.legacy_slots) {
@@ -167,7 +167,7 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
         const auto& caps = cg.chips.at(port.node);
         const auto facing = builder::routing_direction_to_eth_direction(*port.direction);
         const bool express = options.express_axis.contains(port.node.mesh_id);
-        const auto queries = express ? ring_queries(port.node) : ProtectedRingQueries{};
+        const auto queries = express ? options.ring_queries(port.node) : ProtectedRingQueries{};
         const NonExpressInjectionPolicy non_express_policy(options.topology, facing);
         const ExpressInjectionPolicy express_policy(
             queries, caps, z_role_of(caps), *port.direction, port.capability, options.vc_config.intermesh_vc_disabled);
