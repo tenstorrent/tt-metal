@@ -196,106 +196,255 @@ static __attribute__((noinline, noclone)) void sol_s2b_sfpu_reduce_col0(uint32_t
 }
 #endif
 
-// Fast 2-vector-interleaved Blackhole SFPU exp(v * scale) * 2^shift on TRISC2 (PACK thread).
-// Computes 2^z = 2^n * poly(u) with z_b = max(v * (scale / ln2) + bias, 0), n = clamp(round(z_b), 0, 255),
-// u = z_b - n in [-0.5, +0.5], poly(u) = d0 + u * (d1 + u * d2) in [1.0, 2.0), setexp(n, poly).
+// Blackhole SFPLOADMACRO 4-pipe-overlapped lossless quadratic exp(v * scale) * 2^shift on TRISC2 (PACK thread).
+// Computes 2^z = 2^n * poly(u) with z = max(v * (scale / ln2) + bias, 0), n = clamp(round(z), 0, 255),
+// u = z - n in [-0.5, +0.5], poly(u) = (d0 + u * (d1 + u * d2)) * 0.9995 in [1.0, 1.996), setexp(n, poly).
+// Scaling poly by 0.9995 cancels identically in softmax P/sum(P) and guarantees RNE BF16(poly) never carries
+// into exp=128, letting FP32->BF16 RNE run before macro-scheduled SFPSETEXP->LREG16->SFPSTORE with zero
+// Footnote-dagger conflicts. Uses UnitDelayKind=0xF (WaitForElapsedInstructions) for deterministic timing.
+// 253 cyc/tile FP32 DEST (15-insn/2-vec replay, -99 cyc vs 352) / 236 cyc/tile BF16 DEST (14-insn/2-vec replay).
 // bias_mode: 0 -> 126.5f (exact), 1 -> 132.5f (approx * 64), 2 -> 104.5f (approx * 2^-22 matching Schraudolph 2^-28).
-// Under DST_ACCUM_MODE, rounds FP32->BF16 RNE before SFPSTORE so cb_qkt_im (BF16) and cb_sum_in (FP32) get bit-identical P_bf16.
-// Max relative error 0.177% (< 0.25 BF16 ULP, PCC >= 0.99999, RMSE/std <= 0.005); 352 cyc/tile (FP32) / 320 cyc/tile (BF16).
 #if defined(TRISC_PACK) && defined(ARCH_BLACKHOLE)
 template <uint32_t scale_fp32>
 static __attribute__((noinline, noclone)) void sol_exp_packthread_init(const uint32_t bias_mode) {
     constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
+    constexpr float kPolyScale = 0.9995f;
     constexpr uint32_t kInvLn2ScaledBits = __builtin_bit_cast(uint32_t, kScale * 1.4426950408889634f);
-    constexpr uint32_t kExpD2Bits = __builtin_bit_cast(uint32_t, 0.3377000f);
+    constexpr uint32_t kExpD1Bits = __builtin_bit_cast(uint32_t, 0.9951000f * kPolyScale);
+    constexpr uint32_t kExpD2Bits = __builtin_bit_cast(uint32_t, 0.3377000f * kPolyScale);
     constexpr uint32_t kBiasExactBits = __builtin_bit_cast(uint32_t, 126.5f);
     constexpr uint32_t kBiasApprox64Bits = __builtin_bit_cast(uint32_t, 132.5f);
     constexpr uint32_t kBiasApproxLoFiBits = __builtin_bit_cast(uint32_t, 104.5f);
 
+    ckernel::sfpu::_init_sfpu_config_reg();
+    ckernel::math::reset_counters(p_setrwc::SET_ABD_F);
     TTI_SFPCONFIG(0, 0xF, 1);  // Reset SFPU LaneConfig (EXCHANGE_SRCB_SRCC=0, ENABLE_DEST_INDEX=0)
-    // Ensure LCONST_neg1 (LREG11) = -1.0f
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0xBF80);
-    TTI_SFPCONFIG(0, p_sfpu::LCONST_neg1, 0);
-    // LREG12 = scale / ln2
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kInvLn2ScaledBits & 0xFFFFu);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kInvLn2ScaledBits >> 16);
-    TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
-    // LREG13 = d2 = 0.3377f
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kExpD2Bits & 0xFFFFu);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kExpD2Bits >> 16);
-    TTI_SFPCONFIG(0, p_sfpu::LREG13, 0);
-    // LREG14 = bias (126.5f exact, 132.5f approx * 64, or 104.5f approx * 2^-22)
-    if (bias_mode == 1u) {
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kBiasApprox64Bits & 0xFFFFu);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kBiasApprox64Bits >> 16);
-    } else if (bias_mode == 2u) {
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kBiasApproxLoFiBits & 0xFFFFu);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kBiasApproxLoFiBits >> 16);
-    } else {
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kBiasExactBits & 0xFFFFu);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kBiasExactBits >> 16);
-    }
-    TTI_SFPCONFIG(0, p_sfpu::LREG14, 0);
 
-    // Record 2-vector-interleaved body into TRISC2 replay buffer slots [0, kBodyLen).
+    const auto load_cfg32 = [](uint32_t dest, uint32_t word) {
+        TT_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, word & 0xFFFFu);
+        TT_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, word >> 16);
+        TT_SFPCONFIG(0, dest, 0);
+    };
+
+    // Programmable constants: LREG11 = d1*k, LREG12 = scale/ln2, LREG13 = d2*k, LREG14 = bias.
+    // (LREG11 is restored to -1.0f by sol_exp_packthread_uninit after S5.)
+    load_cfg32(p_sfpu::LREG11, kExpD1Bits);
+    load_cfg32(p_sfpu::LREG12, kInvLn2ScaledBits);
+    load_cfg32(p_sfpu::LREG13, kExpD2Bits);
+    load_cfg32(
+        p_sfpu::LREG14,
+        (bias_mode == 1u) ? kBiasApprox64Bits : ((bias_mode == 2u) ? kBiasApproxLoFiBits : kBiasExactBits));
+
+    // InstructionTemplate[0..3] (selectors 4..7):
+    //   T0 (4): MAD    z = LREG12 * macroVD + LREG14 -> macroVD
+    //   T1 (5): Simple SWAP max(macroVD, LCONST_0) -> macroVD
+    //   T2 (6): MAD    p = LREG2 * macroVD + LREG7 -> macroVD
+    //   T3 (7): Simple SETEXP(VC=macroVD, VB=LREG1 -> VD=LREG16)
+    constexpr uint32_t kTmpl0 = TT_OP_SFPMAD(p_sfpu::LREG12, 0, p_sfpu::LREG14, 0, 0);
+    constexpr uint32_t kTmpl1 = TT_OP_SFPSWAP(0, 0, p_sfpu::LCONST_0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    constexpr uint32_t kTmpl2 = TT_OP_SFPMAD(p_sfpu::LREG2, 0, p_sfpu::LREG7, 0, 0);
+    constexpr uint32_t kTmpl3 = TT_OP_SFPSETEXP(0, 0, p_sfpu::LREG1, 0);
+    load_cfg32(0u, kTmpl0);
+    load_cfg32(1u, kTmpl1);
+    load_cfg32(2u, kTmpl2);
+    load_cfg32(3u, kTmpl3);
+
+    // Sequence[0..3] (dest 4..7):
+    //   Seq0 (LM0_A): MAD=T0@d0 (0x84), Simple=T1@d3(FP32)/d2(BF16)
+    //   Seq1 (LM0_B): MAD=T0@d0 (0x84), Simple=T1@d4
+    //   Seq2 (LM1_A): MAD=T2@d2 (0x96), Simple=T3@d5(FP32)/d4(BF16)->L16, Store=L16@d6(FP32)/d5(BF16)
+    //   Seq3 (LM1_B): MAD=T2@d2 (0x96), Store=macroVD(L6)@d7
+    if constexpr (DST_ACCUM_MODE) {
+        load_cfg32(4u, 0x0000841du);
+        load_cfg32(5u, 0x00008425u);
+        load_cfg32(6u, 0x7300966fu);
+        load_cfg32(7u, 0x3b009600u);
+    } else {
+        load_cfg32(4u, 0x00008415u);
+        load_cfg32(5u, 0x00008425u);
+        load_cfg32(6u, 0x6b009667u);
+        load_cfg32(7u, 0x3b009600u);
+    }
+    // Misc (dest 8): StoreMod0=0 (MOD0_FMT_SRCB), UnitDelayKind=0xF (WaitForElapsedInstructions).
+    TTI_SFPCONFIG(0xF00, 8, 1);
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+
+    // Record steady-state 2-vector body into TRISC2 replay slots [0, kBodyLen)
+    // and epilogue into [kBodyLen, kBodyLen + kEpiLen) (total 28/26 <= 32 slots).
     constexpr uint32_t kFmt = 0u;  // MOD0_FMT_SRCB: auto FP32 or BF16 per ALU_ACC_CTRL_SFPU_Fp32_enabled
-    constexpr int kBodyLen = DST_ACCUM_MODE ? 22 : 20;
-    ckernel::load_replay_buf(0, kBodyLen, [] {
-        TTI_SFPLOAD(p_sfpu::LREG0, kFmt, ADDR_MOD_7, 0);
-        TTI_SFPLOAD(p_sfpu::LREG3, kFmt, ADDR_MOD_7, 2);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LREG14, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG12, p_sfpu::LREG14, p_sfpu::LREG3, 0);
-        TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LCONST_0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
-        TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LCONST_0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
-        TTI_SFP_STOCH_RND(
-            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
-        TTI_SFP_STOCH_RND(
-            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
-        TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
-        TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG5, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
-        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_neg1, p_sfpu::LREG0, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LCONST_neg1, p_sfpu::LREG3, p_sfpu::LREG3, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG13, p_sfpu::LREG6, p_sfpu::LREG2, 0);
-        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG13, p_sfpu::LREG6, p_sfpu::LREG5, 0);
-        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG7, p_sfpu::LREG2, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG5, 0);
-        TTI_SFPSETEXP(0, p_sfpu::LREG2, p_sfpu::LREG1, 0);
-        TTI_SFPSETEXP(0, p_sfpu::LREG5, p_sfpu::LREG4, 0);
-        if constexpr (DST_ACCUM_MODE) {
+    constexpr uint32_t kNegVa = 1u;  // SFPMAD_MOD1_NEGATE_VA
+    if constexpr (DST_ACCUM_MODE) {
+        ckernel::load_replay_buf(0, 15, [] {
+            TTI_SFPLOADMACRO((0u << 2) | 0u, kFmt, ADDR_MOD_7, 2u | 0u);  // c0: LM0_A (L0)
+            TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
             TTI_SFP_STOCH_RND(
-                sfpi::SFPSTOCHRND_RND_EVEN,
+                sfpi::SFPSTOCHRND_RND_NEAREST,
                 0,
-                p_sfpu::LCONST_0,
-                p_sfpu::LREG1,
-                p_sfpu::LREG1,
+                9,
+                p_sfpu::LREG5,
+                p_sfpu::LREG5,
                 sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, kNegVa);
+            TTI_SFPLOADMACRO((3u << 2) | 2u, kFmt, ADDR_MOD_6, 0u | 1u);  // c4: LM1_B (L6), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG6, 0);
             TTI_SFP_STOCH_RND(
-                sfpi::SFPSTOCHRND_RND_EVEN,
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+            TTI_SFPLOADMACRO((1u << 2) | 3u, kFmt, ADDR_MOD_7, 2u | 0u);  // c7: LM0_B (L3)
+            TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG2, kNegVa);
+            TTI_SFPSETEXP(0, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
                 0,
-                p_sfpu::LCONST_0,
+                9,
                 p_sfpu::LREG4,
-                p_sfpu::LREG4,
+                p_sfpu::LREG6,
                 sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        }
-        TTI_SFPSTORE(p_sfpu::LREG1, kFmt, ADDR_MOD_6, 0);
-        TTI_SFPSTORE(p_sfpu::LREG4, kFmt, ADDR_MOD_6, 0);
-    });
+            TTI_SFPLOADMACRO((2u << 2) | 1u, kFmt, ADDR_MOD_6, 0u | 1u);  // c12: LM1_A (L5), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG5, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        });
+        ckernel::load_replay_buf(15, 13, [] {
+            TTI_SFPNOP;
+            TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                9,
+                p_sfpu::LREG5,
+                p_sfpu::LREG5,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, kNegVa);
+            TTI_SFPLOADMACRO((3u << 2) | 2u, kFmt, ADDR_MOD_6, 0u | 1u);  // LM1_B (L6), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG6, 0);
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPSETEXP(0, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                9,
+                p_sfpu::LREG4,
+                p_sfpu::LREG6,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPNOP;  // Drain final Store_B
+        });
+    } else {
+        ckernel::load_replay_buf(0, 14, [] {
+            TTI_SFPLOADMACRO((0u << 2) | 0u, kFmt, ADDR_MOD_7, 2u | 0u);  // c0: LM0_A (L0)
+            TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, kNegVa);
+            TTI_SFPLOADMACRO((3u << 2) | 2u, kFmt, ADDR_MOD_6, 0u | 1u);  // c3: LM1_B (L6), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG6, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+            TTI_SFPLOADMACRO((1u << 2) | 3u, kFmt, ADDR_MOD_7, 2u | 0u);  // c6: LM0_B (L3)
+            TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG2, kNegVa);
+            TTI_SFPSETEXP(0, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                9,
+                p_sfpu::LREG4,
+                p_sfpu::LREG6,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPLOADMACRO((2u << 2) | 1u, kFmt, ADDR_MOD_6, 0u | 1u);  // c11: LM1_A (L5), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG5, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        });
+        ckernel::load_replay_buf(14, 12, [] {
+            TTI_SFPNOP;
+            TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, kNegVa);
+            TTI_SFPLOADMACRO((3u << 2) | 2u, kFmt, ADDR_MOD_6, 0u | 1u);  // LM1_B (L6), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG6, 0);
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPSETEXP(0, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                9,
+                p_sfpu::LREG4,
+                p_sfpu::LREG6,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPNOP;  // Drain final Store_B
+        });
+    }
+}
+
+static __attribute__((noinline, noclone)) void sol_exp_packthread_uninit() {
+    TTI_SFPCONFIG(0, p_sfpu::LCONST_neg1, 1);  // Restore LREG11 = -1.0f
+    TTI_SFPCONFIG(0, 8, 1);                    // Reset LoadMacroConfig.Misc = 0
+    TTI_SFPNOP;
+    TTI_SFPNOP;
 }
 
 static __attribute__((noinline, noclone)) void sol_exp_packthread_batch(uint32_t num_tiles) {
-    constexpr uint32_t kExpD1Bits = __builtin_bit_cast(uint32_t, 0.9951000f);
-    constexpr uint32_t kExpD0Bits = __builtin_bit_cast(uint32_t, 1.4148250f);
-    constexpr int kBodyLen = DST_ACCUM_MODE ? 22 : 20;
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, kExpD1Bits & 0xFFFFu);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, kExpD1Bits >> 16);
+    constexpr float kPolyScale = 0.9995f;
+    constexpr uint32_t kExpD0Bits = __builtin_bit_cast(uint32_t, 1.4148250f * kPolyScale);
+    constexpr uint32_t kFmt = 0u;
+    constexpr uint32_t kNegVa = 1u;
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, kExpD0Bits & 0xFFFFu);
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, kExpD0Bits >> 16);
 
     for (uint32_t i = 0; i < num_tiles; ++i) {
         ::_llk_math_eltwise_sfpu_start_(i);
-#pragma GCC unroll 16
-        for (uint32_t p = 0; p < 16; ++p) {
-            TTI_REPLAY(0, kBodyLen, 0, 0);
+        if constexpr (DST_ACCUM_MODE) {
+            // Prologue for pair 0 (15 cycles)
+            TTI_SFPLOADMACRO((0u << 2) | 0u, kFmt, ADDR_MOD_7, 0u | 0u);  // t0: LM0_A (L0) @ addr 0
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+            TTI_SFPLOADMACRO((1u << 2) | 3u, kFmt, ADDR_MOD_7, 2u | 0u);  // t7: LM0_B (L3) @ addr 2
+            TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG2, kNegVa);
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPLOADMACRO((2u << 2) | 1u, kFmt, ADDR_MOD_6, 0u | 1u);  // t12: LM1_A (L5) @ addr 0, RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG5, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+#pragma GCC unroll 15
+            for (uint32_t p = 0; p < 15; ++p) {
+                TTI_REPLAY(0, 15, 0, 0);
+            }
+            TTI_REPLAY(15, 13, 0, 0);
+        } else {
+            // Prologue for pair 0 (14 cycles)
+            TTI_SFPLOADMACRO((0u << 2) | 0u, kFmt, ADDR_MOD_7, 0u | 0u);  // t0: LM0_A (L0) @ addr 0
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+            TTI_SFPLOADMACRO((1u << 2) | 3u, kFmt, ADDR_MOD_7, 2u | 0u);  // t6: LM0_B (L3) @ addr 2
+            TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG2, kNegVa);
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPLOADMACRO((2u << 2) | 1u, kFmt, ADDR_MOD_6, 0u | 1u);  // t11: LM1_A (L5) @ addr 0, RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG5, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+#pragma GCC unroll 15
+            for (uint32_t p = 0; p < 15; ++p) {
+                TTI_REPLAY(0, 14, 0, 0);
+            }
+            TTI_REPLAY(14, 12, 0, 0);
         }
         ::_llk_math_eltwise_sfpu_done_();
     }
@@ -1287,6 +1436,15 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         }
         s5_flush(st, true);
     }
+#ifdef ARCH_BLACKHOLE
+#if EXP_APPROX_MODE
+    if (st.use_exact_exp) {
+        PACK((sol_exp_packthread_uninit()));
+    }
+#else
+    PACK((sol_exp_packthread_uninit()));
+#endif
+#endif
     v_waited = st.v_waited;
     if (st.mm_fmt) {
         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
