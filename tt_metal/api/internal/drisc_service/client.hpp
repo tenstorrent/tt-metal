@@ -124,7 +124,6 @@ struct DeviceSeat {
     uint32_t bank_noc_xy_addr = 0;
     uint64_t bank_size = 0;
     uint32_t stream_desc_addr = 0;
-    uint32_t stream_ack_base = 0;
 };
 
 tt::umd::Cluster& metal_umd_cluster();
@@ -221,7 +220,8 @@ public:
     // are built with tt-metal, not by the JIT, so TT_METAL_DISABLE_PRECOMPILED_FW=1 does not rebuild them; the first
     // Client in a process logs a warning when it is set. Every seat issues through `issue_path`. The free-tile seat
     // sets each tile's GDDR6 MC MPFE port to `mpfe_weights` (0..max_mpfe_weight). With several clients on a seat, the
-    // earliest-attached one that set any weight owns all three; when it leaves, the next one takes over.
+    // earliest-attached one that set any weight owns all three; when it leaves, the next one takes over. If the kernel
+    // hangs, the weights stay set until the next kernel boots on that seat.
     // `cluster` must outlive the Client.
     Client(
         tt::umd::Cluster& cluster,
