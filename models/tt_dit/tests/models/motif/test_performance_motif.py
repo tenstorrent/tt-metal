@@ -10,10 +10,9 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
 from models.tt_dit.pipelines.events import profiler_event_callback
-from models.tt_dit.pipelines.motif.pipeline_motif import MotifPipeline, MotifPipelineConfig
-from models.tt_dit.utils.test import line_params_req_exact_devices
+from models.tt_dit.pipelines.motif.pipeline_motif import MotifPipeline
+from models.tt_dit.utils.test import REQ_EXACT, preset_row
 
 
 # TODO: Factor out commonalities with motif pipeline
@@ -24,32 +23,13 @@ from models.tt_dit.utils.test import line_params_req_exact_devices
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, cfg, sp, tp, encoder_tp, vae_tp, topology, num_links",
+    "mesh_device, device_params, pipeline_config",
     [
         # [(2, 4), (2, 1), (2, 0), (2, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 1],
-        pytest.param(
-            (2, 4),
-            (2, 0),
-            (1, 0),
-            (4, 1),
-            (4, 1),
-            (4, 1),
-            ttnn.Topology.Linear,
-            1,
-        ),
-        [(4, 8), (2, 1), (4, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 4],
+        preset_row(MotifPipeline, (2, 4), id="line-2x4cfg0sp0tp1", device=REQ_EXACT),
+        preset_row(MotifPipeline, (4, 8), id="line-4x8cfg1sp0tp1", device=REQ_EXACT),
     ],
-    ids=[
-        "2x4cfg0sp0tp1",
-        "4x8cfg1sp0tp1",
-    ],
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 50000000}],
-    ids=["line"],
-    indirect=True,
+    indirect=["mesh_device", "device_params"],
 )
 def test_motif_pipeline_performance(
     *,
@@ -58,13 +38,7 @@ def test_motif_pipeline_performance(
     image_h,
     guidance_scale,
     num_inference_steps,
-    cfg,
-    sp,
-    tp,
-    encoder_tp,
-    vae_tp,
-    topology,
-    num_links,
+    pipeline_config,
     model_location_generator,
     is_ci_env,
     galaxy_type,
@@ -92,18 +66,12 @@ def test_motif_pipeline_performance(
     logger.info(f"  Guidance scale: {guidance_scale}")
     logger.info(f"  Inference steps: {num_inference_steps}")
 
-    pipeline = MotifPipeline(
-        device=mesh_device,
-        config=MotifPipelineConfig.default(
-            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp),
-            encoder_parallel_config=EncoderParallelConfig.from_tuple(encoder_tp),
-            vae_parallel_config=VAEParallelConfig.from_tuple(vae_tp),
-            num_links=num_links,
-            topology=topology,
-            width=image_w,
-            height=image_h,
-            checkpoint_name=model_location_generator("Motif-Technologies/Motif-Image-6B-Preview"),
-        ),
+    pipeline = MotifPipeline.create_pipeline(
+        mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
+        width=image_w,
+        height=image_h,
+        checkpoint_name=model_location_generator("Motif-Technologies/Motif-Image-6B-Preview"),
     )
 
     # Test prompts - diverse set for comprehensive performance testing
@@ -177,11 +145,11 @@ def test_motif_pipeline_performance(
             all_denoising_steps.append(benchmark_profiler.get_duration(f"denoising_step_{j}", i))
 
     # Report results
-    cfg_factor = cfg[0]  # pipeline.dit_parallel_config.cfg_parallel.factor
-    sp_factor = sp[0]  # pipeline.dit_parallel_config.sequence_parallel.factor
-    tp_factor = tp[0]  # pipeline.dit_parallel_config.tensor_parallel.factor
-    encoder_tp_factor = encoder_tp[0]  # pipeline.encoder_parallel_config.tensor_parallel.factor
-    vae_tp_factor = vae_tp[0]  # pipeline.vae_parallel_config.tensor_parallel.factor
+    cfg_factor = pipeline_config["cfg"][0]  # pipeline.dit_parallel_config.cfg_parallel.factor
+    sp_factor = pipeline_config["sp"][0]  # pipeline.dit_parallel_config.sequence_parallel.factor
+    tp_factor = pipeline_config["tp"][0]  # pipeline.dit_parallel_config.tensor_parallel.factor
+    encoder_tp_factor = pipeline_config["encoder_tp"][0]  # pipeline.encoder_parallel_config.tensor_parallel.factor
+    vae_tp_factor = pipeline_config["vae_tp"][0]  # pipeline.vae_parallel_config.tensor_parallel.factor
 
     print("\n" + "=" * 80)
     print("MOTIF PIPELINE PERFORMANCE RESULTS")
@@ -194,7 +162,7 @@ def test_motif_pipeline_performance(
         f"Configuration: cfg={cfg_factor}, sp={sp_factor}, tp={tp_factor}, encoder_tp={encoder_tp_factor}, vae_tp={vae_tp_factor}"
     )
     print(f"Mesh Shape: {mesh_device.shape}")
-    print(f"Topology: {topology}")
+    print(f"Topology: {pipeline_config['topology']}")
     print("-" * 80)
 
     def print_stats(name, times):
@@ -309,8 +277,8 @@ def test_motif_pipeline_performance(
                 "num_steps": num_inference_steps,
                 "sp_factor": sp_factor,
                 "tp_factor": tp_factor,
-                "topology": str(topology),
-                "num_links": num_links,
+                "topology": str(pipeline_config["topology"]),
+                "num_links": pipeline_config["num_links"],
                 "fsdp": False,
             },
         )

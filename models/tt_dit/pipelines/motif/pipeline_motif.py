@@ -19,7 +19,7 @@ from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConf
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, distribute_cfg
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 from models.tt_dit.solvers import EulerSolver
 from models.tt_dit.utils.mesh import reshape_device
 from models.tt_dit.utils.tensor import from_torch_to_devices
@@ -37,23 +37,14 @@ _VAE_SCALE_FACTOR = 8
 _LATENT_CHANNELS = 16
 _DEFAULT_CHECKPOINT = "Motif-Technologies/Motif-Image-6B-Preview"
 
+# Motif's pipeline config per chip type and mesh shape, every key on every row.
 _PRESETS: dict[tuple[int, ...], dict] = {
-    (2, 4): {
-        "cfg": (2, 0),
-        "sp": (1, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "vae_tp": (4, 1),
-        "num_links": 1,
-    },
-    (4, 8): {
-        "cfg": (2, 1),
-        "sp": (4, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "vae_tp": (4, 1),
-        "num_links": 4,
-    },
+    (2, 4): dict(
+        cfg=(2, 0), sp=(1, 0), tp=(4, 1), encoder_tp=(4, 1), vae_tp=(4, 1), num_links=1, topology=ttnn.Topology.Linear
+    ),
+    (4, 8): dict(
+        cfg=(2, 1), sp=(4, 0), tp=(4, 1), encoder_tp=(4, 1), vae_tp=(4, 1), num_links=4, topology=ttnn.Topology.Linear
+    ),
 }
 
 
@@ -81,12 +72,13 @@ class MotifPipelineConfig:
     def default(
         cls,
         *,
-        mesh_shape: ttnn.MeshShape | None = None,
-        topology: ttnn.Topology = ttnn.Topology.Linear,
-        num_links: int | None = None,
-        dit_parallel_config: DiTParallelConfig | None = None,
-        encoder_parallel_config: EncoderParallelConfig | None = None,
-        vae_parallel_config: VAEParallelConfig | None = None,
+        cfg: tuple[int, int],
+        sp: tuple[int, int],
+        tp: tuple[int, int],
+        encoder_tp: tuple[int, int],
+        vae_tp: tuple[int, int],
+        num_links: int,
+        topology: ttnn.Topology,
         enable_t5_text_encoder: bool = True,
         use_torch_t5_text_encoder: bool = False,
         use_torch_clip_text_encoder: bool = False,
@@ -96,16 +88,12 @@ class MotifPipelineConfig:
         cfg_enabled: bool = True,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
     ) -> MotifPipelineConfig:
-        """Build a fully populated config, picking parallelism defaults from ``mesh_shape``."""
-        preset = _PRESETS.get(tuple(mesh_shape), {}) if mesh_shape is not None else {}
-
         return cls(
             topology=topology,
-            num_links=num_links or preset["num_links"],
-            dit_parallel_config=dit_parallel_config
-            or DiTParallelConfig.from_tuples(cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"]),
-            encoder_parallel_config=encoder_parallel_config or EncoderParallelConfig.from_tuple(preset["encoder_tp"]),
-            vae_parallel_config=vae_parallel_config or VAEParallelConfig.from_tuple(preset["vae_tp"]),
+            num_links=num_links,
+            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp),
+            encoder_parallel_config=EncoderParallelConfig.from_tuple(encoder_tp),
+            vae_parallel_config=VAEParallelConfig.from_tuple(vae_tp),
             enable_t5_text_encoder=enable_t5_text_encoder,
             use_torch_t5_text_encoder=use_torch_t5_text_encoder,
             use_torch_clip_text_encoder=use_torch_clip_text_encoder,
@@ -119,6 +107,22 @@ class MotifPipelineConfig:
 
 class MotifPipeline(PipelineAPIMixin):
     @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        if tuple(mesh_shape) not in _PRESETS:
+            raise ValueError(f"{cls.__name__} has no preset for a {tuple(mesh_shape)} mesh")
+        return {**_PRESETS[tuple(mesh_shape)], **overrides}
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        # Every preset runs Linear.
+        params = {
+            "l1_small_size": 32768,
+            "trace_region_size": 50_000_000,
+            **fabric_params(mesh_shape, ttnn.Topology.Linear),
+        }
+        return with_device_overrides(params, overrides)
+
+    @classmethod
     def create_pipeline(
         cls,
         *,
@@ -127,9 +131,12 @@ class MotifPipeline(PipelineAPIMixin):
         height: int = 1024,
         cfg_enabled: bool = True,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
+        pipeline_config: dict | None = None,
     ) -> MotifPipeline:
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         config = MotifPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
+            **pipeline_config,
             checkpoint_name=checkpoint_name,
             width=width,
             height=height,
