@@ -26,11 +26,22 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void erfinv_tile(uint32_t idst) {
+#ifdef ARCH_QUASAR
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfinv, (APPROX, DST_ACCUM_MODE), idst, VectorMode::RC));
+#else
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfinv, (APPROX), idst, VectorMode::RC));
+#endif
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void erfinv_tile_init() { MATH(SFPU_UNARY_INIT_FN(erfinv, sfpu::erfinv_init, (APPROX))); }
+ALWI void erfinv_tile_init() {
+#ifdef ARCH_QUASAR
+    MATH(SFPU_UNARY_INIT_FN(erfinv, sfpu::erfinv_init, (APPROX, DST_ACCUM_MODE)));
+#else
+    MATH(SFPU_UNARY_INIT_FN(erfinv, sfpu::erfinv_init, (APPROX)));
+#endif
+}
 }  // namespace ckernel
