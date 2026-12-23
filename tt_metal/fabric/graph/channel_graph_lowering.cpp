@@ -183,12 +183,15 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
         for (ChannelIndex c : g.channels_of(r, ChannelKind::Sender)) {
             const auto& ch = g.channels[c];
             // a relay comes off a perimeter router, never a ring
-            cg.enters_ring[c] =
-                !is_relay_sender(g, ch) &&
-                enters_ring(
-                    ch.vc,
-                    ch.injection ? std::nullopt
-                                 : std::optional{builder::routing_direction_to_eth_direction(**ch.from)});
+            if (is_relay_sender(g, ch)) {
+                continue;
+            }
+            const auto producer =
+                ch.injection ? std::nullopt : std::optional{builder::routing_direction_to_eth_direction(**ch.from)};
+            cg.enters_ring[c] = enters_ring(ch.vc, producer);
+            cg.logical.channels[c].on_no_route =
+                express && producer && express_policy.participates(ch.vc) &&
+                express_policy.producer_effect(ch.vc, *producer) == ProtectedDomainEffect::NON_CANONICAL;
         }
         // a legacy slot takes the producer stock names for it
         const builder::RouterProducerSlots stock_slots(facing, producer_counts_of(cg, r));

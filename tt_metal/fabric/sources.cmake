@@ -50,6 +50,7 @@ set(FABRIC_SOURCES
     graph/fabric_wiring_rules.cpp
     graph/logical_graph_lowering.cpp
     graph/logical_graph_validation.cpp
+    graph/ring_lowering.cpp
     graph/channel_graph_lowering.cpp
     graph/physical_graph_lowering.cpp
     graph/graph_fabric_build_session.cpp
