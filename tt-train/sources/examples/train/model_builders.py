@@ -66,6 +66,10 @@ class MoEParams:
     n_limited_groups: int = 1
     score_func: str = "sigmoid"
     route_scale: float = 2.5
+    # Activation of the routed experts, "silu" or "swigluoai", and swigluoai's two constants (see DeepSeekConfig).
+    routed_expert_activation: str = DeepSeekConfig.routed_expert_activation
+    swiglu_alpha: float = DeepSeekConfig.swiglu_alpha
+    swiglu_limit: float = DeepSeekConfig.swiglu_limit
 
 
 @dataclass
@@ -239,6 +243,9 @@ def _parse_deepseek(tc: dict) -> DeepSeekSpec:
     h.n_limited_groups = moe.get("n_limited_groups", h.n_limited_groups)
     h.score_func = moe.get("score_func", h.score_func)
     h.route_scale = moe.get("route_scale", h.route_scale)
+    h.routed_expert_activation = moe.get("routed_expert_activation", h.routed_expert_activation)
+    h.swiglu_alpha = moe.get("swiglu_alpha", h.swiglu_alpha)
+    h.swiglu_limit = moe.get("swiglu_limit", h.swiglu_limit)
     return spec
 
 
@@ -282,6 +289,9 @@ def _build_deepseek(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
             n_limited_groups=h.n_limited_groups,
             score_func=h.score_func,
             route_scale=h.route_scale,
+            routed_expert_activation=h.routed_expert_activation,
+            swiglu_alpha=h.swiglu_alpha,
+            swiglu_limit=h.swiglu_limit,
             moe_type=spec.moe_type,
             q_lora_rank=spec.q_lora_rank,
             kv_lora_rank=spec.kv_lora_rank,
