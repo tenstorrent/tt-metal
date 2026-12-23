@@ -645,8 +645,8 @@ def compose_env(environ=None, log=print):
 #         zone_p+out r0, zone_p+out+pin r0, zone_p@1024+out r64, zone_p@1024+out+pin r64, zone_p@2048+out r128, zone_p@2048+out+pin r128
 # Not captured: zone_p_cold+out+s0 / +s64 (a span < 128 always runs on the lane), the off-grid hits @512 / @1536 / @2560 and a full-span
 # zone@q hit (eager, as 5120's off-grid finals before DSV41_PFOPT_HIT_TRACES; the boot warm still builds their programs). The keys are captured
-# after the lane's and before the main size's APC-hit keys, which keep their free_min stop; the 3072 keys fail the boot instead
-# (check_size_trace_budget) when the trace region cannot hold them.
+# last, after the main size's APC-hit keys (which keep their free_min stop); when what is left of the trace region cannot hold all of them the
+# boot fails (check_size_trace_budget) instead of dropping any.
 
 
 def apply_final_sizes(env, log=print):
@@ -694,15 +694,18 @@ def final_sizes_errors(env, sizes, step, max_seq):
     return bad
 
 
-# MiB a DRAM bank of one P trace key (body or +fin) at chunk size S [C, DESIGN_FINAL_TAIL.md section 7]: the 1024 lane's 34 keys ~0.40 each,
-# 5120's body + fin pair ~1.77 (0.885 each), linear between (0.64 at 3072). DSV41_RFP2_KEY_MIB: a measured figure instead (the capture pass
-# logs "measured ... MiB a key" for the added sizes).
+# MiB a DRAM bank of one P trace key (body or +fin) at chunk size S: measured where KEY_MIB_MEASURED has it (3072: 18 keys, sz_b8 [M]), else
+# [C, DESIGN_FINAL_TAIL.md section 7] the 1024 lane's 34 keys ~0.40 each, 5120's body + fin pair ~1.77 (0.885 each), linear between.
+# DSV41_RFP2_KEY_MIB overrides it (the capture pass logs "measured ... MiB a key" for the added sizes).
+KEY_MIB_MEASURED = {3072: 0.773}
+
+
 def key_mib(size, environ=None):
     env = os.environ if environ is None else environ
     v = env.get("DSV41_RFP2_KEY_MIB", "")
     if v.strip():
         return float(v)
-    return 0.28 + 0.12 * int(size) / 1024
+    return KEY_MIB_MEASURED.get(int(size), 0.28 + 0.12 * int(size) / 1024)
 
 
 def size_trace_budget(plan, trace_free_mib, dram_free_mib, margin_mib, environ=None):
@@ -2698,10 +2701,6 @@ class PoneBackend:
                 finally:
                     self.engram = eng
             if (
-                self._added()
-            ):  # (DSV41_RFP2_FINAL_SIZES: the added sizes' keys, budget-checked, before the main size's hits fill the region)
-                self._capture_sizes(user)
-            if (
                 self._main_hits()
             ):  # (DSV41_PFOPT_HIT_TRACES: the main size's resumed keys per start class, while the region has room)
                 eng, self.engram = self.engram, False
@@ -2714,6 +2713,10 @@ class PoneBackend:
                     self._drop_halos(user)
                 finally:
                     self.engram = eng
+            if self._added():
+                # (DSV41_RFP2_FINAL_SIZES: the added sizes' keys AFTER the main size's hits (the budget rule: at B=8 / 16 a 5120 hit pair
+                #  is worth more a MiB); all of them or the boot fails (check_size_trace_budget), never a partial set)
+                self._capture_sizes(user)
         finally:
             rt.ptrace_capture = False
             pt.freeze()

@@ -331,35 +331,64 @@ def _capture(be, p, free=1000.0, dram=500.0):
     return seen
 
 
-def test_capture_pass_runs_the_3072_keys_before_main_hits(env, bringup_stub):
+def test_capture_pass_runs_the_3072_keys_after_main_hits(env, bringup_stub):
     _on(env, apc=False)
     ft, m, p, st, tl, be = mk_sizes()
     seen = _capture(be, p)
     s3 = [(lo, hi) for lo, hi, size, cap in seen if size == S3 and cap]
     want = [(0, n) for n in be._size_requests()] + be._size_hits()
     assert s3 == want  # (the hits' prefixes capture nothing: [0, 2048) / [0, 3072) at 3072 replay)
-    first_main_hit = next(i for i, x in enumerate(seen) if (x[0], x[1]) in set(be._main_hits()))
-    last_s3 = max(i for i, x in enumerate(seen) if x[2] == S3)
-    assert last_s3 < first_main_hit and p.runtime.ptraces.frozen
+    last_main_hit = max(i for i, x in enumerate(seen) if (x[0], x[1]) in set(be._main_hits()))
+    first_s3_capture = min(i for i, x in enumerate(seen) if x[2] == S3 and x[3])
+    assert (
+        be.stats["main_hits"]["requests"] == 4 and last_main_hit < first_s3_capture
+    )  # (the hit keys first: the budget rule)
+    assert p.runtime.ptraces.frozen
     sz = be.stats["size_traces"]
     assert sz["planned"] == {S3: 10} and sz["need_mib_bank"] == pytest.approx(
-        10 * 0.64
+        10 * 0.773
     )  # (no APC: the 18 minus the 4 +pin pairs)
 
 
 def test_capture_pass_fails_clearly_when_the_keys_do_not_fit(env, bringup_stub, expect_error):
     _on(env, apc=False)
     ft, m, p, st, tl, be = mk_sizes()
-    with expect_error(RuntimeError, r"DSV41_RFP2_FINAL_SIZES=3072: 10 trace keys need 6\.4 MiB/bank.*short by 4\.4"):
+    with expect_error(RuntimeError, r"DSV41_RFP2_FINAL_SIZES=3072: 10 trace keys need 7\.7 MiB/bank.*short by 5\.7"):
         _capture(be, p, free=6.0, dram=80.0)
     assert p.runtime.ptraces.frozen  # (the pass still ends frozen)
 
 
+def test_hits_fill_the_region_first_then_the_3072_keys_fail_the_boot(env, bringup_stub, expect_error):
+    """the main size's hits take the region (their free_min stop as before); what is left cannot hold the 3072 keys: the boot fails,
+    no 3072 key captured, every hit kept"""
+    _on(env, apc=False)
+    ft, m, p, st, tl, be = mk_sizes()
+    with expect_error(RuntimeError, r"10 trace keys need 7\.7 MiB/bank .*has 9\.0 MiB/bank free.*short by 2\.7"):
+        rt = p.runtime
+        rt.ptraces, rt.ptrace_capture, rt.ptrace_why = KeySet(), False, {}
+        seen = []
+        orig = rt.prefill_chunk
+        rt.prefill_chunk = lambda *a, **k: (
+            seen.append((k["actual_start"], k["actual_end"], rt.cur, rt.ptrace_capture)),
+            orig(*a, **k),
+        )[1]
+        be._trace_free_mib = lambda: 9.0 if "main_hits" in be.stats else 100.0
+        be._dram_free_mib = lambda: 50.0
+        be.TRACE_REQUEST = CH + 2560
+        be.capture_traces(7)
+    assert be.stats["main_hits"]["requests"] == 4 and rt.ptraces.frozen
+    hits = set(be._main_hits())
+    assert {(lo, hi) for lo, hi, size, cap in seen if cap and size == CH} >= hits
+    assert not [
+        x for x in seen if x[2] == S3 and x[3] and (x[0], x[1]) in set(be._size_hits())
+    ]  # (no 3072 hit key captured)
+
+
 def test_budget_check(expect_error):
     ok = PW.size_trace_budget({3072: 18}, trace_free_mib=20.0, dram_free_mib=80.0, margin_mib=4.0)
-    assert ok["ok"] and ok["need"] == pytest.approx(11.52) and ok["short"] == 0
+    assert ok["ok"] and ok["need"] == pytest.approx(18 * 0.773) and ok["short"] == 0
     bad = PW.size_trace_budget({3072: 18}, trace_free_mib=10.0, dram_free_mib=80.0, margin_mib=4.0)
-    assert not bad["ok"] and bad["short"] == pytest.approx(5.52)
+    assert not bad["ok"] and bad["short"] == pytest.approx(18 * 0.773 - 6.0)
     assert "raise the trace region" in bad["msg"] and "free DRAM 80.0 MiB/bank holds it" in bad["msg"]
     worse = PW.size_trace_budget({3072: 18}, trace_free_mib=1.0, dram_free_mib=5.0, margin_mib=4.0)
     assert not worse["ok"] and "free DRAM 5.0 MiB/bank cannot hold" in worse["msg"]
@@ -369,12 +398,13 @@ def test_budget_check(expect_error):
     assert unread["ok"] and "not checked" in unread["msg"]
     assert (
         PW.key_mib(1024) == pytest.approx(0.40)
-        and PW.key_mib(3072) == pytest.approx(0.64)
+        and PW.key_mib(3072) == pytest.approx(0.773)  # (measured, sz_b8)
+        and PW.key_mib(2048) == pytest.approx(0.52)
         and PW.key_mib(5120) == pytest.approx(0.885, abs=0.01)
     )
     assert PW.key_mib(3072, {"DSV41_RFP2_KEY_MIB": "0.7"}) == pytest.approx(0.7)
     two = PW.size_trace_budget({2048: 10, 3072: 18}, 100.0, 80.0, 4.0)
-    assert two["need"] == pytest.approx(10 * 0.52 + 18 * 0.64)
+    assert two["need"] == pytest.approx(10 * 0.52 + 18 * 0.773)
 
 
 def test_build_order_puts_the_added_sizes_last():
