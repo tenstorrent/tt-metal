@@ -430,7 +430,7 @@ class SFTTrainer:
         tokenizers, configs, RNG state, etc. A saver that writes somewhere other
         than the path it is given (a directory, say) returns that path (a ``str``
         or a ``pathlib.Path``), which ``on_save`` then reports as a ``str``; one
-        that returns anything else wrote to the given path.
+        that returns ``None`` wrote to the given path.
         ``ttml.trainers.DcpCheckpointing`` is a saver and loader that resume a run
         exactly, on any mesh.
 
@@ -449,7 +449,14 @@ class SFTTrainer:
 
         if self._checkpoint_saver is not None:
             written = self._checkpoint_saver(self, path)
-            return path if written is None else os.fspath(written)
+            if written is None:
+                return path
+            resolved = os.fspath(written)
+            if not isinstance(resolved, str):
+                raise TypeError(
+                    f"checkpoint_saver must return str, os.PathLike[str], or None, got {type(resolved).__name__}"
+                )
+            return resolved
 
         state = {}
         for name, param in self.model.parameters().items():

@@ -27,8 +27,8 @@ and ``load`` directly with its own directory.
 
 from __future__ import annotations
 
-import copy
 import logging
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -42,7 +42,42 @@ logger = logging.getLogger(__name__)
 
 def _stateful(loader: Any) -> Any:
     """*loader* when dcp can save its position, else None (a plain list, say)."""
-    return loader if hasattr(loader, "get_state_dict") and hasattr(loader, "set_state_dict") else None
+    return (
+        loader
+        if callable(getattr(loader, "get_state_dict", None)) and callable(getattr(loader, "set_state_dict", None))
+        else None
+    )
+
+
+def _normalize_json(value: Any, where: str) -> Any:
+    """Deep-copy and validate *value* as strict JSON (converting tuples to lists, rejecting NaN/Inf and non-str keys)."""
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{where} contains non-finite float {value!r}")
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_normalize_json(item, f"{where}[{i}]") for i, item in enumerate(value)]
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"{where} keys must be str, got {type(k).__name__}")
+            out[k] = _normalize_json(v, f"{where}.{k}")
+        return out
+    raise TypeError(f"{where} must be JSON-encodable, got {type(value).__name__}")
+
+
+def _json_equal(a: Any, b: Any) -> bool:
+    """Strict JSON equality: never conflates ``bool`` with ``int`` and treats ``tuple`` identically to ``list``."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def _validate_step(raw_step: Any, *, what: str) -> int:
@@ -63,11 +98,14 @@ def _parse_header_step(header: Mapping[str, Any], directory: str) -> int:
 
 def _validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], directory: str) -> None:
     _parse_header_step(saved, directory)
-    mismatches = [
-        f"{key}: saved {saved.get(key)!r} != expected {value!r}"
-        for key, value in expected.items()
-        if key not in ("step", "tt_metal_version") and saved.get(key) != value
-    ]
+    mismatches: list[str] = []
+    for key, value in expected.items():
+        if key in ("step", "tt_metal_version"):
+            continue
+        if key not in saved:
+            mismatches.append(f"{key}: missing (expected {value!r})")
+        elif not _json_equal(saved[key], value):
+            mismatches.append(f"{key}: saved {saved[key]!r} != expected {value!r}")
     if mismatches:
         raise ValueError(f"checkpoint header in {directory!r} does not match expected header: " + "; ".join(mismatches))
 
@@ -84,26 +122,29 @@ class DcpCheckpointing:
 
     header: dict[str, Any] = field(default_factory=dict)
     trainable_only: bool = False
-    _warned_stateless_loader: bool = field(default=False, init=False, repr=False, compare=False)
+    _warned_stateless_save: bool = field(default=False, init=False, repr=False, compare=False)
+    _warned_stateless_load: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.header, Mapping):
             raise TypeError(f"header must be a mapping, got {type(self.header).__name__}")
-        self.header = copy.deepcopy(dict(self.header))
+        self.header = _normalize_json(self.header, "header")
         if not isinstance(self.trainable_only, bool):
             raise TypeError(f"trainable_only must be a bool, got {type(self.trainable_only).__name__}")
 
     def directory(self, trainer: Any) -> str:
         """Where the trainer's checkpoint of its current step goes."""
         step = _validate_step(trainer.step, what="trainer.step")
-        return os.path.join(trainer.config.checkpoint_dir, dcp.step_dir_name(step, trainer.config.checkpoint_prefix))
+        return os.path.join(
+            trainer.config.checkpoint_dir, dcp.step_dir_name(step, trainer.config.checkpoint_prefix or "")
+        )
 
     def save(self, trainer: Any, directory: str | os.PathLike[str]) -> str:
         """Save the trainer's state at its current step into the checkpoint *directory*; returns it."""
         step = _validate_step(trainer.step, what="trainer.step")
         loader = _stateful(trainer.train_dataloader)
-        if loader is None and trainer.train_dataloader is not None and not self._warned_stateless_loader:
-            self._warned_stateless_loader = True
+        if loader is None and trainer.train_dataloader is not None and not self._warned_stateless_save:
+            self._warned_stateless_save = True
             logger.warning(
                 "train_dataloader (%s) has no get_state_dict/set_state_dict methods; "
                 "checkpoint will not record dataloader position and resuming will restart from batch 0",
@@ -123,15 +164,29 @@ class DcpCheckpointing:
 
     def load(self, trainer: Any, directory: str | os.PathLike[str]) -> int:
         """Restore the trainer's state from the checkpoint *directory*; returns its step."""
+        loader = _stateful(trainer.train_dataloader)
         result = dcp.load(
             directory,
             model=trainer.model,
             optimizer=trainer.optimizer,
-            dataloader=_stateful(trainer.train_dataloader),
+            dataloader=loader,
             rng=True,
             trainable_only=self.trainable_only,
             validate_header=lambda header: _validate_header(self.header, header, str(directory)),
         )
+        if (
+            loader is None
+            and trainer.train_dataloader is not None
+            and ("dataloader" in result.train_state or "dataloader_ranks" in result.train_state)
+            and not self._warned_stateless_load
+        ):
+            self._warned_stateless_load = True
+            logger.warning(
+                "checkpoint %r holds saved dataloader state, but train_dataloader (%s) has no "
+                "get_state_dict/set_state_dict methods; resuming will restart from batch 0",
+                result.path,
+                type(trainer.train_dataloader).__name__,
+            )
         return _parse_header_step(result.header, result.path)
 
     def saver(self, trainer: Any, path: str | None = None) -> str:
@@ -145,9 +200,11 @@ class DcpCheckpointing:
         return self.load(trainer, path)
 
     @staticmethod
-    def latest(checkpoint_dir: str | os.PathLike[str], prefix: str = "") -> str | None:
+    def latest(checkpoint_dir: str | os.PathLike[str], prefix: str | None = "") -> str | None:
         """The newest complete checkpoint of a run in *checkpoint_dir*, or None; a save cut short is skipped."""
         resolved = os.fspath(checkpoint_dir)
         if not isinstance(resolved, str):
             raise TypeError(f"checkpoint_dir must be str or os.PathLike[str], got {type(resolved).__name__}")
-        return dcp.find_latest(resolved, prefix)
+        if prefix is not None and not isinstance(prefix, str):
+            raise TypeError(f"prefix must be str or None, got {type(prefix).__name__}")
+        return dcp.find_latest(resolved, prefix or "")

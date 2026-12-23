@@ -50,14 +50,20 @@ class _RecordSaves(TrainerCallback):
 
 
 def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
-    raw = {"run": "a", "nested": {"k": 1}}
+    raw = {"run": "a", "nested": {"k": 1, "mesh": (1, 2)}}
     io = DcpCheckpointing(header=raw, trainable_only=True)
     raw["run"] = "mutated"
     raw["nested"]["k"] = 999
-    assert io.header == {"run": "a", "nested": {"k": 1}}
+    assert io.header == {"run": "a", "nested": {"k": 1, "mesh": [1, 2]}}
 
     with expect_error(TypeError, "mapping"):
         DcpCheckpointing(header=["bad"])  # type: ignore[arg-type]
+    with expect_error(TypeError, "keys must be str"):
+        DcpCheckpointing(header={1: "a"})  # type: ignore[dict-item]
+    with expect_error(TypeError, "JSON-encodable"):
+        DcpCheckpointing(header={"bad": object()})
+    with expect_error(ValueError, "non-finite float"):
+        DcpCheckpointing(header={"bad": float("nan")})
     with expect_error(TypeError, "bool"):
         DcpCheckpointing(trainable_only=1)  # type: ignore[arg-type]
 
@@ -72,10 +78,12 @@ def test_latest_skips_incomplete_and_validates_path(tmp_path, expect_error):
     _make_complete(dcp.step_dir_name(2, "run"))
     _make_complete(dcp.step_dir_name(4, "run"))
     _make_complete(dcp.step_dir_name(1, "other"))
+    _make_complete(dcp.step_dir_name(3, ""))
     (tmp_path / dcp.step_dir_name(9, "run")).mkdir()  # incomplete (no index.json)
 
     assert DcpCheckpointing.latest(tmp_path, "run") == str(tmp_path / dcp.step_dir_name(4, "run"))
     assert DcpCheckpointing.latest(tmp_path, "other") == str(tmp_path / dcp.step_dir_name(1, "other"))
+    assert DcpCheckpointing.latest(tmp_path, None) == str(tmp_path / dcp.step_dir_name(3, ""))
     assert DcpCheckpointing.latest(tmp_path / "missing") is None
 
     regular_file = tmp_path / "not_a_dir.pkl"
@@ -137,7 +145,9 @@ def test_save_saver_directory_header_precedence_stateless_warning_and_version_fa
     assert calls[0][1]["overwrite"] is True and calls[0][1]["trainable_only"] is True
 
     stateful_loader = SimpleNamespace(get_state_dict=lambda: {}, set_state_dict=lambda _s: None)
-    assert _stateful([1, 2]) is None and _stateful(stateful_loader) is stateful_loader
+    non_callable_loader = SimpleNamespace(get_state_dict=None, set_state_dict=None)
+    assert _stateful([1, 2]) is None and _stateful(non_callable_loader) is None
+    assert _stateful(stateful_loader) is stateful_loader
 
     # tt_metal_version() falls back to "unknown" when ttnn metadata is unavailable.
     monkeypatch.setattr(
@@ -148,11 +158,21 @@ def test_save_saver_directory_header_precedence_stateless_warning_and_version_fa
     assert tt_metal_version() == "unknown"
 
 
-def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path, monkeypatch, expect_error):
+def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path, monkeypatch, caplog, expect_error):
     trainer = SimpleNamespace(model="m", optimizer="opt", train_dataloader=[1, 2, 3])
-    io = DcpCheckpointing(header={"model": "llama-1b"}, trainable_only=True)
+    io = DcpCheckpointing(
+        header={
+            "model": "llama-1b",
+            "mesh": (1, 2),
+            "lora": None,
+            "use_bias": False,
+            "step": 999,
+            "tt_metal_version": "old",
+        },
+        trainable_only=True,
+    )
 
-    def _write_ckpt(name: str, user_header: dict) -> Path:
+    def _write_ckpt(name: str, user_header: dict, train_state: dict | None = None) -> Path:
         ckpt = tmp_path / name
         ckpt.mkdir()
         _index.write_index(
@@ -166,30 +186,46 @@ def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path,
                 "version": _index.VERSION,
                 "checkpoint_id": name,
                 "user": user_header,
-                "train_state": {},
+                "train_state": {} if train_state is None else train_state,
             },
         )
         return ckpt
 
+    valid_user = {
+        "step": 7,
+        "tt_metal_version": "new",
+        "model": "llama-1b",
+        "mesh": [1, 2],
+        "lora": None,
+        "use_bias": False,
+    }
     resharded: list[str] = []
     monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda _model: resharded.append("reshard") or [])
 
     # Missing, non-int, and negative 'step' fail inside dcp.load()'s collective pre-load check before device work.
     with expect_error(dcp.CheckpointError, "missing required 'step'") as exc:
-        io.load(trainer, _write_ckpt("no_step", {"model": "llama-1b"}))
+        io.load(trainer, _write_ckpt("no_step", {k: v for k, v in valid_user.items() if k != "step"}))
     assert isinstance(exc.value.__cause__, ValueError) and not resharded
 
     with expect_error(dcp.CheckpointError, "must be an int") as exc:
-        io.load(trainer, _write_ckpt("bool_step", {"step": True, "model": "llama-1b"}))
+        io.load(trainer, _write_ckpt("bool_step", {**valid_user, "step": True}))
     assert isinstance(exc.value.__cause__, ValueError) and not resharded
 
     with expect_error(dcp.CheckpointError, "non-negative") as exc:
-        io.load(trainer, _write_ckpt("neg_step", {"step": -1, "model": "llama-1b"}))
+        io.load(trainer, _write_ckpt("neg_step", {**valid_user, "step": -1}))
     assert isinstance(exc.value.__cause__, ValueError) and not resharded
 
-    # Mismatched caller header identity fails collectively before any FSDP resharding or weight mutation.
+    # Mismatched value, missing None-expected key, and bool/int conflation all fail collectively before resharding.
     with expect_error(dcp.CheckpointError, "does not match expected header.*model") as exc:
-        io.load(trainer, _write_ckpt("wrong_model", {"step": 7, "model": "llama-8b"}))
+        io.load(trainer, _write_ckpt("wrong_model", {**valid_user, "model": "llama-8b"}))
+    assert isinstance(exc.value.__cause__, ValueError) and not resharded
+
+    with expect_error(dcp.CheckpointError, r"lora: missing \(expected None\)") as exc:
+        io.load(trainer, _write_ckpt("missing_none_key", {k: v for k, v in valid_user.items() if k != "lora"}))
+    assert isinstance(exc.value.__cause__, ValueError) and not resharded
+
+    with expect_error(dcp.CheckpointError, r"use_bias: saved 0 != expected False") as exc:
+        io.load(trainer, _write_ckpt("bool_int_mismatch", {**valid_user, "use_bias": 0}))
     assert isinstance(exc.value.__cause__, ValueError) and not resharded
 
     # Missing/incomplete checkpoint directories still fail through dcp.load()'s collective error handling.
@@ -197,11 +233,27 @@ def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path,
         io.load(trainer, tmp_path / "missing")
     assert not resharded
 
-    # Matching header + valid step proceeds past validate_header; even with a plain iterable dataloader, load()
-    # requests RNG restoration (rng=True), so a checkpoint lacking train_state/rng fails with MissingKeyError.
+    # Tuple->list round-trip and ignored step/tt_metal_version pass validate_header; even with a stateless dataloader,
+    # load() requests RNG restoration (rng=True), so a checkpoint lacking train_state/rng fails with MissingKeyError.
     with expect_error(dcp.MissingKeyError, "train_state/rng"):
-        io.load(trainer, _write_ckpt("valid_header_no_rng", {"step": 7, "model": "llama-1b"}))
+        io.load(trainer, _write_ckpt("valid_header_no_rng", valid_user))
     assert not resharded
+
+    # Loading a checkpoint with saved dataloader state into a stateless dataloader warns once.
+    ckpt_with_dl = _write_ckpt("with_dl_state", valid_user, train_state={"dataloader": {"epoch": 1, "position": 2}})
+    monkeypatch.setattr(
+        dcp,
+        "load",
+        lambda d, **kw: (
+            kw["validate_header"](valid_user),
+            dcp.LoadResult(str(d), valid_user, {}, [], [], [], train_state={"dataloader": {"epoch": 1}}),
+        )[1],
+    )
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        assert io.load(trainer, ckpt_with_dl) == 7
+        assert io.load(trainer, ckpt_with_dl) == 7
+    load_warnings = [r.message for r in caplog.records if "holds saved dataloader state" in r.message]
+    assert len(load_warnings) == 1
 
 
 def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monkeypatch, expect_error):
@@ -232,6 +284,8 @@ def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monk
     assert _make_stub(lambda _t, _p: None)._save_checkpoint() == default_path
     with expect_error(TypeError, "expected str, bytes or os.PathLike"):
         _make_stub(lambda _t, _p: SimpleNamespace(path="not_a_path"))._save_checkpoint()
+    with expect_error(TypeError, "checkpoint_saver must return str, os.PathLike\\[str\\], or None"):
+        _make_stub(lambda _t, _p: b"/tmp/bytes_path")._save_checkpoint()
 
     # Default saver writes a checkpoint that SFTTrainer.load_checkpoint restores.
     written = _make_stub(None)._save_checkpoint()
@@ -325,9 +379,9 @@ def _state(model) -> dict[str, bytes]:
 @pytest.mark.requires_device
 @pytest.mark.parametrize("lora", [False, True], ids=["full", "lora"])
 def test_a_resumed_run_ends_where_the_uninterrupted_one_does(tmp_path, lora):
-    """Bit-exact resume across warmup, gradient accumulation, dropout RNG, and epoch boundaries (3 batches/epoch,
-    GA=2 -> 4 steps consume 8 batches across 3 epochs)."""
-    run_kwargs = dict(dataset_size=3 * BATCH, gradient_accumulation_steps=2, warmup_steps=2)
+    """Bit-exact resume mid-warmup (warmup_steps=4 -> factors 0.25, 0.50 | 0.75, 1.00), with gradient accumulation
+    (GA=2), dropout RNG, and epoch boundaries (3 batches/epoch -> 4 steps consume 8 batches across 3 epochs)."""
+    run_kwargs = dict(dataset_size=3 * BATCH, gradient_accumulation_steps=2, warmup_steps=STEPS)
     straight = _model(seed=0, lora=lora, dropout=0.1)
     _trainer(straight, tmp_path / "unused", None, **run_kwargs).train()
 
