@@ -851,16 +851,19 @@ void zero_l1_words(
 }
 
 TEST_F(CommandListTest, UpdatesRuntimeAndCommonRuntimeArrayArgumentsTransactionally) {
-    // Use 10 RTA words so the array spans at least two DRAM-aligned patch windows, plus 4 CRTA words.
-    constexpr uint32_t kRtaSize = 10;
+    // Size the RTA array to exceed one DRAM-aligned patch window so it spans at least two windows on every
+    // architecture (32-byte alignment on Wormhole, 64-byte on Blackhole/Quasar), plus 4 CRTA words.
+    const uint32_t rta_size = hal::get_dram_alignment() / sizeof(uint32_t) + 2;
     constexpr uint32_t kCrtaSize = 4;
-    constexpr uint32_t kTotalWords = kRtaSize + kCrtaSize;
-    const std::vector<uint32_t> rta_initial = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+    const uint32_t total_words = rta_size + kCrtaSize;
+    std::vector<uint32_t> rta_initial(rta_size);
+    std::iota(rta_initial.begin(), rta_initial.end(), 10u);
     const std::vector<uint32_t> crta_initial = {100, 101, 102, 103};
-    const std::vector<uint32_t> rta_patched = {20, 21, 22, 23, 24, 25, 26, 27, 28, 29};
+    std::vector<uint32_t> rta_patched(rta_size);
+    std::iota(rta_patched.begin(), rta_patched.end(), 10u + rta_size);
     const std::vector<uint32_t> crta_patched = {200, 201, 202, 203};
 
-    distributed::MeshWorkload workload(*mesh_device_, make_l1_array_write_spec("patch_arrays", kRtaSize, kCrtaSize));
+    distributed::MeshWorkload workload(*mesh_device_, make_l1_array_write_spec("patch_arrays", rta_size, kCrtaSize));
     auto& program = workload.get_programs().begin()->second;
     m2::ProgramRunArgs run_args;
     run_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
@@ -905,9 +908,9 @@ TEST_F(CommandListTest, UpdatesRuntimeAndCommonRuntimeArrayArgumentsTransactiona
     };
 
     // Initial replay writes the recorded arrays.
-    zero_l1_words(mesh_device_, kNode, kAddressA, kTotalWords);
+    zero_l1_words(mesh_device_, kNode, kAddressA, total_words);
     EnqueueCommandList(cq, command_list, /*blocking=*/true);
-    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, kTotalWords), concat(rta_initial, crta_initial));
+    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, total_words), concat(rta_initial, crta_initial));
 
     // Unknown parameter names and wrong lengths are rejected transactionally without modifying recorded values.
     EXPECT_THAT(
@@ -931,7 +934,7 @@ TEST_F(CommandListTest, UpdatesRuntimeAndCommonRuntimeArrayArgumentsTransactiona
                 .common_runtime_array_args = {{crta_param, crta_patched}},
             });
         },
-        ThrowsMessage<std::runtime_error>(HasSubstr("expects 10 elements, got 3")));
+        ThrowsMessage<std::runtime_error>(HasSubstr("expects " + std::to_string(rta_size) + " elements, got 3")));
     EXPECT_THAT(
         [&] {
             command_list.update_args(CmdListArgPatch{
@@ -942,18 +945,18 @@ TEST_F(CommandListTest, UpdatesRuntimeAndCommonRuntimeArrayArgumentsTransactiona
         ThrowsMessage<std::runtime_error>(HasSubstr("expects 4 elements, got 5")));
 
     // Rejected patches leave the recorded values untouched.
-    zero_l1_words(mesh_device_, kNode, kAddressA, kTotalWords);
+    zero_l1_words(mesh_device_, kNode, kAddressA, total_words);
     EnqueueCommandList(cq, command_list, /*blocking=*/true);
-    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, kTotalWords), concat(rta_initial, crta_initial));
+    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, total_words), concat(rta_initial, crta_initial));
 
     // A valid patch replaces both arrays whole for subsequent replays.
     command_list.update_args(CmdListArgPatch{
         .runtime_array_args = {{rta_param, rta_patched}},
         .common_runtime_array_args = {{crta_param, crta_patched}},
     });
-    zero_l1_words(mesh_device_, kNode, kAddressA, kTotalWords);
+    zero_l1_words(mesh_device_, kNode, kAddressA, total_words);
     EnqueueCommandList(cq, command_list, /*blocking=*/true);
-    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, kTotalWords), concat(rta_patched, crta_patched));
+    EXPECT_EQ(read_l1_words(mesh_device_, kNode, kAddressA, total_words), concat(rta_patched, crta_patched));
 }
 
 TEST_F(CommandListTest, UpdatesArrayParametersAcrossMultipleNodesAndWorkloads) {
@@ -1585,19 +1588,35 @@ TEST_F(CommandListMultiDeviceTest, RejectsArrayParameterUnderPerDeviceRunArg) {
     m2::ProgramRunArgs per_device_args;
     per_device_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
         .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_array_arg_values = {{"rta_values", {{kNode, {3, 4}}}}},
         .common_runtime_array_arg_values = {{"crta_values", {30, 40}}},
     }};
     workload.update_program_run_args_for_device(all_devices, *std::next(all_devices.begin()), per_device_args);
 
     auto& cq = mesh_device_->mesh_command_queue(0);
-    CmdListParameters parameters;
-    parameters.common_runtime_array_parameters[CmdListCommonRuntimeArrayArgName{"crta_arr"}] = {
-        {.program = std::cref(program), .kernel_name = m2::KernelSpecName{kKernelName}, .arg_name = "crta_values"}};
-    CommandListBuilder builder(*mesh_device_);
-    builder.add(cq, workload, parameters);
-    EXPECT_THAT(
-        [&] { (void)builder.build(cq); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("overlaps a per-device runtime argument")));
+    {
+        CmdListParameters parameters;
+        parameters.common_runtime_array_parameters[CmdListCommonRuntimeArrayArgName{"crta_arr"}] = {
+            {.program = std::cref(program), .kernel_name = m2::KernelSpecName{kKernelName}, .arg_name = "crta_values"}};
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload, parameters);
+        EXPECT_THAT(
+            [&] { (void)builder.build(cq); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("overlaps a per-device runtime argument")));
+    }
+    {
+        CmdListParameters parameters;
+        parameters.runtime_array_parameters[CmdListRuntimeArrayArgName{"rta_arr"}] = {
+            {.program = std::cref(program),
+             .kernel_name = m2::KernelSpecName{kKernelName},
+             .arg_name = "rta_values",
+             .nodes = {kNode}}};
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload, parameters);
+        EXPECT_THAT(
+            [&] { (void)builder.build(cq); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("overlaps a per-device runtime argument")));
+    }
 }
 
 TEST_F(CommandListMultiDeviceTest, ReplaysHeterogeneousAndNonConvexDeviceRanges) {
@@ -2251,6 +2270,72 @@ TEST_F(CommandListTest, RejectsInvalidArrayParametersWithoutChangingTheRecording
                     .arg_name = "rta_values",
                     .nodes = {}}}}}},
         "must name at least one node");
+
+    // Binding arrays of different lengths to the same parameter name within a single add() call is rejected.
+    auto multi_array_kernel = MakeMinimalGen1DMKernel(kKernelName, DataMovementProcessor::RISCV_0);
+    multi_array_kernel.source = KernelSpec::SourceCode{R"(
+#include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
+void kernel_main() {}
+)"};
+    multi_array_kernel.runtime_arg_schema = {
+        .runtime_array_args = {{.name = "rta_a", .size = 3}, {.name = "rta_b", .size = 4}},
+        .common_runtime_array_args = {{.name = "crta_a", .size = 2}, {.name = "crta_b", .size = 3}},
+    };
+    distributed::MeshWorkload multi_array_workload(
+        *mesh_device_,
+        m2::ProgramSpec{
+            .name = "intra_add_array_mismatch",
+            .kernels = {multi_array_kernel},
+            .work_units = {MakeMinimalWorkUnit("main", kNode, {kKernelName})},
+        });
+    auto& multi_array_program = multi_array_workload.get_programs().begin()->second;
+    m2::ProgramRunArgs multi_array_args;
+    multi_array_args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_array_arg_values = {{"rta_a", {{kNode, {1, 2, 3}}}}, {"rta_b", {{kNode, {1, 2, 3, 4}}}}},
+        .common_runtime_array_arg_values = {{"crta_a", {10, 20}}, {"crta_b", {10, 20, 30}}},
+    }};
+    multi_array_program.set_program_run_args(multi_array_args);
+
+    EXPECT_THAT(
+        [&] {
+            builder.add(
+                cq,
+                multi_array_workload,
+                CmdListParameters{
+                    .runtime_array_parameters =
+                        {{rta_param,
+                          std::vector<CmdListRuntimeArgInfo>{
+                              {.program = std::cref(multi_array_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "rta_a",
+                               .nodes = {kNode}},
+                              {.program = std::cref(multi_array_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "rta_b",
+                               .nodes = {kNode}}}}},
+                });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("targets arrays of different lengths (3 and 4)")));
+    EXPECT_THAT(
+        [&] {
+            builder.add(
+                cq,
+                multi_array_workload,
+                CmdListParameters{
+                    .common_runtime_array_parameters =
+                        {{crta_param,
+                          std::vector<CmdListCommonRuntimeArgInfo>{
+                              {.program = std::cref(multi_array_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "crta_a"},
+                              {.program = std::cref(multi_array_program),
+                               .kernel_name = m2::KernelSpecName{kKernelName},
+                               .arg_name = "crta_b"}}}},
+                });
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("targets arrays of different lengths (2 and 3)")));
 
     // None of the failed calls staged the workload.
     EXPECT_THAT(
