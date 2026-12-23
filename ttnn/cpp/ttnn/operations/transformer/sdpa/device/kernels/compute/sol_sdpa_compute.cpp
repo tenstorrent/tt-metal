@@ -25,6 +25,8 @@ void kernel_main() {
     constexpr uint32_t nb = get_named_compile_time_arg_val("nb");
     constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
     constexpr uint32_t resident_slots = get_named_compile_time_arg_val("resident_slots");
+    constexpr uint32_t proxy_group_slots = get_named_compile_time_arg_val("proxy_group_slots");
+    constexpr uint32_t max_group_slots = get_named_compile_time_arg_val("max_group_slots");
     constexpr uint32_t kQkCap = get_named_compile_time_arg_val("qk_cap");
     constexpr uint32_t scale_fp32 = get_named_compile_time_arg_val("scale_fp32");
     constexpr uint32_t logical_n_ct = get_named_compile_time_arg_val("logical_n");
@@ -42,7 +44,6 @@ void kernel_main() {
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t cb_identity_scale_in = get_named_compile_time_arg_val("cb_identity_scale_in");
     constexpr uint32_t cb_col_identity = get_named_compile_time_arg_val("cb_col_identity");
-    constexpr uint32_t cb_sum_identity = get_named_compile_time_arg_val("cb_sum_identity");
     constexpr uint32_t cb_recip_scratch = get_named_compile_time_arg_val("cb_recip_scratch");
     constexpr uint32_t cb_q_avg_row = get_named_compile_time_arg_val("cb_q_avg_row");
     constexpr uint32_t cb_proxy_scores = get_named_compile_time_arg_val("cb_proxy_scores");
@@ -81,7 +82,6 @@ void kernel_main() {
     // Constant tiles generated once by Writer.
     CircularBuffer(cb_identity_scale_in).wait_front(1);
     CircularBuffer(cb_col_identity).wait_front(1);
-    CircularBuffer(cb_sum_identity).wait_front(1);
     CircularBuffer(cb_q_avg_row).wait_front(4);
 
     uint32_t logical_n = logical_n_ct;
@@ -143,13 +143,14 @@ void kernel_main() {
                             C_t,
                             scale_fp32,
                             resident_slots,
+                            proxy_group_slots,
+                            max_group_slots,
                             kQkCap,
                             cb_q_in,
                             cb_kt_in,
                             cb_v_in,
                             cb_qkt_im,
                             cb_identity_scale_in,
-                            cb_sum_identity,
                             cb_max_scratch,
                             cb_exp_max_diff,
                             cb_max_in,
@@ -176,13 +177,14 @@ void kernel_main() {
                             C_t,
                             scale_fp32,
                             resident_slots,
+                            proxy_group_slots,
+                            max_group_slots,
                             kQkCap,
                             cb_q_in,
                             cb_kt_in,
                             cb_v_in,
                             cb_qkt_im,
                             cb_identity_scale_in,
-                            cb_sum_identity,
                             cb_max_scratch,
                             cb_exp_max_diff,
                             cb_max_in,
@@ -202,7 +204,9 @@ void kernel_main() {
             for (uint32_t g = 0; g < n_res; ++g) {
                 if (((initialized >> g) & 1u) == 0u) {
                     configure_single_tile_pack(cb_out);
-                    zero_block(cb_identity_scale_in, cb_out, q_chunk_tiles);
+                    for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                        zero_block(cb_identity_scale_in, cb_out, DHt);
+                    }
                     sdpa_cb_pop_front_out_of_line(cb_sum_in, Sq_chunk_t);
                     sdpa_cb_pop_front_out_of_line(cb_prev_out, q_chunk_tiles);
                     continue;

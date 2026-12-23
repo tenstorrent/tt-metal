@@ -25,7 +25,7 @@ namespace sol_reader_detail {
 
 constexpr uint32_t kBlockTiles = 2;
 constexpr uint32_t kBlockTokens = 64;
-constexpr uint32_t kMaxResidentSlots = 16;
+constexpr uint32_t kMaxResidentSlots = 32;
 constexpr uint32_t kMaxExactBlocks = 4;
 constexpr uint32_t kMaxExactTiles = 8;
 constexpr uint32_t kMaxSinks = 16;
@@ -222,6 +222,7 @@ void kernel_main() {
     constexpr uint32_t pooled_v_head_offset = get_named_compile_time_arg_val("pooled_v_head_offset");
     constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
     constexpr uint32_t resident_slots = get_named_compile_time_arg_val("resident_slots");
+    constexpr uint32_t proxy_group_slots = get_named_compile_time_arg_val("proxy_group_slots");
     constexpr uint32_t logical_n_ct = get_named_compile_time_arg_val("logical_n");
     constexpr bool has_logical_n_tensor = get_named_compile_time_arg_val("has_logical_n_tensor") == 1;
     constexpr bool has_exact_block_mask = get_named_compile_time_arg_val("has_exact_block_mask") == 1;
@@ -501,85 +502,97 @@ void kernel_main() {
                         chunk_forced_k[t] = fk ? 1u : 0u;
                     }
 
-                    // 2a. Route every slot g from cb_proxy_scores (overlaps Compute's slot g+1 Proxy GEMM!).
+                    // 2a-2c. Route slots in Step 1+3 sub-groups of proxy_group_slots so cb_qkt_im stays compact.
                     uint32_t union_exact_bits[4] = {0u, 0u, 0u, 0u};
                     uint32_t slot_exact_bits[kMaxResidentSlots][4];
-                    uint32_t has_approx_mask = 0u;
 
                     CircularBuffer cb_ps(cb_proxy_scores);
-                    for (uint32_t g = 0; g < n_res; ++g) {
-                        uint32_t band_lo = active_blocks;
-                        uint32_t band_hi = 0u;
-                        if constexpr (band >= 0) {
-                            const int32_t qg = static_cast<int32_t>(slot_q_global_blk[g]);
-                            const int32_t lo_g = qg - band;
-                            const int32_t hi_g = qg + band;
-                            const int32_t c0 = static_cast<int32_t>(chunk_global_blk0);
-                            const int32_t c1 = c0 + static_cast<int32_t>(active_blocks) - 1;
-                            if (hi_g >= c0 && lo_g <= c1) {
-                                band_lo = (lo_g > c0) ? static_cast<uint32_t>(lo_g - c0) : 0u;
-                                band_hi = (hi_g < c1) ? static_cast<uint32_t>(hi_g - c0) : (active_blocks - 1u);
-                            }
-                        }
+                    CircularBuffer cb_rp(cb_route_plan);
+                    CircularBuffer cb_pb(cb_pooled_bias);
+                    for (uint32_t pg0 = 0; pg0 < n_res; pg0 += proxy_group_slots) {
+                        const uint32_t n_pg =
+                            (n_res - pg0 < proxy_group_slots) ? (n_res - pg0) : proxy_group_slots;
+                        const bool is_last_pg = (pg0 + n_pg >= n_res);
+                        uint32_t sub_has_approx_mask = 0u;
 
-                        cb_ps.wait_front(C_t);
-                        invalidate_l1_cache();
-                        const bool has_approx = route_slot_from_proxy(
-                            cb_ps.get_read_ptr(),
-                            active_blocks,
-                            chunk_len,
-                            chunk_forced_k,
-                            slot_live_q[g],
-                            slot_force_all[g],
-                            slot_tau_ord[g],
-                            slot_tau_nan[g],
-                            band_lo,
-                            band_hi,
-                            slot_exact_bits[g],
-                            union_exact_bits,
-                            kept_cells,
-                            total_cells);
-                        cb_ps.pop_front(C_t);
-                        if (has_approx) {
-                            has_approx_mask |= (1u << g);
-                        }
-                    }
-
-                    // 2b. Publish routing plan in cb_route_plan for Compute.
-                    {
-                        CircularBuffer cb_rp(cb_route_plan);
-                        cb_rp.reserve_back(1);
-                        CoreLocalMem<volatile uint32_t> plan(cb_rp.get_write_ptr());
-                        plan[0] = has_approx_mask;
-                        for (uint32_t w = 0; w < 4; ++w) {
-                            plan[1u + w] = union_exact_bits[w];
-                        }
-                        for (uint32_t g = 0; g < n_res; ++g) {
-                            for (uint32_t w = 0; w < 4; ++w) {
-                                plan[5u + g * 4u + w] = slot_exact_bits[g][w];
+                        for (uint32_t lg = 0; lg < n_pg; ++lg) {
+                            const uint32_t g = pg0 + lg;
+                            uint32_t band_lo = active_blocks;
+                            uint32_t band_hi = 0u;
+                            if constexpr (band >= 0) {
+                                const int32_t qg = static_cast<int32_t>(slot_q_global_blk[g]);
+                                const int32_t lo_g = qg - band;
+                                const int32_t hi_g = qg + band;
+                                const int32_t c0 = static_cast<int32_t>(chunk_global_blk0);
+                                const int32_t c1 = c0 + static_cast<int32_t>(active_blocks) - 1;
+                                if (hi_g >= c0 && lo_g <= c1) {
+                                    band_lo = (lo_g > c0) ? static_cast<uint32_t>(lo_g - c0) : 0u;
+                                    band_hi = (hi_g < c1) ? static_cast<uint32_t>(hi_g - c0) : (active_blocks - 1u);
+                                }
                             }
-                        }
-                        const uint32_t plan_flush = plan[4u + n_res * 4u];
-                        (void)plan_flush;
-                        cb_rp.push_back(1);
-                    }
 
-                    // 2c. Generate row-0 pooled bias tiles for every slot with approx blocks.
-                    if (has_approx_mask != 0u) {
-                        CircularBuffer cb_pb(cb_pooled_bias);
-                        for (uint32_t g = 0; g < n_res; ++g) {
-                            if (((has_approx_mask >> g) & 1u) == 0u) {
-                                continue;
-                            }
-                            cb_pb.reserve_back(C_t);
-                            write_pooled_bias_row0(
-                                cb_pb.get_write_ptr(),
-                                active_t,
+                            cb_ps.wait_front(C_t);
+                            invalidate_l1_cache();
+                            const bool has_approx = route_slot_from_proxy(
+                                cb_ps.get_read_ptr(),
                                 active_blocks,
-                                chunk_len_bias,
+                                chunk_len,
+                                chunk_forced_k,
+                                slot_live_q[g],
+                                slot_force_all[g],
+                                slot_tau_ord[g],
+                                slot_tau_nan[g],
+                                band_lo,
+                                band_hi,
                                 slot_exact_bits[g],
-                                neg_bf16);
-                            cb_pb.push_back(C_t);
+                                union_exact_bits,
+                                kept_cells,
+                                total_cells);
+                            cb_ps.pop_front(C_t);
+                            if (has_approx) {
+                                sub_has_approx_mask |= (1u << lg);
+                            }
+                        }
+
+                        // Publish sub-group approx mask (and full exact routing plan on the last sub-group).
+                        {
+                            cb_rp.reserve_back(1);
+                            CoreLocalMem<volatile uint32_t> plan(cb_rp.get_write_ptr());
+                            plan[0] = sub_has_approx_mask;
+                            if (is_last_pg) {
+                                for (uint32_t w = 0; w < 4; ++w) {
+                                    plan[1u + w] = union_exact_bits[w];
+                                }
+                                for (uint32_t g = 0; g < n_res; ++g) {
+                                    for (uint32_t w = 0; w < 4; ++w) {
+                                        plan[5u + g * 4u + w] = slot_exact_bits[g][w];
+                                    }
+                                }
+                                const uint32_t plan_flush = plan[4u + n_res * 4u];
+                                (void)plan_flush;
+                            } else {
+                                const uint32_t plan_flush = plan[0];
+                                (void)plan_flush;
+                            }
+                            cb_rp.push_back(1);
+                        }
+
+                        // Generate row-0 pooled bias tiles for every approx slot in this sub-group.
+                        if (sub_has_approx_mask != 0u) {
+                            for (uint32_t lg = 0; lg < n_pg; ++lg) {
+                                if (((sub_has_approx_mask >> lg) & 1u) == 0u) {
+                                    continue;
+                                }
+                                cb_pb.reserve_back(C_t);
+                                write_pooled_bias_row0(
+                                    cb_pb.get_write_ptr(),
+                                    active_t,
+                                    active_blocks,
+                                    chunk_len_bias,
+                                    slot_exact_bits[pg0 + lg],
+                                    neg_bf16);
+                                cb_pb.push_back(C_t);
+                            }
                         }
                     }
 

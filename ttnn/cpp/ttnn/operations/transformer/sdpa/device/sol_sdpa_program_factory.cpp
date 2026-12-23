@@ -64,7 +64,8 @@ constexpr uint32_t kSolBlockTokens = 64;        // kSolBlockTiles * 32
 constexpr uint32_t kSolPooledChunkTiles = 4;    // C_t = 4 -> C = 128 pooled blocks per chunk
 constexpr uint32_t kSolMaxExactBlocks = 4;      // up to 4 exact blocks per batch
 constexpr uint32_t kSolMaxExactTiles = 8;       // kSolMaxExactBlocks * kSolBlockTiles
-constexpr uint32_t kSolMaxResidentSlots = 16;   // cap resident Q-block slots per pass
+constexpr uint32_t kSolMaxResidentSlots = 32;   // cap resident Q-block slots per pass
+constexpr uint32_t kSolMinProxyGroupSlots = 2;  // minimum Step 1+3 sub-group width
 constexpr uint32_t kSolBiasTableWords = 33;     // 65 bf16 entries (len = 0..64), 2 per uint32
 
 struct SolRingWritePlan {
@@ -186,7 +187,6 @@ struct SolCbLayout {
     uint32_t out = 0;
     uint32_t identity_scale_in = 0;
     uint32_t col_identity = 0;
-    uint32_t sum_identity = 0;
     uint32_t recip_scratch = 0;
     uint32_t q_avg_row = 0;
     uint32_t proxy_scores = 0;
@@ -298,13 +298,15 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint32_t kv_slot_tiles = kSolMaxExactTiles * DHt;
     const uint32_t q_block_tiles = kSolBlockTiles * DHt;
 
-    const auto lay_out_cbs = [&](uint32_t slots, const auto& alloc) -> SolCbLayout {
+    const auto lay_out_cbs =
+        [&](uint32_t slots, uint32_t pg_slots, uint32_t mg_slots, const auto& alloc) -> SolCbLayout {
         const auto tile_cb = [&](uint32_t num_tiles, uint32_t tile_bytes, tt::DataFormat fmt) {
             return alloc(tile_bytes, num_tiles, fmt);
         };
         const uint32_t qk_cap =
-            std::max(slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+            std::max(pg_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
         const uint32_t stats_cap = slots * kSolBlockTiles;
+        const uint32_t group_stats_cap = mg_slots * kSolBlockTiles;
         const uint32_t out_cap = slots * q_block_tiles;
         const uint32_t route_plan_bytes = tt::round_up((5u + 4u * slots) * sizeof(uint32_t), 64u);
 
@@ -313,20 +315,23 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.kt_in = tile_cb(2u * kv_slot_tiles, k_tile_size, k_df);
         l.v_in = tile_cb(2u * kv_slot_tiles, v_tile_size, v_df);
         l.qkt_im = tile_cb(qk_cap, bf16_tile_size, bf16_df);
-        l.prev_out = tile_cb(out_cap, state_tile_size, state_df);
+        // Keep prev_out in FP32 when fp32_dest_acc_en is enabled (lossless bf16/HiFi2 long-seq L1-acc, RMSE~0.005-0.007)
+        // and compact to BF16 when fp32_dest_acc_en is off (bf8/LoFi: unlocks 1-pass at 10s and 3-pass at sc_32768).
+        const tt::DataFormat prev_out_df = fp32_dest_acc_en ? state_df : bf16_df;
+        const uint32_t prev_out_tile_size = fp32_dest_acc_en ? state_tile_size : bf16_tile_size;
+        l.prev_out = tile_cb(out_cap, prev_out_tile_size, prev_out_df);
         l.sum_in = tile_cb(stats_cap, state_tile_size, state_df);
         l.max_in = tile_cb(stats_cap, bf16_tile_size, bf16_df);
-        l.max_scratch = tile_cb(stats_cap, bf16_tile_size, bf16_df);
-        l.exp_max_diff = tile_cb(stats_cap, bf16_tile_size, bf16_df);
-        l.out = tile_cb(q_block_tiles, out_tile_size, out_df);
+        l.max_scratch = tile_cb(group_stats_cap, bf16_tile_size, bf16_df);
+        l.exp_max_diff = tile_cb(group_stats_cap, bf16_tile_size, bf16_df);
+        l.out = tile_cb(DHt, out_tile_size, out_df);
         l.identity_scale_in = tile_cb(1u, bf16_tile_size, bf16_df);
         l.col_identity = tile_cb(1u, bf16_tile_size, bf16_df);
-        l.sum_identity = tile_cb(1u, bf16_tile_size, bf16_df);
         l.recip_scratch = tile_cb(1u, bf16_tile_size, bf16_df);
         l.q_avg_row = tile_cb(4u, bf16_tile_size, bf16_df);
         l.proxy_scores = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
         l.pooled_bias = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
-        l.key_bias = tile_cb(2u * kSolMaxExactBlocks, bf16_tile_size, bf16_df);
+        l.key_bias = tile_cb(kSolMaxExactBlocks, bf16_tile_size, bf16_df);
         l.route_plan = alloc(route_plan_bytes, 1u, tt::DataFormat::UInt32);
         l.thresholds = alloc(thresholds_cb_bytes, 1u, tt::DataFormat::UInt32);
         l.meta = alloc(64u, 1u, tt::DataFormat::UInt32);
@@ -337,13 +342,17 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     };
 
     const uint64_t cb_alignment = mesh_device->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
-    const auto cb_bytes_for_slots = [&](uint32_t slots) -> uint64_t {
+    const auto cb_bytes_for_cfg = [&](uint32_t slots, uint32_t pg_slots, uint32_t mg_slots) -> uint64_t {
         uint64_t bytes = 0;
         uint32_t idx = 0;
-        lay_out_cbs(slots, [&](uint32_t page_size_bytes, uint32_t num_pages, tt::DataFormat) -> uint32_t {
-            bytes += tt::align(static_cast<uint64_t>(page_size_bytes) * num_pages, cb_alignment);
-            return idx++;
-        });
+        lay_out_cbs(
+            slots,
+            pg_slots,
+            mg_slots,
+            [&](uint32_t page_size_bytes, uint32_t num_pages, tt::DataFormat) -> uint32_t {
+                bytes += tt::align(static_cast<uint64_t>(page_size_bytes) * num_pages, cb_alignment);
+                return idx++;
+            });
         return bytes;
     };
 
@@ -356,31 +365,54 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint64_t cap_from_avail = avail_l1 > kPostCacheHeadroom ? avail_l1 - kPostCacheHeadroom : 0u;
     const uint64_t usable_l1 = std::min(cap_from_total, cap_from_avail);
 
+    // First maximize resident_slots (minimize Q passes) using minimal Step 1+3 sub-group width.
     const uint32_t max_candidate_slots = std::min(kSolMaxResidentSlots, std::max(1u, max_q_per_core_per_head));
     uint32_t fit_slots = max_candidate_slots;
-    while (fit_slots > 0 && cb_bytes_for_slots(fit_slots) > usable_l1) {
+    while (fit_slots > 0) {
+        const uint32_t min_pg = std::min(fit_slots, kSolMinProxyGroupSlots);
+        if (cb_bytes_for_cfg(fit_slots, min_pg, min_pg) <= usable_l1) {
+            break;
+        }
         --fit_slots;
     }
     TT_FATAL(
         fit_slots > 0,
         "SolSDPA CBs require {} B for 1 resident slot, exceeding usable L1 {} B (avail {}, total {})",
-        cb_bytes_for_slots(1),
+        cb_bytes_for_cfg(1, 1, 1),
         usable_l1,
         avail_l1,
         total_l1);
 
-    // Tighten resident_slots to the actual balanced pass width so no extra L1 is wasted.
+    // Tighten resident_slots to the actual balanced pass width so leftover L1 can widen Step 1+3/Step 4 groups.
     uint32_t resident_slots = fit_slots;
     if (max_q_per_core_per_head > 0) {
         const uint32_t num_passes = tt::div_up(max_q_per_core_per_head, fit_slots);
         resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, num_passes));
     }
+
+    // Widen proxy_group_slots as far as remaining L1 allows (balanced across resident_slots).
+    const uint32_t min_pg = std::min(resident_slots, kSolMinProxyGroupSlots);
+    uint32_t fit_pg = resident_slots;
+    while (fit_pg > min_pg && cb_bytes_for_cfg(resident_slots, fit_pg, fit_pg) > usable_l1) {
+        --fit_pg;
+    }
+    const uint32_t num_pg_groups = tt::div_up(resident_slots, fit_pg);
+    const uint32_t proxy_group_slots = std::min(fit_pg, tt::div_up(resident_slots, num_pg_groups));
     const uint32_t qk_cap =
-        std::max(resident_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+        std::max(proxy_group_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+
+    // Widen max_group_slots (for Step 4 exact grouping) up to min(resident_slots, qk_cap / Sq_chunk_t).
+    const uint32_t max_mg_candidate = std::min(resident_slots, qk_cap / kSolBlockTiles);
+    uint32_t max_group_slots = max_mg_candidate;
+    while (max_group_slots > proxy_group_slots &&
+           cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots) > usable_l1) {
+        --max_group_slots;
+    }
 
     log_debug(
         tt::LogOp,
-        "SolSDPA: H={}, R={}, D={}, nb={}, nb_pad={}, ring_size={}, resident_slots={}, qk_cap={}, CBs={} B / {} B",
+        "SolSDPA: H={}, R={}, D={}, nb={}, nb_pad={}, ring_size={}, resident_slots={}, proxy_group_slots={}, "
+        "max_group_slots={}, qk_cap={}, CBs={} B / {} B",
         NH,
         R,
         D,
@@ -388,8 +420,10 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         nb_pad,
         ring_size,
         resident_slots,
+        proxy_group_slots,
+        max_group_slots,
         qk_cap,
-        cb_bytes_for_slots(resident_slots),
+        cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots),
         usable_l1);
 
     // Allocate CBs on worker cores.
@@ -407,7 +441,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         });
         return cb_index;
     };
-    const SolCbLayout cbs = lay_out_cbs(resident_slots, allocate_cb);
+    const SolCbLayout cbs = lay_out_cbs(resident_slots, proxy_group_slots, max_group_slots, allocate_cb);
 
     // Ring fused-op signaler (ONLY when ring_size > 1).
     std::optional<ttnn::prim::RingSDPAFusedOpSignaler> sdpa_fused_op_signaler = std::nullopt;
@@ -531,6 +565,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"pooled_v_head_offset", pooled_v_head_offset},
         {"ring_size", ring_size},
         {"resident_slots", resident_slots},
+        {"proxy_group_slots", proxy_group_slots},
+        {"max_group_slots", max_group_slots},
         {"qk_cap", qk_cap},
         {"scale_fp32", scale_packed},
         {"identity_scalar_packed", packed_identity_scalar},
@@ -556,7 +592,6 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"cb_out", cbs.out},
         {"cb_identity_scale_in", cbs.identity_scale_in},
         {"cb_col_identity", cbs.col_identity},
-        {"cb_sum_identity", cbs.sum_identity},
         {"cb_recip_scratch", cbs.recip_scratch},
         {"cb_q_avg_row", cbs.q_avg_row},
         {"cb_proxy_scores", cbs.proxy_scores},

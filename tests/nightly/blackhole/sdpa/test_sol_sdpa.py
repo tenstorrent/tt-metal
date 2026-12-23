@@ -50,7 +50,7 @@ def _make_program_config(device, seq_len: int, *, lofi: bool = False):
         compute_with_storage_grid_size=(grid.x, grid.y),
         q_chunk_size=BLOCK_SIZE,
         k_chunk_size=k_chunk,
-        exp_approx_mode=False,
+        exp_approx_mode=lofi,
         matmul_math_fidelity=ttnn.MathFidelity.LoFi if lofi else None,
     )
 
@@ -59,7 +59,7 @@ def _make_compute_config(device, *, lofi: bool = False):
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
         math_fidelity=ttnn.MathFidelity.LoFi if lofi else ttnn.MathFidelity.HiFi2,
-        math_approx_mode=False,
+        math_approx_mode=lofi,
         fp32_dest_acc_en=not lofi,
         packer_l1_acc=False,
     )

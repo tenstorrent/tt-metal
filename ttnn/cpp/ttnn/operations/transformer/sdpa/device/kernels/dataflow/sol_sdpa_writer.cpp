@@ -75,7 +75,6 @@ void kernel_main() {
 
     constexpr uint32_t cb_identity_scale_in = get_named_compile_time_arg_val("cb_identity_scale_in");
     constexpr uint32_t cb_col_identity = get_named_compile_time_arg_val("cb_col_identity");
-    constexpr uint32_t cb_sum_identity = get_named_compile_time_arg_val("cb_sum_identity");
     constexpr uint32_t cb_q_avg_row = get_named_compile_time_arg_val("cb_q_avg_row");
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
 
@@ -105,23 +104,10 @@ void kernel_main() {
         logical_n = raw_n > max_n ? max_n : raw_n;
     }
 
-    // 1. Constant tiles for compute: cb_col_identity, cb_sum_identity, cb_identity_scale_in, cb_q_avg_row.
+    // 1. Constant tiles for compute: cb_col_identity, cb_identity_scale_in, cb_q_avg_row.
     {
         fill_tile_zeros<get_tile_size(cb_col_identity)>(noc, cb_col_identity, 0);
         generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
-    }
-    {
-        fill_tile_zeros<get_tile_size(cb_sum_identity)>(noc, cb_sum_identity, 0);
-        CircularBuffer cb(cb_sum_identity);
-        cb.reserve_back(1);
-        volatile tt_l1_ptr uint16_t* p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb.get_write_ptr());
-        const uint16_t one = static_cast<uint16_t>(identity_scalar_packed >> 16);
-        for (uint32_t r = 0; r < 16; ++r) {
-            p[r * 16 + r] = one;            // face 0 diagonal
-            p[3 * 256 + r * 16 + r] = one;  // face 3 diagonal
-        }
-        (void)p[3 * 256 + 15 * 16 + 15];
-        cb.push_back(1);
     }
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         cb_identity_scale_in,
