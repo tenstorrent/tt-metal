@@ -1851,6 +1851,131 @@ TEST_F(DriscService, DevicePageSeatRefusesHostIssue) {
     }
 }
 
+// Every layout reaches 1 and 8 receivers intact, through rings that hold a few blocks and wrap many times. The ring is
+// not a whole number of blocks, and the second stream changes the block size, so both kinds of skipped credit occur.
+TEST_F(DriscService, StreamsReachEveryReceiver) {
+    using Layout = StreamPipe::Layout;
+    struct Case {
+        const char* name;
+        uint32_t ring_bytes;
+        std::array<StreamPipe::Stream, 2> streams;
+    };
+    const std::array<Case, 6> cases = {{
+        {"contig", 20 * 1024 + 64, {{{Layout::contig, 4096, 40}, {Layout::contig, 6144, 20}}}},
+        {"contig, block split into chunks",
+         100 * 1024,
+         {{{Layout::contig, 40 * 1024, 7}, {Layout::contig, 48 * 1024, 5}}}},
+        {"streaming", 20 * 1024 + 64, {{{Layout::streaming, 4096, 40}, {Layout::streaming, 6144, 20}}}},
+        {"row-major", 20 * 1024 + 64, {{{Layout::krow, 4096, 40, 1024}, {Layout::krow, 6144, 20, 512}}}},
+        {"row-major, row split across chunks",
+         100 * 1024,
+         {{{Layout::krow, 32 * 1024, 7, 8192}, {Layout::krow, 24 * 1024, 7, 8192}}}},
+        {"row-major with gaps", 20 * 1024 + 64, {{{Layout::krow_gaps, 4096, 40, 1024}, {Layout::krow, 6144, 20, 512}}}},
+    }};
+    for (const StreamRoute& route : stream_routes) {
+        for (const uint32_t receivers : {1u, abi::STREAM_MAX_RECV}) {
+            for (const Case& c : cases) {
+                SCOPED_TRACE(fmt::format(
+                    "{}, {} receivers, NoC{} seat, opts {}", c.name, receivers, route.noc, route.stream_opts));
+                StreamPipe pipe(device(), route.noc, receivers, c.ring_bytes, route.stream_opts);
+                for (const StreamPipe::Stream& stream : c.streams) {
+                    pipe.issue(stream);
+                }
+                pipe.issue_drain();
+                const std::string problem = pipe.finish();
+                EXPECT_TRUE(problem.empty()) << problem;
+            }
+        }
+    }
+    expect_all_stopped({StreamPipe::dram_bank});
+}
+
+// A stream sends no more than its receivers have room for, and completes only once it has sent everything.
+TEST_F(DriscService, StreamWaitsForCredits) {
+    constexpr uint32_t block_bytes = 4096;
+    constexpr uint32_t ring_blocks = 4;
+    for (const StreamRoute& route : stream_routes) {
+        for (const StreamPipe::Layout layout : {StreamPipe::Layout::contig, StreamPipe::Layout::krow}) {
+            SCOPED_TRACE(fmt::format("NoC{} seat, opts {}, layout {}", route.noc, route.stream_opts, int(layout)));
+            StreamPipe pipe(device(), route.noc, abi::STREAM_MAX_RECV, ring_blocks * block_bytes, route.stream_opts);
+            pipe.issue({layout, block_bytes, 3 * ring_blocks, 1024});
+            std::this_thread::sleep_for(scan_wait);
+            for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; r++) {
+                EXPECT_EQ(pipe.sent(r), ring_blocks * block_bytes / StreamPipe::credit_bytes) << "receiver " << r;
+            }
+            EXPECT_EQ(pipe.done_count(), 0u);
+            const std::string problem = pipe.finish();
+            EXPECT_TRUE(problem.empty()) << problem;
+        }
+    }
+}
+
+// A stream and another client's copies share a seat: both keep every byte, and copies finish while the stream is
+// blocked on its receivers.
+TEST_F(DriscService, StreamSharesSeatWithCopies) {
+    for (const StreamRoute& route : stream_routes) {
+        for (const StreamPipe::Layout layout : {StreamPipe::Layout::contig, StreamPipe::Layout::krow}) {
+            SCOPED_TRACE(fmt::format("NoC{} seat, opts {}, layout {}", route.noc, route.stream_opts, int(layout)));
+            std::optional<Client> client;
+            attach(client, {StreamPipe::dram_bank});
+            Exerciser copies(device(), *client, 0, 0x57EA + route.noc);
+            StreamPipe pipe(device(), route.noc, abi::STREAM_MAX_RECV, 36 * 1024, route.stream_opts);
+            pipe.issue({layout, 8192, 60, 1024});
+            for (uint32_t round = 0; round < 12; round++) {
+                copies.start_random(StreamPipe::dram_bank, route.noc);
+                const std::string stream_problem = pipe.consume();
+                ASSERT_TRUE(stream_problem.empty()) << "round " << round << ": " << stream_problem;
+                const std::string copy_problem = copies.finish();
+                ASSERT_TRUE(copy_problem.empty()) << "round " << round << ": " << copy_problem;
+            }
+            const std::string problem = pipe.finish();
+            EXPECT_TRUE(problem.empty()) << problem;
+        }
+    }
+    expect_all_stopped({StreamPipe::dram_bank});
+}
+
+// A client that detaches mid-stream frees its slot, nothing reaches the receivers afterwards, another client of the
+// seat is unaffected, and a new stream works on the reused slot.
+TEST_F(DriscService, DetachMidStream) {
+    for (const StreamRoute& route : stream_routes) {
+        for (const StreamPipe::Layout layout : {StreamPipe::Layout::contig, StreamPipe::Layout::krow}) {
+            SCOPED_TRACE(fmt::format("NoC{} seat, opts {}, layout {}", route.noc, route.stream_opts, int(layout)));
+            std::optional<Client> client;
+            attach(client, {StreamPipe::dram_bank});
+            Exerciser copies(device(), *client, 0, 0xDE7A + route.noc);
+            uint32_t slot = 0;
+            {
+                StreamPipe pipe(device(), route.noc, abi::STREAM_MAX_RECV, 36 * 1024, route.stream_opts);
+                slot = pipe.slot();
+                pipe.issue({layout, 8192, 200, 1024});
+                for (uint32_t pass = 0; pass < 3; pass++) {
+                    const std::string problem = pipe.consume();
+                    ASSERT_TRUE(problem.empty()) << problem;
+                }
+                ASSERT_EQ(pipe.done_count(), 0u) << "the stream finished before the detach";
+                pipe.detach();
+                std::array<uint32_t, abi::STREAM_MAX_RECV> sent{};
+                for (uint32_t r = 0; r < sent.size(); r++) {
+                    sent[r] = pipe.sent(r);
+                }
+                std::this_thread::sleep_for(scan_wait);
+                for (uint32_t r = 0; r < sent.size(); r++) {
+                    EXPECT_EQ(pipe.sent(r), sent[r]) << "receiver " << r << " got credits after the slot was freed";
+                }
+            }
+            const std::string copy_problem = copies.round(StreamPipe::dram_bank, route.noc, Op::d2h, 8, false);
+            EXPECT_TRUE(copy_problem.empty()) << copy_problem;
+            StreamPipe pipe(device(), route.noc, abi::STREAM_MAX_RECV, 36 * 1024, route.stream_opts);
+            EXPECT_EQ(pipe.slot(), slot);
+            pipe.issue({layout, 8192, 12, 1024});
+            const std::string problem = pipe.finish();
+            EXPECT_TRUE(problem.empty()) << problem;
+        }
+    }
+    expect_all_stopped({StreamPipe::dram_bank});
+}
+
 // The kernel refuses a malformed stream: it says why, sends nothing, keeps serving another client of the seat, and
 // frees the slot at detach.
 TEST_F(DriscService, MalformedStreamIsRefused) {
