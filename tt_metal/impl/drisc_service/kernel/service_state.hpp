@@ -94,10 +94,10 @@ struct CarveCursor {
     uint32_t off = 0;  // bytes of cmd emitted so far
     abi::NocEndpoint batch_list{};
     CarveState state = CARVE_IDLE;
-    uint8_t batch_count = 0;    // entries in the list
-    uint8_t batch_next = 0;     // next entry to load into cmd
-    uint8_t halves_landed = 0;  // window halves of the list pulled into L1
-    uint8_t pull_trid = 0;      // TRID of the next half's pull in flight; 0 = none
+    uint8_t pull_trid = 0;       // TRID of the next half's pull in flight; 0 = none
+    uint16_t batch_count = 0;    // entries in the list
+    uint16_t batch_next = 0;     // next entry to load into cmd
+    uint16_t halves_landed = 0;  // window halves of the list pulled into L1
 };
 
 struct alignas(128) Client {
@@ -116,7 +116,7 @@ struct alignas(128) Client {
 static_assert(sizeof(Client) == 128, "Client must be power-of-two sized for shift indexing");
 static_assert(abi::MAX_CLIENTS <= 32, "retire_transactions tracks clients in a 32-bit mask");
 static_assert(is_power_of_2(abi::MAX_CLIENTS));
-static_assert(abi::BATCH_MAX_COMMANDS <= 255, "CarveCursor counts list entries in a byte");
+static_assert(abi::LIST_MAX_COMMANDS <= UINT16_MAX, "CarveCursor counts list entries in 16 bits");
 Client clients[abi::MAX_CLIENTS];
 uint32_t attaches = 0;
 

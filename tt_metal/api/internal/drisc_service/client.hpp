@@ -42,6 +42,8 @@ inline constexpr uint32_t max_clients_per_seat = 8;
 inline constexpr uint32_t queue_capacity = 8;
 // Most copies one issue_batch() carries.
 inline constexpr uint32_t max_batch_copies = 64;
+// Most copies one bank_list_command() runs.
+inline constexpr uint32_t max_list_copies = UINT16_MAX;
 // CMD_STREAM limits (matched against abi::STREAM_MAX_RECV / l1::BOUNCE_BUFFER_SIZE).
 inline constexpr uint32_t stream_max_recv = 8;
 // Largest single CMD_STREAM DMA transaction guaranteed never to wrap-deadlock BounceArena (BOUNCE_BUFFER_SIZE / 2).
@@ -127,6 +129,14 @@ struct DeviceSeat {
     uint32_t holds_addr = 0;    // stops; acknowledged once writes landed
     uint32_t discard_addr = 0;  // commands below this index are dropped
 };
+
+// A command's words, for a device seat's queue.
+using DeviceCommand = std::array<uint32_t, 6>;
+// From `seat`'s bank to Tensix L1, virtual coordinates.
+DeviceCommand bank_copy_command(
+    const DeviceSeat& seat, uint64_t src_addr, uint32_t dst_x, uint32_t dst_y, uint64_t dst_addr, uint32_t size);
+// Runs `count` bank_copy_command()s listed in `seat`'s bank.
+DeviceCommand bank_list_command(const DeviceSeat& seat, uint64_t list_addr, uint32_t count);
 
 tt::umd::Cluster& metal_umd_cluster();
 

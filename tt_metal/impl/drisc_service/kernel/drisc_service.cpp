@@ -35,7 +35,30 @@ __attribute__((noinline, optimize("Os"))) void drop_carve(CarveCursor& carve) {
     carve.state = CARVE_IDLE;
 }
 
-// Drops discarded commands; true while running.
+// Loads the client's next queue command into its cursor.
+void load_command(uint32_t slot) {
+    Client& client = clients[slot];
+    CarveCursor& carve = client.carve;
+    carve.cmd =
+        read_command(command_block->slots[slot].command_queue[client.accepted & (abi::CLIENT_QUEUE_CAPACITY - 1)]);
+    carve.off = 0;
+    const abi::CommandKind kind = abi::command_kind(carve.cmd);
+    if (kind == abi::CMD_STREAM) {
+        load_stream_desc(
+            streams[slot], slot, static_cast<uint32_t>(carve.cmd.src_addr), static_cast<uint32_t>(carve.cmd.dst_addr));
+        carve.state = CARVE_STREAM_NEXT;
+    } else if (kind != abi::CMD_BATCH) {
+        carve.state = CARVE_SINGLE;
+    } else {
+        carve.batch_list = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr};
+        carve.batch_count = carve.cmd.size / sizeof(abi::KernelCommand);
+        carve.batch_next = 0;
+        carve.halves_landed = 0;
+        carve.state = CARVE_BATCH_NEXT;
+    }
+}
+
+// Drops discarded commands; pulls a stopped list ahead.
 __attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) {
     const volatile abi::ClientSlot& command_slot = command_block->slots[slot];
     Client& client = clients[slot];
@@ -52,7 +75,16 @@ __attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) 
         client.completed = keep_from;
         publish_control_page(client);
     }
-    return command_slot.pacing.run > 0;
+    if (command_slot.pacing.run > 0) {
+        return true;
+    }
+    if (client.carve.state == CARVE_IDLE && doorbell != client.accepted) {
+        load_command(slot);
+    }
+    if (client.carve.state == CARVE_BATCH_NEXT) {
+        pump_window(client.carve, slot);
+    }
+    return false;
 }
 
 // True once the client's cursor holds a command with bytes left to emit. Loads the client's next queue command or
@@ -67,27 +99,7 @@ FORCE_INLINE bool carve_ready(uint32_t slot) {
         if (command_block->slots[slot].doorbell == client.accepted) {
             return false;
         }
-        carve.cmd =
-            read_command(command_block->slots[slot].command_queue[client.accepted & (abi::CLIENT_QUEUE_CAPACITY - 1)]);
-        carve.off = 0;
-        const abi::CommandKind kind = abi::command_kind(carve.cmd);
-        if (kind == abi::CMD_STREAM) {
-            load_stream_desc(
-                streams[slot],
-                slot,
-                static_cast<uint32_t>(carve.cmd.src_addr),
-                static_cast<uint32_t>(carve.cmd.dst_addr));
-            carve.state = CARVE_STREAM_NEXT;
-        } else if (kind != abi::CMD_BATCH) {
-            carve.state = CARVE_SINGLE;
-            return true;
-        } else {
-            carve.batch_list = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr};
-            carve.batch_count = carve.cmd.size / sizeof(abi::KernelCommand);
-            carve.batch_next = 0;
-            carve.halves_landed = 0;
-            carve.state = CARVE_BATCH_NEXT;
-        }
+        load_command(slot);
     }
     if (carve.state == CARVE_STREAM_NEXT) {
         return pipe_carve_ready(slot);

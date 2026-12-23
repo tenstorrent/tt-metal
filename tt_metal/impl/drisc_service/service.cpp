@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <memory>
@@ -70,6 +71,8 @@ uint32_t pcie_noc_xy(tt::umd::Cluster& cluster, ChipId chip) {
 static_assert(max_clients_per_seat == abi::MAX_CLIENTS);
 static_assert(queue_capacity == abi::CLIENT_QUEUE_CAPACITY);
 static_assert(max_batch_copies == abi::BATCH_MAX_COMMANDS);
+static_assert(max_list_copies == abi::LIST_MAX_COMMANDS);
+static_assert(sizeof(DeviceCommand) == sizeof(abi::KernelCommand));
 static_assert(stream_max_recv == abi::STREAM_MAX_RECV);
 static_assert(stream_max_txn_bytes == l1::BOUNCE_BUFFER_SIZE / 2);
 static_assert(stream_dram_alignment == DRAM_ALIGNMENT);
@@ -760,6 +763,29 @@ DeviceSeat SeatClientImpl::device_seat() const {
         .holds_addr = pacing + static_cast<uint32_t>(offsetof(abi::DevicePacing, holds)),
         .discard_addr = pacing + static_cast<uint32_t>(offsetof(abi::DevicePacing, discard)),
     };
+}
+
+DeviceCommand bank_copy_command(
+    const DeviceSeat& seat, uint64_t src_addr, uint32_t dst_x, uint32_t dst_y, uint64_t dst_addr, uint32_t size) {
+    const abi::KernelCommand command = abi::make_single_command(
+        abi::NocEndpoint{src_addr, seat.bank_noc_xy_addr}, abi::NocEndpoint{dst_addr, abi::noc_xy(dst_x, dst_y)}, size);
+    validate_command(command);
+    return std::bit_cast<DeviceCommand>(command);
+}
+
+DeviceCommand bank_list_command(const DeviceSeat& seat, uint64_t list_addr, uint32_t count) {
+    TT_FATAL(
+        count >= 1 && count <= max_list_copies,
+        "drisc_service: a list runs 1 to {} copies, got {}",
+        max_list_copies,
+        count);
+    TT_FATAL(
+        list_addr % abi::NOC_ALIGNMENT == 0,
+        "drisc_service: list {:#x} must be {} B aligned",
+        list_addr,
+        abi::NOC_ALIGNMENT);
+    return std::bit_cast<DeviceCommand>(
+        abi::make_batch_command(abi::NocEndpoint{list_addr, seat.bank_noc_xy_addr}, count));
 }
 
 tt::umd::Cluster& metal_umd_cluster() { return *tt::tt_metal::MetalContext::instance().get_cluster().get_driver(); }

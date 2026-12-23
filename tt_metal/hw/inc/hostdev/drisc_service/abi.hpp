@@ -90,7 +90,7 @@ static_assert(sizeof(KernelCommand) == 24);
 // addresses are byte offsets within that bank, its coords are unused, and its size must be a multiple of
 // LOCAL_SIZE_ALIGN. A batch may carry CMD_SINGLE and CMD_LOCAL entries.
 //
-// The kernel checks none of this. A command of size 0, or a batch that is empty, holds more than BATCH_MAX_COMMANDS
+// The kernel checks none of this. A command of size 0, or a batch that is empty, holds more than LIST_MAX_COMMANDS
 // entries or holds a CMD_BATCH, is undefined: an empty batch stalls the client's slot for good.
 enum CommandKind : uint16_t {
     CMD_SINGLE = 0,
@@ -166,8 +166,10 @@ inline constexpr uint32_t MAX_CLIENTS = 8;
 inline constexpr uint32_t CLIENT_QUEUE_CAPACITY = 8;
 static_assert(__builtin_popcount(CLIENT_QUEUE_CAPACITY) == 1, "CLIENT_QUEUE_CAPACITY must be a power of two");
 
-// Most commands one batch carries.
+// Most commands one batch from the host carries.
 inline constexpr uint32_t BATCH_MAX_COMMANDS = 64;
+// Most commands one CMD_BATCH runs.
+inline constexpr uint32_t LIST_MAX_COMMANDS = UINT16_MAX;
 inline constexpr size_t CONTROL_PAGE_SIZE = 4096;
 
 // The kernel's build. Its ELF carries one in section BUILD_BLOCK_SECTION, which the host checks before loading it,
