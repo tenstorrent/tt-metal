@@ -43,6 +43,7 @@ _FLUX2_MATMUL_CORE_GRIDS: dict[tuple[int, int, int], tuple[int, int]] = {
 
 
 def total_sequence_length_tensor(count: int, mesh_device: ttnn.MeshDevice, *, on_host: bool = False) -> ttnn.Tensor:
+    """The token count as the one-element uint32 tensor that the ring SDPA reads at run time."""
     return from_torch(
         torch.tensor([count], dtype=torch.int64).reshape(1, 1, 1, 1),
         device=mesh_device,
@@ -116,15 +117,13 @@ class Attention(Module):
         one matmul config for every row count (see `get_matmul_config`), for a
         stream whose row count follows the input size.
 
-        `row_capacity` is the largest per-device row count of `sequence_1` (a
-        multiple of 32). With it, the Q/K norms and the head split and merge
-        take the row count at run time, so one program serves every row count up
-        to it; None keeps one program per row count. Ring SDPA then takes the
-        token count at run time too, where the rows per device are whole tiles
-        (see `_ring_sdpa_dynamic`); with a sharded prompt, `row_capacity` must
-        also hold the prompt's shard, which ring SDPA folds into the sequence.
+        `row_capacity` is the largest per-device row count of `sequence_1`.
+        With a sharded prompt, it must also hold the prompt's shard, which ring
+        SDPA folds into the sequence.
         """
         super().__init__()
+
+        assert row_capacity is None or row_capacity % 32 == 0, "row_capacity must be a multiple of 32"
 
         self.head_dim = head_dim
         self.row_capacity = row_capacity
@@ -352,6 +351,7 @@ class Attention(Module):
     def _ring_sdpa_dynamic(
         self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, logical_n: ttnn.Tensor
     ) -> ttnn.Tensor:
+        """`logical_n` is the token count as a one-element uint32 device tensor."""
         sp_axis = self.parallel_config.sequence_parallel.mesh_axis
         capacity = self.row_capacity * self.parallel_config.sequence_parallel.factor
         grid = self.get_ring_sdpa_core_grid(-1)

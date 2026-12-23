@@ -53,11 +53,9 @@ class TransformerBlock(Module):
         row_capacity: int | None = None,
         row_independent_matmul_config: bool = False,
     ) -> None:
-        """`row_capacity` is the largest per-device row count of the spatial
-        stream (a multiple of 32); with it, its norms and attention serve every
-        row count up to it with one program. The prompt stream has a fixed
-        length and does not need one. `row_independent_matmul_config` gives the
-        spatial stream's matmuls one config for every row count (see
+        """`row_capacity` applies to the spatial stream only: the prompt stream
+        has a fixed length. `row_independent_matmul_config` gives the spatial
+        stream's matmuls one config for every row count (see
         `get_matmul_config`)."""
         super().__init__()
 
