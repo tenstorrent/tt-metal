@@ -1056,7 +1056,6 @@ private:
         }
     }
 
-    // A free job, trying the last-used one first (likely still in cache); nullptr if all are held.
     // Written only when it changes, since every worker reads it.
     void note_last_caller_cpu(int cpu) noexcept {
         if (last_caller_cpu_.load(std::memory_order_relaxed) != cpu) {
@@ -1064,6 +1063,7 @@ private:
         }
     }
 
+    // A free job, trying the last-used one first (likely still in cache); nullptr if all are held.
     ParallelJob* acquire_job() {
         const auto size = static_cast<uint32_t>(jobs_.size());
         uint32_t slot = last_job_.load(std::memory_order_relaxed);
