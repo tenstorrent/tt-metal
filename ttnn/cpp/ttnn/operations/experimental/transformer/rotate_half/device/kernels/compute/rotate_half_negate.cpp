@@ -10,11 +10,11 @@
 namespace ckl = compute_kernel_lib;
 
 void kernel_main() {
+    compute_kernel_hw_startup(dfb::in, dfb::out);
+
     const uint32_t num_tiles = get_arg(args::num_tiles);
     DataflowBuffer dfb_in(dfb::in);
     DataflowBuffer dfb_out(dfb::out);
-
-    compute_kernel_hw_startup(dfb::in, dfb::out);
 
     // Flips the sign bit in Dest, so the result is exact for every format Dest holds exactly.
     ckl::unary<ckl::Negative<>, ckl::input(dfb::in), ckl::output(dfb::out)>(
