@@ -318,7 +318,11 @@ def build_trainer(
     pad_id = _pad_token_id(tokenizer)
     # One tile-aligned length for every batch: device attention needs it, and the programs compile once.
     collate = partial(
-        sft_collate_fn, max_seq_len=max_len, pad_token_id=pad_id, mapper=mesh.batch_mapper(), pad_to=max_len
+        sft_collate_fn,
+        max_seq_len=max_len,
+        pad_token_id=pad_id,
+        mapper=mesh.batch_mapper(),
+        pad_to_max_seq_len=True,
     )
     batch_size = config.data.batch_size
     train_loader = InMemoryDataloader(

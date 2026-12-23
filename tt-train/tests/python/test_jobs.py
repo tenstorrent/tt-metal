@@ -1464,7 +1464,7 @@ def test_a_run_is_the_trainer_built_by_hand(hf_dir, accumulation):
         built = from_hf(hf_dir, max_sequence_length=SEQ)
         loader = InMemoryDataloader(
             _examples(8, seed=0),
-            partial(sft_collate_fn, max_seq_len=SEQ, pad_token_id=0, pad_to=SEQ),
+            partial(sft_collate_fn, max_seq_len=SEQ, pad_token_id=0, pad_to_max_seq_len=True),
             batch_size=2,
             shuffle=True,
             seed=0,

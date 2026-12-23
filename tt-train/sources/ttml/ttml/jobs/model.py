@@ -206,7 +206,8 @@ class HfModelProvider:
     exports_hf = True
 
     def __init__(self, settings: ModelSettings, mesh: MeshPlan) -> None:
-        from ttml.models import HfLora, check_hf
+        from ttml.models import check_hf
+        from ttml.modules import LoraConfig
 
         if not isinstance(settings.name, str) or not settings.name.strip():
             raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
@@ -217,9 +218,17 @@ class HfModelProvider:
         self.overrides = {**runner_overrides(settings), **_placement_overrides(settings, mesh, self.directory)}
         lora = settings.lora
         self.lora = (
-            HfLora(tuple(lora.target_modules), lora.r, lora.alpha, lora.dropout, lora.use_rslora) if lora else None
+            LoraConfig(
+                rank=lora.r,
+                alpha=lora.alpha,
+                target_modules=list(lora.target_modules),
+                use_rslora=lora.use_rslora,
+                lora_dropout=lora.dropout,
+            )
+            if lora
+            else None
         )
-        check_hf(
+        self.spec = check_hf(
             self.directory,
             max_sequence_length=settings.max_sequence_length,
             tp_strategy=mesh.tp_strategy,
@@ -234,14 +243,7 @@ class HfModelProvider:
     def build(self) -> BuiltModel:
         from ttml.models import from_hf
 
-        built = from_hf(
-            self.directory,
-            max_sequence_length=self.settings.max_sequence_length,
-            tp_strategy=self.mesh.tp_strategy,
-            lora=self.lora,
-            model_type=self.settings.model_type,
-            **self.overrides,
-        )
+        built = from_hf(self.spec)
         return BuiltModel(built.model, built.base, built.hf_spec, hf_source_dir=self.directory)
 
 
