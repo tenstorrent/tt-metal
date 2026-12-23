@@ -17,7 +17,8 @@ struct TilizeWithValPaddingParams {
     bool enough_space_height{};
     std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
     // Opts into one program for every shape; see
-    // tilize_with_val_padding_interleaved_is_shape_free.
+    // tilize_with_val_padding_interleaved_is_shape_free. ttnn::prim::tilize_with_val_padding
+    // clears the flag where it has no effect, so a set flag means the call runs shape-free.
     bool runtime_rows = false;
 };
 

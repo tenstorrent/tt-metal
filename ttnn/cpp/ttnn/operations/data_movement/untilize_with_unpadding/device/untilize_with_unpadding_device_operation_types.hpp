@@ -15,6 +15,9 @@ struct UntilizeWithUnpaddingParams {
     bool fp32_dest_acc_en = false;
     bool enough_space_height = false;
     std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids = std::nullopt;
+    // Opts into one program for every shape; see
+    // untilize_with_unpadding_interleaved_is_shape_free. ttnn::prim::untilize_with_unpadding
+    // clears the flag where it has no effect, so a set flag means the call runs shape-free.
     bool runtime_rows = false;
 };
 
