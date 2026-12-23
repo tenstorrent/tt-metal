@@ -15,6 +15,10 @@
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_clamped_silu_glu.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/clamped_silu_glu.h"
+#include "sfpu/shim.h"
+#endif
 #endif
 
 namespace ckernel {
@@ -55,6 +59,14 @@ namespace ckernel {
 // clang-format on
 ALWI void clamped_silu_glu_tile(
     std::uint32_t idst0, std::uint32_t idst1, std::uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::detail::with_legacy_shape(vector_mode, [&](auto shape) __attribute__((always_inline)) {
+        llk::sfpu::ClampedSiluGlu::execute<
+            DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b,
+            DST_SYNC_MODE,
+            decltype(shape)::value>(idst0, idst1, odst);
+    })));
+#else
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -64,14 +76,19 @@ ALWI void clamped_silu_glu_tile(
         idst1,
         odst,
         vector_mode)));
+#endif
 }
 
 /**
  * Please refer to documentation for any_init.
  */
 ALWI void clamped_silu_glu_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::ClampedSiluGlu::init()));
+#else
     // The SfpuType tag selects no per-op init state, so `unused` is accurate.
     MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::clamped_silu_glu_init)));
+#endif
 }
 
 }  // namespace ckernel
