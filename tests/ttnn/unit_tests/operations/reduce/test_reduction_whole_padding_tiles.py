@@ -168,3 +168,93 @@ def test_rebuild_runs_on_the_callers_sub_core_grids(device):
         lambda t: ttnn.argmax(t, dim=0, sub_core_grids=cores),
     ):
         _check(device, op, logical, padded_shape)
+
+
+def _padded_output(device, logical, padded_shape, dtype):
+    """A zeroed output whose padded shape has whole tiles past `logical`."""
+    host = torch.zeros(padded_shape, dtype=torch.float32 if dtype in (ttnn.bfloat16, ttnn.float32) else torch.int32)
+    output = ttnn.reshape(_plain(device, host, dtype), ttnn.Shape(logical), ttnn.Shape(padded_shape))
+    assert list(output.shape) == logical and list(output.padded_shape) == padded_shape
+    return output
+
+
+@pytest.mark.parametrize("op", ["fast_reduce_nc", "prod"])
+@pytest.mark.parametrize("padded_channels", [2, 3], ids=["plain_channels", "padded_channels"])
+def test_nc_reduction_into_output_with_the_padded_height(device, op, padded_channels):
+    """An output shaped like the input's padded H and W keeps those, but padding in N or C is still not data."""
+    torch.manual_seed(0)
+    x = torch.randn([2, 2, 64, 64]).bfloat16()
+    output = _padded_output(device, [2, 1, 64, 64], [2, 1, 96, 64], ttnn.bfloat16)
+    padded = _padded(device, x, [2, padded_channels, 96, 64])
+    plain_output = _plain(device, torch.zeros([2, 1, 64, 64]), ttnn.bfloat16)
+    if op == "prod":
+        ttnn.prod(padded, output, dims=[1])
+        ttnn.prod(_plain(device, x), plain_output, dims=[1])
+    else:
+        ttnn.experimental.fast_reduce_nc(padded, dims=[1], output=output)
+        ttnn.experimental.fast_reduce_nc(_plain(device, x), dims=[1], output=plain_output)
+    assert_equal(ttnn.to_torch(plain_output), ttnn.to_torch(output))
+
+
+def test_topk_rejects_a_signal_before_the_copy_into_padded_indices(device, expect_error):
+    x = _plain(device, torch.randn([1, 1, 32, 64]).bfloat16())
+    outputs = (
+        _plain(device, torch.zeros([1, 1, 32, 32]), ttnn.bfloat16),
+        _padded_output(device, [1, 1, 32, 32], [1, 1, 32, 64], ttnn.uint16),
+    )
+    with expect_error(RuntimeError, "indices would be copied into it after the signal"):
+        ttnn.topk(x, 32, dim=-1, output_tensor=outputs, prefetcher_signal_id=0)
+
+
+def test_topk_rejects_narrow_padded_indices_output(device, expect_error):
+    """32-bit index labels must not be narrowed into a UINT16 output, with whole padding tiles as without."""
+    x = _plain(device, torch.randn([1, 1, 64, 96]).bfloat16())
+    labels = _plain(
+        device, (torch.arange(96, dtype=torch.int32) + 70000).expand(1, 1, 64, 96).contiguous(), ttnn.uint32
+    )
+    outputs = tuple(_padded_output(device, [1, 1, 64, 32], [1, 1, 64, 64], t) for t in (ttnn.bfloat16, ttnn.uint16))
+    with expect_error(RuntimeError, "indices tensor"):
+        ttnn.topk(x, 32, dim=-1, indices_tensor=labels, output_tensor=outputs)
+
+
+@pytest.mark.parametrize("padded_index", [0, 1], ids=["padded_values", "padded_indices"])
+def test_sort_into_outputs_of_different_layouts(device, padded_index):
+    torch.manual_seed(0)
+    x = torch.randn([1, 1, 64, 96]).bfloat16()
+    outputs = []
+    for i, dtype in enumerate((ttnn.bfloat16, ttnn.uint16)):
+        if i == padded_index:
+            outputs.append(_padded_output(device, [1, 1, 64, 96], [1, 1, 64, 128], dtype))
+        else:
+            host = torch.zeros([1, 1, 64, 96], dtype=torch.float32 if i == 0 else torch.int32)
+            outputs.append(ttnn.from_torch(host, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device))
+    layouts = [t.layout for t in outputs]
+    ttnn.sort(_plain(device, x), dim=-1, out=tuple(outputs))
+    assert [t.layout for t in outputs] == layouts
+    for expected, actual in zip(ttnn.sort(_plain(device, x), dim=-1), outputs):
+        assert_equal(ttnn.to_torch(expected), ttnn.to_torch(actual))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bfloat16", "float32"])
+@pytest.mark.parametrize("logical", [[64, 96], [1, 1, 64, 96], [1, 1, 2, 64, 96]], ids=["rank2", "rank4", "rank5"])
+def test_sort_into_padded_outputs_keeps_every_bit(device, dtype, logical):
+    """The copy into an output with whole padding tiles must not change a value: signed zeros included."""
+    torch.manual_seed(0)
+    x = torch.randn(logical)
+    x = torch.where(x.abs() < 0.3, torch.copysign(torch.zeros_like(x), x), x)
+    x = x.bfloat16() if dtype == ttnn.bfloat16 else x
+    padded_shape = logical[:-2] + [96, 128]
+    plain = tuple(
+        _plain(device, torch.zeros(logical, dtype=h), t)
+        for h, t in ((torch.float32, dtype), (torch.int32, ttnn.uint32))
+    )
+    padded = tuple(_padded_output(device, logical, padded_shape, t) for t in (dtype, ttnn.uint32))
+    for outputs in (plain, padded):
+        ttnn.sort(_plain(device, x, dtype), dim=-1, out=outputs)
+    for expected, actual in zip(plain, padded):
+        expected, actual = ttnn.to_torch(expected), ttnn.to_torch(actual)
+        assert_equal(expected, actual)
+        if expected.is_floating_point():
+            # The bfloat16 sort itself returns +0.0 for -0.0, so only float32 has a negative zero to keep.
+            assert dtype == ttnn.bfloat16 or torch.signbit(expected[expected == 0]).any()
+            assert torch.equal(torch.signbit(expected), torch.signbit(actual))

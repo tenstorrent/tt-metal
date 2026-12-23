@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -110,12 +109,21 @@ ttnn::Tensor zero_volume_reduce(
         memory_config);
 }
 
-// Whether `output` of an N/C reduction is shaped like the whole padding tiles of `input` in H or W, so the reduction has
-// to run over the padded tiles rather than on the default tile grid of the logical shape.
-bool spans_padded_hw(const ttnn::Tensor& output, const ttnn::Tensor& input);
+// The input an N/C reduction (fast_reduce_nc, prod) has to run on instead of `input` when that has whole padding tiles
+// past its logical shape, or nullopt when it can run on `input`. An `output` shaped like the padded H and W keeps them:
+// the reduction then covers every padded tile of a plane. Padding in the outer dims always goes.
+std::optional<ttnn::Tensor> rebuild_nc_reduction_input(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor* output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
-// Copies `result` into `output`, converting to its dtype. Unlike a device op that writes its pages in order, this keeps
-// every value in place when `output` has whole padding tiles past its logical shape.
-void copy_into_output(const ttnn::Tensor& result, const ttnn::Tensor& output, std::string_view op_name);
+// For a preallocated `output` with whole padding tiles past its logical shape, which a device op that writes its pages
+// in the order of the default tile grid cannot fill: a tensor of the same shape, dtype, layout and memory config with
+// the default padding for the op to write, and the copy of that result into `output`, which keeps every value's bits.
+ttnn::Tensor allocate_with_default_padding(const ttnn::Tensor& output);
+void copy_into_padded_output(
+    const ttnn::Tensor& result,
+    const ttnn::Tensor& output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace reduction_common

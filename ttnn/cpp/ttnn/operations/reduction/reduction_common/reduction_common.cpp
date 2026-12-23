@@ -3,14 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "reduction_common.hpp"
-#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/core/core.hpp"
-#include "ttnn/operations/core/to_layout/to_layout_op.hpp"
-#include "ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp"
+#include "ttnn/operations/data_movement/pad/pad.hpp"
+#include "ttnn/operations/experimental/reshape/view.hpp"
 
 namespace reduction_common {
 
@@ -87,6 +86,9 @@ ttsl::SmallVector<int> generate_reduce_dim(
     return dim;
 }
 
+namespace {
+
+// Whether `output` of an N/C reduction is shaped like the whole padding tiles of `input` in H or W.
 bool spans_padded_hw(const ttnn::Tensor& output, const ttnn::Tensor& input) {
     const auto& padded = input.padded_shape();
     const auto& logical = input.logical_shape();
@@ -100,21 +102,71 @@ bool spans_padded_hw(const ttnn::Tensor& output, const ttnn::Tensor& input) {
     return has_padding_tiles && output_padded[-1] == padded[-1] && output_padded[-2] == padded[-2];
 }
 
-void copy_into_output(const ttnn::Tensor& result, const ttnn::Tensor& output, std::string_view op_name) {
-    TT_FATAL(
-        result.logical_shape() == output.logical_shape(),
-        "{}: preallocated output shape {} does not match the result shape {}",
-        op_name,
-        output.logical_shape(),
-        result.logical_shape());
-    ttnn::Tensor source = result.dtype() == output.dtype() ? result : ttnn::typecast(result, output.dtype());
-    // Interleaved tiles are copied in page order, so the source first takes the output's padded shape.
-    if (source.layout() == ttnn::Layout::TILE && !output.is_sharded() &&
-        source.padded_shape() != output.padded_shape()) {
-        source = ttnn::tilize_with_val_padding(
-            ttnn::to_layout(source, ttnn::Layout::ROW_MAJOR), output.padded_shape(), 0.0f, std::nullopt);
+// Appends whole zero tiles to a TILE tensor with the default padding until its padded shape is `padded_shape`. Tiles
+// are copied as they are, so every value keeps its bits in every dtype.
+ttnn::Tensor with_whole_padding_tiles(
+    const ttnn::Tensor& tensor,
+    const ttnn::Shape& padded_shape,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    const auto& current = tensor.padded_shape();
+    if (current == padded_shape) {
+        return tensor;
     }
-    ttnn::copy(source, output);
+    TT_FATAL(
+        current.rank() == padded_shape.rank(), "Cannot pad shape {} to {}: the ranks differ", current, padded_shape);
+    ttsl::SmallVector<std::array<uint32_t, 2>> padding;
+    for (size_t i = 0; i < current.rank(); ++i) {
+        TT_FATAL(padded_shape[i] >= current[i], "Cannot pad shape {} to the smaller {}", current, padded_shape);
+        padding.push_back({0, padded_shape[i] - current[i]});
+    }
+    // Viewed with its padding as data, the tensor is tile aligned and pad only moves tiles.
+    const auto padded = ttnn::pad(
+        ttnn::experimental::view(tensor, current, current),
+        padding,
+        0.0f,
+        /*use_multicore=*/true,
+        /*memory_config_arg=*/std::nullopt,
+        sub_core_grids);
+    return ttnn::experimental::view(padded, tensor.logical_shape(), padded_shape);
+}
+
+}  // namespace
+
+std::optional<ttnn::Tensor> rebuild_nc_reduction_input(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor* output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    namespace dm = ttnn::operations::data_movement;
+    if (!dm::has_non_default_tile_padding(input)) {
+        return std::nullopt;
+    }
+    if (output == nullptr || !spans_padded_hw(*output, input)) {
+        return dm::with_default_tile_padding(input, sub_core_grids);
+    }
+    // The output is shaped like the padded H and W, so those stay; padding in an outer dim would be reduced as data.
+    const auto& padded = input.padded_shape();
+    ttnn::Shape target = input.logical_shape();
+    target[-1] = padded[-1];
+    target[-2] = padded[-2];
+    if (target == padded) {
+        return std::nullopt;
+    }
+    return with_whole_padding_tiles(dm::with_default_tile_padding(input, sub_core_grids), target, sub_core_grids);
+}
+
+ttnn::Tensor allocate_with_default_padding(const ttnn::Tensor& output) {
+    return ttnn::create_device_tensor(
+        tt::tt_metal::TensorSpec(
+            output.logical_shape(),
+            tt::tt_metal::TensorLayout(output.dtype(), output.tensor_spec().page_config(), output.memory_config())),
+        output.device());
+}
+
+void copy_into_padded_output(
+    const ttnn::Tensor& result,
+    const ttnn::Tensor& output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    ttnn::copy(with_whole_padding_tiles(result, output.padded_shape(), sub_core_grids), output);
 }
 
 }  // namespace reduction_common

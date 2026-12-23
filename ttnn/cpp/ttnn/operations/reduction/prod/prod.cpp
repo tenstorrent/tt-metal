@@ -224,10 +224,9 @@ Tensor prod_nc_impl(
     if (!dims.empty()) {
         ttnn::prim::validate_reduce_op_default_tile(output, "ttnn.prod", "the output");
     }
-    // As in prod_impl. An output shaped like the padded input keeps it: the N/C product then covers every padded tile.
-    if (data_movement::has_non_default_tile_padding(input) &&
-        (dims.empty() || !reduction_common::spans_padded_hw(output, input))) {
-        return prod_nc_impl(data_movement::with_default_tile_padding(input), output, dims, memory_config);
+    // As in prod_impl.
+    if (const auto rebuilt = reduction_common::rebuild_nc_reduction_input(input, dims.empty() ? nullptr : &output)) {
+        return prod_nc_impl(*rebuilt, output, dims, memory_config);
     }
     auto mem_cfg = memory_config.value_or(input.memory_config());
     const Tensor input_padded = input.layout() == Layout::TILE ? ttnn::fill_implicit_tile_padding(input, 1.0f) : input;

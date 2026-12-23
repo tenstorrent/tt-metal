@@ -460,11 +460,32 @@ std::vector<Tensor> topk(
     // Whole padding tiles past the logical shape would be searched as data. An output that has some takes a copy: the
     // device op writes its pages in the order of the default tile grid.
     namespace dm = operations::data_movement;
-    const bool copy_outputs = preallocated_output_tensors.has_value() &&
-                              (dm::has_non_default_tile_padding(std::get<0>(*preallocated_output_tensors)) ||
-                               dm::has_non_default_tile_padding(std::get<1>(*preallocated_output_tensors)));
-    if (copy_outputs || dm::has_non_default_tile_padding(input_tensor) ||
+    const bool copy_values = preallocated_output_tensors.has_value() &&
+                             dm::has_non_default_tile_padding(std::get<0>(*preallocated_output_tensors));
+    const bool copy_indices = preallocated_output_tensors.has_value() &&
+                              dm::has_non_default_tile_padding(std::get<1>(*preallocated_output_tensors));
+    TT_FATAL(
+        !prefetcher_signal_id.has_value() || !copy_indices,
+        "TopK prefetcher_signal_id does not support an output indices tensor with whole padding tiles (shape {}, "
+        "padded "
+        "shape {}): the indices would be copied into it after the signal",
+        std::get<1>(*preallocated_output_tensors).logical_shape(),
+        std::get<1>(*preallocated_output_tensors).padded_shape());
+    if (copy_values || copy_indices || dm::has_non_default_tile_padding(input_tensor) ||
         (indices_tensor.has_value() && dm::has_non_default_tile_padding(*indices_tensor))) {
+        Tensor new_values;
+        Tensor new_indices;
+        auto outputs = preallocated_output_tensors;
+        if (copy_values || copy_indices) {
+            auto& [values, indices] = *preallocated_output_tensors;
+            if (copy_values) {
+                new_values = reduction_common::allocate_with_default_padding(values);
+            }
+            if (copy_indices) {
+                new_indices = reduction_common::allocate_with_default_padding(indices);
+            }
+            outputs.emplace(copy_values ? new_values : values, copy_indices ? new_indices : indices);
+        }
         auto results = topk(
             dm::with_default_tile_padding(input_tensor, sub_core_grids),
             k,
@@ -476,21 +497,20 @@ std::vector<Tensor> topk(
             indices_tensor.has_value()
                 ? std::optional<Tensor>(dm::with_default_tile_padding(*indices_tensor, sub_core_grids))
                 : std::nullopt,
-            copy_outputs ? std::nullopt : preallocated_output_tensors,
+            outputs,
             stable,
             prefetcher_signal_id);
-        if (!copy_outputs) {
-            return results;
+        if (copy_values) {
+            auto& values = std::get<0>(*preallocated_output_tensors);
+            reduction_common::copy_into_padded_output(results[0], values, sub_core_grids);
+            results[0] = values;
         }
-        auto& [values, indices] = *preallocated_output_tensors;
-        TT_FATAL(
-            values.dtype() == input_tensor.dtype(),
-            "Preallocated output tensor dtype must match input tensor dtype. Got output: {}, input: {}",
-            values.dtype(),
-            input_tensor.dtype());
-        reduction_common::copy_into_output(results[0], values, "ttnn.topk");
-        reduction_common::copy_into_output(results[1], indices, "ttnn.topk");
-        return {values, indices};
+        if (copy_indices) {
+            auto& indices = std::get<1>(*preallocated_output_tensors);
+            reduction_common::copy_into_padded_output(results[1], indices, sub_core_grids);
+            results[1] = indices;
+        }
+        return results;
     }
 
     // Analyze input tensor properties to determine required transformations

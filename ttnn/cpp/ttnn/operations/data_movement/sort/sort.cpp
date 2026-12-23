@@ -326,21 +326,28 @@ std::vector<Tensor> sort(
         return output.layout() == input_tensor.layout() &&
                operations::data_movement::has_non_default_tile_padding(output);
     };
-    const bool copy_outputs =
-        optional_output_tensors.has_value() &&
-        (needs_copy(std::get<0>(*optional_output_tensors)) || needs_copy(std::get<1>(*optional_output_tensors)));
-    if (copy_outputs) {
+    if (optional_output_tensors.has_value()) {
         auto& [values, indices] = *optional_output_tensors;
-        const auto results = sort(
-            operations::data_movement::with_default_tile_padding(input_tensor),
-            dim,
-            descending,
-            stable,
-            memory_config,
-            std::nullopt);
-        reduction_common::copy_into_output(results[0], values, "ttnn.sort");
-        reduction_common::copy_into_output(results[1], indices, "ttnn.sort");
-        return {values, indices};
+        const bool copy_values = needs_copy(values);
+        const bool copy_indices = needs_copy(indices);
+        if (copy_values || copy_indices) {
+            Tensor new_values = copy_values ? reduction_common::allocate_with_default_padding(values) : Tensor();
+            Tensor new_indices = copy_indices ? reduction_common::allocate_with_default_padding(indices) : Tensor();
+            const auto results = sort(
+                operations::data_movement::with_default_tile_padding(input_tensor),
+                dim,
+                descending,
+                stable,
+                memory_config,
+                std::tuple<Tensor&, Tensor&>(copy_values ? new_values : values, copy_indices ? new_indices : indices));
+            if (copy_values) {
+                reduction_common::copy_into_padded_output(results[0], values);
+            }
+            if (copy_indices) {
+                reduction_common::copy_into_padded_output(results[1], indices);
+            }
+            return {values, indices};
+        }
     }
     if (operations::data_movement::has_non_default_tile_padding(input_tensor)) {
         return sort(
