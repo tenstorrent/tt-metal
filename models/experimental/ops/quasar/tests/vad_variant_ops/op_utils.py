@@ -145,6 +145,25 @@ def xfail_on_quasar(reason: str) -> None:
         pytest.xfail(reason)
 
 
+def xfail_if_l1_too_small(mesh_device, specs) -> None:
+    """xfail when the interleaved L1 tensors ``specs`` (``ttnn.TensorSpec``) can't all fit in L1 at once.
+
+    Each tensor's pages are spread over every L1 bank, so the check sums each tensor's share of one bank
+    and compares it with the largest free block in a bank. Quasar variants differ in L1 per core (e.g.
+    Trinity has 3 MB, Grendel 4 MB) and in core count, so a fixed test size can fit on one and not
+    another (#70436).
+    """
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1)
+    alignment = ttnn.get_l1_alignment(mesh_device)
+    needed = sum(spec.compute_consumed_memory_bytes_per_bank(alignment, view.num_banks) for spec in specs)
+    free = view.largest_contiguous_bytes_free_per_bank
+    if needed > free:
+        pytest.xfail(
+            f"L1 tensors need {needed} B per bank but only {free} B is free "
+            f"({view.num_banks} banks of {view.total_bytes_per_bank} B)"
+        )
+
+
 # =============================================================================
 # bfloat8_b stand-ins (Quasar has no block-float formats)
 # =============================================================================
@@ -342,6 +361,15 @@ def run_binary(
     random torch ``b`` into the op's valid domain (e.g. nonzero divisors). A ``"bfp8"`` operand
     runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see ``bf8_dtype``).
     """
+    # The output takes the broadcast shape and the first input's dtype.
+    out_shape = tuple(torch.broadcast_shapes(a_shape, b_shape))
+    l1_specs = [
+        ttnn.TensorSpec(ttnn.Shape(list(shape)), bf8_dtype(dt), layout, buffer_type=ttnn.BufferType.L1)
+        for shape, dt, mem in ((a_shape, a_dt, a_mem), (b_shape, b_dt, b_mem), (out_shape, a_dt, out_mem))
+        if mem == "l1"
+    ]
+    xfail_if_l1_too_small(mesh, l1_specs)
+
     a_torch = torch_rand(a_shape)
     b_torch = torch_rand(b_shape)
     if b_transform is not None:

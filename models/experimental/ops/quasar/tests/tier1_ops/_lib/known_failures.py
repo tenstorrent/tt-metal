@@ -93,10 +93,6 @@ XFAIL: dict[str, dict[str, str]] = {
     "ttnn.experimental.deepseek_prefill.dispatch": {
         "*": _SA_DMK + "experimental/quasar/deepseek_prefill/dispatch/device/dispatch_program_factory.cpp:734",
     },
-    "ttnn.experimental.deepseek_prefill.dispatch_fabric2d": {
-        "*": _SA_DMK
-        + "experimental/quasar/deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_program_factory.cpp:455",
-    },
     "ttnn.experimental.deepseek_prefill.offset_cumsum": {
         "*": _SA_DMK
         + "ccl/all_gather/device/all_gather_multicast_factory.cpp:252 (offset_cumsum.cpp:26 calls ttnn::all_gather)",
