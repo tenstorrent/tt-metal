@@ -572,6 +572,7 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
     }
 
     const uint32_t num_links = operation_attributes.num_links;
+    const bool start_barrier = operation_attributes.barrier_semaphore.has_value();
     std::vector<shared_variables_t::Sender> senders;
     senders.reserve(2 * num_links);
     // parity_unit = num_links: each run of num_links chains (one per link) sends the far stripe the same way, so
@@ -678,8 +679,9 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
             const uint32_t sender_index = (2 * link) + dir;
             const ttnn::CoreCoord send_core = my_sender_cores[sender_index];
             // The sender of this link and direction on the next device, which forwards what we send it.
+            const auto neighbour_sender_cores = sender_cores_at(neighbour.value());
             const ttnn::CoreCoord peer_virtual_core =
-                device->worker_core_from_logical_core(sender_cores_at(neighbour.value())[sender_index]);
+                device->worker_core_from_logical_core(neighbour_sender_cores[sender_index]);
             tt::tt_metal::create_cb(
                 tt::CBIndex::c_4,
                 program,
@@ -698,7 +700,8 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
                 grid_send_slots,
                 slot_header_bytes,
                 K_block_tiles,
-                batch};
+                batch,
+                static_cast<uint32_t>(start_barrier)};
             TT_FATAL(
                 send_ct.size() == kSendFixedCtArgs,
                 "all_gather_minimal_matmul_outer_dim_async: {} sender compile-time args, send_on_grid.cpp expects {}",
@@ -719,6 +722,17 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
             send_rt.insert(
                 send_rt.end(),
                 {static_cast<uint32_t>(peer_virtual_core.x), static_cast<uint32_t>(peer_virtual_core.y)});
+            if (start_barrier) {
+                // The other direction's sender of this link on the neighbour: the one that writes into this
+                // device's buffer over the link.
+                const ttnn::CoreCoord barrier_peer =
+                    device->worker_core_from_logical_core(neighbour_sender_cores[(2 * link) + (1 - dir)]);
+                send_rt.insert(
+                    send_rt.end(),
+                    {static_cast<uint32_t>(operation_attributes.barrier_semaphore->address()),
+                     static_cast<uint32_t>(barrier_peer.x),
+                     static_cast<uint32_t>(barrier_peer.y)});
+            }
             // Router connection for this link, the one sender_cores_at placed this sender for (it checked that the
             // link exists); the kernel opens it with open_connections.
             const auto neighbour_node_id = device->get_fabric_node_id(neighbour.value());
@@ -760,6 +774,7 @@ void AllGatherMinimalMatmulOuterDimAsyncProgramFactory::override_runtime_argumen
     const uint32_t pgb_addr = tensor_args.persistent_gather_buffer.buffer()->address();
     const uint32_t ring_size = operation_attributes.ring_size;
     const uint32_t pgb_idx = kRtDmFixedArgs + ring_size;  // in the gathered operand's mover
+    const uint32_t barrier_sem_idx = kRtSenderSemaphoresIdx + ring_size + 2;
 
     auto patch_semaphores = [&](auto& args, uint32_t first) {
         for (uint32_t s = 0; s < ring_size; ++s) {
@@ -806,6 +821,9 @@ void AllGatherMinimalMatmulOuterDimAsyncProgramFactory::override_runtime_argumen
             sender_args[kRtSenderShardAddrIdx] = gathered_addr;
             sender_args[kRtSenderPwbAddrIdx] = pgb_addr;
             patch_semaphores(sender_args, kRtSenderSemaphoresIdx);
+            if (operation_attributes.barrier_semaphore.has_value()) {
+                sender_args[barrier_sem_idx] = static_cast<uint32_t>(operation_attributes.barrier_semaphore->address());
+            }
         }
     }
 }

@@ -65,7 +65,7 @@ HeadTensorShapes head_tensor_shapes(const HeadModel& model) {
     // own at block x tokens_per_chip; the shared expert's output is the call's)
     shapes.routing_rows_rows = model.router_row_tiles * model.row_blocks;
     shapes.routing_rows_columns = 32 * 2 * model.top_k;
-    shapes.dispatch_buffer_rows = model.num_chips * model.tokens_per_chip_all_blocks;
+    shapes.dispatch_buffer_rows = model.tokens_per_chip_all_blocks;
     shapes.dispatch_buffer_columns = shape.latent.value_or(shape.hidden_dim);
     shapes.route_words = route_words(model.num_chips) * model.tokens_per_chip_all_blocks;
     shapes.slot_words = u32(model.routing_slot_capacity_bytes / 4);

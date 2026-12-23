@@ -109,6 +109,7 @@ ttnn::operations::moreh::moreh_sgd::MorehSgdOperation::tensor_return_value_t mor
     const std::optional<MemoryConfig>& momentum_buffer_out_memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_sgd::MorehSgdOperation;
+    operations::check_tensor_on_device(param_in, "moreh_sgd", "param_in");
     auto operation_attributes = OperationType::operation_attributes_t{
         lr,
         momentum,
