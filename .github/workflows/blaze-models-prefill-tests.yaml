@@ -51,6 +51,10 @@ on:
         type: boolean
         default: false
         description: "GLM-5.4 > glm54_sc1 (single-galaxy SC1 perf leg)"
+      glm54_mtp_sc1:
+        type: boolean
+        default: false
+        description: "GLM-5.4 > glm54_mtp_sc1 (release components and 5k FP64 prefill on SC1)"
       glm54_perf_suite:
         type: boolean
         default: false

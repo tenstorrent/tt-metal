@@ -130,6 +130,14 @@ jobs:
                 ) ]
             ')
           fi
+          # Offline CPU artifacts are required. Keep both release selections explicit until the
+          # corresponding products are published in the shared registry, even for nightly "all".
+          MATRIX=$(echo "$MATRIX" | jq -c --arg sel "$TEST_TYPE" '
+            ($sel | split(",") | map(gsub("^\\s+|\\s+$"; ""))) as $tokens
+            | [ .[] | select((.test_tags // []) | all(
+                . as $tag | (($tag != "glm54_mtp_sc1" and $tag != "glm54_mtp_1m") or ($tokens | index($tag)))
+              )) ]
+          ')
           # Group routing runs after selection, and unconditionally: a test_tag selects entries
           # across groups, so a group this invocation does not own can enter on any selection,
           # not just "all". Both inputs take a list because an invocation can disown several.

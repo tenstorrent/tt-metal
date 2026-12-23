@@ -1600,6 +1600,130 @@
   sp_config: sc1
 
 
+# Explicit release selections only. Precompute the CPU references outside CI. The SC1 timing control
+# above stays independent of the reference registry. A missing product or a skipped component fails.
+- name: "(GLM-5.4-744B) release MTP components and K=1 multi-turn, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    root=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache
+    export GLM54_HF_MODEL="$root/checkpoint-cd20088d"
+    export TT_GLM54_PREFILL_TTNN_CACHE="$root/GLM-5.4-Cache-prefill"
+    export HF_HUB_OFFLINE=1
+    export DS_PREFILL_REUSE_MODEL=1
+    suite=models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py
+    xml=$(mktemp)
+    python3 -m pytest "$suite::test_glm54_mtp_predictor_pcc" "$suite::test_glm54_mtp_multiturn_pcc" \
+      -k 'predictor or levels1' --junitxml="$xml" -vv --tb=short
+    python3 - "$xml" <<'PYTEST'
+    import sys
+    import xml.etree.ElementTree as ET
+    cases = ET.parse(sys.argv[1]).findall(".//testcase")
+    if len(cases) != 10 or any(c.find("skipped") is not None for c in cases):
+        raise SystemExit("Expected two release predictor and eight multi-turn passes")
+    PYTEST
+  test_type: prefill_runner_perf
+  test_tags: [glm_5_4, runner, mtp, glm54_mtp_sc1]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 35
+      tier: 1
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(GLM-5.4-744B) release MTP FP64 eager 5120 tokens, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    root=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache
+    export GLM54_HF_MODEL="$root/checkpoint-cd20088d"
+    export TT_GLM54_PREFILL_TTNN_CACHE="$root/GLM-5.4-Cache-prefill"
+    export HF_HUB_OFFLINE=1
+    export PREFILL_GLM54_ROWS=5120 PREFILL_USE_TRACE=0
+    export PREFILL_GLM54_GOLDEN_ID=glm54-cd20088d-5120-prefix-v1
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1
+  test_type: prefill_runner_perf
+  test_tags: [glm_5_4, runner, mtp, glm54_mtp_sc1]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 62
+      tier: 1
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(GLM-5.4-744B) release MTP FP64 traced 5120 tokens, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    root=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache
+    export GLM54_HF_MODEL="$root/checkpoint-cd20088d"
+    export TT_GLM54_PREFILL_TTNN_CACHE="$root/GLM-5.4-Cache-prefill"
+    export HF_HUB_OFFLINE=1
+    export PREFILL_GLM54_ROWS=5120 PREFILL_USE_TRACE=1
+    export PREFILL_GLM54_GOLDEN_ID=glm54-cd20088d-5120-prefix-v1
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1
+  test_type: prefill_runner_perf
+  test_tags: [glm_5_4, runner, mtp, glm54_mtp_sc1]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 62
+      tier: 1
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(GLM-5.4-744B) release MTP FP64 traced 1044480 tokens, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    root=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache
+    export GLM54_HF_MODEL="$root/checkpoint-cd20088d"
+    export TT_GLM54_PREFILL_TTNN_CACHE="$root/GLM-5.4-Cache-prefill"
+    export HF_HUB_OFFLINE=1
+    export PREFILL_GLM54_ROWS=1044480 PREFILL_USE_TRACE=1
+    export PREFILL_GLM54_GOLDEN_ID=glm54-cd20088d-1044480-v1
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1
+  test_type: prefill_runner_perf
+  test_tags: [glm_5_4, runner, mtp, glm54_mtp_1m]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 62
+      tier: 1
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+
 # SC1 model perf jobs (Kimi-K3, Kimi-K3.1, GLM-5.3): one per model, all run the same way. Two 4x4 stages, one per tray
 # half, SP on mesh axis 0, 2,560-token chunks, traced,
 # timed to the 1M request. [1/2] runs batch 1 (one chunk per
