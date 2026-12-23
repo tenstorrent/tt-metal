@@ -1,0 +1,1 @@
+{"note":"2026-12-23: Phase A no-op. Scanned models-t1-unit-tests run 50466695375 job 155721038081 (5000-line tail): 3 kernels_ng binary_ng -Wunused-but-set-variable sites (24 lines); opened PR silencer/unused-var-binary-ng-kernels-ng, dispatched models-t1-unit-tests (qwen3.8-27b). Left: copy_dest_value deprecation (8 hits) in LLK macros.","date":"2026-12-23"}
