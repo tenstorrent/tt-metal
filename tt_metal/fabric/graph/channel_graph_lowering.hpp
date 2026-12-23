@@ -45,12 +45,9 @@ ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology);
 // parity and goes away with #65720.
 void legacy_stock_sender_counts(ChannelGraph& cg, const WiringOptions& options);
 
-// The chip's protected-ring queries, for express meshes. On device: make_protected_ring_queries.
-using RingQueries = std::function<ProtectedRingQueries(const FabricNodeId&)>;
-
 // Which senders acquire a protected ring (the kernel's injection flag, for bubble flow control): the
 // stock injection policy, asked about each channel's producer. Also marks the turns on no route, which only
-// express meshes have. Run after the legacy pass so its slots get flags too.
-void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const RingQueries& ring_queries);
+// express meshes with stock-sized routers have. Run after the legacy pass so its slots get flags too.
+void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options);
 
 }  // namespace tt::tt_fabric::graph

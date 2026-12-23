@@ -116,9 +116,10 @@ private:
     // after the turns, relays, scatters and splits, once every router's relay and split role is known, so it follows
     // every other VC0 sender and is never relayed. A split owner sends host_rdma traffic through the same split as its
     // worker channel. A router that relays (its link is down) or takes a relay or a split gets none: the host_rdma
-    // channel is VC0's last sender (RouterVcShape::host_rdma_channel), a relay sender sits at its own index past the
-    // stock VC0 (builder_config::inter_domain_relay_sender_channel), and the two cannot share a router within the
-    // sender ceiling. A host_rdma write cannot leave by such a router (ControlPlane::get_host_rdma_connection_info).
+    // channel is VC0's last sender in the stock layout (RouterVcShape::host_rdma_channel), a relay sender sits at its
+    // own index past the stock VC0 (builder_config::inter_domain_relay_sender_channel), and the two cannot share a
+    // router within the sender ceiling. A host_rdma write cannot leave by such a router
+    // (ControlPlane::get_host_rdma_connection_info).
     void add_host_rdma_channels() {
         std::vector<std::string> skipped;
         for (RouterIndex r = 0; r < g_.routers.size(); ++r) {

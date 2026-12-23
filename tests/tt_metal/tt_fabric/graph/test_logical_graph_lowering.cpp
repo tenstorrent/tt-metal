@@ -6,268 +6,13 @@
 // Expectations follow the stock builder's wiring (builder/router_wiring_rules.cpp) and channel
 // indexing (builder/fabric_builder_helpers.hpp).
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
-#include <algorithm>
-#include <cstdlib>
-#include <filesystem>
-#include <functional>
-#include <limits>
-#include <map>
-#include <memory>
-#include <set>
-#include <string>
-#include <tuple>
-
-#include <tt-metalium/discovery/cluster.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-
-#include "tt_metal/fabric/axis_route_topology.hpp"
-#include "tt_metal/fabric/builder/router_wiring_rules.hpp"
-#include "tt_metal/fabric/erisc_datamover_builder.hpp"
-#include "tt_metal/fabric/graph/channel_graph_lowering.hpp"
-#include "tt_metal/fabric/graph/fabric_graph_inputs.hpp"
-#include "tt_metal/fabric/graph/fabric_wiring_rules.hpp"
-#include "tt_metal/fabric/graph/logical_graph_lowering.hpp"
-#include "tt_metal/fabric/graph/logical_graph_validation.hpp"
-#include "tt_metal/fabric/graph/physical_graph_lowering.hpp"
-#include "tt_metal/fabric/graph/ring_lowering.hpp"
+#include "graph_test_support.hpp"
 
 namespace tt::tt_fabric::graph {
 namespace {
 
-using ::testing::ElementsAre;
-using ::testing::HasSubstr;
-using ::testing::IsEmpty;
-
-std::filesystem::path metal_path(const std::string& rel) {
-    const char* home = std::getenv("TT_METAL_HOME");
-    EXPECT_NE(home, nullptr) << "TT_METAL_HOME must point at the tt-metal checkout";
-    return std::filesystem::path(home ? home : ".") / rel;
-}
-
-std::filesystem::path metal_mgd(const std::string& name) {
-    return metal_path("tt_metal/fabric/mesh_graph_descriptors/" + name);
-}
-
-const PortDirection kE{RoutingDirection::E};
-const PortDirection kS{RoutingDirection::S};
-
-// packet comes in on `ingress` and leaves on `egress`
-struct Transit {
-    PortDirection ingress;
-    PortDirection egress;
-    auto operator<=>(const Transit&) const = default;
-};
-
-// Next direction a packet at `at` takes toward `dst`. On device: ControlPlane::get_forwarding_direction.
-class RouteOracle {
-public:
-    virtual ~RouteOracle() = default;
-    virtual std::optional<PortDirection> next_hop(const FabricNodeId& at, const FabricNodeId& dst) const = 0;
-};
-
-// `rules` minus the VC0 transits between cardinals no route takes.
-class NarrowedRules : public WiringRules {
-public:
-    NarrowedRules(std::unique_ptr<WiringRules> base, std::set<Transit> used) :
-        base_(std::move(base)), used_(std::move(used)) {}
-
-    std::vector<Vc> vcs() const override { return base_->vcs(); }
-    bool carries(const Port& port, uint32_t vc) const override { return base_->carries(port, vc); }
-    bool has_worker(const Port& port, uint32_t vc) const override { return base_->has_worker(port, vc); }
-    bool folds_corners(MeshId mesh) const override { return base_->folds_corners(mesh); }
-    bool wires(const Port& in, const Port& out, uint32_t vc) const override {
-        const bool cardinals =
-            in.capability == EdgeCapability::INTRAMESH_CARDINAL && out.capability == EdgeCapability::INTRAMESH_CARDINAL;
-        return base_->wires(in, out, vc) &&
-               (vc != 0 || !cardinals || used_.contains(Transit{.ingress = in.direction, .egress = out.direction}));
-    }
-
-private:
-    std::unique_ptr<WiringRules> base_;
-    std::set<Transit> used_;
-};
-
-std::set<Transit> transits_from_routes(const std::vector<Port>& ports, const RouteOracle& oracle) {
-    std::map<std::pair<FabricNodeId, PortDirection>, FabricNodeId> link;
-    std::map<MeshId, std::set<FabricNodeId>> nodes;
-    for (const auto& p : ports) {
-        if (p.capability != EdgeCapability::INTRAMESH_CARDINAL) {
-            continue;
-        }
-        nodes[p.node.mesh_id].insert(p.node);
-        if (p.plane == 0) {
-            link.emplace(std::pair{p.node, p.direction}, p.peer);
-        }
-    }
-
-    std::set<Transit> transits;
-    for (const auto& [mesh, members] : nodes) {
-        for (const auto& src : members) {
-            for (const auto& dst : members) {
-                FabricNodeId at = src;
-                std::optional<PortDirection> arrived;
-                for (size_t hops = 0; at != dst; ++hops) {
-                    TT_FATAL(hops <= members.size(), "fabric graph: route {} -> {} does not converge", src, dst);
-                    const auto leave = oracle.next_hop(at, dst);
-                    TT_FATAL(leave.has_value(), "fabric graph: no next hop at {} toward {}", at, dst);
-                    if (arrived) {
-                        transits.insert(Transit{.ingress = *arrived, .egress = *leave});
-                    }
-                    const auto it = link.find({at, *leave});
-                    TT_FATAL(it != link.end(), "fabric graph: route leaves {} by a direction with no port", at);
-                    at = it->second;
-                    arrived = PortDirection{get_opposite_direction(**leave)};
-                }
-            }
-        }
-    }
-    return transits;
-}
-
-std::unique_ptr<WiringRules> narrowed_to_routes(std::unique_ptr<WiringRules> rules, std::set<Transit> used) {
-    return std::make_unique<NarrowedRules>(std::move(rules), std::move(used));
-}
-
-// Test fixture only: dimension-order routing (dim 0 before dim 1, the shorter way round a wrapped
-// axis), the rule RoutingTableGenerator applies. Product code takes routes from the control plane.
-class DimensionOrderOracle : public RouteOracle {
-public:
-    DimensionOrderOracle(const MeshGraph& mesh_graph, const std::vector<Port>& ports) : mesh_graph_(mesh_graph) {
-        for (const auto& p : ports) {
-            directions_[p.node].insert(p.direction);
-        }
-    }
-
-    std::optional<PortDirection> next_hop(const FabricNodeId& at, const FabricNodeId& dst) const override {
-        const auto a = mesh_graph_.chip_to_coordinate(at.mesh_id, at.chip_id);
-        const auto d = mesh_graph_.chip_to_coordinate(dst.mesh_id, dst.chip_id);
-        const auto shape = mesh_graph_.get_mesh_shape(at.mesh_id);
-        for (uint32_t axis = 0; axis < 2; ++axis) {
-            if (a[axis] == d[axis]) {
-                continue;
-            }
-            const PortDirection up = axis == 0 ? kS : kE;  // increasing coordinate
-            const PortDirection down{get_opposite_direction(*up)};
-            const int n = static_cast<int>(shape[axis]);
-            const int fwd = (static_cast<int>(d[axis]) - static_cast<int>(a[axis]) + n) % n;
-            const auto edge = mesh_graph_.coordinate_to_chip(
-                at.mesh_id, axis == 0 ? MeshCoordinate(0, a[1]) : MeshCoordinate(a[0], 0));
-            const bool wraps = directions_.at(FabricNodeId(at.mesh_id, edge)).contains(down);
-            if (!wraps) {
-                return d[axis] > a[axis] ? up : down;
-            }
-            return fwd <= n - fwd ? up : down;
-        }
-        return std::nullopt;
-    }
-
-private:
-    const MeshGraph& mesh_graph_;
-    std::map<FabricNodeId, std::set<PortDirection>> directions_;
-};
-
-struct Lowered {
-    std::vector<Port> ports;
-    LogicalGraph graph;
-    std::shared_ptr<WiringRules> rules;
-};
-
-uint32_t planes(const std::vector<Port>& ports) {
-    uint32_t n = 0;
-    for (const auto& p : ports) {
-        n = std::max(n, p.plane + 1);
-    }
-    return n;
-}
-
-// MeshGraph puts an express chord on plane 0 only. Put it on the first `n`, as with_live_planes does on a Galaxy cabled
-// for express.
-std::vector<Port> with_chord_planes(std::vector<Port> ports, uint32_t n) {
-    const size_t declared = ports.size();
-    for (size_t i = 0; i < declared; ++i) {
-        if (ports[i].capability != EdgeCapability::INTRAMESH_EXPRESS) {
-            continue;
-        }
-        for (uint32_t plane = 1; plane < n; ++plane) {
-            Port copy = ports[i];
-            copy.plane = plane;
-            ports.push_back(copy);
-        }
-    }
-    std::sort(ports.begin(), ports.end(), [](const Port& a, const Port& b) {
-        return std::tie(a.node, a.direction, a.plane) < std::tie(b.node, b.direction, b.plane);
-    });
-    return ports;
-}
-
-// The mesh graph's axis layouts, as RoutingTableGenerator derives them for ControlPlane::axis_topology.
-AxisTopology axis_topology_of(const MeshGraph& mesh_graph) {
-    auto topologies = std::make_shared<std::map<std::pair<MeshId, int>, AxisRouteTopology>>();
-    for (const MeshId mesh : mesh_graph.get_mesh_ids()) {
-        for (const int axis : {0, 1}) {
-            topologies->emplace(std::pair{mesh, axis}, derive_axis_topology(mesh_graph, mesh, axis));
-        }
-    }
-    return [topologies](MeshId mesh, int axis) { return &topologies->at({mesh, axis}); };
-}
-
-Lowered lower_mesh_graph(const MeshGraph& mesh_graph, const WiringOptions& options, bool narrow = false) {
-    auto ports = ports_from_mesh_graph(mesh_graph, options.express_axis);
-    ports = with_chord_planes(ports, planes(ports));
-    std::shared_ptr<WiringRules> rules = stock_wiring_rules(ports, options);
-    if (narrow) {
-        rules = narrowed_to_routes(
-            stock_wiring_rules(ports, options), transits_from_routes(ports, DimensionOrderOracle(mesh_graph, ports)));
-    }
-    auto graph = lower_to_logical(ports, *rules);
-    validate(graph, *rules, ValidationLimits{});
-    add_rings(graph, mesh_graph, axis_topology_of(mesh_graph));
-    return Lowered{std::move(ports), std::move(graph), std::move(rules)};
-}
-
-Lowered lower(
-    const std::filesystem::path& mgd,
-    const WiringOptions& options,
-    bool narrow = false,
-    tt::tt_metal::ClusterType cluster = tt::tt_metal::ClusterType::BLACKHOLE_GALAXY) {
-    MeshGraph mesh_graph(cluster, mgd.string());
-    return lower_mesh_graph(mesh_graph, options, narrow);
-}
-
-const WiringOptions k2D{.topology = Topology::Mesh};
-const WiringOptions k1D{.topology = Topology::Linear};
 // the express descriptors' chords run along Y
 const WiringOptions kExpress{.topology = Topology::Torus, .express_axis = {{MeshId{0}, ExpressAxis::Y}}};
-const WiringOptions kInterMesh{.topology = Topology::Mesh, .vc_config = IntermeshVCConfig::full_mesh()};
-
-std::filesystem::path express_mgd(const std::string& name) {
-    return metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/" + name + "_mesh_graph_descriptor.textproto");
-}
-
-MeshGraph express_mesh_graph(const std::string& name) {
-    return MeshGraph(tt::tt_metal::ClusterType::BLACKHOLE_GALAXY, express_mgd(name).string());
-}
-
-IntermeshVCConfig vc2_only() {
-    auto config = IntermeshVCConfig::disabled();
-    config.requires_vc2 = true;
-    return config;
-}
-
-std::set<std::string> forwarding(const LogicalGraph& g, const std::string& router, uint32_t vc = 0) {
-    std::set<std::string> names;
-    for (ChannelIndex c : g.channels_of(*g.find_router(router), ChannelKind::Sender)) {
-        if (!g.channels[c].injection && g.channels[c].vc == vc) {
-            names.insert(channel_name(g.channels[c]));
-        }
-    }
-    return names;
-}
-
-using Names = std::set<std::string>;
 
 // ---------------------------------------------------------------- logical, stock wiring
 
@@ -584,26 +329,6 @@ TEST(FabricGraphValidation, RejectsEachMalformation) {
     }
 }
 
-// ---------------------------------------------------------------- inter-mesh
-
-// Two 2x4 meshes stacked: mesh 0's south edge (chips 4..7) to mesh 1's north edge (chips 0..3),
-// two ports per chip. `dir` is the port direction both ends use: S/N (borrowed) or Z.
-MeshGraph dual_2x4(bool z) {
-    MeshGraph mesh_graph(
-        tt::tt_metal::ClusterType::BLACKHOLE_GALAXY,
-        metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/bh_galaxy_dual_2x4_intermesh.textproto").string());
-    AnnotatedIntermeshConnections connections;
-    for (uint32_t k = 0; k < 8; ++k) {
-        // Z ports are numbered per chip from chip 0 (2 per chip): mesh 0 chips 4..7 = Z 8..15.
-        const port_id_t src = z ? port_id_t{RoutingDirection::Z, 8 + k} : port_id_t{RoutingDirection::S, k};
-        const port_id_t dst = z ? port_id_t{RoutingDirection::Z, k} : port_id_t{RoutingDirection::N, k};
-        connections.emplace_back(std::pair{MeshId{0}, src}, std::pair{MeshId{1}, dst}, k);
-        connections.emplace_back(std::pair{MeshId{1}, dst}, std::pair{MeshId{0}, src}, k);
-    }
-    mesh_graph.load_intermesh_connections(connections);
-    return mesh_graph;
-}
-
 TEST(FabricGraphInterMesh, BorrowedDirection) {
     const auto mesh_graph = dual_2x4(/*z=*/false);
     const auto [ports, g, rules] = lower_mesh_graph(mesh_graph, kInterMesh);
@@ -821,6 +546,7 @@ TEST(FabricGraphChannels, HostRdmaFollowsTheStockSenders) {
 // ---------------------------------------------------------------- physical
 
 constexpr uint32_t kRegionStart = 0x20000;
+
 constexpr uint32_t kSlotBytes = 4416;
 
 // Stand-in for the stock allocator: the router's senders by VC, then a receiver per VC, from the region start.
@@ -910,7 +636,6 @@ TEST(FabricGraphPhysical, LegacyLinkPairings) {
     EXPECT_TRUE(legacy_link_pairings(one_d.graph, Topology::NeighborExchange, {}).empty());
 }
 
-
 // ---------------------------------------------------------------- router inputs
 
 const ChannelIndex kNone = ~0u;
@@ -935,8 +660,6 @@ const LegacySlot* legacy_slot(const ChannelGraph& cg, const std::string& router,
     return nullptr;
 }
 
-const RingQueries kNoRingQueries = [](const FabricNodeId&) { return ProtectedRingQueries{}; };
-
 // 2x16 torus: X wraps, Y (2 rows) doesn't. A row-0 E router has no N producer; stock keeps its slot.
 TEST(FabricGraphRouterInputs, TorusRingEntries) {
     const WiringOptions torus{.topology = Topology::Torus};
@@ -948,7 +671,7 @@ TEST(FabricGraphRouterInputs, TorusRingEntries) {
             .graph,
         Topology::Torus);
     legacy_stock_sender_counts(cg, torus);
-    mark_ring_entries(cg, torus, kNoRingQueries);
+    mark_ring_entries(cg, torus);
     EXPECT_TRUE(cg.enters_ring[channel_of(cg, "m0.c3.E.p0", 0, "worker")]);
     EXPECT_FALSE(cg.enters_ring[channel_of(cg, "m0.c3.E.p0", 0, "W")]);  // straight along the ring
     EXPECT_TRUE(cg.enters_ring[channel_of(cg, "m0.c3.E.p0", 0, "S")]);   // turns onto it
@@ -962,7 +685,7 @@ TEST(FabricGraphRouterInputs, TorusRingEntries) {
 TEST(FabricGraphRouterInputs, MeshHasNoRingEntries) {
     auto cg = lower_to_channels(lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D).graph, Topology::Mesh);
     legacy_stock_sender_counts(cg, k2D);
-    mark_ring_entries(cg, k2D, kNoRingQueries);
+    mark_ring_entries(cg, k2D);
     EXPECT_TRUE(std::none_of(cg.enters_ring.begin(), cg.enters_ring.end(), [](bool b) { return b; }));
     // corner chip 0: S router has worker + E; stock is 4 wide, so slots 2 and 3 are legacy
     EXPECT_NE(legacy_slot(cg, "m0.c0.S.p0", 0, 2), nullptr);
@@ -996,12 +719,10 @@ TEST(FabricGraphValidation, MultiMeshTorusVc1RingsNeedBubbleFlowControl) {
     EXPECT_GT(vc1_rings, 0u);
     // and the turns and landings entering those rings are guarded
     auto cg = lower_to_channels(g, Topology::Torus);
-    mark_ring_entries(cg, options, kNoRingQueries);
+    mark_ring_entries(cg, options);
     const auto problems = bubble_flow_control_problems(cg.logical, cg.enters_ring, [](uint32_t vc) { return vc == 1; });
     EXPECT_TRUE(problems.empty()) << problems.size() << " problems, first: " << (problems.empty() ? "" : problems[0]);
 }
-
-const VcPredicate kProtectedVcs = [](uint32_t vc) { return vc <= 1; };
 
 // The sender enters a ring, and the validator reports it, and only it, once its bubble check is gone.
 void expect_guarded_entry(const ChannelGraph& cg, const std::string& router, const std::string& name, uint32_t vc = 0) {
@@ -1020,7 +741,7 @@ TEST(FabricGraphValidation, TorusRingsAreCheckedBothWays) {
     const WiringOptions torus{.topology = Topology::Torus};
     auto cg = lower_to_channels(
         lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), torus).graph, Topology::Torus);
-    mark_ring_entries(cg, torus, kNoRingQueries);
+    mark_ring_entries(cg, torus);
     ASSERT_THAT(bubble_flow_control_problems(cg.logical, cg.enters_ring, kProtectedVcs), IsEmpty());
     expect_guarded_entry(cg, "m0.c5.N.p0", "E");
     expect_guarded_entry(cg, "m0.c5.S.p0", "W");
@@ -1035,15 +756,9 @@ ChannelGraph express_channels(
     for (const MeshId mesh : mesh_graph.get_mesh_ids()) {
         options.express_axis.emplace(mesh, axis);
     }
+    options.ring_queries = ring_queries_of(mesh_graph, axis);
     auto cg = lower_to_channels(lower_mesh_graph(mesh_graph, options).graph, Topology::Torus);
-    const auto axis_topology = axis_topology_of(mesh_graph);
-    const int express_dim = axis == ExpressAxis::Y ? 0 : 1;
-    mark_ring_entries(cg, options, [&](const FabricNodeId& node) {
-        const auto* other = axis_topology(node.mesh_id, 1 - express_dim);
-        const ExpressMeshRings rings(
-            mesh_graph, node.mesh_id, axis_topology(node.mesh_id, express_dim), other->wraps ? other : nullptr);
-        return make_protected_ring_queries(rings, node.chip_id);
-    });
+    mark_ring_entries(cg, options);
     return cg;
 }
 
@@ -1164,16 +879,7 @@ TEST(FabricGraphRouterInputs, PeerLayoutAcrossIntermesh) {
     EXPECT_EQ(pg.layouts[z].receivers[1][0].num_slots, 12u);
 }
 
-// ---------------------------------------------------------------- inter-domain perimeter
-
-UnusedLink unused(uint32_t chip, chan_id_t chan, uint64_t peer, bool in_domain = false, bool trained = true) {
-    return UnusedLink{
-        .node = FabricNodeId(MeshId{0}, chip),
-        .chan = chan,
-        .peer_asic = peer,
-        .peer_in_domain = in_domain,
-        .trained = trained};
-}
+const auto kP150 = tt::tt_metal::ClusterType::P150;
 
 std::vector<PerimeterPort> perimeter(
     const std::string& mgd,
@@ -1183,9 +889,6 @@ std::vector<PerimeterPort> perimeter(
     MeshGraph mesh_graph(cluster, metal_mgd(mgd).string());
     return perimeter_ports(links, ports_from_mesh_graph(mesh_graph, {}), mesh_graph, topology);
 }
-
-const auto kP150 = tt::tt_metal::ClusterType::P150;
-const auto kGalaxy = tt::tt_metal::ClusterType::BLACKHOLE_GALAXY;
 
 TEST(FabricGraphPerimeter, OneChipDomain) {
     const auto p = perimeter("p150_mesh_graph_descriptor.textproto", kP150, {unused(0, 9, 7), unused(0, 8, 7)});
@@ -1282,54 +985,20 @@ TEST(FabricGraphPerimeter, NoLinksNoPorts) {
     EXPECT_TRUE(perimeter("single_bh_galaxy_mesh_graph_descriptor.textproto", kGalaxy, {}).empty());
 }
 
-// ---------------------------------------------------------------- inter-domain lowering
-
-const auto kP300 = tt::tt_metal::ClusterType::P300;
-
-struct PerimeterSetup {
-    std::vector<Port> ports;
-    WiringOptions options;
-};
-
-// with_vc1: the fabric also carries VC1 (a domain of several meshes). domain_planes: the domain routes on its first
-// planes only (fewer routing planes than its chips have links). down_past_chip_planes: keep down links on planes the
-// chip doesn't route on, as on a chip routing more planes than this model's two (relay chains need one). host_rdma:
-// the routers get the host_rdma channel.
 PerimeterSetup perimeter_setup(
     const std::vector<UnusedLink>& links,
     bool with_vc1 = false,
     uint32_t domain_planes = std::numeric_limits<uint32_t>::max(),
     bool down_past_chip_planes = false,
     bool host_rdma = false) {
-    MeshGraph mesh_graph(kP300, metal_mgd("p300_mesh_graph_descriptor.textproto").string());
-    auto ports = ports_from_mesh_graph(mesh_graph, {});
-    std::erase_if(ports, [&](const Port& p) { return p.plane >= domain_planes; });
-    const auto open = ports_from_perimeter(
-        perimeter_ports(links, ports, mesh_graph, Topology::Mesh),
-        down_past_chip_planes ? std::vector<Port>{} : ports);
-    ports.insert(ports.end(), open.begin(), open.end());
-    auto vc_config = vc2_only();
-    vc_config.vc2_forwards = true;
-    vc_config.requires_vc1 = with_vc1;
-    vc_config.requires_host_rdma = host_rdma;
-    WiringOptions options{
-        .topology = Topology::Mesh,
-        .vc_config = vc_config,
-        .vc2_directions = vc2_directions(ports, make_inter_domain_mesh(mesh_graph))};
-    return PerimeterSetup{std::move(ports), std::move(options)};
-}
-
-Lowered lower_with_perimeter(
-    const std::vector<UnusedLink>& links,
-    bool with_vc1 = false,
-    uint32_t domain_planes = std::numeric_limits<uint32_t>::max(),
-    bool down_past_chip_planes = false,
-    bool host_rdma = false) {
-    auto [ports, options] = perimeter_setup(links, with_vc1, domain_planes, down_past_chip_planes, host_rdma);
-    std::shared_ptr<WiringRules> rules = stock_wiring_rules(ports, options);
-    auto graph = lower_to_logical(ports, *rules);
-    validate(graph, *rules, ValidationLimits{});
-    return Lowered{std::move(ports), std::move(graph), std::move(rules)};
+    return perimeter_setup_on(
+        kP300,
+        "p300_mesh_graph_descriptor.textproto",
+        links,
+        with_vc1,
+        domain_planes,
+        down_past_chip_planes,
+        host_rdma);
 }
 
 const std::vector<UnusedLink> kQuietBoxSplit = {unused(0, 8, 7), unused(0, 9, 7), unused(1, 8, 9), unused(1, 9, 9)};
@@ -1360,24 +1029,8 @@ TEST(FabricGraphInterDomain, PerimeterRouterShape) {
     EXPECT_TRUE(g.routers[*g.find_router("m0.c0.E.p0")].peer.has_value());
 }
 
-// ---------------------------------------------------------------- routing plane mismatch, scenario 1 (#65596)
-// More planes in the domain than live links to the peer domain: the down link's router stays and relays.
-
-UnusedLink down(uint32_t chip, chan_id_t chan, uint64_t peer) {
-    return unused(chip, chan, peer, /*in_domain=*/false, /*trained=*/false);
-}
-
-// chip 0's N side: one link per channel from 8, down where `up` is false
-std::vector<UnusedLink> chip0_north(const std::vector<bool>& up) {
-    std::vector<UnusedLink> links;
-    for (size_t i = 0; i < up.size(); ++i) {
-        const auto chan = static_cast<chan_id_t>(8 + i);
-        links.push_back(up[i] ? unused(0, chan, 7) : down(0, chan, 7));
-    }
-    return links;
-}
-
 using RelayKey = std::tuple<FabricNodeId, RoutingDirection, uint32_t>;
+
 RelayKey chip0_n(uint32_t plane) { return {FabricNodeId(MeshId{0}, 0), RoutingDirection::N, plane}; }
 
 std::map<RelayKey, uint32_t> relays_of(const std::vector<bool>& up) {
@@ -1853,13 +1506,6 @@ TEST(FabricGraphSplit, OwnerSplitsOntoAuxAndAuxRelaysIntoTheOwner) {
     EXPECT_EQ(g.channels[out[0]].router, owner);
     EXPECT_TRUE(is_receive_relay(g, g.channels[out[0]]));
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
-}
-
-// Whether some validation problem mentions `text`
-bool mentions(const std::vector<std::string>& problems, std::string_view text) {
-    return std::any_of(problems.begin(), problems.end(), [&](const std::string& p) {
-        return p.find(text) != std::string::npos;
-    });
 }
 
 // chip 0 with one link each to three peers (its N, S and W sides) and three links to chip 7, which take its Z side

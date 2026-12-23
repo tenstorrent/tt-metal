@@ -67,7 +67,7 @@ struct LogicalChannel {
     uint32_t vc = 0;
     ChannelKind kind = ChannelKind::Sender;
     bool injection = false;
-    bool host_rdma = false;             // injection sender fed by the host_rdma service, VC0's last sender
+    bool host_rdma = false;             // injection sender fed by the host_rdma service
     std::optional<PortDirection> from;  // forwarding sender: where its traffic came in
     bool on_no_route = false;           // forwarding sender: wired, but no route takes this turn (mark_ring_entries)
 };

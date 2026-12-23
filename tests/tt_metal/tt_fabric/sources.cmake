@@ -70,6 +70,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_link_health.cpp
     graph/test_inter_domain_record.cpp
     graph/test_logical_graph_lowering.cpp
+    graph/test_fabric_graph_turns.cpp
     graph/test_graph_fabric_mock_compile.cpp
     inter_domain/test_domain_protocol.cpp
     inter_domain/test_inter_domain.cpp

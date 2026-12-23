@@ -245,7 +245,10 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         .topology = topology,
         .vc_config = fabric_context.get_builder_context().get_intermesh_vc_config(),
         .express_axis = express_axis,
-        .wrap_around_meshes = wrap_around_meshes};
+        .wrap_around_meshes = wrap_around_meshes,
+        .ring_queries = [&control_plane](const FabricNodeId& node) {
+            return make_protected_ring_queries(control_plane, node);
+        }};
     if (options.vc_config.vc2_forwards) {
         const auto& domain = fabric_context.get_inter_domain_mesh();
         check_vc2_planes(ports, domain, control_plane.get_domain_routing_plane_count());
@@ -277,9 +280,7 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     // channel graph: each router's slots, and which senders enter a protected ring
     auto channels = lower_to_channels(std::move(logical), topology);
     legacy_stock_sender_counts(channels, options);  // stock-sized routers until #65720
-    mark_ring_entries(channels, options, [&control_plane](const FabricNodeId& node) {
-        return make_protected_ring_queries(control_plane, node);
-    });
+    mark_ring_entries(channels, options);
     // the router builder's own question (FabricContext::router_needs_deadlock_avoidance)
     const auto deadlock_avoidance = [&](RouterIndex r) {
         const auto& port = channels.logical.routers[r].port;

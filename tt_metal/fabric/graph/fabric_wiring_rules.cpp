@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <utility>
 
+#include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 
 namespace tt::tt_fabric::graph {
@@ -23,6 +25,14 @@ public:
         options_(options), is_2d_(is_2D_topology(options.topology)) {
         for (const auto& p : ports) {
             chips_[p.node].at(*p.direction) = stock_capability(p.capability, *p.direction);
+        }
+        if (options_.only_turns_routes_take && is_2d_) {
+            for (const auto& [node, _] : chips_) {
+                if (axis_of(node.mesh_id) != ExpressAxis::NONE) {
+                    TT_FATAL(static_cast<bool>(options_.ring_queries), "fabric graph: no ring queries for {}", node);
+                    rings_.emplace(node, options_.ring_queries(node));
+                }
+            }
         }
     }
 
@@ -82,9 +92,10 @@ public:
         }
         const auto turns = turn_set_for_router(
             options_.topology, *in.direction, chips_.at(in.node), axis_of(in.node.mesh_id), &options_.vc_config);
-        return std::any_of(turns[vc].begin(), turns[vc].end(), [&](const ConnectionTarget& t) {
+        const bool stock = std::any_of(turns[vc].begin(), turns[vc].end(), [&](const ConnectionTarget& t) {
             return t.target_vc == vc && t.target_direction == *out.direction;
         });
+        return stock && (!options_.only_turns_routes_take || !is_2d_ || vc > 1 || some_route_takes(in, out));
     }
 
     bool folds_corners(MeshId mesh) const override {
@@ -94,6 +105,21 @@ public:
 
 private:
     static bool is_y(RoutingDirection d) { return d == RoutingDirection::N || d == RoutingDirection::S; }
+
+    // Whether a VC0 or VC1 route turns here. Inside a mesh routes go along Y, then X, so X never turns back into Y; a
+    // packet landing from another mesh starts over, and leaving for one is no such turn. The device may forward more
+    // than this on chips with an exit (Routing2DCodec::live_downstreams is one answer per chip): no packet asks it to.
+    // On an express mesh, crossing between rings where they end is on no route either.
+    bool some_route_takes(const Port& in, const Port& out) const {
+        const auto axis = axis_of(in.node.mesh_id);
+        if (is_static_dor_forbidden(*in.direction, in.capability, *out.direction, out.capability, axis)) {
+            return false;
+        }
+        const auto rings = rings_.find(in.node);
+        return rings == rings_.end() ||
+               classify_producer_effect(rings->second, *in.direction, in.capability, *out.direction, out.capability) !=
+                   ProtectedDomainEffect::NON_CANONICAL;
+    }
 
     std::optional<RoutingDirection> vc2_direction(const Port& port) const {
         const auto it = options_.vc2_directions.find({port.node, *port.direction});
@@ -107,6 +133,7 @@ private:
 
     WiringOptions options_;
     std::map<FabricNodeId, PerDirectionCapabilities> chips_;
+    std::map<FabricNodeId, ProtectedRingQueries> rings_;  // express meshes' chips
     bool is_2d_ = false;
 };
 
