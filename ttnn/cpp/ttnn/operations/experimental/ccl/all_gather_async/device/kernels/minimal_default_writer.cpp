@@ -5,7 +5,9 @@
 #include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
@@ -117,12 +119,13 @@ void kernel_main() {
     const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
 
     bool use_barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    size_t barrier_sem = get_common_arg_val<uint32_t>(ttnn::ccl::AllGatherCommonArgs::barrier);
+    const uint32_t barrier_sem_addr = get_common_arg_val<uint32_t>(ttnn::ccl::AllGatherCommonArgs::barrier);
     const uint8_t opposite_core_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t opposite_core_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
 
     const bool direction = get_arg_val<uint32_t>(arg_idx++);  // 0 is forward, 1 is backward
-    size_t out_ready_sem = get_common_arg_val<uint32_t>(ttnn::ccl::AllGatherCommonArgs::semaphore_0 + direction);
+    const uint32_t out_ready_sem_addr =
+        get_common_arg_val<uint32_t>(ttnn::ccl::AllGatherCommonArgs::semaphore_0 + direction);
     const auto global_worker_id = get_arg_val<uint32_t>(arg_idx++);
     const auto global_worker_count = get_arg_val<uint32_t>(arg_idx++);
     const auto chunks_per_sync_or_zero = get_arg_val<uint32_t>(arg_idx++);
@@ -152,7 +155,6 @@ void kernel_main() {
     const uint8_t fabric_mux_channel_id = get_arg_val<uint32_t>(arg_idx++);
 
     uint32_t termination_sync_id = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t termination_sync_address = get_semaphore(termination_sync_id);
     uint32_t local_fabric_mux_status_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_flow_control_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_teardown_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
@@ -219,16 +221,16 @@ void kernel_main() {
     auto fabric_connection = FabricConnectionManager::build_from_args(arg_for_fab);
 #endif
     Noc noc_obj;
-    CircularBuffer cb_output(cb_output_id);
+    DataflowBuffer cb_output(cb_output_id);
 
     /* Args for overlapped all gather */
     OpSignaler op_signaler_sender;
-    uint32_t self_write_done_semaphore_addr;
+    uint32_t self_write_done_sem_id = 0;
     if constexpr (fuse_op) {
 #ifndef USE_WORKER_MUX
         arg_idx = arg_for_fab;
 #endif
-        self_write_done_semaphore_addr = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
+        self_write_done_sem_id = get_arg_val<uint32_t>(arg_idx++);
         op_signaler_sender = OpSignaler(arg_idx);
     }
 
@@ -276,7 +278,7 @@ void kernel_main() {
 
                 // device going in the same direction
                 uint64_t same_direction_barrier_sem_noc_addr_in_pkt =
-                    safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, barrier_sem, 0);
+                    safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, barrier_sem_addr, 0);
                 fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
                     fabric_direction_connection,
                     pkt_hdr_sem_inc,
@@ -284,7 +286,7 @@ void kernel_main() {
 
                 // device going in the opposite direction
                 uint64_t opposite_direction_barrier_sem_noc_addr_in_pkt =
-                    safe_get_noc_addr(opposite_core_sem_noc0_x, opposite_core_sem_noc0_y, barrier_sem, 0);
+                    safe_get_noc_addr(opposite_core_sem_noc0_x, opposite_core_sem_noc0_y, barrier_sem_addr, 0);
                 fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
                     fabric_direction_connection,
                     pkt_hdr_sem_inc,
@@ -293,7 +295,7 @@ void kernel_main() {
             } else if constexpr (topology == Topology::Ring) {
                 // multicast to entire ring of workers going in the same direction
                 uint64_t barrier_sem_noc_addr_in_pkt =
-                    safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, barrier_sem, 0);
+                    safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, barrier_sem_addr, 0);
                 fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
                     fabric_direction_connection,
                     pkt_hdr_sem_inc,
@@ -303,8 +305,9 @@ void kernel_main() {
             }
         }
 
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), barrier_target_count);
-        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 0);
+        GlobalSemaphore barrier_sem(barrier_sem_addr);
+        barrier_sem.wait_min(barrier_target_count);
+        barrier_sem.set(0);
     }
 
     uint32_t slice_writes = 0;
@@ -374,7 +377,7 @@ void kernel_main() {
     }
 
     uint64_t out_ready_sem_noc_addr_in_pkt =
-        safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, out_ready_sem, 0);
+        safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, out_ready_sem_addr, 0);
     uint32_t num_channels_processed_in_current_batch = 0;
     uint32_t chunk_count = 0;
 
@@ -424,7 +427,12 @@ void kernel_main() {
                 }
 
                 for (uint32_t i = 0; i < tiles_to_put_in_current_packet; i++) {
-                    noc_async_write(l1_read_addr + i * page_size, local_noc_addrs[i], page_size);
+                    noc_obj.async_write(
+                        CoreLocalMem<uint32_t>(l1_read_addr + i * page_size),
+                        PrecomposedUnicastEndpoint{},
+                        page_size,
+                        {},
+                        {.noc_addr = local_noc_addrs[i]});
                 }
                 noc_obj.async_write_barrier();
             } else {
@@ -498,9 +506,8 @@ void kernel_main() {
         if (direction == 1) {
             // Synchronize and signal that the local tensor slice is available
             op_signaler_sender.synchronize_workers_and_signal_op(my_chip_id);
-            uint64_t self_write_done_semaphore_noc_addr =
-                safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, self_write_done_semaphore_addr, 0);
-            noc_semaphore_inc(self_write_done_semaphore_noc_addr, 1);
+            Semaphore<> self_write_done_sem(self_write_done_sem_id);
+            self_write_done_sem.up(noc_obj, out_ready_sem_noc0_x, out_ready_sem_noc0_y, 1);
         }
     }
 
@@ -705,15 +712,13 @@ void kernel_main() {
     if (mux_connection_valid) {
         tt::tt_fabric::fabric_client_disconnect(*fabric_direction_connection);
 
+        Semaphore<> termination_sync(termination_sync_id);
         if (is_termination_master) {
-            Semaphore<> termination_sync(termination_sync_id);
             termination_sync.wait(num_mux_clients - 1);
             tt::tt_fabric::fabric_endpoint_terminate(
                 fabric_mux_x, fabric_mux_y, fabric_mux_l1_base + fabric_mux_termination_signal_offset);
         } else {
-            uint64_t dest_addr =
-                safe_get_noc_addr(termination_master_noc_x, termination_master_noc_y, termination_sync_address, 0);
-            noc_semaphore_inc(dest_addr, 1);
+            termination_sync.up(noc_obj, termination_master_noc_x, termination_master_noc_y, 1);
             noc_obj.async_atomic_barrier();
         }
     }

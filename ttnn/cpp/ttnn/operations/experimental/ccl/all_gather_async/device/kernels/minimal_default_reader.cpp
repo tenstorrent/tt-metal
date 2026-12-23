@@ -5,7 +5,9 @@
 #include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
@@ -52,7 +54,8 @@ void kernel_main() {
     const uint32_t input_tensor_Ht = get_common_arg_val<uint32_t>(ttnn::ccl::AllGatherCommonArgs::input_Ht);
     const uint32_t output_tensor_Ht = gather_dim == 2 ? input_tensor_Ht * ring_size : input_tensor_Ht;
     const bool direction = get_arg_val<uint32_t>(arg_idx++);  // 0 is forward, 1 is backward
-    size_t out_ready_sem = get_common_arg_val<uint32_t>(ttnn::ccl::AllGatherCommonArgs::semaphore_0 + direction);
+    GlobalSemaphore out_ready_sem(
+        get_common_arg_val<uint32_t>(ttnn::ccl::AllGatherCommonArgs::semaphore_0 + direction));
     const auto global_worker_id = get_arg_val<uint32_t>(arg_idx++);
     const auto global_worker_count = get_arg_val<uint32_t>(arg_idx++);
     const auto chunks_per_sync_or_zero = get_arg_val<uint32_t>(arg_idx++);
@@ -120,7 +123,7 @@ void kernel_main() {
 #endif
 
     Noc noc_obj;
-    CircularBuffer cb_output(cb_output_id);
+    DataflowBuffer cb_output(cb_output_id);
 
     OpSignaler op_signaler;
     uint32_t self_write_done_sem_id = 0;
@@ -142,8 +145,12 @@ void kernel_main() {
             size_t l1_write_addr = cb_output.get_write_ptr();
             for (uint32_t j = 0; j < num_tiles_to_read; ++j) {
                 uint32_t tile_id = output_tile_id_start + tiles_read;
-                uint64_t noc_read_addr = input_tensor_addrgen.get_noc_addr(tile_id);
-                noc_async_read(noc_read_addr, l1_write_addr, page_size);
+                noc_obj.async_read(
+                    PrecomposedUnicastEndpoint{},
+                    CoreLocalMem<uint32_t>(l1_write_addr),
+                    page_size,
+                    {.noc_addr = input_tensor_addrgen.get_noc_addr(tile_id)},
+                    {});
 
                 l1_write_addr += page_size;
                 tiles_read++;
@@ -311,8 +318,7 @@ void kernel_main() {
                 while (sem_iter_pos < input_tile_id_end) {
                     // Wait for semaphore (sender's full slice pattern)
                     if (chunk_count % chunks_per_sync == 0) {
-                        noc_semaphore_wait_min(
-                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), sem_target + 1);
+                        out_ready_sem.wait_min(sem_target + 1);
                         sem_target++;
                     }
                     chunk_count++;
@@ -332,8 +338,12 @@ void kernel_main() {
 
                             for (uint32_t j = 0; j < num_tiles_to_read; ++j) {
                                 uint32_t tile_id = output_tile_id_start + cb_row_offset + cb_pages_read_in_row;
-                                uint64_t noc_read_addr = output_tensor_addrgen.get_noc_addr(tile_id);
-                                noc_async_read(noc_read_addr, l1_write_addr, page_size);
+                                noc_obj.async_read(
+                                    PrecomposedUnicastEndpoint{},
+                                    CoreLocalMem<uint32_t>(l1_write_addr),
+                                    page_size,
+                                    {.noc_addr = output_tensor_addrgen.get_noc_addr(tile_id)},
+                                    {});
 
                                 l1_write_addr += page_size;
                                 cb_pages_read_in_row++;
@@ -387,8 +397,7 @@ void kernel_main() {
 
                 while (tiles_read < tiles_to_read) {
                     if (chunk_count % chunks_per_sync == 0) {
-                        noc_semaphore_wait_min(
-                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), sem_target + 1);
+                        out_ready_sem.wait_min(sem_target + 1);
                         sem_target++;
                     }
                     chunk_count++;
@@ -415,7 +424,7 @@ void kernel_main() {
     // every launch of the cached op, and a persistent output lets a faster rank send the next
     // launch's increments before this reader exits; a reset would erase them and the next launch
     // would wait forever (the host-side startup barrier is skipped for persistent outputs).
-    noc_semaphore_inc(get_noc_addr(out_ready_sem), uint32_t{0} - sem_target);
+    out_ready_sem.down(sem_target);
 
     // Flush any outstanding NOC transactions before the kernel exits. In the fused path
     // OpSignaler issues non-posted atomic semaphore increments over NOC; without waiting for
