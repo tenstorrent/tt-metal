@@ -13,7 +13,7 @@ from safetensors.torch import load_file
 
 import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams
-from models.demos.common.prefill.runners.runner_utils import MTP_PAD_TOKEN_ID, num_mtp_tokens
+from models.demos.common.prefill.runners.runner_utils import MTP_L1_SMALL_EXTRA_BYTES, MTP_PAD_TOKEN_ID, num_mtp_tokens
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import loop_schedule
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import check
@@ -46,7 +46,7 @@ pytestmark = [
                 MESH,
                 torus_xy_device_params(
                     fabric_payload_size=model_fabric_payload("glm_5_4"),
-                    l1_small_size=GLM54Adapter.l1_small_size,
+                    l1_small_size=GLM54Adapter.l1_small_size + MTP_L1_SMALL_EXTRA_BYTES,
                     trace_region_size=256 * 1024 * 1024,
                 ),
                 marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH, topology="mesh-8x4"),

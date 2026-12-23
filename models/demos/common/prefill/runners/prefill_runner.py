@@ -57,6 +57,7 @@ from models.demos.common.prefill.runners.migration import (
 )
 from models.demos.common.prefill.runners.pass_schedule import RankSlice, builds_kv_chunk_table
 from models.demos.common.prefill.runners.runner_utils import (
+    MTP_L1_SMALL_EXTRA_BYTES,
     MTP_PAD_TOKEN_ID,
     SP_AXIS,
     TP_AXIS,
@@ -325,7 +326,7 @@ _FABRIC_PAYLOAD_SIZE = (
     moe_block_fabric_payload_size(ADAPTER.model_config, ADAPTER.fabric_payload_size()) if ADAPTER else None
 )
 if MTP_LEVELS:
-    _L1_SMALL_SIZE += 512
+    _L1_SMALL_SIZE += MTP_L1_SMALL_EXTRA_BYTES
 USE_TRACE = os.environ.get("PREFILL_USE_TRACE", "0") == "1"
 # Hybrid page pool v2: the engine finds each rank's D2D receiver from the exported pipeline descriptor.
 HYBRID_PAGE_POOL_V2 = os.environ.get("PREFILL_HYBRID_PAGE_POOL_V2", "0") == "1"

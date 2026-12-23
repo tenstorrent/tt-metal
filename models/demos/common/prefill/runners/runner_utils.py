@@ -125,6 +125,9 @@ def h2d_row_len(chunk_size: int, sp_factor: int) -> int:
 
 TILE_HEIGHT = 32
 
+# Additional semaphore space per bank for MTP projection and the LM head.
+MTP_L1_SMALL_EXTRA_BYTES = 512
+
 MTP_PAD_TOKEN_ID = 0xFFFFFFFF
 
 MTP_TOKEN_ALIGN = TILE_HEIGHT
