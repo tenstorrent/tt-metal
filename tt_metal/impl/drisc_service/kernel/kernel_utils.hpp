@@ -38,6 +38,9 @@ inline uint32_t last_pwrite_len[NUM_NOCS];
 inline uint32_t last_sent_addr[NUM_NOCS];
 inline uint32_t last_sent_delta[NUM_NOCS];
 
+// NIU transaction ID of control-page publishes and stream SENT credits. No copy waits on it.
+constexpr uint32_t PUBLISH_TRID = NOC_MAX_TRANSACTION_ID;
+
 FORCE_INLINE volatile uint32_t* noc_cmd_buf_base(uint32_t niu, uint32_t buf) {
     return reinterpret_cast<volatile uint32_t*>(
         (buf << NOC_CMD_BUF_OFFSET_BIT) + (niu << NOC_INSTANCE_OFFSET_BIT) + NOC_REGS_START_ADDR);
@@ -55,6 +58,7 @@ __attribute__((noinline)) __attribute__((noinline, optimize("Os"))) inline void 
     while (wr_cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
     noc_write_init_state<write_reg_cmd_buf, CQ_NOC_mkP>(niu, NOC_UNICAST_WRITE_VC);
     wr_cb[cmd_buf_reg(NOC_RET_ADDR_MID)] = 0;
+    wr_cb[cmd_buf_reg(NOC_PACKET_TAG)] = 0;
     last_pwrite_len[niu] = 0;
 
     // Dedicated 32-bit atomic increment writer on write_at_cmd_buf (no L1 store/readback/fence needed!).
@@ -65,7 +69,7 @@ __attribute__((noinline)) __attribute__((noinline, optimize("Os"))) inline void 
     at_cb[cmd_buf_reg(NOC_TARG_ADDR_MID)] = 0;
     at_cb[cmd_buf_reg(NOC_RET_ADDR_LO)] = l1::stream_sent_scratch_addr();
     at_cb[cmd_buf_reg(NOC_RET_ADDR_MID)] = 0;
-    at_cb[cmd_buf_reg(NOC_PACKET_TAG)] = 0;
+    at_cb[cmd_buf_reg(NOC_PACKET_TAG)] = NOC_PACKET_TAG_TRANSACTION_ID(PUBLISH_TRID);
     last_sent_addr[niu] = ~0u;
     last_sent_delta[niu] = 0u;
 }
