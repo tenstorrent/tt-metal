@@ -2553,13 +2553,13 @@ inline void RISC_POST_HEARTBEAT(uint32_t& heartbeat) {
  *
  * | Argument                            | Description                                    | Data type | Valid range   | required |
  * |-------------------------------------|------------------------------------------------|-----------|---------------|----------|
- * | src_base_addr                       | Base address of source location                | uint32_t  | 0..1MB        | True     |
- * | src_addr                            | Address in local L1 memory on source core      | uint32_t  | 0..1MB        | True     |
+ * | src_base_addr                       | Base address on the source node that the saved read state selects (L1 or DRAM) | uint32_t | An address on the source node | True |
+ * | src_addr                            | Byte offset added to \a src_base_addr          | uint32_t  | \a src_base_addr + \a src_addr is an address on the source node | True |
  * | dest_addr                           | Address in local L1 memory on destination core | uint32_t  | 0..1MB        | True     |
- * | trid                                | Transaction id whose outstanding reads this call waits on before it issues the read; the read itself uses the id set by \a noc_async_read_set_trid | uint32_t | 0x0 - 0xF | False |
+ * | trid                                | Transaction id to throttle on: before it issues the read, the call waits until at most 128 reads with this id are outstanding (8 on Quasar). It does not wait for them to complete (see \a noc_async_read_barrier_with_trid). The read itself uses the id set by \a noc_async_read_set_trid | uint32_t | 0x0 - 0xF (0x0 - 0x7 on Quasar) | False |
  * | noc                                 | Which NOC to use for the transaction           | uint8_t   | 0 or 1        | False    |
  * | skip_ptr_update (template argument) | Whether to skip updating counters              | bool      | true or false | False    |
- * | skip_cmdbuf_chk (template argument) | Skip waiting for read_cmd_buf to be ready (only when the caller knows it is ready) | bool | true or false | False |
+ * | skip_cmdbuf_chk (template argument) | Skip waiting for read_cmd_buf to be ready (only when the caller knows it is ready). On Quasar only NoC API v1 has this wait; with v2 (the default) or v3, the flag has no effect | bool | true or false | False |
  */
 // clang-format on
 template <bool skip_ptr_update = false, bool skip_cmdbuf_chk = false>
