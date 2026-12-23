@@ -207,7 +207,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const auto& input_k = tensor_args.input_k;
     const auto& input_v = tensor_args.input_v;
     const auto& pooled_k = tensor_args.pooled_k;
-    const auto& pooled_v = tensor_args.pooled_v;
+    const bool packed_kvc = !tensor_args.pooled_v.has_value();
     const auto& thresholds = tensor_args.thresholds;
     auto& output_tensor = output_tensors[SOL_SDPA_OUTPUT_IDX];
 
@@ -227,7 +227,6 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint32_t nb_pad = thresholds.logical_shape()[3];
     const uint32_t pooled_total_Nt = pooled_k.padded_shape()[2] / tt::constants::TILE_HEIGHT;
     const uint32_t shard_pooled_Nt = (ring_size > 1) ? (nb_pad / tt::constants::TILE_HEIGHT) : pooled_total_Nt;
-    const bool packed_kvc = (pooled_k.logical_shape()[1] == 2u * NH);
     const uint32_t pooled_nh = packed_kvc ? (2u * NH) : NH;
     const uint32_t pooled_v_head_offset = packed_kvc ? NH : 0u;
 
@@ -483,7 +482,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     Buffer* const gathered_k_buf = (ring_size > 1) ? tensor_args.gathered_k->buffer() : nullptr;
     Buffer* const gathered_v_buf = (ring_size > 1) ? tensor_args.gathered_v->buffer() : nullptr;
     Buffer* const pooled_k_buf = pooled_k.buffer();
-    Buffer* const pooled_v_buf = pooled_v.buffer();
+    Buffer* const pooled_v_buf = packed_kvc ? nullptr : tensor_args.pooled_v->buffer();
     Buffer* const thresholds_buf = thresholds.buffer();
     Buffer* const exact_mask_buf = has_exact_block_mask ? tensor_args.exact_block_mask->buffer() : nullptr;
     Buffer* const logical_n_buf = has_logical_n_tensor ? tensor_args.logical_n_tensor->buffer() : nullptr;
@@ -498,7 +497,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     TensorAccessorArgs(gathered_k_buf).append_to(reader_ct_args);
     TensorAccessorArgs(gathered_v_buf).append_to(reader_ct_args);
     TensorAccessorArgs(pooled_k_buf).append_to(reader_ct_args);
-    TensorAccessorArgs(pooled_v_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(packed_kvc ? pooled_k_buf : pooled_v_buf).append_to(reader_ct_args);
     TensorAccessorArgs(thresholds_buf).append_to(reader_ct_args);
     TensorAccessorArgs(exact_mask_buf).append_to(reader_ct_args);
     TensorAccessorArgs(logical_n_buf).append_to(reader_ct_args);

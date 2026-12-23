@@ -178,7 +178,11 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     KernelDescriptor::RTArgList writer_common_args;
     writer_common_args.push_back(q_bar.mesh_tensor());
     writer_common_args.push_back(kc_local.mesh_tensor());
-    writer_common_args.push_back(vc_local.mesh_tensor());
+    if (args.pack_kvc) {
+        writer_common_args.push_back(uint32_t{0});
+    } else {
+        writer_common_args.push_back(vc_local.mesh_tensor());
+    }
     writer_kernel.emplace_common_runtime_args(writer_common_args);
 
     // Compute kernel: HiFi2 + FP32 DST accumulation is bit-exact for BF16/BFP8_b inputs (2x FPU throughput vs HiFi4).

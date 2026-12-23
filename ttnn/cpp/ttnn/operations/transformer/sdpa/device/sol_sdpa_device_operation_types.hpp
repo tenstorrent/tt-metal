@@ -107,7 +107,7 @@ struct SolSDPAInputs {
     Tensor input_k;
     Tensor input_v;
     Tensor pooled_k;
-    Tensor pooled_v;
+    std::optional<Tensor> pooled_v;
     Tensor thresholds;
     std::optional<Tensor> gathered_k;
     std::optional<Tensor> gathered_v;

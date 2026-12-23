@@ -263,7 +263,7 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t gathered_k_addr = get_common_arg_val<uint32_t>(3);
     [[maybe_unused]] const uint32_t gathered_v_addr = get_common_arg_val<uint32_t>(4);
     const uint32_t pooled_k_addr = get_common_arg_val<uint32_t>(5);
-    const uint32_t pooled_v_addr = get_common_arg_val<uint32_t>(6);
+    const uint32_t pooled_v_addr = (pooled_v_head_offset != 0) ? pooled_k_addr : get_common_arg_val<uint32_t>(6);
     const uint32_t thresholds_addr = get_common_arg_val<uint32_t>(7);
     [[maybe_unused]] const uint32_t exact_mask_addr = get_common_arg_val<uint32_t>(8);
     [[maybe_unused]] const uint32_t logical_n_addr = get_common_arg_val<uint32_t>(9);

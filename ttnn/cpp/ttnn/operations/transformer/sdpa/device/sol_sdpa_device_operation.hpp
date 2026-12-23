@@ -44,7 +44,7 @@ SolSDPAResult sol_sdpa_prim(
     const ttnn::Tensor& input_tensor_k,
     const ttnn::Tensor& input_tensor_v,
     const ttnn::Tensor& pooled_k,
-    const ttnn::Tensor& pooled_v,
+    std::optional<ttnn::Tensor> pooled_v,
     const ttnn::Tensor& thresholds,
     std::optional<ttnn::Tensor> persistent_output_buffer_k,
     std::optional<ttnn::Tensor> persistent_output_buffer_v,

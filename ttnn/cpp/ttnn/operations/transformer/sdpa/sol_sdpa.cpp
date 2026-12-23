@@ -272,7 +272,7 @@ ttnn::Tensor sol_ring_sdpa(
         input_tensor_k,
         input_tensor_v,
         kc,
-        pack_kvc ? kc : vc,
+        pack_kvc ? std::nullopt : std::optional<ttnn::Tensor>(vc),
         thresholds,
         persistent_output_buffer_k,
         persistent_output_buffer_v,

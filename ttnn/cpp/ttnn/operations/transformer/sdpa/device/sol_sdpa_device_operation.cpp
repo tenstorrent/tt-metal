@@ -126,7 +126,7 @@ void SolSDPADeviceOperation::validate_on_program_cache_miss(
     const auto& k = tensor_args.input_k;
     const auto& v = tensor_args.input_v;
     const auto& pk = tensor_args.pooled_k;
-    const auto& pv = tensor_args.pooled_v;
+    const bool packed_kvc = !tensor_args.pooled_v.has_value();
     const auto& thresh = tensor_args.thresholds;
 
     TT_FATAL(
@@ -161,7 +161,11 @@ void SolSDPADeviceOperation::validate_on_program_cache_miss(
         kv_dtype);
     TT_FATAL(v.dtype() == kv_dtype, "SolSDPA K and V dtypes must match: K={}, V={}", kv_dtype, v.dtype());
 
-    for (const auto* t : {&q, &k, &v, &pk, &pv}) {
+    std::vector<const Tensor*> tiled_inputs = {&q, &k, &v, &pk};
+    if (!packed_kvc) {
+        tiled_inputs.push_back(&(*tensor_args.pooled_v));
+    }
+    for (const auto* t : tiled_inputs) {
         TT_FATAL(t->storage_type() == StorageType::DEVICE, "SolSDPA tiled inputs must be on device");
         TT_FATAL(t->buffer() != nullptr, "SolSDPA tiled inputs must be allocated");
         TT_FATAL(t->layout() == Layout::TILE, "SolSDPA Q/K/V/pooled_k/pooled_v must be TILE layout");
@@ -173,10 +177,9 @@ void SolSDPADeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(ls[0] == ps[0] && ls[1] == ps[1] && ls[3] == ps[3], "SolSDPA allows padding only on sequence dim");
     }
     TT_FATAL(
-        pk.dtype() == kv_dtype && pv.dtype() == kv_dtype,
-        "SolSDPA pooled_k ({}) and pooled_v ({}) must match K/V dtype ({})",
+        pk.dtype() == kv_dtype && (packed_kvc || tensor_args.pooled_v->dtype() == kv_dtype),
+        "SolSDPA pooled_k ({}) and pooled_v must match K/V dtype ({})",
         pk.dtype(),
-        pv.dtype(),
         kv_dtype);
 
     const auto& q_shape = q.logical_shape();
@@ -227,23 +230,21 @@ void SolSDPADeviceOperation::validate_on_program_cache_miss(
         nb_pad);
 
     // pooled_k / pooled_v: either separate [1, H, ring_size * nb_pad, D] tensors, or a single packed
-    // kvc tensor [1, 2*H, ring_size * nb_pad, D] (heads 0..H-1 = KC, H..2H-1 = VC) passed for both.
+    // kvc tensor [1, 2*H, ring_size * nb_pad, D] (heads 0..H-1 = KC, H..2H-1 = VC) with pooled_v omitted.
     const uint32_t total_pooled_rows = args.ring_size * nb_pad;
-    const bool packed_kvc =
-        pk.logical_shape()[1] == 2 * H && pv.logical_shape() == pk.logical_shape() && pk.buffer() == pv.buffer();
     const uint32_t expected_pooled_h = packed_kvc ? (2 * H) : H;
     TT_FATAL(
         pk.logical_shape()[0] == 1 && pk.logical_shape()[1] == expected_pooled_h &&
             pk.logical_shape()[2] == total_pooled_rows && pk.logical_shape()[3] == D &&
-            pv.logical_shape() == pk.logical_shape(),
+            (packed_kvc || tensor_args.pooled_v->logical_shape() == pk.logical_shape()),
         "SolSDPA pooled_k / pooled_v must have shape [1, H={} (or packed 2*H={}), ring_size*nb_pad={}, D={}], "
-        "got pk={}, pv={}",
+        "got pk={} (packed_kvc={})",
         H,
         2 * H,
         total_pooled_rows,
         D,
         pk.logical_shape(),
-        pv.logical_shape());
+        packed_kvc);
 
     if (args.ring_size > 1) {
         TT_FATAL(
@@ -341,7 +342,9 @@ void SolSDPADeviceOperation::validate_on_program_cache_hit(
     check_allocated(tensor_args.input_k, "input_k");
     check_allocated(tensor_args.input_v, "input_v");
     check_allocated(tensor_args.pooled_k, "pooled_k");
-    check_allocated(tensor_args.pooled_v, "pooled_v");
+    if (tensor_args.pooled_v.has_value()) {
+        check_allocated(*tensor_args.pooled_v, "pooled_v");
+    }
     check_allocated(tensor_args.thresholds, "thresholds");
     for (const auto& [t, name] :
          {std::pair{&tensor_args.gathered_k, "gathered_k"},
@@ -388,8 +391,10 @@ ttsl::hash::hash_t SolSDPADeviceOperation::compute_program_hash(
         tensor_args.input_k,
         tensor_args.input_v,
         tensor_args.pooled_k,
-        tensor_args.pooled_v,
         tensor_args.thresholds};
+    if (tensor_args.pooled_v.has_value()) {
+        input_tensors.push_back(*tensor_args.pooled_v);
+    }
     if (tensor_args.gathered_k.has_value()) {
         input_tensors.push_back(*tensor_args.gathered_k);
     }
@@ -420,6 +425,7 @@ ttsl::hash::hash_t SolSDPADeviceOperation::compute_program_hash(
         args.block_size,
         args.ccl_core_grid_offset,
         args.all_gather_operation_attributes,
+        tensor_args.pooled_v.has_value(),
         tensor_args.gathered_k.has_value(),
         tensor_args.gathered_v.has_value(),
         tensor_args.exact_block_mask.has_value(),
@@ -434,8 +440,10 @@ tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> SolSDPADeviceOperati
         tensor_args.input_k,
         tensor_args.input_v,
         tensor_args.pooled_k,
-        tensor_args.pooled_v,
         tensor_args.thresholds};
+    if (tensor_args.pooled_v.has_value()) {
+        input_tensors.push_back(*tensor_args.pooled_v);
+    }
 
     auto& output_tensor = output_tensors[SOL_SDPA_OUTPUT_IDX];
     auto arch = output_tensor.storage_type() == StorageType::DEVICE ? output_tensor.device()->arch()
@@ -469,7 +477,7 @@ SolSDPAResult sol_sdpa_prim(
     const ttnn::Tensor& input_tensor_k,
     const ttnn::Tensor& input_tensor_v,
     const ttnn::Tensor& pooled_k,
-    const ttnn::Tensor& pooled_v,
+    std::optional<ttnn::Tensor> pooled_v,
     const ttnn::Tensor& thresholds,
     std::optional<ttnn::Tensor> persistent_output_buffer_k,
     std::optional<ttnn::Tensor> persistent_output_buffer_v,
@@ -588,7 +596,7 @@ SolSDPAResult sol_sdpa_prim(
         .input_k = input_tensor_k,
         .input_v = input_tensor_v,
         .pooled_k = pooled_k,
-        .pooled_v = pooled_v,
+        .pooled_v = std::move(pooled_v),
         .thresholds = thresholds,
         .gathered_k = std::move(gathered_k),
         .gathered_v = std::move(gathered_v),
