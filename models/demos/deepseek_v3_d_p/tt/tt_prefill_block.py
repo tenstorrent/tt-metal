@@ -1155,7 +1155,7 @@ class TtPrefillBlock(LightweightModule):
                 residual=x if fold_residual else None,
             )
         else:
-            ffn_out = self._dense_ffn_path(ffn_norm_out)
+            ffn_out = self._dense_ffn_path(ffn_norm_out, packed=packed)
 
         ttnn.deallocate(ffn_norm_out)
         if fold_residual:
@@ -1221,7 +1221,7 @@ class TtPrefillBlock(LightweightModule):
         moe_out = ttnn.unsqueeze(moe_out, dim=0)
         return moe_out
 
-    def _dense_ffn_path(self, ffn_norm_out: ttnn.Tensor) -> ttnn.Tensor:
+    def _dense_ffn_path(self, ffn_norm_out: ttnn.Tensor, *, packed: bool) -> ttnn.Tensor:
         """Dense FFN path: all_gather to get full emb_dim → TtFfn (does reduce_scatter internally). With
         fuse_tp_collectives TtFfn takes the TP-sharded input and runs both collectives inside its matmuls."""
         if self.mesh_device.shape[self.tp_axis] > 1 and not self.ffn.fuses_tp_collectives:
@@ -1235,5 +1235,5 @@ class TtPrefillBlock(LightweightModule):
             ffn_out = self.ffn(gathered)
             ttnn.deallocate(gathered)
         else:
-            ffn_out = self.ffn(ffn_norm_out)
+            ffn_out = self.ffn(ffn_norm_out, packed=packed)
         return ffn_out

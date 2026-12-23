@@ -483,4 +483,4 @@ class TtKimiK3Block(LightweightModule):
             out = self.ffn(gathered)
             ttnn.deallocate(gathered)
             return out
-        return self.ffn(ffn_norm_out)
+        return self.ffn(ffn_norm_out, packed=packed)
