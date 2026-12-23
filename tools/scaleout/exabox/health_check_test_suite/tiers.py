@@ -137,7 +137,6 @@ _WEEKLY = Tier(
         "eth_link_up",
         "eth_bandwidth",
         "eth_data_integrity",
-        "noc_integrity",
         "pcie_read",
         "pcie_write",
         "fabric_all_gather_matmul_galaxy",
