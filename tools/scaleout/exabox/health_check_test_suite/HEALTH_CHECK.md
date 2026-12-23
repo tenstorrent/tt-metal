@@ -198,6 +198,12 @@ dump. It is run by hand at deployment, so the fleet harness
 - **Skips fail.** A gtest step with any skipped testcase is a FAIL, as the
   deployment test graded it (`Tier.skipped_fails`). The other tiers pass a step
   with at least one pass and no failure.
+- **Every test must run.** A test that could not run (a setup error, such as
+  `mem_bench` not built or a DIDT step that does not collect) fails the run,
+  with exit code 1, and ends the boots (`Tier.incomplete_fails`). Its check
+  stays a setup error, not a fault of the unit, and the report lists it under
+  `incomplete`. On the other tiers it is a WARN. Intended skips such as
+  `--skip-reset`'s are not setup errors.
 - **Mesh.** `--mgd PATH` names the mesh graph descriptor for every test and
   for the DIDT runner (as its `--mgd`). Without it the tests use the caller's
   `TT_MESH_GRAPH_DESC_PATH`, else the single BH galaxy descriptor, and the DIDT

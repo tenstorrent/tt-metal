@@ -140,6 +140,11 @@ class Tier:
     # either way.
     stop_at_failure: bool = False
 
+    # A test that could not run (a setup error: a missing binary, a DIDT step that does not collect) fails the run and,
+    # with stop_at_failure, ends the boots: a qualification must run every test. The check stays a setup error, not a
+    # fault of the unit. Intended skips (--skip-reset, --skip-tests) are not setup errors. Otherwise it is a WARN.
+    incomplete_fails: bool = False
+
 
 _WEEKLY = Tier(
     resets=("-glx_reset", "-glx_reset", "-glx_reset"),
@@ -243,6 +248,7 @@ TIERS: dict[str, Tier] = {
         eth_expected_links=10,
         skipped_fails=True,
         stop_at_failure=True,
+        incomplete_fails=True,
     ),
     # Data collection before a BMC reboot. No resets and no tests: a reset
     # would wipe the state the triage, QSFP and sys-triage phases are there to

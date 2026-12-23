@@ -227,8 +227,9 @@ class TestDiagRunnerCli(unittest.TestCase):
                     )
                 self.assertEqual(report["tier"], new)
 
-    def _dry_install(self, tmp: Path, **kwargs) -> dict:
-        """A dry install run against a fake checkout: the binaries exist, so every test passes on the first boot."""
+    def _dry_install(self, tmp: Path, with_rc: bool = False, **kwargs):
+        """A dry install run against a fake checkout: the binaries exist, so every test passes on the first boot.
+        Returns the report, or (exit code, report) with *with_rc*."""
         from diag.device_tests import DEPLOYMENT_BIN_CANDIDATES
         from diag_runner import run_diag
 
@@ -236,7 +237,7 @@ class TestDiagRunnerCli(unittest.TestCase):
         binary.parent.mkdir(parents=True)
         binary.write_text("#!/bin/sh\n")
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            _rc, report = run_diag(
+            rc, report = run_diag(
                 "install",
                 input_snapshot=tmp / "missing.json",
                 output=tmp / "out" / "report.json",
@@ -246,7 +247,7 @@ class TestDiagRunnerCli(unittest.TestCase):
                 tt_metal_path=tmp,
                 **kwargs,
             )
-        return report
+        return (rc, report) if with_rc else report
 
     def _boots_run(self, report: dict) -> dict[str, int]:
         """Boots each test ran on: the first run plus its retest rounds."""
@@ -317,7 +318,29 @@ class TestDiagRunnerCli(unittest.TestCase):
             report = self._dry_install(Path(tmp))
         retest = report["phases"]["retest"]
         self.assertEqual((retest["status"], [c["name"] for c in retest["checks"]]), ("SKIP", ["retest"]))
-        self.assertIn("gddr_full failed on the first boot", retest["checks"][0]["details"])
+        self.assertIn("gddr_full failed or did not run on the first boot", retest["checks"][0]["details"])
+
+    def test_a_test_that_did_not_run_fails_the_run_and_ends_the_boots(self):
+        # A qualification must run every test: a setup error (here mem_bench not built) is no pass.
+        from diag.model import Check, setup_error
+
+        def first_boot(tt_metal, names, phase, *a, **kw):
+            for name in names:
+                missing = name == "pcie_read_all"
+                phase.add(setup_error(name, "mem_bench is not built", "pcie") if missing else Check(name, "PASS"))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag_runner.run_tests", first_boot):
+            rc, report = self._dry_install(Path(tmp), with_rc=True)
+        self.assertEqual((report["overall_status"], rc), ("FAIL", 1))
+        self.assertEqual(report["incomplete"], ["pcie_read_all"])
+        self.assertIn("pcie_read_all did not run", report["verdict"][-1])
+        (check,) = [c for c in report["phases"]["tests"]["checks"] if c["name"] == "pcie_read_all"]
+        self.assertEqual(check["status"], "SKIP", "still a setup error, not a fault of the unit")
+        retest = report["phases"]["retest"]
+        self.assertIn("pcie_read_all failed or did not run on the first boot", retest["checks"][0]["details"])
+
+    def test_only_install_fails_an_incomplete_run(self):
+        self.assertEqual({name for name, tier in TIERS.items() if tier.incomplete_fails}, {"install"})
 
     def test_a_failed_first_reset_ends_the_boots(self):
         from diag.model import Check
@@ -329,7 +352,7 @@ class TestDiagRunnerCli(unittest.TestCase):
             report = self._dry_install(Path(tmp))
         retest = report["phases"]["retest"]
         self.assertEqual(retest["status"], "SKIP")
-        self.assertIn("reset_1_glx_reset failed on the first boot", retest["checks"][0]["details"])
+        self.assertIn("reset_1_glx_reset failed or did not run on the first boot", retest["checks"][0]["details"])
 
     def test_an_exported_link_count_wins_over_the_tiers(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"ETH_TEST_EXPECTED_LINKS": "8"}):

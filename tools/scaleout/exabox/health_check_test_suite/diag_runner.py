@@ -810,9 +810,13 @@ def run_diag(
         elif boots == 1:
             retest_phase.add(Check(name="retest", status=SKIP, details="--boots 1: one boot, no retest", ip="other"))
         elif plan.stop_at_failure and (
-            failed := [c.name for c in (*reset_phase.checks, *test_phase.checks) if c.status == FAIL]
+            failed := [
+                c.name
+                for c in (*reset_phase.checks, *test_phase.checks)
+                if c.status == FAIL or (plan.incomplete_fails and c.data.get(SETUP_ERROR))
+            ]
         ):
-            details = f"{', '.join(failed)} failed on the first boot: no further boots"
+            details = f"{', '.join(failed)} failed or did not run on the first boot: no further boots"
             retest_phase.add(Check(name="retest", status=SKIP, details=details, ip="other"))
         else:
 
@@ -1173,6 +1177,18 @@ def run_diag(
     attribute_causes(report, power_causes)
     report["verdict"] = verdict_lines(report, sorted(resets.KNOWN_DROPPED))
     report["overall_status"] = overall_status(report, sorted(resets.KNOWN_DROPPED))
+    if plan.incomplete_fails:
+        # A qualification that did not run every test is no pass, whatever the unit did: its setup errors fail it.
+        incomplete = [
+            c["name"]
+            for name in ("tests", "retest")
+            for c in report["phases"].get(name, {}).get("checks", [])
+            if (c.get("data") or {}).get(SETUP_ERROR)
+        ]
+        if incomplete:
+            report["incomplete"] = incomplete
+            report["overall_status"] = FAIL
+            report["verdict"].append(f"Incomplete: {', '.join(incomplete)} did not run, so the {tier} run FAILs")
 
     # Only the phases that write logs create this directory, and any of them can
     # be skipped — don't lose a completed run's report to a missing parent dir.
