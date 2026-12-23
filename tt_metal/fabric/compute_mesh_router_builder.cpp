@@ -272,9 +272,6 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
     const auto& control_plane = fabric_context.get_control_plane();
     auto eth_direction = control_plane.routing_direction_to_eth_direction(location.direction);
 
-    // Inter-mesh routers never enable deadlock avoidance, whichever direction (both ends must agree on
-    // Deadlock avoidance polarity, and the far end may be a plain Mesh rank). Intra-mesh keeps the existing policy.
-    const bool is_inter_mesh = (local_node.mesh_id != location.remote_node.mesh_id);
     // The express axis is resolved once per router and reused below (the MUX guard, the archetype,
     // the injection-flag derivation); the queries behind it are cached lazy derivations.
     const ExpressAxis express_axis = express_axis_of(control_plane, local_node.mesh_id);
@@ -327,6 +324,9 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         "Router facing {} has no classified edge from discovery",
         enchantum::to_string(location.direction));
     const auto edge_capability = *facing_capability;
+    // Asked once per router: the trim fast path and the router builder both read it.
+    const bool deadlock_avoidance =
+        fabric_context.router_needs_deadlock_avoidance(control_plane, local_node, eth_direction, edge_capability);
     // What this chip's Z port is for: an intermesh boundary, an express chord, or nothing.
     const auto chip_z_role = z_role_of(chip_facts.per_direction_capabilities);
 
@@ -535,14 +535,11 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
     if (local_vc0_fast_path_info.has_value()) {
         const auto peer_vc0_fast_path_info = resolve_peer_vc0_fast_path_info();
         const auto row_only_info = *local_vc0_fast_path_info;
-        const bool base_deadlock_avoidance =
-            is_inter_mesh ? false
-                          : fabric_context.need_deadlock_avoidance_support(control_plane, local_node, eth_direction);
         const auto resolution = resolve_vc0_link_trim(
             row_only_info,
             peer_vc0_fast_path_info,
             actual_sender_channels_per_vc[0],
-            base_deadlock_avoidance,
+            deadlock_avoidance,
             fabric_context.is_2D_routing_enabled() && local_node.mesh_id == location.remote_node.mesh_id &&
                 !fabric_tensix_extension_udm_mode && !location.is_dispatch_link);
         *local_vc0_fast_path_info = resolution.info;
@@ -580,6 +577,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         location.remote_node,
         edm_config,
         std::move(erisc_injection_flags),
+        deadlock_avoidance,
         false, /* build_in_worker_connection_mode */
         eth_direction,
         downstream_is_tensix_builder,
