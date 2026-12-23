@@ -13,9 +13,9 @@
 #include "autograd/graph_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/operations.hpp"
+#include "ops/swiglu_op.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
-#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/full_like/full_like.hpp"
 
 namespace ttml::ops {
@@ -37,26 +37,6 @@ ttml::metal::VariableMatmulConfig make_var_mm_config(ttnn::distributed::MeshDevi
         .subblock_w = 2,
         .compute_with_storage_grid_size = grid,
     };
-}
-
-// h = act(gate, up) over the whole tensors: ttnn's multiply with SiLU fused on gate, or the swigluoai op.
-ttnn::Tensor glu_forward(
-    const ttnn::Tensor& gate, const ttnn::Tensor& up, const ttml::metal::GluActivation& activation) {
-    if (activation.kind == ttml::metal::GluActivationKind::SwigluOai) {
-        return ttml::metal::swigluoai_elemwise_fw(gate, up, activation.alpha, activation.limit);
-    }
-    using EltwiseUnary = ttnn::operations::unary::EltwiseUnaryWithParam;
-    const EltwiseUnary silu_act{ttnn::operations::unary::UnaryOpType::SILU};
-    const ttsl::Span<const EltwiseUnary> no_acts;
-    const ttsl::Span<const EltwiseUnary> silu_lhs(&silu_act, 1);
-    return ttnn::multiply(
-        gate,
-        up,
-        /*output_dtype=*/std::nullopt,
-        /*memory_config=*/std::nullopt,
-        /*output_tensor=*/std::nullopt,
-        /*post_op_activations=*/no_acts,
-        /*input_a_activations=*/silu_lhs);
 }
 
 }  // namespace

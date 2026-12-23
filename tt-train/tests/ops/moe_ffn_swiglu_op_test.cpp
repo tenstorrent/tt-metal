@@ -20,6 +20,7 @@
 #include "core/tt_tensor_utils.hpp"
 #include "metal/common/glu/glu_activation.hpp"
 #include "test_utils/bf16_ulp.hpp"
+#include "test_utils/glu_reference.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 
@@ -250,10 +251,7 @@ struct GateUpStats {
 // The op in float64: every expert on its real rows, gradients by the chain rule for the gradient d_y that arrives.
 ExpertTensors expert_reference(
     const ExpertCase& c, const ExpertStored& in, const ttml::metal::GluActivation& activation, GateUpStats& stats) {
-    const bool oai = activation.kind == ttml::metal::GluActivationKind::SwigluOai;
-    const double alpha = activation.alpha;
     const double limit = activation.limit;
-    const auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
     const std::size_t rows = in.grouped.shape()[0];
     const std::size_t H = c.H;
     const std::size_t I = c.I;
@@ -290,19 +288,10 @@ ExpertTensors expert_reference(
             stats.gate_at_limit += g == limit ? 1U : 0U;
             stats.up_at_limit += u == limit ? 1U : 0U;
             stats.up_at_minus_limit += u == -limit ? 1U : 0U;
-            if (oai) {
-                const double gc = std::min(g, limit);
-                const double uc = std::clamp(u, -limit, limit);
-                const double s = sigmoid(alpha * gc);
-                h.data()[i] = (uc + 1.0) * gc * s;
-                dh_dgate.data()[i] = g <= limit ? (uc + 1.0) * s * (1.0 + alpha * gc * (1.0 - s)) : 0.0;
-                dh_dup.data()[i] = u >= -limit && u <= limit ? gc * s : 0.0;
-            } else {
-                const double s = sigmoid(g);
-                h.data()[i] = g * s * u;
-                dh_dgate.data()[i] = u * s * (1.0 + g * (1.0 - s));
-                dh_dup.data()[i] = g * s;
-            }
+            const auto element = ttml::test_utils::glu_reference(activation, g, u);
+            h.data()[i] = element.h;
+            dh_dgate.data()[i] = element.dh_dgate;
+            dh_dup.data()[i] = element.dh_dup;
         }
 
         xt::view(out.y, xt::range(lo, lo + n), xt::all()) = matmul(h, transposed(in.w_down[e]));

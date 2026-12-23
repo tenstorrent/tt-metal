@@ -54,6 +54,24 @@ bool is_row_parallel(const ttnn::Tensor& w2) {
 
 }  // namespace
 
+ttnn::Tensor glu_forward(const ttnn::Tensor& gate, const ttnn::Tensor& up, const metal::GluActivation& activation) {
+    if (activation.kind == metal::GluActivationKind::SwigluOai) {
+        return metal::swigluoai_elemwise_fw(gate, up, activation.alpha, activation.limit);
+    }
+    using EltwiseUnary = ttnn::operations::unary::EltwiseUnaryWithParam;
+    const EltwiseUnary silu_act{ttnn::operations::unary::UnaryOpType::SILU};
+    const ttsl::Span<const EltwiseUnary> no_acts;
+    const ttsl::Span<const EltwiseUnary> silu_lhs(&silu_act, 1);
+    return ttnn::multiply(
+        gate,
+        up,
+        /*output_dtype=*/std::nullopt,
+        /*memory_config=*/std::nullopt,
+        /*output_tensor=*/std::nullopt,
+        /*post_op_activations=*/no_acts,
+        /*input_a_activations=*/silu_lhs);
+}
+
 autograd::TensorPtr swiglu_composite(
     const autograd::TensorPtr& tensor,
     const autograd::TensorPtr& w1,
@@ -73,7 +91,8 @@ autograd::TensorPtr swiglu(
     const autograd::TensorPtr& w1,
     const autograd::TensorPtr& w2,
     const autograd::TensorPtr& w3,
-    float dropout_prob) {
+    float dropout_prob,
+    const metal::GluActivation& activation) {
     // A partial sum's label cannot say it is one, so its seeding would be read wrong, and masking each partial
     // differently is not a dropout of their sum anyway. Checked before either path runs.
     TT_FATAL(
@@ -81,11 +100,14 @@ autograd::TensorPtr swiglu(
         "swiglu cannot apply dropout when w2 is sharded along its input features: each device then holds a partial "
         "sum still to be added up across devices, so apply dropout after that sum");
     if (force_swiglu_composite()) {
+        TT_FATAL(
+            activation.kind == metal::GluActivationKind::Silu,
+            "TTML_SWIGLU_FORCE_COMPOSITE runs SiLU only: swiglu_composite has no swigluoai path");
         return swiglu_composite(tensor, w1, w2, w3, dropout_prob);
     }
     // Composite forward: weights are [out, in] (LinearLayer convention)
     // Save linear1 and gate for backward (2 tensors vs autograd's 4+).
-    // Fuse silu into multiply: silu(linear1) * gate in one kernel, no separate silu alloc.
+    // act(linear1, gate) in one kernel (glu_forward), no separate activation alloc.
     const auto x_shape = tensor->get_value().logical_shape();
     if (x_shape.rank() != 4) {
         throw std::runtime_error("swiglu only supports rank-4 input tensors.");
@@ -110,20 +132,14 @@ autograd::TensorPtr swiglu(
         throw std::runtime_error("swiglu expects w2 trailing dims [D,H] matching input D and hidden H.");
     }
 
-    using EltwiseUnary = ttnn::operations::unary::EltwiseUnaryWithParam;
-    const EltwiseUnary silu_act{ttnn::operations::unary::UnaryOpType::SILU};
-    const ttsl::Span<const EltwiseUnary> no_acts;
-    const ttsl::Span<const EltwiseUnary> silu_lhs(&silu_act, 1);
-
     auto saved_linear1 = ttnn_fixed::matmul(tensor->get_value(), w1->get_value(), false, true);
     auto saved_gate = ttnn_fixed::matmul(tensor->get_value(), w3->get_value(), false, true);
-    auto saved_gated =
-        ttnn::multiply(saved_linear1, saved_gate, std::nullopt, std::nullopt, std::nullopt, no_acts, silu_lhs);
+    auto saved_gated = glu_forward(saved_linear1, saved_gate, activation);
     auto swiglu_result = ttnn_fixed::matmul(saved_gated, w2->get_value(), false, true);
     auto saved_linear1_for_bw = std::move(saved_linear1);
     auto saved_gate_for_bw = std::move(saved_gate);
     auto saved_gated_for_bw = std::move(saved_gated);
-    // NOTE: gated = silu(linear1) * gate is an elemwise op and relatively light to recompute.
+    // NOTE: gated = act(linear1, gate) is an elemwise op and relatively light to recompute.
     // In our nanollama3/tinyllama/llama1b experiments, recomputing it increased step time,
     // while enabling larger DRAM-peak reduction. Keep eager save+reuse in this PR and track
     // recompute tradeoff as a benchmark reference.
@@ -155,6 +171,7 @@ autograd::TensorPtr swiglu(
                                    saved_gate_for_bw = std::move(saved_gate_for_bw),
                                    saved_gated_for_bw = std::move(saved_gated_for_bw),
                                    dropout_prob,
+                                   activation,
                                    use_per_device_seed,
                                    dropout_seed,
                                    dropout_scaler]() mutable {
@@ -188,9 +205,9 @@ autograd::TensorPtr swiglu(
         auto dL_dprod = ttnn_fixed::matmul(dL_dout, w2->get_value());
         dL_dout.deallocate();
 
-        // Fused elemwise BW kernel: reads (linear1, gate, dL_dprod) once, produces (dL_dlinear1, dL_dgate)
-        auto [dL_dlinear1, dL_dgate] =
-            ttml::metal::swiglu_elemwise_bw(linear1, gate, dL_dprod, /*activation=*/{}, linear1);
+        // Fused elemwise BW kernel: reads (linear1, gate, dL_dprod) once, produces (dL_dlinear1, dL_dgate).
+        // The kernel names them after the branches: its gate is linear1 here, its up is gate here.
+        auto [dL_dlinear1, dL_dgate] = ttml::metal::swiglu_elemwise_bw(linear1, gate, dL_dprod, activation, linear1);
         gate.deallocate();
         dL_dprod.deallocate();
 
