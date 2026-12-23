@@ -24,7 +24,7 @@ void kernel_main() {
     constexpr auto cb_bcast = dfb::in_a;
     constexpr auto cb_llk_post = dfb::bcast_a;
     constexpr auto cb_pre_lhs = cb_llk_post;
-    constexpr auto cb_pre_rhs = dfb::in_b;
+    [[maybe_unused]]     constexpr auto cb_pre_rhs = dfb::in_b;
 #if HAS_ACTIVATIONS(LHS)
     constexpr auto cb_post_lhs = dfb::lhs;
 #else
@@ -40,7 +40,7 @@ void kernel_main() {
     constexpr auto cb_bcast = dfb::in_b;
     constexpr auto cb_llk_post = dfb::bcast_b;
     constexpr auto cb_pre_lhs = dfb::in_a;
-    constexpr auto cb_pre_rhs = cb_llk_post;
+    [[maybe_unused]]     constexpr auto cb_pre_rhs = cb_llk_post;
 #if HAS_ACTIVATIONS(LHS)
     constexpr auto cb_post_lhs = dfb::lhs;
 #else

@@ -132,9 +132,9 @@ void kernel_main() {
     constexpr auto cb_bcast = dfb::in_a;
     constexpr auto cb_pre_other = dfb::in_b;
 #if HAS_ACTIVATIONS(RHS)
-    constexpr auto cb_post_other = dfb::rhs;
+    [[maybe_unused]]     constexpr auto cb_post_other = dfb::rhs;
 #else
-    constexpr auto cb_post_other = dfb::in_b;
+    [[maybe_unused]]     constexpr auto cb_post_other = dfb::in_b;
 #endif
 #endif
 #if SRC_BCAST_B
@@ -144,9 +144,9 @@ void kernel_main() {
     constexpr auto cb_bcast = dfb::in_b;
     constexpr auto cb_pre_other = dfb::in_a;
 #if HAS_ACTIVATIONS(LHS)
-    constexpr auto cb_post_other = dfb::lhs;
+    [[maybe_unused]]     constexpr auto cb_post_other = dfb::lhs;
 #else
-    constexpr auto cb_post_other = dfb::in_a;
+    [[maybe_unused]]     constexpr auto cb_post_other = dfb::in_a;
 #endif
 #endif
 #if HAS_ACTIVATIONS(LHS)
