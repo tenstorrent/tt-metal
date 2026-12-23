@@ -348,7 +348,6 @@ bool spin_paced_for(std::chrono::nanoseconds window, Ready ready) {
 // Tasks in flight across all workers of a pool, so that joining waits on one counter.
 class Completion {
 public:
-    // Returns the count before the add: 0 when it starts a batch.
     int64_t add(int64_t n = 1) { return pending_.fetch_add(n, std::memory_order_relaxed); }
 
     bool finished() const { return pending_.load(std::memory_order_acquire) == 0; }
@@ -497,7 +496,6 @@ public:
 
     uint32_t index() const { return index_; }
 
-    // The CPU the worker is bound to.
     uint32_t cpu() const { return cpu_; }
 
     // Published word of the job this worker holds, or 0 when it holds none.
@@ -724,7 +722,7 @@ public:
         run_calls(node);
     }
 
-    // Runs the calls of a participant this thread claimed, in order.
+    // For a participant this thread claimed.
     void run_calls(size_t node) noexcept {
         for (uint32_t call = first_call_[node]; call != NO_INDEX; call = next_call_[call]) {
             try {
@@ -1059,7 +1057,7 @@ private:
         }
     }
 
-    // Written only when it changes, since every worker reads it.
+    // Every worker reads it: keep its line clean when the CPU hasn't changed.
     void note_last_caller_cpu(int cpu) noexcept {
         if (last_caller_cpu_.load(std::memory_order_relaxed) != cpu) {
             last_caller_cpu_.store(cpu, std::memory_order_relaxed);

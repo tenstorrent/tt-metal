@@ -160,7 +160,7 @@ TEST(ThreadPoolTest, ParallelForWithCallerOnEachWorkerCpu) {
     }
     cpu_set_t saved;
     ASSERT_EQ(pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved), 0);
-    // Restores the caller's affinity however the test ends, so later tests don't inherit the pin.
+    // However the test ends, later tests mustn't inherit the pin.
     struct RestoreAffinity {
         const cpu_set_t& saved;
         ~RestoreAffinity() { pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved); }
