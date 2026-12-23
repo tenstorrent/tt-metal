@@ -52,10 +52,8 @@ class TransformerBlock(Module):
         shard_prompt: bool = False,
         row_capacity: int | None = None,
     ) -> None:
-        """`row_capacity` is the largest per-device row count of the spatial
-        stream (a multiple of 32); with it, its norms and attention serve every
-        row count up to it with one program. The prompt stream has a fixed
-        length and does not need one."""
+        """`row_capacity` applies to the spatial stream only: the prompt stream
+        has a fixed length."""
         super().__init__()
 
         if modulation_dim is None:
