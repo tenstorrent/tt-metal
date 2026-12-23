@@ -589,6 +589,8 @@ inline void _llk_math_eltwise_binary_broadcast_init_(
  */
 inline void _llk_math_eltwise_binary_broadcast_(const std::uint32_t tile_idx)
 {
+    // The previous tile's MOP may still read the Dest base; drain math before moving it.
+    _llk_stall_cfg_on_<p_stall::MATH>();
     _set_dst_write_addr_by_rows_(tile_idx);
 
     // Run MOP
