@@ -119,24 +119,34 @@ def _shape_param_tables(doctree: nodes.document) -> int:
 
     Breathe emits parameters as a two- or three-column table. Reshaping it here
     keeps the C++ pages visually consistent with the Python ones without the
-    browser having to read a table back into a list. A header row (Breathe puts
-    it in a ``thead``) labels the columns, so it does not become a parameter row.
+    browser having to read a table back into a list. Breathe puts a table's
+    header row in a ``thead``. On a function with one table, an "Argument |
+    Description" header is dropped, so it does not read as a parameter named
+    "Argument". Every other header stays: "Template Parameter" or "Param Type |
+    Name" is the only label of its table's rows, and on a function with several
+    tables the headers tell the tables apart.
     """
     count = 0
     for desc in doctree.findall(addnodes.desc):
         if desc.get("domain") != "cpp":
             continue
-        for table in list(desc.findall(nodes.table)):
+        # A nested desc, such as a class's member function, shapes its own tables.
+        tables = [table for table in desc.findall(nodes.table) if _owning_desc(table) is desc]
+        for table in tables:
             rows = list(table.findall(nodes.row))
             if not rows:
                 continue
 
             container = nodes.container(classes=["tt-api-param-list"])
             for row in rows:
-                if isinstance(row.parent, nodes.thead):
-                    continue
                 cells = list(row.findall(nodes.entry))
                 if len(cells) < 2:
+                    continue
+                if (
+                    isinstance(row.parent, nodes.thead)
+                    and len(tables) == 1
+                    and cells[0].astext().strip().lower() == "argument"
+                ):
                     continue
                 name_cell, desc_cell = cells[0], cells[1]
 
@@ -149,6 +159,14 @@ def _shape_param_tables(doctree: nodes.document) -> int:
             if len(container.children):
                 table.replace_self(container)
     return count
+
+
+def _owning_desc(node: nodes.Node) -> addnodes.desc | None:
+    """The nearest desc that contains the node."""
+    parent = node.parent
+    while parent is not None and not isinstance(parent, addnodes.desc):
+        parent = parent.parent
+    return parent
 
 
 def _detached(cell: nodes.Element) -> list[nodes.Node]:

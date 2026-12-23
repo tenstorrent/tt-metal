@@ -103,23 +103,34 @@ def test_stylesheet_still_matches_the_markup(page, selector):
     )
 
 
-def _cpp_param_names(page, function: str) -> list[str]:
+def _cpp_param_lists(page, function: str) -> list[list[str]]:
+    """The first-column text of each row, one list per parameter table of the C++ function."""
     for definition in page.cssselect("dl.cpp.function"):
-        if function in definition.cssselect("dt")[0].text_content():
-            return [name.text_content().strip() for name in definition.cssselect(".tt-api-param-name")]
+        # The function's own name is the last .sig-name; template parameters come before it.
+        if definition.cssselect("dt .sig-name")[-1].text_content().strip() == function:
+            return [
+                [name.text_content().strip() for name in param_list.cssselect(".tt-api-param-name")]
+                for param_list in definition.cssselect(".tt-api-param-list")
+            ]
     raise AssertionError(f"the fixture has no C++ function {function}")
 
 
 @pytest.mark.parametrize(
     "function, expected",
     [
-        ("tt_metal_launch", ["device_id", "core_count"]),  # table without a header row
-        ("tt_metal_wait", ["device_id", "timeout_ms"]),  # header row "Argument / Description"
+        ("tt_metal_launch", [["device_id", "core_count"]]),  # table without a header row
+        ("tt_metal_wait", [["device_id", "timeout_ms"]]),  # header row "Argument / Description"
+        ("tt_metal_exp", [["Template Parameter", "approx"], ["Argument", "idst"]]),  # two tables
+        ("push", [["command_id"]]),  # a class's member functions count their own tables
+        ("finish", [["timeout_ms"]]),
+        ("tt_metal_pack", [["Param Type", "Function"]]),  # "Param Type | Name | Description"
     ],
 )
-def test_cpp_parameter_list_shows_only_the_parameters(page, function, expected):
-    # A header row labels the columns; it must not become a parameter named "Argument".
-    assert _cpp_param_names(page, function) == expected
+def test_cpp_parameter_lists_keep_only_the_labelling_header_rows(page, function, expected):
+    # On a function with one table, an "Argument | Description" header would read as a parameter named
+    # "Argument", so it is dropped. Any other header is the only label of its rows, and on a function with
+    # several tables the headers tell the tables apart, so they stay.
+    assert _cpp_param_lists(page, function) == expected
 
 
 def _anchor_id(heading) -> str:
