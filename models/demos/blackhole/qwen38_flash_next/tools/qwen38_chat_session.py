@@ -12,6 +12,8 @@ object; ``Qwen38TracedChain`` is the hardware one.
 from __future__ import annotations
 
 import json
+import math
+import os
 import time
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -34,6 +36,7 @@ from models.demos.blackhole.qwen38_flash_next.chat import (
 from models.demos.blackhole.qwen38_flash_next.config import LAYER_PATTERN
 from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles, physical_route
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_protocol as protocol
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_host_spin as host_spin
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools import resident_decode
 from models.demos.blackhole.qwen38_flash_next.tools.evidence_records import Marker, utc_now
@@ -46,6 +49,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import
     Qwen38ChunkPrefill,
     Qwen38PrefillResult,
     alignment_steps,
+    mtp_prefill_plan,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
@@ -74,6 +78,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDI
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan as gdn_rows_scan_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as mtp_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import GENERIC_HEAD_LAYERS, Qwen38TTNNGenericTraceKey
+from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import SAMPLING_CANDIDATE_ROW_SHAPE, Qwen38CandidateRow
 
 # Device positions must stay below allocated_context (RoPE lookup, KV write). CONTEXT_LIMIT is the default build's;
 # a session derives its own from the chain's allocated context.
@@ -121,6 +126,14 @@ MTP_VERIFY_FORMS_BY_SWITCH = {
 MTP_WARM_ACCEPT_UNIFORMS = tuple(
     n * 2**-24 for n in (1_000_003, 5_000_011, 9_000_017, 13_000_019, 16_000_023, 7_000_027)
 )
+
+
+def build_ttsampler(mesh: Any, tt_ccl: Any) -> Any:
+    """The chain's standard sampler (``tools/qwen38_ttsampler.py``) on the model's CCL manager."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_ttsampler import Qwen38TTSampler
+
+    return Qwen38TTSampler(mesh, tt_ccl)
 
 
 def mtp_verify_forms(mtp_sampled: bool, mtp_device_accept: bool = False) -> tuple[str, ...]:
@@ -398,47 +411,55 @@ LANES_MEASURED_FREE_AFTER_CAPTURES_BYTES_PER_BANK_4X4_128K = 456_988_928
 LANES_SERVED_EXTRAS_BYTES_PER_BANK = 100_444_352
 
 
-def lanes_image_bytes_per_device(allocated_context: int) -> int:
-    """One lane's image per device (the seven families at ``allocated_context`` rows)."""
+def lanes_image_bytes_per_device(allocated_context: int, *, paged: bool = False) -> int:
+    """One lane's image per device (the seven families at ``allocated_context`` rows).  ``paged`` (shared pools): the
+    12 KV slabs and 12 compressed caches live in the chain's pools, only the fixed part is per lane."""
 
+    if paged:
+        return LANES_IMAGE_BYTES_PER_DEVICE_FIXED
     return LANES_IMAGE_BYTES_PER_DEVICE_SLOPE * int(allocated_context) + LANES_IMAGE_BYTES_PER_DEVICE_FIXED
 
 
-def lanes_mtp_extra_bytes_per_device(allocated_context: int, rows: int) -> int:
+def lanes_mtp_extra_bytes_per_device(allocated_context: int, rows: int, *, paged: bool = False) -> int:
     """Beyond the lane image, per lane and device: the MTP layer's own lane QSA state, the backbone QSA lane verify
     states, the GDN lane rows buffers and constants, the PLE lane rows state, the residual and draft rows."""
 
     context = int(allocated_context)
     qsa_layers, gdn_layers, heads, head_dim = 12, GDN_LAYERS, gdn_module.VALUE_HEADS_PER_DEVICE, gdn_module.HEAD_DIM
     qkv_width, chunk_rows = gdn_module.QKV_WIDTH_PER_DEVICE, CHUNK_ROWS
-    mtp_layer_qsa = Qwen38ResidentContext(context).qsa_generic_state_bytes + 2 * 32 * 128 * 2
+    mtp_layer_qsa = Qwen38ResidentContext(context).qsa_generic_state_bytes
+    if paged:  # the MTP layer's KV and compressed cache are its pools' rows
+        mtp_layer_qsa = max(mtp_layer_qsa - context * 512 * 2 - (context // 4 + 32) * 128 * 2, 0)
+    mtp_layer_qsa += 2 * 32 * 128 * 2
     backbone_qsa_verify = qsa_layers * 2 * 32 * 128 * 2
     gdn_rows_per_layer = (
         2 * chunk_rows * qkv_width * 2 + 3 * chunk_rows * heads * head_dim * 2 + 2 * chunk_rows * heads * 4
     )
     gdn_rows = gdn_layers * gdn_rows_per_layer
     gdn_lane_constants = 2 * chunk_rows * chunk_rows * 2 + 4 * chunk_rows * 4
-    ple_rows = (9 + rows) * 4 * 640 * 2
-    misc = 4 * 640 * 2 + rows * 640 * 2 + 2 * 32 * 128 * 2
+    hidden_per_device = gdn_module.HIDDEN_SIZE_PER_DEVICE
+    ple_rows = (9 + rows) * 4 * hidden_per_device * 2
+    misc = 4 * hidden_per_device * 2 + rows * hidden_per_device * 2 + 2 * 32 * 128 * 2
     return mtp_layer_qsa + backbone_qsa_verify + gdn_rows + gdn_lane_constants + ple_rows + misc
 
 
-def lanes_pager_bytes_per_device(allocated_context: int) -> int:
+def lanes_pager_bytes_per_device(allocated_context: int, *, paged: bool = False) -> int:
     """The two 1-lane pagers (the generic state's and the alignment layer's): their pack buffers and the whole-lane KV
-    staging pair each, from the family shapes."""
+    staging pair each, from the family shapes.  ``paged``: no compressed pack and no KV staging (the pools hold them).
+    """
 
     context = int(allocated_context)
-    compressed_rows = context // 4 + 32
+    compressed_rows = 0 if paged else context // 4 + 32
     backbone = (
         12 * compressed_rows * 128 * 2
         + 36 * gdn_module.VALUE_HEADS_PER_DEVICE * gdn_module.HEAD_DIM * gdn_module.HEAD_DIM * 4
         + 12 * 32 * 512 * 2
         + 12 * 32 * 128 * 2
         + 144 * gdn_module.QKV_WIDTH_PER_DEVICE * 2
-        + 9 * 4 * 640 * 2
+        + 9 * 4 * gdn_module.HIDDEN_SIZE_PER_DEVICE * 2
     )
     alignment = compressed_rows * 128 * 2 + 32 * 512 * 2 + 32 * 128 * 2
-    stagings = 2 * LANE_KV_STAGINGS * context * 512 * 2
+    stagings = 0 if paged else 2 * LANE_KV_STAGINGS * context * 512 * 2
     return backbone + alignment + stagings
 
 
@@ -720,9 +741,123 @@ class Qwen38TeacherForcedRows:
     seconds: float
     full_logits: dict[int, Any] = field(default_factory=dict)
     full_logits_seconds: float = 0.0
+    verify_passes: int = 0  # :meth:`teacher_force_verify`: the verify passes the replay ran (0 on the 1-row replay)
 
 
 # -- the teacher-forced verify gate's bookkeeping (host only; the session wires the chain's calls in) -----------
+
+
+def parse_accept_schedule(text: str, drafts: int) -> tuple[int, ...]:
+    """``"4"`` or ``"4,2,0,3,1"``: the accept counts the forced verify passes cycle through, each in ``[0, drafts]``."""
+
+    try:
+        schedule = tuple(int(part) for part in text.split(","))
+    except ValueError:
+        raise ValueError(f"accept schedule {text!r} is not a comma list of integers") from None
+    if not schedule or any(not 0 <= value <= drafts for value in schedule):
+        raise ValueError(f"accept schedule {text!r}: every count must lie in [0, {drafts}]")
+    return schedule
+
+
+def forced_verify_tokens(token_ids: Sequence[int], position: int, rows: int) -> list[int]:
+    """The reference tokens at ``position .. position + rows - 1``; past the stream's end the last token pads (the
+    rows are causal, a pad row never touches an earlier one and is rolled back or not scored)."""
+
+    last = len(token_ids) - 1
+    return [int(token_ids[min(position + row, last)]) for row in range(rows)]
+
+
+def forced_verify_decision(
+    token_ids: Sequence[int], position: int, accept: int, rows: int
+) -> mtp_v2.Qwen38TTNNVerifyDecision:
+    """The forced verdict of the pass at ``position``: ``accept`` drafts taken, the next token the reference token
+    after the accepted rows, the alignment lanes the reference tokens ``position + 1 .. position + rows``."""
+
+    lanes = forced_verify_tokens(token_ids, position + 1, rows)
+    return mtp_v2.Qwen38TTNNVerifyDecision(accept, lanes[accept], tuple(lanes), {"forced": 1})
+
+
+def forced_verify_plan(position: int, end: int, accept: int) -> tuple[int, int, bool]:
+    """``(valid, scored, last)`` of the pass at ``position`` over the positions up to ``end``: the valid rows left,
+    the rows scored (``min(accept + 1, valid)``: each position exactly once), and whether this pass ends the run."""
+
+    valid = end + 1 - position
+    return valid, min(accept + 1, valid), accept + 1 >= valid
+
+
+@dataclass(frozen=True)
+class Qwen38ForcedVerifyHooks:
+    """What :func:`run_forced_verify` calls: ``enter(tokens, decide)`` the first pass (the eager switch and the
+    bootstrap on ``tokens``), ``step(tokens)`` a later pass, ``leave(position, rows, first)`` commits ``rows`` rows of
+    the last pass and hands off to the 1-row chain at ``position`` (``first`` the position the run entered at),
+    ``fits(position)`` whether a pass fits, ``one_row(position)`` a forced 1-row step that records its row."""
+
+    enter: Callable[[list[int], Callable[..., Any]], Any]
+    step: Callable[[list[int]], Any]
+    leave: Callable[[int, int, int], Any]
+    fits: Callable[[int], bool]
+    one_row: Callable[[int], None]
+
+
+def run_forced_verify(
+    token_ids: Sequence[int],
+    start: int,
+    end: int,
+    schedule: Sequence[int],
+    *,
+    drafts: int,
+    wanted: Sequence[int],
+    rows_out: dict[int, tuple[int, Any]],
+    hooks: Qwen38ForcedVerifyHooks,
+    parse_row: Callable[[Any], Any],
+    min_position: int = CHUNK_ROWS,
+) -> tuple[int, int]:
+    """Consume the positions ``start .. end`` of the reference stream in verify passes whose tokens and verdict are
+    the reference's, scoring row j of a pass at P (position P + j) for j <= accept: ``rows_out[p] = (argmax,
+    candidate row)``.  Positions below ``min_position`` and positions with no room for a pass go through ``one_row``.
+    A pass with fewer valid rows than ``accept + 1`` is the run's last and leaves with the valid rows committed.
+    Returns ``(passes, one_row_steps)``."""
+
+    rows = drafts + 1
+    wanted_set = set(wanted)
+    position, passes, one_row = start, 0, 0
+    entered, first, last_accept = False, start, 0
+    current: dict[str, int] = {}
+
+    def decide(_tokens, head):
+        accept, base = current["accept"], current["position"]
+        for row in range(min(accept + 1, current["valid"])):
+            if base + row in wanted_set:
+                rows_out[base + row] = (int(head.argmaxes[row]), parse_row(head.candidate_rows[row]))
+        return forced_verify_decision(token_ids, base, accept, rows)
+
+    while position <= end:
+        if position < min_position or not hooks.fits(position):
+            if entered:
+                hooks.leave(position, last_accept + 1, first)
+                entered = False
+            hooks.one_row(position)
+            one_row += 1
+            position += 1
+            continue
+        accept = schedule[passes % len(schedule)]
+        valid, scored, last = forced_verify_plan(position, end, accept)
+        current.update(position=position, accept=accept, valid=valid)
+        tokens = forced_verify_tokens(token_ids, position, rows)
+        if entered:
+            hooks.step(tokens)
+        else:
+            hooks.enter(tokens, decide)
+            entered, first = True, position
+        passes += 1
+        last_accept = accept
+        if last:
+            hooks.leave(position + scored, scored, first)
+            entered = False
+            position = end + 1
+        else:
+            position += accept + 1
+    return passes, one_row
 
 
 @dataclass
@@ -1304,6 +1439,21 @@ class Qwen38ChatSession:
         self.row_token = None
         self.committed_vision = ()
 
+    def restore_prefix(
+        self, start: int, token_ids: Sequence[int], layer_blocks: dict[int, tuple[Any, int]], block_size: int
+    ) -> None:
+        """The state at block boundary ``start`` from the GDN layers' blocks instead of ``reset``; the session then holds
+        ``token_ids[:start]`` as committed, with the PLE context the restore returns."""
+
+        context = self.chain.restore_prefix_state(start, token_ids, layer_blocks, block_size)
+        self.committed = list(token_ids[:start])
+        self.ple_context = context
+        self.snapshot = None
+        self.last_finish = None
+        self.row_unconsumed = False
+        self.row_token = None
+        self.committed_vision = ()
+
     def reusable_prefix(self, token_ids: Sequence[int], vision: Sequence[tuple[int, int, str]] = ()) -> tuple[int, str]:
         """How the device meets ``token_ids``: ``(n, "extends")`` when they extend the committed ``n`` ids,
         ``(n, "snapshot")`` when they extend the prompt-end snapshot's, else ``(0, "reset")``. The image spans'
@@ -1684,6 +1834,124 @@ class Qwen38ChatSession:
             rows, mode, chunks, forced, (self.clock_ns() - started_ns) / 1e9, full, gather_ns / 1e9
         )
 
+    def teacher_force_verify(
+        self,
+        token_ids: Sequence[int],
+        *,
+        positions: Sequence[int],
+        accept_schedule: Sequence[int] = (4,),
+        prefill_mode: str | None = None,
+    ) -> Qwen38TeacherForcedRows:
+        """:meth:`teacher_force`'s rows from the MTP VERIFY rows instead of the 1-row TAIL: the same inputs and result.
+        The prompt part goes through the chunk driver as in :meth:`teacher_force` (chunked mode only); each stretch of
+        wanted positions then runs in verify passes on the split form whose 4 draft slots hold the next reference
+        tokens and whose host verdict is forced (:func:`forced_verify_decision`: ``accept_schedule[i % n]`` drafts
+        taken, the reference token after them next): all rows' argmax and candidate rows are read from the head
+        readback and rows 0..accept are scored, so each position is scored once, and the next pass starts at
+        P + accept + 1.  The run's last pass leaves with only its valid rows committed.  Positions below one chunk and
+        positions with no room for a pass go through the 1-row path."""
+
+        if self.sampling is None:
+            raise Qwen38ChatRequestError("teacher forcing with rows needs the candidate row: this chain captured none")
+        if self.mtp is None or self.mtp.split_traces is None or not self.mtp.sampled:
+            raise Qwen38ChatRequestError("the verify gate needs --mtp with the split verify (mtp_sampled)")
+        mode = self.resolve_prefill_mode(prefill_mode)
+        if mode != "chunked":
+            raise Qwen38ChatRequestError("the verify gate needs the chunked prefill (position 0 never verifies)")
+        schedule = tuple(accept_schedule)
+        drafts = self.mtp.drafts
+        if not schedule or any(type(value) is not int or not 0 <= value <= drafts for value in schedule):
+            raise Qwen38ChatRequestError(f"accept schedule {schedule} must hold counts in [0, {drafts}]")
+        wanted_set = set(positions)
+        wanted = sorted(wanted_set)
+        if not wanted or wanted[0] < 0 or wanted[-1] >= len(token_ids):
+            raise Qwen38ChatRequestError(
+                f"wanted positions must lie in [0, {len(token_ids)}), got {wanted[:1]}..{wanted[-1:]}"
+            )
+        token_ids = list(token_ids[: wanted[-1] + 1])
+        if any(type(value) is not int or not 0 <= value < VOCAB_SIZE for value in token_ids):
+            raise Qwen38ChatRequestError("token ids must be vocabulary ids")
+        if self.poisoned:
+            raise Qwen38ChatChainError("session is poisoned by an earlier device failure")
+        started_ns = self.clock_ns()
+        rows: dict[int, tuple[int, Any]] = {}
+        chunks = forced = passes = 0
+        if getattr(self.sampling, "sampler", None) is not None:
+            self.sampling.begin_request(None)
+
+        def one_row(position: int) -> None:
+            following = token_ids[position + 1] if position + 1 < len(token_ids) else None
+            with self.chain.loop_guard():
+                self._forced_step(token_ids[position], following)
+                if position in wanted_set:
+                    rows[position] = (self.chain.read_token_row(), self.sampling.read_candidate_row())
+
+        def leave(position: int, committed_rows: int, first: int) -> None:
+            self.ple_context = self.chain.mtp_leave(position=position, committed_rows=committed_rows)
+            self.committed.extend(token_ids[first:position])
+
+        def enter(tokens: list[int], decide: Callable[..., Any]) -> None:
+            self.chain.mtp_enter(tokens[0], self.ple_context, decide=decide, bootstrap_tokens=tokens)
+
+        hooks = Qwen38ForcedVerifyHooks(
+            enter=enter,
+            step=self.chain.mtp_step_forced,
+            leave=leave,
+            fits=self.chain.mtp_pass_fits,
+            one_row=one_row,
+        )
+        parse_row = lambda row: Qwen38CandidateRow.from_host_row(  # noqa: E731
+            row.reshape(SAMPLING_CANDIDATE_ROW_SHAPE).clone()
+        )
+        try:
+            self.reset()
+            next_wanted = 0
+            while len(self.committed) < len(token_ids):
+                index = len(self.committed)
+                gap = wanted[next_wanted] - index
+                if self.chunk_prefill_rows(gap) >= CHUNK_PREFILL_MIN_ROWS:
+                    result = self._prefill_chunked(
+                        token_ids[index : wanted[next_wanted]], token_ids[wanted[next_wanted]], None
+                    )
+                    chunks += result.timing.chunks
+                    forced += result.timing.alignment_steps
+                    continue
+                end = wanted[next_wanted]
+                next_wanted += 1
+                while next_wanted < len(wanted):
+                    gap = wanted[next_wanted] - (end + 1)
+                    if gap - alignment_steps(end + 1, gap) >= CHUNK_PREFILL_MIN_ROWS:
+                        break
+                    end = wanted[next_wanted]
+                    next_wanted += 1
+                run_passes, run_forced = run_forced_verify(
+                    token_ids,
+                    index,
+                    end,
+                    schedule,
+                    drafts=drafts,
+                    wanted=wanted,
+                    rows_out=rows,
+                    hooks=hooks,
+                    parse_row=parse_row,
+                )
+                passes += run_passes
+                forced += run_forced
+            position = self.chain.position()
+            if position != len(self.committed):
+                raise Qwen38ChatChainError(
+                    f"device position {position} vs committed input sequence length {len(self.committed)}"
+                )
+        except BaseException:
+            self.poisoned = True
+            raise
+        self.last_finish = "length"
+        self.row_unconsumed = False  # the last leave rebuilt the 1-row buffers; no token waits in the row
+        self.row_token = None
+        return Qwen38TeacherForcedRows(
+            rows, mode, chunks, forced, (self.clock_ns() - started_ns) / 1e9, verify_passes=passes
+        )
+
 
 class Qwen38TextStream:
     """Incremental detokenizer: decode the unemitted tail, hold it while it ends in U+FFFD (a split UTF-8 sequence)."""
@@ -1721,7 +1989,14 @@ def resolve_route(hardware_profile: ResidentHardwareProfile) -> tuple[ResidentHa
         document, expected_device_nodes=set(hardware_profile.device_nodes)
     )
     derivation: dict[str, Any] = {"cluster_descriptor": str(descriptor_path), "chips_with_mmio": chips_with_mmio}
-    if hardware_profile.ethernet_graph == "line":
+    if not hardware_profile.derive_route:
+        # The default system mesh opens without physical ids, in the order the fabric solver picks; the placement
+        # needs that order before the open, so the caller names it (QWEN38_X8_ROUTE, e.g. 0,4,5,6,7,3,2,1; the mesh
+        # open checks it against the real order) or gets the sorted chip ids.
+        named = os.environ.get("QWEN38_X8_ROUTE")
+        route = tuple(int(value) for value in named.split(",")) if named else tuple(sorted(chips_with_mmio))
+        derivation["route_derivation"] = "default_system_mesh"
+    elif hardware_profile.ethernet_graph == "line":
         route = physical_route.derive_canonical_line_route(document, chips_with_mmio)
         derivation["route_derivation"] = physical_route.derive_canonical_line_route.__name__
     else:
@@ -1946,6 +2221,32 @@ class Qwen38ChainMTP:
         return summary
 
 
+SPIN_TIMEOUT_S = 60.0
+
+
+def _open_pools(model: Any, paging: Any, pools: Any) -> tuple[Any, Any, bool]:
+    """(paging, pools, pools_owned) for the open: given a paging and no pools the model allocates them (validated
+    against its allocated context); given pools the caller owns them."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
+
+    if paging is None:
+        return None, pools, False
+    qsa_module.validate_index_paging(paging, model.allocated_context)
+    if pools is not None:
+        return paging, pools, False
+    return paging, model.allocate_paged_pools(paging), True
+
+
+def _open_mtp_pools(mtp_components: Any, paging: Any) -> Any:
+    """The MTP QSA layer's pools for the open (None unpaged): the layer shares the target's page table, so its pools
+    follow the same paging; open allocates and owns them (the MTP layer exists only after its build)."""
+
+    if paging is None or mtp_components is None:
+        return None
+    return mtp_components.decoder_layer.attention.allocate_paged_pools(paging)
+
+
 @dataclass
 class Qwen38TracedChain:
     """The traced decode chain kept open for serving: 8 decode traces, the persistent token and PLE rows, and the
@@ -2001,6 +2302,26 @@ class Qwen38TracedChain:
     _page_table_ids: tuple[int, ...] | None = field(default=None, repr=False)
 
     @property
+    def paging(self) -> Any:
+        return self.paging_config
+
+    @property
+    def pools(self) -> Any:
+        return self.paged_pools
+
+    def write_page_table(self, block_ids: Sequence[int]) -> bool:
+        """Upload the chain page table (every row = ``block_ids``) unless it already holds them; True if written."""
+
+        if self.paging_config is None:
+            raise Qwen38ChatChainError("write_page_table needs a paged chain (open with paging)")
+        ids = tuple(int(block) for block in block_ids)
+        if ids == self._page_table_ids:
+            return False
+        self.built_target.model.write_generic_page_table(self.state, ids)
+        self._page_table_ids = ids
+        return True
+
+    @property
     def mesh(self) -> Any:
         return self.construction.builder.mesh_device
 
@@ -2013,7 +2334,19 @@ class Qwen38TracedChain:
     # -- the per-step primitives the session calls --------------------------------------------
 
     def write_token_row(self, token_id: int) -> None:
+        self._token_row_value = None  # the row is rewritten from the host: no device-produced value is on record
         ttnn.copy_host_to_device_tensor(resident_decode.device_token_row(self.mesh, token_id), self.token_row_io)
+
+    def feed_token_row(self, token_id: int) -> bool:
+        """write_token_row unless the persistent token row already holds ``token_id`` the
+        greedy TAIL resolves its argmax into token_row_io, the same buffer and FP32 tile format HEAD reads, and the
+        blocking read_token_row recorded that value.  The record is valid only from that read to the next HEAD (or host
+        write); an MTP chain (HEAD also reads the MTP next-token input) always writes.  Returns True if it wrote."""
+
+        if self.mtp is None and getattr(self, "_token_row_value", None) == token_id:
+            return False
+        self.write_token_row(token_id)
+        return True
 
     def write_mtp_next_token(self, next_token_id: int | None) -> None:
         """MTP chains: the TAIL's MTP row consumes the token at P + 1: this one, or None for the step's own argmax."""
@@ -2021,27 +2354,92 @@ class Qwen38TracedChain:
         self.mtp.step_inputs.write_next_token(next_token_id)
         self.mtp.step_written = True
 
-    def execute_head(self, residue: int) -> None:
+    def prepare_sampled_step(self) -> None:
+        """Before every replay of the sampler set's TAIL: the standard sampler's host seed write (no-op without it)."""
+
+        if self.ttsampler is not None:
+            self.ttsampler.write_step_seeds()
+
+    def execute_head(self, residue: int, sampled: bool = False) -> None:
+        """HEAD(residue) of the set ``sampled`` names: the sampler set when True or when the chain has one set, else
+        the greedy set (HEAD and TAIL of one step must run the same set)."""
+
+        self._token_row_value = None  # HEAD consumes the row; TAIL rewrites it, so only a later read re-records
         if self.mtp is not None and not self.mtp.step_written:
             self.write_mtp_next_token(None)  # a device-token step: the MTP row takes the resolved argmax
-        ttnn._ttnn_execute_trace(self.mesh, self.head_trace_ids[residue], cq_id=0, blocking=False)
+        ids = self.head_trace_ids if sampled or not self.greedy_head_trace_ids else self.greedy_head_trace_ids
+        ttnn._ttnn_execute_trace(self.mesh, ids[residue], cq_id=0, blocking=False)
 
-    def execute_tail(self, residue: int) -> None:
-        ttnn._ttnn_execute_trace(self.mesh, self.tail_trace_ids[residue], cq_id=0, blocking=False)
+    def execute_tail(self, residue: int, sampled: bool = False) -> None:
+        ids = self.tail_trace_ids if sampled or not self.greedy_tail_trace_ids else self.greedy_tail_trace_ids
+        ttnn._ttnn_execute_trace(self.mesh, ids[residue], cq_id=0, blocking=False)
         if self.mtp is not None:
             self.mtp.step_written = False
+        self.prove_ple_reads()  # the PLE row's identity proofs run behind the enqueued TAIL, not between HEAD and TAIL
+
+    def prove_ple_reads(self) -> None:
+        """Run the PLE row reads' identity proofs left by a deferred ``prepare_ple_row`` (host fast); raises the
+        same error as the inline proof.  Also called before the next lookup and at every blocking readback fence, so
+        no payload outlives its proof."""
+
+        proofs = getattr(self, "_ple_proofs", None)
+        if proofs:
+            self.built_target.model.layers[1].ple.resident_lookup.prove_deferred(proofs)
 
     def refresh_ple_row(self, token_id: int, context: tuple[int, int] | None) -> tuple[int, int]:
         """Scalar n-gram hash of (x_t, context), 16 PLE rows by pread, 5,120 B ROW_MAJOR write behind HEAD(t)."""
 
-        ple_owner = self.built_target.model.layers[1].ple
-        payload, next_context = ple_owner.resident_lookup.lookup_token(token_id, context)
-        host_row, _row = resident_decode.ple_host_row(self.ple_row_mapper, payload)
-        ttnn.copy_host_to_device_tensor(host_row, self.prepared.ple.embedding_sharded)
+        host_row, next_context = self.prepare_ple_row(token_id, context)
+        self.upload_ple_row(host_row)
         return next_context
 
+    def prepare_ple_row(self, token_id: int, context: tuple[int, int] | None) -> tuple[Any, tuple[int, int]]:
+        """The pure-host half of refresh_ple_row (lookup + host mesh tensor): no device access, so it can run before
+        HEAD(t) is enqueued."""
+
+        ple_owner = self.built_target.model.layers[1].ple
+        self.prove_ple_reads()
+        # the proofs follow the TAIL enqueue (execute_tail), outside the HEAD -> TAIL window
+        proofs = self.__dict__.setdefault("_ple_proofs", [])
+        payload, next_context = ple_owner.resident_lookup.lookup_token(token_id, context, proofs)
+        if os.environ.get("QWEN38_PLE_UPLOAD", "reuse") not in ("0", "fresh") and not getattr(
+            self, "_ple_upload_pending", False
+        ):
+            # One host mesh tensor over a persistent torch buffer (the mapper borrows it, checked on device in
+            # x47): per token only the 5,120 B are copied in.  Only while no upload from the buffer can still be in
+            # flight: upload_ple_row sets _ple_upload_pending, and only a blocking readback of a later TAIL
+            # (mark_ple_fenced) clears it, so a caller without that fence gets the fresh from_torch row.
+            if len(payload) != resident_decode.PLE_EMBEDDING_UPLOAD_BYTES:
+                raise ValueError(f"host PLE lookup must return {resident_decode.PLE_EMBEDDING_UPLOAD_BYTES} B")
+            reuse = getattr(self, "_ple_reuse", None)
+            if reuse is None:
+                buffer = torch.zeros(1, 1, 1, resident_decode.PLE_EMBEDDING_WIDTH, dtype=torch.bfloat16)
+                host_row = ttnn.from_torch(
+                    buffer, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.ple_row_mapper
+                )
+                reuse = self._ple_reuse = (buffer, host_row)
+            buffer, host_row = reuse
+            buffer.copy_(torch.frombuffer(payload, dtype=torch.bfloat16).reshape(buffer.shape))
+            return host_row, next_context
+        host_row, _row = resident_decode.ple_host_row(self.ple_row_mapper, payload)
+        return host_row, next_context
+
+    def upload_ple_row(self, host_row: Any) -> None:
+        ttnn.copy_host_to_device_tensor(host_row, self.prepared.ple.embedding_sharded)
+        reuse = getattr(self, "_ple_reuse", None)
+        if reuse is not None and host_row is reuse[1]:
+            self._ple_upload_pending = True  # the persistent buffer is not to be rewritten until a fence
+
+    def mark_ple_fenced(self) -> None:
+        """A blocking readback of a TAIL that ran after the last upload completed: the persistent PLE host buffer is
+        free again.  Called only by the blocking readback sites (read_token_row, the full-logits read)."""
+
+        self.prove_ple_reads()
+        self._ple_upload_pending = False
+
     def read_token_row_nonblocking(self) -> Any:
-        return ttnn.from_device(ttnn.get_device_tensors(self.token_row_io)[0], blocking=False)
+        shard = ttnn.get_device_tensors(self.token_row_io)[0]
+        return host_spin.start_read(shard)  # a NaN-filled host tensor the waits poll
 
     def record_event(self) -> Any:
         return ttnn.record_event(self.mesh, cq_id=0)
@@ -2054,8 +2452,96 @@ class Qwen38TracedChain:
     def pending_value(pending: Any) -> int:
         return resident_decode.token_row_host_value(ttnn.to_torch(pending))
 
+    def note_token_row_value(self, value: int) -> None:
+        """The persistent token row holds ``value``: a waited non-blocking read of it with no HEAD or host write since
+        (the async decode's quiesce); the next ``feed_token_row`` of that token skips the write."""
+
+        self._token_row_value = value
+
     def read_token_row(self) -> int:
-        return resident_decode.token_row_value(self.token_row_io)
+        value = self._read_token_row_spin()
+        self._token_row_value = value  # what the device's token row holds now (nothing runs between read and HEAD)
+        self.mark_ple_fenced()
+        return value
+
+    def read_token_row_lean(self) -> int:
+        """read_token_row on the lean path: the spin read with the per-step env
+        lookups and the second numpy image dropped; the same record of the row and the same fence."""
+
+        value = self._read_token_row_spin_lean()
+        self._token_row_value = value
+        if self.__dict__.get("_ple_proofs"):  # execute_tail proved them already; this keeps the fence's own guarantee
+            self.prove_ple_reads()
+        self._ple_upload_pending = False
+        return value
+
+    def _read_token_row_spin_lean(self) -> int:
+        """_read_token_row_spin with one numpy image per poll: the poll that sees the value is also the image the dtype,
+        shape, finite and integral checks run on (token_row_numpy_value took a second image after the wait)."""
+
+        shard = self._token_read_cache()[1]
+        sentinel = self.__dict__.get("_spin_sentinel")
+        if sentinel is None:
+            sentinel = self._spin_sentinel = torch.full(resident_decode.TOKEN_ROW_SHAPE, float("nan"))
+        host = ttnn.from_torch(sentinel, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+        ttnn.copy_device_to_host_tensor(shard, host, blocking=False)
+        expected_shape = tuple(resident_decode.TOKEN_ROW_SHAPE)
+        polls = 0
+        deadline = time.perf_counter() + SPIN_TIMEOUT_S
+        while True:
+            array = host.to_numpy()
+            value = array.item(0)
+            polls += 1
+            if value == value:
+                break
+            if polls % 4096 == 0 and time.perf_counter() > deadline:
+                raise resident_decode.ResidentDecodeError("token row spin read: no value after 60 s")
+        if array.dtype.name != "float32" or array.shape != expected_shape:
+            raise resident_decode.ResidentDecodeError(
+                f"token row readback is {array.dtype} {tuple(array.shape)}, expected FP32 {expected_shape}"
+            )
+        if not math.isfinite(value) or value != int(value):
+            raise resident_decode.ResidentDecodeError(f"token row holds the non-integral value {value}")
+        log = self.__dict__.setdefault("spin_poll_log", [])
+        if len(log) < 4096:
+            log.append(polls)
+        self._spin_keep = (host, self.__dict__.get("_spin_keep", (None,))[0])
+        return int(value)
+
+    def _token_read_cache(self) -> tuple[Any, Any, Any]:
+        """Device 0's replica of the token row and one persistent host tensor of the same spec, built once per
+        ``token_row_io`` object (the row is replicated; the blocking read takes device 0's copy as before)."""
+
+        cache = self.__dict__.get("_token_cache")
+        if cache is None or cache[0] is not self.token_row_io:
+            shard = ttnn.get_device_tensors(self.token_row_io)[0]
+            cache = self._token_cache = (self.token_row_io, shard, ttnn.from_device(shard, blocking=True))
+        return cache
+
+    def _read_token_row_spin(self) -> int:
+        """A non-blocking copy into a host tensor that holds NaN, polled until the
+        first element changes (the device's id is a finite integer)."""
+
+        shard = self._token_read_cache()[1]
+        sentinel = self.__dict__.get("_spin_sentinel")
+        if sentinel is None:
+            sentinel = self._spin_sentinel = torch.full(resident_decode.TOKEN_ROW_SHAPE, float("nan"))
+        host = ttnn.from_torch(sentinel, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+        ttnn.copy_device_to_host_tensor(shard, host, blocking=False)
+        polls = 0
+        deadline = time.perf_counter() + SPIN_TIMEOUT_S
+        while True:
+            value = host.to_numpy().item(0)
+            polls += 1
+            if value == value:
+                break
+            if polls % 4096 == 0 and time.perf_counter() > deadline:
+                raise resident_decode.ResidentDecodeError("token row spin read: no value after 60 s")
+        log = self.__dict__.setdefault("spin_poll_log", [])
+        if len(log) < 4096:
+            log.append(polls)
+        self._spin_keep = (host, self.__dict__.get("_spin_keep", (None,))[0])  # keep the last two host tensors alive
+        return resident_decode.token_row_numpy_value(host)
 
     def position(self) -> int:
         return self.state.position.read()
@@ -2101,6 +2587,35 @@ class Qwen38TracedChain:
             raise Qwen38ChatChainError(
                 f"restore left the device position at {position}, expected {self.snapshot.position}"
             )
+
+    def restore_prefix_state(
+        self, position: int, token_ids: Sequence[int], layer_blocks: dict[int, tuple[Any, int]], block_size: int
+    ) -> tuple[int, int]:
+        """The generic state at block boundary ``position`` from the GDN layers' K/V pool blocks (position, GDN phases
+        and QSA staging included), then the device position read back.  Returns the PLE n-gram context the next chunk
+        prefill takes: the raw history ``(token_ids[position - 2], token_ids[position - 1])``."""
+
+        if position < 2 or position > len(token_ids):
+            raise Qwen38ChatChainError(
+                f"restore position {position} needs two prompt tokens before it ({len(token_ids)})"
+            )
+        self.built_target.model.restore_boundary_state(
+            self.state, layer_blocks, block_size=block_size, position=position
+        )
+        if self.mtp is not None:
+            self.mtp.alignment.layer.reset_generic_state_inplace(self.mtp.alignment.generic_state)
+            self.mtp.step_written = False
+        ttnn.synchronize_device(self.mesh)
+        device_position = self.state.position.read()
+        if device_position != position:
+            raise Qwen38ChatChainError(f"restore left the device position at {device_position}, expected {position}")
+        return (int(token_ids[position - 2]), int(token_ids[position - 1]))
+
+    def save_prefix_state(self, position: int, layer_blocks: dict[int, tuple[Any, int]], block_size: int) -> None:
+        """The GDN layers' state at block boundary ``position`` into their K/V pool blocks (device copies queued
+        behind the work that produced the state)."""
+
+        self.built_target.model.save_boundary_state(self.state, layer_blocks, block_size=block_size, position=position)
 
     def chunk_prefill(
         self,
@@ -2167,15 +2682,23 @@ class Qwen38TracedChain:
         decide: Callable[..., Any] | None = None,
         before_verify_sampled: Callable[[list[int]], Any] | None = None,
         record_candidate_rows: bool = False,
+        bootstrap_tokens: Sequence[int] | None = None,
     ) -> mtp_v2.Qwen38TTNNMTPPassRecord:
-        """Eager switch into verify mode, then the bootstrap pass with row 0 ``first_token``; returns its record.
-
-        Neither hook runs the fused verify traces (greedy); ``decide`` runs the split traces, the host deciding
-        between head and tail; ``before_verify_sampled`` writes each pass's uniforms and runs the device-decided
-        traces."""
+        """Eager switch into verify mode at the device position (the host's committed count), then the bootstrap
+        pass whose row 0 is ``first_token`` (placeholder drafts).  Returns the pass record.  The pass loop's form:
+        no ``decide`` (a greedy request) runs the fused verify traces, the device's verdict inside the body (no head
+        readback, no host decision: the pinned greedy stream); ``decide`` (a sampled request's acceptance) runs the
+        split traces, the host deciding between the head and the tail (``mtp_sampled`` chains only);
+        ``before_verify_sampled`` writes each pass's uniforms and runs the device-decided traces.
+        ``bootstrap_tokens`` (``[first_token, d_1 .. d_k]``) replace the placeholder drafts: the teacher-forced
+        verify gate's reference tokens."""
 
         mtp = self.mtp
         model = self.built_target.model
+        if bootstrap_tokens is not None and (
+            len(bootstrap_tokens) != mtp.drafts + 1 or int(bootstrap_tokens[0]) != first_token
+        ):
+            raise Qwen38ChatChainError(f"bootstrap tokens must be [first_token, {mtp.drafts} drafts]")
         if mtp.chain is not None:
             raise Qwen38ChatChainError("the MTP pass loop is already active")
         if decide is not None and before_verify_sampled is not None:
@@ -2220,7 +2743,9 @@ class Qwen38TracedChain:
             record_candidate_rows=record_candidate_rows,
             early_reader=early_reader,
         )
-        return mtp.record(mtp.chain.bootstrap([first_token] + [MTP_BOOTSTRAP_DRAFT_TOKEN] * mtp.drafts))
+        if bootstrap_tokens is None:
+            bootstrap_tokens = [first_token] + [MTP_BOOTSTRAP_DRAFT_TOKEN] * mtp.drafts
+        return mtp.record(mtp.chain.bootstrap(list(bootstrap_tokens)))
 
     def mtp_read_full_logits_rows(self) -> torch.Tensor:
         """Eager fp32 ``[rows, VOCAB]`` gather of the head's verify logits: the split verify's fallback for a row
@@ -2234,6 +2759,11 @@ class Qwen38TracedChain:
         if self.mtp.chain is None:
             raise Qwen38ChatChainError("the MTP pass loop is not active")
         return self.mtp.record(self.mtp.chain.step())
+
+    def mtp_step_forced(self, tokens: Sequence[int]) -> mtp_v2.Qwen38TTNNMTPPassRecord:
+        if self.mtp.chain is None:
+            raise Qwen38ChatChainError("the MTP pass loop is not active")
+        return self.mtp.record(self.mtp.chain.step_forced(tokens))
 
     def mtp_leave(self, *, position: int, committed_rows: int) -> tuple[int, int] | None:
         """Commit ``committed_rows`` of the last pass (its commit trace) and rebuild the 1-row buffers at ``position``."""
@@ -2273,6 +2803,10 @@ class Qwen38TracedChain:
         mtp_sampled: bool = False,
         mtp_device_accept: bool = False,
         mtp_ple_early: bool = False,
+        paging=None,
+        pools=None,
+        greedy_tail_set: bool = False,
+        ttsampler: bool = False,
     ) -> Qwen38TracedChain:
         """Build the target, allocate the states, run the warm pass under the miss guard and capture the traces.
 
@@ -2290,6 +2824,14 @@ class Qwen38TracedChain:
             raise ValueError(f"device_sampler must be a bool, got {device_sampler!r}")
         if device_sampler and not sampling:
             raise ValueError("device_sampler needs sampling: the composite reads the candidate row")
+        if type(greedy_tail_set) is not bool:
+            raise ValueError(f"greedy_tail_set must be a bool, got {greedy_tail_set!r}")
+        if greedy_tail_set and (not device_sampler or mtp is not None):
+            raise ValueError("greedy_tail_set needs device_sampler and no mtp")
+        if type(ttsampler) is not bool:
+            raise ValueError(f"ttsampler must be a bool, got {ttsampler!r}")
+        if ttsampler and (not sampling or not greedy_tail_set or mtp is not None):
+            raise ValueError("ttsampler needs sampling and greedy_tail_set and no mtp")
         if long_chunks and (not chunked_prefill or chunk_gdn_step_anchor):
             raise ValueError("long chunks need the chunked prefill and run without the GDN step anchor")
         if mtp is not None and mtp not in MTP_DRAFTS:
@@ -2359,6 +2901,8 @@ class Qwen38TracedChain:
                 f"expected {resident_decode.EXPECTED_CACHE_LOADS}"
             )
         model = built_target.model
+        # the pools first: the MTP admission below and every later allocation read the live free DRAM
+        paging, pools, pools_owned = _open_pools(model, paging, pools)
         lm_head = model.model_io.lm_head
         mtp_components = None
         mtp_dram_bytes_per_bank: dict[str, int] = {}
@@ -2397,7 +2941,8 @@ class Qwen38TracedChain:
                     f"expected {MTP_EXPECTED_CACHE_LOADS}"
                 )
             marker("after-chat-mtp-build")
-        state = model.allocate_generic_state()
+        mtp_pools = _open_mtp_pools(mtp_components, paging)
+        state = model.allocate_generic_state(paging=paging, pools=pools)
         chunk_state = None
         long_chunk_state = None
         if chunked_prefill:
@@ -2431,6 +2976,7 @@ class Qwen38TracedChain:
                 mtp_components=mtp_components,
                 gdn_step_anchor_layers=MTP_GDN_ANCHOR_LAYERS[mtp_gdn_anchor],
                 candidates_constants=None if sampling_extension is None else sampling_extension.constants,
+                mtp_pools=mtp_pools,
             )
             chain_mtp = Qwen38ChainMTP(
                 drafts=mtp,
@@ -2477,6 +3023,11 @@ class Qwen38TracedChain:
         prepared = model.prepare_generic_decode_inputs(SEED_TOKEN_ID, state, device_token=token_row_io)
         ple_row_mapper = ttnn.ShardTensor2dMesh(mesh, mesh_shape=MESH_SHAPE, dims=(None, 3))
         synchronize()
+        ttsampler_object = None
+        ttsampler_out_tok = None
+        if ttsampler:
+            ttsampler_object = build_ttsampler(mesh, construction.builder.tt_ccl)
+            ttsampler_out_tok = ttsampler_object.make_out_tok()
         chain = cls(
             construction=construction,
             built_target=built_target,
@@ -2484,6 +3035,8 @@ class Qwen38TracedChain:
             prepared=prepared,
             token_row_io=token_row_io,
             ple_row_mapper=ple_row_mapper,
+            ttsampler=ttsampler_object,
+            ttsampler_out_tok=ttsampler_out_tok,
             head_trace_ids=[],
             tail_trace_ids=[],
             captures=[],
@@ -2494,6 +3047,7 @@ class Qwen38TracedChain:
             open_seconds=0.0,
             misses_forbidden=False,
             chunk_state=chunk_state,
+            slab_state=slab_state,
             sampling=(
                 sampling_extension
                 if sampling_extension is not None
@@ -2506,7 +3060,13 @@ class Qwen38TracedChain:
             chunk_gdn_step_anchor=chunk_gdn_step_anchor,
             mtp=chain_mtp,
             snapshot=snapshot,
+            paging_config=paging,
+            paged_pools=pools,
+            pools_owned=pools_owned,
+            mtp_paged_pools=mtp_pools,
         )
+        if ttsampler:
+            chain.sampling.enable_ttsampler(ttsampler_object, ttsampler_out_tok)
 
         def warm_step(position: int, warm_token_id: int, ple_context, *, mtp_next: int | None):
             """One eager 1-row step: PLE row (checked against the host oracle), the body, the epilogue's ops."""
@@ -2683,6 +3243,18 @@ class Qwen38TracedChain:
             synchronize()
             marker("after-chat-mtp-warm-pass")
 
+        # An MTP chain pads its last pass only under the MTP cost plan.
+        warm_padded = chain_mtp is None or mtp_prefill_plan() == "cost"
+
+        def warm_padded_hand_off(tail_state: Any, real_rows: int, twin: Any = None) -> None:
+            model.write_chunk_pad(tail_state, real_rows)
+            model.finish_prefill(state, chunk_state, real_rows, tail=(tail_state, real_rows))
+            if twin is not None:
+                chain_mtp.chunk_extension.finish_chunk(
+                    model, prefilled=real_rows, tail=(tail_state, real_rows), long=twin
+                )
+            synchronize()
+
         if slab_rows is not None:
             # One eager slab from the reset state: its programs compile here, before the miss guard.
             marker("before-chat-slab-warm-pass")
@@ -2704,6 +3276,10 @@ class Qwen38TracedChain:
             actual = state.position.read()
             if actual != slab_rows:
                 raise Qwen38ChatChainError(f"warm slab position counter {actual} vs expected {slab_rows}")
+            if warm_padded:
+                # The padded slab's hand-off (the cost plan): the kept-tile copies and the PLE history rows
+                # are eager programs, compiled here; the next warm block resets the generic state this leaves behind.
+                warm_padded_hand_off(slab_state, slab_rows - 5, slab_extension)
             marker("after-chat-slab-warm-pass")
         if long_chunks:
             # One eager 128-row chunk from the reset state (with MTP the 128-row twin's too): its programs compile
@@ -2725,6 +3301,8 @@ class Qwen38TracedChain:
             actual = state.position.read()
             if actual != LONG_CHUNK_ROWS:
                 raise Qwen38ChatChainError(f"warm long chunk position counter {actual} vs expected {LONG_CHUNK_ROWS}")
+            if warm_padded:
+                warm_padded_hand_off(long_chunk_state, LONG_CHUNK_ROWS - 5, long_chunk_extension)  # as the slab's
             marker("after-chat-long-chunk-warm-pass")
         if chunked_prefill:
             # One eager chunk from the reset state (the chunk body's programs compile here) and both hand-off
@@ -2843,6 +3421,8 @@ class Qwen38TracedChain:
                     f"GDN ring phases {label} residue {residue}: actual {actual} vs expected {expected}"
                 )
 
+        greedy_round = False  # the greedy TAIL set's capture round (``greedy_tail_set``)
+
         def capture_epilogue(trace_output: Any) -> tuple[Any, Any]:
             """TAIL's last ops: local candidates, device greedy resolve, copy into the persistent token row, plus the
             sampling chain's candidate row and the MTP layer's row when present."""
@@ -2860,7 +3440,7 @@ class Qwen38TracedChain:
                     chain.sampling.trace_logits.append(trace_output.logits)
                 return candidates, trace_token_row
             if chain.sampling is not None:
-                return chain.sampling.capture_epilogue(trace_output, token_row_io)
+                return chain.sampling.capture_epilogue(trace_output, token_row_io, greedy_only=greedy_round)
             if trace_output.logits is None:
                 raise Qwen38ChatChainError("TAIL capture returned no logits")
             candidates = lm_head.greedy_candidates(trace_output.logits)
@@ -2870,7 +3450,11 @@ class Qwen38TracedChain:
         marker("before-chat-captures")
         capture_ns = 0
         dram_before_captures = dram_allocated_per_bank()
-        for phase in range(RESIDUE_CLASSES):
+        for greedy_round, phase in [
+            (round_is_greedy, phase)
+            for round_is_greedy in ((False, True) if greedy_tail_set else (False,))
+            for phase in range(RESIDUE_CLASSES)
+        ]:
             capture = model.capture_decode_generic(
                 prepared,
                 state,
@@ -2897,19 +3481,21 @@ class Qwen38TracedChain:
                     f"capture residue {phase} attempted host I/O in-body: {capture.guard_attempts}"
                 )
             chain.captures.append(capture)
-            chain.head_trace_ids.append(
+            (chain.greedy_head_trace_ids if greedy_round else chain.head_trace_ids).append(
                 capture.trace_ids[Qwen38TTNNGenericTraceKey("head", phase, resident_decode.SINGLE_TRACE_INDEXER_REGIME)]
             )
-            chain.tail_trace_ids.append(
+            (chain.greedy_tail_trace_ids if greedy_round else chain.tail_trace_ids).append(
                 capture.trace_ids[Qwen38TTNNGenericTraceKey("tail", phase, resident_decode.SINGLE_TRACE_INDEXER_REGIME)]
             )
             capture_ns += sum(capture.capture_ns.values())
             candidates, trace_token_row = capture.epilogue
-            chain.trace_candidates.append(candidates)
-            chain.trace_token_rows.append(trace_token_row)
-            acknowledge_corruptible(candidates.local_indices)
-            acknowledge_corruptible(candidates.local_values)
-            if chain.sampling is not None:
+            if candidates is not None:  # the ttsampler set's TAIL has no greedy candidates
+                chain.trace_candidates.append(candidates)
+                acknowledge_corruptible(candidates.local_indices)
+                acknowledge_corruptible(candidates.local_values)
+            if trace_token_row is not None:
+                chain.trace_token_rows.append(trace_token_row)
+            if chain.sampling is not None and not greedy_round:
                 chain.sampling.mark_trace_rows_corruptible()
             synchronize()
         marker("after-chat-captures")
@@ -3101,6 +3687,8 @@ class Qwen38TracedChain:
         return (
             self.head_trace_ids
             + self.tail_trace_ids
+            + self.greedy_head_trace_ids
+            + self.greedy_tail_trace_ids
             + [
                 trace_id
                 for trace_id in (self.chunk_trace_id, self.long_chunk_trace_id, self.slab_trace_id)
@@ -3123,6 +3711,8 @@ class Qwen38TracedChain:
             ttnn.release_trace(mesh, trace_id)
         self.head_trace_ids.clear()
         self.tail_trace_ids.clear()
+        self.greedy_head_trace_ids.clear()
+        self.greedy_tail_trace_ids.clear()
         self.chunk_trace_id = None
         self.long_chunk_trace_id = None
         self.slab_trace_id = None
@@ -3174,6 +3764,17 @@ class Qwen38TracedChain:
             self.built_target.model.release_generic_snapshot(self.snapshot)
             self.snapshot = None
         self.built_target.model.release_generic_state(self.state)
+        if (
+            self.pools_owned and self.paged_pools is not None
+        ):  # after every state on them; lanes are released by their owner first
+            for pool in self.paged_pools.values():
+                ttnn.deallocate(pool.kv)
+                ttnn.deallocate(pool.index)
+            self.paged_pools = None
+        if self.mtp_paged_pools is not None:
+            ttnn.deallocate(self.mtp_paged_pools.kv)
+            ttnn.deallocate(self.mtp_paged_pools.index)
+            self.mtp_paged_pools = None
         ttnn.synchronize_device(mesh)
         self.built_target.components.close_resident_experts()
         ttnn.synchronize_device(mesh)

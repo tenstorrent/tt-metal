@@ -193,17 +193,19 @@ def b5b_runtime_surface() -> dict[str, Any]:
 
 def download_trace_tensor(tensor: Any, *, label: str) -> tuple[torch.Tensor, ...]:
     locals_in_order = tuple(ttnn.get_device_tensors(tensor))
-    if len(locals_in_order) != 4:
-        raise ResidentDecodeError(f"{label} has {len(locals_in_order)} device tensors, expected four")
+    if len(locals_in_order) != TP_SIZE:
+        raise ResidentDecodeError(f"{label} has {len(locals_in_order)} device tensors, expected {TP_SIZE}")
     return tuple(ttnn.to_torch(local).contiguous() for local in locals_in_order)
 
 
 def ple_host_row(row_mapper: Any, payload: bytearray) -> tuple[Any, torch.Tensor]:
-    """The 5,120 B of one PLE row as a ROW_MAJOR bf16 host mesh tensor, width-sharded four ways.
+    """The 5,120 B of one PLE row as a ROW_MAJOR bf16 host mesh tensor, width-sharded over the TP_SIZE devices.
 
-    copy_host_to_device_tensor writes the four 1,280 B shards straight into the persistent [1,1,1,640] DRAM input
-    (same shape, dtype and layout, so the captured address is kept and nothing is allocated per token); the captured
-    body tilizes the row.  Returns the host tensor and its torch view.
+    The persistent PLE input is interleaved DRAM ROW_MAJOR bf16 [1,1,1,2560 // TP_SIZE]
+    per device; copy_host_to_device_tensor writes these TP_SIZE (2560 // TP_SIZE) * 2 B shards straight
+    into it (same shape, dtype and layout, so the captured address is kept and
+    no device allocation, eager copy or host tilize happens per token) and the
+    captured body tilizes the row.  Returns the host tensor and its torch view.
     """
 
     if len(payload) != PLE_EMBEDDING_UPLOAD_BYTES:
@@ -239,8 +241,23 @@ def token_row_value(token_row: Any) -> int:
     return token_row_host_value(ttnn.to_torch(ttnn.get_device_tensors(token_row)[0]))
 
 
+def token_row_numpy_value(host: Any) -> int:
+    """token_row_host_value for the persistent host tensor's numpy image: the same checks (FP32,
+    TOKEN_ROW_SHAPE, finite, integral) on the same element, without a torch view per step."""
+
+    array = host.to_numpy()
+    if array.dtype.name != "float32" or array.shape != tuple(TOKEN_ROW_SHAPE):
+        raise ResidentDecodeError(
+            f"token row readback is {array.dtype} {tuple(array.shape)}, expected FP32 {TOKEN_ROW_SHAPE}"
+        )
+    value = array.item(0)
+    if not math.isfinite(value) or value != int(value):
+        raise ResidentDecodeError(f"token row holds the non-integral value {value}")
+    return int(value)
+
+
 def require_token_row_holds(token_row: Any, expected: torch.Tensor, *, label: str) -> None:
-    """Require all four replicas of ``token_row`` to equal the host row ``expected``."""
+    """Require all TP_SIZE replicas of ``token_row`` to equal the host row ``expected``."""
 
     for coordinate, actual in enumerate(download_trace_tensor(token_row, label=label)):
         if actual.dtype != torch.float32 or tuple(actual.shape) != TOKEN_ROW_SHAPE:

@@ -215,6 +215,7 @@ def driver(prefill_fakes):
         forced_step=lambda token, context: prefill_next_context(context, token),
         long_chunk_state=LONG,
         long_chunk_trace_id=LONG_TRACE_ID,
+        plan="legacy",  # main's pass order: 128-row chunks, then 32-row chunks; the cost plan is pinned below
     )
     return prefill_fakes
 

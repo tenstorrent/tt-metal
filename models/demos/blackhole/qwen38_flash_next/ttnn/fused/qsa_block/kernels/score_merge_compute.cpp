@@ -5,7 +5,7 @@
 // device chunks accumulated into the dest with fast_reduce_nc's add_tiles(in, zero, acc_to_dest) sequence and packed
 // bf16, then the mask added on the SFPU with binary_ng's add_binary_tile<NearestEven>.  Elementwise throughout, so the
 // 2 KB ROW_MAJOR chunks stand in for tiles.  CBs: 0 device chunks, 1 zero, 2 mask, 3 sum, 16 out (bf16).  Runtime args:
-// 0 rows, 1 chunks on this core.
+// 0 rows, 1 chunks on this core.  SCORE_MERGE_DEVICES (define) device chunks per sum.
 
 #include "api/compute/common.h"
 #include "api/dataflow/circular_buffer.h"
@@ -17,7 +17,7 @@
 void kernel_main() {
     const uint32_t rows = get_arg_val<uint32_t>(0);
     const uint32_t chunks = get_arg_val<uint32_t>(1);
-    constexpr uint32_t cb_in = 0, cb_zero = 1, cb_mask = 2, cb_sum = 3, cb_out = 16, devices = 4;
+    constexpr uint32_t cb_in = 0, cb_zero = 1, cb_mask = 2, cb_sum = 3, cb_out = 16, devices = SCORE_MERGE_DEVICES;
     compute_kernel_hw_startup(cb_in, cb_zero, cb_sum);
     CircularBuffer(cb_zero).wait_front(1);
     for (uint32_t r = 0; r < rows * chunks;

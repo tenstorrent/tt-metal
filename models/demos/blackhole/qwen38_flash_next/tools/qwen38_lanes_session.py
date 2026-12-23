@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
+from loguru import logger
 from ttnn.tools.trace_allocation_tracker import TraceAllocationTracker, acknowledge_corruptible
 
 import ttnn
@@ -54,6 +55,11 @@ ADMISSION_EVENT_ROWS = LONG_CHUNK_ROWS
 # of the prefill, the forced last step and the row read, the eviction into the host slot; the import into the lane
 # ends the admission.
 ADMISSION_SEGMENTS = ("tower", "chunks", "prefilled", "evicted")
+
+
+# The narrow widths in the order the free-DRAM fallback drops them, and the floor below which it does.
+DROP_ORDER = (4, 2)
+FREE_DRAM_FLOOR_BYTES_PER_BANK = mtp_lanes.FREE_DRAM_FLOOR_BYTES_PER_BANK
 
 
 class Qwen38LanesSessionError(RuntimeError):
@@ -253,7 +259,78 @@ class Qwen38LanesSession:
         self.dram["after_prepare"] = _dram_view(mesh)
         self.marker("after-lanes-prepare")
 
+    def _write_warm_page_table(self, base: int) -> None:
+        """Every lane's row = its own blocks 1..n (block 0 is the null block), n covering the warm imports and the eager
+        passes past ``base``.  Lane 0 sits in every set and each set runs ``EAGER_PASSES`` eager passes that advance it
+        by up to ``rows`` (``drafts + 1``) tokens each: one set per (width, context) pair of the session (the full width
+        and the narrow widths, each at the model's context and at every narrower context), so the span past the imports
+        is ``sets * EAGER_PASSES * rows``."""
+
+        paging = self.chain.paging
+        sets = len(self.buckets) * (1 + len(self.contexts))
+        span = base + IMPORT_RESIDUES + sets * EAGER_PASSES * self.verify.rows + 1
+        blocks = max(1, -(-span // paging.page_size))
+        if blocks > paging.max_blocks or 1 + self.lanes * blocks > paging.num_pages:
+            raise Qwen38LanesSessionError(
+                f"the warm page table needs {self.lanes} x {blocks} blocks, the pool has {paging.num_pages - 1}"
+            )
+        rows = [list(range(1 + lane * blocks, 1 + (lane + 1) * blocks)) for lane in range(self.lanes)]
+        mtp_lanes.write_lane_page_table(self.model, self.verify, rows, range(self.lanes), draft=self.draft)
+        self.synced_pages = None
+
     # -- the lane page table (paged mode) ----------------------------------------------------------
+
+    def set_lane_pages(self, lane: int, block_ids: Sequence[int]) -> None:
+        """Host mirror only: lane ``lane`` holds ``block_ids`` (in order).  :meth:`sync_page_tables` uploads."""
+
+        if not 0 <= int(lane) < self.lanes:
+            raise ValueError(f"lane must be in [0, {self.lanes}), got {lane!r}")
+        ids = [int(block) for block in block_ids]
+        if not ids:
+            raise ValueError("a lane's pages must not be empty (clear_lane_pages parks it)")
+        self.lane_pages[int(lane)] = ids
+
+    def clear_lane_pages(self, lane: int) -> None:
+        """Host mirror only: lane ``lane`` is parked (its rows go to zeros at the next sync)."""
+
+        self.lane_pages.pop(int(lane), None)
+
+    def sync_page_tables(self, keep: list | None = None) -> bool:
+        """Upload the lane, verify and draft page tables when the mirror changed since the last upload; True if
+        written.  Between passes only, never during a replay (``keep`` collects the host tensors of the upload)."""
+
+        state = tuple(sorted((lane, tuple(ids)) for lane, ids in self.lane_pages.items()))
+        if state == self.synced_pages:
+            return False
+        rows = [self.lane_pages.get(lane, []) for lane in range(self.lanes)]
+        mtp_lanes.write_lane_page_table(self.model, self.verify, rows, sorted(self.lane_pages), keep, draft=self.draft)
+        self.synced_pages = state
+        return True
+
+    def _eager_passes_at(self, width_set) -> None:
+        """The two eager passes (bootstrap, one split step) of a narrow width: the device bodies on its view and draft view,
+        the host writes and the mirror on the parent with the lanes past the width inactive (their counts and commits 0).
+        """
+
+        model, parent, width = self.model, self.verify, width_set.width
+        view, draft = width_set.verify, width_set.draft
+        pad = [0] * (self.lanes - width)
+        mtp_lanes.write_lane_accepted(model, parent, [-1] * self.lanes)
+        mtp_lanes.write_lane_active(model, parent, [1] * width + pad, commit=[1] * width + pad)
+        tokens = [[WARM_TOKEN_ID] + [mtp_lanes.BOOTSTRAP_DRAFT_TOKEN] * self.drafts for _ in range(self.lanes)]
+        for index in range(EAGER_PASSES):
+            if index == 0:
+                mtp_lanes.write_lane_verify_inputs(model, parent, tokens)
+            else:
+                mtp_lanes.forward_commit_lanes(model, view)
+                mtp_lanes.write_lane_ple_rows(model, parent, tokens)
+            output = mtp_lanes.forward_verify_lanes(model, view, catch_up=False, land_accept=True)
+            mtp_lanes.forward_draft_lanes(model, view, draft, output)
+            ttnn.synchronize_device(self.mesh)
+            readback, next_tokens = mtp_lanes.read_lane_pass_row(view, draft)
+            output.release_tensors()
+            mtp_lanes.commit_lane_verify_host(model, parent, [a + 1 for a in readback.accepted] + pad)
+            tokens = [list(block) for block in next_tokens] + [list(block) for block in tokens[width:]]
 
     # -- the captures after the chain's --------------------------------------------------------
 
@@ -310,6 +387,173 @@ class Qwen38LanesSession:
         ttnn.synchronize_device(mesh)
         self.marker("after-lanes-captures")
 
+    def _capture_width(self, width_set, guard) -> None:
+        mesh, model, width = self.mesh, self.model, width_set.width
+        view, draft = width_set.verify, width_set.draft
+        started = self.clock_ns()
+        verify_id, output = mtp_lanes.capture_verify_lanes(model, view, catch_up=False, land_accept=True, guard=guard)
+        self.capture_ms[f"w{width}_verify_first"] = (self.clock_ns() - started) / 1e6
+        started = self.clock_ns()
+        commit_id = mtp_lanes.capture_commit_lanes(model, view, guard=guard)
+        self.capture_ms[f"w{width}_commit"] = (self.clock_ns() - started) / 1e6
+        started = self.clock_ns()
+        draft_id = mtp_lanes.capture_draft_lanes(model, view, draft, output, guard=guard)
+        self.capture_ms[f"w{width}_draft"] = (self.clock_ns() - started) / 1e6
+        width_set.traces = mtp_lanes.Qwen38TTNNMTPLaneTraces(verify_first=verify_id, commit=commit_id, draft=draft_id)
+        width_set.output = output
+        acknowledge_corruptible(output.readback)
+        ttnn.synchronize_device(mesh)
+        self.dram[f"after_captures_w{width}"] = _dram_view(mesh)
+
+    def _base_set_commit(self, width: int) -> int:
+        return self.traces.commit if width == self.lanes else self.width_sets[width].traces.commit
+
+    def _capture_context(self, context_set, guard) -> None:
+        """A context-width set's verify_first and draft traces; its commit is the base width set's."""
+
+        mesh, model = self.mesh, self.model
+        width, context = context_set.width, context_set.context
+        verify, draft = context_set.verify, context_set.draft
+        started = self.clock_ns()
+        verify_id, output = mtp_lanes.capture_verify_lanes(model, verify, catch_up=False, land_accept=True, guard=guard)
+        self.capture_ms[f"w{width}_c{context}_verify_first"] = (self.clock_ns() - started) / 1e6
+        started = self.clock_ns()
+        draft_id = mtp_lanes.capture_draft_lanes(model, verify, draft, output, guard=guard)
+        self.capture_ms[f"w{width}_c{context}_draft"] = (self.clock_ns() - started) / 1e6
+        context_set.traces = mtp_lanes.Qwen38TTNNMTPLaneTraces(
+            verify_first=verify_id, commit=self._base_set_commit(width), draft=draft_id
+        )
+        context_set.output = output
+        acknowledge_corruptible(output.readback)
+        ttnn.synchronize_device(mesh)
+        self.dram[f"after_captures_w{width}_c{context}"] = _dram_view(mesh)
+
+    def free_dram_bytes_per_bank(self) -> int:
+        return int(_dram_view(self.mesh)["free_bytes_per_bank"])
+
+    def enforce_free_dram(self, floor: int = FREE_DRAM_FLOOR_BYTES_PER_BANK) -> list[int]:
+        """After the captures: log the free DRAM per bank; below ``floor`` drop the context sets (the narrow widths'
+        first, larger contexts first), then the 4-lane width, then the 2-lane width (their traces and views released,
+        a warning logged), re-measuring after each.  The full width always stays.  Returns the widths dropped."""
+
+        free = self.free_dram_bytes_per_bank()
+        logger.info(
+            f"mtp lanes: free DRAM after the captures {free / 2**20:.1f} MiB/bank, widths {self.buckets}, "
+            f"contexts {self.contexts}"
+        )
+        dropped_sets: list[tuple[int, int]] = []
+        for key in sorted(self.context_sets, key=lambda key: (key[0] == self.lanes, -key[1])):
+            if free >= floor:
+                break
+            logger.warning(
+                f"mtp lanes: {free / 2**20:.1f} MiB/bank free after the captures is below {floor / 2**20:.0f}: "
+                f"dropping the {key[0]}-lane width's {key[1]}-row context set"
+            )
+            self.drop_context(*key)
+            dropped_sets.append(key)
+            free = self.free_dram_bytes_per_bank()
+        if dropped_sets:
+            logger.warning(
+                f"mtp lanes: context sets {dropped_sets} dropped, serving contexts {sorted(self.context_sets)}, "
+                f"{free / 2**20:.1f} MiB/bank free"
+            )
+        dropped: list[int] = []
+        for width in DROP_ORDER:
+            if free >= floor:
+                break
+            if width not in self.width_sets:
+                continue
+            logger.warning(
+                f"mtp lanes: {free / 2**20:.1f} MiB/bank free after the captures is below {floor / 2**20:.0f}: "
+                f"dropping the {width}-lane width"
+            )
+            self.drop_width(width)
+            dropped.append(width)
+            free = self.free_dram_bytes_per_bank()
+        if dropped:
+            logger.warning(
+                f"mtp lanes: widths {dropped} dropped, serving widths {self.buckets}, {free / 2**20:.1f} MiB/bank free"
+            )
+        return dropped
+
+    def drop_context(self, width: int, context: int) -> None:
+        """Release a context set's verify_first and draft traces, its output and its view (the chain forgets it first).
+        The commit trace is the base width set's and stays."""
+
+        if self.lane_chain is not None:
+            context_set = self.lane_chain.drop_context(width, context)
+        else:
+            context_set = self.context_sets[(width, context)]
+        self.context_sets.pop((width, context), None)
+        self._release_context_set(context_set)
+        self.dropped_contexts.append((width, context))
+
+    def _release_context_set(self, context_set) -> None:
+        ttnn.synchronize_device(self.mesh)
+        if context_set.traces is not None:
+            for trace_id in (context_set.traces.verify_first, context_set.traces.draft):
+                ttnn.release_trace(self.mesh, trace_id)
+            context_set.traces = None
+        if context_set.output is not None and context_set.output.active:
+            context_set.output.release_tensors()
+        context_set.output = None
+        if context_set.context_view is not None:
+            mtp_lanes.release_lane_context_view(self.model, context_set.context_view)
+            context_set.context_view = None
+
+    def drop_width(self, width: int) -> None:
+        """Release a narrow width's context sets, traces, output and views (the chain forgets them first)."""
+
+        for key in [key for key in self.context_sets if key[0] == width]:
+            self.drop_context(*key)
+        if self.lane_chain is not None:
+            width_set = self.lane_chain.drop_width(width)
+        else:
+            width_set = self.width_sets[width]
+        self.width_sets.pop(width, None)
+        self._release_width_set(width_set)
+        self.buckets = tuple(w for w in self.buckets if w != width)
+        self.dropped_widths.append(width)
+
+    def _release_width_set(self, width_set) -> None:
+        ttnn.synchronize_device(self.mesh)
+        if width_set.traces is not None:
+            for trace_id in (width_set.traces.verify_first, width_set.traces.commit, width_set.traces.draft):
+                ttnn.release_trace(self.mesh, trace_id)
+            width_set.traces = None
+        if width_set.output is not None and width_set.output.active:
+            width_set.output.release_tensors()
+        width_set.output = None
+        if width_set.view is not None:
+            mtp_lanes.release_lane_width_view(self.model, width_set.view)
+            width_set.view = None
+
+    def warm_widths(self) -> list[int]:
+        """Replay every width's verify_first / commit / draft once, so no first replay happens while serving: the passes
+        run on the lanes that are active now (the warm requests) with the width forced, full width first then down to the
+        smallest the active lanes fit, and once more at that width (each width's commit follows the pass at it).  The
+        caller releases the warm requests afterwards.  Then every remaining context set whose width is run and that
+        covers the active lanes replays once (the chain would refuse one that does not).  Returns the widths run."""
+
+        chain = self.lane_chain
+        if chain is None:
+            raise Qwen38LanesSessionError("the lanes are not captured")
+        floor = chain.width_for()
+        widths = [width for width in reversed(chain.buckets) if width >= floor]
+        for width in [*widths, widths[-1]]:
+            chain.step(force_width=width)
+        run_contexts: list[tuple[int, int]] = []
+        for width, context in sorted(chain.context_sets, key=lambda key: (-key[0], key[1])):
+            if width < floor:
+                continue
+            need = chain._need_rows(width, chain.active, chain.held)
+            if need is not None and need > context:
+                continue  # the active lanes do not fit this context
+            chain.step(force_width=width, force_context=context)
+            run_contexts.append((width, context))
+        logger.info(f"mtp lanes: warm replays at widths {widths}, context sets {run_contexts}")
+        return widths
+
     def growth_bytes_per_bank(self) -> dict[str, int]:
         """The MEASURED DRAM growth of the lanes per bank: the states (pagers + lane states, the hook's allocations)
         and the three traces."""
@@ -323,6 +567,27 @@ class Qwen38LanesSession:
             - self.dram["before_captures"]["allocated_bytes_per_bank"]
         )
         return {"states": states, "traces": traces}
+
+    def growth_by_width(self) -> dict[str, int]:
+        """The MEASURED DRAM growth per bank of each width's three traces (``traces_w<W>``), from the allocation views
+        taken after each width's captures (the full width first, then the narrow ones descending)."""
+
+        if "before_captures" not in self.dram:
+            return {}
+        out: dict[str, int] = {}
+        last = self.dram["before_captures"]["allocated_bytes_per_bank"]
+        for width in sorted(self.width_sets_captured(), reverse=True):
+            now = self.dram[f"after_captures_w{width}"]["allocated_bytes_per_bank"]
+            out[f"traces_w{width}"] = now - last
+            last = now
+        return out
+
+    def width_sets_captured(self) -> list[int]:
+        return [
+            int(key.rsplit("w", 1)[1])
+            for key in self.dram
+            if key.startswith("after_captures_w") and "_c" not in key  # not a context set's ``_w<W>_c<C>``
+        ]
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -486,6 +751,11 @@ class Qwen38LanesSession:
                 current[lane] = [int(token) for token in block]
         self.lane_chain.set_next_tokens(current)
 
+    def set_held(self, held: Sequence[int] | None) -> None:
+        """The lanes that hold a request (the lane chain's width pick covers them even when they are parked)."""
+
+        self.lane_chain.set_held(held)
+
     def set_active(self, mask: Sequence[int]) -> None:
         flags = [int(flag) for flag in mask]
         if flags != list(self.lane_chain.active):
@@ -493,6 +763,15 @@ class Qwen38LanesSession:
 
     def step(self):
         return self.lane_chain.step()
+
+    def step_enqueue(self, defer_read: bool = True):
+        """The launch half of :meth:`step`; :meth:`finish` lands the pass.  ``defer_read`` False: the pass row is read
+        blocking in :meth:`finish`, as :meth:`step` reads it."""
+
+        return self.lane_chain.step_enqueue(defer_read=defer_read)
+
+    def finish(self, pending):
+        return self.lane_chain.finish(pending)
 
     def room(self, position: int) -> bool:
         return mtp_v2.verify_pass_fits(int(position), self.model.allocated_context)

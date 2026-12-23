@@ -1,9 +1,9 @@
-"""No-device contracts of the MTP chain's 128-row prefill chunks (``--long-chunks`` with ``--mtp``): the input
-mixer's rows form at 128 rows, the MTP chunk extension's 128-row twin, the driver's mixed tail and the admission's
-long-chunk and slab terms."""
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+"""No-device contracts of the MTP chain's 128-row prefill chunks (``--long-chunks`` with ``--mtp``): the input
+mixer's rows form at 128 rows, the MTP chunk extension's 128-row twin, the driver's mixed tail and the admission's
+long-chunk and slab terms."""
 
 from __future__ import annotations
 

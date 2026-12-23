@@ -35,7 +35,17 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     TensorPlacement,
     same_buffer,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import dense_dtype_tag, dense_math_fidelity_name
+from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
+    dense_dtype_tag,
+    dense_math_fidelity_name,
+    dram_sharded_matmul_configs,
+)
+
+# The 1-row mixer (__call__, the MTP draft rows) runs fc_embedding and fc_hidden as
+# stock DRAM-sharded matmuls on a second, bank-sharded copy of the two weights (cache files named *.dram-sharded-bank<N>,
+# beside the interleaved ones: a tensorbin of one layout is never loaded as the other).  rows() at 32 rows (the verify alignment) uses them too; other row counts keep the interleaved weights.
+MIXER_STORAGE_CORES = 5  # activation L1 storage cores of the mixer matmuls (K = 2560 -> 512 per core)
+
 
 TP_AXIS = 1
 TP_SIZE = 4
@@ -567,6 +577,48 @@ class Qwen38TTNNMTPInput:
             _cleanup_after_failure([gathered], label=f"invalid MTP {label} all-gather", primary=error)
         return gathered
 
+    def _dram_sharded_programs(self):
+        cached = getattr(self, "_ws_programs", None)
+        if cached is None:
+            cached = dram_sharded_matmul_configs(
+                self.mesh_device, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE, num_cores=MIXER_STORAGE_CORES
+            )
+            self._ws_programs = cached
+        return cached
+
+    def project_dram_sharded(self, full_embedding, full_hidden, temporaries: list):
+        """fc_embedding (1 row) and fc_hidden (4 rows) as stock DRAM-sharded matmuls, then the branch sum: the same
+        ``[1,4,1,320]`` DRAM TILE bf16 result as the interleaved path.  Every intermediate lands in ``temporaries``."""
+
+        act_config, program_config = self._dram_sharded_programs()
+        dram = ttnn.DRAM_MEMORY_CONFIG
+
+        def project(act, weight):
+            act_ws = ttnn.to_memory_config(act, act_config)
+            temporaries.append(act_ws)
+            out_ws = ttnn.linear(
+                act_ws,
+                weight,
+                dtype=ttnn.bfloat16,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=program_config,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            temporaries.append(out_ws)
+            out = ttnn.to_memory_config(out_ws, dram)
+            temporaries.append(out)
+            return out
+
+        embedding_rows = project(full_embedding, self.weights.fc_embedding_ws)  # [1,1,1,320]
+        hidden_rows_in = ttnn.reshape(full_hidden, (1, 1, RESIDUAL_BRANCHES, HIDDEN_SIZE))
+        temporaries.append(hidden_rows_in)
+        hidden_rows = project(hidden_rows_in, self.weights.fc_hidden_ws)  # [1,1,4,320]
+        summed = ttnn.add(hidden_rows, embedding_rows, memory_config=dram)  # row broadcast replaces the repeat
+        temporaries.append(summed)
+        output = ttnn.reshape(summed, RESIDUAL_LOCAL_SHAPE)
+        self._validate_input(output, label="fused output", shape=RESIDUAL_LOCAL_SHAPE)
+        return output
+
     def __call__(self, input_embedding, hidden_residual):
         if self.weights.released:
             raise RuntimeError("cannot run MTP input fusion after its weights were deallocated")
@@ -717,12 +769,52 @@ class Qwen38TTNNMTPInput:
         self._validate_input(output, label="fused output rows", shape=residual_shape)
         return output
 
-    def _project_rows(self, gathered, weight, *, rows: int):
+    def _project_rows_sharded(self, gathered, weight_ws):
+        """:meth:`_project_rows` at 32 rows on the bank-sharded copy: one stock DRAM-sharded
+        matmul per batch slice ``[1,1,32,2560]`` (the branches of the hidden), the outputs concatenated on dim 1;
+        the same K order as the interleaved program (the one-row mixer's pinned equality)."""
+
+        act_config, program_config = self._dram_sharded_programs()
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        shape = _shape(gathered)
+        outputs = []
+        for branch in range(shape[1]):
+            piece = (
+                gathered
+                if shape[1] == 1
+                else ttnn.slice(
+                    gathered, (0, branch, 0, 0), (shape[0], branch + 1, shape[2], shape[3]), memory_config=dram
+                )
+            )
+            act_ws = ttnn.to_memory_config(piece, act_config)
+            if piece is not gathered:
+                ttnn.deallocate(piece)
+            out_ws = ttnn.linear(
+                act_ws,
+                weight_ws,
+                dtype=ttnn.bfloat16,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=program_config,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            ttnn.deallocate(act_ws)
+            outputs.append(ttnn.to_memory_config(out_ws, dram))
+            ttnn.deallocate(out_ws)
+        if len(outputs) == 1:
+            return outputs[0]
+        output = ttnn.concat(outputs, dim=1, memory_config=dram)
+        for tensor in outputs:
+            ttnn.deallocate(tensor)
+        return output
+
+    def _project_rows(self, gathered, weight, *, rows: int, weight_ws=None):
         """``ttnn.linear`` of ``[1,B,rows,2560]`` rows by ``weight``, one call per 32-row tile.
 
         A 128-row linear would pick another matmul program and K order; per tile every row keeps the 32-row result."""
 
         dram = ttnn.DRAM_MEMORY_CONFIG
+        if rows == ttnn.TILE_SIZE and weight_ws is not None:
+            return self._project_rows_sharded(gathered, weight_ws)
 
         def project(tile):
             return ttnn.linear(

@@ -16,6 +16,7 @@ preallocated snapshot; QSA caches are append-only and the QSA module supplies ``
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from typing import Any
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZES
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import Qwen38BF4Streamer
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
@@ -32,6 +34,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
     is_slab_rows,
@@ -70,7 +73,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import Qwen38TTNNQSA, Qwe
 BACKBONE_LAYERS = 48
 MTP_LAYERS = 1
 HIDDEN_SIZE = 2560
-TP_SIZE = 4
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
 RESIDUAL_LOCAL_SHAPE = (1, RESIDUAL_BRANCHES, 1, LOCAL_HIDDEN_SIZE)
@@ -615,13 +617,14 @@ class Qwen38TTNNDecoderLayer:
             actions.append(("PLE state", state.ple.deallocate))
         _run_cleanup_actions("decoder-layer state", actions)
 
-    def allocate_generic_state(self) -> Qwen38TTNNDecoderLayerGenericState:
-        """Allocate the fixed-address state of the position-generic body."""
+    def allocate_generic_state(self, paging=None, pools=None, page_table=None) -> Qwen38TTNNDecoderLayerGenericState:
+        """Allocate the fixed-address state of the position-generic body (``paging`` / ``pools`` / ``page_table``:
+        the shared paged caches of an attention layer, see ``Qwen38TTNNQSA.allocate_generic_state``)."""
 
         if isinstance(self.attention, Qwen38TTNNGDN):
             attention = self.attention.allocate_state()
         else:
-            attention = self.attention.allocate_generic_state()
+            attention = self.attention.allocate_generic_state(paging, pools, page_table)
         ple = None
         try:
             ple = None if self.ple is None else self.ple.allocate_state()
@@ -1221,7 +1224,9 @@ class Qwen38TTNNDecoderLayer:
         try:
             if self.ple is not None:
                 ple = self.ple.allocate_rows_state(
-                    LONG_CHUNK_ROWS if is_slab_rows(rows) else rows, history=None if base is None else base.ple.history
+                    LONG_CHUNK_ROWS if is_slab_rows(rows) else rows,
+                    history=None if base is None else base.ple.history,
+                    slab_blocks=rows // LONG_CHUNK_ROWS if is_slab_rows(rows) else 0,
                 )
             moe = self._chunk_moe(
                 rows, local_combine_output=local_combine_output, routed_tokens_per_call=routed_tokens_per_call
@@ -1339,6 +1344,7 @@ class Qwen38TTNNDecoderLayer:
             rows_block.update_tensor_topology(prepared.embedding_rows.tensor_topology())
             block_prepared = Qwen38TTNNPLERowsPreparedInput(rows_block, (), ())
             blocks.append(self.ple.inject_rows(residual_block, block_prepared, rows_state))
+            self.ple.snapshot_window(rows_state, start // LONG_CHUNK_ROWS)  # the padded pass's carry (see the state)
             self.ple.commit_rows_full(rows_state)
             block_prepared.release()
         _deallocate_unique(residual_rows)
@@ -1446,6 +1452,32 @@ class Qwen38TTNNDecoderLayer:
         self._validate_residual_rows(residual, label="chunk decoder-layer output residual rows", rows=rows)
         return residual
 
+    def hand_off_padded_tail(
+        self,
+        state: Qwen38TTNNDecoderLayerChunkState,
+        tail: Qwen38TTNNDecoderLayerChunkState,
+        *,
+        real_rows: int,
+    ) -> None:
+        """Eager, before :meth:`finish_chunk_state_inplace`, after a prefill whose last pass was a padded 128-row chunk or
+        slab (``tail``) with ``real_rows`` real rows: the carries the hand-off reads from the 32-row state take the
+        real rows' values.  A QSA layer's kept ``[v|k]`` slab and raw keys: the 32-row tile that holds the last real row
+        (rows past it are the padded rows' values, which the next replay rewrites or never gathers); skipped when the
+        real rows end on a tile boundary (the hand-off then reads no kept row).  The PLE layer's history: the nine rows
+        before the first pad row.  A GDN layer's conv history and recurrent state are already the real rows' (the pass
+        committed them through its pad inputs); nothing to do."""
+
+        self._validate_chunk_state(state)
+        self._validate_chunk_state(tail)
+        if state.rows != CHUNK_ROWS or tail.rows == CHUNK_ROWS:
+            raise ValueError(f"a padded tail hands over to the 32-row state from a longer form, got {tail.rows} rows")
+        if not 1 <= real_rows < tail.rows:
+            raise ValueError(f"a padded {tail.rows}-row pass holds 1..{tail.rows - 1} real rows, got {real_rows}")
+        if isinstance(self.attention, Qwen38TTNNQSA) and real_rows % CHUNK_ROWS:
+            self.attention.copy_kept_tile(tail.attention, state.attention, tile=(real_rows - 1) // CHUNK_ROWS)
+        if self.ple is not None:
+            self.ple.commit_padded_history(tail.ple, real_rows)
+
     def finish_chunk_state_inplace(
         self,
         state: Qwen38TTNNDecoderLayerChunkState,
@@ -1518,36 +1550,30 @@ class Qwen38TTNNDecoderLayer:
             raise ValueError(f"lane MoE must be a rows-{lanes} instance over this layer's weights")
         return lanes
 
-    def allocate_lane_state(self, lanes: int) -> Qwen38TTNNDecoderLayerLaneState:
+    def allocate_lane_state(
+        self, lanes: int, *, pool_rows: int = 0, pools: qsa_module.Qwen38TTNNQSAPagedPools | None = None
+    ) -> Qwen38TTNNDecoderLayerLaneState:
         """Allocate this layer's B-lane buffers before any capture: the lane attention state, the PLE lanes state,
-        the rows-B MoE and (a QSA layer below 32 lanes) the persistent attention rows."""
+        the rows-B MoE and (a QSA layer below 32 lanes) the persistent attention rows.  ``pool_rows``: a QSA layer's
+        PAGED KV pool rows (0: the flat per-lane cache).  ``pools``: a QSA layer's EXTERNAL shared pools (the lane caches
+        are the pools; no ``pool_rows``)."""
 
         lanes = require_lane_count(lanes, label="decoder-layer lanes")
-        attention = self.attention.allocate_lane_state(lanes)
+        if pools is not None and pool_rows:
+            raise ValueError("lane pools replace the pool rows: pass one of them")
+        if isinstance(self.attention, Qwen38TTNNQSA) and pools is not None:
+            attention = self.attention.allocate_lane_state(lanes, pools=pools)
+        elif pool_rows and isinstance(self.attention, Qwen38TTNNQSA):
+            attention = self.attention.allocate_lane_state(lanes, pool_rows=pool_rows)
+        else:
+            attention = self.attention.allocate_lane_state(lanes)
         ple = None
         moe = None
         attention_rows = None
         try:
             ple = None if self.ple is None else self.ple.allocate_lanes_state(lanes)
-            moe = Qwen38TTNNMoE(
-                self.mlp.mesh_device,
-                self.mlp.mesh_contract,
-                self.mlp.weights,
-                tt_ccl=self.mlp.tt_ccl,
-                collective_topology=self.mlp.collective_topology,
-                rows=lanes,
-                synchronization_policy=self.mlp.synchronization_policy,
-            )
-            if isinstance(self.attention, Qwen38TTNNQSA) and lanes < CHUNK_ROWS:
-                mesh_device = self.attention.mesh_device
-                attention_rows = ttnn.from_torch(
-                    torch.zeros((1, 1, lanes, HIDDEN_SIZE), dtype=torch.bfloat16),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=mesh_device,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
-                )
+            moe = self._allocate_lane_moe(lanes)
+            attention_rows = self._allocate_lane_attention_rows(lanes)
             result = Qwen38TTNNDecoderLayerLaneState(
                 self.namespace, self.layer_index, lanes, attention, ple, moe, attention_rows
             )
@@ -1565,11 +1591,92 @@ class Qwen38TTNNDecoderLayer:
             _run_cleanup_actions("decoder-layer lane state allocation", actions, primary=error)
             raise
 
+    def _allocate_lane_moe(self, lanes: int) -> Qwen38TTNNMoE:
+        """A rows-``lanes`` MoE instance over this layer's weights (it owns its buffers)."""
+
+        return Qwen38TTNNMoE(
+            self.mlp.mesh_device,
+            self.mlp.mesh_contract,
+            self.mlp.weights,
+            tt_ccl=self.mlp.tt_ccl,
+            collective_topology=self.mlp.collective_topology,
+            rows=lanes,
+            synchronization_policy=self.mlp.synchronization_policy,
+        )
+
+    def _allocate_lane_attention_rows(self, lanes: int):
+        """A QSA layer's persistent attention rows ``[1,1,lanes,2560]`` below 32 lanes (None otherwise)."""
+
+        if not isinstance(self.attention, Qwen38TTNNQSA) or lanes >= CHUNK_ROWS:
+            return None
+        mesh_device = self.attention.mesh_device
+        return ttnn.from_torch(
+            torch.zeros((1, 1, lanes, HIDDEN_SIZE), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
+        )
+
     def _release_lane_attention_state(self, attention_state) -> None:
         if isinstance(self.attention, Qwen38TTNNGDN):
             attention_state.deallocate()
         else:
             self.attention.release_lane_state(attention_state)
+
+    def allocate_bucket_lane_state(
+        self, parent: Qwen38TTNNDecoderLayerLaneState, lanes: int
+    ) -> Qwen38TTNNDecoderLayerLaneState:
+        """A ``lanes``-lane bucket view over the 32-lane ``parent``: the attention and PLE states are views of the
+        parent's tensors (lane extent 32); the rows-``lanes`` MoE and (a QSA layer) the attention rows are new and
+        owned by the view.  Allocate before any capture."""
+
+        self._validate_lane_state(parent)
+        if parent.lanes != CHUNK_ROWS:
+            raise ValueError(f"a bucket view needs the {CHUNK_ROWS}-lane parent, got {parent.lanes} lanes")
+        if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes < CHUNK_ROWS:
+            raise ValueError(f"bucket lanes must be an int in [1,{CHUNK_ROWS}), got {lanes!r}")
+        moe = None
+        attention_rows = None
+        try:
+            if isinstance(self.attention, Qwen38TTNNGDN):
+                attention = dataclasses.replace(parent.attention, batch_size=lanes, storage_lanes=parent.lanes)
+            else:
+                attention = dataclasses.replace(parent.attention, lanes=lanes, storage_lanes=parent.lanes)
+            ple = (
+                None
+                if parent.ple is None
+                else dataclasses.replace(
+                    parent.ple, lanes=lanes, storage_lanes=parent.lanes, token_contexts=(None,) * lanes
+                )
+            )
+            moe = self._allocate_lane_moe(lanes)
+            attention_rows = self._allocate_lane_attention_rows(lanes)
+            result = Qwen38TTNNDecoderLayerLaneState(
+                self.namespace, self.layer_index, lanes, attention, ple, moe, attention_rows
+            )
+            self._validate_lane_state(result)
+            return result
+        except BaseException as error:
+            actions = []
+            if attention_rows is not None:
+                actions.append(("QSA lane attention rows", lambda: _deallocate_unique(attention_rows)))
+            if moe is not None:
+                actions.append(("lane MoE buffers", moe.release_owned_buffers))
+            _run_cleanup_actions("decoder-layer bucket lane state allocation", actions, primary=error)
+            raise
+
+    def release_bucket_lane_state(self, state: Qwen38TTNNDecoderLayerLaneState) -> None:
+        """Free what the bucket view owns (its MoE buffers and attention rows); the parent's tensors stay."""
+
+        self._validate_lane_state(state)
+        if not state.attention.is_view:
+            raise ValueError("release_bucket_lane_state takes a bucket view; use release_lane_state")
+        actions = [("lane MoE buffers", state.moe.release_owned_buffers)]
+        if state.attention_rows is not None:
+            actions.append(("QSA lane attention rows", lambda: _deallocate_unique(state.attention_rows)))
+        _run_cleanup_actions("decoder-layer bucket lane state", actions)
 
     def release_lane_state(self, state: Qwen38TTNNDecoderLayerLaneState) -> None:
         self._validate_lane_state(state)
@@ -1718,9 +1825,9 @@ class Qwen38TTNNDecoderLayer:
 def validate_layer_static_contract() -> None:
     """No-device guard for exact layer order and local shapes."""
 
-    if (BACKBONE_LAYERS, MTP_LAYERS, HIDDEN_SIZE, TP_SIZE, RESIDUAL_BRANCHES) != (48, 1, 2560, 4, 4):
+    if (BACKBONE_LAYERS, MTP_LAYERS, HIDDEN_SIZE, TP_SIZE in TP_SIZES, RESIDUAL_BRANCHES) != (48, 1, 2560, True, 4):
         raise RuntimeError("Qwen3.8 decoder-layer geometry drifted")
-    if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, 640) or BLOCK_LOCAL_SHAPE != (1, 1, 1, 640):
+    if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, 2560 // TP_SIZE) or BLOCK_LOCAL_SHAPE != (1, 1, 1, 2560 // TP_SIZE):
         raise RuntimeError("Qwen3.8 decoder-layer local shapes drifted")
     if tuple(_expected_layer_type(Qwen38TTNNLayerNamespace.BACKBONE, index).value for index in range(8)) != (
         "linear_attention",

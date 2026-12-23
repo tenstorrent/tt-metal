@@ -21,11 +21,13 @@ from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
 import torch
+from loguru import logger
 from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next import mrope, vision_splice
 from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, LAYER_PATTERN, Qwen38Config
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZES
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
@@ -34,6 +36,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
+    PADDED_PASS_MIN_ROWS,
+    TP_SIZE,
     Qwen38MeshContract,
     Qwen38TTNNDevicePosition,
     Qwen38TTNNDevicePositionRow,
@@ -75,8 +79,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
     Qwen38TTNNPLERowsPreparedInput,
 )
 
-TP_SIZE = 4
-
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
@@ -97,6 +99,107 @@ EXPECTED_VOCAB_RANGES = tuple(
 GENERIC_HEAD_LAYERS = 1
 GENERIC_TRACE_PARTS_SINGLE = ("body",)
 GENERIC_TRACE_PARTS_SPLIT = ("head", "tail")
+
+
+# Byte layout of a GDN layer's state inside a K/V pool block (per device, tile order), see the paging spec.
+BOUNDARY_RECURRENT_BYTES = 393_216
+BOUNDARY_CONV_OFFSET = BOUNDARY_RECURRENT_BYTES
+BOUNDARY_CONV_BYTES = 81_920
+BOUNDARY_CONV_SLOTS = 4
+BOUNDARY_PLE_OFFSET = BOUNDARY_CONV_OFFSET + BOUNDARY_CONV_SLOTS * BOUNDARY_CONV_BYTES
+BOUNDARY_PLE_BYTES = 20_480
+BOUNDARY_PLE_SLOTS = 9
+BOUNDARY_MIN_BLOCK_SIZE = 1024
+_BOUNDARY_DTYPE_BYTES = {ttnn.float32: 4, ttnn.bfloat16: 2}
+
+
+def _boundary_tensor_bytes(tensor: Any, label: str) -> int:
+    count = 1
+    for extent in tensor.padded_shape:
+        count *= int(extent)
+    if tensor.dtype not in _BOUNDARY_DTYPE_BYTES:
+        raise RuntimeError(f"{label} has unsupported dtype {tensor.dtype}")
+    return count * _BOUNDARY_DTYPE_BYTES[tensor.dtype]
+
+
+def boundary_state_pieces(
+    state: Any, layer_index: int, *, block_size: int = BOUNDARY_MIN_BLOCK_SIZE
+) -> list[tuple[Any, int]]:
+    """The (tensor, byte offset) pieces of one GDN layer's boundary state; every size is checked against the layout."""
+
+    if layer_index % 4 == 3 or not 0 <= layer_index < len(state.layers):
+        raise ValueError(f"layer {layer_index} is not a GDN layer of this state")
+    layer_state = state.layers[layer_index]
+    gdn = layer_state.attention
+    if len(gdn.conv) != BOUNDARY_CONV_SLOTS:
+        raise RuntimeError(f"GDN layer {layer_index} has {len(gdn.conv)} conv slots, expected {BOUNDARY_CONV_SLOTS}")
+    pieces = [(gdn.recurrent, 0, BOUNDARY_RECURRENT_BYTES, "recurrent")]
+    pieces += [
+        (tensor, BOUNDARY_CONV_OFFSET + i * BOUNDARY_CONV_BYTES, BOUNDARY_CONV_BYTES, f"conv[{i}]")
+        for i, tensor in enumerate(gdn.conv)
+    ]
+    if layer_index == PLE_CHECKPOINT_LAYER:
+        ple = layer_state.ple
+        if ple is None or len(ple.conv) != BOUNDARY_PLE_SLOTS:
+            raise RuntimeError(f"layer {layer_index} must hold a PLE state with {BOUNDARY_PLE_SLOTS} conv slots")
+        pieces += [
+            (tensor, BOUNDARY_PLE_OFFSET + j * BOUNDARY_PLE_BYTES, BOUNDARY_PLE_BYTES, f"PLE conv[{j}]")
+            for j, tensor in enumerate(ple.conv)
+        ]
+    for tensor, offset, expected, name in pieces:
+        actual = _boundary_tensor_bytes(tensor, f"layer {layer_index} {name}")
+        if actual != expected:
+            raise RuntimeError(f"layer {layer_index} {name} is {actual} bytes, the boundary layout needs {expected}")
+        if offset + expected > block_size * 1024:
+            raise RuntimeError(
+                f"layer {layer_index} {name} ends at byte {offset + expected}, past the {block_size * 1024}-byte block"
+            )
+    return [(tensor, offset) for tensor, offset, _, _ in pieces]
+
+
+def _boundary_gdn_layers(state: Any) -> list[int]:
+    return [index for index in range(len(state.layers)) if index % 4 != 3]
+
+
+def _check_boundary_call(state: Any, layer_blocks: dict, block_size: int, position: int) -> None:
+    if block_size < BOUNDARY_MIN_BLOCK_SIZE or block_size & (block_size - 1):
+        raise ValueError(f"boundary block_size must be a power of two >= {BOUNDARY_MIN_BLOCK_SIZE}, got {block_size}")
+    if position % block_size:
+        raise ValueError(f"boundary position {position} is not a multiple of block_size {block_size}")
+    if set(layer_blocks) != set(_boundary_gdn_layers(state)):
+        raise ValueError(f"layer_blocks must cover exactly the GDN layers {_boundary_gdn_layers(state)}")
+
+
+def save_boundary_state(state: Any, layer_blocks: dict, *, block_size: int, position: int) -> None:
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused.pool_blocks import state_to_block
+
+    _check_boundary_call(state, layer_blocks, block_size, position)
+    # The host conv_phase is not checked: the traced decode step advances the ring on device without updating it.
+    if position % 4:
+        raise ValueError(f"boundary position {position} is not a multiple of 4 (the conv ring layout)")
+    for index in _boundary_gdn_layers(state):
+        pool, block_id = layer_blocks[index]
+        for tensor, offset in boundary_state_pieces(state, index, block_size=block_size):
+            state_to_block(tensor, pool, block_id, block_size=block_size, byte_offset=offset)
+
+
+def restore_boundary_state(
+    state: Any, layer_blocks: dict, *, block_size: int, position: int, zero_qsa: Callable[[int, Any], None]
+) -> None:
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused.pool_blocks import block_to_state
+
+    _check_boundary_call(state, layer_blocks, block_size, position)
+    for index in _boundary_gdn_layers(state):
+        pool, block_id = layer_blocks[index]
+        for tensor, offset in boundary_state_pieces(state, index, block_size=block_size):
+            block_to_state(pool, tensor, block_id, block_size=block_size, byte_offset=offset)
+        state.layers[index].attention.conv_phase = position % 4
+        if state.layers[index].ple is not None:
+            state.layers[index].ple.token_context = None
+    for index, layer_state in enumerate(state.layers):
+        if index % 4 == 3:
+            zero_qsa(index, layer_state.attention)
+    state.position.reset(position, 0)
 
 
 class Qwen38TTNNCleanupError(RuntimeError):
@@ -153,6 +256,22 @@ def _copy_inplace(source, target, *, label: str) -> None:
         raise RuntimeError(f"{label} target address changed during ttnn.copy")
     if copied is not None and _tensor_key(copied) != target_id:
         raise RuntimeError(f"{label} ttnn.copy returned a different tensor")
+
+
+def generic_page_table_host(paging: qsa_module.Qwen38LanePaging | None, block_ids: Sequence[int]) -> torch.Tensor:
+    """Host image ``[1,1,32,max_blocks]`` int32 of the chain page table: all 32 rows = ``block_ids`` padded with 0."""
+
+    if paging is None:
+        raise ValueError("the generic state is not paged")
+    ids = [int(block) for block in block_ids]
+    if len(ids) > paging.max_blocks:
+        raise ValueError(f"the page table holds {paging.max_blocks} blocks, got {len(ids)}")
+    if any(not 1 <= block < paging.num_pages for block in ids):
+        raise ValueError(f"block ids must be in [1, {paging.num_pages}) (block 0 is scratch), got {ids}")
+    host = torch.zeros(1, 1, CHUNK_ROWS, paging.max_blocks, dtype=torch.int32)
+    if ids:
+        host[0, 0, :, : len(ids)] = torch.tensor(ids, dtype=torch.int32)
+    return host
 
 
 def _release_tensor_slot_indices(
@@ -629,6 +748,9 @@ class Qwen38TTNNTextModelGenericState:
     position: Qwen38TTNNDevicePosition
     layers: tuple[Qwen38TTNNDecoderLayerGenericState, ...]
     _owner: object = field(repr=False, compare=False)
+    # PAGED chain: the one page table ``[1,1,32,max_blocks]`` shared by every QSA layer (None: flat caches).
+    paging: qsa_module.Qwen38LanePaging | None = None
+    page_table: Any = None
 
 
 @dataclass
@@ -723,6 +845,35 @@ class Qwen38TTNNTextModelLaneState:
     qsa_chunk_constants: qsa_module.Qwen38TTNNQSAChunkConstants
     qsa_lane_constants: qsa_module.Qwen38TTNNQSALaneConstants
     _owner: object = field(repr=False, compare=False)
+    # 0: the state owns its lanes.  32: a bucket view of ``lanes`` < 32 lanes over the 32-lane parent's tensors; the
+    # position row, token row, chunk constants and page table are the parent's objects (``lanes`` sizes the work,
+    # ``storage_lanes`` the tensors).
+    storage_lanes: int = 0
+
+    @property
+    def stored_lanes(self) -> int:
+        """The lane extent of the stored tensors (``lanes`` unless a bucket view)."""
+
+        return self.storage_lanes or self.lanes
+
+    @property
+    def is_view(self) -> bool:
+        """True for a bucket view over a parent lane state (see ``Qwen38TTNNTextModel.allocate_bucket_lane_state``)."""
+
+        return self.storage_lanes != 0
+
+    @property
+    def paging(self) -> qsa_module.Qwen38LanePaging | None:
+        """The PAGED KV configuration of the plain lane body (None: the flat per-lane cache)."""
+
+        return self.qsa_lane_constants.paging
+
+    @property
+    def page_table(self):
+        """The one persistent page table ``[1,1,32,max_blocks]`` (None when not paged); see
+        ``Qwen38TTNNTextModel.write_lane_page_table``."""
+
+        return self.qsa_lane_constants.page_table
 
 
 @dataclass
@@ -938,6 +1089,13 @@ QSA_LANE_FUSED_KERNELS = (  # the six programs the fused QSA lane body needs tog
 )
 
 
+def _fill_lane_ple_buffer(buffer: torch.Tensor, rows: torch.Tensor) -> None:
+    """In-place fill of the persistent device-major lane PLE host buffer from ``rows`` (``[1,1,lanes,2560]``)."""
+
+    _one, columns, lanes, width = buffer.shape
+    buffer.copy_(rows.reshape(1, lanes, columns, width).permute(0, 2, 1, 3))
+
+
 class Qwen38TTNNTextModel:
     """Exact 48-layer ordinary-decode owner on one physical 1x4 mesh."""
 
@@ -979,7 +1137,7 @@ class Qwen38TTNNTextModel:
         if model_io.embedding.weights is not model_io.lm_head.weights:
             raise ValueError("embedding and LM head must share one provenance-bound model-I/O weight owner")
         if tuple(model_io.embedding.weights.vocab_ranges) != EXPECTED_VOCAB_RANGES:
-            raise ValueError("model-I/O vocabulary ranges are not the exact contiguous TP4 placement")
+            raise ValueError("model-I/O vocabulary ranges are not the exact contiguous TP_SIZE placement")
         if final_mixer.mesh_contract != mesh_contract or final_mixer.mesh_device is not mesh_device:
             raise ValueError("backbone final mixer belongs to a different live physical mesh")
         if final_mixer.weights.namespace != Qwen38TTNNLayerNamespace.BACKBONE.value:
@@ -1049,6 +1207,16 @@ class Qwen38TTNNTextModel:
                 self._position_derive_lanes = fused_kernels.position_derive.derive_lanes_fused
         self._clean_feature_rows_hosts: dict[int, Any] = {}  # the -0.0 feature rows per chunk row count (host)
         self._state_owner = object()
+        # id(lane state) -> (state, lanes) of the lane states ``write_lane_ple_rows`` validated: the 48-layer check runs
+        # once per state, not per step; dropped at release (the held state keeps its id from being reused)
+        self._ple_validated_lanes: dict[int, tuple[Qwen38TTNNTextModelLaneState, int]] = {}
+        # id(lane state) -> [state, torch buffer, persistent host tensor | None, pending, aliased]
+        self._lane_ple_hosts: dict[int, list] = {}
+        # ids of the chunk states whose pad inputs hold the full-pass values (set by ``write_chunk_pad(None)``, dropped by
+        # a partial write and at release): the next full-pass write is skipped
+        self._chunk_pad_full: set[int] = set()
+        self._ring_select_tensors: tuple[Any, ...] | None = None  # the 32 hand-off ring selects (``_ring_selects``)
+        self._ring_select_users = 0  # live 32-row chunk states: the selects are released with the last one
         self._poisoned_error: Qwen38TTNNModelPoisonedError | None = None
         self._poisoned_device_owners: list[Any] = []
         self._active_snapshot: Qwen38TTNNTextModelSnapshot | None = None
@@ -1745,8 +1913,47 @@ class Qwen38TTNNTextModel:
                 raise ValueError(f"generic target state {layer_index} identity does not match its layer")
             layer.validate_generic_state(layer_state)
 
-    def allocate_generic_state(self) -> Qwen38TTNNTextModelGenericState:
+    def allocate_paged_pools(
+        self, paging: qsa_module.Qwen38LanePaging
+    ) -> dict[int, qsa_module.Qwen38TTNNQSAPagedPools]:
+        """The shared KV / index pools of every QSA layer, keyed by layer index (zeros)."""
+
+        self._require_healthy()
+        pools: dict[int, qsa_module.Qwen38TTNNQSAPagedPools] = {}
+        try:
+            for index, layer in enumerate(self.layers):
+                if layer.layer_type is Qwen38TTNNLayerType.QSA:
+                    pools[index] = layer.attention.allocate_paged_pools(paging)
+        except BaseException:
+            for pool in pools.values():
+                ttnn.deallocate(pool.kv)
+                ttnn.deallocate(pool.index)
+            raise
+        return pools
+
+    def write_generic_page_table(self, state: Qwen38TTNNTextModelGenericState, block_ids: Sequence[int]) -> None:
+        """Host upload of the chain page table, in place: every one of the 32 rows = ``block_ids`` padded with 0 to
+        ``max_blocks`` (block 0 is the scratch block; live ids are in [1, num_pages))."""
+
+        self._validate_generic_state(state)
+        host = generic_page_table_host(state.paging, block_ids)
+        host_table = ttnn.from_torch(
+            host,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+        )
+        ttnn.copy_host_to_device_tensor(host_table, state.page_table)
+
+    def allocate_generic_state(
+        self,
+        paging: qsa_module.Qwen38LanePaging | None = None,
+        pools: dict[int, qsa_module.Qwen38TTNNQSAPagedPools] | None = None,
+    ) -> Qwen38TTNNTextModelGenericState:
         """Allocate the device position and every layer's fixed-address generic state.
+
+        With ``paging`` (and the shared ``pools`` of :meth:`allocate_paged_pools`) every QSA layer's caches are the
+        pools and one chain page table is allocated; the pools are not owned by the state.
 
         The first call also builds the model-lifetime generic constants: the
         resident RoPE tables and the QSA position constants.
@@ -1762,12 +1969,38 @@ class Qwen38TTNNTextModel:
             self.qsa_position_constants = qsa_module.Qwen38TTNNQSAPositionConstants.build(
                 self.mesh_device, self.mesh_contract, qsa.allocated_compressed_blocks
             )
+        if paging is None:
+            if pools is not None:
+                raise ValueError("generic paged pools require paging")
+        else:
+            if pools is None:
+                raise ValueError("generic paged state requires pools")
+            qsa_module.validate_index_paging(paging, self.allocated_context)
+            missing = [index for index, layer in enumerate(self.layers) if layer.layer_type is Qwen38TTNNLayerType.QSA]
+            if any(index not in pools for index in missing):
+                raise ValueError(f"generic paged pools must cover QSA layers {missing}")
         position = Qwen38TTNNDevicePosition.allocate(self.mesh_device, self.mesh_contract, position=0)
         allocated: list[Qwen38TTNNDecoderLayerGenericState] = []
+        page_table = None
         try:
-            for layer in self.layers:
-                allocated.append(layer.allocate_generic_state())
-            result = Qwen38TTNNTextModelGenericState(position, tuple(allocated), self._state_owner)
+            if paging is not None:
+                page_table = ttnn.from_torch(
+                    torch.zeros(1, 1, CHUNK_ROWS, paging.max_blocks, dtype=torch.int32),
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+                )
+                self.mesh_contract.validate_tensor(page_table, placement=TensorPlacement.REPLICATED)
+            for index, layer in enumerate(self.layers):
+                if paging is not None and layer.layer_type is Qwen38TTNNLayerType.QSA:
+                    allocated.append(layer.allocate_generic_state(paging, pools[index], page_table))
+                else:
+                    allocated.append(layer.allocate_generic_state())
+            result = Qwen38TTNNTextModelGenericState(
+                position, tuple(allocated), self._state_owner, paging=paging, page_table=page_table
+            )
             self._validate_generic_state(result)
             return result
         except BaseException as error:
@@ -1779,6 +2012,8 @@ class Qwen38TTNNTextModel:
                 for index, (layer, layer_state) in reversed(tuple(enumerate(zip(self.layers, allocated))))
             ]
             actions.append(("device position", position.deallocate))
+            if page_table is not None:
+                actions.append(("chain page table", lambda: ttnn.deallocate(page_table)))
             cause = _cleanup_failure_cause("generic text-model state allocation", actions, error)
             if cause is not error:
                 self._mark_poisoned("allocate_generic_state cleanup", 0, cause)
@@ -1795,6 +2030,52 @@ class Qwen38TTNNTextModel:
         except BaseException as error:
             self._mark_poisoned("reset_generic_state_inplace", 0, error)
 
+    def boundary_state_pieces(
+        self, state: Qwen38TTNNTextModelGenericState, layer_index: int, *, block_size: int = BOUNDARY_MIN_BLOCK_SIZE
+    ) -> list[tuple[Any, int]]:
+        """(tensor, byte offset in the K/V pool block) of every GDN/PLE buffer of ``layer_index``'s boundary state."""
+
+        self._validate_generic_state(state)
+        return boundary_state_pieces(state, layer_index, block_size=block_size)
+
+    def save_boundary_state(
+        self,
+        state: Qwen38TTNNTextModelGenericState,
+        layer_blocks: dict[int, tuple[Any, int]],
+        *,
+        block_size: int,
+        position: int,
+    ) -> None:
+        """Copy every GDN layer's recurrent, conv and (layer 1) PLE buffers into its K/V pool block.
+
+        ``layer_blocks`` maps each GDN layer index to ``(kv_pool, block_id)``; ``position`` is the host-known chain
+        position, a multiple of ``block_size``."""
+
+        self._validate_generic_state(state)
+        save_boundary_state(state, layer_blocks, block_size=block_size, position=position)
+
+    def restore_boundary_state(
+        self,
+        state: Qwen38TTNNTextModelGenericState,
+        layer_blocks: dict[int, tuple[Any, int]],
+        *,
+        block_size: int,
+        position: int,
+    ) -> None:
+        """Inverse of :meth:`save_boundary_state`, then position ``position``, empty QSA staging/ring and no PLE
+        token context (the next chunk_prefill takes the context from its caller).  K/V and Index pools stay."""
+
+        self._validate_generic_state(state)
+        _check_boundary_call(state, layer_blocks, block_size, position)
+
+        def zero_qsa(index: int, qsa_state: Any) -> None:
+            self.layers[index].attention.reset_generic_state_inplace(qsa_state)
+
+        try:
+            restore_boundary_state(state, layer_blocks, block_size=block_size, position=position, zero_qsa=zero_qsa)
+        except BaseException as error:
+            self._mark_poisoned("restore_boundary_state", position, error)
+
     def release_generic_state(self, state: Qwen38TTNNTextModelGenericState) -> None:
         self._validate_generic_state(state)
         actions = [
@@ -1805,6 +2086,8 @@ class Qwen38TTNNTextModel:
             for index, (layer, layer_state) in reversed(tuple(enumerate(zip(self.layers, state.layers))))
         ]
         actions.append(("device position", state.position.deallocate))
+        if state.page_table is not None:
+            actions.append(("chain page table", lambda: ttnn.deallocate(state.page_table)))
         try:
             _run_cleanup_actions("generic text-model state", actions)
         except BaseException as error:
@@ -2331,6 +2614,8 @@ class Qwen38TTNNTextModel:
                 raise ValueError(f"the base chunk state must be the {CHUNK_ROWS}-row one, got {base.rows} rows")
         gdn = next(layer.attention for layer in self.layers if layer.layer_type is Qwen38TTNNLayerType.GDN)
         qsa = next(layer.attention for layer in self.layers if layer.layer_type is Qwen38TTNNLayerType.QSA)
+        if rows == CHUNK_ROWS:
+            self._ring_selects()  # before any capture: the hand-off allocates nothing at request time
         rows_constants = gdn.allocate_rows_constants(rows)
         qsa_chunk_constants = None
         local_combine_output = None
@@ -2399,8 +2684,12 @@ class Qwen38TTNNTextModel:
                 position=state.position,
             )
             self._validate_chunk_state(result)
+            if rows == CHUNK_ROWS:
+                self._ring_select_users += 1
             return result
         except BaseException as error:
+            if rows == CHUNK_ROWS and not self._ring_select_users:
+                self._release_ring_selects()
             actions = [
                 (
                     f"target layer {index} chunk state",
@@ -2433,6 +2722,7 @@ class Qwen38TTNNTextModel:
         """Release a chunk state; a 128-row state goes before the 32-row state whose histories it shares."""
 
         self._validate_chunk_state(chunk_state)
+        self._chunk_pad_full.discard(id(chunk_state))
         actions = [
             (
                 f"target layer {index} chunk state",
@@ -2440,6 +2730,10 @@ class Qwen38TTNNTextModel:
             )
             for index, (layer, layer_state) in reversed(tuple(enumerate(zip(self.layers, chunk_state.layers))))
         ]
+        if chunk_state.accepted is not None:
+            self._ring_select_users -= 1
+            if not self._ring_select_users:
+                actions.append(("hand-off ring selects", self._release_ring_selects))
         actions.append(("chunk feature rows", lambda: ttnn.deallocate(chunk_state.feature_rows.tensor)))
         actions.append(("chunk RoPE rows", chunk_state.rope_rows.deallocate))
         actions.append(("chunk PLE rows", chunk_state.ple_rows.release))
@@ -2471,6 +2765,8 @@ class Qwen38TTNNTextModel:
                 layer.reset_chunk_state_inplace(layer_chunk, layer_state)
             if chunk_state.accepted is not None:
                 self.write_chunk_accepted(chunk_state, CHUNK_ROWS - 1)
+            elif chunk_state.rows_constants.pad is not None:
+                self.write_chunk_pad(chunk_state, None)  # the 128-row form and the slab: a full pass
         except BaseException as error:
             self._mark_poisoned("reset_chunk_state_inplace", 0, error)
 
@@ -2488,6 +2784,69 @@ class Qwen38TTNNTextModel:
             mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
         )
         ttnn.copy_host_to_device_tensor(host, chunk_state.accepted)
+
+    def write_chunk_pad(self, chunk_state: Qwen38TTNNTextModelChunkState, real_rows: int | None) -> None:
+        """Host writes of the padded-pass inputs of a 128-row chunk or a slab (outside any trace): the GDN row masks and
+        history select (``gdn.pad_input_images``) and, for a slab, the PLE snapshot's per-block scalars, for a pass whose
+        first ``real_rows`` rows are real and the rest padding; ``None`` (or every row) is the full pass.  The 32-row
+        form pads through :meth:`write_chunk_accepted`.  One trace serves every real-row count: only these inputs change.
+        """
+
+        self._validate_chunk_state(chunk_state)
+        pad = chunk_state.rows_constants.pad
+        rows = chunk_state.rows
+        if pad is None:
+            raise ValueError(
+                f"the {rows}-row chunk state has no pad inputs (the 32-row form pads through its accept scalar)"
+            )
+        if real_rows is not None and (isinstance(real_rows, bool) or type(real_rows) is not int):
+            raise ValueError(f"real rows must be an int or None, got {real_rows!r}")
+        if real_rows is not None and not PADDED_PASS_MIN_ROWS <= real_rows <= rows:
+            raise ValueError(
+                f"a padded {rows}-row pass holds {PADDED_PASS_MIN_ROWS}..{rows} real rows, got {real_rows}"
+            )
+        full = real_rows is None
+        if full and id(chunk_state) in self._chunk_pad_full:
+            return  # the inputs already hold the full pass (the last write was one, nothing else writes them)
+        self._chunk_pad_full.discard(id(chunk_state))  # unknown until the writes below all landed
+        images = gdn_module.pad_input_images(rows, real_rows)
+
+        def write(host: torch.Tensor, dtype, target) -> None:
+            tensor = ttnn.from_torch(
+                host.contiguous(),
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+            )
+            ttnn.copy_host_to_device_tensor(tensor, target)
+
+        write(images["row_mask"], ttnn.float32, pad.row_mask)
+        write(images["history_select"], ttnn.bfloat16, pad.history_select)
+        if pad.row_mask_c is not None:
+            write(images["row_mask_c"], ttnn.float32, pad.row_mask_c)
+        qsa_pad = chunk_state.qsa_chunk_constants.pad_rows_col
+        if qsa_pad is not None:
+            keep = torch.zeros(1, 1, rows, 1, dtype=torch.int64)
+            keep[:, :, : rows if real_rows is None else real_rows] = 1
+            tensor = ttnn.from_torch(
+                keep.to(torch.uint32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+            )
+            ttnn.copy_host_to_device_tensor(tensor, qsa_pad)
+        ple = chunk_state.layers[PLE_CHECKPOINT_LAYER].ple
+        if ple is not None and ple.snapshot is not None:
+            blocks = len(ple.snapshot_keep)
+            target = blocks - 1 if real_rows is None else (real_rows - 1) // LONG_CHUNK_ROWS
+            for block in range(blocks):
+                flag = 1.0 if block == target else 0.0
+                write(
+                    torch.full((1, 1, 1, 1), 1.0 - flag, dtype=torch.bfloat16), ttnn.bfloat16, ple.snapshot_keep[block]
+                )
+                write(torch.full((1, 1, 1, 1), flag, dtype=torch.bfloat16), ttnn.bfloat16, ple.snapshot_take[block])
+        if full:
+            self._chunk_pad_full.add(id(chunk_state))
 
     def chunk_rope_host_rows(
         self, chunk_state: Qwen38TTNNTextModelChunkState, positions: torch.Tensor
@@ -2739,6 +3098,30 @@ class Qwen38TTNNTextModel:
             ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
         return trace_id
 
+    def _ring_selects(self) -> tuple[Any, ...]:
+        """The hand-off's QSA raw-key ring selects (``qsa_module.chunk_handoff_ring_select_rows``: the select depends only
+        on ``prefilled % 32``), BF16 TILE ``[1,1,32,32]`` replicated, one persistent tensor per residue: built once
+        (``allocate_chunk_state`` builds them before any capture, so no allocation happens at request time) instead of
+        one host upload per hand-off."""
+
+        if self._ring_select_tensors is None:
+            self._ring_select_tensors = tuple(
+                ttnn.from_torch(
+                    qsa_module.chunk_handoff_ring_select_rows(residue),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+                )
+                for residue in range(CHUNK_ROWS)
+            )
+        return self._ring_select_tensors
+
+    def _release_ring_selects(self) -> None:
+        selects, self._ring_select_tensors = self._ring_select_tensors, None
+        _deallocate_unique(*(selects or ()))
+
     def finish_prefill(
         self,
         state: Qwen38TTNNTextModelGenericState,
@@ -2746,12 +3129,21 @@ class Qwen38TTNNTextModel:
         prefilled: int,
         *,
         rope_shift: int = 0,
+        tail: tuple[Qwen38TTNNTextModelChunkState, int] | None = None,
     ) -> None:
-        """Eager hand-off from the chunk body to the 1-row generic body after a prefill of ``prefilled`` positions.
+        """Eager hand-off from the chunk body to the 1-row generic body after a prefill of ``prefilled`` positions
+        (0 .. prefilled - 1; the last chunk padded past prefilled % 32 with the accept scalar prefilled % 32 - 1).
+        ``tail`` ``(chunk state, real rows)``: the last pass was a padded 128-row chunk or slab of that state with that
+        many real rows (its pad inputs written, ``write_chunk_pad``): the carries this hand-off reads from the 32-row
+        state take the real rows' values first (``Qwen38TTNNDecoderLayer.hand_off_padded_tail``), and the pad inputs go
+        back to a full pass.
 
-        ``P`` becomes ``prefilled`` and the rotary shift ``rope_shift``; the GDN ring slots and phase, the PLE slots and
-        the QSA staging tile and raw-key ring are rebuilt from the chunk carry. The caller keeps the n-gram context. Any
-        failure poisons this owner.
+        ``P`` becomes ``prefilled`` (the next replay's trace key: residue prefilled % 4, regime 0) and the rotary
+        shift ``S`` becomes ``rope_shift`` (the prefilled sequence's ``mrope`` shift: 0 for text); the GDN ring
+        slots and phase come from the committed history, the PLE slots from the rows history, the QSA staging
+        tile and raw-key ring from the kept slab and raw keys; the committed GDN state and the QSA caches are
+        already the decode's.  The accept scalar returns to a full chunk.  The caller keeps the n-gram context
+        (the PLE row of position ``prefilled`` is its ordinary pre-replay write).  Any failure poisons this owner.
         """
 
         self._validate_generic_state(state)
@@ -2763,23 +3155,22 @@ class Qwen38TTNNTextModel:
                 f"prefilled position count must be an int in [0,{self.allocated_context}], got {prefilled!r}"
             )
         require_rope_shift(rope_shift, prefilled)
+        if tail is not None:
+            tail_state, tail_rows = tail
+            self._validate_chunk_state(tail_state)
+            if tail_state.rows == CHUNK_ROWS or tail_state.rows_constants.pad is None:
+                raise ValueError(f"a padded tail is a 128-row chunk or a slab, got {tail_state.rows} rows")
         try:
-            ring_select = ttnn.from_torch(
-                qsa_module.chunk_handoff_ring_select_rows(prefilled),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh_device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
-            )
-            try:
-                state.position.reset(prefilled, rope_shift)
-                for layer, layer_state, layer_chunk in zip(self.layers, state.layers, chunk_state.layers):
-                    layer.finish_chunk_state_inplace(
-                        layer_chunk, layer_state, prefilled=prefilled, qsa_ring_select=ring_select
-                    )
-            finally:
-                _deallocate_unique(ring_select)
+            if tail is not None:
+                for layer, layer_chunk, tail_chunk in zip(self.layers, chunk_state.layers, tail_state.layers):
+                    layer.hand_off_padded_tail(layer_chunk, tail_chunk, real_rows=tail_rows)
+                self.write_chunk_pad(tail_state, None)
+            ring_select = self._ring_selects()[prefilled % CHUNK_ROWS]
+            state.position.reset(prefilled, rope_shift)
+            for layer, layer_state, layer_chunk in zip(self.layers, state.layers, chunk_state.layers):
+                layer.finish_chunk_state_inplace(
+                    layer_chunk, layer_state, prefilled=prefilled, qsa_ring_select=ring_select
+                )
             self.write_chunk_accepted(chunk_state, CHUNK_ROWS - 1)
         except BaseException as error:
             self._mark_poisoned("finish_prefill", 0, error)
@@ -2793,8 +3184,15 @@ class Qwen38TTNNTextModel:
         if not isinstance(state, Qwen38TTNNTextModelLaneState) or state._owner is not self._state_owner:
             raise ValueError("text-model lane state was not allocated by this model owner")
         lanes = require_lane_count(state.lanes, label="text-model lanes")
-        if not isinstance(state.position, Qwen38TTNNDevicePositionRow) or state.position.lanes != lanes:
-            raise TypeError(f"text-model lane state requires a {lanes}-lane Qwen38TTNNDevicePositionRow")
+        if not isinstance(state.position, Qwen38TTNNDevicePositionRow) or state.position.lanes != state.stored_lanes:
+            raise TypeError(f"text-model lane state requires a {state.stored_lanes}-lane Qwen38TTNNDevicePositionRow")
+        if state.is_view:
+            if state.stored_lanes != CHUNK_ROWS:
+                raise ValueError(f"a bucket view is over the {CHUNK_ROWS}-lane parent, got {state.stored_lanes}")
+            if state.qsa_lane_constants.paging is None:
+                raise ValueError("a bucket view is over a paged parent")
+            if state.qsa_lane_constants.owns_page_table is not False:
+                raise ValueError("a bucket view's lane constants share the parent's page table")
         if len(state.layers) != BACKBONE_LAYERS:
             raise ValueError(f"text-model lane state must contain {BACKBONE_LAYERS} target layers")
         for layer_index, (layer, layer_state) in enumerate(zip(self.layers, state.layers)):
@@ -2814,14 +3212,82 @@ class Qwen38TTNNTextModel:
             )
         if not state.ple_rows.active or tuple(state.ple_rows.source_contexts) != (None,) * lanes:
             raise ValueError("the lane PLE rows must be live and prepared without host n-gram contexts")
+        paging = state.qsa_lane_constants.paging
+        if (paging is None) != (state.qsa_lane_constants.page_table is None):
+            raise ValueError("the QSA lane constants hold a page table exactly when they are paged")
+        if paging is not None:
+            if not getattr(state.position, "residue_free", False):
+                raise ValueError("a paged lane state is the residue-free plain body's")
+            table = state.qsa_lane_constants.page_table
+            if tuple(table.shape) != (1, 1, CHUNK_ROWS, paging.max_blocks) or table.dtype != ttnn.int32:
+                raise ValueError(f"the lane page table must be INT32 [1,1,32,{paging.max_blocks}], got {table}")
         return lanes
 
-    def allocate_lane_state(self, lanes: int, *, indexer_form: str = "wide") -> Qwen38TTNNTextModelLaneState:
+    def _allocate_lane_embedding_rows(self, lanes: int):
+        """The persistent ``[1,1,lanes,640]`` embedding rows below 32 lanes (None at 32)."""
+
+        if lanes >= CHUNK_ROWS:
+            return None
+        return ttnn.from_torch(
+            torch.zeros((1, 1, lanes, HIDDEN_SIZE), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
+        )
+
+    @staticmethod
+    def _require_parent_lane_state(state: Qwen38TTNNTextModelLaneState, operation: str) -> None:
+        if state.is_view:
+            raise ValueError(f"{operation} was given a bucket view; use the parent lane state")
+
+    def allocate_lane_state(
+        self,
+        lanes: int,
+        *,
+        indexer_form: str = "wide",
+        residue_free: bool = False,
+        paged: qsa_module.Qwen38LanePaging | None = None,
+        pools: dict[int, qsa_module.Qwen38TTNNQSAPagedPools] | None = None,
+    ) -> Qwen38TTNNTextModelLaneState:
         """Allocate the position row, every layer's lane state, the lane constants and the host-written inputs of
-        B lanes (before any capture).  The first call also builds the model-lifetime generic constants."""
+        B lanes (before any capture).  The first call also builds the model-lifetime generic constants.
+        ``residue_free``: the plain lane body for lanes at any positions: a residue-free position row and fixed-phase
+        GDN lane states (a per-lane conv shift register, one trace for every step); a lane's GDN ring slots must be
+        rotated into the canonical order when it is admitted (``Qwen38TTNNLanePager.rotate_ring_canonical``).
+        ``paged`` (a :class:`~qsa.Qwen38LanePaging`, requires ``residue_free``): every QSA layer's lane cache is the
+        page pool of ``paged.num_pages`` pages and the lane constants carry the zero-offset ids and the one page table
+        (written by :meth:`write_lane_page_table`); the KV of an admitted lane is scattered into its pages by
+        :meth:`admit_lane_kv_paged`, not moved by the pager.
+        ``pools`` (:meth:`allocate_paged_pools`, requires ``paged`` with the pools' page size and page count): the
+        lane caches are the SHARED pools the B=1 chain uses (not owned, not released with the state); a request
+        prefilled on the chain is already in them, so only the fixed-size states are admitted."""
 
         self._require_healthy()
         lanes = require_lane_count(lanes, label="text-model lanes")
+        if paged is not None:
+            if not residue_free:
+                raise ValueError("paged lane state requires residue_free=True (the plain lane body)")
+            paged.validate(self.allocated_context)
+        if pools is not None:
+            if paged is None:
+                raise ValueError("shared lane pools require the lane paging (paged=)")
+            qsa_indexes = [layer.layer_index for layer in self.layers if layer.layer_type is Qwen38TTNNLayerType.QSA]
+            missing = [index for index in qsa_indexes if index not in pools]
+            if missing:
+                raise ValueError(f"shared lane pools must cover QSA layers {missing}")
+            for index in qsa_indexes:
+                kv_shape, index_shape = tuple(pools[index].kv.shape), tuple(pools[index].index.shape)
+                if (
+                    kv_shape[2] != paged.pool_rows
+                    or index_shape[0] != paged.num_pages
+                    or (index_shape[2] * qsa_module.COMPRESS_RATIO != paged.page_size)
+                ):
+                    raise ValueError(
+                        f"layer {index} pools (kv {kv_shape}, index {index_shape}) do not match the lane paging "
+                        f"(page_size {paged.page_size}, num_pages {paged.num_pages})"
+                    )
         if self.rope_table is None:
             self.rope_table = Qwen38TTNNRoPETable.build(
                 self.mesh_device, self.mesh_contract, self.config, self.allocated_context
@@ -2831,7 +3297,9 @@ class Qwen38TTNNTextModel:
             self.qsa_position_constants = qsa_module.Qwen38TTNNQSAPositionConstants.build(
                 self.mesh_device, self.mesh_contract, qsa.allocated_compressed_blocks
             )
-        position = Qwen38TTNNDevicePositionRow.allocate(self.mesh_device, self.mesh_contract, [0] * lanes, lanes=lanes)
+        position = Qwen38TTNNDevicePositionRow.allocate(
+            self.mesh_device, self.mesh_contract, [0] * lanes, lanes=lanes, residue_free=residue_free
+        )
         allocated: list[Qwen38TTNNDecoderLayerLaneState] = []
         chunk_constants = None
         lane_constants = None
@@ -2848,19 +3316,23 @@ class Qwen38TTNNTextModel:
                 lanes=lanes,
                 allocated_context=self.allocated_context,
                 indexer_form=indexer_form,
+                paging=paged,
             )
             for layer in self.layers:
-                allocated.append(layer.allocate_lane_state(lanes))
+                if paged is None:
+                    allocated.append(layer.allocate_lane_state(lanes))
+                elif pools is not None:
+                    allocated.append(
+                        layer.allocate_lane_state(lanes, pools=pools[layer.layer_index])
+                        if layer.layer_type is Qwen38TTNNLayerType.QSA
+                        else layer.allocate_lane_state(lanes)
+                    )
+                else:
+                    allocated.append(layer.allocate_lane_state(lanes, pool_rows=paged.pool_rows))
+                if residue_free and isinstance(allocated[-1].attention, gdn_module.Qwen38TTNNGDNState):
+                    allocated[-1].attention.fixed_phase = True
             token_row = self.model_io.embedding.upload_token_row(0)
-            if lanes < CHUNK_ROWS:
-                embedding_rows = ttnn.from_torch(
-                    torch.zeros((1, 1, lanes, HIDDEN_SIZE), dtype=torch.bfloat16),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.mesh_device,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
-                )
+            embedding_rows = self._allocate_lane_embedding_rows(lanes)
             ple_layer, ple_lanes_state = self.layers[PLE_CHECKPOINT_LAYER], allocated[PLE_CHECKPOINT_LAYER].ple
             if ple_layer.ple is None or ple_lanes_state is None:
                 raise RuntimeError("checkpoint layer 1 PLE owner/lanes state is unavailable")
@@ -2900,6 +3372,98 @@ class Qwen38TTNNTextModel:
             if cause is not error:
                 self._mark_poisoned("allocate_lane_state cleanup", 0, cause)
             raise
+
+    def allocate_bucket_lane_state(
+        self, parent: Qwen38TTNNTextModelLaneState, lanes: int
+    ) -> Qwen38TTNNTextModelLaneState:
+        """A ``lanes``-lane bucket view (``lanes`` < 32) over the paged 32-lane ``parent``, for the decode traces of
+        a partly filled batch.  Allocate before any capture (the traces bake the addresses).  The view shares the
+        parent's position row, token row, chunk constants, page table and every per-lane tensor (the fused kernels
+        address lane u by u); it owns its rows-``lanes`` MoE instances, attention rows, embedding rows, PLE rows
+        and ``lanes``-lane constants.  Free it with :meth:`release_bucket_lane_state` before the parent."""
+
+        lanes_parent = self._validate_lane_state(parent)
+        if parent.is_view:
+            raise ValueError("a bucket view is allocated over the parent lane state, not over a view")
+        if lanes_parent != CHUNK_ROWS:
+            raise ValueError(f"a bucket view needs the {CHUNK_ROWS}-lane parent, got {lanes_parent} lanes")
+        if parent.paging is None:
+            raise ValueError("a bucket view needs a paged parent lane state")
+        if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes < CHUNK_ROWS:
+            raise ValueError(f"bucket lanes must be an int in [1,{CHUNK_ROWS}), got {lanes!r}")
+        lane_constants = None
+        allocated: list[Qwen38TTNNDecoderLayerLaneState] = []
+        embedding_rows = None
+        ple_rows = None
+        try:
+            lane_constants = qsa_module.Qwen38TTNNQSALaneConstants.build_view(
+                self.mesh_device, self.mesh_contract, parent.qsa_lane_constants, lanes=lanes
+            )
+            for layer, parent_layer_state in zip(self.layers, parent.layers):
+                allocated.append(layer.allocate_bucket_lane_state(parent_layer_state, lanes))
+            embedding_rows = self._allocate_lane_embedding_rows(lanes)
+            ple_layer, ple_lanes_state = self.layers[PLE_CHECKPOINT_LAYER], allocated[PLE_CHECKPOINT_LAYER].ple
+            if ple_layer.ple is None or ple_lanes_state is None:
+                raise RuntimeError("checkpoint layer 1 PLE owner/lanes state is unavailable")
+            ple_rows = ple_layer.ple.prepare_lanes_input([0] * lanes, ple_lanes_state)
+            ple_lanes_state.token_contexts = (None,) * lanes
+            result = Qwen38TTNNTextModelLaneState(
+                lanes=lanes,
+                position=parent.position,
+                layers=tuple(allocated),
+                token_row=parent.token_row,
+                ple_rows=ple_rows,
+                embedding_rows=embedding_rows,
+                qsa_chunk_constants=parent.qsa_chunk_constants,
+                qsa_lane_constants=lane_constants,
+                _owner=self._state_owner,
+                storage_lanes=parent.lanes,
+            )
+            self._validate_lane_state(result)
+            return result
+        except BaseException as error:
+            actions = [
+                (
+                    f"target layer {index} bucket lane state",
+                    lambda layer=layer, layer_state=layer_state: layer.release_bucket_lane_state(layer_state),
+                )
+                for index, (layer, layer_state) in reversed(tuple(enumerate(zip(self.layers, allocated))))
+            ]
+            if ple_rows is not None:
+                actions.append(("bucket PLE rows", ple_rows.release))
+            if embedding_rows is not None:
+                actions.append(("bucket embedding rows", lambda: ttnn.deallocate(embedding_rows)))
+            if lane_constants is not None:
+                actions.append(("QSA bucket lane constants", lane_constants.deallocate))
+            cause = _cleanup_failure_cause("bucket lane text-model state allocation", actions, error)
+            if cause is not error:
+                self._mark_poisoned("allocate_bucket_lane_state cleanup", 0, cause)
+            raise
+
+    def release_bucket_lane_state(self, state: Qwen38TTNNTextModelLaneState) -> None:
+        """Free what the bucket view owns; the parent's tensors, position row, token row, chunk constants and page
+        table stay."""
+
+        self._validate_lane_state(state)
+        if not state.is_view:
+            raise ValueError("release_bucket_lane_state takes a bucket view; use release_lane_state")
+        self._ple_validated_lanes.pop(id(state), None)
+        self._lane_ple_hosts.pop(id(state), None)
+        actions = [
+            (
+                f"target layer {index} bucket lane state",
+                lambda layer=layer, layer_state=layer_state: layer.release_bucket_lane_state(layer_state),
+            )
+            for index, (layer, layer_state) in reversed(tuple(enumerate(zip(self.layers, state.layers))))
+        ]
+        actions.append(("bucket PLE rows", state.ple_rows.release))
+        if state.embedding_rows is not None:
+            actions.append(("bucket embedding rows", lambda: ttnn.deallocate(state.embedding_rows)))
+        actions.append(("QSA bucket lane constants", state.qsa_lane_constants.deallocate))
+        try:
+            _run_cleanup_actions("bucket lane text-model state", actions)
+        except BaseException as error:
+            self._mark_poisoned("release_bucket_lane_state", 0, error)
 
     def release_lane_state(self, state: Qwen38TTNNTextModelLaneState) -> None:
         self._validate_lane_state(state)
@@ -2943,6 +3507,7 @@ class Qwen38TTNNTextModel:
         and the position and shift rows take the lane."""
 
         self._validate_lane_state(state)
+        self._require_parent_lane_state(state, "admit_lane")
         state.position.admit(lane, position, rope_shift)  # the residue rule: a ValueError before any device write
         try:
             for layer, layer_state in zip(self.layers, state.layers):
@@ -2950,23 +3515,116 @@ class Qwen38TTNNTextModel:
         except BaseException as error:
             self._mark_poisoned("admit_lane", 0, error)
 
+    def admit_lane_position(
+        self, state: Qwen38TTNNTextModelLaneState, lane: int, position: int, rope_shift: int = 0
+    ) -> None:
+        """:meth:`admit_lane` without the keep-mask resets: the position and shift rows take the lane (the residue rule
+        as there) and the lane's PLE n-gram context clears, no device write.  For an import that overwrites every buffer
+        the reset would zero (``lanes.Qwen38TTNNLaneImporter``, or the pager's re-admission of a full lane image): the
+        reset's work is dead there (48 layers of multiplies over the whole lane tensors, ~25 ms)."""
+
+        self._validate_lane_state(state)
+        self._require_parent_lane_state(state, "admit_lane_position")
+        state.position.admit(lane, position, rope_shift)  # the residue rule: a ValueError before any write
+        ple = state.layers[PLE_CHECKPOINT_LAYER].ple
+        if ple is not None:
+            contexts = list(ple.token_contexts)
+            contexts[lane] = None
+            ple.token_contexts = tuple(contexts)
+
+    def write_lane_page_table(
+        self, state: Qwen38TTNNTextModelLaneState, rows: Sequence[Sequence[int]], keep: list | None = None
+    ) -> None:
+        """Host upload of the page table, in place (outside any trace): ``rows[u]`` = lane u's page ids (pages 1..
+        num_pages-1; page 0 is the reserved scratch), padded with 0 to ``max_blocks``; lanes without a row (and rows
+        past ``len(rows)`` up to 32) are all 0.  ``keep`` collects the host tensor of the upload (it must outlive a
+        replay enqueued without blocking)."""
+
+        self._validate_lane_state(state)
+        self._require_parent_lane_state(state, "write_lane_page_table")
+        paging = state.paging
+        if paging is None:
+            raise ValueError("the lane state is not paged")
+        if len(rows) > CHUNK_ROWS:
+            raise ValueError(f"the page table has {CHUNK_ROWS} rows, got {len(rows)}")
+        host = torch.zeros(1, 1, CHUNK_ROWS, paging.max_blocks, dtype=torch.int32)
+        for lane, pages in enumerate(rows):
+            pages = [int(page) for page in pages]
+            if len(pages) > paging.max_blocks:
+                raise ValueError(f"lane {lane} holds {len(pages)} pages, the table {paging.max_blocks}")
+            if any(not 0 <= page < paging.num_pages for page in pages):
+                raise ValueError(f"lane {lane} page ids must be in [0, {paging.num_pages}), got {pages}")
+            host[0, 0, lane, : len(pages)] = torch.tensor(pages, dtype=torch.int32)
+        host_table = ttnn.from_torch(
+            host,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+        )
+        ttnn.copy_host_to_device_tensor(host_table, state.page_table)
+        if keep is not None:
+            keep.append(host_table)
+
+    def admit_lane_kv_paged(
+        self, state: Qwen38TTNNTextModelLaneState, chain_state: Qwen38TTNNTextModelGenericState, lane: int, rows: int
+    ) -> None:
+        """PAGED admission of the KV: for each of the 12 QSA layers copy rows ``[0, rows)`` (rounded up to 32) of the
+        generic B=1 cache into lane ``lane``'s pages of the pool (``kv_page_scatter``).  Call AFTER
+        :meth:`write_lane_page_table` wrote lane ``lane``'s row (with at least ``ceil(rows / page_size)`` pages).
+        A no-op when the chain and the lanes share the pools (``pools_shared``): the rows are already in place."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused.kv_page_scatter import kv_page_scatter
+
+        self._validate_lane_state(state)
+        self._require_parent_lane_state(state, "admit_lane_kv_paged")
+        self._validate_generic_state(chain_state)
+        paging = state.paging
+        if paging is None:
+            raise ValueError("the lane state is not paged")
+        if isinstance(lane, bool) or type(lane) is not int or not 0 <= lane < state.lanes:
+            raise ValueError(f"lane must be an int in [0,{state.lanes}), got {lane!r}")
+        if isinstance(rows, bool) or type(rows) is not int or not 1 <= rows <= self.allocated_context:
+            raise ValueError(f"rows must be an int in [1,{self.allocated_context}], got {rows!r}")
+        if chain_state.paging is not None and any(
+            isinstance(layer.attention, qsa_module.Qwen38TTNNQSALaneState) and layer.attention.pools_shared
+            for layer in state.layers
+        ):
+            return
+        try:
+            for lane_layer, generic_layer in zip(state.layers, chain_state.layers):
+                if not isinstance(lane_layer.attention, qsa_module.Qwen38TTNNQSALaneState):
+                    continue
+                kv_page_scatter(
+                    generic_layer.attention.packed_kv_cache,
+                    lane_layer.attention.packed_kv_cache,
+                    state.page_table,
+                    lane=lane,
+                    rows=rows,
+                    page_size=paging.page_size,
+                )
+        except BaseException as error:
+            self._mark_poisoned("admit_lane_kv_paged", 0, error)
+
     def lane_layout(self, state: Qwen38TTNNTextModelLaneState) -> Qwen38LaneLayout:
         """The lane state's per-lane device tensors by family for the lane pager (``lanes.Qwen38TTNNLanePager``:
         eviction to the host pool and re-admission): the 12 QSA caches, staging tiles and rings, the 36 GDN
         recurrent states and 144 ring slots, the 9 PLE slots.  The position row and the host-written inputs stay
-        with the model (re-admission goes through ``state.position.admit`` first)."""
+        with the model (re-admission goes through ``state.position.admit`` first).  A paged state omits ``kv`` and a
+        state on shared pools (``pools_shared``) omits ``kv`` and ``compressed``: the pager never moves the pools."""
 
         lanes = self._validate_lane_state(state)
+        self._require_parent_lane_state(state, "lane_layout")
         gdn_states = [s.attention for s in state.layers if isinstance(s.attention, gdn_module.Qwen38TTNNGDNState)]
         qsa_states = [s.attention for s in state.layers if isinstance(s.attention, qsa_module.Qwen38TTNNQSALaneState)]
         ple_state = state.layers[PLE_CHECKPOINT_LAYER].ple
         if ple_state is None:
             raise RuntimeError("checkpoint layer 1 PLE lanes state is unavailable")
+        shared = any(s.pools_shared for s in qsa_states)
         layout = Qwen38LaneLayout(
             lanes=lanes,
             allocated_context=self.allocated_context,
-            kv=tuple(s.packed_kv_cache for s in qsa_states),
-            compressed=tuple(s.compressed_index_cache for s in qsa_states),
+            kv=() if state.paging is not None or shared else tuple(s.packed_kv_cache for s in qsa_states),
+            compressed=() if shared else tuple(s.compressed_index_cache for s in qsa_states),
             staging=tuple(s.kv_staging for s in qsa_states),
             ring=tuple(s.raw_key_ring for s in qsa_states),
             recurrent=tuple(s.recurrent for s in gdn_states),
@@ -2976,10 +3634,18 @@ class Qwen38TTNNTextModel:
         layout.validate(self.mesh_contract)
         return layout
 
-    def generic_lane_layout(self, state: Qwen38TTNNTextModelGenericState) -> Qwen38LaneLayout:
+    def generic_lane_layout(
+        self,
+        state: Qwen38TTNNTextModelGenericState,
+        *,
+        exclude_kv: bool = False,
+        exclude_compressed: bool = False,
+    ) -> Qwen38LaneLayout:
         """The generic (single-lane) state's tensors as a 1-lane layout for the lane pager: the state the chunk
         trace prefills is packed into a host slot and re-admitted into a lane (the lane server's prefill import).
-        The device position scalar and the GDN ring phases stay with the model (the importer resets them)."""
+        The device position scalar and the GDN ring phases stay with the model (the importer resets them).
+        ``exclude_kv`` / ``exclude_compressed`` drop the K/V and compressed index caches (paged chain; both for a chain
+        and lanes on shared pools, where the importer must not touch the pools)."""
 
         self._validate_generic_state(state)
         gdn_states = [s.attention for s in state.layers if isinstance(s.attention, gdn_module.Qwen38TTNNGDNState)]
@@ -2992,8 +3658,8 @@ class Qwen38TTNNTextModel:
         layout = Qwen38LaneLayout(
             lanes=1,
             allocated_context=self.allocated_context,
-            kv=tuple(s.packed_kv_cache for s in qsa_states),
-            compressed=tuple(s.compressed_index_cache for s in qsa_states),
+            kv=() if exclude_kv else tuple(s.packed_kv_cache for s in qsa_states),
+            compressed=() if exclude_compressed else tuple(s.compressed_index_cache for s in qsa_states),
             staging=tuple(s.kv_staging for s in qsa_states),
             ring=tuple(s.raw_key_ring for s in qsa_states),
             recurrent=tuple(s.recurrent for s in gdn_states),
@@ -3003,22 +3669,104 @@ class Qwen38TTNNTextModel:
         layout.validate(self.mesh_contract)
         return layout
 
-    def write_lane_tokens(self, state: Qwen38TTNNTextModelLaneState, tokens: Sequence[int]) -> None:
-        """Host write of the token row (outside any trace): lane u = ``tokens[u]``, the idle lanes 0."""
+    def write_lane_tokens(
+        self, state: Qwen38TTNNTextModelLaneState, tokens: Sequence[int], keep: list | None = None
+    ) -> None:
+        """Host write of the token row (outside any trace): lane u = ``tokens[u]``, the idle lanes 0.  ``keep``
+        collects the host tensor of the upload (it must outlive a replay enqueued without blocking)."""
 
         lanes = self._validate_lane_state(state)
         tokens = [int(token) for token in tokens]
         if len(tokens) != lanes:
             raise ValueError(f"lane tokens need one token per lane: got {len(tokens)}, expected {lanes}")
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(
-                self.model_io.embedding.host_token_rows(tokens + [0] * (CHUNK_ROWS - lanes)),
-                dtype=ttnn.float32,
-                layout=ttnn.TILE_LAYOUT,
-                mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
-            ),
-            state.token_row,
+        host = ttnn.from_torch(
+            self.model_io.embedding.host_token_rows(tokens + [0] * (CHUNK_ROWS - lanes)),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
         )
+        ttnn.copy_host_to_device_tensor(host, state.token_row)
+        if keep is not None:
+            keep.append(host)
+
+    def mark_lane_ple_fenced(self) -> None:
+        """A completed (blocking) replay or waited event of the last step: every enqueued PLE upload has been read, so the
+        persistent host buffers of the lane PLE rows are free to rewrite."""
+
+        for entry in self._lane_ple_hosts.values():
+            entry[3] = False
+
+    def prove_lane_ple_reads(self, proofs: list) -> None:
+        """Run the identity proofs a ``proofs=`` lane PLE write left (same check and error as the inline form)."""
+
+        if proofs:
+            ple = self.layers[PLE_CHECKPOINT_LAYER].ple
+            ple.resident_lookup.prove_deferred(proofs)
+
+    def _lane_ple_host_tensor(self, state: Qwen38TTNNTextModelLaneState, rows: torch.Tensor, keep: list | None):
+        """The host mesh tensor of ``rows`` (``[1,1,lanes,2560]`` BF16): the persistent one with its torch buffer filled in
+        place (``ttnn.from_torch`` over a persistent torch buffer borrows it, as the B=1 chain's ``prepare_ple_row``
+        does), or, while an earlier upload may still read the buffer or the borrow is not proven, a fresh ``from_torch``.
+        """
+
+        mapper = ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3))
+        # [1, D, lanes, 2560 // D]: device d's chunk buffer[:, d] is contiguous, so from_torch can borrow the buffer
+        columns = MESH_SHAPE[1]
+        lanes, width = rows.shape[2], rows.shape[3] // columns
+        buffer_shape = torch.Size((1, columns, lanes, width))
+        entry = self._lane_ple_hosts.get(id(state))
+        if entry is None or entry[0] is not state or entry[1].shape != buffer_shape:
+            buffer = torch.empty(buffer_shape, dtype=torch.bfloat16)
+            buffer.copy_(rows.reshape(1, lanes, columns, width).permute(0, 2, 1, 3))
+            host_mapper = ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 1))
+            host = ttnn.from_torch(buffer, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=host_mapper)
+            aliased = self._lane_ple_borrow_proven(buffer, host, 1)
+            if aliased:
+                # copy_host_to_device_tensor gives the device tensor the host tensor's topology (tt_metal/impl/tensor/
+                # tensor_apis.cpp:209-219): relabel the host tensor as the lane-major dims=(None, 3) shard so the model's
+                # contract checks (HIDDEN_SHARDED, shard dim 3) hold.  The bytes stay d-major (device d = buffer[:, d]).
+                try:
+                    label = ttnn.from_torch(
+                        torch.zeros(rows.shape, dtype=torch.bfloat16),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        mesh_mapper=mapper,
+                    )
+                    host.update_tensor_topology(label.tensor_topology())
+                except Exception:
+                    aliased = False
+            logger.info(f"lane PLE host buffer: layout=dmajor lanes={rows.shape[2]} borrowed={aliased}")
+            entry = [state, buffer, host if aliased else None, False, aliased]
+            self._lane_ple_hosts[id(state)] = entry
+            if not aliased:
+                return self._fresh_lane_ple_host(rows, mapper, keep)
+            _fill_lane_ple_buffer(buffer, rows)  # the probe pattern is replaced by this step's rows
+            return host
+        if entry[2] is None or entry[3]:  # not borrowed, or an upload from the buffer may still be in flight
+            return self._fresh_lane_ple_host(rows, mapper, keep)
+        _fill_lane_ple_buffer(entry[1], rows)
+        return entry[2]
+
+    @staticmethod
+    def _fresh_lane_ple_host(rows: torch.Tensor, mapper, keep: list | None):
+        host = ttnn.from_torch(rows.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
+        if keep is not None:
+            keep.append(host)
+        return host
+
+    def _lane_ple_borrow_proven(self, buffer: torch.Tensor, host, dim: int = 3) -> bool:
+        """Once per buffer: rewrite the buffer in place and read the host tensor back; True only if it shows the new bytes
+        (the host tensor borrows the buffer).  Any failure of the probe means not proven: the fresh path serves."""
+
+        try:
+            probe = (
+                torch.arange(buffer.numel(), dtype=torch.int32).remainder_(251).to(torch.bfloat16).reshape(buffer.shape)
+            )
+            buffer.copy_(probe)
+            back = ttnn.to_torch(host, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=dim))
+            return back.numel() == buffer.numel() and torch.equal(back.reshape(buffer.shape), probe)
+        except Exception:
+            return False
 
     def write_lane_ple_rows(
         self, state: Qwen38TTNNTextModelLaneState, tokens: Sequence[int], contexts
@@ -3154,7 +3902,7 @@ class Qwen38TTNNTextModel:
         self,
         state: Qwen38TTNNTextModelLaneState,
         *,
-        residue: int,
+        residue: int | None = None,
         guard: Callable[[str], AbstractContextManager[Any]],
         epilogue: Callable[[Qwen38TTNNGenericDecodeOutput], Any],
         phase_observer: Callable[[str], None] | None = None,
@@ -3162,14 +3910,23 @@ class Qwen38TTNNTextModel:
         clock_ns: Callable[[], int] = time.monotonic_ns,
     ) -> Qwen38TTNNGenericDecodeCapture:
         """Capture one residue class of the lane body as one single-body trace (:meth:`capture_decode_generic`'s
-        discipline: ``corruptible_allocation_scope``, the caller's ``guard`` and ``epilogue``).  The position
-        row's residue and every GDN lane state's ring phase must be ``residue`` (the residue rule made concrete);
+        discipline: ``corruptible_allocation_scope``, the caller's ``guard`` and ``epilogue``).  On a residue-free
+        lane state (``residue=None``, key residue 0) one trace serves every step and the residue and phase checks
+        are skipped; otherwise the
+        position row's residue and every GDN lane state's ring phase must be ``residue`` (the residue rule made concrete);
         capture records without executing, so the host bookkeeping advances as if the body ran while the device
         state is unchanged.  A body failure poisons this owner and leaves the capture open; the process must exit."""
 
         if phase_observer is not None and not callable(phase_observer):
             raise TypeError("capture phase observer must be callable")
         self._validate_lane_state(state)
+        residue_free = getattr(state.position, "residue_free", False)
+        if residue_free != (residue is None):
+            raise ValueError(
+                f"lane capture residue {residue!r}: a residue-free lane state takes residue=None and the others a residue"
+            )
+        if residue_free:
+            residue = 0
         if not isinstance(residue, int) or not 0 <= residue < gdn_module.CONV_KERNEL_SIZE:
             raise ValueError(f"lane trace residue must be an int in [0,{gdn_module.CONV_KERNEL_SIZE}), got {residue!r}")
         phases = {
@@ -3177,7 +3934,7 @@ class Qwen38TTNNTextModel:
             for index, layer_state in enumerate(state.layers)
             if isinstance(layer_state.attention, gdn_module.Qwen38TTNNGDNState)
         }
-        if state.position.residue != residue or set(phases.values()) != {residue}:
+        if not residue_free and (state.position.residue != residue or set(phases.values()) != {residue}):
             raise RuntimeError(
                 f"lane capture residue {residue}: the position row's residue is {state.position.residue} and the GDN "
                 f"ring phases are {sorted(set(phases.values()))}; all must equal the residue"
@@ -3211,7 +3968,7 @@ def validate_model_static_contract() -> None:
     """No-device guard for model geometry, order, and RoPE block routing."""
 
     if (
-        TP_SIZE,
+        TP_SIZE in TP_SIZES,
         BACKBONE_LAYERS,
         HIDDEN_SIZE,
         LOCAL_HIDDEN_SIZE,
@@ -3222,9 +3979,9 @@ def validate_model_static_contract() -> None:
         QSA_COMPRESS_RATIO,
         ROPE_THETA,
         MAX_CONTEXT,
-    ) != (4, 48, 2560, 640, 4, 248320, 62080, 64, 4, 10_000_000, 262144):
+    ) != (True, 48, 2560, 2560 // TP_SIZE, 4, 248320, 248320 // TP_SIZE, 64, 4, 10_000_000, 262144):
         raise RuntimeError("Qwen3.8 TTNN text-model geometry drifted")
-    if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, 640) or BLOCK_LOCAL_SHAPE != (1, 1, 1, 640):
+    if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, 2560 // TP_SIZE) or BLOCK_LOCAL_SHAPE != (1, 1, 1, 2560 // TP_SIZE):
         raise RuntimeError("Qwen3.8 TTNN text-model local shapes drifted")
     if EXPECTED_LAYER_PATTERN != tuple(LAYER_PATTERN) or len(EXPECTED_LAYER_PATTERN) != BACKBONE_LAYERS:
         raise RuntimeError("Qwen3.8 TTNN text-model layer order drifted")
@@ -3232,7 +3989,9 @@ def validate_model_static_contract() -> None:
         range(3, BACKBONE_LAYERS, QSA_COMPRESS_RATIO)
     ):
         raise RuntimeError("Qwen3.8 TTNN QSA layer locations drifted")
-    if EXPECTED_VOCAB_RANGES != ((0, 62080), (62080, 124160), (124160, 186240), (186240, 248320)):
+    if EXPECTED_VOCAB_RANGES != tuple(
+        (index * (248320 // TP_SIZE), (index + 1) * (248320 // TP_SIZE)) for index in range(TP_SIZE)
+    ):
         raise RuntimeError("Qwen3.8 TTNN vocabulary placement drifted")
     # The split: HEAD is GDN-only (reads no position), the first TAIL layer is the PLE consumer.
     if GENERIC_HEAD_LAYERS != 1 or GENERIC_HEAD_LAYERS != PLE_CHECKPOINT_LAYER:
@@ -3240,7 +3999,7 @@ def validate_model_static_contract() -> None:
     if set(EXPECTED_LAYER_PATTERN[:GENERIC_HEAD_LAYERS]) != {"linear_attention"}:
         raise RuntimeError("Qwen3.8 TTNN HEAD layers must all be GDN layers")
     if [(handoff.name, handoff.shape, handoff.padded_shape) for handoff in GENERIC_HEAD_HANDOFF] != [
-        ("layer_0_output_residual", (1, 4, 1, 640), (1, 4, 32, 640))
+        ("layer_0_output_residual", (1, 4, 1, 2560 // TP_SIZE), (1, 4, 32, 2560 // TP_SIZE))
     ]:
         raise RuntimeError("Qwen3.8 TTNN HEAD/TAIL handoff drifted")
 

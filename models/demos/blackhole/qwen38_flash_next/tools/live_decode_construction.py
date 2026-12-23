@@ -4,8 +4,8 @@
 """Live construction of the ordinary Qwen3.8 decode on an already-open mesh.
 
 The CPU preparation binds the checkpoint, the cache roots and the runtime identity into the builder provenance; the
-live construction creates the exact :class:`Qwen38TTNNBuilder` on the caller's ``(1, 4)`` mesh and requires all 48
-backbone BF4 records plus MTP layer 0, which ``Qwen38BF4Cache`` converts on the first start.  This module never
+live construction creates the exact :class:`Qwen38TTNNBuilder` on the caller's ``(1, TP_SIZE)`` mesh (TP 4 or 8) and
+requires all 48 backbone BF4 records plus MTP layer 0, which ``Qwen38BF4Cache`` converts on the first start.  This module never
 discovers, opens, closes or resets a device and never configures fabric.
 """
 
@@ -35,17 +35,28 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import (
     Qwen38CacheRoots,
     Qwen38TTNNBuilder,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import Qwen38MeshContract
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE, Qwen38MeshContract
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
     PINNED_CHECKPOINT_REVISION,
     PINNED_TENSOR_MANIFEST_SHA256,
 )
 
-EXPECTED_MESH_SHAPE = (1, 4)
+EXPECTED_MESH_SHAPE = MESH_SHAPE
 EXPECTED_SLOTS = tuple(("backbone", index) for index in range(BACKBONE_LAYERS)) + (("mtp", 0),)
 
 Marker = Callable[[str], None]
 FileSignature = tuple[int, int, int, int, int]
+
+
+def _canonical_physical_ids(physical_ids: Any) -> tuple[int, ...]:
+    if (
+        not isinstance(physical_ids, tuple)
+        or len(physical_ids) != TP_SIZE
+        or any(isinstance(value, bool) or type(value) is not int or value < 0 for value in physical_ids)
+        or len(set(physical_ids)) != TP_SIZE
+    ):
+        raise ValueError(f"physical_ids must be {TP_SIZE} distinct non-negative ints, got {physical_ids!r}")
+    return physical_ids
 
 
 def _require_hex(value: Any, length: int, label: str) -> str:
@@ -142,7 +153,7 @@ def prepare_live_decode(
     runtime_extension: Path,
     runtime_sha256: str,
     allocated_context: int = RESIDENT_MAX_QSA_CACHE_CAPACITY,
-    physical_ids: tuple[int, int, int, int],
+    physical_ids: tuple[int, ...],
     marker: Marker | None = None,
 ) -> Qwen38PreparedLiveDecode:
     """Bind every software input before the caller opens its mesh.
@@ -155,13 +166,7 @@ def prepare_live_decode(
 
     _require_hex(tt_metal_sha, 40, "tt_metal_sha")
     _require_hex(runtime_sha256, 64, "runtime_sha256")
-    if (
-        not isinstance(physical_ids, tuple)
-        or len(physical_ids) != 4
-        or any(isinstance(value, bool) or type(value) is not int or value < 0 for value in physical_ids)
-        or len(set(physical_ids)) != 4
-    ):
-        raise ValueError(f"physical_ids must be four distinct non-negative ints, got {physical_ids!r}")
+    physical_ids = _canonical_physical_ids(physical_ids)
     if allocated_context not in RESIDENT_QSA_CACHE_CAPACITIES:
         raise ValueError(f"allocated_context must be one of {RESIDENT_QSA_CACHE_CAPACITIES}, got {allocated_context!r}")
 
@@ -229,14 +234,18 @@ def construct_live_decode(
     mesh_device,
     collective_topology,
     marker: Marker | None = None,
+    stage_missing_bf4: bool = True,
     bf4_stage_limit: int | None = None,
     require_complete: bool = True,
+    decode_dram_workers_per_bank: int | None = None,
 ) -> Qwen38LiveDecodeConstruction:
     """Construct and attach the real live builder, then stop before target build.
 
-    Missing BF4 layers are converted from the checkpoint (at most ``bf4_stage_limit`` of them this run, for hosts that
-    bound a job's wall time) and the construction refuses while any is still missing (``require_complete``; a
-    prepare-only run returns the builder as is).
+    Missing BF4 layers are converted from the checkpoint (``stage_missing_bf4``, the default; False refuses to convert
+    and leaves the cache as it is; at most ``bf4_stage_limit`` of them this run, for hosts that bound a job's wall
+    time) and the construction refuses while any is still missing (``require_complete``; a prepare-only run returns the
+    builder as is).  ``decode_dram_workers_per_bank`` (None: the builder's default) is the decode linears' DRAM readers
+    per bank.
     """
 
     if type(prepared) is not Qwen38PreparedLiveDecode:
@@ -247,6 +256,9 @@ def construct_live_decode(
         raise LiveDecodeConstructionError("loaded TTNN extension differs from CPU-prepared runtime identity")
 
     _mark(marker, "before-live-builder-construction")
+    builder_options: dict[str, Any] = {}
+    if decode_dram_workers_per_bank is not None:
+        builder_options["decode_dram_workers_per_bank"] = decode_dram_workers_per_bank
     builder = Qwen38TTNNBuilder(
         checkpoint=prepared.checkpoint,
         placement=prepared.placement,
@@ -257,6 +269,7 @@ def construct_live_decode(
         collective_topology=collective_topology,
         expert_residency=prepared.expert_residency,
         qsa_cache_capacity=prepared.qsa_cache_capacity,
+        **builder_options,
     )
     _mark(marker, "after-live-builder-construction")
     bf4_cache = builder.bf4_cache
@@ -274,7 +287,7 @@ def construct_live_decode(
             prepared.checkpoint, prepared.placement, namespace=cached_slot[0], layer_index=cached_slot[1]
         )
         _mark(marker, f"after-bf4-cache-admission-expert-{admission['expert']}-{admission['seconds']}s")
-    if missing:
+    if missing and stage_missing_bf4:
         for namespace, layer_index in missing[: len(missing) if bf4_stage_limit is None else bf4_stage_limit]:
             _mark(marker, f"before-bf4-stage-{namespace}-{layer_index:02d}")
             builder.stage_bf4_layer(namespace=namespace, layer_index=layer_index)

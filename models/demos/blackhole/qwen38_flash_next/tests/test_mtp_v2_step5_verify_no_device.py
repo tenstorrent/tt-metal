@@ -581,6 +581,8 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         "_validate_rope_rows",
         "_validate_verify_inputs",
         "_all_gather_hidden_rows",
+        # the merged index|main projection (one matmul for the rows-fused path), then the index half of it
+        "_project_merged_rows",
         "_index_projection_rows",
         "_write_compressed_index_verify",
         "_score_blocks_chunk",

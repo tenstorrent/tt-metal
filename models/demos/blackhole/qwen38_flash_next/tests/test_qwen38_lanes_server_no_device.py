@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -313,11 +314,14 @@ def test_lane_body_gr_read_is_the_single_streams_read_rows_call() -> None:
     read."""
 
     lanes, single = inspect.getsource(mtp_lanes), inspect.getsource(mtp_v2)
+    # The single stream's bodies add ``live_rows=`` (the rows the verify pass carries) and may wrap the call.
     for call in (
-        "layer.attention_gr.read_rows(residual, flat_views=True)",
-        "layer.mlp_gr.read_rows(residual, flat_views=True)",
+        r"layer\.attention_gr\.read_rows\(\s*residual,\s*flat_views=True[,)]",
+        r"layer\.mlp_gr\.read_rows\(\s*residual,\s*flat_views=True[,)]",
     ):
-        assert call in lanes and call in single, call
+        assert re.search(call, lanes), call
+        assert re.search(call, single), call
+    assert "live_rows=gr_live_rows" in single  # the single stream's reads carry the live rows
     gr = inspect.getsource(gr_module)
     read_rows = gr[gr.index("    def read_rows(") :]
     assert 'if flat_views and getattr(self, "_read_fused", None) is not None:' in read_rows

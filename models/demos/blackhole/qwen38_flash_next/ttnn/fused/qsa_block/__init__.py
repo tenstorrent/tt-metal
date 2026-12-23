@@ -11,10 +11,13 @@ for the merged projection shard passed in every slot.
 
 from __future__ import annotations
 
+import os
 import struct
 
 import ttnn
 
+from ...contracts import TP_SIZE
+from ...qsa import QUERY_HEADS_PER_DEVICE
 from .. import program as fp
 from ..gr_read import CONST_COL_SCALAR, CONST_SCALER, NOC_PROBE, _reader, _stream, _writer
 from ..registry import BITWISE, FusedKernel, register
@@ -24,21 +27,32 @@ RMS_NORM = fp.kernel_source(NAME, "rms_norm_compute.cpp")
 ROPE = fp.kernel_source(NAME, "rope_compute.cpp")
 
 
+def _q1_source(file: str) -> str:
+    relative = f"{fp.KERNEL_ROOT}/{NAME}/kernels_q1/{file}"
+    if not (fp.REPO_ROOT / relative).is_file():
+        raise FileNotFoundError(f"fused kernel source {relative} is absent under {fp.REPO_ROOT}")
+    return relative
+
+
 # index_tail's reader_norm / writer_norm / writer_rope and main_tail's staging reader / writer read only their own lane's
 # position (tile `lane` of kv_row_hit and the block-start row) instead of all `rows` hit tiles (kernels_q1/own_position.h).
 INDEX_TAIL = {
-    role: fp.kernel_source(NAME, f"index_tail_{role}.cpp")
+    role: _q1_source(f"index_tail_{role}.cpp")
+    if role in ("reader_norm", "writer_norm", "writer_rope")
+    else fp.kernel_source(NAME, f"index_tail_{role}.cpp")
     for role in ("reader_norm", "compute_norm", "writer_norm", "reader_rope", "compute_rope", "writer_rope")
 }
 POST_ATTENTION_READER = fp.kernel_source(NAME, "post_attention_reader.cpp")
 POST_ATTENTION_COMPUTE = fp.kernel_source(NAME, "post_attention_compute.cpp")
 WIDEN_COMPUTE = fp.kernel_source(NAME, "widen_compute.cpp")
-SELECTION_ROW = fp.kernel_source(NAME, "selection_row.cpp")
+SELECTION_ROW_SPREAD = fp.kernel_source(NAME, "selection_row_spread.cpp")
 LANE_SCORE_ROWS = fp.kernel_source(NAME, "lane_score_rows.cpp")
 LANE_COLUMNS = 8  # lane u's core sits in column u % 8 of its core row: up to 32 lanes on 4 core rows
 SCORE_MERGE = {role: fp.kernel_source(NAME, f"score_merge_{role}.cpp") for role in ("reader", "compute", "writer")}
 MAIN_TAIL = {
-    role: fp.kernel_source(NAME, f"main_tail_{role}.cpp")
+    role: _q1_source(f"main_tail_{role}.cpp")
+    if role in ("reader_staging", "writer_staging")
+    else fp.kernel_source(NAME, f"main_tail_{role}.cpp")
     for role in (
         "reader_norm",
         "compute_norm",
@@ -55,10 +69,21 @@ MAIN_TAIL = {
 # 16-tile path stores (exponent 0 -> +0.0, NaN -> Inf, exponents 1..8 -> RNE(x + 2^-127); main_tail_row.h) and the writer
 # puts it into the KV cache row P (paged: the page pool's row of P) and into row P % 32 of the 16 staging tiles; no compute kernel on that core, no staging
 # read, no 32-row write.  Every other call keeps the kernels above.
-INDEX_TAIL = {
-    role: fp.kernel_source(NAME, f"index_tail_{role}.cpp")
-    for role in ("reader_norm", "compute_norm", "writer_norm", "reader_rope", "compute_rope", "writer_rope")
-}
+MAIN_TAIL_ROW = {role: fp.kernel_source(NAME, f"main_tail_{role}_staging_row.cpp") for role in ("reader", "writer")}
+
+# selection_row's per-core row loop (rows > 1) runs on both data-movement RISCs, each on half of the core's columns
+# (kernels_q1/selection_row_2r.cpp); rows == 1 takes the spread form.
+SELECTION_ROW_2R = _q1_source("selection_row_2r.cpp")
+SELROW2_HALF_COLS = 128  # local columns [0, 128) on the reader RISC, [128, cols) on the writer RISC (kernel constant)
+
+QSA_LIVE_DEFINE = ("QSA_LIVE", "1")
+SCORE_MERGE_LIVE_CORES = 40  # the live-rows merge's core target: one (chunk, row) item per core at 8 chunks x 5 rows
+
+
+def mt_row_admits(rows: int, paged: bool, kv_stage) -> bool:
+    """The one-row staging core serves the single-lane decode only: rows == 1, no KV stage (paged or not)."""
+
+    return rows == 1 and kv_stage is None
 
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
@@ -311,6 +336,23 @@ def _expect(tensor, shape, dtype, layout, label: str) -> None:
         )
 
 
+def _expect_lane_state(tensor, rows: int, tail, dtype, layout, label: str) -> None:
+    """A per-lane state tensor ``[1, B, *tail]``: the lane axis B may exceed ``rows`` (lane u is addressed from u alone)."""
+
+    got = tuple(tensor.shape)
+    if (
+        len(got) != 2 + len(tail)
+        or got[0] != 1
+        or got[1] < rows
+        or got[2:] != tuple(tail)
+        or tensor.dtype != dtype
+        or tensor.layout != layout
+    ):
+        raise ValueError(
+            f"{label} must be {layout} {dtype} {(1, f'>= {rows}', *tail)}, got {tensor.layout} {tensor.dtype} {got}"
+        )
+
+
 def _window(tensor, first_tile: int, width: int, label: str) -> None:
     """``tensor`` [1, 1, rows, W] of whole tiles holds the ``width`` columns from tile ``first_tile``: the separate
     projection shard at 0, or the projection's window of the merged shard."""
@@ -346,11 +388,19 @@ def index_tail(
     eps: float = EPS,
     index_q_first: int = 0,
     index_k_first: int = 0,
+    page_table=None,
+    page_size: int = 0,
 ):
-    """The fused index tail on ``rows`` lanes; returns the rotated index query [1, 1, rows, 128] bf16 TILE.
+    """The fused index tail on ``rows`` lanes; returns the rotated index query [1, 1, rows, 128] bf16 TILE and
+    updates ``ring`` [1, rows, 32, 128] and ``compressed_cache`` [rows, 1, H, 128] in place.  ``position`` carries the
+    chain's ``kv_block_start`` and ``kv_row_hit`` (see ``_position_inputs``).  ``index_q_ws`` / ``raw_key_ws`` hold
+    the index query / raw key from tile ``index_q_first`` / ``index_k_first``: the separate projection shards at 0,
+    or both the merged projection shard with its windows' first tiles.
 
-    Updates ``ring`` [1, rows, 32, 128] and ``compressed_cache`` [rows, 1, H, 128] in place. ``position`` carries
-    ``kv_block_start`` and ``kv_row_hit`` (see ``_position_inputs``)."""
+    With ``page_table`` (int32 ROW_MAJOR [1, 1, 32, max_blocks], row u = lane u) and ``page_size`` (the PAGED program)
+    ``compressed_cache`` is the Index pool [NB, 1, page_size / 4, 128] and logical tile row t of lane u is the pool's
+    tile row ``page_table[u][t >> s] * tpb + (t & (tpb - 1))`` (tpb = page_size / 128 tiles per block, s = log2(tpb)).
+    """
 
     rows = fp.rows_of(index_q_ws)
     if fp.rows_of(raw_key_ws) != rows:
@@ -362,19 +412,30 @@ def index_tail(
         _expect(weight, (1, 1, 1, INDEX_HEAD_DIM), BF16, ttnn.TILE_LAYOUT, label)
     for label, table in (("cos", cos), ("sin", sin), ("block_cos", block_cos), ("block_sin", block_sin)):
         _expect(table, (1, 1, rows, ROPE_DIM), BF16, ttnn.TILE_LAYOUT, label)
-    _expect(ring, (1, rows, fp.TILE, INDEX_HEAD_DIM), BF16, ttnn.TILE_LAYOUT, "raw-key ring")
+    _expect_lane_state(ring, rows, (fp.TILE, INDEX_HEAD_DIM), BF16, ttnn.TILE_LAYOUT, "raw-key ring")
     cache_shape = tuple(compressed_cache.shape)
+    paged = page_table is not None
     if (
         len(cache_shape) != 4
-        or cache_shape[0] != rows
+        or cache_shape[0] < (1 if paged else rows)
         or cache_shape[1] != 1
         or cache_shape[2] % fp.TILE
         or cache_shape[3] != INDEX_HEAD_DIM
         or compressed_cache.dtype != BF16
         or compressed_cache.layout != ttnn.TILE_LAYOUT
     ):
-        raise ValueError(f"compressed cache must be TILE bf16 [{rows}, 1, 32k, 128], got {cache_shape}")
-    lane_tile_rows = cache_shape[2] // fp.TILE
+        raise ValueError(f"compressed cache must be TILE bf16 [>= {rows}, 1, 32k, 128], got {cache_shape}")
+    if paged:
+        page_table_blocks(page_table, page_size, rows)
+        if page_size < INDEX_PAGE_MIN or page_size > INDEX_PAGE_MAX or cache_shape[2] != page_size // COMPRESS_RATIO:
+            raise ValueError(
+                f"the Index pool must be [NB, 1, page_size / {COMPRESS_RATIO}, 128] with page_size a power of two in "
+                f"[{INDEX_PAGE_MIN}, {INDEX_PAGE_MAX}], got {cache_shape} for page_size {page_size}"
+            )
+    lane_tile_rows = 0 if paged else cache_shape[2] // fp.TILE
+    tile_shift = page_shift(page_size) - (INDEX_PAGE_MIN.bit_length() - 1) if paged else 0
+    paged_args = lambda: [page_table.buffer_address(), tile_shift] if paged else []
+    paged_defines = [PAGED_DEFINE] if paged else ()
     mesh = index_q_ws.device()
     out = fp.allocate((1, 1, rows, INDEX_HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh)
     # lane u's norm core on row 2 * (u // 8), its rope core on the row below; the first pair also takes the query tile
@@ -397,6 +458,8 @@ def index_tail(
     )
     cbs += [fp.cb_descriptor(cb, ttnn.uint32, POS_PAGE, 1, both) for cb in (CB_POS_R, CB_POS_W)]
     cbs += [fp.cb_descriptor(cb, ttnn.uint32, POSC_BYTES, 1, both) for cb in (CB_POSCR, CB_POSCW)]
+    if paged:
+        cbs.append(fp.cb_descriptor(CB_IT_PT, ttnn.uint32, 2 * PT_WINDOW_BYTES, 1, both))
     eps_bits = _bits(eps)
     acc = fp.accessor_args
     xy = lambda c: coords[(c.x, c.y)]
@@ -443,7 +506,14 @@ def index_tail(
         fp.writer_kernel(
             INDEX_TAIL["writer_norm"],
             norm_set,
-            [*acc(out), *acc(ring), *acc(compressed_cache), *acc(block_start), *acc(row_hit)],
+            [
+                *acc(out),
+                *acc(ring),
+                *acc(compressed_cache),
+                *acc(block_start),
+                *acc(row_hit),
+                *(acc(page_table) if paged else ()),
+            ],
             [
                 (
                     norm_cores[u],
@@ -459,10 +529,12 @@ def index_tail(
                         u,
                         1,
                         int(u == 0),
+                        *paged_args(),
                     ],
                 )
                 for u in lanes
             ],
+            defines=paged_defines,
         ),
         fp.reader_kernel(
             INDEX_TAIL["reader_rope"],
@@ -496,7 +568,7 @@ def index_tail(
         fp.writer_kernel(
             INDEX_TAIL["writer_rope"],
             rope_set,
-            [*acc(out), *acc(compressed_cache), *acc(block_start), *acc(row_hit)],
+            [*acc(out), *acc(compressed_cache), *acc(block_start), *acc(row_hit), *(acc(page_table) if paged else ())],
             [
                 (
                     rope_cores[u],
@@ -510,10 +582,12 @@ def index_tail(
                         u,
                         1,
                         int(u == 0),
+                        *paged_args(),
                     ],
                 )
                 for u in lanes
             ],
+            defines=paged_defines,
         ),
     ]
     semaphores = [fp.semaphore_descriptor(i, both) for i in range(3)]
@@ -530,6 +604,7 @@ def index_tail(
         block_sin,
         ring,
         compressed_cache,
+        *((page_table,) if paged else ()),
         out,
     )
     return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
@@ -619,9 +694,10 @@ register(
 
 HEAD_DIM = 256
 HEAD_TILES = HEAD_DIM // fp.TILE
-LOCAL_HEADS = 6
+LOCAL_HEADS = QUERY_HEADS_PER_DEVICE
 SPARSE_HEADS = 32
 QG_WIDTH = 2 * LOCAL_HEADS * HEAD_DIM
+LOCAL_HEADS_DEFINE = ("MAIN_TAIL_LOCAL_HEADS", str(LOCAL_HEADS))
 KV_WIDTH = 2 * HEAD_DIM
 KV_TILES = KV_WIDTH // fp.TILE
 _MAIN_TAIL_CBS = (
@@ -650,6 +726,11 @@ _MAIN_TAIL_CBS = (
     (24, BF16, KV_TILES),
 )
 CB_STGC, CB_STGW, CB_MT_POS_R, CB_MT_POS_W, CB_MT_POSCR, CB_MT_POSCW = 21, 22, 25, 26, 27, 28
+CB_MT_PT = 29  # the paged writer's page-table window (PAGED only)
+CB_MT_ROW = 30  # the one-row staging core's packed row (two 512 B pages: the V half, the K half)
+CB_IT_PT = 36  # index_tail's paged writers' page-table window (PAGED only)
+INDEX_PAGE_MIN, INDEX_PAGE_MAX = 128, 4096  # the Index pool's page sizes: one tile (128 tokens) up to 32 tiles
+PT_WINDOW_BYTES = 64  # one DRAM-aligned window of the page table row that holds a lane's page entry
 
 
 def _rect(x0: int, y0: int, x1: int, y1: int) -> ttnn.CoreRangeSet:
@@ -689,11 +770,20 @@ def main_tail(
     k_first: int = 0,
     v_first: int = 0,
     kv_stage: KVStage | None = None,
+    page_table=None,
+    page_size: int = 0,
+    live_lanes: int | None = None,
 ):
-    """The fused main tail on ``rows`` lanes; returns the sparse query [1, 32, rows, 512] bf16 ROW_MAJOR.
+    """The fused main tail on ``rows`` lanes; returns the sparse query [1, 32, rows, 512] bf16 ROW_MAJOR and updates
+    ``staging`` [1, rows, 32, 512] (TILE) and ``kv_cache`` [1, 1, C, 512] (ROW_MAJOR, lane r's block at
+    r * lane_rows + (P_r & ~31)) in place.  The gate halves stay in ``qg_ws`` for the post-attention program.
+    ``qg_ws`` / ``k_ws`` / ``v_ws`` hold their projections from tile ``qg_first`` / ``k_first`` / ``v_first``: the
+    separate projection shards at 0, or the merged projection shard in all three slots with its windows' first
+    tiles.
 
-    Updates ``staging`` [1, rows, 32, 512] TILE and ``kv_cache`` [1, 1, C, 512] ROW_MAJOR (lane r's block at
-    r * lane_rows + (P_r & ~31)) in place. The gate halves stay in ``qg_ws`` for the post-attention program."""
+    With ``page_table`` (int32 ROW_MAJOR [1, 1, 32, max_blocks]) and ``page_size`` (the PAGED program) ``kv_cache`` is
+    the page pool [1, 1, num_pages * page_size, 512] and lane u's block lands at the pool row
+    ``page_table[u][P >> shift] * page_size + (P & (page_size - 1))`` (P = the block start, a multiple of 32)."""
 
     rows = fp.rows_of(qg_ws)
     if fp.rows_of(k_ws) != rows or fp.rows_of(v_ws) != rows:
@@ -707,7 +797,7 @@ def main_tail(
     for label, table in (("cos", cos), ("sin", sin)):
         _expect(table, (1, 1, rows, ROPE_DIM), BF16, ttnn.TILE_LAYOUT, label)
     if kv_stage is None:
-        _expect(staging, (1, rows, fp.TILE, KV_WIDTH), BF16, ttnn.TILE_LAYOUT, "KV staging")
+        _expect_lane_state(staging, rows, (fp.TILE, KV_WIDTH), BF16, ttnn.TILE_LAYOUT, "KV staging")
     cache_shape = tuple(kv_cache.shape) if kv_stage is None else (1, 1, 0, KV_WIDTH)
     if kv_stage is None and (
         len(cache_shape) != 4
@@ -717,7 +807,14 @@ def main_tail(
         or kv_cache.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
         raise ValueError(f"KV cache must be ROW_MAJOR bf16 [1, 1, C, 512], got {kv_cache.layout} {cache_shape}")
-    if kv_stage is None and rows > 1 and (lane_rows % fp.TILE or cache_shape[2] < rows * lane_rows):
+    paged = page_table is not None
+    if paged and kv_stage is not None:
+        raise ValueError("the paged main tail has no KV stage")
+    if paged:
+        page_table_blocks(page_table, page_size, rows)
+        if cache_shape[2] % page_size:
+            raise ValueError(f"the page pool's {cache_shape[2]} rows must be a multiple of page_size {page_size}")
+    elif kv_stage is None and rows > 1 and (lane_rows % fp.TILE or cache_shape[2] < rows * lane_rows):
         raise ValueError(
             f"{rows} lanes need lane_rows a multiple of 32 with {rows} * lane_rows <= {cache_shape[2]}, got {lane_rows}"
         )
@@ -729,11 +826,12 @@ def main_tail(
     # one staging core per lane on the core rows below the head and key cores
     staging_cores = _lane_cores(rows, 2) if kv_stage is None else kv_stage.cores
     staging_rows = -(-rows // LANE_COLUMNS) if kv_stage is None else max(c.y for c in staging_cores) - 1
-    _require_grid(mesh, LOCAL_HEADS + 2, 2 + staging_rows, "main_tail lanes")
+    columns = max(LOCAL_HEADS + 2, LANE_COLUMNS)  # the head and key columns, or the lane columns when wider
+    _require_grid(mesh, columns, 2 + staging_rows, "main_tail lanes")
     every = [*q_norm_cores, *q_rope_cores, k_norm_core, k_rope_core, *staging_cores]
     coords = noc_coords(mesh, every)
     xy = lambda c: coords[(c.x, c.y)]
-    all_set = _rect(0, 0, LOCAL_HEADS + 1, 1 + staging_rows)  # bounding rectangle; idle corners run no kernel
+    all_set = _rect(0, 0, columns - 1, 1 + staging_rows)  # the bounding rectangle (idle corners run no kernel)
     staging_xy = [len(staging_cores)] + [v for c in staging_cores for v in xy(c)]
     cbs = [
         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, all_set) for index, dtype, pages in _MAIN_TAIL_CBS
@@ -752,6 +850,16 @@ def main_tail(
     )
     cbs += [fp.cb_descriptor(cb, ttnn.uint32, POS_PAGE, 1, all_set) for cb in (CB_MT_POS_R, CB_MT_POS_W)]
     cbs += [fp.cb_descriptor(cb, ttnn.uint32, POSC_BYTES, 1, all_set) for cb in (CB_MT_POSCR, CB_MT_POSCW)]
+    mt_row = mt_row_admits(rows, paged, kv_stage)
+    if mt_row:
+        cbs.append(fp.cb_descriptor(CB_MT_ROW, BF16, HEAD_DIM * 2, 2, all_set))
+    if paged:  # the writer's page-table window: 64 bytes, aligned to 64 in the kernel
+        cbs.append(fp.cb_descriptor(CB_MT_PT, ttnn.uint32, 2 * PT_WINDOW_BYTES, 1, all_set))
+    # live_lanes (main_tail_rows): the query writers write lanes >= live_lanes as one zero 1 KB page
+    # per (head, lane) instead of the 12 + 1 pieces of a live lane; the rope writers skip them.  Only the KV stage form takes it.
+    live = kv_stage is not None and live_lanes is not None and live_lanes < rows
+    live_args = [live_lanes] if live else []
+    live_defines = [QSA_LIVE_DEFINE] if live else []
     eps_bits = _bits(eps)
     acc = fp.accessor_args
     norm_set, rope_set = _rect(0, 0, LOCAL_HEADS, 0), _rect(0, 1, LOCAL_HEADS, 1)
@@ -781,13 +889,18 @@ def main_tail(
             MAIN_TAIL["writer_norm"],
             q_norm_set,
             [0, *acc(query)],
-            [(c, [query.buffer_address(), rows, h, *xy(q_rope_cores[h]), 0]) for h, c in enumerate(q_norm_cores)],
+            [
+                (c, [query.buffer_address(), rows, h, *xy(q_rope_cores[h]), 0, *live_args])
+                for h, c in enumerate(q_norm_cores)
+            ],
+            defines=[LOCAL_HEADS_DEFINE, *live_defines],
         ),
         fp.writer_kernel(
             MAIN_TAIL["writer_norm"],
             k_norm_set,
             [1, *acc(query)],
             [(k_norm_core, [query.buffer_address(), rows, 0, *xy(k_rope_core), *staging_xy])],
+            defines=[LOCAL_HEADS_DEFINE],
         ),
         fp.reader_kernel(
             MAIN_TAIL["reader_rope"],
@@ -802,7 +915,8 @@ def main_tail(
             MAIN_TAIL["writer_rope"],
             q_rope_set,
             [0, *acc(query)],
-            [(c, [query.buffer_address(), rows, h, 0]) for h, c in enumerate(q_rope_cores)],
+            [(c, [query.buffer_address(), rows, h, 0, *live_args]) for h, c in enumerate(q_rope_cores)],
+            defines=live_defines,
         ),
         fp.writer_kernel(
             MAIN_TAIL["writer_rope"],
@@ -841,7 +955,7 @@ def main_tail(
             fp.writer_kernel(
                 MAIN_TAIL["writer_staging"],
                 staging_set,
-                [*acc(staging), *acc(kv_cache), *acc(block_start), *acc(row_hit)],
+                [*acc(staging), *acc(kv_cache), *acc(block_start), *acc(row_hit), *(acc(page_table) if paged else ())],
                 [
                     (
                         core,
@@ -854,22 +968,70 @@ def main_tail(
                             lane_rows,
                             u,
                             1,
+                            *((page_table.buffer_address(), page_shift(page_size), page_size) if paged else ()),
                         ],
                     )
                     for u, core in enumerate(staging_cores)
                 ],
+                defines=[PAGED_DEFINE] if paged else (),
+            ),
+        ]
+
+    def staging_row_kernels():  # the one-row stage (rows == 1): reader + writer, no compute kernel
+        lane = 0
+        return [
+            fp.reader_kernel(
+                MAIN_TAIL_ROW["reader"],
+                staging_set,
+                [*acc(v_ws)],
+                [(staging_cores[0], [v_ws.buffer_address(), v_first, lane])],
+            ),
+            fp.writer_kernel(
+                MAIN_TAIL_ROW["writer"],
+                staging_set,
+                [*acc(staging), *acc(kv_cache), *acc(block_start), *acc(row_hit), *(acc(page_table) if paged else ())],
+                [
+                    (
+                        staging_cores[0],
+                        [
+                            staging.buffer_address(),
+                            kv_cache.buffer_address(),
+                            block_start.buffer_address(),
+                            row_hit.buffer_address(),
+                            rows,
+                            lane_rows,
+                            lane,
+                            *((page_table.buffer_address(), page_shift(page_size), page_size) if paged else ()),
+                        ],
+                    )
+                ],
+                defines=[PAGED_DEFINE] if paged else (),
             ),
         ]
 
     if kv_stage is None:
-        kernels += staging_kernels()
-        io = _io(qg_ws, k_ws, v_ws, block_start, row_hit, q_norm, k_norm, cos, sin, staging, kv_cache, query)
+        kernels += staging_row_kernels() if mt_row else staging_kernels()
+        io = _io(
+            qg_ws,
+            k_ws,
+            v_ws,
+            block_start,
+            row_hit,
+            q_norm,
+            k_norm,
+            cos,
+            sin,
+            staging,
+            kv_cache,
+            *((page_table,) if paged else ()),
+            query,
+        )
     else:
         kernels += kv_stage.kernels({"acc": acc, "staging_set": staging_set, "xy": xy, "rows": rows})
         io = _io(
             qg_ws, k_ws, v_ws, q_norm, k_norm, cos, sin, *kv_stage.io, query
         )  # the query last: run_program returns it
-    semaphores = [fp.semaphore_descriptor(i, all_set) for i in range(3)]
+    semaphores = [fp.semaphore_descriptor(i, all_set) for i in range(4 if mt_row else 3)]
     return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
 
 
@@ -978,20 +1140,57 @@ register(
 # D: one core per head, the gate read straight from the qg L1 shard. E: 16 cores of 5 tiles. B2: 8 cores of 256
 # columns, integer work on the data-movement RISC.
 
-OUT_WIDTH = LOCAL_HEADS * HEAD_DIM  # 1536
+OUT_WIDTH = LOCAL_HEADS * HEAD_DIM  # per device
 PARTIAL_WIDTH = 2560
 PARTIAL_TILES = PARTIAL_WIDTH // fp.TILE  # 80
 WIDEN_CORES = 16
 SELECTION_WIDTH, EXPANDED_WIDTH, BLOCK_IDS = 2080, 2048, 512
+MASKED_ID = 0xFFFFFFFF  # the sparse row's masked-slot sentinel
 SELECTION_SLICES = 8
 SELECTION_ROW_GROUPS = 8  # the lanes' rows spread over up to 8 core rows (row r on core row r % 8)
 
+# With one row (rows == 1) the 2080 columns are cut into 16-column blocks and shared by SEL_SPREAD_CORES cores
+# (QWEN38_QSA_SEL_SPREAD_CORES), NCRISC and BRISC of each core taking one contiguous share (selection_row_spread.cpp).
+SEL_SPREAD_CORES_ENV = "QWEN38_QSA_SEL_SPREAD_CORES"
+SEL_SPREAD_CORES = 16
+SEL_SPREAD_BLOCK = 16  # columns per block: 64 bytes, the DRAM alignment of every per-segment read and write
+SEL_SPREAD_GRID_WIDTH = 8
+
+
+def sel_spread_cores(environ=None) -> int:
+    """The core count of the spread program: ``QWEN38_QSA_SEL_SPREAD_CORES`` (1 .. 65) or ``SEL_SPREAD_CORES``."""
+
+    value = (os.environ if environ is None else environ).get(SEL_SPREAD_CORES_ENV)
+    return SEL_SPREAD_CORES if value is None else max(1, min(int(value), SELECTION_WIDTH // SEL_SPREAD_BLOCK // 2))
+
+
+def sel_spread_segments(cores: int) -> list[tuple[int, int]]:
+    """(first column, columns) of the 2 * cores segments (index 2k: core k's NCRISC, 2k + 1: its BRISC): whole blocks of
+    16 columns, shares within one block of each other, in column order."""
+
+    blocks = SELECTION_WIDTH // SEL_SPREAD_BLOCK
+    parts = 2 * cores
+    edges = [k * blocks // parts * SEL_SPREAD_BLOCK for k in range(parts + 1)]
+    return [(edges[k], edges[k + 1] - edges[k]) for k in range(parts)]
+
+
+def _grid_cores(count: int, width: int = SEL_SPREAD_GRID_WIDTH) -> tuple[ttnn.CoreRangeSet, list]:
+    """The first ``count`` cores of a ``width``-wide grid in row-major order: (core set, coords)."""
+
+    full, rest = divmod(count, width)
+    ranges = []
+    if full:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(width - 1, full - 1)))
+    if rest:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full), ttnn.CoreCoord(rest - 1, full)))
+    return ttnn.CoreRangeSet(ranges), [ttnn.CoreCoord(i % width, i // width) for i in range(count)]
+
 
 def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
-    """sigmoid(gate) x attention for the 6 local heads -> the head-major [1, 1, rows, 1536] bf16 TILE row.
-
-    ``attention`` is sparse_sdpa's ROW_MAJOR [1, 32, rows, 256]; the gates are the second 256 columns of each head's
-    512 in ``qg_ws``."""
+    """sigmoid(gate) x attention for the local heads (per device) -> the head-major [1, 1, rows, LOCAL_HEADS * 256] bf16 TILE row in
+    ``memory_config`` (the out-projection's activation shard in the model).  ``attention`` is sparse_sdpa's
+    ROW_MAJOR [1, 32, rows, 256]; the gates are the second 256 columns of each head's 512 in ``qg_ws`` from tile
+    ``qg_first`` (0 for the separate qg shard, the qg window's first tile for the merged projection shard)."""
 
     rows = fp.rows_of(qg_ws)
     _window(qg_ws, qg_first, QG_WIDTH, "qg")
@@ -1098,11 +1297,61 @@ def _rows_at_least(tensor, rows: int, width: int, label: str) -> None:
         raise ValueError(f"{label} must be uint32 ROW_MAJOR [1, 1, >= {rows}, {width}], got {shape}")
 
 
-def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill):
-    """The sparse-attention row of token ids [1, 1, rows, 2080] uint32 ROW_MAJOR from the top-k block ids.
+PAGE_SIZES = (32, 64, 128, 256)  # the paged KV pool's page sizes (rows per page): powers of two >= 32
+PAGED_DEFINE = ("PAGED", "1")  # the kernels' compile-time flag; the unpaged programs are built without it
+PAGE_TABLE_ROWS = 32  # the page table's rows: row u = lane u (rows >= B zero), int32 ROW_MAJOR [1, 1, 32, max_blocks]
+PT_ALIGN_SLACK = 64  # L1 bytes added to a page-table row buffer so the kernel can align it to 64
 
-    ``block_offsets`` is one row [1, 1, 1, 2048] shared by every row, or per-row offsets [1, 1, >= rows, 2048] (row u
-    includes lane u's KV region start); keep / fill rows are rows 0 .. rows-1 of [1, 1, >= rows, 2080] tensors."""
+
+def page_shift(page_size: int) -> int:
+    """log2 of a supported page size (a power of two >= 32)."""
+
+    if page_size < fp.TILE or page_size & (page_size - 1):
+        raise ValueError(f"page_size must be a power of two >= {fp.TILE}, got {page_size}")
+    return page_size.bit_length() - 1
+
+
+def page_table_blocks(page_table, page_size: int, rows: int = 1) -> int:
+    """Validate the page table (int32 ROW_MAJOR [1, 1, >= rows, max_blocks], max_blocks a multiple of 8) and return
+    max_blocks."""
+
+    page_shift(page_size)
+    shape = tuple(page_table.shape)
+    if (
+        len(shape) != 4
+        or shape[:2] != (1, 1)
+        or shape[2] < rows
+        or shape[3] % 8
+        or page_table.dtype != ttnn.int32
+        or page_table.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(
+            f"page_table must be int32 ROW_MAJOR [1, 1, >= {rows}, a multiple of 8], got "
+            f"{page_table.layout} {page_table.dtype} {shape}"
+        )
+    return shape[3]
+
+
+def cb_bytes_paged(page_table, page_size: int, rows: int) -> int:
+    """One RISC's L1 bytes of the selection row kernel's PAGED layout (0 unpaged)."""
+
+    if page_table is None:
+        return 0
+    return 256 + 1024 + 128 + 3 * 1152 + PT_ALIGN_SLACK + page_table_blocks(page_table, page_size, rows) * 4
+
+
+def selection_row(
+    block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill, page_table=None, page_size=0, live_rows=None
+):
+    """The sparse-attention row of token ids [1, 1, rows, 2080] uint32 ROW_MAJOR from the top-k block ids
+    [1, 1, rows, 512] and the position-derived keep / fill rows (rows 0 .. rows-1 of [1, 1, >= rows, 2080] tensors)
+    with the module's constant rows ``sentinel_pad`` [1, 1, 1, 32] and ``block_offsets``: one row [1, 1, 1, 2048]
+    shared by every row (the decode step), or per-row offsets [1, 1, >= rows, 2048] (the lanes: row u = the offsets
+    + lane u's KV region start, the chain's ``block_offsets_lanes``).
+
+    With ``page_table`` (int32 ROW_MAJOR [1, 1, 32, max_blocks]) and ``page_size`` (the PAGED program) the ids are
+    lane-local token indices v (zero lane offsets) and every output value other than 0xFFFFFFFF becomes
+    ``page_table[r][v >> shift] * page_size + (v & (page_size - 1))`` for output row r."""
 
     shape = tuple(block_ids.shape)
     if (
@@ -1130,25 +1379,145 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
     tensors = (block_ids, block_offsets, sentinel_pad, row_keep_bits, row_fill, out)
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
     addresses = [t.buffer_address() for t in tensors]
-    kernel = fp.reader_kernel(
-        SELECTION_ROW,
-        cores,
-        compile_args,
-        [
-            (ttnn.CoreCoord(i, g), [*addresses, rows, i, offset_rows, g, row_groups])
+    paged_args, defines, cb_bytes = [], [], 8192
+    if page_table is not None:
+        max_blocks = page_table_blocks(page_table, page_size, rows)
+        compile_args += fp.accessor_args(page_table)
+        paged_args = [page_table.buffer_address(), page_shift(page_size), page_size, max_blocks]
+        defines = [PAGED_DEFINE]
+        cb_bytes = max(cb_bytes, 256 + 1024 + 128 + 3 * 1152 + PT_ALIGN_SLACK + max_blocks * 4)
+    spread = rows == 1
+    # rows >= live_rows are written as a one-token row (id 0, then masked slots), not computed
+    live = live_rows is not None and live_rows < rows and page_table is None and not spread
+    if live:
+        defines = [QSA_LIVE_DEFINE]
+    if spread:
+        n_cores = sel_spread_cores()
+        segments = sel_spread_segments(n_cores)
+        cores, coords = _grid_cores(n_cores)
+        max_cols = max(c for _, c in segments)
+        stride = 5 * ((max_cols * 4 + 64 + 63) // 64 * 64) + 192
+        spread_defines = [("SEL_HALF", "{}"), ("SEL_MAXC", str(max_cols))]
+        if page_table is not None:  # every RISC keeps its own copy of the page-table row after its scratch
+            stride += (max_blocks * 4 + 64 + 63) // 64 * 64
+            spread_defines += [PAGED_DEFINE, ("SEL_PTB", str(max_blocks))]
+        kernels = [
+            make(
+                SELECTION_ROW_SPREAD,
+                cores,
+                compile_args,
+                [
+                    (coords[k], [*addresses[:6], rows, offset_rows, *segments[2 * k + half], *paged_args])
+                    for k in range(n_cores)
+                ],
+                defines=[(n, v.format(half)) for n, v in spread_defines],
+            )
+            for make, half in ((fp.reader_kernel, 0), (fp.writer_kernel, 1))
+        ]
+        cbs = [fp.cb_descriptor(0, ttnn.uint32, 2 * stride, 1, cores)]
+    else:
+        # rows > 1: the same grid and runtime args as the one-RISC form; the reader RISC takes local columns [0, 128), the writer RISC
+        # [128, cols), each in its own L1 region of `region` bytes (the one-RISC layout, 64-aligned) in CB 0
+        region = (max(256 + 1024 + 128 + 3 * 1152, cb_bytes_paged(page_table, page_size, rows)) + 63) // 64 * 64
+        row_args = [
+            (
+                ttnn.CoreCoord(i, g),
+                [*addresses, rows, i, offset_rows, g, row_groups, *paged_args, *([live_rows] if live else [])],
+            )
             for g in range(row_groups)
             for i in range(SELECTION_SLICES)
-        ],
+        ]
+        kernels = [
+            make(
+                SELECTION_ROW_2R,
+                cores,
+                compile_args,
+                row_args,
+                defines=[*defines, ("SEL2_HALF", str(half)), ("SEL2_STRIDE", str(region))],
+            )
+            for make, half in ((fp.reader_kernel, 0), (fp.writer_kernel, 1))
+        ]
+        cbs = [fp.cb_descriptor(0, ttnn.uint32, 2 * region, 1, cores)]
+    io = [*tensors[:-1], *(() if page_table is None else (page_table,)), out]
+    return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs))
+
+
+def paged_rows_composed(values, page_table, page_size: int):
+    """The paged mapping on uint32 ROW_MAJOR ``values`` [1, 1, rows, W] (lane-local token indices, 0xFFFFFFFF masked):
+    ``page_table[r][v >> shift] * page_size + (v & (page_size - 1))`` for row r, the sentinels kept, as composed ttnn
+    ops (shift, gather along dim 3 of the page-table rows, shift, add, sentinel restore)."""
+
+    rows, width = tuple(values.shape)[2], tuple(values.shape)[3]
+    blocks = page_table_blocks(page_table, page_size, rows)
+    shift = page_shift(page_size)
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    table = page_table
+    if tuple(page_table.shape)[2] != rows:
+        table = ttnn.slice(page_table, (0, 0, 0, 0), (1, 1, rows, blocks), memory_config=dram)
+    table_tiled = ttnn.to_layout(table, ttnn.TILE_LAYOUT, memory_config=dram)
+    masked = ttnn.eq(values, MASKED_ID, memory_config=dram)
+    pages = ttnn.bitwise_right_shift(values, shift, memory_config=dram)
+    safe_pages = ttnn.where(masked, 0, pages, memory_config=dram)
+    gathered = ttnn.gather(table_tiled, 3, ttnn.to_layout(safe_pages, ttnn.TILE_LAYOUT, memory_config=dram))
+    physical_pages = ttnn.typecast(
+        ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram), ttnn.uint32, memory_config=dram
     )
-    cbs = [fp.cb_descriptor(0, ttnn.uint32, 8192, 1, cores)]
-    return fp.run_program([*tensors[:-1], out], fp.program_descriptor([kernel], cbs=cbs))
+    starts = ttnn.bitwise_left_shift(physical_pages, shift, memory_config=dram)
+    within = ttnn.bitwise_and(values, page_size - 1, memory_config=dram)
+    rows_out = ttnn.add(starts, within, memory_config=dram)
+    # the sentinel back: masked * 0xFFFF * 0x10001 = 0xFFFFFFFF where masked, 0 elsewhere, OR-ed in
+    half_mask = ttnn.multiply(masked, 0xFFFF, memory_config=dram)
+    full_mask = ttnn.multiply(half_mask, 0x10001, memory_config=dram)
+    out = ttnn.bitwise_or(rows_out, full_mask, memory_config=dram)
+    for t in (
+        table_tiled,
+        masked,
+        pages,
+        safe_pages,
+        gathered,
+        physical_pages,
+        starts,
+        within,
+        rows_out,
+        half_mask,
+        full_mask,
+    ):
+        ttnn.deallocate(t)
+    if table is not page_table:
+        ttnn.deallocate(table)
+    return out
 
 
-def selection_row_composed(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill):
-    """The unfused op chain for one row (ttnn/qsa.py ``_materialize_row_generic``)."""
+def paged_lane_row_starts_composed(block_start, page_table, page_size: int, lanes: int, active_row=None):
+    """The paged lanes' KV write rows as composed ops: ``block_start`` (uint32 ROW_MAJOR [1, 1, 1, >= lanes], lane u's
+    P & ~31) -> lanes tensors uint32 [1, 1, 1, 1], lane u's ``page_table[u][P >> shift] * page_size + (P & (page_size -
+    1))`` (the ``update_padded_kv_cache`` start rows).  ``active_row`` (uint32 [1, 1, 1, >= lanes], 0/1 per lane): an
+    inactive lane's start is taken as 0, so it resolves through its table's first entry (block 0 for a zero row)."""
 
-    if tuple(block_ids.shape)[2] != 1:
-        raise ValueError("the composed selection row is the one-row chain")
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    if active_row is not None:
+        masked_source = ttnn.multiply(block_start, active_row, memory_config=dram)
+        try:
+            return paged_lane_row_starts_composed(masked_source, page_table, page_size, lanes)
+        finally:
+            ttnn.deallocate(masked_source)
+    # a full-width slice may come back as the input itself: only a tensor made here is released
+    narrow = tuple(block_start.shape)[3] != lanes
+    starts = ttnn.slice(block_start, (0, 0, 0, 0), (1, 1, 1, lanes), memory_config=dram) if narrow else block_start
+    column = ttnn.reshape(starts, (1, 1, lanes, 1))
+    physical = paged_rows_composed(column, page_table, page_size)
+    per_lane = tuple(
+        ttnn.slice(physical, (0, 0, u, 0), (1, 1, u + 1, 1), memory_config=dram) if lanes > 1 else physical
+        for u in range(lanes)
+    )
+    if lanes > 1:
+        ttnn.deallocate(physical)
+    if narrow:
+        ttnn.deallocate(starts)
+    return per_lane
+
+
+def _selection_row_one_composed(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill):
     dram = ttnn.DRAM_MEMORY_CONFIG
     starts = ttnn.bitwise_left_shift(block_ids, 2, memory_config=dram)
     repeated = ttnn.repeat_interleave(starts, repeats=COMPRESS_RATIO, dim=3, memory_config=dram)
@@ -1157,6 +1526,43 @@ def selection_row_composed(block_ids, sentinel_pad, block_offsets, row_keep_bits
     kept = ttnn.bitwise_and(template, row_keep_bits, memory_config=dram)
     out = ttnn.bitwise_or(kept, row_fill, memory_config=dram)
     for t in (starts, repeated, expanded, template, kept):
+        ttnn.deallocate(t)
+    return out
+
+
+def selection_row_composed(
+    block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill, page_table=None, page_size=0
+):
+    """Today's chain (ttnn/qsa.py ``_materialize_row_generic`` after topk_large_indices) for one row.  With
+    ``page_table`` / ``page_size`` the chain runs once per row (rows of the inputs sliced) and its rows go through
+    :func:`paged_rows_composed` (the lane form: ``selection_row``'s PAGED program)."""
+
+    rows = tuple(block_ids.shape)[2]
+    if page_table is None:
+        if rows != 1:
+            raise ValueError("the composed selection row is the one-row chain")
+        return _selection_row_one_composed(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill)
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    per_row_offsets = tuple(block_offsets.shape)[2] != 1
+
+    def row(tensor, r, width):
+        if tuple(tensor.shape)[2] == 1 and r == 0:
+            return tensor
+        return ttnn.slice(tensor, (0, 0, r, 0), (1, 1, r + 1, width), memory_config=dram)
+
+    pieces = [
+        _selection_row_one_composed(
+            row(block_ids, r, BLOCK_IDS),
+            sentinel_pad,
+            row(block_offsets, r, EXPANDED_WIDTH) if per_row_offsets else block_offsets,
+            row(row_keep_bits, r, SELECTION_WIDTH),
+            row(row_fill, r, SELECTION_WIDTH),
+        )
+        for r in range(rows)
+    ]
+    values = pieces[0] if rows == 1 else ttnn.concat(pieces, dim=2, memory_config=dram)
+    out = paged_rows_composed(values, page_table, page_size)
+    for t in {id(t): t for t in (*pieces, values)}.values():
         ttnn.deallocate(t)
     return out
 
@@ -1233,19 +1639,48 @@ def lane_score_rows_of(local_scores, lanes_of_rows, lanes: int, cache_rows: int,
     return fp.run_program([local_scores, out], fp.program_descriptor([kernel], cbs=cbs))
 
 
+def lane_score_rows_composed(local_scores, lanes: int, cache_rows: int, blocks: int):
+    """The lane chain's windows (ttnn/qsa.py ``_score_blocks_lanes``, wide form): B slices and their concat."""
+
+    return lane_score_rows_of_composed(local_scores, tuple(range(lanes)), lanes, cache_rows, blocks)
+
+
+def lane_score_rows_of_composed(local_scores, lanes_of_rows, lanes: int, cache_rows: int, blocks: int):
+    """:func:`lane_score_rows_of` as the chain: one slice per output row and their concat."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    windows = [
+        ttnn.slice(
+            local_scores,
+            (0, 0, row, lane * cache_rows),
+            (1, 1, row + 1, lane * cache_rows + blocks),
+            memory_config=dram,
+        )
+        for row, lane in enumerate(lanes_of_rows)
+    ]
+    if len(windows) == 1:
+        return windows[0]
+    out = ttnn.concat(windows, dim=2, memory_config=dram)
+    for w in windows:
+        ttnn.deallocate(w)
+    return out
+
+
 # ------------------------------------------------------------------------------------------- program B1: score merge
 # After the all-gather of the local score rows: ttnn.sum's 16-bit-dest add_tiles accumulation in device order, then
 # binary_ng's SFPU add of the mask (NearestEven). Elementwise, so the ROW_MAJOR chunks are processed as tiles.
 
 SCORE_CHUNK = 1024
-DEVICES = 4
+DEVICES = TP_SIZE
+DEVICES_DEFINE = ("SCORE_MERGE_DEVICES", str(DEVICES))
 
 
-def score_merge(gathered, mask):
-    """Gathered score pages + mask -> the masked block scores ``[1, 1, rows, W]`` bf16 ROW_MAJOR for the top-k.
-
-    ``gathered`` is ``[1, 1, 4 * rows * chunks, 1024]`` bf16 ROW_MAJOR with device d's row r, chunk c at page
-    ``(d * rows + r) * chunks + c``; ``mask`` is ``[1, 1, >= rows, W]``, rows 0 .. rows-1 read."""
+def score_merge(gathered, mask, *, out_rows=None):
+    """The gathered score rows as 2 KB pages, ``[1, 1, DEVICES * rows * chunks, 1024]`` bf16 ROW_MAJOR (device d's row r,
+    chunk c at page ``(d * rows + r) * chunks + c``: the all_gather of the rows reshaped to ``[1, 1, rows * chunks, 1024]``,
+    the page form ttnn.all_gather takes at every context), + mask ``[1, 1, >= rows, W]`` (rows 0 .. rows-1 read: the
+    one-row chain passes its row, the lanes pass their 32-row mask) -> the masked block scores ``[1, 1, rows, W]``
+    bf16 ROW_MAJOR for the top-k."""
 
     shape, mshape = tuple(gathered.shape), tuple(mask.shape)
     if (
@@ -1269,33 +1704,56 @@ def score_merge(gathered, mask):
         raise ValueError(
             f"gathered score pages must be ROW_MAJOR bf16 [1, 1, {DEVICES} * rows * {chunks}, {SCORE_CHUNK}], got {gathered.layout} {shape}"
         )
-    rows = shape[2] // (DEVICES * chunks)
-    if not 1 <= rows <= ttnn.TILE_SIZE or mshape[2] < rows:
+    live_rows = shape[2] // (DEVICES * chunks)
+    # out_rows: the output (and mask) rows when the gather carried only the first live_rows rows of them; the rows past
+    # live_rows are the merge of row 0's pages plus their own mask row (the verify tile's dead rows).
+    rows = live_rows if out_rows is None else out_rows
+    if not 1 <= live_rows <= rows <= ttnn.TILE_SIZE or mshape[2] < rows:
         raise ValueError(
             f"score merge takes 1..{ttnn.TILE_SIZE} rows with a mask of at least as many rows, got {rows} rows, mask {mshape}"
         )
     mesh = gathered.device()
     out = fp.allocate((1, 1, rows, width), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
-    work = score_merge_work(width, mesh.compute_with_storage_grid_size())
+    # the (chunk, row) items of the live rows over up to SCORE_MERGE_LIVE_CORES cores; the dead rows
+    # (live_rows .. rows-1) are written as zeros by the core of each chunk's row 0.  Per element the arithmetic is unchanged.
+    live = live_rows < rows
+    if live:
+        items = chunks * live_rows
+        work = fp.split_work(items, _Grid(mesh.compute_with_storage_grid_size()), min(items, SCORE_MERGE_LIVE_CORES))
+    else:
+        work = score_merge_work(width, mesh.compute_with_storage_grid_size())
+    live_defines = [QSA_LIVE_DEFINE] if live else []
     cores = fp.core_rectangle(work, mesh)
     cbs = [
-        fp.cb_descriptor(cb, BF16, TILE_BF16, pages, cores)
+        fp.cb_descriptor(cb, BF16, TILE_BF16, pages * (2 if live else 1), cores)
         for cb, pages in ((0, DEVICES), (1, 1), (2, 1), (3, 1), (16, 1))
     ]
+    if live:  # the zero tile (CB 1) is a single page
+        cbs[1] = fp.cb_descriptor(1, BF16, TILE_BF16, 1, cores)
     reader = fp.reader_kernel(
         SCORE_MERGE["reader"],
         cores,
         [*fp.accessor_args(gathered), *fp.accessor_args(mask)],
-        [(w.core, [gathered.buffer_address(), mask.buffer_address(), rows, w.start, w.count, chunks]) for w in work],
+        [
+            (w.core, [gathered.buffer_address(), mask.buffer_address(), rows, w.start, w.count, chunks, live_rows])
+            for w in work
+        ],
+        defines=[DEVICES_DEFINE, *live_defines],
     )
     compute = fp.compute_kernel(
-        SCORE_MERGE["compute"], cores, [], [(w.core, [rows, w.count]) for w in work], fp32_dest=False
+        SCORE_MERGE["compute"],
+        cores,
+        [],
+        [(w.core, [1, w.count] if live else [rows, w.count]) for w in work],
+        defines=[DEVICES_DEFINE],
+        fp32_dest=False,
     )
     writer = fp.writer_kernel(
         SCORE_MERGE["writer"],
         cores,
         fp.accessor_args(out),
-        [(w.core, [out.buffer_address(), rows, w.start, w.count]) for w in work],
+        [(w.core, [out.buffer_address(), rows, w.start, w.count, *([live_rows] if live else [])]) for w in work],
+        defines=live_defines,
     )
     return fp.run_program([gathered, mask, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 

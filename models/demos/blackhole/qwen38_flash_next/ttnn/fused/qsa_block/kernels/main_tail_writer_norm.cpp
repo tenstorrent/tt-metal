@@ -7,7 +7,7 @@
 // key (role 1) hands its tiles 2..7 to every staging core instead.
 // Compile-time args: 0 role, then TensorAccessorArgs query.
 // Runtime args: 0 query address, 1 rows, 2 head, 3 rope core x, 4 rope core y, 5 staging core count, then the staging
-// cores' (x, y) pairs.
+// cores' (x, y) pairs (QSA_LIVE, query heads: arg 6 the live lane count).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -59,8 +59,27 @@ void kernel_main() {
 
     if constexpr (role == 0) {
         CircularBuffer(cb_zero).wait_front(1);
+#ifdef QSA_LIVE
+        const uint32_t live_lanes =
+            get_arg_val<uint32_t>(6);  // lanes >= live_lanes: one zero page per head (the rope core skips them)
+#endif
         for (uint32_t lane = 0; lane < rows; ++lane) {
             const uint32_t page = head * rows + lane;
+#ifdef QSA_LIVE
+            if (lane >= live_lanes) {
+                noc.async_write(
+                    CircularBuffer(cb_zero), query, query_row_bytes, {}, {.page_id = page, .offset_bytes = 0});
+                for (uint32_t zero_head = head + local_heads; zero_head < query_heads; zero_head += local_heads) {
+                    noc.async_write(
+                        CircularBuffer(cb_zero),
+                        query,
+                        query_row_bytes,
+                        {},
+                        {.page_id = zero_head * rows + lane, .offset_bytes = 0});
+                }
+                continue;
+            }
+#endif
             noc.async_write(CircularBuffer(cb_zero), query, head_row_bytes, {}, {.page_id = page, .offset_bytes = 0});
             for (uint32_t c = rope_tiles; c < head_tiles; ++c) {
                 for (uint32_t half = 0; half < 2; ++half) {

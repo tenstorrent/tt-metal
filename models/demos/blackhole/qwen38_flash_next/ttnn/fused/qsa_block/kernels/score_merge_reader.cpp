@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// score_merge reader: the zero tile, then per chunk of this core and per row the four devices' 2 KB chunks of the
-// gathered score rows and the mask chunk.  CBs: 0 device chunks (bf16, 4), 1 zero (bf16, 1), 2 mask (bf16, 1).
-// Compile-time args: TensorAccessorArgs gathered ([1, 1, 4 * rows, W] ROW_MAJOR), mask ([1, 1, rows, W]).
-// Runtime args: 0 gathered, 1 mask addresses, 2 rows, 3 first chunk, 4 chunks on this core, 5 total chunks (device d
-// row r chunk c at page (d * rows + r) * total + c).
+// score_merge reader, one core per 1024-column chunk: the zero tile, then per row the SCORE_MERGE_DEVICES devices' 2 KB
+// chunks of the gathered score rows and the mask chunk.  CBs: 0 device chunks (bf16, devices), 1 zero (bf16, 1), 2 mask
+// (bf16, 1). Compile-time args: TensorAccessorArgs gathered ([1, 1, devices * rows, W] ROW_MAJOR), mask ([1, 1, rows,
+// W]). Runtime args: 0 gathered, 1 mask addresses, 2 rows, 3 first chunk, 4 chunks on this core (one after another), 5
+// total chunks (the gathered tensor holds the rows as 1024-column pages: device d row r chunk c at page (d * live_rows
+// + r) * total + c), 6 live rows.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -20,7 +21,11 @@ void kernel_main() {
     const uint32_t first_chunk = get_arg_val<uint32_t>(3);
     const uint32_t chunks = get_arg_val<uint32_t>(4);
     const uint32_t total_chunks = get_arg_val<uint32_t>(5);  // pages per device row in the gathered tensor
-    constexpr uint32_t cb_in = 0, cb_zero = 1, cb_mask = 2, devices = 4, chunk_bytes = tile_rows::tile_bytes;
+    // gathered rows per device (arg 6): <= rows.  Rows past it (the verify tile's dead rows) re-read row 0's pages, so
+    // they hold finite, deterministic merged scores plus their own mask row.
+    const uint32_t live_rows = get_arg_val<uint32_t>(6);
+    constexpr uint32_t cb_in = 0, cb_zero = 1, cb_mask = 2, devices = SCORE_MERGE_DEVICES,
+                       chunk_bytes = tile_rows::tile_bytes;
     constexpr auto gathered_args = TensorAccessorArgs<0>();
     constexpr auto mask_args = TensorAccessorArgs<gathered_args.next_compile_time_args_offset()>();
     const auto gathered = TensorAccessor(gathered_args, gathered_addr);
@@ -30,16 +35,26 @@ void kernel_main() {
     CircularBuffer(cb_zero).reserve_back(1);
     tile_rows::fill_words(CircularBuffer(cb_zero).get_write_ptr(), chunk_bytes / 4, 0);
     CircularBuffer(cb_zero).push_back(1);
+#ifdef QSA_LIVE
+    // QSA_LIVE: args 3, 4 = first item and item count; item i = (chunk i / live_rows, row i % live_rows), live rows
+    // only
+    for (uint32_t item = first_chunk; item < first_chunk + chunks; ++item) {
+        {
+            const uint32_t chunk = item / live_rows;
+            const uint32_t r = item - chunk * live_rows;
+#else
     for (uint32_t chunk = first_chunk; chunk < first_chunk + chunks; ++chunk) {
         for (uint32_t r = 0; r < rows; ++r) {
+#endif
             CircularBuffer(cb_in).reserve_back(devices);
             CircularBuffer(cb_mask).reserve_back(1);
+            const uint32_t src_row = r < live_rows ? r : 0;
             for (uint32_t d = 0; d < devices; ++d) {
                 noc.async_read(  // device d's row r, chunk c = one 2 KB page of the gathered pages
                     gathered,
                     CircularBuffer(cb_in),
                     chunk_bytes,
-                    {.page_id = (d * rows + r) * total_chunks + chunk, .offset_bytes = 0},
+                    {.page_id = (d * live_rows + src_row) * total_chunks + chunk, .offset_bytes = 0},
                     {.offset_bytes = d * chunk_bytes});
             }
             noc.async_read(
