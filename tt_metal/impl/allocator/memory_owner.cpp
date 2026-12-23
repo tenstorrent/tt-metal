@@ -49,7 +49,10 @@ void AllocatorImpl::accumulate_memory_usage_by_owner(MemoryUsageAccumulator& usa
     for (const Buffer* buffer : allocated_buffers_) {
         const MemoryUsageKey key{owner_name(buffer->impl().memory_owner_), buffer->buffer_type()};
         auto& entry = usage.entries[key];
-        const DeviceAddr size_per_bank = buffer->aligned_size_per_bank();
+        // What the allocator reserves in each bank, which can exceed the buffer's own per-bank size: small L1 buffers
+        // are rounded up to the DRAM alignment.
+        const DeviceAddr size_per_bank =
+            region(buffer->buffer_type()).manager->reserved_size_per_bank(buffer->aligned_size_per_bank());
         const bool per_core = buffer->impl().per_core_allocation_;
         if (per_core) {
             // Per-core buffers occupy only their own cores, each at its own address.

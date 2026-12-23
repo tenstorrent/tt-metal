@@ -61,6 +61,24 @@ def test_memory_usage_is_attributed_to_the_innermost_owner(device):
         tensor.deallocate()
 
 
+def test_memory_usage_counts_what_the_allocator_reserves_per_bank(device):
+    """The allocator rounds a buffer's per-bank size up to the DRAM alignment, so a small L1 buffer takes more."""
+    l1_alignment = ttnn.get_l1_alignment(device)
+    dram_alignment = ttnn.get_dram_alignment(device)
+    # One row-major page of l1_alignment bytes: one page in one bank, reserved in every bank.
+    shape = ttnn.Shape((1, 1, 1, l1_alignment))
+    with ttnn.experimental_memory_owner("small_buffer"):
+        tensor = ttnn.allocate_tensor_on_device(shape, ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.L1_MEMORY_CONFIG)
+
+    entry = _usage(device, "small_buffer", ttnn.BufferType.L1)
+    assert (entry.num_buffers, entry.total_bytes) == (1, l1_alignment)
+    reserved_per_bank = -(-l1_alignment // dram_alignment) * dram_alignment
+    assert entry.bytes_per_bank == reserved_per_bank
+
+    tensor.deallocate()
+    assert _usage(device, "small_buffer", ttnn.BufferType.L1) is None
+
+
 def test_memory_owner_is_per_thread(device):
     ready = threading.Event()
     release = threading.Event()

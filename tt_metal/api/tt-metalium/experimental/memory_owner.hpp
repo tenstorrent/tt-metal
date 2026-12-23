@@ -42,8 +42,10 @@ struct MemoryUsageByOwner {
     std::size_t num_buffers = 0;
     // Sum of the buffers' sizes over all banks.
     std::uint64_t total_bytes = 0;
-    // The owner's largest footprint in any one bank: per core for L1, per channel for DRAM. A lockstep buffer
-    // reserves its address range in every bank, so this is what the owner takes from every other user of the bank.
+    // The owner's largest footprint in any one bank: per core for L1, per channel for DRAM. It counts what the
+    // allocator reserves, each buffer's per-bank size rounded up to the DRAM alignment, so a small L1 buffer counts
+    // more than its size. A lockstep buffer reserves its address range in every bank, so this is what the owner takes
+    // from every other user of the bank.
     std::uint64_t bytes_per_bank = 0;
 };
 

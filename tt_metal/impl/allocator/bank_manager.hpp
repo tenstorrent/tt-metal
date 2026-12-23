@@ -89,6 +89,10 @@ public:
 
     DeviceAddr bank_size() const;
 
+    // Bytes a buffer of `size_per_bank` reserves in each bank: at least the minimum allocation size, rounded up to
+    // the allocators' alignment (the DRAM alignment, which can be coarser than the buffer's page alignment).
+    DeviceAddr reserved_size_per_bank(DeviceAddr size_per_bank) const;
+
     int64_t bank_offset(uint32_t bank_id) const;
 
     DeviceAddr allocate_buffer(
