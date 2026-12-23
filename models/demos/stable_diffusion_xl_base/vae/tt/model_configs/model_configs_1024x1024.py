@@ -150,7 +150,7 @@ class VAEModelOptimisations(ModelOptimisations1024x1024):
             return self.conv_configs["DEFAULT_DRAM"]
 
     def get_conv_compute_config(self, module_path):
-        return self.compute_configs["CONV_LOFI_FP32_COMPUTE_CONFIG"]
+        return self.compute_configs["CONV_HIFI2_FP32_COMPUTE_CONFIG"]
 
     def get_conv_output_dtype(self):
         return self.conv_output_dtype
