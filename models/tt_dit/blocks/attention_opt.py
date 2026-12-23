@@ -595,7 +595,9 @@ class Attention(Module):
 
         Ring callers pass spatial/prompt fractured on TP (fused AG+matmul inside);
         on Linear the projections gather fractured input. addcmul_*_residual+gate fuse the
-        out projection's residual+gate when both are provided.
+        out projection's residual+gate when both are provided. With
+        `row_capacity`, a traced caller must pass `total_sequence_length`, the
+        attended token count.
         """
 
         assert len(sequence_1.shape) == 3
