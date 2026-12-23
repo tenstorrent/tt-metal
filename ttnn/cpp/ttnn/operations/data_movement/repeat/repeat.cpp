@@ -456,6 +456,10 @@ ttnn::Tensor finalize_into_preallocated(
     if (result.buffer() == dst.buffer()) {
         return result;
     }
+    // Nothing to copy into an empty output, and ttnn::copy would launch a program for it.
+    if (dst.logical_volume() == 0) {
+        return dst;
+    }
     return ttnn::copy(result, dst);
 }
 
@@ -525,6 +529,18 @@ ttnn::Tensor repeat_native(
                 all_ones_mc = synthesize_sharded_mem_config(working_tensor, all_ones_mc, orientation_hint)
                                   .value_or(MemoryConfig(TensorMemoryLayout::INTERLEAVED, all_ones_mc.buffer_type()));
             }
+        }
+        // to_memory_config can launch a copy program even for an empty tensor, so only allocate.
+        if (working_tensor.logical_volume() == 0 && working_tensor.storage_type() == StorageType::DEVICE) {
+            const auto& spec = working_tensor.tensor_spec();
+            return finalize_into_preallocated(
+                create_device_tensor(
+                    tt::tt_metal::TensorSpec(
+                        spec.logical_shape(),
+                        tt::tt_metal::TensorLayout(spec.data_type(), spec.page_config(), all_ones_mc)),
+                    working_tensor.device(),
+                    working_tensor.tensor_topology()),
+                optional_output_tensor);
         }
         return finalize_into_preallocated(ttnn::to_memory_config(working_tensor, all_ones_mc), optional_output_tensor);
     }
@@ -688,23 +704,6 @@ ttnn::Tensor repeat(
     // route the case would have taken.
     detail::validate_optional_output(
         input_tensor, working_tensor, working_repetition_vector, memory_config, optional_output_tensor);
-
-    // An empty input repeats to an empty output; dispatching a program for it never completes.
-    if (input_tensor.logical_volume() == 0) {
-        if (optional_output_tensor.has_value()) {
-            // Validated above; an empty output has nothing to write into it.
-            return *optional_output_tensor;
-        }
-        ttsl::SmallVector<uint32_t> empty_shape(working_repetition_vector.size());
-        const auto& working_shape = working_tensor.logical_shape();
-        for (size_t i = 0; i < empty_shape.size(); ++i) {
-            empty_shape[i] = working_shape[i] * working_repetition_vector[i];
-        }
-        const MemoryConfig empty_mc = memory_config.value_or(
-            MemoryConfig{TensorMemoryLayout::INTERLEAVED, input_tensor.memory_config().buffer_type()});
-        return ttnn::zeros(
-            ttnn::Shape(empty_shape), input_tensor.dtype(), input_tensor.layout(), *input_tensor.device(), empty_mc);
-    }
 
     // A preallocated output's spec is used as-is, so a mismatched tile would reach kernels built for the input's.
     const bool output_page_ok = !optional_output_tensor.has_value() ||
