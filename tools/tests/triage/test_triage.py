@@ -7,6 +7,7 @@
 # Run manually ./tools/tt-triage.py --help to see if it works and install requirements
 
 from collections import Counter, deque
+import contextlib
 from dataclasses import fields
 from datetime import timedelta
 import os
@@ -63,7 +64,17 @@ SIMULATOR_HANG_DEADLINE_SECONDS = int(os.environ.get("TT_TRIAGE_SIMULATOR_HANG_D
 SIMULATOR_POLL_INTERVAL_SECONDS = 2
 # Printed by print_launch_marker() in hang_apps/launch_marker.hpp, which says why; change the two together.
 SIMULATOR_LAUNCH_MARKER = "[hang-app] launching the workload that hangs."
+# Printed by report_teardown_finished() in hang_apps/stop_simulation_on_termination.hpp once the teardown that a signal
+# started has run to the end, which releases the simulator only if the app had brought it up (see
+# simulator_release_problem); change the two together. The app writes its "[hang-app] " prefix separately, and the
+# message in one write, which another writer to its stderr cannot split.
+SIMULATOR_TEARDOWN_FINISHED = "teardown finished; the simulator has been released."
+# Printed by handle_termination_signal(), in the same header, when it takes a signal and before it makes a second one
+# of that kind fatal; change the two together. The handler writes this text in one write too.
+SIMULATOR_SIGNAL_TAKEN = "received signal "
 APP_SHUTDOWN_TIMEOUT_SECONDS = 20
+# How long an app's last lines may take to come through its pipes after it has exited.
+APP_OUTPUT_GRACE_SECONDS = 5
 # The signals the fixture takes while a simulator app runs, each with the handler Python starts with.
 INTERRUPT_SIGNALS = (
     (signal.SIGINT, signal.default_int_handler),
@@ -170,11 +181,14 @@ HANG_APP_EXPECTED_RESULTS = {
 class AppOutput:
     RETAINED_LINES = 20000
 
-    def __init__(self, proc: subprocess.Popen, ready_line: str | None = None):
-        self._lock = threading.Lock()
+    def __init__(self, proc: subprocess.Popen, ready_line: str | None = None, noted_lines: tuple[str, ...] = ()):
+        self._lock = threading.Condition()
         self._chunks: deque[str] = deque(maxlen=self.RETAINED_LINES)
         self._ready_line = ready_line
         self.ready_line_seen = False
+        self._noted_lines = noted_lines
+        # Noted as they arrive: output that follows, from a simulator the app started, can push them out of the deque.
+        self._lines_seen: set[str] = set()
         # Set when ready_line arrives or both streams close (the app exited), so the fixture can sleep on it.
         self.stop_waiting = threading.Event()
         streams = (proc.stdout, proc.stderr)
@@ -188,6 +202,10 @@ class AppOutput:
                 text = line.decode("utf-8", errors="replace")
                 with self._lock:
                     self._chunks.append(text)
+                    for noted_line in self._noted_lines:
+                        if noted_line in text:
+                            self._lines_seen.add(noted_line)
+                            self._lock.notify_all()
                 if self._ready_line is not None and self._ready_line in text:
                     self.ready_line_seen = True
                     self.stop_waiting.set()
@@ -198,10 +216,18 @@ class AppOutput:
                 self._open_streams -= 1
                 if self._open_streams == 0:
                     self.stop_waiting.set()
+                    self._lock.notify_all()
 
     def text(self) -> str:
         with self._lock:
             return "".join(self._chunks)
+
+    def wait_for_line(self, line: str, timeout: float) -> bool:
+        """Whether line, one of noted_lines, has arrived, waiting up to timeout seconds for it while the app's pipes are
+        open: an app's last lines can still be in them after it has exited."""
+        with self._lock:
+            self._lock.wait_for(lambda: line in self._lines_seen or self._open_streams == 0, timeout)
+            return line in self._lines_seen
 
     def print(self) -> None:
         # Pytest will only display this if the test fails.
@@ -284,6 +310,47 @@ def fail_unless_only_simulation_server(directory: str | None) -> None:
             "TMPDIR the app ran with, and with no other simulation server, or leftover of one, under it.",
             pytrace=False,
         )
+
+
+@contextlib.contextmanager
+def past_capture(request):
+    """Print straight to the terminal while pytest is capturing output: when an interrupt ends a fixture's setup or
+    teardown, pytest drops what that phase printed."""
+    capture = request.config.pluginmanager.getplugin("capturemanager")
+    if capture is None:
+        yield
+        return
+    with capture.global_and_fixture_disabled():
+        yield
+
+
+def simulator_release_problem(app: str, proc: subprocess.Popen, output: AppOutput | None, killed: bool) -> str | None:
+    """Why a simulator job the app started may still be running after the app has exited, or None if the app reported
+    that its teardown ran to the end after it launched its workload, or if it started nothing."""
+    launched = output is not None and output.ready_line_seen
+    if (
+        proc.returncode == -signal.SIGINT
+        and not launched
+        and not (output is not None and output.wait_for_line(SIMULATOR_SIGNAL_TAKEN, APP_OUTPUT_GRACE_SECONDS))
+    ):
+        # The first thing the app's main() does, stop_simulation_on_termination(), installs a SIGINT handler that prints
+        # SIMULATOR_SIGNAL_TAKEN before it makes a second SIGINT fatal. Without that message, the app died of a SIGINT
+        # before that handler was in place, so it had started nothing.
+        return None
+    if output is not None and output.wait_for_line(SIMULATOR_TEARDOWN_FINISHED, APP_OUTPUT_GRACE_SECONDS):
+        if launched:
+            return None
+        return f"{app} was stopped before it launched its workload, so a simulator job it started may still be running."
+    if killed:
+        ended = f"did not exit within {APP_SHUTDOWN_TIMEOUT_SECONDS}s of its SIGINT and was killed"
+    elif proc.returncode < 0:
+        ended = f"was killed by signal {-proc.returncode}"
+    else:
+        ended = f"exited with status {proc.returncode}"
+    return (
+        f"{app} {ended} without reporting that its teardown ran to the end, so its simulator job may still be running: "
+        f"its output lacks {SIMULATOR_TEARDOWN_FINISHED!r}."
+    )
 
 
 def wait_for_simulated_hang(
@@ -449,6 +516,7 @@ def cause_hang_with_app(request):
 
     proc = None
     output = None
+    tests_finished = False
     try:
         for signum in taken_signals:
             signal.signal(signum, take_interrupt)
@@ -462,7 +530,11 @@ def cause_hang_with_app(request):
             # only pytest.
             start_new_session=on_simulator,
         )
-        output = AppOutput(proc, SIMULATOR_LAUNCH_MARKER if on_simulator else "Device timeout detected as expected.")
+        output = AppOutput(
+            proc,
+            SIMULATOR_LAUNCH_MARKER if on_simulator else "Device timeout detected as expected.",
+            (SIMULATOR_SIGNAL_TAKEN, SIMULATOR_TEARDOWN_FINISHED) if on_simulator else (),
+        )
         holding_interrupts = False
         if interrupted:
             interrupt_raised_at = time.monotonic()
@@ -504,26 +576,47 @@ def cause_hang_with_app(request):
         request.cls.expected_results = expected_results
 
         yield
+        tests_finished = True
     finally:
         holding_interrupts = True
+        app_label = f"{app} ({app_configuration.get('id')})"
+        problem = None
         try:
             if proc is not None:
                 # Clean up the hung application
+                killed = False
                 proc.send_signal(signal.SIGINT)
                 try:
                     proc.wait(timeout=APP_SHUTDOWN_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+                    killed = True
+                if on_simulator:
+                    problem = simulator_release_problem(app_label, proc, output, killed)
         finally:
             # SIGINT last, so that no KeyboardInterrupt cuts this short; the app is gone, so SIGTERM and SIGHUP can now
             # kill pytest without leaving it behind.
             for signum, default in reversed(taken_signals.items()):
                 signal.signal(signum, default)
-        if output is not None:
-            output.print()
+        # pytest drops what a setup or teardown printed when an interrupt ends it, so then show past its capture what
+        # may need doing about the simulator.
+        with past_capture(request) if interrupted and problem is not None else contextlib.nullcontext():
+            if problem is not None:
+                print(f"\n{problem}")
+            if output is not None:
+                output.print()
         if interrupted and interrupt_raised_at is None:
             raise KeyboardInterrupt
+        if problem is not None and not interrupted:
+            # Stop the session after the current test: another app would wait for a simulator this one's job may still
+            # hold.
+            request.session.shouldfail = f"{app_label} may have left its simulator job running"
+            if tests_finished:
+                # pytest finalizes the fixture as the configuration's last test tears down or, when another
+                # configuration follows, as that configuration's first test sets up, which this then fails. A failed
+                # setup keeps its own error, with the problem in its output.
+                pytest.fail(problem, pytrace=False)
 
 
 def simulator_configuration(config_id: str, app: str, env: dict[str, str], expected_results: dict):

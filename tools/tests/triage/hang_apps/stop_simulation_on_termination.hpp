@@ -125,6 +125,8 @@ inline void run_shutdown_thread() {
 
 extern "C" inline void handle_termination_signal(int signal_number) {
     detail::termination_signal = signal_number;
+    // test_triage.py looks for this message (its SIMULATOR_SIGNAL_TAKEN: change the two together) to
+    // tell an app that took a SIGINT here from one that died of it before main() installed this handler.
     detail::trace_with_number("received signal ", signal_number);
     detail::trace("handing over to the shutdown thread so the simulator is released.");
 
@@ -179,7 +181,9 @@ inline void handle_terminate_during_shutdown() {
 
 // Runs last of all the exit handlers, because it is registered before any of tt-metal's: atexit
 // handlers and static destructors share one LIFO queue. Seeing this line means teardown got all the
-// way through; not seeing it means it stopped somewhere in tt-metal or UMD.
+// way through; not seeing it means it stopped somewhere in tt-metal or UMD. test_triage.py looks for
+// the message (its SIMULATOR_TEARDOWN_FINISHED: change the two together), which trace() writes in one
+// write(2), so that output from the simulator, which shares the app's stderr, cannot split it.
 inline void report_teardown_finished() {
     if (detail::termination_signal != 0) {
         detail::trace("teardown finished; the simulator has been released.");
