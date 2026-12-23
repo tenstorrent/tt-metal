@@ -669,6 +669,16 @@ def _lookup_nearest_blocking(M: int, K: int, N: int, grid_x: int, grid_y: int, t
     return (Mb, Kb, Nb, sb) if sb is not None else (Mb, Kb, Nb)
 
 
+def wormhole_safe_subblock(subblock_h, subblock_w, M_block_size, N_block_size):
+    """On Wormhole, minimal_matmul (and the fused all-gather / reduce-scatter ops built on it) with a 1x4 or 4x1
+    output subblock intermittently freezes: one core stops in the copy of its output block, roughly once per 100k
+    calls, and the ring waits on it forever. 2x2 and 1x1 do not, so those shapes take 2x2 where the blocks allow it
+    and 1x1 otherwise."""
+    if is_blackhole() or min(subblock_h, subblock_w) != 1 or max(subblock_h, subblock_w) < 4:
+        return subblock_h, subblock_w
+    return (2, 2) if M_block_size % 2 == 0 and N_block_size % 2 == 0 else (1, 1)
+
+
 def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic=False, num_k_shards=-1):
     """Get the matmul config for the given shape and core grid.
 
@@ -758,6 +768,7 @@ def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic
     else:
         M_block_size, K_block_size, N_block_size = config_tuple
 
+    subblock_h, subblock_w = wormhole_safe_subblock(subblock_h, subblock_w, M_block_size, N_block_size)
     return ttnn.MinimalMatmulConfig(
         M_block_size=M_block_size,
         K_block_size=K_block_size,
@@ -994,6 +1005,9 @@ class FusedMMRSConfig(NamedTuple):
         chunk_width_in_mm_blocks = config_dict.pop("chunk_width_in_mm_blocks")
         num_workers_override = config_dict.pop("num_workers_per_link")
         mm_window_blocks = config_dict.pop("mm_window_blocks")
+        config_dict["subblock_h"], config_dict["subblock_w"] = wormhole_safe_subblock(
+            self.subblock_h, self.subblock_w, self.M_block_size, self.N_block_size
+        )
         if mm_window_blocks is not None and M is not None:
             # Clamp to the M blocks a core actually walks (fused MMRS never transposes: M on grid.y).
             mt_per_core = math.ceil(math.ceil(M / 32) / self.compute_with_storage_grid_size.y)
