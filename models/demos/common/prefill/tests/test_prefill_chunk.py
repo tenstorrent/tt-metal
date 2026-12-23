@@ -311,6 +311,7 @@ def test_packed_forward_capabilities_name_every_flag():
     caps = packed_forward_capabilities(adapter)
     assert caps == {
         "supports_packed_forward": True,
+        "max_forward_chunks": None,
         "traced_forward": True,
         "forward_d2h_acks": False,
         "forward_indexer_indices": True,

@@ -43,6 +43,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule, stage_indexer_types
@@ -143,7 +144,20 @@ class _AckSink:
 class _Rig:
     """One runtime per stage (and the undivided one) on the mesh, with its caches, taps and ack sink."""
 
-    def __init__(self, mesh_device, device_params, num_links, config, weights, *, use_trace: bool, names: list):
+    def __init__(
+        self,
+        mesh_device,
+        device_params,
+        num_links,
+        config,
+        weights,
+        *,
+        use_trace: bool,
+        names: list,
+        width: int = 1,
+        users: int = 1,
+        observe_outputs: bool = False,
+    ):
         self.mesh, self.config, self.use_trace = mesh_device, config, use_trace
         schedule = pass_schedule(config)
         self.rt, self.caches, self.sinks, self.taps = {}, {}, {}, {}
@@ -157,8 +171,9 @@ class _Rig:
                 mesh_shape=tuple(mesh_device.shape),
                 sp_axis=SP_AXIS,
                 tp_axis=TP_AXIS,
-                chunk_size=CHUNK,
-                num_users=1,
+                chunk_size=PREFILL_CHUNK_TOKENS_PER_CHIP * mesh_device.shape[SP_AXIS],
+                forward_tokens_budget=width * PREFILL_CHUNK_TOKENS_PER_CHIP * mesh_device.shape[SP_AXIS],
+                num_users=users,
                 num_links=num_links,
                 topology=per_axis_topology(device_params["fabric_config"]),
                 capacity_factor=8,
@@ -171,7 +186,7 @@ class _Rig:
                 tp_shard_kv=True,
                 first_layer_idx=rs.first_layer,
                 is_first_rank=first_pos == 0,
-                is_last_rank=first_pos + n_pos == len(schedule),
+                is_last_rank=not observe_outputs and first_pos + n_pos == len(schedule),
                 loop_passes=loop_passes,
                 loop_gates=weights.gates,
             )
@@ -219,10 +234,11 @@ class _Rig:
             )
             rt.compile(self.caches[name])
             self.sinks[name] = _AckSink()
-            rt.set_layer_completion_sink(self.sinks[name])
+            if not use_trace or width == 1:
+                rt.set_layer_completion_sink(self.sinks[name])
             if use_trace:
                 rt.capture_trace(self.caches[name])
-            else:
+            elif not observe_outputs:
                 taps = self.taps[name] = []
                 rt._on_layer_hidden = lambda layer, x, taps=taps: taps.append((layer, _raw(x)))
             self.rt[name] = rt
@@ -337,7 +353,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                 mesh_device, r._loop_handoff, index_sets=r.model.loop_index_sets, **r._loop_kv_layers
             )
             probe.collect(rig.caches["G2"].kvpe.storage, md)
-            g2_bank_a["before"] = _raw(probe.kvpe_packed)
+            g2_bank_a["before"] = _raw(probe.kvpe_packed[0])
         return g2_forward(*args, **kwargs)
 
     rt["G2"].model.forward = g2_forward_snapshot
@@ -572,4 +588,127 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
         if name != "U" and traced_acks[name] != ids * 2 * len(CHUNKS):
             failures.append(f"traced {name} acked {traced_acks[name]}, expected {ids} per chunk")
     _stage(f"traced checks done ({len(failures)} failures)", t0)
+    assert not failures, failures
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, num_links",
+    [
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(fabric_payload_size=model_fabric_payload("glm_5_4"), l1_small_size=8192),
+            2,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="torus-xy-8x4",
+        )
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(0)
+def test_glm54_packed_stages(mesh_device, device_params, num_links):
+    """One stage at a time, observing both gates and the coda as non-terminal outputs.
+
+    Transfer the actual stage segments via host memory. Check Bank A and top-k again on the
+    consumer. The oracle runs one request at a time, always in slot zero.
+    """
+    if not is_blackhole():
+        pytest.skip("GLM DSA ops are Blackhole-only")
+    t0 = time.perf_counter()
+    mesh_device.enable_program_cache()
+    config = glm54_reduced_config(SEQ)
+    weights = glm54_tier1_weights(config)
+    _stage("packed weights generated", t0)
+    size = PREFILL_CHUNK_TOKENS_PER_CHIP * mesh_device.shape[SP_AXIS]
+    rng = torch.Generator().manual_seed(TOKEN_SEED)
+    prompts = [
+        torch.randint(0, config.vocab_size, (n,), generator=rng).tolist() for n in (size, size + 256, 512, 2 * size)
+    ]
+    # (request, chunk number, slot). B continues in position zero after A leaves,
+    # C reuses A's slot, then D issues two consecutive chunks in the same forward.
+    packed = [[(0, 0, 0), (1, 0, 1)], [(1, 1, 1), (2, 0, 0)], [(3, 0, 0), (3, 1, 0)], [(2, 0, 0)]]
+    isolated = [[(r, i, 0)] for r, tokens in enumerate(prompts) for i in range((len(tokens) + size - 1) // size)]
+    expected = {}
+    failures = []
+
+    def run_stage(name, width, trace, plan, inputs):
+        rig = _Rig(
+            mesh_device,
+            device_params,
+            num_links,
+            config,
+            weights,
+            use_trace=trace,
+            names=[name],
+            width=width,
+            users=2,
+            observe_outputs=True,
+        )
+        rt, cache = rig.rt[name], rig.caches[name]
+        _stage(f"{name} width={width} trace={trace} ready", t0, mesh_device)
+        outputs = []
+        for step, batch in enumerate(plan):
+            chunks, tokens = [], []
+            for req, i, slot in batch:
+                start = size * i
+                ids = prompts[req][start : start + size]
+                chunks.append(PrefillChunk(slot, start, start + len(ids)))
+                tokens.append(ids + [0] * (size - len(ids)))
+            if len(batch) < width:
+                chunks.append(EMPTY_CHUNK)
+                tokens.append([0] * size)
+
+            if name == "G0":
+                x = rt.make_forward_input(tokens, [c.actual_start for c in chunks])
+                extras = []
+            else:
+                x, *extras = [
+                    ttnn.to_device(t, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in inputs[step]
+                ]
+            sent = [_raw(t) for t in extras]
+            rig.sinks[name].layers.clear()
+            if width == 1:
+                c = chunks[0]
+                out = rt.prefill_chunk(x, cache, c.slot_id, c.actual_start, c.actual_end, loop_handoff=extras or None)
+            else:
+                out = rt.prefill_forward(x, cache, chunks, loop_handoff=extras or None)
+            if not trace:
+                assert rig.sinks[name].layers == [l for l in ACKS[name] for _ in batch]
+            if extras:
+                probe = rt._new_loop_sender(rt.model.loop_index_sets)
+                for k, c in enumerate(chunks[: len(batch)]):
+                    md = rt._loop_metadata_dev(c.slot_id, c.actual_start, c.actual_end)
+                    probe.collect(cache.kvpe.storage, md, k)
+                    received = _raw(probe.kvpe_packed[k])
+                    if step == 0 and width == 2:
+                        # A wrong slot must fail under the very same receiver comparison.
+                        assert not _same(sent[1 - k], received), "indistinguishable slot prefixes"
+                    assert _same(sent[k], received), (step, k, "Bank A")
+                for src, dst in zip(sent[width:], rt.model.loop_index_sets, strict=True):
+                    assert _same(src, _raw(dst)), (step, "top-k")
+
+            segments = out if isinstance(out, list) else [out]
+            outputs.append([ttnn.from_device(t) for t in segments])
+            hidden = _host(mesh_device, segments[0]).reshape(
+                mesh_device.shape[SP_AXIS], width, PREFILL_CHUNK_TOKENS_PER_CHIP, -1
+            )
+            for k, (req, i, _) in enumerate(batch):
+                count = chunks[k].actual_end - chunks[k].actual_start
+                rows = hidden[:, k].reshape(size, -1)[:count]
+                key = (name, req, i)
+                if width == 1:
+                    expected[key] = rows.clone()
+                    continue
+                for n in [128, count] if i else [count]:
+                    label = f"{key} trace={trace} step={step} rows=[{i*size},{i*size+n})"
+                    metrics, errors = check(label, expected[key][:n], rows[:n], BARS["ref.chunked_vs_single"])
+                    logger.info(f"{label} {metrics}")
+                    failures.extend(errors)
+        rig.release()
+        return outputs
+
+    for width, trace, plan in [(1, False, isolated), (2, False, packed), (2, True, packed)]:
+        inputs = []
+        for name in STAGES:
+            inputs = run_stage(name, width, trace, plan, inputs)
+            gc.collect()
     assert not failures, failures

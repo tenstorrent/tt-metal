@@ -101,14 +101,14 @@ def _kv_cache(mesh):
     ).storage
 
 
-def _g1_write_layers(mesh, cache, meta, generator):
+def _g1_write_layers(mesh, cache, meta, generator, chunk):
     """Stand-in for G1's loop layers: each writes a TP-replicated chunk of distinct FP8 rows, as MLA does."""
     sp_rows_mapper = ttnn.create_mesh_mapper(
         mesh, ttnn.MeshMapperConfig(placements=[ttnn.PlacementShard(2), ttnn.PlacementReplicate()])
     )
     width = int(cache.shape[-1])
     for layer in range(KV_LAYERS):
-        rows = torch.randn(1, 1, CHUNK, width, generator=generator, dtype=torch.float32).to(torch.bfloat16)
+        rows = torch.randn(1, 1, chunk, width, generator=generator, dtype=torch.float32).to(torch.bfloat16)
         bf16 = ttnn.from_torch(
             rows,
             device=mesh,
@@ -160,7 +160,20 @@ def _host_index_sets(handoff, end, generator):
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.timeout(1800)
-def test_glm54_loop_handoff(mesh_device):
+@pytest.mark.parametrize("positions", [1, 2])
+def test_glm54_loop_handoff(mesh_device, positions):
+    chunk = CHUNK // positions
+    # Two independent slots, changing their wire order on replay, with partial ends.
+    batches = (
+        [[r] for r in SCHEDULE]
+        if positions == 1
+        else [
+            [(0, 0, chunk), (1, 0, chunk)],
+            [(1, chunk, 2 * chunk), (0, chunk, 2 * chunk)],
+            [(0, 2 * chunk, 2 * chunk + 512), (1, 2 * chunk, 2 * chunk + 96)],
+        ]
+    )
+    words = METADATA_WORDS if positions == 1 else 2 + 3 * positions
     if not is_blackhole():
         pytest.skip("D2DStreamService and FP8_E4M3 need Blackhole")
     half = mesh_device.shape[0] // 2
@@ -174,7 +187,8 @@ def test_glm54_loop_handoff(mesh_device):
     g1_cache, g2_cache = _kv_cache(g1), _kv_cache(g2)
     handoff = LoopHandoff(
         mesh_shape=mesh_shape,
-        chunk_size_global=CHUNK,
+        chunk_size_global=chunk,
+        forward_chunks=positions,
         kv_layers=KV_LAYERS,
         kv_width=int(g1_cache.shape[-1]),
         kv_dtype=g1_cache.dtype,
@@ -205,7 +219,7 @@ def test_glm54_loop_handoff(mesh_device):
     act_cfg = ttnn.MeshMapperConfig(placements=[ttnn.PlacementShard(2), ttnn.PlacementShard(3)])
     grid = g1.compute_with_storage_grid_size()
     workers = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(min(8, grid.x) - 1, min(8, grid.y) - 1))
-    metadata_bytes = 4 * METADATA_WORDS
+    metadata_bytes = 4 * words
     sender, receiver = ttnn.D2DStreamService.create_pair(
         sender_mesh=g1,
         receiver_mesh=g2,
@@ -220,13 +234,13 @@ def test_glm54_loop_handoff(mesh_device):
         extra_tensors=[(spec, ttnn.create_mesh_mapper(g1, cfg)) for spec, cfg in handoff.segments()],
     )
     # One service carries the activation and the whole handoff.
-    assert len(sender.get_backing_tensors()) == 2 + INDEX_SETS
+    assert len(sender.get_backing_tensors()) == 1 + positions + INDEX_SETS
 
     # Persistent per-chunk state: what a traced runtime keeps at fixed addresses.
-    g1_meta = [_scalar(g1, 0) for _ in range(3)]
-    g2_meta = [_scalar(g2, 0) for _ in range(3)]
+    g1_meta = [[_scalar(g1, 0) for _ in range(3)] for _ in range(positions)]
+    g2_meta = [[_scalar(g2, 0) for _ in range(3)] for _ in range(positions)]
     record = ttnn.from_torch(
-        torch.zeros(1, 1, 1, METADATA_WORDS, dtype=torch.int64),
+        torch.zeros(1, 1, 1, words, dtype=torch.int64),
         device=g1,
         dtype=ttnn.uint32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -238,7 +252,7 @@ def test_glm54_loop_handoff(mesh_device):
     recv_act = ttnn.zeros_like(receiver.get_backing_tensors()[0])
     recv_extras = [ttnn.zeros_like(t) for t in receiver.get_backing_tensors()[1:]]
     recv_md = ttnn.from_torch(
-        torch.zeros(1, 1, 1, METADATA_WORDS, dtype=torch.int64),
+        torch.zeros(1, 1, 1, words, dtype=torch.int64),
         device=g2,
         dtype=ttnn.uint32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -249,7 +263,8 @@ def test_glm54_loop_handoff(mesh_device):
     def g1_send():
         for set_idx, indices in enumerate(index_src):
             ttnn.copy(indices, model_sets[set_idx])  # as pass 1 does when the full layer makes its top-k
-        sender_handoff.collect(g1_cache, g1_meta)
+        for k, meta in enumerate(g1_meta):
+            sender_handoff.collect(g1_cache, meta, k)
         ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(
             sender, [activation, *sender_handoff.segments()], metadata=record
         )
@@ -262,19 +277,22 @@ def test_glm54_loop_handoff(mesh_device):
             extras_out=recv_extras,
             metadata_out=recv_md,
         )
-        write_kvpe_copy(g2_cache, recv_extras[0], g2_meta, handoff, first_kv_layer=0, num_kv_layers=KV_LAYERS)
+        for k, meta in enumerate(g2_meta):
+            write_kvpe_copy(g2_cache, recv_extras[k], meta, handoff, first_kv_layer=0, num_kv_layers=KV_LAYERS)
 
     send_trace = recv_trace = None
     generator = torch.Generator().manual_seed(54)
     index_mapper = ttnn.create_mesh_mapper(g1, handoff.index_mapper_config())
     try:
-        for n, (slot, start, end) in enumerate(SCHEDULE):
-            for metas in (g1_meta, g2_meta):
-                for dst, value in zip(metas, (slot, start, end)):
-                    _fill(dst, [value])
-            _fill(record, [slot, start, end, n])
-            _g1_write_layers(g1, g1_cache, g1_meta, generator)
-            host_sets = _host_index_sets(handoff, end, generator)
+        for n, batch in enumerate(batches):
+            for k, values in enumerate(batch):
+                for metas in (g1_meta[k], g2_meta[k]):
+                    for dst, value in zip(metas, values, strict=True):
+                        _fill(dst, [value])
+                _g1_write_layers(g1, g1_cache, g1_meta[k], generator, chunk)
+            metadata = [*batch[0], n] if positions == 1 else [positions, 0, *(v for r in batch for v in r)]
+            _fill(record, metadata)
+            host_sets = _host_index_sets(handoff, min(r[2] for r in batch), generator)
             for host, dst in zip(host_sets, index_src):
                 src = ttnn.from_torch(
                     host, device=g1, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=index_mapper
@@ -314,14 +332,15 @@ def test_glm54_loop_handoff(mesh_device):
             ttnn.synchronize_device(g2)
 
             _assert_shards_equal(activation, recv_act, f"chunk {n} activation")
-            _assert_shards_equal(sender_handoff.kvpe_packed, recv_extras[0], f"chunk {n} KVPE rows (packed)")
-            for i, (sent, got) in enumerate(zip(sender_handoff.index_sets, recv_extras[1:])):
+            for k, rows in enumerate(sender_handoff.kvpe_packed):
+                _assert_shards_equal(rows, recv_extras[k], f"forward {n} chunk {k} KVPE rows (packed)")
+            for i, (sent, got) in enumerate(zip(sender_handoff.index_sets, recv_extras[positions:], strict=True)):
                 _assert_shards_equal(sent, got, f"chunk {n} top-k set {i}")
                 composer = ttnn.ConcatMesh2dToTensor(g2, dims=(2, 3), mesh_shape=g2.shape)
                 received = ttnn.to_torch(got, mesh_composer=composer).to(torch.int64) & 0xFFFFFFFF
                 assert torch.equal(received, host_sets[i]), f"chunk {n} top-k set {i} differs from G1's indices"
             md = ttnn.to_torch(ttnn.get_device_tensors(recv_md)[0]).flatten().to(torch.int64).tolist()
-            assert md == [slot, start, end, n], f"chunk {n} metadata {md}"
+            assert md == metadata, f"chunk {n} metadata {md}"
 
         _assert_shards_equal(g1_cache, g2_cache, "G2 KVPE copy vs G1 cache")
         # The copy is not vacuous: every slot's written rows hold data.

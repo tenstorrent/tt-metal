@@ -65,6 +65,7 @@ def _capture(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb=0, plan
         last_indexer_indices=None,
     )
     rt._controller = _Controller(region, full_mb * MB)
+    rt._trace_output = rt._trace_indices_out = None
     rt._trace_d2h_service = None
     rt._controllers_by_real_count = {}
     rt._forward_traced = lambda kv: None

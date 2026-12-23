@@ -13,8 +13,7 @@
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
 * Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
-* Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
-  is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
+* A packed forward carries each position through both passes and gates. Loop KV migration remains unsupported.
 """
 
 from __future__ import annotations
@@ -38,12 +37,8 @@ class GLM54Adapter(GLM53Adapter):
     # On the MoE block, one runtime holding every GLM-5.4 layer role (dense, MoE block, both gates, pass 2) compiles
     # and runs in it on one 8x4 mesh (test_glm54_stack_free_running_on_device, 2026-12-09).
     l1_small_size = GLM53Adapter.l1_small_size + 2 * 2 * 16
-    # The loop runs per chunk: TtGlm54Transformer runs no packed forward.
-    supports_packed_forward = False
-    supports_packed_forward_trace = False
-    supports_packed_forward_d2h_acks = False
-    supports_packed_forward_indexer_indices = False
-    supports_packed_forward_mtp = False
+    # Inherit GLM-5.3's packed trace, ACK, index and MTP capabilities.
+    max_forward_chunks = 2
 
     def load_hf_config(self):
         max_seq = int(os.environ.get("PREFILL_MAX_SEQ_LEN", 8192))

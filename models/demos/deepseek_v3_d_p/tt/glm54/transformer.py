@@ -99,10 +99,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # the loop handoff sends them G1 -> G2 (tt.loop_handoff), so G2 receives straight into them.
         self.loop_index_sets = []
         if self.loop_gates:
-            mla = self.layers[max(config.loop_first_layer, first_layer_idx) - first_layer_idx].mla
             num_sets = pass1_index_set(self._model_config, config.loop_last_layer) + 1
             spec = ttnn.TensorSpec(
-                shape=ttnn.Shape(list(mla.indexer_indices_shape())),
+                shape=ttnn.Shape(list(self.indexer_indices_shape())),
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 buffer_type=ttnn.BufferType.DRAM,
@@ -227,6 +226,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
         """The blocks in schedule order (``self.steps``): each loop pass's blocks then its gate, which reads the pass
         input x_{k-1} and the pass output. Pass 1's full loop layers keep their top-k in ``loop_index_sets``; a later
         pass reruns the pass-1 block with two-bank attention at its group's set and acks under the pass's own id."""
+        packed = "chunks" in kw
         reuse = self.indexer_types is not None
         if reuse:
             assert (
@@ -244,6 +244,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # prepared bit on the model across chunks, slots, or aborted calls.
         prepared = False
         writer_metadata = None
+        held_set = None
         for k, step in enumerate(self.steps):
             if step.kind == "gate":
                 name = f"gate{step.loop_pass}"
@@ -257,6 +258,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 continue
             i = step.layer - self.first_layer_idx
             layer = self.layers[i]
+            run = layer.forward_packed if packed else layer
             if step.loop_pass and pass_input is None:  # first block of a loop pass
                 pass_input = h
             # A later loop pass reruns the pass-1 block (shared weights) and names its output by pass.
@@ -265,34 +267,43 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if step.loop_pass >= 2:
                 # Loop pass 2 (A2-A6): two-bank attention at the pass-1 group's top-k; no indexer, no pass-1 writes.
                 index_set = pass1_index_set(self._model_config, step.layer)
-                # All fused boundaries use the same batch-zero write extent.
-                # Derive it on device once inside this forward, so each replay
-                # reads the current chunk. Host-only eager calls derive it in MLA.
-                if writer_metadata is None and kw.get("metadata") is not None:
+                if held_set != index_set:
+                    held_set = index_set
+                    held_indices = self.loop_index_sets[index_set]
+                    if packed:
+                        held_indices = self._split_chunk_indices(held_indices, self.forward_chunks)
+                # Packed positions alternate in the shared workspace. Only the one-chunk
+                # traversal can prepare a successor layer for the same slot and range.
+                if not packed and writer_metadata is None and kw.get("metadata") is not None:
                     writer_metadata = layer.mla._two_bank.active_kv_metadata(kw["metadata"])
-                prepare_next = self._consecutive_pass2(k)
-                h, _ = layer(
+                prepare_next = not packed and self._consecutive_pass2(k)
+                attention = functools.partial(
+                    layer.mla.pass2_attention,
+                    index_set=index_set,
+                    writer_metadata=writer_metadata,
+                    window_prepared=prepared,
+                    prepare_next=prepare_next,
+                )
+                extra = (
+                    {}
+                    if packed
+                    else {"next_step": PresendStep(layer_offset=1) if self._pass2_presends_next(k) else None}
+                )
+                h, _ = run(
                     h,
                     rope_tensors,
                     kvpe_cache,
                     cache_layer_idx=i,
-                    indexer_indices=self.loop_index_sets[index_set],
-                    attention=functools.partial(
-                        layer.mla.pass2_attention,
-                        index_set=index_set,
-                        writer_metadata=writer_metadata,
-                        window_prepared=prepared,
-                        prepare_next=prepare_next,
-                    ),
-                    # A later loop pass acks under its own id, never under the pass-1 layer's (pass_schedule).
+                    indexer_indices=held_indices,
+                    attention=attention,
                     ack_layer_idx=loop_ack_id(step.layer, step.loop_pass, self._num_model_layers),
-                    next_step=PresendStep(layer_offset=1) if self._pass2_presends_next(k) else None,
+                    **extra,
                     **{key: value for key, value in kw.items() if key != "index_kv_cache"},
                 )
                 prepared = prepare_next
             else:
                 mode = self.indexer_types[step.layer] if reuse else "full"
-                ret = layer(
+                ret = run(
                     h,
                     rope_tensors,
                     kvpe_cache,
@@ -304,7 +315,14 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 if reuse:
                     h, _, new_idx = ret
                     if mode == "full" and step.loop_pass == 1:
-                        ttnn.copy(new_idx, self.loop_index_sets[pass1_index_set(self._model_config, step.layer)])
+                        source = (
+                            self._pack_chunk_indices(new_idx, traced=kw.get("metadata") is not None)
+                            if packed
+                            else new_idx
+                        )
+                        ttnn.copy(source, self.loop_index_sets[pass1_index_set(self._model_config, step.layer)])
+                        if packed and self.forward_chunks > 1:
+                            ttnn.deallocate(source)
                     if mode == "full":
                         # As TtPrefillTransformer._run_layers: keep the full layer's indices alive through every shared
                         # consumer, never deallocated here (they can alias persistent scratch).
@@ -322,5 +340,5 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 ttnn.ReadDeviceProfiler(self.mesh_device)
         return h, indexer_indices
 
-    def forward_packed(self, *args, **kwargs):
-        raise NotImplementedError("a packed forward does not run the GLM-5.4 loop; use forward() per chunk")
+    # Both paths must execute the same gate and pass schedule.
+    _run_packed_layers = _run_layers

@@ -280,3 +280,18 @@ def test_glm54_legacy_moe_is_reserved_for_explicit_test_and_cache_builds(monkeyp
     with expect_error(ValueError, "runs on the MoE block only"):
         moe_impl_of(GLM54Config)
     assert moe_impl_of(GLM54Config, TTMOE) == TTMOE
+
+
+def test_two_positions_with_mtp_and_gapped_pass_ids(schedule):
+    from models.demos.common.prefill.prefill_chunk import packed_forward_capabilities, packed_forward_refusals
+    from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
+
+    caps = packed_forward_capabilities(GLM54Adapter())
+    options = dict(mtp_levels=1, use_trace=True, d2h_acks=True, indexer_indices=True, **caps)
+    assert not packed_forward_refusals(2, **options)
+    assert packed_forward_refusals(3, **options) == ["this model supports at most 2 chunks per forward"]
+    layouts = [layer_completion_layout(STAGES, rank, extra_layers=4, pass_schedule=schedule) for rank in range(4)]
+    ids = [i for layout in layouts for i in layout.rank_layer_ids]
+    assert ids == [*range(54), *range(104, 132), *range(54, 82)]
+    assert all(layout.completions_per_chunk == 110 for layout in layouts)
+    assert sum(layout.rank_record_count for layout in layouts) * 2 == 220

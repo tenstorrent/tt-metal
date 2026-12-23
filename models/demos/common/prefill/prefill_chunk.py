@@ -257,6 +257,7 @@ def packed_forward_refusals(
     forward_chunks: int,
     *,
     supports_packed_forward: bool,
+    max_forward_chunks: int | None = None,
     mtp_levels: int = 0,
     dflash: bool = False,
     use_trace: bool = False,
@@ -283,6 +284,8 @@ def packed_forward_refusals(
     if forward_chunks == 1:
         return []
     reasons = []
+    if max_forward_chunks is not None and forward_chunks > max_forward_chunks:
+        reasons.append(f"this model supports at most {max_forward_chunks} chunks per forward")
     if mtp_levels and not (supports_packed_forward and forward_mtp):
         reasons.append("PREFILL_MTP_LEVELS > 0 (MTP lookahead is per chunk)")
     if dflash:
@@ -304,6 +307,7 @@ def packed_forward_capabilities(adapter) -> dict:
     of them."""
     return {
         "supports_packed_forward": adapter.supports_packed_forward,
+        "max_forward_chunks": getattr(adapter, "max_forward_chunks", None),
         "traced_forward": adapter.supports_packed_forward_trace,
         "forward_d2h_acks": adapter.supports_packed_forward_d2h_acks,
         "forward_indexer_indices": adapter.supports_packed_forward_indexer_indices,

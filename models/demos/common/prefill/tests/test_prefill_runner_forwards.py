@@ -836,3 +836,33 @@ def test_media_needs_the_first_stage_on_one_host(monkeypatch, expect_error):
         runner._check_media_first_stage_hosts(StageLayout((2, 1)))
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
     runner._check_media_first_stage_hosts(StageLayout((2, 1)))
+
+
+def test_packed_loop_receiver_keeps_mtp_ids_separate(monkeypatch):
+    _configure(monkeypatch, supports_packed_forward=True)
+    _configure_mtp(monkeypatch, 2, levels=1)
+    chunks = [PrefillChunk(1, 0, C), PrefillChunk(0, C, C + 32)]
+    meta = runner._meta_from_words(forward_metadata_words(chunks, 2))
+    meta["provided_levels"] = [0, 1]
+    # Two packed KVPE positions followed by seven group index sets.
+    handoff = [_Tensor() for _ in range(9)]
+    ids = (_Tensor(), _Tensor())
+    seen = []
+
+    class Receiver(_PackedRuntime):
+        def prefill_forward(self, inp, cache, records, **kwargs):
+            seen.append((records, kwargs["loop_handoff"], kwargs["mtp_id_segments"], kwargs["provided_levels"]))
+
+    runner._compute_and_send(
+        Receiver(),
+        None,
+        2,
+        0,
+        _Tensor(),
+        meta,
+        runner.D2DBoundary(),
+        runner.SocketBuffers(metadata=None),
+        mtp_id_segments=ids,
+        loop_handoff=handoff,
+    )
+    assert seen == [(chunks, handoff, ids, [0, 1])]

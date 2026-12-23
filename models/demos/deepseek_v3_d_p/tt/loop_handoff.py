@@ -51,6 +51,7 @@ class LoopHandoff:
     kv_dtype: object
     index_shape: tuple
     num_index_sets: int
+    forward_chunks: int = 1
 
     def __post_init__(self):
         sp, tp = self.mesh_shape
@@ -94,11 +95,11 @@ class LoopHandoff:
         )
 
     def segments(self) -> list:
-        """``(global spec, mapper config)`` of each segment, in wire order: the KVPE rows, then the top-k sets.
+        """``(global spec, mapper config)`` of each segment, in wire order: one KVPE segment per position, then the chunk-major top-k sets.
         The index sets travel as today's one-set index segment does: rows over SP, top-k over TP."""
         mapper = self.index_mapper_config()
         index = (indexer_indices_global_spec(self.index_shape, self.mesh_shape), mapper)
-        return [(self.kvpe_spec(), mapper)] + [index] * self.num_index_sets
+        return [(self.kvpe_spec(), mapper)] * self.forward_chunks + [index] * self.num_index_sets
 
     @staticmethod
     def index_mapper_config() -> ttnn.MeshMapperConfig:
@@ -137,18 +138,16 @@ class LoopHandoffSender:
         self.handoff = handoff
         self.first_kv_layer = first_kv_layer
         self.num_kv_layers = num_kv_layers
-        self.kvpe_packed = ttnn.allocate_tensor_on_device(
-            ttnn.TensorSpec(
-                shape=ttnn.Shape(handoff.kvpe_packed_shape()),
-                dtype=handoff.kv_wire_dtype,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                buffer_type=ttnn.BufferType.DRAM,
-            ),
-            mesh_device,
+        spec = ttnn.TensorSpec(
+            shape=ttnn.Shape(handoff.kvpe_packed_shape()),
+            dtype=handoff.kv_wire_dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            buffer_type=ttnn.BufferType.DRAM,
         )
+        self.kvpe_packed = [ttnn.allocate_tensor_on_device(spec, mesh_device) for _ in range(handoff.forward_chunks)]
         self.index_sets = list(index_sets)
 
-    def collect(self, kvpe_cache: ttnn.Tensor, metadata: Sequence[ttnn.Tensor]):
+    def collect(self, kvpe_cache: ttnn.Tensor, metadata: Sequence[ttnn.Tensor], position: int = 0):
         """Gather this chunk's KVPE rows after every loop layer has written its KV: the rows each chip stored at the
         chunk's (slot, start) in ``metadata`` (the same tensors the writes read), packed for the wire. The top-k sets
         are filled by pass 1 as it makes them. Device-only, so it may be captured (the rows are a transient inside it;
@@ -166,13 +165,13 @@ class LoopHandoffSender:
             tp_axis=TP_AXIS,
         )
         packed = ttnn.reshape(rows, self.handoff.kvpe_packed_shape())
-        ttnn.copy(packed, self.kvpe_packed)
+        ttnn.copy(packed, self.kvpe_packed[position])
         _free_reshaped(packed, rows)
         ttnn.deallocate(rows)
 
     def segments(self) -> list:
         """The tensors to send after the activation, in :meth:`LoopHandoff.segments` order."""
-        return [self.kvpe_packed, *self.index_sets]
+        return [*self.kvpe_packed, *self.index_sets]
 
 
 def write_kvpe_copy(

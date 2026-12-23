@@ -17,6 +17,7 @@ from dataclasses import dataclass, fields
 from typing import Optional
 
 import ttnn
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
@@ -90,6 +91,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             kv_dtype=storage.dtype,
             index_shape=tuple(self.model.indexer_indices_shape()),
             num_index_sets=len(self.model.loop_index_sets),
+            forward_chunks=self.config.forward_chunks,
         )
         # The loop layers' slots in this stage's cache: the stage starts at or before the loop (G1, G2: slot 0).
         self._loop_kv_layers = {
@@ -101,9 +103,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         if self.sends_loop_handoff:
             self._loop_sender = self._new_loop_sender(self.model.loop_index_sets)
         if self.receives_loop_handoff:
-            # The traced forward's inbound buffers, which the D2D drain fills. Zeroed once (allocation does not clear),
-            # so nothing reads uninitialized memory before the first drain. [1:] are the model's own sets, so this
-            # zeroes those too.
+            # Initialize the persistent KV buffers and all top-k sets before warm-up.
             self._loop_handoff_in = self._new_loop_sender(self.model.loop_index_sets).segments()
             for t in self._loop_handoff_in:
                 zeros = ttnn.zeros_like(t)
@@ -135,10 +135,25 @@ class TtGlm54Runtime(TtPrefillRuntime):
         """The inbound D2D extras, in segment order: the loop handoff is the tail."""
         return super()._persistent_extras() + (list(self._loop_handoff_in) if self.receives_loop_handoff else [])
 
+    def _forward_traced_packed(self, kv_caches: MlaKvCaches, active_chunks: int | None = None):
+        # A partial trace never reads or updates the unused position's KV. Keep the
+        # wire shape fixed so the same sockets and persistent tensors can be reused.
+        records = self._packed_metadata[:active_chunks]
+        if self.receives_loop_handoff:
+            for i, record in enumerate(records):
+                self._write_loop_kvpe(kv_caches, self._loop_handoff_in[i], record)
+        out = super()._forward_traced_packed(kv_caches, active_chunks)
+        if self._loop_sender is not None:
+            for i, record in enumerate(records):
+                self._loop_sender.collect(kv_caches.kvpe.storage, record, i)
+        return out
+
     def _forward_traced(self, kv_caches: MlaKvCaches):
+        if self.config.forward_chunks > 1:
+            return super()._forward_traced(kv_caches)
         if self.receives_loop_handoff:
             # Bank A at the received record's (slot, start, end): _trace_metadata is filled from the D2D record.
-            # The sets arrived in the model's own (_loop_handoff_in[1:] are model.loop_index_sets).
+            # Top-k segments already landed in the persistent model.loop_index_sets.
             self._write_loop_kvpe(kv_caches, self._loop_handoff_in[0], self._trace_metadata)
         out = super()._forward_traced(kv_caches)
         if self._loop_sender is not None:
@@ -165,61 +180,74 @@ class TtGlm54Runtime(TtPrefillRuntime):
     def prefill_chunk(
         self, input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, loop_handoff=None, **kwargs
     ):
-        """``TtPrefillRuntime.prefill_chunk``, plus the loop handoff.
+        """Run one chunk with the same ownership rules as a packed handoff."""
 
-        loop_handoff: exactly when receives_loop_handoff (G2): the received loop handoff segments, ``[KVPE rows, top-k
-            set 0, ...]`` (loop_handoff_segments order). The rows are written into this stage's copy of pass 1's KVPE
-            at the chunk's (slot, start, end) before the forward reads it. Deallocated here unless they are the
-            claimed persistent buffers.
+        def run():
+            return super(TtGlm54Runtime, self).prefill_chunk(
+                input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, **kwargs
+            )
 
-        Returns the shared runtime's result; a stage sending the loop handoff (G1) appends its segments.
-        """
-        assert (loop_handoff is not None) == self.receives_loop_handoff, (
-            f"loop_handoff must be passed exactly when this stage runs the loop only in passes >= 2 "
-            f"(receives_loop_handoff={self.receives_loop_handoff})"
-        )
+        return self._with_handoff(kv_caches, [PrefillChunk(slot_id, actual_start, actual_end)], loop_handoff, run)
+
+    def prefill_forward(self, input_tensor, kv_caches, chunks, *args, loop_handoff=None, **kwargs):
+        """Wire order after activation and MTP IDs is KV per position, then top-k per group."""
+        if self.receives_loop_handoff and not self.config.use_trace:
+            # The handoff writes cache rows before the shared runtime validates the forward.
+            cfg = self.config
+            validate_chunks(
+                chunks,
+                chunk_size=cfg.chunk_size,
+                forward_chunks=cfg.forward_chunks,
+                num_users=cfg.num_users,
+                max_seq_len=cfg.max_seq_len,
+            )
+
+        def run():
+            return super(TtGlm54Runtime, self).prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+
+        return self._with_handoff(kv_caches, chunks, loop_handoff, run)
+
+    def _with_handoff(self, kv_caches, chunks, loop_handoff, run):
+        """Traces own persistent segments. Eager calls consume inbound segments and return fresh ones."""
+        if (loop_handoff is not None) != self.receives_loop_handoff:
+            raise ValueError("loop_handoff is required exactly on the stage receiving pass 1")
+        if loop_handoff is not None and len(loop_handoff) != len(self._loop_handoff_in):
+            raise ValueError("loop handoff segments missing")
         if self.config.use_trace:
             if loop_handoff is not None:
-                if self._extras_are_caller_filled:
-                    assert all(
-                        s is b for s, b in zip(loop_handoff, self._loop_handoff_in)
-                    ), "claimed loop handoff segments must be the persistent buffers the drain writes"
-                else:
-                    for src, dst in zip(loop_handoff, self._loop_handoff_in):
+                for src, dst in zip(loop_handoff, self._loop_handoff_in, strict=True):
+                    if self._extras_are_caller_filled:
+                        assert src is dst, "claimed loop handoff must use the persistent buffers"
+                    else:
                         ttnn.copy(src, dst)
                         ttnn.deallocate(src)
-            out = super().prefill_chunk(input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, **kwargs)
-            if out is None or self._loop_sender is None:
+            out = run()
+            return self.trace_send_segments if out is not None and self._loop_sender is not None else out
+
+        send = self.sends_loop_handoff and not self.config.is_last_rank
+        if loop_handoff is None and not send:
+            return run()
+        records = [self._loop_metadata_dev(c.slot_id, c.actual_start, c.actual_end) for c in chunks if not c.is_empty]
+        try:
+            if loop_handoff is not None:
+                for i, record in enumerate(records):
+                    self._write_loop_kvpe(kv_caches, loop_handoff[i], record)
+                for src, dst in zip(loop_handoff[len(chunks) :], self.model.loop_index_sets, strict=True):
+                    ttnn.copy(src, dst)
+            out = run()
+            if not send or out is None:
                 return out
-            # A sending stage forwards every persistent segment (the shared runtime returns them under MTP only).
-            return self.trace_send_segments
-
-        loop_md = None
-        # Eager G1 builds a fresh handoff per chunk for its caller to send; a last rank has no downstream, so it builds
-        # none (the traced path still collects into its persistent sender: production cost).
-        eager_sends = self.sends_loop_handoff and not self.config.is_last_rank
-        if loop_handoff is not None or eager_sends:
-            loop_md = self._loop_metadata_dev(slot_id, actual_start, actual_end)
-        if loop_handoff is not None:
-            assert len(loop_handoff) == len(self._loop_handoff.segments()), "loop handoff segments missing"
-            self._write_loop_kvpe(kv_caches, loop_handoff[0], loop_md)
-            for src, dst in zip(loop_handoff[1:], self.model.loop_index_sets):
-                ttnn.copy(src, dst)
-
-        out = super().prefill_chunk(input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, **kwargs)
-
-        loop_sender = None
-        if eager_sends:
-            # Fresh buffers per eager chunk (copies of the model's sets): the caller owns (and frees) what this call
-            # returns.
-            loop_sender = self._new_loop_sender([ttnn.clone(t) for t in self.model.loop_index_sets])
-            loop_sender.collect(kv_caches.kvpe.storage, loop_md)
-        if loop_handoff is not None:
-            for t in loop_handoff:
+            sender = self._new_loop_sender([ttnn.clone(t) for t in self.model.loop_index_sets])
+            for i, record in enumerate(records):
+                sender.collect(kv_caches.kvpe.storage, record, i)
+            for unused in sender.kvpe_packed[len(records) :]:
+                zeros = ttnn.zeros_like(unused)
+                ttnn.copy(zeros, unused)
+                ttnn.deallocate(zeros)
+            return [*(out if isinstance(out, list) else [out]), *sender.segments()]
+        finally:
+            for t in loop_handoff or ():
                 ttnn.deallocate(t)
-        if loop_md is not None:
-            for t in loop_md:
-                ttnn.deallocate(t)
-        if out is None or loop_sender is None:
-            return out
-        return [*(out if isinstance(out, list) else [out]), *loop_sender.segments()]
+            for record in records:
+                for t in record:
+                    ttnn.deallocate(t)

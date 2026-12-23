@@ -1292,6 +1292,7 @@ class TtPrefillRuntime:
                     chunks,
                     indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
                     **mtp,
+                    **self._warm_chunk_kwargs(),
                 )
                 # (an MTP forward returns a list: the activation and its chunk / lookahead ids)
                 for t in out if isinstance(out, (list, tuple)) else [out]:

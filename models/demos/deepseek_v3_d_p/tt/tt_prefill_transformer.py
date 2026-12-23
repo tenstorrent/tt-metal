@@ -895,6 +895,45 @@ class TtPrefillTransformer(LightweightModule):
 
         return intermediates
 
+    def _run_packed_layers(
+        self, h, rope_tensors, kvpe_cache, *, seed_indexer_indices, intermediates, read_profiler, **kw
+    ):
+        """Layer traversal for a packed forward. Loop variants own their order and attention selection."""
+        reuse = self.indexer_types is not None
+        if reuse:
+            assert self.indexer_types[self.first_layer_idx] == "full" or seed_indexer_indices is not None, (
+                f"first layer {self.first_layer_idx} is '{self.indexer_types[self.first_layer_idx]}': "
+                "a stack starting on a shared layer needs seed_indexer_indices from the upstream rank"
+            )
+        indexer_indices = seed_indexer_indices
+        for i, layer in enumerate(self.layers):
+            signpost(f"forward_layer_{i}_start")
+            mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
+            ret = layer.forward_packed(
+                h,
+                rope_tensors,
+                kvpe_cache,
+                cache_layer_idx=i,
+                indexer_indices=indexer_indices if (reuse and mode == "shared") else None,
+                return_indexer_indices=reuse,
+                **kw,
+            )
+            if reuse:
+                h, _, new_indices = ret
+                if mode == "full":
+                    indexer_indices = new_indices
+            else:
+                h, _ = ret
+            signpost(f"forward_layer_{i}_end")
+            if self.kv_only_last_layer and i == len(self.layers) - 1:
+                return None, None
+            if intermediates is not None:
+                ttnn.synchronize_device(self.mesh_device)
+                intermediates[f"layer_{i}"] = self._to_host(h)
+            if read_profiler:
+                ttnn.ReadDeviceProfiler(self.mesh_device)
+        return h, indexer_indices
+
     def forward_packed(
         self,
         token_ids: ttnn.Tensor,
@@ -972,53 +1011,30 @@ class TtPrefillTransformer(LightweightModule):
 
             padding_config = MoEBlockPacking(chunks=list(chunks))
 
-        reuse = self.indexer_types is not None
-        if reuse:
-            assert self.indexer_types[self.first_layer_idx] == "full" or seed_indexer_indices is not None, (
-                f"first layer {self.first_layer_idx} is '{self.indexer_types[self.first_layer_idx]}': "
-                "a stack starting on a shared layer needs seed_indexer_indices from the upstream rank"
-            )
-        # Per chunk, from the most recent "full" layer (or the upstream rank's, unpacked).
-        indexer_indices = (
-            self._split_chunk_indices(seed_indexer_indices, n) if (reuse and seed_indexer_indices is not None) else None
-        )
         self.last_indexer_indices = None
-        for i, layer in enumerate(self.layers):
-            signpost(f"forward_layer_{i}_start")
-            mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
-            ret = layer.forward_packed(
-                h,
-                rope_tensors,
-                kvpe_cache,
-                chunks,
-                cache_layer_idx=i,
-                return_intermediates=return_intermediates,
-                on_layer_complete=on_layer_complete,
-                on_layer_hidden=on_layer_hidden,
-                indexer_indices=indexer_indices if (reuse and mode == "shared") else None,
-                return_indexer_indices=reuse,
-                index_kv_cache=index_kv_cache,
-                metadata=metadata,
-                padding_config=padding_config,
-                zero_pad=zero_pad,
-                active_chunks=active_chunks,
-                d2h_service=d2h_service,
-                ack_records=ack_records,
-            )
-            if reuse:
-                h, _, new_indices = ret
-                if mode == "full":
-                    indexer_indices = new_indices
-            else:
-                h, _ = ret
-            signpost(f"forward_layer_{i}_end")
-            if self.kv_only_last_layer and i == len(self.layers) - 1:
-                return intermediates
-            if return_intermediates:
-                ttnn.synchronize_device(self.mesh_device)
-                intermediates[f"layer_{i}"] = self._to_host(h)
-            if read_profiler:
-                ttnn.ReadDeviceProfiler(self.mesh_device)
+        h, indexer_indices = self._run_packed_layers(
+            h,
+            rope_tensors,
+            kvpe_cache,
+            seed_indexer_indices=self._split_chunk_indices(seed_indexer_indices, n)
+            if seed_indexer_indices is not None
+            else None,
+            intermediates=intermediates,
+            read_profiler=read_profiler,
+            chunks=chunks,
+            return_intermediates=return_intermediates,
+            on_layer_complete=on_layer_complete,
+            on_layer_hidden=on_layer_hidden,
+            index_kv_cache=index_kv_cache,
+            metadata=metadata,
+            padding_config=padding_config,
+            zero_pad=zero_pad,
+            active_chunks=active_chunks,
+            d2h_service=d2h_service,
+            ack_records=ack_records,
+        )
+        if h is None:
+            return intermediates
         if self.forwards_indexer_indices:
             self.last_indexer_indices = self._pack_chunk_indices(indexer_indices, traced=metadata is not None)
         indexer_indices = None

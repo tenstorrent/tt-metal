@@ -192,7 +192,9 @@ class TtGlm54LoopMLA(ttMLA):
         # chunk and the pass-1 top-k set. The loop's first layer starts the chunk (dropping the held joint list); a
         # layer whose top-k set has no held joint list builds it (and drops the planner's cached plan and any pass-1
         # pre-send record); the set's other layers reuse both (the plan through the planner's address-keyed cache).
-        if self.layer_idx == self.config.loop_first_layer:
+        # With interleaved positions the previous operation used a different chunk even
+        # inside one index group. Its joint list and address-keyed plan must not survive.
+        if not window_prepared or self.layer_idx == self.config.loop_first_layer:
             index.start_chunk(metadata[1], metadata[2])
         joint, built = index.joint_for(index_set, indices)
         if built:

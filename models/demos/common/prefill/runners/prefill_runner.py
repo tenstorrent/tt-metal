@@ -1279,6 +1279,7 @@ def _compute_and_send(
                 **mtp_kwargs,
                 **media_kwargs,
                 **({"indexer_indices": indices} if indices is not None else {}),
+                **({"loop_handoff": loop_handoff} if loop_handoff is not None else {}),
             )
         else:
             mtp_kwargs = (
@@ -1957,9 +1958,6 @@ def _serve_request(
         recv_handoff = getattr(runtime, "receives_loop_handoff", False)
         send_handoff = getattr(runtime, "sends_loop_handoff", False)
         handoff_tail = tuple(runtime.loop_handoff_segments()) if recv_handoff or send_handoff else ()
-        assert not (
-            handoff_tail and FORWARD_CHUNKS > 1
-        ), "the GLM-5.4 loop handoff is sent per chunk: one chunk per forward"
         mesh_device.clear_loaded_sub_device_manager()
         inbound.activation, outbound.activation = build_d2d_pipeline_endpoints(
             mesh_device,

@@ -869,6 +869,7 @@ class TtPrefillBlock(LightweightModule):
         active_chunks: Optional[int] = None,
         d2h_service=None,
         ack_records: Optional[list] = None,
+        attention: Optional[Callable] = None,
     ):
         """One packed forward: ``chunks`` (PrefillChunk) back to back, ``x.shape[2] // len(chunks)`` rows each.
 
@@ -935,13 +936,19 @@ class TtPrefillBlock(LightweightModule):
                 outs.append(x_k)
                 chunk_indices.append(None)
                 continue
-            next_step = self._packed_next_step(
-                presend_targets[k],
-                chunks=chunks,
-                metadata=metadata,
-                indexer_indices=indexer_indices,
-                own=k,
-                chunk_indices=chunk_indices,
+            # The pass-2 override owns its own dispatch plan. A neighboring packed position
+            # cannot consume a pre-send prepared for this chunk's next layer.
+            next_step = (
+                None
+                if attention is not None
+                else self._packed_next_step(
+                    presend_targets[k],
+                    chunks=chunks,
+                    metadata=metadata,
+                    indexer_indices=indexer_indices,
+                    own=k,
+                    chunk_indices=chunk_indices,
+                )
             )
             out_k, idx_k, _ = self._attention_half(
                 x_k,
@@ -962,6 +969,7 @@ class TtPrefillBlock(LightweightModule):
                 d2h_service=d2h_service,
                 metadata_msg=None if d2h_service is None else ack_records[k],
                 zero_pad_only=zero_pad and d2h_service is None,
+                attention=attention,
                 next_step=next_step,
                 # Injected indices are new to the dispatch planner once per forward, at its first step.
                 new_indices=k == first_step,
