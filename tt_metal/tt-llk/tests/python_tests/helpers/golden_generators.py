@@ -3189,8 +3189,12 @@ class UnarySFPUGolden:
         # when the scale is 1.0) and takes rsqrt of that: 0 gives +inf, a negative NaN. The fp64
         # product of two fp32 values is exact, so rounding the fp64 sum to fp32 is the kernel's one
         # rounding (up to a double-rounding tie).
+        # struct.pack raises where the value rounds past the fp32 range; the kernel gets inf there.
         def to_fp32(value):
-            return struct.unpack("<f", struct.pack("<f", value))[0]
+            try:
+                return struct.unpack("<f", struct.pack("<f", value))[0]
+            except OverflowError:
+                return math.copysign(math.inf, value)
 
         argument = to_fp32(float(x) * to_fp32(scale) + to_fp32(addend))
         return self._torch_unary(argument, torch.rsqrt)

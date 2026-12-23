@@ -31,8 +31,8 @@ constexpr int CSA_OUTPUT_BANK_MASK_SHIFTED    = CSA_OUTPUT_BANK_MASK << CSA_OUTP
  *
  * @tparam ITERATIONS: Number of SFPU iterations; 32 walks one whole tile in a single RC_custom call.
  * @tparam ROW_OFFSET: Window offset added to the compressed position.
- * @note Needs a 32-bit Dest holding Int32. Run the common SFPU init (csa_index_remap_init) first; there is no
- *       op-specific init.
+ * @note Needs a 32-bit Dest holding Int32, named as I32 on the load and store like the other Quasar Int32 kernels.
+ *       Run the common SFPU init (csa_index_remap_init) first; there is no op-specific init.
  */
 template <int ITERATIONS, std::uint32_t ROW_OFFSET>
 inline void _csa_index_remap_()
@@ -50,7 +50,7 @@ inline void _csa_index_remap_()
         // Input: [device:3 | bank:3 | bank-local row:14].
         // Convert the distributed 256-row chunks into a global compressed
         // position, add the window offset, then encode [bank | row-in-bank].
-        sfpi::vInt packed = sfpi::dst_reg[0];
+        sfpi::vInt packed = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
         // Shifted first and masked after, rather than the other way round: SFPAND overwrites its
         // destination and SFPSHFT does not, so taking the two shifted fields first leaves `packed`
         // live for the low field, whose AND can then consume it. Masking after the shift drops the
@@ -60,7 +60,7 @@ inline void _csa_index_remap_()
         sfpi::vInt cpos           = (packed & local_row_low_mask) | bank_device | local_row_high;
         sfpi::vInt row            = cpos + static_cast<int>(ROW_OFFSET);
         // Same reordering on the output encode, so that `row` survives into the shift below it.
-        sfpi::dst_reg[0] = ((row << CSA_OUTPUT_BANK_SHIFT) & output_bank_mask) | (row >> CSA_OUTPUT_ROW_SHIFT);
+        sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = ((row << CSA_OUTPUT_BANK_SHIFT) & output_bank_mask) | (row >> CSA_OUTPUT_ROW_SHIFT);
         sfpi::dst_reg++;
     }
 }
