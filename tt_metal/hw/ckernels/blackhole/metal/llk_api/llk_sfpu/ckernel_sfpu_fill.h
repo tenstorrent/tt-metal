@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_converter.h"
@@ -13,8 +14,9 @@
 
 namespace ckernel::sfpu {
 
-// The fill kernels below store through ADDR_MOD_6 (dest += 2, set by the hw configure): the store itself advances Dest
-// by one row pair, so the row loop has no counter instruction. The value register is loaded once per call.
+// _calculate_fill_, _calculate_fill_int_ and _calculate_fill_bitcast_ store through ADDR_MOD_6 (dest += 2, set by the
+// hw configure): the store itself advances Dest by one row pair, so the row loop has no counter instruction. The value
+// register is loaded once per call. (The _fill_rows_ kernels further down store to absolute Dest rows instead.)
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_(const float value) {
     // SFPU microcode
