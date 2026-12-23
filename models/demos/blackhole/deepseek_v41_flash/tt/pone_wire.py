@@ -2097,6 +2097,28 @@ class PoneBackend:
         cap = int(os.environ.get("DSV41_PFOPT_HIT_MAX", "0"))
         maxp = int(self.p.runtime.config.max_seq_len)
         period = c * PTS.RING // math.gcd(c, PTS.RING)
+        hp = [v.strip() for v in os.environ.get("DSV41_PH_HIT_PAIRS", "").split(",") if v.strip()]
+        if hp:
+            # (lane rf-phost lever c, default off: the (start class, suffix) pairs to capture, in this order (served frequency of the eager
+            # hit finals); "q/r/s", r -1 for the aligned class; a trailing "*" marks a pair beyond the release plan (its keys are listed in
+            # runtime.ph_extra_keys: DSV41_PH_KEYS_BASE_ONLY=1 then runs them eager, the A/B's base arm in one boot). Each class's first h
+            # of the scan below, as the groups use)
+            lo_h0 = (2 * (PD.lane_max() if PD.lane_on() else 0)) // 512 * 512 + 512
+            first = {}
+            for h in range(lo_h0, lo_h0 + period + 1, 512):
+                first.setdefault((h % c, h % PTS.RING if h % c else -1), h)
+            out, extra = [], set()
+            for v in hp:
+                ex = v.endswith("*")
+                q, r, sx = (int(x) for x in v.rstrip("*").split("/"))
+                h = first.get((q, r))
+                if h is None or h + sx > maxp or self._request_size(h, h + sx) != c:
+                    continue
+                if ex:
+                    extra.add(len(out))
+                out.append((h, h + sx))
+            self._ph_extra_idx = extra
+            return out
         seen, groups = set(), []
         lo_h = (2 * (PD.lane_max() if PD.lane_on() else 0)) // 512 * 512 + 512
         for h in range(lo_h, lo_h + period + 1, 512):
@@ -2160,7 +2182,11 @@ class PoneBackend:
         nob = {int(v) for v in os.environ.get("DSV41_PFINT_HIT_NOB_SUFFIX", "").split(",") if v.strip()}
         mib0 = self._trace_mib()
         ran = 0
+        extra = getattr(self, "_ph_extra_idx", set()) if stat == "main_hits" else set()
+        ts_ = getattr(self.p.runtime, "ptraces", None)
         for k, (h, n) in enumerate(hits):
+            keys0 = set(ts_.traces) if (k in extra and ts_ is not None) else None
+            mibk = self._trace_mib()
             if free_min is not None and self._trace_free_mib() < free_min:
                 self.log(
                     f"pone wire: {label}: trace region free {self._trace_free_mib():.1f} < {free_min} MiB/bank, "
@@ -2202,6 +2228,13 @@ class PoneBackend:
             m.release_user(user)
             getattr(m, "tap_n", {}).pop(int(user), None)
             ran += 1
+            if keys0 is not None:  # (DSV41_PH_HIT_PAIRS: the keys this extra pair captured)
+                new = set(ts_.traces) - keys0
+                rt_ = self.p.runtime
+                rt_.ph_extra_keys = getattr(rt_, "ph_extra_keys", set()) | new
+                self.log(
+                    f"pone wire: {label}: extra pair {h} x {n}: {len(new)} keys, {self._trace_mib() - mibk:.2f} MiB/bank"
+                )
         mib1 = self._trace_mib()
         self.stats[stat] = dict(requests=ran, trace_mib_bank=(mib0, mib1))
         self.log(f"pone wire: {label} {ran} (h x n {hits[:ran]}); trace region {mib0:.1f} -> {mib1:.1f} MiB/bank")
