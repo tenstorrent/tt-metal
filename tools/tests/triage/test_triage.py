@@ -252,6 +252,40 @@ def fail_if_cards_are_visible() -> None:
         )
 
 
+def simulation_server_problem(directory: str) -> str | None:
+    """Why no simulation server is serving in directory, or None if one is. tt-exalens would start a simulator from any
+    other directory."""
+    if not os.path.isdir(directory):
+        return "no such directory"
+    try:
+        role = tt_umd.SimulationConnector.role_for(directory)
+    except Exception as error:  # UMD raises for a directory whose server is gone
+        return str(error).splitlines()[0]
+    return None if role == tt_umd.SimulationConnector.Role.CLIENT else "no server is serving there"
+
+
+def fail_unless_only_simulation_server(directory: str | None) -> None:
+    """Fail unless directory holds the only simulation server under TMPDIR, or, when directory is None, unless there is
+    none there yet. Told no server, tt-exalens and tt-triage attach to the only one there, and fail if there are
+    several; tt-triage, which the command-line tests run, has no option to name one."""
+    found = [os.path.realpath(server.directory) for server in tt_umd.SimulationConnector.list_servers()]
+    if directory is None and found:
+        pytest.fail(
+            f"Simulation server directories are already present: {', '.join(found)}. tt-exalens and tt-triage "
+            "count each as a running server, including one left behind by a server that is gone, so they would not "
+            "know which is the hang app's. Stop those servers or remove your own leftovers, or run pytest with a "
+            "TMPDIR of its own.",
+            pytrace=False,
+        )
+    if directory is not None and found != [os.path.realpath(directory)]:
+        pytest.fail(
+            f"tt-triage, which the command-line tests run, attaches to the only simulation server under TMPDIR, and "
+            f"finds {', '.join(found) if found else 'none'} there rather than just {directory}. Run pytest with the "
+            "TMPDIR the app ran with, and with no other simulation server, or leftover of one, under it.",
+            pytrace=False,
+        )
+
+
 def wait_for_simulated_hang(
     app: str,
     expected_results: dict,
@@ -341,15 +375,26 @@ def cause_hang_with_app(request):
             )
         if app_configuration.get("id") != attached_configuration:
             pytest.skip(f"The running hang app was started for {attached_configuration}")
+        # Left to find a server itself, tt-exalens attaches to any one it finds alone, which need not be this app's.
+        server_directory = os.environ.get("TT_TRIAGE_TEST_SIMULATION_SERVER", "")
+        problem = simulation_server_problem(server_directory)
+        if problem is not None:
+            pytest.fail(
+                f"No simulation server is serving in TT_TRIAGE_TEST_SIMULATION_SERVER={server_directory!r} "
+                f"({problem}). Set it to the directory in the running app's 'Simulation host serving sockets in "
+                "<directory>' log line.",
+                pytrace=False,
+            )
+        fail_unless_only_simulation_server(server_directory)
         expected_results = app_configuration.get("expected_results", {})
         # Attach once, so that a missing app fails here: retrying would attach as soon as an app's server comes up,
         # while its Tensix tile is still held in reset. Then wait for the hang as for an app the fixture starts.
         try:
-            context = init_ttexalens()
+            context = init_ttexalens(simulation_directory=server_directory)
         except Exception as error:
             raise RuntimeError(
-                f"Could not attach to a running {app}; start it with its configuration's env and "
-                "TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1, and wait for its launch line"
+                f"Could not attach to the simulation server in {server_directory}; check that it is the {app} started "
+                "for this configuration, and that the app has printed its launch line"
             ) from error
         request.cls.exalens_context = wait_for_simulated_hang(app, expected_results, context=context)
         request.cls.app_configuration = app_configuration
@@ -373,6 +418,7 @@ def cause_hang_with_app(request):
         # Serving the simulated chip over sockets has been opt-in since #60565, and wait_for_simulated_hang attaches
         # to that server. It also turns on -g for the kernels on a simulator, which the callstack tests need.
         env["TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS"] = "1"
+        fail_unless_only_simulation_server(None)
 
     # While a simulator app runs, take SIGINT, SIGTERM and SIGHUP, unless someone else handles them, and raise a
     # KeyboardInterrupt for them, so that the cleanup below stops the app. In its own session the app gets none of the
