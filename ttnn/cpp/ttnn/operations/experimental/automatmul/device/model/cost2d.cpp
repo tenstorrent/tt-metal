@@ -6129,14 +6129,15 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     };
     std::optional<std::pair<double, std::vector<Chunk>>> best;
     using Part = std::vector<std::pair<int64_t, int64_t>>;
-    auto try_split = [&](const Part& mch, const Part& nch) {
+    // (cap_at: PLAN2's deferred splits run with the cap they would have had, below)
+    auto try_split = [&](const Part& mch, const Part& nch, std::optional<double> cap_at = std::nullopt) {
         std::vector<std::array<int64_t, 4>> chunks;
         for (const auto& [m0, mt] : mch) {
             for (const auto& [n0, nt] : nch) {
                 chunks.push_back({m0, mt, n0, nt});
             }
         }
-        const std::optional<double> cap = best ? std::optional<double>(best->first) : bound;
+        const std::optional<double> cap = cap_at ? cap_at : (best ? std::optional<double>(best->first) : bound);
         if (cap) {  // PSF step 2: the grid bounds' floor first (<= every min_lb: the same rejection, nothing bounded)
             double lo = 0;
             for (const auto& c : chunks) {
@@ -6267,33 +6268,26 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
             }
         }
     }
-    // PLAN2 (DESIGN.md 2.118): a split none of whose chunk shapes a later split reads (their pick memo and min_lb cache
-    // entries are never read again) is not tried when, with a best already set, its chunks' clocked floors (each the
-    // least clocked grid bound of its shape: no configuration of that shape prices below it) add up to the best or
-    // more: try_split would end with no best change (a chunk without a plan, or a total >= the best)
-    std::map<Key, size_t> last_use;
+    // PLAN2 (DESIGN.md 2.118): a split is deferred when, with a best set, its chunks' clocked floors (each the least
+    // clocked grid bound of its shape: no configuration of that shape prices below it) add up to the best or more:
+    // try_split would change no best (a chunk without a plan, or a total >= the best). Its only other effects are on
+    // its own chunk shapes' pick memo and min_lb cache entries, so it runs later, with the cap it had, only when a later
+    // split reads one of them (just before that split, deferred splits in their order, each after the earlier ones
+    // sharing its shapes): every split reads the same memo state as before; one never read never runs
+    std::vector<std::vector<Key>> skeys(splits.size());
     for (size_t j = 0; j < splits.size(); ++j) {
         for (const auto& [m0, mt] : splits[j].first) {
             for (const auto& [n0, nt] : splits[j].second) {
-                last_use[Key{mt, nt, n0}] = j;
+                skeys[j].push_back(Key{mt, nt, n0});
             }
         }
     }
-    auto floor_skip = [&](size_t j) {
+    auto floor_proof = [&](size_t j) {
         if (!best) {
             return false;
         }
-        std::vector<Key> ks;
-        for (const auto& [m0, mt] : splits[j].first) {
-            for (const auto& [n0, nt] : splits[j].second) {
-                ks.push_back(Key{mt, nt, n0});
-                if (last_use.at(ks.back()) != j) {
-                            return false;
-                }
-            }
-        }
         double lo = 0.0;
-        for (const auto& k : ks) {
+        for (const auto& k : skeys[j]) {
             ChunkState& st = state(std::get<0>(k), std::get<1>(k), std::get<2>(k));
             st.sort_grids();
             double m = INF;
@@ -6306,16 +6300,43 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
             }
             lo += m;
             if (lo >= best->first) {
-                    return true;
+                return true;
             }
         }
         return false;
     };
-    for (size_t i = 0; i < n_fewest; ++i) {
-        if (floor_skip(i)) {
-            continue;
+    std::vector<std::pair<size_t, double>> deferred;  // (split, its cap), in split order
+    std::vector<char> pending(splits.size(), 0);
+    std::function<void(const std::vector<Key>&, size_t)> ensure = [&](const std::vector<Key>& ks, size_t before) {
+        for (const auto& [d, cap_d] : deferred) {
+            if (d >= before) {
+                break;
+            }
+            if (!pending[d]) {
+                continue;
+            }
+            bool hit = false;
+            for (const auto& k : skeys[d]) {
+                hit = hit || std::find(ks.begin(), ks.end(), k) != ks.end();
+            }
+            if (hit) {
+                pending[d] = 0;
+                ensure(skeys[d], d);
+                try_split(splits[d].first, splits[d].second, cap_d);
+            }
         }
-        try_split(splits[i].first, splits[i].second);
+    };
+    auto run_split = [&](size_t j) {
+        if (floor_proof(j)) {
+            deferred.emplace_back(j, best->first);
+            pending[j] = 1;
+            return;
+        }
+        ensure(skeys[j], j);
+        try_split(splits[j].first, splits[j].second);
+    };
+    for (size_t i = 0; i < n_fewest; ++i) {
+        run_split(i);
     }
     // PLAN2 (DESIGN.md 2.118): the uneven splits' chooses computed ahead. Each split's chain is replayed on the
     // planner's threads as try_split would run it if the cap stayed where the fewest splits left it (no uneven split
@@ -6436,18 +6457,12 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
         for (size_t j = 0; j < n_uneven; ++j) {
             // (this split's chain done on a worker, or left: try_split then reads its chooses or computes them)
             (void)ahead.wait_or_skip(j);
-            if (floor_skip(n_fewest + j)) {
-                continue;
-            }
-            try_split(splits[n_fewest + j].first, splits[n_fewest + j].second);
+            run_split(n_fewest + j);
         }
         ahead.finish();
     } else {
         for (size_t j = 0; j < n_uneven; ++j) {
-            if (floor_skip(n_fewest + j)) {
-                continue;
-            }
-            try_split(splits[n_fewest + j].first, splits[n_fewest + j].second);
+            run_split(n_fewest + j);
         }
     }
     return best;
