@@ -123,6 +123,10 @@ def open_mol1_mesh_device(
                 parent_shape = (2, 4)
                 if fcfg == ttnn.FabricConfig.FABRIC_1D_RING and mesh_shape == (2, 2):
                     fcfg = ttnn.FabricConfig.FABRIC_2D
+            elif num_dev == 32:
+                parent_shape = (4, 8)
+                if fcfg == ttnn.FabricConfig.FABRIC_1D_RING and mesh_shape == (2, 2):
+                    fcfg = ttnn.FabricConfig.FABRIC_2D
             else:
                 parent_shape = (1, num_dev)
             ttnn.set_fabric_config(fcfg)
@@ -194,7 +198,16 @@ class Mol1CCLHelper:
             raise ValueError(f"Mol1CCLHelper requires num_devices > 1, got {self.num_devices}")
         if num_links is None:
             env_links = os.environ.get("MOL1_CCL_NUM_LINKS", "").strip()
-            num_links = int(env_links) if env_links else 1
+            if env_links:
+                num_links = int(env_links)
+            else:
+                is_1d_ring = False
+                if self.mesh_shape[0] == 1 or self.mesh_shape[1] == 1:
+                    try:
+                        is_1d_ring = ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_1D_RING
+                    except Exception:
+                        is_1d_ring = False
+                num_links = 2 if is_1d_ring else 1
         self.num_links: int = int(num_links)
         self.use_persistent_a2a: bool = bool(use_persistent_a2a)
         self.fp32_ag_native: Optional[bool] = fp32_ag_native
@@ -379,10 +392,16 @@ class Mol1CCLHelper:
             y4 = self._all_gather_4d_axes(x4, dim=3, axes=axes, use_hyperparams=True)
         return ttnn.reshape(y4, (int(y4.shape[1]), int(y4.shape[2]), int(y4.shape[3]))), caller_owns
 
-    def reduce_scatter_dim0(self, x: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
+    def reduce_scatter_dim0(
+        self,
+        x: ttnn.Tensor,
+        *,
+        use_persistent: bool = True,
+    ) -> tuple[ttnn.Tensor, bool]:
         """Reduce-scatter a 3D ``[N_pad, D1, D2]`` or 4D ``[1, N_pad, D1, D2]`` tensor along dim 0.
 
-        Returns ``(sharded_tensor, caller_owns)``.
+        Returns ``(sharded_tensor, caller_owns)``. Pass ``use_persistent=False`` for large
+        infrequent collectives (e.g. OuterProductMean) to avoid holding multi-GB persistent buffers.
         """
         rank = len(x.shape)
         if rank == 3:
@@ -394,16 +413,16 @@ class Mol1CCLHelper:
         else:
             raise ValueError(f"reduce_scatter_dim0 expects 3D or 4D tensor, got shape {tuple(x.shape)}")
 
-        use_persistent = x4.dtype == ttnn.bfloat16
+        use_persistent_buf = bool(use_persistent) and (x4.dtype == ttnn.bfloat16)
         cur = x4
         for axis in self._rs_axes():
             cur = self.ccl_manager.reduce_scatter(
                 cur,
                 dim=rs_dim,
                 mesh_axis=axis,
-                use_persistent_buffer=use_persistent,
+                use_persistent_buffer=use_persistent_buf,
             )
-        caller_owns = not use_persistent
+        caller_owns = not use_persistent_buf
         if rank == 3:
             return ttnn.reshape(cur, (int(cur.shape[1]), int(cur.shape[2]), int(cur.shape[3]))), caller_owns
         return cur, caller_owns
@@ -510,6 +529,43 @@ class Mol1CCLHelper:
         if owns_y4:
             ttnn.deallocate(y4)
         return out
+
+    def row_to_channel_shard(self, x_3d: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
+        """All-to-all redistribute ``[C, shard_rows, N_pad]`` -> ``[C/P, N_pad, N_pad]``.
+
+        Gathers the row-sharded dim 1 (4D dim 2) and shards channel dim 0 (4D dim 1, which has no
+        32-tile alignment constraint, supporting C=64, 128, 320, 448 cleanly). Keeps peak DRAM 4x
+        lower than AllGather/ReduceScatter TriMul.
+        """
+        assert len(x_3d.shape) == 3, f"Expected 3D tensor [C, shard_rows, N_pad], got {tuple(x_3d.shape)}"
+        x4 = ttnn.reshape(x_3d, (1, int(x_3d.shape[0]), int(x_3d.shape[1]), int(x_3d.shape[2])))
+        r, c = self.mesh_shape
+        if r == 1:
+            y4, owns_y4 = self._a2a_step(x4, in_dim=2, out_dim=1, axis=1)
+        elif c == 1:
+            y4, owns_y4 = self._a2a_step(x4, in_dim=2, out_dim=1, axis=0)
+        else:
+            y_mid, owns_mid = self._a2a_step(x4, in_dim=2, out_dim=1, axis=1)
+            y4, owns_y4 = self._a2a_step(y_mid, in_dim=2, out_dim=1, axis=0)
+            if owns_mid:
+                ttnn.deallocate(y_mid)
+        return ttnn.reshape(y4, (int(y4.shape[1]), int(y4.shape[2]), int(y4.shape[3]))), owns_y4
+
+    def channel_to_row_shard(self, x_3d: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
+        """Exact inverse of ``row_to_channel_shard``: ``[C/P, N_pad, N_pad]`` -> ``[C, shard_rows, N_pad]``."""
+        assert len(x_3d.shape) == 3, f"Expected 3D tensor [C/P, N_pad, N_pad], got {tuple(x_3d.shape)}"
+        x4 = ttnn.reshape(x_3d, (1, int(x_3d.shape[0]), int(x_3d.shape[1]), int(x_3d.shape[2])))
+        r, c = self.mesh_shape
+        if r == 1:
+            y4, owns_y4 = self._a2a_step(x4, in_dim=1, out_dim=2, axis=1)
+        elif c == 1:
+            y4, owns_y4 = self._a2a_step(x4, in_dim=1, out_dim=2, axis=0)
+        else:
+            y_mid, owns_mid = self._a2a_step(x4, in_dim=1, out_dim=2, axis=0)
+            y4, owns_y4 = self._a2a_step(y_mid, in_dim=1, out_dim=2, axis=1)
+            if owns_mid:
+                ttnn.deallocate(y_mid)
+        return ttnn.reshape(y4, (int(y4.shape[1]), int(y4.shape[2]), int(y4.shape[3]))), owns_y4
 
     def scatter_from_replicated(self, x_full: ttnn.Tensor, n_pad: int) -> ttnn.Tensor:
         """Pad a replicated 3D ``[N, N, C]`` tensor to ``[n_pad, n_pad, C]`` and shard on dim 0.

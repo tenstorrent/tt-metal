@@ -133,6 +133,11 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
                 "k_chunk_size must be a positive multiple of TILE_SIZE. Got k_chunk_size: {}, TILE_SIZE: {}",
                 k_chunk_size,
                 tt::constants::TILE_WIDTH);
+            if (attrs.program_config->streaming_fp32_dest) {
+                TT_FATAL(
+                    get_fp32_dest_acc_en(attrs.compute_kernel_config),
+                    "streaming_fp32_dest requires fp32_dest_acc_en=true in compute_kernel_config");
+            }
         }
     };
 

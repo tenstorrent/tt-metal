@@ -33,10 +33,9 @@ struct SDPAProgramConfig {
     // ignored otherwise): the narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset
     // keeps the architecture default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
-    // Ring joint only, requires fp32_dest_acc_en: take the streaming compute path (fp32 dest; the score block and the
-    // running sums are packed as bf16) instead of compute_common.hpp. Not bit-identical to it. Non-causal,
-    // unbalanced MHA self-attention only: no joint inputs, latent V, cross attention, sliding window, KV cache,
-    // dynamic_local_n, K splits, segmented accumulation or matmul_math_fidelity.
+    // Requires fp32_dest_acc_en: take the streaming compute path (fp32 dest; the score block and the
+    // running sums are packed as bf16) instead of compute_common.hpp. Not bit-identical to it.
+    // Supported by sdpa and ring joint SDPA (non-causal, unbalanced MHA for ring joint).
     bool streaming_fp32_dest = false;
     // Ring joint only: also run SDPA on the cores (x .. grid.x - 1, grid.y) of the CCL row below the grid that the
     // fused all-gather does not use (it takes num_links * 2 cores from ccl_core_grid_offset, row-major on that row;
@@ -45,6 +44,12 @@ struct SDPAProgramConfig {
     // sink, K / V dtype other than Q's, K splits, GQA / shared-K multicast, cross attention, sliding window,
     // dynamic_local_n or KV cache.
     std::optional<uint32_t> ccl_row_sdpa_start_x = std::nullopt;
+    // sdpa (non-causal, streaming compute, batch-broadcast attn_mask [1, H|1, Sq, Sk]) only:
+    // schedule work in (head, q_chunk, batch) order and retain the full [Sq_chunk_t, Skt] mask slice
+    // in L1 across consecutive batches sharing (head, q_chunk), eliminating redundant mask DRAM reads
+    // and cross-core K/V chain stalls. Falls back to per-chunk mask streaming when ineligible or when
+    // the slice exceeds L1 budget. Default false preserves existing behavior bit-exact.
+    bool retain_broadcast_mask = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

@@ -1395,7 +1395,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t fp32_tile_bytes = tt::tile_size(tt::DataFormat::Float32);
     const uint32_t l1_budget_bytes =
         device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en);
+    const bool streaming_fp32_dest = program_config.has_value() && program_config->streaming_fp32_dest;
+    const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en) || streaming_fp32_dest;
+    const bool fp32_intermediate_cbs = fp32_dest_acc_en && !streaming_fp32_dest;
 
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
@@ -1413,8 +1415,30 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             ? (Sk % TILE_HEIGHT)
             : 0;
     const bool lw_partial_active = (k_partial_col > 0);
-    const uint32_t kv_retain =
-        kv_retain_group(use_streaming_compute && !is_chunked && !use_mla, k_num_chunks, NQH, NKH, NVH);
+    const bool request_retain_broadcast_mask =
+        program_config.has_value() && program_config->retain_broadcast_mask;
+    const uint32_t retained_mask_tiles = Sq_chunk_t * Skt;
+    const tt::DataFormat planned_mask_df =
+        is_windowed ? tt::DataFormat::Float16_b : select_mask_dataformat(attn_mask, use_streaming_compute);
+    const uint32_t retained_mask_bytes = retained_mask_tiles * tt::tile_size(planned_mask_df);
+    const uint32_t streaming_non_mask_cb_bytes =
+        Sq_chunk_t * DHt * q_buffer_factor *
+            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_tensor_q.dtype())) +
+        2 * Sk_chunk_t * DHt *
+            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_tensor_k.dtype())) +
+        2 * Sk_chunk_t * vDHt *
+            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_tensor_v.dtype())) +
+        (Sq_chunk_t * Sk_chunk_t + 2 * Sq_chunk_t * vDHt + 5 * Sq_chunk_t + 4) *
+            tt::tile_size(tt::DataFormat::Float16_b) +
+        Sq_chunk_t * vDHt * tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype())) +
+        65536;  // 64 KB safety headroom
+    const bool retain_provided_mask =
+        request_retain_broadcast_mask && use_streaming_compute && use_provided_mask &&
+        broadcast_provided_mask_batch && B > 1 && !use_causal_kernel && !is_chunked && !is_windowed &&
+        !use_mask_block_map && !has_sliding_window && !use_mla && gqa_pack == 1 &&
+        (retained_mask_bytes + streaming_non_mask_cb_bytes <= l1_budget_bytes);
+    const uint32_t kv_retain = kv_retain_group(
+        use_streaming_compute && !is_chunked && !use_mla && !retain_provided_mask, k_num_chunks, NQH, NKH, NVH);
     // 0: no K/V chains, 1: the non causal lock step chain, 2 and 3: causal prefix chains (see build_causal_chains).
     const bool block_float_kv =
         input_tensor_k.dtype() == DataType::BFLOAT8_B || input_tensor_k.dtype() == DataType::BFLOAT4_B;
@@ -1422,7 +1446,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         use_causal_kernel,
         device->arch() == tt::ARCH::BLACKHOLE,
         causal_chains_pay(num_cores, DHt, input_tensor_k.dtype() == DataType::BFLOAT16, fp32_dest_acc_en),
-        !is_chunked && !has_sliding_window && !is_windowed,
+        !is_chunked && !has_sliding_window && !is_windowed && !retain_provided_mask,
         kv_retain != 0,
         global_q_pair_distribute && !use_provided_mask,
         fp32_dest_acc_en && !use_streaming_compute && block_float_kv,
@@ -1451,9 +1475,11 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     };
     const bool kv_chain_semaphores = !use_causal_kernel || kv_chains_possible;
     const uint32_t chain_heads_per_group = (NKH == NVH && NQH % NKH == 0) ? NQH / NKH : 1;
-    uint32_t mask_tiles = lightweight_mask
-                              ? lightweight_mask_tile_count(use_causal_kernel, has_sliding_window, lw_partial_active)
-                              : Sq_chunk_t * Sk_chunk_t * 2;  // double buffer
+    uint32_t mask_tiles = retain_provided_mask
+                              ? retained_mask_tiles
+                              : (lightweight_mask
+                                     ? lightweight_mask_tile_count(use_causal_kernel, has_sliding_window, lw_partial_active)
+                                     : Sq_chunk_t * Sk_chunk_t * 2);  // double buffer
     // Upper bound on the non K/V CBs, counting the mask, row maxes and small CBs at fp32.
     const uint32_t kv_chunk_bytes =
         Sk_chunk_t * (DHt * tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_tensor_k.dtype())) +
@@ -1462,7 +1488,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         Sq_chunk_t * DHt * q_buffer_factor *
             tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_tensor_q.dtype())) +
         (Sq_chunk_t * Sk_chunk_t + 2 * Sq_chunk_t * vDHt + 2 * Sq_chunk_t) *
-            tt::tile_size(fp32_dest_intermediate_dataformat(fp32_dest_acc_en)) +
+            tt::tile_size(fp32_dest_intermediate_dataformat(fp32_intermediate_cbs)) +
         Sq_chunk_t * vDHt * tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype())) +
         (mask_tiles + 3 * Sq_chunk_t + 8) * fp32_tile_bytes;
     const uint32_t kv_slots =
@@ -1726,7 +1752,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     defines_map["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines_map["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines_map["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
-    if (fp32_dest_acc_en) {
+    if (fp32_intermediate_cbs) {
         // Matches the fp32 max CBs allocated below. Other factories sharing compute_common.hpp keep
         // bf16 max CBs, and ring-joint kernels have no kernel-config-buffer room for the SFPU row max.
         defines_map["SDPA_EXACT_FP32_ROW_MAX"] = "1";
@@ -1734,7 +1760,11 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     if (program_config.has_value() && program_config->min_blocked_pack_tiles.has_value()) {
         defines_map["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*program_config->min_blocked_pack_tiles);
     }
-    log_debug(tt::LogOp, "use_zigzag_balancing: {}", use_zigzag_balancing);
+    if (retain_provided_mask) {
+        defines_map["SDPA_RETAIN_PROVIDED_MASK"] = "1";
+        defines_map["SDPA_RETAIN_MASK_BATCH"] = std::to_string(B);
+    }
+    log_debug(tt::LogOp, "use_zigzag_balancing: {}, retain_provided_mask: {}", use_zigzag_balancing, retain_provided_mask);
 
     KernelDescriptor::Defines defines(defines_map.begin(), defines_map.end());
 
@@ -1759,9 +1789,10 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         tt::DataFormat::Float16_b;  // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below.
     tt::DataFormat stats_df = im_df;
     // The row max must keep the fp32 scores' peak exactly, or (score - max) * scale overflows exp.
-    tt::DataFormat max_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
-    tt::DataFormat qk_im_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
-    tt::DataFormat sum_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
+    // On streaming_fp32_dest, the streaming kernel's pack/unpack reconfigs assume bf16 intermediates.
+    tt::DataFormat max_df = fp32_dest_intermediate_dataformat(fp32_intermediate_cbs);
+    tt::DataFormat qk_im_df = fp32_dest_intermediate_dataformat(fp32_intermediate_cbs);
+    tt::DataFormat sum_df = fp32_dest_intermediate_dataformat(fp32_intermediate_cbs);
     // salad_correct_fused inits mul_bcast_cols with out CB and applies it to sum CB too —
     // both must share the same data format for the unpack config to be correct.
     TT_ASSERT(

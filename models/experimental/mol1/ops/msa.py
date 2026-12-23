@@ -571,8 +571,10 @@ class OuterProductMeanOp:
                 ttnn.deallocate(chunk)
 
         if m_sharded:
-            # Reduce partial sums across chips and scatter dim 0 -> [shard_rows, n_pad, c_z]
-            outer_shard, owns_shard = ccl.reduce_scatter_dim0(outer_full)
+            # Reduce partial sums across chips and scatter dim 0 -> [shard_rows, n_pad, c_z].
+            # Use non-persistent buffers because outer_full [N_pad, N_pad, 448] is 1.47 GB at N=1218
+            # and OPM runs only 4x per cycle; avoiding persistent RS buffers saves ~3.7 GB DRAM.
+            outer_shard, owns_shard = ccl.reduce_scatter_dim0(outer_full, use_persistent=False)
             ttnn.deallocate(outer_full)
             if self.b_out is not None:
                 with_bias = ttnn.add(outer_shard, self.b_out)

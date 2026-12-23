@@ -562,6 +562,9 @@ class Mol1Pipeline:
         ccl = self._get_trunk_ccl()
         if ccl is not None:
             n_pad = ccl.pad_len(n_tok)
+            if getattr(ccl, "_last_n_pad", None) not in (None, n_pad):
+                ccl.clear_caches()
+            ccl._last_n_pad = n_pad
             z_init_shard = ccl.scatter_from_replicated(z_init, n_pad)
             ttnn.deallocate(z_init)
             z_init = z_init_shard

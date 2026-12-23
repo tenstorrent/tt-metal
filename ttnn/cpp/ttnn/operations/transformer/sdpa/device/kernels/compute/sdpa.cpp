@@ -151,6 +151,13 @@ void kernel_main() {
         // B*NQH*q_num_chunks chunks; the modulo inside its inner loop extracts the per-head q_chunk
         // from each flat index. num_phases==1 is pinned for streaming, so the chunked offset comes
         // from phase 1.
+#ifdef SDPA_RETAIN_PROVIDED_MASK
+        constexpr bool retain_provided_mask = true;
+        constexpr uint32_t retain_mask_batch = SDPA_RETAIN_MASK_BATCH;
+#else
+        constexpr bool retain_provided_mask = false;
+        constexpr uint32_t retain_mask_batch = 1;
+#endif
         sdpa_standard_v2<
             Sq_chunk_t,
             Sk_chunk_t,
@@ -179,7 +186,9 @@ void kernel_main() {
             cb_attention_sink,
             use_provided_mask,
             use_windowed_narrowing,
-            cb_windowed_k_range>(
+            cb_windowed_k_range,
+            retain_provided_mask,
+            retain_mask_batch>(
             global_q_count,
             k_num_chunks,
             cb_out_im_A,
