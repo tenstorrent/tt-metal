@@ -296,7 +296,6 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         has_exact_block_mask ? static_cast<uint32_t>(tensor_args.exact_block_mask->buffer()->page_size()) : 0u;
     const uint32_t exact_mask_cb_bytes = has_exact_block_mask ? tt::round_up(exact_mask_bytes, 64u) : 0u;
 
-    const uint32_t kv_slot_tiles = kSolMaxExactTiles * DHt;
     const uint32_t q_block_tiles = kSolBlockTiles * DHt;
     uint32_t max_g_size = 1u;
     for (uint32_t c = 0; c < num_cores; ++c) {
@@ -304,12 +303,15 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     }
     const uint32_t mcast_union_bytes = tt::round_up(max_g_size * 16u, 64u);
 
-    const auto lay_out_cbs = [&](uint32_t slots, uint32_t kv_buf_mult, const auto& alloc) -> SolCbLayout {
+    const auto lay_out_cbs =
+        [&](uint32_t slots, uint32_t max_exact_blks, uint32_t kv_buf_mult, const auto& alloc) -> SolCbLayout {
         const auto tile_cb = [&](uint32_t num_tiles, uint32_t tile_bytes, tt::DataFormat fmt) {
             return alloc(tile_bytes, num_tiles, fmt);
         };
+        const uint32_t max_exact_tiles = max_exact_blks * kSolBlockTiles;
+        const uint32_t kv_slot_tiles = max_exact_tiles * DHt;
         const uint32_t qk_cap =
-            std::max(slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+            std::max(slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * max_exact_tiles);
         const uint32_t stats_cap = slots * kSolBlockTiles;
         const uint32_t out_cap = slots * q_block_tiles;
         const uint32_t route_plan_bytes = tt::round_up((5u + 4u * slots) * sizeof(uint32_t), 64u);
@@ -332,7 +334,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.q_avg_row = tile_cb(4u, bf16_tile_size, bf16_df);
         l.proxy_scores = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
         l.pooled_bias = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
-        l.key_bias = tile_cb(kv_buf_mult * kSolMaxExactBlocks, bf16_tile_size, bf16_df);
+        l.key_bias = tile_cb(kv_buf_mult * max_exact_blks, bf16_tile_size, bf16_df);
         l.route_plan = alloc(route_plan_bytes, 1u, tt::DataFormat::UInt32);
         l.thresholds = alloc(thresholds_cb_bytes, 1u, tt::DataFormat::UInt32);
         l.meta = alloc(64u, 1u, tt::DataFormat::UInt32);
@@ -344,11 +346,14 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     };
 
     const uint64_t cb_alignment = mesh_device->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
-    const auto cb_bytes_for_slots = [&](uint32_t slots, uint32_t kv_buf_mult) -> uint64_t {
+    const auto cb_bytes_for_slots = [&](uint32_t slots, uint32_t max_exact_blks, uint32_t kv_buf_mult) -> uint64_t {
         uint64_t bytes = 0;
         uint32_t idx = 0;
         lay_out_cbs(
-            slots, kv_buf_mult, [&](uint32_t page_size_bytes, uint32_t num_pages, tt::DataFormat) -> uint32_t {
+            slots,
+            max_exact_blks,
+            kv_buf_mult,
+            [&](uint32_t page_size_bytes, uint32_t num_pages, tt::DataFormat) -> uint32_t {
                 bytes += tt::align(static_cast<uint64_t>(page_size_bytes) * num_pages, cb_alignment);
                 return idx++;
             });
@@ -364,17 +369,41 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint64_t cap_from_avail = avail_l1 > kPostCacheHeadroom ? avail_l1 - kPostCacheHeadroom : 0u;
     const uint64_t usable_l1 = std::min(cap_from_total, cap_from_avail);
 
-    // Choose resident_slots to minimize Q passes (using early-pop 1x KV buffering when needed),
-    // and upgrade to 2x KV double-buffering whenever it fits without adding a Q pass.
+    // Always prefer 2x double-buffered K/V (essential to overlap DRAM/mcast with compute) and minimize Q passes.
+    // Upgrade to 8-block exact batching whenever 2x KV fits with zero extra Q passes (e.g. bf8 5s/10s/15s).
     const uint32_t max_candidate_slots = std::min(kSolMaxResidentSlots, std::max(1u, max_q_per_core_per_head));
-    uint32_t fit_slots = max_candidate_slots;
-    while (fit_slots > 0 && cb_bytes_for_slots(fit_slots, 1u) > usable_l1) {
-        --fit_slots;
+    const auto find_fit_slots = [&](uint32_t max_exact_blks, uint32_t kv_buf_mult) -> uint32_t {
+        uint32_t s = max_candidate_slots;
+        while (s > 0 && cb_bytes_for_slots(s, max_exact_blks, kv_buf_mult) > usable_l1) {
+            --s;
+        }
+        return s;
+    };
+    const auto passes_for = [&](uint32_t fit_s) -> uint32_t {
+        if (fit_s == 0u) {
+            return std::numeric_limits<uint32_t>::max();
+        }
+        return max_q_per_core_per_head > 0u ? tt::div_up(max_q_per_core_per_head, fit_s) : 1u;
+    };
+
+    constexpr uint32_t kSolBaseExactBlocks = 4u;
+    uint32_t max_exact_blocks = kSolBaseExactBlocks;
+    uint32_t kv_buf_mult = 2u;
+    uint32_t fit_slots = find_fit_slots(kSolBaseExactBlocks, 2u);
+    if (fit_slots == 0u) {
+        kv_buf_mult = 1u;
+        fit_slots = find_fit_slots(kSolBaseExactBlocks, 1u);
+    } else {
+        const uint32_t fit_8_2x = find_fit_slots(kSolMaxExactBlocks, 2u);
+        if (fit_8_2x > 0u && passes_for(fit_8_2x) <= passes_for(fit_slots)) {
+            max_exact_blocks = kSolMaxExactBlocks;
+            fit_slots = fit_8_2x;
+        }
     }
     TT_FATAL(
         fit_slots > 0,
         "SolSDPA CBs require {} B for 1 resident slot, exceeding usable L1 {} B (avail {}, total {})",
-        cb_bytes_for_slots(1, 1u),
+        cb_bytes_for_slots(1, kSolBaseExactBlocks, 1u),
         usable_l1,
         avail_l1,
         total_l1);
@@ -385,9 +414,9 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         const uint32_t num_passes = tt::div_up(max_q_per_core_per_head, fit_slots);
         resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, num_passes));
     }
-    const uint32_t kv_buf_mult = (cb_bytes_for_slots(resident_slots, 2u) <= usable_l1) ? 2u : 1u;
+    const uint32_t max_exact_tiles = max_exact_blocks * kSolBlockTiles;
     const uint32_t qk_cap =
-        std::max(resident_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+        std::max(resident_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * max_exact_tiles);
 
     // Choose waves_per_pass consistently per head group (g_size): 1 wave/pass gives 100% contiguous Q
     // blocks per pass; with dense_prefix_queries, split into 2 waves/pass when every core's pass still
@@ -413,7 +442,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
 
     log_debug(
         tt::LogOp,
-        "SolSDPA: H={}, R={}, D={}, nb={}, nb_pad={}, ring_size={}, resident_slots={}, kv_buf_mult={}, qk_cap={}, CBs={} B / {} B",
+        "SolSDPA: H={}, R={}, D={}, nb={}, nb_pad={}, ring_size={}, resident_slots={}, max_exact_blocks={}, kv_buf_mult={}, qk_cap={}, CBs={} B / {} B",
         NH,
         R,
         D,
@@ -421,9 +450,10 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         nb_pad,
         ring_size,
         resident_slots,
+        max_exact_blocks,
         kv_buf_mult,
         qk_cap,
-        cb_bytes_for_slots(resident_slots, kv_buf_mult),
+        cb_bytes_for_slots(resident_slots, max_exact_blocks, kv_buf_mult),
         usable_l1);
 
     // Allocate CBs on worker cores.
@@ -441,7 +471,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         });
         return cb_index;
     };
-    const SolCbLayout cbs = lay_out_cbs(resident_slots, kv_buf_mult, allocate_cb);
+    const SolCbLayout cbs = lay_out_cbs(resident_slots, max_exact_blocks, kv_buf_mult, allocate_cb);
 
     // Ring fused-op signaler (ONLY when ring_size > 1).
     std::optional<ttnn::prim::RingSDPAFusedOpSignaler> sdpa_fused_op_signaler = std::nullopt;
@@ -576,8 +606,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"Sq_chunk_t", kSolBlockTiles},
         {"block_tiles", kSolBlockTiles},
         {"pooled_chunk_t", kSolPooledChunkTiles},
-        {"max_exact_blocks", kSolMaxExactBlocks},
-        {"max_exact_tiles", kSolMaxExactTiles},
+        {"max_exact_blocks", max_exact_blocks},
+        {"max_exact_tiles", max_exact_tiles},
         {"q_local_padded_Nt", q_local_padded_Nt},
         {"gathered_padded_Nt", gathered_padded_Nt},
         {"nb", nb},
@@ -719,7 +749,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         compute_kernel.emplace_common_runtime_args(compute_common);
     }
 
-    // Compute head-group K/V NoC multicast rectangles (up to 2 horizontal segments of follower cores).
+    // Compute head-group K/V NoC multicast rectangles for DRAM-heavy K/V formats (bf16/fp16, >= 2048 B/tile).
+    // For compact bf8 K/V (1088 B/tile), per-core 2x double-buffered DRAM reads avoid lockstep group sync.
     struct McastCoreConfig {
         uint32_t enabled = 0;
         uint32_t is_leader = 0;
@@ -732,7 +763,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         uint32_t seg_ndests[2] = {0, 0};
     };
     std::vector<McastCoreConfig> mcast_cfgs(num_cores);
-    if (num_cores >= NH && nb > 0u) {
+    const bool allow_kv_mcast = (k_tile_size >= bf16_tile_size);
+    if (allow_kv_mcast && num_cores >= NH && nb > 0u) {
         uint32_t c0 = 0;
         while (c0 < num_cores) {
             const uint32_t g_size = assignments[c0].q_stride;
