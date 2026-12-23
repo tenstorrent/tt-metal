@@ -1,0 +1,102 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Host contracts for the indexed shard reader and its existing callers."""
+
+import json
+import os
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import torch
+from safetensors.torch import save_file
+
+from models.demos.deepseek_v3_d_p.utils import checkpoint
+
+
+def write_shards(root, shards):
+    index = {}
+    for shard, tensors in shards.items():
+        save_file(tensors, root / shard)
+        index.update(dict.fromkeys(tensors, shard))
+    (root / checkpoint.CHECKPOINT_INDEX).write_text(json.dumps({"weight_map": index}))
+
+
+def test_aliases_open_only_requested_shards_once(tmp_path, monkeypatch):
+    write_shards(
+        tmp_path,
+        {
+            "a": {"left": torch.tensor([1]), "right": torch.tensor([2])},
+            "b": {"scale": torch.tensor([3.0], dtype=torch.bfloat16)},
+            "unused": {"other": torch.tensor([4])},
+        },
+    )
+    opened = Mock(wraps=checkpoint.safe_open)
+    monkeypatch.setattr(checkpoint, "safe_open", opened)
+    values = checkpoint.load_tensors(tmp_path, {"a": "left", "s": "scale", "b": "right", "again": "left"})
+    assert sorted(call.args[0].name for call in opened.call_args_list) == ["a", "b"]
+    assert {k: t.item() for k, t in values.items()} == {"a": 1, "s": 3, "b": 2, "again": 1}
+    assert values["s"].dtype == torch.bfloat16
+
+
+def test_missing_key_precedes_shard_io(tmp_path, expect_error):
+    (tmp_path / checkpoint.CHECKPOINT_INDEX).write_text(json.dumps({"weight_map": {"a": "unavailable"}}))
+    with expect_error(ValueError, "absent.weight"):
+        checkpoint.load_tensors(tmp_path, {"present": "a", "alias": "absent.weight"})
+
+
+def test_replace_index_preserving_mtime(tmp_path, monkeypatch):
+    write_shards(tmp_path, {"a": {"w": torch.tensor([1])}})
+    save_file({"w": torch.tensor([2])}, tmp_path / "b")
+    index = tmp_path / checkpoint.CHECKPOINT_INDEX
+    replacement = tmp_path / "replacement"
+    replacement.write_text(json.dumps({"weight_map": {"w": "b"}}))
+    os.utime(replacement, ns=(index.stat().st_atime_ns, index.stat().st_mtime_ns))
+    reads = Mock(wraps=json.load)
+    monkeypatch.setattr(json, "load", reads)
+    assert set(checkpoint.checkpoint_keys(tmp_path)) == {"w"}
+    assert checkpoint.load_tensors(tmp_path, {"x": "w"})["x"].item() == 1
+    assert reads.call_count == 1
+    replacement.replace(index)
+    assert checkpoint.load_tensors(tmp_path, {"x": "w"})["x"].item() == 2
+    assert reads.call_count == 2
+
+
+def test_kimi_expert_aliases(tmp_path):
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import load_routed_expert_weights
+
+    p = "language_model.model.layers.3.block_sparse_moe.experts.0."
+    write_shards(tmp_path, {"experts": {f"{p}w{i}.weight": torch.tensor([i]) for i in (1, 2, 3)}})
+    (expert,) = load_routed_expert_weights(tmp_path, 3, 1)
+    assert {k: t.item() for k, t in expert.items()} == {"gate_proj": 1, "up_proj": 3, "down_proj": 2}
+
+
+def test_glm_router_and_shared_expert(tmp_path, monkeypatch):
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
+
+    prefix = "model.layers.2.mlp."
+    gate = prefix + "gate.weight"
+    write_shards(
+        tmp_path,
+        {
+            "router": {
+                gate: torch.tensor([[2.0]]).to(torch.float8_e4m3fn),
+                prefix + "gate.e_score_correction_bias": torch.tensor([1.0]),
+            },
+            "shared": {
+                prefix + f"shared_experts.{name}_proj.weight": torch.tensor([[float(i)]])
+                for i, name in enumerate(("gate", "up", "down"), 1)
+            },
+            "scale": {gate + "_scale_inv": torch.tensor([[3.0]])},
+        },
+    )
+    monkeypatch.setenv("GLM53_HF_MODEL", str(tmp_path))
+    cfg = SimpleNamespace(quantization_config={"weight_block_size": [1, 1]})
+    result = GLM53Adapter().moe_block_nonrouted_weights(2, cfg)
+    assert {k: t.item() for k, t in result.items()} == {
+        "router_weight": 6,
+        "router_bias": 1,
+        "gate": 1,
+        "up": 2,
+        "down": 3,
+    }

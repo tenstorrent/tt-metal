@@ -3,7 +3,7 @@
 
 import pytest
 from conftest import skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_sfpu_clamped_silu import (
@@ -19,7 +19,7 @@ from test_sfpu_clamped_silu import (
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     op=ALL_OPS,
     scalars=lambda op: _op_scalars(op),
     # One stimulus range per op. The ranges are not a recorded kernel column.

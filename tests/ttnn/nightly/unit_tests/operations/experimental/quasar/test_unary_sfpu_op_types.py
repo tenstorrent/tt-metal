@@ -117,8 +117,8 @@ def test_exp(device, one_tile, dtype, fast):
         )
 
 
-# Accurate exp on a 32-bit result returns -inf for the bfloat16 values of this band: the 32-bit subtraction in
-# the kernel's _sfpu_round_to_nearest_int32_ wraps there. Main has the same code. Left out until the kernel is fixed.
+# Accurate exp on a 32-bit result returns -inf for the bfloat16 values of this band (#70958): the 32-bit
+# subtraction in the kernel's _sfpu_round_to_nearest_int32_ wraps there. Left out until the kernel is fixed.
 _EXP_FP32_ACCURATE_BROKEN_BAND = (-17432576.0, -8781824.0)
 
 

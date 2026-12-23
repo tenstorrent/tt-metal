@@ -117,6 +117,11 @@ uint32_t _start() {
     EARLY_RETURN_FOR_DEBUG
 
     disable_trisc_instrn_cache();
+#ifdef ARCH_QUASAR
+    // A previous kernel may have turned TTSync off: re-enable it before this kernel's first MMIO write.
+    ckernel::set_ttsync_enables<ckernel::TRACK_ALL>(ckernel::TRISC_ID);
+#endif
+
     WAYPOINT("K");
     RiscvPmcBegin();
     run_kernel();
