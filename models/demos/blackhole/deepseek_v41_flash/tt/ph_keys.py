@@ -106,7 +106,13 @@ def run_item(w, user, item, halos, id0):
 def run(w, user, halos):
     """every DSV41_PH_ONE_KEYS item, logged one line each (keys, MiB a bank, seconds of boot). -> items run"""
     items = one_keys()
+    free_min = float(os.environ.get("DSV41_PFOPT_HIT_FREE_MIN", "4"))
     for i, item in enumerate(items):
+        if w._trace_free_mib() < free_min:
+            w.log(
+                f"pone wire: one key {item}: trace region free {w._trace_free_mib():.1f} < {free_min} MiB/bank: skipped"
+            )
+            continue
         k, mib, s = run_item(w, user, item, halos, id0=7001 + i)
         w.log(f"pone wire: one key {item}: {k} key(s), {mib:.2f} MiB/bank trace region, {s:.1f} s of boot")
     return len(items)
