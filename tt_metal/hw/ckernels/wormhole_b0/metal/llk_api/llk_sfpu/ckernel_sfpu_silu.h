@@ -64,7 +64,7 @@ inline void calculate_silu_bf16_dest() {
         sfpi::vFloat frac = f * m + c0;
         sfpi::vFloat x = sfpi::dst_reg[0];
         sfpi::vFloat tk = sfpi::setexp(frac, sfpi::as<sfpi::vInt>(ik));
-        // Step d: nx = -(1 + t)
+        // Step c: nx = -(1 + t)
         sfpi::vFloat nx = tk * ureg + -1.0f;
         // Step e: numerator for x < 0
         v_if(x < 0.0f) {
@@ -72,7 +72,7 @@ inline void calculate_silu_bf16_dest() {
             x = x * -SILU_BF16_UNSCALE;
         }
         v_endif;
-        // Stepd: reciprocal with the load and the sign of the next row between its steps
+        // Step d: reciprocal with the load and the sign of the next row between its steps
         sfpi::vFloat y = sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm0 * nx;
         sfpi::dst_reg++;
         y = sfpi::vConstFloatPrgm2 + y * nx;
@@ -105,21 +105,30 @@ inline void calculate_silu_bf16_dest() {
 //
 // Four more changes keep the stream short:
 //   a. The divisor is built negated as -(1 + e^-x). The multiply-add gives the sign. One SFPSETEXP sets the exponent
-//      of the divisor to 127. The scale factor of the reciprocal is multiplied by 0.5 because the divisor is negated.
+//      of the divisor to 127. The scale factor of the reciprocal is +0.5 instead of -0.5 because the divisor is
+//      already negated.
 //   b. A trip handles two rows. The first row has x in LREG4 and the second row has x in LREG7. Each row loads the x of
-//   the
-//      next row into the other register, which removes the copy of x. The second row of a trip is the same code with
-//      LREG4 and LREG7 swapped. It is not recorded in the replay buffer. If ITERATIONS is odd, one row is left after
-//      the last trip.
+//      the next row into the other register, which removes the copy of x. The second row of a trip is the same code
+//      with LREG4 and LREG7 swapped. It is not recorded in the replay buffer. If ITERATIONS is odd, one row is left
+//      after the last trip.
 //   c. The polynomial for e^-f uses c2 = 0.5 and a c5 that fp16 holds exactly. Each of the two takes one SFPLOADI
 //      instead of two. c3 and c4 are fitted for these two values. The error of the polynomial is 0.09 * 2^-24.
 //   d. At the start of a call, the load of -ln2_hi sits between the first multiply and the rounding. An SFPNOP would
 //      wait there otherwise.
-//
+
+// The replay buffer records the head of a row once and replays it. SILU_FP32_HEAD_LEN is the number of instructions in
+// silu_fp32_row_head. Change it together with that function.
+constexpr int SILU_FP32_HEAD_LEN = 14;
+
+// Lanes with e >= SILU_FP32_SCALE_MIN_EXP get e lowered by SILU_FP32_SCALE_SHIFT and x multiplied by
+// 2^-SILU_FP32_SCALE_SHIFT. SFPIADD takes a 12-bit 2's complement immediate. A negative value is masked with 0xFFF.
+constexpr int SILU_FP32_SCALE_MIN_EXP = 190;
+constexpr int SILU_FP32_SCALE_SHIFT = 8;
+
 // One row of the fp32 kernel: CUR is the register that holds x of the row. NEXT is the register that receives x of the
 // next row. A trip handles two rows. The first row has CUR = LREG4 and NEXT = LREG7 and the second row has them the
-// other way round. The head is the first 14 instructions of a row, the polynomial. The first row records them in the
-// replay buffer once and replays them afterwards. The second row does not use the replay buffer.
+// other way round. The head is the first SILU_FP32_HEAD_LEN instructions of a row, the polynomial. The first row
+// records them in the replay buffer once and replays them afterwards. The second row does not use the replay buffer.
 template <int CUR, int NEXT>
 sfpi_inline void silu_fp32_row_head() {
     TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG2, CUR, NEXT, 0);
@@ -147,10 +156,10 @@ sfpi_inline void silu_fp32_row_rest() {
     TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
     TTI_SFPEXEXP(0, p_sfpu::LREG1, p_sfpu::LREG6, 1);
     TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG5, 6);
-    // Lanes with e >= 190: e -= 8 and x *= 2^-8
-    TTI_SFPIADD(3906, p_sfpu::LREG5, p_sfpu::LREG6, 9);
-    TTI_SFPIADD(4088, p_sfpu::LREG5, p_sfpu::LREG5, 5);
-    TTI_SFPMULI(0x3b80, CUR, 0);
+    // Lanes with e >= SILU_FP32_SCALE_MIN_EXP: e -= SILU_FP32_SCALE_SHIFT and x *= 2^-SILU_FP32_SCALE_SHIFT
+    TTI_SFPIADD((-SILU_FP32_SCALE_MIN_EXP) & 0xFFF, p_sfpu::LREG5, p_sfpu::LREG6, 9);
+    TTI_SFPIADD((-SILU_FP32_SCALE_SHIFT) & 0xFFF, p_sfpu::LREG5, p_sfpu::LREG5, 5);
+    TTI_SFPMULI((127 - SILU_FP32_SCALE_SHIFT) << 7, CUR, 0);  // 2^-SILU_FP32_SCALE_SHIFT as a bf16 immediate
     TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
     TTI_SFPIADD(4095, p_sfpu::LREG5, p_sfpu::LREG6, 9);
     TTI_SFPADDI(32640, p_sfpu::LREG0, 0);
@@ -187,10 +196,10 @@ sfpi_inline void silu_fp32_row_rest() {
 template <bool RECORD>
 sfpi_inline void silu_fp32_first_row_head() {
     if constexpr (RECORD) {
-        TTI_REPLAY(0, 14, 1, 1);
+        TTI_REPLAY(0, SILU_FP32_HEAD_LEN, 1, 1);
         silu_fp32_row_head<p_sfpu::LREG4, p_sfpu::LREG7>();
     } else {
-        TTI_REPLAY(0, 14, 0, 0);
+        TTI_REPLAY(0, SILU_FP32_HEAD_LEN, 0, 0);
     }
 }
 
