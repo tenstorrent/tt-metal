@@ -40,7 +40,7 @@ void kernel_main() {
                 *auxiliary, scale);
     }
 
-    const uint32_t page_bytes = get_local_cb_interface(cb_output).fifo_page_size;
+    const uint32_t page_bytes = get_tile_size(cb_output);
     const auto dst = TensorAccessor(dst_args, dst_addr);
     Noc noc;
     DataflowBuffer output(cb_output);

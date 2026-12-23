@@ -72,6 +72,8 @@ class ReduceCase:
     post_exp: bool = False
     accumulator_to_dest: bool = False
     fidelity: str = "HiFi4"
+    # scale_bits for Native on an SFPU path, where no scaler tile carries the scale.
+    sfpu_scale: float = 1.0
 
     @property
     def additive(self) -> bool:
@@ -128,7 +130,7 @@ class ReduceCase:
 
     @property
     def scale_bits(self) -> int:
-        scale = 1.0 / self.average_divisor if self.pool == "AVG" and self.additive else 1.0
+        scale = 1.0 / self.average_divisor if self.pool == "AVG" and self.additive else self.sfpu_scale
         return struct.unpack("<I", struct.pack("<f", scale))[0]
 
     @property
@@ -516,6 +518,33 @@ def _no_auxiliary_cases() -> list[ReduceCase]:
     return cases
 
 
+def _sfpu_scale_cases() -> list[ReduceCase]:
+    # Five columns cross the SFPU path's three-tile DEST group, so several outputs are scaled per acquire.
+    cases = []
+    for dtype in ("int32", "fp32"):
+        for dim in ("REDUCE_ROW", "REDUCE_COL"):
+            for calls in (1, 3):
+                for post_exp in (False, True) if dtype == "fp32" else (False,):
+                    cases.append(
+                        _case(
+                            f"sfpu-scale-{dtype}-{dim}-calls{calls}" + ("-post-exp" if post_exp else ""),
+                            dim=dim,
+                            rows=2,
+                            cols=5,
+                            batches=2,
+                            policy="NoWaitNoPop",
+                            calls=calls,
+                            input_dtype=dtype,
+                            output_dtype=dtype,
+                            fp32_mode="Accurate" if dtype == "fp32" else "Fast",
+                            no_auxiliary=True,
+                            post_exp=post_exp,
+                            sfpu_scale=0.25,
+                        )
+                    )
+    return cases
+
+
 def _stride_cases() -> list[ReduceCase]:
     cases = []
     for dim in ("REDUCE_ROW", "REDUCE_COL"):
@@ -682,6 +711,7 @@ ALL_CASES = tuple(
     + _chunk_cases()
     + _auxiliary_offset_cases()
     + _no_auxiliary_cases()
+    + _sfpu_scale_cases()
     + _stride_cases()
     + _regression_cases()
     + _streamed_input_cases()
@@ -858,12 +888,17 @@ def _golden(case: ReduceCase, chunks: list[torch.Tensor]) -> torch.Tensor:
         return partials.amin(dim=0)
     if case.post_exp and not case.additive:
         golden = torch.zeros_like(partials[0])
-        for partial in partials:
-            golden = torch.exp(-0.01 * (golden + partial))
+        for call, partial in enumerate(partials):
+            scale = case.sfpu_scale if call + 1 == case.calls else 1.0
+            golden = torch.exp(-0.01 * scale * (golden + partial))
         return golden
     golden = partials.sum(dim=0)
     if case.pool == "AVG":
         golden = golden / case.average_divisor
+    if case.sfpu_scale != 1.0:
+        golden = golden * case.sfpu_scale
+        if case.input_dtype == "int32":
+            golden = golden.trunc().to(torch.int64)
     if case.post_exp:
         golden = torch.exp(-0.01 * golden)
     return golden
@@ -1043,6 +1078,8 @@ def test_reduce_tile_sum_rejects_a_missing_auxiliary_cb(device, expect_error, di
 @pytest.mark.parametrize("dtype", (ttnn.bfloat16, ttnn.float32))
 def test_reduce_auxiliary_tile_patterns_over_dirty_memory(device, dtype):
     """Zero-valued scalers overwrite consumed lanes; masks clear poisoned padding."""
+    if "QUASAR" in str(device.arch()).upper():
+        pytest.skip("Quasar rejects partial FirstRowPerFaceRow auxiliary tiles")
     recipes = [
         ("FirstRow", TILE, 0.25),
         ("FirstRow", TILE, 0.0),
