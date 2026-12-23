@@ -11,6 +11,11 @@
 using namespace sfpi;
 
 namespace ckernel::sfpu {
+
+// calculate_signbit and calculate_signbit_int32 can cover a whole tile in one call (ITERATIONS = 32). The compute
+// API (signbit_tile, signbit_tile_int32) reads this trait to pick that call over one call per face.
+inline constexpr bool signbit_whole_tile = true;
+
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_signbit() {
     // This uses SFPLOADMACRO to achieve a throughput of 1 cycle per input row.
@@ -28,8 +33,9 @@ inline void calculate_signbit() {
 
 #ifndef DISABLE_SFPLOADMACRO
     // Rows alternate between LREG0 and LREG1. Two rows per pass, so that every word is a compile-time constant
-    // and the loop unrolls for any ITERATIONS. A call with ITERATIONS = 32 walks a whole tile: ADDR_MOD_6 on the
-    // SFPLOADMACRO steps Dest by one row per word, which carries across the face boundaries.
+    // and the loop unrolls for any ITERATIONS. ADDR_MOD_6 on the SFPLOADMACRO steps Dest by one SFPU vector
+    // (dest += 2, two Dest rows) per word, so 8 words cover a face and 32 the tile: a call with ITERATIONS = 32
+    // walks a whole tile, the step carrying across the face boundaries.
 #pragma GCC unroll 16
     for (int d = 0; d < ITERATIONS / 2; d++) {
         TTI_SFPLOADMACRO((0 << 2) | p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset);
