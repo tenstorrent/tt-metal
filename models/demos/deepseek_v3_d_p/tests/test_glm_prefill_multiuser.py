@@ -934,15 +934,18 @@ def _mtp_test_weights(config, levels):
     """Random weights for a 4-layer trunk with MTP: ``(trunk state dict with the norm / LM head tail MTP needs, the
     MTP predictor's state dict, its MTPConfig)``. The MTP decoder layer is layer NUM_LAYERS, an MoE layer sharing the
     trunk's experts."""
+    state_dict = glm_random_transformer_state_dict(config, _TestGLM53Config, NUM_LAYERS + 1, share_experts=True)
+    return _attach_mtp_tail(config, levels, state_dict)
+
+
+def _attach_mtp_tail(config, levels, state_dict):
+    """Use the final layer as a decoder and supply the normalisation, projection and LM head weights."""
     import dataclasses
 
     from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
 
     hidden = config.hidden_size
     g = torch.Generator().manual_seed(77)
-
-    # One more layer than the trunk: its weights are the MTP decoder layer's (an MoE layer, sharing the experts).
-    state_dict = glm_random_transformer_state_dict(config, _TestGLM53Config, NUM_LAYERS + 1, share_experts=True)
     mtp_layer = state_dict["layers"].pop()
     state_dict["norm_weight"] = (torch.randn(hidden, generator=g) * 0.1 + 1.0).to(torch.bfloat16)
     state_dict["lm_head_weight"] = (torch.randn(config.vocab_size, hidden, generator=g) * hidden**-0.5).to(
@@ -951,7 +954,7 @@ def _mtp_test_weights(config, levels):
     mtp_cfg = dataclasses.replace(
         MTPConfig.from_hf_config(config, num_levels=levels),
         mtp_layer_idx=NUM_LAYERS,
-        first_k_dense_replace=_TestGLM53Config.NUM_DENSE_LAYERS,
+        first_k_dense_replace=config.first_k_dense_replace,
     )
     mtp_weights = {
         "enorm": (torch.randn(hidden, generator=g) * 0.1 + 1.0).to(torch.bfloat16),

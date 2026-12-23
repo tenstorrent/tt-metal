@@ -157,6 +157,7 @@ class _Rig:
         width: int = 1,
         users: int = 1,
         observe_outputs: bool = False,
+        mtp: bool = False,
     ):
         self.mesh, self.config, self.use_trace = mesh_device, config, use_trace
         schedule = pass_schedule(config)
@@ -189,15 +190,35 @@ class _Rig:
                 is_last_rank=not observe_outputs and first_pos + n_pos == len(schedule),
                 loop_passes=loop_passes,
                 loop_gates=weights.gates,
+                mtp_levels=int(mtp),
+                mtp_decode_levels=4 if mtp else 0,
             )
             sd = weights.state_dict
             state_dict = {
                 "embed_weight": sd["embed_weight"],
                 "layers": sd["layers"][rs.first_layer : rs.first_layer + rs.num_layers],
             }
-            rt = TtGlm54Runtime(mesh_device, config, state_dict, rt_config)
+            runtime_cls = TtGlm54Runtime
+            if mtp:
+                from models.demos.deepseek_v3_d_p.tests.test_glm_prefill_multiuser import (
+                    _attach_mtp_tail,
+                    _RandomMTPRuntime,
+                )
+
+                assert name == "U"
+                # The synthetic decoder shares the coda's full-indexer weights. The list is a
+                # slice, so adding and removing a decoder does not mutate the shared fixture.
+                state_dict["layers"].append(state_dict["layers"][-1])
+                state_dict, decoder, decoder_cfg = _attach_mtp_tail(config, 1, state_dict)
+
+                class WithMTP(TtGlm54Runtime, _RandomMTPRuntime):
+                    mtp_state = decoder
+                    mtp_cfg = decoder_cfg
+
+                runtime_cls = WithMTP
+            rt = runtime_cls(mesh_device, config, state_dict, rt_config)
             types = stage_indexer_types(config, loop_passes or ())
-            n_index = sum(1 for t in types[rs.first_layer : rs.first_layer + rs.num_layers] if t == "full")
+            n_index = sum(1 for t in types[rs.first_layer : rs.first_layer + rs.num_layers + int(mtp)] if t == "full")
             slots = rt_config.cache_num_users
             # Pass-2 stages defer the alignment check until migration export.
             cache_seq = rt.model.kv_cache_seq_len
@@ -211,7 +232,7 @@ class _Rig:
                     mesh_shape=list(mesh_device.shape),
                     sp_axis=SP_AXIS,
                     tp_axis=TP_AXIS,
-                    num_kvpe_cache_layers=rs.num_layers,
+                    num_kvpe_cache_layers=rs.num_layers + int(mtp),
                     num_users=slots,
                     bank_aligned=aligned,
                 ),
@@ -234,11 +255,11 @@ class _Rig:
             )
             rt.compile(self.caches[name])
             self.sinks[name] = _AckSink()
-            if not use_trace or width == 1:
+            if not mtp and (not use_trace or width == 1):
                 rt.set_layer_completion_sink(self.sinks[name])
             if use_trace:
                 rt.capture_trace(self.caches[name])
-            elif not observe_outputs:
+            elif not observe_outputs and not mtp:
                 taps = self.taps[name] = []
                 rt._on_layer_hidden = lambda layer, x, taps=taps: taps.append((layer, _raw(x)))
             self.rt[name] = rt
@@ -591,7 +612,8 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     assert not failures, failures
 
 
-@pytest.mark.parametrize(
+# The same mesh compiles both widths, then replays a new stage in each role.
+PACKED_MESH = pytest.mark.parametrize(
     "mesh_device, device_params, num_links",
     [
         pytest.param(
@@ -604,6 +626,9 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     ],
     indirect=["mesh_device", "device_params"],
 )
+
+
+@PACKED_MESH
 @pytest.mark.timeout(0)
 def test_glm54_packed_stages(mesh_device, device_params, num_links):
     """One stage at a time, observing both gates and the coda as non-terminal outputs.
@@ -712,3 +737,91 @@ def test_glm54_packed_stages(mesh_device, device_params, num_links):
             inputs = run_stage(name, width, trace, plan, inputs)
             gc.collect()
     assert not failures, failures
+
+
+@PACKED_MESH
+@pytest.mark.timeout(0)
+def test_glm54_packed_mtp(mesh_device, device_params, num_links):
+    """A whole reduced GLM-5.4 stack with one MTP block and four decode aliases.
+
+    Compare valid, unrotated final KV rows against isolated execution. A full chunk with
+    a following token takes the provided path. The partial final chunk requires generation.
+    """
+    from itertools import zip_longest
+
+    from models.demos.deepseek_v3_d_p.tests.test_glm_prefill_multiuser import (
+        DISTINCT_USERS_MAX_PCC,
+        PACKED_MTP_LEVEL_KV_PCC,
+        _mtp_chunk_inputs,
+        _read_real_rows,
+        _token_ids,
+    )
+
+    if not is_blackhole():
+        pytest.skip("GLM DSA ops are Blackhole-only")
+    mesh_device.enable_program_cache()
+    sp = mesh_device.shape[SP_AXIS]
+    chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
+    config = glm54_reduced_config(SEQ)
+    weights = glm54_tier1_weights(config)
+    lengths = [CHUNK + 1, CHUNK - 1]
+    tokens = _token_ids(config, 2, max(lengths))
+    requests = [
+        [PrefillChunk(slot, start, min(start + chunk, length)) for start in range(0, length, chunk)]
+        for slot, length in enumerate(lengths)
+    ]
+    t0 = time.perf_counter()
+
+    def run(width, trace):
+        rig = _Rig(
+            mesh_device,
+            device_params,
+            num_links,
+            glm54_reduced_config(SEQ),
+            weights,
+            use_trace=trace,
+            names=["U"],
+            width=width,
+            users=2,
+            mtp=True,
+        )
+        try:
+            r, cache = rig.rt["U"], rig.caches["U"]
+            _stage(f"MTP width={width} trace={trace} ready", t0, mesh_device)
+            plan = (
+                [[c] for request in requests for c in request]
+                if width == 1
+                else [list(pair) for pair in zip_longest(*requests, fillvalue=EMPTY_CHUNK)]
+            )
+            for chunks in plan:
+                inputs = [_mtp_chunk_inputs(c, tokens, lengths, chunk, sp, 1) for c in chunks]
+                levels = [v for _, _, v in inputs]
+                x = r.make_forward_input([ids for ids, _, _ in inputs], [c.actual_start for c in chunks])
+                mtp = r.make_forward_mtp_tokens([block for _, block, _ in inputs])
+                if width == 1:
+                    c = chunks[0]
+                    r.prefill_chunk(
+                        x, cache, c.slot_id, c.actual_start, c.actual_end, mtp_tokens=mtp, provided_levels=levels[0]
+                    )
+                else:
+                    r.prefill_forward(x, cache, chunks, mtp_tokens=mtp, provided_levels=levels)
+            rows = _read_real_rows(cache.kvpe, mesh_device, config.num_hidden_layers + 1, chunk, lengths)
+            return [layers[-1].clone() for layers in rows]
+        finally:
+            rig.release()
+
+    reference = run(1, False)
+    overlap = check(
+        "different requests", reference[0][: chunk - 1], reference[1][: chunk - 1], BARS["ref.chunked_vs_single"]
+    )[0]
+    assert overlap["pcc"] < DISTINCT_USERS_MAX_PCC
+    for trace in (False, True):
+        actual = run(2, trace)
+        for slot, (ref, got) in enumerate(zip(reference, actual, strict=True)):
+            for c in requests[slot]:
+                start, end = c.actual_start, c.actual_end
+                label = f"MTP slot={slot} trace={trace} rows=[{start},{end})"
+                metrics, errors = check(label, ref[start:end], got[start:end], BARS["ref.chunked_vs_single"])
+                logger.info(f"{label} {metrics}")
+                assert not errors, errors
+                assert metrics["pcc"] >= PACKED_MTP_LEVEL_KV_PCC[0]
