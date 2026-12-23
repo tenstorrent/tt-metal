@@ -772,7 +772,7 @@ class RowParallelLinear(Module):
                 dim=dim,
                 mesh_axis=self.mesh_axis,
                 use_persistent_buffer=use_persistent_buffer,
-                override_intermediate_rows=persistent_buffer_rows if dim != -2 else None,
+                rows=persistent_buffer_rows if dim != -2 else None,
             )
             if gather_output:
                 output = self.ccl_manager.all_gather(
