@@ -126,6 +126,11 @@ void WatcherServer::Impl::attach_devices() {
     if (!rtoptions.get_watcher_enabled()) {
         return;
     }
+    // A mock runs no kernels and its L1 reads return zeros, which the dump rejects. The option still applies to the
+    // kernel builds, so kernels built on a mock match those of a board run with the watcher on.
+    if (env_.get_cluster().get_target_device_type() == tt::TargetDevice::Mock) {
+        return;
+    }
 
     {
         const std::lock_guard<std::mutex> lock(watch_mutex_);

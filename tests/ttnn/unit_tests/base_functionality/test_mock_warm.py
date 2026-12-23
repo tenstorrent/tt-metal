@@ -80,6 +80,15 @@ def test_mock_warm_catches_a_failure_and_builds_its_kernels(tmp_path, monkeypatc
     assert elfs, "no kernel binary in the cache after the warm"
 
 
+def test_mock_warm_builds_the_kernels_of_a_watcher_run(tmp_path, monkeypatch):
+    # The watcher changes the kernel builds, so a warm for a watcher run needs it on; there is nothing to poll on a mock.
+    monkeypatch.setenv("TT_METAL_WATCHER", "1")
+    result = _run(tmp_path, mock=True)
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+    assert "failed 0 dropped 0 listed 0" in result.stdout
+    assert list((tmp_path / "cache").glob("*/kernels/**/*.elf")), "no kernel binary in the cache after the warm"
+
+
 @pytest.mark.parametrize("backend", [None, "TT_METAL_SIMULATOR", "TT_METAL_EMULE_MODE"])
 def test_without_a_mock_the_failing_test_still_fails(tmp_path, backend):
     result = _run(tmp_path, mock=False, backend=backend)
