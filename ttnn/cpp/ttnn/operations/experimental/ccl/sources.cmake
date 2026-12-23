@@ -101,6 +101,7 @@ set(TTNN_OP_EXPERIMENTAL_CCL_SRCS
     strided_reduce_scatter_async/strided_reduce_scatter_async.cpp
     strided_reduce_scatter_async/device/strided_reduce_scatter_async_op_device_operation.cpp
     strided_reduce_scatter_async/device/strided_reduce_scatter_async_program.cpp
+    strided_reduce_scatter_async/device/strided_reduce_scatter_ring_program_factory.cpp
     deepseek_moe_reduce_scatter/deepseek_moe_reduce_scatter.cpp
     deepseek_moe_reduce_scatter/device/deepseek_moe_reduce_scatter_device_operation.cpp
     deepseek_moe_reduce_scatter/device/deepseek_moe_reduce_scatter_program_factory.cpp
