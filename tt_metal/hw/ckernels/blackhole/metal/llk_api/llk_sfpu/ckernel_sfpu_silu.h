@@ -90,13 +90,14 @@ sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f)
 //   6. 1/d is approx_recip(d) followed by two Newton steps y = y * (2 - d * y). The step y = y + y * (1 - d * y)
 //      is a little more accurate on average. But it rounds x = 5.9375 to a bf16 value, which is one step off,
 //      and that fails the 0 ULP budget of Silu Float16_b -> Float16_b in sfpu_accuracy_budget_bh.yaml.
+//      accurate_recip selects that more accurate form. calculate_silu does not use it. calculate_clamped_silu_glu does.
 //
 // The order of the statements is deliberate. The compiler emits instructions as in the order below.
 // A multiply-add does not have its result ready on the next cycle. If the next instruction uses that result,
 // the SFPU stalls for one cycle. Since the polynomial is a chain of multiply-adds, each uses the result of
 // the one before. Computing P and Q does not use those results. So they are placed between multiply-adds.
 // Moving them makes the kernel slower.
-template <typename H, typename L, typename P1>
+template <bool accurate_recip = false, typename H, typename L, typename P1>
 sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x, H neg_ln2_hi, L neg_ln2_lo, P1 p1) {
     sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);
     sfpi::vFloat nc = sfpi::max(na, SILU_FP32_CLAMP);
@@ -123,15 +124,26 @@ sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x, H neg_ln2_hi, L neg_ln
 
     sfpi::vFloat n = x;
     sfpi::vFloat y = sfpi::approx_recip(d);
-    sfpi::vFloat c = d * y - sfpi::vConstFloatPrgm0;  // d * y - 2
+    sfpi::vFloat c;
+    if constexpr (accurate_recip) {
+        c = 1.0f - d * y;
+    } else {
+        c = d * y - sfpi::vConstFloatPrgm0;  // d * y - 2
+    }
     v_if(n < 0.0f) {
         n = n * tk;
         n = n * SILU_FP32_UNSCALE;
     }
     v_endif;
-    y = y * -c;
-    c = d * y - sfpi::vConstFloatPrgm0;
-    y = y * -c;
+    if constexpr (accurate_recip) {
+        y = y * c + y;
+        c = 1.0f - d * y;
+        y = y * c + y;
+    } else {
+        y = y * -c;
+        c = d * y - sfpi::vConstFloatPrgm0;
+        y = y * -c;
+    }
     return n * y;
 }
 
