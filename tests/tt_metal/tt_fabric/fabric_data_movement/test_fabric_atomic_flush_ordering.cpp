@@ -230,8 +230,8 @@ ChipWorkerGrid collect_chip_worker_grid(
     const auto& soc_desc = tt::tt_metal::MetalContext::instance().get_cluster().get_soc_desc(dst_chip);
     const auto eth_umd = soc_desc.get_eth_core_for_channel(rx_eth_chan, tt::CoordSystem::NOC0);
     ChipWorkerGrid grid{
-        .grid_x = static_cast<uint32_t>(soc_desc.grid_size.x),
-        .grid_y = static_cast<uint32_t>(soc_desc.grid_size.y),
+        .grid_x = static_cast<uint32_t>(soc_desc.get_grid_size().x),
+        .grid_y = static_cast<uint32_t>(soc_desc.get_grid_size().y),
         .rx_eth_noc0 = CoreCoord{eth_umd.x, eth_umd.y},
     };
     const CoreCoord worker_grid = dst_device.compute_with_storage_grid_size();

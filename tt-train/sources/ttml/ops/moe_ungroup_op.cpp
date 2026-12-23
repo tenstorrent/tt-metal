@@ -58,9 +58,9 @@ autograd::TensorPtr moe_ungroup_op(
         // physical repagination across DRAM banks (1 page → T_cap tiny pages);
         // route through TILE and transpose the last two dims instead — TILE
         // transpose is a per-tile swap, not a bank-stripe rewrite.
-        // Pad-row values in d(expert_out) are not meaningful (the moe_group
-        // kernel doesn't zero pad rows of `grouped`, and downstream consumers
-        // never read pad rows) — by-design.
+        // Pad rows of d(expert_out) are zero: moe_group writes a slot's pad rows
+        // of grad_grouped as zeros. moe_ffn_swiglu's backward with swigluoai
+        // relies on it (see the contract in moe_ffn_swiglu_op.hpp).
         auto gs_tile = ttnn::to_layout(grouped_scores->get_value(), ttnn::Layout::TILE);
         auto gs_col_tile = ttnn::transpose(gs_tile, -2, -1);
         auto d_expert_out = ttnn::multiply(grad_grouped, gs_col_tile);

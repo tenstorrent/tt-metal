@@ -440,6 +440,15 @@ TEST_F(Conv3dOpTest, TileLayoutUnalignedChannelsWithBatch) {
     run_case(c);
 }
 
+TEST_F(Conv3dOpTest, RowMajorUnalignedChannelsWithBatch) {
+    Conv3dCase c;
+    c.N = 2;
+    c.C_in = 24;
+    c.C_out = 40;
+    c.padding = {1, 1, 1};
+    run_case(c);
+}
+
 TEST_F(Conv3dOpTest, FrozenWeightAndBias) {
     Conv3dCase c;
     c.weight_requires_grad = false;
