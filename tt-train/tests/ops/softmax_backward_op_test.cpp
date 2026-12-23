@@ -545,7 +545,8 @@ TEST_P(SoftmaxBackwardOpTypedTest, NIGHTLY_SoftmaxBackward_llama8b) {
 
 // The kernel reduces the last dim; every other dim runs on it between two transposes. Cases from moreh's softmax
 // backward tests, with 2D and 3D shapes padded to 4D. Rows shorter than a tile take grad in [-1, 1]: their softmax
-// values are large, so the kernel's rounding of sum(y * grad) reaches the result almost undamped.
+// values are large, so the kernel's rounding of sum(y * grad) reaches the result almost undamped. One such case keeps
+// moreh's [-10, 10] in SoftmaxBackward_ShortRowsLargeGrads.
 TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_AnyDim) {
     constexpr std::array<SoftmaxBackwardCase, 11> cases = {{
         {"single_tile_dim_h", 1, 1, 32, 32, 2, 2e-2F, 2e-2F, -10.0F, 10.0F},
@@ -580,6 +581,14 @@ TEST_P(SoftmaxBackwardOpTypedTest, NIGHTLY_SoftmaxBackward_AnyDim) {
         SCOPED_TRACE(test_case.name);
         run_softmax_backward_case(test_case, GetParam(), s_device);
     }
+}
+
+// Moreh's unaligned_dim_h case with its grads in [-10, 10]. For BFLOAT16 inputs the kernel rounds the column partials,
+// sum(y * grad) and grad - sum to BFLOAT16: 0.052 off here, where moreh's softmax backward is 0.018 off
+// (tt-metal#70847).
+TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_ShortRowsLargeGrads) {
+    constexpr SoftmaxBackwardCase test_case{"unaligned_dim_h", 1, 1, 15, 10, 2, 6e-2F, 2e-2F, -10.0F, 10.0F};
+    run_softmax_backward_case(test_case, GetParam(), s_device);
 }
 
 // The result goes into a preallocated output in any memory config, on the kernel's own path (dim 3) and the
@@ -638,7 +647,8 @@ TEST_F(SoftmaxBackwardOpTest, SoftmaxBackward_Bfp8) {
     expect_matches_reference(test_case, inputs, result);
 }
 
-// Both paths reject a preallocated output of another shape or dtype, and mixed input dtypes.
+// Both paths reject a preallocated output of another shape, dtype, padding or tile, mixed input dtypes and empty
+// inputs.
 TEST_F(SoftmaxBackwardOpTest, SoftmaxBackward_RejectsMismatchedTensors) {
     constexpr DTypeParam bf16{"bf16", ttnn::DataType::BFLOAT16};
     constexpr SoftmaxBackwardCase test_case{
@@ -661,6 +671,23 @@ TEST_F(SoftmaxBackwardOpTest, SoftmaxBackward_RejectsMismatchedTensors) {
     const auto fp32_grad = ttnn::typecast(inputs.grad, ttnn::DataType::FLOAT32);
     // The kernel walks softmax_output's tile grid, so a tensor padded past whole tiles would get its tiles misplaced.
     const auto padded = ttml::test_utils::on_device_padded_to({1U, 2U, 32U, 64U}, {1U, 2U, 32U, 96U});
+    // The kernel reads every tile as untransposed, so transposed tiles would come back transposed.
+    const auto transposed = ttnn::create_device_tensor(
+        tt::tt_metal::TensorSpec(
+            y.logical_shape(),
+            tt::tt_metal::TensorLayout(
+                y.dtype(),
+                tt::tt_metal::PageConfig(ttnn::Layout::TILE, tt::tt_metal::Tile({32U, 32U}, /*transpose_tile=*/true)),
+                ttnn::DRAM_MEMORY_CONFIG)),
+        s_device);
+    // The kernel divides the volume by the padded width, which is zero here.
+    const auto empty = ttnn::Tensor::from_vector(
+        std::vector<float>{},
+        tt::tt_metal::TensorSpec(
+            ttnn::Shape({1U, 1U, 32U, 0U}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::TILE), ttnn::DRAM_MEMORY_CONFIG)),
+        s_device);
     for (const int32_t dim : {3, 1}) {
         SCOPED_TRACE("dim=" + std::to_string(dim));
         expect_error_containing(
@@ -670,6 +697,11 @@ TEST_F(SoftmaxBackwardOpTest, SoftmaxBackward_RejectsMismatchedTensors) {
             [&] { (void)ttml::metal::softmax_backward(y, inputs.grad, dim, std::nullopt, padded); },
             "preallocated_output padded shape");
         expect_error_containing(
+            [&] { (void)ttml::metal::softmax_backward(y, inputs.grad, dim, std::nullopt, transposed); },
+            "preallocated_output tiles must be 32x32");
+        expect_error_containing(
+            [&] { (void)ttml::metal::softmax_backward(empty, empty, dim); }, "softmax_output must be non-empty");
+        expect_error_containing(
             [&] { (void)ttml::metal::softmax_backward(y, inputs.grad, dim, std::nullopt, wrong_dtype); },
             "preallocated_output has unsupported dtype");
         expect_error_containing(
@@ -678,6 +710,8 @@ TEST_F(SoftmaxBackwardOpTest, SoftmaxBackward_RejectsMismatchedTensors) {
     expect_error_containing(
         [&] { (void)ttml::metal::softmax_backward(padded, inputs.grad, 3); }, "softmax_output padded shape");
     expect_error_containing([&] { (void)ttml::metal::softmax_backward(y, padded, 3); }, "upstream_grad padded shape");
+    expect_error_containing(
+        [&] { (void)ttml::metal::softmax_backward(transposed, inputs.grad, 3); }, "softmax_output tiles must be 32x32");
     const auto bfp4 = ttnn::typecast(y, ttnn::DataType::BFLOAT4_B);
     expect_error_containing(
         [&] { (void)ttml::metal::softmax_backward(bfp4, bfp4, 3); }, "supports BFLOAT16, FLOAT32 and BFLOAT8_B");

@@ -26,8 +26,8 @@ struct SoftmaxBackwardDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
-// Checks that `preallocated_output` can hold the gradient for `softmax_output`: same device, shape, dtype and tile,
-// padded only up to whole tiles. Its memory config is free.
+// Checks that `preallocated_output` can hold the gradient for `softmax_output`: same device, shape and dtype, default
+// tiles padded only up to whole tiles. Its memory config is free.
 void check_preallocated_output(const ttnn::Tensor& preallocated_output, const ttnn::Tensor& softmax_output);
 
 }  // namespace ttml::metal::ops::softmax_backward::device

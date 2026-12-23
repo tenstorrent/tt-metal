@@ -26,9 +26,7 @@ void check_preallocated_output(const ttnn::Tensor& preallocated_output, const tt
         "SoftmaxBackward: preallocated_output shape {} does not match softmax_output shape {}",
         preallocated_output.logical_shape(),
         softmax_output.logical_shape());
-    TT_FATAL(
-        preallocated_output.tensor_spec().tile() == softmax_output.tensor_spec().tile(),
-        "SoftmaxBackward: preallocated_output must have softmax_output's tile shape");
+    check_default_tile(preallocated_output, "SoftmaxBackward", "preallocated_output");
     check_tile_padding(preallocated_output, "SoftmaxBackward", "preallocated_output");
 }
 
@@ -46,6 +44,8 @@ void SoftmaxBackwardDeviceOperation::validate_on_program_cache_miss(
     check_device_tensor(softmax_output, "SoftmaxBackward", "softmax_output", any_memory_layout);
     check_device_tensor(upstream_grad, "SoftmaxBackward", "upstream_grad", any_memory_layout);
     check_same_device(upstream_grad, softmax_output, "SoftmaxBackward", "upstream_grad", "softmax_output");
+    check_default_tile(softmax_output, "SoftmaxBackward", "softmax_output");
+    check_default_tile(upstream_grad, "SoftmaxBackward", "upstream_grad");
     check_tile_padding(softmax_output, "SoftmaxBackward", "softmax_output");
     check_tile_padding(upstream_grad, "SoftmaxBackward", "upstream_grad");
     TT_FATAL(

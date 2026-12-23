@@ -37,6 +37,11 @@ ttnn::Tensor softmax_backward(
         "Dimension {} is out of bounds for tensor with rank {}",
         dim,
         rank);
+    // The kernel divides the volume by the padded width, which is zero for an empty tensor.
+    TT_FATAL(
+        softmax_output.logical_volume() > 0,
+        "SoftmaxBackward: softmax_output must be non-empty, got shape {}",
+        softmax_output.logical_shape());
     const int32_t last_dim = rank - 1;
     const auto dtype = softmax_output.dtype();
     if (normalized_dim == last_dim && kernel_supports(dtype)) {
