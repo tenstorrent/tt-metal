@@ -519,7 +519,8 @@ template <
     typename ShardShapeWrapper,
     typename BankCoordsWrapper,
     bool IsDram,
-    uint32_t BindingId>
+    uint32_t BindingId,
+    uint32_t PageSizeCT>
 struct TensorAccessor<tensor_accessor::DistributionSpec<
     RankCT,
     NumBanksCT,
@@ -529,7 +530,8 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     /* IsInterleaved */ true,
     IsDram,
     /* IsShardContiguous */ false,
-    BindingId>> : public InterleavedAddrGen<IsDram> {
+    BindingId,
+    PageSizeCT>> : public InterleavedAddrGen<IsDram> {
     using DSpec = tensor_accessor::DistributionSpec<
         RankCT,
         NumBanksCT,
@@ -539,13 +541,21 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
         /* IsInterleaved */ true,
         IsDram,
         /* IsShardContiguous */ false,
-        BindingId>;
+        BindingId,
+        PageSizeCT>;
 
     // Read the page size from `args`, not from a default-constructed TensorAccessorArgs: `args` may have been given its
     // common runtime arg offset at runtime, which a default-constructed one doesn't know.
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
     TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, const uint32_t bank_base_address_in) :
-        TensorAccessor(args, bank_base_address_in, args.get_aligned_page_size()) {}
+        InterleavedAddrGen<IsDram>(
+            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in),
+             .page_size = args.get_aligned_page_size()}),
+        aligned_page_size(args.get_aligned_page_size()) {
+        static_assert(
+            PageSizeCT == 0 || PageSizeCT == TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::PageSizeCT,
+            "The accessor type's compile-time page size must be these args' page size");
+    }
 
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
     TensorAccessor(
@@ -554,7 +564,12 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
         const uint32_t page_size_in) :
         InterleavedAddrGen<IsDram>(
             {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
-        aligned_page_size(page_size_in) {}
+        aligned_page_size(page_size_in) {
+        static_assert(
+            PageSizeCT == 0,
+            "This accessor type has its page size fixed at compile time (it was deduced from a binding token); "
+            "deduce the type from (args, address, page_size) to pass a page size");
+    }
 
     // Construct TensorAccessor directly from a Metal 2.0 binding token.
     // (See the sharded specialization for the binding's CRTA section layout and the alignment rationale.)
@@ -574,11 +589,22 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     constexpr explicit TensorAccessor(
         DSpec_&& dspec, const size_t bank_base_address_in, const uint32_t page_size_in = 0) :
         InterleavedAddrGen<IsDram>(
-            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
-        aligned_page_size(page_size_in) {}
+            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in),
+             .page_size = PageSizeCT != 0 ? PageSizeCT : page_size_in}),
+        aligned_page_size(PageSizeCT != 0 ? PageSizeCT : page_size_in) {
+        // A compile-time page size wins. A caller that reuses an accessor's type at another base address passes that
+        // accessor's page size, which must be the same.
+        ASSERT(PageSizeCT == 0 || page_size_in == 0 || page_size_in == PageSizeCT);
+    }
 
     FORCE_INLINE
-    const uint32_t get_aligned_page_size() const { return aligned_page_size; }
+    const uint32_t get_aligned_page_size() const {
+        if constexpr (PageSizeCT != 0) {
+            return PageSizeCT;
+        } else {
+            return aligned_page_size;
+        }
+    }
 
     // Op-to-op R/W inference: the public address getters hand the kernel a raw address, which it can then use with any
     // NoC call (noc_async_read/write, a UnicastEndpoint, ...) or none, so the access can't be attributed later. Each
@@ -682,10 +708,19 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
 private:
     const uint32_t aligned_page_size = 0;
 
-    // get_noc_addr without the note, for the library's transfer paths (see get_noc_addr).
+    // get_noc_addr without the note, for the library's transfer paths (see get_noc_addr). With a compile-time page
+    // size, the address comes from a local InterleavedAddrGen whose page size the compiler sees, so the page offset
+    // is a shift (or a few) rather than a multiply by a page size reloaded from memory, and accessors of one page size
+    // share it for the same page id.
     FORCE_INLINE
     std::uint64_t transfer_noc_addr(const uint32_t id, const uint32_t offset, uint8_t noc) const {
-        return InterleavedAddrGen<IsDram>::get_noc_addr(id, offset, noc);
+        if constexpr (PageSizeCT != 0) {
+            const InterleavedAddrGen<IsDram> addrgen{
+                .bank_base_address = this->bank_base_address, .page_size = PageSizeCT};
+            return addrgen.get_noc_addr(id, offset, noc);
+        } else {
+            return InterleavedAddrGen<IsDram>::get_noc_addr(id, offset, noc);
+        }
     }
 
     friend struct tensor_accessor::detail::TransferAccess;
@@ -748,7 +783,9 @@ TensorAccessor(tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>
            binding's base-address word in the CRTA -- identifies the binding, threaded into the type so it
            survives to the NoC call site (see api/dataflow/buf_rw_note.h). The host resolves it straight to
            the bound buffer: the runtime wrote that buffer's address into this very CRTA word at enqueue. */
-        ADDR_CRTA_OFFSET>>;
+        ADDR_CRTA_OFFSET,
+        /* PageSizeCT: the page size is the args' own */
+        TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::PageSizeCT>>;
 
 TensorAccessor(const tensor_accessor::NullTensorBindingToken&) -> TensorAccessor<tensor_accessor::NullDSpec>;
 
