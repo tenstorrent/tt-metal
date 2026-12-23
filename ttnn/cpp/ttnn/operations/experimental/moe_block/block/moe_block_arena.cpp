@@ -110,6 +110,7 @@ const MoEBlockPlan& moe_block_plan(
             }
             base = base.value_or(key);
             out.accumulators = A;
+            out.flat_plan = fp;
             out.l1 = BlockL1Plan{.dispatch_group = g, .head_cb_floor = c.static_bytes, .head_port_cb = port};
         }
         log_info(
