@@ -6,8 +6,11 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -126,8 +129,21 @@ int main(int argc, char** argv) {
     auto c = MakeBufferBFP16(mesh_device, n_tiles, false);
 
     std::mt19937 rng(seed);
-    std::vector<uint32_t> a_data = create_random_vector_of_bfloat16(tile_size * n_tiles * 2, 10, rng());
-    std::vector<uint32_t> b_data = create_random_vector_of_bfloat16(tile_size * n_tiles * 2, 10, rng());
+    std::vector<bfloat16> a_data = create_random_vector_of_bfloat16_native(tile_size * n_tiles * 2, 10, rng());
+    std::vector<bfloat16> b_data = create_random_vector_of_bfloat16_native(tile_size * n_tiles * 2, 10, rng());
+
+    // The device works on 32x32 tiles, each stored as four 16x16 faces. Treat each input as a row-major matrix that is
+    // one tile wide and n_tiles tiles high, and convert both to the tiled layout before the upload.
+    const uint32_t n_rows = n_tiles * TILE_HEIGHT;
+    const uint32_t n_cols = TILE_WIDTH;
+    // The tiled-layout check at the end compares the sum at row-major offset 16 with the tiled result at offset 256.
+    // Give offsets 16 and 256 sums of 7 and 1.5, so that check fails without the layout conversions, whatever the seed.
+    a_data[16] = bfloat16(3.0f);
+    b_data[16] = bfloat16(4.0f);
+    a_data[256] = bfloat16(1.0f);
+    b_data[256] = bfloat16(0.5f);
+    std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
+    std::vector<bfloat16> b_tiled = tilize_nfaces(b_data, n_rows, n_cols);
 
     const uint32_t tiles_per_cb = 4;
     // Create 3 circular buffers. These will be used by the data movement kernels to stream data into the compute cores
@@ -139,8 +155,8 @@ int main(int argc, char** argv) {
     // We're writing to a shard allocated on MeshCoordinate 0, 0, since this is a 1x1 MeshDevice
     //  When the MeshDevice is 2 dimensional, this API can be used to target specific physical devices
     // The last argument indicates if the operation is blocking or not.
-    distributed::WriteShard(cq, a, a_data, device_coord, false);
-    distributed::WriteShard(cq, b, b_data, device_coord, false);
+    distributed::WriteShard(cq, a, a_tiled, device_coord, false);
+    distributed::WriteShard(cq, b, b_tiled, device_coord, false);
 
     // A Tensix core is made up with 5 processors. 2 data movement processors, and 3 compute processors. The 2 data
     // movement processors act independent to other cores. And the 3 compute processors act together (hence 1 kernel for
@@ -199,25 +215,49 @@ int main(int argc, char** argv) {
     std::cout << "Kernel execution finished" << std::endl;
 
     // Read the output buffer.
-    std::vector<uint32_t> c_data;
+    std::vector<bfloat16> c_data;
 
     // We're reading from a shard allocated on Device Coordinate 0, 0, since this is a 1x1
     //  When the MeshDevice is 2 dimensional, this API can be used to target specific physical devices
     distributed::EnqueueReadMeshBuffer(cq, c_data, c, true);
+    // The result comes back in the tiled layout. Keep it to check below, and convert it back to row-major to line it up
+    // with a_data and b_data.
+    const std::vector<bfloat16> c_tiled = c_data;
+    c_data = untilize_nfaces(c_data, n_rows, n_cols);
 
     // Print partial results so we can see the output is correct (plus or minus some error due to BFP16 precision)
     std::cout << "Partial results: (note we are running under BFP16. It's going to be less accurate)\n";
     size_t n = std::min((size_t)10, (size_t)tile_size * n_tiles);
-    bfloat16* a_bf16 = reinterpret_cast<bfloat16*>(a_data.data());
-    bfloat16* b_bf16 = reinterpret_cast<bfloat16*>(b_data.data());
-    bfloat16* c_bf16 = reinterpret_cast<bfloat16*>(c_data.data());
     for (int i = 0; i < n; i++) {
-        std::cout << "  " << static_cast<float>(a_bf16[i]) << " + " << static_cast<float>(b_bf16[i]) << " = "
-                  << static_cast<float>(c_bf16[i]) << "\n";
+        std::cout << "  " << static_cast<float>(a_data[i]) << " + " << static_cast<float>(b_data[i]) << " = "
+                  << static_cast<float>(c_data[i]) << "\n";
     }
     std::cout << std::flush;
 
+    // Check every sum. The bfloat16 inputs and output allow an error of about 1% of the sum, plus 0.001 for sums near
+    // zero, so a result of 0 fails for any sum above about 0.001.
+    auto is_close = [](float expected, float result) {
+        return std::abs(expected - result) <= (1e-2f * std::abs(expected)) + 1e-3f;
+    };
+    size_t n_mismatches = 0;
+    for (size_t i = 0; i < c_data.size(); ++i) {
+        if (!is_close(static_cast<float>(a_data[i]) + static_cast<float>(b_data[i]), static_cast<float>(c_data[i]))) {
+            n_mismatches++;
+        }
+    }
+    // Addition gives the right sums even if the data never enters the tiled layout, so also check one value of the
+    // tiled result: row 0, column 16 is at offset 256 there (the first row of the second 16x16 face), and at offset 16
+    // in row-major order.
+    const bool tiled_value_ok =
+        is_close(static_cast<float>(a_data[16]) + static_cast<float>(b_data[16]), static_cast<float>(c_tiled[256]));
+
     // Finally, we close the device.
     mesh_device->close();
+    if (n_mismatches > 0 || !tiled_value_ok) {
+        std::cout << "Test Failed: " << n_mismatches << " of " << c_data.size() << " sums are wrong, and the tiled "
+                  << "result at offset 256 is " << (tiled_value_ok ? "right" : "wrong") << std::endl;
+        return 1;
+    }
+    std::cout << "Test Passed" << std::endl;
     return 0;
 }
