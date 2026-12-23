@@ -270,12 +270,7 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
     if (!typecast_rm_chunked_is_shape_free(args, tensor_args)) {
-        // The flag stays out of the full hash. Where it has no effect, the
-        // program is the same either way.
-        TypecastParams without_flag = args;
-        without_flag.runtime_rows = false;
-        return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<TypecastDeviceOperation>, without_flag, tensor_args);
+        return ttnn::operations::common::full_hash_without_runtime_rows(args, tensor_args);
     }
     TT_ASSERT(std::holds_alternative<TypecastRowMajorChunkedProgramFactory>(select_program_factory(args, tensor_args)));
     // The kernels take the row counts at run time. The row width sets the page
