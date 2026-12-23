@@ -1302,7 +1302,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(probes, glm[glm.index("--probe-chunks") + 1])
 
     def test_glm54_sc4_is_a_perf_only_run_of_four_8x4_stages_with_mtp(self):
-        result, records = self.run_harness("glm54")
+        source = "/weka/released checkpoint"
+        cache = "/weka/released cache"
+        result, records = self.run_harness("glm54", extra_env={"GLM54_HF_MODEL": source, "PREFILL_TTNN_CACHE": cache})
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         launch = self.one_record(records, "runner_launch")["args"]
@@ -1326,6 +1328,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 5120))
         self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
         self.assertTrue(producer["PREFILL_TRACE_DIR"].endswith("golden_traces/glm53-1020k-last5120"))
+        for command in (launch[-1], producer_mpi[0]["args"][-1]):
+            self.assertIn(r"export GLM54_HF_MODEL=/weka/released\ checkpoint;", command)
+            self.assertIn(r"export PREFILL_TTNN_CACHE=/weka/released\ cache;", command)
         # GLM-5.3's production MTP settings, on both sides.
         for env in (runner, producer):
             self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
