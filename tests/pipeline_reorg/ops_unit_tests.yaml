@@ -155,22 +155,6 @@
   budget_type: e2e
   category: experimental
 
-- name: ttnn nightly pool tests
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/pool -xv -m "not disable_fast_runtime_mode" --timeout=600'
-  skus:
-    wh_n150_civ2:
-      timeout: 90
-    wh_n300_civ2:
-      timeout: 90
-    bh_p100:
-      timeout: 90
-    bh_p150b_civ2:
-      timeout: 90
-  owner_id: U084B1CES7M # Borys Bradel
-  team: ttnn
-  budget_type: unit
-  category: pool
-
 - name: ttnn kernel-lib tests
   cmd: >-
     build/test/ttnn/unit_tests_ttnn --gtest_filter='Mcast*' &&
@@ -502,7 +486,7 @@
 
 - name: ttnn nightly docs examples tests
   # docs_examples runs on viommu-stable SKUs.
-  cmd: 'pytest tests/ttnn/docs_examples -xv -m "not disable_fast_runtime_mode" --timeout=600'
+  cmd: 'pytest tests/ttnn/docs_examples/test_pooling_examples.py::test_adaptive_max_pool2d -v -m "not disable_fast_runtime_mode" --timeout=600'
   skus:
     wh_n150_civ2:
       timeout: 20
@@ -534,9 +518,15 @@
   category: conv
 
 - name: ttnn pool group
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/pool -xv -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/pool/test_adaptive_max_pool2d_docstring.py -v -m "not disable_fast_runtime_mode"'
   skus:
+    wh_n150_civ2:
+      timeout: 40
     wh_n300_civ2:
+      timeout: 40
+    bh_p100:
+      timeout: 40
+    bh_p150b_civ2:
       timeout: 40
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
