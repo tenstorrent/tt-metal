@@ -59,6 +59,20 @@ def test_max_pool2d():
     ttnn.close_device(device)
 
 
+def test_adaptive_max_pool2d():
+    # Pooling needs a device opened with an l1_small_size
+    device = ttnn.CreateDevice(0, l1_small_size=8192)
+
+    # An input of 1 image of 16x16 with 32 channels, in [1, 1, N * H * W, C] format, pooled down to 4x4
+    input_tensor = ttnn.from_torch(torch.randn(1, 1, 16 * 16, 32), dtype=ttnn.bfloat16, device=device)
+
+    output = ttnn.adaptive_max_pool2d(
+        input_tensor, batch_size=1, input_h=16, input_w=16, channels=32, output_size=[4, 4]
+    )
+    logger.debug(f"Output shape: {output.shape}")
+    ttnn.close_device(device)
+
+
 def test_avg_pool2d():
     device = ttnn.CreateDevice(0, l1_small_size=8192)
     # Define input parameters
