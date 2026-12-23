@@ -125,10 +125,11 @@ def generate_qsr_transpose_dest_combinations(
         # Int32, Float32 (unpack_to_dest) requires 32bit mode dest register
         if in_fmt.is_32_bit():
             return (DestAccumulation.Yes,)
-        # Int8/UInt8 in Src regs and Int32 in dest reg is unsupported for MOVB2D
         # Float16_b also runs in a 32-bit Dest, as cumsum does
+        # 32-bit Dest datacopy is ELWADD and MOV ops read Src as Tf32, so MOVB2D takes it
         if in_fmt == DataFormat.Float16_b:
             return (DestAccumulation.No, DestAccumulation.Yes)
+        # Int8/UInt8 in Src regs and Int32 in dest reg is unsupported for MOVB2D
         return (DestAccumulation.No,)
 
     # Curated dimensions: some fit in one bank (no switching), some require
