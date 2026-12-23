@@ -179,106 +179,110 @@ def host_weights(mesh, dims, layer_idx: int, adapter, hf_config=None, sp_axis: i
 
 
 _CACHE_LISTINGS: dict = {}  # cache dir -> {tensor name: tensorbin}: one directory listing a dir, not one glob a file
-
-
 _ROUTED_DTYPE_TAG = {ttnn.bfloat4_b: "BFLOAT4_B", ttnn.bfloat8_b: "BFLOAT8_B"}
 
 
-def _cache_routed_experts(
-    mesh,
-    layer_idx: int,
-    rw: list[dict],
-    cache: Path,
-    *,
-    sp_axis: int = 0,
-    dtype: ttnn.DataType = ttnn.bfloat4_b,
-) -> int:
-    """Persist missing routed-expert tensorbins to `cache` in TtRoutedExpert's placement-agnostic host TILE format.
+class RoutedExpertCache:
+    """One layer's routed-expert tensorbins: the only place that names, writes and reads them. The files are
+    TtRoutedExpert's (one a local expert and projection, every chip's expert in it, placement-agnostic host TILE), so a
+    cache either MoE wrote serves the block.
 
-    Each projection is stacked in ExpertMapping order (matching `device_sources` + `block_order_perm`) and written via
-    host-only `ttnn.as_tensor(..., cache_file_name=..., cache_dump_mode=LOCAL)`. Existing files are skipped so partial
-    rebuilds only convert missing projections. Returns the number of tensorbins written."""
-    from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping
+    file_layer_idx: the layer number in the file names (TtMoEBlockFfn's cache_layer_idx_override, else its layer)."""
 
-    mesh_rows, mesh_cols = tuple(mesh.shape)
-    num_devices = mesh_rows * mesh_cols
-    num_experts = len(rw)
-    assert num_experts % num_devices == 0, f"MoE block: {num_experts} routed experts not divisible by {num_devices}"
-    epc = num_experts // num_devices
-    tag = _ROUTED_DTYPE_TAG[dtype]
-    cache = Path(cache)
-    cache.mkdir(parents=True, exist_ok=True)
-    mapper = ExpertMapping.get_weights_mesh_mapper(mesh)
-    written = 0
-    for le in range(epc):
-        stems = {proj: cache / f"layer_{layer_idx}.routed_expert.local_{le}_{proj}" for proj in ("gate", "up", "down")}
-        missing = [
-            proj for proj, stem in stems.items() if not Path(f"{stem}_dtype_{tag}_layout_TILE.tensorbin").is_file()
-        ]
+    PROJECTIONS = ("gate", "up", "down")
+
+    def __init__(self, mesh, folder, file_layer_idx: int, num_experts: int, *, sp_axis: int = 0, dtype=ttnn.bfloat4_b):
+        self.mesh, self.folder, self.file_layer_idx = mesh, Path(folder), int(file_layer_idx)
+        self.num_experts, self.sp_axis, self.dtype = num_experts, sp_axis, dtype
+        rows, cols = tuple(mesh.shape)
+        assert num_experts % (rows * cols) == 0, f"MoE block: {num_experts} routed experts on a {rows}x{cols} mesh"
+        self.experts_per_chip = num_experts // (rows * cols)
+        self._tag = _ROUTED_DTYPE_TAG[dtype]
+
+    def _name(self, local_expert: int, proj: str) -> str:
+        """as_tensor's cache_file_name, to which it appends the dtype and layout (_file)."""
+        return f"layer_{self.file_layer_idx}.routed_expert.local_{local_expert}_{proj}"
+
+    def _file(self, local_expert: int, proj: str) -> Path:
+        return self.folder / f"{self._name(local_expert, proj)}_dtype_{self._tag}_layout_TILE.tensorbin"
+
+    def missing(self) -> list[tuple[int, str]]:
+        """The (local expert, projection) pairs without a file."""
+        pairs = itertools.product(range(self.experts_per_chip), self.PROJECTIONS)
+        return [(le, proj) for le, proj in pairs if not self._file(le, proj).is_file()]
+
+    def write_missing(self, weights: list[dict]) -> int:
+        """Convert and write the missing files from the layer's experts (checkpoint order, gate_proj / up_proj /
+        down_proj each), on the host; the existing ones are kept. Returns the number written."""
+        from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping
+
+        assert (
+            len(weights) == self.num_experts
+        ), f"MoE block: {len(weights)} routed experts in the state dict, the model has {self.num_experts}"
+        missing = self.missing()
         if not missing:
-            continue
-        gate_w, up_w, down_w = ExpertMapping.gather_weights_for_mesh_distribution(
-            rw, le, mesh_rows, mesh_cols, epc, sp_axis=sp_axis
-        )
-        by_proj = {"gate": gate_w, "up": up_w, "down": down_w}
-        for proj in missing:
-            stacked = torch.stack([w.T.contiguous() for w in by_proj[proj]], dim=0)
-            in_f, out_f = stacked.shape[1], stacked.shape[2]
-            stacked = stacked.reshape(mesh_rows, mesh_cols, in_f, out_f)
-            t = ttnn.as_tensor(
-                stacked,
-                mesh_mapper=mapper,
-                layout=ttnn.TILE_LAYOUT,
-                dtype=dtype,
-                cache_file_name=str(stems[proj]),
-                cache_dump_mode=ttnn.DumpTensorMode.LOCAL,
+            return 0
+        self.folder.mkdir(parents=True, exist_ok=True)
+        rows, cols = tuple(self.mesh.shape)
+        mapper = ExpertMapping.get_weights_mesh_mapper(self.mesh)
+        for le, pairs in itertools.groupby(missing, key=lambda pair: pair[0]):
+            by_proj = dict(
+                zip(
+                    self.PROJECTIONS,
+                    ExpertMapping.gather_weights_for_mesh_distribution(
+                        weights, le, rows, cols, self.experts_per_chip, sp_axis=self.sp_axis
+                    ),
+                )
             )
-            del t, stacked
-            written += 1
-    if written:
-        _CACHE_LISTINGS.pop(cache, None)
-        logger.info(f"MoE block layer {layer_idx}: wrote {written} routed-expert tensorbins to {cache}")
-    return written
+            for _, proj in pairs:
+                stacked = torch.stack([w.T.contiguous() for w in by_proj[proj]], dim=0)
+                ttnn.as_tensor(
+                    stacked.reshape(rows, cols, *stacked.shape[1:]),
+                    mesh_mapper=mapper,
+                    layout=ttnn.TILE_LAYOUT,
+                    dtype=self.dtype,
+                    cache_file_name=str(self.folder / self._name(le, proj)),
+                    cache_dump_mode=ttnn.DumpTensorMode.LOCAL,
+                )
+        _CACHE_LISTINGS.pop(self.folder, None)
+        logger.info(f"MoE block: wrote {len(missing)} layer_{self.file_layer_idx} routed-expert files to {self.folder}")
+        return len(missing)
 
+    def _find(self, local_expert: int, proj: str) -> Path:
+        """The file to read: the TILE name first (one stat), else a lookup in the directory's listing - a K3 layer
+        reads 168 of them from a directory of tens of thousands of entries, which a glob a file lists in full each
+        time."""
+        direct = self._file(local_expert, proj)
+        if direct.is_file():
+            return direct
+        name = self._name(local_expert, proj)
+        for refresh in (False, True):
+            listing = None if refresh else _CACHE_LISTINGS.get(self.folder)
+            if listing is None:
+                listing = {}
+                with os.scandir(self.folder) as it:
+                    for e in it:
+                        if e.name.endswith(".tensorbin") and "_dtype_" in e.name:
+                            listing.setdefault(e.name.split("_dtype_", 1)[0], []).append(e.name)
+                _CACHE_LISTINGS[self.folder] = listing
+            hits = sorted(n for n in listing.get(name, []) if f"_dtype_{self._tag}_" in n)
+            if hits:
+                return self.folder / hits[0]
+        raise AssertionError(f"MoE block: no {name} ({self._tag}) in {self.folder}")
 
-def _cached_tensorbin(cache, name: str) -> Path:
-    """The tensorbin TtMoe's as_tensor wrote for cache_file_name `name` (`{name}_dtype_{dtype}_layout_{layout}`): the
-    bfp4 TILE name first (one stat), else a lookup in the directory's listing - a K3 layer reads 168 of them from a
-    directory of tens of thousands of entries, which a glob a file lists in full each time."""
-    cache = Path(cache)
-    direct = cache / f"{name}_dtype_BFLOAT4_B_layout_TILE.tensorbin"
-    if direct.is_file():
-        return direct
-    for refresh in (False, True):
-        listing = None if refresh else _CACHE_LISTINGS.get(cache)
-        if listing is None:
-            listing = {}
-            with os.scandir(cache) as it:
-                for e in it:
-                    if e.name.endswith(".tensorbin") and "_dtype_" in e.name:
-                        listing.setdefault(e.name.split("_dtype_", 1)[0], []).append(e.name)
-            _CACHE_LISTINGS[cache] = listing
-        hits = sorted(listing.get(name, []))
-        if hits:
-            return cache / hits[0]
-    raise AssertionError(f"MoE block: no {name} in {cache}")
-
-
-def device_sources(mesh, layer_idx: int, epc: int, cache, experts=None):
-    """TtMoe's cached routed experts of a layer straight to DRAM (bfp4 as stored, interleaved): flat_gather's sources,
-    s = le * 3 + (0 gate, 1 up, 2 down) - each [1, 1, in, out] a chip (W^T: the flat op's orientation). experts: the
-    local experts to load (default all epc), s counted from the first."""
-    srcs = []
-    for le in range(epc) if experts is None else experts:
-        for proj in ("gate", "up", "down"):
-            path = _cached_tensorbin(cache, f"layer_{layer_idx}.routed_expert.local_{le}_{proj}")
-            assert "BFLOAT4_B" in path.name, f"flat_gather copies bfp4 faces: {path.name}"
-            # (straight to the device, as TtMoe loads its cache - no host tensor of all 32 chips in Python)
-            t = ttnn.load_tensor(str(path), device=mesh)
-            if t.memory_config().buffer_type != ttnn.BufferType.DRAM or t.memory_config().is_sharded():
-                t = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
-            srcs.append(t)
-    return srcs
+    def load(self, experts=None) -> list:
+        """The files straight to DRAM (as stored, interleaved): flat_gather's sources, s = le * 3 + (0 gate, 1 up,
+        2 down) - each [1, 1, in, out] a chip (W^T: the flat op's orientation). experts: the local experts to load
+        (default all), s counted from the first."""
+        srcs = []
+        for le in range(self.experts_per_chip) if experts is None else experts:
+            for proj in self.PROJECTIONS:
+                # (straight to the device, as TtMoe loads its cache - no host tensor of all 32 chips in Python)
+                t = ttnn.load_tensor(str(self._find(le, proj)), device=self.mesh)
+                if t.memory_config().buffer_type != ttnn.BufferType.DRAM or t.memory_config().is_sharded():
+                    t = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
+                srcs.append(t)
+        return srcs
 
 
 class TtMoEBlockFfn:
@@ -293,27 +297,25 @@ class TtMoEBlockFfn:
         cache_path=None,
         state_dict=None,
         options: Optional[MoEBlockFfnOptions] = None,
+        # The layer number in the routed-expert file names of cache_path (a folder), when it isn't layer_idx: a model
+        # with a folder a layer may name every layer's files layer_0 (MiniMax-M3).
+        cache_layer_idx_override: Optional[int] = None,
     ):
         self.mesh, self.layer_idx, self.hf_config = mesh_device, int(layer_idx), hf_config
         self.options = options or MoEBlockFfnOptions()
-        self.cache = Path(cache_path) if cache_path is not None else None
+        self._file_layer_idx = self.layer_idx if cache_layer_idx_override is None else int(cache_layer_idx_override)
         # (everything model-specific comes from the model's adapter: moe_impl.py)
         self.adapter = model_adapter(model_cfg)
         self.dims, self.act = moe_block_dims(model_cfg)
         self.words_slab = moe_block_words_slab(model_cfg)
+        self.expert_cache = self._expert_cache(cache_path) if cache_path is not None else None
         # (a TtPrefillBlock state dict holding the MoE's host weights - gate_weights, shared_expert_weights,
         # routed_expert_weights, K3: latent_weights. When a cache_path is given, persist any missing routed-expert
         # tensorbins immediately and drop the reference so _LazyLayers frees this layer's host tensors before loading
         # the next layer instead of pinning every layer's experts in host RAM.)
         has_routed_sd = bool(state_dict and state_dict.get("routed_expert_weights") is not None)
-        if has_routed_sd and self.cache is not None:
-            _cache_routed_experts(
-                self.mesh,
-                self.layer_idx,
-                state_dict["routed_expert_weights"],
-                self.cache,
-                sp_axis=self.options.sp_axis,
-            )
+        if has_routed_sd and self.expert_cache is not None:
+            self.expert_cache.write_missing(state_dict["routed_expert_weights"])
             self.host_sd = None
         else:
             self.host_sd = state_dict if has_routed_sd else None
@@ -325,6 +327,11 @@ class TtMoEBlockFfn:
         self._prepared: dict = {}  # (head key, routed key) -> MoEBlockWeights
         self._block_uses: set = set()  # (block key, its token): the cached blocks this layer uses (_BLOCK_USERS)
         self._by_block: dict = {}  # id(block) -> (block, its MoEBlockWeights): a call's lookup, no planning
+
+    def _expert_cache(self, folder) -> RoutedExpertCache:
+        return RoutedExpertCache(
+            self.mesh, folder, self._file_layer_idx, self.dims.num_experts, sp_axis=self.options.sp_axis
+        )
 
     def _block(self, chunk, forward_chunks: int = 1):
         validate_moe_block_capacity(forward_chunks)
@@ -452,15 +459,16 @@ class TtMoEBlockFfn:
             for n in ("w_gu", "w_d")
         }
         if sources is not None:
-            cache = "host weights"  # (the log's label: no TtMoe cache, no checkpoint looked up)
+            source_label = "host weights"  # (no TtMoe cache, no checkpoint looked up)
         else:
-            cache = self.cache
-            if cache is None:
+            if self.expert_cache is None:
                 assert self.adapter is not None, "MoE block: a model without an adapter gives its cache_path"
-                cache = self.adapter.moe_block_routed_cache(tuple(self.mesh.shape), self.options.sp_axis)
+                folder = self.adapter.moe_block_routed_cache(tuple(self.mesh.shape), self.options.sp_axis)
                 assert (
-                    cache is not None
+                    folder is not None
                 ), f"MoE block: {type(self.adapter).__name__} gives its TtMoe cache as cache_path"
+                self.expert_cache = self._expert_cache(folder)
+            sources, source_label = self.expert_cache.load, self.expert_cache.folder
         for n in dst:
             pages = (int(dst[n].shape[-2]) // 32) * (int(dst[n].shape[-1]) // 32)
             got = sum(int(sub[n][0].numel()) for _, _, sub in batches)
@@ -469,11 +477,7 @@ class TtMoEBlockFfn:
         n_srcs = 0
         for e0, e1, sub in batches:
             t1 = time.time()
-            srcs = (
-                sources(range(e0, e1))
-                if sources is not None
-                else device_sources(self.mesh, self.layer_idx, epc, cache, experts=range(e0, e1))
-            )
+            srcs = sources(range(e0, e1))
             t2 = time.time()
             for n, (rows, fm) in sub.items():
                 gather(self.mesh, srcs, fm, dst[n], pages=rows)
@@ -493,12 +497,12 @@ class TtMoEBlockFfn:
         )
         logger.info(
             f"MoE block layer {self.layer_idx}: {n_srcs} tensorbins to DRAM {t_load:.0f} s, gather {t_gather:.1f} s "
-            f"in {len(batches)} batches ({cache})"
+            f"in {len(batches)} batches ({source_label})"
         )
         return gidx, dst["w_gu"], dst["w_d"]
 
     def _host_sources(self, experts):
-        """The state dict's routed experts as flat_gather's plain sources (device_sources' layout): per local expert le
+        """The state dict's routed experts as flat_gather's plain sources (RoutedExpertCache.load's layout): per local expert le
         and projection, chip n's expert n * epc + le transposed to [in, out], bfp4 in DRAM - a batch of experts at a
         time, so the host holds one projection of every chip at once (not the layer packed)."""
         R, C = tuple(self.mesh.shape)

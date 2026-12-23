@@ -116,8 +116,9 @@ class TtPrefillBlock(LightweightModule):
         indexers: the q-latent models' start-up check is left as it was, since DeepSeek-V3.2 has no real cache to prove
         a stricter check on.)
 
-        A model whose MoE is the MoE block alone (``MOE_BLOCK_ONLY``) needs only its routed experts in the cache:
-        the block reads the router and the shared expert from the checkpoint.
+        moe_impl: the MoE the layer will be BUILT with, resolved as the build resolves it (None: the model's default,
+        tt/moe_impl.py). The MoE block needs only its routed experts in the cache: it reads the router and the shared
+        expert from the checkpoint. A caller that builds with ``moe_impl="ttmoe"`` must pass it here too.
         """
         prefix = f"layer_{layer_idx}"
         if hf_config is not None:
@@ -168,9 +169,7 @@ class TtPrefillBlock(LightweightModule):
         if is_dense:
             if not TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn"):
                 return False
-        elif getattr(model_cfg, "MOE_BLOCK_ONLY", False) or (
-            model_cfg is not None and moe_impl is not None and moe_block_enabled(model_cfg, moe_impl)
-        ):
+        elif getattr(model_cfg, "MOE_BLOCK_ONLY", False) or moe_block_enabled(model_cfg, moe_impl):
             if not TtRoutedExpert.check_cache_complete(
                 cache_path, f"{prefix}.routed_expert", experts_per_chip, routed_expert_weights_dtype
             ):

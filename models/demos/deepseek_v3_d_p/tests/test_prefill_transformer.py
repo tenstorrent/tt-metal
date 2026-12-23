@@ -194,6 +194,7 @@ def run_model(
             experts_per_chip,
             first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
             model_cfg=variant.model_config,
+            moe_impl="ttmoe",  # (what this file builds)
         )
         if effective_cache_path
         else False
@@ -1013,6 +1014,7 @@ def test_glm_build_ttnn_cache(
             experts_per_chip,
             first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
             model_cfg=variant.model_config,
+            moe_impl="ttmoe",  # (what this file builds)
         )
 
     if _cache_complete():

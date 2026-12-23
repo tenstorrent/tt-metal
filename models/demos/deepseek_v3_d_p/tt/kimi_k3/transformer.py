@@ -75,7 +75,7 @@ class TtKimiK3Transformer(LightweightModule):
         routed_expert_weights_dtype=None,
         mtp_levels: int = 0,  # TtKimiK3Runtime rejects nonzero before this runs
         hf_config=None,  # (the runtime passes it; this check does not depend on the per-layer schedules)
-        moe_impl: str | None = None,  # (the runtime passes it; the layer markers cover either MoE)
+        moe_impl: str | None = None,  # (None: the model's default. A layer the block built is incomplete for TtMoe)
     ) -> bool:
         """Whether this rank's whole slice is on disk, in the signature the runtime calls.
 
@@ -102,7 +102,7 @@ class TtKimiK3Transformer(LightweightModule):
                 f"Kimi-K3 cache at {cache_path}: layers {stale} lack current-format attention weights (KDA or "
                 f"indexer); rebuild them from the checkpoint (load_layer_state_dict_cached rebuilds only those)"
             )
-        return all(layer_is_cached(root, idx, model_cfg, listing=listing) for idx in layers)
+        return all(layer_is_cached(root, idx, model_cfg, listing=listing, moe_impl=moe_impl) for idx in layers)
 
     def __init__(
         self,
