@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from conftest import skip_for_wormhole
 from helpers.param_config import parametrize, runtime
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_sfpu_sdpa_exp_unclamped import (
@@ -19,7 +18,6 @@ PERF_INPUT_RANGE = INPUT_RANGES[0]
 
 
 @pytest.mark.perf
-@skip_for_wormhole
 @parametrize(
     formats=FORMATS,
     scale_en=[False, True],

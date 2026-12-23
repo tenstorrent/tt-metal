@@ -44,7 +44,6 @@ skips a second, no-op conversion in the packer.
 """
 
 import torch
-from conftest import skip_for_wormhole
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
@@ -79,7 +78,6 @@ BF16_HALF = 0x3F00
 INPUT_RANGES = [(-20.0, 0.0), (-88.0, 0.0), (-4.0, 4.0), (-400.0, 0.0)]
 
 
-@skip_for_wormhole
 @parametrize(
     formats=FORMATS,
     input_range=runtime(INPUT_RANGES),
