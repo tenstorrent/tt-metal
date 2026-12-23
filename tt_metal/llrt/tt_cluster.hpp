@@ -225,6 +225,11 @@ public:
         tt::tt_metal::CoreCoord core_start,
         tt::tt_metal::CoreCoord core_end,
         uint64_t addr) const;
+    // TT_METAL_QUASAR_PARK_WORKER: host multicasts to the chip skip this virtual worker core. Set by the firmware
+    // initializer once its checks pass.
+    void set_quasar_parked_worker(ChipId chip_id, tt::tt_metal::CoreCoord virtual_core) {
+        quasar_parked_worker_[chip_id] = virtual_core;
+    }
 
     std::uint32_t get_numa_node_for_device(uint32_t device_id) const {
         // Simulation/mock/emule chips do not have host NUMA affinity; UMD throws if queried.
@@ -481,6 +486,8 @@ private:
     // Data Structures Tracking Virtual Coordinates
     std::unordered_map<tt_cxy_pair, tt_cxy_pair> virtual_to_umd_coord_mapping_;
     std::unordered_map<ChipId, std::unordered_set<tt::tt_metal::CoreCoord>> virtual_worker_cores_;
+    // Written only during the one-device-at-a-time launch phase, read-only afterwards.
+    std::unordered_map<ChipId, tt::tt_metal::CoreCoord> quasar_parked_worker_;
     std::unordered_map<ChipId, std::unordered_set<tt::tt_metal::CoreCoord>> virtual_dispatch_cores_;
     std::unordered_map<ChipId, std::unordered_set<tt::tt_metal::CoreCoord>> virtual_eth_cores_;
     std::unordered_map<ChipId, std::unordered_set<tt::tt_metal::CoreCoord>> virtual_dram_cores_;

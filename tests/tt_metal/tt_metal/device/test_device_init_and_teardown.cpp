@@ -10,8 +10,12 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <chrono>
 #include <optional>
+#include <set>
 #include <string>
+#include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -20,6 +24,7 @@
 #include "hostdevcommon/common_values.hpp"
 #include <tt-metalium/workload/program.hpp>
 #include "impl/context/metal_context.hpp"
+#include "impl/device/firmware/risc_firmware_initializer.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
 #include "llrt/get_platform_architecture.hpp"
@@ -138,6 +143,96 @@ TEST_P(DeviceParamFixture, TensixDeviceLoadBlankKernels) {
     for (auto& [id, device] : devices) {
         ASSERT_TRUE(unit_tests_common::basic::test_device_init::load_all_blank_kernels(device));
     }
+    for (auto& [id, device] : devices) {
+        device->close();
+    }
+}
+
+// With TT_METAL_QUASAR_PARK_WORKER set, the worker it names must boot parked: no firmware, only the stub, which stores
+// the postcode. The control is worker (0,0), or the last worker when (0,0) is parked: it boots normally, so it shows
+// what a worker that was not parked looks like.
+TEST(DeviceBootPark, QuasarBootWithLastWorkerParked) {
+    // Checked first, so a run without the variable never creates the context.
+    if (std::getenv("TT_METAL_QUASAR_PARK_WORKER") == nullptr) {
+        GTEST_SKIP() << "TT_METAL_QUASAR_PARK_WORKER is not set";
+    }
+    // A repeat in the same process would write the sentinels into firmware that is already running.
+    static bool ran = false;
+    if (std::exchange(ran, true)) {
+        GTEST_SKIP() << "needs its own process: a second run writes the sentinels into running firmware";
+    }
+    // The firmware initializer refuses to park with any of these on; L1 clear would wipe the sentinels.
+    const auto& rtoptions = MetalContext::instance().rtoptions();
+    if (MetalContext::instance().hal().get_arch() != tt::ARCH::QUASAR || rtoptions.get_fast_dispatch() ||
+        rtoptions.get_clear_l1() || rtoptions.get_watcher_enabled() ||
+        rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) || rtoptions.get_profiler_enabled()) {
+        GTEST_SKIP() << "Parking needs Quasar, slow dispatch, no L1 clear, and no watcher, DPRINT or device profiler";
+    }
+
+    auto& cluster = MetalContext::instance().get_cluster();
+    const auto& hal = MetalContext::instance().hal();
+    const std::set<ChipId> chip_ids = cluster.mmio_chip_ids();
+    const ChipId device_id = *chip_ids.begin();
+    const CoreCoord grid = cluster.get_soc_desc(device_id).get_grid_size(CoreType::TENSIX);
+    if (grid.x * grid.y < 2) {
+        GTEST_SKIP() << "Parking needs at least 2 workers: one parked and one control";
+    }
+    const CoreCoord park = rtoptions.get_quasar_park_worker().value();
+    const CoreCoord target = cluster.get_virtual_coordinate_from_logical_coordinates(device_id, park, CoreType::WORKER);
+    const CoreCoord control = cluster.get_virtual_coordinate_from_logical_coordinates(
+        device_id, park == CoreCoord(0, 0) ? CoreCoord(grid.x - 1, grid.y - 1) : CoreCoord(0, 0), CoreType::WORKER);
+    const uint32_t tensix = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    const auto& dm = hal.get_jit_build_config(tensix, 0, 0);
+    const uint64_t postcode_addr = dm.fw_base_addr + kQuasarParkPostcodeOffset;
+
+    // Places a normal boot writes: DM and TRISC firmware, launch, go and bank tables.
+    std::set<uint64_t> sentinel_addrs = {
+        dm.fw_base_addr + 0x100,
+        hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::LAUNCH),
+        hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::GO_MSG),
+        hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::BANK_TO_NOC_SCRATCH)};
+    const uint32_t compute = static_cast<uint32_t>(HalProcessorClassType::COMPUTE);
+    for (uint32_t trisc = 0; trisc < hal.get_processor_types_count(HalProgrammableCoreType::TENSIX, compute); trisc++) {
+        sentinel_addrs.insert(hal.get_jit_build_config(tensix, compute, trisc).fw_base_addr);
+    }
+    constexpr uint32_t kSentinel = 0x5EED5EED;
+    auto read_word = [&](const CoreCoord& core, uint64_t addr) {
+        uint32_t word = 0;
+        cluster.read_core(&word, sizeof(word), tt_cxy_pair(device_id, core), addr);
+        return word;
+    };
+    for (const CoreCoord& core : {target, control}) {
+        for (uint64_t addr : sentinel_addrs) {
+            cluster.write_core(&kSentinel, sizeof(kSentinel), tt_cxy_pair(device_id, core), addr);
+        }
+        cluster.write_core(&kSentinel, sizeof(kSentinel), tt_cxy_pair(device_id, core), postcode_addr);
+    }
+
+    // Boot passes only if the wait skipped the parked worker.
+    vector<ChipId> ids(chip_ids.begin(), chip_ids.end());
+    const auto& dispatch_core_config = MetalContext::instance().resolve_dispatch_core_config();
+    auto devices = distributed::MeshDevice::create_unit_meshes(
+        ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config);
+
+    // The stub ran before the boot wait ended, so the postcode is normally there already.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (read_word(target, postcode_addr) != kQuasarParkPostcode && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_EQ(read_word(target, postcode_addr), kQuasarParkPostcode) << "parked worker " << target.str();
+    EXPECT_EQ(read_word(target, dm.fw_launch_addr), dm.fw_launch_addr_value) << "parked worker " << target.str();
+    for (uint32_t i = 0; i < kQuasarParkStub.size(); i++) {
+        EXPECT_EQ(read_word(target, dm.fw_base_addr + (i * sizeof(uint32_t))), kQuasarParkStub[i])
+            << "parked worker " << target.str() << ": stub word " << i;
+    }
+    for (uint64_t addr : sentinel_addrs) {
+        EXPECT_EQ(read_word(target, addr), kSentinel)
+            << "parked worker " << target.str() << " was written at 0x" << std::hex << addr;
+        EXPECT_NE(read_word(control, addr), kSentinel)
+            << "control worker " << control.str() << " was not written at 0x" << std::hex << addr;
+    }
+    EXPECT_NE(read_word(control, postcode_addr), kQuasarParkPostcode) << "control worker " << control.str();
+
     for (auto& [id, device] : devices) {
         device->close();
     }

@@ -970,6 +970,13 @@ unit_tests_device:
     # env:
     #   TT_METAL_SLOW_DISPATCH_MODE: 1
 
+  # Boot with the last worker parked on a postcode stub. Its own process: one parked boot per emulator session.
+  - filter: "DeviceBootPark.QuasarBootWithLastWorkerParked"
+    config: 2x3_DISPATCH
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+      TT_METAL_QUASAR_PARK_WORKER: "1,0"
+
 unit_tests_dispatch:
 # Verify dispatch_s is running when running fast dispatch on dispatch engines
   - filter: "*QuasarDispatchSInstantiatedAndRunning*"

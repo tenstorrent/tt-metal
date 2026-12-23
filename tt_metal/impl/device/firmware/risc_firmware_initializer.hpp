@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -25,6 +27,17 @@ class dispatch_core_manager;
 namespace internal {
 class DeviceEventListener;
 }  // namespace internal
+
+// TT_METAL_QUASAR_PARK_WORKER: the stub every DM of the parked worker runs from the DM firmware base. It stores
+// kQuasarParkPostcode ("PARK" in L1 byte order) at the base + kQuasarParkPostcodeOffset, then spins.
+inline constexpr std::array<uint32_t, 5> kQuasarParkStub = {
+    0x00400297,   // auipc t0, 0x400: the base's uncached alias
+    0x4B524337,   // lui t1, 0x4B524
+    0x15030313,   // addi t1, t1, 0x150
+    0x0462A023,   // sw t1, 0x40(t0)
+    0x0000006F};  // jal x0, 0
+inline constexpr uint32_t kQuasarParkPostcode = 0x4B524150;
+inline constexpr uint32_t kQuasarParkPostcodeOffset = 0x40;
 
 class RiscFirmwareInitializer : public FirmwareInitializer {
 public:

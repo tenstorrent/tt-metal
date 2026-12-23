@@ -81,6 +81,115 @@ std::vector<internal::DeviceEventHandler> device_event_handlers(MetalContext& ct
     return handlers;
 }
 
+// Logs where each core in `cores` stopped: every processor's run state and, when the watcher records waypoints, its
+// last waypoint. Reads L1 only, so it works while the cores hang. Never throws: the caller's error is the one reported.
+void log_boot_state(
+    const Hal& hal,
+    const Cluster& cluster,
+    const llrt::RunTimeOptions& rtoptions,
+    ChipId device_id,
+    const std::unordered_set<CoreCoord>& cores) {
+    // The run-state byte map below is Quasar's layout (core_config.h subordinate_map_t).
+    if (hal.get_arch() != tt::ARCH::QUASAR || cores.empty()) {
+        return;
+    }
+    try {
+        // The watcher writes 'X' into every waypoint even when it is off, so print them only when it records them.
+        const bool waypoints = rtoptions.get_watcher_enabled() && !rtoptions.watcher_status_disabled();
+        // Same letters as the watcher log; an unknown value prints as hex instead of throwing.
+        auto state_str = [](uint8_t state) -> std::string {
+            switch (state) {
+                case dev_msgs::RUN_MSG_DONE: return "D";
+                case dev_msgs::RUN_MSG_INIT: return "I";
+                case dev_msgs::RUN_MSG_GO: return "G";
+                case dev_msgs::RUN_MSG_RESET_READ_PTR: return "R";
+                case dev_msgs::RUN_MSG_RESET_READ_PTR_FROM_HOST: return "H";
+                case dev_msgs::RUN_MSG_REPLAY_TRACE: return "T";
+                case dev_msgs::RUN_SYNC_MSG_LOAD: return "L";
+                case dev_msgs::RUN_SYNC_MSG_WAITING_FOR_RESET: return "W";
+                case dev_msgs::RUN_SYNC_MSG_INIT_SYNC_REGISTERS: return "S";
+                case dev_msgs::RUN_SYNC_MSG_DFB_DRAINING: return "E";
+                default: return fmt::format("0x{:02x}", state);
+            }
+        };
+        // Walk the logical Tensix grid in (y, x) order, then the dispatch engines: a stable order, and the logical
+        // coordinate without a reverse lookup (UMD has none for dispatch engines).
+        const metal_SocDescriptor& soc_desc = cluster.get_soc_desc(device_id);
+        const CoreCoord grid = soc_desc.get_grid_size(CoreType::TENSIX);
+        std::vector<std::pair<CoreCoord, CoreType>> logical_cores;
+        for (uint32_t y = 0; y < grid.y; y++) {
+            for (uint32_t x = 0; x < grid.x; x++) {
+                logical_cores.emplace_back(CoreCoord(x, y), CoreType::WORKER);
+            }
+        }
+        for (const CoreCoord& logical : detail::get_quasar_soc_dispatch_engine_logical_cores(soc_desc)) {
+            logical_cores.emplace_back(logical, CoreType::DISPATCH);
+        }
+        // Only the cores in the set print, so the header counts those.
+        std::erase_if(logical_cores, [&](const auto& entry) {
+            return !cores.contains(
+                cluster.get_virtual_coordinate_from_logical_coordinates(device_id, entry.first, entry.second));
+        });
+        log_error(
+            LogDevice,
+            "Device {}: boot state of {} core(s) still not done. Per processor: run state (D done, I init, watcher "
+            "letters, 0xNN unknown)[@waypoint]. TRISC states are stale until DM0 reaches NTW; DE-DM1..7 are never "
+            "reset. {}",
+            device_id,
+            logical_cores.size(),
+            waypoints ? "Waypoint X = none reached yet." : "Waypoints off: set TT_METAL_WATCHER=1 to record them.");
+        for (const auto& [logical, core_type] : logical_cores) {
+            const CoreCoord core =
+                cluster.get_virtual_coordinate_from_logical_coordinates(device_id, logical, core_type);
+            const auto type =
+                core_type == CoreType::WORKER ? HalProgrammableCoreType::TENSIX : HalProgrammableCoreType::DISPATCH;
+            const auto& factory = hal.get_dev_msgs_factory(type);
+            const tt_cxy_pair target(device_id, core);
+            auto go = factory.create<dev_msgs::go_msg_t>();
+            cluster.read_core(go.data(), go.size(), target, hal.get_dev_noc_addr(type, HalL1MemAddrType::GO_MSG));
+            auto sync = factory.create<dev_msgs::subordinate_sync_msg_t>();
+            cluster.read_core(
+                sync.data(),
+                sync.size(),
+                target,
+                hal.get_dev_noc_addr(type, HalL1MemAddrType::MAILBOX) +
+                    factory.offset_of<dev_msgs::mailboxes_t>(dev_msgs::mailboxes_t::Field::subordinate_sync));
+            const uint32_t num_processors = hal.get_num_risc_processors(type);
+            const uint32_t waypoint_size = factory.size_of<dev_msgs::debug_waypoint_msg_t>();
+            std::vector<char> waypoint(waypoints ? num_processors * waypoint_size : 0);
+            if (waypoints) {
+                cluster.read_core(
+                    waypoint.data(),
+                    waypoint.size(),
+                    target,
+                    hal.get_dev_noc_addr(type, HalL1MemAddrType::WATCHER) +
+                        factory.offset_of<dev_msgs::watcher_msg_t>(dev_msgs::watcher_msg_t::Field::debug_waypoint));
+            }
+            const uint32_t num_dms =
+                hal.get_processor_types_count(type, static_cast<uint32_t>(HalProcessorClassType::DM));
+            std::string line;
+            for (uint32_t p = 0; p < num_processors; p++) {
+                // DM1-DM7 hold bytes 0-6, byte 7 is padding, TRISC p holds byte p (core_config.h subordinate_map_t).
+                const uint8_t state = p == 0 ? go.view().signal() : sync.view().map()[p < num_dms ? p - 1 : p];
+                line += fmt::format(" {}={}", hal.get_processor_class_name(type, p, true), state_str(state));
+                if (waypoints) {
+                    std::string name;
+                    for (uint32_t i = 0; i < waypoint_size && waypoint[(p * waypoint_size) + i] != 0; i++) {
+                        const char c = waypoint[(p * waypoint_size) + i];
+                        name += (c >= 0x20 && c < 0x7f) ? c : '?';
+                    }
+                    line += "@" + (name.empty() ? std::string("-") : name);
+                }
+            }
+            log_error(LogDevice, "Device {} core {} virtual {}:{}", device_id, logical.str(), core.str(), line);
+        }
+    } catch (const std::exception& e) {
+        log_warning(LogDevice, "Device {}: could not read the boot state: {}", device_id, e.what());
+    } catch (...) {
+        log_warning(LogDevice, "Device {}: could not read the boot state", device_id);
+    }
+}
+
 }  // namespace
 
 RiscFirmwareInitializer::RiscFirmwareInitializer(
@@ -1267,6 +1376,18 @@ void RiscFirmwareInitializer::initialize_firmware(
             } else {
                 cluster_.noc_multicast_write(
                     &zero, sizeof(zero), device_id, start_core, end_core.value(), fw_shared_globals_ready_addr);
+                // DM1-DM7 each set their byte to DONE when they boot, so a DM that never starts holds DM0's boot wait.
+                const uint64_t dms_not_done = dev_msgs::RUN_SYNC_MSG_ALL_SUBORDINATES_DMS_INIT;
+                const DeviceAddr subordinate_sync_addr =
+                    mailbox_addr +
+                    factory.offset_of<dev_msgs::mailboxes_t>(dev_msgs::mailboxes_t::Field::subordinate_sync);
+                cluster_.noc_multicast_write(
+                    &dms_not_done,
+                    sizeof(dms_not_done),
+                    device_id,
+                    start_core,
+                    end_core.value(),
+                    subordinate_sync_addr);
             }
         }
     };
@@ -1551,6 +1672,44 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
     std::unordered_set<CoreCoord> not_done_cores;
     CoreCoord logical_grid_size = cluster_.get_soc_desc(device_id).get_grid_size(CoreType::TENSIX);
 
+    // TT_METAL_QUASAR_PARK_WORKER: before any firmware write, give the parked worker the stub and the normal L1[0]
+    // jump to it, then keep it out of every later host multicast.
+    std::optional<CoreCoord> parked_core;
+    if (const auto& park = rtoptions_.get_quasar_park_worker(); park.has_value()) {
+        TT_FATAL(
+            cluster_.arch() == ARCH::QUASAR && rtoptions_.get_simulator_enabled() && !rtoptions_.is_qsr_s1_simulator(),
+            "TT_METAL_QUASAR_PARK_WORKER: Quasar ttsim or emulator only (not qsr.s1)");
+        // The watcher, DPRINT and the profiler read or write every worker, and the parked one holds no valid mailbox.
+        TT_FATAL(
+            !rtoptions_.get_fast_dispatch() && !rtoptions_.get_watcher_enabled() &&
+                !rtoptions_.get_feature_enabled(llrt::RunTimeDebugFeatureDprint) && !rtoptions_.get_profiler_enabled(),
+            "TT_METAL_QUASAR_PARK_WORKER: needs slow dispatch, and no watcher, DPRINT or device profiler");
+        TT_FATAL(
+            logical_grid_size.x * logical_grid_size.y > 1 && park->x < logical_grid_size.x &&
+                park->y < logical_grid_size.y,
+            "TT_METAL_QUASAR_PARK_WORKER: {} must be inside the {} worker grid, and the grid needs a second worker",
+            park->str(),
+            logical_grid_size.str());
+        parked_core = cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, *park, CoreType::WORKER);
+        cluster_.set_quasar_parked_worker(device_id, *parked_core);
+        // The stub, then zeros up to and including the postcode word.
+        std::array<uint32_t, (kQuasarParkPostcodeOffset / sizeof(uint32_t)) + 1> stub{};
+        std::copy(kQuasarParkStub.begin(), kQuasarParkStub.end(), stub.begin());
+        const auto& dm =
+            hal_.get_jit_build_config(hal_.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX), 0, 0);
+        cluster_.write_core(stub.data(), sizeof(stub), tt_cxy_pair(device_id, *parked_core), dm.fw_base_addr);
+        cluster_.write_core(
+            &dm.fw_launch_addr_value, sizeof(uint32_t), tt_cxy_pair(device_id, *parked_core), dm.fw_launch_addr);
+        log_info(
+            LogDevice,
+            "Device {}: worker {} (virtual {}) parked: no firmware; its stub writes 0x{:08x} at 0x{:x}",
+            device_id,
+            park->str(),
+            parked_core->str(),
+            kQuasarParkPostcode,
+            dm.fw_base_addr + kQuasarParkPostcodeOffset);
+    }
+
     auto dev_msgs_factory = hal_.get_dev_msgs_factory(HalProgrammableCoreType::TENSIX);
     auto core_info = populate_core_info_msg(device_id, HalProgrammableCoreType::TENSIX);
     auto launch_msg = dev_msgs_factory.create<dev_msgs::launch_msg_t>();
@@ -1733,6 +1892,10 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
     for (const auto& dispatch_core : dispatch_not_done_cores) {
         cluster_.deassert_risc_reset_at_core(tt_cxy_pair(device_id, dispatch_core), tt::umd::RiscType::ALL);
     }
+    // The parked worker was released with the others, but it runs the stub and never reports done.
+    if (parked_core.has_value()) {
+        not_done_cores.erase(*parked_core);
+    }
 
     log_debug(LogDevice, "Waiting for firmware init complete");
     const int timeout_ms = firmware_wait_timeout_ms(rtoptions_);
@@ -1740,6 +1903,7 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         llrt::internal_::wait_until_cores_done(
             descriptor_->metal_context(), device_id, dev_msgs::RUN_MSG_INIT, not_done_cores, timeout_ms);
     } catch (std::runtime_error&) {
+        log_boot_state(hal_, cluster_, rtoptions_, device_id, not_done_cores);
         TT_THROW("Device {} init: failed to initialize FW! Try resetting the board.", device_id);
     }
     log_debug(LogDevice, "Firmware init complete");
@@ -1761,6 +1925,7 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
             llrt::internal_::wait_until_cores_done(
                 descriptor_->metal_context(), device_id, dev_msgs::RUN_MSG_INIT, dispatch_not_done_cores, timeout_ms);
         } catch (std::runtime_error&) {
+            log_boot_state(hal_, cluster_, rtoptions_, device_id, dispatch_not_done_cores);
             TT_THROW("Device {} init: failed to initialize dispatch-engine FW!", device_id);
         }
         log_info(LogDevice, "Dispatch-engine firmware init complete");

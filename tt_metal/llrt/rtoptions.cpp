@@ -106,6 +106,7 @@ enum class EnvVarID {
     TT_METAL_DISABLE_FDS,               // Quasar: send dispatch-engine go/done over the NOC instead of FDS
     TT_METAL_NOC_ATT,                   // Quasar: NoC address-translation-table map for device traffic
     TT_METAL_SKIP_LOADING_FW,           // Skip firmware loading
+    TT_METAL_QUASAR_PARK_WORKER,        // Quasar simulators: boot with one worker parked on a postcode stub
     // ========================================
     // HARDWARE CONFIGURATION
     // ========================================
@@ -285,10 +286,10 @@ enum class EnvVarID {
     // ========================================
     // FABRIC CONFIGURATION
     // ========================================
-    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS, // Multi-host pre-router-sync barrier timeout in milliseconds
-    TT_METAL_FABRIC_OPT_LEVEL,                          // Override fabric kernel compiler optimization level
-    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,               // Carry inter-mesh traffic on VC0, with no VC1
-    TT_TOPOLOGY_SOLVER_ENGINE,                          // sat|dfs: topology mapping backend (fabric)
+    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS,  // Multi-host pre-router-sync barrier timeout in milliseconds
+    TT_METAL_FABRIC_OPT_LEVEL,                           // Override fabric kernel compiler optimization level
+    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,                // Carry inter-mesh traffic on VC0, with no VC1
+    TT_TOPOLOGY_SOLVER_ENGINE,                           // sat|dfs: topology mapping backend (fabric)
 
     // ========================================
     // JIT BUILD CONFIGURATION
@@ -928,6 +929,24 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false (load firmware)
         // Usage: export TT_METAL_SKIP_LOADING_FW=1
         case EnvVarID::TT_METAL_SKIP_LOADING_FW: this->skip_loading_fw = true; break;
+
+        // TT_METAL_QUASAR_PARK_WORKER
+        // Quasar ttsim or emulator, slow dispatch: boot with the worker at logical "x,y" parked. It gets no
+        // firmware, runs a stub that stores a postcode (risc_firmware_initializer.hpp), and the boot wait skips it.
+        // Boot tests only: a program that uses the parked worker never completes.
+        // Default: unset
+        // Usage: export TT_METAL_QUASAR_PARK_WORKER=1,0
+        case EnvVarID::TT_METAL_QUASAR_PARK_WORKER: {
+            uint32_t x = 0;
+            uint32_t y = 0;
+            char extra = 0;
+            TT_FATAL(
+                sscanf(value, "%u,%u%c", &x, &y, &extra) == 2,
+                "TT_METAL_QUASAR_PARK_WORKER must be \"x,y\" (logical worker coordinates), got \"{}\"",
+                value);
+            this->quasar_park_worker = tt_metal::CoreCoord(x, y);
+            break;
+        }
 
         // ========================================
         // HARDWARE CONFIGURATION

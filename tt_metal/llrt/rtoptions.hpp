@@ -302,6 +302,7 @@ class RunTimeOptions {
     std::optional<uint32_t> tdp_limit_watts;
 
     bool skip_loading_fw = false;
+    std::optional<tt_metal::CoreCoord> quasar_park_worker;  // TT_METAL_QUASAR_PARK_WORKER, logical
 
     bool jit_analytics_enabled = false;
     // TT_METAL_RISCV_DEBUG_INFO when set; unset, get_riscv_debug_info_enabled() picks the default.
@@ -909,6 +910,7 @@ public:
     bool get_tracy_mid_run_push() const { return tracy_mid_run_push; }
 
     bool get_skip_loading_fw() const { return skip_loading_fw; }
+    const std::optional<tt_metal::CoreCoord>& get_quasar_park_worker() const { return quasar_park_worker; }
 
     bool get_jit_analytics_enabled() const { return jit_analytics_enabled; }
     void set_jit_analytics_enabled(bool enable) { jit_analytics_enabled = enable; }

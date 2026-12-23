@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar only: with device prints enabled on a Tensix tile, firmware init must complete and DM0
-// plus all 16 TRISCs must print their boot banners, tagged as firmware lines. Guards the TRISC
-// start-up order in dm.cc.
+// Quasar only: with device prints enabled on every Tensix tile, firmware init must complete and DM0
+// plus all 16 TRISCs of every worker core must print their boot banners, tagged as firmware lines. Guards the
+// TRISC start-up order in dm.cc.
 
 #include <gtest/gtest.h>
 #include <fmt/format.h>
@@ -29,14 +29,13 @@
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
 #include "llrt/hal.hpp"
+#include "llrt/tt_cluster.hpp"
 
 using namespace tt;
 using namespace tt::tt_metal;
 
 namespace CMAKE_UNIQUE_NAMESPACE {
 namespace {
-
-constexpr CoreCoord kBootCore{0, 0};
 
 std::string ReadWholeFile(const std::string& file_name) {
     std::ifstream in(file_name);
@@ -78,8 +77,8 @@ bool ContainsInOrder(const std::string& text, const std::vector<std::string>& li
     return true;
 }
 
-// Opens the devices itself, with device prints enabled on kBootCore only, so the banner printed by
-// the firmware launch that this open performs lands in this fixture's output file.
+// Opens the devices itself, with device prints enabled on every worker core, so the banners printed
+// by the firmware launch that this open performs land in this fixture's output file.
 class QuasarFwBootPrintFixture : public DebugToolsMeshFixture {
 protected:
     static constexpr auto kFeature = tt::llrt::RunTimeDebugFeatureDprint;
@@ -108,7 +107,7 @@ protected:
             rtoptions.set_feature_all_cores(kFeature, core_type, tt::llrt::RunTimeDebugClassNoneSpecified);
             cores[core_type] = {};
         }
-        cores[CoreType::WORKER] = {kBootCore};
+        rtoptions.set_feature_all_cores(kFeature, CoreType::WORKER, tt::llrt::RunTimeDebugClassAll);
         rtoptions.set_feature_enabled(kFeature, true);
         rtoptions.set_feature_cores(kFeature, std::move(cores));
         rtoptions.set_feature_all_chips(kFeature, true);
@@ -157,19 +156,25 @@ TEST_F(QuasarFwBootPrintFixture, TensixFirmwareBootBannerWithPrintsEnabled) {
 
     for (auto& mesh_device : this->devices_) {
         const auto device_id = mesh_device->get_device_ids()[0];
-        // Each firmware line starts with the tag as the manual gives it, and then the prefix.
-        const std::string core_prefix = fmt::format("[FW] {}:{}-{}:", device_id, kBootCore.x, kBootCore.y);
         const std::string dm0 = hal.get_processor_class_name(HalProgrammableCoreType::TENSIX, 0, true);
-        const std::string dm0_initialized = fmt::format("{}{}: DM0-FW: initialized", core_prefix, dm0);
-        const std::string dm0_deasserted = fmt::format("{}{}: DM0-FW: deasserted TRISC", core_prefix, dm0);
-
-        const std::vector<std::string> required = {dm0_initialized, dm0_deasserted};
+        // Every worker core the firmware launch boots. `required` holds two DM0 lines per core, in order.
+        const CoreCoord grid =
+            MetalContext::instance().get_cluster().get_soc_desc(device_id).get_grid_size(CoreType::TENSIX);
+        std::vector<std::string> required;
         std::vector<std::pair<std::string, std::string>> trisc_lines;
-        for (uint32_t idx = dm_count; idx < dm_count + trisc_count; ++idx) {
-            const std::string risc = hal.get_processor_class_name(HalProgrammableCoreType::TENSIX, idx, true);
-            trisc_lines.emplace_back(
-                fmt::format("{}{}: hartid: {}", core_prefix, risc, idx),
-                fmt::format("{}{}: TRISC-FW: initialized", core_prefix, risc));
+        for (uint32_t y = 0; y < grid.y; y++) {
+            for (uint32_t x = 0; x < grid.x; x++) {
+                // Each firmware line starts with the tag as the manual gives it, and then the prefix.
+                const std::string core_prefix = fmt::format("[FW] {}:{}-{}:", device_id, x, y);
+                required.push_back(fmt::format("{}{}: DM0-FW: initialized", core_prefix, dm0));
+                required.push_back(fmt::format("{}{}: DM0-FW: deasserted TRISC", core_prefix, dm0));
+                for (uint32_t idx = dm_count; idx < dm_count + trisc_count; ++idx) {
+                    const std::string risc = hal.get_processor_class_name(HalProgrammableCoreType::TENSIX, idx, true);
+                    trisc_lines.emplace_back(
+                        fmt::format("{}{}: hartid: {}", core_prefix, risc, idx),
+                        fmt::format("{}{}: TRISC-FW: initialized", core_prefix, risc));
+                }
+            }
         }
 
         // The TRISCs print after they report DONE, so give the print server a moment to catch up.
@@ -183,8 +188,13 @@ TEST_F(QuasarFwBootPrintFixture, TensixFirmwareBootBannerWithPrintsEnabled) {
 
         EXPECT_TRUE(missing.empty()) << "Device " << device_id << ": boot banner lines missing from the print output:\n"
                                      << fmt::format("{}", fmt::join(missing, "\n"));
-        // The file helpers skip tagged lines, so check the order in the whole text.
-        const bool in_order = ContainsInOrder(ReadWholeFile(dprint_file_name), required);
+        // The file helpers skip tagged lines, so check the order in the whole text. Lines of different worker
+        // cores interleave, so the order is checked per core.
+        const std::string text = ReadWholeFile(dprint_file_name);
+        bool in_order = true;
+        for (size_t i = 0; i + 1 < required.size(); i += 2) {
+            in_order = in_order && ContainsInOrder(text, {required[i], required[i + 1]});
+        }
         if (!in_order) {
             DumpFile(dprint_file_name);
         }
