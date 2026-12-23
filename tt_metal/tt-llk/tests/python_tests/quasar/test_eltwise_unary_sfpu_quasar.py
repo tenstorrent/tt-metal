@@ -213,6 +213,10 @@ DIGAMMA_RTOL = {
 # or two Newton steps on the bf16 table's reciprocal, 2 with none).
 DIGAMMA_MAX_ULP = {DataFormat.Float16_b: 1}
 
+# Largest Float16_b ULP error of erfinv against the golden over the whole tile, near-zero lanes included
+# (measured 1).
+ERFINV_MAX_ULP = {DataFormat.Float16_b: 1}
+
 
 def _erf_erfc_atol(mathop, approx_mode, formats):
     if (
@@ -1945,7 +1949,7 @@ OP_CONFIGS = [
         MathOperation.LogWithBase, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True
     ),
     OpConfig(MathOperation.Log10, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
-    # Shares the log kernel's calculate_log_body.
+    # On fp32 Dest, shares the log kernel's calculate_log_body.
     OpConfig(MathOperation.Erfinv, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Tanh, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Sigmoid, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
@@ -2676,6 +2680,14 @@ def run_eltwise_unary_sfpu_quasar(
             assert (
                 worst <= budget
             ), f"digamma is {worst} ULP from the golden (budget {budget})"
+
+    if mathop == MathOperation.Erfinv and formats.output_format in ERFINV_MAX_ULP:
+        budget = ERFINV_MAX_ULP[formats.output_format]
+        dtype = ulp_dtype(formats.output_format)
+        worst = int(ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max())
+        assert (
+            worst <= budget
+        ), f"erfinv is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Mish:
         values = _mish_large_negatives(src_A.dtype)
