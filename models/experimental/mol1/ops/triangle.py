@@ -382,40 +382,43 @@ class TriangleMultiplicationOp:
 
         # 5. Triangular contraction across k via batched [c_hidden, N_in, N_in] matmul.
         #    Both inputs use fast permute((2, 0, 1)) + transpose_a/b (eliminating 4.7x slower permute((2, 1, 0))).
-        a_perm = ttnn.permute(a, (2, 0, 1), pad_value=0.0)
-        b_perm = ttnn.permute(b, (2, 0, 1), pad_value=0.0)
-        ttnn.deallocate(a)
-        ttnn.deallocate(b)
+        if self.dtype == ttnn.float32 and n_in > 900 and self.c_hidden >= 128:
+            # At N=1218 FP32, full [c_hidden, N, N] tensors (a_perm, b_perm, p) are 2.79 GB each.
+            # Channel-slabbing 128 channels at a time directly from [N, N, C] keeps peak < 2.2 GB
+            # (fitting all 577M pipeline weights + FP32 ConfidenceHead cleanly in 32 GB DRAM).
+            c_step = 128
+            x_chunks: list[ttnn.Tensor] = []
+            for c0 in range(0, self.c_hidden, c_step):
+                c1 = min(c0 + c_step, self.c_hidden)
+                a_c = ttnn.slice(a, [0, 0, c0], [n_in, n_in, c1], pad_value=0.0)
+                ap_c = ttnn.permute(a_c, (2, 0, 1), pad_value=0.0)
+                ttnn.deallocate(a_c)
+                b_c = ttnn.slice(b, [0, 0, c0], [n_in, n_in, c1], pad_value=0.0)
+                bp_c = ttnn.permute(b_c, (2, 0, 1), pad_value=0.0)
+                ttnn.deallocate(b_c)
+                p_c = fp32_matmul_accurate(
+                    ap_c,
+                    bp_c,
+                    device=self.device,
+                    transpose_a=(not self.outgoing),
+                    transpose_b=self.outgoing,
+                )
+                ttnn.deallocate(ap_c)
+                ttnn.deallocate(bp_c)
+                x_chunks.append(_fast_permute_cmn_to_mnc(p_c, deallocate_input=True))
+            ttnn.deallocate(a)
+            ttnn.deallocate(b)
+            x = x_chunks[0] if len(x_chunks) == 1 else ttnn.concat(x_chunks, dim=2)
+            if len(x_chunks) > 1:
+                for xc in x_chunks:
+                    ttnn.deallocate(xc)
+        else:
+            a_perm = ttnn.permute(a, (2, 0, 1), pad_value=0.0)
+            ttnn.deallocate(a)
+            b_perm = ttnn.permute(b, (2, 0, 1), pad_value=0.0)
+            ttnn.deallocate(b)
 
-        if self.dtype == ttnn.float32:
-            split_mode = os.environ.get("MOL1_FP32_SPLIT", "0").strip().lower()
-            if split_mode == "1" and n_in > 900 and self.c_hidden >= 128:
-                # Under 3-term split at N=1218, [c_hidden, N, N] fp32 matmul allocates 3x 2.79 GB
-                # intermediates simultaneously; channel-chunking into 128-ch slabs keeps peak well under 32 GB.
-                c_step = 128
-                p_chunks: list[ttnn.Tensor] = []
-                for c0 in range(0, self.c_hidden, c_step):
-                    c1 = min(c0 + c_step, self.c_hidden)
-                    ap_c = ttnn.slice(a_perm, [c0, 0, 0], [c1, n_in, n_in], pad_value=0.0)
-                    bp_c = ttnn.slice(b_perm, [c0, 0, 0], [c1, n_in, n_in], pad_value=0.0)
-                    p_chunks.append(
-                        fp32_matmul_accurate(
-                            ap_c,
-                            bp_c,
-                            device=self.device,
-                            transpose_a=(not self.outgoing),
-                            transpose_b=self.outgoing,
-                        )
-                    )
-                    ttnn.deallocate(ap_c)
-                    ttnn.deallocate(bp_c)
-                ttnn.deallocate(a_perm)
-                ttnn.deallocate(b_perm)
-                p = p_chunks[0] if len(p_chunks) == 1 else ttnn.concat(p_chunks, dim=0)
-                if len(p_chunks) > 1:
-                    for pc in p_chunks:
-                        ttnn.deallocate(pc)
-            else:
+            if self.dtype == ttnn.float32:
                 p = fp32_matmul_accurate(
                     a_perm,
                     b_perm,
@@ -425,27 +428,27 @@ class TriangleMultiplicationOp:
                 )
                 ttnn.deallocate(a_perm)
                 ttnn.deallocate(b_perm)
-        else:
-            if self.bmm_act_dtype is not None and a_perm.dtype != self.bmm_act_dtype:
-                a_bmm = ttnn.typecast(a_perm, self.bmm_act_dtype)
-                b_bmm = ttnn.typecast(b_perm, self.bmm_act_dtype)
-                ttnn.deallocate(a_perm)
-                ttnn.deallocate(b_perm)
             else:
-                a_bmm, b_bmm = a_perm, b_perm
-            p = ttnn.matmul(
-                a_bmm,
-                b_bmm,
-                transpose_a=(not self.outgoing),
-                transpose_b=self.outgoing,
-                compute_kernel_config=self.bmm_compute_config,
-                dtype=self.dtype,
-            )
-            ttnn.deallocate(a_bmm)
-            ttnn.deallocate(b_bmm)
+                if self.bmm_act_dtype is not None and a_perm.dtype != self.bmm_act_dtype:
+                    a_bmm = ttnn.typecast(a_perm, self.bmm_act_dtype)
+                    b_bmm = ttnn.typecast(b_perm, self.bmm_act_dtype)
+                    ttnn.deallocate(a_perm)
+                    ttnn.deallocate(b_perm)
+                else:
+                    a_bmm, b_bmm = a_perm, b_perm
+                p = ttnn.matmul(
+                    a_bmm,
+                    b_bmm,
+                    transpose_a=(not self.outgoing),
+                    transpose_b=self.outgoing,
+                    compute_kernel_config=self.bmm_compute_config,
+                    dtype=self.dtype,
+                )
+                ttnn.deallocate(a_bmm)
+                ttnn.deallocate(b_bmm)
 
-        # Bit-exact 3.1x faster replacement for permute(p, (1, 2, 0))
-        x = _fast_permute_cmn_to_mnc(p, deallocate_input=True)
+            # Bit-exact 3.1x faster replacement for permute(p, (1, 2, 0))
+            x = _fast_permute_cmn_to_mnc(p, deallocate_input=True)
 
         # 6. Output LayerNorm -> linear_z -> output gate sigmoid(linear_g(z_norm)).
         x_norm = ttnn.layer_norm(
