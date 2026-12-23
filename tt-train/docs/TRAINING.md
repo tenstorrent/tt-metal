@@ -1,6 +1,6 @@
 # Training
 
-`ttml.training` turns one config into one training run on the existing trainers. It builds the device mesh, the
+`ttml.jobs` turns one config into one training run on the existing trainers. It builds the device mesh, the
 model (a HuggingFace checkpoint, with LoRA), the tokenized data, the optimizer and the trainer, runs it, and writes
 checkpoints a server can serve. It holds no training loop: supervised fine-tuning, its strategy so far, runs
 `ttml.trainers.SFTTrainer` ([SFT Trainer](SFT_TRAINER.md)).
@@ -9,13 +9,13 @@ Each component is a module of its own, and the ones a model bring-up or a servic
 data, the loss, the optimizer) plug in by name, from code outside ttml: see [Plug-ins](#plug-ins).
 
 ```bash
-python -m ttml.training tt-train/configs/training_configs/sft_llama_3_2_1b_sst2_lora.yaml --max-steps 30 --output-dir runs/sst2
+python -m ttml.jobs tt-train/configs/training_configs/sft_llama_3_2_1b_sst2_lora.yaml --max-steps 30 --output-dir runs/sst2
 ```
 
 ```python
-from ttml.training import Training
+from ttml.jobs import TrainingJob
 
-training = Training(callbacks=[...])
+job = TrainingJob(callbacks=[...])
 try:
     training.setup(config)  # the YAML below, as a dict: a file's content, or a request mapped to it
     training.train()
@@ -31,7 +31,7 @@ A run's config is the YAML `train.py` and the GRPO examples read: `training_conf
 `transformer_config` (or the file `training_config.model_config` names), with the keys and defaults they have there,
 read with `ttml.common.config.TrainingConfig` and `DeviceConfig`. The strategy is the block `training_config` holds:
 `sft_config` for supervised fine-tuning, which holds what the shared blocks have no key for. `sft_config` refuses
-unknown keys; `ttml.training.read_config(config)` reads and checks the whole config with no device.
+unknown keys; `ttml.jobs.read_config(config)` reads and checks the whole config with no device.
 
 ```yaml
 training_config:
@@ -76,10 +76,10 @@ are refused before a device opens.
 
 | Component | Config | Built in | Adds one |
 |---|---|---|---|
-| The model | `sft_config.model.provider` + `options` | `hf` | `ttml.training.register_model_provider(name, factory)` |
+| The model | `sft_config.model.provider` + `options` | `hf` | `ttml.jobs.register_model_provider(name, factory)` |
 | A HuggingFace model type | `config.json`'s `model_type`, or `transformer_config.model_type` | Llama, Qwen3 | `ttml.models.register_hf_model(model_type, HfArchitecture(...))` |
-| The data | `sft_config.data.provider` + `options` | `sst2`, `alpaca`, `custom` | `ttml.training.register_dataset_provider(name, factory)` |
-| The loss | `sft_config.loss.type` + `options` | none: `SFTTrainer`'s own | `ttml.training.sft.register_loss(name, factory)` |
+| The data | `sft_config.data.provider` + `options` | `sst2`, `alpaca`, `custom` | `ttml.jobs.register_dataset_provider(name, factory)` |
+| The loss | `sft_config.loss.type` + `options` | none: `SFTTrainer`'s own | `ttml.jobs.sft.register_loss(name, factory)` |
 | The optimizer | `training_config.optimizer.type` + its keys | ttml's (`AdamW`, `SGD`, ...) | `ttml.optimizers.register_optimizer(type, creator)` |
 
 `setup` looks every name up before a device opens; an unknown one is refused with the registered names.
@@ -117,7 +117,7 @@ A dataset provider turns `sft_config.data` into tokenized examples: `input_ids` 
 position, `-100` on the prompt. Its factory is `factory(options, tokenizer, max_sequence_length)`; it may also have
 `metadata()`, which each checkpoint records as `dataset_metadata.json`, and `Options`, a pydantic model of the options
 it takes: `sft_config.data.options` is then checked against it before anything is downloaded, and an unknown key is
-refused. `Training(dataset=...)` takes a provider object directly. The built-in providers declare their options; they
+refused. `TrainingJob(dataset=...)` takes a provider object directly. The built-in providers declare their options; they
 tokenize the prompt and the response apart, take the loss on the response and its EOS only, and drop examples longer
 than `max_sequence_length`, logging how many. Each takes `max_train_examples` and `max_validation_examples`, and:
 
@@ -144,20 +144,20 @@ The other keys are the optimizer's own.
 ## Plug-ins
 
 Code outside ttml (a bring-up's repository, a service's) registers its components in a plug-in: a module that
-registers them when imported, or a function that registers them when called. `ttml.training.load_plugins` loads
-plug-ins from three places, each once per process, and `Training.setup` calls it before anything else, so a plug-in
+registers them when imported, or a function that registers them when called. `ttml.jobs.load_plugins` loads
+plug-ins from three places, each once per process, and `TrainingJob.setup` calls it before anything else, so a plug-in
 that fails to load fails the setup (`PluginError`, naming it):
 
-- installed packages, through the entry-point group `ttml.training.plugins`. Installing the package (into a
+- installed packages, through the entry-point group `ttml.jobs.plugins`. Installing the package (into a
   service's image, say) is all it takes:
 
   ```toml
   # the plug-in package's pyproject.toml
-  [project.entry-points."ttml.training.plugins"]
+  [project.entry-points."ttml.jobs.plugins"]
   my_bringup = "my_bringup.ttml_plugin"   # a module; "my_bringup.ttml_plugin:register" names a function in it
   ```
 
-- `$TTML_TRAINING_PLUGINS`: `module` or `module:function` entries, comma-separated, for code on `sys.path` that
+- `$TTML_JOBS_PLUGINS`: `module` or `module:function` entries, comma-separated, for code on `sys.path` that
   isn't installed;
 - the caller: `load_plugins(["my_bringup.ttml_plugin"])`, or `--plugin my_bringup.ttml_plugin` on the command line.
 
@@ -168,9 +168,9 @@ A plug-in that provides every component:
 import ttml
 from dataclasses import replace
 
-from ttml.training import InMemoryProvider, register_dataset_provider, register_model_provider
-from ttml.training.model import HfModelProvider
-from ttml.training.sft import register_loss
+from ttml.jobs import InMemoryProvider, register_dataset_provider, register_model_provider
+from ttml.jobs.model import HfModelProvider
+from ttml.jobs.sft import register_loss
 from ttml.models import HfArchitecture, register_hf_model
 
 register_hf_model("my_model", HfArchitecture(config=..., model=MyModel, layout=my_layout))
@@ -203,7 +203,7 @@ training_config:
 transformer_config: {max_sequence_length: 512}
 ```
 
-`ttml.training.registered_components()` lists what a config can name once the plug-ins are loaded.
+`ttml.jobs.registered_components()` lists what a config can name once the plug-ins are loaded.
 
 ## Bringing up a model
 
@@ -217,7 +217,7 @@ A HuggingFace model of a type ttml doesn't build yet:
 3. `ttml.models.check_hf(directory, max_sequence_length=...)` checks it with no device: every tensor is there, with
    the shape the config implies.
 4. `ttml.models.from_hf(directory, ...)` builds and loads it; compare its logits with `transformers`'.
-5. Fine-tune it: `python -m ttml.training recipe.yaml --plugin <your plug-in>`. The checks, the checkpoints (PEFT
+5. Fine-tune it: `python -m ttml.jobs recipe.yaml --plugin <your plug-in>`. The checks, the checkpoints (PEFT
    adapters and HF models from the same spec), resume and the training server come with it.
 
 ## The run
@@ -231,7 +231,7 @@ A HuggingFace model of a type ttml doesn't build yet:
   saves every `model_save_interval` steps and the last step: `sft_config`'s `eval_on_start`, `eval_on_end` and
   `checkpoint.save_last` set `SFTConfig`'s `eval_on_start`, `eval_on_end` and `save_on_end`. The epoch is the training data's own count
   (`trainer.epoch`): a step whose batches run past the end of an epoch is in the next one.
-- `cleanup` frees the run and closes the device. It is safe to call twice and after any failure. One `Training`
+- `cleanup` frees the run and closes the device. It is safe to call twice and after any failure. One `TrainingJob`
   runs one config after another, as a service does.
 
 ## Checkpoints
@@ -278,13 +278,13 @@ reported: the run has nothing left to train. `keep_last` deletes all but the new
 
 ## Callbacks
 
-`Training` takes trainer callbacks ([hooks](SFT_TRAINER.md#callbacks)). A `TrainingCallback` also gets the two
+`TrainingJob` takes trainer callbacks ([hooks](SFT_TRAINER.md#callbacks)). A `JobCallback` also gets the two
 failures the trainer can't report:
 
 ```python
-from ttml.training import TrainingCallback
+from ttml.jobs import JobCallback
 
-class Report(TrainingCallback):
+class Report(JobCallback):
     def on_step_end(self, trainer, step, loss, lr):
         print(step, trainer.config.max_steps, trainer.epoch, loss)
 
@@ -295,7 +295,7 @@ class Report(TrainingCallback):
         ...
 ```
 
-`Training` fires `on_setup_error` and `on_train_error` and re-raises; the trainer never fires them. A callback that
+`TrainingJob` fires `on_setup_error` and `on_train_error` and re-raises; the trainer never fires them. A callback that
 raises in any hook stops the run; `on_train_error` gets the exception, and `on_train_end` doesn't fire.
 
 ## HuggingFace and PEFT I/O
