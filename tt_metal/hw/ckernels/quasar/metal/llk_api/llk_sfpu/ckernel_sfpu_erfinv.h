@@ -60,8 +60,8 @@ sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
         v_if(a >= 0.0f) {
             log_value = a - sfpi::approx_recip(a);  // a = +0 (x = +/-1): -inf
             v_and(a > 0.0f);
-            sfpi::vFloat r = sfpi::vFloat(ERFINV_LOG1P_U4) * m + sfpi::vConstFloatPrgm1;  // Prgm1 = U3
-            r = r * m + sfpi::vConstFloatPrgm2;                                           // Prgm2 = U2
+            sfpi::vFloat r = sfpi::vConstFloatPrgm3 * m + sfpi::vConstFloatPrgm1;  // Prgm3 = U4, Prgm1 = U3
+            r = r * m + sfpi::vConstFloatPrgm2;                                    // Prgm2 = U2
             r = r * (m * m) + m;
             log_value = e_float * sfpi::vConstFloatPrgm0 + r;
         }
@@ -131,6 +131,7 @@ void erfinv_init() {
         sfpi::vConstFloatPrgm0 = 0.693147182f * 1.19209290e-7f;  // ln(2) * 2^-23: the exponent arrives as k << 23
         sfpi::vConstFloatPrgm1 = ERFINV_LOG1P_U3;
         sfpi::vConstFloatPrgm2 = ERFINV_LOG1P_U2;
+        sfpi::vConstFloatPrgm3 = ERFINV_LOG1P_U4;
     }
 }
 
