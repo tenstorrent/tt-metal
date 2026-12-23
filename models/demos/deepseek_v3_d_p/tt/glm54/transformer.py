@@ -115,9 +115,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
         return self.sliding_window_cache
 
     def _layer_mla_cls(self, layer_idx: int):
-        if layer_idx not in self._pass2_layers:
-            return super()._layer_mla_cls(layer_idx)
-        return functools.partial(TtGlm54LoopMLA, get_sliding_window_cache=self._get_sliding_window_cache)
+        cls = super()._layer_mla_cls(layer_idx)
+        if layer_idx in self._pass2_layers:
+            cls = functools.partial(TtGlm54LoopMLA, get_sliding_window_cache=self._get_sliding_window_cache)
+        return functools.partial(cls, preserve_chunk_grid=True) if self.forward_chunks > 1 else cls
 
     def _build_schedule(self, config, state_dict: dict, num_links: int, tp_topology, tp_axis: int):
         """(steps, gates): the blocks' execution order as ``LoopStep``s and the damp gates, ``{loop pass: gate}``.
@@ -283,6 +284,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     writer_metadata=writer_metadata,
                     window_prepared=prepared,
                     prepare_next=prepare_next,
+                    history_grid=packed and self._consecutive_pass2(k) and not self._pass2_presends_next(k),
                 )
                 extra = (
                     {}

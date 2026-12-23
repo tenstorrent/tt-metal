@@ -362,10 +362,11 @@ class TtPrefillBlock(LightweightModule):
     ):
         super().__init__()
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
-        # attention half runs per chunk and keeps the per-chunk sizing; the FFN half (ffn_norm, MoE / dense
-        # FFN) runs once over all forward_chunks * seq_len tokens and is sized for them.
+        # attention half always runs per chunk. Some models also need the original FFN row count
+        # because changing the matmul shape can alter downstream outputs.
         assert forward_chunks >= 1, f"forward_chunks must be positive, got {forward_chunks}"
         self.forward_chunks = forward_chunks
+        self._ffn_per_chunk = getattr(model_cfg, "PRESERVE_CHUNK_FFN_SHAPE", False)
         self.routing_use_l1_small_for_semaphores = routing_use_l1_small_for_semaphores
         # Overlap the shared expert with dispatch via a sub-device manager (default). Must be False
         # for ttnn trace capture: load/clear_sub_device_manager resets worker state inside forward,
@@ -553,8 +554,8 @@ class TtPrefillBlock(LightweightModule):
                 **_dense_ffn_kwargs,
             )
             if self.ffn.fuses_tp_collectives:
-                # Over all forward_chunks chunks' rows at once.
-                self.ffn.prepare_fused(seq_len * forward_chunks // mesh_device.shape[sp_axis])
+                ffn_chunks = 1 if self._ffn_per_chunk else forward_chunks
+                self.ffn.prepare_fused(seq_len * ffn_chunks // mesh_device.shape[sp_axis])
 
     @staticmethod
     def _build_moe(
@@ -874,9 +875,9 @@ class TtPrefillBlock(LightweightModule):
         """One packed forward: ``chunks`` (PrefillChunk) back to back, ``x.shape[2] // len(chunks)`` rows each.
 
         The attention half (attn_norm, MLA, KV write, residual) runs once per non-empty chunk on that chunk's
-        rows, against its slot_id and actual_start; an empty chunk's rows pass through untouched. The FFN half
-        (ffn_norm, MoE or dense FFN, residual) then runs ONCE over all rows, with the MoE skipping each chunk's
-        pad rows. Eager by default; ``metadata`` selects the traced form.
+        rows, against its slot_id and actual_start. The FFN normally runs once over all rows with MoE padding.
+        Models requiring the single-chunk FFN shape run it on each real chunk before concatenation.
+        Eager by default. Supplying ``metadata`` selects the traced form.
 
         on_layer_complete: host completion callback, fired as (global layer index, chunk) once per non-empty
             chunk after that chunk's KV is written, so a consumer can retire each chunk separately.
@@ -912,7 +913,7 @@ class TtPrefillBlock(LightweightModule):
         assert rows * n == x.shape[2], f"{x.shape[2]} rows do not split into {n} chunks"
         kv_only = self.kv_only or force_kv_only
         # Same TT_PREFILL_BLOCK_TIMING split as forward(): "mla" covers every chunk's attention half, "ffn"
-        # the one FFN half over all rows.
+        # the FFN half over all active rows.
         _timing = _BLOCK_TIMING_ENABLED and not kv_only
         if _timing:
             ttnn.synchronize_device(self.mesh_device)
@@ -992,19 +993,35 @@ class TtPrefillBlock(LightweightModule):
         if kv_only:
             return (None, None, chunk_indices) if return_indexer_indices else (None, None)
 
+        if _timing:
+            ttnn.synchronize_device(self.mesh_device)
+            _t_mla = time.perf_counter()
+
+        if self._ffn_per_chunk:
+            # Match the single-position programs, including the per-position MoE padding.
+            # A skipped trace tail is one slice in outs. It has no attention or FFN work.
+            for k in range(active):
+                if not runs[k]:
+                    continue
+                c = None if traced else chunks[k]
+                outs[k] = self._ffn_half(
+                    outs[k],
+                    return_intermediates=return_intermediates,
+                    actual_isl=None if traced else c.actual_end - c.actual_start,
+                    actual_start=None if traced else c.actual_start,
+                    metadata=metadata[k] if traced else None,
+                )
         x = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         if len(outs) > 1:
             for out in outs:
                 ttnn.deallocate(out)
-        if _timing:
-            ttnn.synchronize_device(self.mesh_device)
-            _t_mla = time.perf_counter()
-        x = self._ffn_half(
-            x,
-            return_intermediates=return_intermediates,
-            packed=True,
-            packed_padding_config=padding_config,
-        )
+        if not self._ffn_per_chunk:
+            x = self._ffn_half(
+                x,
+                return_intermediates=return_intermediates,
+                packed=True,
+                packed_padding_config=padding_config,
+            )
         if _timing:
             ttnn.synchronize_device(self.mesh_device)
             rec = _BLOCK_TIMINGS.setdefault(self.mla.layer_idx, {"mla": [], "ffn": []})

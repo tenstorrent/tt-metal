@@ -22,6 +22,7 @@ from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWi
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import TwoBankIndex, window_kv_format
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import attention_and_communication_grids
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache
 
 
@@ -144,6 +145,7 @@ class TtGlm54LoopMLA(ttMLA):
         writer_metadata=None,
         window_prepared: bool = False,
         prepare_next: bool = False,
+        history_grid: bool = False,
         **_,
     ):
         """Loop pass-2 attention core (A2-A6, two_bank_index.py; ttMLA's attention-core signature): this chunk's KV goes to
@@ -232,6 +234,11 @@ class TtGlm54LoopMLA(ttMLA):
             prefetch = _HistoryPrefetch(
                 lambda: self._sliding_window_cache.save(metadata, local_layer, prepare_next=True), prefetch
             )
+        # At an index-set boundary the single-chunk schedule overlaps only
+        # history, without a prefix send. Preserve its SDPA reduction order.
+        grid = None
+        if history_grid and self._sliding_window_cache.overlap:
+            grid, _ = attention_and_communication_grids(self.mesh_device.compute_with_storage_grid_size())
         out = self._finish_sparse_chunked_attn(
             tt_q=tt_q,
             kvpe_dev=MlaKvCache(format=kvpe_cache.format, storage=compact, geometry=kvpe_cache.geometry),
@@ -240,6 +247,7 @@ class TtGlm54LoopMLA(ttMLA):
             seq_len_local=seq_len_local,
             compact=True,
             prefetch=prefetch,
+            sub_core_grids=grid,
         )
         if not overlap:
             self._sliding_window_cache.save(metadata, local_layer, prepare_next=prepare_next)

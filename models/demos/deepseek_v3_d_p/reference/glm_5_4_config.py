@@ -27,6 +27,9 @@ class GLM54Config(GLM53Config):
     LOOP_FIRST_LAYER = 26
     LOOP_LAST_LAYER = 53
     LOOP_COUNT = 2
+    # Keep the width-one FFN arithmetic when packing. Changing the row count can alter
+    # the result, and the second loop pass amplifies the difference.
+    PRESERVE_CHUNK_FFN_SHAPE = True
 
     # Loop pass >= 2 attention: bank B is that pass's own KVPE over positions p-WINDOW+1..p (A3).
     LOOP_WINDOW_SIZE = 128

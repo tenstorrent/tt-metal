@@ -79,7 +79,7 @@ class TtPrefillRuntimeConfig:
     # slots (user-major batch). The full cache holds num_users * num_layers slots of max_seq_len each.
     chunk_size: int = PREFILL_CHUNK_TOKENS  # PREFILL_CHUNK_SIZE, see utils/chunk_config.py
     # Tokens per packed forward (prefill_forward): forward_tokens_budget // chunk_size chunks, possibly from
-    # different users. Attention runs per chunk; the FFN half / MoE runs once over every chunk's rows.
+    # different users. The block chooses the FFN shape for the model.
     # None = chunk_size, one chunk per forward (prefill_chunk).
     forward_tokens_budget: Optional[int] = None
     num_users: int = 2
@@ -2291,7 +2291,7 @@ class TtPrefillRuntime:
     ) -> Optional[ttnn.Tensor]:
         """Prefill ONE packed forward of ``forward_chunks`` ``chunks`` (PrefillChunk) into the engine-owned
         ``kv_caches``. Each layer runs attention once per non-empty chunk against its slot_id at its
-        actual_start, then ffn_norm + MoE once over every chunk's rows (TtPrefillTransformer.forward_packed).
+        actual_start, then runs the FFN as configured for the model (TtPrefillBlock.forward_packed).
 
         Chunk rules are MiniMax-M3's (validate_chunks): a slot's chunks are one run of consecutive chunks,
         only the run's last may be partial, empties only at the tail.

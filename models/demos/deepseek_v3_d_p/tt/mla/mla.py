@@ -657,6 +657,7 @@ class ttMLA:
         sparse_mla_overlap_profile: Optional[str] = None,
         tp_shard_kv: Optional[bool] = None,
         use_fused_rmsnorm: bool = False,
+        preserve_chunk_grid: bool = False,
     ):
         # DSA indexer weights (v3.2 / GLM): extract NON-mutating, so the caller's state_dict survives
         # repeated construction / cache build+load (the old pop() emptied it on the first pass). Dense
@@ -1128,6 +1129,7 @@ class ttMLA:
         # In a packed forward a shared layer also sends its own next chunk's prefix (PresendStep).
         self._dispatch_next_layer = self._dispatch is not None and next_is_shared
         self._dispatch_own_layer = self._dispatch is not None and own_is_shared
+        self._preserve_chunk_grid = preserve_chunk_grid
         if self._sparse_kv_gather_spec is not None:
             self.tt_ccl.reserve_mla_sparse_kv_gather_rows(
                 **self._sparse_kv_gather_spec, rows=self._sparse_kv_gather_rows()
@@ -3337,7 +3339,9 @@ class ttMLA:
         if next_step == SAME_CHUNK_NEXT_LAYER:
             return self._dispatch_next_layer
         if next_step.layer_offset == 0:
-            return self._dispatch_own_layer
+            # A packed position on the last layer of a reuse group can add a pre-send
+            # absent in isolation. That switches sparse SDPA to a different split-K.
+            return self._dispatch_own_layer and (not self._preserve_chunk_grid or self._dispatch_next_layer)
         return next_step.layer_offset != 1 or self._dispatch_next_layer
 
     def _stems_beside_attention(
@@ -3530,9 +3534,20 @@ class ttMLA:
         seq_len_local,
         compact=False,
         prefetch=None,
+        sub_core_grids=None,
     ):
         """Consume joined/finalized branch outputs: attention, then the epilogue's ops once any sub-device manager
         is cleared."""
+        # A full layer cannot pre-send for the next packed position (its indices
+        # are not known yet). Use the same reduction grid as a single chunk even
+        # when there is no concurrent send. A pass-specific grid takes priority.
+        if (
+            sub_core_grids is None
+            and prefetch is None
+            and self._preserve_chunk_grid
+            and self._presends(SAME_CHUNK_NEXT_LAYER)
+        ):
+            sub_core_grids = self._attention_cores
         # Sparse attention runs over latent V, projected to v_head_dim by _sparse_mla. The prefix is already
         # sliced to this slot (batch-1), so no cache_batch_idx.
         v = self._sparse_mla(
@@ -3543,6 +3558,7 @@ class ttMLA:
             cache_batch_idx=None,
             compact=compact,
             prefetch=prefetch,
+            sub_core_grids=sub_core_grids,
         )
         # NOT deallocated: the full-mesh gather writes the model-owned persistent scratch, and freeing
         # that would take the buffer away from every later chunk and layer. (high_bw_all_gather returns a
@@ -3875,6 +3891,7 @@ class ttMLA:
         cache_batch_idx: Optional[int] = None,
         compact: bool = False,
         prefetch=None,
+        sub_core_grids=None,
     ) -> ttnn.Tensor:
         """Absorbed MQA over the top-k selected latents (FlashMLA sparse contract: no causal mask —
         ``indices`` already encode it via the 0xFFFFFFFF sentinel). Invoked SPMD on the SP×TP mesh:
@@ -3979,6 +3996,7 @@ class ttMLA:
             k_chunk_size=k_chunk,
             cache_batch_idx=cache_batch_idx,
             memory_config=out_mem,
+            sub_core_grids=sub_core_grids,
             **block_cyclic,
         )
         if self._sdpa_out_slot is not None:

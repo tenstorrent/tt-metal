@@ -957,8 +957,8 @@ class TtPrefillTransformer(LightweightModule):
         ack_records: Optional[list] = None,
     ):
         """One packed forward of ``chunks`` (PrefillChunk, forward_chunks of them): every layer runs its
-        attention half once per non-empty chunk against that chunk's slot and offset, then its FFN half once
-        over all rows (TtPrefillBlock.forward_packed). Same inputs and returns as forward() otherwise.
+        attention half once per non-empty chunk against that chunk's slot and offset, then its FFN half
+        (TtPrefillBlock.forward_packed). Same inputs and returns as forward() otherwise.
 
         on_layer_complete fires as (global layer index, chunk) once per non-empty chunk per layer.
         GLM-5.3 indexer reuse is tracked per chunk: each "full" layer's top-k indices go to the following
