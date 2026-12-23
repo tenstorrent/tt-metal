@@ -78,9 +78,10 @@ def pair_checkpoint(three_ranks):
 
 
 def test_a_rank_whose_mesh_an_unlisted_rank_shares_is_refused_before_any_device_work(three_ranks, expect_error):
-    """Rank 1 holds half of mesh 1, whose other half is rank 2's: a save, load, assign_canonical or
-    assign_canonical_stream listing rank 1 without rank 2 is refused on every listed rank before any device work (the
-    models are placeholders, which nothing touches) and before anything is written. Rank 2 takes no part."""
+    """Rank 1 holds half of mesh 1, whose other half is rank 2's: a save, load, assign_canonical,
+    assign_canonical_stream or ``ttml.formats.hf.load`` listing rank 1 without rank 2 is refused on every listed rank
+    before any device work (the models are placeholders, which nothing touches) and before any file is read or written
+    (*path* does not exist, so a load that looked at it first would fail differently). Rank 2 takes no part."""
     rank, root = three_ranks
     path = os.path.join(root, "refused")
     refusal = r"^the listed ranks hold only part of their meshes \(mesh 1: 2 of its 4 devices\): every rank that shares"
@@ -98,6 +99,8 @@ def test_a_rank_whose_mesh_an_unlisted_rank_shares_is_refused_before_any_device_
                 lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: iter([("w", arr)])),
                 ranks=[0, 1],
             )
+        with expect_error(dcp.CheckpointError, refusal):
+            load(object(), path, ranks=[0, 1])
     if rank == 1:  # after the pair's collectives, so a failure here leaves no other rank waiting in one
         with expect_error(dcp.CheckpointError, refusal):
             dcp.save(path, model=object(), ranks=[1])
@@ -222,12 +225,12 @@ def test_the_pair_assigns_canonical_arrays_while_rank_0_takes_no_part(three_rank
         ready = False
         try:
             before, arrays = _pair_reference(rank, pair_checkpoint)
+            model2, params2, _, _ = fresh_model()
+            fresh = model_shards(params2, local_coords())
             ready = True
         finally:
             peer_ready = _peer_ready(rank, ready)
         assert peer_ready, f"rank {3 - rank} failed before the assign"
-        model2, params2, _, _ = fresh_model()
-        fresh = model_shards(params2, local_coords())
         dcp.assign_canonical(model2, arrays, ranks=PAIR)
         # Checked once both members are past the collective.
         assert_some_differ(fresh, before)
@@ -264,12 +267,12 @@ def test_the_pair_loads_an_hf_checkpoint_while_rank_0_takes_no_part(three_ranks,
             if rank == 1:  # the one writer: the exchange below tells rank 2 the file is there
                 os.makedirs(hf_dir, exist_ok=True)
                 save_file(tensors, os.path.join(hf_dir, "model.safetensors"))
+            model2, params2, _, _ = fresh_model()
+            fresh = model_shards(params2, local_coords())
             ready = True
         finally:
             peer_ready = _peer_ready(rank, ready)
         assert peer_ready, f"rank {3 - rank} failed before the load"
-        model2, params2, _, _ = fresh_model()
-        fresh = model_shards(params2, local_coords())
         result = load(model2, hf_dir, spec=HfSpec(rules=tuple(rules)), ranks=PAIR)
         assert_some_differ(fresh, before)
         assert sorted(result.loaded) == sorted(arrays) and result.unused == ()
