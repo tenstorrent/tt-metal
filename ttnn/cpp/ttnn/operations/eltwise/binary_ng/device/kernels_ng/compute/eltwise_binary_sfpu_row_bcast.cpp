@@ -29,6 +29,7 @@
 #include "api/compute/nextafter.h"
 #include "api/compute/logaddexp.h"
 #include "api/compute/logaddexp2.h"
+#include "api/compute/ldexp.h"
 #include "api/compute/bcast.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
