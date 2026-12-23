@@ -369,41 +369,19 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint64_t cap_from_avail = avail_l1 > kPostCacheHeadroom ? avail_l1 - kPostCacheHeadroom : 0u;
     const uint64_t usable_l1 = std::min(cap_from_total, cap_from_avail);
 
-    // Always prefer 2x double-buffered K/V (essential to overlap DRAM/mcast with compute) and minimize Q passes.
-    // Upgrade to 8-block exact batching whenever 2x KV fits with zero extra Q passes (e.g. bf8 5s/10s/15s).
+    // Choose resident_slots to minimize Q passes (using early-pop 1x KV buffering when needed),
+    // and upgrade to 2x KV double-buffering whenever it fits without adding a Q pass.
+    // B=8 exact batching cuts exact batch count & S2/S2b/S6b overhead across all shapes.
     const uint32_t max_candidate_slots = std::min(kSolMaxResidentSlots, std::max(1u, max_q_per_core_per_head));
-    const auto find_fit_slots = [&](uint32_t max_exact_blks, uint32_t kv_buf_mult) -> uint32_t {
-        uint32_t s = max_candidate_slots;
-        while (s > 0 && cb_bytes_for_slots(s, max_exact_blks, kv_buf_mult) > usable_l1) {
-            --s;
-        }
-        return s;
-    };
-    const auto passes_for = [&](uint32_t fit_s) -> uint32_t {
-        if (fit_s == 0u) {
-            return std::numeric_limits<uint32_t>::max();
-        }
-        return max_q_per_core_per_head > 0u ? tt::div_up(max_q_per_core_per_head, fit_s) : 1u;
-    };
-
-    constexpr uint32_t kSolBaseExactBlocks = 4u;
-    uint32_t max_exact_blocks = kSolBaseExactBlocks;
-    uint32_t kv_buf_mult = 2u;
-    uint32_t fit_slots = find_fit_slots(kSolBaseExactBlocks, 2u);
-    if (fit_slots == 0u) {
-        kv_buf_mult = 1u;
-        fit_slots = find_fit_slots(kSolBaseExactBlocks, 1u);
-    } else {
-        const uint32_t fit_8_2x = find_fit_slots(kSolMaxExactBlocks, 2u);
-        if (fit_8_2x > 0u && passes_for(fit_8_2x) <= passes_for(fit_slots)) {
-            max_exact_blocks = kSolMaxExactBlocks;
-            fit_slots = fit_8_2x;
-        }
+    const uint32_t max_exact_blocks = kSolMaxExactBlocks;
+    uint32_t fit_slots = max_candidate_slots;
+    while (fit_slots > 0 && cb_bytes_for_slots(fit_slots, max_exact_blocks, 1u) > usable_l1) {
+        --fit_slots;
     }
     TT_FATAL(
         fit_slots > 0,
         "SolSDPA CBs require {} B for 1 resident slot, exceeding usable L1 {} B (avail {}, total {})",
-        cb_bytes_for_slots(1, kSolBaseExactBlocks, 1u),
+        cb_bytes_for_slots(1, max_exact_blocks, 1u),
         usable_l1,
         avail_l1,
         total_l1);
@@ -414,6 +392,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         const uint32_t num_passes = tt::div_up(max_q_per_core_per_head, fit_slots);
         resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, num_passes));
     }
+    const uint32_t kv_buf_mult = (cb_bytes_for_slots(resident_slots, max_exact_blocks, 2u) <= usable_l1) ? 2u : 1u;
     const uint32_t max_exact_tiles = max_exact_blocks * kSolBlockTiles;
     const uint32_t qk_cap =
         std::max(resident_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * max_exact_tiles);
