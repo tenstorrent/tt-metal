@@ -110,8 +110,8 @@ def precision_identity(precision: Optional[Mapping[str, Any]]) -> Optional[dict[
 
 
 def resume_identity(config: Any) -> dict[str, Any]:
-    """The resume identity dict for *config*, delegated to its registered :class:`~ttml.jobs.strategy.JobStrategy`."""
-    from .strategy import get_strategy
+    """The resume identity dict for *config*, delegated to its registered :class:`~ttml.jobs.strategies.JobStrategy`."""
+    from .strategies import get_strategy
 
     return get_strategy(config.strategy).resume_identity(config)
 

@@ -5,8 +5,8 @@
 """``TrainingJob``: one config in, one training run out, orchestrated through a registered :class:`JobStrategy`.
 
 ``TrainingJob`` holds no training loop and imports no strategy directly. Each training method (built-in SFT, future
-GRPO, or a fused specialized trainer) implements :class:`~ttml.jobs.strategy.JobStrategy` and plugs in via
-:func:`~ttml.jobs.strategy.register_strategy`:
+GRPO, or a fused specialized trainer) implements :class:`~ttml.jobs.strategies.JobStrategy` and plugs in via
+:func:`~ttml.jobs.strategies.register_strategy`:
 
 - ``setup(config)`` loads plug-ins, reads the config (``ttml.jobs.config``), delegates all pre-device validation and
   preparation to ``strategy.prepare(...)``, then opens the device mesh, seeds RNGs, builds the model and trainer, and
@@ -32,7 +32,7 @@ from .config import read_config
 from .data import DatasetProvider
 from .device import close_mesh
 from .plugins import load_plugins
-from .strategy import get_strategy
+from .strategies import get_strategy
 
 logger = logging.getLogger(__name__)
 

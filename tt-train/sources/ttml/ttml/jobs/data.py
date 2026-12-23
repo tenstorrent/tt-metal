@@ -17,7 +17,7 @@ from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 from ttml.common.utils import NON_SEQ_ITERABLES
 
-from .registry import Registry
+from ._registry import Registry
 
 Example = dict  # {"input_ids": [...], "labels": [...]}
 

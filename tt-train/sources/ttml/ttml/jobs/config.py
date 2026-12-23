@@ -418,8 +418,8 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
 
 def read_config(yaml_config: Mapping[str, Any]) -> Any:
     """The settings of the run *yaml_config* describes, checked with no device. Its ``training_config`` selects a
-    registered :class:`~ttml.jobs.strategy.JobStrategy` by its ``config_key`` (``sft_config`` is built in)."""
-    from .strategy import strategy_config_keys, strategy_for_block
+    registered :class:`~ttml.jobs.strategies.JobStrategy` by its ``config_key`` (``sft_config`` is built in)."""
+    from .strategies import strategy_config_keys, strategy_for_block
 
     if not isinstance(yaml_config, Mapping):
         raise ValueError(f"the config must be a mapping, got {yaml_config!r}")

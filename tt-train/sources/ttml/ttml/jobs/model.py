@@ -27,7 +27,7 @@ from pydantic import Field
 from ._block import Block, FiniteFloat, NonEmptyStr, StrictBool, StrictInt
 from .config import RUNNERS
 from .device import MeshPlan
-from .registry import Registry
+from ._registry import Registry
 
 
 class LoraSettings(Block):
