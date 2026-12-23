@@ -30,10 +30,38 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # health_check_test_suite/, for diag
+from diag.common import kill_process_group  # noqa: E402
+
 log = logging.getLogger(__name__)
 
 # Grace period between SIGTERM and SIGKILL when killing a timed-out diag run.
 _TERM_GRACE_SECONDS = 10
+
+# Shorter on a cancel: kill, report and upload all have to fit inside the
+# container's stop timeout.
+_CANCEL_GRACE_SECONDS = 5
+
+# Exit code reported when the runner itself got SIGTERM or SIGINT (Slurm cancel or
+# preemption) while the suite ran. A timeout is 137 and test results are 0 or 1.
+# The suite also exits 143 when it gets SIGTERM directly; that run was cut too,
+# so it counts as cancelled as well.
+EXIT_CANCELLED = 128 + signal.SIGTERM
+
+# The launcher turns both into a container stop, so both mean the job was cancelled.
+_CANCEL_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _raise_cancelled(signum, frame):
+    # Later signals (docker stop, the client's proxy) must not interrupt the
+    # cancelled run's own reporting.
+    for sig in _CANCEL_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    raise _Cancelled()
 
 
 def default_diag_runner() -> Path:
@@ -45,24 +73,6 @@ def default_diag_runner() -> Path:
 def default_run_diag_script() -> Path:
     """Locate run_diag.sh (the bash wrapper used in orchestration mode)."""
     return Path(__file__).resolve().parents[2] / "run_diag.sh"
-
-
-def _kill_process_group(proc: subprocess.Popen) -> None:
-    """SIGTERM then SIGKILL the child's process group (gtest / tt-smi children)."""
-    try:
-        pgid = os.getpgid(proc.pid)
-    except ProcessLookupError:
-        return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            return
-        try:
-            proc.wait(timeout=_TERM_GRACE_SECONDS)
-            return
-        except subprocess.TimeoutExpired:
-            continue
 
 
 def _diag_env(tt_metal_path: Path | None) -> dict:
@@ -123,12 +133,21 @@ def _build_orchestration_command(
     return cmd, ""
 
 
+def _drain(proc: subprocess.Popen, timeout_s: float) -> str:
+    try:
+        output, _ = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return ""
+    return output or ""
+
+
 def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path) -> tuple[int, str, Path | None]:
     """Run cmd with a hard timeout, killing the whole process group on expiry.
 
     Returns ``(exit_code, combined_console_output, results_dir | None)``. The
     diag tool exits 1 on FAIL and 0 on PASS/WARN; that status is propagated
-    unchanged. A timeout is reported as exit code 137 (SIGKILL).
+    unchanged. A timeout is reported as exit code 137 (SIGKILL), a SIGTERM or
+    SIGINT to this process as ``EXIT_CANCELLED``.
     """
     log.info("Running diag suite: %s", " ".join(cmd))
     log.info("Results dir: %s", results_dir)
@@ -150,23 +169,35 @@ def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path)
         log.error("Failed to start diag suite: %s", exc)
         return 1, f"Failed to start diag suite: {exc}", None
 
+    prev_handlers = {sig: signal.signal(sig, _raise_cancelled) for sig in _CANCEL_SIGNALS}
+    cancelled = False
+    # The outer try also catches a cancel that lands while a timed-out suite
+    # is being killed.
     try:
-        output, _ = proc.communicate(timeout=timeout_seconds)
-        exit_code = proc.returncode
-    except subprocess.TimeoutExpired:
-        elapsed = time.monotonic() - started_at
-        log.error(
-            "Diag suite timed out after %.0f seconds (budget %d); killing",
-            elapsed,
-            timeout_seconds,
-        )
-        _kill_process_group(proc)
-        # Keep whatever the suite emitted before it hung.
         try:
-            output, _ = proc.communicate(timeout=_TERM_GRACE_SECONDS)
+            output, _ = proc.communicate(timeout=timeout_seconds)
+            exit_code = proc.returncode
         except subprocess.TimeoutExpired:
-            output = ""
-        exit_code = 137
+            elapsed = time.monotonic() - started_at
+            log.error(
+                "Diag suite timed out after %.0f seconds (budget %d); killing",
+                elapsed,
+                timeout_seconds,
+            )
+            kill_process_group(proc, _TERM_GRACE_SECONDS)
+            # Keep whatever the suite emitted before it hung.
+            output = _drain(proc, _TERM_GRACE_SECONDS)
+            exit_code = 137
+    except _Cancelled:
+        cancelled = True
+        log.error("Runner got SIGTERM/SIGINT (job cancelled or preempted); killing the diag suite")
+        kill_process_group(proc, _CANCEL_GRACE_SECONDS)
+        output = _drain(proc, _CANCEL_GRACE_SECONDS)
+        exit_code = EXIT_CANCELLED
+    finally:
+        if not cancelled:
+            for sig, handler in prev_handlers.items():
+                signal.signal(sig, handler)
 
     return exit_code, output or "", results_dir
 

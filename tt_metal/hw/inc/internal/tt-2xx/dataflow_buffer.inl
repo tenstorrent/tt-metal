@@ -48,6 +48,9 @@ inline DataflowBuffer<Pap, Cap>::DataflowBuffer(uint16_t logical_dfb_id)
 #if defined(UCK_CHLKC_ISOLATE_SFPU) && !DFB_TRISC_SFPU_PIPELINE
     ASSERT(dfb_trisc_has_no_sfpu_role(local_dfb_interface_));
 #endif
+#if DFB_TRISC_HAS_INTERFACE
+    ASSERT(trisc_roles() == local_dfb_interface_.tensix_trisc_mask);
+#endif
     if constexpr (!pattern_known) {
         // UNKNOWN (raw id) only supports rings with no BLOCKED side.
         ASSERT(local_dfb_interface_.block_size <= 1u);
@@ -66,6 +69,21 @@ inline DataflowBuffer<Pap, Cap>::DataflowBuffer(uint16_t logical_dfb_id)
         NocDebuggingEventMetadata::NocDebugEventType::DFB_REGION_START,
         address_units_to_bytes(local_dfb_interface_.tc_slots[0].base_addr),
         get_ring_span_bytes());
+}
+#endif
+
+#if defined(COMPILE_FOR_TRISC) && !DFB_IS_COMPUTE_MATH
+template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
+inline uint8_t DataflowBuffer<Pap, Cap>::trisc_roles() const {
+#ifdef KERNEL_DFB_TRISC_ROLES
+    if constexpr (pattern_known) {
+        constexpr uint32_t num_slots = sizeof(dfb_roles::kernel_trisc_roles);
+        if (logical_dfb_id_ < num_slots && dfb_roles::kernel_trisc_roles[logical_dfb_id_] != 0) {
+            return dfb_roles::kernel_trisc_roles[logical_dfb_id_];
+        }
+    }
+#endif
+    return local_dfb_interface_.tensix_trisc_mask;
 }
 #endif
 
@@ -159,8 +177,19 @@ inline void dfb_implicit_advance(const LocalDFBInterface& intf, DFBImplicitProgr
     if (progress.pos == intf.num_entries_per_txn_id) {
         progress.pos = 0;
         progress.loop++;
+        progress.implicit_batch = 1;
         progress.txn_idx = (progress.txn_idx + 1u == intf.num_txn_ids) ? 0 : progress.txn_idx + 1u;
     }
+}
+
+// Explicit push_back / pop_front on an implicit-sync side: tell DM0 not to top this DM up at kernel exit. Mixing
+// with implicit-sync ops on one side is refused: the two credit at different times, so no top-up is right.
+inline void dfb_mark_explicit_credits(const LocalDFBInterface& intf, DFBImplicitProgress& progress) {
+    if (intf.num_txn_ids == 0) {
+        return;
+    }
+    ASSERT(progress.loop == 0 && progress.pos == 0 && progress.share_pos == 0 && progress.implicit_batch == 0);
+    progress.explicit_credits = 1;
 }
 
 // Wait until every counter has room for (producer) or holds (consumer) per_tc tiles.
@@ -396,7 +425,7 @@ template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
 inline void DataflowBuffer<Pap, Cap>::reserve_back_impl(uint16_t num_entries) {
 #if !DFB_IS_COMPUTE_MATH
 #if DFB_TRISC_CAN_PRODUCE
-    if ((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_PRODUCER_ROLE) == 0) {
+    if ((trisc_roles() & DFB_TRISC_MY_PRODUCER_ROLE) == 0) {
         return;  // another TRISC produces for this DFB
     }
 #endif
@@ -439,7 +468,7 @@ inline void DataflowBuffer<Pap, Cap>::push_back_impl(uint16_t num_entries) {
 #endif
     ASSERT(num_entries == get_producer_share() || !share_strict);
 #if DFB_TRISC_CAN_PRODUCE
-    if ((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_PRODUCER_ROLE) == 0) {
+    if ((trisc_roles() & DFB_TRISC_MY_PRODUCER_ROLE) == 0) {
         return;  // another TRISC produces for this DFB
     }
     ASSERT(dfb_trisc_capacity_ok(local_dfb_interface_, num_entries));
@@ -464,6 +493,7 @@ inline void DataflowBuffer<Pap, Cap>::push_back_impl(uint16_t num_entries) {
         overlay::fast_llk_intf_inc_posted(tensix_id, tc_id, num_entries);
         dfb_dm_advance_slot(local_dfb_interface_, num_entries);
     }
+    dfb_mark_explicit_credits(local_dfb_interface_, implicit_progress());
 #endif
 #endif
 }
@@ -472,7 +502,7 @@ template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
 inline void DataflowBuffer<Pap, Cap>::wait_front_impl(uint16_t num_entries) {
 #if !DFB_IS_COMPUTE_MATH
 #if DFB_TRISC_CAN_CONSUME
-    if ((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) == 0) {
+    if ((trisc_roles() & DFB_TRISC_MY_CONSUMER_ROLE) == 0) {
         return;  // another TRISC consumes for this DFB
     }
 #endif
@@ -515,7 +545,7 @@ inline void DataflowBuffer<Pap, Cap>::pop_front_impl(uint16_t num_entries) {
 #endif
     ASSERT(num_entries == get_consumer_share() || !share_strict);
 #if DFB_TRISC_CAN_CONSUME
-    if ((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) == 0) {
+    if ((trisc_roles() & DFB_TRISC_MY_CONSUMER_ROLE) == 0) {
         return;  // another TRISC consumes for this DFB
     }
     ASSERT(dfb_trisc_capacity_ok(local_dfb_interface_, num_entries));
@@ -535,6 +565,7 @@ inline void DataflowBuffer<Pap, Cap>::pop_front_impl(uint16_t num_entries) {
         overlay::fast_llk_intf_inc_acked(tensix_id, tc_id, num_entries);
         dfb_dm_advance_slot(local_dfb_interface_, num_entries);
     }
+    dfb_mark_explicit_credits(local_dfb_interface_, implicit_progress());
 #endif
 #endif
 }
@@ -569,7 +600,7 @@ inline uint32_t DataflowBuffer<Pap, Cap>::get_write_ptr_impl() const {
     return 0;
 #elif DFB_TRISC_CAN_PRODUCE
     {
-        ASSERT((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_PRODUCER_ROLE) != 0);
+        ASSERT((trisc_roles() & DFB_TRISC_MY_PRODUCER_ROLE) != 0);
         const auto& slot = local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx];
         return dfb_window_tile_addr_units(local_dfb_interface_, slot.wr_entry_idx, 0);
     }
@@ -588,7 +619,7 @@ inline uint32_t DataflowBuffer<Pap, Cap>::get_read_ptr_impl() const {
     return 0;
 #elif DFB_TRISC_CAN_CONSUME
     {
-        ASSERT((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) != 0);
+        ASSERT((trisc_roles() & DFB_TRISC_MY_CONSUMER_ROLE) != 0);
         const auto& slot = local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx];
         return dfb_window_tile_addr_units(local_dfb_interface_, slot.rd_entry_idx, 0);
     }
@@ -706,7 +737,7 @@ inline uint32_t DataflowBuffer<Pap, Cap>::get_tile_address(uint32_t tile_index) 
     uint32_t address = 0;
 #if defined(UCK_CHLKC_UNPACK)
     {
-        ASSERT((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) != 0);
+        ASSERT((trisc_roles() & DFB_TRISC_MY_CONSUMER_ROLE) != 0);
         const auto& slot = local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx];
         // No wrap: wait_front(n) must not straddle slot.limit and tile_index is in [0, n).
         address =
@@ -732,7 +763,7 @@ T DataflowBuffer<Pap, Cap>::read_tile_value(uint32_t tile_index, uint32_t elemen
     T value = T{};
 #if defined(UCK_CHLKC_UNPACK)
     {
-        ASSERT((local_dfb_interface_.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) != 0);
+        ASSERT((trisc_roles() & DFB_TRISC_MY_CONSUMER_ROLE) != 0);
         const auto& slot = local_dfb_interface_.tc_slots[local_dfb_interface_.tc_idx];
         // Same addressing as get_tile_address: the wait_front window does not wrap.
         const uint32_t byte_address =
@@ -832,6 +863,8 @@ inline uint32_t DataflowBuffer<Pap, Cap>::prepare_implicit_read(uint32_t num_til
     uint8_t tensix_id = dfb::get_tensix_id(packed_tc);
     uint8_t tc_id = dfb::get_counter_id(packed_tc);
     const DFBImplicitProgress& progress = implicit_progress();
+    // This DM already credited the side with explicit push_back / pop_front.
+    ASSERT(progress.explicit_credits == 0);
     const uint16_t per_tc = local_dfb_interface_.num_entries_per_txn_id_per_tc;
     const uint32_t txn_id = local_dfb_interface_.txn_ids[progress.txn_idx];
     WAYPOINT("PIRW");
@@ -896,6 +929,8 @@ inline uint32_t DataflowBuffer<Pap, Cap>::prepare_implicit_write(uint32_t num_ti
     uint8_t tensix_id = dfb::get_tensix_id(packed_tc);
     uint8_t tc_id = dfb::get_counter_id(packed_tc);
     const DFBImplicitProgress& progress = implicit_progress();
+    // This DM already credited the side with explicit push_back / pop_front.
+    ASSERT(progress.explicit_credits == 0);
     const uint16_t per_tc = local_dfb_interface_.num_entries_per_txn_id_per_tc;
     const uint32_t txn_id = local_dfb_interface_.txn_ids[progress.txn_idx];
     WAYPOINT("PIWW");

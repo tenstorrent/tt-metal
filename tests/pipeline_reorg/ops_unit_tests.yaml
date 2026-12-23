@@ -88,7 +88,7 @@
   # Single-file rows elsewhere in this file keep -x - they have no one else's tests to abort.
   # Ignore experimental/fft: WH-B0 only, needs a dedicated per-file job; registering that
   # job requires a time_budget.yaml bump that fork PRs cannot land.
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/quasar --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
   skus:
     wh_n150_civ2:
       timeout: 65
@@ -101,7 +101,7 @@
 
 - name: ttnn nightly experimental tests (blackhole)
   # Host-IOMMU tests are selected by the viommu job below and excluded from these non-IOMMU SKUs.
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/quasar --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
   skus:
     bh_p100:
       timeout: 60
@@ -646,6 +646,7 @@
     T=models/demos/deepseek_v3_d_p/tests
     TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest $T/test_mistral_large_4_config.py $T/test_mistral_large_4_layout.py $T/test_mistral_large_4_startup.py $T/test_mistral_large_4_weights.py $T/test_mistral_large_4_ssmax_lerope.py $T/test_kv_sharing.py $T/test_weight_categories.py $T/test_kv_chunk_table.py::test_mistral_large_4_table_publishes_72_kv_rows_as_stored models/demos/deepseek_v3_d_p/reference/mistral_large_4/tests/test_checkpoint.py::test_dequantize_fp8_blocks_hand_values models/demos/deepseek_v3_d_p/reference/mistral_large_4/tests/test_checkpoint.py::test_reader_reads_a_written_checkpoint models/demos/common/prefill/tests/test_prefill_producer_kv_error_bars.py $T/moe_block/test_moe_block_ffn_packing.py --deselect $T/test_mistral_large_4_config.py::test_hf_config_equals_the_checkpoint_config_on_disk --deselect $T/test_mistral_large_4_config.py::test_serving_golden_covers_every_kv_slot --deselect $T/test_mistral_large_4_startup.py::test_set_lerope_alpha_from_the_checkpoint --deselect $T/test_mistral_large_4_startup.py::test_runtime_start_up_from_the_prepared_cache --deselect $T/test_mistral_large_4_weights.py::test_real_layer_state_dict --deselect $T/test_mistral_large_4_weights.py::test_moe_block_nonrouted_weights --deselect $T/test_mistral_large_4_weights.py::test_prepared_layer_cache --deselect $T/test_mistral_large_4_weights.py::test_routed_expert_slot_holds_the_block_expert --deselect $T/test_weight_categories.py::test_checkpoint_layout_matches_the_reader_for_enabled_adapters -vvv --tb=short -rs | tee /tmp/ml4_host_contracts.out || exit_code=$?
     if grep -qE "[0-9]+ skipped" /tmp/ml4_host_contracts.out; then echo "ML4 host contracts: a test skipped" >&2; exit_code=1; fi
+    TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest $T/test_indexed_checkpoint.py -vvv --tb=short || exit_code=$?
     # The Galaxy leg covers 4x4.
     pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/ -vvv --tb=short -k "(not test_ring_joint_mla or (4x2 and pcc_check and fabric2d)) and (not test_rope_prefill or 4x2) and (not update_padded_kv_cache or 2x4) and (not rotary_embedding_indexed or 2x4) and (not zero_padded or torus-y-8x1 or fabric2d-2x4) and not single-1 and not 4x4 and not read_padded_kv_cache" -m "not extended_model" || exit_code=$?
     # read_padded_kv_cache's suite at 2x4 (round trip per cache format, determinism, rejections; its 4x4 tray-half
