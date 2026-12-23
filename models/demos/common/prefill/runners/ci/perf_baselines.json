@@ -107,7 +107,7 @@
         },
         "8kw": {
           "@2k": {
-            "throughput_tok_s": 84623,
+            "throughput_tok_s": 88637,
             "chunk_time_ms": 192
           },
           "@50k": {
@@ -195,7 +195,7 @@
             "chunk_time_ms": 274
           },
           "@1020k": {
-            "throughput_tok_s": 50773,
+            "throughput_tok_s": 53092,
             "ttft_s": 16.27,
             "chunk_time_ms": 314
           }
