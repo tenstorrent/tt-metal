@@ -241,13 +241,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_multicast_p
     reader_hw_config.config_1xx->noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
 
     // Reader (no fabric: reads the input, writes the local output, fills the DFB)
-    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs walk_compile_args;
-    append_walk_ct_args(walk_compile_args, geo, packet_cap);
     KernelSpec::CompileTimeArgs reader_compile_args = {
         {"packets_per_slot", packets_per_slot}, {"slot_bytes", slot_bytes}};
-    for (const auto& [name, value] : walk_compile_args) {
-        reader_compile_args.emplace(name, value);
-    }
+    append_walk_ct_args(reader_compile_args, geo, packet_cap);
 
     // Writer: one connection per direction with hops. The E and W lines run along axis 1; the S and N spines run along
     // axis 0 and branch E and W at every hop, so on a 2D fabric they cover the rest of the mesh.
