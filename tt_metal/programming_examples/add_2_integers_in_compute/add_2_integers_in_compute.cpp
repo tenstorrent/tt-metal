@@ -6,6 +6,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include "tt-metalium/data_formats/tile_constants.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 
@@ -128,14 +129,19 @@ int main() {
         src1_vec[i] = bfloat16(dist2(rng));
     }
 
+    // Each input is one row-major 32x32 tile. The device stores a tile as four 16x16 faces, so convert both inputs to
+    // that tiled layout before the upload. src0_vec and src1_vec stay row-major for the check below.
+    std::vector<bfloat16> src0_tiled = tilize_nfaces(src0_vec, tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH);
+    std::vector<bfloat16> src1_tiled = tilize_nfaces(src1_vec, tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH);
+
     // Upload the data from host to the device. The last argument indicates if the operation is blocking or not.
     // Setting it to false allows the function to immediately return after queuing the operation, enabling
     // overlapping of data transfers with other operations. At the cost of user responsibility to ensure the data
     // is not released before the operation is complete.
     // In this case, we will wait for the program to finish eventually in the same scope, so we can set it
     // to false safely.
-    EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, false);
-    EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_vec, false);
+    EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_tiled, false);
+    EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_tiled, false);
 
     // Setup arguments for the kernels in the program.
     // Unlike OpenCL/CUDA, every kernel can have its own set of arguments.
@@ -152,11 +158,12 @@ int main() {
     distributed::EnqueueMeshWorkload(cq, workload, false);
     distributed::Finish(cq);
 
-    // Data can be read from a MeshBuffer using the ReadShard function. This function is used to read data from a
-    // specific shard of a MeshBuffer. The shard is specified by the MeshCoordinate. The last argument indicates if the
-    // operation is blocking or not.
+    // Read the output MeshBuffer back with EnqueueReadMeshBuffer, which resizes result_vec to hold the whole buffer.
+    // The last argument makes the read blocking.
     std::vector<bfloat16> result_vec;
     distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, true);
+    // The result comes back in the tiled layout. Convert it back to row-major to compare it with the inputs.
+    result_vec = untilize_nfaces(result_vec, tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH);
 
     // compare the results with the expected values.
     bool success = true;

@@ -18,6 +18,19 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+// In L1_TO_L1 the REINIT zone runs from unpack's start to pack's end, so hold pack's end until every thread has
+// finished its reinit.
+template <PerfRunType run_type>
+inline void sync_reinit_zone()
+{
+#if defined(LLK_PROFILER)
+    if constexpr (run_type == PerfRunType::L1_TO_L1)
+    {
+        llk_profiler::sync_threads();
+    }
+#endif
+}
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
@@ -54,9 +67,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_B,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
-        _llk_unpack_AB_matmul_init_<>(0 /* transpose */, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
+    // Out of line so the REINIT zone cannot change register allocation of the TILE_LOOP below.
+    [&]() __attribute__((noinline))
+    {
+        // mm_no_mop_reinit_short: SDPA re-arms the matmul per subblock after other ops ran in between.
+        START_PERF_MEASURE("REINIT")
+        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        PROFILER_SYNC();
+        sync_reinit_zone<PERF_RUN_TYPE>();
+    }();
     {
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
@@ -97,6 +119,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifdef LLK_TRISC_MATH
 
 #include "experimental/llk_math_matmul_custom_no_mop.h"
+#include "llk_lib_math_wrappers.h"
 #include "llk_math_common.h"
 #include "params.h"
 
@@ -114,10 +137,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_math_matmul_init_no_mop_<MATH_FIDELITY, THROTTLE_LEVEL>(
-            TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false /* partial_face */, 0 /* transpose */, CT_DIM, RT_DIM);
+            TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false /* partial_face */, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         PROFILER_SYNC();
+    }
+    {
+        // Math half of mm_no_mop_reinit_short (llk_math_matmul_reinit_no_mop): restore addrmods and counters
+        // without re-recording the replay/MOP.
+        START_PERF_MEASURE("REINIT")
+        _llk_math_matmul_reinit_no_mop_wrapper_<MATH_FIDELITY, THROTTLE_LEVEL>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+        PROFILER_SYNC();
+        sync_reinit_zone<PERF_RUN_TYPE>();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
@@ -177,6 +208,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst);
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
+    }
+    {
+        // Pack has no reinit: the empty zone lets L1_TO_L1 pair it with unpack's REINIT.
+        START_PERF_MEASURE("REINIT")
+        PROFILER_SYNC();
+        sync_reinit_zone<PERF_RUN_TYPE>();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")

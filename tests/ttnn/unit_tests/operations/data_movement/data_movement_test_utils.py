@@ -34,9 +34,10 @@ def full_range_input(shape, dtype, seed=0, nan=True, negative_zero=True):
     Floats get random signs, exponents and mantissas, so every normal exponent occurs. Their first elements are
     +inf, -inf, NaN (left out if ``nan`` is False), -0.0 (left out if ``negative_zero`` is False) and +0.0. Subnormals
     are left out, since the hardware may flush them to zero. Integers cover their whole range, and their first elements
-    are their smallest and largest values. Block floats share one exponent per 16 values, so they get standard normal
-    values instead. FP8_E4M3 gets every value it holds except subnormals, which the host conversion flushes to zero:
-    NaN and -0.0 (each left out as above), +0.0 and every normal value up to +-448, repeated over the shape.
+    are their smallest and largest values. Block floats share one exponent per 16 values, and MX formats one scale per
+    32, so both get standard normal values instead. FP8_E4M3 gets every value it holds except subnormals, which the
+    host conversion flushes to zero: NaN and -0.0 (each left out as above), +0.0 and every normal value up to +-448,
+    repeated over the shape.
     """
     if dtype == ttnn.fp8_e4m3:
         values = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
@@ -64,7 +65,7 @@ def full_range_input(shape, dtype, seed=0, nan=True, negative_zero=True):
         values = torch.randint(low, high + 1, shape, dtype=torch.int64)
         values.view(-1)[:2] = torch.tensor([low, high])
         return values.to(torch_dtype)
-    if dtype in _BLOCK_FLOATS:
+    if dtype in _BLOCK_FLOATS or dtype in ttnn.MX_DTYPES:
         return torch.randn(shape, dtype=torch.float32)
     raise ValueError(f"no input for {dtype}")
 

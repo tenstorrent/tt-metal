@@ -277,6 +277,8 @@ def _fused_build(tmp_path, monkeypatch, artefacts):
         FuserConfig, "_barrier_reservation_include", lambda self: "", raising=False
     )
     monkeypatch.setattr(TestConfig, "build_shared_artefacts", lambda self: None)
+    # The compile is replaced above, so no SFPI compiler is needed.
+    monkeypatch.setattr(TestConfig, "require_toolchain", staticmethod(lambda: None))
     monkeypatch.setattr(
         TestConfig, "resolve_compile_options", lambda self: ("", tmp_path / "l.ld", "")
     )

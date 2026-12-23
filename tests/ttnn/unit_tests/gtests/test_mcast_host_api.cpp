@@ -399,7 +399,8 @@ TEST_F(McastFixture, DescriptorSpecAndDirectAttachmentParity) {
         args.kernel_run_args.front().advanced_options.runtime_varargs[core] = {words[0], words[1]};
     }
     channel.attach(spec, args, "channel", targets);
-    EXPECT_EQ(spec.semaphores.size(), 2u);
+    // Rotating Flag: data-ready, consumer-ready and signal-source.
+    EXPECT_EQ(spec.semaphores.size(), 3u);
     const auto& spec_kernel = spec.kernels.front();
     const auto spec_ct_base = spec_kernel.compile_time_args.get("channel_mcast_ct_base").value().to_uint32();
     EXPECT_EQ(
@@ -414,8 +415,8 @@ TEST_F(McastFixture, DescriptorSpecAndDirectAttachmentParity) {
     auto copied_args = args;
     Mcast second(*device_, McastConfig{.handshake = false}, receivers, 4);
     second.attach(copied_spec, copied_args, "second", targets);
-    EXPECT_EQ(copied_spec.semaphores.size(), 3u);
-    EXPECT_EQ(spec.semaphores.size(), 2u);
+    EXPECT_EQ(copied_spec.semaphores.size(), 4u);
+    EXPECT_EQ(spec.semaphores.size(), 3u);
     for (const auto& [core, words] : args.kernel_run_args.front().advanced_options.runtime_varargs) {
         const auto expanded = copied_args.kernel_run_args.front().advanced_options.runtime_varargs.get(core).value();
         EXPECT_GT(expanded.size(), words.size());

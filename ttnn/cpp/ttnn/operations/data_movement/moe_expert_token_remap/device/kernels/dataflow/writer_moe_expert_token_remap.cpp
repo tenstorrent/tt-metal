@@ -5,56 +5,52 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+#include "internal/local_mem/address_access.h"
 
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 
 void kernel_main() {
-    constexpr uint32_t local_experts_dfb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t metadata_dfb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t data_dfb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t output_mapping_dfb_id = get_compile_time_arg_val(3);
-    constexpr uint32_t output_reduced_dfb_id = get_compile_time_arg_val(4);
-    constexpr uint32_t selected_experts_k = get_compile_time_arg_val(5);
-    constexpr uint32_t num_local_experts = get_compile_time_arg_val(6);
-    constexpr uint32_t output_mapping_page_size_bytes = get_compile_time_arg_val(7);  // num_local_experts * datum size
-    constexpr uint32_t datum_size_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t output_reduced_page_size_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t reduction_size = get_compile_time_arg_val(10);
-
-    constexpr auto output_mapping_args = TensorAccessorArgs<11>();
-    constexpr auto output_reduced_args =
-        TensorAccessorArgs<decltype(output_mapping_args)::next_compile_time_args_offset()>();
+    constexpr uint32_t selected_experts_k = get_arg(args::selected_experts_k);
+    constexpr uint32_t num_local_experts = get_arg(args::num_local_experts);
+    constexpr uint32_t output_mapping_page_size_bytes =
+        get_arg(args::output_mapping_page_size_bytes);  // num_local_experts * datum size
+    constexpr uint32_t datum_size_bytes = get_arg(args::datum_size_bytes);
+    constexpr uint32_t output_reduced_page_size_bytes = get_arg(args::output_reduced_page_size_bytes);
+    constexpr uint32_t reduction_size = get_arg(args::reduction_size);
 
     using data_addr_t = tt::data_movement::common::ByteSizeAddressType<datum_size_bytes>::type;
 
-    const auto output_mapping_base_addr = get_arg_val<uint32_t>(0);
-    const auto start_idx = get_arg_val<uint32_t>(1);
-    const auto end_idx = get_arg_val<uint32_t>(2);
-    const auto output_reduced_base_addr = get_arg_val<uint32_t>(3);
-    const auto reduce_start_idx = get_arg_val<uint32_t>(4);
+    const auto start_idx = get_arg(args::start_idx);
+    const auto end_idx = get_arg(args::end_idx);
+    const auto reduce_start_idx = get_arg(args::reduce_start_idx);
 
-    const auto output_mapping_addrgen = TensorAccessor(output_mapping_args, output_mapping_base_addr);
-    const auto output_reduced_addrgen = TensorAccessor(output_reduced_args, output_reduced_base_addr);
+    const auto output_mapping_addrgen = TensorAccessor(tensor::output_mapping);
+    const auto output_reduced_addrgen = TensorAccessor(tensor::output_reduced);
 
     Noc noc;
-    DataflowBuffer local_experts_dfb(local_experts_dfb_id);
-    DataflowBuffer metadata_dfb(metadata_dfb_id);
-    DataflowBuffer data_dfb(data_dfb_id);
-    DataflowBuffer output_mapping_dfb(output_mapping_dfb_id);
-    DataflowBuffer output_reduced_dfb(output_reduced_dfb_id);
+    DataflowBuffer local_experts_dfb(dfb::local_experts);
+    DataflowBuffer metadata_dfb(dfb::metadata);
+    DataflowBuffer data_dfb(dfb::data);
+    Scratchpad<data_addr_t> output_mapping_sp(scratch::output_mapping);
+    Scratchpad<uint16_t> output_reduced_sp(scratch::output_reduced);
 
     // scratch space for mapping
-    output_mapping_dfb.reserve_back(1);
-    const uint32_t output_l1_addr = output_mapping_dfb.get_write_ptr();
-    output_mapping_dfb.push_back(1);
+    const uint32_t output_l1_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(output_mapping_sp.local_mem()));
 
     // scratch space for reduction
-    output_reduced_dfb.reserve_back(1);
-    const uint32_t reduced_l1_addr = output_reduced_dfb.get_write_ptr();
-    output_reduced_dfb.push_back(1);
-    tt::data_movement::common::fill_with_val<uint16_t>(reduced_l1_addr, num_local_experts, 0u);
+    const uint32_t reduced_l1_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(output_reduced_sp.local_mem()));
+    // On Quasar DM, CPU stores to the scratchpads are cached: releasing each lock below writes them to L1
+    // before the NoC scatters into the scratchpad or writes it out.
+    {
+        const auto reduced_lock = output_reduced_sp.scoped_lock(0, num_local_experts);
+        tt::data_movement::common::fill_with_val<uint16_t>(reduced_l1_addr, num_local_experts, 0u);
+    }
     auto reduced_l1_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(reduced_l1_addr);
 
     local_experts_dfb.wait_front(1);
@@ -64,10 +60,13 @@ void kernel_main() {
     // reset and the increment cannot both apply to the same iteration.
     for (uint32_t bs = start_idx, reduce_idx = reduce_start_idx, reduction_count = 0; bs < end_idx; ++bs) {
         metadata_dfb.wait_front(1);
-        const uint32_t metadata_l1_addr = metadata_dfb.get_write_ptr();
+        const uint32_t metadata_l1_addr = metadata_dfb.get_read_ptr();
         auto metadata_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(metadata_l1_addr);
 
-        tt::data_movement::common::fill_with_val<data_addr_t>(output_l1_addr, num_local_experts, 0);
+        {
+            const auto output_mapping_lock = output_mapping_sp.scoped_lock(0, num_local_experts);
+            tt::data_movement::common::fill_with_val<data_addr_t>(output_l1_addr, num_local_experts, 0);
+        }
 
         bool found = false;
         for (uint32_t e = 0; e < num_local_experts; ++e) {
@@ -84,6 +83,7 @@ void kernel_main() {
                 tt::data_movement::common::tt_memmove<false, false, false, datum_size_bytes>(
                     noc, output_l1_element_addr, topk_l1_addr, datum_size_bytes);
 
+                const auto reduced_lock = output_reduced_sp.scoped_lock(e, 1);
                 reduced_l1_ptr[e] = 1;
             }
         }
@@ -116,7 +116,10 @@ void kernel_main() {
             // WAR on reduced_l1_addr, same as the mapping path: flush (source read) is enough here,
             // final landing is drained after the loop.
             noc.async_writes_flushed();
-            tt::data_movement::common::fill_with_val<uint16_t>(reduced_l1_addr, num_local_experts, 0u);
+            {
+                const auto reduced_lock = output_reduced_sp.scoped_lock(0, num_local_experts);
+                tt::data_movement::common::fill_with_val<uint16_t>(reduced_l1_addr, num_local_experts, 0u);
+            }
             reduction_count = 0;
         }
 
