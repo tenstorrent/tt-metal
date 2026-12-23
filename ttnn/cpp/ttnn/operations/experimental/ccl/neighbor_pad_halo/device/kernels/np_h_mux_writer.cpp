@@ -42,10 +42,9 @@ constexpr size_t fabric_mux_termination_signal_offset = get_compile_time_arg_val
 constexpr uint32_t num_mux_clients = get_compile_time_arg_val(ct_after_dst + 5);
 
 void kernel_main() {
-    // ---- Common runtime args ---- (index 2 = h_neighbor_sem, index 3 = barrier_sem; matches np_writer CRTA)
+    // ---- Common runtime args ----
     const address_t output_tensor_address = get_common_arg_val<address_t>(1);
     const size_t neighbor_sem = get_common_arg_val<uint32_t>(2);
-    const size_t barrier_sem = get_common_arg_val<uint32_t>(3);
 
     // ---- Per-core runtime args ----
     uint32_t arg_idx = 0;
@@ -59,7 +58,6 @@ void kernel_main() {
     const uint8_t neighbor_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
     const bool is_first_chip = get_arg_val<uint32_t>(arg_idx++);
     const bool is_last_chip = get_arg_val<uint32_t>(arg_idx++);
-    const bool direction = get_arg_val<uint32_t>(arg_idx++);
     auto unicast_route_info = ccl_routing_utils::line_unicast_route_info_t{
         .dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++)),
         .dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg_idx++))};
@@ -82,10 +80,6 @@ void kernel_main() {
     const uint32_t local_buffer_index_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     const uint8_t termination_master_noc_x = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t termination_master_noc_y = get_arg_val<uint32_t>(arg_idx++);
-
-    // The H->W barrier is signaled by np_h_reader after its recv drains (recv-authority), not here
-    const uint8_t opp_bar_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t opp_bar_y = get_arg_val<uint32_t>(arg_idx++);
 
     const auto dst_accessor = TensorAccessor(dst_ct_args, output_tensor_address, stick_size);
     // is_first_chip/is_last_chip are direction-adjusted by the factory
@@ -124,10 +118,6 @@ void kernel_main() {
     fabric_unicast_noc_unicast_atomic_inc_set_state<
         UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
         pkt_hdr_sem, num_hops, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0, outer_dim_count});
-
-    // No startup barrier: it was a cross-device start-of-op sync needed when the writer signaled the H->W barrier
-    (void)opp_bar_x;
-    (void)opp_bar_y;
 
     // Compact H-section layout: rows are [frame][pad_id][W], stride padding rows per frame
     for (uint32_t od = 0; od < outer_dim_count; od++) {
