@@ -11,11 +11,36 @@ if TYPE_CHECKING:
     from fuser.l1_operation import L1Operation
 
 
+def _data_in_srcb(compute_node: FpuNode) -> bool:
+    """A reduce that swaps its operands: the data goes to SrcB and the scaler to SrcA (ReduceUnpacker)."""
+    unpacker = compute_node.unpacker
+    return hasattr(unpacker, "reduce_dim") and unpacker.reverse_operands
+
+
 def hw_configure_unpack(config: "GlobalConfig", compute_node: FpuNode) -> str:
     unpack_A_dst, unpack_B_dst = compute_node.unpack_A_dst, compute_node.unpack_B_dst
+    # What compute_kernel_hw_startup runs on the unpack thread: the operands in their natural order. A reduce that
+    # swaps them reconfigures the unpackers in its init (reconfig_swapped_operands).
+    if _data_in_srcb(compute_node):
+        unpack_A_dst, unpack_B_dst = unpack_B_dst, unpack_A_dst
     return (
-        f"_llk_unpack_hw_configure_<p_unpacr::UNP_A>(static_cast<DataFormat>({unpack_A_dst.cpp_underlying_value}));\n"
-        f"_llk_unpack_hw_configure_<p_unpacr::UNP_B>(static_cast<DataFormat>({unpack_B_dst.cpp_underlying_value}));\n"
+        "_llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(\n"
+        f"    static_cast<DataFormat>({unpack_A_dst.cpp_underlying_value}), static_cast<DataFormat>({unpack_B_dst.cpp_underlying_value})\n"
+        ");\n"
+    )
+
+
+def reconfig_swapped_operands(
+    config: "GlobalConfig", operation: "L1Operation", hw_configure: str
+) -> str:
+    """The reduce init's reconfig that puts the data in SrcB, for the operands hw_configure_unpack left in natural order."""
+    compute_node = operation.first_unpack
+    if not hw_configure or compute_node is None or not _data_in_srcb(compute_node):
+        return ""
+    dest_acc = config.dest_acc.cpp_enum_value
+    return (
+        f"_llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, {dest_acc}>({compute_node.unpack_A_src.cpp_underlying_value}, {compute_node.unpack_A_dst.cpp_underlying_value});\n"
+        f"_llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, {dest_acc}>({compute_node.unpack_B_src.cpp_underlying_value}, {compute_node.unpack_B_dst.cpp_underlying_value});\n"
     )
 
 
@@ -53,12 +78,15 @@ def sync_with_packer(config: "GlobalConfig", operation: "L1Operation") -> str:
 
 
 def unpack_to_dest_sync_init(config: "GlobalConfig", operation: "L1Operation") -> str:
+    from helpers.llk_params import PerfRunType
+
     if not config.uses_unpack_to_dest_sync or operation.stage_id != 1:
         return ""
-    return (
-        "set_up_zero_dest_dvalid_handshake_for_unpack();\n"
-        "_llk_unpack_dest_init_();\n"
-    )
+    code = ""
+    # Production zeroes the CFG wait masks only for the isolated run types; L1_TO_L1 keeps the chain.
+    if config.perf_run_type != PerfRunType.L1_TO_L1:
+        code += "set_up_zero_dest_dvalid_handshake_for_unpack();\n"
+    return code + "_llk_unpack_dest_init_();\n"
 
 
 def unpack_to_dest_wait_for_dest_available(config: "GlobalConfig") -> str:

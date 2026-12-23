@@ -20,6 +20,9 @@ class DatacopyFpu(Fpu):
 
     per_block_init = True
 
+    # Set where production copies one tile per call and its init programs one tile.
+    single_tile_init = False
+
     def get_headers(self) -> List[str]:
         return [
             "llk_math_common.h",
@@ -46,7 +49,7 @@ class DatacopyFpu(Fpu):
         face_r_dim = operation.tile_shape.face_r_dim
         num_rows_per_matrix = face_r_dim * num_faces
         en_32bit_dest = config.dest_acc.cpp_enum_value
-        num_matrices = block.block_cols
+        num_matrices = 1 if self.single_tile_init else block.block_cols
 
         return alu_cfg + (
             f"// Operation {stage}: Datacopy FPU\n"

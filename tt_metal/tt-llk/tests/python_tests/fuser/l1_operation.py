@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
+from helpers.chip_architecture import ChipArchitecture
 from helpers.llk_params import (
     DestSync,
     GoldenType,
@@ -100,6 +101,24 @@ class L1Operation:
             return ""
         return fpu_common.configure_math(config.dest_acc.cpp_enum_value, old, new)
 
+    @staticmethod
+    def _same_per_block(blocks, emit) -> Optional[str]:
+        """emit(planned) when every block emits the same code, else None."""
+        codes = {emit(planned) for planned in blocks}
+        return codes.pop() if len(codes) == 1 else None
+
+    def _hoisted_block_init(
+        self, config: "GlobalConfig", blocks, init, uninit
+    ) -> Optional[Tuple[str, str]]:
+        """(init, uninit) of a per-block init that is the same for every block: Quasar production runs it once."""
+        if config.architecture != ChipArchitecture.QUASAR:
+            return None
+        init_code = self._same_per_block(blocks, init)
+        uninit_code = self._same_per_block(blocks, uninit)
+        if init_code is None or uninit_code is None:
+            return None
+        return init_code, uninit_code
+
     def _batch_loop(self, blocks, body_fn, init_fn=None, uninit_fn=None) -> str:
         code = ""
         for planned in blocks:
@@ -150,25 +169,35 @@ class L1Operation:
         first = self.first_unpack
 
         init_code = ""
+        configure = first.configure_unpack(config, previous) if first else ""
+        startup = ""
+        if config.architecture == ChipArchitecture.QUASAR and previous is None:
+            # compute_kernel_hw_startup runs before the op's init, outside the measured INIT zone.
+            startup, configure = configure, ""
+            init_code += unpack_common.reconfig_swapped_operands(config, self, startup)
         init_code += unpack_common.dvalid_init(config=config, operation=self)
-        if first is not None:
-            init_code += first.configure_unpack(config, previous)
+        init_code += configure
         init_code += unpack_common.unpack_to_dest_sync_init(config, self)
-        if hoist and not unpack_ops[0].unpacker.per_block_init:
-            init_code += unpack_ops[0].unpack_init(self, config, None)
-        code = self._zone(config, "INIT", init_code)
-
-        code += unpack_common.sync_with_packer(config, self)
-
         init_fn = None
         uninit_fn = None
-        if hoist and unpack_ops[0].unpacker.per_block_init:
+        hoisted_uninit = ""
+        if hoist and not unpack_ops[0].unpacker.per_block_init:
+            init_code += unpack_ops[0].unpack_init(self, config, None)
+        elif hoist:
             init_fn = lambda planned: unpack_ops[0].unpack_init(
                 self, config, planned.block_for(unpack_ops[0])
             )
             uninit_fn = lambda planned: unpack_ops[0].unpack_uninit(
                 self, config, planned.block_for(unpack_ops[0])
             )
+            once = self._hoisted_block_init(config, blocks, init_fn, uninit_fn)
+            if once is not None:
+                init_code += once[0]
+                hoisted_uninit = once[1]
+                init_fn = uninit_fn = None
+        code = startup + self._zone(config, "INIT", init_code)
+
+        code += unpack_common.sync_with_packer(config, self)
 
         def batch_body(planned: PlannedBlock, constants):
             body = unpack_common.unpack_to_dest_wait_for_dest_available(config)
@@ -210,7 +239,7 @@ class L1Operation:
             self._batch_loop(blocks, batch_body, init_fn, uninit_fn),
         )
 
-        uninit_code = ""
+        uninit_code = hoisted_uninit
         if hoist and not unpack_ops[0].unpacker.per_block_init:
             uninit_code += unpack_ops[0].unpack_uninit(self, config, None)
         code += self._zone(config, "UNINIT", uninit_code)
@@ -233,19 +262,25 @@ class L1Operation:
         init_code += fpu_common.math_dest_remap_config(
             any(pn.packer.requires_dest_remap for pn in self._get_pack_nodes())
         )
-        if hoist and not fpu_ops[0].fpu.per_block_init:
-            init_code += fpu_ops[0].fpu_init(self, config, None)
-        code += self._zone(config, "INIT", init_code)
-
         init_fn = None
         uninit_fn = None
-        if hoist and fpu_ops[0].fpu.per_block_init:
+        hoisted_uninit = ""
+        if hoist and not fpu_ops[0].fpu.per_block_init:
+            init_code += fpu_ops[0].fpu_init(self, config, None)
+        elif hoist:
             init_fn = lambda planned: fpu_ops[0].fpu_init(
                 self, config, planned.block_for(fpu_ops[0])
             )
             uninit_fn = lambda planned: fpu_ops[0].fpu_uninit(
                 self, config, planned.block_for(fpu_ops[0])
             )
+            once = self._hoisted_block_init(config, blocks, init_fn, uninit_fn)
+            if once is not None:
+                init_code += once[0]
+                hoisted_uninit = once[1]
+                init_fn = uninit_fn = None
+
+        code += self._zone(config, "INIT", init_code)
 
         def batch_body(planned: PlannedBlock, constants):
             body = fpu_common.math_wait_for_dest(config, self)
@@ -284,7 +319,7 @@ class L1Operation:
             self._batch_loop(blocks, batch_body, init_fn, uninit_fn),
         )
 
-        uninit_code = ""
+        uninit_code = hoisted_uninit
         if hoist and not fpu_ops[0].fpu.per_block_init:
             uninit_code += fpu_ops[0].fpu_uninit(self, config, None)
         code += self._zone(config, "UNINIT", uninit_code)
@@ -332,15 +367,20 @@ class L1Operation:
         init_code = first.configure_pack(config, self, previous)
         init_code += pack_common.pack_reduce_mask_config(self)
         init_code += pack_common.pack_dest_init(config, self, first)
-        if hoist and not first.packer.per_block_init:
-            init_code += first.init(self, config, None)
-        code += self._zone(config, "INIT", init_code)
-
         init_fn = None
         uninit_fn = None
-        if hoist and first.packer.per_block_init:
+        hoisted_uninit = ""
+        if hoist and not first.packer.per_block_init:
+            init_code += first.init(self, config, None)
+        elif hoist:
             init_fn = lambda planned: first.init(self, config, planned.block_for(first))
             uninit_fn = lambda planned: first.uninit(self, config)
+            once = self._hoisted_block_init(config, blocks, init_fn, uninit_fn)
+            if once is not None:
+                init_code += once[0]
+                hoisted_uninit = once[1]
+                init_fn = uninit_fn = None
+        code += self._zone(config, "INIT", init_code)
 
         def batch_body(planned: PlannedBlock, constants):
             body = pack_common.packer_wait_for_math(config, self)
@@ -385,6 +425,7 @@ class L1Operation:
         )
 
         uninit_code = pack_common.packer_sync_with_unpacker(config, self)
+        uninit_code += hoisted_uninit
         if hoist and not first.packer.per_block_init:
             uninit_code += first.uninit(self, config)
         uninit_code += pack_common.pack_reduce_mask_clear(self)
