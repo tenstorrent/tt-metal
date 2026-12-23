@@ -42,7 +42,9 @@ MOREH_SOFTMAX_CASES = [
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bfloat16", "bfloat8_b"])
 def test_softmax_moreh_cases(shape, dim, dtype, device):
     torch.manual_seed(0)
-    tt_input = ttnn.from_torch(torch.rand(shape) * 4, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    # The moreh tests' input: small integers offset by 100, so an unstable exp(x) would overflow.
+    torch_input = torch.randint(low=0, high=4, size=shape).to(torch.bfloat16) + 100
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     # The reference takes the values the input holds, after its rounding to dtype.
     expected = torch.softmax(ttnn.to_torch(tt_input).float(), dim)
     actual = ttnn.to_torch(ttnn.softmax(tt_input, dim)).float()
