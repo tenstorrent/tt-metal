@@ -37,6 +37,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _DIVIDE_NOT_NAN,
     _OPS,
     _SPECIAL,
+    _assert_nd_only,
     _fpu_add_bf16,
     _matches_none,
     _run,
@@ -44,6 +45,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _run_mixed,
     _height_sharded_config,
     _block_sharded_config,
+    _nd_sharded_config,
     _width_sharded_config,
 )
 from tt_py_test_utils_common.utility_functions import is_quasar
@@ -473,6 +475,49 @@ def test_no_bcast_op_outside_the_slices_is_refused(device, expect_error):
     b = ttnn.from_torch(torch.randn(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "is not supported for"):
         ttnn.experimental.quasar.rsub(a, b)
+
+
+# An ND_SHARDED config is sharded but has no 2D shard spec. Neither gate admits one beside a tensor b, so each
+# operand, and the output, must reach the gate and raise its error.
+_ND_REFUSED_SHAPE = (1, 1, 4 * 32, 4 * 32)
+_ND = _nd_sharded_config()
+_ND_REFUSED_HEIGHT = _height_sharded_config([32, 4 * 32], ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (3, 0))}))
+
+
+@pytest.mark.parametrize(
+    "a_mem, b_mem, out_mem, output_tensor_mem",
+    [
+        pytest.param(_ND, _I, None, None, id="nd_a"),
+        pytest.param(_ND, _ND, None, None, id="nd_a-nd_b"),
+        pytest.param(_ND, _ND_REFUSED_HEIGHT, None, None, id="nd_a-height_b"),
+        pytest.param(_I, _ND, None, None, id="dram_a-nd_b"),
+        pytest.param(_ND_REFUSED_HEIGHT, _ND, None, None, id="height_a-nd_b"),
+        pytest.param(_I, _I, None, _ND, id="nd_output_tensor"),
+        pytest.param(_I, _I, _ND, None, id="nd_memory_config"),
+        pytest.param(_ND_REFUSED_HEIGHT, _I, _ND, None, id="height_a-nd_memory_config"),
+    ],
+)
+def test_no_bcast_nd_sharded_is_refused(device, expect_error, a_mem, b_mem, out_mem, output_tensor_mem):
+    def to_device(mem_config):
+        tensor = ttnn.from_torch(
+            torch.ones(_ND_REFUSED_SHAPE),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_config,
+        )
+        if mem_config is _ND:
+            _assert_nd_only(tensor)
+        return tensor
+
+    a, b = to_device(a_mem), to_device(b_mem)
+    kwargs = {}
+    if out_mem is not None:
+        kwargs["memory_config"] = out_mem
+    if output_tensor_mem is not None:
+        kwargs["output_tensor"] = to_device(output_tensor_mem)
+    with expect_error(RuntimeError, "is not supported for"):
+        ttnn.experimental.quasar.add(a, b, **kwargs)
 
 
 @pytest.mark.skipif(is_quasar(), reason="Quasar has no UInt32 data format")

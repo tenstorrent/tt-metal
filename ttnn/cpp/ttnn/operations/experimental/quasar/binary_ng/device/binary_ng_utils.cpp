@@ -693,17 +693,23 @@ bool is_native_L1_sharding(
         return false;
     }
 
+    // The native path sizes per-core work from the 2D shard specs, which an ND_SHARDED config lacks. This also
+    // keeps is_uneven(), which dereferences shard_spec() after testing only is_sharded(), off such an operand.
+    const auto lacks_2d_shard_spec = [](const MemoryConfig& config) {
+        return config.is_sharded() && !config.shard_spec().has_value();
+    };
+    if (lacks_2d_shard_spec(c) || lacks_2d_shard_spec(a.memory_config()) ||
+        (b.has_value() && lacks_2d_shard_spec(b->memory_config()))) {
+        return false;
+    }
+
     // Native sharding aliases operand buffers as circular buffers, which Metal permits only for L1. This
     // predicate is a router, not a validator: declining sends the op to the TensorAccessor path, which
     // serves DRAM-sharded tensors.
     const bool a_is_l1 = a.memory_config().buffer_type() == BufferType::L1;
     const bool c_is_l1 = c.buffer_type() == BufferType::L1;
 
-    // Distinct from a mismatch: an ND_SHARDED config carries nd_shard_spec instead of shard_spec, so
-    // there is nothing to compare and we decline rather than compare across representations. For the scalar
-    // and subtile-broadcast branches below, this also keeps is_uneven() -- which dereferences shard_spec()
-    // after testing only is_sharded() -- off an ND-sharded `a`. The identical-shape branch does not use it
-    // and still reaches is_uneven() with an ND-sharded pair; that is tracked separately.
+    // An interleaved `a` has no shard spec to compare with the output's.
     const bool shard_specs_comparable = a.memory_config().shard_spec().has_value() && c.shard_spec().has_value();
     // Per-core work comes from a's shard while the output buffer is aliased as a CB, so a and c must
     // agree or the output is addressed on cores where it is not allocated -- which hangs the device. An
@@ -882,6 +888,10 @@ ttnn::Shape compute_broadcasted_output(const ttnn::Shape& shape_a, const ttnn::S
 }
 
 MemoryConfig compute_mem_config_actual(const ttnn::Tensor& input_tensor_a, const ttnn::Shape& shape_b) {
+    // An ND_SHARDED config has no 2D shard spec to adjust; its nd_shard_spec applies to any shape as is.
+    if (!input_tensor_a.memory_config().shard_spec().has_value()) {
+        return input_tensor_a.memory_config();
+    }
     // Compute adjusted shard spec for output shape
     const auto& padded_a_shape = input_tensor_a.padded_shape();
     const auto& logical_out_shape = operations::experimental::quasar::binary_ng::compute_broadcasted_output(
