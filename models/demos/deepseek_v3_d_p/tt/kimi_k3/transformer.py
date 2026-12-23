@@ -102,7 +102,18 @@ class TtKimiK3Transformer(LightweightModule):
                 f"Kimi-K3 cache at {cache_path}: layers {stale} lack current-format attention weights (KDA or "
                 f"indexer); rebuild them from the checkpoint (load_layer_state_dict_cached rebuilds only those)"
             )
-        return all(layer_is_cached(root, idx, model_cfg, listing=listing, moe_impl=moe_impl) for idx in layers)
+        return all(
+            layer_is_cached(
+                root,
+                idx,
+                model_cfg,
+                listing=listing,
+                moe_impl=moe_impl,
+                experts_per_chip=experts_per_chip,
+                routed_expert_weights_dtype=routed_expert_weights_dtype,
+            )
+            for idx in layers
+        )
 
     def __init__(
         self,

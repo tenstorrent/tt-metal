@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import ttnn
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tt import tt_prefill_runtime
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
@@ -66,6 +67,8 @@ def test_checks_resolve_the_default_moe(cache, check):
     init_checker(cache)
     assert check(cache, moe_impl="ttmoe")
 
+    assert not check(cache, routed_expert_weights_dtype=ttnn.bfloat8_b), "bfp4 files are not a bfp8 cache"
+
     next(cache.glob("*local_1_down*")).unlink()
     init_checker(cache)
     assert not check(cache) and not check(cache, moe_impl="ttmoe"), "a missing expert file is missing for either"
@@ -81,7 +84,7 @@ def test_runtime_checks_the_mtp_cache_for_the_moe_it_builds(monkeypatch, tmp_pat
 
         @staticmethod
         def check_cache_complete(*args, **kwargs):
-            seen["checked"] = kwargs["moe_impl"]
+            seen["checked"], seen["dtype"] = kwargs["moe_impl"], kwargs["routed_expert_weights_dtype"]
             return True
 
     monkeypatch.setattr(tt_prefill_runtime, "TtMTPPredictor", _Predictor)
@@ -110,7 +113,8 @@ def test_runtime_checks_the_mtp_cache_for_the_moe_it_builds(monkeypatch, tmp_pat
         model_cfg=GLM53Config,
         weight_cache_path=str(tmp_path / "cache" / "glm_5_3_bh_32dev" / "8x4"),
         moe_impl=moe_impl,
+        routed_expert_weights_dtype=ttnn.bfloat8_b,
     )
     runtime._build_mtp_predictor()
     report_and_clear()
-    assert seen == {"checked": moe_impl, "built": moe_impl}
+    assert seen == {"checked": moe_impl, "built": moe_impl, "dtype": ttnn.bfloat8_b}

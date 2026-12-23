@@ -34,6 +34,7 @@ from models.demos.deepseek_v3_d_p.tt.kda.weights import current_cache_globs as k
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout import checkpoint_cache_key
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import gate_bias_cache_name, gate_bias_centered
+from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import FastCacheChecker
 
@@ -307,6 +308,25 @@ def _lacks_ttmoe_files(
     return not all(listing.pattern_exists(glob, "K3 TtMoe") for glob in _ttmoe_only_cache_globs(layer_idx, model_cfg))
 
 
+def _lacks_expert_files(
+    root: Path | None, layer_idx: int, model_cfg: type, experts_per_chip: int, dtype, listing: FastCacheChecker | None
+) -> bool:
+    """A marked layer without all its routed experts at `dtype`. The marker does not record a precision; every marked
+    layer was built at the default (bfp4), so only another one is looked for."""
+    if dtype in (None, DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE) or layer_idx < model_cfg.NUM_DENSE_LAYERS:
+        return False
+    if not _marker_exists(root, layer_idx):
+        return False
+    assert experts_per_chip > 0, f"checking a layer's {dtype.name} expert files needs experts_per_chip"
+    listing = listing if listing is not None else FastCacheChecker(root)
+    stem = f"layer_{layer_idx}.routed_expert.local_"
+    return not all(
+        listing.pattern_exists(f"{stem}{le}_{proj}_dtype_{dtype.name}_*.tensorbin", "K3 experts")
+        for le in range(experts_per_chip)
+        for proj in ("gate", "up", "down")
+    )
+
+
 def layer_is_cached(
     root: Path | None,
     layer_idx: int,
@@ -314,12 +334,16 @@ def layer_is_cached(
     *,
     listing: FastCacheChecker | None = None,
     moe_impl: str | None = None,
+    experts_per_chip: int = 0,
+    routed_expert_weights_dtype=None,
 ) -> bool:
-    """Whether the layer can be built from the cache alone with this MoE (tt/moe_impl.py; None: the model's default)."""
+    """Whether the layer can be built from the cache alone with this MoE (tt/moe_impl.py; None: the model's default) and
+    expert precision (None: bfp4; another one needs `experts_per_chip` to know its files)."""
     return (
         _marker_exists(root, layer_idx)
         and not layer_is_stale(root, layer_idx, model_cfg, listing=listing)
         and not _lacks_ttmoe_files(root, layer_idx, model_cfg, moe_impl, listing)
+        and not _lacks_expert_files(root, layer_idx, model_cfg, experts_per_chip, routed_expert_weights_dtype, listing)
     )
 
 
@@ -337,27 +361,45 @@ def load_layer_state_dict_cached(
     model_cfg: type = KimiK3Config,
     num_routed_experts: int | None = None,
     moe_impl: str | None = None,
+    experts_per_chip: int = 0,
+    routed_expert_weights_dtype=None,
 ) -> dict:
-    """This layer's weights, or an empty dict when its cache is already complete for `moe_impl`, the MoE the layer will
-    be built with (None: the model's default).
+    """This layer's weights, or an empty dict when its cache is already complete for the MoE and the expert precision
+    the layer will be built with (`layer_is_cached`). A layer that lacks only its attention files or only its experts at
+    that precision gets just those.
 
     An empty dict is the whole mechanism: every component reads its weights with
     `state_dict.get(...)`, and each falls back to its tensorbins when the entry is missing and a
     `weight_cache_path` is set. Nothing in the stack needed changing for this.
     """
     listing = FastCacheChecker(root) if root is not None else None  # lazy: lists only for a marked layer
-    if layer_is_cached(root, layer_idx, model_cfg, listing=listing, moe_impl=moe_impl):
+    experts = num_routed_experts if num_routed_experts is not None else model_cfg.NUM_ROUTED_EXPERTS
+    dtype = routed_expert_weights_dtype
+    if layer_is_cached(
+        root,
+        layer_idx,
+        model_cfg,
+        listing=listing,
+        moe_impl=moe_impl,
+        experts_per_chip=experts_per_chip,
+        routed_expert_weights_dtype=dtype,
+    ):
         logger.info(f"layer {layer_idx}: cache hit, not opening the checkpoint")
         return {}
     if _lacks_ttmoe_files(root, layer_idx, model_cfg, moe_impl, listing):
         logger.info(f"layer {layer_idx}: built by the MoE block, without TtMoe's own files; reading the whole layer")
-    elif layer_is_stale(root, layer_idx, model_cfg, listing=listing):
-        # Rebuild only the attention weights; every other component still loads from its tensorbins.
-        logger.info(f"layer {layer_idx}: cache hit, rebuilding its attention weights")
-        return load_attention_weights(checkpoint_dir, layer_idx, model_cfg=model_cfg)
+    elif _marker_exists(root, layer_idx):
+        # Rebuild only what is missing; every other component still loads from its tensorbins.
+        state_dict = {}
+        if layer_is_stale(root, layer_idx, model_cfg, listing=listing):
+            logger.info(f"layer {layer_idx}: cache hit, rebuilding its attention weights")
+            state_dict.update(load_attention_weights(checkpoint_dir, layer_idx, model_cfg=model_cfg))
+        if _lacks_expert_files(root, layer_idx, model_cfg, experts_per_chip, dtype, listing):
+            logger.info(f"layer {layer_idx}: cache hit, reading {experts} routed experts for their {dtype.name} files")
+            state_dict["routed_expert_weights"] = load_routed_expert_weights(checkpoint_dir, layer_idx, experts)
+        return state_dict
     state_dict = load_layer_state_dict(checkpoint_dir, layer_idx, model_cfg=model_cfg)
     if layer_idx >= model_cfg.NUM_DENSE_LAYERS:
-        experts = num_routed_experts if num_routed_experts is not None else model_cfg.NUM_ROUTED_EXPERTS
         logger.info(f"layer {layer_idx}: cache miss, reading {experts} routed experts (~59 GB)")
         state_dict["routed_expert_weights"] = load_routed_expert_weights(checkpoint_dir, layer_idx, experts)
     return state_dict

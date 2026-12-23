@@ -142,7 +142,7 @@ class TtKimiK3Block(LightweightModule):
                 hf_config=config,
                 cache_path=weight_cache_path,
                 state_dict=state_dict,
-                options=MoEBlockFfnOptions(sp_axis=sp_axis),
+                options=MoEBlockFfnOptions(sp_axis=sp_axis, routed_weights_dtype=routed_expert_weights_dtype),
             )
         elif self.is_moe:
             # Kimi-K3 runs the device FP32 gate: one expert group, so there is no grouped-topk
