@@ -26,7 +26,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import COMPUTE_KERNEL_
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import eh_proj_to_tt_layout
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
-from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TopologyArg, TtPrefillBlock, supports_fused_norm
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TopologyArg, TtPrefillBlock
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
 
@@ -85,7 +85,7 @@ class TtFusedMTP(LightweightModule):
             num_links=num_links,
             topology=self.topology,
             weight_cache_path=weight_cache_path,
-            use_fused=self._is_blackhole and self.tp > 1,
+            use_fused=True,
         )
         sd = state_dict or {}
         self.enorm = TtDistributedRmsNorm(
@@ -347,7 +347,7 @@ class TtMTPModule(LightweightModule):
                 topology=self.fused.topology,
                 weight_cache_path=weight_cache_path,
                 cache_name_prefix=f"{cache_name_prefix}.shared_head_norm",
-                use_fused=supports_fused_norm(model_cfg, mesh_device, tp_axis),
+                use_fused=True,
             )
         )
 

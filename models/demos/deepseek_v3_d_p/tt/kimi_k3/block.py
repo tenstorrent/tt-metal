@@ -30,7 +30,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import ACTIVATION_SILU
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_ffn import TtFfn
-from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock, supports_fused_norm
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 
 
 class TtKimiK3Block(LightweightModule):
@@ -93,7 +93,6 @@ class TtKimiK3Block(LightweightModule):
         self.topology = tp_topology
         self.tp_axis = tp_axis
 
-        fused_norm = supports_fused_norm(model_cfg, mesh_device, tp_axis)
         self.attn_norm = TtDistributedRmsNorm(
             mesh_device=mesh_device,
             emb_dim=emb_dim,
@@ -104,7 +103,7 @@ class TtKimiK3Block(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.attn_norm",
-            use_fused=fused_norm,
+            use_fused=True,
         )
 
         if kv_only:
@@ -124,7 +123,7 @@ class TtKimiK3Block(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.ffn_norm",
-            use_fused=fused_norm,
+            use_fused=True,
         )
 
         self.moe_block = self.is_moe and moe_block_enabled(model_cfg, moe_impl)
