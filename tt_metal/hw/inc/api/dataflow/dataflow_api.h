@@ -639,6 +639,10 @@ FORCE_INLINE void noc_async_read_one_packet_with_state(
  *
  * The source node can be either a DRAM bank, a Tensix core or a PCIe controller.
  *
+ * If src_noc_addr is PCIe-routed, call \a noc_async_read_clear_pcie_state after the last read of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_TARG_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary read on read_cmd_buf.
+ *
  * Return value: None
  *
  * | Argument                          | Description                                        | Data type | Valid range                              | required |
