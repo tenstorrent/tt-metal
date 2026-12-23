@@ -33,6 +33,7 @@ from llama_safetensors_helpers import (
     assert_same_tensors,
     coverage_config,
     e2e_config,
+    hf_llama,
     hf_tensors,
     read_safetensors_dir,
     save_checkpoint,
@@ -72,11 +73,11 @@ from ttml.models.llama import (
     load_from_safetensors,
     patch_hf_config,
 )
-from ttml.models.llama.hf_format import _TIED_SUFFIXES, _canonical, _check_coverage
+from ttml.models.llama.hf_format import _canonical, _check_coverage
 from ttml.parallel import TPStrategy
 
 ROW_DIM, COL_DIM = 2, 3
-_TIED_NAMES = tuple(f"Llama/{s}" for s in _TIED_SUFFIXES)
+_TIED_NAMES = ("Llama/fc/weight", "Llama/tok_emb/weight")
 
 HEAD_DIM = 8  # even: RoPE splits each head into two halves
 HIDDEN = 16
@@ -788,40 +789,6 @@ LLAMA3_ROPE = {
     "high_freq_factor": 4.0,
     "original_max_position_embeddings": 16,
 }
-
-
-def hf_llama(directory, tied: bool, rope: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """Save a small random ``LlamaForCausalLM`` into *directory* in bf16, as real checkpoints ship.
-    Return a prompt and HF's float32 logits for it, computed from those same bf16 weights.
-    *rope* adds a RoPE scaling, e.g. ``LLAMA3_ROPE``."""
-    torch = pytest.importorskip("torch")
-    transformers = pytest.importorskip("transformers")
-    config = transformers.LlamaConfig(
-        hidden_size=MODEL_HIDDEN,
-        intermediate_size=INTERMEDIATE,
-        num_hidden_layers=N_LAYERS,
-        num_attention_heads=N_HEADS,
-        num_key_value_heads=N_KV_HEADS,
-        vocab_size=VOCAB,
-        max_position_embeddings=SEQ_LEN,
-        rope_parameters={"rope_type": "default", "rope_theta": 500000.0, **(rope or {})},
-        tie_word_embeddings=tied,
-    )
-    torch.manual_seed(0)
-    model = transformers.LlamaForCausalLM(config).eval()
-    with torch.no_grad():
-        for name, param in model.named_parameters():
-            if name.endswith("norm.weight"):
-                param.copy_(torch.rand_like(param) + 0.5)  # distinct gains, so swapping two norms shows
-            else:
-                # HF's 0.02 init leaves attention near uniform, where skipping the RoPE unpermute passes.
-                param.copy_(torch.randn_like(param) * MODEL_HIDDEN**-0.5)
-    model.to(torch.bfloat16).save_pretrained(directory)
-    model.float()  # exact: every bf16 value is a float32
-
-    ids = np.random.default_rng(7).integers(0, VOCAB, (1, SEQ_LEN))
-    with torch.no_grad():
-        return ids, model(torch.from_numpy(ids)).logits[0].numpy()
 
 
 def ttml_logits(model: Llama, ids: np.ndarray) -> np.ndarray:
@@ -2016,7 +1983,7 @@ class TestWrite:
                 raise restore_exc
             return real_replace(src, dst)
 
-        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", wrapped)
+        monkeypatch.setattr("os.replace", wrapped)
         return real_replace
 
     def test_failed_install_on_new_nested_out_dir_cleans_up_out_and_parents(self, tmp_path, monkeypatch, expect_error):
@@ -2085,7 +2052,7 @@ class TestWrite:
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": old_a, "b.weight": old_b})
 
         # 2. Single-file -> sharded: failing on the second staged replacement removes new shards and keeps the prior file.
-        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", real_replace)
+        monkeypatch.setattr("os.replace", real_replace)
         single_out = tmp_path / "single"
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, single_out, dtype=np.float32)
         self._inject_replace_failure(monkeypatch, single_out)
@@ -2288,23 +2255,23 @@ class TestWrite:
 
         # Safe widening (bf16 -> f32) skips range scanning; bf16 -> f16 blocked range handles NaN/Inf, -0.0, boundaries.
         from ttml.common import utils as common_utils
-        from ttml.formats.hf import _writer as writer_mod
+        from ttml.formats import _io as io_mod
 
         bf16_vals = np.array([-0.0, np.nan, np.inf, -np.inf, 65280.0, -65280.0], dtype=ml_dtypes.bfloat16)
-        real_range = writer_mod.finite_range
+        real_range = io_mod.finite_range
         monkeypatch.setattr(
-            writer_mod,
+            io_mod,
             "finite_range",
             lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("safe widening must not scan range")),
         )
-        cast_f32 = writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float32))
+        cast_f32 = io_mod.cast_for_export("w", bf16_vals, np.dtype(np.float32))
         assert cast_f32.dtype == np.float32
         assert np.signbit(cast_f32[0]) and cast_f32[0] == 0.0
         assert np.isnan(cast_f32[1]) and np.isposinf(cast_f32[2]) and np.isneginf(cast_f32[3])
         assert cast_f32[4] == 65280.0 and cast_f32[5] == -65280.0
 
-        monkeypatch.setattr(writer_mod, "finite_range", real_range)
-        cast_f16 = writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float16))
+        monkeypatch.setattr(io_mod, "finite_range", real_range)
+        cast_f16 = io_mod.cast_for_export("w", bf16_vals, np.dtype(np.float16))
         assert cast_f16.dtype == np.float16
         assert np.signbit(cast_f16[0]) and cast_f16[0] == 0.0
         assert np.isnan(cast_f16[1]) and np.isposinf(cast_f16[2]) and np.isneginf(cast_f16[3])
@@ -2316,17 +2283,17 @@ class TestWrite:
             ::-2
         ]
         assert strided_1d.size > 4 and not strided_1d.flags.c_contiguous and not strided_1d.flags.f_contiguous
-        cast_1d = writer_mod._cast_for_export("w", strided_1d, np.dtype(np.float16))
+        cast_1d = io_mod.cast_for_export("w", strided_1d, np.dtype(np.float16))
         assert np.array_equal(cast_1d, strided_1d.astype(np.float16), equal_nan=True)
 
         strided_2d = np.broadcast_to(bf16_vals[:, None], (6, 3))[::1, ::-2]
         assert not strided_2d.flags.c_contiguous and not strided_2d.flags.f_contiguous
-        cast_2d = writer_mod._cast_for_export("w", strided_2d, np.dtype(np.float16))
+        cast_2d = io_mod.cast_for_export("w", strided_2d, np.dtype(np.float16))
         assert np.array_equal(cast_2d, strided_2d.astype(np.float16), equal_nan=True)
 
         strided_3d = np.broadcast_to(bf16_vals[:, None, None], (6, 2, 3))[::1, :, ::-2]
         assert not strided_3d.flags.c_contiguous and not strided_3d.flags.f_contiguous
-        cast_3d = writer_mod._cast_for_export("w", strided_3d, np.dtype(np.float16))
+        cast_3d = io_mod.cast_for_export("w", strided_3d, np.dtype(np.float16))
         assert np.array_equal(cast_3d, strided_3d.astype(np.float16), equal_nan=True)
 
         # Late-block overflow after an all-NaN/Inf leading block is still caught (for both bf16 and float32).
@@ -2334,24 +2301,22 @@ class TestWrite:
             [[np.nan, np.inf], [-np.inf, np.nan], [1.0, 2.0], [3.0, 65504.0]], dtype=ml_dtypes.bfloat16
         )[:, ::-1]
         with expect_error(ValueError, "w: converting bfloat16 tensor to float16 overflows"):
-            writer_mod._cast_for_export("w", late_ovf, np.dtype(np.float16))
+            io_mod.cast_for_export("w", late_ovf, np.dtype(np.float16))
         late_f32 = np.array([[np.nan, np.inf], [-np.inf, np.nan], [1.0, 2.0], [3.0, 65520.0]], dtype=np.float32)
         with expect_error(ValueError, "w: converting float32 tensor to float16 overflows"):
-            writer_mod._cast_for_export("w", late_f32, np.dtype(np.float16))
+            io_mod.cast_for_export("w", late_f32, np.dtype(np.float16))
         all_nan_f32 = np.array([np.nan, np.inf, -np.inf, np.nan, np.nan], dtype=np.float32)
-        cast_all_nan = writer_mod._cast_for_export("w", all_nan_f32, np.dtype(np.float16))
+        cast_all_nan = io_mod.cast_for_export("w", all_nan_f32, np.dtype(np.float16))
         assert np.array_equal(cast_all_nan, all_nan_f32.astype(np.float16), equal_nan=True)
         # bf16 rounds 65504 up to 65536, which overflows float16.
         with expect_error(ValueError, "w: converting bfloat16 tensor to float16 overflows"):
-            writer_mod._cast_for_export(
-                "w", np.array([np.nan, 65504.0], dtype=ml_dtypes.bfloat16), np.dtype(np.float16)
-            )
+            io_mod.cast_for_export("w", np.array([np.nan, 65504.0], dtype=ml_dtypes.bfloat16), np.dtype(np.float16))
         # float32 boundary: 65519 fits in float16, 65520 overflows to inf.
         assert np.isfinite(
-            writer_mod._cast_for_export("w", np.array([65519.0], dtype=np.float32), np.dtype(np.float16))
+            io_mod.cast_for_export("w", np.array([65519.0], dtype=np.float32), np.dtype(np.float16))
         ).all()
         with expect_error(ValueError, "w: converting float32 tensor to float16 overflows"):
-            writer_mod._cast_for_export("w", np.array([65520.0], dtype=np.float32), np.dtype(np.float16))
+            io_mod.cast_for_export("w", np.array([65520.0], dtype=np.float32), np.dtype(np.float16))
 
     def test_sync_config_json_validates_types_and_dotdot_out_dir_does_not_leak(self, tmp_path, expect_error):
         a = np.zeros((4, 2), np.float32)
@@ -2502,7 +2467,7 @@ class TestWrite:
         # Ctrl-C during rollback warns with reprs + backup path and re-raises KeyboardInterrupt (not RuntimeError).
         out_kb = tmp_path / "out_kb"
         resolved_out_kb = out_kb.resolve()
-        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", real_replace)
+        monkeypatch.setattr("os.replace", real_replace)
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out_kb, dtype=np.float32, max_shard_size=40)
         self._inject_replace_failure(
             monkeypatch, out_kb, install_exc=KeyboardInterrupt(), restore_exc=KeyboardInterrupt()
@@ -2521,7 +2486,7 @@ class TestWrite:
         def fail_rmtree(path, *args, **kwargs):
             raise OSError(39, "Directory not empty", str(path))
 
-        monkeypatch.setattr("ttml.formats.hf._writer.shutil.rmtree", fail_rmtree)
+        monkeypatch.setattr("shutil.rmtree", fail_rmtree)
         with pytest.warns(RuntimeWarning, match="could not remove staging directory"):
             hf_format.write([("a", a), ("b", b)], self.SPEC, out, dtype=np.float32)
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": a, "b.weight": b})
@@ -2529,7 +2494,7 @@ class TestWrite:
         assert not list(out.glob(".hf_export_*"))
 
     def test_mountpoint_out_dir_falls_back_to_staging_inside_out_dir(self, tmp_path, monkeypatch):
-        from ttml.formats.hf._writer import _choose_staging_parent
+        from ttml.formats._io import _choose_staging_parent
 
         out = tmp_path / "mnt_out"
         out.mkdir()
@@ -2542,9 +2507,9 @@ class TestWrite:
                 return SimpleNamespace(st_dev=st.st_dev + 1, st_mode=st.st_mode)
             return st
 
-        monkeypatch.setattr("ttml.formats.hf._writer.os.stat", fake_stat)
+        monkeypatch.setattr("os.stat", fake_stat)
         assert _choose_staging_parent(resolved_out) == resolved_out
-        monkeypatch.setattr("ttml.formats.hf._writer.os.stat", real_stat)
+        monkeypatch.setattr("os.stat", real_stat)
         assert _choose_staging_parent(resolved_out) == resolved_out.parent
 
     def test_multi_rank_guard_refuses_non_zero_and_allows_rank_zero(self, tmp_path, monkeypatch, expect_error):
