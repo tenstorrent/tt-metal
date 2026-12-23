@@ -262,7 +262,7 @@ export interface LocalChip {
     routers: Router[];
 }
 
-export type ZPortRole = "none" | "intermesh_boundary" | "express_chord";
+export type ZPortRole = "none" | "boundary" | "express_chord";
 
 export interface LocalSync {
     master: string;
