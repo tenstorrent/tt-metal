@@ -578,6 +578,38 @@ def ring_rep_trace_on() -> bool:
 RING_REP_WORDS = 6  # (the replicated write's ring pieces: at most two (the wrap) x (source row, ring row, rows))
 
 
+def shared_rep_words() -> bool:
+    """DSV41_RFP2_FINAL_SIZES set (a third P size, default off): the replicated-format sizes (below 128 query rows a chip: the 1024 lane,
+    3072) share ONE set of P's named words for the ring_rep pieces and the snapshot codes, filled from the running chunk's own size
+    (chunk_scalars ctx["chunk"]): P's named range (words 8-31) holds exactly carry_slots 2 + ring_pieces@160 12 + snap_codes@160 2 +
+    snap_codes@32 2 + ring_rep@1024 6 = 24, so a per-size ring_rep@3072 / snap_codes@96 did not fit, the 3072 ring write went direct and
+    every 3072 partial final's host book was refused (sz_b8 [M]: "rep_direct ('direct', 'ind')", all 3072 finals eager). One chunk runs
+    at a time and begin_chunk refills the words for it, so the shared words hold the running size's values. Off: per-size names.
+    """
+    return bool(os.environ.get("DSV41_RFP2_FINAL_SIZES", "").strip())
+
+
+def ring_rep_words(rows: int):
+    """(name, value function) of the replicated ring write's words for a chunk of ``rows``"""
+    from . import chunk_scalars
+
+    if shared_rep_words():
+        return "ring_rep", lambda c: chunk_scalars.ring_rep(c, int(c["chunk"]))
+    return f"ring_rep@{int(rows)}", lambda c, r=int(rows): chunk_scalars.ring_rep(c, r)
+
+
+def snap_codes_words(q_rows: int, kv_block: int, own: bool):
+    """(name, value function) of the snapshot send's codes: per q_rows; with shared_rep_words one name for every replicated-format size
+    (its codes do not depend on q_rows: every block local, 0xFE)"""
+    from . import chunk_scalars
+
+    if shared_rep_words() and not own:
+        return "snap_codes@rep", lambda c, q=int(q_rows), b=int(kv_block): chunk_scalars.snap_codes(c, q, b, False)
+    return f"snap_codes@{int(q_rows)}", lambda c, q=int(q_rows), b=int(kv_block), o=bool(own): chunk_scalars.snap_codes(
+        c, q, b, o
+    )
+
+
 def _ring_rep_ind(mesh, rows: int, pieces):
     """the replicated ring write's pieces [(source row, ring row, rows)] (WindowRing.plan of TtWindowCache.write's span) as kern's Ind
     values of P's words "ring_rep@<rows>" (chunk_scalars.ring_rep), two pieces (the second (0, 0, 0) when there is no wrap: a page
@@ -589,10 +621,9 @@ def _ring_rep_ind(mesh, rows: int, pieces):
     if len(vals) > RING_REP_WORDS:
         return None
     vals += [0] * (RING_REP_WORDS - len(vals))
+    name, fn = ring_rep_words(rows)
     try:
-        iv = chunk_scalars.indirect_values(
-            mesh, f"ring_rep@{int(rows)}", lambda c, r=int(rows): chunk_scalars.ring_rep(c, r), vals
-        )
+        iv = chunk_scalars.indirect_values(mesh, name, fn, vals)
     except ValueError:  # (P's named words full: the write stays direct, its book refused: the chunk runs eager)
         return None
     return None if iv is None else [tuple(iv[3 * j : 3 * j + 3]) for j in range(RING_REP_WORDS // 3)]
@@ -693,12 +724,10 @@ def _snap_codes_ind(mesh, g, send, blocks):
         return None
     kv = int(settings.get("KV_BLOCK_SIZE"))
     own = g.q_rows >= WINDOW  # (below it the window is the replicated "bf16" format: every chip's ring holds the rows)
-    return chunk_scalars.indirect_values(
-        mesh,
-        f"snap_codes@{g.q_rows}",  # (per q_rows, as ring_pieces)
-        lambda c, q=g.q_rows, b=kv, o=own: chunk_scalars.snap_codes(c, q, b, o),
-        list(send.packed(blocks)),
-    )
+    name, fn = snap_codes_words(
+        g.q_rows, kv, own
+    )  # (per q_rows, as ring_pieces; shared across replicated sizes with DSV41_RFP2_FINAL_SIZES)
+    return chunk_scalars.indirect_values(mesh, name, fn, list(send.packed(blocks)))
 
 
 def window_keep() -> str:
