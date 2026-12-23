@@ -167,7 +167,7 @@ void kernel_main() {
                             &mux_connection,
                             pkt_hdr,
                             row_l1 + m * stick_size,
-                            tt::tt_fabric::NocUnicastCommandHeader{get_noc_addr(base_row + w, dst_accessor)},
+                            tt::tt_fabric::NocUnicastCommandHeader{get_noc_addr(base_row + w, dst_accessor, 0, 0)},
                             static_cast<uint16_t>(g * stick_size));
                         // The payload copy (send_cb -> mux slot) is non-blocking and pkt_hdr is reused for the next
                         noc_async_writes_flushed();
