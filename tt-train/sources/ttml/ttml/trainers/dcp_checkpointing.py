@@ -5,12 +5,14 @@
 """Resumable ``SFTTrainer`` checkpoints with ``ttml.distributed_checkpointing``.
 
 ``DcpCheckpointing`` is a ``checkpoint_saver`` / ``checkpoint_loader`` pair. Each save is a dcp step directory
-(``<checkpoint_dir>/<prefix>_step_<N>``) holding the model, the optimizer state, the dataloader's position and every
-random generator, so a run resumes where it stopped, on the mesh it was saved on or another one (see the
-``ttml.distributed_checkpointing`` docstring for the few layouts that reshard only between equal sizes). The header
-records the step, the tt-metal version that wrote it and whatever the caller adds (the run's config, the model's).
+(``<checkpoint_dir>/<prefix>_step_<N>``) holding the model, the optimizer state, the dataloader's position (when the
+dataloader exposes ``get_state_dict`` / ``set_state_dict``) and every random generator, so a run resumes where it
+stopped, on the mesh it was saved on or another one (see the ``ttml.distributed_checkpointing`` docstring for the few
+layouts that reshard only between equal sizes). The header records the step, the tt-metal version that wrote it and
+whatever the caller adds (the run's config, the model's), and ``load`` checks that every key in ``header`` matches
+the checkpoint's stored header before mutating state.
 
-    io = DcpCheckpointing(header={"model_config": ...}, trainable_only=True, keep_last=2)
+    io = DcpCheckpointing(header={"model_config": ...}, trainable_only=True)
     trainer = SFTTrainer(..., checkpoint_saver=io.saver, checkpoint_loader=io.loader)
     if (latest := io.latest(config.checkpoint_dir, config.checkpoint_prefix)) is not None:
         trainer.load_checkpoint(latest)
@@ -19,32 +21,23 @@ With ``trainable_only`` a run saves only the parameters that take a gradient, wi
 writes its adapters, not the frozen base it loads from elsewhere at every start.
 
 ``saver`` and ``loader`` are ``save`` and ``load`` on the step directory. A caller that lays its checkpoints out
-another way calls those two with a directory of its own: ``ttml.training`` keeps the state in
-``ckpt-step-<N>/state``, next to the PEFT adapter or HuggingFace model it exports.
+another way (for example storing DCP state in a subdirectory next to exported adapter or model files) calls ``save``
+and ``load`` directly with its own directory.
 """
 
 from __future__ import annotations
 
 import copy
+import logging
 import os
-import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-import ttnn
-
 import ttml.distributed_checkpointing as dcp
+from ttml.common.utils import tt_metal_version, validate_int_arg
 
-
-def tt_metal_version() -> str:
-    """The version of the tt-metal (ttnn) build in use, with its git hash, or ``"unknown"``."""
-    try:
-        from importlib.metadata import version
-
-        return version("ttnn")
-    except Exception:  # noqa: BLE001 -- an uninstalled build still trains
-        return "unknown"
+logger = logging.getLogger(__name__)
 
 
 def _stateful(loader: Any) -> Any:
@@ -52,19 +45,14 @@ def _stateful(loader: Any) -> Any:
     return loader if hasattr(loader, "get_state_dict") and hasattr(loader, "set_state_dict") else None
 
 
-def _is_coordinator() -> bool:
-    """True on rank 0 of the active distributed context (or when no distributed context is initialized)."""
-    if not ttnn.distributed_context_is_initialized():
-        return True
-    return int(ttnn.distributed_context_get_rank()) == 0
-
-
 def _validate_step(raw_step: Any, *, what: str) -> int:
-    if isinstance(raw_step, bool) or not isinstance(raw_step, int):
-        raise ValueError(f"{what} must be an int, got {raw_step!r}")
-    if raw_step < 0:
-        raise ValueError(f"{what} must be non-negative, got {raw_step}")
-    return int(raw_step)
+    try:
+        step = validate_int_arg(raw_step, what)
+    except TypeError:
+        raise ValueError(f"{what} must be an int, got {raw_step!r}") from None
+    if step < 0:
+        raise ValueError(f"{what} must be non-negative, got {step}")
+    return step
 
 
 def _parse_header_step(header: Mapping[str, Any], directory: str) -> int:
@@ -73,19 +61,30 @@ def _parse_header_step(header: Mapping[str, Any], directory: str) -> int:
     return _validate_step(header["step"], what=f"checkpoint header 'step' in {directory!r}")
 
 
+def _validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], directory: str) -> None:
+    _parse_header_step(saved, directory)
+    mismatches = [
+        f"{key}: saved {saved.get(key)!r} != expected {value!r}"
+        for key, value in expected.items()
+        if key not in ("step", "tt_metal_version") and saved.get(key) != value
+    ]
+    if mismatches:
+        raise ValueError(f"checkpoint header in {directory!r} does not match expected header: " + "; ".join(mismatches))
+
+
 @dataclass
 class DcpCheckpointing:
     """Save and resume ``SFTTrainer`` runs with dcp. Pass ``saver`` and ``loader`` to the trainer.
 
     Attributes:
-        header: JSON-encodable fields every checkpoint's header carries, next to ``step`` and ``tt_metal_version``.
+        header: JSON-encodable fields every checkpoint's header carries (next to ``step`` and ``tt_metal_version``)
+            and that ``load`` verifies match the checkpoint's stored header before restoring state.
         trainable_only: Save and load only the parameters that require a gradient (dcp's ``trainable_only``).
-        keep_last: Keep the newest this many checkpoints of the run and delete older ones; None keeps all.
     """
 
     header: dict[str, Any] = field(default_factory=dict)
     trainable_only: bool = False
-    keep_last: int | None = None
+    _warned_stateless_loader: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.header, Mapping):
@@ -93,13 +92,6 @@ class DcpCheckpointing:
         self.header = copy.deepcopy(dict(self.header))
         if not isinstance(self.trainable_only, bool):
             raise TypeError(f"trainable_only must be a bool, got {type(self.trainable_only).__name__}")
-        if self.keep_last is not None:
-            if isinstance(self.keep_last, bool) or not isinstance(self.keep_last, int):
-                raise TypeError(f"keep_last must be a positive int or None, got {type(self.keep_last).__name__}")
-            if self.keep_last < 1:
-                raise ValueError(
-                    f"keep_last must be at least 1 (or None to keep every checkpoint), got {self.keep_last}"
-                )
 
     def directory(self, trainer: Any) -> str:
         """Where the trainer's checkpoint of its current step goes."""
@@ -109,12 +101,20 @@ class DcpCheckpointing:
     def save(self, trainer: Any, directory: str | os.PathLike[str]) -> str:
         """Save the trainer's state at its current step into the checkpoint *directory*; returns it."""
         step = _validate_step(trainer.step, what="trainer.step")
+        loader = _stateful(trainer.train_dataloader)
+        if loader is None and trainer.train_dataloader is not None and not self._warned_stateless_loader:
+            self._warned_stateless_loader = True
+            logger.warning(
+                "train_dataloader (%s) has no get_state_dict/set_state_dict methods; "
+                "checkpoint will not record dataloader position and resuming will restart from batch 0",
+                type(trainer.train_dataloader).__name__,
+            )
         header = {**self.header, "step": step, "tt_metal_version": tt_metal_version()}
         dcp.save(
             directory,
             model=trainer.model,
             optimizer=trainer.optimizer,
-            dataloader=_stateful(trainer.train_dataloader),
+            dataloader=loader,
             header=header,
             overwrite=True,
             trainable_only=self.trainable_only,
@@ -130,18 +130,15 @@ class DcpCheckpointing:
             dataloader=_stateful(trainer.train_dataloader),
             rng=True,
             trainable_only=self.trainable_only,
-            validate_header=lambda header: _parse_header_step(header, str(directory)),
+            validate_header=lambda header: _validate_header(self.header, header, str(directory)),
         )
         return _parse_header_step(result.header, result.path)
 
     def saver(self, trainer: Any, path: str | None = None) -> str:
-        """The trainer's ``checkpoint_saver``: ``save`` into the step's directory under its ``checkpoint_dir``, then
-        rotate; returns the directory. *path* (the file name the trainer proposes) is ignored: a dcp checkpoint is a
+        """The trainer's ``checkpoint_saver``: ``save`` into the step's directory under its ``checkpoint_dir``;
+        returns the directory. *path* (the file name the trainer proposes) is ignored: a dcp checkpoint is a
         directory named by the step."""
-        directory = self.save(trainer, self.directory(trainer))
-        if self.keep_last is not None:
-            self._rotate(trainer.config.checkpoint_dir, trainer.config.checkpoint_prefix, keep=directory)
-        return directory
+        return self.save(trainer, self.directory(trainer))
 
     def loader(self, trainer: Any, path: str | os.PathLike[str]) -> int:
         """The trainer's ``checkpoint_loader``: ``load`` from the checkpoint directory *path*; returns its step."""
@@ -154,22 +151,3 @@ class DcpCheckpointing:
         if not isinstance(resolved, str):
             raise TypeError(f"checkpoint_dir must be str or os.PathLike[str], got {type(resolved).__name__}")
         return dcp.find_latest(resolved, prefix)
-
-    def _rotate(self, checkpoint_dir: str, prefix: str, *, keep: str | os.PathLike[str] | None = None) -> None:
-        """Delete the run's complete checkpoints older than the newest ``keep_last``, from the active context's
-        coordinator rank only (the directory is shared). Symlinks and *keep* (the just-saved checkpoint) are preserved.
-        """
-        if not _is_coordinator():
-            return
-        keep_abs = os.path.abspath(os.fspath(keep)) if keep is not None else None
-        scan_dir = os.path.dirname(keep_abs) if keep_abs is not None else (checkpoint_dir or ".")
-        steps = []
-        for name in os.listdir(scan_dir):
-            parsed = dcp.parse_dir_name(name)
-            path = os.path.join(scan_dir, name)
-            if parsed is not None and parsed[0] == prefix and not os.path.islink(path) and dcp.is_complete(path):
-                steps.append((parsed[1], path))
-        for _, path in sorted(steps)[: -self.keep_last]:
-            if keep_abs is not None and os.path.abspath(path) == keep_abs:
-                continue
-            shutil.rmtree(path, ignore_errors=True)

@@ -43,13 +43,6 @@ from ttml.models.nanogpt import NanoGPTConfig, create_nanogpt
 from ttml.modules import AbstractModuleBase, LinearLayer, LoraBlocks, LoraConfig, LoraLinear, LoraModel, RunMode
 
 
-@pytest.fixture(autouse=True)
-def _reset_graph_for_requires_device(request):
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
-
-
 # =============================================================================
 # Fixtures
 # =============================================================================
