@@ -148,9 +148,10 @@ def _restore_mgd_path(previous: Optional[str]) -> None:
 
 def _release_metal_env() -> None:
     """Close the device mesh and release ownership of the process-global ``MetalEnv``."""
-    # Device tensors caught in reference cycles (e.g. a test frame held by a caught exception's
-    # traceback) must be freed while the MetalEnv is alive. This may be due to a use-after-free
-    # bug in ReleaseOwnership() https://github.com/tenstorrent/tt-metal/issues/57798.
+    # Clear any host autograd graph nodes and collect reference cycles (e.g. a test frame held by a caught
+    # exception's traceback) while the MetalEnv is alive. This avoids releasing device tensors after
+    # ReleaseOwnership() (https://github.com/tenstorrent/tt-metal/issues/57798).
+    ttml.autograd.AutoContext.get_instance().reset_graph()
     gc.collect()
     ttml.close_device_mesh()
     ttml.core.distributed.release_metal_env()
@@ -363,9 +364,11 @@ def gradient_reduce_default():
     context.set_gradient_reduce_dtype(None)
 
 
-@pytest.fixture(autouse=True)
-def _reset_graph_after_device_test(request):
-    """Clear host autograd graph state after every ``requires_device`` test so tensors do not leak across tests."""
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    """Clear host autograd graph state right after every ``requires_device`` test, before module teardown fixtures."""
+    try:
+        yield
+    finally:
+        if item.get_closest_marker("requires_device") is not None:
+            ttml.autograd.AutoContext.get_instance().reset_graph()

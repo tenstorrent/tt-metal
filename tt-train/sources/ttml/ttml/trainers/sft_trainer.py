@@ -432,7 +432,7 @@ class SFTTrainer:
         or a ``pathlib.Path``), which ``on_save`` then reports as a ``str``; one
         that returns ``None`` wrote to the given path.
         ``ttml.trainers.DcpCheckpointing`` is a saver and loader that resume a run
-        exactly, on any mesh.
+        across meshes (bit-exact on the same mesh).
 
         .. note::
             When a ``peft_config`` is used and the model is wrapped in
