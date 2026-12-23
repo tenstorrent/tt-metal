@@ -24,11 +24,11 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.common.prefill.runners.runner_utils import MTP_PAD_TOKEN_ID, num_mtp_tokens
+from models.demos.common.prefill.runners.runner_utils import MTP_L1_SMALL_EXTRA_BYTES, MTP_PAD_TOKEN_ID, num_mtp_tokens
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import SparseMLAReference
 from models.demos.deepseek_v3_d_p.reference.glm_5_3.mtp import glm_mtp_predictor_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_chip_positions, rotated_row_of_position
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -311,7 +311,8 @@ _MESH_PARAMS = [
     pytest.param(
         (8, 4),
         torus_xy_device_params(
-            fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE,
+            fabric_payload_size=model_fabric_payload("glm_5_3"),
+            l1_small_size=GLM53Config.L1_SMALL_SIZE + MTP_L1_SMALL_EXTRA_BYTES,
             worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
         ),
         2,
@@ -324,17 +325,18 @@ _MESH_PARAMS = [
 @pytest.mark.parametrize(
     "mesh_device, device_params, num_links", _MESH_PARAMS, indirect=["mesh_device", "device_params"]
 )
-@pytest.mark.parametrize("num_layers", [1, 78], ids=["layers1", "layers78"])
-@pytest.mark.parametrize("skip_pcc", [False, True], ids=["pcc", "nopcc"])
-# At K=1 half the lookahead rounds to zero and duplicates provided-none. Exercise a
-# one-row final chunk instead. Keep every existing K=4 and K=7 schedule and item ID.
+# At K=1 half the lookahead duplicates provided-none. Give it a single-row tail instead.
+# The MTP block is routed. With just one KV plane after the trunk its indexer can only
+# fit at the next layer, so the shallow K=1 trunk must contain all three dense layers.
 @pytest.mark.parametrize(
-    "schedule,mtp_levels",
+    "schedule,mtp_levels,skip_pcc,num_layers",
     [
-        pytest.param(schedule, k, id=f"{schedule}-mtp{k}")
+        pytest.param(schedule, k, skip, depth, id=f"{schedule}-mtp{k}-{'nopcc' if skip else 'pcc'}-layers{depth}")
         for schedule in SCHEDULE_AXIS
         for k in MTP_LEVEL_AXIS
         if schedule != ("provided-half" if k == 1 else "single-row")
+        for skip in (False, True)
+        for depth in (GLM53Config.NUM_DENSE_LAYERS if k == 1 else 1, 78)
     ],
 )
 @pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
@@ -342,6 +344,7 @@ _MESH_PARAMS = [
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_mtp_transformer_chunks(
+    request,
     variant,
     config_only,
     model_path,
@@ -366,7 +369,7 @@ def test_mtp_transformer_chunks(
     """
     torch.manual_seed(42)
     if not skip_pcc and num_layers == 78 and schedule == "provided-all":
-        pytest.skip("pcc-layers78-provided-all adds no path the interior chunks and layers1 do not")
+        pytest.skip("pcc-layers78-provided-all adds no path the interior chunks and the shallow test do not")
     NUM_LEVELS = mtp_levels
     N_MTP = num_mtp_tokens(NUM_LEVELS)
     CHUNKS = SCHEDULE_AXIS[schedule](NUM_LEVELS)
@@ -497,7 +500,6 @@ def test_mtp_transformer_chunks(
     )
 
     transformer = TtPrefillTransformer(
-        moe_impl="ttmoe",  # (TtMoe: tt/moe_impl.py)
         mesh_device=mesh_device,
         config=config,
         model_cfg=variant.model_config,
@@ -519,6 +521,7 @@ def test_mtp_transformer_chunks(
         slot_num=1,
         mtp_predictor=predictor,
     )
+    request.addfinalizer(transformer.release_sub_device_managers)
     gc.collect()
     ttnn.synchronize_device(mesh_device)
 
