@@ -8,36 +8,11 @@
 #include <utility>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "grouped_n_split.hpp"
-
-namespace detail {
-template <typename... Args, uint32_t... Indexes>
-auto make_tensor_accessor_tuple_impl(
-    const std::tuple<Args...>& args_tuple,
-    uint32_t address_rt_arg_index_start,
-    uint32_t page_size,
-    std::integer_sequence<uint32_t, Indexes...>) {
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    return std::make_tuple(TensorAccessor(
-        std::get<Indexes>(args_tuple), get_arg_val<uint32_t>(address_rt_arg_index_start + Indexes), page_size)...);
-}
-
-template <typename... Args, uint32_t... Indexes>
-auto make_tensor_accessor_tuple_impl_common(
-    const std::tuple<Args...>& args_tuple,
-    uint32_t common_arg_index_start,
-    uint32_t page_size,
-    std::integer_sequence<uint32_t, Indexes...>) {
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    return std::make_tuple(TensorAccessor(
-        std::get<Indexes>(args_tuple), get_common_arg_val<uint32_t>(common_arg_index_start + Indexes), page_size)...);
-}
-}  // namespace detail
 
 // This core's place on the core grid and in its relay chains, computed on device from its logical coordinates instead
 // of per-core runtime args (the program factory's build_core_order_for_axis builds the same chains). The in0 chain runs
@@ -69,43 +44,18 @@ struct RelayChain {
     uint32_t injector_noc_x, injector_noc_y;  // the chain's head
 };
 
-// The chain through `core` along its row (along_x) or column. noc_coords: common arg index of the NoC x coordinate of
-// each of the grid's grid_x logical columns, followed by the NoC y coordinate of each logical row.
-template <uint32_t grid_x>
+// The chain through `core` along its row (along_x) or column. noc_coords: the NoC x coordinate of each of the grid's
+// grid_x logical columns, followed by the NoC y coordinate of each logical row.
+template <uint32_t grid_x, typename NocCoords>
 FORCE_INLINE RelayChain
-relay_chain(const AgmmCore& core, bool along_x, uint32_t len, bool increasing, uint32_t noc_coords) {
+relay_chain(const AgmmCore& core, bool along_x, uint32_t len, bool increasing, const NocCoords& noc_coords) {
     const uint32_t index = chain_coord(along_x ? core.x : core.y, len, increasing);
     const uint32_t last = len - 1;
     const uint32_t prev = chain_coord(index == 0 ? 0 : index - 1, len, increasing);
     const uint32_t next = chain_coord(index >= last ? last : index + 1, len, increasing);
-    const auto noc_x = [&](uint32_t axis_coord) {
-        return get_common_arg_val<uint32_t>(noc_coords + (along_x ? axis_coord : core.x));
-    };
-    const auto noc_y = [&](uint32_t axis_coord) {
-        return get_common_arg_val<uint32_t>(noc_coords + grid_x + (along_x ? core.y : axis_coord));
-    };
+    const auto noc_x = [&](uint32_t axis_coord) { return noc_coords[along_x ? axis_coord : core.x]; };
+    const auto noc_y = [&](uint32_t axis_coord) { return noc_coords[grid_x + (along_x ? core.y : axis_coord)]; };
     return {index, index == last, noc_x(prev), noc_y(prev), noc_x(next), noc_y(next), noc_x(0), noc_y(0)};
-}
-
-/**
- * Create a tuple of TensorAccessors from a tuple of TensorAccessorArgs.
- * Each tensor gets its address from consecutive RT args starting at address_rt_arg_index_start.
- */
-template <typename... Args>
-auto make_tensor_accessor_tuple_uniform_page_size(
-    const std::tuple<Args...>& args_tuple, uint32_t address_rt_arg_index_start, uint32_t page_size) {
-    return detail::make_tensor_accessor_tuple_impl(
-        args_tuple, address_rt_arg_index_start, page_size, std::make_integer_sequence<uint32_t, sizeof...(Args)>());
-}
-
-/**
- * Same as make_tensor_accessor_tuple_uniform_page_size but reads addresses from common runtime args.
- */
-template <typename... Args>
-auto make_tensor_accessor_tuple_uniform_page_size_common(
-    const std::tuple<Args...>& args_tuple, uint32_t common_arg_index_start, uint32_t page_size) {
-    return detail::make_tensor_accessor_tuple_impl_common(
-        args_tuple, common_arg_index_start, page_size, std::make_integer_sequence<uint32_t, sizeof...(Args)>());
 }
 
 #ifdef USE_MUX
@@ -116,6 +66,7 @@ auto make_tensor_accessor_tuple_uniform_page_size_common(
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
 #include "cpp/ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
+#include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
@@ -139,8 +90,8 @@ void compute_actual_k_block(
     uint32_t num_devices,
     bool is_forward,
     bool wait_for_forwarded_data,
-    volatile tt_l1_ptr uint32_t* out_ready_semaphore_forward,
-    volatile tt_l1_ptr uint32_t* out_ready_semaphore_backward,
+    const GlobalSemaphore& out_ready_semaphore_forward,
+    const GlobalSemaphore& out_ready_semaphore_backward,
     uint32_t& sem_target_forward,
     uint32_t& sem_target_backward,
     bool is_injector_core,
@@ -220,15 +171,15 @@ void compute_actual_k_block(
                 // m_block exactly at sem_target with nothing left in flight, so no compensation
                 // (and no end-of-op drain) is needed.
                 if (device_iter > 0) {
-                    noc_semaphore_wait_min(out_ready_semaphore_forward, sem_target_forward + 1);
+                    out_ready_semaphore_forward.wait_min(sem_target_forward + 1);
                     sem_target_forward += 1;
                 }
             } else if (device_iter > 0) {
                 // Ring: both halves arrive simultaneously from both directions
                 // (both neighbors always exist for Ring topology by construction).
-                noc_semaphore_wait_min(out_ready_semaphore_forward, sem_target_forward + core_order_size);
+                out_ready_semaphore_forward.wait_min(sem_target_forward + core_order_size);
                 sem_target_forward += core_order_size;
-                noc_semaphore_wait_min(out_ready_semaphore_backward, sem_target_backward + core_order_size);
+                out_ready_semaphore_backward.wait_min(sem_target_backward + core_order_size);
                 sem_target_backward += core_order_size;
             }
         }
@@ -255,8 +206,8 @@ FORCE_INLINE void forward_half_block_to_fabric_neighbor(
     uint32_t in0_start_address,
     uint32_t output_tensor_Wt,
     const TensorAccessorType& output_addrgen,
-    ConnectionHandleType mux_connection_handle,
-    PacketHeaders pkt_hdrs,
+    ConnectionHandleType& mux,
+    const PacketHeaders& pkt_hdrs,
     uint16_t page_size,
     uint64_t out_ready_sem_noc_addr_in_pkt,
     bool write_left_half,
@@ -301,14 +252,14 @@ FORCE_INLINE void forward_half_block_to_fabric_neighbor(
                 fabric_unicast_noc_scatter_write_with_state<
                     UnicastScatterWriteUpdateMask::DstAddrs | UnicastScatterWriteUpdateMask::ChunkSizes |
                     UnicastScatterWriteUpdateMask::PayloadSize>(
-                    mux_connection_handle,
+                    &mux,
                     pkt_scatter_hdr,
                     l1_read_addr,
                     NocUnicastScatterCommandHeader(noc_addrs, chunk_sizes, tiles_to_put_in_current_packet),
                     page_size * tiles_to_put_in_current_packet);
             } else {
                 fabric_unicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::DstAddr>(
-                    mux_connection_handle, pkt_unicast_hdr, l1_read_addr, NocUnicastCommandHeader{noc_addrs[0]});
+                    &mux, pkt_unicast_hdr, l1_read_addr, NocUnicastCommandHeader{noc_addrs[0]});
             }
 
             noc.async_writes_flushed();
@@ -322,9 +273,7 @@ FORCE_INLINE void forward_half_block_to_fabric_neighbor(
 
     // unicast output ready semaphore
     fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
-        mux_connection_handle,
-        pkt_hdr_sem_inc,
-        tt::tt_fabric::NocUnicastAtomicIncCommandHeader{out_ready_sem_noc_addr_in_pkt, 0});
+        &mux, pkt_hdr_sem_inc, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{out_ready_sem_noc_addr_in_pkt, 0});
 
     noc.async_writes_flushed();
 }
@@ -346,8 +295,8 @@ FORCE_INLINE void forward_in1_half_block_to_fabric_neighbor(
     uint32_t in1_start_address,
     uint32_t pwb_N_Wt,  // PWB N width in tiles
     const TensorAccessorType& pwb_addrgen,
-    ConnectionHandleType mux_connection_handle,
-    PacketHeaders pkt_hdrs,
+    ConnectionHandleType& mux,
+    const PacketHeaders& pkt_hdrs,
     uint16_t page_size,
     uint64_t out_ready_sem_noc_addr_in_pkt,
     bool write_left_half,
@@ -388,14 +337,14 @@ FORCE_INLINE void forward_in1_half_block_to_fabric_neighbor(
                 fabric_unicast_noc_scatter_write_with_state<
                     UnicastScatterWriteUpdateMask::DstAddrs | UnicastScatterWriteUpdateMask::ChunkSizes |
                     UnicastScatterWriteUpdateMask::PayloadSize>(
-                    mux_connection_handle,
+                    &mux,
                     pkt_scatter_hdr,
                     l1_read_addr,
                     NocUnicastScatterCommandHeader(noc_addrs, chunk_sizes, tiles_to_put_in_current_packet),
                     page_size * tiles_to_put_in_current_packet);
             } else {
                 fabric_unicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::DstAddr>(
-                    mux_connection_handle, pkt_unicast_hdr, l1_read_addr, NocUnicastCommandHeader{noc_addrs[0]});
+                    &mux, pkt_unicast_hdr, l1_read_addr, NocUnicastCommandHeader{noc_addrs[0]});
             }
 
             noc.async_writes_flushed();
@@ -409,9 +358,7 @@ FORCE_INLINE void forward_in1_half_block_to_fabric_neighbor(
     }
 
     fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
-        mux_connection_handle,
-        pkt_hdr_sem_inc,
-        tt::tt_fabric::NocUnicastAtomicIncCommandHeader{out_ready_sem_noc_addr_in_pkt, 0});
+        &mux, pkt_hdr_sem_inc, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{out_ready_sem_noc_addr_in_pkt, 0});
 
     noc.async_writes_flushed();
 }
@@ -423,8 +370,9 @@ bool is_backward_k_block_iter(uint32_t k_block_iter, uint32_t k_blocks_per_devic
     return (device_iter % 2);
 }
 
-inline void fill_zeros_async(Noc noc, CircularBuffer cb, uint32_t bytes, uint32_t offset_bytes = 0) {
-    noc.async_write_zeros(cb, bytes, {.offset_bytes = offset_bytes});
+template <typename DFB>
+inline void fill_zeros_async(const Noc& noc, const DFB& dfb, uint32_t bytes, uint32_t offset_bytes = 0) {
+    noc.async_write_zeros(dfb, bytes, {.offset_bytes = offset_bytes});
 }
 
 struct TensorShape2D {
@@ -469,6 +417,7 @@ FORCE_INLINE uint32_t in0_stripe_page(const TensorShape2D& shape, uint32_t d0, u
 template <
     uint32_t M_block_tiles,
     uint32_t K_block_tiles,
+    typename DFB,
     typename TensorAccessorType
 #ifdef READ_FROM_LOCAL_INPUT
     ,
@@ -479,7 +428,7 @@ void read_in0_block_sync(
     Noc noc,
     const TensorAccessorType& tensor_accessor,
     const TensorShape2D& shape,
-    CircularBuffer cb,
+    const DFB& dfb_in0,
     uint32_t tile_size_bytes,
 #ifdef READ_FROM_LOCAL_INPUT
     const LocalTensorAccessorType& in3_accessor,
@@ -502,8 +451,8 @@ void read_in0_block_sync(
     // inverted range would still be a bug, hence >=.
     ASSERT(d1_end_right >= d1_start_right);
 
-    const uint32_t cb_base_write_ptr = cb.get_write_ptr();
-    uint32_t write_ptr = cb_base_write_ptr;
+    const uint32_t base_write_ptr = dfb_in0.get_write_ptr();
+    uint32_t write_ptr = base_write_ptr;
     for (uint32_t i = d0_start; i < d0_end; i++) {
         if (i >= shape.logical_d0) {
             break;
@@ -525,7 +474,7 @@ void read_in0_block_sync(
                 }
 #endif
             } else {
-                fill_zeros_async(noc, cb, tile_size_bytes, write_ptr - cb_base_write_ptr);
+                fill_zeros_async(noc, dfb_in0, tile_size_bytes, write_ptr - base_write_ptr);
             }
             write_ptr += tile_size_bytes;
         }
@@ -548,7 +497,7 @@ void read_in0_block_sync(
                 }
 #endif
             } else {
-                fill_zeros_async(noc, cb, tile_size_bytes, write_ptr - cb_base_write_ptr);
+                fill_zeros_async(noc, dfb_in0, tile_size_bytes, write_ptr - base_write_ptr);
             }
             write_ptr += tile_size_bytes;
         }
@@ -564,12 +513,12 @@ void read_in0_block_sync(
  * Since this is for matmul, no need to read when N >= logical_N
  * Otherwise, if K >= logical_K, fill with zeros.
  */
-template <uint32_t K_block_tiles, uint32_t N_block_tiles, typename TensorAccessorType>
+template <uint32_t K_block_tiles, uint32_t N_block_tiles, typename DFB, typename TensorAccessorType>
 void read_in1_block_sync(
     Noc noc,
     const TensorAccessorType& tensor_accessor,
     const TensorShape2D& shape,
-    CircularBuffer cb,
+    const DFB& dfb_in1,
     uint32_t tile_size_bytes,
     uint32_t d0_start_left,
     uint32_t d0_end_left,
@@ -581,8 +530,8 @@ void read_in1_block_sync(
     // Linear topology is unidirectional: the "right" (backward) half is legitimately empty.
     ASSERT(d0_end_right >= d0_start_right);
     ASSERT(d1_end > d1_start);
-    const uint32_t cb_base_write_ptr = cb.get_write_ptr();
-    uint32_t write_ptr = cb_base_write_ptr;
+    const uint32_t base_write_ptr = dfb_in1.get_write_ptr();
+    uint32_t write_ptr = base_write_ptr;
     for (uint32_t i = d0_start_left; i < d0_end_left; i++) {
         for (uint32_t j = d1_start; j < d1_end; j++) {
             if (j >= shape.logical_d1) {
@@ -594,7 +543,7 @@ void read_in1_block_sync(
                 noc.async_read(
                     tensor_accessor, CoreLocalMem<uint8_t>(write_ptr), tile_size_bytes, {.page_id = tile_id}, {});
             } else {
-                fill_zeros_async(noc, cb, tile_size_bytes, write_ptr - cb_base_write_ptr);
+                fill_zeros_async(noc, dfb_in1, tile_size_bytes, write_ptr - base_write_ptr);
             }
             write_ptr += tile_size_bytes;
         }
@@ -612,7 +561,7 @@ void read_in1_block_sync(
                 noc.async_read(
                     tensor_accessor, CoreLocalMem<uint8_t>(write_ptr), tile_size_bytes, {.page_id = tile_id}, {});
             } else {
-                fill_zeros_async(noc, cb, tile_size_bytes, write_ptr - cb_base_write_ptr);
+                fill_zeros_async(noc, dfb_in1, tile_size_bytes, write_ptr - base_write_ptr);
             }
             write_ptr += tile_size_bytes;
         }
@@ -662,7 +611,7 @@ void write_block_sync(
 }
 
 /**
- * Read ternary inputs (ternary_a and ternary_b) and write data to CB
+ * Read ternary inputs (ternary_a and ternary_b) and write data to DFBs
  *
  * For ternary_a: read M_block_tiles * N_block_tiles tiles (full block), pushed one row at a time.
  * For ternary_b:
@@ -675,14 +624,20 @@ void write_block_sync(
  * of data movement and compute improves overall throughput.
  */
 // The ternary tensors can have different memory layouts or buffer types.
-template <uint32_t M_block_tiles, uint32_t N_block_tiles, typename TernaryAAccessor, typename TernaryBAccessor>
+template <
+    uint32_t M_block_tiles,
+    uint32_t N_block_tiles,
+    typename TernaryADfb,
+    typename TernaryBDfb,
+    typename TernaryAAccessor,
+    typename TernaryBAccessor>
 void read_ternary_blocks_sync(
     Noc noc,
     const TernaryAAccessor& ternary_a_accessor,
     const TernaryBAccessor& ternary_b_accessor,
     const TensorShape2D& shape,
-    CircularBuffer ternary_a_cb,
-    CircularBuffer ternary_b_cb,
+    TernaryADfb& dfb_ternary_a,
+    TernaryBDfb& dfb_ternary_b,
     uint32_t a_tile_size_bytes,
     uint32_t b_tile_size_bytes,
     uint32_t broadcast_ternary_b,
@@ -695,8 +650,8 @@ void read_ternary_blocks_sync(
 
     if (broadcast_ternary_b) {
         // Broadcast: read single row, push all at once
-        ternary_b_cb.reserve_back(N_block_tiles);
-        uint32_t ternary_b_write_ptr = ternary_b_cb.get_write_ptr();
+        dfb_ternary_b.reserve_back(N_block_tiles);
+        uint32_t ternary_b_write_ptr = dfb_ternary_b.get_write_ptr();
         for (uint32_t n_tile_id = d1_start; n_tile_id < d1_end; n_tile_id++) {
             if (n_tile_id >= shape.logical_d1) {
                 break;
@@ -710,14 +665,14 @@ void read_ternary_blocks_sync(
             ternary_b_write_ptr += b_tile_size_bytes;
         }
         noc.async_read_barrier();
-        ternary_b_cb.push_back(N_block_tiles);
+        dfb_ternary_b.push_back(N_block_tiles);
     } else {
         // No broadcast: read row-by-row (matches ternary_a pattern)
         uint32_t b_m_id = 0;
         uint32_t b_i = d0_start;
         for (; b_i < d0_end; b_i++, b_m_id++) {
-            ternary_b_cb.reserve_back(N_block_tiles);
-            uint32_t ternary_b_write_ptr = ternary_b_cb.get_write_ptr();
+            dfb_ternary_b.reserve_back(N_block_tiles);
+            uint32_t ternary_b_write_ptr = dfb_ternary_b.get_write_ptr();
             for (uint32_t j = d1_start; j < d1_end; j++) {
                 if (j >= shape.logical_d1) {
                     break;
@@ -734,23 +689,23 @@ void read_ternary_blocks_sync(
                 ternary_b_write_ptr += b_tile_size_bytes;
             }
             noc.async_read_barrier();
-            ternary_b_cb.push_back(N_block_tiles);
+            dfb_ternary_b.push_back(N_block_tiles);
         }
         for (; b_m_id < M_block_tiles; b_m_id++) {
-            ternary_b_cb.reserve_back(N_block_tiles);
-            ternary_b_cb.push_back(N_block_tiles);
+            dfb_ternary_b.reserve_back(N_block_tiles);
+            dfb_ternary_b.push_back(N_block_tiles);
         }
     }
 
     uint32_t m_id = 0;
     uint32_t i = d0_start;
     for (; i < d0_end; i++, m_id++) {
-        ternary_a_cb.reserve_back(N_block_tiles);
+        dfb_ternary_a.reserve_back(N_block_tiles);
 
-        uint32_t ternary_a_write_ptr = ternary_a_cb.get_write_ptr();
+        uint32_t ternary_a_write_ptr = dfb_ternary_a.get_write_ptr();
         for (uint32_t j = d1_start; j < d1_end; j++) {
             if (j >= shape.logical_d1) {
-                // Do not move tile data into CB if tile is outside ternary/output tensor.
+                // Do not move tile data into the DFB if tile is outside ternary/output tensor.
                 // This can happen when ternary/output tensor shape is not a multiple of block sizes:
                 // For instance, if tensor shape is (M_tiles=7, N_tiles=3), but block sizes are (M_block_tiles=4,
                 // N_block_tiles=4)
@@ -769,26 +724,31 @@ void read_ternary_blocks_sync(
         }
         noc.async_read_barrier();
 
-        ternary_a_cb.push_back(N_block_tiles);
+        dfb_ternary_a.push_back(N_block_tiles);
     }
     for (; m_id < M_block_tiles; m_id++) {
-        ternary_a_cb.reserve_back(N_block_tiles);
-        ternary_a_cb.push_back(N_block_tiles);
+        dfb_ternary_a.reserve_back(N_block_tiles);
+        dfb_ternary_a.push_back(N_block_tiles);
     }
 }
 
 /**
  * This write method is more granular, waiting on a row of output tiles
- * in the output CB before writing those out, rather than waiting on the entire block.
+ * in the output DFB before writing those out, rather than waiting on the entire block.
  * PIECE_W: the compute publishes the output PIECE_W tiles at a time (a whole row by default; a subblock with the
  * multicast path's direct output, out_piece_w); each piece is written and released as soon as it lands.
  */
-template <uint32_t M_block_tiles, uint32_t N_block_tiles, uint32_t PIECE_W = N_block_tiles, typename TensorAccessorType>
+template <
+    uint32_t M_block_tiles,
+    uint32_t N_block_tiles,
+    uint32_t PIECE_W = N_block_tiles,
+    typename OutDfb,
+    typename TensorAccessorType>
 void write_block_sync_granular(
     Noc noc,
     const TensorAccessorType& tensor_accessor,
     const TensorShape2D& shape,
-    CircularBuffer cb_out,
+    OutDfb& dfb_out,
     uint32_t tile_size_bytes,
     uint32_t d0_start,
     uint32_t d0_end,
@@ -799,9 +759,9 @@ void write_block_sync_granular(
         const uint32_t m_tile = d0_start + m_id;
         const bool row_valid = m_tile < d0_end && m_tile < shape.logical_d0;
         for (uint32_t p = 0; p < N_block_tiles; p += PIECE_W) {
-            cb_out.wait_front(PIECE_W);
+            dfb_out.wait_front(PIECE_W);
             if (row_valid) {
-                uint32_t out_read_ptr = cb_out.get_read_ptr();
+                uint32_t out_read_ptr = dfb_out.get_read_ptr();
                 for (uint32_t w = 0; w < PIECE_W; w++) {
                     const uint32_t n_tile_id = d1_start + p + w;
                     if (n_tile_id >= d1_end || n_tile_id >= shape.logical_d1) {
@@ -817,7 +777,7 @@ void write_block_sync_granular(
                 }
             }
             noc.async_writes_flushed();
-            cb_out.pop_front(PIECE_W);
+            dfb_out.pop_front(PIECE_W);
         }
     }
 }
@@ -919,14 +879,14 @@ void write_block_sync_split(
  * Variadic write method for split operation with N output tensors.
  * Takes the tuple directly, preserving concrete TensorAccessor<DSpec> types for noc.async_write.
  */
-template <uint32_t M_block_tiles, uint32_t N_block_tiles, uint32_t N_chunks, typename... Accessors>
+template <uint32_t M_block_tiles, uint32_t N_block_tiles, uint32_t N_chunks, typename OutDfb, typename... Accessors>
 void write_block_sync_granular_split(
     Noc noc,
     const std::tuple<Accessors...>& accessors,
     const TensorShape2D& chunk_shape,
     const uint32_t (&chunk_tile_widths)[N_chunks],
     const uint32_t (&chunk_tile_offsets)[N_chunks + 1],
-    CircularBuffer cb_out,
+    OutDfb& dfb_out,
     uint32_t tile_size_bytes,
     uint32_t d0_start,
     uint32_t d0_end,
@@ -940,10 +900,10 @@ void write_block_sync_granular_split(
     const uint32_t tile_idx_in_chunk_start = d1_start - chunk_tile_offsets[chunk_idx_start];
 
     for (uint32_t m_id = 0; m_id < M_block_tiles; m_id++) {
-        cb_out.wait_front(N_block_tiles);
+        dfb_out.wait_front(N_block_tiles);
         uint32_t m_tile = d0_start + m_id;
         if (m_tile < d0_end && m_tile < chunk_shape.logical_d0) {
-            uint32_t out_read_ptr = cb_out.get_read_ptr();
+            uint32_t out_read_ptr = dfb_out.get_read_ptr();
 
             uint32_t chunk_idx = chunk_idx_start;
             uint32_t tile_idx_in_chunk = tile_idx_in_chunk_start;
@@ -974,116 +934,18 @@ void write_block_sync_granular_split(
             }
         }
         noc.async_writes_flushed();
-        cb_out.pop_front(N_block_tiles);
+        dfb_out.pop_front(N_block_tiles);
     }
 }
 
 #ifdef USE_MUX
-template <uint32_t NumBuffersPerChannel, uint32_t ChannelBufferSizeBytes>
-struct MuxConnection {
-    // Params
-    bool connection_valid;
-    bool is_termination_master;
-    uint8_t fabric_mux_x;
-    uint8_t fabric_mux_y;
-    size_t fabric_mux_channel_base_offset;
-    size_t fabric_mux_connection_info_offset;
-    size_t fabric_mux_connection_handshake_offset;
-    size_t fabric_mux_flow_control_offset;
-    size_t fabric_mux_buffer_index_offset;
-    uint8_t fabric_mux_channel_id;
-    // The mux sits in program-local L1: the *_offset fields are offsets from this address, which the mux publishes
-    // once it is ready (build_and_connect reads it).
-    uint32_t fabric_mux_l1_base = 0;
-
-    uint32_t termination_sync_address;
-    uint32_t local_fabric_mux_status_address;
-    uint32_t local_flow_control_address;
-    uint32_t local_teardown_address;
-    uint32_t local_buffer_index_address;
-
-    uint32_t termination_master_noc_x;
-    uint32_t termination_master_noc_y;
-
-    // Actual number of worker clients on THIS mux (the termination master waits for
-    // num_mux_clients-1 peers). Per-mux, not a blanket num_workers_per_link: when the sender
-    // axis isn't a multiple of num_workers_per_link the last group is short, so this can be < nwpl.
-    uint32_t num_mux_clients;
-
-    // Connection state
-    tt::tt_fabric::WorkerToFabricMuxSender<NumBuffersPerChannel> connection;
-
-    FORCE_INLINE tt::tt_fabric::WorkerToFabricMuxSender<NumBuffersPerChannel>* build_and_connect(
-        uint32_t fabric_mux_l1_base_semaphore_id) {
-        if (!connection_valid) {
-            return nullptr;
-        }
-
-        // Waits for the mux to be ready to accept connections.
-        connection = tt::tt_fabric::build_connection_to_program_local_fabric_mux<NumBuffersPerChannel>(
-            fabric_mux_x,
-            fabric_mux_y,
-            fabric_mux_channel_id,
-            NumBuffersPerChannel,
-            ChannelBufferSizeBytes,
-            fabric_mux_l1_base_semaphore_id,
-            fabric_mux_channel_base_offset,
-            fabric_mux_connection_info_offset,
-            fabric_mux_connection_handshake_offset,
-            fabric_mux_flow_control_offset,
-            fabric_mux_buffer_index_offset,
-            local_flow_control_address,
-            local_teardown_address,
-            local_buffer_index_address,
-            local_fabric_mux_status_address,
-            fabric_mux_l1_base);
-
-        tt::tt_fabric::fabric_client_connect(connection);
-
-        return &connection;
-    }
-};
-
-template <uint32_t NumBuffersPerChannel, uint32_t ChannelBufferSizeBytes>
-FORCE_INLINE MuxConnection<NumBuffersPerChannel, ChannelBufferSizeBytes> parse_mux_connection_args(
-    uint32_t& argidx, uint32_t in0_core_order_index, uint32_t valid_core_index) {
-    MuxConnection<NumBuffersPerChannel, ChannelBufferSizeBytes> mux;
-
-    mux.connection_valid = ((get_arg_val<uint32_t>(argidx++) == 1) && (in0_core_order_index == valid_core_index));
-    mux.is_termination_master = get_arg_val<uint32_t>(argidx++);
-    mux.fabric_mux_x = get_arg_val<uint32_t>(argidx++);
-    mux.fabric_mux_y = get_arg_val<uint32_t>(argidx++);
-    mux.fabric_mux_channel_base_offset = get_arg_val<uint32_t>(argidx++);
-    mux.fabric_mux_connection_info_offset = get_arg_val<uint32_t>(argidx++);
-    mux.fabric_mux_connection_handshake_offset = get_arg_val<uint32_t>(argidx++);
-    mux.fabric_mux_flow_control_offset = get_arg_val<uint32_t>(argidx++);
-    mux.fabric_mux_buffer_index_offset = get_arg_val<uint32_t>(argidx++);
-    mux.fabric_mux_channel_id = get_arg_val<uint32_t>(argidx++);
-
-    mux.termination_sync_address = get_semaphore(get_arg_val<uint32_t>(argidx++));
-    mux.local_fabric_mux_status_address = get_semaphore(get_arg_val<uint32_t>(argidx++));
-    mux.local_flow_control_address = get_semaphore(get_arg_val<uint32_t>(argidx++));
-    mux.local_teardown_address = get_semaphore(get_arg_val<uint32_t>(argidx++));
-    mux.local_buffer_index_address = get_semaphore(get_arg_val<uint32_t>(argidx++));
-
-    mux.termination_master_noc_x = get_arg_val<uint32_t>(argidx++);
-    mux.termination_master_noc_y = get_arg_val<uint32_t>(argidx++);
-    mux.num_mux_clients = get_arg_val<uint32_t>(argidx++);
-
-    return mux;
-}
-
 template <typename AddrGen, typename RouteInfo>
 FORCE_INLINE PacketHeaders allocate_and_init_packet_headers(
-    bool valid,
     const RouteInfo& unicast_route_info,
     const AddrGen& in0_reader,
     uint32_t num_tiles_to_write_per_packet,
     uint32_t in3_tile_size) {
-    PacketHeaders hdrs{};  // zero-initialized (nullptrs) when !valid
-    if (!valid) {
-        return hdrs;
-    }
+    PacketHeaders hdrs{};
     hdrs.scatter_hdr = PacketHeaderPool::allocate_header();
     hdrs.unicast_hdr = PacketHeaderPool::allocate_header();
     hdrs.sem_inc_hdr = PacketHeaderPool::allocate_header();
@@ -1092,18 +954,22 @@ FORCE_INLINE PacketHeaders allocate_and_init_packet_headers(
         uint16_t page_size = tt::tt_fabric::linear::addrgen_detail::get_page_size(in0_reader);
         uint64_t dummy_addrs[4] = {0, 0, 0, 0};
         uint16_t chunk_sizes[3] = {page_size, page_size, page_size};
+        // A scatter write takes at least 2 chunks; one-tile packets go as plain unicast writes.
+        const bool scatter_writes = num_tiles_to_write_per_packet > 1;
 
 #ifdef FABRIC_2D
         // Fabric2D / TorusXY: route to the neighbour by fabric node (chip, mesh), not by hop count.
         const auto dst_chip = static_cast<uint8_t>(unicast_route_info.dst_chip_id);
         const auto dst_mesh = static_cast<uint16_t>(unicast_route_info.dst_mesh_id);
-        tt::tt_fabric::mesh::experimental::fabric_unicast_noc_scatter_write_set_state<
-            UnicastScatterWriteUpdateMask::ChunkSizes | UnicastScatterWriteUpdateMask::PayloadSize>(
-            hdrs.scatter_hdr,
-            dst_chip,
-            dst_mesh,
-            NocUnicastScatterCommandHeader(dummy_addrs, chunk_sizes, num_tiles_to_write_per_packet),
-            page_size * num_tiles_to_write_per_packet);
+        if (scatter_writes) {
+            tt::tt_fabric::mesh::experimental::fabric_unicast_noc_scatter_write_set_state<
+                UnicastScatterWriteUpdateMask::ChunkSizes | UnicastScatterWriteUpdateMask::PayloadSize>(
+                hdrs.scatter_hdr,
+                dst_chip,
+                dst_mesh,
+                NocUnicastScatterCommandHeader(dummy_addrs, chunk_sizes, num_tiles_to_write_per_packet),
+                page_size * num_tiles_to_write_per_packet);
+        }
 
         tt::tt_fabric::mesh::experimental::fabric_unicast_noc_unicast_write_set_state<
             UnicastWriteUpdateMask::PayloadSize>(hdrs.unicast_hdr, dst_chip, dst_mesh, nullptr, in3_tile_size);
@@ -1115,12 +981,14 @@ FORCE_INLINE PacketHeaders allocate_and_init_packet_headers(
             dst_mesh,
             tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0, static_cast<uint32_t>(1)});
 #else
-        fabric_unicast_noc_scatter_write_set_state<
-            UnicastScatterWriteUpdateMask::ChunkSizes | UnicastScatterWriteUpdateMask::PayloadSize>(
-            hdrs.scatter_hdr,
-            static_cast<uint8_t>(unicast_route_info.distance_in_hops),
-            NocUnicastScatterCommandHeader(dummy_addrs, chunk_sizes, num_tiles_to_write_per_packet),
-            page_size * num_tiles_to_write_per_packet);
+        if (scatter_writes) {
+            fabric_unicast_noc_scatter_write_set_state<
+                UnicastScatterWriteUpdateMask::ChunkSizes | UnicastScatterWriteUpdateMask::PayloadSize>(
+                hdrs.scatter_hdr,
+                static_cast<uint8_t>(unicast_route_info.distance_in_hops),
+                NocUnicastScatterCommandHeader(dummy_addrs, chunk_sizes, num_tiles_to_write_per_packet),
+                page_size * num_tiles_to_write_per_packet);
+        }
 
         fabric_unicast_noc_unicast_write_set_state<UnicastWriteUpdateMask::PayloadSize>(
             hdrs.unicast_hdr, static_cast<uint8_t>(unicast_route_info.distance_in_hops), nullptr, in3_tile_size);
@@ -1138,30 +1006,5 @@ FORCE_INLINE PacketHeaders allocate_and_init_packet_headers(
     }
 
     return hdrs;
-}
-
-template <typename ConnectionHandleType>
-FORCE_INLINE void close_mux(
-    Noc noc,
-    ConnectionHandleType mux_connection_handle,
-    bool is_termination_master,
-    uint32_t termination_sync_address,
-    uint32_t num_mux_clients,
-    const uint8_t fabric_mux_x,
-    const uint8_t fabric_mux_y,
-    size_t fabric_mux_termination_signal_address,
-    uint32_t termination_master_noc_x,
-    uint32_t termination_master_noc_y) {
-    tt::tt_fabric::fabric_client_disconnect(*mux_connection_handle);
-    if (is_termination_master) {
-        auto* termination_sync_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(termination_sync_address);
-        noc_semaphore_wait(termination_sync_ptr, num_mux_clients - 1);
-        tt::tt_fabric::fabric_endpoint_terminate(fabric_mux_x, fabric_mux_y, fabric_mux_termination_signal_address);
-    } else {
-        uint64_t dest_addr =
-            safe_get_noc_addr(termination_master_noc_x, termination_master_noc_y, termination_sync_address, 0);
-        noc_semaphore_inc(dest_addr, 1);
-        noc.async_atomic_barrier();
-    }
 }
 #endif
