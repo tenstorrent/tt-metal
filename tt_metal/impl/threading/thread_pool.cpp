@@ -448,7 +448,7 @@ public:
         uint32_t index_in_pool,
         const std::atomic<uint64_t>& pool_published_job,
         const std::atomic<uint64_t>& pool_spin_window_closed_at,
-        const std::atomic<int>& pool_caller_cpu,
+        const std::atomic<int>& pool_last_caller_cpu,
         const std::unique_ptr<ParallelJob>* pool_jobs,
         std::chrono::nanoseconds spin_window) :
         completion_(completion),
@@ -456,7 +456,7 @@ public:
         cpu_(cpu_core),
         pool_published_job_(pool_published_job),
         pool_spin_window_closed_at_(pool_spin_window_closed_at),
-        pool_caller_cpu_(pool_caller_cpu),
+        pool_last_caller_cpu_(pool_last_caller_cpu),
         pool_jobs_(pool_jobs),
         spin_window_(spin_window) {
         // Set the priority for this process to 0 (niceness value in linux)
@@ -514,8 +514,8 @@ private:
 
     // A short spin (spin_until), then the pool's spin window (spin_paced_for) if it has one, so back-to-back work
     // is picked up without entering the kernel; then parks until a producer publishes work or the executor shuts down.
-    // A worker on the CPU of the pool's last caller skips the window: spinning there would hold the CPU the caller
-    // needs, and the caller runs the calls of a participant that has not started.
+    // A worker bound to the CPU of the pool's last caller parks instead: spinning there would hold the CPU the caller
+    // needs.
     void wait_for_work() {
         if (spin_until([this] { return has_work(); })) {
             return;
@@ -525,7 +525,7 @@ private:
             return pool_spin_window_closed_at_.load(std::memory_order_relaxed) == last_seen_job_;
         };
         if (spin_window_.count() > 0 && !window_closed() &&
-            pool_caller_cpu_.load(std::memory_order_relaxed) != static_cast<int>(cpu_) &&
+            pool_last_caller_cpu_.load(std::memory_order_relaxed) != static_cast<int>(cpu_) &&
             spin_paced_for(
                 spin_window_,
                 [&] { return has_work() || shutdown_.load(std::memory_order_relaxed) || window_closed(); }) &&
@@ -549,7 +549,7 @@ private:
     const uint32_t cpu_;
     const std::atomic<uint64_t>& pool_published_job_;
     const std::atomic<uint64_t>& pool_spin_window_closed_at_;
-    const std::atomic<int>& pool_caller_cpu_;
+    const std::atomic<int>& pool_last_caller_cpu_;
     const std::unique_ptr<ParallelJob>* const pool_jobs_;
     const std::chrono::nanoseconds spin_window_;
     uint64_t last_seen_job_ = 0;
@@ -689,10 +689,10 @@ public:
         }
     }
 
-    // Caller, before publishing: claims the participant bound to `caller_cpu`, if any, for this thread to run. It could
-    // not run until the caller waits. No worker can hold the job yet, so the claim always succeeds, and every worker
-    // that sees the job sees it claimed.
-    std::optional<size_t> claim_own(int caller_cpu) noexcept {
+    // Caller, before publishing: claims the participant bound to `caller_cpu`, if any, for this thread to run; its
+    // worker could not run until the caller waits. No worker can hold the job yet, so the claim always succeeds, and
+    // every worker that sees the job sees it claimed.
+    std::optional<size_t> claim_callers_participant(int caller_cpu) noexcept {
         for (size_t node = 0; node < participants_.size(); node++) {
             if (static_cast<int>(participants_[node]->cpu()) == caller_cpu) {
                 claims_[node].use.store(use_, std::memory_order_relaxed);
@@ -702,10 +702,10 @@ public:
         return std::nullopt;
     }
 
-    // Caller, after publishing: wakes the workers. A participant the caller claimed is never woken: if it is the root,
-    // the caller wakes the root's children; otherwise the wake tree passes over it to its children.
-    void wake(std::optional<size_t> own) noexcept {
-        if (own == 0) {
+    // Caller, after publishing: wakes the workers. The caller's participant is never woken: if it is the root, the
+    // caller wakes the root's children; otherwise the wake tree passes over it to its children.
+    void wake_participants(std::optional<size_t> callers_participant) noexcept {
+        if (callers_participant == 0) {
             for_each_child(0, [this](size_t child) { wake_subtree(child); });
         } else {
             participants_[0]->wake();
@@ -904,7 +904,7 @@ public:
                 i,
                 published_,
                 spin_window_closed_at_,
-                caller_cpu_,
+                last_caller_cpu_,
                 jobs_.data(),
                 spin_window));
             phys_device_to_thread_id_[physical_devices[i]->id()] = i;
@@ -927,7 +927,7 @@ public:
                 i,
                 published_,
                 spin_window_closed_at_,
-                caller_cpu_,
+                last_caller_cpu_,
                 jobs_.data(),
                 std::chrono::nanoseconds(0)));
             phys_device_to_thread_id_[i] = i;
@@ -957,7 +957,7 @@ public:
                                  ? phys_device_to_thread_id_[device_idx.value()]
                                  : (thread_idx_.fetch_add(1, std::memory_order_relaxed) % num_workers_);
         completion_.add();
-        note_caller_cpu(sched_getcpu());
+        note_last_caller_cpu(sched_getcpu());
         workers_[thread_id]->enqueue(std::move(f));
     }
 
@@ -1003,15 +1003,15 @@ public:
         if (after == AfterFanOut::Park) {
             spin_window_closed_at_.store(job->published(), std::memory_order_relaxed);
         }
-        // seq_cst pairs with the workers' check before they park: either the first participant sees the job, or
-        // wake() sees it parked. It wakes the others as it starts; awake workers see the job on their own.
         const int caller_cpu = sched_getcpu();
-        note_caller_cpu(caller_cpu);
-        const std::optional<size_t> own = job->claim_own(caller_cpu);
+        note_last_caller_cpu(caller_cpu);
+        const std::optional<size_t> callers_participant = job->claim_callers_participant(caller_cpu);
+        // seq_cst pairs with the workers' check before they park: either a woken worker sees the job, or wake() sees
+        // it parked. Woken workers wake their subtrees as they start; awake workers see the job on their own.
         published_.store(job->published(), std::memory_order_seq_cst);
-        job->wake(own);
-        if (own) {
-            job->run_calls(*own);
+        job->wake_participants(callers_participant);
+        if (callers_participant) {
+            job->run_calls(*callers_participant);
         }
         // The workers are woken first to last, so take participants from the back. The caller runs the calls of
         // every participant no worker has claimed, so the job finishes even if some workers are never woken.
@@ -1057,6 +1057,13 @@ private:
     }
 
     // A free job, trying the last-used one first (likely still in cache); nullptr if all are held.
+    // Written only when it changes, since every worker reads it.
+    void note_last_caller_cpu(int cpu) noexcept {
+        if (last_caller_cpu_.load(std::memory_order_relaxed) != cpu) {
+            last_caller_cpu_.store(cpu, std::memory_order_relaxed);
+        }
+    }
+
     ParallelJob* acquire_job() {
         const auto size = static_cast<uint32_t>(jobs_.size());
         uint32_t slot = last_job_.load(std::memory_order_relaxed);
@@ -1086,13 +1093,6 @@ private:
 
     // Declared before the executors so that it outlives them.
     Completion completion_;
-    // Records the CPU of a thread that enqueues or calls parallel_for. Written only when it changes: workers read it.
-    void note_caller_cpu(int cpu) noexcept {
-        if (caller_cpu_.load(std::memory_order_relaxed) != cpu) {
-            caller_cpu_.store(cpu, std::memory_order_relaxed);
-        }
-    }
-
     // Store the number of workers to repeated lookups
     const uint32_t num_workers_;
     // parallel_for jobs, reused; declared before the executors, which refer to them.
@@ -1103,7 +1103,7 @@ private:
     // Published word of the last parallel_for with AfterFanOut::Park: workers that last saw it park without polling.
     alignas(64) std::atomic<uint64_t> spin_window_closed_at_ = UINT64_MAX;
     // CPU of the last thread to enqueue or call parallel_for: a worker bound to it parks instead of spinning.
-    alignas(64) std::atomic<int> caller_cpu_ = -1;
+    alignas(64) std::atomic<int> last_caller_cpu_ = -1;
     // Worker by physical device id; NO_WORKER for a device without one.
     static constexpr uint32_t NO_WORKER = UINT32_MAX;
     std::vector<uint32_t> worker_of_device_;
