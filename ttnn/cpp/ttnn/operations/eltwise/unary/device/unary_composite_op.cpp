@@ -193,6 +193,10 @@ Tensor multigammaln(const Tensor& x, const std::optional<MemoryConfig>& output_m
 }
 
 Tensor var_hw(const Tensor& y, const std::optional<MemoryConfig>& output_mem_config) {
+    // The composite reduces and broadcasts over the padded tile grid, so it needs one with no whole padding tiles.
+    if (operations::data_movement::has_non_default_tile_padding(y)) {
+        return var_hw(operations::data_movement::with_default_tile_padding(y), output_mem_config);
+    }
     if (detail::_hw_statistic_fits_one_program(y)) {
         return ttnn::var(y, ttsl::SmallVector<int>{-2, -1}, true, output_mem_config, std::nullopt, 1.0f, false);
     }
@@ -203,6 +207,10 @@ Tensor var_hw(const Tensor& y, const std::optional<MemoryConfig>& output_mem_con
 // compute standard deviation of tensor y over H and W = sqrt(mean((y - mean(y))^2)), dividing by the logical H * W
 //  Ref: torch.std
 Tensor std_hw(const Tensor& y, const std::optional<MemoryConfig>& output_mem_config) {
+    // The composite reduces and broadcasts over the padded tile grid, so it needs one with no whole padding tiles.
+    if (operations::data_movement::has_non_default_tile_padding(y)) {
+        return std_hw(operations::data_movement::with_default_tile_padding(y), output_mem_config);
+    }
     if (detail::_hw_statistic_fits_one_program(y)) {
         return ttnn::std(y, ttsl::SmallVector<int>{-2, -1}, true, output_mem_config, std::nullopt, 1.0f, false);
     }
@@ -212,6 +220,10 @@ Tensor std_hw(const Tensor& y, const std::optional<MemoryConfig>& output_mem_con
 // Function normalize
 // use transformation y = (y - mean(y))/std(y) by broadcast
 Tensor normalize_hw(const Tensor& y, const std::optional<MemoryConfig>& output_mem_config) {
+    // As in var_hw: whole padding tiles past the logical shape would misplace the broadcast mean and variance.
+    if (operations::data_movement::has_non_default_tile_padding(y)) {
+        return normalize_hw(operations::data_movement::with_default_tile_padding(y), output_mem_config);
+    }
     ttsl::SmallVector<int> dims = {2, 3};
     Tensor mean_y = ttnn::mean(y, dims, true);
     Tensor y_minus_mean_y = ttnn::subtract(y, mean_y);
@@ -462,6 +474,10 @@ Tensor logical_not_(const Tensor& x, const std::optional<MemoryConfig>& output_m
 // the logical element count, so tile padding is not counted. A single [1, 1, N * C * H, W] plane would reduce H on
 // one core, 2.4x slower for 8x8x128x128, and would move data whenever H is not a multiple of 32.
 Tensor normalize_global(const Tensor& y, const std::optional<MemoryConfig>& output_mem_config) {
+    // As in var_hw: whole padding tiles past the logical shape would misplace the broadcast mean and variance.
+    if (operations::data_movement::has_non_default_tile_padding(y)) {
+        return normalize_global(operations::data_movement::with_default_tile_padding(y), output_mem_config);
+    }
     const auto& shape = y.logical_shape();
     TT_FATAL(shape.rank() == 4, "normalize_global requires a rank 4 tensor, got rank {}", shape.rank());
     const uint32_t planes = shape[0] * shape[1];
