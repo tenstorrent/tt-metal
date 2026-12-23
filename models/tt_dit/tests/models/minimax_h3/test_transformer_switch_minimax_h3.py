@@ -374,10 +374,7 @@ def _switch_task(pipeline, task: str) -> None:
     caps = preset.get(f"{task}_arena_caps") or pm.MiniMaxH3ArenaCaps.for_task(task)
     pipeline.task, pipeline.transformer_subfolder = task, "transformer_ref" if ref else "transformer"
     pipeline.bucket_ladder, pipeline.arena_caps = tuple(preset["bucket_ladder"][task]), caps
-    pipeline.presentation_ladder = (
-        *(rung for rung in pm.MINIMAX_H3_REF2VA_PRESENTATION_RUNGS if rung < caps.prompt),
-        caps.prompt,
-    )
+    pipeline.presentation_ladder = pm.ref2va_presentation_ladder(caps.prompt, pipeline.sp_factor * pm.ttnn.TILE_SIZE)
     pipeline.vision_patch_ladder = pm.MINIMAX_H3_VISION_PATCH_LADDER if ref else None
     pipeline.max_sequence_length = pm._resolve_max_sequence_length(
         pipeline.bucket_ladder,

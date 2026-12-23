@@ -482,6 +482,10 @@ MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8 = (
 
 # ref2va text-encoder pad targets below the prompt arena cap; the cap itself is always the top rung.
 MINIMAX_H3_REF2VA_PRESENTATION_RUNGS = (1024, 4096, 8192, 16384, 32768)
+#: Further such targets, e.g. `2560` or `2560,3072`, read when a pipeline is built. Each is one more set of
+#: text-encoder programs for the warmup to compile. The rows a prompt leaves in its padding are never read, but its own
+#: rows round differently at another target, so a seed's clip changes slightly.
+_PRESENTATION_SIZES_ENV = "MINIMAX_H3_REF2VA_PROMPT_SIZES"
 
 # ref2va vision-tower pad targets, in patches; each rung is one set of tower programs. Every 1024 up
 # to 14336, then ~7% steps. The bottom rung is the first above the smallest reference block (2112
@@ -503,6 +507,19 @@ def validate_bucket_ladder(ladder: tuple[int, ...], alignment: int) -> None:
     misaligned = tuple(rung for rung in ladder if rung % alignment)
     if misaligned:
         raise ValueError(f"bucket_ladder rungs {misaligned} are not multiples of sp_factor * TILE = {alignment}")
+
+
+def ref2va_presentation_ladder(cap: int, alignment: int) -> tuple[int, ...]:
+    """The ref2va text-encoder pad targets under the prompt arena cap `cap`, which is the top one."""
+    raw = os.environ.get(_PRESENTATION_SIZES_ENV, "").strip()
+    try:
+        added = [int(size) for size in raw.split(",")] if raw else []
+    except ValueError:
+        added = [0]
+    low = MINIMAX_H3_REF2VA_PRESENTATION_RUNGS[0]  # the warmup's smallest picture does not fit much less
+    if any(size < low or size % alignment for size in added):
+        raise ValueError(f"{_PRESENTATION_SIZES_ENV}={raw!r} must list multiples of {alignment} from {low} up")
+    return (*sorted(rung for rung in {*MINIMAX_H3_REF2VA_PRESENTATION_RUNGS, *added} if rung < cap), cap)
 
 
 def select_bucket(seq_len: int, ladder: tuple[int, ...]) -> int:
@@ -1251,9 +1268,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         validate_bucket_ladder(self.bucket_ladder, self.sp_factor * ttnn.TILE_SIZE)
         self.arena_caps = arena_caps or preset.get(f"{task}_arena_caps") or MiniMaxH3ArenaCaps.for_task(task)
         self.arena_caps.validate()
-        self.presentation_ladder = tuple(
-            rung for rung in MINIMAX_H3_REF2VA_PRESENTATION_RUNGS if rung < self.arena_caps.prompt
-        ) + (self.arena_caps.prompt,)
+        self.presentation_ladder = ref2va_presentation_ladder(self.arena_caps.prompt, self.sp_factor * ttnn.TILE_SIZE)
         self.vision_patch_ladder = None
         if task == "ref2va":
             self.vision_patch_ladder = MINIMAX_H3_VISION_PATCH_LADDER

@@ -36,6 +36,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_VISION_PATCH_LADDER,
     MiniMaxH3ArenaCaps,
     MiniMaxH3Pipeline,
+    ref2va_presentation_ladder,
     select_bucket,
     validate_bucket_ladder,
 )
@@ -174,9 +175,11 @@ def test_ref2va_4x8_rung_for_a_13s_clip_with_a_full_length_reference(seq_len, ru
     assert select_bucket(seq_len, MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8) == rung
 
 
-def test_ref2va_presentation_ladder_pad_to_rung(expect_error):
+def test_ref2va_presentation_ladder_pad_to_rung(monkeypatch, expect_error):
     caps = MiniMaxH3ArenaCaps.for_task("ref2va")
-    ladder = tuple(rung for rung in MINIMAX_H3_REF2VA_PRESENTATION_RUNGS if rung < caps.prompt) + (caps.prompt,)
+    monkeypatch.delenv("MINIMAX_H3_REF2VA_PROMPT_SIZES", raising=False)
+    ladder = ref2va_presentation_ladder(caps.prompt, 256)
+    assert ladder == (*MINIMAX_H3_REF2VA_PRESENTATION_RUNGS, caps.prompt)
     assert ladder[-1] == caps.prompt
     assert all(rung % 1024 == 0 for rung in ladder)
     assert list(ladder) == sorted(set(ladder))
@@ -184,6 +187,17 @@ def test_ref2va_presentation_ladder_pad_to_rung(expect_error):
         assert select_bucket(seq_len, ladder) == min(rung for rung in ladder if rung >= seq_len)
     with expect_error(ValueError, "exceeds the top bucket"):
         select_bucket(ladder[-1] + 1, ladder)
+
+
+def test_ref2va_prompt_sizes_are_added_to_the_ladder(monkeypatch, expect_error):
+    monkeypatch.setenv("MINIMAX_H3_REF2VA_PROMPT_SIZES", "3072, 2560,4096,61440")
+    ladder = ref2va_presentation_ladder(61440, 256)
+    assert ladder == (1024, 2560, 3072, 4096, 8192, 16384, 32768, 61440)
+    assert [select_bucket(n, ladder) for n in (1024, 1025, 2561, 3073)] == [1024, 2560, 3072, 4096]
+    for bad in ("2500", "0", "512", "-256", "2560,", "big"):
+        monkeypatch.setenv("MINIMAX_H3_REF2VA_PROMPT_SIZES", bad)
+        with expect_error(ValueError, "MINIMAX_H3_REF2VA_PROMPT_SIZES"):
+            ref2va_presentation_ladder(61440, 256)
 
 
 @pytest.mark.parametrize("num_frames,expected", [(1, 5), (5, 5), (6, 22), (22, 22), (120, 124), (192, 192)])
@@ -1199,7 +1213,7 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
         assert not policy.chroma_ramp_trim(*job), job
 
 
-def test_the_text_only_key_leaves_a_reference_jobs_anchored_pictures_out_of_its_prompt():
+def test_the_text_only_key_leaves_a_reference_jobs_anchored_pictures_out_of_its_prompt(expect_error):
     voice = rp.MiniMaxH3PreparedReference(kind="audio", has_audio=True)
     own = rp.MiniMaxH3PreparedReference(kind="image")
     first, last = (rp.MiniMaxH3PreparedReference(kind="image", anchor=anchor) for anchor in ("first", "last"))
@@ -1207,5 +1221,5 @@ def test_the_text_only_key_leaves_a_reference_jobs_anchored_pictures_out_of_its_
     assert policy.prompt_references({policy.PROMPT_KEYFRAMES_ENV: "0"}, prepared) == [voice, own]
     assert policy.prompt_references({policy.PROMPT_KEYFRAMES_ENV: "1"}, prepared) == prepared
     assert policy.prompt_references({}, prepared) == prepared
-    with pytest.raises(ValueError, match=policy.PROMPT_KEYFRAMES_ENV):
+    with expect_error(ValueError, policy.PROMPT_KEYFRAMES_ENV):
         policy.prompt_references({policy.PROMPT_KEYFRAMES_ENV: "no"}, prepared)
