@@ -97,13 +97,4 @@ inline uint32_t folded_rows(const tt::tt_metal::TensorSpec& spec) {
 
 inline uint32_t folded_rows(const Tensor& tensor) { return folded_rows(tensor.tensor_spec()); }
 
-// The full program hash of an op with a runtime_rows flag, for a call that can't run shape-free. The flag has no
-// effect there, so the program is the same either way, and the flag stays out of the hash so that such a call shares
-// the cache entry of the call without it.
-template <typename Attributes, typename... Rest>
-ttsl::hash::hash_t full_hash_without_runtime_rows(Attributes attributes, const Rest&... rest) {
-    attributes.runtime_rows = false;
-    return ttsl::hash::hash_objects_with_default_seed(attributes, rest...);
-}
-
 }  // namespace ttnn::operations::common

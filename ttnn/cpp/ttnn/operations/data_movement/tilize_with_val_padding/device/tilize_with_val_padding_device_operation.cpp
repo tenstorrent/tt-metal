@@ -105,24 +105,19 @@ TilizeWithValPaddingDeviceOperation::program_factory_t TilizeWithValPaddingDevic
 // The block factory sizes its buffers from the free L1, so its split is part of the key.
 ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& input_tensor) {
-    const auto full_hash = [&] {
+    const auto factory = select_program_factory(operation_attributes, input_tensor);
+    if (!operation_attributes.runtime_rows) {
         std::optional<ttnn::operations::data_movement::BlockL1Fit> block_fit;
-        if (std::holds_alternative<TilizeWithValPaddingMultiCoreBlockInterleavedFactory>(
-                select_program_factory(operation_attributes, input_tensor))) {
+        if (std::holds_alternative<TilizeWithValPaddingMultiCoreBlockInterleavedFactory>(factory)) {
             block_fit = TilizeWithValPaddingMultiCoreBlockInterleavedFactory::block_l1_fit(
                 operation_attributes,
                 input_tensor,
                 compute_output_specs(operation_attributes, input_tensor).padded_shape());
         }
-        return ttnn::operations::common::full_hash_without_runtime_rows(operation_attributes, input_tensor, block_fit);
-    };
-    if (!tilize_with_val_padding_interleaved_is_shape_free(operation_attributes, input_tensor)) {
-        return full_hash();
+        return ttsl::hash::hash_objects_with_default_seed(operation_attributes, input_tensor, block_fit);
     }
-    const auto factory = select_program_factory(operation_attributes, input_tensor);
-    if (!std::holds_alternative<TilizeWithValPaddingMultiCoreDefaultFactory>(factory)) {
-        return full_hash();
-    }
+    TT_ASSERT(tilize_with_val_padding_interleaved_is_shape_free(operation_attributes, input_tensor));
+    TT_ASSERT(std::holds_alternative<TilizeWithValPaddingMultiCoreDefaultFactory>(factory));
     return tt::tt_metal::operation::hash_operation<TilizeWithValPaddingDeviceOperation>(
         factory.index(),
         operation_attributes.output_padded_shape.rank(),
@@ -132,7 +127,6 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
         operation_attributes.use_multicore,
         operation_attributes.enough_space_height,
         operation_attributes.sub_core_grids,
-        operation_attributes.runtime_rows,
         ttnn::operations::common::hash_spec_row_width(input_tensor));
 }
 
@@ -302,21 +296,26 @@ Tensor tilize_with_val_padding(
     bool enough_space_height,
     const std::optional<CoreRangeSet>& sub_core_grids,
     bool runtime_rows) {
-    return ttnn::device_operation::launch<TilizeWithValPaddingDeviceOperation>(
-        TilizeWithValPaddingParams{
-            .output_padded_shape = output_padded_shape,
-            .pad_value = pad_value,
-            .output_mem_config = output_mem_config.value_or(input_tensor.memory_config()),
-            // FP8_E4M3 is ROW_MAJOR-only, so it can never be the TILE output dtype. When the caller
-            // doesn't request a specific output dtype, default an FP8 input to FLOAT32 (the format it
-            // unpacks to in DEST) instead of echoing the illegal FP8 dtype.
-            .output_dtype = output_dtype.value_or(
-                input_tensor.dtype() == DataType::FP8_E4M3 ? DataType::FLOAT32 : input_tensor.dtype()),
-            .use_multicore = use_multicore,
-            .enough_space_height = enough_space_height,
-            .sub_core_grids = sub_core_grids,
-            .runtime_rows = runtime_rows,
-        },
-        input_tensor);
+    TilizeWithValPaddingParams params{
+        .output_padded_shape = output_padded_shape,
+        .pad_value = pad_value,
+        .output_mem_config = output_mem_config.value_or(input_tensor.memory_config()),
+        // FP8_E4M3 is ROW_MAJOR-only, so it can never be the TILE output dtype. When the caller
+        // doesn't request a specific output dtype, default an FP8 input to FLOAT32 (the format it
+        // unpacks to in DEST) instead of echoing the illegal FP8 dtype.
+        .output_dtype = output_dtype.value_or(
+            input_tensor.dtype() == DataType::FP8_E4M3 ? DataType::FLOAT32 : input_tensor.dtype()),
+        .use_multicore = use_multicore,
+        .enough_space_height = enough_space_height,
+        .sub_core_grids = sub_core_grids,
+        .runtime_rows = runtime_rows,
+    };
+    // The flag takes effect only where the call can run shape-free on the default factory.
+    // Elsewhere it is cleared, so such a call shares the program and cache entry of the same call
+    // without it.
+    params.runtime_rows = tilize_with_val_padding_interleaved_is_shape_free(params, input_tensor) &&
+                          std::holds_alternative<TilizeWithValPaddingMultiCoreDefaultFactory>(
+                              TilizeWithValPaddingDeviceOperation::select_program_factory(params, input_tensor));
+    return ttnn::device_operation::launch<TilizeWithValPaddingDeviceOperation>(params, input_tensor);
 }
 }  // namespace ttnn::prim

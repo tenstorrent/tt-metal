@@ -137,16 +137,13 @@ UntilizeWithUnpaddingDeviceOperation::program_factory_t UntilizeWithUnpaddingDev
 
 ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const Tensor& input) {
-    const auto full_hash = [&] {
-        return ttnn::operations::common::full_hash_without_runtime_rows(operation_attributes, input);
-    };
-    if (!untilize_with_unpadding_interleaved_is_shape_free(operation_attributes, input)) {
-        return full_hash();
+    if (!operation_attributes.runtime_rows) {
+        return ttsl::hash::hash_objects_with_default_seed(
+            ttsl::hash::type_hash<UntilizeWithUnpaddingDeviceOperation>, operation_attributes, input);
     }
+    TT_ASSERT(untilize_with_unpadding_interleaved_is_shape_free(operation_attributes, input));
     const auto factory = select_program_factory(operation_attributes, input);
-    if (!std::holds_alternative<UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory>(factory)) {
-        return full_hash();
-    }
+    TT_ASSERT(std::holds_alternative<UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory>(factory));
     return tt::tt_metal::operation::hash_operation<UntilizeWithUnpaddingDeviceOperation>(
         factory.index(),
         operation_attributes.output_tensor_end.rank(),
@@ -156,7 +153,6 @@ ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
         operation_attributes.fp32_dest_acc_en,
         operation_attributes.enough_space_height,
         operation_attributes.sub_core_grids,
-        operation_attributes.runtime_rows,
         ttnn::operations::common::hash_spec_row_width(input));
 }
 
@@ -659,16 +655,21 @@ Tensor untilize_with_unpadding(
     bool enough_space_height,
     const std::optional<CoreRangeSet>& sub_core_grids,
     bool runtime_rows) {
-    return ttnn::device_operation::launch<UntilizeWithUnpaddingDeviceOperation>(
-        UntilizeWithUnpaddingParams{
-            .output_tensor_end = output_tensor_end,
-            .output_mem_config = output_mem_config.value_or(input_tensor.memory_config()),
-            .use_multicore = use_multicore,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .enough_space_height = enough_space_height,
-            .sub_core_grids = sub_core_grids,
-            .runtime_rows = runtime_rows},
-        input_tensor);
+    UntilizeWithUnpaddingParams params{
+        .output_tensor_end = output_tensor_end,
+        .output_mem_config = output_mem_config.value_or(input_tensor.memory_config()),
+        .use_multicore = use_multicore,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .enough_space_height = enough_space_height,
+        .sub_core_grids = sub_core_grids,
+        .runtime_rows = runtime_rows};
+    // The flag takes effect only where the call can run shape-free on the interleaved factory.
+    // Elsewhere it is cleared, so such a call shares the program and cache entry of the same call
+    // without it.
+    params.runtime_rows = untilize_with_unpadding_interleaved_is_shape_free(params, input_tensor) &&
+                          std::holds_alternative<UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory>(
+                              UntilizeWithUnpaddingDeviceOperation::select_program_factory(params, input_tensor));
+    return ttnn::device_operation::launch<UntilizeWithUnpaddingDeviceOperation>(params, input_tensor);
 }
 
 tt::DataFormat get_untilize_with_unpadding_dfb_data_format(tt::tt_metal::DataType dtype, tt::ARCH arch) {

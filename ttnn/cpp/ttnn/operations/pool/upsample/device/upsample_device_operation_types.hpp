@@ -18,7 +18,8 @@ struct UpsampleParams {
     DeviceComputeKernelConfig compute_kernel_config;
     std::optional<ttnn::operations::sliding_window::SlidingWindowConfig> sliding_window_config = std::nullopt;
     // Opts into one program for every image size; see
-    // upsample_interleaved_is_shape_free.
+    // upsample_interleaved_is_shape_free. ttnn::prim::upsample clears the flag
+    // where it has no effect, so a set flag means the call runs shape-free.
     bool runtime_shape = false;
 };
 

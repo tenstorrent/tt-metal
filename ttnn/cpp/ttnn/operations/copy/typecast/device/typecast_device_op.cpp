@@ -269,9 +269,11 @@ Tensor TypecastDeviceOperation::create_output_tensors(const TypecastParams& args
 ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
-    if (!typecast_rm_chunked_is_shape_free(args, tensor_args)) {
-        return ttnn::operations::common::full_hash_without_runtime_rows(args, tensor_args);
+    if (!args.runtime_rows) {
+        return ttsl::hash::hash_objects_with_default_seed(
+            ttsl::hash::type_hash<TypecastDeviceOperation>, args, tensor_args);
     }
+    TT_ASSERT(typecast_rm_chunked_is_shape_free(args, tensor_args));
     TT_ASSERT(std::holds_alternative<TypecastRowMajorChunkedProgramFactory>(select_program_factory(args, tensor_args)));
     // The kernels take the row counts at run time. The row width sets the page
     // sizes, and with fewer rows than cores the core set follows the row count,
@@ -304,18 +306,21 @@ Tensor typecast(
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<Layout>& output_layout,
     bool runtime_rows) {
-    return ttnn::device_operation::launch<TypecastDeviceOperation>(
-        TypecastParams{
-            .input_dtype = input.dtype(),
-            .output_dtype = output_dtype,
-            .output_memory_config = output_memory_config,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .preserve_fp32_precision = preserve_fp32_precision,
-            .bfp8_pack_precise = bfp8_pack_precise,
-            .sub_core_grids = sub_core_grids,
-            .output_layout = output_layout,
-            .runtime_rows = runtime_rows,
-        },
-        TypecastInputs{.input = input, .preallocated_output = preallocated_output});
+    TypecastParams params{
+        .input_dtype = input.dtype(),
+        .output_dtype = output_dtype,
+        .output_memory_config = output_memory_config,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .preserve_fp32_precision = preserve_fp32_precision,
+        .bfp8_pack_precise = bfp8_pack_precise,
+        .sub_core_grids = sub_core_grids,
+        .output_layout = output_layout,
+        .runtime_rows = runtime_rows,
+    };
+    TypecastInputs inputs{.input = input, .preallocated_output = preallocated_output};
+    // The flag takes effect only where the call can run shape-free. Elsewhere it is cleared, so
+    // such a call shares the program and cache entry of the same call without it.
+    params.runtime_rows = typecast_rm_chunked_is_shape_free(params, inputs);
+    return ttnn::device_operation::launch<TypecastDeviceOperation>(params, inputs);
 }
 }  // namespace ttnn::prim
