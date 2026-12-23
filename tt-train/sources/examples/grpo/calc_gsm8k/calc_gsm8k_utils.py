@@ -129,7 +129,7 @@ def extract_answer(text: str) -> Optional[float]:
 def _matches(pred: Optional[float], gold: float) -> bool:
     if pred is None or gold is None or math.isnan(gold):
         return False
-    return math.isclose(pred, gold, rel_tol=1e-6, abs_tol=1e-6)
+    return float_gold(pred) == float_gold(gold)
 
 
 def correctness_reward(completions, answer, **kwargs) -> List[float]:

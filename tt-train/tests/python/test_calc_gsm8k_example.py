@@ -84,6 +84,11 @@ def test_eval_compares_the_answer_in_the_form_of_float_gold():
     assert not evaluate.score_calc_sample("<answer>322886701</answer>", "322886700")["correct_answer"]
 
 
+def test_correctness_reward_compares_in_the_form_of_float_gold():
+    assert calc.correctness_reward(["<answer>1000001</answer>"], answer=[1000000.0]) == [0.0]
+    assert calc.correctness_reward(["<answer>0.000002</answer>"], answer=[2e-06]) == [1.0]
+
+
 @pytest.fixture(scope="module")
 def tokenizer():
     return AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B-Base")
