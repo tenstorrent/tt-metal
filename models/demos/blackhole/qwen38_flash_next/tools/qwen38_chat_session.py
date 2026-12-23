@@ -179,6 +179,11 @@ MTP_LONG_CHUNK_EXTENSION_BYTES_PER_BANK = (
 # slice, one 32-byte UINT32 position-offset page.
 MTP_SLAB_TOKEN_TILE_BYTES = 32 * 32 * 4
 MTP_SLAB_OFFSET_PAGE_BYTES = 32
+# Each slice also owns QSA kept buffers (BF16 TILE, 2,048-byte pages interleaved over the banks): kept KV
+# [1,1,128,2*256] (64 pages) and kept raw keys [1,1,128,128] (16 pages) = 163,840 bytes per slice per device, so a
+# slice's padded-tail hand-off is not overwritten by the slices after it.
+MTP_SLAB_KEPT_STATE_TILE_PAGES = (LONG_CHUNK_ROWS // 32) * (2 * 256 // 32) + (LONG_CHUNK_ROWS // 32) * (128 // 32)
+MTP_SLAB_KEPT_STATE_PAGE_BYTES = 32 * 32 * 2
 
 
 def mtp_slab_form_bytes_per_bank(slab_rows: int) -> int:
@@ -187,7 +192,8 @@ def mtp_slab_form_bytes_per_bank(slab_rows: int) -> int:
     if not is_slab_rows(slab_rows):
         raise ValueError(f"slab_rows must be a slab row count, got {slab_rows!r}")
     slices = slab_rows // LONG_CHUNK_ROWS
-    return slices * MTP_SLAB_TOKEN_TILE_BYTES + (slices - 1) * MTP_SLAB_OFFSET_PAGE_BYTES
+    kept_states = -(-MTP_SLAB_KEPT_STATE_TILE_PAGES // RESIDENT_DRAM_BANKS) * MTP_SLAB_KEPT_STATE_PAGE_BYTES
+    return slices * (MTP_SLAB_TOKEN_TILE_BYTES + kept_states) + (slices - 1) * MTP_SLAB_OFFSET_PAGE_BYTES
 
 
 RESIDENT_DRAM_BANKS = 8
@@ -478,12 +484,23 @@ def lanes_capacity_admission(
     live: Mapping[str, Any] | None = None,
     reserved_bytes_per_bank: int = 0,
     gdn_rows_scan: bool = False,
+    paged: bool = False,
 ) -> dict[str, Any]:
-    """Whether ``lanes`` MTP lanes at ``drafts`` drafts fit beside the resident build and its single-lane MTP chain.
+    """Whether ``lanes`` MTP lanes at ``drafts`` drafts fit beside the resident build and its single-lane MTP chain
+    at ``allocated_context``: the one-tile rule (``B x (k + 1) <= 32``), then the DRAM per bank.
 
-    The one-tile rule (``B x (k + 1) <= 32``) first, then DRAM per bank: the modeled required side against the live
-    reading less ``reserved_bytes_per_bank`` (or the table without a device); one QSA layer's flat lane KV must fit
-    the largest contiguous block. The open refuses READY when its measured growth exceeds the required side."""
+    The required side is MODELED: the lane states (``lanes`` x (the lane image + the MTP-lane extra) x the slope
+    correction + the fixed part) over the banks, the verify MoE instances at ``B x R`` rows (the states remainder's
+    line), the two pagers, and the three lane traces (measured 2026-09-20), each with the growth margin; the free side
+    is the live allocator's reading (``free_bytes_per_bank``, ``largest_contiguous_bytes_free_per_bank``) less
+    ``reserved_bytes_per_bank`` (what the chain still allocates after the reading: its traces), or the 2026-09-04 table
+    without a device.  ``gdn_rows_scan`` (the verify-rows fold serving the lanes) adds the fold's prefix states at the
+    lanes' row count (:func:`lanes_fold_prefix_states_bytes_per_bank`) to the states remainder.  The largest single
+    lane tensor, the flat KV ``[1, 1, B x C + scratch, 512]`` of one QSA layer,
+    must fit the largest contiguous block.  ``paged`` (the lanes run on the chain's shared pools, allocated before this
+    admission): no lane carries KV, compressed cache, import scratch or KV staging, so those terms and the flat-KV
+    contiguity requirement drop out.  The open measures the growth (states, traces) and refuses READY when it
+    exceeds the required side: the estimate's margins are what the measurement is judged against."""
 
     if isinstance(lanes, bool) or type(lanes) is not int or not 2 <= lanes <= 8:
         raise ValueError(f"lanes must be an int in [2, 8], got {lanes!r}")
@@ -502,6 +519,8 @@ def lanes_capacity_admission(
         raise ValueError(f"reserved_bytes_per_bank must be a non-negative int, got {reserved_bytes_per_bank!r}")
     if type(gdn_rows_scan) is not bool:
         raise ValueError(f"gdn_rows_scan must be a bool, got {gdn_rows_scan!r}")
+    if type(paged) is not bool:
+        raise ValueError(f"paged must be a bool, got {paged!r}")
     if live is None:
         measured_at = [c for c in sorted(RESIDENT_FREE_BYTES_PER_BANK_AFTER_CAPTURES) if c >= context]
         if not measured_at:
@@ -531,10 +550,15 @@ def lanes_capacity_admission(
     def with_margin(remainder: int) -> int:
         return -(-remainder * (100 + MTP_GROWTH_ESTIMATE_MARGIN_PERCENT) // 100)
 
-    per_lane = lanes_image_bytes_per_device(context) + lanes_mtp_extra_bytes_per_device(context, rows)
+    per_lane = lanes_image_bytes_per_device(context, paged=paged) + lanes_mtp_extra_bytes_per_device(
+        context, rows, paged=paged
+    )
     per_lane_corrected = -(-per_lane * (100 + LANES_PER_LANE_SLOPE_CORRECTION_PERCENT) // 100)
-    lane_states_per_device = lanes * per_lane_corrected + LANES_FIXED_BYTES_PER_DEVICE
-    pagers_per_device = lanes_pager_bytes_per_device(context)
+    fixed_per_device = LANES_FIXED_BYTES_PER_DEVICE
+    if paged:  # the KV import scratch (13 layers x 4,096 rows) is gone; the GDN lane rows qkv stay
+        fixed_per_device -= 13 * 4096 * 512 * 2
+    lane_states_per_device = lanes * per_lane_corrected + fixed_per_device
+    pagers_per_device = lanes_pager_bytes_per_device(context, paged=paged)
     moe_states = (
         MTP_STATES_BEYOND_QSA_STATE_BYTES_PER_BANK_BY_MOE_ROWS[5]
         + (total_rows - 5) * LANES_MOE_ROWS_SLOPE_BYTES_PER_BANK
@@ -557,7 +581,9 @@ def lanes_capacity_admission(
     }
     required = sum(estimate.values())
     # the largest single lane tensor: one QSA layer's flat KV over the banks (page-interleaved)
-    flat_kv_per_bank = -(-(lanes * context + mtp_lanes_scratch_rows(context)) * 512 * 2 // RESIDENT_DRAM_BANKS)
+    flat_kv_per_bank = (
+        0 if paged else -(-(lanes * context + mtp_lanes_scratch_rows(context)) * 512 * 2 // RESIDENT_DRAM_BANKS)
+    )
     contiguous = max(flat_kv_per_bank, RESIDENT_MIN_CONTIGUOUS_BYTES_PER_BANK)
     shortfalls = [
         name
@@ -575,6 +601,7 @@ def lanes_capacity_admission(
         "total_rows": total_rows,
         "one_tile": total_rows <= CHUNK_ROWS,
         "gdn_rows_scan": gdn_rows_scan,
+        "paged": paged,
         "num_banks": RESIDENT_DRAM_BANKS,
         **source,
         "free_bytes_per_bank": free,
@@ -590,7 +617,8 @@ def lanes_capacity_admission(
         "decided_by": {
             "free_side": source["free_bytes_source"],
             "required_side": f"estimate lanes={lanes} k={drafts} rows={total_rows} (modeled, +{LANES_PER_LANE_SLOPE_CORRECTION_PERCENT} % slope, {MTP_GROWTH_ESTIMATE_MARGIN_PERCENT} % margin)"
-            + (" gdn_rows_scan" if gdn_rows_scan else ""),
+            + (" gdn_rows_scan" if gdn_rows_scan else "")
+            + (" paged" if paged else ""),
             "shortfalls": shortfalls,
         },
         "fits": not shortfalls,
@@ -1004,14 +1032,18 @@ class Qwen38ChatSession:
         token_ids: Sequence[int],
         should_stop: Callable[[], str | None] | None,
         before_last: Callable[[], None] | None = None,
+        *,
+        last_next: int | None = None,
     ) -> str | None:
         """Forced steps; at every event sync the hook may end the request (the row then holds an unconsumed token).
-        ``before_last`` runs before the last token's step (the prompt-end snapshot)."""
+        ``before_last`` runs before the last token's step (the prompt-end snapshot).  ``last_next`` is the token that
+        follows the last one when the host knows it (the MTP row of the last step consumes it); None: the step's own
+        argmax."""
 
         for index, token_id in enumerate(token_ids, start=1):
             if index == len(token_ids) and before_last is not None:
                 before_last()
-            self._forced_step(token_id, token_ids[index] if index < len(token_ids) else None)
+            self._forced_step(token_id, token_ids[index] if index < len(token_ids) else last_next)
             if index % PREFILL_EVENT_INTERVAL == 0:
                 # Bounds the host run-ahead and surfaces a device error at a known token.
                 self.chain.event_synchronize(self.chain.record_event())
@@ -1134,6 +1166,7 @@ class Qwen38ChatSession:
             pending = self.chain.read_token_row_nonblocking()
             event = self.chain.record_event()
             self.chain.execute_head(residue)
+            host_spin.wait_read(pending)  # busy-wait first; the event wait then returns at once
             self.chain.event_synchronize(event)
             token_id = self.chain.pending_value(pending)
             self._require_vocabulary(token_id)
@@ -1386,6 +1419,9 @@ class Qwen38ChatSession:
         forced step. Drafts past the consumed prefix are rolled back by committing fewer rows.
         """
 
+        mtp_model = getattr(self.chain.mtp.chain, "model", None)  # the table files' identity proof at the request end
+        if mtp_model is not None:
+            mtp_v2.ple_request_proof(mtp_model, "at the request end")
         run = self._mtp_run
         if run is None:
             return

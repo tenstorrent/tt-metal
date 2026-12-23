@@ -16,7 +16,8 @@
 namespace {
 constexpr uint32_t cb_accept = 0, cb_tiles = 1;
 constexpr uint32_t rows = get_compile_time_arg_val(0);
-constexpr uint32_t value_heads = 12, head_tiles = 4, head_state_tiles = head_tiles * head_tiles;
+// SCAN_HEADS and the projection tile offsets come from gdn_rows_scan/__init__.py (48 // TP_SIZE value heads per device)
+constexpr uint32_t value_heads = SCAN_HEADS, head_tiles = 4, head_state_tiles = head_tiles * head_tiles;
 constexpr uint32_t fp32_tile_bytes = 4096;
 }  // namespace
 

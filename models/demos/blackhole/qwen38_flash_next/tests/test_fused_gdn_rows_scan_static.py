@@ -12,9 +12,11 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan as module
@@ -137,7 +139,11 @@ def test_the_builder_passes_the_rows_and_the_split_as_compile_time_args():
     assert module.SPLIT in (1, 4) and module.HT % module.SPLIT == 0
     assert module.MAX_ROWS == 8 and module.PROGRAMS_PER_LAYER == 7 and module.COMMIT_PROGRAMS_PER_LAYER == 3
     pick = inspect.getsource(module.run_pick)
-    assert 'fp.program_meta(\n        NAME,\n        "commit_pick",' in pick and "fp.reader_kernel(PICK" in pick
+    assert (
+        'fp.program_meta(\n        NAME,\n        "commit_pick",' in pick
+        and "fp.reader_kernel(\n        PICK," in pick
+        and "defines=dims_defines()" in pick
+    )
 
 
 # --------------------------------------------------------------------------------------- the registry entry
@@ -347,6 +353,7 @@ def test_reference_rows_is_rows_sequential_reference_steps():
     assert torch.equal(prefix, prefix2) and torch.equal(gated, gated2)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_the_served_admission_charges_the_prefix_states_when_the_fold_is_on():
     """The MTP DRAM admission charges the fold's prefix states; the asserted bounds are from a device measurement."""
 
@@ -386,7 +393,8 @@ def test_lanes_form_shares_the_compute_kernel_and_leaves_the_single_form_untouch
     pick = inspect.getsource(module.run_pick_lanes)
     assert (
         'fp.program_meta(\n        NAME,\n        "commit_pick_lanes",' in pick
-        and "fp.reader_kernel(PICK_LANES" in pick
+        and "fp.reader_kernel(\n        PICK_LANES," in pick
+        and "defines=dims_defines()" in pick
     )
     assert "outputs=((recurrent, 1),)," in pick
 
@@ -424,6 +432,7 @@ def test_lanes_kernel_argument_layouts_and_the_finiteness_rule():
         assert '#include "../../kernels/row_mask.h"' in (KERNELS / source).read_text()
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_lanes_admission_and_prefix_bytes():
     assert module.MAX_LANES == 8
     assert module.lanes_admitted(4, 5) and module.lanes_admitted(6, 5) and module.lanes_admitted(8, 4)

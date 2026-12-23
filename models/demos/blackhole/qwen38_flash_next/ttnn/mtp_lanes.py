@@ -186,6 +186,19 @@ def mtp_context_buckets_from_env(
     return tuple(sorted(set(contexts)))
 
 
+# The lane-state tensors with a lane per ROW of one 32-row tile (a width view's tile-granular write would also rewrite
+# the rows of lanes W..7), and what the lane code does with each: ("scratch", ...) = written by every pass before it
+# is read and never aliased (one own tensor per width); ("unused", ...) = no MTP lane path reads or writes it, so its
+# alias is never written.  There is no per-lane persistent tensor of this kind: every persistent per-lane tensor keeps
+# its lane on an outer axis or in whole tiles (checked on the device by test_lane_prefix_view_device.py, kinds k1-k4).
+K5_LANE_STATE_TENSORS = (
+    ("GDN state conv slots [1,1,B,2560] (4)", "unused"),
+    ("GDN state zero_conv [1,1,B,2560]", "unused"),
+    ("alignment residual [1,4,B,640]", "scratch"),
+    ("MoE input [1,1,moe_rows,640] (per layer and draft)", "scratch"),
+)
+
+
 def _ceil_tile(value: int) -> int:
     return -(-value // 32) * 32
 
@@ -659,8 +672,18 @@ def _allocate_lane_moe(layer: Qwen38TTNNDecoderLayer, moe_rows: int) -> Qwen38TT
 
 
 def _allocate_layer_lane_state(
-    layer: Qwen38TTNNDecoderLayer, lanes: int, rows: int, gdn_rows_constants, gdn_lane_constants, *, moe_rows: int
+    layer: Qwen38TTNNDecoderLayer,
+    lanes: int,
+    rows: int,
+    gdn_rows_constants,
+    gdn_lane_constants,
+    *,
+    moe_rows: int,
+    pools=None,
 ) -> Qwen38TTNNMTPLaneLayerState:
+    """``pools``: the shared pools of this QSA layer (:meth:`Qwen38TTNNQSA.allocate_paged_pools`): its lane caches
+    are the pools (no scratch rows: an inactive lane's page-table row is all zeros, its writes land in block 0)."""
+
     actions: list[tuple[str, Callable[[], Any]]] = []
     try:
         if isinstance(layer.attention, Qwen38TTNNGDN):
@@ -669,9 +692,12 @@ def _allocate_layer_lane_state(
             attention_rows = layer.attention.allocate_lane_rows_state(gdn_rows_constants, gdn_lane_constants)
             actions.append(("GDN lane rows state", attention_rows.deallocate))
         else:
-            attention_state = layer.attention.allocate_lane_state(
-                lanes, kv_scratch_rows=kv_scratch_rows(layer.attention.allocated_context)
-            )
+            if pools is None:
+                attention_state = layer.attention.allocate_lane_state(
+                    lanes, kv_scratch_rows=kv_scratch_rows(layer.attention.allocated_context)
+                )
+            else:
+                attention_state = layer.attention.allocate_lane_state(lanes, pools=pools)
             actions.append(("QSA lane state", lambda: layer.attention.release_lane_state(attention_state)))
             attention_rows = layer.attention.allocate_lane_verify_state(lanes)
             actions.append(("QSA lane verify state", lambda: layer.attention.release_lane_verify_state(attention_rows)))
@@ -679,16 +705,7 @@ def _allocate_layer_lane_state(
         if layer.ple is not None:
             ple = layer.ple.allocate_lane_rows_state(lanes, rows)
             actions.append(("PLE lane rows state", ple.deallocate))
-        moe = Qwen38TTNNMoE(
-            layer.mlp.mesh_device,
-            layer.mlp.mesh_contract,
-            layer.mlp.weights,
-            tt_ccl=layer.mlp.tt_ccl,
-            collective_topology=layer.mlp.collective_topology,
-            rows=moe_rows,
-            synchronization_policy=layer.mlp.synchronization_policy,
-            admitted_rows=SUPPORTED_ROWS if moe_rows in SUPPORTED_ROWS else (moe_rows,),
-        )
+        moe = _allocate_lane_moe(layer, moe_rows)
         actions.append(("lane MoE buffers", moe.release_owned_buffers))
         moe_input = None
         if moe_rows != CHUNK_ROWS:
@@ -868,11 +885,19 @@ def allocate_lane_verify_state(
     mtp_components,
     moe_rows: int | None = None,
     positions: Sequence[int] | None = None,
+    pools: Mapping[int, Any] | None = None,
+    mtp_pools: Any = None,
+    paging: qsa_module.Qwen38LanePaging | None = None,
 ) -> Qwen38TTNNMTPLaneVerifyState:
     """Allocate every constant and buffer of a B-lane verify at k drafts beside the resident weights (before any
     capture).  ``moe_rows`` (default the exact ``B*R`` instance; 32 = the proven 32-row form) sets every layer's
     verify MoE row count.  The MTP components (the builder's) give the alignment layer its lane state.  Lanes start
-    at ``positions`` (default 0), active, with ``accepted_u = R - 1``."""
+    at ``positions`` (default 0), active, with ``accepted_u = R - 1``.
+
+    ``paging`` (with ``pools``: QSA layer index -> the chain's shared pools, and ``mtp_pools``: the MTP layer's) runs
+    the lanes on the shared pools: the lane and verify constants are paged (one ``[1,1,32,W]`` lane page table, the
+    MTP layer reading the same one, and the verify's row table), no layer has scratch rows, and a lane's blocks are
+    named by its page-table row (:func:`write_lane_page_table`; an inactive lane's rows are all zeros)."""
 
     model._require_healthy()
     lanes, rows = _validate_lane_geometry(lanes, drafts)
@@ -881,6 +906,7 @@ def allocate_lane_verify_state(
     if model.rope_table is None or model.qsa_position_constants is None:
         raise RuntimeError("generic constants are missing; allocate a generic or lane state through this owner first")
     mtp_layer, input_mixer, final_mixer = _validate_mtp_components(model, mtp_components)
+    _validate_shared_pools(model, mtp_layer, pools, mtp_pools, paging)
     gdn = next(layer.attention for layer in model.layers if isinstance(layer.attention, Qwen38TTNNGDN))
     qsa = next(layer.attention for layer in model.layers if not isinstance(layer.attention, Qwen38TTNNGDN))
     mesh_device, mesh_contract = model.mesh_device, model.mesh_contract
@@ -910,17 +936,25 @@ def allocate_lane_verify_state(
         )
         keep("QSA verify constants", verify_constants, verify_constants.deallocate)
         lane_constants = qsa_module.Qwen38TTNNQSALaneConstants.build(
-            mesh_device, mesh_contract, lanes=lanes, allocated_context=model.allocated_context
+            mesh_device, mesh_contract, lanes=lanes, allocated_context=model.allocated_context, paging=paging
         )
         keep("QSA lane constants", lane_constants, lane_constants.deallocate)
         lane_verify_constants = qsa_module.Qwen38TTNNQSALaneVerifyConstants.build(
-            mesh_device, mesh_contract, lanes=lanes, rows=rows, allocated_context=model.allocated_context
+            mesh_device,
+            mesh_contract,
+            lanes=lanes,
+            rows=rows,
+            allocated_context=model.allocated_context,
+            paging=paging,
         )
         keep("QSA lane verify constants", lane_verify_constants, lane_verify_constants.deallocate)
         layers: list[Qwen38TTNNMTPLaneLayerState] = []
         for layer in (*model.layers, mtp_layer):
+            layer_pools = None
+            if paging is not None and not isinstance(layer.attention, Qwen38TTNNGDN):
+                layer_pools = mtp_pools if layer is mtp_layer else pools[layer.layer_index]
             layer_state = _allocate_layer_lane_state(
-                layer, lanes, rows, gdn_rows_constants, gdn_lane_constants, moe_rows=moe_rows
+                layer, lanes, rows, gdn_rows_constants, gdn_lane_constants, moe_rows=moe_rows, pools=layer_pools
             )
             layers.append(layer_state)
             keep(
@@ -993,6 +1027,13 @@ def allocate_lane_verify_state(
 
 def release_lane_verify_state(model: Qwen38TTNNTextModel, verify: Qwen38TTNNMTPLaneVerifyState) -> None:
     _validate_lane_verify_state(model, verify)
+    if verify.is_view:
+        raise RuntimeError(
+            f"lane verify state ({verify.lanes} of {verify.stored_lanes} lanes) is a width view whose tensors alias "
+            "the parent's buffers (a deallocate frees the parent); use release_lane_width_view"
+        )
+    if any(view.active for view in verify.views):
+        raise RuntimeError("release the lane width views of this lane verify state before the state")
     actions: list[tuple[str, Callable[[], Any]]] = [("lane PLE rows", verify.ple_rows.release)]
     for label, tensor in (
         ("lane k_eff mask row", verify.k_eff_mask_row),
@@ -1320,14 +1361,17 @@ def import_qsa_lane(
 ) -> None:
     """Lane ``lane`` of a QSA layer from image ``index``: the KV slab at row ``u*C`` (the pager's re-admission write
     through its staging), the compressed blocks (``fill_cache`` at batch u) and the raw history rows 0..2 <- ring slots
-    ``(P - 3 .. P - 1) % 4`` (``sync_verify_raw_history_from_ring`` landing in batch u)."""
+    ``(P - 3 .. P - 1) % 4`` (``sync_verify_raw_history_from_ring`` landing in batch u).  On shared pools
+    (``state.pools_shared``) the KV and the compressed blocks are already in the pools (the chain prefilled into the
+    blocks the lane's page-table row names): only the raw history lands."""
 
-    staging = pager.kv_stagings[index % KV_STAGINGS]
-    ttnn.copy_host_to_device_tensor(slot.tensors["kv"][index], staging)
-    write_kv_slab_lane(state.packed_kv_cache, staging, lane, allocated_context, label=f"QSA layer image {index}")
-    part = _slice0(pager.packs["compressed"], index)
-    _fill_lane(state.compressed_index_cache, part, lane, label=f"QSA layer image {index} compressed blocks")
-    _deallocate(part)
+    if not getattr(state, "pools_shared", False):
+        staging = pager.kv_stagings[index % KV_STAGINGS]
+        ttnn.copy_host_to_device_tensor(slot.tensors["kv"][index], staging)
+        write_kv_slab_lane(state.packed_kv_cache, staging, lane, allocated_context, label=f"QSA layer image {index}")
+        part = _slice0(pager.packs["compressed"], index)
+        _fill_lane(state.compressed_index_cache, part, lane, label=f"QSA layer image {index} compressed blocks")
+        _deallocate(part)
     ring = _slice0(pager.packs["ring"], index)  # [1,1,32,128]: slot s at row s
     rows = []
     for back in range(qsa_module.RAW_HISTORY_ROWS, 0, -1):  # positions P - 3, P - 2, P - 1
@@ -1403,16 +1447,34 @@ def import_lane_state(
     alignment_slot: Qwen38LaneHostSlot,
     alignment_pager: Qwen38TTNNLanePager,
     rope_shift: int = 0,
+    shared: bool | None = None,
 ) -> None:
-    """Admit a prefilled sequence into lane ``lane`` from its 1-lane images (eager, never traced).
+    """Admit a prefilled sequence into lane ``lane`` from its 1-lane images: the pager's host slot of the generic
+    state (``model.generic_lane_layout``) and of the alignment layer's generic state, evicted after the prompt's
+    prefill at host-known ``position``; ``gdn_phases`` are the generic GDN states' ring phases at that moment (in
+    GDN-layer order).  Device -> device through the pagers' pack buffers, every family landing in lane u alone; the
+    phase-bound families are converted at P into the MTP-lane families (the B=1 seed forms of ``mtp_v2`` per lane).
+    Then the lane's position, rotary shift (``rope_shift``: the prompt's ``mrope`` shift, 0 for text) and n-gram
+    context.  Eager, never traced; the caller writes the lane's accept count (-1: the next commit keeps everything)
+    and active flag, and warms every (lane) variant before the captures.
 
-    ``gdn_phases`` are the generic GDN states' ring phases at ``position``; the phase-bound families are converted at
-    P into the MTP-lane families. Then the lane's position, rotary shift and n-gram context are written; the caller
-    writes the accept count (-1: the next commit keeps everything) and active flag, and warms every variant before
-    the captures.
-    """
+    ``shared`` (default: whether ``verify`` runs on shared pools): both pagers' layouts carry no KV and no compressed
+    cache (``model.generic_lane_layout(chain.state, exclude_kv=True, exclude_compressed=True)`` and
+    :func:`lane_alignment_layout` ``(..., shared=True)``), the slots hold none and the import lands only the raw
+    history of each QSA layer.  The caller writes the lane's row of the page table (:func:`write_lane_page_table`,
+    the blocks the chain prefilled) before the next pass."""
 
     _validate_lane_verify_state(model, verify)
+    _require_parent(verify, "import_lane_state")
+    if shared is None:
+        shared = lane_verify_paged(verify)
+    if shared != lane_verify_paged(verify):
+        raise ValueError(f"shared={shared} does not match the lane verify state (paged: {lane_verify_paged(verify)})")
+    if shared:
+        for name, pager in (("backbone", backbone_pager), ("alignment", alignment_pager)):
+            layout = pager.layout
+            if layout.kv or layout.compressed:
+                raise ValueError(f"the {name} pager layout must drop the KV and compressed caches on shared pools")
     if isinstance(lane, bool) or type(lane) is not int or not 0 <= lane < verify.lanes:
         raise ValueError(f"lane must be an int in [0, {verify.lanes}), got {lane!r}")
     if isinstance(position, bool) or type(position) is not int or position < 0:
@@ -2084,7 +2146,8 @@ def allocate_lane_draft_state(
 ) -> Qwen38TTNNMTPLaneDraftState:
     """Allocate the lane draft body's buffers beside ``verify`` (before any capture): the rows = 1 QSA verify and
     lane verify constants, the draft raw history per lane, the MTP layer's rows-B MoE instance, the a = 0 lane
-    selectors, the step offset rows, the sentinels and the pass row."""
+    selectors, the step offset rows, the sentinels and the pass row.  On shared pools the draft's verify constants
+    are paged: its row table (R = 1: row u = lane u's row) is written by :func:`write_lane_page_table`."""
 
     _validate_lane_verify_state(model, verify)
     alignment = verify.alignment
@@ -2108,22 +2171,18 @@ def allocate_lane_draft_state(
         )
         keep("lane draft QSA verify constants", verify_constants, verify_constants.deallocate)
         lane_verify_constants = qsa_module.Qwen38TTNNQSALaneVerifyConstants.build(
-            mesh_device, mesh_contract, lanes=lanes, rows=1, allocated_context=model.allocated_context
+            mesh_device,
+            mesh_contract,
+            lanes=lanes,
+            rows=1,
+            allocated_context=model.allocated_context,
+            paging=verify.qsa_lane_constants.paging,
         )
         keep("lane draft QSA lane verify constants", lane_verify_constants, lane_verify_constants.deallocate)
         qsa_state = qsa.allocate_lane_verify_state(lanes)
         keep("lane draft QSA lane state", qsa_state, lambda: qsa.release_lane_verify_state(qsa_state))
         moe_rows = resolve_moe_rows(lanes, lanes)  # the exact rows-B instance (the lane rule)
-        moe = Qwen38TTNNMoE(
-            layer.mlp.mesh_device,
-            layer.mlp.mesh_contract,
-            layer.mlp.weights,
-            tt_ccl=layer.mlp.tt_ccl,
-            collective_topology=layer.mlp.collective_topology,
-            rows=moe_rows,
-            synchronization_policy=layer.mlp.synchronization_policy,
-            admitted_rows=SUPPORTED_ROWS if moe_rows in SUPPORTED_ROWS else (moe_rows,),
-        )
+        moe = _allocate_lane_moe(layer, moe_rows)
         keep("lane draft MoE buffers", moe, moe.release_owned_buffers)
         moe_input = _allocate_hidden_sharded_zeros(
             mesh_device, mesh_contract, (1, 1, moe_rows, LOCAL_HIDDEN_SIZE), label="lane draft MoE input"
@@ -2193,6 +2252,14 @@ def release_lane_draft_state(
     """Release the lane draft buffers; the alignment layer's lane caches and its MoE weights are not owned here."""
 
     _validate_lane_draft_state(model, verify, draft)
+    if draft.is_view:
+        raise RuntimeError(
+            f"lane draft state ({draft.lanes} of {draft.stored_lanes} lanes) is a width view whose tensors alias the "
+            "parent's buffers (a deallocate frees the parent); use release_lane_width_view"
+        )
+    live_views = getattr(verify, "views", ())
+    if any(view.active and view.draft is not None and view.draft.parent is draft for view in live_views):
+        raise RuntimeError("release the lane width views of this lane draft state before the state")
     qsa = verify.alignment.layer.attention
     _run_cleanup(
         "lane draft state",
@@ -3048,6 +3115,8 @@ class Qwen38TTNNMTPLaneChain:
         clock_ns: Callable[[], int] = time.monotonic_ns,
         observer: Callable[[str], Any] | None = None,
         next_tokens: Sequence[Sequence[int]] | None = None,
+        width_sets: Mapping[int, Qwen38TTNNMTPLaneWidthSet] | None = None,
+        context_sets: Mapping[tuple[int, int], Qwen38TTNNMTPLaneWidthSet] | None = None,
     ) -> None:
         _validate_lane_draft_state(model, verify, draft)
         if not isinstance(traces, Qwen38TTNNMTPLaneTraces) or not callable(replay):
@@ -3056,6 +3125,34 @@ class Qwen38TTNNMTPLaneChain:
             raise TypeError("enqueue and observer must be callables or None")
         self.model, self.verify, self.draft, self.traces = model, verify, draft, traces
         self.replay, self.enqueue, self.clock_ns, self.observer = replay, enqueue, clock_ns, observer
+        # The trace sets by width: the full width is the parent's own (``verify`` / ``draft`` / ``traces``), a narrower
+        # width a view of it.  Every host write and mirror stays on the parent; a pass runs on the smallest width above
+        # its highest held lane, its commit on the width of the PREVIOUS pass (it reads the buffers that pass wrote).
+        full = Qwen38TTNNMTPLaneWidthSet(verify.lanes, verify, draft, traces)
+        self.width_sets: dict[int, Qwen38TTNNMTPLaneWidthSet] = {verify.lanes: full}
+        for width, width_set in (width_sets or {}).items():
+            if width_set.width != width or width_set.verify.parent is not verify or not 1 < width < verify.lanes:
+                raise ValueError(f"width set {width} is not a width view of the {verify.lanes}-lane parent")
+            self.width_sets[int(width)] = width_set
+        # The context-width sets by (width, context): a narrower scored context of a width's states.  The commit trace
+        # is the width's own (the commit reads no context-bound constant), so the commit after a pass of a context set
+        # is the base set's and a context set captures no commit.
+        self.context_sets: dict[tuple[int, int], Qwen38TTNNMTPLaneWidthSet] = {}
+        for (width, context), context_set in (context_sets or {}).items():
+            base = self.width_sets.get(width)
+            if (
+                base is None
+                or context_set.width != width
+                or context_set.context != context
+                or not 0 < context < model.allocated_context
+                or context_set.traces.commit != base.traces.commit
+            ):
+                raise ValueError(f"context set ({width}, {context}) is not a context set of a width set of this chain")
+            self.context_sets[(int(width), int(context))] = context_set
+        self.prev_set: Qwen38TTNNMTPLaneWidthSet = full  # the pass before the first step is an 8-lane eager pass
+        self.pass_set: Qwen38TTNNMTPLaneWidthSet = full  # the set of the pass in flight
+        self.pending: Qwen38TTNNMTPLanePending | None = None  # the pass step_enqueue launched and finish has not landed
+        self.held: list[int] | None = None  # lanes holding a request (None: the active lanes)
         self.records: list[Qwen38TTNNMTPLanePassRecord] = []
         self.active: list[int] = [1] * verify.lanes  # the host's copy of the device masks (:meth:`set_active`)
         self.commit_mask: list[int] = [

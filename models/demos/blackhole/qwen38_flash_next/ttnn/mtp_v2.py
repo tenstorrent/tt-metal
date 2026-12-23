@@ -2953,6 +2953,7 @@ class Qwen38TTNNMTPChain:
 
         if self.records:
             raise RuntimeError("the chain was already bootstrapped")
+        ple_request_proof(self.model, "at the request start", defer_after=True)
         self._require_room()
         segments: dict[str, int] = {}
         self._timed(segments, "host_inputs", lambda: write_verify_inputs(self.model, self.verify, tokens))
@@ -3194,6 +3195,7 @@ class Qwen38TTNNMTPChunkExtension:
             local_combine_output=chunk_state.local_combine_output,
         )
         allocated: list[Any] = []
+        allocated_states: list[Any] = []
         try:
             token_row = model.model_io.embedding.upload_token_rows(rows)
             allocated.append(token_row)
@@ -3202,8 +3204,13 @@ class Qwen38TTNNMTPChunkExtension:
             slab_token_rows: list[Any] = []
             slab_feature_rows: list[Any] = []
             slab_position_offsets: list[Any] = []
+            slab_layer_states: list[Any] = []
             if slab_rows is not None:
                 for index in range(slab_rows // LONG_CHUNK_ROWS):
+                    slice_attention = verify.alignment.layer.attention.allocate_chunk_state(LONG_CHUNK_ROWS)
+                    slice_state = replace(layer_chunk_state, attention=slice_attention)
+                    slab_layer_states.append(slice_state)
+                    allocated_states.append(slice_state)
                     slab_token_rows.append(model.model_io.embedding.upload_token_rows(LONG_CHUNK_ROWS))
                     allocated.append(slab_token_rows[-1])
                     slab_feature_rows.append(model._allocate_chunk_feature_rows(LONG_CHUNK_ROWS))
@@ -3221,6 +3228,8 @@ class Qwen38TTNNMTPChunkExtension:
                         allocated.append(offset)
         except BaseException:
             _deallocate(*allocated)
+            for state in allocated_states:
+                verify.alignment.layer.attention.release_chunk_state(state.attention)
             verify.alignment.layer.release_chunk_state(layer_chunk_state)
             raise
         return cls(
@@ -3234,6 +3243,7 @@ class Qwen38TTNNMTPChunkExtension:
             slab_feature_rows=tuple(slab_feature_rows),
             slab_position_offsets=tuple(slab_position_offsets),
             qsa_chunk_constants=chunk_state.qsa_chunk_constants if slab_rows is not None else None,
+            slab_layer_states=tuple(slab_layer_states),
         )
 
     def release(self) -> None:
@@ -3245,6 +3255,12 @@ class Qwen38TTNNMTPChunkExtension:
                 ("MTP slab token rows", lambda: _deallocate(*self.slab_token_rows)),
                 ("MTP slab feature rows", lambda: _deallocate(*(rows.tensor for rows in self.slab_feature_rows))),
                 ("MTP slab position offsets", lambda: _deallocate(*self.slab_position_offsets)),
+                (
+                    "MTP slab slice kept buffers",
+                    lambda: [
+                        self.alignment.layer.attention.release_chunk_state(s.attention) for s in self.slab_layer_states
+                    ],
+                ),
                 ("MTP layer chunk state", lambda: self.alignment.layer.release_chunk_state(self.layer_chunk_state)),
             ],
         )
@@ -3354,6 +3370,7 @@ class Qwen38TTNNMTPChunkExtension:
                 selectors=None,
                 token_row=self.slab_token_rows[index],
                 feature_rows=self.slab_feature_rows[index],
+                layer_chunk_state=self.slab_layer_states[index],
             )
             qsa_chunk.deallocate()
             rope_slice.deallocate()
@@ -3372,6 +3389,7 @@ class Qwen38TTNNMTPChunkExtension:
         selectors,
         token_row=None,
         feature_rows=None,
+        layer_chunk_state=None,
     ):
         """The MTP layer's rows at the chunk's positions: the token rows' embedding plus their vision feature rows,
         mixed with the chunk's layer-47 residual rows (not consumed), through the layer's chunk body.
@@ -3399,7 +3417,7 @@ class Qwen38TTNNMTPChunkExtension:
         out = self.alignment.layer.forward_chunk_generic(
             mixed,
             self.alignment.generic_state,
-            self.layer_chunk_state,
+            self.layer_chunk_state if layer_chunk_state is None else layer_chunk_state,
             prepared_ple_rows=None,
             rope_rows=rope_rows,
             qsa_chunk=qsa_chunk,
@@ -3541,11 +3559,9 @@ __all__ = [
     "capture_draft_history",
     "capture_verify",
     "capture_verify_head",
-    "capture_verify_sampled",
     "capture_verify_tail",
     "commit_verify_host",
     "decide_greedy",
-    "DEVICE_ACCEPT_ARITHMETIC",
     "DEFAULT_DRAFTS",
     "enter_verify_mode",
     "forward_commit",
@@ -3554,7 +3570,6 @@ __all__ = [
     "forward_mtp_step_row",
     "forward_verify",
     "forward_verify_head",
-    "forward_verify_sampled",
     "forward_verify_tail",
     "head_readback_width",
     "HEAD_READBACK_FIXED_LANES",
@@ -3566,8 +3581,6 @@ __all__ = [
     "Qwen38TTNNCommitQueue",
     "Qwen38TTNNDraftState",
     "Qwen38TTNNEarlyRowsReader",
-    "parse_accept_statistics",
-    "Qwen38TTNNAcceptStatistics",
     "Qwen38TTNNMTPChain",
     "Qwen38TTNNMTPChunkExtension",
     "Qwen38TTNNMTPPassRecord",
@@ -3584,8 +3597,6 @@ __all__ = [
     "Qwen38TTNNVerifySplit",
     "Qwen38TTNNVerifyState",
     "PASS_ROW_WIDTH",
-    "read_accept_statistics",
-    "read_candidate_rows",
     "read_pass_row",
     "read_verify_head",
     "read_verify_output",
@@ -3601,4 +3612,11 @@ __all__ = [
     "write_verify_decision",
     "write_verify_inputs",
     "write_verify_ple_rows",
+    "capture_verify_sampled",
+    "DEVICE_ACCEPT_ARITHMETIC",
+    "forward_verify_sampled",
+    "parse_accept_statistics",
+    "Qwen38TTNNAcceptStatistics",
+    "read_accept_statistics",
+    "read_candidate_rows",
 ]

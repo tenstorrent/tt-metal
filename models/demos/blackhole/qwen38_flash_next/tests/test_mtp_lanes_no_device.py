@@ -1469,7 +1469,6 @@ def _lane_chain_stub(monkeypatch) -> SimpleNamespace:
     return stub
 
 
-@pytest.mark.skip(reason="needs MTP (qwen38fn-5)")
 def test_lane_chain_steps_commit_then_ple_rows_then_verify_and_draft_and_reads_one_pass_row(
     expect_error, monkeypatch
 ) -> None:
@@ -1740,7 +1739,6 @@ def test_lane_image_round_trip_restores_every_family_bitwise_and_leaves_the_othe
         mtp_lanes.readmit_lane(model, verify, target, dataclasses.replace(image, kv_rows=image.kv_rows + 1))
 
 
-@pytest.mark.skip(reason="needs MTP (qwen38fn-5)")
 def test_lane_chain_active_mask_parks_and_admits_lanes_exactly(expect_error, monkeypatch) -> None:
     """A parked lane commits nothing and keeps its position; set_active writes the coming mask with the commit mask of
     the pass being committed; set_next_tokens rewrites the row the next step runs on."""

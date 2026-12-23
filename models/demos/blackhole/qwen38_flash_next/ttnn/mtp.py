@@ -28,17 +28,22 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     Qwen38Checkpoint,
 )
 from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZES
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
     same_buffer,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
+    bank_tiles,
     dense_dtype_tag,
     dense_math_fidelity_name,
     dram_sharded_matmul_configs,
+    dram_sharded_weight_memory_config,
+    validate_dram_sharded_weight,
 )
 
 # The 1-row mixer (__call__, the MTP draft rows) runs fc_embedding and fc_hidden as
@@ -48,7 +53,6 @@ MIXER_STORAGE_CORES = 5  # activation L1 storage cores of the mixer matmuls (K =
 
 
 TP_AXIS = 1
-TP_SIZE = 4
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
@@ -168,7 +172,7 @@ def _cache_directory(
         / f"config-{checkpoint.config.config_sha256}"
         / f"tt-metal-{tt_metal_sha}"
         / f"ttnn-runtime-{ttnn_runtime_sha256}"
-        / f"mesh-1x4-physical-{physical}"
+        / f"mesh-1x{TP_SIZE}-physical-{physical}"
     )
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -277,7 +281,7 @@ def validate_mtp_input_static_contract() -> None:
     if dict(MTP_INPUT_TENSOR_SPECS) != expected_specs:
         raise RuntimeError("MTP input checkpoint tensor contract drifted")
     if (
-        TP_SIZE,
+        TP_SIZE in TP_SIZES,
         HIDDEN_SIZE,
         LOCAL_HIDDEN_SIZE,
         RESIDUAL_BRANCHES,
@@ -288,16 +292,16 @@ def validate_mtp_input_static_contract() -> None:
         HIDDEN_NORM_SCALE_LOCAL_SHAPE,
         PROJECTION_LOCAL_SHAPE,
     ) != (
-        4,
+        True,
         2560,
-        640,
+        2560 // TP_SIZE,
         4,
         10240,
         1.0e-6,
-        (1, 1, 1, 640),
-        (1, 4, 1, 640),
-        (1, 1, 4, 640),
-        (1, 1, 2560, 640),
+        (1, 1, 1, 2560 // TP_SIZE),
+        (1, 4, 1, 2560 // TP_SIZE),
+        (1, 1, 4, 2560 // TP_SIZE),
+        (1, 1, 2560, 2560 // TP_SIZE),
     ):
         raise RuntimeError("MTP input TP4 geometry drifted from the pinned target")
 
@@ -313,6 +317,8 @@ class Qwen38TTNNMTPInputWeights:
     epsilon: float
     cache_directory: Path
     projection_dtype: Any = ttnn.bfloat16  # fc_embedding / fc_hidden dtype (QWEN38_DENSE_WEIGHT_DTYPE)
+    fc_embedding_ws: Any | None = None  # bank-sharded copies for the 1-row path
+    fc_hidden_ws: Any | None = None
     _released: bool = field(default=False, init=False, repr=False)
 
     @classmethod
@@ -357,8 +363,34 @@ class Qwen38TTNNMTPInputWeights:
             uploads.append(tensor)
             return tensor
 
+        bank_cols = bank_tiles(mesh_device, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE) * ttnn.TILE_SIZE
+        ws_config = dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE)
+
+        def upload_sharded(value: torch.Tensor, name: str, dtype):
+            tensor = ttnn.as_tensor(
+                value.contiguous(),
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                memory_config=ws_config,
+                mesh_mapper=mapper,
+                cache_file_name=cache / f"{name}.dram-sharded-bank{bank_cols}",
+            )
+            uploads.append(tensor)
+            validate_dram_sharded_weight(
+                tensor, mesh_device, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE, num_workers_per_dram_bank=1
+            )
+            return tensor
+
         try:
+            sharded = dict(
+                fc_embedding_ws=upload_sharded(
+                    prepared["fc_embedding"], f"fc-embedding.{projection_tag}", projection_dtype
+                ),
+                fc_hidden_ws=upload_sharded(prepared["fc_hidden"], f"fc-hidden.{projection_tag}", projection_dtype),
+            )
             result = cls(
+                **sharded,
                 embedding_norm_scale=upload(
                     prepared["embedding_norm_scale"], "embedding-norm-scale.fp32", ttnn.float32
                 ),
@@ -403,11 +435,25 @@ class Qwen38TTNNMTPInputWeights:
     def deallocate(self) -> None:
         if self._released:
             raise RuntimeError("MTP input weights are already deallocated")
-        slots = [self.embedding_norm_scale, self.hidden_norm_scale, self.fc_embedding, self.fc_hidden]
+        slots = [
+            self.embedding_norm_scale,
+            self.hidden_norm_scale,
+            self.fc_embedding,
+            self.fc_hidden,
+            self.fc_embedding_ws,
+            self.fc_hidden_ws,
+        ]
         try:
             _release_slots(slots, label="MTP input weights")
         finally:
-            self.embedding_norm_scale, self.hidden_norm_scale, self.fc_embedding, self.fc_hidden = slots
+            (
+                self.embedding_norm_scale,
+                self.hidden_norm_scale,
+                self.fc_embedding,
+                self.fc_hidden,
+                self.fc_embedding_ws,
+                self.fc_hidden_ws,
+            ) = slots
             self._released = all(tensor is None for tensor in slots)
 
 
@@ -657,6 +703,10 @@ class Qwen38TTNNMTPInput:
             )
             temporaries.append(full_hidden)
 
+            if self.weights.fc_embedding_ws is not None and self.weights.fc_hidden_ws is not None:
+                output = self.project_dram_sharded(full_embedding, full_hidden, temporaries)
+                _release_slots(temporaries, label="MTP input fusion temporaries")
+                return output
             projected_embedding = ttnn.linear(
                 full_embedding,
                 self.weights.fc_embedding,
@@ -754,8 +804,12 @@ class Qwen38TTNNMTPInput:
         )
         ttnn.deallocate(normalized_embedding)
         ttnn.deallocate(normalized_hidden)
-        projected_embedding = self._project_rows(full_embedding, self.weights.fc_embedding, rows=rows)
-        projected_hidden = self._project_rows(full_hidden, self.weights.fc_hidden, rows=rows)
+        projected_embedding = self._project_rows(
+            full_embedding, self.weights.fc_embedding, rows=rows, weight_ws=self.weights.fc_embedding_ws
+        )
+        projected_hidden = self._project_rows(
+            full_hidden, self.weights.fc_hidden, rows=rows, weight_ws=self.weights.fc_hidden_ws
+        )
         ttnn.deallocate(full_embedding)
         ttnn.deallocate(full_hidden)
         self._validate_input(projected_embedding, label="projected embedding rows", shape=embedding_shape)

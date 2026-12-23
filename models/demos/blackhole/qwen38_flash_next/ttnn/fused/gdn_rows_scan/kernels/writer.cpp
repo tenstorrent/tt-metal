@@ -22,7 +22,8 @@ namespace {
 constexpr uint32_t cb_outs = 25, cb_outg = 26, cb_orows = 29, cb_obf = 31;
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-constexpr uint32_t value_heads = 12, head_tiles = 4, block_state_tiles = head_tiles * block_tiles;
+// SCAN_HEADS and the projection tile offsets come from gdn_rows_scan/__init__.py (48 // TP_SIZE value heads per device)
+constexpr uint32_t value_heads = SCAN_HEADS, head_tiles = 4, block_state_tiles = head_tiles * block_tiles;
 constexpr uint32_t head_state_tiles = head_tiles * head_tiles;
 constexpr uint32_t peers = head_tiles / block_tiles - 1;  // 0 for the whole-head item, 3 for one column block of four
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096;
