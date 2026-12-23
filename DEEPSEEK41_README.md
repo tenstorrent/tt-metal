@@ -280,6 +280,10 @@ What is served (config names as tt-d-gen uses them): `0_window_kv` (layers 0-39,
 36 as aliases of 20's index rows). Compressed KV is served as 320-byte bfloat4_b row records (`COMPRESS_KV_SERVED=bf16`:
 bf16 rows); index keys as fp8 192-byte rows.
 
+- Set `DS41_RELOAD_REPLICA_MAP` to the file emitted by Blaze's `--kv-replica-map` for the same reload ring.
+  This selects only the physical writers for each history. Each writer aliases its producer's slab, independently
+  for compressed KV and packed index keys. The window snapshot still has a row for every decoder. Table creation
+  checks config order, token units, byte counts and producer IDs. Leave the variable unset for the original table.
 - `DECODER_SKIP=decode`: prefill stops at P = (N - 128) // 64 x 64 and never runs layers 21-39; decode runs [P, N)
   itself. The chunk header carries `global_write_start` (encoder replay below it). Under it layers 20-39's snapshot
   records are not written.
