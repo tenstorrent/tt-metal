@@ -717,6 +717,12 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     // all-gather, bit4 (16): chunks of <= 16 tokens multiply with 16x32 in0 tiles (half the MVMULs): alias CBs c_20 (of
     // c_0) and c_21 (of c_6)
     const uint32_t mz_flags_used = moe_compute_env_uint("MZ_FLAGS", matmul_num_cores > expected_matmul_n ? 3u : 0u);
+    // MOE_COMPUTE_PAIR=1 (experiment, default off): the matmul cores run an expert's chunks as passes of two row tiles
+    // against one weight stream. The kernels re-derive the same value (moe_ring::pair_mode_on: off for the
+    // all-gather ring and for shapes whose two output row bands overflow a c_1 half), so the CBs below match them.
+    const bool mz_pair_on = moe_ring::pair_mode_on(
+        moe_compute_env_uint("MOE_COMPUTE_PAIR", 0u), mz_flags_used, hidden_tiles, matmul_num_cores);
+    const uint32_t mz_pair_used = mz_pair_on ? 1u : 0u;
     constexpr uint32_t kSmallIn0Cb = tt::CBIndex::c_20;  // 16x32 tile view of c_0 (tilized chunk)
     constexpr uint32_t kSmallIn2Cb = tt::CBIndex::c_21;  // 16x32 tile view of c_6 (in2)
     uint32_t tilize_output_cb_id = tt::CBIndex::c_0;
@@ -974,8 +980,11 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     // Define the CB configuration as a tuple: name, CBIndex, DataFormat, tiles_per_cb
     // Note: cb_s2c_in and cb_c2s_out are handled separately as it is allocated on Tilize, Matmul, and Combine cores
     // MOE_COMPUTE_WSLOTS=<n> (experiment, default off): weight CB slots (blocks) instead of moe_ring::weight_cb_slots
-    const uint32_t weight_cb_slots_used =
+    const uint32_t weight_cb_slots_requested =
         moe_compute_env_uint("MOE_COMPUTE_WSLOTS", moe_ring::weight_cb_slots(weight_tiles_per_txn));
+    // Pair mode: at most 15 slots, to leave L1 for the row-B in2 CB (c_22).
+    const uint32_t weight_cb_slots_used =
+        mz_pair_used != 0 ? std::min<uint32_t>(weight_cb_slots_requested, 15u) : weight_cb_slots_requested;
     std::vector<std::tuple<std::string, tt::CBIndex, tt::DataFormat, bool, uint32_t>> matmul_cb_specs0 = {
         // dm0's slots of one block each (moe_ring::weight_cb_slots: 3 for 14- and 20-tile transactions);
         // whole blocks so the ring buffer wraps on a block boundary.
@@ -1010,12 +1019,25 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
             });
         }
     }
+    if (mz_pair_used != 0) {
+        // Pair mode: row tile B's in2 (cb_s2c_in2b), same spec and core range as cb_s2c_in2 (c_6). One CB on the
+        // matmul core range has one L1 address on every ring core, so dm1 writes a neighbour's c_22 slots at its own
+        // c_22 offsets, as it does for c_6.
+        push_cb(
+            desc,
+            tt::CBIndex::c_22,
+            matmul_core_range_set,
+            tt::tile_size(tt::DataFormat::Float16_b),
+            a2a_cb_pages * matmul_num_cores,
+            tt::DataFormat::Float16_b);
+    }
 
     // LOCAL_OUTPUT: dm1's per-chunk copy of the current expert's e_t entries (one 16-B entry per
     // token: word 0 token id, word 1 k slot). c_9 is free on the matmul cores (c_8 is the bias ones tile).
     constexpr uint32_t local_output_map_cb_id = tt::CBIndex::c_9;
     if (local_output) {
-        const uint32_t map_bytes = tokens_per_chunk * l1_alignment;
+        // Pair mode: a 2-chunk pass fetches the entries of up to 2 * tokens_per_chunk rows.
+        const uint32_t map_bytes = (mz_pair_used != 0 ? 2 : 1) * tokens_per_chunk * l1_alignment;
         push_cb(
             desc,
             local_output_map_cb_id,
@@ -1529,6 +1551,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         {"weight_cb_slots", weight_cb_slots_used},
         {"mz_flags", mz_flags_used},  // experiment bits (dm1.cpp / compute.cpp); with MOE_COMPUTE_RING default 3 =
                                       // rotate the in2 pieces once per chunk
+        {"mz_pair", mz_pair_used},    // MOE_COMPUTE_PAIR: 2-chunk passes (moe_ring::pair_mode_on)
         {"ag_bb_x0", static_cast<uint32_t>(matmul_mcast_start_physical.x)},
         {"ag_bb_y0", static_cast<uint32_t>(matmul_mcast_start_physical.y)},
         {"ag_bb_x1", static_cast<uint32_t>(matmul_mcast_end_physical.x)},
@@ -1610,8 +1633,8 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
                 .math_fidelity = moe_compute_env_fidelity(args.math_fidelity),
                 .fp32_dest_acc_en = moe_compute_env_flag("MOE_COMPUTE_FP32_ACC", args.fp32_dest_acc_en),
                 // MOE_COMPUTE_FULLSYNC=1 (experiment, default off): full-sync dest (8 fp32 tiles), the room the
-                // two-row-tile pass needs
-                .dst_full_sync_en = moe_compute_env_flag("MOE_COMPUTE_FULLSYNC", false),
+                // two-row-tile pass needs; pair mode turns it on.
+                .dst_full_sync_en = mz_pair_used != 0 || moe_compute_env_flag("MOE_COMPUTE_FULLSYNC", false),
                 .bfp8_pack_precise = false,
                 .math_approx_mode = moe_compute_env_flag("MOE_COMPUTE_APPROX", true),
             },

@@ -47,6 +47,9 @@ void kernel_main() {
     constexpr uint32_t tokens_per_chunk = get_named_compile_time_arg_val("tokens_per_chunk");
     constexpr uint32_t tilize_drain_core_noc_x = get_named_compile_time_arg_val("tilize_drain_core_noc_x");
     constexpr uint32_t tilize_drain_core_noc_y = get_named_compile_time_arg_val("tilize_drain_core_noc_y");
+    // Pair mode: same decision as dm0, compute and the host (moe_ring::pair_mode_on)
+    constexpr bool kPair = moe_ring::pair_mode_on(
+        get_named_compile_time_arg_val("mz_pair"), get_named_compile_time_arg_val("mz_flags"), Ht, num_cores);
 
     // Compile time arguments for writing to sharded output for combine
     constexpr uint32_t tile_height = get_named_compile_time_arg_val("tile_height");
@@ -231,6 +234,13 @@ void kernel_main() {
         LOCAL_BUFFER_OFFSET[i] = local_base_addr + i * a2a_xfer_bytes_per_step;
     }
     uint32_t semaphore_value = 0;
+    // Pair mode: row B's pieces live in c_22 at the same slot offsets as row A's in c_6, and c_22 has one L1 address
+    // on every ring core like c_6, so a piece's row B copy is its row A addresses (local and neighbour) plus this.
+    [[maybe_unused]] uint32_t pair_b_delta = 0;
+    if constexpr (kPair) {
+        CircularBuffer cb_s2c_in2b(tt::CBIndex::c_22);
+        pair_b_delta = cb_s2c_in2b.get_write_ptr() - local_base_addr;
+    }
 
     //-------------------------------------------------------------------------
     // Init synchronization with tilize cores
@@ -293,6 +303,13 @@ void kernel_main() {
     uint32_t dec_total_chunks = 0;
     for (uint32_t expert_id = 0; expert_id < num_experts; ++expert_id) {
         dec_total_chunks += NUM_CHUNKS_PER_EXPERT[expert_id];
+    }
+    if constexpr (kPair) {
+        // The decoupled rings exchange (and credit) once per pass: count passes.
+        dec_total_chunks = 0;
+        for (uint32_t expert_id = 0; expert_id < num_experts; ++expert_id) {
+            dec_total_chunks += moe_ring::num_passes<kPair>(NUM_CHUNKS_PER_EXPERT[expert_id]);
+        }
     }
     // Every counter must stay inside its field; otherwise the stock ring runs (same decision on every core).
     const bool dec_on =
@@ -413,7 +430,13 @@ void kernel_main() {
         }
 
         for (uint32_t chunk = 0; chunk < num_expert_chunks; ++chunk) {
-            const uint32_t num_tokens_block = std::min(tile_height, active_tokens - chunk * tile_height);
+            uint32_t num_tokens_block = std::min(tile_height, active_tokens - chunk * tile_height);
+            // Pair mode: one loop iteration per pass; a 2-chunk pass rings both row tiles and writes up to 64 rows.
+            [[maybe_unused]] uint32_t pass_n = 1;
+            if constexpr (kPair) {
+                pass_n = moe_ring::pass_chunks<kPair>(chunk, num_expert_chunks);
+                num_tokens_block = std::min(pass_n * tile_height, active_tokens - chunk * tile_height);
+            }
             if constexpr (local_output) {
                 // Fetch this chunk's (token id, k slot) e_t entries; the read completes under the ring
                 // A2A below and is waited for right before the output writes. A core with an empty w2
@@ -544,6 +567,30 @@ void kernel_main() {
                                 dst_base, a2a_remainder_size, /*noc=*/1, vchannel);
                             noc_async_write_one_packet_with_state</*posted=*/true>(src + off, dst + off);
                         }
+                        if constexpr (kPair) {
+                            if (pass_n == 2) {
+                                // Row B's copy of the piece, also ahead of the counter increment: the piece count
+                                // per slot is unchanged.
+                                const uint32_t src_b = src + pair_b_delta;
+                                const uint32_t dst_b = dst + pair_b_delta;
+                                uint32_t off_b = 0;
+                                if constexpr (a2a_full_packets > 0) {
+                                    noc_async_write_one_packet_set_state</*posted=*/true>(
+                                        dst_base, a2a_full_packet_size, /*noc=*/1, vchannel);
+                                    for (uint32_t pkt = 0; pkt < a2a_full_packets; ++pkt) {
+                                        noc_async_write_one_packet_with_state</*posted=*/true>(
+                                            src_b + off_b, dst_b + off_b);
+                                        off_b += a2a_full_packet_size;
+                                    }
+                                }
+                                if constexpr (a2a_remainder_tiles > 0) {
+                                    noc_async_write_one_packet_set_state</*posted=*/true>(
+                                        dst_base, a2a_remainder_size, /*noc=*/1, vchannel);
+                                    noc_async_write_one_packet_with_state</*posted=*/true>(
+                                        src_b + off_b, dst_b + off_b);
+                                }
+                            }
+                        }
                         noc_semaphore_inc</*posted=*/true>(dst_sem, inc, /*noc_id=*/1, vchannel);
                     };
                 mz_a = MZ_WALL();
@@ -614,6 +661,30 @@ void kernel_main() {
                             noc_async_write_one_packet_set_state</*posted=*/true>(
                                 dst_base, a2a_remainder_size, /*noc=*/1, vchannel);
                             noc_async_write_one_packet_with_state</*posted=*/true>(src + off, dst + off);
+                        }
+                        if constexpr (kPair) {
+                            if (pass_n == 2) {
+                                // Row B's copy of the piece, also ahead of the counter increment: the piece count
+                                // per slot is unchanged.
+                                const uint32_t src_b = src + pair_b_delta;
+                                const uint32_t dst_b = dst + pair_b_delta;
+                                uint32_t off_b = 0;
+                                if constexpr (a2a_full_packets > 0) {
+                                    noc_async_write_one_packet_set_state</*posted=*/true>(
+                                        dst_base, a2a_full_packet_size, /*noc=*/1, vchannel);
+                                    for (uint32_t pkt = 0; pkt < a2a_full_packets; ++pkt) {
+                                        noc_async_write_one_packet_with_state</*posted=*/true>(
+                                            src_b + off_b, dst_b + off_b);
+                                        off_b += a2a_full_packet_size;
+                                    }
+                                }
+                                if constexpr (a2a_remainder_tiles > 0) {
+                                    noc_async_write_one_packet_set_state</*posted=*/true>(
+                                        dst_base, a2a_remainder_size, /*noc=*/1, vchannel);
+                                    noc_async_write_one_packet_with_state</*posted=*/true>(
+                                        src_b + off_b, dst_b + off_b);
+                                }
+                            }
                         }
                         noc_semaphore_inc</*posted=*/true>(dst_sem, inc, /*noc_id=*/1, vchannel);
                     };
@@ -723,6 +794,32 @@ void kernel_main() {
                         noc_async_write_one_packet_with_state</*posted=*/true>(
                             local_src_addr + pkt_offset, neighbor_dst_addr + pkt_offset);
                     }
+                    if constexpr (kPair) {
+                        if (pass_n == 2) {
+                            // Row B's copy of this step's piece (c_22 slot to the neighbour's c_22 slot), before the
+                            // one semaphore increment of the step.
+                            const uint32_t local_src_b = local_src_addr + pair_b_delta;
+                            const uint32_t neighbor_dst_b = static_cast<uint32_t>(neighbor_dst_addr) + pair_b_delta;
+                            uint32_t pkt_offset_b = 0;
+                            if constexpr (a2a_full_packets > 0 && a2a_remainder_tiles > 0) {
+                                noc_async_write_one_packet_set_state</*posted=*/true>(
+                                    neighbor_base_addr, a2a_full_packet_size, /*noc=*/1, vchannel);
+                            }
+                            for (uint32_t pkt = 0; pkt < a2a_full_packets; ++pkt) {
+                                noc_async_write_one_packet_with_state</*posted=*/true>(
+                                    local_src_b + pkt_offset_b, neighbor_dst_b + pkt_offset_b);
+                                pkt_offset_b += a2a_full_packet_size;
+                            }
+                            if constexpr (a2a_remainder_tiles > 0) {
+                                if constexpr (a2a_full_packets > 0) {
+                                    noc_async_write_one_packet_set_state</*posted=*/true>(
+                                        neighbor_base_addr, a2a_remainder_size, /*noc=*/1, vchannel);
+                                }
+                                noc_async_write_one_packet_with_state</*posted=*/true>(
+                                    local_src_b + pkt_offset_b, neighbor_dst_b + pkt_offset_b);
+                            }
+                        }
+                    }
 
                     // Signal neighbor that data is ready (increment their semaphore value).
                     // Receiver waits via Semaphore<>::wait_min(semaphore_value); both arches
@@ -755,6 +852,12 @@ void kernel_main() {
             MZ_TS("D1_RING", mz_ringw);
             mz_a = MZ_WALL();
             cb_c2s_out.wait_front(num_w0_w1_tiles_h);
+            if constexpr (kPair) {
+                if (pass_n == 2) {
+                    // Both chunks' pages: the 64 rows start at the first chunk's half.
+                    cb_c2s_out.wait_front(2 * num_w0_w1_tiles_h);
+                }
+            }
             MZ_TS("D1_OUT", MZ_WALL() - mz_a);
             if (dec_on) {
                 // Compute has packed this chunk's W2 output, so it no longer reads the in2 slots: credit the
@@ -889,13 +992,29 @@ void kernel_main() {
                 noc1_obj.async_writes_flushed<NocOptions::POSTED>();  // production: original posted flush
             }
             cb_c2s_out.pop_front(num_w0_w1_tiles_h);
+            if constexpr (kPair) {
+                if (pass_n == 2) {
+                    // Second chunk's pages, in a pop of its own: a dataflow pop wraps only when it ends exactly at
+                    // the end of the CB.
+                    cb_c2s_out.pop_front(num_w0_w1_tiles_h);
+                }
+            }
 
             // Signal to tilize cores that they can send another chunk of tiles
             // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address
             // (matmul_chunk_available_semaphore_noc_addr) cannot be wrapped by Semaphore<>::inc
-            noc_semaphore_inc</*posted=*/true>(
-                matmul_chunk_available_semaphore_noc_addr, /*incr=*/1, /*noc_id=*/1, /*vc=*/vchannel);
+            if constexpr (kPair) {
+                // The tilize side counts chunks: release every chunk of the pass.
+                noc_semaphore_inc</*posted=*/true>(
+                    matmul_chunk_available_semaphore_noc_addr, /*incr=*/pass_n, /*noc_id=*/1, /*vc=*/vchannel);
+            } else {
+                noc_semaphore_inc</*posted=*/true>(
+                    matmul_chunk_available_semaphore_noc_addr, /*incr=*/1, /*noc_id=*/1, /*vc=*/vchannel);
+            }
             MZ_TS("D1_END", 0);
+            if constexpr (kPair) {
+                chunk += pass_n - 1;  // the loop's ++chunk then moves past the whole pass
+            }
         }
         if constexpr (has_combine) {
             combine_semaphore_inc();

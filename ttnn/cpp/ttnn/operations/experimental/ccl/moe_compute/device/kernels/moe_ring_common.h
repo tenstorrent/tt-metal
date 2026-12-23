@@ -201,6 +201,25 @@ constexpr bool w2_last_a2a_iter_half(uint32_t Ht, uint32_t n_cores, uint32_t til
     return tiles_per_txn != DEFAULT_TILES_PER_TXN && last != 0 && last <= W2_HALF_A2A_ITER_TILES_W;
 }
 
+// Pair mode (named compile arg "mz_pair", host env MOE_COMPUTE_PAIR): an expert's 32-row chunks run as passes of two
+// while at least two remain, then one 1-chunk pass; a 2-chunk pass streams the expert's weights once for both row
+// tiles. The host, dm0, dm1 and compute derive the pass list from these helpers so they agree on it.
+// Off for the all-gather ring (MZ_FLAGS bit 2), and when the two untilized output row bands of a pass (2 x the W2
+// output width) do not fit in the Ht-page half of the shared c_0 / c_1 buffer the pass's first chunk occupies.
+constexpr bool pair_mode_on(uint32_t mz_pair, uint32_t mz_flags, uint32_t Ht, uint32_t n_cores) {
+    return mz_pair != 0 && (mz_flags & 4u) == 0 && 2 * w2_num_a2a_iters(Ht, n_cores) * W2_TILES_PER_A2A_ITER_W <= Ht;
+}
+// Chunks in the pass that starts at chunk `chunk` of an expert with `num_chunks` chunks.
+template <bool kPair>
+constexpr uint32_t pass_chunks(uint32_t chunk, uint32_t num_chunks) {
+    return (kPair && num_chunks - chunk >= 2) ? 2u : 1u;
+}
+// Passes of an expert with `num_chunks` chunks (pass_chunks summed over them gives num_chunks).
+template <bool kPair>
+constexpr uint32_t num_passes(uint32_t num_chunks) {
+    return kPair ? num_chunks / 2 + num_chunks % 2 : num_chunks;
+}
+
 // Combine columns [begin, end) fed by a ring core whose w2 width slice is `tiles` tiles starting at tile `offset`,
 // where a combine column is `col_tiles` tiles wide. A slice may straddle columns, since the ring size need not be a
 // multiple of the column count. A core with an empty slice (hidden_tiles < ring size, so the shard_tiles distribution

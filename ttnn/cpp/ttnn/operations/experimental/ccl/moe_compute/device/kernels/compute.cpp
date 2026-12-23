@@ -127,6 +127,103 @@ FORCE_INLINE void compute_w0_w1_block_column(
     tile_regs_release();
 }
 
+// Pair mode: compute_w0_w1_block_column for the two row tiles of a 2-chunk pass in one DEST acquire (full-sync DEST, 8
+// fp32 tiles): row A at DEST 0..3, row B at DEST 4..7. Every K row issues the same weight tile k for both rows, so each
+// row accumulates in the stock K order. Row A packs to in2 (c_6), row B to in2b (c_22), at the same tile indices.
+template <
+    ttnn::experimental::prim::detail::MoEActivationFunction activation,
+    uint32_t kPairs,
+    uint32_t num_blocks,
+    uint32_t tiles_per_block,
+    uint32_t Kt,
+    bool has_bias>
+FORCE_INLINE void compute_w0_w1_block_column_pair(
+    uint32_t in_cb_id,
+    uint32_t w0_w1_cb_id,
+    uint32_t ones_tile_cb_id,
+    uint32_t in2_cb_id,
+    uint32_t in2b_cb_id,
+    uint32_t in0_index_a,
+    uint32_t in0_index_b,
+    uint32_t out_tile) {
+    constexpr uint32_t ct_dim = 2 * kPairs;
+    constexpr uint32_t kRowB = 4;  // DEST tile of row B's first column
+    CircularBuffer cb_w0_w1(w0_w1_cb_id);
+
+    tile_regs_acquire();
+    [[maybe_unused]] uint32_t k_tracker = 0;
+    for (uint32_t block_id = 0; block_id < num_blocks; ++block_id) {
+        UNPACK(mz_t = MZ_WALL());
+        cb_w0_w1.wait_front(tiles_per_block);
+        UNPACK(mz_ww += MZ_WALL() - mz_t);
+
+        for (uint32_t k = 0; k < tiles_per_block; k += ct_dim) {
+            if constexpr (has_bias) {
+                if (k_tracker == Kt) {
+                    // Bias: matmul(ones_tile, bias_row) into both rows
+                    matmul_block(ones_tile_cb_id, w0_w1_cb_id, 0, k, /*idst=*/0, false, ct_dim, /*rt_dim=*/1, 1);
+                    matmul_block(ones_tile_cb_id, w0_w1_cb_id, 0, k, /*idst=*/kRowB, false, ct_dim, /*rt_dim=*/1, 1);
+                    k_tracker++;
+                    continue;
+                } else if (k_tracker > Kt) {
+                    k_tracker++;
+                    continue;  // skip padding K slots after bias
+                }
+            }
+            if constexpr (!has_bias) {
+                if (k_tracker >= Kt) {
+                    k_tracker++;
+                    continue;  // skip padding K slots
+                }
+            }
+            if constexpr ((get_named_compile_time_arg_val("mz_flags") & 256u) == 0) {
+                matmul_block(
+                    in_cb_id,
+                    w0_w1_cb_id,
+                    in0_index_a++,
+                    /*in1_index=*/k,
+                    /*idst=*/0,
+                    /*transpose=*/false,
+                    /*ct_dim=*/ct_dim,
+                    /*rt_dim=*/1,
+                    /*kt_dim=*/1);
+                matmul_block(
+                    in_cb_id,
+                    w0_w1_cb_id,
+                    in0_index_b++,
+                    /*in1_index=*/k,
+                    /*idst=*/kRowB,
+                    /*transpose=*/false,
+                    /*ct_dim=*/ct_dim,
+                    /*rt_dim=*/1,
+                    /*kt_dim=*/1);
+            }
+            k_tracker++;
+        }
+        cb_w0_w1.pop_front(tiles_per_block);
+    }
+
+    tile_regs_commit();
+
+    // Same CFG-stalling wait as compute_w0_w1_block_column; in full-sync DEST the packer offset is always 0.
+    PACK(TTI_SEMWAIT(
+        p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+    PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+
+    ::moe_activation::PackActivation<activation, kPairs, /*kBase=*/0>::compute();
+    ::moe_activation::PackActivation<activation, kPairs, /*kBase=*/kRowB>::compute();
+
+    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+
+    pack_tile</*out_of_order_output=*/true>(0, in2_cb_id, /*output_tile_index=*/out_tile);
+    pack_tile</*out_of_order_output=*/true>(kRowB, in2b_cb_id, /*output_tile_index=*/out_tile);
+    if constexpr (kPairs == 2) {
+        pack_tile</*out_of_order_output=*/true>(2, in2_cb_id, /*output_tile_index=*/out_tile + 1);
+        pack_tile</*out_of_order_output=*/true>(kRowB + 2, in2b_cb_id, /*output_tile_index=*/out_tile + 1);
+    }
+    tile_regs_release();
+}
+
 }  // namespace detail
 void kernel_main() {
     constexpr bool has_bias = get_named_compile_time_arg_val("has_bias") == 1;
@@ -144,6 +241,10 @@ void kernel_main() {
 
     // For synchronization with tilize cores
     constexpr uint32_t tokens_per_chunk = get_named_compile_time_arg_val("tokens_per_chunk");
+
+    // Pair mode: same decision as dm0, dm1 and the host (moe_ring::pair_mode_on)
+    constexpr bool kPair = moe_ring::pair_mode_on(
+        get_named_compile_time_arg_val("mz_pair"), get_named_compile_time_arg_val("mz_flags"), Ht, num_cores);
 
     // Run-time arguments
     uint32_t argidx = 0;
@@ -164,6 +265,8 @@ void kernel_main() {
     constexpr auto cb_w2c_rdy_id = tt::CBIndex::c_5;
     constexpr auto cb_s2c_in2_id = tt::CBIndex::c_6;
     constexpr auto cb_w2c_md_id = tt::CBIndex::c_7;
+    // Pair mode only (allocated by the host only then): row tile B of a 2-chunk pass, laid out like cb_s2c_in2
+    [[maybe_unused]] constexpr auto cb_s2c_in2b_id = tt::CBIndex::c_22;
 
     constexpr auto cb_c2s_out_id = tt::CBIndex::c_1;  // matmul_writer_cb_id
     // c_8 is unused on matmul cores when bias is off (CB not allocated); when has_bias, tilize uses c_8 only on
@@ -294,6 +397,250 @@ void kernel_main() {
         const uint32_t num_tokens = num_tokens_per_expert_ptr[expert_id];
         const uint32_t num_expert_chunks = (num_tokens + tokens_per_chunk - 1) / tokens_per_chunk;
         for (uint32_t chunk = 0; chunk < num_expert_chunks; ++chunk) {
+            // Pair mode, 2-chunk pass: both chunks' row tiles (A = this chunk, B = the next) against ONE weight stream
+            // (dm0 streams once per pass). Each row's sums run in the stock K order, so every row equals the 1-chunk
+            // result. A 1-chunk pass takes the stock path below.
+            if constexpr (kPair) {
+                if (moe_ring::pass_chunks<kPair>(chunk, num_expert_chunks) == 2) {
+                    if constexpr (activation_type != ttnn::experimental::prim::detail::MoEActivationFunction::GELU) {
+                        ::moe_activation::pack_init_activation<activation_type>();
+                    }
+                    // A 2-chunk pass has more than 16 rows: the MZ bit 4 16x32 views never apply.
+                    matmul_block_init(
+                        cb_s2c_in_id, cb_r2c_w0_w1_id, /*transpose=*/false, /*ct_dim=*/4, /*rt_dim=*/1, /*kt_dim=*/1);
+
+                    // Both chunks must have landed (the tilize drain sets the semaphore to the chunks sent so far).
+                    UNPACK(mz_t = MZ_WALL());
+                    ::detail::noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(matmul_chunk_ready_semaphore_addr),
+                        matmul_chunk_ready_semaphore_wait_value + 1);
+                    matmul_chunk_ready_semaphore_wait_value += 2;
+                    UNPACK(MZ_TS("C_CR", MZ_WALL() - mz_t));
+                    mz_ww = mz_w2w = mz_ring = 0;
+
+                    //-----------------------------------------------------------------
+                    // in @ {W0,W1}, both row tiles
+                    //-----------------------------------------------------------------
+                    const bool is_shared_expert = expert_id >= num_experts - num_shared_experts;
+                    const uint32_t prod_tiles_per_step = Cfg::w0_w1_prod_cols(ring_core_id, is_shared_expert);
+                    const uint32_t prod_pair_tiles = prod_tiles_per_step & ~1u;
+                    // The tilize writer alternates halves per chunk, so the next chunk is in the other half.
+                    const uint32_t in0_index_a = use_second_half_buffer ? num_w0_w1_tiles_h : 0;
+                    const uint32_t in0_index_b = use_second_half_buffer ? 0 : num_w0_w1_tiles_h;
+                    for (uint32_t tile_id = 0; tile_id < prod_pair_tiles; tile_id += 2) {
+                        ::detail::compute_w0_w1_block_column_pair<
+                            activation_type,
+                            /*kPairs=*/2,
+                            Cfg::w0_w1_blocks_per_col,
+                            w0_w1_tiles_per_block,
+                            num_w0_w1_tiles_h,
+                            has_bias>(
+                            cb_s2c_in_id,
+                            cb_r2c_w0_w1_id,
+                            cb_c2c_ones_tile_id,
+                            cb_s2c_in2_id,
+                            cb_s2c_in2b_id,
+                            in0_index_a,
+                            in0_index_b,
+                            tile_id);
+                    }
+                    if (prod_pair_tiles != prod_tiles_per_step) {
+                        matmul_block_init(
+                            cb_s2c_in_id,
+                            cb_r2c_w0_w1_id,
+                            /*transpose=*/false,
+                            /*ct_dim=*/moe_ring::W0_W1_HALF_BLOCK_TILES_W,
+                            /*rt_dim=*/1,
+                            /*kt_dim=*/1);
+                        ::detail::compute_w0_w1_block_column_pair<
+                            activation_type,
+                            /*kPairs=*/1,
+                            Cfg::w0_w1_blocks_per_half_col,
+                            w0_w1_tiles_per_block,
+                            num_w0_w1_tiles_h,
+                            has_bias>(
+                            cb_s2c_in_id,
+                            cb_r2c_w0_w1_id,
+                            cb_c2c_ones_tile_id,
+                            cb_s2c_in2_id,
+                            cb_s2c_in2b_id,
+                            in0_index_a,
+                            in0_index_b,
+                            prod_pair_tiles);
+                        matmul_block_init(
+                            cb_s2c_in_id,
+                            cb_r2c_w0_w1_id,
+                            /*transpose=*/false,
+                            /*ct_dim=*/4,
+                            /*rt_dim=*/1,
+                            /*kt_dim=*/1);
+                    }
+
+                    // Zero-fill the unproduced columns of both rows' in2 slices (see the stock path).
+                    if (prod_tiles_per_step < num_w0_w1_tiles_w) {
+                        tile_regs_acquire();
+                        fill_tile_init();
+                        fill_tile(0, 0.0f);
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t tile_id = prod_tiles_per_step; tile_id < num_w0_w1_tiles_w; ++tile_id) {
+                            pack_tile</*out_of_order_output=*/true>(0, cb_s2c_in2_id, /*output_tile_index=*/tile_id);
+                            pack_tile</*out_of_order_output=*/true>(0, cb_s2c_in2b_id, /*output_tile_index=*/tile_id);
+                        }
+                        tile_regs_release();
+                    }
+
+                    // One ready token per pass: dm1 rings both rows' pieces together.
+                    UNPACK(MZ_TS("C_W01", mz_ww));
+                    cb_c2w_rdy.reserve_back(1);
+                    cb_c2w_rdy.push_back(1);
+
+                    //-----------------------------------------------------------------
+                    // in2 @ W2, both row tiles: row A from in2 to DEST 0..3, row B from in2b to DEST 4..7
+                    //-----------------------------------------------------------------
+                    // The pass's output is both chunks' c_1 pages: 64 untilized rows from the first chunk's half.
+                    cb_c2s_out.reserve_back(2 * num_w0_w1_tiles_h);
+                    pack_untilize_dest_init<
+                        /*block_ct_dim=*/w2_tiles_per_iter_w,
+                        /*full_ct_dim=*/Cfg::w2_tiles_per_expert_w>(cb_c2s_out_id);
+
+                    for (uint32_t iter = 0; iter < Cfg::num_a2a_iters; ++iter) {
+                        // Half-width last iteration: DEST tiles 2, 3, 6 and 7 stay zero (full-sync DEST is cleared
+                        // at every release) and dm1 copies only the valid tiles.
+                        const bool half_iter = Cfg::w2_last_iter_half && iter == Cfg::num_a2a_iters - 1;
+                        const uint32_t w2_row_tiles =
+                            half_iter ? moe_ring::W2_HALF_A2A_ITER_TILES_W : w2_tiles_per_iter_w;
+                        const uint32_t w2_blocks_this_iter =
+                            half_iter ? Cfg::w2_blocks_per_half_a2a_iter : w2_blocks_per_a2a_iter;
+                        if (half_iter) {
+                            matmul_block_init(
+                                cb_s2c_in2_id,
+                                cb_r2c_w2_id,
+                                /*transpose=*/false,
+                                /*ct_dim=*/moe_ring::W2_HALF_A2A_ITER_TILES_W,
+                                /*rt_dim=*/1,
+                                /*kt_dim=*/1);
+                        }
+                        uint32_t src_core = ring_core_id;
+                        uint32_t dm1_tiles_remaining = shard_tiles_lut[ring_core_id];
+                        // MZ_FLAGS bit 1: iterations >= 1 take no ring tokens (pair mode never runs the all-gather)
+                        const bool mz_sync = !(((get_named_compile_time_arg_val("mz_flags") & 2u) != 0) && iter > 0);
+                        UNPACK(mz_t = MZ_WALL());
+                        if (mz_sync) {
+                            cb_w2c_rdy.wait_front(1);
+                        }
+                        UNPACK(mz_ring += MZ_WALL() - mz_t);
+
+                        uint32_t in2_offset = 0, in2_index = 0;
+
+                        tile_regs_acquire();
+
+                        uint32_t w2_k_tracker = 0;
+                        for (uint32_t block_id = 0; block_id < w2_blocks_this_iter; ++block_id) {
+                            UNPACK(mz_t = MZ_WALL());
+                            cb_r2c_w2.wait_front(w2_tiles_per_block);
+                            UNPACK(mz_w2w += MZ_WALL() - mz_t);
+                            for (uint32_t k = 0; k < w2_tiles_per_block; k += w2_row_tiles) {
+                                if constexpr (has_bias) {
+                                    if (w2_k_tracker == num_w2_tiles_h) {
+                                        matmul_block(
+                                            cb_c2c_ones_tile_id,
+                                            cb_r2c_w2_id,
+                                            0,
+                                            /*in1_index=*/k,
+                                            /*idst=*/0,
+                                            /*transpose=*/false,
+                                            /*ct_dim=*/w2_row_tiles,
+                                            /*rt_dim=*/1,
+                                            /*kt_dim=*/1);
+                                        matmul_block(
+                                            cb_c2c_ones_tile_id,
+                                            cb_r2c_w2_id,
+                                            0,
+                                            /*in1_index=*/k,
+                                            /*idst=*/w2_tiles_per_iter_w,
+                                            /*transpose=*/false,
+                                            /*ct_dim=*/w2_row_tiles,
+                                            /*rt_dim=*/1,
+                                            /*kt_dim=*/1);
+                                        w2_k_tracker++;
+                                        continue;
+                                    }
+                                }
+                                if (w2_k_tracker >= num_w2_tiles_h) {
+                                    continue;  // padding K slots
+                                }
+                                if (dm1_tiles_remaining == 0) {
+                                    if (mz_sync) {
+                                        cb_w2c_rdy.pop_front(1);
+                                        UNPACK(mz_t = MZ_WALL());
+                                        cb_w2c_rdy.wait_front(1);
+                                        UNPACK(mz_ring += MZ_WALL() - mz_t);
+                                    }
+                                    src_core = (src_core == 0) ? num_cores - 1 : src_core - 1;
+                                    dm1_tiles_remaining = shard_tiles_lut[src_core];
+                                    in2_offset += tiles_per_step;
+                                    in2_index = in2_offset;
+                                }
+                                dm1_tiles_remaining--;
+
+                                if constexpr ((get_named_compile_time_arg_val("mz_flags") & 256u) == 0) {
+                                    matmul_block(
+                                        cb_s2c_in2_id,
+                                        cb_r2c_w2_id,
+                                        in2_index,
+                                        /*in1_index=*/k,
+                                        /*idst=*/0,
+                                        /*transpose=*/false,
+                                        /*ct_dim=*/w2_row_tiles,
+                                        /*rt_dim=*/1,
+                                        /*kt_dim=*/1);
+                                    matmul_block(
+                                        cb_s2c_in2b_id,
+                                        cb_r2c_w2_id,
+                                        in2_index++,
+                                        /*in1_index=*/k,
+                                        /*idst=*/w2_tiles_per_iter_w,
+                                        /*transpose=*/false,
+                                        /*ct_dim=*/w2_row_tiles,
+                                        /*rt_dim=*/1,
+                                        /*kt_dim=*/1);
+                                }
+                                w2_k_tracker++;
+                            }
+                            cb_r2c_w2.pop_front(w2_tiles_per_block);
+                        }
+                        if (mz_sync) {
+                            cb_w2c_rdy.pop_front(1);
+                        }
+
+                        tile_regs_commit();
+
+                        tile_regs_wait();
+                        // Row band r of the untilized output comes from DEST tiles r * 4 .. r * 4 + 3.
+                        pack_untilize_dest<
+                            /*block_ct_dim=*/w2_tiles_per_iter_w,
+                            /*full_ct_dim=*/Cfg::w2_tiles_per_expert_w>(
+                            cb_c2s_out_id, /*block_rt_dim=*/2, /*block_c_index=*/iter);
+
+                        tile_regs_release();
+                    }
+
+                    pack_untilize_uninit(cb_c2s_out_id);
+
+                    UNPACK(MZ_TS("C_W2", MZ_PACK(mz_w2w, mz_ring)));
+                    // One push per chunk: a push may not cross the end of c_1, and each Ht push ends on a half.
+                    cb_c2s_out.push_back(num_w0_w1_tiles_h);
+                    cb_c2s_out.push_back(num_w0_w1_tiles_h);
+
+                    // use_second_half_buffer flips once per chunk: twice for this pass, so it keeps its value.
+                    pack_reconfig_data_format(cb_s2c_in2_id);
+
+                    ++chunk;  // the pass took the next chunk too
+                    continue;
+                }
+            }
+
             // GELU re-inits its SFPU LUT inside PackActivation on every iteration (the
             // trailing MUL there clobbers it), so it's its own initializer — skip the per-chunk
             // init for GELU to avoid a redundant gelu_init. SILU/SWIGLU init once here.

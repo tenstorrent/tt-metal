@@ -44,20 +44,21 @@ inline void pack_init_activation<ttnn::experimental::prim::detail::MoEActivation
 };
 
 // kPairs = 1: only the first pair holds data -- the half block-column of a ring core with an odd gate/up column count.
-template <ttnn::experimental::prim::detail::MoEActivationFunction activation, uint32_t kPairs>
+// kBase: first DEST tile of the group (the pass of two row tiles keeps its second row at DEST 4..7).
+template <ttnn::experimental::prim::detail::MoEActivationFunction activation, uint32_t kPairs, uint32_t kBase = 0>
 struct PackActivation {
     static inline void compute() {}
 };
 
-template <uint32_t kPairs>
-struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::SILU, kPairs> {
+template <uint32_t kPairs, uint32_t kBase>
+struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::SILU, kPairs, kBase> {
     static inline void compute() {
         PACK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_silu,
             (DST_ACCUM_MODE, 8 /*ITERATIONS*/),
-            0 /*DST_IDX*/,
+            kBase + 0 /*DST_IDX*/,
             ::ckernel::VectorMode::RC));
         if constexpr (kPairs == 2) {
             PACK(SFPU_UNARY_CALL(
@@ -65,7 +66,7 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::S
                 DST_ACCUM_MODE,
                 calculate_silu,
                 (DST_ACCUM_MODE, 8 /*ITERATIONS*/),
-                2 /*DST_IDX*/,
+                kBase + 2 /*DST_IDX*/,
                 ::ckernel::VectorMode::RC));
         }
 
@@ -74,9 +75,9 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::S
             DST_ACCUM_MODE,
             calculate_sfpu_binary,
             (true /*APPROXIMATE*/, ckernel::BinaryOp::MUL, 8 /*ITERATIONS*/, DST_ACCUM_MODE),
-            0 /*DST_IN0*/,
-            1 /*DST_IN1*/,
-            0 /*DST_OUT*/,
+            kBase + 0 /*DST_IN0*/,
+            kBase + 1 /*DST_IN1*/,
+            kBase + 0 /*DST_OUT*/,
             ::ckernel::VectorMode::RC)));
         if constexpr (kPairs == 2) {
             PACK((SFPU_BINARY_CALL(
@@ -84,20 +85,20 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::S
                 DST_ACCUM_MODE,
                 calculate_sfpu_binary,
                 (true /*APPROXIMATE*/, ckernel::BinaryOp::MUL, 8 /*ITERATIONS*/, DST_ACCUM_MODE),
-                2 /*DST_IN0*/,
-                3 /*DST_IN1*/,
-                2 /*DST_OUT*/,
+                kBase + 2 /*DST_IN0*/,
+                kBase + 3 /*DST_IN1*/,
+                kBase + 2 /*DST_OUT*/,
                 ::ckernel::VectorMode::RC)));
         }
     }
 };
 
-template <uint32_t kPairs>
-struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::SWIGLU, kPairs> {
+template <uint32_t kPairs, uint32_t kBase>
+struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::SWIGLU, kPairs, kBase> {
     static inline void compute() {
-        PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(0, 1, 0)));
+        PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(kBase + 0, kBase + 1, kBase + 0)));
         if constexpr (kPairs == 2) {
-            PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(2, 3, 2)));
+            PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(kBase + 2, kBase + 3, kBase + 2)));
         }
     }
 };
@@ -109,19 +110,20 @@ struct ClampedSiluConfig {
         __builtin_bit_cast(float, get_named_compile_time_arg_val("activation_limit_bits"));
 };
 
-template <uint32_t kPairs>
-struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::CLAMPED_SILU, kPairs> {
+template <uint32_t kPairs, uint32_t kBase>
+struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::CLAMPED_SILU, kPairs, kBase> {
     static inline void compute() {
-        PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE, ClampedSiluConfig, /*AddUpBias=*/false>(0, 1, 0)));
+        PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE, ClampedSiluConfig, /*AddUpBias=*/false>(
+            kBase + 0, kBase + 1, kBase + 0)));
         if constexpr (kPairs == 2) {
-            PACK(
-                (llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE, ClampedSiluConfig, /*AddUpBias=*/false>(2, 3, 2)));
+            PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE, ClampedSiluConfig, /*AddUpBias=*/false>(
+                kBase + 2, kBase + 3, kBase + 2)));
         }
     }
 };
 
-template <uint32_t kPairs>
-struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::GELU, kPairs> {
+template <uint32_t kPairs, uint32_t kBase>
+struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::GELU, kPairs, kBase> {
     static inline void compute() {
         // The binary MUL below clobbers the GELU LUT, so re-init it on every call.
         PACK((llk_math_eltwise_unary_sfpu_init<SfpuType::gelu>(ckernel::sfpu::gelu_init<true, DST_ACCUM_MODE>)));
@@ -130,7 +132,7 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::G
             DST_ACCUM_MODE,
             calculate_gelu,
             (true /*APPROXIMATE*/, DST_ACCUM_MODE, 8 /*ITERATIONS*/),
-            0 /*DST_IDX*/,
+            kBase + 0 /*DST_IDX*/,
             ::ckernel::VectorMode::RC));
         if constexpr (kPairs == 2) {
             PACK(SFPU_UNARY_CALL(
@@ -138,7 +140,7 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::G
                 DST_ACCUM_MODE,
                 calculate_gelu,
                 (true /*APPROXIMATE*/, DST_ACCUM_MODE, 8 /*ITERATIONS*/),
-                2 /*DST_IDX*/,
+                kBase + 2 /*DST_IDX*/,
                 ::ckernel::VectorMode::RC));
         }
 
@@ -147,9 +149,9 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::G
             DST_ACCUM_MODE,
             calculate_sfpu_binary,
             (true /*APPROXIMATE*/, ckernel::BinaryOp::MUL, 8 /*ITERATIONS*/, DST_ACCUM_MODE),
-            0 /*DST_IN0*/,
-            1 /*DST_IN1*/,
-            0 /*DST_OUT*/,
+            kBase + 0 /*DST_IN0*/,
+            kBase + 1 /*DST_IN1*/,
+            kBase + 0 /*DST_OUT*/,
             ::ckernel::VectorMode::RC)));
         if constexpr (kPairs == 2) {
             PACK((SFPU_BINARY_CALL(
@@ -157,9 +159,9 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::G
                 DST_ACCUM_MODE,
                 calculate_sfpu_binary,
                 (true /*APPROXIMATE*/, ckernel::BinaryOp::MUL, 8 /*ITERATIONS*/, DST_ACCUM_MODE),
-                2 /*DST_IN0*/,
-                3 /*DST_IN1*/,
-                2 /*DST_OUT*/,
+                kBase + 2 /*DST_IN0*/,
+                kBase + 3 /*DST_IN1*/,
+                kBase + 2 /*DST_OUT*/,
                 ::ckernel::VectorMode::RC)));
         }
     }

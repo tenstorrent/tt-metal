@@ -82,6 +82,9 @@ void kernel_main() {
     constexpr uint32_t metadata_ready_semaphore_id = get_named_compile_time_arg_val("metadata_ready_semaphore_id");
     constexpr uint32_t per_expert_total_tokens_cb_id = get_named_compile_time_arg_val("per_expert_total_tokens_cb_id");
     constexpr uint32_t tokens_per_chunk = get_named_compile_time_arg_val("tokens_per_chunk");
+    // Pair mode: same decision as compute, dm1 and the host (moe_ring::pair_mode_on)
+    constexpr bool kPair = moe_ring::pair_mode_on(
+        get_named_compile_time_arg_val("mz_pair"), get_named_compile_time_arg_val("mz_flags"), Ht, num_cores);
 
     constexpr auto w0_w1_args = TensorAccessorArgs<0>();
     constexpr auto w2_args = TensorAccessorArgs<w0_w1_args.next_compile_time_args_offset()>();
@@ -433,6 +436,11 @@ void kernel_main() {
 
     for (uint32_t expert_id = 0; expert_id < num_experts; ++expert_id) {
         uint32_t num_expert_chunks = NUM_CHUNKS_PER_EXPERT[expert_id];
+        if constexpr (kPair) {
+            // Compute multiplies a 2-chunk pass against one weight stream: the loop below streams once per pass, and
+            // its last-chunk W2 lookahead test becomes the last pass.
+            num_expert_chunks = moe_ring::num_passes<kPair>(num_expert_chunks);
+        }
 
         // Shared experts are TP-split on the intermediate dim and front-packed (real TpNt slice at
         // the front of each core's full-Nt shard, zeros after -- add_shared_expert_weights). Read
