@@ -36,7 +36,9 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import BuildMode, StimuliMode, TestConfig
 from helpers.test_variant_parameters import (
+    DATACOPY_EARLY_POLL,
     DATACOPY_FLAG,
+    DATACOPY_MATH_RISC_ACK,
     DATACOPY_RECONFIG_FROM_16B,
     DATACOPY_TILIZE_FIRST,
     DATACOPY_Z_STRIDE_PER_TILE,
@@ -360,13 +362,13 @@ def _unary_datacopy_config(
             ),
             *([DATACOPY_RECONFIG_FROM_16B()] if reconfig_from_16b else []),
             UNPACK_BLOCK(unpack_block),  # always present: one report schema
+            DATACOPY_EARLY_POLL(early_poll),  # always present: one report schema
+            DATACOPY_MATH_RISC_ACK(math_risc_ack),
             *[
                 DATACOPY_FLAG(name)
                 for name, on in (
                     ("DATACOPY_PACK_BLOCK", pack_block),
                     ("DATACOPY_TILES_BACK_TO_BACK", back_to_back),
-                    ("DATACOPY_EARLY_POLL", early_poll),
-                    ("DATACOPY_MATH_RISC_ACK", math_risc_ack),
                 )
                 if on
             ],

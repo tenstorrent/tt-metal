@@ -534,13 +534,14 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_unary_datacopy": {
-        "version": 4,
+        "version": 5,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
             "dest_acc",
             "dest_sync",
             "dst_index",
+            "early_poll",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -554,6 +555,7 @@ PERF_TEST_SCHEMAS = {
             "input_num_tiles_in_block",
             "loop_factor",
             "marker",
+            "math_risc_ack",
             "num_blocks",
             "num_faces",
             "num_faces_A",
@@ -573,6 +575,8 @@ PERF_TEST_SCHEMAS = {
         },
         "column_defaults": {
             "dest_sync": "DestSync.Half",
+            "early_poll": False,
+            "math_risc_ack": False,
             "reinit_per_tile": False,
             "unpack_block": False,
         },

@@ -3170,6 +3170,32 @@ class UNPACK_BLOCK(TemplateParameter):
         return f"#define UNPACK_BLOCK {1 if self.unpack_block else 0}"
 
 
+@dataclass
+class DATACOPY_EARLY_POLL(TemplateParameter):
+    """_llk_unpack_A_ reads the context semaphore early (early_context_poll).
+
+    A macro, so a kernel can default it to 0 when a driver does not pass it. A perf column: the early poll and the plain copy are different measurements.
+    """
+
+    early_poll: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define DATACOPY_EARLY_POLL {1 if self.early_poll else 0}"
+
+
+@dataclass
+class DATACOPY_MATH_RISC_ACK(TemplateParameter):
+    """Main's unpack to dest handshake on both threads (math_risc_ack).
+
+    A macro, so a kernel can default it to 0 when a driver does not pass it. A perf column: the two handshakes are different measurements.
+    """
+
+    math_risc_ack: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define DATACOPY_MATH_RISC_ACK {1 if self.math_risc_ack else 0}"
+
+
 class DATACOPY_FLAG(TemplateParameter):
     """A datacopy kernel switch (#define <name> 1), picked from columns the test already reports, so it adds no column."""
 
