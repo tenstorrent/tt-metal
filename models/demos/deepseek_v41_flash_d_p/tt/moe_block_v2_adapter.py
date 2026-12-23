@@ -48,7 +48,7 @@ from loguru import logger
 
 import ttnn
 
-from . import ccl
+from . import ccl, combine_arena
 from .ccl import dealloc
 from .common import DRAM, TP_AXIS, cast
 from .cores import max_grid, sub_cores
@@ -86,6 +86,11 @@ _RING_PLAN_KEYS = ("ring_source", "gate_up_core_pairs", "ring_w2_rows_per_expert
 
 def _mb():
     return ttnn.bringup.moe_block
+
+
+def _l1_largest_free(mesh) -> int:
+    """the largest free L1 block a bank (what the combine's auto arena is sized from)"""
+    return int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
 
 
 def _flat_weights_module():
@@ -282,17 +287,35 @@ class TtMoEBlockV2Layer:
                 cfg.rows_capacity_floor = -(-chips * tpc * min(k, epc) // 32) * 32 + 32 * epc
                 cfg.dram_share_group = int(self.chunk)
             t0 = time.time()
+            pin = combine_arena.pin_from_env()
             res = mb.MoEBlockResources(self.mesh, self.dims, cfg, self.dtypes)
-            blk = _ForkMoEBlock(
-                self.mesh,
-                res,
-                dtypes=self.dtypes,
-                max_tokens_per_expert=max(self.chunk, 256),
-                # (pone share: ring_source = rel7's ring tensors read in place, [K, N] tiles: no weights_nk)
-                layout=mb.FlatLayoutOptions(
-                    weights_nk=not self.ring, x_min_piece_bytes=x_min_piece_bytes(), ring_source=self.ring
-                ),
-            )
+            kw = {}
+            if pin is not None:
+                kw["combine"] = mb.CombineConfig()
+                kw["combine"].arena_bytes = pin
+                # (the LFB the C++ auto rule would size the arena from: read where moe_block_plan reads it)
+                lfb = _l1_largest_free(self.mesh)
+            try:
+                blk = _ForkMoEBlock(
+                    self.mesh,
+                    res,
+                    dtypes=self.dtypes,
+                    max_tokens_per_expert=max(self.chunk, 256),
+                    # (pone share: ring_source = rel7's ring tensors read in place, [K, N] tiles: no weights_nk)
+                    layout=mb.FlatLayoutOptions(
+                        weights_nk=not self.ring, x_min_piece_bytes=x_min_piece_bytes(), ring_source=self.ring
+                    ),
+                    **kw,
+                )
+            except RuntimeError as ex:
+                if pin is None:
+                    raise
+                raise RuntimeError(
+                    f"{combine_arena.FLAG}={pin}: the MoE block does not plan at chunk {self.chunk} with this pin "
+                    f"(LFB {lfb} B, auto would plan {combine_arena.auto_arena_bytes(lfb)} B): {ex}"
+                ) from ex
+            if pin is not None:
+                self._check_arena_pin(blk, pin, lfb)
             logger.info(
                 f"MOE_BLOCK_V2 chunk={self.chunk}: built in {time.time() - t0:.1f} s, accumulators "
                 f"{blk.accumulators}, {blk.splits} splits, head row blocks {blk.row_blocks}, pad rows {blk.pad_rows}, "
@@ -302,6 +325,30 @@ class TtMoEBlockV2Layer:
             )
             hit = _BLOCKS[key] = (self.mesh, res, blk)
         return hit[2]
+
+    def _check_arena_pin(self, blk, pin: int, lfb: int) -> None:
+        """DSV41_RFP2_ARENA_BYTES at this chunk's build: raise unless the pin fits the LFB the auto rule sees and holds
+        the chunk's worst-case routed rows in one call (combine_arena.check_pin); warn when the accumulators' rings
+        differ from what the auto arena would give."""
+        rows, cols = tuple(self.mesh.shape)
+        N, W, A = rows * cols, int(self.cfg.dim), int(blk.accumulators)
+        static = int(blk.plan.l1.head_cb_floor)
+        r = combine_arena.check_pin(
+            pin, lfb=lfb, static_cb_bytes=static, N=N, chunk=self.chunk, W=W, A=A, splits=int(blk.splits)
+        )
+        S = self.chunk // N
+        got, auto = combine_arena.plan(N, S, W, A, pin), combine_arena.plan(N, S, W, A, r["auto"])
+        logger.info(
+            f"{combine_arena.FLAG}={pin} chunk={self.chunk}: spec {combine_arena.spec_bytes(pin)} B a bank (auto "
+            f"{r['auto']} / {combine_arena.spec_bytes(r['auto'])} B at LFB {lfb} B, {r['auto'] - pin} B saved), worst "
+            f"case {r['need']['bytes']} B ({r['margin']} B margin); accumulator rings {got} (auto {auto})"
+        )
+        if got and auto and (got["D"], got["local"]) != (auto["D"], auto["local"]):
+            logger.warning(
+                f"{combine_arena.FLAG}={pin} chunk={self.chunk}: the accumulators' rings differ from the auto arena's "
+                f"(D {got['D']} local ring {got['local']} slots vs D {auto['D']} local ring {auto['local']}): "
+                f"perf may differ from the unpinned plan"
+            )
 
     # ------------------------------------------------------------------ weights
     def _plan(self, blk) -> dict:
