@@ -381,7 +381,9 @@ class DistributedLayerNorm(Module):
         self.TILE_SIZE = 32
         # Largest per-device row count (batch * N) one cached program and stats
         # buffer serve; None keeps one per input shape.
-        assert row_capacity is None or row_capacity % self.TILE_SIZE == 0, "row_capacity must be a multiple of 32"
+        if row_capacity is not None and row_capacity % self.TILE_SIZE != 0:
+            msg = f"row_capacity must be a multiple of {self.TILE_SIZE}, got {row_capacity}"
+            raise ValueError(msg)
         self.row_capacity = row_capacity
 
         self.compute_kernel_config = ttnn.init_device_compute_kernel_config(

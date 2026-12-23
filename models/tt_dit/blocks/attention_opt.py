@@ -117,13 +117,15 @@ class Attention(Module):
         one matmul config for every row count (see `get_matmul_config`), for a
         stream whose row count follows the input size.
 
-        `row_capacity` is the largest per-device row count of `sequence_1`.
-        With a sharded prompt, it must also hold the prompt's shard, which ring
-        SDPA folds into the sequence.
+        `row_capacity` is the largest per-device row count of `sequence_1`;
+        None keeps one program per row count. With a sharded prompt, it must
+        also hold the prompt's shard, which ring SDPA folds into the sequence.
         """
         super().__init__()
 
-        assert row_capacity is None or row_capacity % 32 == 0, "row_capacity must be a multiple of 32"
+        if row_capacity is not None and row_capacity % 32 != 0:
+            msg = f"row_capacity must be a multiple of 32, got {row_capacity}"
+            raise ValueError(msg)
 
         self.head_dim = head_dim
         self.row_capacity = row_capacity
