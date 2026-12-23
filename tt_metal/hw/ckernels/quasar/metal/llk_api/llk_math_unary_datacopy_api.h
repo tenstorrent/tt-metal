@@ -26,10 +26,6 @@ template <
     bool acc_to_dest = false>
 inline void llk_math_eltwise_unary_datacopy_init_route(const std::uint32_t operand) {
     const std::uint32_t operand_id = get_operand_id(operand);
-    const std::uint32_t num_faces = get_operand_num_faces(operand_id);
-    const std::uint32_t face_r_dim = get_operand_face_r_dim(operand_id);
-    const std::uint32_t num_rows = num_faces * face_r_dim;
-
     const DataFormat srcA_format = static_cast<DataFormat>(get_operand_dst_format(operand_id));
     const DataFormat srcB_format = static_cast<DataFormat>(get_operand_dst_format(operand_id));
     // Int16 is MOV-only, so this 32-bit Dest datacopy writes bad data. Unpack-to-Dest skips it.
@@ -45,8 +41,7 @@ inline void llk_math_eltwise_unary_datacopy_init_route(const std::uint32_t opera
         _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(srcA_format, srcB_format);
         // Unpack-to-dest: the unpacker writes Dest under a loan, so math has nothing to do.
         if constexpr (!unpack_to_dest) {
-            _llk_math_eltwise_unary_datacopy_init_<type, EN_32BIT_DEST>(
-                num_rows /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+            _llk_math_eltwise_unary_datacopy_init_<type, EN_32BIT_DEST>(get_operand_tensor_shape(operand));
         }
     } else {
         static_assert(unpack_to_dest || type == DataCopyType::B2D, "Unary broadcast from SrcB requires B2D");
@@ -125,10 +120,6 @@ template <
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     bool unpack_to_dest = false>
 inline void llk_math_eltwise_unary_datacopy_route(const std::uint32_t dst_index, const std::uint32_t operand) {
-    const std::uint32_t operand_id = get_operand_id(operand);
-    const std::uint32_t num_faces = get_operand_num_faces(operand_id);
-    const std::uint32_t face_r_dim = get_operand_face_r_dim(operand_id);
-
     if constexpr (src_b_bcast_type != BroadcastType::NONE) {
         static_assert(unpack_to_dest || type == DataCopyType::B2D, "Unary broadcast from SrcB requires B2D");
         LLK_ASSERT(
@@ -183,11 +174,6 @@ template <
     bool unpack_to_dest = false>
 inline void llk_math_eltwise_unary_datacopy_block_route(
     const std::uint32_t start_dst_index, const std::uint32_t ntiles, const std::uint32_t operand) {
-    const std::uint32_t operand_id = get_operand_id(operand);
-    const std::uint32_t num_faces = get_operand_num_faces(operand_id);
-    const std::uint32_t face_r_dim = get_operand_face_r_dim(operand_id);
-    const std::uint32_t num_rows = num_faces * face_r_dim;
-
     if constexpr (src_b_bcast_type != BroadcastType::NONE) {
         // Broadcast (from SrcB or from DEST): one per-tile broadcast, pairing the unpack block's per-tile loop.
         for (std::uint32_t dst_index = start_dst_index; dst_index < start_dst_index + ntiles; dst_index++) {
