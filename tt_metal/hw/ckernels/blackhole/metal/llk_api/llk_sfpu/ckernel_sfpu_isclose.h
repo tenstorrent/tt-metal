@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "ckernel_addrmod.h"
 #include "ckernel_sfpu_binary_comp.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #include "sfpi.h"
@@ -31,6 +32,7 @@ inline void calculate_sfpu_isclose(
     uint32_t rtol_bits,
     uint32_t atol_bits) {
     constexpr uint32_t dst_tile_size_sfpi = 32;
+    const uint32_t off_out = dst_index_out * dst_tile_size_sfpi;
     // IEEE-754 abs(+inf). abs_bits == inf_bits -> +-Inf; abs_bits > inf_bits -> NaN
     // (NaN has exp == 0xFF and a non-zero mantissa, irrespective of sign or
     // quiet/signaling bit). One comparison classifies both special cases.
@@ -58,11 +60,13 @@ inline void calculate_sfpu_isclose(
         // the special-value fix-up below overwrites whatever the tolerance compare returned.
         sfpi::vFloat b_abs = sfpi::as<sfpi::vFloat>(b_abs_bits);
 
-        // abs(a - b) via sign-bit clear.
-        sfpi::vFloat abs_diff = sfpi::abs(a - b);
-
-        // tolerance = atol + rtol * |b|
+        // abs(a - b) via sign-bit clear, and tolerance = atol + rtol * |b|.
+        // An instruction that reads an SFPADD/SFPMAD result in the very next cycle is held for
+        // one cycle. The two results are independent, so each is read one instruction later:
+        // a - b, the tolerance, abs of the difference, then the compare.
+        sfpi::vFloat diff = a - b;
         sfpi::vFloat tol = atol + rtol * b_abs;
+        sfpi::vFloat abs_diff = sfpi::abs(diff);
 
         // |a - b| <= atol + rtol * |b|.
         //
@@ -70,8 +74,13 @@ inline void calculate_sfpu_isclose(
         // tolerance formula yields inf<=inf=true even for mismatched signs,
         // and for NaN inputs the hardware comparison can be unreliable; both
         // are corrected in the single fix-up branch below.
-        sfpi::vFloat result = 0.0f;
-        v_if(abs_diff <= tol) { result = 1.0f; }
+        //
+        // The result is written straight to Dest, as the binary comparison kernels do: 0.0
+        // to every lane first, then 1.0 or 0.0 from the constant registers to the lanes
+        // of each condition. A predicated store only writes the lanes of its condition, so
+        // no result register and no copies into it are needed.
+        sfpi::dst_reg[off_out] = 0.0f;
+        v_if(abs_diff <= tol) { sfpi::dst_reg[off_out] = 1.0f; }
         v_endif;
 
         // Single fix-up branch covering every "special" lane (Inf or NaN).
@@ -83,19 +92,25 @@ inline void calculate_sfpu_isclose(
         //     NaN) stays at 0.
         // Folding both old fix-ups into one v_if removes two predicate-stack
         // push/pop pairs from the hot loop.
+        //
+        // The last store of the row steps Dest to the next row through ADDR_MOD_6
+        // (dest += 2). The step does not depend on the lane flags.
         v_if(a_abs_bits >= inf_bits || b_abs_bits >= inf_bits) {
-            result = 0.0f;
-            v_if(a_abs_bits == inf_bits && a_bits == b_bits) { result = 1.0f; }
+            sfpi::dst_reg[off_out] = 0.0f;
+            v_if(a_abs_bits == inf_bits && a_bits == b_bits) {
+                if constexpr (EQUAL_NAN) {
+                    sfpi::dst_reg[off_out] = 1.0f;
+                } else {
+                    sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = 1.0f;
+                }
+            }
             v_endif;
             if constexpr (EQUAL_NAN) {
-                v_if(a_abs_bits > inf_bits && b_abs_bits > inf_bits) { result = 1.0f; }
+                v_if(a_abs_bits > inf_bits && b_abs_bits > inf_bits) { sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = 1.0f; }
                 v_endif;
             }
         }
         v_endif;
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
-        sfpi::dst_reg++;
     }
 }
 
