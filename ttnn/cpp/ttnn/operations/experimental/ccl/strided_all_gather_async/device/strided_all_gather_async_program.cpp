@@ -220,67 +220,6 @@ bool writer_signals_mm_flag(tt::tt_metal::Program& program, tt::tt_metal::Kernel
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor StridedAllGatherAsyncProgramFactory::create_descriptor(
-    const StridedAllGatherAsyncParams& attributes,
-    const StridedAllGatherAsyncInputs& tensor_args,
-    Tensor& output_tensor,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    TT_FATAL(
-        mesh_dispatch_coordinate.has_value(),
-        "strided_all_gather_async builds one program per mesh coordinate; no coordinate was given");
-    const auto& mesh_coordinate = mesh_dispatch_coordinate.value();
-
-    uint32_t device_index = ttnn::ccl::get_linearized_index_from_physical_coord(
-        tensor_args.input_tensor, mesh_coordinate, attributes.cluster_axis);
-
-    std::optional<MeshCoordinate> forward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
-        tensor_args.input_tensor, mesh_coordinate, 1, attributes.topology, attributes.cluster_axis);
-
-    std::optional<MeshCoordinate> backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
-        tensor_args.input_tensor, mesh_coordinate, -1, attributes.topology, attributes.cluster_axis);
-    TT_FATAL(forward_coord.has_value() || backward_coord.has_value(), "DEBUG: forward_coord or backward_coord is null");
-
-    tt::tt_metal::ProgramDescriptor desc;
-    std::optional<ttnn::experimental::ccl::StridedAllGatherFusedOpSignaler> empty_fused_op_signaler;
-    strided_all_gather_async_minimal_default_helper(
-        desc,
-        tensor_args.input_tensor,
-        mesh_coordinate,
-        forward_coord,
-        backward_coord,
-        output_tensor,
-        attributes.dim,
-        attributes.num_links,
-        attributes.ring_size,
-        device_index,
-        attributes.topology,
-        attributes.semaphore,
-        empty_fused_op_signaler,
-        false,
-        attributes.num_workers_per_link,
-        attributes.num_buffers_per_channel,
-        attributes.mm_cores_y,
-        attributes.mm_block_ht,
-        attributes.mm_block_wt,
-        CoreCoord(0, 0));
-    return desc;
-}
-
-void StridedAllGatherAsyncProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
-    const StridedAllGatherAsyncParams& attributes,
-    const StridedAllGatherAsyncInputs& tensor_args,
-    Tensor& output_tensor,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    strided_all_gather_async_patch_runtime_args(
-        program,
-        /*first_kernel_index=*/0,
-        attributes,
-        tensor_args.input_tensor,
-        output_tensor,
-        /*fused=*/false);
-}
-
 void strided_all_gather_async_patch_runtime_args(
     tt::tt_metal::Program& program,
     uint32_t first_kernel_index,
@@ -698,8 +637,9 @@ void strided_all_gather_async_minimal_default_helper(
                 uint32_t remainder = single_batch_head_num_pages % global_worker_count;
                 uint32_t tiles_per_core = base_pages_per_worker + ((global_worker_id < remainder) ? 1 : 0);
                 const auto out_ready_semaphore_address = static_cast<uint32_t>(
-                    semaphore.at(dir).address());  // smuggled-rta-ok: caller-supplied GlobalSemaphore, excluded
-                                                   // from hash, re-applied by override_runtime_arguments
+                    semaphore.at(dir)
+                        .address());  // smuggled-rta-ok: caller-supplied GlobalSemaphore, excluded
+                                      // from hash, re-applied by strided_all_gather_async_patch_runtime_args
 
                 // Reader
                 KernelDescriptor reader_desc;

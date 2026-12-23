@@ -13,26 +13,26 @@
 
 #include "strided_all_gather_async_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 
 namespace ttnn::experimental::prim {
 
+// One program per coordinate: the ring index and the fabric neighbours differ per device.
 struct StridedAllGatherAsyncProgramFactory {
-    // Per-coord program build: ring index and fabric neighbours depend on the mesh coordinate.
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const StridedAllGatherAsyncParams& operation_attributes,
         const StridedAllGatherAsyncInputs& tensor_args,
         Tensor& output_tensor,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    // Re-applies the input/output addresses and the caller-supplied semaphore addresses, which
-    // StridedAllGatherAsync::compute_program_hash leaves out of the key.
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    // StridedAllGatherAsync::compute_program_hash leaves the caller's GlobalSemaphores out of the key: every cache hit
+    // rebinds them and the tensors.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const StridedAllGatherAsyncParams& operation_attributes,
         const StridedAllGatherAsyncInputs& tensor_args,
         Tensor& output_tensor,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+        const ttnn::MeshCoordinateRange& range);
 };
 
 // Shared by StridedAllGatherAsyncProgramFactory and strided_all_gather_async_minimal_default_helper.
@@ -56,6 +56,7 @@ std::vector<std::vector<uint32_t>> strided_all_gather_device_chunk_widths(
 
 }  // namespace detail
 
+// Serves the fused strided_all_gather_minimal_matmul_async.
 // Appends the strided all-gather kernels, CBs and semaphores to `desc`, which may already hold a parent
 // op's entries (the fused matmul). The first appended kernel lands at desc.kernels.size() on entry.
 void strided_all_gather_async_minimal_default_helper(
