@@ -155,6 +155,7 @@ def test_std_w_streaming_output_padding_is_finite(device):
         pytest.param(4, 2097, id="shards=4-width=2097"),
         pytest.param(8, 8192, id="shards=8-width=8192"),
         pytest.param(8, 8191, id="shards=8-width=8191"),
+        pytest.param(8, 8224, id="shards=8-width=8224"),
     ],
 )
 def test_fp32_width_shard_statistics(device, enabled_program_cache, shards, width):
