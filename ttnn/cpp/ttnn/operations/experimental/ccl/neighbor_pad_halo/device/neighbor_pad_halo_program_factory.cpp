@@ -37,41 +37,53 @@ using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
 
-// ============================================================================ create_mesh_workload
-NpHaloMeshWorkloadFactory::cached_mesh_workload_t NpHaloMeshWorkloadFactory::create_mesh_workload(
-    const NpHaloParams& operation_attributes,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords,
-    const NpHaloInputs& tensor_args,
-    Tensor& tensor_return_value) {
-    tt::tt_metal::distributed::MeshWorkload mesh_workload;
-    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
-
-    // Synchronize before dispatching programs.
-    auto* mesh_device = tensor_args.input_tensor.device();
-    {
-        tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
-    }
-
-    for (const auto& mesh_coord_range : tensor_coords.ranges()) {
-        for (const auto& mesh_coord : mesh_coord_range) {
-            const ttnn::MeshCoordinateRange single_coord_range{mesh_coord, mesh_coord};
-            auto cached_program = create_at(operation_attributes, mesh_coord, tensor_args, tensor_return_value);
-            shared_variables[single_coord_range] = cached_program.shared_variables;
-            mesh_workload.add_program(single_coord_range, std::move(cached_program.program));
-        }
-    }
-
-    return cached_mesh_workload_t{std::move(mesh_workload), std::move(shared_variables)};
-}
-
 namespace {
 
 uint32_t np_num_dram_banks(tt::tt_metal::distributed::MeshDevice* mesh_device) {
     return mesh_device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
 }
 
-std::map<std::string, std::string> np_bank_defines(tt::tt_metal::distributed::MeshDevice* mesh_device) {
-    return {{"NP_DRAM_BANKS", std::to_string(np_num_dram_banks(mesh_device))}};
+// Kernel order in every program; the mux and scatter kernels follow.
+enum NpHaloKernel : uint32_t { H_READER, H_WRITER, W_READER, W_WRITER };
+
+void add_cb(
+    ProgramDescriptor& desc,
+    const CoreRangeSet& cores,
+    uint32_t cb_index,
+    uint32_t num_pages,
+    uint32_t page_size,
+    tt::DataFormat df) {
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = num_pages * page_size,
+        .core_ranges = cores,
+        .format_descriptors = {
+            {CBFormatDescriptor{.buffer_index = cb_index, .data_format = df, .page_size = page_size}}}});
+}
+
+KernelDescriptor make_kernel(
+    const std::string& file,
+    const CoreRangeSet& cores,
+    std::vector<uint32_t> compile_time_args,
+    KernelDescriptor::ConfigDescriptor config,
+    tt::tt_metal::distributed::MeshDevice* mesh_device) {
+    KernelDescriptor kernel;
+    kernel.kernel_source = "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/" + file;
+    kernel.core_ranges = cores;
+    kernel.compile_time_args = std::move(compile_time_args);
+    kernel.defines = {{"NP_DRAM_BANKS", std::to_string(np_num_dram_banks(mesh_device))}};
+    kernel.config = config;
+    return kernel;
+}
+
+KernelDescriptor make_mux_kernel(const CoreRangeSet& cores, std::vector<uint32_t> compile_time_args) {
+    KernelDescriptor kernel;
+    kernel.kernel_source = "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp";
+    kernel.core_ranges = cores;
+    kernel.compile_time_args = std::move(compile_time_args);
+    kernel.opt_level = KernelBuildOptLevel::O3;
+    kernel.config =
+        DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default};
+    return kernel;
 }
 
 // Cores already claimed by the fabric senders, which the interior scatter must not land on.
@@ -85,7 +97,7 @@ struct NpHaloOccupiedCores {
 
 // Geometry the interior scatter needs; a subset of what create_at derives up front.
 struct NpHaloScatterGeometry {
-    Buffer* input_buffer;
+    const MeshTensor& input;
     uint32_t page_size;
     uint32_t outer_dim_size;
     uint32_t input_halo_dim_size;
@@ -93,23 +105,16 @@ struct NpHaloScatterGeometry {
     CoreCoord compute_grid_size;
 };
 
-struct NpHaloScatterSetup {
-    KernelHandle kernel_id = 0;
-    CoreRangeSet core_range;
-    bool has_scatter = false;
-};
-
 // Padded-output fused mode: copy the interior into the padded output on whatever cores the fabric
 // senders left free. Runs only when a padded output is present and there is a column to spare.
-NpHaloScatterSetup setup_interior_scatter(
-    Program& program,
+void setup_interior_scatter(
+    ProgramDescriptor& desc,
     const NpHaloParams& op,
     const NpHaloInputs& tensor_args,
     const NpHaloScatterGeometry& geom,
     const NpHaloOccupiedCores& occ) {
-    NpHaloScatterSetup setup;
     if (!(op.output_padded && tensor_args.padded_output.has_value() && geom.compute_grid_size.x > 1)) {
-        return setup;
+        return;
     }
 
     const auto& padded_tensor = tensor_args.padded_output.value().mesh_tensor();
@@ -127,7 +132,7 @@ NpHaloScatterSetup setup_interior_scatter(
                                            .subtract(occ.wmux);
     const uint32_t num_scatter = scatter_cores.num_cores();
     if (n_int == 0 || num_scatter == 0) {
-        return setup;
+        return;
     }
 
     const uint32_t per_core = (n_int + num_scatter - 1) / num_scatter;
@@ -135,41 +140,31 @@ NpHaloScatterSetup setup_interior_scatter(
     constexpr uint32_t sc_cb_id = tt::CBIndex::c_0;
     constexpr uint32_t sc_pages = 8;
     tt::DataFormat sc_df = datatype_to_dataformat_converter(tensor_args.input_tensor.dtype());
-    CircularBufferConfig sc_cb_cfg =
-        CircularBufferConfig(sc_pages * geom.page_size, {{sc_cb_id, sc_df}}).set_page_size(sc_cb_id, geom.page_size);
-    CreateCircularBuffer(program, scatter_cores, sc_cb_cfg);
+    add_cb(desc, scatter_cores, sc_cb_id, sc_pages, geom.page_size, sc_df);
 
     std::vector<uint32_t> sc_ct = {
         geom.page_size, Hp_i, Wp_i, Hd_i, Wd_i, op.np_padding_h, op.np_padding_w, sc_cb_id, sc_pages};
-    TensorAccessorArgs(*geom.input_buffer).append_to(sc_ct);
+    TensorAccessorArgs(geom.input).append_to(sc_ct);
     TensorAccessorArgs(padded_tensor).append_to(sc_ct);
-    auto sc_cfg = WriterDataMovementConfig{};
-    sc_cfg.compile_args = sc_ct;
-    setup.kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/"
+    auto kernel = make_kernel(
         "np_fused_scatter_writer.cpp",
         scatter_cores,
-        sc_cfg);
-    setup.core_range = scatter_cores;
-    setup.has_scatter = true;
+        std::move(sc_ct),
+        WriterConfigDescriptor{},
+        geom.input.mesh_buffer().device());
+    kernel.emplace_common_runtime_args({geom.input, padded_tensor});
 
     uint32_t assigned = 0;
     for (const auto& cr : scatter_cores.ranges()) {
         for (const auto& c : cr) {
             const uint32_t start = assigned;
             const uint32_t count = (start >= n_int) ? 0u : std::min(per_core, n_int - start);
-            SetRuntimeArgs(
-                program, setup.kernel_id, c, {geom.input_buffer->address(), padded_tensor.address(), start, count});
+            kernel.runtime_args.emplace_back(c, std::vector<uint32_t>{start, count});
             assigned += count;
         }
     }
-    return setup;
+    desc.kernels.push_back(std::move(kernel));
 }
-
-}  // namespace
-
-namespace {
 
 // Everything the W-axis fabric setup reads out of create_at's derived geometry. Grouped so the
 // setup keeps one parameter instead of the ~40 locals it consumes.
@@ -179,8 +174,8 @@ struct NpHaloWPlan {
     const NpHaloInputs& tensor_args;
     const ttnn::MeshCoordinate& mesh_coordinate;
 
-    Buffer* input_buffer;
-    Buffer* halo_buffer;
+    const MeshTensor& input;
+    const MeshTensor& halo;
 
     uint32_t page_size;
     tt::DataFormat df;
@@ -228,25 +223,22 @@ struct NpHaloWPlan {
 };
 
 struct NpHaloWSetup {
-    KernelHandle w_reader_kernel_id = 0;
-    KernelHandle w_writer_kernel_id = 0;
     CoreRangeSet occ_w_workers;
     CoreRangeSet occ_wmux;
-    // The mux path re-homes the W senders onto the worker cores, so this comes back out.
-    CoreRangeSet w_fabric_core_range;
+    std::optional<KernelDescriptor> mux_kernel;
 };
 
 // W-axis (2D padding) fabric kernels: the mux path when the W send is coalesced across several
 // workers per link, the single-worker path otherwise.
-NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
+NpHaloWSetup setup_w_fabric(ProgramDescriptor& desc, const NpHaloWPlan& p) {
     NpHaloWSetup out;
 
     auto* mesh_device = p.mesh_device;
     const auto& op = p.op;
     const auto& tensor_args = p.tensor_args;
     const auto& mesh_coordinate = p.mesh_coordinate;
-    Buffer* input_buffer = p.input_buffer;
-    Buffer* halo_buffer = p.halo_buffer;
+    const MeshTensor& input = p.input;
+    const MeshTensor& halo = p.halo;
     const uint32_t page_size = p.page_size;
     const tt::DataFormat df = p.df;
     const uint32_t l1_scratch_cb_page_size_bytes = p.l1_scratch_cb_page_size_bytes;
@@ -278,16 +270,10 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
     const uint32_t w_section_wright_base = p.w_section_wright_base;
     const auto& w_fabric_logical_cores = p.w_fabric_logical_cores;
     const auto& w_fabric_virtual_cores = p.w_fabric_virtual_cores;
-    out.w_fabric_core_range = p.w_fabric_core_range;
-    CoreRangeSet& w_fabric_core_range = out.w_fabric_core_range;
+    const CoreRangeSet& w_fabric_core_range = p.w_fabric_core_range;
     const auto& mux_worker_logical = p.mux_worker_logical;
     const auto& mux_core_logical = p.mux_core_logical;
     const auto& mux_worker_virtual = p.mux_worker_virtual;
-
-    KernelHandle& w_reader_kernel_id = out.w_reader_kernel_id;
-    KernelHandle& w_writer_kernel_id = out.w_writer_kernel_id;
-    CoreRangeSet& occ_w_workers = out.occ_w_workers;
-    CoreRangeSet& occ_wmux = out.occ_wmux;
 
     const auto& mesh_view_w = mesh_device->get_view();
     uint32_t w_ring_size = (op.np_pad2_cluster_axis.value() == 0) ? mesh_view_w.num_rows() : mesh_view_w.num_cols();
@@ -317,19 +303,14 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
 
         // W reader + mux writer kernels on the worker cores.
         std::vector<uint32_t> mux_reader_ct = {sender_cb_index, is_padding_zeros, page_size};
-        TensorAccessorArgs(*halo_buffer).append_to(mux_reader_ct);
-        TensorAccessorArgs(*input_buffer).append_to(mux_reader_ct);
+        TensorAccessorArgs(halo).append_to(mux_reader_ct);
+        TensorAccessorArgs(input).append_to(mux_reader_ct);
         mux_reader_ct.push_back(w_coalesce_n);
         mux_reader_ct.push_back(1);  // W_MUX_MODE: coalesce for edge devices too
-        auto mux_reader_cfg = ReaderDataMovementConfig{};
-        mux_reader_cfg.compile_args = mux_reader_ct;
-        mux_reader_cfg.defines = np_bank_defines(mesh_device);
-
         std::vector<uint32_t> mux_writer_ct = {sender_cb_index, page_size};
-        TensorAccessorArgs(*halo_buffer).append_to(mux_writer_ct);
+        TensorAccessorArgs(halo).append_to(mux_writer_ct);
         mux_writer_ct.push_back(w_coalesce_n);
 
-        const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/";
         // Reuse the hoisted core lists (flat: [link*2+dir][worker] for workers, [link*2+dir] for mux).
         const std::vector<CoreCoord>& mux_worker_cores = mux_worker_logical;
         const std::vector<CoreCoord>& mux_mux_cores = mux_core_logical;
@@ -346,45 +327,36 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
             }
         }
         CoreRangeSet worker_crset(worker_crs);
-        CoreRangeSet mux_crset(mux_crs.empty() ? std::set<CoreRange>{CoreRange({0, 0})} : mux_crs);
-        occ_w_workers = worker_crset;
-        occ_wmux = mux_crset;
-        mux_cfg.place_in_program_local_l1(program, mux_crset);
+        CoreRangeSet mux_crset(mux_crs);
+        out.occ_w_workers = worker_crset;
+        out.occ_wmux = mux_crset;
+        // A line of one device sends in neither direction and has no mux.
+        if (!mux_crs.empty()) {
+            mux_cfg.place_in_program_local_l1(desc, mux_crset);
+        }
         ttnn::ccl::fabric_mux_connection_ct_args(
             num_w_workers, FabricMuxChannelType::FULL_SIZE_CHANNEL, mux_cfg, mux_writer_ct);
-        auto mux_writer_cfg = WriterDataMovementConfig{};
-        mux_writer_cfg.compile_args = mux_writer_ct;
-        mux_writer_cfg.defines = np_bank_defines(mesh_device);
 
-        // Send CB (c_in0) on the mux WORKER cores — the base cb_w_sender_config was created only on the standard
-        {
-            const uint32_t w_mux_cb_pages = 16 * w_coalesce_n;
-            CircularBufferConfig cb_mux_w(w_mux_cb_pages * l1_scratch_cb_page_size_bytes, {{sender_cb_index, df}});
-            cb_mux_w.set_page_size(sender_cb_index, l1_scratch_cb_page_size_bytes);
-            CreateCircularBuffer(program, worker_crset, cb_mux_w);
+        // Send CB (c_in0) on the mux worker cores
+        add_cb(desc, worker_crset, sender_cb_index, 16 * w_coalesce_n, l1_scratch_cb_page_size_bytes, df);
+
+        auto w_reader = make_kernel(
+            "np_phase2_w_reader.cpp", worker_crset, std::move(mux_reader_ct), ReaderConfigDescriptor{}, mesh_device);
+        w_reader.emplace_common_runtime_args(
+            {halo,
+             static_cast<uint32_t>(op.barrier_semaphore.address()),     // smuggled-rta-ok: override
+             static_cast<uint32_t>(op.w_neighbor_semaphore.address()),  // smuggled-rta-ok: override
+             input});
+        auto w_writer = make_kernel(
+            "np_w_mux_writer.cpp", worker_crset, std::move(mux_writer_ct), WriterConfigDescriptor{}, mesh_device);
+        w_writer.emplace_common_runtime_args({
+            halo,
+            halo,
+            static_cast<uint32_t>(op.w_neighbor_semaphore.address())  // smuggled-rta-ok: override
+        });
+        if (!mux_crs.empty()) {
+            out.mux_kernel = make_mux_kernel(mux_crset, mux_cfg.get_fabric_mux_compile_time_args());
         }
-
-        w_reader_kernel_id = CreateKernel(program, kdir + "np_phase2_w_reader.cpp", worker_crset, mux_reader_cfg);
-        w_writer_kernel_id = CreateKernel(program, kdir + "np_w_mux_writer.cpp", worker_crset, mux_writer_cfg);
-        // Reader common args (CRTA[0]=halo addr, [1]=barrier_sem, [2]=w_neighbor_sem)
-        SetCommonRuntimeArgs(
-            program,
-            w_reader_kernel_id,
-            {halo_buffer->address(), op.barrier_semaphore.address(), op.w_neighbor_semaphore.address()});
-        SetCommonRuntimeArgs(
-            program,
-            w_writer_kernel_id,
-            {halo_buffer->address(), halo_buffer->address(), op.w_neighbor_semaphore.address()});
-
-        auto mux_kernel_id = CreateKernel(
-            program,
-            "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp",
-            mux_crset,
-            tt::tt_metal::DataMovementConfig{
-                .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
-                .noc = tt::tt_metal::NOC::RISCV_0_default,
-                .compile_args = mux_cfg.get_fabric_mux_compile_time_args(),
-                .opt_level = tt::tt_metal::KernelBuildOptLevel::O3});
 
         for (uint32_t w_link = 0; w_link < pad2_num_links; w_link++) {
             for (uint32_t w_dir = 0; w_dir < 2; w_dir++) {
@@ -398,8 +370,8 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
                     const auto dst_id =
                         mesh_device->get_fabric_node_id(w_dir ? w_backward_coord.value() : w_forward_coord.value());
                     auto mux_rt =
-                        mux_cfg.get_fabric_mux_run_time_args(*mesh_device, src_id, dst_id, w_link, program, {mux_lc});
-                    SetRuntimeArgs(program, mux_kernel_id, {mux_lc}, mux_rt);
+                        mux_cfg.get_fabric_mux_run_time_args(*mesh_device, src_id, dst_id, w_link, desc, {mux_lc});
+                    out.mux_kernel->runtime_args.emplace_back(mux_lc, std::move(mux_rt));
                 }
                 // Termination master = worker 0 of this (link,dir) group.
                 CoreCoord term_master_lc = mux_worker_cores[s * num_w_workers + 0];
@@ -433,13 +405,12 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
                         static_cast<uint32_t>(w_dir ? is_last_w_device : is_first_w_device),
                         static_cast<uint32_t>(w_dir ? is_first_w_device : is_last_w_device),
                         w_dir,
-                        input_buffer->address(),
                         input_halo_dim_size,
                         op.np_padding_h,
                         outer_dim_size * op.np_padding_h * num_sticks_per_halo_dim,
                         op.input_pad_h,
                         op.input_pad_w};
-                    SetRuntimeArgs(program, w_reader_kernel_id, {wc}, r_rt);
+                    w_reader.runtime_args.emplace_back(wc, std::move(r_rt));
                     // Writer RT args: per-core (base,rows,sem xy,dir,route) then mux conn (0..16)
                     std::vector<uint32_t> w_rt = {
                         section_base + wk_start * pw,
@@ -459,62 +430,53 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
                         wk,
                         wc,
                         mux_cfg,
-                        program,
+                        desc,
                         term_master_vc,
                         w_rt,
                         std::nullopt);
-                    SetRuntimeArgs(program, w_writer_kernel_id, {wc}, w_rt);
+                    w_writer.runtime_args.emplace_back(wc, std::move(w_rt));
                 }
             }
         }
-        w_fabric_core_range = worker_crset;
+        desc.kernels.push_back(std::move(w_reader));
+        desc.kernels.push_back(std::move(w_writer));
     } else {
         // W reader kernel
-        auto w_reader_kernel_config = ReaderDataMovementConfig{};
-        w_reader_kernel_config.defines = np_bank_defines(mesh_device);
-        w_reader_kernel_config.compile_args = {sender_cb_index, is_padding_zeros, page_size};
-        TensorAccessorArgs(*halo_buffer).append_to(w_reader_kernel_config.compile_args);
-        TensorAccessorArgs(*input_buffer).append_to(w_reader_kernel_config.compile_args);
-        w_reader_kernel_config.compile_args.push_back(w_coalesce_n);    // W-send bank-major coalesce factor (0=off)
-        w_reader_kernel_config.compile_args.push_back(0);               // W_MUX_MODE off (standard 1-worker path)
-        w_reader_kernel_id = CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/"
+        std::vector<uint32_t> w_reader_ct = {sender_cb_index, is_padding_zeros, page_size};
+        TensorAccessorArgs(halo).append_to(w_reader_ct);
+        TensorAccessorArgs(input).append_to(w_reader_ct);
+        w_reader_ct.push_back(w_coalesce_n);  // W-send bank-major coalesce factor (0=off)
+        w_reader_ct.push_back(0);             // W_MUX_MODE off (standard 1-worker path)
+        auto w_reader = make_kernel(
             "np_phase2_w_reader.cpp",
             w_fabric_core_range,
-            w_reader_kernel_config);
-        SetCommonRuntimeArgs(
-            program,
-            w_reader_kernel_id,
-            {halo_buffer->address(), op.barrier_semaphore.address(), op.w_neighbor_semaphore.address()});
+            std::move(w_reader_ct),
+            ReaderConfigDescriptor{},
+            mesh_device);
+        w_reader.emplace_common_runtime_args(
+            {halo,
+             static_cast<uint32_t>(op.barrier_semaphore.address()),     // smuggled-rta-ok: override
+             static_cast<uint32_t>(op.w_neighbor_semaphore.address()),  // smuggled-rta-ok: override
+             input});
 
         // W writer kernel
-        auto w_writer_kernel_config = WriterDataMovementConfig{};
-        w_writer_kernel_config.defines = np_bank_defines(mesh_device);
-        w_writer_kernel_config.compile_args = {sender_cb_index, is_padding_zeros, page_size};
-        TensorAccessorArgs(*halo_buffer).append_to(w_writer_kernel_config.compile_args);
-        w_writer_kernel_config.compile_args.push_back(0);            // use_l1_intermediate
-        w_writer_kernel_config.compile_args.push_back(0);            // recv_cb_id
-        w_writer_kernel_config.compile_args.push_back(0);            // handle_incoming_writes
-        w_writer_kernel_config.compile_args.push_back(1);            // is_w_fabric_writer
-        w_writer_kernel_config.compile_args.push_back(w_ring_size);  // ring_size
-        w_writer_kernel_config.compile_args.push_back(sender_cb_index);  // send_cb_id: W keeps the c_in0 per-stick path
-        w_writer_kernel_config.compile_args.push_back(
-            use_corner_first);                                        // unused on W writer; keeps arg layout aligned
-        w_writer_kernel_config.compile_args.push_back(w_coalesce_n);  // W-send bank-major coalesce factor (0=off)
-        w_writer_kernel_id = CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/"
-            "np_writer.cpp",
-            w_fabric_core_range,
-            w_writer_kernel_config);
-        SetCommonRuntimeArgs(
-            program,
-            w_writer_kernel_id,
-            {halo_buffer->address(),
-             halo_buffer->address(),
-             op.w_neighbor_semaphore.address(),
-             op.h_neighbor_semaphore.address(),
+        std::vector<uint32_t> w_writer_ct = {sender_cb_index, is_padding_zeros, page_size};
+        TensorAccessorArgs(halo).append_to(w_writer_ct);
+        w_writer_ct.push_back(0);                 // use_l1_intermediate
+        w_writer_ct.push_back(0);                 // recv_cb_id
+        w_writer_ct.push_back(0);                 // handle_incoming_writes
+        w_writer_ct.push_back(1);                 // is_w_fabric_writer
+        w_writer_ct.push_back(w_ring_size);       // ring_size
+        w_writer_ct.push_back(sender_cb_index);   // send_cb_id: W keeps the c_in0 per-stick path
+        w_writer_ct.push_back(use_corner_first);  // unused on W writer; keeps arg layout aligned
+        w_writer_ct.push_back(w_coalesce_n);      // W-send bank-major coalesce factor (0=off)
+        auto w_writer = make_kernel(
+            "np_writer.cpp", w_fabric_core_range, std::move(w_writer_ct), WriterConfigDescriptor{}, mesh_device);
+        w_writer.emplace_common_runtime_args(
+            {halo,
+             halo,
+             static_cast<uint32_t>(op.w_neighbor_semaphore.address()),  // smuggled-rta-ok: override
+             static_cast<uint32_t>(op.h_neighbor_semaphore.address()),  // smuggled-rta-ok: override
              input_halo_dim_size,
              static_cast<uint32_t>(op.np_padding_h)});  // [4],[5]: W-writer interior-first reorder dims
 
@@ -541,8 +503,6 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
                 w_reader_rt_args.push_back(w_direction ? is_last_w_device : is_first_w_device);
                 w_reader_rt_args.push_back(w_direction ? is_first_w_device : is_last_w_device);
                 w_reader_rt_args.push_back(w_direction);
-                // fabric_only: pass input buffer address for interior row reads
-                w_reader_rt_args.push_back(input_buffer->address());
                 w_reader_rt_args.push_back(input_halo_dim_size);
                 w_reader_rt_args.push_back(op.np_padding_h);
                 // h_halo_hbot_base
@@ -550,7 +510,7 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
                 // Padded-input strides for the W-edge interior reads (0 = contiguous).
                 w_reader_rt_args.push_back(op.input_pad_h);
                 w_reader_rt_args.push_back(op.input_pad_w);
-                SetRuntimeArgs(program, w_reader_kernel_id, {w_core}, w_reader_rt_args);
+                w_reader.runtime_args.emplace_back(w_core, std::move(w_reader_rt_args));
 
                 // W writer runtime args — addresses the W-section of the compact buffer
                 uint32_t w_pad = w_direction ? op.np_pad2_right : op.np_pad2_left;
@@ -598,7 +558,7 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
                             src_fabric_node_id,
                             dst_fabric_node_id,
                             w_link,
-                            program,
+                            desc,
                             {w_core},
                             w_writer_rt_args);
                     }
@@ -612,7 +572,7 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
                             src_fabric_node_id,
                             dst_fabric_node_id,
                             w_link,
-                            program,
+                            desc,
                             {w_core},
                             w_writer_rt_args);
                     }
@@ -631,28 +591,24 @@ NpHaloWSetup setup_w_fabric(Program& program, const NpHaloWPlan& p) {
                     w_writer_rt_args[7] = 1;
                     w_writer_rt_args[8] = 1;
                 }
-                SetRuntimeArgs(program, w_writer_kernel_id, {w_core}, w_writer_rt_args);
+                w_writer.runtime_args.emplace_back(w_core, std::move(w_writer_rt_args));
             }
         }
+        desc.kernels.push_back(std::move(w_reader));
+        desc.kernels.push_back(std::move(w_writer));
     }  // end else (standard 1-worker W path)
     return out;
 }
 
-}  // namespace
-
 // ============================================================================ create_at
-NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at(
-    const NpHaloParams& op,
-    const ttnn::MeshCoordinate& mesh_coordinate,
-    const NpHaloInputs& tensor_args,
-    Tensor& tensor_return_value) {
-    (void)tensor_return_value;  // output IS the pre-allocated tensor_args.halo_buffer
+ProgramDescriptor build_program_descriptor_at(
+    const NpHaloParams& op, const ttnn::MeshCoordinate& mesh_coordinate, const NpHaloInputs& tensor_args) {
     auto* mesh_device = tensor_args.input_tensor.device();
 
-    Program program = CreateProgram(*mesh_device);
+    ProgramDescriptor desc;
 
     // Padded-output fused mode: mux worker/mux core ranges
-    CoreRangeSet occ_hw_workers, occ_hmux, occ_w_workers, occ_wmux;
+    CoreRangeSet occ_hw_workers, occ_hmux;
 
     // ========================================================================= PART 1: NP FABRIC KERNELS
 
@@ -668,12 +624,12 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
 
     // Tensor info
     const auto& input_tensor_shape = tensor_args.input_tensor.padded_shape();
-    Buffer* input_buffer = tensor_args.input_tensor.buffer();
-    Buffer* halo_buffer = tensor_args.halo_buffer.buffer();
+    const MeshTensor& input = tensor_args.input_tensor.mesh_tensor();
+    const MeshTensor& halo = tensor_args.halo_buffer.mesh_tensor();
 
     // H-dim is index 2 in BTHWC layout (B=0, T=1, H=2, W=3, C=4)
     constexpr uint32_t np_dim = 2;
-    uint32_t page_size = input_buffer->aligned_page_size();
+    uint32_t page_size = input.mesh_buffer().aligned_page_size();
 
     // num_sticks_per_halo_dim = W_dev (product of dims between H and C)
     uint32_t num_sticks_per_halo_dim = 1;
@@ -800,18 +756,12 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
     tt::DataFormat df = datatype_to_dataformat_converter(tensor_args.input_tensor.dtype());
 
     uint32_t sender_cb_index = tt::CB::c_in0;
-    CircularBufferConfig cb_sender_config =
-        CircularBufferConfig(np_cb_num_pages * l1_scratch_cb_page_size_bytes, {{sender_cb_index, df}})
-            .set_page_size(sender_cb_index, l1_scratch_cb_page_size_bytes);
-    CreateCircularBuffer(program, np_worker_core_ranges, cb_sender_config);
+    add_cb(desc, np_worker_core_ranges, sender_cb_index, np_cb_num_pages, l1_scratch_cb_page_size_bytes, df);
 
     // Dedicated H-send CB: the H-reader batches a full halo row
     uint32_t hsend_cb_index = tt::CB::c_in2;
     uint32_t hsend_cb_num_pages = 2 * num_sticks_per_halo_dim;
-    CircularBufferConfig cb_hsend_config =
-        CircularBufferConfig(hsend_cb_num_pages * l1_scratch_cb_page_size_bytes, {{hsend_cb_index, df}})
-            .set_page_size(hsend_cb_index, l1_scratch_cb_page_size_bytes);
-    CreateCircularBuffer(program, np_worker_core_ranges, cb_hsend_config);
+    add_cb(desc, np_worker_core_ranges, hsend_cb_index, hsend_cb_num_pages, l1_scratch_cb_page_size_bytes, df);
 
     // L1 receive buffer for 2D padding: fabric-delivered H halo corner sticks arrive here
     uint32_t recv_cb_index = tt::CB::c_in1;
@@ -819,11 +769,8 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
     uint32_t max_padding = op.np_padding_h;  // symmetric H padding; matches main's max(left,right)
     uint32_t max_outer_dims_per_core = np_dims_per_core_group_1;
     uint32_t recv_total_sticks = max_outer_dims_per_core * max_padding * corner_sticks_per_row;
-    uint32_t recv_buf_size = recv_total_sticks * page_size;
-    if (recv_buf_size > 0) {
-        CircularBufferConfig recv_cb_config =
-            CircularBufferConfig(recv_buf_size, {{recv_cb_index, df}}).set_page_size(recv_cb_index, page_size);
-        CreateCircularBuffer(program, np_worker_core_ranges, recv_cb_config);
+    if (recv_total_sticks > 0) {
+        add_cb(desc, np_worker_core_ranges, recv_cb_index, recv_total_sticks, page_size, df);
     }
 
     // Phase 2 W-axis setup (for 2D padding)
@@ -887,10 +834,7 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
     }
     // W send CB (c_in0 on W cores): deep enough to double-buffer a coalesce group (per-stick uses 2).
     uint32_t w_cb_num_pages = (w_coalesce_n > 0) ? (2 * w_coalesce_n) : np_cb_num_pages;
-    CircularBufferConfig cb_w_sender_config =
-        CircularBufferConfig(w_cb_num_pages * l1_scratch_cb_page_size_bytes, {{sender_cb_index, df}})
-            .set_page_size(sender_cb_index, l1_scratch_cb_page_size_bytes);
-    CreateCircularBuffer(program, w_fabric_core_range, cb_w_sender_config);
+    add_cb(desc, w_fabric_core_range, sender_cb_index, w_cb_num_pages, l1_scratch_cb_page_size_bytes, df);
 
     // Mux gating + W worker/mux core coords, computed HERE (before the H-writer setup) so the H->W barrier signal
     const bool use_w_mux = (num_w_workers > 1) && (w_coalesce_n > 0);
@@ -945,63 +889,50 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
             }
         }
     }
-    KernelHandle h_reader_kernel_id = 0;
-    KernelHandle h_writer_kernel_id = 0;
+    std::optional<KernelDescriptor> hmux_kernel;
 
     if (!use_h_mux) {
         // ------------------------------------------------------------------------- NP H-fabric reader kernel
-        auto h_reader_kernel_config = ReaderDataMovementConfig{};
-        h_reader_kernel_config.defines = np_bank_defines(mesh_device);
-        h_reader_kernel_config.compile_args = {
+        std::vector<uint32_t> h_reader_ct = {
             sender_cb_index,   // cb_output_id
             is_padding_zeros,  // is_padding_zeros
             page_size};        // stick_size
-        TensorAccessorArgs(*input_buffer).append_to(h_reader_kernel_config.compile_args);
-        h_reader_kernel_config.compile_args.push_back(h_use_l1);        // use_l1_intermediate (0 when H-coalescing)
-        h_reader_kernel_config.compile_args.push_back(recv_cb_index);   // recv_cb_id
-        h_reader_kernel_config.compile_args.push_back(hsend_cb_index);  // send_cb_id (batched H send)
-        h_reader_kernel_config.compile_args.push_back(h_coalesce_n);    // H-send bank-major coalesce factor (0=off)
-        h_reader_kernel_config.compile_args.push_back(0);  // H_SIGNAL_W_RECV: direct path, np_writer signals
-        h_reader_kernel_id = CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/"
-            "np_h_reader.cpp",
-            np_worker_core_ranges,
-            h_reader_kernel_config);
-        SetCommonRuntimeArgs(
-            program,
-            h_reader_kernel_id,
-            {input_buffer->address(), halo_buffer->address(), op.h_neighbor_semaphore.address()});
+        TensorAccessorArgs(input).append_to(h_reader_ct);
+        h_reader_ct.push_back(h_use_l1);        // use_l1_intermediate (0 when H-coalescing)
+        h_reader_ct.push_back(recv_cb_index);   // recv_cb_id
+        h_reader_ct.push_back(hsend_cb_index);  // send_cb_id (batched H send)
+        h_reader_ct.push_back(h_coalesce_n);    // H-send bank-major coalesce factor (0=off)
+        h_reader_ct.push_back(0);               // H_SIGNAL_W_RECV: direct path, np_writer signals
+        auto h_reader = make_kernel(
+            "np_h_reader.cpp", np_worker_core_ranges, std::move(h_reader_ct), ReaderConfigDescriptor{}, mesh_device);
+        h_reader.emplace_common_runtime_args({
+            input,
+            halo,
+            static_cast<uint32_t>(op.h_neighbor_semaphore.address())  // smuggled-rta-ok: override
+        });
 
         // ------------------------------------------------------------------------- NP H-fabric writer kernel
-        auto h_writer_kernel_config = WriterDataMovementConfig{};
-        h_writer_kernel_config.defines = np_bank_defines(mesh_device);
-        h_writer_kernel_config.compile_args = {
+        std::vector<uint32_t> h_writer_ct = {
             sender_cb_index,   // cb_output_id
             is_padding_zeros,  // is_padding_zeros
             page_size};        // stick_size
-        TensorAccessorArgs(*halo_buffer).append_to(h_writer_kernel_config.compile_args);
-        h_writer_kernel_config.compile_args.push_back(h_use_l1);         // use_l1_intermediate (0 when H-coalescing)
-        h_writer_kernel_config.compile_args.push_back(recv_cb_index);    // recv_cb_id
-        h_writer_kernel_config.compile_args.push_back(h_use_l1);         // handle_incoming_writes (0 when H-coalescing)
-        h_writer_kernel_config.compile_args.push_back(0);                // is_w_fabric_writer (false for H)
-        h_writer_kernel_config.compile_args.push_back(op.np_ring_size);  // ring_size
-        h_writer_kernel_config.compile_args.push_back(hsend_cb_index);   // send_cb_id (batched H send)
-        h_writer_kernel_config.compile_args.push_back(use_corner_first);  // H-writer corner-first gate
-        h_writer_kernel_config.compile_args.push_back(h_coalesce_n);  // coalesce factor (H-writer uses the H branch)
-        h_writer_kernel_id = CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/"
-            "np_writer.cpp",
-            np_worker_core_ranges,
-            h_writer_kernel_config);
-        SetCommonRuntimeArgs(
-            program,
-            h_writer_kernel_id,
-            {input_buffer->address(),
-             halo_buffer->address(),
-             op.h_neighbor_semaphore.address(),
-             op.barrier_semaphore.address()});
+        TensorAccessorArgs(halo).append_to(h_writer_ct);
+        h_writer_ct.push_back(h_use_l1);          // use_l1_intermediate (0 when H-coalescing)
+        h_writer_ct.push_back(recv_cb_index);     // recv_cb_id
+        h_writer_ct.push_back(h_use_l1);          // handle_incoming_writes (0 when H-coalescing)
+        h_writer_ct.push_back(0);                 // is_w_fabric_writer (false for H)
+        h_writer_ct.push_back(op.np_ring_size);   // ring_size
+        h_writer_ct.push_back(hsend_cb_index);    // send_cb_id (batched H send)
+        h_writer_ct.push_back(use_corner_first);  // H-writer corner-first gate
+        h_writer_ct.push_back(h_coalesce_n);      // coalesce factor (H-writer uses the H branch)
+        auto h_writer = make_kernel(
+            "np_writer.cpp", np_worker_core_ranges, std::move(h_writer_ct), WriterConfigDescriptor{}, mesh_device);
+        h_writer.emplace_common_runtime_args({
+            input,
+            halo,
+            static_cast<uint32_t>(op.h_neighbor_semaphore.address()),  // smuggled-rta-ok: override
+            static_cast<uint32_t>(op.barrier_semaphore.address())      // smuggled-rta-ok: override
+        });
 
         // Set per-core runtime args for H fabric cores
         uint32_t link_offset_start_id = 0;
@@ -1036,7 +967,7 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
                 reader_rt_args.push_back(direction ? is_last_device : is_first_device);  // is_first_chip
                 reader_rt_args.push_back(direction ? is_first_device : is_last_device);  // is_last_chip
                 reader_rt_args.push_back(direction);                                     // direction
-                SetRuntimeArgs(program, h_reader_kernel_id, {core}, reader_rt_args);
+                h_reader.runtime_args.emplace_back(core, std::move(reader_rt_args));
 
                 // Writer runtime args
                 uint32_t h_writer_num_sticks_per_halo_dim = output_num_sticks_per_halo_dim;
@@ -1089,13 +1020,7 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
                         const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
                         const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
                         tt::tt_fabric::append_fabric_connection_rt_args(
-                            *mesh_device,
-                            src_fabric_node_id,
-                            dst_fabric_node_id,
-                            link,
-                            program,
-                            {core},
-                            writer_rt_args);
+                            *mesh_device, src_fabric_node_id, dst_fabric_node_id, link, desc, {core}, writer_rt_args);
                     }
                 } else {
                     writer_rt_args.push_back(forward_coord.has_value());
@@ -1103,13 +1028,7 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
                         const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
                         const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
                         tt::tt_fabric::append_fabric_connection_rt_args(
-                            *mesh_device,
-                            src_fabric_node_id,
-                            dst_fabric_node_id,
-                            link,
-                            program,
-                            {core},
-                            writer_rt_args);
+                            *mesh_device, src_fabric_node_id, dst_fabric_node_id, link, desc, {core}, writer_rt_args);
                     }
                     writer_rt_args.push_back(false);
                 }
@@ -1127,11 +1046,13 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
                     writer_rt_args[3] = op.np_padding_h;          // output_halo_dim_size (compact)
                     writer_rt_args[8] = num_sticks_per_halo_dim;  // stride = W_dev, not padded W
                 }
-                SetRuntimeArgs(program, h_writer_kernel_id, {core}, writer_rt_args);
+                h_writer.runtime_args.emplace_back(core, std::move(writer_rt_args));
             }
             link_offset_start_id += (link_dims_to_read * num_sticks_per_halo_dim);
             writer_link_offset_start_id += (link_dims_to_read * output_num_sticks_per_halo_dim);
         }
+        desc.kernels.push_back(std::move(h_reader));
+        desc.kernels.push_back(std::move(h_writer));
     }  // end if(!use_h_mux)
 
     if (use_h_mux) {
@@ -1147,7 +1068,6 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
             mux_buf_size,
             /*base_l1_address=*/0);
 
-        const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/";
         std::set<CoreRange> hw_crs, hm_crs;
         for (const auto& c : hmux_worker_logical) {
             hw_crs.insert(CoreRange(c));
@@ -1160,66 +1080,51 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
             }
         }
         CoreRangeSet hw_crset(hw_crs);
-        CoreRangeSet hm_crset(hm_crs.empty() ? std::set<CoreRange>{CoreRange({0, 0})} : hm_crs);
+        CoreRangeSet hm_crset(hm_crs);
         occ_hw_workers = hw_crset;
         occ_hmux = hm_crset;
-        hmux_cfg.place_in_program_local_l1(program, hm_crset);
+        // A line of one device sends in neither direction and has no mux.
+        if (!hm_crs.empty()) {
+            hmux_cfg.place_in_program_local_l1(desc, hm_crset);
+        }
 
         // Send CB (hsend) + sender CB (c_in0) on the H worker cores
-        {
-            CircularBufferConfig cb_hs(
-                4u * num_sticks_per_halo_dim * l1_scratch_cb_page_size_bytes, {{hsend_cb_index, df}});
-            cb_hs.set_page_size(hsend_cb_index, l1_scratch_cb_page_size_bytes);
-            CreateCircularBuffer(program, hw_crset, cb_hs);
-            CircularBufferConfig cb_s0(np_cb_num_pages * l1_scratch_cb_page_size_bytes, {{sender_cb_index, df}});
-            cb_s0.set_page_size(sender_cb_index, l1_scratch_cb_page_size_bytes);
-            CreateCircularBuffer(program, hw_crset, cb_s0);
-        }
+        add_cb(desc, hw_crset, hsend_cb_index, 4u * num_sticks_per_halo_dim, l1_scratch_cb_page_size_bytes, df);
+        add_cb(desc, hw_crset, sender_cb_index, np_cb_num_pages, l1_scratch_cb_page_size_bytes, df);
 
         // H reader on worker cores (same CT layout as the standard H reader).
         std::vector<uint32_t> hr_ct = {sender_cb_index, is_padding_zeros, page_size};
-        TensorAccessorArgs(*input_buffer).append_to(hr_ct);
+        TensorAccessorArgs(input).append_to(hr_ct);
         hr_ct.push_back(h_use_l1);
         hr_ct.push_back(recv_cb_index);
         hr_ct.push_back(hsend_cb_index);
         hr_ct.push_back(h_coalesce_n);
         hr_ct.push_back(1);  // H_SIGNAL_W_RECV: this reader signals the H->W barrier after its recv drains
-        auto hr_cfg = ReaderDataMovementConfig{};
-        hr_cfg.compile_args = hr_ct;
-        hr_cfg.defines = np_bank_defines(mesh_device);
-        h_reader_kernel_id = CreateKernel(program, kdir + "np_h_reader.cpp", hw_crset, hr_cfg);
-        SetCommonRuntimeArgs(
-            program,
-            h_reader_kernel_id,
-            {input_buffer->address(),
-             halo_buffer->address(),
-             op.h_neighbor_semaphore.address(),
-             op.barrier_semaphore.address()});
+        auto h_reader =
+            make_kernel("np_h_reader.cpp", hw_crset, std::move(hr_ct), ReaderConfigDescriptor{}, mesh_device);
+        h_reader.emplace_common_runtime_args({
+            input,
+            halo,
+            static_cast<uint32_t>(op.h_neighbor_semaphore.address()),  // smuggled-rta-ok: override
+            static_cast<uint32_t>(op.barrier_semaphore.address())      // smuggled-rta-ok: override
+        });
 
         // H-mux writer on worker cores. CT: is_padding_zeros, c_in0 (is_first local pad), hsend, stick.
         std::vector<uint32_t> hw_ct = {is_padding_zeros, sender_cb_index, hsend_cb_index, page_size};
-        TensorAccessorArgs(*halo_buffer).append_to(hw_ct);
+        TensorAccessorArgs(halo).append_to(hw_ct);
         hw_ct.push_back(h_coalesce_n);
         ttnn::ccl::fabric_mux_connection_ct_args(
             num_h_workers, FabricMuxChannelType::FULL_SIZE_CHANNEL, hmux_cfg, hw_ct);
-        auto hw_cfg = WriterDataMovementConfig{};
-        hw_cfg.compile_args = hw_ct;
-        hw_cfg.defines = np_bank_defines(mesh_device);
-        h_writer_kernel_id = CreateKernel(program, kdir + "np_h_mux_writer.cpp", hw_crset, hw_cfg);
-        SetCommonRuntimeArgs(
-            program,
-            h_writer_kernel_id,
-            {input_buffer->address(), halo_buffer->address(), op.h_neighbor_semaphore.address()});
-
-        auto hmux_kernel_id = CreateKernel(
-            program,
-            "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp",
-            hm_crset,
-            tt::tt_metal::DataMovementConfig{
-                .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
-                .noc = tt::tt_metal::NOC::RISCV_0_default,
-                .compile_args = hmux_cfg.get_fabric_mux_compile_time_args(),
-                .opt_level = tt::tt_metal::KernelBuildOptLevel::O3});
+        auto h_writer =
+            make_kernel("np_h_mux_writer.cpp", hw_crset, std::move(hw_ct), WriterConfigDescriptor{}, mesh_device);
+        h_writer.emplace_common_runtime_args({
+            input,
+            halo,
+            static_cast<uint32_t>(op.h_neighbor_semaphore.address())  // smuggled-rta-ok: override
+        });
+        if (!hm_crs.empty()) {
+            hmux_kernel = make_mux_kernel(hm_crset, hmux_cfg.get_fabric_mux_compile_time_args());
+        }
 
         // W-reader barrier targets (H workers signal these so the W reader clears its H->W wait).
         const std::vector<CoreCoord>& w_sig = use_w_mux ? mux_worker_virtual : w_fabric_virtual_cores;
@@ -1242,8 +1147,8 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
                     const auto dst_id =
                         mesh_device->get_fabric_node_id(dir ? backward_coord.value() : forward_coord.value());
                     auto mux_rt =
-                        hmux_cfg.get_fabric_mux_run_time_args(*mesh_device, src_id, dst_id, link, program, {mux_lc});
-                    SetRuntimeArgs(program, hmux_kernel_id, {mux_lc}, mux_rt);
+                        hmux_cfg.get_fabric_mux_run_time_args(*mesh_device, src_id, dst_id, link, desc, {mux_lc});
+                    hmux_kernel->runtime_args.emplace_back(mux_lc, std::move(mux_rt));
                 }
                 CoreCoord term_master_vc =
                     mesh_device->worker_core_from_logical_core(hmux_worker_logical[s * num_h_workers + 0]);
@@ -1277,7 +1182,7 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
                         r_rt.push_back(t < w_sig.size() ? w_sig[t].x : 0u);
                         r_rt.push_back(t < w_sig.size() ? w_sig[t].y : 0u);
                     }
-                    SetRuntimeArgs(program, h_reader_kernel_id, {wc}, r_rt);
+                    h_reader.runtime_args.emplace_back(wc, std::move(r_rt));
                     // Writer RT args (np_h_mux_writer layout).
                     std::vector<uint32_t> w_rt = {
                         h_section_base + wk_f0 * op.np_padding_h * num_sticks_per_halo_dim,  // h_base
@@ -1300,26 +1205,28 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
                         wk,
                         wc,
                         hmux_cfg,
-                        program,
+                        desc,
                         term_master_vc,
                         w_rt,
                         std::nullopt);
-                    SetRuntimeArgs(program, h_writer_kernel_id, {wc}, w_rt);
+                    h_writer.runtime_args.emplace_back(wc, std::move(w_rt));
                 }
             }
         }
+        desc.kernels.push_back(std::move(h_reader));
+        desc.kernels.push_back(std::move(h_writer));
     }
 
     // ------------------------------------------------------------------------- W fabric kernels for 2D padding
-    const NpHaloWSetup w_setup = setup_w_fabric(
-        program,
+    NpHaloWSetup w_setup = setup_w_fabric(
+        desc,
         NpHaloWPlan{
             mesh_device,
             op,
             tensor_args,
             mesh_coordinate,
-            input_buffer,
-            halo_buffer,
+            input,
+            halo,
             page_size,
             df,
             l1_scratch_cb_page_size_bytes,
@@ -1355,120 +1262,70 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
             mux_worker_logical,
             mux_core_logical,
             mux_worker_virtual});
-    const KernelHandle w_reader_kernel_id = w_setup.w_reader_kernel_id;
-    const KernelHandle w_writer_kernel_id = w_setup.w_writer_kernel_id;
-    occ_w_workers = w_setup.occ_w_workers;
-    occ_wmux = w_setup.occ_wmux;
-    w_fabric_core_range = w_setup.w_fabric_core_range;
+    if (hmux_kernel.has_value()) {
+        desc.kernels.push_back(std::move(*hmux_kernel));
+    }
+    if (w_setup.mux_kernel.has_value()) {
+        desc.kernels.push_back(std::move(*w_setup.mux_kernel));
+    }
 
     // ------------------------------------------------------------------------ Padded-output fused mode: copy
-    const NpHaloScatterSetup scatter = setup_interior_scatter(
-        program,
+    setup_interior_scatter(
+        desc,
         op,
         tensor_args,
         NpHaloScatterGeometry{
-            input_buffer, page_size, outer_dim_size, input_halo_dim_size, num_sticks_per_halo_dim, compute_grid_size},
-        NpHaloOccupiedCores{np_worker_core_ranges, occ_hw_workers, occ_hmux, occ_w_workers, occ_wmux});
-    const KernelHandle scatter_kernel_id = scatter.kernel_id;
-    const CoreRangeSet& scatter_core_range = scatter.core_range;
-    const bool has_scatter = scatter.has_scatter;
-
-    return cached_program_t{
-        std::move(program),
-        NpHaloSharedVariables{
-            .np_artifacts = NpHaloArtifacts{
-                h_reader_kernel_id,
-                h_writer_kernel_id,
-                w_reader_kernel_id,
-                w_writer_kernel_id,
-                /*has_w_fabric=*/true,
-                w_fabric_core_range,
-                has_scatter,
-                scatter_kernel_id,
-                scatter_core_range}}};
+            input, page_size, outer_dim_size, input_halo_dim_size, num_sticks_per_halo_dim, compute_grid_size},
+        NpHaloOccupiedCores{np_worker_core_ranges, occ_hw_workers, occ_hmux, w_setup.occ_w_workers, w_setup.occ_wmux});
+    return desc;
 }
 
-// ============================================================================ override_runtime_arguments
-void NpHaloMeshWorkloadFactory::override_runtime_arguments(
-    cached_mesh_workload_t& cached_workload,
-    const NpHaloParams& op,
+}  // namespace
+
+WorkloadDescriptor NpHaloMeshWorkloadFactory::create_workload_descriptor(
+    const NpHaloParams& operation_attributes,
     const NpHaloInputs& tensor_args,
-    Tensor& tensor_return_value) {
-    const uint32_t input_addr = tensor_args.input_tensor.mesh_buffer().address();
-    const uint32_t halo_buffer_addr = tensor_args.halo_buffer.mesh_buffer().address();
-    (void)tensor_return_value;  // output IS the halo_buffer
+    Tensor& /*tensor_return_value*/,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    // Synchronize before dispatching programs.
+    tt::tt_metal::distributed::Synchronize(*tensor_args.input_tensor.device(), std::nullopt, {});
+
+    WorkloadDescriptor workload_descriptor;
+    const auto coords = tensor_coords.coords();
+    workload_descriptor.programs.reserve(coords.size());
+    for (const auto& coord : coords) {
+        workload_descriptor.programs.push_back(
+            {ttnn::MeshCoordinateRange(coord), build_program_descriptor_at(operation_attributes, coord, tensor_args)});
+    }
+    return workload_descriptor;
+}
+
+// The tensor addresses are buffer bindings; the caller's semaphores are not in the program hash.
+void NpHaloMeshWorkloadFactory::override_runtime_arguments(
+    Program& program,
+    const NpHaloParams& op,
+    const NpHaloInputs& /*tensor_args*/,
+    Tensor& /*tensor_return_value*/,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
     const uint32_t h_sem_addr = op.h_neighbor_semaphore.address();
     const uint32_t barrier_sem_addr = op.barrier_semaphore.address();
     const uint32_t w_sem_addr = op.w_neighbor_semaphore.address();
 
-    for (auto& [coordinate_range, shared_vars] : cached_workload.shared_variables) {
-        auto& program = cached_workload.workload.get_programs().at(coordinate_range);
-
-        // --- NP H-fabric reader CRTA --- CRTA[0] = input_addr, CRTA[1] = halo_buffer_addr, CRTA[2] = h_sem_addr
-        auto& hr = GetCommonRuntimeArgs(program, shared_vars.np_artifacts.h_reader_kernel_id);
-        hr[0] = input_addr;
-        hr[1] = halo_buffer_addr;
-        hr[2] = h_sem_addr;
-        // Mux path (H_SIGNAL_W_RECV): np_h_reader signals the H->W barrier from CRTA[3]
-        if (hr.size() > 3) {
-            hr[3] = barrier_sem_addr;
+    // The mux paths have no startup barrier in the writers; there the H reader signals the H->W barrier.
+    for (const uint32_t kernel : {H_READER, H_WRITER}) {
+        auto& args = GetCommonRuntimeArgs(program, kernel);
+        args[2] = h_sem_addr;
+        if (args.size() > 3) {
+            args[3] = barrier_sem_addr;
         }
-
-        // --- NP H-fabric writer CRTA --- CRTA[0] = input_addr, CRTA[1] = halo_buffer_addr, CRTA[2] = h_sem_addr
-        auto& hw = GetCommonRuntimeArgs(program, shared_vars.np_artifacts.h_writer_kernel_id);
-        hw[0] = input_addr;
-        hw[1] = halo_buffer_addr;
-        hw[2] = h_sem_addr;
-        // Direct path (np_writer): the startup and H->W barrier
-        if (hw.size() > 3) {
-            hw[3] = barrier_sem_addr;
-        }
-
-        // --- NP W-fabric kernels (only when 2D) ---
-        if (shared_vars.np_artifacts.has_w_fabric) {
-            auto& wr = GetCommonRuntimeArgs(program, shared_vars.np_artifacts.w_reader_kernel_id);
-            wr[0] = halo_buffer_addr;
-            wr[1] = barrier_sem_addr;
-            wr[2] = w_sem_addr;
-
-            // Per-core RTA[8] of the W-reader holds input_buffer->address()
-            auto& w_reader_args_by_core = GetRuntimeArgs(program, shared_vars.np_artifacts.w_reader_kernel_id);
-            for (const auto& core_range : shared_vars.np_artifacts.fabric_core_range.ranges()) {
-                for (uint32_t x = core_range.start_coord.x; x <= core_range.end_coord.x; ++x) {
-                    for (uint32_t y = core_range.start_coord.y; y <= core_range.end_coord.y; ++y) {
-                        auto& w_reader_args = w_reader_args_by_core[x][y];
-                        if (w_reader_args.size() > 8) {
-                            w_reader_args[8] = input_addr;
-                        }
-                    }
-                }
-            }
-
-            auto& ww = GetCommonRuntimeArgs(program, shared_vars.np_artifacts.w_writer_kernel_id);
-            ww[0] = halo_buffer_addr;
-            ww[1] = halo_buffer_addr;
-            ww[2] = w_sem_addr;
-            if (ww.size() > 3) {
-                ww[3] = h_sem_addr;
-            }
-        }
-
-        // --- Padded-output fused interior-copy scatter kernel: refresh per-core [input, compact, padded]. ---
-        if (shared_vars.np_artifacts.has_scatter && tensor_args.padded_output.has_value()) {
-            const uint32_t padded_addr = tensor_args.padded_output.value().mesh_buffer().address();
-            auto& sc_args_by_core = GetRuntimeArgs(program, shared_vars.np_artifacts.scatter_kernel_id);
-            for (const auto& cr : shared_vars.np_artifacts.scatter_core_range.ranges()) {
-                for (uint32_t x = cr.start_coord.x; x <= cr.end_coord.x; ++x) {
-                    for (uint32_t y = cr.start_coord.y; y <= cr.end_coord.y; ++y) {
-                        auto& a = sc_args_by_core[x][y];
-                        if (a.size() >= 2) {
-                            a[0] = input_addr;
-                            a[1] = padded_addr;
-                        }
-                    }
-                }
-            }
-        }
+    }
+    auto& w_reader_args = GetCommonRuntimeArgs(program, W_READER);
+    w_reader_args[1] = barrier_sem_addr;
+    w_reader_args[2] = w_sem_addr;
+    auto& w_writer_args = GetCommonRuntimeArgs(program, W_WRITER);
+    w_writer_args[2] = w_sem_addr;
+    if (w_writer_args.size() > 3) {
+        w_writer_args[3] = h_sem_addr;
     }
 }
 
