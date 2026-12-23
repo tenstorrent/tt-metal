@@ -126,13 +126,16 @@ def generate_qsr_transpose_dest_combinations(
         if in_fmt.is_32_bit():
             return (DestAccumulation.Yes,)
         # Int8/UInt8 in Src regs and Int32 in dest reg is unsupported for MOVB2D
-        # Float16/Float16_b in Src regs and Float32 in dest reg is unsupported for MOVB2D
+        # Float16_b also runs in a 32-bit Dest, as cumsum does
+        if in_fmt == DataFormat.Float16_b:
+            return (DestAccumulation.No, DestAccumulation.Yes)
         return (DestAccumulation.No,)
 
     # Curated dimensions: some fit in one bank (no switching), some require
     # multiple blocks (triggering dest bank switches with DstSync.Half).
     # DstSync.Half capacity: 8 tiles (16-bit dest) / 4 tiles (32-bit dest)
     # DstSync.Full capacity: 16 tiles (16-bit dest) / 8 tiles (32-bit dest)
+    # Yes-mode block counts hold for 32-bit inputs; Float16_b runs one tile per block.
     dimensions_by_mode = {
         (DestAccumulation.No, DestSync.Half): [
             [32, 32],  # 1 tile  → 1 block (no switch)
@@ -173,6 +176,13 @@ def generate_qsr_transpose_dest_combinations(
             if is_valid_quasar_dest_mode_conversion(in_fmt, out_fmt, dest_acc):
                 for dest_sync in dest_sync_modes:
                     for math_transpose_faces in transpose_faces_modes:
+                        # Float16_b in a 32-bit Dest: faces on only, as cumsum
+                        if (
+                            dest_acc == DestAccumulation.Yes
+                            and not in_fmt.is_32_bit()
+                            and math_transpose_faces == Transpose.No
+                        ):
+                            continue
                         if is_perf:
                             mode_dimensions = dimensions_by_mode[(dest_acc, dest_sync)]
                             perf_dimensions = select_perf_input_dimensions(
@@ -295,6 +305,11 @@ def run_transpose_dest(
         input_dimensions_B=input_dimensions,
     )
 
+    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
+    if not unpack_to_dest and dest_acc == DestAccumulation.Yes:
+        # production acquires Dest per tile
+        output_num_blocks, output_tiles_in_block = tile_cnt_A, 1
+
     # Generate custom test input stimuli to check large Int32 and Float32 values
     if (
         formats.input_format == DataFormat.Int32
@@ -359,8 +374,6 @@ def run_transpose_dest(
         golden_tensor = quantize_mx_tensor_chunked(
             golden_tensor.to(torch.bfloat16), formats.output_format
         )
-
-    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
