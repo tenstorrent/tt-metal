@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass
 from typing import List
 
 import pytest
@@ -50,12 +51,30 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import FACE_C_DIM, get_tile_params
 from helpers.utils import passed_test, result_tensor
 
 TILE_DIMENSIONS = [32, 32]
+
+
+# The test kernel has no transpose_block call shape: it builds the same code for every node. While this is
+# False the block nodes skip and TRANSPOSE_BLOCK is recorded in the perf report without reaching the kernel.
+KERNEL_READS_TRANSPOSE_BLOCK = False
+
+
+@dataclass
+class TRANSPOSE_BLOCK(TemplateParameter):
+    """Selects the transpose_block call shape (one Dest loan per DEST section) over one transpose_tile per tile."""
+
+    transpose_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not KERNEL_READS_TRANSPOSE_BLOCK:
+            return ""
+        return f"constexpr bool TRANSPOSE_BLOCK = {str(self.transpose_block).lower()};"
 
 
 def generate_qsr_transpose_dest_combinations(
@@ -85,14 +104,18 @@ def generate_qsr_transpose_dest_combinations(
         # Int32, Float32 (unpack_to_dest) requires 32bit mode dest register
         if in_fmt.is_32_bit():
             return (DestAccumulation.Yes,)
+        # Float16_b also runs in a 32-bit Dest, as cumsum does
+        # 32-bit Dest datacopy is ELWADD and MOV ops read Src as Tf32, so MOVB2D takes it
+        if in_fmt == DataFormat.Float16_b:
+            return (DestAccumulation.No, DestAccumulation.Yes)
         # Int8/UInt8 in Src regs and Int32 in dest reg is unsupported for MOVB2D
-        # Float16/Float16_b in Src regs and Float32 in dest reg is unsupported for MOVB2D
         return (DestAccumulation.No,)
 
     # Curated dimensions: some fit in one bank (no switching), some require
     # multiple blocks (triggering dest bank switches with DstSync.Half).
     # DstSync.Half capacity: 8 tiles (16-bit dest) / 4 tiles (32-bit dest)
     # DstSync.Full capacity: 16 tiles (16-bit dest) / 8 tiles (32-bit dest)
+    # Yes-mode block counts hold for 32-bit inputs; Float16_b runs one tile per block.
     dimensions_by_mode = {
         (DestAccumulation.No, DestSync.Half): [
             [32, 32],  # 1 tile  → 1 block (no switch)
@@ -133,6 +156,13 @@ def generate_qsr_transpose_dest_combinations(
             if is_valid_quasar_dest_mode_conversion(in_fmt, out_fmt, dest_acc):
                 for dest_sync in dest_sync_modes:
                     for math_transpose_faces in transpose_faces_modes:
+                        # Float16_b in a 32-bit Dest: faces on only, as cumsum
+                        if (
+                            dest_acc == DestAccumulation.Yes
+                            and not in_fmt.is_32_bit()
+                            and math_transpose_faces == Transpose.No
+                        ):
+                            continue
                         if is_perf:
                             mode_dimensions = dimensions_by_mode[(dest_acc, dest_sync)]
                             perf_dimensions = select_perf_input_dimensions(
@@ -204,6 +234,20 @@ ALL_TRANSPOSE_DEST_COMBINATIONS = generate_qsr_transpose_dest_combinations(
 )
 
 
+def _is_block_combination(combo):
+    """transpose_block differs from a transpose_tile loop only on 32-bit Dest (faces on)."""
+    faces = combo[TRANSPOSE_DEST_FLAT_NAMES.index("math_transpose_faces")]
+    return combo[0].input_format.is_32_bit() and faces == Transpose.Yes
+
+
+PERF_TRANSPOSE_DEST_BLOCK_COMBINATIONS = [
+    combo for combo in PERF_TRANSPOSE_DEST_COMBINATIONS if _is_block_combination(combo)
+]
+ALL_TRANSPOSE_DEST_BLOCK_COMBINATIONS = [
+    combo for combo in ALL_TRANSPOSE_DEST_COMBINATIONS if _is_block_combination(combo)
+]
+
+
 def run_transpose_dest(
     formats,
     dest_acc,
@@ -215,7 +259,13 @@ def run_transpose_dest(
     *,
     is_perf=False,
     perf_report=None,
+    transpose_block=False,
 ):
+    if transpose_block and not KERNEL_READS_TRANSPOSE_BLOCK:
+        pytest.skip(
+            "the test kernel has no transpose_block call shape; "
+            "this node would build and time the transpose_tile kernel"
+        )
     data_copy_type = DataCopyType.A2D
     tile_rows, tile_cols = TILE_DIMENSIONS
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(
@@ -238,6 +288,11 @@ def run_transpose_dest(
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
     )
+
+    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
+    if not unpack_to_dest and dest_acc == DestAccumulation.Yes:
+        # production acquires Dest per tile
+        output_num_blocks, output_tiles_in_block = tile_cnt_A, 1
 
     # Generate custom test input stimuli to check large Int32 and Float32 values
     if (
@@ -304,8 +359,6 @@ def run_transpose_dest(
             golden_tensor.to(torch.bfloat16), formats.output_format
         )
 
-    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
-
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
@@ -320,6 +373,7 @@ def run_transpose_dest(
             ),
             DEST_SYNC(dest_sync),
             MATH_TRANSPOSE_FACES(math_transpose_faces),
+            TRANSPOSE_BLOCK(transpose_block),
         ],
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),
@@ -439,4 +493,72 @@ def test_transpose_dest_int_quasar(
         input_dimensions,
         run_types,
         loop_factor,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        TRANSPOSE_DEST_FLAT_NAMES,
+        [
+            combo
+            for combo in ALL_TRANSPOSE_DEST_BLOCK_COMBINATIONS
+            if not combo[0].input_format.is_integer()
+        ],
+    ),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_block_float_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        transpose_block=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        TRANSPOSE_DEST_FLAT_NAMES,
+        [
+            combo
+            for combo in ALL_TRANSPOSE_DEST_BLOCK_COMBINATIONS
+            if combo[0].input_format.is_integer()
+        ],
+    ),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_block_int_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        transpose_block=True,
     )
