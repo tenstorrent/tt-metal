@@ -46,8 +46,8 @@ from loguru import logger
 import ttnn
 
 from ...pipelines.events import SectionTimer
-from ...pipelines.ideogram4.pipeline_ideogram4 import Ideogram4Pipeline, required_trace_region_size
-from ...utils.test import ring_params
+from ...pipelines.ideogram4.pipeline_ideogram4 import Ideogram4Pipeline
+from ...utils.test import preset_row
 
 _NEEDS_WEIGHTS = pytest.mark.skipif(
     not os.environ.get("IDEOGRAM4_WEIGHTS"), reason="IDEOGRAM4_WEIGHTS not set (gated fp8 checkpoint)"
@@ -55,7 +55,7 @@ _NEEDS_WEIGHTS = pytest.mark.skipif(
 
 # The pipeline's published trace region: room for a kept step trace at each of the four 2K serving
 # sizes, which the traced benchmarks warm (and which the pipeline checks before it loads).
-_RING_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": required_trace_region_size((4, 8))}
+_RING_ROW = preset_row(Ideogram4Pipeline, (4, 8), id="bh_galaxy_sp8tp4")
 
 SEED = 123
 WARMUP_PRESET = "V4_TURBO_12"  # presets differ only outside the transformers; any one warms the program cache
@@ -137,9 +137,9 @@ def _generate(pipe, mesh_device, *, preset: str, size: int, traced: bool, sync_s
 
 @_NEEDS_WEIGHTS
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [((4, 8), _RING_PIPE)], indirect=True, ids=["bh_galaxy_sp8tp4"]
+    ("mesh_device", "device_params", "pipeline_config"), [_RING_ROW], indirect=["mesh_device", "device_params"]
 )
-def test_gpu_bench_match(*, mesh_device) -> None:
+def test_gpu_bench_match(*, mesh_device, pipeline_config) -> None:
     size = int(os.environ.get("IDEOGRAM_BENCH_SIZE", "2048"))
     presets = os.environ.get("IDEOGRAM_BENCH_PRESETS", "V4_QUALITY_48,V4_DEFAULT_20").split(",")
     reps = int(os.environ.get("IDEOGRAM_BENCH_REPS", "3"))
@@ -152,7 +152,9 @@ def test_gpu_bench_match(*, mesh_device) -> None:
     mode = "traced" if traced else "untraced"
 
     start = time.perf_counter()
-    pipe = Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, height=size, width=size, run_warmup=False)
+    pipe = Ideogram4Pipeline.create_pipeline(
+        mesh_device=mesh_device, height=size, width=size, pipeline_config=pipeline_config, run_warmup=False
+    )
     load_s = time.perf_counter() - start
     if traced:
         pipe.warmup(sizes=[(size, size)])
