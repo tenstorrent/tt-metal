@@ -267,14 +267,7 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
             flags[flag_word(offsetof(Transaction, krow_rows))] = cur_rows
                                                                  << flag_shift(offsetof(Transaction, krow_rows));
             static_assert(sizeof(krow_scatter_xy[trid]) == sizeof(st.desc.recv_noc_xy));
-            static_assert(sizeof(st.desc.recv_noc_xy) == 4 * sizeof(uint32_t));
-            static_assert(offsetof(abi::StreamDesc, recv_noc_xy) % sizeof(uint32_t) == 0);
-            const uint32_t* const src_xy = reinterpret_cast<const uint32_t*>(st.desc.recv_noc_xy);
-            uint32_t* const dst_xy = reinterpret_cast<uint32_t*>(krow_scatter_xy[trid]);
-            dst_xy[0] = src_xy[0];
-            dst_xy[1] = src_xy[1];
-            dst_xy[2] = src_xy[2];
-            dst_xy[3] = src_xy[3];
+            __builtin_memcpy(krow_scatter_xy[trid], st.desc.recv_noc_xy, sizeof(st.desc.recv_noc_xy));
         } else {
             t.dst.noc_xy_addr = st.desc.recv_noc_xy[cur_recv];
             flags[flag_word(offsetof(Transaction, krow_rows))] = 0u;
