@@ -199,7 +199,6 @@ class Flux2SingleTransformerBlock(Module):
         )
 
         # slice out spatial only. Prompt not needed. The variable names are left to prevent code bloat. But this is just spatial after the slice.
-        # runtime_rows keeps one slice program for every token count.
         if not compute_prompt_output:
             n = x_c.shape[1]
             start, end = (prompt_size, n) if prompt_first else (0, n - prompt_size)
@@ -230,10 +229,7 @@ class Flux2SingleTransformerBlock(Module):
 
 # adapted from https://github.com/huggingface/diffusers/blob/v0.31.0/src/diffusers/models/transformers/transformer_flux.py
 class Flux2Transformer(Module):
-    # The weight cache's subfolder. It changes with the layout of the cached
-    # weights, so that a cache of an older layout is rebuilt instead of failing
-    # to load. Version 2 holds proj_out replicated rather than split over TP.
-    WEIGHT_CACHE_SUBFOLDER = "transformer-2"
+    WEIGHT_CACHE_SUBFOLDER = "transformer-replicated-proj-out"
 
     def __init__(
         self,
@@ -356,13 +352,6 @@ class Flux2Transformer(Module):
             row_capacity=row_capacity,
         )
 
-        # proj_out is replicated rather than split over TP, since its input is
-        # all-gathered on the channels, and that all-gather reads the token
-        # count at run time. A split layer would reduce-scatter its 128 output
-        # channels over the token rows (too few channels to scatter over TP 8),
-        # and that reduce-scatter compiles a program per token count. The
-        # weights are inner_dim x 128 in bfloat16, 0.75 MiB for klein 4B and
-        # 1.5 MiB for FLUX.2-dev.
         self.proj_out = Linear(
             inner_dim,
             out_channels,
@@ -522,7 +511,6 @@ class Flux2Transformer(Module):
             self.norm_out(ttnn.unsqueeze(spatial, 0), dynamic_weight=norm_out_scale, dynamic_bias=norm_out_shift), 0
         )
 
-        # Hyperparameters for the row capacity, so every size takes the same program.
         spatial = self._ccl_manager.all_gather(
             spatial, dim=-1, mesh_axis=self._tp_axis, use_hyperparams=True, hyperparam_rows=self._row_capacity
         )

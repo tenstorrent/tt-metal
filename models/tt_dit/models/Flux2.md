@@ -43,7 +43,8 @@ runs at 1024x1024 without an input image take 0.28 to 0.56 s.
 
 `resolutions` (by default 1024x1024 and 2048x2048) are chosen per call with `width` and `height`.
 The default size is warmed up untraced, with and without a reference image. With `trace_warmup`
-every size is, before the first trace is captured, and each has its own denoising and VAE traces.
+every size is warmed up before the first trace is captured, and each has its own denoising and VAE
+traces.
 
 The pipeline warms up one size. Any other size compiles nothing when first used and runs about as
 fast as later requests. Only edits below 1 MP on BH Galaxy build 2 programs, without new kernels,
