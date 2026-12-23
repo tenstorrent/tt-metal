@@ -120,9 +120,10 @@ def build_model_provider(settings: ModelSettings, mesh: MeshPlan) -> ModelProvid
 
 def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
     """A local HuggingFace directory as is (expanding ``~``); a hub id (``org/name``) downloaded at *revision*
-    (weights, config and tokenizer files only). A name that is a path but no directory is refused rather than looked
-    up on the hub, and so is a revision of a local directory."""
-    expanded = Path(name).expanduser()
+    (weights, config and tokenizer files only). A name that is a path (or an existing local file) rather than a
+    directory is refused instead of looked up on the hub, and so is a revision of a local directory."""
+    stripped = name.strip()
+    expanded = Path(stripped).expanduser()
     if expanded.is_dir():
         if revision is not None:
             raise ValueError(
@@ -130,12 +131,12 @@ def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
                 f"training_config.model_source {name!r} is a local directory"
             )
         return str(expanded)
-    if name.startswith(("/", ".", "~")) or name.count("/") > 1:
+    if expanded.exists() or expanded.is_symlink() or stripped.startswith(("/", ".", "~")) or stripped.count("/") > 1:
         raise FileNotFoundError(f"training_config.model_source {name!r} is not a directory (nor a hub id: org/name)")
     from huggingface_hub import snapshot_download
 
     return snapshot_download(
-        repo_id=name,
+        repo_id=stripped,
         revision=revision,
         allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "*.jinja"],
     )
@@ -164,25 +165,34 @@ def runner_overrides(settings: ModelSettings) -> dict:
 
 
 def _placement_overrides(settings: ModelSettings, mesh: MeshPlan, directory: str) -> dict:
-    """Resolve ``embedding_placement`` for ``check_hf`` / ``from_hf``: explicit config wins; otherwise tied Llama
-    checkpoints default to ``VocabParallel`` under tensor parallel so models like Llama-3.2-1B run out of the box."""
+    """Resolve ``embedding_placement`` for ``check_hf`` / ``from_hf``: explicit config wins (validated against the
+    model architecture and TP mode); otherwise tied Llama checkpoints default to ``VocabParallel`` under tensor
+    parallel so models like Llama-3.2-1B run out of the box."""
     from ttml.models import EmbeddingPlacement
 
-    if settings.embedding_placement is not None:
-        return {"embedding_placement": EmbeddingPlacement.from_string(settings.embedding_placement)}
-    if not mesh.tensor_parallel:
-        return {}
+    hf_cfg: dict[str, Any] = {}
     config_path = Path(directory) / "config.json"
-    if not config_path.is_file():
-        return {}
-    from ttml.formats import hf as hf_format
+    if config_path.is_file():
+        from ttml.formats import hf as hf_format
 
-    try:
-        hf_cfg = hf_format.read_hf_config(config_path)
-    except Exception:  # noqa: BLE001 -- let check_hf report malformed config.json
-        return {}
+        try:
+            hf_cfg = hf_format.read_hf_config(config_path)
+        except Exception:  # noqa: BLE001 -- let check_hf report malformed config.json
+            hf_cfg = {}
+
     resolved_type = settings.model_type if settings.model_type is not None else hf_cfg.get("model_type")
-    if resolved_type == "llama" and hf_cfg.get("tie_word_embeddings") is True:
+    if settings.embedding_placement is not None:
+        placement = EmbeddingPlacement.from_string(settings.embedding_placement)
+        if resolved_type is not None and resolved_type != "llama":
+            raise ValueError(
+                f"transformer_config.embedding_placement is only supported for 'llama' models, not {resolved_type!r}"
+            )
+        if not mesh.tensor_parallel and placement != EmbeddingPlacement.Replicated:
+            raise ValueError(
+                f"transformer_config.embedding_placement {placement.value!r} requires device_config.enable_tp: true"
+            )
+        return {"embedding_placement": placement} if resolved_type == "llama" else {}
+    if mesh.tensor_parallel and resolved_type == "llama" and hf_cfg.get("tie_word_embeddings") is True:
         return {"embedding_placement": EmbeddingPlacement.VocabParallel}
     return {}
 

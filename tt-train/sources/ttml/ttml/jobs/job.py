@@ -167,11 +167,12 @@ class TrainingJob:
     def cleanup(self) -> None:
         """Free the run and close the device. Safe to call more than once, and after a failure anywhere in ``setup``
         or ``train``; the callbacks are kept for the next run."""
-        try:
-            ttml.autograd.AutoContext.get_instance().reset_graph()
-        except Exception:  # noqa: BLE001 -- nothing to reset without a device
-            pass
         mesh_open = self._mesh_open
+        if mesh_open:
+            try:
+                ttml.autograd.AutoContext.get_instance().reset_graph()
+            except Exception:  # noqa: BLE001 -- nothing to reset without a device
+                pass
         self._reset()
         gc.collect()
         if mesh_open:

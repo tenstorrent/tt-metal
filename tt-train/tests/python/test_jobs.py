@@ -327,14 +327,54 @@ def test_the_config_is_checked_field_by_field(expect_error):
             lambda c: _sft(c)["checkpoint"].update(base_model_name_or_path="   "),
             r"sft_config\.checkpoint\.base_model_name_or_path",
         ),
+        (
+            lambda c: _sft(c)["checkpoint"].update(base_model_name_or_path=b"org/model"),
+            r"sft_config\.checkpoint\.base_model_name_or_path",
+        ),
         (lambda c: c["training_config"].update(checkpoint_dir="   "), "training_config.checkpoint_dir"),
+        (lambda c: c["training_config"].update(warmup_ratio=1.5), "training_config.warmup_ratio must be at most 1.0"),
+        (lambda c: c["training_config"].update(min_lr_ratio=2.0), "training_config.min_lr_ratio must be at most 1.0"),
+        (
+            lambda c: c["training_config"].update(use_clip_grad_norm=True, clip_grad_norm_max_norm=0.0),
+            "clip_grad_norm_max_norm must be a finite number greater than 0.0",
+        ),
+        (lambda c: c["training_config"].update(model_config=123), "training_config.model_config must be a file path"),
+        (lambda c: c["training_config"].update(model_config=""), "training_config.model_config must be a file path"),
+        (lambda c: c.update(multihost_config=True), "multihost_config must be a mapping or file path"),
+        (
+            lambda c: c["training_config"].update(multihost_config=["h1"]),
+            "training_config.multihost_config must be a mapping or file path",
+        ),
+        (
+            lambda c: c.update(device_config={"mesh_shape": [1, 2]}),
+            "opens 2 devices with no parallelism enabled",
+        ),
+        (
+            lambda c: c.update(device_config={"mesh_shape": [1, 1], "device_ids": "0"}),
+            "device_config.device_ids must be a sequence",
+        ),
+        (
+            lambda c: c.update(device_config={"mesh_shape": [1, 1], "device_ids": [-1]}),
+            "device_config.device_ids must be a whole number of at least 0",
+        ),
+        (
+            lambda c: c.update(device_config={"mesh_shape": [1, 2], "enable_ddp": True, "device_ids": [0, 0]}),
+            "device_config.device_ids must not contain duplicates",
+        ),
+        (
+            lambda c: c.update(device_config={"mesh_shape": [1, 1], "device_ids": [0, 1]}),
+            r"device_config.device_ids has 2 device\(s\), expected 1",
+        ),
     ],
 )
 def test_strict_config_types_reject_bools_non_finite_and_blank_strings(mutate, message, expect_error):
     config = _config(out="out")
+    if "model_config" in message:
+        del config["transformer_config"]
     mutate(config)
     with expect_error(ValueError, message):
         read_config(config)
+    assert read_config({**_config(), "device_config": {"moe_axis": None}}).device.moe_axis == -1
 
 
 def test_a_key_the_config_leaves_out_means_what_it_means_to_train_py():
@@ -430,10 +470,16 @@ def test_resolve_hf_dir_expands_tilde_local_directory(tmp_path, monkeypatch, exp
 
     model_dir = tmp_path / "local_model"
     model_dir.mkdir()
+    local_file = tmp_path / "config.json"
+    local_file.write_text("{}\n")
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     assert resolve_hf_dir("~/local_model") == str(model_dir)
+    assert resolve_hf_dir("  ~/local_model  ") == str(model_dir)
     with expect_error(ValueError, "is a local directory"):
         resolve_hf_dir("~/local_model", revision="main")
+    with expect_error(FileNotFoundError, "is not a directory"):
+        resolve_hf_dir("config.json")
 
 
 def test_a_revision_of_a_local_directory_is_refused(hf_dir, expect_error):
@@ -513,6 +559,18 @@ def test_tied_llama_defaults_to_vocab_parallel_under_tp(tied_hf_dir, expect_erro
     }
     _refused_before_a_device_opens(explicit_replicated, ValueError, "VocabParallel", expect_error)
 
+    # embedding_placement is rejected cleanly for non-Llama models and for sharded placement without TP.
+    sharded_no_tp = {
+        **_config(tied_hf_dir),
+        "transformer_config": {"max_sequence_length": SEQ, "embedding_placement": "vocab_parallel"},
+    }
+    _refused_before_a_device_opens(sharded_no_tp, ValueError, "requires device_config.enable_tp: true", expect_error)
+    qwen_placement = {
+        **_config(tied_hf_dir),
+        "transformer_config": {"max_sequence_length": SEQ, "model_type": "qwen3", "embedding_placement": "replicated"},
+    }
+    _refused_before_a_device_opens(qwen_placement, ValueError, "only supported for 'llama' models", expect_error)
+
 
 @pytest.mark.parametrize(
     "patch,message",
@@ -587,7 +645,10 @@ def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(monkeyp
 
     class BrokenCb(JobCallback):
         def on_setup_error(self, job, exception):
-            raise RuntimeError("broken callback must not mask original error")
+            raise RuntimeError("broken setup callback must not mask original error")
+
+        def on_train_error(self, trainer, exception):
+            raise RuntimeError("broken train callback must not mask original error")
 
     record = Record()
     plain = TrainerCallback()
@@ -641,6 +702,39 @@ def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(monkeyp
         job.cleanup()
     assert closed == [True], "cleanup closes the mesh opened before the failure"
 
+    # Happy-path trainer: second train() raises, consecutive setup() cleans up implicitly, and on_train_error isolates.
+    class OkThenFailTrainer:
+        step = 0
+
+        def __init__(self, fail: bool = False) -> None:
+            self.fail = fail
+            self.runs = 0
+
+        def train(self) -> None:
+            self.runs += 1
+            if self.fail:
+                raise RuntimeError("boom in train")
+
+    monkeypatch.setattr(job_mod.Checkpoints, "find_resume", lambda *_: None)
+    monkeypatch.setattr(job_mod.sft, "build_trainer", lambda *_: OkThenFailTrainer())
+    record2 = Record()
+    job2 = TrainingJob([BrokenCb(), plain, record2], dataset=_provider())
+    try:
+        job2.setup(_config())
+        job2.train()
+        with expect_error(RuntimeError, r"train\(\) runs once per setup\(\)"):
+            job2.train()
+        # Consecutive setup() without cleanup() closes the previous mesh first.
+        monkeypatch.setattr(job_mod.sft, "build_trainer", lambda *_: OkThenFailTrainer(fail=True))
+        job2.setup(_config())
+        assert len(closed) == 2
+        with expect_error(RuntimeError, "boom in train"):
+            job2.train()
+        assert ("train_error", "boom in train") in record2.events
+    finally:
+        job2.cleanup()
+    assert len(closed) == 3
+
 
 def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeypatch, expect_error):
     """Device-free checks on Checkpoints: symlink/Unicode safety, keep_last protection, resume identity, revision,
@@ -659,8 +753,10 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     real_other = tmp_path / "other"
     real_other.mkdir()
     (tmp_path / "ckpt-step-99").symlink_to(real_other)
-    # Pre-existing higher-step incomplete dir must NOT cause keep_last=1 to delete newly saved ckpt-step-2.
+    # Pre-existing higher-step incomplete AND complete dirs must NOT cause keep_last=1 to delete newly saved ckpt-step-2.
     (tmp_path / "ckpt-step-10").mkdir()
+    (tmp_path / "ckpt-step-20").mkdir()
+    (tmp_path / "ckpt-step-20" / TRAINER_STATE).write_text("{}\n")
     # Pre-existing lower-step complete dir SHOULD be rotated out.
     (tmp_path / "ckpt-step-1").mkdir()
     (tmp_path / "ckpt-step-1" / TRAINER_STATE).write_text("{}\n")
@@ -682,7 +778,8 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
 
     saved_path = ckpts.save(trainer)
     assert saved_path == str(tmp_path / "ckpt-step-2")
-    assert (tmp_path / "ckpt-step-2" / TRAINER_STATE).is_file(), "just-saved checkpoint preserved"
+    assert (tmp_path / "ckpt-step-2" / TRAINER_STATE).is_file(), "just-saved checkpoint preserved despite ckpt-step-20"
+    assert (tmp_path / "ckpt-step-20" / TRAINER_STATE).is_file()
     assert not (tmp_path / "ckpt-step-1").exists(), "older complete checkpoint rotated"
     assert (tmp_path / "ckpt-step-10").exists(), "incomplete higher-step dir untouched"
     assert (tmp_path / "ckpt-step-99").is_symlink(), "symlink never deleted"
@@ -698,14 +795,51 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     tt_cfg = read_config(_config(out=tt_dir, fmt="tt"))
     tt_ckpts = Checkpoints(tt_cfg, fake_provider)
     (tt_dir / "ckpt-step-4" / STATE_DIR).mkdir(parents=True)  # incomplete (no index.json)
+    (tt_dir / "ckpt-step-4" / TRAINER_STATE).write_text("{}\n")
     (tt_dir / "ckpt-step-2" / STATE_DIR).mkdir(parents=True)
+    (tt_dir / "ckpt-step-2" / TRAINER_STATE).write_text("{}\n")
     monkeypatch.setattr(dcp, "is_complete", lambda p: p.endswith("ckpt-step-2/state"))
     assert tt_ckpts.latest_state() == str(tt_dir / "ckpt-step-2")
+    assert not tt_ckpts._is_complete_checkpoint(tt_dir / "ckpt-step-4")
+    assert tt_ckpts._is_complete_checkpoint(tt_dir / "ckpt-step-2")
 
     monkeypatch.setattr(dcp, "read_header", lambda p: {"step": 2})
     with expect_error(ValueError, "no ttml.jobs run saved it"):
         tt_ckpts.find_resume(10)
 
+    # Malformed step in header fails cleanly pre-device.
+    for bad_step in (None, True, -1):
+        monkeypatch.setattr(dcp, "read_header", lambda p, s=bad_step: {"step": s, IDENTITY: tt_ckpts.identity})
+        with expect_error(ValueError, "invalid 'step'"):
+            tt_ckpts.find_resume(10)
+
+    # Canonical resume_identity: defaults (amsgrad=False, precision={}) match omitted; SGD momentum toggle is refused.
+    monkeypatch.setattr(dcp, "read_header", lambda p: {"step": 2, IDENTITY: tt_ckpts.identity})
+    default_equivalent = read_config(
+        {
+            **_config(out=tt_dir, fmt="tt", optimizer={"type": "AdamW", "lr": 1e-4, "amsgrad": False}),
+            "training_config": {
+                **_config(out=tt_dir, fmt="tt", optimizer={"type": "AdamW", "lr": 1e-4, "amsgrad": False})[
+                    "training_config"
+                ],
+                "precision": {},
+            },
+        }
+    )
+    assert Checkpoints(default_equivalent, fake_provider).find_resume(10) == str(tt_dir / "ckpt-step-2")
+
+    sgd_plain = Checkpoints(
+        read_config(_config(out=tt_dir, fmt="tt", optimizer={"type": "SGD", "lr": 1e-3})), fake_provider
+    )
+    monkeypatch.setattr(dcp, "read_header", lambda p: {"step": 2, IDENTITY: sgd_plain.identity})
+    sgd_mom = Checkpoints(
+        read_config(_config(out=tt_dir, fmt="tt", optimizer={"type": "SGD", "lr": 1e-3, "momentum": 0.9})),
+        fake_provider,
+    )
+    with expect_error(ValueError, r"training_config\.optimizer\.has_momentum"):
+        sgd_mom.find_resume(10)
+
+    # Restore header to tt_ckpts.identity for precision/amsgrad mismatch checks.
     monkeypatch.setattr(dcp, "read_header", lambda p: {"step": 2, IDENTITY: tt_ckpts.identity})
     prec_cfg = read_config(
         {
@@ -737,6 +871,7 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     opt = FakeOpt(
         {
             "steps": 0,
+            "loss_scale": 1024.0,  # custom Python optimizer progress scalar must NOT be reset
             "param_groups.0.lr": 1e-4,
             "param_groups.0.initial_lr": 1e-4,
             "param_groups.0.weight_decay": 0.05,
@@ -754,6 +889,7 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
             tr.optimizer.set_state_dict(
                 {
                     "steps": 2,
+                    "loss_scale": 512.0,
                     "param_groups.0.lr": 1e-3,
                     "param_groups.0.initial_lr": 1e-3,
                     "param_groups.0.weight_decay": 0.01,
@@ -766,6 +902,7 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     monkeypatch.setattr(tt_ckpts, "_state_io", lambda *_: FakeStateIO())
     assert tt_ckpts.load(fake_trainer, str(tt_dir / "ckpt-step-2")) == 2
     assert opt.state["steps"] == 2
+    assert opt.state["loss_scale"] == pytest.approx(512.0)
     assert opt.state["exp_avg"] == {"w": "restored_moment"}
     assert opt.state["param_groups.0.lr"] == pytest.approx(1e-4)
     assert opt.state["param_groups.0.initial_lr"] == pytest.approx(1e-4)
@@ -809,7 +946,10 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
     with expect_error(ValueError, "runner_type 'bogus'"):
         runner_overrides(ModelSettings("hf", str(hf_dir), SEQ, runner_type="bogus"))
     assert _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=None)) == 0
+    assert _pad_token_id(SimpleNamespace()) == 0
     assert _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=7)) == 7
+    with expect_error(ValueError, "must be non-negative"):
+        _pad_token_id(SimpleNamespace(pad_token_id=-1, eos_token_id=None))
     assert set(registered_components()) == {
         "training_config.sft_config.model.provider",
         "training_config.sft_config.data.provider",
