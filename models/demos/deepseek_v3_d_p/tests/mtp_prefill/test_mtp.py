@@ -30,7 +30,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3.mtp import (
     glm_mtp_predictor_reference,
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.tests._reuse import acquire_module
+from models.demos.deepseek_v3_d_p.tests._reuse import acquire_module, finish_transformer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.mtp_prefill.conftest import glm53_checkpoint_path
 from models.demos.deepseek_v3_d_p.tests.mtp_prefill.predictor_reference import (
@@ -1280,7 +1280,8 @@ def test_glm54_mtp_predictor_pcc(mesh_device, device_params, num_links, sp_axis,
                     )
             return raw, keys[slot]
         finally:
-            predictor.module.layer.release_sub_device_managers()
+            # The sparse MLA manager belongs to this mesh. A multi-turn predictor may still share it.
+            finish_transformer(predictor.module.layer)
 
     run(levels, False)
     if levels == 1:
