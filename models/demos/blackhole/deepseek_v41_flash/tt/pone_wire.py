@@ -2404,6 +2404,17 @@ class PoneBackend:
                     self._drop_halos(user)  # (the junk requests' halos: never loaded by a real request of this user)
                 finally:
                     self.engram = eng
+            if os.environ.get(
+                "DSV41_PH_ONE_KEYS", ""
+            ):  # (lane rf-phost: single served non-final keys, before the hit extras)
+                from models.demos.blackhole.deepseek_v41_flash.tt import ph_keys as PK
+
+                eng, self.engram = self.engram, False
+                try:
+                    PK.run(self, user, os.environ.get("DSV41_PONE_APC", "0") == "1")
+                    self._drop_halos(user)
+                finally:
+                    self.engram = eng
             if (
                 self._main_hits()
             ):  # (DSV41_PFOPT_HIT_TRACES: the main size's resumed keys per start class, while the region has room)
