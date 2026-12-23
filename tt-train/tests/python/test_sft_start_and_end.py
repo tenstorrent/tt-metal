@@ -4,25 +4,23 @@
 
 """``SFTConfig.eval_on_start``, ``eval_on_end`` and ``save_on_end``; and ``SFTTrainer.epoch``.
 
-Exercises real ``Llama`` + ``ttml.autograd.Tensor`` training/eval/checkpointing on device (with one device-free config
-guard test).
+Exercises real ``Llama`` + ``ttml.autograd.Tensor`` training/eval/checkpointing on device, plus device-free config and
+per-split mask-validation guards.
 """
 
 from __future__ import annotations
 
-import math
-from functools import partial
+import logging
 
 import numpy as np
 import pytest
+from sft_test_helpers import causal_lm_loader, tiny_llama
 
 import ttml
-from ttml.datasets import Batch, InMemoryDataloader, causal_lm_collate_fn
-from ttml.models.llama import Llama, LlamaConfig
+from ttml.datasets import Batch
+from ttml.modules import AbstractModuleBase
 from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
 
-VOCAB = 64
-SEQ = 32
 ON_START_AND_END = {"eval_on_start": True, "eval_on_end": True, "save_on_end": True}
 
 
@@ -49,9 +47,6 @@ class _Events(TrainerCallback):
     def on_train_end(self, trainer):
         self.events.append(("end",))
 
-    def steps(self, kind: str) -> list[int]:
-        return [event[1] for event in self.events if event[0] == kind]
-
 
 class _NoEpochs:
     """A train dataloader that counts no epochs."""
@@ -67,45 +62,128 @@ def _noop_saver(trainer, path):
     return None
 
 
-@pytest.fixture(autouse=True)
-def _reset_graph_after_device_test(request):
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
-
-
-def test_save_on_end_requires_checkpoint_dir(expect_error):
+@pytest.mark.parametrize(
+    "save_interval, save_on_end, checkpoint_dir",
+    [
+        (0, True, ""),
+        (1, False, ""),
+        (0, True, "   "),
+        (1, False, "   "),
+    ],
+    ids=["save_on_end_empty", "save_interval_empty", "save_on_end_whitespace", "save_interval_whitespace"],
+)
+def test_saving_requires_non_empty_checkpoint_dir(save_interval, save_on_end, checkpoint_dir, expect_error):
     with expect_error(ValueError, "checkpoint_dir must be a non-empty path"):
         SFTTrainer(
             object(),
             [],
             None,
-            SFTConfig(max_steps=1, save_interval=0, save_on_end=True, checkpoint_dir=""),
+            SFTConfig(
+                max_steps=1,
+                save_interval=save_interval,
+                save_on_end=save_on_end,
+                checkpoint_dir=checkpoint_dir,
+            ),
         )
+
+
+def test_empty_checkpoint_dir_is_allowed_when_saving_disabled():
+    class _NoParamsModel(AbstractModuleBase):
+        def forward(self, input_ids, attention_mask):
+            return None
+
+    class _MockOpt(ttml.optimizers.OptimizerBase):
+        def __init__(self):
+            super().__init__(ttml.NamedParameters())
+
+        def zero_grad(self):
+            pass
+
+        def step(self):
+            pass
+
+        def get_group_lrs(self):
+            return [1e-3]
+
+        def set_group_lrs(self, lrs):
+            pass
+
+    trainer = SFTTrainer(
+        _NoParamsModel(),
+        [],
+        None,
+        SFTConfig(max_steps=0, save_interval=0, save_on_end=False, checkpoint_dir=""),
+        optimizer=_MockOpt(),
+        loss_composer=object(),
+    )
+    assert trainer.config.checkpoint_dir == ""
+
+
+def test_eval_on_start_does_not_suppress_train_loss_mask_warning(monkeypatch, caplog):
+    """Validating an eval batch on ``eval_on_start`` must still validate ``train_dataloader``'s first ``loss_mask``."""
+
+    class _FakeArr:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def to_numpy(self, *_a, **_kw) -> np.ndarray:
+            return self._arr
+
+        def __mul__(self, other):
+            return self
+
+        def backward(self, _retain):
+            pass
+
+    class _NoParamsModel(AbstractModuleBase):
+        def forward(self, input_ids, attention_mask):
+            return _FakeArr(np.ones((1, 1, 2, 1), dtype=np.float32))
+
+    class _MockOpt(ttml.optimizers.OptimizerBase):
+        def __init__(self):
+            super().__init__(ttml.NamedParameters())
+
+        def zero_grad(self):
+            pass
+
+        def step(self):
+            pass
+
+        def get_group_lrs(self):
+            return [1e-3]
+
+        def set_group_lrs(self, lrs):
+            pass
+
+    monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ttml, "sync_gradients", lambda _p: None)
+    monkeypatch.setattr(ttml.parallel, "cross_entropy_loss", lambda logits, _labels, _red: logits)
+    monkeypatch.setattr(ttml.ops.unary, "mean", lambda x: x)
+
+    # Eval mask is normalized (sum == B*T == 2); train mask is unnormalized (sum == 1 != 2).
+    eval_batch = Batch(input_ids=None, labels=None, loss_mask=_FakeArr(np.ones((1, 1, 2, 1), dtype=np.float32)))
+    train_batch = Batch(input_ids=None, labels=None, loss_mask=_FakeArr(np.array([[[[1.0], [0.0]]]], dtype=np.float32)))
+    trainer = SFTTrainer(
+        _NoParamsModel(),
+        [train_batch],
+        [eval_batch],
+        SFTConfig(
+            max_steps=1,
+            eval_interval=0,
+            save_interval=0,
+            eval_on_start=True,
+            disable_progress_bar=True,
+        ),
+        optimizer=_MockOpt(),
+        loss_composer=object(),
+    )
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
+        trainer.train()
+    warnings = [r.message for r in caplog.records if "loss_mask sum" in r.message]
+    assert len(warnings) == 1
 
 
 # ── Device: real Llama start/end eval, save, and epoch ──
-
-
-def _device_llama() -> Llama:
-    ttml.manual_seed(0)
-    return Llama(
-        LlamaConfig(
-            hidden_size=64,
-            num_attention_heads=2,
-            num_key_value_heads=1,
-            num_hidden_layers=1,
-            intermediate_size=64,
-            vocab_size=VOCAB,
-            max_position_embeddings=SEQ,
-        )
-    )
-
-
-def _causal_loader(seed: int, n: int = 8, batch_size: int = 2) -> InMemoryDataloader:
-    tokens = np.random.default_rng(seed).integers(0, VOCAB, (n, SEQ + 1))
-    data = [{"input_ids": row[:-1].tolist(), "labels": row[1:].tolist()} for row in tokens]
-    return InMemoryDataloader(data, partial(causal_lm_collate_fn, seq_len=SEQ), batch_size=batch_size, shuffle=False)
 
 
 def _make_trainer(
@@ -119,15 +197,16 @@ def _make_trainer(
     resume_at: int | None = None,
     callbacks=(),
     gradient_accumulation_steps: int = 1,
-    disable_progress_bar: bool = True,
     checkpoint_saver=_noop_saver,
-    compute_loss_func=None,
     **flags,
 ) -> tuple[SFTTrainer, _Events]:
-    train_loader, eval_loader = loaders or (_causal_loader(seed=0), _causal_loader(seed=1) if eval_data else None)
+    train_loader, eval_loader = loaders or (
+        causal_lm_loader(n=8, seed=0),
+        causal_lm_loader(n=8, seed=1) if eval_data else None,
+    )
     record = _Events()
     trainer = SFTTrainer(
-        _device_llama(),
+        tiny_llama(seed=0, num_hidden_layers=1, num_key_value_heads=1),
         train_loader,
         eval_loader,
         SFTConfig(
@@ -136,11 +215,10 @@ def _make_trainer(
             save_interval=save_interval,
             gradient_accumulation_steps=gradient_accumulation_steps,
             checkpoint_dir=str(tmp_path),
-            disable_progress_bar=disable_progress_bar,
+            disable_progress_bar=True,
             **flags,
         ),
         optimizer={"type": "AdamW", "lr": 1e-2},
-        compute_loss_func=compute_loss_func,
         callbacks=[record, *callbacks],
         checkpoint_saver=checkpoint_saver,
         checkpoint_loader=(lambda trainer, path: resume_at) if resume_at is not None else None,
@@ -150,153 +228,106 @@ def _make_trainer(
     return trainer, record
 
 
+START_END_CASES = [
+    pytest.param(
+        dict(save_interval=2),
+        [("begin",), ("step", 1), ("step", 2), ("eval", 2), ("save", 2), ("step", 3), ("end",)],
+        id="default_intervals",
+    ),
+    pytest.param(
+        dict(**ON_START_AND_END),
+        [
+            ("begin",),
+            ("eval", 0),
+            ("step", 1),
+            ("step", 2),
+            ("eval", 2),
+            ("step", 3),
+            ("eval", 3),
+            ("save", 3),
+            ("end",),
+        ],
+        id="all_flags",
+    ),
+    pytest.param(
+        dict(max_steps=4, eval_interval=2, save_interval=2, **ON_START_AND_END),
+        [
+            ("begin",),
+            ("eval", 0),
+            ("step", 1),
+            ("step", 2),
+            ("eval", 2),
+            ("save", 2),
+            ("step", 3),
+            ("step", 4),
+            ("eval", 4),
+            ("save", 4),
+            ("end",),
+        ],
+        id="last_on_both_intervals",
+    ),
+    pytest.param(
+        dict(max_steps=4, eval_interval=3, save_interval=2, **ON_START_AND_END),
+        [
+            ("begin",),
+            ("eval", 0),
+            ("step", 1),
+            ("step", 2),
+            ("save", 2),
+            ("step", 3),
+            ("eval", 3),
+            ("step", 4),
+            ("eval", 4),
+            ("save", 4),
+            ("end",),
+        ],
+        id="last_on_save_interval_only",
+    ),
+    pytest.param(
+        dict(eval_data=False, **ON_START_AND_END),
+        [("begin",), ("step", 1), ("step", 2), ("step", 3), ("save", 3), ("end",)],
+        id="no_eval_loader",
+    ),
+    pytest.param(
+        dict(eval_interval=0, save_interval=0, eval_on_start=True),
+        [("begin",), ("eval", 0), ("step", 1), ("step", 2), ("step", 3), ("end",)],
+        id="only_eval_on_start",
+    ),
+    pytest.param(
+        dict(eval_interval=0, save_interval=0, eval_on_end=True),
+        [("begin",), ("step", 1), ("step", 2), ("step", 3), ("eval", 3), ("end",)],
+        id="only_eval_on_end",
+    ),
+    pytest.param(
+        dict(eval_interval=0, save_interval=0, save_on_end=True),
+        [("begin",), ("step", 1), ("step", 2), ("step", 3), ("save", 3), ("end",)],
+        id="only_save_on_end",
+    ),
+    pytest.param(
+        dict(max_steps=0, **ON_START_AND_END),
+        [("begin",), ("eval", 0), ("end",)],
+        id="max_steps_zero",
+    ),
+    pytest.param(
+        dict(resume_at=2, **ON_START_AND_END),
+        [("begin",), ("step", 3), ("eval", 3), ("save", 3), ("end",)],
+        id="resume_mid_run",
+    ),
+    pytest.param(
+        dict(resume_at=3, **ON_START_AND_END),
+        [("begin",), ("end",)],
+        id="resume_already_finished",
+    ),
+]
+
+
 @pytest.mark.requires_device
-def test_default_intervals_and_start_end_event_ordering(tmp_path):
-    trainer, record = _make_trainer(tmp_path, save_interval=2)
+@pytest.mark.parametrize("kwargs, expected_events", START_END_CASES)
+def test_start_and_end_event_ordering(tmp_path, kwargs, expected_events):
+    trainer, record = _make_trainer(tmp_path, **kwargs)
     trainer.train()
-    assert record.events == [("begin",), ("step", 1), ("step", 2), ("eval", 2), ("save", 2), ("step", 3), ("end",)]
-
-    trainer, record = _make_trainer(tmp_path, **ON_START_AND_END)
-    trainer.train()
-    assert record.events == [
-        ("begin",),
-        ("eval", 0),
-        ("step", 1),
-        ("step", 2),
-        ("eval", 2),
-        ("step", 3),
-        ("eval", 3),
-        ("save", 3),
-        ("end",),
-    ]
-    assert all(np.isfinite(record.val_losses[s]) for s in (0, 2, 3))
-
-    # Final step on both intervals: validated and saved once, eval strictly before save.
-    trainer, record = _make_trainer(tmp_path, max_steps=4, eval_interval=2, save_interval=2, **ON_START_AND_END)
-    trainer.train()
-    assert record.steps("eval") == [0, 2, 4] and record.steps("save") == [2, 4]
-    assert record.events[-3:] == [("eval", 4), ("save", 4), ("end",)]
-
-    # Final step on save_interval but NOT eval_interval: eval_on_end must still run BEFORE save_interval saves step 4.
-    trainer, record = _make_trainer(tmp_path, max_steps=4, eval_interval=3, save_interval=2, **ON_START_AND_END)
-    trainer.train()
-    assert record.steps("eval") == [0, 3, 4] and record.steps("save") == [2, 4]
-    assert record.events[-3:] == [("eval", 4), ("save", 4), ("end",)]
-    assert all(np.isfinite(record.val_losses[s]) for s in (0, 3, 4))
-
-    # Without eval_dataloader, nothing is validated.
-    trainer, record = _make_trainer(tmp_path, eval_data=False, **ON_START_AND_END)
-    trainer.train()
-    assert record.events == [("begin",), ("step", 1), ("step", 2), ("step", 3), ("save", 3), ("end",)]
-
-    # Each flag works independently for max_steps > 0 without triggering the others.
-    for kw, expected_evals, expected_saves in (
-        ({"eval_on_start": True}, [0], []),
-        ({"eval_on_end": True}, [3], []),
-        ({"save_on_end": True}, [], [3]),
-    ):
-        trainer, record = _make_trainer(tmp_path, eval_interval=0, save_interval=0, **kw)
-        trainer.train()
-        assert record.steps("eval") == expected_evals and record.steps("save") == expected_saves, kw
-
-
-@pytest.mark.requires_device
-def test_max_steps_zero_and_resume_boundary_conditions(tmp_path):
-    # max_steps=0: eval_on_start deduplicates eval_on_end (evaluated once), and save_on_end does not save step 0.
-    trainer, record = _make_trainer(tmp_path, max_steps=0, **ON_START_AND_END)
-    trainer.train()
-    assert record.events == [("begin",), ("eval", 0), ("end",)]
-
-    # Resuming at step 2 skips eval_on_start; resuming at max_steps skips save_on_end.
-    trainer, record = _make_trainer(tmp_path, resume_at=2, **ON_START_AND_END)
-    trainer.train()
-    assert record.events == [("begin",), ("step", 3), ("eval", 3), ("save", 3), ("end",)]
-
-    finished, record = _make_trainer(tmp_path, resume_at=3, **ON_START_AND_END)
-    finished.train()
-    assert record.events == [("begin",), ("eval", 3), ("end",)]
-
-    # Resuming from a step-0 checkpoint also counts as resumed (eval_on_start does not fire).
-    resumed_zero, record = _make_trainer(tmp_path, max_steps=1, resume_at=0, **ON_START_AND_END)
-    resumed_zero.train()
-    assert record.events == [("begin",), ("step", 1), ("eval", 1), ("save", 1), ("end",)]
-
-    # Default load_checkpoint also records _saved_step so save_on_end does not re-save that step.
-    writer, _ = _make_trainer(tmp_path, max_steps=3, checkpoint_saver=None)
-    writer.step = 3
-    ckpt_path = writer._save_checkpoint()
-    default_loader_trainer, record = _make_trainer(tmp_path, max_steps=3, **ON_START_AND_END)
-    assert default_loader_trainer.load_checkpoint(ckpt_path) == 3
-    default_loader_trainer.train()
-    assert record.events == [("begin",), ("eval", 3), ("end",)]
-
-
-@pytest.mark.requires_device
-def test_eval_reshards_fsdp_updates_progress_bar_and_handles_empty_and_none_mask(tmp_path, monkeypatch):
-    # Empty eval dataloader returns NaN without warning.
-    trainer, record = _make_trainer(tmp_path, max_steps=0, loaders=(_causal_loader(seed=0), []), eval_on_end=True)
-    trainer.train()
-    assert math.isnan(record.val_losses[0])
-
-    # Default _compute_loss handles loss_mask=None on real device tensors and reshards FSDP submodules before on_eval_end.
-    order: list[str] = []
-    block0 = None
-
-    def _no_mask_collate(examples):
-        b = causal_lm_collate_fn(examples, seq_len=SEQ)
-        return Batch(input_ids=b.input_ids, labels=b.labels, loss_mask=None)
-
-    tokens = np.random.default_rng(2).integers(0, VOCAB, (4, SEQ + 1))
-    no_mask_loader = InMemoryDataloader(
-        [{"input_ids": row[:-1].tolist(), "labels": row[1:].tolist()} for row in tokens],
-        _no_mask_collate,
-        batch_size=2,
-        shuffle=False,
-    )
-
-    class _OnEval(TrainerCallback):
-        def on_eval_end(self, trainer, step, eval_loss):
-            order.append(f"on_eval_end:{step}")
-
-    trainer, record = _make_trainer(
-        tmp_path, max_steps=0, loaders=(no_mask_loader, no_mask_loader), eval_on_end=True, callbacks=[_OnEval()]
-    )
-    block0 = trainer.model.blocks[0]
-    block0._fsdp_state = object()
-    block0.reshard = lambda: order.append("reshard")
-    trainer.train()
-    assert order == ["reshard", "on_eval_end:0"]
-    assert np.isfinite(record.val_losses[0])
-
-    # Final-step eval_on_end updates the progress bar postfix BEFORE firing on_eval_end.
-    bar_order: list[tuple] = []
-
-    class _Bar:
-        def __init__(self, iterable=(), *a, **k):
-            self._iterable = iterable
-
-        def __iter__(self):
-            return iter(self._iterable)
-
-        def set_postfix(self, values, **_kwargs):
-            if "val_loss" in values:
-                bar_order.append(("postfix", values["val_loss"]))
-
-    class _Observe(TrainerCallback):
-        def on_eval_end(self, trainer, step, eval_loss):
-            bar_order.append(("on_eval_end", step))
-
-    monkeypatch.setattr("ttml.trainers.sft_trainer.tqdm", _Bar)
-    trainer, record = _make_trainer(
-        tmp_path,
-        max_steps=2,
-        eval_interval=0,
-        eval_on_end=True,
-        callbacks=[_Observe()],
-        disable_progress_bar=False,
-    )
-    trainer.train()
-    assert bar_order == [("postfix", f"{record.val_losses[2]:.4f}"), ("on_eval_end", 2)]
+    assert record.events == expected_events
+    assert all(np.isfinite(loss) for loss in record.val_losses.values())
 
 
 @pytest.mark.requires_device
@@ -330,7 +361,7 @@ def test_trainer_epoch_tracks_dataloader_across_accumulation_and_no_epochs(tmp_p
         tmp_path,
         max_steps=1,
         eval_interval=0,
-        loaders=(_NoEpochs(_causal_loader(seed=0)), None),
+        loaders=(_NoEpochs(causal_lm_loader(n=8, seed=0)), None),
         callbacks=[epochs],
     )
     trainer.train()

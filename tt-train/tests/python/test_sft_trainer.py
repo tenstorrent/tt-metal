@@ -232,6 +232,15 @@ def test_in_memory_dataloader_epoch_property():
     restored.set_state_dict({"seed": 0, "epoch": 3, "position": 1})
     assert restored.epoch == 3
 
+    # Resuming from the last batch of an epoch leaves epoch at 0 until exhaustion advances it to 1.
+    at_boundary = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)
+    at_boundary.set_state_dict({"seed": 0, "epoch": 0, "position": 2})
+    assert at_boundary.epoch == 0
+    assert next(iter(at_boundary), None) is None
+    assert at_boundary.epoch == 1
+    assert next(iter(at_boundary)) is not None
+    assert at_boundary.epoch == 1
+
 
 # ---------------------------------------------------------------------------
 # LoraConfig re-export

@@ -15,26 +15,22 @@ from __future__ import annotations
 
 import logging
 from enum import IntEnum
-from functools import partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
 import pytest
+from sft_test_helpers import causal_lm_loader, tiny_llama as _model
 
 import ttml
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import tt_metal_version
-from ttml.datasets import InMemoryDataloader, TTMLDataloader, causal_lm_collate_fn
+from ttml.datasets import InMemoryDataloader, TTMLDataloader
 from ttml.distributed_checkpointing import _index, _load
-from ttml.models.llama import Llama, LlamaConfig
-from ttml.modules import LoraConfig, LoraModel
 from ttml.parallel import TPStrategy
 from ttml.trainers import DcpCheckpointing, SFTConfig, SFTTrainer, TrainerCallback
 from ttml.trainers.dcp_checkpointing import _stateful
 
-VOCAB = 64
-SEQ = 32
 BATCH = 2
 STEPS = 4
 
@@ -279,40 +275,6 @@ def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path,
 # ── Device tests ──
 
 
-def _dataset(n: int = 24) -> list[dict]:
-    rng = np.random.default_rng(0)
-    tokens = rng.integers(0, VOCAB, (n, SEQ + 1))
-    return [{"input_ids": row[:-1].tolist(), "labels": row[1:].tolist()} for row in tokens]
-
-
-def _model(
-    seed: int,
-    lora: bool = False,
-    tp_strategy: TPStrategy = TPStrategy.NONE,
-    dropout: float = 0.0,
-    lora_seed: int | None = None,
-):
-    ttml.manual_seed(seed)
-    np.random.seed(seed if lora_seed is None else lora_seed)  # LoRA's A is drawn from numpy's global generator
-    model = Llama(
-        LlamaConfig(
-            hidden_size=64,
-            num_attention_heads=2,
-            num_key_value_heads=2,  # one per device under tensor parallel over two
-            num_hidden_layers=2,
-            intermediate_size=64,
-            vocab_size=VOCAB,
-            max_position_embeddings=SEQ,
-            attention_dropout=dropout,
-            mlp_dropout=dropout,
-            tp_strategy=tp_strategy,
-        )
-    )
-    if lora:
-        model = LoraModel(model, LoraConfig(rank=4, alpha=8, target_modules=["qkv_linear", "w2"]))
-    return model
-
-
 def _trainer(
     model,
     checkpoint_dir,
@@ -325,9 +287,7 @@ def _trainer(
     gradient_accumulation_steps: int = 1,
     warmup_steps: int = 0,
 ):
-    loader = InMemoryDataloader(
-        _dataset(dataset_size), partial(causal_lm_collate_fn, seq_len=SEQ), batch_size=BATCH, shuffle=True, seed=1
-    )
+    loader = causal_lm_loader(dataset_size, batch_size=BATCH, shuffle=True, seed=0, loader_seed=1)
     saver = (lambda tr, _p: io.save(tr, Path(checkpoint_dir) / dcp.step_dir_name(tr.step))) if io else None
     return SFTTrainer(
         model,
