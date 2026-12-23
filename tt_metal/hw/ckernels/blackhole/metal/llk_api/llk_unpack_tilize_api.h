@@ -52,7 +52,7 @@ __attribute__((always_inline)) inline void llk_unpack_tilize_impl(
 }
 
 // Old-argument forms, kept for the experimental/2_0 callers and kernels outside this repo.
-inline void llk_unpack_tilize_init_impl(
+__attribute__((always_inline)) inline void llk_unpack_tilize_init_impl(
     const std::uint32_t src_format,
     const std::uint32_t dst_format,
     const std::uint32_t ct_dim,
@@ -63,7 +63,7 @@ inline void llk_unpack_tilize_init_impl(
         src_format, dst_format, ct_dim, ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
 }
 
-inline void llk_unpack_tilize_impl(
+__attribute__((always_inline)) inline void llk_unpack_tilize_impl(
     const std::uint32_t base_address,
     const std::uint32_t tile_index,
     const std::uint32_t src_format,
