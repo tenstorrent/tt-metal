@@ -40,7 +40,8 @@ ttsl::hash::hash_t SparseDispatch2dDeviceOperation::compute_program_hash(
         t.xbuf.tensor_spec(),
         t.route.tensor_spec(),
         t.sems.tensor_spec(),
-        t.arena.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.arena->tensor_spec()) : std::nullopt);
+        t.arena.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.arena->tensor_spec()) : std::nullopt,
+        balanced_spans_enabled());
 }
 
 void SparseDispatch2dDeviceOperation::validate_on_program_cache_miss(

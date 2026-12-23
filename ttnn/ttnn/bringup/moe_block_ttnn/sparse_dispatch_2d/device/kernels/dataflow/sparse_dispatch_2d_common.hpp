@@ -10,6 +10,9 @@
 //   route_words                route words per own row (1: mask | order << 16 | link << 17;
 //                              2: mask, order | link << 1)
 //   wrap_x, wrap_y             0 / 1: the axis is a ring
+//   balanced_spans             0 / 1 (rf-pstep2, DSV41_RFP2_DISPATCH_BAL): 1: the ring tables below are built here with
+//   the
+//                              balanced policy and GMAX is their reach's last generation (not last_generation)
 // and the two ring span tables as defines (comma lists, which initialise the arrays below):
 //   SPARSE_DISPATCH_XRING, SPARSE_DISPATCH_YRING   ring_table(C, wrap_x), ring_table(R, wrap_y)
 //
@@ -35,13 +38,101 @@ constexpr uint32_t IDLE_PORT = lay::kIdlePort;
 constexpr uint32_t R = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMeshRows);
 constexpr uint32_t C = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMeshColumns);
 constexpr uint32_t S = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsPerChip);
-constexpr uint32_t GMAX = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kLastGeneration);
+constexpr uint32_t GMAX_HOST = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kLastGeneration);
 constexpr bool WRAP_X = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapX) != 0;
 constexpr bool WRAP_Y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapY) != 0;
 // ring spans by the destination mask rotated to the position (a ring looks the same from every chip: 2^n x 2 bytes, not
 // n x 2^n x 2, which an 8-ring would put at 4 KB of the RISC's local memory); a line's span needs no table
-constexpr uint8_t XRING[WRAP_X ? (1u << C) * 2 : 1] = {SPARSE_DISPATCH_XRING};
-constexpr uint8_t YRING[WRAP_Y ? (1u << R) * 2 : 1] = {SPARSE_DISPATCH_YRING};
+constexpr uint8_t XRING_HOST[WRAP_X ? (1u << C) * 2 : 1] = {SPARSE_DISPATCH_XRING};
+constexpr uint8_t YRING_HOST[WRAP_Y ? (1u << R) * 2 : 1] = {SPARSE_DISPATCH_YRING};
+constexpr bool BALANCED = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kBalancedSpans) != 0;
+// (rf-pstep2, balanced_spans) ring span tables built at compile time, balanced policy: among the (a, b) arcs
+// (a hops forward, b backward from position 0) covering every set position of the rotated mask, the smallest max(a, b),
+// then the smallest a + b, then (a, b) order; `tie` picks the second of several. (The host's ring_table minimises a + b
+// first: on an 8-ring a mask at offsets 1..6 goes 6 hops one way; balanced it goes at most 4.)
+template <uint32_t n>
+constexpr uint8_t bal_entry(uint32_t tmask, uint32_t tie) {
+    bool any = false;
+    for (uint32_t x = 1; x < n; ++x) {
+        any = any || ((tmask >> x) & 1u);
+    }
+    if (!any) {
+        return 0;
+    }
+    uint32_t best_m = 255, best_s = 255;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        uint32_t seen = 0;
+        uint8_t first = 0;
+        for (uint32_t a = 0; a < n; ++a) {
+            for (uint32_t b = 0; b + a < n; ++b) {
+                bool covers = true;
+                for (uint32_t o = 1; o < n; ++o) {
+                    if (((tmask >> o) & 1u) && !(o <= a || n - o <= b)) {
+                        covers = false;
+                    }
+                }
+                if (!covers) {
+                    continue;
+                }
+                const uint32_t m = a > b ? a : b, s = a + b;
+                if (pass == 0) {
+                    if (m < best_m || (m == best_m && s < best_s)) {
+                        best_m = m;
+                        best_s = s;
+                    }
+                } else if (m == best_m && s == best_s) {
+                    const uint8_t v = static_cast<uint8_t>(a | (b << 4));
+                    if (seen == 0) {
+                        first = v;
+                    } else if (seen == 1 && tie == 1) {
+                        return v;
+                    }
+                    ++seen;
+                }
+            }
+        }
+        if (pass == 1) {
+            return first;
+        }
+    }
+    return 0;
+}
+template <uint32_t n, bool wrap>
+struct BalRing {
+    uint8_t v[wrap ? (1u << n) * 2 : 1];
+    constexpr BalRing() : v{} {
+        if (wrap) {
+            for (uint32_t rm = 0; rm < (1u << n); ++rm) {
+                for (uint32_t tie = 0; tie < 2; ++tie) {
+                    v[rm * 2 + tie] = bal_entry<n>(rm, tie);
+                }
+            }
+        }
+    }
+};
+// the most hops a ring table's span goes one way (a line: n - 1)
+template <uint32_t n, bool wrap>
+constexpr uint32_t ring_reach(const uint8_t* t, uint32_t len) {
+    if (!wrap) {
+        return n - 1;
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < len; ++i) {
+        const uint32_t f = t[i] & 15u, b = t[i] >> 4;
+        m = f > m ? f : m;
+        m = b > m ? b : m;
+    }
+    return m;
+}
+constexpr BalRing<C, WRAP_X && BALANCED> XRING_BAL{};
+constexpr BalRing<R, WRAP_Y && BALANCED> YRING_BAL{};
+constexpr const uint8_t* XRING = BALANCED ? XRING_BAL.v : XRING_HOST;
+constexpr const uint8_t* YRING = BALANCED ? YRING_BAL.v : YRING_HOST;
+// a row goes at most reach_x + reach_y hops (one leg an axis) and its last hop makes no entry
+constexpr uint32_t BAL_REACH =
+    ring_reach<C, WRAP_X>(XRING_BAL.v, sizeof(XRING_BAL.v)) + ring_reach<R, WRAP_Y>(YRING_BAL.v, sizeof(YRING_BAL.v));
+constexpr uint32_t GMAX = BALANCED ? (BAL_REACH >= 1 ? BAL_REACH - 1 : 0) : GMAX_HOST;
+static_assert(GMAX <= GMAX_HOST, "sparse_dispatch_2d: balanced END depth above the host's");
 constexpr uint32_t END = lay::kEndBit;
 constexpr uint32_t SKIP = lay::kSkipBit;
 constexpr uint32_t META_WORDS = lay::kEntryWords;

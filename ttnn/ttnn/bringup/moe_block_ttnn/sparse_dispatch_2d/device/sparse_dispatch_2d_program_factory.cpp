@@ -48,6 +48,7 @@ KernelDescriptor::NamedCompileTimeArgs mesh_named_args(const MeshTopology& topo,
         {names::kRouteWords, route_words(topo.num_chips())},
         {names::kWrapX, span.wrap_x ? 1u : 0u},
         {names::kWrapY, span.wrap_y ? 1u : 0u},
+        {names::kBalancedSpans, balanced_spans_enabled() ? 1u : 0u},
     };
 }
 

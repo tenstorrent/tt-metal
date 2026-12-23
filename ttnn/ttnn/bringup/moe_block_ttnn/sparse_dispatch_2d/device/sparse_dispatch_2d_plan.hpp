@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 #include <tt-metalium/core_coord.hpp>
@@ -47,6 +48,15 @@ PortWiring wiring(const MeshPlan& plan, ChipCoord chip, Dir d);
 // One single-core range per distinct port cell of every chip, in port-map order. The port kernels, CBs and semaphore
 // words sit on the union: a cell is one address on every chip, so a port addresses its peer's.
 std::vector<CoreRange> port_cell_ranges(const PortCores& cores);
+
+// rf-pstep2 (env DSV41_RFP2_DISPATCH_BAL=1, default off): the port kernels build their ring span tables themselves with
+// the balanced policy (the shortest longest arc first, then the fewest hops) and end the END wave at the generation
+// those spans can reach (a 4 x 8 torus: 4 + 2 - 1 = 5, not gmax()'s 9). The same rows land in the same slots; only the
+// paths and the END count change. A named compile-time arg (balanced_spans) and in the op's hash.
+inline bool balanced_spans_enabled() {
+    const char* e = std::getenv("DSV41_RFP2_DISPATCH_BAL");
+    return e != nullptr && e[0] == '1';
+}
 
 // GMAX: the last END generation, (C - 1) + (R - 1) - 1.
 inline uint32_t gmax(const MeshTopology& topo) { return (topo.C - 1) + (topo.R - 1) - 1; }
