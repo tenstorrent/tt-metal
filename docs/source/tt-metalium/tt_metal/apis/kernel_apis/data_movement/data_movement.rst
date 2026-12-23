@@ -35,6 +35,7 @@ Data Movement APIs
   noc_async_read_barrier_with_trid
   noc_async_write_barrier_with_trid
   noc_async_writes_flushed
+  noc_async_write_flushed_with_trid
   noc_async_posted_writes_flushed
 
   get_semaphore
