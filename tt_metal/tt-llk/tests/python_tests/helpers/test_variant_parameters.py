@@ -137,6 +137,30 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 
 @dataclass
+class MATMUL_RECONFIG_AFTER_INIT(TemplateParameter):
+    """Blackhole matmul: reconfigure the SrcA/SrcB formats and tile sizes between the unpack init and the execute."""
+
+    reconfig_after_init: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool MATMUL_RECONFIG_AFTER_INIT = {str(self.reconfig_after_init).lower()};"
+
+
+@dataclass
+class MATMUL_KERNEL_BROADCAST(TemplateParameter):
+    """Matmul unpack: kernel_broadcast_a / kernel_broadcast_b template arguments (tile count to wrap around, 0 = off)."""
+
+    kernel_broadcast_a: int = 0
+    kernel_broadcast_b: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr std::uint32_t MATMUL_KERNEL_BROADCAST_A = {self.kernel_broadcast_a};\n"
+            f"constexpr std::uint32_t MATMUL_KERNEL_BROADCAST_B = {self.kernel_broadcast_b};"
+        )
+
+
+@dataclass
 class CONFIGURE_REMAP(TemplateParameter):
     """Blackhole fast untilize / fast tilize: False selects the skip-remap math init (Dest remap already configured)."""
 
