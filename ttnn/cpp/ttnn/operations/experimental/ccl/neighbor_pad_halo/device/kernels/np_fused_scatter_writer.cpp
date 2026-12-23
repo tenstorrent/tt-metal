@@ -3,28 +3,27 @@
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/scratchpad.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 // neighbor_pad_halo padded-output mode: copies this core's interior sticks into the padded output.
 void kernel_main() {
-    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);    // interior source (input)
-    const uint32_t dst_addr = get_common_arg_val<uint32_t>(1);  // padded output
-    const uint32_t stick_start = get_arg_val<uint32_t>(0);
-    const uint32_t stick_count = get_arg_val<uint32_t>(1);
+    const uint32_t stick_start = get_arg(args::stick_start);
+    const uint32_t stick_count = get_arg(args::stick_count);
 
-    constexpr uint32_t page_size = get_compile_time_arg_val(0);
-    constexpr uint32_t Hp = get_compile_time_arg_val(1);
-    constexpr uint32_t Wp = get_compile_time_arg_val(2);
-    constexpr uint32_t Hd = get_compile_time_arg_val(3);
-    constexpr uint32_t Wd = get_compile_time_arg_val(4);
-    constexpr uint32_t pH = get_compile_time_arg_val(5);
-    constexpr uint32_t pW = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_id = get_compile_time_arg_val(7);
-    constexpr uint32_t batch = get_compile_time_arg_val(8);
+    constexpr uint32_t page_size = get_arg(args::page_size);
+    constexpr uint32_t Hp = get_arg(args::Hp);
+    constexpr uint32_t Wp = get_arg(args::Wp);
+    constexpr uint32_t Hd = get_arg(args::Hd);
+    constexpr uint32_t Wd = get_arg(args::Wd);
+    constexpr uint32_t pH = get_arg(args::pH);
+    constexpr uint32_t pW = get_arg(args::pW);
+    constexpr uint32_t batch = get_arg(args::batch);  // sticks per barrier batch (= staging entries)
 
-    constexpr auto x_args = TensorAccessorArgs<9>();
-    constexpr auto dst_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
-    const auto x_src = TensorAccessor(x_args, x_addr, page_size);
-    const auto dst = TensorAccessor(dst_args, dst_addr, page_size);
+    const auto x_src = TensorAccessor(tensor::input);
+    const auto dst = TensorAccessor(tensor::padded);
 
     auto dst_page = [&](uint32_t gi) -> uint32_t {
         const uint32_t t = gi / (Hd * Wd);
@@ -34,17 +33,18 @@ void kernel_main() {
         return t * (Hp * Wp) + (h + pH) * Wp + (pW + w);
     };
 
-    const uint32_t l1_base = get_write_ptr(cb_id);
+    Noc noc;
+    Scratchpad<uint8_t> staging(scratch::staging);
     const uint32_t end = stick_start + stick_count;
     for (uint32_t gi = stick_start; gi < end; gi += batch) {
         const uint32_t n = (end - gi < batch) ? (end - gi) : batch;
         for (uint32_t k = 0; k < n; k++) {
-            noc_async_read(get_noc_addr(gi + k, x_src), l1_base + k * page_size, page_size);
+            noc.async_read(x_src, staging, page_size, {.page_id = gi + k}, {.offset_bytes = k * page_size});
         }
-        noc_async_read_barrier();
+        noc.async_read_barrier();
         for (uint32_t k = 0; k < n; k++) {
-            noc_async_write(l1_base + k * page_size, get_noc_addr(dst_page(gi + k), dst), page_size);
+            noc.async_write(staging, dst, page_size, {.offset_bytes = k * page_size}, {.page_id = dst_page(gi + k)});
         }
-        noc_async_write_barrier();
+        noc.async_write_barrier();
     }
 }
