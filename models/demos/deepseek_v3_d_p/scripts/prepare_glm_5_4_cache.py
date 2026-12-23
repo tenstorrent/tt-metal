@@ -10,16 +10,23 @@ From the tt-metal checkout, with its Python environment active:
 
 Use an immutable local snapshot and a new cache location for each revision. The command opens a
 mock Galaxy and publishes the mesh directory only after the runtime's completeness checks pass.
+Pass --workers 2 or 3 to prepare independent layers concurrently (allow about 30 GiB RAM per worker).
 Serve with GLM54_HF_MODEL and PREFILL_TTNN_CACHE set to the same checkpoint and cache root.
 """
 
 import argparse
 import fcntl
 import json
+import multiprocessing
 import os
 import shutil
+import signal
 import tempfile
+import threading
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+from multiprocessing.reduction import DupFd
 from pathlib import Path
 
 from loguru import logger
@@ -39,7 +46,60 @@ def build_part(work: Path, name: str, writer: Callable[[Path], None]) -> None:
         part.rename(target)
 
 
-def build(checkpoint_dir: Path, cache_root: Path) -> Path:
+def _write_layer(checkpoint, config, mesh, idx: int, part: Path) -> None:
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
+
+    TtPrefillBlock.build_ttnn_cache(checkpoint.layer(idx), idx, part, mesh, config, GLM54Config)
+
+
+def _watch_publisher() -> None:
+    """Exit even an idle pool process if its publishing parent is killed."""
+    parent = multiprocessing.parent_process()
+
+    def watch() -> None:
+        parent.join()
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _worker_layer(checkpoint_dir: Path, work: Path, idx: int, publisher_lock) -> None:
+    """Spawned workers own their reader and mesh. Only the parent assembles and publishes."""
+    import ttnn
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
+    from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
+
+    # SCM_RIGHTS duplicates the same open file description and hence the parent's flock.
+    # An immediate retry cannot enter while a previous publisher's child can still rename a part.
+    with os.fdopen(publisher_lock.detach(), "a"):
+        checkpoint = GLM54Checkpoint(checkpoint_dir)
+        config = glm_5_4_hf_config()
+        enable_mtp_indexer_slot(config, config.num_hidden_layers)
+        mesh = ttnn.open_mesh_device(ttnn.MeshShape(8, 4))
+        try:
+            build_part(work, f"layer_{idx}", partial(_write_layer, checkpoint, config, mesh, idx))
+        finally:
+            ttnn.close_mesh_device(mesh)
+
+
+def _parallel_layers(checkpoint_dir: Path, work: Path, pending: list[int], workers: int, lock_fd: int) -> None:
+    # Submit at most one layer per process at a time. A failure drains only the bounded active batch;
+    # exiting the pool joins the children before the parent releases its publication lock.
+    with ProcessPoolExecutor(
+        max_workers=workers, mp_context=multiprocessing.get_context("spawn"), initializer=_watch_publisher
+    ) as pool:
+        for start in range(0, len(pending), workers):
+            futures = [
+                pool.submit(_worker_layer, checkpoint_dir, work, idx, DupFd(lock_fd))
+                for idx in pending[start : start + workers]
+            ]
+            for job in futures:
+                job.result()
+
+
+def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1) -> Path:
     import ttnn
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
     from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config, glm_5_4_hf_config
@@ -54,7 +114,6 @@ def build(checkpoint_dir: Path, cache_root: Path) -> Path:
     from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
     from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
     from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
-    from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
     from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker, mesh_cache_key
 
@@ -115,14 +174,12 @@ def build(checkpoint_dir: Path, cache_root: Path) -> Path:
 
             build_part(work, "embedding_and_head", embedding_and_head)
             build_part(work, "mtp_head", mtp_head)
-            for idx in range(config.num_hidden_layers + 1):
-
-                def write_layer(part: Path, layer_idx: int = idx) -> None:
-                    TtPrefillBlock.build_ttnn_cache(
-                        checkpoint.layer(layer_idx), layer_idx, part, mesh, config, GLM54Config
-                    )
-
-                build_part(work, f"layer_{idx}", write_layer)
+            pending = [idx for idx in range(config.num_hidden_layers + 1) if not (work / f"layer_{idx}").is_dir()]
+            if workers == 1:
+                for idx in pending:
+                    build_part(work, f"layer_{idx}", partial(_write_layer, checkpoint, config, mesh, idx))
+            else:
+                _parallel_layers(checkpoint_dir, work, pending, workers, lock.fileno())
 
             checkpoint.assert_generation(generation)
             # Hard links assemble the runtime's flat layout without duplicating the weight data.
@@ -165,13 +222,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--cache-root", type=Path, required=True)
+    parser.add_argument("--workers", type=int, choices=(1, 2, 3), default=1, help="concurrent layer conversions")
     args = parser.parse_args()
     # Set before importing TTNN, so driver calls during discovery are also mocked.
     root = Path(__file__).resolve().parents[4]
     os.environ["TT_METAL_MOCK_CLUSTER_DESC_PATH"] = str(
         root / "tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml"
     )
-    build(args.checkpoint, args.cache_root)
+
+    # Unwind the pool and join current writers on a scheduler cancellation, just as on Ctrl-C.
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+    build(args.checkpoint, args.cache_root, args.workers)
 
 
 if __name__ == "__main__":
