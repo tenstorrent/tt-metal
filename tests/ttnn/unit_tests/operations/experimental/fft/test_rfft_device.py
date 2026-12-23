@@ -16,7 +16,7 @@
 # Scope:
 #   - fp32 only
 #   - N_logical in {4096, 8192}   (N_inner = 2048 or 4096; both SPL range)
-#   - B pow-2 in {16}
+#   - B pow-2 in {16, 1024}
 #
 # Perf target: ~11-12 ns/point (roughly 2x over complex SPL at 23-24 ns/pt).
 
@@ -88,6 +88,14 @@ def test_rfft_device_correctness(device, N, B):
     print(f"  N={N:5d}  B={B:3d}  abs_err={abs_err:.3e}  rel_err={rel_err:.3e}")
 
     assert rel_err < 5e-5, f"rfft device mismatch at N={N}: rel_err={rel_err:.3e}"
+
+
+# 1024 rows put two or more rows on each core, so a core's later rows are checked too
+# (Blackhole rfft-r4 path at N=4096).
+@pytest.mark.parametrize("N", [4096])
+@pytest.mark.parametrize("B", [1024])
+def test_rfft_device_correctness_multi_row(device, N, B):
+    test_rfft_device_correctness(device, N, B)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -209,6 +217,7 @@ def test_rfft_device_perf(device, N, B):
 # ─────────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("N", [4096, 8192])
 @pytest.mark.parametrize("B", [16])
 def test_rfft_dc_and_nyquist_packing(device, N, B):
     torch.manual_seed(7)

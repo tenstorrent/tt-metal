@@ -22,7 +22,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // because every START_PERF_MEASURE zone is a four-thread rendezvous.
 #ifdef LLK_PERF_HW_STARTUP_ZONE
     // A kernel that times its hw startup defines LLK_PERF_HW_STARTUP_ZONE before including this header. The SFPU thread
-    // has no startup work here, so its zone is empty; it keeps the SFPU column of the HW_STARTUP row at 0 instead of empty.
+    // has no startup work here, so its zone is empty; it fills the SFPU column of the HW_STARTUP row with the zone's own cost.
     {
         ZONE_SCOPED("HW_STARTUP")
     }
