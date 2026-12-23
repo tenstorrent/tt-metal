@@ -87,3 +87,17 @@ def test_reader_evicts_before_reissuing_identical_key():
     batch.issue()
     assert reader.wait_for(6, timeout_s=1) == 6
     assert finished == [(1, "completed", 4), (2, "completed", 4)]
+
+
+def test_refill_owns_exact_edges_of_window_and_chunk():
+    for size in (2560, 5120):
+        batch = ContinuousBatch(1, size, size * 2, 2)
+        for n in (127, 128, 129, size - 1, size, size + 1, size + 127, size + 128, size + 129):
+            assert batch.submit(n, range(n)) == 0
+            parts = batch.issue()
+            expected = [(0, n)] if n <= size else [(0, size), (size, n)]
+            assert [(part.actual_start, part.actual_end) for part in parts] == expected
+            if len(expected) == 2:
+                assert batch.retire((0, size, n)) is None
+                assert batch.free_slot is None
+            assert batch.retire((0, *expected[0])) == (n, "completed", n)

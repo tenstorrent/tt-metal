@@ -147,7 +147,7 @@ def _host_index_sets(handoff, end, generator):
     return sets
 
 
-@pytest.mark.parametrize(
+HANDOFF_MESH = pytest.mark.parametrize(
     "mesh_device, device_params",
     [
         pytest.param(
@@ -159,9 +159,21 @@ def _host_index_sets(handoff, end, generator):
     ],
     indirect=["mesh_device", "device_params"],
 )
+
+
+@HANDOFF_MESH
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("positions", [1, 2])
-def test_glm54_loop_handoff(mesh_device, positions):
+def test_glm54_loop_handoff(mesh_device):
+    _check_loop_handoff(mesh_device, positions=1)
+
+
+@HANDOFF_MESH
+@pytest.mark.timeout(1800)
+def test_glm54_packed_loop_handoff(mesh_device):
+    _check_loop_handoff(mesh_device, positions=2)
+
+
+def _check_loop_handoff(mesh_device, positions: int) -> None:
     chunk = CHUNK // positions
     # Two independent slots, changing their wire order on replay, with partial ends.
     batches = (
