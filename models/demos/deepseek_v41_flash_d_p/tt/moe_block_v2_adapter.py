@@ -518,6 +518,9 @@ class TtMoEBlockV2Layer:
         if out.rc and not _rc_chunk_ok(chunk):  # (DSV41_RFP_P_RC_CHUNKS: this chunk routes home only)
             out.rc, out.rc_rep = 0, None
             out.slots = out.epc
+            # (the expert ids follow the slot count: chip k's ids [k slots, (k + 1) slots) - the 12 + R ids of the copied instance
+            # would point the flat expert's schedule at other experts' counts)
+            out.gidx = out._expert_ids()
         out._can_feed = None
         blk = out.block()
         # pone M1: the prepared head (router + shared expert) is shared when both blocks plan the head's weights in the
