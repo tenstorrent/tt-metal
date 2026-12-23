@@ -41,6 +41,15 @@ SWIN_IMAGE_DIR=<folder> pytest models/experimental/swin_s/demo/demo.py::test_swi
 
 ## Performance
 
+Batch 1 per device, 512x512 input, full grid, Release build:
+
+| Card | End-to-end, trace + 2CQ | Device kernel | Commit |
+|---|---|---|---|
+| Blackhole P100 (11x10) | 31 FPS | 31.76 samples/s | b23e2f3f26f |
+| Wormhole N300, one chip (8x8) | 16 FPS | 16.68 samples/s | b23e2f3f26f |
+
+On both chips of an N300 (`test_e2e_performant_dp`), the end-to-end throughput is 32 FPS.
+
 - Trace + 2CQ end-to-end throughput at batch 1, on one device and on every device of a mesh:
 
 ```sh
@@ -134,9 +143,9 @@ models/experimental/swin_s/
 
 ## Model Structure
 
-`SwinForImageClassification` from Hugging Face `transformers`, as torch-inspect
-([tt-shield](https://github.com/tenstorrent/tt-shield/tree/main/torch-inspect)) prints it, the repeated
-blocks folded and the dropouts, which do nothing at inference, left out:
+`SwinForImageClassification` from Hugging Face `transformers`
+(`microsoft/swin-small-patch4-window7-224`), the repeated blocks folded and the dropouts, which do
+nothing at inference, left out:
 
 ```
 SwinForImageClassification(
