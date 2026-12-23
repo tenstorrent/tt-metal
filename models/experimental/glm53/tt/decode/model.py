@@ -231,21 +231,23 @@ class GLM53DecodeStage:
         verify: bool = False,
         mtp_next: bool = False,
         block: int = 0,
-        drafter=None,
+        drafter: bool = False,
         taps=None,
         drafter_next: bool = False,
         moe_service=None,
     ):
         """``moe_service`` (a :class:`~.persistent_moe.MoEService`): the MoE layers it serves run on it (requested
         over D2D sockets from this stage's mesh), the rest in the stage. ``block``: the block verify step (``B_*``) with that many tokens a step instead of the MTP one;
-        ``drafter`` (the tail stage, block steps): makes the next step's drafts (:meth:`next_packet_block`), else
+        ``drafter`` (the last model stage, block steps with ``taps``): the DFlash 2 drafter on this stage
+        (:func:`build_drafter`) makes the next step's drafts (:meth:`next_packet_block`), else
         they are 0 (only a prompt's forced drafts are accepted then). ``taps`` (a
-        :class:`~.dflash2.DFlash2Taps`, block steps with a drafter stage): this stage adds its target layers' terms
+        :class:`~.dflash2.DFlash2Taps`, block steps with a drafter): this stage adds its target layers' terms
         to the drafter's running ``acc``, which every model stage passes on; ``drafter_next``: the last model stage,
         the drafter on the next (:class:`GLM53DFlashStage`, the pipeline's tail)."""
         assert not mtp_next or (last and mtp_src is None), "mtp_next: the last model stage, its MTP head on the next"
         assert not block or (2 <= block <= BLOCK_MAX and not mtp_next and mtp_src is None), "block: no MTP head"
-        self.block, self.drafter, self.taps, self.drafter_next = block, drafter, taps, drafter_next
+        assert not drafter or (block and last and taps is not None and not drafter_next), "drafter: the last stage's"
+        self.block, self.drafter, self.taps, self.drafter_next = block, None, taps, drafter_next
         assert not drafter_next or (block and last and taps is not None), "drafter_next: a block step's last stage"
         verify = verify or bool(block)
         self.ctx, self.cfg, self.first, self.last = ctx, cfg, first, last
@@ -320,6 +322,9 @@ class GLM53DecodeStage:
                 mesh_mapper=ctx.replicate(),
             )
             self.iota_t, self.iota_k = iota(block), iota(k)
+        if drafter:
+            embed = self.embed if first else load("embed", model_src.embedding, layout=RM)
+            self.drafter = build_drafter(ctx, embed, self.lm_head, cache_dir, max_seq=max_seq, block=block)
 
     def embed_token(self, pkt: ttnn.Tensor) -> ttnn.Tensor:
         """The packet's token -> its embedding as the residual row (:func:`~..common.row_mem`)."""
@@ -396,18 +401,22 @@ class GLM53DecodeStage:
         return h, mid
 
     def next_packet_block(
-        self, x: ttnn.Tensor, pending: Optional[ttnn.Tensor], pkt: ttnn.Tensor, zeros: ttnn.Tensor, step: VerifyStep
+        self,
+        x: ttnn.Tensor,
+        pending: Optional[ttnn.Tensor],
+        pkt: ttnn.Tensor,
+        zeros: ttnn.Tensor,
+        step: VerifyStep,
+        acc: Optional[ttnn.Tensor] = None,
     ) -> ttnn.Tensor:
         """Tail stage of a block verify step: final norm of the T rows -> LM head -> per-row argmax ``y``; ``n`` the
         drafts accepted (the longest prefix of ``d_{j+1} == y_j`` or ``j < n_force``: a cumulative count of misses
-        that is still 0); ``next = y_n`` (a one-hot dot) at ``pos + n + 1``; the drafter's next drafts (or 0). ->
+        that is still 0); ``next = y_n`` (a one-hot dot) at ``pos + n + 1``; this stage's drafter's next drafts
+        from the step's ``acc`` (without one, 0). ->
         the next packet (``B_*``), [1, 1, 1, PACKET] int32 RM in L1."""
-        ctx, t, d = self.ctx, step.tokens, self.hidden
+        ctx, t = self.ctx, step.tokens
         k = t - 1
-        h = row_norm(
-            x, self.final_norm, self.cfg.rms_norm_eps, residual=pending, memory_config=verify_mem(ctx, d, t), layout=TL
-        )
-        h_rm = row_norm(x, self.final_norm, self.cfg.rms_norm_eps)  # [1, 1, T, D] RM DRAM, the LM head's input
+        h_rm = row_norm(x, self.final_norm, self.cfg.rms_norm_eps, residual=pending)  # [1, 1, T, D] RM DRAM
         lg = ttnn.matmul(ttnn.to_layout(h_rm, TL), self.lm_head, compute_kernel_config=ctx.hifi2, memory_config=DRAM)
         y = [
             vocab_sharded_argmax(ctx, ttnn.slice(lg, (0, 0, r, 0), (1, 1, r + 1, self.vocab_local)), self.vocab_offset)
@@ -416,7 +425,7 @@ class GLM53DecodeStage:
         y_rm = ttnn.concat(y, dim=3)  # [1, 1, 1, T] int32 RM
         n, nxt, nxt_pos = block_accept(y_rm, pkt, self.iota_k, self.iota_t)
         if self.drafter is not None:
-            new = self.drafter.draft(h, y_rm, n, nxt, nxt_pos, step)  # [1, 1, 1, K] int32 RM
+            new = self.drafter.draft(acc, _slot_f32(pkt, B_POS), _i32(nxt), nxt_pos)  # [1, 1, 1, K] int32 RM
         else:
             new = _zeros(zeros, k)
         return ttnn.concat(
@@ -633,11 +642,20 @@ class GLM53MTPStage:
         )
 
 
+def build_drafter(ctx: TPContext, embed, lm_head, cache_dir, *, max_seq: int, block: int, drafter_path=None):
+    """The DFlash 2 drafter on ``ctx``'s stage, for block steps of ``block`` tokens, on the stage's ``embed`` and
+    ``lm_head`` (the target's)."""
+    from models.experimental.glm53.tt.decode.dflash2 import DFlash2Drafter
+
+    dcfg, w = DFlash2Drafter.load_weights(drafter_path)
+    return DFlash2Drafter(ctx, dcfg, w, embed, lm_head, lm_head.shape[-1], cache_dir, max_seq=max_seq, step_rows=block)
+
+
 class GLM53DFlashStage:
     """The DFlash 2 drafter alone on the pipeline's last stage, after the model's last stage (built with
     ``drafter_next``) in a block verify pipeline: it receives the step's packet, the model's half-built next packet
-    (``B_*`` without the drafts) and the drafter's ``acc`` (the step's 8 rows through ``fc``, summed over the model
-    stages), writes the rows' context and drafts the next step's 7 tokens (:class:`~.dflash2.DFlash2Drafter`), and
+    (``B_*`` without the drafts) and the drafter's ``acc`` (the step's rows through ``fc``, summed over the model
+    stages), writes the rows' context and drafts the next step's tokens (:class:`~.dflash2.DFlash2Drafter`), and
     emits the next packet. It holds the target's embedding (the block's rows) and LM head (its logits)."""
 
     is_mtp_stage, is_draft_stage = False, True
@@ -648,8 +666,6 @@ class GLM53DFlashStage:
     def __init__(
         self, ctx: TPContext, cfg, model_src, cache_dir, *, max_seq: int, block: int = BLOCK_MAX, drafter_path=None
     ):
-        from models.experimental.glm53.tt.decode.dflash2 import DFlash2Drafter
-
         self.ctx, self.cfg, self.block, self.verify_tokens = ctx, cfg, block, block
         self.hidden = cfg.hidden_size
         self.layers: list = []
@@ -658,11 +674,9 @@ class GLM53DFlashStage:
         self.tables = DecodeStep.rope_tables(ctx, cfg, max_seq)
         embed = load("embed", model_src.embedding, layout=RM)
         lm_head = load("lm_head", lambda: model_src.lm_head().t(), dtype=LM_HEAD_DTYPE, shard_dim=-1)
-        dcfg, w = DFlash2Drafter.load_weights(drafter_path)
-        assert (
-            dcfg["dflash_config"]["block_size"] == block
-        ), f"the drafter's blocks are {dcfg['dflash_config']['block_size']}"
-        self.drafter = DFlash2Drafter(ctx, dcfg, w, embed, lm_head, lm_head.shape[-1], cache_dir, max_seq=max_seq)
+        self.drafter = build_drafter(
+            ctx, embed, lm_head, cache_dir, max_seq=max_seq, block=block, drafter_path=drafter_path
+        )
 
     def next_packet(self, pkt: ttnn.Tensor, mid: ttnn.Tensor, acc: ttnn.Tensor) -> ttnn.Tensor:
         """``mid`` ``[next, next_pos, 0 x K, 0, ..., y, n, ...]`` -> the same with the drafter's K drafts."""
@@ -785,7 +799,8 @@ class _StageTrace:
         if st.taps is not None:
             x, pending, acc = st.run_layers_block(x, step, acc)
             assert acc is not None, "the drafter's acc starts on a stage holding a target layer"
-            acc_rm = ttnn.to_memory_config(ttnn.to_layout(acc, RM), L1)  # [1, 1, T, D] RM, for the socket
+            if st.drafter is None:
+                acc_rm = ttnn.to_memory_config(ttnn.to_layout(acc, RM), L1)  # [1, 1, T, D] RM, for the socket
         else:
             x, pending = st.run_layers_verify(x, step)
         if st.block and st.last and st.drafter_next:  # the drafter stage completes the packet
@@ -794,7 +809,7 @@ class _StageTrace:
             ttnn.experimental.send_direct_async(mid, self.send)
             ttnn.experimental.send_direct_async(acc_rm, self.send)
         elif st.block and st.last:
-            self._emit(st.next_packet_block(x, pending, self.pkt, self.zeros, step), send_loop)
+            self._emit(st.next_packet_block(x, pending, self.pkt, self.zeros, step, acc), send_loop)
         elif st.mtp_next:
             h, mid = st.head_for_mtp_verify(x, pending, self.pkt, self.zeros, step)
             self._send_to_mtp(h, mid)

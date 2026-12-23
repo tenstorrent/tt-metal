@@ -31,6 +31,12 @@
 #
 #   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --pmoe
 #
+# GLM53_DRAFTER=dflash2: speculative decode with the DFlash 2 drafter in place of the MTP head, GLM53_BLOCK tokens a
+# verify step (the drafter makes 7 drafts; a smaller block verifies the first ones). With --pmoe the drafter runs on the
+# model's last stage, else on a stage of its own (the 8th):
+#
+#   GLM53_DRAFTER=dflash2 PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --pmoe
+#
 # --split: no second host; this Galaxy split into two 8x2 meshes, one per rank (wh_galaxy_split_two_8x2 descriptor,
 # rank bindings discovered by tt-run's new mode), so the same
 # cross-rank sockets run on one host -- a check of the multi-host path that needs one machine:
@@ -90,6 +96,12 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
   fi
   export GLM53_MESH_SHAPE=8x4 GLM53_DECODE_LAYERS=${GLM53_DECODE_LAYERS:-78}
   export GLM53_LAYERS_PER_STAGE=${GLM53_LAYERS_PER_STAGE:-16}
+  if [ -n "${GLM53_DRAFTER:-}" ]; then
+    export GLM53_MTP=${GLM53_MTP:-0} GLM53_BLOCK=${GLM53_BLOCK:-8}
+    if [ $pmoe = 0 ]; then
+      export GLM53_MODEL_STAGES=${GLM53_MODEL_STAGES:-7} GLM53_STAGE_RANKS=${GLM53_STAGE_RANKS:-0,1,1,1,1,0,0,0}
+    fi
+  fi
   if [ $pmoe = 1 ]; then
     export GLM53_PMOE_LAYERS=${GLM53_PMOE_LAYERS:-3-58,62-78} GLM53_PMOE_RANKS=${GLM53_PMOE_RANKS:-0,1}
     export GLM53_STAGE_STARTS=${GLM53_STAGE_STARTS:-0,22,42,62} GLM53_STAGE_RANKS=${GLM53_STAGE_RANKS:-0,1,1,0}

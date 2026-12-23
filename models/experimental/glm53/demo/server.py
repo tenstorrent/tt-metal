@@ -407,7 +407,8 @@ class Engine:
 
     def __init__(self, dec, link: Optional[RankLink], ahead: int):
         self.dec, self.link, self.ahead = dec, link, ahead
-        self.per_step = 2 if getattr(dec, "verify", False) else 1  # rows a step may commit
+        # rows a step may commit: a block step's tokens, the MTP verify step's two, or one
+        self.per_step = getattr(dec, "block", 0) or (2 if getattr(dec, "verify", False) else 1)
         self.max_pos = dec.max_pos
         self.context: list[int] = []
         self.owner: Optional[str] = None  # the user whose conversation the cache holds
@@ -1002,7 +1003,7 @@ def serve(mesh, stages, link: RankLink, args) -> None:
         httpd = start_http(api, args.host, args.port)
         logger.info(
             f"serving {args.model_id} on http://{args.host}:{args.port} ({built.n_stages} stages, stage ranks "
-            f"{built.stage_ranks}, {engine.max_pos} cache rows, MTP verify {'on' if engine.per_step == 2 else 'off'})"
+            f"{built.stage_ranks}, {engine.max_pos} cache rows, up to {engine.per_step} token(s) a step)"
         )
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
         try:

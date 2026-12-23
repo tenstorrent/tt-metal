@@ -77,7 +77,12 @@ assert not BLOCK or not MTP, "GLM53_BLOCK replaces the MTP head (GLM53_MTP=0)"
 # GLM53_DRAFTER=dflash2: the block step's drafts from DFlash 2 (incoai/GLM-5.3-DFlash2) on a stage of its own after
 # the model's (as the MTP stage; GLM53_BLOCK=8). Every model stage adds its target layers' taps to the drafter's input.
 DRAFTER = os.environ.get("GLM53_DRAFTER", "")
-assert DRAFTER in ("", "dflash2") and (not DRAFTER or BLOCK == 8), "GLM53_DRAFTER=dflash2 needs GLM53_BLOCK=8"
+# With GLM53_DRAFTER_STAGE=0 (the default beside a MoE server, which leaves no column for it) the drafter runs on the
+# model's last stage instead. GLM53_BLOCK under 8: a step verifies only the first GLM53_BLOCK - 1 of its 7 drafts.
+assert DRAFTER in ("", "dflash2") and (not DRAFTER or BLOCK), "GLM53_DRAFTER=dflash2 needs GLM53_BLOCK (2 .. 8)"
+DRAFTER_STAGE = bool(DRAFTER) and (
+    os.environ.get("GLM53_DRAFTER_STAGE", "0" if os.environ.get("GLM53_PMOE_LAYERS") else "1") == "1"
+)
 assert not MTP_STAGE or MTP, "GLM53_MTP_STAGE=1 needs the MTP head (GLM53_MTP=1 or score)"
 MODEL_STAGES = int(os.environ.get("GLM53_MODEL_STAGES", 0))
 STAGE_RANKS = os.environ.get("GLM53_STAGE_RANKS")
@@ -169,7 +174,7 @@ def test_full_model_decode_demo(request) -> None:
             hosts = f", {len(set(stage_ranks))} ranks (stage ranks {stage_ranks})" if len(set(stage_ranks)) > 1 else ""
             logger.info(
                 f"SUMMARY: TP{TP}, {N_LAYERS} layers, {n_stages} stages ({'/'.join(str(len(l)) for l in split)} layers"
-                f"{' + MTP' if MTP_STAGE else ''}{' + ' + DRAFTER if DRAFTER else ''}){hosts}{mtp}: {results[AHEAD][0]:.2f} "
+                f"{' + MTP' if MTP_STAGE else ''}{' + ' + DRAFTER if DRAFTER_STAGE else ''}){hosts}{mtp}: {results[AHEAD][0]:.2f} "
                 f"tok/s ({results[AHEAD][1]:.2f} ms/token) with {AHEAD} ahead vs {results[1][0]:.2f} tok/s one at a time"
             )
     finally:
@@ -197,7 +202,7 @@ def make_moe_service(galaxy, column_stages):
     (the attention columns 0 and 3, its requesters)."""
     from models.experimental.glm53.tt.decode import persistent_moe as pm
 
-    assert TP == 8 and not DRAFTER, "the MoE server runs with TP8 stages, and not beside the drafter's"
+    assert TP == 8, "the MoE server runs with TP8 stages"
     moe_mesh = galaxy.create_submesh(ttnn.MeshShape(*pm.COLS_MOE_SHAPE), ttnn.MeshCoordinate(*pm.COLS_MOE_OFFSET))
     slots = [column_stages[c] for c in pm.COLS_REQUESTER_COLUMNS]
     return pm.MoEService(moe_mesh, slots, _layer_set(PMOE_LAYERS), rows=BLOCK or (2 if VERIFY else 1)), slots
@@ -214,7 +219,7 @@ def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNam
     cfg = Glm53Config.from_json(SNAPSHOT)
     split = stage_layers(cfg, N_LAYERS, PER_STAGE, VERIFY or bool(BLOCK))
     n_model = len(split)  # the model's stages; the MTP stage, if any, after them
-    n_stages = n_model + MTP_STAGE + bool(DRAFTER)
+    n_stages = n_model + MTP_STAGE + DRAFTER_STAGE
     stage_ranks, rank = assign_stages(n_stages, len(stages))
     mine = [s for s, r in enumerate(stage_ranks) if r == rank]
     is_last = n_stages - 1 in mine
@@ -231,7 +236,7 @@ def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNam
         dcfg, dw = DFlash2Drafter.load_weights()
     for k, s in enumerate(mine):
         ts = time.perf_counter()
-        if s == n_model and DRAFTER:  # the drafter stage
+        if s == n_model and DRAFTER_STAGE:  # the drafter stage
             layer_ids = []
             pipe.append(GLM53DFlashStage(TPContext(stages[k]), cfg, model_src, PP_CACHE, max_seq=max_seq, block=BLOCK))
         elif s == n_model:  # the MTP stage
@@ -267,7 +272,8 @@ def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNam
                     mtp_next=last and MTP_STAGE,
                     block=BLOCK,
                     taps=DFlash2Taps(TPContext(stages[k]), dcfg, dw, layer_ids, PP_CACHE) if DRAFTER else None,
-                    drafter_next=last and bool(DRAFTER),
+                    drafter=last and bool(DRAFTER) and not DRAFTER_STAGE,
+                    drafter_next=last and DRAFTER_STAGE,
                     moe_service=moe_service,
                 )
             )

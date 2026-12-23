@@ -382,10 +382,16 @@ class IndexerState:
         self.flat: Optional[ttnn.Tensor] = None  # this step's flat row (export_row only), bf16 RM [1,1,1,width] L1
 
     def verify_buffers(self, tokens: int) -> None:
-        """The verify step's head-weight / query replicas (T rows each), made once."""
+        """The verify step's head-weight / query replicas (T rows each): one pair per stage (``ctx``), which every
+        indexer layer writes in turn. They are only read by the layer itself and the shared layers up to the next
+        indexer layer (``claim_verify`` / ``check_verify``), and a pair per layer (8 KB x T on every core) fills L1."""
         if self.w_buf_v is not None:
             return
         hi, di = self.heads, self.dim
+        shared = self.ctx.__dict__.setdefault("verify_replicas", {})
+        if tokens in shared:
+            self.w_buf_v, self.q_buf_v = shared[tokens]
+            return
 
         def replica(shape):
             mem = ttnn.create_sharded_memory_config(
@@ -406,6 +412,15 @@ class IndexerState:
 
         self.w_buf_v = replica((self.n_cores, 1, tokens, hi))
         self.q_buf_v = replica((self.n_cores, tokens * hi, 1, di))
+        shared[tokens] = (self.w_buf_v, self.q_buf_v)
+
+    def claim_verify(self) -> None:
+        """This state's layer is about to write the stage's verify replicas."""
+        self.ctx.verify_replicas_owner = self
+
+    def check_verify(self) -> None:
+        """The stage's verify replicas still hold this state's step."""
+        assert self.ctx.verify_replicas_owner is self, "another indexer layer overwrote the verify replicas"
 
     def update(self, k_row: ttnn.Tensor, w: ttnn.Tensor, q_idx: ttnn.Tensor, step: "DecodeStep") -> None:
         """k_row bf16 TILE [1,1,1,di] (the token's key, appended at ``pos``); w RM [1,1,1,hi]; q_idx RM [1,hi,1,di]."""
@@ -891,6 +906,7 @@ class GLM53MLADecode:
         extra = {}
         s = self.idx_state if self.own_indexer else self.indexer_source
         if self.own_indexer:
+            s.claim_verify()
             extra = dict(
                 idx_wq_b=self.w_idx_q,
                 idx_q_heads=self.idx_heads // ctx.tp,
@@ -928,6 +944,7 @@ class GLM53MLADecode:
             **extra,
         )
         assert s.q_buf_v is not None, "the indexer source layer has not been built for verify"
+        s.check_verify()
         ttnn.experimental.deepseek.fused_lightning_select_kv(
             s.q_buf_v,
             s.key_cache,
