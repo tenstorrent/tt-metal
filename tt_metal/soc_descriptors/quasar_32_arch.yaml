@@ -9,9 +9,13 @@ arc:
 pcie:
   []
 
+# QSR1.A1: channel N is Mimir N; its subchannels are the Mimir's two die-to-die link endpoints (D2D0, D2D1), and
+# either reaches all of the Mimir's memory.
 dram:
-  [[9-7],
-  [7-0]]
+  [[4-7, 5-7],
+  [8-7, 9-7],
+  [7-0, 6-0],
+  [3-0, 2-0]]
 
 dram_views:
   [
@@ -23,6 +27,18 @@ dram_views:
     },
     {
       channel: 1,
+      eth_endpoint: [0,0],
+      worker_endpoint: [0,0],
+      address_offset: 0
+    },
+    {
+      channel: 2,
+      eth_endpoint: [0,0],
+      worker_endpoint: [0,0],
+      address_offset: 0
+    },
+    {
+      channel: 3,
       eth_endpoint: [0,0],
       worker_endpoint: [0,0],
       address_offset: 0

@@ -1083,6 +1083,12 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
             dram_cores.insert(physical_eth_dram_ep);
         }
     }
+    if (cluster_.arch() == ARCH::QUASAR) {
+        // Every lane tile of a Mimir is a DRAM target, not only the views' preferred endpoints.
+        for (const tt::umd::CoreCoord& core : soc_d.get_cores(CoreType::DRAM, CoordSystem::NOC0)) {
+            dram_cores.insert(core);
+        }
+    }
 
     const std::vector<tt::umd::CoreCoord>& eth_cores = soc_d.get_cores(CoreType::ETH, CoordSystem::NOC0);
     const std::vector<tt::umd::CoreCoord> dispatch_cores =

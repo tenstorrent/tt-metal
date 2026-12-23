@@ -108,7 +108,7 @@ def test_receiver_grid_rejects_oversized_nodes(monkeypatch, expect_error):
     "dram_x, nodes, expected_banks",
     [
         (1, 2, 1),
-        (2, 2, 2),  # baseline quasar_32_arch.yaml
+        (2, 2, 2),  # 2-bank descriptor with 2 nodes
         (8, 2, 2),  # 8-bank 32 GiB ttsim (#67000) with 2 nodes
         (2, 3, 1),  # Saturn 3-node on 2-bank descriptor stays uniform (3 % 1 == 0)
         (8, 3, 3),  # Saturn 3-node on 8-bank descriptor uses 3 banks (1 recv/bank)

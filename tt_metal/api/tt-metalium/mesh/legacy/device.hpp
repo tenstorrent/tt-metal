@@ -91,6 +91,8 @@ public:
     virtual CoreCoord grid_size() const = 0;
     virtual CoreCoord logical_grid_size() const = 0;
     virtual CoreCoord dram_grid_size() const = 0;
+    // NoC endpoints (subchannels) that reach each DRAM bank; logical DRAM core {bank, i} for i below this is one.
+    virtual uint32_t num_dram_bank_endpoints() const = 0;
 
     // Given a coordinate in Virtual NOC0 Space, get the equivalent coordinate in Virtual noc_index space
     virtual CoreCoord virtual_noc0_coordinate(uint8_t noc_index, CoreCoord coord) const = 0;
