@@ -183,6 +183,13 @@ class DraftGate:
             packer_l1_acc=False,
         )
 
+    def idle_arg(self):
+        """DSV41_RFL_IDLEMASK_D=1 (call time, default off): (pos_v, U, n, T_d) set by the drafter around its stages (``_idle_d``) for the
+        idle-row remap of router_select; None when off or not set"""
+        if os.environ.get("DSV41_RFL_IDLEMASK_D", "0") != "1":
+            return None
+        return getattr(self, "_idle_d", None)
+
     def forward(self, tt_x):
         T, E, k = tt_x.shape[2], self.E, self.k
         mc = ttnn.L1_MEMORY_CONFIG
@@ -214,7 +221,7 @@ class DraftGate:
             # ONE JIT program (one scalar core per token row) = topk + one-hot select + normalise + layout chain (~13 ops), same maths as DSV41Gate._forward_fused
             from models.demos.blackhole.deepseek_v41_flash.tt.router_select import router_select
 
-            w, idx = router_select(rank, score, k, 1e-20, self.scale / ROUTED_GAIN)
+            w, idx = router_select(rank, score, k, 1e-20, self.scale / ROUTED_GAIN, idle=self.idle_arg())
             ttnn.deallocate(rank)
             ttnn.deallocate(score)
             return w, idx
@@ -1272,6 +1279,12 @@ class DSparkDrafter:
         if self.stop == "embed":
             return {"tokens": [], "logits": [], "conf": x}
         diag = os.environ.get("DSV41_L1_DIAG") == "1"
+        _idle_d = None
+        if os.environ.get("DSV41_RFL_IDLEMASK_D", "0") == "1" and getattr(self, "_pos_v", None) is not None:
+            _idle_d = (self._pos_v, self.U, self.n, self.T_d)
+        for layer in self.layers:
+            if hasattr(getattr(layer, "moe", None), "gate"):
+                layer.moe.gate._idle_d = _idle_d
         for li, layer in enumerate(self.layers):
             if diag:
                 prof = {"_l1_trace": []}
@@ -1529,6 +1542,7 @@ class DSparkDrafter:
             self.write_main(hidden, self.state.build_verify(pos))
             return
         st_v, st_d = self.state.build_both(pos, self._f_rows(f_next))
+        self._pos_v = pos  # (DSV41_RFL_IDLEMASK_D: the verify positions tell the drafter's router which users are idle)
         self._pending_d = (f_next, st_d)
         self.write_main(hidden, st_v)
 

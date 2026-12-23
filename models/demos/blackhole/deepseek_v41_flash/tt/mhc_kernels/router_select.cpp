@@ -118,5 +118,56 @@ void kernel_main() {
         noc.async_write(cbo, w_acc, K * 2, {.offset_bytes = 0}, {.page_id = t, .offset_bytes = 0});
         noc.async_write(cbo, i_acc, K * 2, {.offset_bytes = 64}, {.page_id = t, .offset_bytes = 0});
         noc.async_write_barrier();
+#ifdef IDLE_REMAP
+        // DSV41_RFL_IDLEMASK_D (one row per core): drafter rows of idle users (user r % IR_U, idle when its first
+        // verify position is <= 0) and pad rows (r >= IR_TD) take the picks of the first live row (the donor; row 0
+        // when none), as the decode router's IDLE_REMAP does; live rows keep their own picks
+        {
+            constexpr auto ir_pos_args = TensorAccessorArgs<ii_args.next_compile_time_args_offset()>();
+            const auto ir_pos = TensorAccessor(ir_pos_args, get_common_arg_val<uint32_t>(4), IR_TV * 4);
+            experimental::CB ir_cb(IR_CB);
+            ir_cb.reserve_back(1);
+            noc.async_read(ir_pos, ir_cb, IR_TV * 4, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
+            noc.async_read_barrier();
+            volatile tt_l1_ptr int32_t* ir_p = reinterpret_cast<volatile tt_l1_ptr int32_t*>(ir_cb.get_write_ptr());
+            auto ir_idle = [&](uint32_t r) -> bool { return r >= IR_TD || ir_p[(r % IR_U) * IR_N] <= 0; };
+            uint32_t d = 0;
+            for (uint32_t r = 0; r < IR_T; ++r) {
+                if (!ir_idle(r)) {
+                    d = r;
+                    break;
+                }
+            }
+            if (t == d) {
+                // a DRAM write is visible to other cores' reads only once it is in the bank: read the row back on this
+                // NoC first
+                noc.async_read(w_acc, cbo, K * 2, {.page_id = t, .offset_bytes = 0}, {.offset_bytes = 0});
+                noc.async_read(i_acc, cbo, K * 2, {.page_id = t, .offset_bytes = 0}, {.offset_bytes = 64});
+                noc.async_read_barrier();
+                for (uint32_t r = 0; r < IR_T; ++r) {
+                    if (r != d && ir_idle(r)) {
+                        noc_semaphore_inc(
+                            get_noc_addr(
+                                get_common_arg_val<uint32_t>(5 + 2 * r),
+                                get_common_arg_val<uint32_t>(6 + 2 * r),
+                                get_semaphore(IR_SEM)),
+                            1);
+                    }
+                }
+                noc_async_atomic_barrier();
+            } else if (ir_idle(t)) {
+                volatile tt_l1_ptr uint32_t* ir_sem =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(IR_SEM));
+                noc_semaphore_wait_min(ir_sem, 1);
+                *ir_sem = 0;
+                noc.async_read(w_acc, cbo, K * 2, {.page_id = d, .offset_bytes = 0}, {.offset_bytes = 0});
+                noc.async_read(i_acc, cbo, K * 2, {.page_id = d, .offset_bytes = 0}, {.offset_bytes = 64});
+                noc.async_read_barrier();
+                noc.async_write(cbo, w_acc, K * 2, {.offset_bytes = 0}, {.page_id = t, .offset_bytes = 0});
+                noc.async_write(cbo, i_acc, K * 2, {.offset_bytes = 64}, {.page_id = t, .offset_bytes = 0});
+                noc.async_write_barrier();
+            }
+        }
+#endif
     }
 }

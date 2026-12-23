@@ -235,7 +235,15 @@ def ffn_front(tp, moe, h):
         if r2 * gx + T > gx * gy:
             raise RuntimeError("no room for router_select")
         io_e, pe, part = _DF.xmm_desc(act, tp.w2, c2[0], c2[1], c2[2], c2[3], tp.out_dtype)
-        io_f, pf, (w, idx) = router_select_desc(rank, score, gate.k, 1e-20, gate.scale / ROUTED_GAIN, core_base=r2 * gx)
+        io_f, pf, (w, idx) = router_select_desc(
+            rank,
+            score,
+            gate.k,
+            1e-20,
+            gate.scale / ROUTED_GAIN,
+            core_base=r2 * gx,
+            idle=gate.idle_arg() if hasattr(gate, "idle_arg") else None,
+        )
         ttnn.generic_op(io_e[:-1] + io_f, _merge([pe, pf]))
         ttnn.deallocate(act)
         ttnn.deallocate(rank)
