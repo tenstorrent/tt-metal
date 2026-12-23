@@ -501,7 +501,7 @@ static ttnn::Tensor bound_matmul(
     // the shared K (or N, for the bias) dim would leave the operands with different tile counts along it. An explicit
     // program config is sized for the operands' padded shapes, so with one they are all used as given too.
     const auto kept_past_default_grid = [](const ttnn::Tensor& tensor) {
-        return has_tiles_past_default_grid(tensor) && !can_rebuild_on_default_tile_grid(tensor);
+        return !can_rebuild_on_default_tile_grid(tensor) && has_tiles_past_default_grid(tensor);
     };
     if (!parameters.program_config.has_value() && !kept_past_default_grid(input_tensor_a) &&
         !kept_past_default_grid(input_tensor_b) && !(bias.has_value() && kept_past_default_grid(*bias))) {
