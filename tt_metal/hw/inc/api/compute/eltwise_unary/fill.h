@@ -8,6 +8,9 @@
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_fill.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/fill.h"
+#endif
 #endif
 
 namespace ckernel {
@@ -27,8 +30,12 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void fill_tile(uint32_t idst, float param0) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Fill::execute<DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(idst, param0)));
+#else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, _calculate_fill_, (APPROX, 8 /*ITERATIONS*/), idst, VectorMode::RC, param0));
+#endif
 }
 
 // clang-format off
@@ -52,6 +59,9 @@ ALWI void fill_tile_int(uint32_t idst, uint32_t param0) {
     static_assert(
         DATA_FORMAT == DataFormat::Int32 || is_uint32_format(DATA_FORMAT) || DATA_FORMAT == DataFormat::UInt16,
         "Unsupported data format for fill_tile_int. Supported: Int32, UInt32, UInt16");
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Fill::execute_int<DATA_FORMAT, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(idst, param0)));
+#else
     constexpr InstrModLoadStore INSTRUCTION_MODE =
         (DATA_FORMAT == DataFormat::UInt16) ? InstrModLoadStore::UINT16 : InstrModLoadStore::INT32;
     MATH(SFPU_UNARY_CALL(
@@ -62,6 +72,7 @@ ALWI void fill_tile_int(uint32_t idst, uint32_t param0) {
         idst,
         VectorMode::RC,
         param0));
+#endif
 }
 
 // clang-format off
@@ -79,6 +90,9 @@ ALWI void fill_tile_int(uint32_t idst, uint32_t param0) {
  */
 // clang-format on
 ALWI void fill_tile_bitcast(uint32_t idst, uint32_t param0) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Fill::execute_bitcast<DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(idst, param0)));
+#else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -87,6 +101,7 @@ ALWI void fill_tile_bitcast(uint32_t idst, uint32_t param0) {
         idst,
         VectorMode::RC,
         param0));
+#endif
 }
 // clang-format off
 /**
