@@ -18,6 +18,7 @@ enum PipeSubState : uint8_t {
     PIPE_SUB_RESIZE = 1,
     PIPE_SUB_DRAIN = 2,
     PIPE_SUB_WAIT_SIG = 3,
+    PIPE_SUB_REFUSED = 4,  // malformed; stays in the cursor, sending nothing, until the client detaches
 };
 
 enum StreamMode : uint8_t {
@@ -170,6 +171,32 @@ __attribute__((noinline, optimize("Os"))) static void compute_krow_plan(
     out_boff_step = static_cast<uint16_t>(rpc_rows * rbytes);
 }
 
+__attribute__((noinline, optimize("Os"))) void refuse_stream(
+    StreamState& st, uint32_t slot, abi::StreamRefusal reason) {
+    st.pipe.sub_state = PIPE_SUB_REFUSED;
+    command_block->header.stream_refused = (slot << abi::STREAM_REFUSED_SLOT_SHIFT) | reason;
+}
+
+// Why the kernel cannot run the pipe stream in `st.desc` through a ring of `ring_bytes`.
+__attribute__((noinline, optimize("Os"))) abi::StreamRefusal check_stream_blocks(
+    const StreamState& st, uint32_t ring_bytes) {
+    constexpr uint32_t align_mask = abi::LOCAL_SIZE_ALIGN - 1;
+    const uint32_t blk = st.desc.block_bytes;
+    if (blk == 0u || (blk & align_mask) != 0u || blk > ring_bytes) {
+        return abi::STREAM_REFUSED_BLOCK_BYTES;
+    }
+    if (st.desc.total_blocks > abi::STREAM_MAX_BLOCKS) {
+        return abi::STREAM_REFUSED_BLOCK_COUNT;
+    }
+    if ((st.pipe.flags & abi::STREAM_PIPE_KROW) != 0u) {
+        const uint32_t row_bytes = st.desc.recv_sent_l1_addr;
+        if (row_bytes == 0u || (row_bytes & align_mask) != 0u || blk % row_bytes != 0u) {
+            return abi::STREAM_REFUSED_ROW_BYTES;
+        }
+    }
+    return abi::STREAM_ACCEPTED;
+}
+
 __attribute__((noinline, optimize("Os"))) void load_stream_desc(
     StreamState& st, uint32_t slot, uint32_t desc_addr, uint32_t init_seq) {
     const volatile abi::StreamDesc* src =
@@ -206,6 +233,10 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
         const uint32_t cfg_addr = st.desc.dram_layer_blocks;
         const volatile uint32_t* cfg = reinterpret_cast<const volatile uint32_t*>(cfg_addr);
         const uint32_t num_recv = cfg[REMOTE_DFB_CFG_NUM_RECEIVERS];
+        if (num_recv == 0u || num_recv > abi::STREAM_MAX_RECV) {
+            refuse_stream(st, slot, abi::STREAM_REFUSED_RECEIVERS);
+            return;
+        }
         const uint32_t ring_base = cfg[REMOTE_DFB_CFG_FIFO_START];
         const uint32_t ring_bytes = cfg[REMOTE_DFB_CFG_FIFO_SIZE];
         const uint32_t applied_entry = cfg[PREFETCHER_PIPE_CFG_APPLIED_ENTRY_SIZE];
@@ -219,6 +250,11 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
         st.desc.window_blocks = ring_bytes;
         if (st.pipe.flags & abi::STREAM_PIPE_DRAIN) {
             st.pipe.sub_state = PIPE_SUB_DRAIN;
+            return;
+        }
+        const abi::StreamRefusal refusal = check_stream_blocks(st, ring_bytes);
+        if (refusal != abi::STREAM_ACCEPTED) {
+            refuse_stream(st, slot, refusal);
             return;
         }
         const uint32_t blk = st.desc.block_bytes;
@@ -350,6 +386,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
         st.pipe.sub_state = (applied_entry == blk) ? PIPE_SUB_RUN : PIPE_SUB_RESIZE;
         return;
     }
+    refuse_stream(st, slot, abi::STREAM_REFUSED_FLAGS);
 }
 
 // Shared KRowMajor all-receiver credit watermark refresh (only scans all receivers when krow_free_units runs dry).
@@ -399,6 +436,9 @@ __attribute__((noinline, optimize("Os"))) bool pipe_carve_ready(uint32_t slot) {
     }
     if (st.pipe.sub_state == PIPE_SUB_RESIZE) {
         return client.inflight == 0u;
+    }
+    if (st.pipe.sub_state == PIPE_SUB_REFUSED) {
+        return false;
     }
     const uint32_t total = st.desc.total_blocks;
     if (total == 0u) {
