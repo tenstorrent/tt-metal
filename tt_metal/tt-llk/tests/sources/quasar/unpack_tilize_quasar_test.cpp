@@ -90,7 +90,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (unpack_to_dest)
         {
             _llk_unpack_dest_init_();
-            _llk_unpack_tilize_to_dest_init_(bfd_unpack, FULL_CT_DIM, BLOCK_CT_DIM, tensor_shape);
+            _llk_unpack_tilize_to_dest_init_(FULL_CT_DIM, tensor_shape);
         }
         else
         {
@@ -142,10 +142,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
                     {
-                        _llk_unpack_tilize_to_dest_set_src_offset_(tensor_shape, y * y_stride_external);
                         for (std::uint32_t x = 0; x < FULL_CT_DIM; x += BLOCK_CT_DIM)
                         {
-                            _llk_unpack_tilize_to_dest_(x /*l1_tile_idx*/, y * FULL_CT_DIM + x /*dst_tile_idx*/);
+                            const std::uint32_t run_tiles = std::min(BLOCK_CT_DIM, FULL_CT_DIM - x);
+                            _llk_unpack_tilize_to_dest_(
+                                y * y_stride_external /*l1_base_idx*/, x /*l1_tile_idx*/, y * FULL_CT_DIM + x /*dst_tile_idx*/, run_tiles, tensor_shape);
                         }
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)

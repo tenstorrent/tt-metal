@@ -16,7 +16,7 @@
  *************************************************************************/
 
 /**
- * @brief Initializes the unpacker for tilize operations on Quasar.
+ * @brief Initializes the unpacker for tilize into SrcA on Quasar.
  *
  * Configures UNP_A stride registers and programs the MOP to tilize a full row of full_ct_dim tiles from
  * row-major L1 data into face format in SrcA per llk_unpack_tilize_block call (#42757). The MOP sets a SrcA
@@ -35,32 +35,40 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
 
     const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
 
-    if constexpr (UnpackToDestEn) {
-        LLK_ASSERT(
-            tensor_shape.total_num_faces() == NUM_FACES, "unpack-to-dest tilize supports only 32x32 tiles on Quasar");
-        llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operand_id);
-        constexpr std::uint8_t bfd_id = ckernel::trisc::BFD_ID_UNP0;
-        _llk_unpack_tilize_to_dest_init_(bfd_id, full_ct_dim, 1 /*block_ct_dim*/, tensor_shape);
+    // Tiles other than 32x32 need a strided buffer descriptor.
+    if (_llk_unpack_tilize_is_strided_(tensor_shape)) {
+        llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::L1AccessMode::Strided>(operand_id);
     } else {
-        // Tiles other than 32x32 need a strided buffer descriptor.
-        if (_llk_unpack_tilize_is_strided_(tensor_shape)) {
-            llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::L1AccessMode::Strided>(operand_id);
-        } else {
-            llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operand_id);
-        }
-        _llk_unpack_tilize_init_<p_unpacr::UNP_A, DST_ACCUM_MODE>(
-            ckernel::trisc::BFD_ID_UNP0, full_ct_dim, full_ct_dim /*block_ct_dim*/, tensor_shape);
+        llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operand_id);
     }
+    _llk_unpack_tilize_init_<p_unpacr::UNP_A, DST_ACCUM_MODE>(
+        ckernel::trisc::BFD_ID_UNP0, full_ct_dim, full_ct_dim /*block_ct_dim*/, tensor_shape);
 }
 
 /**
- * @brief Tilizes one row of block_c_tiles tiles from L1 row-major layout.
+ * @brief Initializes the unpacker for tilize straight into DEST on Quasar.
  *
- * Computes the L1 face index from the DFB read position and the input tile index. Into SrcA the row is one MOP run,
- * sized to full_ct_dim by llk_unpack_tilize_init, or one tile per run past the MOP loop length. With UnpackToDestEn
- * the MOP is one tile and every tile is its own DEST section, the cadence of tilize_block's per-tile math/pack loop;
- * batching tiles per section would entirely change compute loop. For now this is the trade-off since we are not
- * prioritizing perf over not changing legacy code.
+ * 32x32 tiles only.
+ *
+ * @param operand       The input dataflow buffer identifier.
+ * @param full_ct_dim   Number of tiles in a full row of the input tensor.
+ */
+inline void llk_unpack_tilize_to_dest_init(const std::uint32_t operand, const std::uint32_t full_ct_dim) {
+    const std::uint32_t operand_id = get_operand_id(operand);
+
+    const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
+
+    LLK_ASSERT(
+        tensor_shape.total_num_faces() == NUM_FACES, "unpack-to-dest tilize supports only 32x32 tiles on Quasar");
+    llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operand_id);
+    _llk_unpack_tilize_to_dest_init_(full_ct_dim, tensor_shape);
+}
+
+/**
+ * @brief Tilizes one row of block_c_tiles tiles from L1 row-major layout into SrcA.
+ *
+ * Computes the L1 face index from the DFB read position and the input tile index. The row is one MOP run,
+ * sized to full_ct_dim by llk_unpack_tilize_init, or one tile per run past the MOP loop length.
  *
  * @param operand          The input dataflow buffer identifier.
  * @param block_c_tiles    Number of tiles in one block row. Must equal the init's full_ct_dim, which sizes the MOP run;
@@ -95,22 +103,61 @@ inline void llk_unpack_tilize_block(
     const std::uint32_t l1_base_idx =
         rd_entry_idx * l1_index_per_entry + block * (block_c_tiles * tensor_shape.total_row_dim());
 
-    if constexpr (UnpackToDestEn) {
-        _llk_unpack_tilize_to_dest_set_src_offset_(tensor_shape, l1_base_idx);
-        for (std::uint32_t t = 0; t < block_c_tiles; t++) {
-            _llk_tile_regs_borrow_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
-            _llk_unpack_tilize_to_dest_(t + offset, 0 /*dst_tile_idx*/);
-            _llk_tile_regs_return_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
-        }
-    } else {
-        _llk_unpack_tilize_<p_unpacr::UNP_A>(l1_base_idx + offset, block_c_tiles, tensor_shape);
-    }
+    _llk_unpack_tilize_<p_unpacr::UNP_A>(l1_base_idx + offset, block_c_tiles, tensor_shape);
+}
+
+/**
+ * @brief Tilizes num_tiles tiles of a row from L1 row-major layout straight into DEST tiles 0 .. num_tiles - 1.
+ *
+ * The caller wraps it in tile_regs_borrow / tile_regs_return.
+ *
+ * @param operand          The input dataflow buffer identifier.
+ * @param block_c_tiles    Number of tiles in one block row. Must equal the init's full_ct_dim.
+ * @param input_tile_index First tile to unpack (encodes row offset via block_c_tiles stride).
+ * @param num_tiles        Tiles to unpack, 1 .. the DEST section capacity; they must lie within one block row.
+ */
+inline void llk_unpack_tilize_to_dest(
+    const std::uint32_t operand,
+    const std::uint32_t block_c_tiles,
+    const std::uint32_t input_tile_index,
+    const std::uint32_t num_tiles) {
+    LLK_TDMA_GUARD_NOTE_TDMA(operand);  // TEN-4746: real unpack (UNPACR) disarms this dfb
+    LLK_REINIT_GUARD_ASSERT_MATCHES(
+        ckernel::trisc::BFD_ID_UNP0,
+        operand,
+        "unpack_tilize operand DFB differs from the one llk_unpack_tilize_to_dest_init programmed");
+    const std::uint32_t operand_id = get_operand_id(operand);
+
+    const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
+
+    const LocalDFBInterface& local_dfb = get_local_dfb_interface(operand_id);
+    LLK_DFB_ASSERT_MY_CONSUMER(local_dfb, "unpack_tilize_to_dest");
+    dfb_require_page_order(local_dfb);
+    const std::uint32_t rd_entry_idx = local_dfb.tc_slots[local_dfb.tc_idx].rd_entry_idx;
+
+    const std::uint32_t entry_size_16B = local_dfb.entry_size;  // DFB entry size in 16B
+    const std::uint32_t face_row_16B =                          // Buffer Descriptor granularity in 16B
+        SCALE_DATUM_SIZE(unpack_src_format[operand_id], ckernel::trisc::FACE_C_DIM) >> 4;
+    const std::uint32_t l1_index_per_entry =  // l1_index steps per entry
+        entry_size_16B / (face_row_16B * tensor_shape.num_faces_c_dim);
+
+    const std::uint32_t block = input_tile_index / block_c_tiles;
+    const std::uint32_t offset = input_tile_index % block_c_tiles;
+    const std::uint32_t l1_base_idx =
+        rd_entry_idx * l1_index_per_entry + block * (block_c_tiles * tensor_shape.total_row_dim());
+
+    // More than a section would write the other SyncHalf bank, which pack may still be draining.
+    constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
+        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
+    LLK_ASSERT(num_tiles <= dest_section_tiles, "unpack tilize to dest: num_tiles exceeds the DEST section capacity");
+    LLK_ASSERT(offset + num_tiles <= block_c_tiles, "unpack tilize to dest: the tiles must lie within one block row");
+    _llk_unpack_tilize_to_dest_(l1_base_idx, offset, 0 /*dst_tile_idx*/, num_tiles, tensor_shape);
 }
 
 /**
  * @brief No-op on Quasar — tilize teardown is not required.
  *
- * Safe because tilize leaves the face/row counters at zero and every later op programs the state it reads.
+ * Safe because every later op's unpack init clears the face indices tilize leaves set and programs the state it reads.
  */
 inline void llk_unpack_tilize_uninit([[maybe_unused]] const std::uint32_t operand) {}
 

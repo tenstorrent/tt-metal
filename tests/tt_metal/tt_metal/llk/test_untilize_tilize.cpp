@@ -1188,13 +1188,17 @@ static void run_quasar_tilize_untilize_test(
         .enable_32_bit_dest = fp32_dest_acc_en,
         .double_buffer_dest = !dst_full_sync_en,
     };
+    // The tilize kernels call tilize_to_dest_* instead of tilize_* when this is defined.
+    KernelSpec::CompilerOptions::Defines compute_defines;
     if (unpack_to_dest) {
         compute_hw_config.unpack_modes = {{INPUT_DFB, tt::tt_metal::UnpackMode::UnpackToDest}};
+        compute_defines.emplace("TILIZE_TO_DEST", "1");
     }
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = compute_kernel,
         .num_threads = 1,
+        .compiler_options = {.defines = compute_defines},
         .dfb_bindings =
             {{
                  .dfb_spec_name = INPUT_DFB,
@@ -1236,6 +1240,14 @@ static void run_quasar_tilize_untilize_test(
         src_vec.resize(src_dram_buffer_size / sizeof(std::uint32_t));
         for (std::uint32_t i = 0; i < src_vec.size(); i++) {
             src_vec[i] = (static_cast<std::uint32_t>((2 * i) + 1) << 16) | static_cast<std::uint32_t>(2 * i);
+        }
+    } else if (input_data_format == tt::DataFormat::Float32 && output_data_format == tt::DataFormat::Float16_b) {
+        // Float32 packed to Float16_b: distinct finite bfloat16 values in the upper half of each float32 (0x3F80 = 1.0,
+        // counting up), so the conversion drops only zero bits and the golden does not depend on the rounding mode.
+        src_vec.resize(src_dram_buffer_size / sizeof(std::uint32_t));
+        ASSERT_LT(src_vec.size(), 0x7F80u - 0x3F80u);
+        for (std::uint32_t i = 0; i < src_vec.size(); i++) {
+            src_vec[i] = (0x3F80u + i) << 16;
         }
     } else if (input_data_format == tt::DataFormat::Float32) {
         src_vec.resize(src_dram_buffer_size / sizeof(std::uint32_t));
@@ -1329,6 +1341,17 @@ static void run_quasar_tilize_untilize_test(
         for (auto i = 0; i < golden_unpacked.size(); i++) {
             golden[i] = std::bit_cast<std::uint32_t>(static_cast<float>(golden_unpacked[i]));
         }
+    }
+
+    if (!promotes_8bit_to_dest_width && output_data_format == tt::DataFormat::Float16_b &&
+        input_data_format == tt::DataFormat::Float32) {
+        // Float32 golden narrowed to Float16_b; exact, see the source data above.
+        std::vector<bfloat16> golden_bf16;
+        golden_bf16.reserve(golden.size());
+        for (auto word : golden) {
+            golden_bf16.push_back(bfloat16(std::bit_cast<float>(word)));  // exact: the low 16 bits are zero
+        }
+        golden = pack_vector<std::uint32_t, bfloat16>(golden_bf16);
     }
 
     ASSERT_EQ(golden.size(), result_vec.size());
@@ -1473,8 +1496,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilize) {
 }
 
 // Unpack-to-dest tilize: the unpacker tilizes straight into DEST, the route the tilize op factories take for fp32.
-// 32-bit inputs into a 32-bit DEST, Float16_b into a 16-bit DEST. Every tile is its own DEST section, so the wider
-// blocks run several SyncHalf sections per block and exercise the bank alternation.
+// 32-bit inputs into a 32-bit DEST, Float16_b into a 16-bit DEST. MATH lends one DEST section per chunk of tiles and
+// the unpacker borrows it, so the wider blocks run several sections per block and exercise the bank alternation.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDest) {
     std::vector<vector<std::uint32_t>> test_configs = {{1, 4}, {5, 3}, {2, 10}};
     for (auto& cfg : test_configs) {
@@ -1501,7 +1524,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDest) {
 }
 
 // Unpack-to-dest tilize with a nonzero input_tile_index per tile row (tilize_across_tile_rows.cpp), so the
-// cross-tile-row L1 offset goes through _llk_unpack_tilize_to_dest_set_src_offset_.
+// cross-tile-row L1 offset goes through the TILIZE_SRC_ADDR_OFFSET write in _llk_unpack_tilize_to_dest_.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDestCrossTileRows) {
     for (bool dst_full_sync_en : {true, false}) {
         run_quasar_tilize_untilize_test(
@@ -1565,6 +1588,156 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeTinyTileCr
                     /*tile_shape_in_faces=*/{geometry[0], geometry[1]},
                     /*face_r_dim=*/geometry[2],
                     /*tilize_cross_tile_rows=*/true);
+            }
+        }
+    }
+}
+
+// DEST chunk of the Quasar tilize paths: 32x32 tiles in a half-sync DEST (get_dest_max_tiles in tt-llk, which is
+// device-side only); a full sync doubles it.
+constexpr std::uint32_t kDest16ChunkTiles = 8;
+constexpr std::uint32_t kDest32ChunkTiles = 4;
+
+// A 32-bit DEST packs to Float32 and to Float16_b, a 16-bit one to Float16_b.
+static std::vector<tt::DataFormat> tilize_output_formats(bool fp32_dest_acc_en) {
+    if (fp32_dest_acc_en) {
+        return {tt::DataFormat::Float32, tt::DataFormat::Float16_b};
+    }
+    return {tt::DataFormat::Float16_b};
+}
+
+// tilize_block takes one DEST section per chunk. Block widths on and next to the chunk size, and past a whole number
+// of chunks, run a full chunk, a partial last chunk and several chunks per block.
+// {block width, dst_full_sync_en}
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeDestChunks) {
+    const std::vector<std::array<std::uint32_t, 2>> dest16_blocks = {
+        {kDest16ChunkTiles, 0},
+        {kDest16ChunkTiles + 1, 0},
+        {(2 * kDest16ChunkTiles) + 1, 0},
+        {2 * kDest16ChunkTiles, 1},
+        {(2 * kDest16ChunkTiles) + 1, 1},
+        {kDest16ChunkTiles + 3, 0},
+        {(2 * kDest16ChunkTiles) - 1, 0},
+        {(2 * kDest16ChunkTiles) + 3, 1},
+        {(4 * kDest16ChunkTiles) - 1, 1}};
+    const std::vector<std::array<std::uint32_t, 2>> dest32_blocks = {
+        {kDest32ChunkTiles, 0},
+        {kDest32ChunkTiles + 1, 0},
+        {(2 * kDest32ChunkTiles) + 1, 0},
+        {2 * kDest32ChunkTiles, 1},
+        {(2 * kDest32ChunkTiles) + 1, 1},
+        {kDest32ChunkTiles + 2, 0},
+        {(2 * kDest32ChunkTiles) - 1, 0},
+        {(2 * kDest32ChunkTiles) + 3, 1},
+        {(4 * kDest32ChunkTiles) - 1, 1}};
+    for (bool fp32_dest_acc_en : {false, true}) {
+        for (const auto& blk : fp32_dest_acc_en ? dest32_blocks : dest16_blocks) {
+            for (tt::DataFormat output_format : tilize_output_formats(fp32_dest_acc_en)) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    /*num_tiles_r=*/1,
+                    /*num_tiles_c=*/blk[0],
+                    QuasarTestMode::TILIZE,
+                    /*dst_full_sync_en=*/blk[1] != 0,
+                    fp32_dest_acc_en,
+                    tt::DataFormat::Float16_b,
+                    output_format);
+            }
+        }
+    }
+}
+
+// The same chunk boundaries with a nonzero input and output tile index per tile row (tilize_across_tile_rows.cpp).
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeDestChunksCrossTileRows) {
+    for (bool dst_full_sync_en : {false, true}) {
+        for (bool fp32_dest_acc_en : {false, true}) {
+            const std::uint32_t width = (fp32_dest_acc_en ? kDest32ChunkTiles : kDest16ChunkTiles) + 1;
+            for (tt::DataFormat output_format : tilize_output_formats(fp32_dest_acc_en)) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    /*num_tiles_r=*/2,
+                    /*num_tiles_c=*/width,
+                    QuasarTestMode::TILIZE,
+                    dst_full_sync_en,
+                    fp32_dest_acc_en,
+                    tt::DataFormat::Float16_b,
+                    output_format,
+                    /*tile_shape_in_faces=*/{2, 2},
+                    /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+                    /*tilize_cross_tile_rows=*/true);
+            }
+        }
+    }
+}
+
+// Unpack-to-dest chunks: Float32 in a 32-bit DEST (packed to Float32 and to Float16_b) and Float16_b in a 16-bit DEST,
+// with a half and a full sync. {block width, dst_full_sync_en}
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDestChunks) {
+    const auto run = [this](
+                         std::uint32_t width,
+                         bool dst_full_sync_en,
+                         bool fp32_dest_acc_en,
+                         tt::DataFormat input_format,
+                         tt::DataFormat output_format) {
+        run_quasar_tilize_untilize_test(
+            this->device(),
+            /*num_tiles_r=*/1,
+            width,
+            QuasarTestMode::TILIZE,
+            dst_full_sync_en,
+            fp32_dest_acc_en,
+            input_format,
+            output_format,
+            /*tile_shape_in_faces=*/{2, 2},
+            /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+            /*tilize_cross_tile_rows=*/false,
+            /*unpack_to_dest=*/true);
+    };
+    for (const auto& blk : std::vector<std::array<std::uint32_t, 2>>{
+             {kDest32ChunkTiles + 1, 0},
+             {(2 * kDest32ChunkTiles) + 1, 0},
+             {(2 * kDest32ChunkTiles) + 1, 1},
+             {kDest32ChunkTiles + 2, 0},
+             {(2 * kDest32ChunkTiles) - 1, 0},
+             {(2 * kDest32ChunkTiles) + 3, 1},
+             {(4 * kDest32ChunkTiles) - 1, 1}}) {
+        for (tt::DataFormat output_format : tilize_output_formats(true)) {
+            run(blk[0], blk[1] != 0, true, tt::DataFormat::Float32, output_format);
+        }
+    }
+    for (const auto& blk : std::vector<std::array<std::uint32_t, 2>>{
+             {kDest16ChunkTiles + 1, 0},
+             {(2 * kDest16ChunkTiles) + 1, 1},
+             {kDest16ChunkTiles + 3, 0},
+             {(2 * kDest16ChunkTiles) - 1, 0},
+             {(2 * kDest16ChunkTiles) + 3, 1},
+             {(4 * kDest16ChunkTiles) - 1, 1}}) {
+        run(blk[0], blk[1] != 0, false, tt::DataFormat::Float16_b, tt::DataFormat::Float16_b);
+    }
+}
+
+// Tiny tiles take the chunk of 32x32 tiles, so one tile past a chunk still splits into sections, at the tiny-tile DEST
+// stride. {faces_r, faces_c, face_r_dim}: 1x32 = {1, 2, 1}, 2x32 = {1, 2, 2}.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeTinyTileDestChunks) {
+    std::vector<std::array<std::uint32_t, 3>> geometries = {{1, 2, 1}, {1, 2, 2}};
+    for (auto& geo : geometries) {
+        for (bool fp32_dest_acc_en : {false, true}) {
+            for (bool dst_full_sync_en : {false, true}) {
+                const std::uint32_t chunk_tiles = fp32_dest_acc_en ? kDest32ChunkTiles : kDest16ChunkTiles;
+                const std::uint32_t width = (dst_full_sync_en ? 2 * chunk_tiles : chunk_tiles) + 1;
+                for (tt::DataFormat output_format : tilize_output_formats(fp32_dest_acc_en)) {
+                    run_quasar_tilize_untilize_test(
+                        this->device(),
+                        /*num_tiles_r=*/1,
+                        /*num_tiles_c=*/width,
+                        QuasarTestMode::TILIZE,
+                        dst_full_sync_en,
+                        fp32_dest_acc_en,
+                        tt::DataFormat::Float16_b,
+                        output_format,
+                        /*tile_shape_in_faces=*/{geo[0], geo[1]},
+                        /*face_r_dim=*/geo[2]);
+                }
             }
         }
     }
@@ -1926,6 +2099,26 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastTilize) {
                     .golden_function = ::unit_tests::compute::gold_standard_tilize};
                 unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
             }
+        }
+    }
+}
+
+// fast_tilize_block forwards to tilize_block on Quasar, so a block of more than one chunk runs the chunked sequence.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastTilizeDestChunks) {
+    for (bool fp32_dest_acc_en : {false, true}) {
+        for (tt::DataFormat output_format : tilize_output_formats(fp32_dest_acc_en)) {
+            unit_tests::compute::tilize::TestConfig test_config = {
+                .dst_full_sync_en = false,
+                .fp32_dest_acc_en = fp32_dest_acc_en,
+                .fast_tilize = true,
+                .input_single_tile_size = 2 * 1024,
+                .output_single_tile_size = 1024 * (output_format == tt::DataFormat::Float32 ? 4 : 2),
+                .num_tiles_r = 2,
+                .num_tiles_c = (2 * (fp32_dest_acc_en ? kDest32ChunkTiles : kDest16ChunkTiles)) + 1,
+                .tilize_type = unit_tests::compute::tilize::TilizeType::UNPACK_A,
+                .output_fmt = output_format,
+                .golden_function = ::unit_tests::compute::gold_standard_tilize};
+            unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
         }
     }
 }
