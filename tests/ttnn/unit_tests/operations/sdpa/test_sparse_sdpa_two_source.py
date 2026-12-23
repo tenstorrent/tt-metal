@@ -12,6 +12,7 @@ from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
     nd_sharded_dram_config,
     to_dev,
 )
+from tt_py_test_utils_common.accuracy import assert_equal
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
 pytestmark = pytest.mark.use_module_device
@@ -58,7 +59,7 @@ def test_sparse_sdpa_two_source_exact(device):
 
     def reference(kv, ids):
         joined = to_dev(kv, device, ttnn.bfloat16)
-        return ttnn.to_torch(ttnn.transformer.sparse_sdpa(q, joined, ids, 512, **options)).view(torch.int16)
+        return ttnn.to_torch(ttnn.transformer.sparse_sdpa(q, joined, ids, 512, **options))
 
     def split_inputs(kv, split):
         ids = to_dev(_indices(split, kv.shape[2]), device, ttnn.uint32)
@@ -69,7 +70,8 @@ def test_sparse_sdpa_two_source_exact(device):
         return ttnn.transformer.sparse_sdpa_two_source(q, *args, 512, stage_history=stage, **options)
 
     def check(output, expected):
-        assert torch.equal(ttnn.to_torch(output).view(torch.int16), expected)
+        assert expected.dtype == torch.bfloat16
+        assert_equal(expected, ttnn.to_torch(output), name="two-source sparse SDPA vs joined KV", bitwise=True)
 
     # Keep all sources alive. A and B reuse the split with a new history length.
     # C has B's total length but moves 32 rows from history to the window.
@@ -119,6 +121,8 @@ def test_sparse_sdpa_two_source_exact(device):
     [
         pytest.param("staged-64", "stage_history requires 512-wide history rows", id="staged-64"),
         pytest.param("width", "history must have shape", id="width"),
+        pytest.param("empty-history", "history must have shape", id="empty-history"),
+        pytest.param("q-fp8", "q, window and history must be BF16", id="q-fp8"),
         pytest.param("rank", "history must have shape", id="rank"),
         pytest.param("batch", "history must have shape", id="batch"),
         pytest.param("kv-heads", "history must have shape", id="kv-heads"),
@@ -127,6 +131,7 @@ def test_sparse_sdpa_two_source_exact(device):
         pytest.param("l1", "window and history must be interleaved DRAM", id="l1"),
         pytest.param("sharded-history", "window and history must be interleaved DRAM", id="sharded-history"),
         pytest.param("sharded-window", "window and history must be interleaved DRAM", id="sharded-window"),
+        pytest.param("other-device-history", "history must be allocated on the same device", id="other-device-history"),
         pytest.param("host-history", "Device Operations expect device tensors as inputs", id="host-history"),
     ],
 )
@@ -140,8 +145,11 @@ def test_sparse_sdpa_two_source_rejects_invalid_sources(device, expect_error, ca
     op(q, window, history, ids, 64, **options)  # warm valid program for cache-hit validation
 
     shapes = {"width": (1, 1, 32, 32), "rank": (1, 32, 64), "batch": (2, 1, 32, 64), "kv-heads": (1, 2, 32, 64)}
+    shapes["empty-history"] = (1, 1, 0, 64)
     if case in shapes:
         history = to_dev(torch.zeros(shapes[case]), device, ttnn.bfloat16)
+    elif case == "q-fp8":
+        q = to_dev(torch.zeros(1, 32, 1, 64), device, ttnn.fp8_e4m3)
     elif case == "dtype":
         history = to_dev(torch.zeros(1, 1, 32, 64), device, ttnn.float32)
     elif case == "layout":
@@ -154,6 +162,17 @@ def test_sparse_sdpa_two_source_rejects_invalid_sources(device, expect_error, ca
             history = sharded
         else:
             window = sharded
+    elif case == "other-device-history":
+        device.quiesce_devices()
+        other = device.create_submesh(ttnn.MeshShape(1, 1))
+        try:
+            history = to_dev(torch.zeros(1, 1, 32, 64), other, ttnn.bfloat16)
+            other.quiesce_devices()
+            with expect_error(RuntimeError, message):
+                op(q, window, history, ids, 64, **options)
+        finally:
+            other.quiesce_devices()
+        return
     elif case == "host-history":
         history = ttnn.from_device(window)
     elif case == "staged-64":
