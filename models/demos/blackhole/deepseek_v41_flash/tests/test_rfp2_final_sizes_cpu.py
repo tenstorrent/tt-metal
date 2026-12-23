@@ -548,3 +548,45 @@ def test_head_share_layout(env):
     )
     stock = _t.SimpleNamespace(chunk_tokens=3072)
     assert not MBA.apply_head_layout(stock, like) and not hasattr(stock, "head_k_step_tiles")  # (stock libs: unchanged)
+
+
+def test_memprobe_size_breakdown():
+    """P7_MEMPROBE: a sibling size's breakdown counts only the buffers it added (not the main model's, not one buffer twice through two
+    wrappers) and reaches the MoE block's prepared head weights (nanobind objects without __dict__)"""
+    from pf_two_node import p7_memprobe as MP
+
+    class Tensor:
+        __module__ = "ttnn.fake"
+
+        def __init__(self, addr, rows):
+            self.addr, self.padded_shape, self.dtype = addr, [1, 1, rows, 1024], "DataType.BFLOAT16"
+
+        def storage_type(self):
+            return "StorageType.DEVICE"
+
+        def memory_config(self):
+            return type("M", (), {"buffer_type": "BufferType.DRAM"})()
+
+        def buffer_address(self):
+            return self.addr
+
+    class MoEHeadWeights:
+        __slots__ = ("w", "w_router", "router_bias", "router_index")
+
+    mib = lambda rows: rows * 1024 * 2 / MP.BANKS / 2**20  # noqa: E731
+    main = {"blocks": [Tensor(1, 4096), Tensor(2, 4096)]}
+    base = set()
+    MP.breakdown({"main": main}, collect=base)
+    hw = MoEHeadWeights()
+    hw.w, hw.w_router, hw.router_bias, hw.router_index = Tensor(10, 2048), Tensor(11, 1024), None, None
+    lane = {
+        "model": {"shared_ref": main["blocks"][0], "own": Tensor(3, 4096), "own_again": Tensor(3, 4096), "head_w": hw}
+    }
+    bd = MP.breakdown({"main": main, "lane": lane}, exclude=set(base), collect=base)
+    assert bd["total_mib_per_bank"] == round(mib(4096 + 2048 + 1024), 1) and bd["n_tensors"] == 3
+    paths = sorted(p for _b, p, _k in bd["top"])
+    assert (
+        len(paths) == 3 and sum("head_w" in p for p in paths) == 2 and sum("own" in p for p in paths) == 1
+    )  # (one of the two wrappers)
+    again = MP.breakdown({"main": main, "lane": lane}, exclude=set(base), collect=base)
+    assert again["total_mib_per_bank"] == 0  # (nothing new)

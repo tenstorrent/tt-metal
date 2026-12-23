@@ -246,6 +246,12 @@ class PInProc:
         from pf_two_node import p7_memprobe as MP
 
         added = set(_final_sizes(os.environ))
+        probe = os.environ.get("P7_MEMPROBE") == "1"
+        base = set()
+        if (
+            probe
+        ):  # (the main size's buffers and the module caches before any sibling: what a size adds is measured against them)
+            MP.breakdown(self._size_roots(), collect=base)
         for c in size_build_order(multi_size_sizes(self.chunk), os.environ):
             if c == self.chunk:
                 continue
@@ -266,9 +272,39 @@ class PInProc:
                 ) from e
             self.kvs[c] = kv
             self.mem_stages[f"size_{c}"] = MP.dram(self.md)
+            if (
+                probe
+            ):  # (P7_MEMPROBE: the tensors this size added, by kind and name [C]; the allocator delta above is [M])
+                bd = MP.breakdown(self._size_roots(), exclude=set(base), collect=base)
+                self.log(f"P7 P size {c} breakdown {MP.dumps(bd)}")
             self.log(
                 f"P7 P size {c}: lane + KV slots + warm-up, DRAM {MP.dumps(dict(before=m0, after=self.mem_stages[f'size_{c}']))}"
             )
+
+    def _size_roots(self):
+        """P7_MEMPROBE: the objects a P size's DRAM tensors hang off: the runtime (its lanes included), every size's KV caches and the
+        d_p modules' load-time caches keyed by shape (they hold one buffer set a chunk size)"""
+        import importlib
+
+        roots = {"runtime": self.runtime, "kvs": self.kvs}
+        for mod, names in (
+            ("ccl", ("_SITES", "_PINS")),
+            ("host_alloc", ("_TAIL_OUT", "_FORKS")),
+            ("index_keys", ("_BUFFERS",)),
+            ("history_gather", ("_BUF", "_AXES")),
+            ("q_a", ("_TWINS",)),
+            ("moe_block_v2_adapter", ("_BLOCKS", "_INPUTS", "_FEED", "_TAIL")),
+            ("cand_bias", ("_SHARED",)),
+            ("attention", ("_ZERO_HEADS",)),
+        ):
+            try:
+                m = importlib.import_module(f"models.demos.deepseek_v41_flash_d_p.tt.{mod}")
+            except Exception:  # noqa: BLE001
+                continue
+            for n in names:
+                if hasattr(m, n):
+                    roots[f"{mod}.{n}"] = getattr(m, n)
+        return roots
 
     def as_size(self, size):
         """pone M1: the body runs P at chunk size ``size`` (None / the main size: as before): P's chunk, KV slots and model, and the
