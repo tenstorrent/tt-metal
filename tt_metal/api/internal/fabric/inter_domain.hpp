@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <hostdevcommon/fabric_common.h>
@@ -52,7 +53,26 @@ struct InterDomainMetadata {
     uint32_t flows_per_domain = 0;
     uint32_t completion_core_x = 0;
     uint32_t completion_core_y = 0;
+    // The stream register a sender bumps to tell the VC2 receiver above that a packet arrived, and the Ethernet
+    // endpoint (ASIC, channel) the record describes
+    uint32_t vc2_receiver_register = 0;
+    uint32_t endpoint_chan = 0;
+    uint64_t endpoint_asic = 0;
 };
+
+// What a router checks its peer's record against before connecting
+struct InterDomainLocalEnd {
+    uint32_t register_bumped = 0;  // the register this router's device bumps on its peer's VC2 receiver
+    uint64_t peer_asic = 0;        // the port's peer; 0: unknown, not checked
+    uint32_t peer_chan = 0;
+};
+
+// Why a peer's record cannot be connected to (empty: it can):
+//   - it describes another endpoint than this port's peer;
+//   - its VC2 receiver has no storage, or a ring the device's progress word cannot hold at the peer's slot size
+//     (inter_domain_peer::encodable);
+//   - its receiver counts packets on another register than this router bumps: the link would stall silently.
+std::vector<std::string> inter_domain_peer_problems(const InterDomainLocalEnd& local, const InterDomainMetadata& peer);
 
 // This host's inter-domain ports on the fabric `mesh_device` runs on.
 std::vector<InterDomainPort> get_inter_domain_ports(const tt::tt_metal::distributed::MeshDevice& mesh_device);

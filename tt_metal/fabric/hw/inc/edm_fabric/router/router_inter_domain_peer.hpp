@@ -6,14 +6,17 @@
 
 #include <cstdint>
 
+#include "hostdevcommon/fabric_inter_domain_peer.h"
+
 namespace fabric_router::sender {
 
 // RemoteReceiverChannelProgress's word: free slots in the low 16 bits, the next slot's address / 16 above
 namespace peer_progress {
-constexpr uint32_t FREE_SLOTS_BITS = 16;
-constexpr uint32_t SLOT_ADDR_UNIT_BITS = 4;
-constexpr uint32_t ADDR_SHIFT = FREE_SLOTS_BITS - SLOT_ADDR_UNIT_BITS;
-constexpr uint32_t SLOT_ADDR_UNIT_MASK = (1u << SLOT_ADDR_UNIT_BITS) - 1;
+// the host's preflight checks a peer's record against the same constants (hostdevcommon)
+constexpr uint32_t FREE_SLOTS_BITS = tt::tt_fabric::inter_domain_peer::FREE_SLOTS_BITS;
+constexpr uint32_t SLOT_ADDR_UNIT_BITS = tt::tt_fabric::inter_domain_peer::SLOT_ADDR_UNIT_BITS;
+constexpr uint32_t ADDR_SHIFT = tt::tt_fabric::inter_domain_peer::ADDR_SHIFT;
+constexpr uint32_t SLOT_ADDR_UNIT_MASK = tt::tt_fabric::inter_domain_peer::SLOT_ADDR_UNIT_MASK;
 constexpr uint32_t encode(uint32_t free_slots, uint32_t slot_addr) {
     return (slot_addr >> SLOT_ADDR_UNIT_BITS) << FREE_SLOTS_BITS | free_slots;
 }
@@ -27,13 +30,9 @@ static_assert((channel_buffer_size & SLOT_ADDR_UNIT_MASK) == 0);
 // routers keep the compile-time one.
 class PeerReceiverChannelProgress {
 public:
-    // A receiver channel the word can hold
+    // A receiver channel of `slot_size` slots the word can hold: the rule the host's preflight checks too
     static constexpr bool encodable(uint32_t first_slot_addr, uint32_t num_slots, uint32_t slot_size) {
-        const uint32_t last_slot_addr = first_slot_addr + (num_slots - 1) * slot_size;
-        return num_slots != 0 && num_slots < (1u << peer_progress::ADDR_SHIFT) && slot_size != 0 &&
-               (slot_size & peer_progress::SLOT_ADDR_UNIT_MASK) == 0 &&
-               (first_slot_addr & peer_progress::SLOT_ADDR_UNIT_MASK) == 0 &&
-               (last_slot_addr >> peer_progress::SLOT_ADDR_UNIT_BITS) < (1u << (32 - peer_progress::FREE_SLOTS_BITS));
+        return tt::tt_fabric::inter_domain_peer::encodable(first_slot_addr, num_slots, slot_size);
     }
 
     // At connect: the peer's receiver channel, for this session's progress (encodable)
