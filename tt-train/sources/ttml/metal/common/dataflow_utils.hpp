@@ -13,6 +13,7 @@
 #include "api/debug/dprint.h"
 #include "api/debug/dprint_pages.h"
 #include "api/tile_constants.h"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/pipes/pipe_common.hpp"
 #include "ttnn/operations/kernel_helper_functions/pad_tile.hpp"
 
 #ifndef FORCE_INLINE
@@ -182,8 +183,9 @@ inline void fill_zeros_async(const Noc& noc, uint32_t cb_id, uint32_t bytes, uin
 /**
  * Zero-fill an L1 region of a CB that may start at an address the NoC cannot take.
  * Noc::async_write_zeros needs a destination aligned to NOC_L1_READ_ALIGNMENT_BYTES, so the core stores the bytes
- * up to the next aligned address itself and the NoC zeroes the rest. Call it once no NoC read into the same
- * region is in flight, and pair it with noc.write_zeros_l1_barrier() when it returns true.
+ * up to the next aligned address itself and the NoC zeroes the rest. The stored bytes have reached L1 when it
+ * returns, so the caller may push the CB. Call it once no NoC read into the same region is in flight, and pair it
+ * with noc.write_zeros_l1_barrier() when it returns true.
  *
  * @return true when a NoC zero-write was issued.
  */
@@ -196,6 +198,10 @@ inline bool fill_zeros_from_any_offset(const Noc& noc, uint32_t cb_id, uint32_t 
     auto* head_bytes = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(start);
     for (uint32_t i = 0; i < head; ++i) {
         head_bytes[i] = 0U;
+    }
+    if (head > 0U) {
+        // cb_push_back signals through a register outside L1, which the core's stores to L1 are not ordered with.
+        dataflow_kernel_lib::l1_stores_landed(start + head - 1U);
     }
     if (bytes == head) {
         return false;

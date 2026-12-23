@@ -590,7 +590,8 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             // The tail of a row that ends inside its chunk starts where the row's bytes end, which is not a
-            // NoC-aligned address unless the row holds a multiple of 8 values. It is zeroed once the reads are in.
+            // NoC-aligned address unless the row holds a multiple of 8 values. It is zeroed once the reads are in,
+            // as in moe_ungroup's writer: a read that lands past its length must not overwrite the zeros.
             if (pad_bytes > 0U) {
                 for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
                     if (plan_l1_buf[r] != SENTINEL) {
