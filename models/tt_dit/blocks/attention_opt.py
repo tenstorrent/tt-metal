@@ -112,15 +112,13 @@ class Attention(Module):
         sdpa_fp32_dest_acc: bool = False,
         row_capacity: int | None = None,
     ) -> None:
-        """`row_capacity` is the largest per-device row count of `sequence_1` (a
-        multiple of 32). With it, the Q/K norms and the head split and merge
-        take the row count at run time, so one program serves every row count up
-        to it; None keeps one program per row count. Ring SDPA then takes the
-        token count at run time too, where the rows per device are whole tiles
-        (see `_ring_sdpa_dynamic`); with a sharded prompt, `row_capacity` must
-        also hold the prompt's shard, which ring SDPA folds into the sequence.
+        """`row_capacity` is the largest per-device row count of `sequence_1`.
+        With a sharded prompt, it must also hold the prompt's shard, which ring
+        SDPA folds into the sequence.
         """
         super().__init__()
+
+        assert row_capacity is None or row_capacity % 32 == 0, "row_capacity must be a multiple of 32"
 
         self.head_dim = head_dim
         self.row_capacity = row_capacity
