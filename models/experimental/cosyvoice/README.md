@@ -365,7 +365,7 @@ models/experimental/cosyvoice/
 
 ## Implementation notes
 
-Unmet requirements, open defects and workarounds for TTNN behaviour are in
+Unmet requirements, open defects and workarounds for TTNN behavior are in
 [`docs/VALIDATION.md`](docs/VALIDATION.md).
 
 - `weight_norm` must be folded at load time. Every conv in HiFT is wrapped in it;

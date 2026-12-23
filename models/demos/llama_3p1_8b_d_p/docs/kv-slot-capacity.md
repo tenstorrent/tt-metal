@@ -67,7 +67,7 @@ Startup does not vary with the count. Allocation took 157-167 s at every capacit
 zeroes is the same ~28 GiB per chip either way.
 
 Chunk times inside this probe are cold-path: it visits each chunk index once, so every chunk pays a
-program build. The warm behaviour is the table below.
+program build. The warm behavior is the table below.
 
 The arithmetic and the allocation are covered by `test_kv_cache.py`, which checks the divisor is
 exact and that `num_users="max"` allocates what it promises and can be written across its range.
@@ -193,7 +193,7 @@ to zero it. Measured on a 4x8 Blackhole Galaxy at a 1,677,721,600-element cache 
 | in-place fill to a 7.0 sentinel | exact on all 32 chips |
 | in-place fill to 0.0 | exact on all 32 chips |
 
-The sentinel matters: `ttnn.empty` returns uninitialised memory, so filling to a value that could not
+The sentinel matters: `ttnn.empty` returns uninitialized memory, so filling to a value that could not
 be mistaken for freshly-zeroed DRAM is what proves the fill actually writes. Zeroing is not optional
 even though `zero_padded_kv_cache` clears page padding on every write, because attention admits any
 row below the populated end and tests read a fresh cache directly.

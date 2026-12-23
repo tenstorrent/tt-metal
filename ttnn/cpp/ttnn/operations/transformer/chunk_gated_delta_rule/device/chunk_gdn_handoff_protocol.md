@@ -66,7 +66,7 @@ Both formulas assume one tile size across the seven CBs; the kernels `static_ass
 `BH × NBUF` plain 32-bit L1 words `credit[h][slot]` on every producer, at `CB_CREDIT base + CREDIT_OFF + 4·(h·NBUF +
 slot)`, where `CB_CREDIT` is the union-declared u/mask CB (`kCbU`, 17) and `CREDIT_OFF = kMaskTiles · tile_bytes` puts
 them in the tile behind the prep's mask tiles. They are plain words, **not** `Semaphore` objects: dispatch
-re-initialises only semaphore objects per launch, so the kernel zeroes them itself (§4). Each producer reads only its
+re-initializes only semaphore objects per launch, so the kernel zeroes them itself (§4). Each producer reads only its
 own words; receivers write them remotely by NoC atomic increment. The host caps `BH · NBUF` at the words of one fp32
 tile.
 
@@ -99,7 +99,7 @@ Semaphore ids are 16-byte-strided L1 words (`sem_l1_base + id · L1_ALIGNMENT`);
 The writer derives `Vtl = Vt / NV` itself (asserting `Vt % NV == 0`) rather than taking it as an argument, so the two
 cannot be swapped.
 
-## 4. Initialisation (once per launch)
+## 4. Initialization (once per launch)
 
 Producer:
 1. sets its local copies of `valid[s]` to VALID for all s (the remote set sources its 4-byte payload from the local

@@ -211,7 +211,7 @@ TT-Metal initializes MPI only when the process is a rank of an MPI job: when `mp
 
 Set `TT_METAL_MPI_INIT` to override the detection:
 
-| Value | Behaviour |
+| Value | Behavior |
 |---|---|
 | `auto` (default) | Detect the launcher as described above |
 | `always` | Initialize MPI, as an OpenMPI singleton when there is no launcher |

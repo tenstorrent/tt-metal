@@ -46,7 +46,7 @@ dataflow/writer_interleaved,compute/sdpa}.cpp`. The paths below are compile-time
 | exp_approx | `program_config.exp_approx_mode`, default **True** → define `EXP_APPROX_MODE` | `:103-108,588` |
 | kv_mcast | CT `mcast_enabled` (`if constexpr`, `kernels/dataflow/reader_interleaved.cpp:159,607,700`). It is set only when every KV-forwarding chain (`!causal && !chunked && !sliding && !windowed`, a (b,h) split over ≥2 cores) is on one row, has no gaps, and has the same q-chunk count per core. Unicast chains use runtime args only, so they collapse with "no chain". Modeled by simulating the work split. | `:856-1324,1358` |
 
-Quasar-specific behaviour:
+Quasar-specific behavior:
 - `use_streaming_compute` is forced off on Quasar (`:419-420`).
 - fp32 dest is forced off (`:366-368`, `:1698-1701`).
 - The mask DFB is Float16_b (`:73`).

@@ -207,7 +207,7 @@ The implementation and capacity depend on the architecture:
 
 - **Wormhole (SPSC), 32 entries**: a single-producer ring buffer with no synchronization between
   RISCs. Calling `WATCHER_RING_BUFFER_PUSH()` from different RISCs on the same core at the same time
-  is undefined behaviour.
+  is undefined behavior.
 - **Blackhole (MPSC), 32 entries**: lock-free, using a RISC-V atomic on the head counter.
 - **Quasar (MPSC), 128 entries**: lock-free, using NEO cluster semaphore 31, which is reserved for
   the watcher and must not be used by kernels.

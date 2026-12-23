@@ -735,7 +735,7 @@ When the YAML config sets `enable_ddp: true` and `mesh_shape: [1, N]`,
 the policy is replicated across the N chips of the trainer's mesh and
 data parallelism is applied within that mesh:
 
-1. `setup_ttml_model` initialises ttml's parallelism context against the
+1. `setup_ttml_model` initializes ttml's parallelism context against the
    already-opened mesh.
 2. Input tensors are sharded across the N chips along the batch
    dimension.

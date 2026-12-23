@@ -87,7 +87,7 @@ than only the high-confidence items.
 - `style` — a rule explicitly stated in CLAUDE.md / references.
 - `cleanup` — maintainability: redundant/dead code, magic numbers, missing
   `const`/`constexpr`, unused params, naming, reuse-over-duplication. Not a
-  behavioural bug. Most `cleanup` items read as `nit:` in the posted comment.
+  behavioral bug. Most `cleanup` items read as `nit:` in the posted comment.
 
 Order findings by severity: correctness > hazard > parity > propagation > style >
 cleanup.

@@ -90,7 +90,7 @@ device at all: the two hardware jobs run on Wormhole and Blackhole, and the one
 Quasar job compiles the tests under `--compile-producer` on a plain CPU runner
 and never executes them. Nothing in CI compares this golden against a device.
 The host tests under `tests/python_tests` check the model against its own
-documented behaviour, which is a different and weaker claim than the one above.
+documented behavior, which is a different and weaker claim than the one above.
 Treat the number as a dated measurement rather than a standing guarantee, and
 re-take it when the model changes.
 
@@ -309,7 +309,7 @@ One `L1Support` and one `ArchGolden` in
 [`data_transfer_blocks/arch.py`](data_transfer_blocks/arch.py), plus a factory.
 Full recipe in that subpackage's README under *Where an architecture plugs in*.
 
-### A unit whose behaviour genuinely differs
+### A unit whose behavior genuinely differs
 
 Only when the hardware really changed — not to express a different format
 table, which is what the constructor arguments are for. Write a second
@@ -317,7 +317,7 @@ implementation of that one unit and name it after what differs, not `V2`. Every
 unchanged unit is reused as-is.
 
 **Tripwire:** if more than two or three units end up with per-architecture
-variants, the data-vs-behaviour split has stopped paying and inheritance is the
+variants, the data-vs-behavior split has stopped paying and inheritance is the
 better tool again.
 
 ### A new L1 format
@@ -390,7 +390,7 @@ silicon.
   matmul, across the formats and fidelities those tests sweep.
 - **Not compared against hardware:** the Wormhole and Blackhole bindings and
   their blocks, and the datacopy goldens. `test_heavyweight_operations.py` runs
-  all of them on all three architectures, so the behaviour is pinned, but no
+  all of them on all three architectures, so the behavior is pinned, but no
   datum has gone through them against a device.
 - **Not run at all:** `l1_to_srcS`, which no pipeline builds, and the trace
   machinery, which nothing passes a `trace` to: `summarise`,
@@ -398,7 +398,7 @@ silicon.
 
 Known gaps, each raising an explicit error rather than guessing:
 
-| Gap | Behaviour |
+| Gap | Behavior |
 |---|---|
 | No L1 codec for `Tf32` (all) or `Bfp8` (WH/BH) | `supports()` is False; the error says it is a model gap, not a hardware limit |
 | No SFPU unit | Nothing models the SFPU yet |

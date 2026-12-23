@@ -88,13 +88,13 @@ Use the `id` as the finding's `category` when it fits; otherwise invent a short 
 - `param-combination`: correct at the default configuration but wrong for a specific combination of shape, size,
   count, dtype, layout, flag or platform. Enumerate what callers can actually pass, and check the edges (0, 1, odd,
   non-multiple, max, empty).
-- `platform-divergence`: behaviour that differs across platforms, arches or build modes in a way the code does not
+- `platform-divergence`: behavior that differs across platforms, arches or build modes in a way the code does not
   handle.
 
 ## Tests and tooling (when the scope includes them)
 - `test-blind-spot`: a test that cannot fail. It drops a parameter before the code under test sees it, compares the
   output with itself, skips on the case it claims to cover, or is gated behind a flag CI never sets.
-- `build-config`: a define, flag or option that silently changes behaviour, or is not propagated to every target that
+- `build-config`: a define, flag or option that silently changes behavior, or is not propagated to every target that
   needs it.
 
 ## Symbols and the build

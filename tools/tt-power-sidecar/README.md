@@ -34,7 +34,7 @@ wrapped command's exit code is propagated.
 
 Three backend modes are available via `--backend`:
 
-| Mode | Behaviour |
+| Mode | Behavior |
 |------|-----------|
 | `auto` | Tries sysfs first; falls back to pyluwen if sysfs finds nothing |
 | `sysfs` | sysfs hwmon only — reads `/sys/class/hwmon/hwmonN/power1_input` (µW) exposed by `tt-kmd`.  Zero Python dependencies.  **Safe for multi-chip systems.** |
@@ -102,7 +102,7 @@ it via `pytest_plugins`.
 chips, concurrent polling messages from a single host saturate the per-chip ARC
 response queues (`RESPONSE_Q out of sync`), which then causes
 `Timeout waiting for Ethernet core service remote IO request` failures in any
-test that initialises the mesh fabric — even tests that are unrelated to the
+test that initializes the mesh fabric — even tests that are unrelated to the
 sidecar.
 
 **`--backend auto` is safe on T3000.**  When `tt-kmd` is loaded, `auto` detects

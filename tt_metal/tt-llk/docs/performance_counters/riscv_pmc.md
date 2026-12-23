@@ -71,7 +71,7 @@ The monitor is read twice per launch: `begin()` writes four CSRs and reads two, 
 
 ## 5. Programming model
 
-**Not in the public ISA.** The public ISA lists `mhpmevent3/4` with no notes. Everything about the event select in this document is a gap there: the layout below, the meaning of the individual events in `riscv_pmc_blackhole.h`, and the Quasar data-movement encoding of section 7. The tables describe each event by its observable behaviour.
+**Not in the public ISA.** The public ISA lists `mhpmevent3/4` with no notes. Everything about the event select in this document is a gap there: the layout below, the meaning of the individual events in `riscv_pmc_blackhole.h`, and the Quasar data-movement encoding of section 7. The tables describe each event by its observable behavior.
 The gaps are reported in [tt-isa-documentation#92](https://github.com/tenstorrent/tt-isa-documentation/issues/92).
 
 An `mhpmevent` value on the baby cores and Quasar TRISCs is eight 4-bit nibbles, one per pipeline stage group. Each nibble selects one event index of that group.
@@ -112,7 +112,7 @@ The select of one event is `((1 << bit) << 8) | set`. OR the masks of events of 
 - **Deltas are 32 bits.** The capture keeps the low words of the 64-bit counters, so a delta is modulo 2^32 and `mcycle` wraps after about 3 s at 1.35 GHz. The host decoder compares each launch with its enclosing kernel zone and, past 2^32 ticks, sets `wrapped`, which turns the counts and metrics of that row into None. Long-lived kernels such as fabric routers on active ethernet hit this.
 - **Clear-on-read is per half-word** and a 64-bit read cannot be atomic, so the capture takes deltas of the low words instead.
 - **Events are sampled one cycle late and only while armed.** Ignore the first cycle after arming.
-- **Counter control bits** (`mcountinhibit` bits 3 and 4, the reset value of `mcountinhibit`, the counter overflow bit, CSRs that read zero when unimplemented, counters 5 and 6 reading zero on the baby cores) are not documented in the public ISA either. The capture relies on the behaviour listed in section 11 and never writes `mcountinhibit`.
+- **Counter control bits** (`mcountinhibit` bits 3 and 4, the reset value of `mcountinhibit`, the counter overflow bit, CSRs that read zero when unimplemented, counters 5 and 6 reading zero on the baby cores) are not documented in the public ISA either. The capture relies on the behavior listed in section 11 and never writes `mcountinhibit`.
 - **Clock gating.** A TRISC's `mcycle` can freeze while the core is gated, see the idle-core entry of [ClockGating.md](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/TensixTile/ClockGating.md), which applies only when the matching `RISCV_DEBUG_REG_CG_CTRL_EN` bits are set. A gated core shows fewer cycles than wall time.
 
 ## 9. Not the same thing as the Tensix perf counters

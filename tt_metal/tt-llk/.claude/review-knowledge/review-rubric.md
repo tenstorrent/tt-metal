@@ -98,7 +98,7 @@ not silently miscompiled. Flag a missing guard, and prefer suggesting one:
 ## Metal integration & breaking changes
 
 LLK is consumed through a 4-layer stack. If the PR changes an LLK function
-signature, adds an op, or changes unpack/pack behaviour, the matching layers must
+signature, adds an op, or changes unpack/pack behavior, the matching layers must
 change too — flag missing propagation:
 1. CKernels LLK API — `tt_metal/hw/ckernels/{arch}/metal/llk_api/` (almost always)
 2. Compute API — `tt_metal/hw/inc/api/compute/` (if the public interface changes)
@@ -115,7 +115,7 @@ See `tt_metal/tt-llk/.claude/references/metal-integration.md` for the full list.
 
 ## Code-quality patterns the team consistently flags (severity: `cleanup`)
 
-These are maintainability, not behaviour — use `cleanup` (or `nit:` for the
+These are maintainability, not behavior — use `cleanup` (or `nit:` for the
 smallest preferences). Flag only on lines the PR touches.
 - **Hardcoded tile/face/dim literals** — `16`/`32`/`64`/`256`/`512` used as a
   dimension must be derived from the named HW constants (`FACE_R_DIM`,
@@ -152,7 +152,7 @@ smallest preferences). Flag only on lines the PR touches.
 - **Raw int/string for HW modes** — pass an `enum class` and cast with
   `std::underlying_type_t<>` when writing register fields, instead of bare ints
   or string compares; it documents intent and rejects invalid values.
-- **Naming** — names must describe behaviour and follow existing conventions; in
+- **Naming** — names must describe behavior and follow existing conventions; in
   Quasar don't reuse legacy names like `is_fp32_dest_acc_en` (check
   `llk_math_common.h` for current naming). Don't name a variable after the
   `#define` it reads.

@@ -364,7 +364,7 @@ A function, struct, config block or asm sequence is cloned from a near neighbour
 - `missing-exit`: Missing or wrong early-exit and return paths. Code either lacks an exit it needs or has an exit in the wrong place, and the result is one of three failures.
 - `tt-dest-capacity`: Dest tile indices exceed half-sync fp32 capacity. Compute kernels and the host factories that size them assume 8 or more Dest tiles are available.
 - `deadlock`: Circular waits across dispatch, fabric, semaphores and hosts. Hangs in tt-metal come from five recurring mechanisms.
-- `dead-guard`: Guards that compile but can never fire. A check is present and compiles, but by construction it never changes behaviour.
+- `dead-guard`: Guards that compile but can never fire. A check is present and compiles, but by construction it never changes behavior.
 - `rounding`: Floor/truncate where ceil or round-to-nearest-even is required. The same mistake shows up in three forms.
 - `tt-approx-guard`: SFPU approximations missing range, domain and mode guards. Fast SFPU math builds floats from integers with bit tricks: Schraudolph or fixed-point exp shifted into the exponent field, 2^k built with setexp or (k+127)<<23, a quotient converted to int16 for argument reduction, and LUT segments of the form A*|x|+B.
 - `tt-noc-fanout`: Multicast destination count and routing mismatches hang. A multicast or fan-out signal is described by several separately maintained numbers: the destination rectangle or hop range, the destination count sent to the hardware or ack counter, the software barrier credit, and the receiver's wait target.

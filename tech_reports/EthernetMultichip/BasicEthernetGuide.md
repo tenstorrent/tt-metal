@@ -778,7 +778,7 @@ std::vector<hop_eth_sockets> build_eth_sockets_list(
 
       // Only consider Ethernet cores/links which are not already occupied
       // for fast-dispatch, otherwise we’ll clobber that core and have
-      // undefined behaviour
+      // undefined behavior
       auto const& active_eth_cores = curr_device->get_active_ethernet_cores(true);
       auto eth_sender_core_iter = active_eth_cores.begin();
       bool found = false;

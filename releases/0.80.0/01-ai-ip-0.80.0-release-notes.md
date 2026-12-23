@@ -241,7 +241,7 @@ every tt-2xx PR in the release can be accounted for.
 - Use cached upstream credit semaphores on Quasar FD ([PR 56888](https://github.com/tenstorrent/tt-metal/pull/56888))
 - Quasar: fast dispatch under ATT ([PR 56912](https://github.com/tenstorrent/tt-metal/pull/56912))
 - Fix NOC\_V3\_STATE\_CMD\_BUFS  on Quasar ([PR 56957](https://github.com/tenstorrent/tt-metal/pull/56957))
-- Adjust Quasar cache behaviour in data movement common header ([PR 57036](https://github.com/tenstorrent/tt-metal/pull/57036))
+- Adjust Quasar cache behavior in data movement common header ([PR 57036](https://github.com/tenstorrent/tt-metal/pull/57036))
 - Use Metal 2.0 in tests ([PR 57228](https://github.com/tenstorrent/tt-metal/pull/57228))
 - Fix implicit sync check that entry available in the dfb has not previously been claimed by the kernel ([PR 57296](https://github.com/tenstorrent/tt-metal/pull/57296))
 - Enable dfb.get\_tile\_address/dfb.read\_tile\_value on Quasar ([PR 57411](https://github.com/tenstorrent/tt-metal/pull/57411))

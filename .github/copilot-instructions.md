@@ -161,7 +161,7 @@ cannot convey, and it is what the release notes and any future bisect are read a
 
 Additionally, where they apply, raise these at 🟢 SUGGESTION — never block on them:
 
-- **User-visible behaviour changes** — a change to an op's output dtype, shape, or
+- **User-visible behavior changes** — a change to an op's output dtype, shape, or
   accepted argument set should be stated explicitly, since it is the migration signal
   for callers.
 - **Perf/accuracy numbers** — before/after figures for a PR categorised Performance

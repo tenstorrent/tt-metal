@@ -86,7 +86,7 @@ Verified against the released weights on a 4x8 Blackhole Galaxy, TP=8 on axis 1 
 `tests/models/minimax_h3/test_text_encoder_minimax_h3.py::test_minimax_h3_text_conditioner`.
 A 50-layer causal stack accumulates over its context, so long prompts read lower: 99.9892% measured
 at a 512-token prompt (TP=4 axis 0 with FSDP on axis 1), against 99.9999% at 13-22 tokens. The 0.99
-bar leaves room for the production 512-token behaviour.
+bar leaves room for the production 512-token behavior.
 
 Two conditioner facts that break naive assumptions:
 

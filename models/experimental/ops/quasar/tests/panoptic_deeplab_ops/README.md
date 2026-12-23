@@ -221,4 +221,4 @@ replicated onto the `(1, 1)` mesh the capture ran on. Each generated file's docs
 
 The capture came from **ttsim**, the functional simulator, not silicon. Op selection,
 shapes and configs come from the host-side ttnn code and are the same either way. Only
-the timing-dependent behaviour of the run itself is not represented.
+the timing-dependent behavior of the run itself is not represented.

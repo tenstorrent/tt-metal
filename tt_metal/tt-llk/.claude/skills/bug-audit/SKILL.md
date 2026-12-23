@@ -179,8 +179,8 @@ Engine scripts take `--run DIR` (or `BUG_AUDIT_RUN`); paths below are relative t
        regression), so it goes under "needs attention" with the link;
      - `fixed_upstream`: a PR merged after the audited commit fixes it.
      A search failure stops the run; it never silently means "not filed". This search matches words, so it misses a
-     report that describes the behaviour rather than naming the file or function ("fast exp ignores ITERATIONS").
-     **Before filing anything, also search for it by behaviour** (the op and the symptom), by hand or with GitHub's
+     report that describes the behavior rather than naming the file or function ("fast exp ignores ITERATIONS").
+     **Before filing anything, also search for it by behavior** (the op and the symptom), by hand or with GitHub's
      search; that is how the last duplicates of a large run were found.
    - **Re-rate severity with one rubric:** a hunter picks high / medium / low on its own judgement, and verification
      checks whether a bug is real, not how bad it is, so unrated severities are not comparable across findings.
@@ -400,5 +400,5 @@ in `references/measurement-history.md`. What matters when running an audit:
   completion notification, which truncates large returns. The Workflow tool refuses some script paths: pass the
   script inline once, then reuse the `scriptPath` it returns. Never launch with placeholder args.
 - **A missing document is never evidence** of a negative or a positive: "the docs don't say X is ordered" proves
-  nothing either way. Hardware-behaviour verdicts cite the authoritative source, or they are "uncertain". Staged verification (one screener, then two deeper lenses for survivors only) cuts the
+  nothing either way. Hardware-behavior verdicts cite the authoritative source, or they are "uncertain". Staged verification (one screener, then two deeper lenses for survivors only) cuts the
   verify tail, which was 80% of agents.
