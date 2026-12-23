@@ -147,3 +147,16 @@ def test_reuse_across_prompt_boundaries(golden, expect_error):
             assert got.manifest["lookahead"] == want.manifest["lookahead"]
             for name, values in want.read_sampled().items():
                 torch.testing.assert_close(got.field(name), values, rtol=1e-11, atol=1e-11)
+
+
+def test_hidden_windows(golden, expect_error):
+    cp, ids, ref = golden
+    full = produce(cp, cp.source, ids, "full", block=2, retain_prefix=True, hidden_rows=len(ids))
+    tail = produce(cp, cp.source, ids, "tail", block=2, hidden_rows=2)
+    c = cp.cfg
+    names = [name for name in full.manifest["products"] if name.startswith("H")]
+    assert len(names) == c.num_hidden_layers + c.loop_last_layer - c.loop_first_layer + 1
+    for name in names:
+        torch.testing.assert_close(full.field(name)[-2:], tail.field(name), rtol=0, atol=0)
+    with expect_error(ValueError, "bad hidden extent"):
+        produce(cp, cp.source, ids, "bad", hidden_rows=len(ids) + 1)

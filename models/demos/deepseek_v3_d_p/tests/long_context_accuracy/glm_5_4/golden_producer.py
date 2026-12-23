@@ -67,6 +67,7 @@ def produce(
     retain_prefix: bool = False,
     block: int = 128,
     prefix_id: str | None = None,
+    hidden_rows: int = 0,
 ) -> Glm54Golden:
     checkpoint.assert_generation(source)
     n = len(ids)
@@ -76,7 +77,7 @@ def produce(
     if ids.min() < 0 or ids.max() >= cfg.vocab_size or Path(golden_id).name != golden_id or golden_id in ("", ".."):
         raise ValueError("invalid vocabulary id or golden id")
     root = registry.golden_root() / golden_id
-    fields = products(cfg, n, retain_prefix)
+    fields = products(cfg, n, retain_prefix, hidden_rows)
     expected = dict(
         golden_id=golden_id,
         producer=Glm54Golden.producer,
@@ -92,6 +93,10 @@ def produce(
             for name, (start, width) in fields.items()
         },
     )
+    if hidden_rows:
+        expected["identity"]["hidden_rows"] = hidden_rows
+        if prefix_id:
+            raise ValueError("hidden rows need a complete stack run")
     prefix, offset = None, 0
     if prefix_id:
         prior = registry.open_golden(prefix_id)
@@ -178,6 +183,8 @@ def produce(
                     if full:
                         save(selection_path, selection)
             del kv, keys
+            if hidden_rows:
+                store(f"H{i}.pass{step.loop_pass}", x)
         if not x.isfinite().all():
             raise ValueError(f"nonfinite output from step {number}")
         save(restart, (number, x, previous, selection))
@@ -222,6 +229,12 @@ def main() -> None:
     parser.add_argument("--golden-id", required=True)
     parser.add_argument("--prefix-id", help="Reuse a complete retained CPU prefix for shorter or extended prompts")
     parser.add_argument("--retain-prefix", action="store_true")
+    parser.add_argument(
+        "--hidden-rows",
+        type=int,
+        default=0,
+        help="Retain the last N FP64 output rows of each trunk visit for eager comparisons",
+    )
     parser.add_argument("--threads", type=int, default=32)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
@@ -235,6 +248,7 @@ def main() -> None:
         args.golden_id,
         retain_prefix=args.retain_prefix,
         prefix_id=args.prefix_id,
+        hidden_rows=args.hidden_rows,
     )
 
 
