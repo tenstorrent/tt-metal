@@ -56,13 +56,15 @@ def _resolve_gemma_dir(gemma: str) -> str:
 
 
 # --- source state dicts (lazy: only read on a cache miss) -------------------
+def _gemma_shards(gemma_path: str) -> list[str]:
+    """The safetensors shards the Gemma encoder is built from, in load order."""
+    return sorted(glob.glob(f"{gemma_path}/model-*.safetensors")) or sorted(glob.glob(f"{gemma_path}/*.safetensors"))
+
+
 def _gemma_state_dict(gemma_path: str) -> dict[str, torch.Tensor]:
     """All Gemma encoder weights, from the HF safetensors shards."""
-    weight_files = sorted(glob.glob(f"{gemma_path}/model-*.safetensors")) or sorted(
-        glob.glob(f"{gemma_path}/*.safetensors")
-    )
     sd: dict[str, torch.Tensor] = {}
-    for f in weight_files:
+    for f in _gemma_shards(gemma_path):
         sd.update(load_file(f))
     return sd
 
@@ -231,6 +233,8 @@ class GemmaTokenizerEncoderPair:
             if self.checkpoint_name
             else "ltx-connectors"
         )
+        # Without a checkpoint there is nothing to bind the cache to.
+        sources = [self.checkpoint_name] if self.checkpoint_name else []
 
         def ckpt() -> dict[str, torch.Tensor]:
             return _read_connector_checkpoint(self.checkpoint_name)
@@ -242,6 +246,7 @@ class GemmaTokenizerEncoderPair:
                     **common,
                     "model_name": os.path.basename(os.path.normpath(self.gemma_ref)),
                     "subfolder": "text_encoder",
+                    "sources": _gemma_shards(self.gemma_path),
                     "get_torch_state_dict": lambda: _gemma_state_dict(self.gemma_path),
                 },
             ),
@@ -251,6 +256,7 @@ class GemmaTokenizerEncoderPair:
                     **common,
                     "model_name": ckpt_name,
                     "subfolder": "feature_extractor",
+                    "sources": sources,
                     "get_torch_state_dict": lambda: _feature_extractor_state_dict(
                         ckpt(),
                         mode=self.mode,
@@ -272,6 +278,7 @@ class GemmaTokenizerEncoderPair:
                         "model_name": ckpt_name,
                         "subfolder": f"{modality}_connector",
                         "dtype": "float32",
+                        "sources": sources,
                         "get_torch_state_dict": lambda modality=modality: _connector_state_dict(
                             ckpt(), modality, CONNECTOR_NUM_BLOCKS
                         ),
