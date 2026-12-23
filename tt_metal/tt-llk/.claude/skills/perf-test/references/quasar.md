@@ -111,16 +111,15 @@ shape, `rt/ct/kt`, transpose and `NUM_BLOCKS` agree.
   include, so the SFPU stub opens its empty zone too; a kernel with a real
   SFPU thread opens the zone there itself. HW_STARTUP is in
   NON_RENDEZVOUS_MARKERS: a thread that records no zone leaves its column empty, and the
-  stub's empty zone makes the SFPU column read 0.
+  stub's empty zone fills the SFPU column with the zone's own cost.
 - `L1_TO_L1` hands Dest between threads with the semaphore scheme the compute
   API uses on Quasar (`reg_api.h`), not the dest-dvalid scheme; the two must
   not be mixed (`llk_math_common_api.h`, `llk_pack_common_api.h`):
-  - before the `INIT` zone: math `_llk_math_pack_sync_init_<dest_sync>()`,
+  - first in the `HW_STARTUP` zone: math `_llk_math_pack_sync_init_<dest_sync>()`,
     pack `_llk_pack_dest_init_<p_pacr::PACK0, dest_sync>()`. Production runs
     them in `compute_kernel_hw_startup`, not in the op's init, so `INIT`
-    leaves them out; they run ahead of the `HW_STARTUP` zone and are not
-    timed there. Unpack-to-dest's `_llk_unpack_dest_init_()` runs in
-    `HW_STARTUP`;
+    leaves them out and `HW_STARTUP` times them. Unpack-to-dest's
+    `_llk_unpack_dest_init_()` runs in `HW_STARTUP` too;
   - per Dest section, math opens with `_llk_math_wait_for_dest_available_()`
     and closes with `_llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>()`;
     pack opens with `_llk_packer_wait_for_math_done_()` and closes with
