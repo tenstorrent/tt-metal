@@ -51,7 +51,7 @@ from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_pro
 
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
 # Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with saved KV reset outside timing.
-# Each row lists (untraced, traced) in ms for 64k and 512k. Captures average two local runs.
+# Each row lists (untraced, traced) in ms for 64k and 512k.
 # Synthetic rows use warm and long instead, taking the median of three runs.
 _TARGETS_MS = {
     "Galaxy": {
@@ -59,11 +59,13 @@ _TARGETS_MS = {
         CASE["shared_last"]: (1.441, 1.086, 1.453, 1.048),
     },
 }
+# Captures average two local runs. For the seven faster readings in Blaze 51029154018,
+# use the midpoint of that CI sample and the local median (two runs, three for L42 shared_last at 512k).
 # L42 at 512k has historically varied by 10.7% for untraced shared_last.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (5.867, 1.952, 6.341, 2.389), "L42-max": (6.149, 2.138, 7.516, 3.678)},
-    CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.044), "L42-max": (1.433, 1.071, None, 1.151)},
-    CASE["full"]: {"L58-median": (2.334, 1.479, 2.729, 1.911), "L42-max": (2.494, 1.652, 4.034, 3.205)},
+    CASE["first_full"]: {"L58-median": (5.867, 1.952, 6.341, 2.328), "L42-max": (5.961, 2.075, 7.516, 3.678)},
+    CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.044), "L42-max": (1.433, 1.071, None, 1.127)},
+    CASE["full"]: {"L58-median": (2.334, 1.479, 2.729, 1.880), "L42-max": (2.494, 1.614, 4.034, 3.142)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms
