@@ -125,9 +125,9 @@ constexpr uint32_t sol_find_pv_w(uint32_t dht, uint32_t max_w) {
 // Single-pass Blackhole SFPU column-0 max reduction across DEST tiles [0, nb_tiles) into tile 0 rows 0..3.
 #if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
 static __attribute__((noinline, noclone)) void sol_s2b_sfpu_reduce_col0(uint32_t nb_tiles) {
-    constexpr uint32_t kFmt = static_cast<uint32_t>(ckernel::InstrModLoadStore::DEFAULT);
+    constexpr uint32_t kFmt = 0u;        // MOD0_FMT_SRCB: resolves to FP32 or BF16 per ALU_ACC_CTRL_SFPU_Fp32_enabled
     constexpr uint32_t kSwapMinMax = 1u;  // SFPSWAP_MOD1_VEC_MIN_MAX: VC = max, VD = min (EXCHANGE_SRCB_SRCC=0)
-    ckernel::sfpu::_init_sfpu_config_reg();
+    TTI_SFPCONFIG(0, 0xF, 1);             // Reset SFPU LaneConfig (EXCHANGE_SRCB_SRCC=0, ENABLE_DEST_INDEX=0)
     ::_llk_math_eltwise_sfpu_start_(0);
 
     // Tile 0: load face 0 col 0 (rows 0..15) into LREG0..3 and fold face 2 col 0 (rows 16..31).
@@ -689,8 +689,8 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                 t6_semaphore_get<>(semaphore::PACK_DONE);
                 invalidate_l1_cache();
                 for (uint32_t b = 0; b < n_batches; ++b) {
-                    const volatile uint16_t* p =
-                        reinterpret_cast<const volatile uint16_t*>(ckernel::get_tile_address(cb_exp_max_diff, b));
+                    const volatile uint16_t* p = reinterpret_cast<const volatile uint16_t*>(
+                        ckernel::get_tile_l1_byte_address(get_operand_id(cb_exp_max_diff), b));
                     if (static_cast<int16_t>(p[0]) > static_cast<int16_t>(kLazyThrBits) ||
                         static_cast<int16_t>(p[16]) > static_cast<int16_t>(kLazyThrBits) ||
                         static_cast<int16_t>(p[32]) > static_cast<int16_t>(kLazyThrBits) ||
