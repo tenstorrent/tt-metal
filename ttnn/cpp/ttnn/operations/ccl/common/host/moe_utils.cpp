@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
@@ -126,6 +127,15 @@ tt::tt_metal::experimental::FabricTargets get_fabric_targets(
         directions.push_back(*found);
     }
     return directions;
+}
+
+tt::tt_metal::experimental::FabricTarget get_fabric_target(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    tt::tt_fabric::FabricNodeId peer) {
+    return std::visit(
+        [](const auto& targets) -> tt::tt_metal::experimental::FabricTarget { return targets.front(); },
+        get_fabric_targets(mesh_device, self, {peer}));
 }
 
 size_t get_num_links(const tt::tt_metal::distributed::MeshDevice& mesh_device, std::optional<size_t> cluster_axis) {
