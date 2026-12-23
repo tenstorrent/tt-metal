@@ -283,15 +283,18 @@ def test_vision_tower(mesh_device, ref, weight_dtype):
     _check_images(ps, ref["floor"])
 
 
-@pytest.fixture(scope="module")
-def ref_6144():
+@pytest.fixture(scope="module", params=[None, 0.5], ids=["no_clamp", "clamp_0.5"])
+def ref_6144(request):
     """A tower projecting to 6144 on synthetic weights and patches, and HF fp32's per-image features with the same
-    config and weights; no checkpoint. The second image's 99 tokens end mid-tile."""
+    config and weights; no checkpoint. The second image's 99 tokens end mid-tile. ``swiglu_limit`` None is GLM-5.4's
+    tower (HF ``Glm5NextVisionModel`` always clamps, so its reference clamps at inf); 0.5 clamps at these weights'
+    scale, where Flash's 10 never would."""
     from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
 
-    cfg = GLM53VisionConfig(out_hidden_size=6144)
+    cfg = GLM53VisionConfig(out_hidden_size=6144, swiglu_limit=request.param)
     weights = synthetic_vision_weights(cfg)
-    hf = build_hf_vision(Glm5NextVisionConfig(out_hidden_size=cfg.out_hidden_size), weights)
+    hf_limit = float("inf") if request.param is None else request.param
+    hf = build_hf_vision(Glm5NextVisionConfig(out_hidden_size=cfg.out_hidden_size, swiglu_limit=hf_limit), weights)
     grid = torch.tensor([[1, 32, 32], [1, 18, 22]])
     pv = torch.randn(int(grid.prod(-1).sum()), cfg.patch_dim, generator=torch.Generator().manual_seed(0))
     split = (grid.prod(-1) // cfg.merge_group).tolist()
