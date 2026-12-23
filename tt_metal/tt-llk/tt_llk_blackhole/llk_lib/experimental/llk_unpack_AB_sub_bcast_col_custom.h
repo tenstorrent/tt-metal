@@ -11,6 +11,10 @@
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
 #include "cunpack_common.h"
+#include "hal/cfg.h"
+#include "hal/sync.h"
+#include "hal/tensix_counters.h"
+#include "hal/unpack.h"
 #include "llk_assert.h"
 #include "llk_unpack_common.h"
 #include "tensor_shape.h"
@@ -22,16 +26,22 @@ using namespace ckernel::unpacker;
 // @param tensor_shape Shape of the operand tile (2 faces for 16x32 tiny tiles, 4 faces for full 32x32 tiles).
 inline void _llk_unpack_AB_sub_bcast_col_init_custom_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
+    namespace cfg = hal::cfg;
+    namespace adc = hal::counters::adc;
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
 
-    cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(0); // transpose within the face
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0, 0>(); // transpose within the face
 
     // Force both unpackers to unpack all faces of the operand. Full 32x32 tile = 4 faces = 1024
     // datums, 16x32 tiny tile = 2 faces = 512 datums.
     const std::uint32_t x_end = tensor_shape.total_tensor_size() - 1;
-    TT_SETADCXX(p_setadc::UNP0, x_end, 0x0);
-    TT_SETADCXX(p_setadc::UNP1, x_end, 0x0);
+    adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = x_end}}.for_clients<adc::Client::Unpacker0>());
+    adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = x_end}}.for_clients<adc::Client::Unpacker1>());
 }
+
+// Unpacks one tile and hands the Src register to the math thread. At namespace scope: GCC ICEs on a
+// local constexpr object used as a template argument inside a function template.
+inline constexpr hal::unpack::Transfer sub_bcast_col_unpack_tile {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid};
 
 // Custom blocked unpack: one SrcB tile + ct_dim SrcA tiles.
 // @tparam is_block_float_a Whether SrcA is a block float format. Then tile i is read from
@@ -48,22 +58,27 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
 {
     LLK_ASSERT(!is_block_float_a || ct_dim == 1 || (tile_size_a > 0 && tile_size_a <= 0xffff), "SrcA tile size must fit the address-step register");
 
-    TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111); // reset counters
+    namespace sync   = hal::sync;
+    namespace adc    = hal::counters::adc;
+    namespace unpack = hal::unpack;
+
+    // Reset counters
+    adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
 
     // Program srcA and srcB base addresses
-    volatile std::uint32_t tt_reg_ptr* cfg = get_cfg_pointer(); // get pointer to registers for current state ID
 
+    const hal::cfg::StateBank bank = hal::cfg::state_bank();
     // Wait for free context
-    wait_for_next_context(2);
+    hal_lib::wait_for_next_context(2);
 
     // Validate and configure addresses
-    _llk_unpack_configure_addresses_(address_a, address_b, cfg);
+    _llk_unpack_configure_addresses_(address_a, address_b, bank);
 
     // Trisc::SEMPOST for context acquire
-    semaphore_post(semaphore::UNPACK_SYNC);
+    sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
 
     // Stall unpacker until pending CFG writes from Trisc have completed
-    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+    sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
 
     // SrcA base address register of the context this call programmed.
     [[maybe_unused]] const std::uint32_t base_address_a_reg = !is_block_float_a        ? 0
@@ -81,10 +96,8 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
         }
     }
 
-    constexpr std::uint8_t ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0 = 0b00'00'00'00;
-
     // Unpack srcB once (it will be reused via broadcast for all srcA tiles)
-    TTI_UNPACR(p_srcs::SrcB, ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0, 0, 0, 0, 1, 1 /* dvalid */, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    unpack::Unpacker1.transfer<sub_bcast_col_unpack_tile>();
 
     // Unpack srcA tiles sequentially
     for (std::uint32_t i = 0; i < ct_dim; i++)
@@ -100,18 +113,19 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
                 TTI_NOP; // WRCFG takes 2 cycles
             }
         }
-        TTI_UNPACR(p_srcs::SrcA, ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0, 0, 0, 0, 1, 1 /* dvalid */, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        unpack::Unpacker0.transfer<sub_bcast_col_unpack_tile>();
         if constexpr (!is_block_float_a)
         {
-            TTI_INCADCZW(p_setadc::UNP_A, 0, 0, 1, 0);
+            // SrcA ch0_w += 1
+            adc::set<adc::AddrCounter {.action = adc::Action::Increment, .channel0 = {.w = 1}}.for_clients<adc::Client::Unpacker0>()>();
         }
     }
 
     // T6::SEMGET for context release
-    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
 
     // Switch unpacker config context
-    switch_config_context(unp_cfg_context);
+    hal_lib::switch_config_context(unp_cfg_context);
 }
 
 inline void _llk_unpack_AB_sub_bcast_col_uninit_custom_()
