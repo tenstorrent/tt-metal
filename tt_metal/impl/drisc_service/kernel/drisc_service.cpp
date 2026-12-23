@@ -25,11 +25,44 @@ __attribute__((section(".drisc_service_build"), used)) const abi::KernelBuildBlo
     .abi_version = abi::ABI_VERSION,
 };
 
+// Waits for its window pull, then drops it.
+__attribute__((noinline, optimize("Os"))) void drop_carve(CarveCursor& carve) {
+    if (carve.pull_trid != 0) {
+        while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, carve.pull_trid));
+        free_pull_trids |= 1u << carve.pull_trid;
+        carve.pull_trid = 0;
+    }
+    carve.state = CARVE_IDLE;
+}
+
+// Drops discarded commands; true while running.
+__attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) {
+    const volatile abi::ClientSlot& command_slot = command_block->slots[slot];
+    Client& client = clients[slot];
+    const uint32_t doorbell = command_slot.doorbell;
+    const uint32_t discard = command_slot.pacing.discard;
+    const uint32_t keep_from = static_cast<int32_t>(discard - doorbell) > 0 ? doorbell : discard;
+    if (static_cast<int32_t>(keep_from - client.accepted) > 0) {
+        // completed never counts a copy in flight.
+        if (client.inflight != 0) {
+            return false;
+        }
+        drop_carve(client.carve);
+        client.accepted = keep_from;
+        client.completed = keep_from;
+        publish_control_page(client);
+    }
+    return command_slot.pacing.run > 0;
+}
+
 // True once the client's cursor holds a command with bytes left to emit. Loads the client's next queue command or
 // batch entry into the cursor, and keeps its batch window pulled ahead.
 FORCE_INLINE bool carve_ready(uint32_t slot) {
     Client& client = clients[slot];
     CarveCursor& carve = client.carve;
+    if ((paced_mask >> slot & 1) != 0 && !paced_carve_ready(slot)) {
+        return false;
+    }
     if (carve.state == CARVE_IDLE) {
         if (command_block->slots[slot].doorbell == client.accepted) {
             return false;
@@ -294,6 +327,7 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
         bounce_arena.free(t.alloc_bytes);
         Client& client = clients[t.client_slot];
         --client.inflight;
+        client.retired_bytes += t.payload_bytes;
         if (t.last_of_cmd) {
             if (t.stream_recv != 0xFFu) {
                 const uint32_t s_noc = (noc_index == 0) ? 0u : t.stream_noc;
@@ -447,6 +481,23 @@ FORCE_INLINE void issue_writes(
     }
 }
 
+// Stopped and nothing in flight: publish holds.
+__attribute__((noinline, optimize("Os"))) void ack_holds() {
+    for (uint32_t paced = paced_mask; paced != 0; paced &= paced - 1) {
+        const uint32_t s = __builtin_ctz(paced);
+        const volatile abi::DevicePacing& pacing = command_block->slots[s].pacing;
+        Client& client = clients[s];
+        if (client.inflight != 0 || pacing.run > 0) {
+            continue;
+        }
+        const uint32_t holds = pacing.holds;
+        if (holds != client.holds_acked) {
+            client.holds_acked = holds;
+            publish_control_page(client);
+        }
+    }
+}
+
 // Attach slot s if its request is an ATTACH the kernel has not answered yet, from a client that has not left.
 // The host zeroed the doorbell and filled the control page and mpfe_weights before writing the request.
 __attribute__((noinline, optimize("Os"))) bool try_attach(uint32_t s) {
@@ -461,6 +512,8 @@ __attribute__((noinline, optimize("Os"))) bool try_attach(uint32_t s) {
     client.gen = gen;
     client.accepted = 0;
     client.completed = 0;
+    client.holds_acked = 0;
+    client.retired_bytes = 0;
     client.control_page.local_addr = slot.control_page.local_addr;
     client.control_page.noc_xy_addr = slot.control_page.noc_xy_addr;
     const uint32_t packed_weights = slot.mpfe_weights;
@@ -472,6 +525,9 @@ __attribute__((noinline, optimize("Os"))) bool try_attach(uint32_t s) {
     client.state = SLOT_ATTACHED;
     attached_mask |= 1u << s;
     active_mask |= 1u << s;
+    if (slot.pacing.enabled != 0) {
+        paced_mask |= 1u << s;
+    }
     // Apply before acking ATTACH so the client's first command runs under the requested weight.
     recompute_mpfe_weights();
     slot.ack = request;
@@ -496,18 +552,11 @@ __attribute__((noinline, optimize("Os"))) bool scan_slots() {
             client.state = SLOT_DETACHING;
             attached_mask &= ~(1u << s);
             active_mask &= ~(1u << s);
+            paced_mask &= ~(1u << s);
             if (s == turn_slot) {
                 turn_bytes = abi::CHUNK_SIZE;
             }
-            // Drop the rest of the command being carved for it; a window pull
-            // in flight must land before its window and TRID are reused.
-            CarveCursor& carve = client.carve;
-            if (carve.pull_trid != 0) {
-                while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, carve.pull_trid));
-                free_pull_trids |= 1u << carve.pull_trid;
-                carve.pull_trid = 0;
-            }
-            carve.state = CARVE_IDLE;
+            drop_carve(client.carve);
         }
         if (client.state == SLOT_DETACHING && client.inflight == 0) {
             // FREED lets the host unpin the client's pages, so a control-page publish still in flight lands first.
@@ -606,6 +655,7 @@ int main() {
                     active_mask |= 1u << s;
                 }
             }
+            ack_holds();
         }
         uint32_t done_changed = retire_transactions(txn_ring, bounce_arena, dma);
         done_changed |= accept_transactions(txn_ring, bounce_arena, dma);

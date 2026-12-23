@@ -110,6 +110,8 @@ struct alignas(128) Client {
     uint8_t mpfe_weight[abi::MPFE_NUM_PORTS] = {};
     uint32_t attach_seq = 0;  // attach order, for the seat's MPFE weights
     CarveCursor carve;
+    uint32_t holds_acked = 0;
+    uint32_t retired_bytes = 0;
 };
 static_assert(sizeof(Client) == 128, "Client must be power-of-two sized for shift indexing");
 static_assert(abi::MAX_CLIENTS <= 32, "retire_transactions tracks clients in a 32-bit mask");
@@ -124,21 +126,23 @@ uint32_t free_pull_trids = PULL_TRIDS_MASK;
 // Writes issued as of the last publish; scratch may be reused once that many have left L1. Set after noc_boot:
 // the NIU's sent counter survives RISC reset, so 0 is not a safe start.
 uint32_t scratch_watermark;
-// Writes the client's done_count and the heartbeat to its control page. Relies on acked host writes being visible
+// Writes the client's counts and the heartbeat to its control page. Relies on acked host writes being visible
 // before this one.
 __attribute__((noinline, optimize("Os"))) void publish_control_page(const Client& client) {
     while (!noc_nonposted_writes_sent_since(noc_index, scratch_watermark));
     volatile uint32_t* scratch = reinterpret_cast<volatile uint32_t*>(l1::SCRATCH);
     scratch[0] = client.completed;
     scratch[1] = command_block->header.heartbeat;
+    scratch[2] = client.holds_acked;
+    scratch[3] = client.retired_bytes;
     // L1 and the NoC registers are separate memory regions, so the stores could land after the NIU reads them. The
     // read-back returns once they are in L1, and the fence holds the NoC write until it has.
-    (void)scratch[1];
+    (void)scratch[abi::CONTROL_PAGE_WORDS - 1];
     asm volatile("fence" ::: "memory");
     while (!noc_try_write_packet_with_trid(
         l1::SCRATCH,
         client.control_page.at_offset(offsetof(abi::ControlPage, done_count)),
-        2 * sizeof(uint32_t),
+        abi::CONTROL_PAGE_WORDS * sizeof(uint32_t),
         PUBLISH_TRID));
     scratch_watermark = noc_nonposted_writes_checkpoint(noc_index);
 }
@@ -147,6 +151,7 @@ uint64_t heartbeat_published_at;
 // A bit per client slot in SLOT_ATTACHED, active (non-idle) slots, and the round-robin start of the next pick.
 uint32_t attached_mask;
 uint32_t active_mask;
+uint32_t paced_mask;  // attached slots that Tensix cores pace
 uint32_t next_slot;
 // The picked client keeps the seat until it has carved CHUNK_SIZE bytes or has nothing to carve, so a run of small
 // commands is picked once per chunk, like one large command. While another client is attached, a piece is cut to what

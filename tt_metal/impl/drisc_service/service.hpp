@@ -159,6 +159,9 @@ public:
 
     DeviceSeat device_seat() const;
 
+    // SeatClient::run_count().
+    int32_t run_count() const;
+
 private:
     friend class Client;
     enum class Kernel { Stopped, Running, Hung };

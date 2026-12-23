@@ -103,7 +103,15 @@ class SeatClientImpl;
 struct DeviceControlPage {
     uint64_t local_addr = 0;
     uint32_t noc_xy_addr = 0;
+    bool paced = false;  // DeviceSeat's run, holds and discard drive it
 };
+// Packs a tile's virtual coordinates as noc_xy_addr.
+uint32_t pack_noc_xy(uint32_t x, uint32_t y);
+inline constexpr uint32_t device_page_bytes = 64;
+// Words: commands done, holds acknowledged, bytes landed.
+inline constexpr uint32_t device_page_done_word = 0;
+inline constexpr uint32_t device_page_holds_acked_word = 2;
+inline constexpr uint32_t device_page_retired_word = 3;
 
 struct DeviceSeat {
     uint32_t drisc_x = 0, drisc_y = 0;
@@ -115,6 +123,9 @@ struct DeviceSeat {
     uint64_t bank_size = 0;
     uint32_t stream_desc_addr = 0;
     uint32_t stream_ack_base = 0;
+    uint32_t run_addr = 0;      // starts minus stops; copies while positive
+    uint32_t holds_addr = 0;    // stops; acknowledged once writes landed
+    uint32_t discard_addr = 0;  // commands below this index are dropped
 };
 
 tt::umd::Cluster& metal_umd_cluster();
@@ -187,6 +198,9 @@ public:
 
     // Bench-branch: device-driven seat coordinates and L1 addresses (valid when attached with a device control page).
     DeviceSeat device_seat() const;
+
+    // DeviceSeat's run word, over PCIe.
+    int32_t run_count() const;
 
 private:
     friend class Client;

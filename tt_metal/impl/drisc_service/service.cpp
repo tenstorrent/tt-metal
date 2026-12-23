@@ -75,6 +75,10 @@ static_assert(stream_max_txn_bytes == l1::BOUNCE_BUFFER_SIZE / 2);
 static_assert(stream_dram_alignment == DRAM_ALIGNMENT);
 static_assert(num_nocs == NUM_NOCS);
 static_assert(num_mpfe_ports == abi::MPFE_NUM_PORTS);
+static_assert(device_page_bytes == sizeof(abi::ControlPage));
+static_assert(device_page_done_word * sizeof(uint32_t) == offsetof(abi::ControlPage, done_count));
+static_assert(device_page_holds_acked_word * sizeof(uint32_t) == offsetof(abi::ControlPage, holds_acked));
+static_assert(device_page_retired_word * sizeof(uint32_t) == offsetof(abi::ControlPage, retired_bytes));
 static_assert(__builtin_popcount(abi::NOC_ALIGNMENT) == 1, "validate_command checks it with a mask");
 
 // The kernel trusts every field.
@@ -481,6 +485,8 @@ void SeatClientImpl::request_attach(uint32_t slot) {
                                                        mpfe_weights_[mpfe_noc0_endpoint_tile])
                                                  : 0u;
     core_.write_l1_u32(abi::L1CommandBlockLayout::mpfe_weights_addr(slot), packed_weights);
+    const abi::DevicePacing pacing{.enabled = device_page_.has_value() && device_page_->paced};
+    core_.write_l1(abi::L1CommandBlockLayout::pacing_addr(slot), &pacing, sizeof(pacing));
     core_.write_l1_u32(abi::L1CommandBlockLayout::doorbell_addr(slot), 0);
     // Zero per-slot CMD_STREAM receiver ACK slots while holding SeatGate on a free/reset slot so stale L1
     // values from prior runs or clients can never bypass GRANT pacing.
@@ -727,8 +733,17 @@ uint32_t SeatClient::heartbeat() const { return impl_->heartbeat(); }
 std::array<uint32_t, num_mpfe_ports> SeatClient::mpfe_status() const { return impl_->mpfe_status(); }
 std::string SeatClient::describe_state() const { return impl_->describe_state(); }
 DeviceSeat SeatClient::device_seat() const { return impl_->device_seat(); }
+int32_t SeatClient::run_count() const { return impl_->run_count(); }
+
+uint32_t pack_noc_xy(uint32_t x, uint32_t y) { return abi::noc_xy(x, y); }
+
+int32_t SeatClientImpl::run_count() const {
+    return static_cast<int32_t>(
+        core_.read_l1_u32(abi::L1CommandBlockLayout::pacing_addr(slot_) + offsetof(abi::DevicePacing, run)));
+}
 
 DeviceSeat SeatClientImpl::device_seat() const {
+    const uint32_t pacing = abi::L1CommandBlockLayout::pacing_addr(slot_);
     return DeviceSeat{
         .drisc_x = static_cast<uint32_t>(seat_.translated.x),
         .drisc_y = static_cast<uint32_t>(seat_.translated.y),
@@ -741,6 +756,9 @@ DeviceSeat SeatClientImpl::device_seat() const {
         .bank_size = seat_.bank_size,
         .stream_desc_addr = l1::stream_desc_addr(slot_, 0),
         .stream_ack_base = l1::stream_ack_addr(slot_, 0),
+        .run_addr = pacing + static_cast<uint32_t>(offsetof(abi::DevicePacing, run)),
+        .holds_addr = pacing + static_cast<uint32_t>(offsetof(abi::DevicePacing, holds)),
+        .discard_addr = pacing + static_cast<uint32_t>(offsetof(abi::DevicePacing, discard)),
     };
 }
 
