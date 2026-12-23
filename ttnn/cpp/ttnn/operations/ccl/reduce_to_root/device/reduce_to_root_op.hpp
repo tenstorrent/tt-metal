@@ -8,8 +8,8 @@
 
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/types.hpp"
 
 namespace ttnn {
@@ -45,7 +45,7 @@ struct ReduceToRootOp {
     using tensor_return_value_t = std::array<std::vector<ttnn::Tensor>, 2>;
 
     struct ReduceToRoot {
-        static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+        static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value,
