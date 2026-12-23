@@ -44,7 +44,7 @@ BARS = {
     # --- damp gate op, given exact inputs (test_glm54_damp_gate; teacher-forced gate steps of the stack tests) ---
     # Measured 2026-11-30, scalar / per-channel gate: NRMSE beta 2.0e-3 / 1.9e-3, x_k 1.7e-3 / 1.7e-3, update
     # 2.1e-2 / 1.8e-2; update gain 1.0006 / 0.9993. Faults: an update scaled by 1.0078125 moves the gain to 0.9929 /
-    # 0.9916 (NRMSE 2.2e-2 / 1.9e-2: NRMSE cannot see it); a gate without its norm gain gives beta NRMSE 2.7e-2.
+    # 0.9916 (NRMSE 2.2e-2 / 1.9e-2: NRMSE cannot see it).
     "gate.beta": Bar(pcc=0.999, nrmse=0.005),
     "gate.x_k": Bar(pcc=0.999, nrmse=0.005),
     "gate.update": Bar(pcc=0.999, nrmse=0.03, gain=0.003),

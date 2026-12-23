@@ -363,7 +363,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                 failures.append(f"chunk {c}: gate {k} inputs/outputs not finite")
                 continue
             for w, must_pass in ((weights.gates[own], True), (weights.gates[other], False)):
-                ref, _ = damp_gate_reference(x_prev, h, **{k: v.float() for k, v in w.items()}, eps=config.rms_norm_eps)
+                ref, _ = damp_gate_reference(x_prev, h, **w, eps=config.gate_rms_norm_eps)
                 (m_x, f_x), (m_u, f_u) = (
                     check("x_k", ref, x_k, BARS["gate.x_k"]),
                     check("update", ref - x_prev, x_k - x_prev, BARS["gate.update"]),

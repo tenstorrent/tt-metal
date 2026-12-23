@@ -7,9 +7,7 @@ GLM 5.4 Model Configuration.
 
 GLM-5.4 is GLM-5.3 with layers 27-54 (0-indexed 26-53) run twice with shared weights (a "loop"), a damp gate
 after each loop pass, and a two-bank sparse MLA in loop pass 2. Source: https://z.ai/blog/glm-5.4 (2026-11-23)
-and its architecture diagram. No official config, weights or modeling code are published yet, so every
-GLM-5.4-specific value here is an assumption (A1-A9 below), each bound to the config attributes that carry it,
-so the list can be checked field by field once the official config.json appears.
+and its architecture diagram. A1-A9 below track the GLM-5.4-specific settings.
 
 Everything not listed is inherited unchanged from GLM-5.3.
 """
@@ -33,9 +31,9 @@ class GLM54Config(GLM53Config):
     # Storage encoding of the bank-B window, an MlaKvCacheFormat value (A2). Default as the GLM-5.3 KVPE cache.
     LOOP_WINDOW_FORMAT = "scaled_fp8"
 
-    # Damp gate after each loop pass (A1): one gate per pass, each with its own RMSNorm gain, Linear weight and bias,
-    # bf16. Its width (1 = scalar per token, EMB_SIZE = per channel) is read from the Linear weight, its bias and
-    # dtype are the weights' own, so the gates have no config fields.
+    # The damp gates use non-affine RMSNorm with the FP32 default epsilon.
+    # The attention and FFN norms keep GLM-5.3's rms_norm_eps.
+    GATE_RMS_NORM_EPS = 1.1920929e-7
 
     @classmethod
     def loop_layers(cls) -> range:
@@ -48,6 +46,7 @@ def glm_5_4_hf_config(max_seq: int = 8192):
     config.loop_first_layer = GLM54Config.LOOP_FIRST_LAYER
     config.loop_last_layer = GLM54Config.LOOP_LAST_LAYER
     config.loop_count = GLM54Config.LOOP_COUNT
+    config.gate_rms_norm_eps = GLM54Config.GATE_RMS_NORM_EPS
     config.loop_window_size = GLM54Config.LOOP_WINDOW_SIZE
     config.loop_window_format = GLM54Config.LOOP_WINDOW_FORMAT
     return config
@@ -77,7 +76,7 @@ GLM54_ASSUMPTIONS: tuple[Assumption, ...] = (
     ),
     Assumption(
         "A1b",
-        "Each loop pass has its own gate weights (norm gain, Linear weight, bias).",
+        "Each loop pass has its own gate projection weight and bias.",
         {"loop_count": 2},
         "glm_5_4.loop.glm54_stack_reference (one gate per pass)",
     ),
@@ -96,8 +95,8 @@ GLM54_ASSUMPTIONS: tuple[Assumption, ...] = (
     ),
     Assumption(
         "A1e",
-        "The gate RMSNorm has a learnable gain and uses rms_norm_eps (implementer default, not in the blog).",
-        {"rms_norm_eps": 1e-5},
+        "The gate RMSNorm uses unit gain and the FP32 default epsilon.",
+        {"gate_rms_norm_eps": 1.1920929e-7},
         "glm_5_4.ops.damp_gate_reference",
     ),
     Assumption(

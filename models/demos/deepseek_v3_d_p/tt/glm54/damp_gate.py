@@ -16,8 +16,7 @@ W^T [H, width] is replicated over TP when width is 1 (every TP chip computes the
 over TP when width is hidden (each chip computes the betas of its own H/TP channels, matching the TP-sharded
 activations). Activations are [1, 1, S_local, H/TP], SP-sharded rows and TP-sharded hidden, as between blocks.
 
-Weights come from host bf16 tensors (A8) and are not written to a TTNN weight cache: there is no GLM-5.4 cache
-until the official weights are published (user decision 2026-11-23).
+The gate uses BF16 ones for the RMSNorm gain. Gate weights come directly from host tensors (A8).
 """
 
 import torch

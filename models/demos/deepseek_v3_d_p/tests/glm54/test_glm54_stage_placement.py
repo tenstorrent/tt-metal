@@ -148,7 +148,8 @@ def test_adapter_gates_are_the_synthetic_seed_gates():
 class _Gate:
     width = 1
 
-    def __init__(self, mesh_device, weights, **_):
+    def __init__(self, mesh_device, weights, *, eps, **_):
+        assert eps == glm_5_4_hf_config().gate_rms_norm_eps
         self.weights = weights
 
 

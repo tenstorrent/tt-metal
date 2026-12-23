@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Synthetic damp-gate weights for GLM-5.4 until the official weights are published.
+"""Synthetic damp-gate projections for GLM-5.4 tests and performance runs.
 
 Used by both weight tiers: tier 1 (tests/glm54_weights.py: all weights random, reduced config) and tier 2 (the
 glm_5_4 runner adapter: GLM-5.3 FP8 weights for every shared tensor). The gate formula is A1 (``ops.damp_gate_reference``):
@@ -15,16 +15,10 @@ Initialization, per loop pass k:
 * ``proj_weight`` ~ N(0, (GATE_LOGIT_STD / sqrt(hidden))^2): the normed input has unit RMS, so for one token the
   logit's spread over weight draws is GATE_LOGIT_STD; beta then varies per token (pass 1 about 0.11-0.33 at
   +-2 sigma) and a gate that reads the wrong input or drops the weight is visible.
-* ``norm_weight`` = 1 + 0.1 * N(0, 1): a non-trivial gain, so a dropped gain (A1e) is visible; its RMS is ~1, so
-  it barely changes the spread.
+* ``norm_weight`` is a vector of BF16 ones so the distributed RMSNorm implements non-affine normalization.
 
-On real activations the logit's mean also moves by w . mean(normed x), because hidden states share a dominant
-direction across tokens, so where beta sits depends on the seed. Measured on GLM-5.3 activations (golden trace
-vllm-glm53-indexer-kcache-55k, 8192 of 56320 rows: x0 = layer-25 output, h1 = layer-53 output, gate 2 fed
-x1 = gate-1 output), the pass-1 median beta over seeds 0-7 and 42 ranged 0.15-0.33. GLM54_SYNTHETIC_SEED = 1 was
-picked from that run: beta1 2/50/98th percentiles 0.147 / 0.215 / 0.282, beta2 0.857 / 0.910 / 0.945. Changing
-the seed or the generator needs that measurement repeated (tests/glm54/test_glm54_weights.py does it when the
-trace is present). Gates are bf16 (A8). All draws are fp32, then cast.
+On 8192 rows of the GLM-5.3 golden trace (vllm-glm53-indexer-kcache-55k), seed 1 gives beta1 2/50/98th
+percentiles 0.144 / 0.211 / 0.276 and beta2 0.863 / 0.913 / 0.946. See test_gate_beta_on_glm53_activations.
 """
 
 import math
@@ -36,11 +30,10 @@ GATE_BETA_CENTER = {1: 0.2, 2: 0.9}
 # Logit standard deviation per token on a unit-RMS input: (logit(0.3) - logit(0.1)) / 4, so +-2 sigma around a
 # 0.2 centre spans about 0.11..0.33.
 GATE_LOGIT_STD = 0.34
-GATE_NORM_GAIN_STD = 0.1
 # Seed of every GLM-5.4 synthetic weight (layers in tier 1, gates in both tiers); see the module docstring.
 GLM54_SYNTHETIC_SEED = 1
 # Generator version: bump when the drawn values for a given seed change (cache and provenance identity).
-SYNTHETIC_GATES_VERSION = 1
+SYNTHETIC_GATES_VERSION = 2
 
 
 def gate_seed(seed: int, loop_pass: int) -> int:
@@ -59,11 +52,12 @@ def synthetic_gate_weights(hidden: int, loop_pass: int, *, seed: int, per_channe
     g = torch.Generator().manual_seed(gate_seed(seed, loop_pass))
     width = hidden if per_channel else 1
     center = GATE_BETA_CENTER[loop_pass]
-    norm_weight = 1.0 + GATE_NORM_GAIN_STD * torch.randn(hidden, generator=g)
+    # Skip the former gain draw to preserve the seeded projections used by performance tests.
+    torch.randn(hidden, generator=g)
     proj_weight = torch.randn(width, hidden, generator=g) * (GATE_LOGIT_STD / math.sqrt(hidden))
     proj_bias = torch.full((width,), math.log(center / (1.0 - center)))
     return {
-        "norm_weight": norm_weight.to(torch.bfloat16),
+        "norm_weight": torch.ones(hidden, dtype=torch.bfloat16),
         "proj_weight": proj_weight.to(torch.bfloat16),
         "proj_bias": proj_bias.to(torch.bfloat16),
     }
@@ -77,7 +71,6 @@ def synthetic_gates(hidden: int, loop_count: int, *, seed: int, per_channel: boo
 __all__ = [
     "GATE_BETA_CENTER",
     "GATE_LOGIT_STD",
-    "GATE_NORM_GAIN_STD",
     "GLM54_SYNTHETIC_SEED",
     "SYNTHETIC_GATES_VERSION",
     "gate_seed",

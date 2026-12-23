@@ -55,7 +55,7 @@ def test_config_is_glm53_plus_loop_fields():
     glm53, glm54 = vars(glm_5_3_hf_config()), vars(glm_5_4_hf_config())
     assert {k: glm54[k] for k in glm53} == glm53
     assert set(glm54) - set(glm53) == {
-        "loop_first_layer", "loop_last_layer", "loop_count", "loop_window_size", "loop_window_format",
+        "loop_first_layer", "loop_last_layer", "loop_count", "loop_window_size", "loop_window_format", "gate_rms_norm_eps",
     }  # fmt: skip
     assert list(GLM54Config.loop_layers()) == list(range(26, 54))
 
@@ -197,7 +197,7 @@ def test_looped_stack_runs_and_wires(per_channel):
         g = gates[k - 1]
         want, beta = damp_gate_reference(
             cp[f"pass{k}.in"], cp[f"pass{k}.out"], norm_weight=g["norm_weight"], proj_weight=g["proj_weight"],
-            proj_bias=g["proj_bias"], eps=config.rms_norm_eps,
+            proj_bias=g["proj_bias"], eps=config.gate_rms_norm_eps,
         )  # fmt: skip
         assert torch.equal(cp[f"gate{k}.out"], want.to(torch.bfloat16))
         assert beta.shape[-1] == (config.hidden_size if per_channel else 1)

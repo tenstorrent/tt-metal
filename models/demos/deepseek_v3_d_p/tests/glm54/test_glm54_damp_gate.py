@@ -9,7 +9,7 @@ Each case checks beta, x_k and the update x_k - x_{k-1} = beta * (h - x_{k-1}) u
 the approved PCC 0.999, NRMSE, and the update's fitted gain, a scale check PCC cannot make), beta's largest absolute
 error, and determinism (``check_determinism``: repeats and replays bit-identical, replay equal to eager). Negative
 controls hold the bars against the faults they exist for: a gate that reads the pass output h instead of the pass
-input (A1c), one that drops the norm gain (A1e), one that drops the bias (A1d), and an update scaled by 1.0078125
+input (A1c), a non-unit gain or block epsilon (A1e), a missing bias (A1d), and an update scaled by 1.0078125
 (one bf16 step) must each fail them.
 """
 
@@ -42,6 +42,9 @@ def _inputs(hidden):
     common = torch.randn(hidden, generator=g)
     x = 0.5 * common + torch.randn(1, 1, SEQ, hidden, generator=g)
     h = x + 0.5 * torch.randn(1, 1, SEQ, hidden, generator=g)
+    # Exercise both ordinary activations and rows sensitive to the gate epsilon on every SP shard.
+    x[..., ::2, :] *= 1e-3
+    h[..., ::2, :] *= 1e-3
     return x.to(torch.bfloat16), h.to(torch.bfloat16)
 
 
@@ -95,7 +98,7 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
     tt_gate = TtDampGate(
         mesh_device,
         gate,
-        eps=config.rms_norm_eps,
+        eps=config.gate_rms_norm_eps,
         tp_axis=TP_AXIS,
         num_links=2,
         topology=per_axis_topology(device_params["fabric_config"])[TP_AXIS],
@@ -107,14 +110,14 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
     beta_dev = _beta_to_host(mesh_device, tt_gate.beta(tt_x), w, tp)
     out_dev = _to_host(mesh_device, tt_gate(tt_x, tt_h))
 
-    def ref(*, x_prev=x, norm_weight=gate["norm_weight"], proj_bias=gate["proj_bias"]):
+    def ref(*, x_prev=x, norm_weight=gate["norm_weight"], proj_bias=gate["proj_bias"], eps=config.gate_rms_norm_eps):
         return damp_gate_reference(
             x_prev,
             h,
             norm_weight=norm_weight,
             proj_weight=gate["proj_weight"],
             proj_bias=proj_bias,
-            eps=config.rms_norm_eps,
+            eps=eps,
         )
 
     def verdict(out_ref, beta_ref):
@@ -142,7 +145,8 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
     beta_from_h = ref(x_prev=h)[1]
     faults = {
         "beta reads pass output (A1c)": (x.float() + beta_from_h * (h.float() - x.float()), beta_from_h),
-        "no norm gain (A1e)": ref(norm_weight=torch.ones_like(gate["norm_weight"])),
+        "non-unit norm gain (A1e)": ref(norm_weight=gate["norm_weight"] * 1.5),
+        "block epsilon (A1e)": ref(eps=config.rms_norm_eps),
         "no bias (A1d)": ref(proj_bias=torch.zeros_like(gate["proj_bias"])),
         # A scale fault PCC cannot see: the reference update scaled by one bf16 step (as if the device were).
         "update x1.0078125": (x.float() + (out_ref - x.float()) * 1.0078125, beta_ref),

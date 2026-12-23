@@ -60,6 +60,7 @@ def test_gate_weights_shape_dtype_and_seed(per_channel, expect_error):
         "proj_weight": ((width, HIDDEN), torch.bfloat16),
         "proj_bias": ((width,), torch.bfloat16),
     }
+    torch.testing.assert_close(g1["norm_weight"], torch.ones(HIDDEN, dtype=torch.bfloat16))
     again = synthetic_gate_weights(HIDDEN, 1, seed=3, per_channel=per_channel)
     assert all(torch.equal(g1[k], again[k]) for k in g1)
     other_seed = synthetic_gate_weights(HIDDEN, 1, seed=4, per_channel=per_channel)
@@ -68,6 +69,21 @@ def test_gate_weights_shape_dtype_and_seed(per_channel, expect_error):
     assert not torch.equal(g1["proj_weight"], pass2["proj_weight"])  # A1b: own weights per pass
     with expect_error(ValueError, "loop pass must be one of"):
         synthetic_gate_weights(HIDDEN, 3, seed=3)
+
+
+@pytest.mark.parametrize("loop_pass", [1, 2])
+def test_gate_matches_non_affine_rms_norm(loop_pass):
+    config = glm_5_4_hf_config()
+    gate = synthetic_gate_weights(HIDDEN, loop_pass, seed=GLM54_SYNTHETIC_SEED)
+    x = torch.randn(64, HIDDEN, generator=torch.Generator().manual_seed(7)).bfloat16()
+    # Unit-scale inputs hide the difference between the gate and block epsilons.
+    x[::2] *= 1e-3
+    normed = torch.nn.functional.rms_norm(x.float(), (HIDDEN,))
+    expected = torch.nn.functional.linear(normed, gate["proj_weight"].float(), gate["proj_bias"].float()).sigmoid()
+    _, beta = damp_gate_reference(x, x, eps=config.gate_rms_norm_eps, **gate)
+    torch.testing.assert_close(beta, expected)
+    _, block_beta = damp_gate_reference(x, x, eps=config.rms_norm_eps, **gate)
+    assert (block_beta[::2] - expected[::2]).abs().max() > 0.01
 
 
 def test_gate_bias_is_the_logit_of_the_centre():
@@ -84,7 +100,7 @@ def test_gate_spread_on_independent_unit_rms_inputs():
     x = torch.randn(4096, HIDDEN, generator=torch.Generator().manual_seed(9))
     for k, center in GATE_BETA_CENTER.items():
         g = synthetic_gate_weights(HIDDEN, k, seed=GLM54_SYNTHETIC_SEED)
-        _, beta = damp_gate_reference(x, x, eps=1e-5, **g)
+        _, beta = damp_gate_reference(x, x, eps=GLM54Config.GATE_RMS_NORM_EPS, **g)
         logit = torch.logit(beta.double()).flatten()
         assert abs(float(logit.std()) - GATE_LOGIT_STD) < 0.03
         assert abs(float(beta.median()) - center) < 0.02
@@ -100,8 +116,9 @@ def test_gate_beta_on_glm53_activations():
     rows = torch.linspace(0, 56319, 8192).long()
     x0, h1 = _golden_rows(25, rows), _golden_rows(53, rows)
     g1, g2 = synthetic_gates(HIDDEN, 2, seed=GLM54_SYNTHETIC_SEED)
-    x1, beta1 = damp_gate_reference(x0, h1, eps=1e-5, **g1)
-    _, beta2 = damp_gate_reference(x1, x1, eps=1e-5, **g2)  # beta2 reads x1 only; h2 is not in any trace
+    x1, beta1 = damp_gate_reference(x0, h1, eps=GLM54Config.GATE_RMS_NORM_EPS, **g1)
+    # Gate 2 reads only x1. The GLM-5.3 trace has no second pass.
+    _, beta2 = damp_gate_reference(x1, x1, eps=GLM54Config.GATE_RMS_NORM_EPS, **g2)
     q = torch.tensor([0.02, 0.5, 0.98])
     b1, b2 = torch.quantile(beta1.flatten(), q).tolist(), torch.quantile(beta2.flatten(), q).tolist()
     print(f"beta1 q02/50/98 {[round(v, 3) for v in b1]}, beta2 {[round(v, 3) for v in b2]}")

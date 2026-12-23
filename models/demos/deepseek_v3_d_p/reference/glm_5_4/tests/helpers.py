@@ -79,7 +79,7 @@ def tiny_gate_weights(config, loop_pass: int, *, per_channel: bool = False) -> d
     h = config.hidden_size
     width = h if per_channel else 1
     return {
-        "norm_weight": (1.0 + 0.1 * torch.randn(h, generator=g)).to(torch.bfloat16),
+        "norm_weight": torch.ones(h, dtype=torch.bfloat16),
         "proj_weight": _lin(g, width, h),
         "proj_bias": (0.5 * torch.randn(width, generator=g)).to(torch.bfloat16),
     }

@@ -28,7 +28,6 @@ import torch
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import (
     GATE_BETA_CENTER,
     GATE_LOGIT_STD,
-    GATE_NORM_GAIN_STD,
     GLM54_SYNTHETIC_SEED,
     SYNTHETIC_GATES_VERSION,
     gate_seed,
@@ -89,7 +88,7 @@ def _gate_provenance(seed: int, loop_count: int) -> dict:
         "gate_seeds": [gate_seed(seed, k) for k in range(1, loop_count + 1)],
         "beta_center": {k: GATE_BETA_CENTER[k] for k in range(1, loop_count + 1)},
         "logit_std": GATE_LOGIT_STD,
-        "norm_gain_std": GATE_NORM_GAIN_STD,
+        "norm_gain": 1.0,
         "width": "scalar (per token)",
     }
 

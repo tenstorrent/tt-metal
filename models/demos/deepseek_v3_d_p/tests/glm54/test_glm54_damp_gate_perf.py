@@ -112,7 +112,7 @@ def test_glm54_damp_gate_perf(request, mesh_device, device_params, width):
     tt_gate = TtDampGate(
         mesh_device,
         gate_weights,
-        eps=config.rms_norm_eps,
+        eps=config.gate_rms_norm_eps,
         tp_axis=TP_AXIS,
         num_links=2,
         topology=per_axis_topology(device_params["fabric_config"])[TP_AXIS],

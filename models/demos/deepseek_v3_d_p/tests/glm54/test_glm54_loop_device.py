@@ -172,7 +172,7 @@ class _CpuSteps:
             norm_weight=g["norm_weight"],
             proj_weight=g["proj_weight"],
             proj_bias=g["proj_bias"],
-            eps=self.config.rms_norm_eps,
+            eps=self.config.gate_rms_norm_eps,
         )
         return out.to(torch.bfloat16).float(), beta
 
