@@ -248,19 +248,11 @@ inline void run_datacopy_transpose_loop(
             }
             if constexpr (!unpack_to_dest && transpose_dest_8row_from_risc_mode())
             {
-                // On the 8-row arch, datacopy (ADDR_MOD_0/1 + bank0 MOP) and transpose_dest (ADDR_MOD_2, no MOP)
-                // coexist across tiles, so interleave them per tile without re-initing.
+                // On the 8-row arch, datacopy (ADDR_MOD_0/1/3 + bank0 MOP) and transpose_dest (ADDR_MOD_2, no MOP)
+                // coexist across tiles, and both share MOV_OPS_EXPLICIT_FORMAT on Float16_b 32-bit Dest.
                 for (std::uint32_t i = 0; i < tiles_in_block; ++i)
                 {
-                    if constexpr (is_fp32_dest_acc_en)
-                    {
-                        _configure_alu_cfg_<AluCfgType::DEFAULT, true>(math_format, math_format);
-                    }
                     _llk_math_eltwise_unary_datacopy_(dst_index + i);
-                    if constexpr (is_fp32_dest_acc_en)
-                    {
-                        _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, true>(math_format, math_format);
-                    }
                     _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
                 }
             }
@@ -367,6 +359,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (transpose_dest_8row_from_risc_mode())
         {
+            if constexpr (is_fp32_dest_acc_en)
+            {
+                // Float16_b in SrcA/SrcB is an exact subset of Tf32, so ELWADD datacopy and transpose_dest
+                // share MOV_OPS_EXPLICIT_FORMAT with no per-tile ALU reconfiguration.
+                _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, true>(math_format, math_format);
+            }
             _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
             _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
         }
