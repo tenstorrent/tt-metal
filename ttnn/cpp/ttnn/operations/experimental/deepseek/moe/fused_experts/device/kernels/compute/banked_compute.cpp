@@ -28,13 +28,15 @@
 // A weight chunk is one exponents-first run (all its tiles' exponents, then all their mantissas: persistent_moe.py), so
 // the unpacker steps through its tiles by itself.
 //
+// With several cores a bank (kFeBankSplit), core h of bank b computes slice h of those 8 gate/up and 16 output columns.
+//
 // The Wormhole custom_mm accumulates in an fp32 DEST (full sync); the Dense layout keeps 16 tiles of up to 8 rows
 // in it.
 //
 // Compile-time args: 0 cb_input, 1 cb_w, 2 cb_ws, 3 cb_part, 4 cb_act, 5 cb_out (bank) / cb_hout (helper),
 // 6 cb_hin, 7 cb_hw, 8 k_tiles, 9 num_routed (the most hits), 10 limit_bits, 11 shared_limit_bits, 12 num_banks,
 // 13 batch (token rows).
-// Runtime args: role (0 idle, 1 bank, 2 helper), bank b (role 1) / 4 set + i (role 2).
+// Runtime args: role (0 idle, 1 bank, 2 helper), b + num_banks * h (role 1) / 4 set + i (role 2).
 
 #ifndef FE_B_DEBUG
 #define FE_B_DEBUG 0
@@ -58,8 +60,9 @@ constexpr uint32_t batch = get_compile_time_arg_val(13);
 
 constexpr uint32_t kRoutedChunk = 32;
 constexpr uint32_t kSharedChunk = 16;
-constexpr uint32_t kGuCols = 8;
-constexpr uint32_t kOutCols = 16;
+// A bank core's share of its bank's 8 gate/up and 16 output columns.
+constexpr uint32_t kGuCols = 8 / kFeBankSplit;
+constexpr uint32_t kOutCols = 16 / kFeBankSplit;
 constexpr uint32_t kBankK = 16;
 constexpr uint32_t kITiles = 4;
 constexpr uint32_t kNegInfBits = 0xFF800000u;
@@ -80,7 +83,7 @@ void kernel_main() {
         fe_rewind_cbs();
         cb_wait_front(cb_input, k_tiles);
         if (role == 1u) {
-            const uint32_t k0 = kBankK * arg1;
+            const uint32_t k0 = kBankK * (arg1 % num_banks);
             // ---- gate/up K-partials, one expert at a time ----
             uint32_t hits = num_routed;
             for (uint32_t e = 0; e <= hits; ++e) {
