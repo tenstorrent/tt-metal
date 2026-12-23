@@ -365,7 +365,9 @@ def _unary_datacopy_config(
     return configuration, golden_tensor, check_zero_flush, expected_bits
 
 
-def _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, expected_bits, formats):
+def _check_unary_datacopy(
+    configuration, golden_tensor, check_zero_flush, expected_bits, formats
+):
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
@@ -396,21 +398,25 @@ def _run_unary_datacopy_test(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
-    configuration, golden_tensor, check_zero_flush, expected_bits = _unary_datacopy_config(
-        formats,
-        dest_acc,
-        dest_sync,
-        tile_dimensions,
-        tilize,
-        input_dimensions,
-        is_perf=is_perf,
-        **kwargs,
+    configuration, golden_tensor, check_zero_flush, expected_bits = (
+        _unary_datacopy_config(
+            formats,
+            dest_acc,
+            dest_sync,
+            tile_dimensions,
+            tilize,
+            input_dimensions,
+            is_perf=is_perf,
+            **kwargs,
+        )
     )
     if is_perf:
         configuration.run(perf_report)
         return
 
-    _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, expected_bits, formats)
+    _check_unary_datacopy(
+        configuration, golden_tensor, check_zero_flush, expected_bits, formats
+    )
 
 
 @parametrize(**DATACOPY_SWEEP)
