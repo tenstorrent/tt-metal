@@ -1103,7 +1103,7 @@ class TriangleAttentionOp:
         )
         ttnn.deallocate(qkv)
 
-        mode = _os.environ.get("MOL1_SDPA_MODE", "stream_bf16").strip().lower()
+        mode = _os.environ.get("MOL1_SDPA_MODE", "stream_bf16_exp1").strip().lower()
         grid = self.device.compute_with_storage_grid_size()
         if mode == "legacy":
             chunk = 256 if (n_pad >= 256 and n_pad % 256 == 0) else _select_sdpa_chunk_size(n_pad, max_chunk=128)

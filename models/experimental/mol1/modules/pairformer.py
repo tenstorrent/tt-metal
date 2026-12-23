@@ -254,7 +254,10 @@ class TTPairformerBlock(Module):
         z_cur = z_next
 
         z_in, owns_in = _as_compute_dtype(z_cur, self.dtype)
-        pair_tr = self.pair_transition(z_in, chunk_size=pair_transition_chunk_size)
+        eff_pt_chunk = pair_transition_chunk_size
+        if eff_pt_chunk is None and ccl is None and len(z_in.shape) >= 2 and int(z_in.shape[-2]) > 512 and self.c_z >= 320:
+            eff_pt_chunk = 256
+        pair_tr = self.pair_transition(z_in, chunk_size=eff_pt_chunk)
         if owns_in:
             ttnn.deallocate(z_in)
         z_out = _residual_add_mixed(z_cur, pair_tr)
@@ -405,7 +408,10 @@ class TTPairMixerBlock(Module):
         z_cur = z_next
 
         z_in, owns_in = _as_compute_dtype(z_cur, self.dtype)
-        pair_tr = self.pair_transition(z_in, chunk_size=pair_transition_chunk_size)
+        eff_pt_chunk = pair_transition_chunk_size
+        if eff_pt_chunk is None and ccl is None and len(z_in.shape) >= 2 and int(z_in.shape[-2]) > 512 and self.c_z >= 320:
+            eff_pt_chunk = 256
+        pair_tr = self.pair_transition(z_in, chunk_size=eff_pt_chunk)
         if owns_in:
             ttnn.deallocate(z_in)
         z_out = _residual_add_mixed(z_cur, pair_tr)
