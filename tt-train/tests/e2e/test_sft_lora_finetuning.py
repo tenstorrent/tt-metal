@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The nightly fine-tuning leg: the Llama-3.2-1B SST-2 LoRA recipe through ``python -m ttml.training``, then its
+"""The nightly fine-tuning leg: the Llama-3.2-1B SST-2 LoRA recipe through ``python -m ttml.jobs``, then its
 last adapter merged by ``peft`` onto the ``transformers`` model, as the inference server merges it.
 
 Needs the gated Llama-3.2-1B (a Hugging Face token) and GLUE; the leg runs in the nightly ``finetuning`` category.
@@ -49,8 +49,8 @@ def _hf_logits(model_dir, ids, adapter_dir=None) -> np.ndarray:
 def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
     import yaml
 
-    from ttml.training.__main__ import main
-    from ttml.training.model import resolve_hf_dir
+    from ttml.jobs.__main__ import main
+    from ttml.jobs.model import resolve_hf_dir
     from ttml.models import HfLora, from_hf
     from ttml.formats.peft import load_peft
 

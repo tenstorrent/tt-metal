@@ -390,7 +390,7 @@ for a complete DDP + LoRA example.
 [distributed checkpointing](DISTRIBUTED_CHECKPOINTING.md): the model, the optimizer state, the data position and every
 generator, on any mesh. The default saver (a pickle of the parameters only) is deprecated. `io.saver` and `io.loader`
 use a step directory under `checkpoint_dir`; `io.save(trainer, directory)` and `io.load(trainer, directory)` use a
-directory of your own (`ttml.training` keeps the state in `ckpt-step-<N>/state`).
+directory of your own (`ttml.jobs` keeps the state in `ckpt-step-<N>/state`).
 
 ```python
 from ttml.trainers import DcpCheckpointing
