@@ -17,7 +17,8 @@ struct BatchNormParams {
     float eps = 1e-5f;
     tt::tt_metal::MemoryConfig output_mem_config;
     DeviceComputeKernelConfig compute_kernel_config;
-    ThreadPlan threads;
+    // The thread plan of a node, or nullopt: the factory picks one from the work.
+    std::optional<ThreadPlan> threads;
 };
 
 struct BatchNormInputs {
