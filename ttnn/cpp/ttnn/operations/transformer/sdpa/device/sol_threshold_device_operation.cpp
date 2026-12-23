@@ -123,9 +123,13 @@ void SolThresholdDeviceOperation::validate_on_program_cache_miss(
         args.local_seq_len,
         args.block_size);
     TT_FATAL(
-        k_shape == ttnn::Shape({1, H, expected_k_blocks, D}),
-        "sol_threshold: kc must have shape [1, {}, {}, {}], got {}",
+        k_shape == ttnn::Shape({1, H, expected_k_blocks, D}) ||
+            k_shape == ttnn::Shape({1, 2 * H, expected_k_blocks, D}),
+        "sol_threshold: kc must have shape [1, {}, {}, {}] or packed [1, {}, {}, {}], got {}",
         H,
+        expected_k_blocks,
+        D,
+        2 * H,
         expected_k_blocks,
         D,
         k_shape);

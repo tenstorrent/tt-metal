@@ -218,6 +218,8 @@ void kernel_main() {
     constexpr uint32_t nb_pad = get_named_compile_time_arg_val("nb_pad");
     constexpr uint32_t shard_pooled_Nt = get_named_compile_time_arg_val("shard_pooled_Nt");
     constexpr uint32_t pooled_total_Nt = get_named_compile_time_arg_val("pooled_total_Nt");
+    constexpr uint32_t pooled_nh = get_named_compile_time_arg_val("pooled_nh");
+    constexpr uint32_t pooled_v_head_offset = get_named_compile_time_arg_val("pooled_v_head_offset");
     constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
     constexpr uint32_t resident_slots = get_named_compile_time_arg_val("resident_slots");
     constexpr uint32_t logical_n_ct = get_named_compile_time_arg_val("logical_n");
@@ -358,9 +360,9 @@ void kernel_main() {
     const StaticTensorTileShape<1, NH, q_local_padded_Nt, DHt> local_kv_shape;
     [[maybe_unused]] const StaticTensorTileShape<1, NH, gathered_padded_Nt, DHt> gathered_kv_shape;
     const auto pooled_k_generator = PaddedAddrGenerator(
-        TensorAccessor(pooled_k_args, pooled_k_addr), StaticTensorTileShape<1, NH, pooled_total_Nt, DHt>());
+        TensorAccessor(pooled_k_args, pooled_k_addr), StaticTensorTileShape<1, pooled_nh, pooled_total_Nt, DHt>());
     const auto pooled_v_generator = PaddedAddrGenerator(
-        TensorAccessor(pooled_v_args, pooled_v_addr), StaticTensorTileShape<1, NH, pooled_total_Nt, DHt>());
+        TensorAccessor(pooled_v_args, pooled_v_addr), StaticTensorTileShape<1, pooled_nh, pooled_total_Nt, DHt>());
     const auto thresholds_reader = TensorAccessor(thresholds_args, thresholds_addr);
 
     const auto block_overlaps_sink = [&](uint32_t tok_start, uint32_t len) -> bool {
@@ -463,19 +465,20 @@ void kernel_main() {
 
                     // 1. Push KC[ring_id, pc] (transposed) into cb_kt_in, and VC[ring_id, pc] into cb_v_in.
                     const uint32_t p_row0 = pooled_shard_row0 + pc * C_t;
-                    const Slice p_slice(0, h, p_row0, p_row0 + active_t, 0, DHt);
+                    const Slice pk_slice(0, h, p_row0, p_row0 + active_t, 0, DHt);
+                    const Slice pv_slice(0, h + pooled_v_head_offset, p_row0, p_row0 + active_t, 0, DHt);
                     {
                         CircularBuffer cb_kt(cb_kt_in);
                         cb_kt.reserve_back(kKvSlotTiles);
                         fetch_block(
-                            pooled_k_generator, p_slice, pooled_total_Nt, cb_kt_in, cb_kt.get_write_ptr(), k_tile_bytes, true);
+                            pooled_k_generator, pk_slice, pooled_total_Nt, cb_kt_in, cb_kt.get_write_ptr(), k_tile_bytes, true);
                         cb_kt.push_back(kKvSlotTiles);
                     }
                     {
                         CircularBuffer cb_v(cb_v_in);
                         cb_v.reserve_back(kKvSlotTiles);
                         fetch_block(
-                            pooled_v_generator, p_slice, pooled_total_Nt, cb_v_in, cb_v.get_write_ptr(), v_tile_bytes, false);
+                            pooled_v_generator, pv_slice, pooled_total_Nt, cb_v_in, cb_v.get_write_ptr(), v_tile_bytes, false);
                         cb_v.push_back(kKvSlotTiles);
                     }
 

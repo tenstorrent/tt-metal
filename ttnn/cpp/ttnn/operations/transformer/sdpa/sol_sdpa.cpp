@@ -5,6 +5,7 @@
 #include "ttnn/operations/transformer/sdpa/sol_sdpa.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -165,6 +166,7 @@ ttnn::Tensor sol_ring_sdpa(
     TT_FATAL(cluster_axis < mesh_shape.dims(), "cluster_axis {} out of range for mesh", cluster_axis);
     const uint32_t ring_size = static_cast<uint32_t>(mesh_shape[cluster_axis]);
 
+    const bool pack_kvc = (ring_size > 1);
     auto pooled = ttnn::prim::sol_pool(
         input_tensor_q,
         input_tensor_k,
@@ -173,16 +175,16 @@ ttnn::Tensor sol_ring_sdpa(
         block_size,
         cluster_axis,
         logical_n_tensor,
-        program_config.compute_with_storage_grid_size);
+        program_config.compute_with_storage_grid_size,
+        pack_kvc);
 
-    ttnn::Tensor kc = pooled[ttnn::prim::SOL_POOL_KC_IDX];
-    ttnn::Tensor vc = pooled[ttnn::prim::SOL_POOL_VC_IDX];
+    ttnn::Tensor q_bar = std::move(pooled[ttnn::prim::SOL_POOL_Q_BAR_IDX]);
+    ttnn::Tensor kc = std::move(pooled[ttnn::prim::SOL_POOL_KC_IDX]);
+    ttnn::Tensor vc = pack_kvc ? ttnn::Tensor() : std::move(pooled[ttnn::prim::SOL_POOL_VC_IDX]);
     if (ring_size > 1) {
         std::vector<GlobalSemaphore> owned_sems;
-        std::vector<GlobalSemaphore> sems_k;
-        std::vector<GlobalSemaphore> sems_v;
-        std::optional<GlobalSemaphore> barrier_k;
-        std::optional<GlobalSemaphore> barrier_v;
+        std::vector<GlobalSemaphore> sems_kv;
+        std::optional<GlobalSemaphore> barrier_kv;
         auto* mutable_mesh = input_tensor_q.device();
         const auto make_barrier = [&]() -> GlobalSemaphore {
             const auto grid = mutable_mesh->compute_with_storage_grid_size();
@@ -193,78 +195,65 @@ ttnn::Tensor sol_ring_sdpa(
         if (pooled_ag_semaphores.has_value() && !pooled_ag_semaphores->empty()) {
             TT_FATAL(
                 pooled_ag_semaphores->size() >= 2,
-                "pooled_ag_semaphores must contain at least 2 semaphores (6 recommended: k0,k1,v0,v1,k_barrier,v_barrier)");
-            sems_k = {(*pooled_ag_semaphores)[0], (*pooled_ag_semaphores)[1]};
-            if (pooled_ag_semaphores->size() >= 4) {
-                sems_v = {(*pooled_ag_semaphores)[2], (*pooled_ag_semaphores)[3]};
+                "pooled_ag_semaphores must contain at least 2 semaphores (3 recommended: s0, s1, barrier; "
+                "5-6 semaphore sets from legacy callers are also accepted)");
+            sems_kv = {(*pooled_ag_semaphores)[0], (*pooled_ag_semaphores)[1]};
+            if (pooled_ag_semaphores->size() >= 5) {
+                // Backward-compatible with legacy 5/6-semaphore callers (k0, k1, v0, v1, k_barrier[, v_barrier]).
+                barrier_kv = (*pooled_ag_semaphores)[4];
+            } else if (pooled_ag_semaphores->size() >= 3) {
+                barrier_kv = (*pooled_ag_semaphores)[2];
             } else {
-                sems_v = sems_k;
-            }
-            if (pooled_ag_semaphores->size() >= 6) {
-                barrier_k = (*pooled_ag_semaphores)[4];
-                barrier_v = (*pooled_ag_semaphores)[5];
-            } else if (pooled_ag_semaphores->size() == 5) {
-                barrier_k = (*pooled_ag_semaphores)[4];
-                barrier_v = (*pooled_ag_semaphores)[4];
-            } else {
-                barrier_k = make_barrier();
-                barrier_v = make_barrier();
+                barrier_kv = make_barrier();
             }
         } else {
             const auto grid = mutable_mesh->compute_with_storage_grid_size();
             CoreRangeSet all_cores(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1)));
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < 3; ++i) {
                 owned_sems.push_back(ttnn::global_semaphore::create_global_semaphore(mutable_mesh, all_cores, 0));
             }
-            sems_k = {owned_sems[0], owned_sems[1]};
-            sems_v = {owned_sems[2], owned_sems[3]};
-            barrier_k = owned_sems[4];
-            barrier_v = owned_sems[5];
+            sems_kv = {owned_sems[0], owned_sems[1]};
+            barrier_kv = owned_sems[2];
+        }
+
+        std::optional<uint32_t> pooled_num_workers = 1u;
+        if (const char* env_w = std::getenv("SOL_POOLED_AG_WORKERS")) {
+            const int w = std::atoi(env_w);
+            pooled_num_workers = (w > 0) ? std::optional<uint32_t>(static_cast<uint32_t>(w)) : std::nullopt;
+        }
+        std::optional<uint32_t> pooled_num_buffers = std::nullopt;
+        if (const char* env_b = std::getenv("SOL_POOLED_AG_BUFFERS")) {
+            const int b = std::atoi(env_b);
+            if (b > 0) {
+                pooled_num_buffers = static_cast<uint32_t>(b);
+            }
         }
 
         const auto ag_topology = ttnn::ccl::convert_2d_to_1d_topology(topology);
-        auto kc_gathered = ttnn::experimental::all_gather_async(
+        auto kvc_gathered = ttnn::experimental::all_gather_async(
             kc,
             /*dim=*/2,
             cluster_axis,
             mesh_device,
             ag_topology,
-            sems_k,
+            sems_kv,
             /*persistent_output_tensor=*/std::nullopt,
             /*memory_config=*/std::nullopt,
             /*num_preferred_links=*/static_cast<size_t>(num_links),
             subdevice_id,
             /*use_optimal_ccl_for_llama=*/false,
             /*use_all_gather_async_via_broadcast=*/false,
-            /*barrier_semaphore=*/barrier_k,
+            /*barrier_semaphore=*/barrier_kv,
             /*reverse_order=*/false,
             /*sub_core_grid=*/std::nullopt,
-            /*num_workers_per_link=*/1u);
-        auto vc_gathered = ttnn::experimental::all_gather_async(
-            vc,
-            /*dim=*/2,
-            cluster_axis,
-            mesh_device,
-            ag_topology,
-            sems_v,
-            /*persistent_output_tensor=*/std::nullopt,
-            /*memory_config=*/std::nullopt,
-            /*num_preferred_links=*/static_cast<size_t>(num_links),
-            subdevice_id,
-            /*use_optimal_ccl_for_llama=*/false,
-            /*use_all_gather_async_via_broadcast=*/false,
-            /*barrier_semaphore=*/barrier_v,
-            /*reverse_order=*/false,
-            /*sub_core_grid=*/std::nullopt,
-            /*num_workers_per_link=*/1u);
+            /*num_workers_per_link=*/pooled_num_workers,
+            /*num_buffers_per_channel=*/pooled_num_buffers);
         kc.deallocate(/*force=*/false);
-        vc.deallocate(/*force=*/false);
-        kc = std::move(kc_gathered);
-        vc = std::move(vc_gathered);
+        kc = std::move(kvc_gathered);
     }
 
     auto thresholds = ttnn::prim::sol_threshold(
-        pooled[ttnn::prim::SOL_POOL_Q_BAR_IDX],
+        q_bar,
         kc,
         local_seq_len,
         logical_n,
@@ -276,14 +265,14 @@ ttnn::Tensor sol_ring_sdpa(
         logical_n_tensor,
         program_config.compute_with_storage_grid_size);
 
-    pooled[ttnn::prim::SOL_POOL_Q_BAR_IDX].deallocate(/*force=*/false);
+    q_bar.deallocate(/*force=*/false);
 
     auto outputs = ttnn::prim::sol_sdpa_prim(
         input_tensor_q,
         input_tensor_k,
         input_tensor_v,
         kc,
-        vc,
+        pack_kvc ? kc : vc,
         thresholds,
         persistent_output_buffer_k,
         persistent_output_buffer_v,
@@ -311,7 +300,9 @@ ttnn::Tensor sol_ring_sdpa(
         core_allocation_strategy);
 
     kc.deallocate(/*force=*/false);
-    vc.deallocate(/*force=*/false);
+    if (!pack_kvc) {
+        vc.deallocate(/*force=*/false);
+    }
     thresholds.deallocate(/*force=*/false);
     return outputs[ttnn::prim::SOL_SDPA_OUTPUT_IDX];
 }

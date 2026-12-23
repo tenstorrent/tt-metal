@@ -29,14 +29,14 @@ constexpr uint32_t kComputeKernelIndex = 2;
 // Reader common runtime arg indices: 0 q_in, 1 k_in, 2 v_in, 3 shard_idx, 4 logical_n (or logical_n_tensor addr).
 constexpr uint32_t kReaderLogicalNCommonArgIdx = 4;
 
-constexpr uint32_t kRowsPerBatch = 4;
+constexpr uint32_t kRowsPerBatch = 8;
 constexpr uint32_t kBatchesInCb = 3;
 
 constexpr uint32_t kCbData = 0;
 constexpr uint32_t kCbQData = 1;
 constexpr uint32_t kCbPoolTiles = 2;
 constexpr uint32_t kCbZero = 3;
-constexpr uint32_t kCbScratch = 4;
+constexpr uint32_t kCbMeta = 4;
 constexpr uint32_t kCbPoolTable = 5;
 constexpr uint32_t kCbOutKv = 16;
 constexpr uint32_t kCbOutQ = 17;
@@ -63,7 +63,7 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     const auto& input_v = tensor_args.input_v;
     auto& q_bar = output_tensors[SOL_POOL_Q_BAR_IDX];
     auto& kc_local = output_tensors[SOL_POOL_KC_IDX];
-    auto& vc_local = output_tensors[SOL_POOL_VC_IDX];
+    auto& vc_local = args.pack_kvc ? output_tensors[SOL_POOL_KVC_IDX] : output_tensors[SOL_POOL_VC_IDX];
 
     auto* mesh_device = input_q.device();
     const CoreCoord grid_size = args.compute_grid_size.value_or(mesh_device->compute_with_storage_grid_size());
@@ -80,7 +80,7 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     const uint32_t nb = tt::div_up(shard_rows, args.block_size);
     const uint32_t nb_pad = tt::round_up(nb, tt::constants::TILE_HEIGHT);
     const uint32_t shard_block_tiles = nb_pad / tt::constants::TILE_HEIGHT;
-    const uint32_t num_units = 3u * num_heads * shard_block_tiles;
+    const uint32_t num_units = 3u * num_heads * shard_block_tiles * head_dim_tiles;
 
     const bool kv_diff_dtype = input_k.dtype() != input_q.dtype();
     const bool has_logical_n_tensor = tensor_args.logical_n_tensor.has_value();
@@ -105,20 +105,18 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
         });
     };
 
-    const uint32_t data_cb_tiles = kBatchesInCb * kRowsPerBatch * head_dim_tiles;
+    const uint32_t data_cb_tiles = kBatchesInCb * kRowsPerBatch;
     add_cb(kCbData, data_cb_tiles, kv_tile_bytes, kv_df);
     if (kv_diff_dtype) {
         add_cb(kCbQData, data_cb_tiles, bf16_tile_bytes, bf16_df);
     }
-    add_cb(kCbPoolTiles, kBatchesInCb * kRowsPerBatch, bf16_tile_bytes, bf16_df);
+    add_cb(kCbPoolTiles, 2u * kRowsPerBatch, bf16_tile_bytes, bf16_df);
     add_cb(kCbZero, 1, bf16_tile_bytes, bf16_df);
-    if (has_logical_n_tensor) {
-        add_cb(kCbScratch, 1, 64, tt::DataFormat::RawUInt32);
-    }
+    add_cb(kCbMeta, 1, 64, tt::DataFormat::RawUInt32);
     add_cb(kCbPoolTable, tt::constants::TILE_HEIGHT, bf16_tile_bytes, bf16_df);
-    add_cb(kCbOutKv, 2 * head_dim_tiles, kv_tile_bytes, kv_df);
+    add_cb(kCbOutKv, 4, kv_tile_bytes, kv_df);
     if (kv_diff_dtype) {
-        add_cb(kCbOutQ, 2 * head_dim_tiles, bf16_tile_bytes, bf16_df);
+        add_cb(kCbOutQ, 4, bf16_tile_bytes, bf16_df);
     }
 
     const std::vector<uint32_t> base_ct_args = {
@@ -132,6 +130,7 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
         num_units,                                    // 7 NUM_UNITS
         kv_diff_dtype ? 1u : 0u,                      // 8 KV_DIFF_DTYPE
         has_logical_n_tensor ? 1u : 0u,               // 9 HAS_LOGICAL_N_TENSOR
+        args.pack_kvc ? 1u : 0u,                      // 10 PACK_KVC
     };
 
     // Reader kernel
@@ -182,7 +181,7 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     writer_common_args.push_back(vc_local.mesh_tensor());
     writer_kernel.emplace_common_runtime_args(writer_common_args);
 
-    // Compute kernel (HiFi4 + FP32 DST accumulation for accurate block means)
+    // Compute kernel: HiFi2 + FP32 DST accumulation is bit-exact for BF16/BFP8_b inputs (2x FPU throughput vs HiFi4).
     KernelDescriptor compute_kernel{};
     compute_kernel.kernel_source =
         "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sol_pool_compute.cpp";
@@ -190,7 +189,7 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     compute_kernel.core_ranges = core_grid_set;
     compute_kernel.compile_time_args = base_ct_args;
     compute_kernel.config = ComputeConfigDescriptor{
-        .math_fidelity = MathFidelity::HiFi4,
+        .math_fidelity = MathFidelity::HiFi2,
         .fp32_dest_acc_en = true,
         .dst_full_sync_en = false,
         .math_approx_mode = false,

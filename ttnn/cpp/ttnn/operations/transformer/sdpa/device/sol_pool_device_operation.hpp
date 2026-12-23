@@ -40,6 +40,7 @@ SolPoolResult sol_pool(
     uint32_t block_size = 64,
     std::optional<uint32_t> cluster_axis = std::nullopt,
     const std::optional<ttnn::Tensor>& logical_n_tensor = std::nullopt,
-    std::optional<CoreCoord> compute_grid_size = std::nullopt);
+    std::optional<CoreCoord> compute_grid_size = std::nullopt,
+    bool pack_kvc = false);
 
 }  // namespace ttnn::prim

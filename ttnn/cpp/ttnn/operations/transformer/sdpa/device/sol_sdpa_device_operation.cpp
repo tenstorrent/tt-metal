@@ -226,13 +226,20 @@ void SolSDPADeviceOperation::validate_on_program_cache_miss(
         "SolSDPA ring mode requires nb_pad ({}) to be a multiple of 32",
         nb_pad);
 
-    // pooled_k / pooled_v: [1, H, ring_size * nb_pad, D]
+    // pooled_k / pooled_v: either separate [1, H, ring_size * nb_pad, D] tensors, or a single packed
+    // kvc tensor [1, 2*H, ring_size * nb_pad, D] (heads 0..H-1 = KC, H..2H-1 = VC) passed for both.
     const uint32_t total_pooled_rows = args.ring_size * nb_pad;
+    const bool packed_kvc =
+        pk.logical_shape()[1] == 2 * H && pv.logical_shape() == pk.logical_shape() && pk.buffer() == pv.buffer();
+    const uint32_t expected_pooled_h = packed_kvc ? (2 * H) : H;
     TT_FATAL(
-        pk.logical_shape()[0] == 1 && pk.logical_shape()[1] == H && pk.logical_shape()[2] == total_pooled_rows &&
-            pk.logical_shape()[3] == D && pv.logical_shape() == pk.logical_shape(),
-        "SolSDPA pooled_k / pooled_v must have shape [1, H={}, ring_size*nb_pad={}, D={}], got pk={}, pv={}",
+        pk.logical_shape()[0] == 1 && pk.logical_shape()[1] == expected_pooled_h &&
+            pk.logical_shape()[2] == total_pooled_rows && pk.logical_shape()[3] == D &&
+            pv.logical_shape() == pk.logical_shape(),
+        "SolSDPA pooled_k / pooled_v must have shape [1, H={} (or packed 2*H={}), ring_size*nb_pad={}, D={}], "
+        "got pk={}, pv={}",
         H,
+        2 * H,
         total_pooled_rows,
         D,
         pk.logical_shape(),

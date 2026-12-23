@@ -227,6 +227,9 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint32_t nb_pad = thresholds.logical_shape()[3];
     const uint32_t pooled_total_Nt = pooled_k.padded_shape()[2] / tt::constants::TILE_HEIGHT;
     const uint32_t shard_pooled_Nt = (ring_size > 1) ? (nb_pad / tt::constants::TILE_HEIGHT) : pooled_total_Nt;
+    const bool packed_kvc = (pooled_k.logical_shape()[1] == 2u * NH);
+    const uint32_t pooled_nh = packed_kvc ? (2u * NH) : NH;
+    const uint32_t pooled_v_head_offset = packed_kvc ? NH : 0u;
 
     const bool has_logical_n_tensor = tensor_args.logical_n_tensor.has_value();
     const bool has_exact_block_mask = tensor_args.exact_block_mask.has_value();
@@ -525,6 +528,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"nb_pad", nb_pad},
         {"shard_pooled_Nt", shard_pooled_Nt},
         {"pooled_total_Nt", pooled_total_Nt},
+        {"pooled_nh", pooled_nh},
+        {"pooled_v_head_offset", pooled_v_head_offset},
         {"ring_size", ring_size},
         {"resident_slots", resident_slots},
         {"qk_cap", qk_cap},

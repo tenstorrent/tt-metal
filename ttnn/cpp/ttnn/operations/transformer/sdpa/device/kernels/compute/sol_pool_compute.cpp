@@ -4,16 +4,19 @@
 
 // Sol-Attn block pooling compute kernel.
 //
-// Per unit: out[dim_tile] = sum_r pool_tile[r] @ data[r, dim_tile] accumulated in FP32 DST (HiFi4).
+// Per 1-dim-tile unit: out = sum_r pool_tile[r] @ data[r] accumulated in FP32 DST (HiFi2, bit-exact for BF16/BFP8_b).
+// Full blocks read directly from cb_pool_table (zero L1-to-L1 NoC copies); partial tail blocks consume cb_pool_tiles.
 // When KV_DIFF_DTYPE == 1, Q units unpack from cb_q_data (bfloat16) and pack to cb_out_q (bfloat16), while K/V units
 // unpack from cb_data (K.dtype) and pack to cb_out_kv (K.dtype).
 //
 // Compile-time args:
 //   0 NUM_HEADS, 1 SHARD_ROW_TILES, 2 HEAD_DIM_TILES, 3 SHARD_BLOCK_TILES, 4 SHARD_ROWS,
-//   5 GRID_X, 6 GRID_Y, 7 NUM_UNITS, 8 KV_DIFF_DTYPE, 9 HAS_LOGICAL_N_TENSOR.
+//   5 GRID_X, 6 GRID_Y, 7 NUM_UNITS, 8 KV_DIFF_DTYPE, 9 HAS_LOGICAL_N_TENSOR, 10 PACK_KVC.
 
 #include <cstdint>
 
+#include "api/compute/cb_api.h"
+#include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
@@ -21,6 +24,7 @@
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
+#include "internal/tt-1xx/cache.h"
 
 namespace {
 
@@ -28,61 +32,85 @@ constexpr uint32_t cb_data = 0;
 constexpr uint32_t cb_q_data = 1;
 constexpr uint32_t cb_pool_tiles = 2;
 constexpr uint32_t cb_zero = 3;
+constexpr uint32_t cb_meta = 4;
+constexpr uint32_t cb_pool_table = 5;
 constexpr uint32_t cb_out_kv = 16;
 constexpr uint32_t cb_out_q = 17;
 
+constexpr uint32_t BLOCK_TOKENS = 64;
 constexpr uint32_t TILE_ROWS_PER_GROUP = 64;
-constexpr uint32_t ROWS_PER_BATCH = 4;
+constexpr uint32_t ROWS_PER_BATCH = 8;
 
 struct PoolUnit {
-    uint32_t tensor;  // 0 = Q, 1 = K, 2 = V
+    uint32_t tensor;    // 0 = Q, 1 = K, 2 = V
     uint32_t head;
     uint32_t group;
+    uint32_t dim_tile;
 };
 
-template <uint32_t NUM_HEADS, uint32_t SHARD_ROW_TILES, uint32_t SHARD_BLOCK_TILES>
+template <uint32_t NUM_HEADS, uint32_t SHARD_ROW_TILES, uint32_t SHARD_BLOCK_TILES, uint32_t HEAD_DIM_TILES>
 struct PoolLayout {
     static constexpr uint32_t FULL_GROUPS = (SHARD_ROW_TILES / TILE_ROWS_PER_GROUP < SHARD_BLOCK_TILES)
                                                 ? SHARD_ROW_TILES / TILE_ROWS_PER_GROUP
                                                 : SHARD_BLOCK_TILES;
     static constexpr uint32_t PARTIAL_GROUPS = SHARD_BLOCK_TILES - FULL_GROUPS;
-    static constexpr uint32_t NUM_FULL_UNITS = 3 * NUM_HEADS * FULL_GROUPS;
-    static constexpr uint32_t NUM_PARTIAL_UNITS = 3 * NUM_HEADS * PARTIAL_GROUPS;
+    static constexpr uint32_t NUM_FULL_UNITS = 3 * NUM_HEADS * FULL_GROUPS * HEAD_DIM_TILES;
+    static constexpr uint32_t NUM_PARTIAL_UNITS = 3 * NUM_HEADS * PARTIAL_GROUPS * HEAD_DIM_TILES;
     static constexpr uint32_t NUM_UNITS = NUM_FULL_UNITS + NUM_PARTIAL_UNITS;
     static constexpr uint32_t FULL_GROUPS_OR_1 = FULL_GROUPS ? FULL_GROUPS : 1;
     static constexpr uint32_t PARTIAL_GROUPS_OR_1 = PARTIAL_GROUPS ? PARTIAL_GROUPS : 1;
 
-    static PoolUnit decode(uint32_t unit) {
-        if (unit < NUM_FULL_UNITS) {
-            return {
-                unit / (NUM_HEADS * FULL_GROUPS_OR_1),
-                (unit % (NUM_HEADS * FULL_GROUPS_OR_1)) / FULL_GROUPS_OR_1,
-                unit % FULL_GROUPS_OR_1};
-        }
-        const uint32_t partial = unit - NUM_FULL_UNITS;
+    static PoolUnit decode_full(uint32_t u) {
+        const uint32_t d = u % HEAD_DIM_TILES;
+        const uint32_t rem = u / HEAD_DIM_TILES;
         return {
-            partial / (NUM_HEADS * PARTIAL_GROUPS_OR_1),
-            (partial % (NUM_HEADS * PARTIAL_GROUPS_OR_1)) / PARTIAL_GROUPS_OR_1,
-            FULL_GROUPS + partial % PARTIAL_GROUPS_OR_1};
+            rem / (NUM_HEADS * FULL_GROUPS_OR_1),
+            (rem % (NUM_HEADS * FULL_GROUPS_OR_1)) / FULL_GROUPS_OR_1,
+            rem % FULL_GROUPS_OR_1,
+            d};
     }
 
-    static void range(uint32_t core_index, uint32_t num_cores, uint32_t& start, uint32_t& count) {
-        const bool one_full_per_core =
-            NUM_FULL_UNITS > 0 && NUM_FULL_UNITS + (NUM_PARTIAL_UNITS > 0 ? 1u : 0u) <= num_cores;
-        if (one_full_per_core) {
-            if (core_index < NUM_FULL_UNITS) {
-                start = core_index;
-                count = 1;
-                return;
+    static PoolUnit decode_partial(uint32_t u) {
+        const uint32_t d = u % HEAD_DIM_TILES;
+        const uint32_t rem = u / HEAD_DIM_TILES;
+        return {
+            rem / (NUM_HEADS * PARTIAL_GROUPS_OR_1),
+            (rem % (NUM_HEADS * PARTIAL_GROUPS_OR_1)) / PARTIAL_GROUPS_OR_1,
+            FULL_GROUPS + rem % PARTIAL_GROUPS_OR_1,
+            d};
+    }
+
+    static void assign(
+        uint32_t core_index,
+        uint32_t num_cores,
+        uint32_t& f_start,
+        uint32_t& f_count,
+        uint32_t& p_start,
+        uint32_t& p_count) {
+        const uint32_t base_f = NUM_FULL_UNITS / num_cores;
+        const uint32_t rem_f = NUM_FULL_UNITS % num_cores;
+        f_start = core_index * base_f + (core_index < rem_f ? core_index : rem_f);
+        f_count = base_f + (core_index < rem_f ? 1u : 0u);
+
+        const uint32_t light_cores = num_cores - rem_f;
+        if (NUM_PARTIAL_UNITS > 0 && rem_f > 0 && light_cores > 0 && NUM_PARTIAL_UNITS <= light_cores * 2u) {
+            if (core_index < rem_f) {
+                p_start = 0;
+                p_count = 0;
+            } else {
+                const uint32_t li = core_index - rem_f;
+                const uint32_t base_p = NUM_PARTIAL_UNITS / light_cores;
+                const uint32_t rem_p = NUM_PARTIAL_UNITS % light_cores;
+                p_start = li * base_p + (li < rem_p ? li : rem_p);
+                p_count = base_p + (li < rem_p ? 1u : 0u);
             }
-            const uint32_t partial_cores = num_cores - NUM_FULL_UNITS;
-            const uint32_t partial_core_index = core_index - NUM_FULL_UNITS;
-            start = NUM_FULL_UNITS + partial_core_index * NUM_PARTIAL_UNITS / partial_cores;
-            count = NUM_FULL_UNITS + (partial_core_index + 1) * NUM_PARTIAL_UNITS / partial_cores - start;
-            return;
+        } else {
+            const uint32_t r = (core_index >= rem_f) ? (core_index - rem_f) : (core_index + num_cores - rem_f);
+            const uint32_t base_p = NUM_PARTIAL_UNITS / num_cores;
+            const uint32_t rem_p = NUM_PARTIAL_UNITS % num_cores;
+            p_start = r * base_p + (r < rem_p ? r : rem_p);
+            p_count = base_p + (r < rem_p ? 1u : 0u);
         }
-        start = core_index * NUM_UNITS / num_cores;
-        count = (core_index + 1) * NUM_UNITS / num_cores - start;
     }
 };
 
@@ -100,66 +128,86 @@ void kernel_main() {
     constexpr uint32_t NUM_UNITS = get_compile_time_arg_val(7);
     constexpr uint32_t KV_DIFF_DTYPE = get_compile_time_arg_val(8);
 
-    static_assert(HEAD_DIM_TILES <= 4, "HEAD_DIM_TILES output tiles must fit the half-sync fp32 DST (4 tiles)");
-
     constexpr uint32_t NUM_CORES = GRID_X * GRID_Y;
-    using Layout = PoolLayout<NUM_HEADS, SHARD_ROW_TILES, SHARD_BLOCK_TILES>;
+    using Layout = PoolLayout<NUM_HEADS, SHARD_ROW_TILES, SHARD_BLOCK_TILES, HEAD_DIM_TILES>;
     static_assert(Layout::NUM_UNITS == NUM_UNITS, "host unit count must match the kernel layout");
 
     const uint32_t core_index = static_cast<uint32_t>(get_absolute_logical_y()) * GRID_X + get_absolute_logical_x();
-    uint32_t unit_start = 0;
-    uint32_t unit_count = 0;
-    Layout::range(core_index, NUM_CORES, unit_start, unit_count);
-    if (unit_count == 0) {
+    uint32_t f_start = 0, f_count = 0, p_start = 0, p_count = 0;
+    Layout::assign(core_index, NUM_CORES, f_start, f_count, p_start, p_count);
+    if (f_count + p_count == 0) {
         return;
     }
 
     CircularBuffer pool_tiles_cb(cb_pool_tiles);
     CircularBuffer zero_cb(cb_zero);
+    CircularBuffer meta_cb(cb_meta);
+    CircularBuffer pool_table_cb(cb_pool_table);
 
-    // Matmul unpacks in0 (cb_pool_tiles) into srcB and in1 (cb_data) into srcA.
-    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_pool_tiles, cb_data, cb_out_kv);
+    // Matmul unpacks in0 (cb_pool_table) into srcB and in1 (cb_data) into srcA.
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_pool_table, cb_data, cb_out_kv);
     uint32_t cb_srca = cb_data;
     uint32_t cb_pack = cb_out_kv;
-    zero_cb.wait_front(1);
+    bool matmul_configured = false;
 
-    for (uint32_t unit = unit_start; unit < unit_start + unit_count; ++unit) {
-        const PoolUnit coords = Layout::decode(unit);
-        const uint32_t group = coords.group;
+    meta_cb.wait_front(1);
+    const volatile uint32_t* meta =
+        reinterpret_cast<const volatile uint32_t*>(ckernel::get_tile_address(cb_meta, 0));
+    invalidate_l1_cache();
+    const uint32_t valid_end = meta[0];
+    meta_cb.pop_front(1);
+    const uint32_t valid_tile_rows = (valid_end + 31u) / 32u;
+
+    zero_cb.wait_front(1);
+    pool_table_cb.wait_front(32);
+
+    auto process_unit = [&](const PoolUnit& coords) {
         const bool use_q_cbs = (KV_DIFF_DTYPE != 0) && (coords.tensor == 0);
         const uint32_t cb_unit_data = use_q_cbs ? cb_q_data : cb_data;
         const uint32_t cb_unit_out = use_q_cbs ? cb_out_q : cb_out_kv;
         CircularBuffer data_cb(cb_unit_data);
         CircularBuffer out_cb(cb_unit_out);
 
-        const uint32_t first_row = group * TILE_ROWS_PER_GROUP;
+        const uint32_t first_row = coords.group * TILE_ROWS_PER_GROUP;
         const uint32_t end_row = min_u(first_row + TILE_ROWS_PER_GROUP, SHARD_ROW_TILES);
+        const uint32_t active_end_row = min_u(end_row, valid_tile_rows);
 
-        const uint32_t cb_next_srca = end_row <= first_row ? cb_zero : cb_unit_data;
+        const uint32_t cb_next_srca = active_end_row <= first_row ? cb_zero : cb_unit_data;
         if (cb_next_srca != cb_srca) {
             reconfig_data_format_srca(cb_srca, cb_next_srca);
             cb_srca = cb_next_srca;
+            matmul_configured = false;
         }
 
         tile_regs_acquire();
-        if (end_row <= first_row) {
+        if (active_end_row <= first_row) {
             copy_init(cb_zero);
-            for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-                copy_tile(cb_zero, 0, dim_tile);
-            }
+            copy_tile(cb_zero, 0, 0);
+            matmul_configured = false;
         } else {
-            matmul_init(cb_pool_tiles, cb_unit_data);
-            for (uint32_t batch_row = first_row; batch_row < end_row; batch_row += ROWS_PER_BATCH) {
-                const uint32_t rows_in_batch = min_u(ROWS_PER_BATCH, end_row - batch_row);
-                data_cb.wait_front(ROWS_PER_BATCH * HEAD_DIM_TILES);
-                pool_tiles_cb.wait_front(ROWS_PER_BATCH);
+            if (!matmul_configured) {
+                matmul_init(cb_pool_table, cb_unit_data);
+                matmul_configured = true;
+            }
+            for (uint32_t batch_row = first_row; batch_row < active_end_row; batch_row += ROWS_PER_BATCH) {
+                const uint32_t rows_in_batch = min_u(ROWS_PER_BATCH, active_end_row - batch_row);
+                data_cb.wait_front(ROWS_PER_BATCH);
                 for (uint32_t row = 0; row < rows_in_batch; ++row) {
-                    for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-                        matmul_tiles(cb_pool_tiles, cb_unit_data, row, row * HEAD_DIM_TILES + dim_tile, dim_tile);
+                    const uint32_t tile_row = batch_row + row;
+                    const uint32_t block = tile_row >> 1;
+                    const uint32_t block_len = min_u(BLOCK_TOKENS, valid_end - block * BLOCK_TOKENS);
+                    const uint32_t valid_cols = min_u(32u, valid_end - 32u * tile_row);
+                    if (block_len == BLOCK_TOKENS && valid_cols == 32u) {
+                        matmul_tiles(cb_pool_table, cb_unit_data, block & 31u, row, 0);
+                    } else {
+                        pool_tiles_cb.wait_front(1);
+                        matmul_init(cb_pool_tiles, cb_unit_data);
+                        matmul_tiles(cb_pool_tiles, cb_unit_data, 0, row, 0);
+                        pool_tiles_cb.pop_front(1);
+                        matmul_init(cb_pool_table, cb_unit_data);
                     }
                 }
-                pool_tiles_cb.pop_front(ROWS_PER_BATCH);
-                data_cb.pop_front(ROWS_PER_BATCH * HEAD_DIM_TILES);
+                data_cb.pop_front(ROWS_PER_BATCH);
             }
         }
         tile_regs_commit();
@@ -171,11 +219,16 @@ void kernel_main() {
                 cb_pack = cb_unit_out;
             }
         }
-        out_cb.reserve_back(HEAD_DIM_TILES);
-        for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-            pack_tile<true>(dim_tile, cb_unit_out, dim_tile);
-        }
-        out_cb.push_back(HEAD_DIM_TILES);
+        out_cb.reserve_back(1);
+        pack_tile<true>(0, cb_unit_out, 0);
+        out_cb.push_back(1);
         tile_regs_release();
+    };
+
+    for (uint32_t u = f_start; u < f_start + f_count; ++u) {
+        process_unit(Layout::decode_full(u));
+    }
+    for (uint32_t u = p_start; u < p_start + p_count; ++u) {
+        process_unit(Layout::decode_partial(u));
     }
 }

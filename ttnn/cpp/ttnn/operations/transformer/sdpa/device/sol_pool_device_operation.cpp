@@ -190,6 +190,12 @@ SolPoolResultSpec SolPoolDeviceOperation::compute_output_specs(
     const MemoryConfig out_mem_config{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
 
     const TensorSpec q_bar_spec(out_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), out_mem_config));
+    if (args.pack_kvc) {
+        const ttnn::Shape kvc_shape({1, 2 * H, nb_pad, D});
+        const TensorSpec kvc_spec(
+            kvc_shape, TensorLayout(tensor_args.input_k.dtype(), PageConfig(Layout::TILE), out_mem_config));
+        return {q_bar_spec, kvc_spec};
+    }
     const TensorSpec kc_spec(
         out_shape, TensorLayout(tensor_args.input_k.dtype(), PageConfig(Layout::TILE), out_mem_config));
     const TensorSpec vc_spec(
@@ -202,6 +208,12 @@ SolPoolResult SolPoolDeviceOperation::create_output_tensors(
     const SolPoolParams& args, const SolPoolInputs& tensor_args) {
     auto output_specs = compute_output_specs(args, tensor_args);
     auto* device = tensor_args.input_q.device();
+    if (args.pack_kvc) {
+        return {
+            create_device_tensor(output_specs[SOL_POOL_Q_BAR_IDX], device),
+            create_device_tensor(output_specs[SOL_POOL_KVC_IDX], device),
+        };
+    }
     return {
         create_device_tensor(output_specs[SOL_POOL_Q_BAR_IDX], device),
         create_device_tensor(output_specs[SOL_POOL_KC_IDX], device),
@@ -223,6 +235,7 @@ ttsl::hash::hash_t SolPoolDeviceOperation::compute_program_hash(
         args.block_size,
         args.cluster_axis,
         args.compute_grid_size,
+        args.pack_kvc,
         tensor_args.logical_n_tensor.has_value());
 }
 
@@ -234,13 +247,15 @@ SolPoolResult sol_pool(
     uint32_t block_size,
     std::optional<uint32_t> cluster_axis,
     const std::optional<ttnn::Tensor>& logical_n_tensor,
-    std::optional<CoreCoord> compute_grid_size) {
+    std::optional<CoreCoord> compute_grid_size,
+    bool pack_kvc) {
     using OperationType = ttnn::prim::SolPoolDeviceOperation;
     auto operation_attributes = SolPoolParams{
         .logical_n = logical_n,
         .block_size = block_size,
         .cluster_axis = cluster_axis,
         .compute_grid_size = compute_grid_size,
+        .pack_kvc = pack_kvc,
     };
     auto tensor_args = SolPoolInputs{
         .input_q = input_q,
