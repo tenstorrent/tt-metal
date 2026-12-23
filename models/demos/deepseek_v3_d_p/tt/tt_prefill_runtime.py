@@ -479,13 +479,8 @@ class TtPrefillRuntime:
         """KVPE positions per cache slot as this rank's blocks address them (the model's ``kv_cache_seq_len``)."""
         return self.config.max_seq_len
 
-    def _build_mtp_predictor(self) -> None:
-        """Build this rank's ``TtMTPPredictor``. Last rank only.
-
-        Cache-only, with an empty state_dict; the weights have their own tree,
-        ``$TT_GLM53_MTP_TTNN_CACHE``.
-        """
-        k = self.config.mtp_levels
+    def _mtp_config_and_cache(self, k: int):
+        """Resolve this model's MTP geometry and mesh-specific tensorbin directory."""
         path = os.environ.get("GLM53_HF_MODEL") or os.environ.get("PREFILL_HF_MODEL")
         mtp_cfg = (
             MTPConfig.from_pretrained(path, num_levels=k)
@@ -501,6 +496,13 @@ class TtPrefillRuntime:
         mtp_root = Path(os.environ.get(MTP_CACHE_ENV) or eff.parent.parent.parent / "glm53_mtp_ttnn_cache")
         mtp_cache_path = mtp_root / eff.parent.name / eff.name
 
+        return mtp_cfg, mtp_cache_path
+
+    def _build_mtp_predictor(self) -> None:
+        """Build this rank's MTP predictor from its prepared cache. Last rank only."""
+        k = self.config.mtp_levels
+        mtp_cfg, mtp_cache_path = self._mtp_config_and_cache(k)
+        eff = Path(self.config.weight_cache_path)
         num_devices = self.config.mesh_shape[0] * self.config.mesh_shape[1]
         experts_per_chip = self.config.model_cfg.NUM_ROUTED_EXPERTS // num_devices
         mtp_cached = mtp_cache_path.is_dir()
@@ -525,9 +527,8 @@ class TtPrefillRuntime:
             if not self._can_build_missing_cache():
                 raise RuntimeError(
                     f"MTP weight cache incomplete at {mtp_cache_path}. Building it here would dequantise "
-                    f"layer {mtp_cfg.mtp_layer_idx}'s 256 fp8 experts inside the serving process; populate it "
-                    "once with tests/mtp_prefill/test_mtp_transformer_chunks.py, point "
-                    f"{MTP_CACHE_ENV} at a populated tree."
+                    f"layer {mtp_cfg.mtp_layer_idx}'s 256 fp8 experts inside the serving process; populate "
+                    "the model's MTP cache offline before serving."
                 )
             logger.warning(
                 f"MTP weight cache incomplete at {mtp_cache_path}; building it from {self.config.hf_model_path}"
