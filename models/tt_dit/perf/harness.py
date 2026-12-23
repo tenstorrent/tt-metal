@@ -345,8 +345,13 @@ def get_reference(
 
 
 def _save_replacing(model_output: ModelOutput, directory: Path, meta: dict[str, Any]) -> None:
-    """`save_run` into a staging directory beside `directory`, then swap it in: a write that fails keeps
-    the old entry, and a reader never sees half of one."""
+    """`save_run` into a staging directory beside `directory`, then swap it in by two renames: the old entry
+    moves aside, the new one takes its place, and only then is the old one deleted.
+
+    A write that fails keeps the old entry. A reader sees the whole old entry or the whole new one, never
+    half of either; between the two renames, for an instant, it finds none (`ReferenceNotCached`). A
+    process killed between them leaves the old entry intact as `.<name>.old.*` beside it.
+    """
     directory.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
     try:
@@ -354,9 +359,19 @@ def _save_replacing(model_output: ModelOutput, directory: Path, meta: dict[str, 
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+    old = None
     if directory.exists():
-        shutil.rmtree(directory)
-    staging.rename(directory)
+        old = directory.with_name(f".{directory.name}.old.{os.getpid()}.{time.time_ns()}")
+        directory.rename(old)
+    try:
+        staging.rename(directory)
+    except BaseException:
+        if old is not None:
+            old.rename(directory)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if old is not None:
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def score_reference_free(spec: ReferenceFreeModelPerfSpec, output: Output, output_dir: Path) -> Scores:

@@ -12,9 +12,6 @@ JSON conventions:
 - `"machine_spec": "<name>"` is looked up in `perf_specs/machines.json`; a config must name one. Only a
   spec recorded in a saved run's meta.json holds the machine itself (`from_dict(..., recorded=True)`), so
   the run keeps what it ran on if machines.json changes later.
-- `{"file": "<path>"}` as a value refers to a file under `perf_specs/`; runners resolve it with
-  `resolve_text` or `resolve_path`. The spec keeps the reference, so two specs naming the same file
-  compare equal.
 - `"note"` is allowed at the top level of a config and in any bounds entry. It is never checked.
 """
 
@@ -28,7 +25,6 @@ from pathlib import Path
 from typing import Any
 
 SPECS_ROOT = Path(__file__).resolve().parents[1] / "perf_specs"
-REPO_ROOT = Path(__file__).resolve().parents[3]
 MACHINES_FILE = SPECS_ROOT / "machines.json"
 
 Bounds = dict[str, Any]
@@ -94,23 +90,6 @@ def component_label(model_component: dict[str, Any]) -> str:
 def is_tt_machine(machine_spec: dict[str, Any]) -> bool:
     """A Tenstorrent arch runs the tt model; any other arch (CPU, GPU) runs the torch model."""
     return machine_spec["arch"] in TT_ARCHS
-
-
-def resolve_text(value: Any) -> Any:
-    """A `{"file": path}` reference as the file's text; any other value unchanged."""
-    if isinstance(value, dict) and set(value) == {"file"}:
-        return (SPECS_ROOT / value["file"]).read_text().strip()
-    return value
-
-
-def resolve_path(value: dict[str, str]) -> Path:
-    """A `{"file": path}` reference as a path. A relative path is looked up under `perf_specs/`, then
-    under the repo root (for shared assets such as `sample_data/demo.jpeg`)."""
-    path = Path(value["file"])
-    if path.is_absolute():
-        return path
-    in_specs = SPECS_ROOT / path
-    return in_specs if in_specs.exists() else REPO_ROOT / path
 
 
 def load_machines(path: Path = MACHINES_FILE) -> dict[str, dict[str, Any]]:

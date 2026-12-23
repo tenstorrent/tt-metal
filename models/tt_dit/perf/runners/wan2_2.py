@@ -31,7 +31,7 @@ import numpy as np
 
 from ..output import Output
 from ..runner import Runner, register
-from ..spec import SpecError, resolve_path, resolve_text
+from ..spec import SpecError
 
 TASKS = ("t2v", "i2v")  # WanPipeline and WanPipelineI2V; each picks its own checkpoint
 
@@ -231,6 +231,12 @@ class Wan22PipelineRunner(Runner):
             raise SpecError(f"{where}: task must be one of {list(TASKS)}")
         if (inputs["task"] == "i2v") != ("image" in inputs):
             raise SpecError(f"{where}: an i2v config needs an 'image', and only i2v takes one")
+        # Prompts and images are inline for now: see the TODO in perf_specs/README.md on file inputs.
+        for key in ("prompt", "negative_prompt"):
+            if key in inputs and not isinstance(inputs[key], str):
+                raise SpecError(f"{where}: {key} must be a string")
+        if "image" in inputs and inputs["image"] != {"generator": "fractal"}:
+            raise SpecError(f"{where}: image must be {{'generator': 'fractal'}}")
         if not isinstance(inputs["seeds"], list) or not inputs["seeds"]:
             raise SpecError(f"{where}: seeds must be a non-empty list")
         _validate_quant(self.spec.accuracy_mode.get("quant", {}), where)
@@ -241,17 +247,10 @@ class Wan22PipelineRunner(Runner):
         return _device_params(_preset(self.spec))
 
     def _image(self):
-        from PIL import Image
+        from ...utils.fractal import create_fractal_image
 
         inputs = self.spec.input_spec
-        image = inputs["image"]
-        if image == {"generator": "fractal"}:
-            from ...utils.fractal import create_fractal_image
-
-            return create_fractal_image(inputs["width"], inputs["height"])
-        if isinstance(image, dict) and set(image) == {"file"}:
-            return Image.open(resolve_path(image)).convert("RGB")
-        raise SpecError(f"{self.spec.source}: image must be {{'generator': 'fractal'}} or {{'file': path}}")
+        return create_fractal_image(inputs["width"], inputs["height"])  # validate allows only the fractal
 
     def build(self, mesh_device) -> None:
         from ...pipelines.wan.pipeline_wan import WanPipeline, parallel_overrides
@@ -296,7 +295,7 @@ class Wan22PipelineRunner(Runner):
         from ...pipelines.events import profiler_event_callback
 
         inputs, timing = self.spec.input_spec, self.spec.output_spec.get("timing", {})
-        prompt = resolve_text(inputs["prompt"])
+        prompt = inputs["prompt"]
         call = dict(
             prompts=[prompt],
             image_prompt=self.image,
@@ -304,7 +303,7 @@ class Wan22PipelineRunner(Runner):
             **{k: inputs[k] for k in ("guidance_scale", "guidance_scale_2") if k in inputs},
         )
         if "negative_prompt" in inputs:
-            call["negative_prompts"] = [resolve_text(inputs["negative_prompt"])]
+            call["negative_prompts"] = [inputs["negative_prompt"]]
 
         for _ in range(timing.get("warmup_runs", 1 if self.traced else 0)):
             with torch.no_grad():

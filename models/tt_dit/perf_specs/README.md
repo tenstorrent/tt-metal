@@ -86,11 +86,15 @@ has exited (TODO in `perf/harness.py`).
 | `model_component` | `{"name": "pipeline"}`, `{"name": "transformer_block"}`, ...; `overrides` are rejected until a model exposes them. |
 | `accuracy_mode` | A dict of the model's precision and speed settings, spelled out; `{}` is the model's defaults. An optional `name` labels it in ids. Each runner lists the keys it accepts. |
 | `machine_spec` | A name from `machines.json`. A Tenstorrent arch runs the tt model, any other arch the torch model. |
-| `input_spec` | The model's inputs plus `case`. `{"file": path}` values are read from a file. |
+| `input_spec` | The model's inputs plus `case`. Prompts are inline strings; an i2v image is `{"generator": "fractal"}`. |
 | `output_spec` | `kind`, `metrics` (patterns such as `sanity.*`, `quality.vbench.*`), `timing` (`warmup_runs`, `timed_runs`). `save` is not read for now: outputs are always saved. |
 | `perf_spec` | Metric name -> `{"low", "high", "baseline", "gate": "hard" or "report", "unit", "note"}`. |
 
 `note` is allowed at the top level and on any bound.
+
+TODO: inputs read from files (`{"file": path}`, for long prompts and i2v conditioning images). The
+reference cache key must then hash each file's contents, not just its path, or an edited file would be
+compared against a reference made from the old one.
 
 ## Metrics
 

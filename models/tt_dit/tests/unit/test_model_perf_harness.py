@@ -524,6 +524,35 @@ def test_failed_rerun_keeps_cached_reference(monkeypatch, expect_error):
     assert [p.name for p in entry.parent.iterdir()] == [entry.name]
 
 
+def test_rerun_swaps_reference_in_whole(monkeypatch, expect_error):
+    """The new entry replaces the old one by renames; if putting it in place fails, the old entry is back."""
+    pytest.importorskip("torch")
+    from models.tt_dit.perf import cache
+
+    reference = make_reference(make_spec())
+    entry = cache.entry_dir(reference.reference_model_spec)
+    harness.get_reference(reference, rerun=True)
+    (entry / "old_marker").touch()  # tells the old entry from a new one
+
+    rename = Path.rename
+
+    def staging_rename_fails(self, target):
+        if Path(target) == entry and ".old." not in self.name:
+            raise KeyboardInterrupt("interrupted")  # after the old entry moved aside, before the new one is in
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", staging_rename_fails)
+    with expect_error(KeyboardInterrupt, "interrupted"):
+        harness.get_reference(reference, rerun=True)
+    assert (entry / "old_marker").is_file() and (entry / "output.pt").is_file()
+    assert [p.name for p in entry.parent.iterdir()] == [entry.name]
+
+    monkeypatch.setattr(Path, "rename", rename)
+    harness.get_reference(reference, rerun=True)
+    assert not (entry / "old_marker").exists() and (entry / "output.pt").is_file()
+    assert [p.name for p in entry.parent.iterdir()] == [entry.name]  # the old entry deleted after the swap
+
+
 def test_finish_result_verdicts(tmp_path):
     result = harness.RunResult(verdict="error", test_id="t", output_dir=tmp_path)
     passed = harness.Scores({"x": 1.0}, bounds.check({"x": 1.0}, {"x": {"low": 0.5}}, side="test"))
