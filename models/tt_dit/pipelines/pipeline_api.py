@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import math
 from functools import cached_property
 from typing import TYPE_CHECKING, Protocol, TypeVar
+
+import ttnn
 
 from ..utils.tracing import Tracer
 from .residency import Residency
@@ -17,6 +20,42 @@ if TYPE_CHECKING:
 
 
 _R_co = TypeVar("_R_co", covariant=True)
+
+# The keys main's mesh_device fixture acts on: the fabric settings it pops for set_fabric and the
+# open_mesh_device arguments the pipelines set. get_device_params returns and overrides only these; one left out
+# keeps the opener's default.
+DEVICE_PARAM_KEYS = (
+    "l1_small_size",
+    "trace_region_size",  # absent: the fixture picks the SKU's trace budget when it knows one
+    "worker_l1_size",
+    "num_command_queues",
+    "dispatch_core_axis",
+    "dispatch_core_type",
+    "fabric_config",  # set by fabric_params
+    "fabric_router_config",
+    "fabric_tensix_config",
+    "reliability_mode",
+    "fabric_manager",
+)
+
+# Default fabric per CCL topology. Linear also runs on FABRIC_1D_RING; another fabric (e.g. 2D) is a
+# fabric_config device override.
+_FABRICS = {ttnn.Topology.Linear: ttnn.FabricConfig.FABRIC_1D, ttnn.Topology.Ring: ttnn.FabricConfig.FABRIC_1D_RING}
+
+
+def fabric_params(mesh_shape: tuple[int, ...], topology: ttnn.Topology) -> dict:
+    """The default fabric for the topology; none on one device."""
+    if math.prod(mesh_shape) == 1:
+        return {}
+    return {"fabric_config": _FABRICS[topology]}
+
+
+def with_device_overrides(device_params: dict, overrides: dict) -> dict:
+    """`device_params` with `overrides` on top; an override that is not a DEVICE_PARAM_KEYS key raises ValueError."""
+    unknown = sorted(set(overrides) - set(DEVICE_PARAM_KEYS))
+    if unknown:
+        raise ValueError(f"not device params: {unknown}")
+    return {**device_params, **overrides}
 
 
 class _Pipeline(Protocol[_R_co]):
@@ -34,6 +73,19 @@ class _Pipeline(Protocol[_R_co]):
 
 
 class PipelineAPIMixin:
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The pipeline settings for this shape (parallel axes, links, ...), which `create_pipeline` builds from."""
+        raise NotImplementedError(f"{cls.__name__} must define get_pipeline_config")
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The settings to open this shape's mesh with (DEVICE_PARAM_KEYS only), `overrides` on top.
+
+        A caller whose pipeline config needs other device settings passes them as overrides.
+        """
+        raise NotImplementedError(f"{cls.__name__} must define get_device_params")
+
     @cached_property
     def residency(self) -> Residency:
         return Residency(self)
