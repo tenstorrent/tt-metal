@@ -87,7 +87,6 @@
 #include "llk_sfpu/ckernel_sfpu_mul_int32.h"
 #include "llk_sfpu/ckernel_sfpu_negative.h"
 #include "llk_sfpu/ckernel_sfpu_polygamma.h"
-#include "llk_sfpu/ckernel_sfpu_prelu.h"
 #include "llk_sfpu/ckernel_sfpu_quant.h"
 #include "llk_sfpu/ckernel_sfpu_rand.h"
 #ifdef ARCH_BLACKHOLE
@@ -140,6 +139,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
 // RAND_FROM / RAND_SCALE in sfpu_dispatch_constants.py mirror the interval.
@@ -633,6 +633,10 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     else if constexpr (OPERATION == SfpuType::polygamma)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION>(polygamma_init<APPROX_MODE>);
+    }
+    else if constexpr (OPERATION == SfpuType::prelu)
+    {
+        llk::sfpu::Prelu::init();
     }
     else if constexpr (OPERATION == SfpuType::xielu)
     {
@@ -1563,7 +1567,19 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::prelu)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_prelu, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, 0x3e800000u /* slope = 0.25f */);
+        constexpr std::uint32_t slope = 0x3e800000u; // 0.25f
+        if constexpr (ITERATIONS == 32)
+        {
+            // One call over all 32 vectors is the whole tile; with_legacy_shape stops at a face's 8.
+            llk::sfpu::Prelu::execute<DST_SYNC_MODE, ckernel::DEFAULT_TENSOR_SHAPE>(dst_index, dst_index, slope);
+        }
+        else
+        {
+            llk::sfpu::detail::with_legacy_shape<ITERATIONS>(
+                vector_mode,
+                [&](auto shape) __attribute__((always_inline))
+                { llk::sfpu::Prelu::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index, slope); });
+        }
     }
     else if constexpr (OPERATION == SfpuType::rpow)
     {
