@@ -9,8 +9,8 @@ A model provider makes the model in two steps, so a bad request fails before a d
 (``MeshPlan``). Its ``build()`` then runs on the open device. ``training_config.sft_config.model.provider`` names it:
 
 - ``hf`` (the default) builds a HuggingFace checkpoint, a local directory or a hub id (``training_config.model_source``),
-  with ``ttml.models.check_hf`` and ``from_hf``: every ``model_type`` registered with ``ttml.models.register_hf_model``
-  trains through it, and ``transformer_config.model_type`` picks a registered one other than the checkpoint's own.
+  with ``ttml.models.check_hf`` and ``from_hf`` (built-in architectures ``llama`` and ``qwen3``;
+  ``transformer_config.model_type`` overrides the checkpoint's ``model_type`` when needed).
 - ``register_model_provider`` adds one, for a model that comes from elsewhere (a service's own store, say) or in
   another format.
 """
@@ -23,7 +23,8 @@ from typing import Any, Mapping, Optional, Protocol
 
 from pydantic import Field
 
-from ._block import Block
+from ._block import Block, FiniteFloat, NonEmptyStr, StrictBool, StrictInt
+from .config import RUNNERS
 from .device import MeshPlan
 from .registry import Registry
 
@@ -32,11 +33,11 @@ class LoraSettings(Block):
     """``training_config.sft_config.lora``: LoRA adapters on the HF projections named in ``target_modules``
     (``q_proj``, ``v_proj``, ...)."""
 
-    r: int = Field(gt=0)
-    alpha: float = Field(gt=0)
-    dropout: float = Field(default=0.0, ge=0.0, lt=1.0)
-    target_modules: list[str] = Field(min_length=1)
-    use_rslora: bool = False
+    r: StrictInt = Field(gt=0)
+    alpha: FiniteFloat = Field(gt=0)
+    dropout: FiniteFloat = Field(default=0.0, ge=0.0, lt=1.0)
+    target_modules: list[NonEmptyStr] = Field(min_length=1)
+    use_rslora: StrictBool = False
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class ModelSettings:
     """The model a run trains, as its config names it: the provider that builds it (``sft_config.model.provider``) and
     from what (``training_config.model_source``, and ``sft_config.model``'s ``revision`` and ``options``), the
     implementation and runner (``transformer_config.model_type`` and ``runner_type``; None for the defaults), the
-    sequence length, and LoRA (``sft_config.lora``; None trains every weight)."""
+    sequence length, optional TP ``embedding_placement``, and LoRA (``sft_config.lora``; None trains every weight)."""
 
     provider: str
     name: str
@@ -54,6 +55,7 @@ class ModelSettings:
     model_type: Optional[str] = None
     runner_type: Optional[str] = None
     lora: Optional[LoraSettings] = None
+    embedding_placement: Optional[str] = None
 
 
 @dataclass
@@ -106,22 +108,28 @@ def model_provider_names() -> list[str]:
     return _MODEL_PROVIDERS.names()
 
 
+def check_model_provider(name: str) -> None:
+    """Refuse an unregistered model provider name before downloading models or opening a device."""
+    _MODEL_PROVIDERS.get(name)
+
+
 def build_model_provider(settings: ModelSettings, mesh: MeshPlan) -> ModelProvider:
     """The provider ``settings.provider`` names, made with no device open."""
     return _MODEL_PROVIDERS.get(settings.provider)(settings, mesh)
 
 
 def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
-    """A local HuggingFace directory as is; a hub id (``org/name``) downloaded at *revision* (weights, config and
-    tokenizer files only). A name that is a path but no directory is refused rather than looked up on the hub, and so
-    is a revision of a local directory."""
-    if Path(name).is_dir():
+    """A local HuggingFace directory as is (expanding ``~``); a hub id (``org/name``) downloaded at *revision*
+    (weights, config and tokenizer files only). A name that is a path but no directory is refused rather than looked
+    up on the hub, and so is a revision of a local directory."""
+    expanded = Path(name).expanduser()
+    if expanded.is_dir():
         if revision is not None:
             raise ValueError(
                 f"training_config.sft_config.model.revision ({revision!r}) picks a version of a hub model, but "
                 f"training_config.model_source {name!r} is a local directory"
             )
-        return str(name)
+        return str(expanded)
     if name.startswith(("/", ".", "~")) or name.count("/") > 1:
         raise FileNotFoundError(f"training_config.model_source {name!r} is not a directory (nor a hub id: org/name)")
     from huggingface_hub import snapshot_download
@@ -147,10 +155,36 @@ def runner_overrides(settings: ModelSettings) -> dict:
     unset, so the implementation's default runs."""
     if settings.runner_type is None:
         return {}
+    if settings.runner_type not in RUNNERS:
+        raise ValueError(f"transformer_config.runner_type {settings.runner_type!r}: it is one of {list(RUNNERS)}")
     import ttml
 
     runner = ttml.models.RunnerType
     return {"runner_type": runner.MemoryEfficient if settings.runner_type == "memory_efficient" else runner.Default}
+
+
+def _placement_overrides(settings: ModelSettings, mesh: MeshPlan, directory: str) -> dict:
+    """Resolve ``embedding_placement`` for ``check_hf`` / ``from_hf``: explicit config wins; otherwise tied Llama
+    checkpoints default to ``VocabParallel`` under tensor parallel so models like Llama-3.2-1B run out of the box."""
+    from ttml.models import EmbeddingPlacement
+
+    if settings.embedding_placement is not None:
+        return {"embedding_placement": EmbeddingPlacement.from_string(settings.embedding_placement)}
+    if not mesh.tensor_parallel:
+        return {}
+    config_path = Path(directory) / "config.json"
+    if not config_path.is_file():
+        return {}
+    from ttml.formats import hf as hf_format
+
+    try:
+        hf_cfg = hf_format.read_hf_config(config_path)
+    except Exception:  # noqa: BLE001 -- let check_hf report malformed config.json
+        return {}
+    resolved_type = settings.model_type if settings.model_type is not None else hf_cfg.get("model_type")
+    if resolved_type == "llama" and hf_cfg.get("tie_word_embeddings") is True:
+        return {"embedding_placement": EmbeddingPlacement.VocabParallel}
+    return {}
 
 
 class HfModelProvider:
@@ -169,13 +203,13 @@ class HfModelProvider:
                 f"the hf model provider takes no training_config.sft_config.model.options, got {sorted(settings.options)}"
             )
         self.settings, self.mesh = settings, mesh
-        self.overrides = runner_overrides(settings)
         self.directory = resolve_hf_dir(settings.name, settings.revision)
+        self.overrides = {**runner_overrides(settings), **_placement_overrides(settings, mesh, self.directory)}
         lora = settings.lora
         self.lora = (
             HfLora(tuple(lora.target_modules), lora.r, lora.alpha, lora.dropout, lora.use_rslora) if lora else None
         )
-        self.spec = check_hf(
+        check_hf(
             self.directory,
             max_sequence_length=settings.max_sequence_length,
             tp_strategy=mesh.tp_strategy,

@@ -20,14 +20,19 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 import ttml.distributed_checkpointing as dcp
+from ttml.common.utils import validate_non_empty_str
 from ttml.trainers import DcpCheckpointing, TrainerCallback
+from ttml.trainers.utils import tt_metal_version
 
 if TYPE_CHECKING:
     from .model import BuiltModel, ModelProvider
@@ -38,7 +43,12 @@ logger = logging.getLogger(__name__)
 STATE_DIR = "state"
 TRAINER_STATE = "trainer_state.json"
 STEP_PREFIX = "ckpt-step-"
-IDENTITY = "training"  # the state header's record of resume_identity
+IDENTITY = "job"  # the state header's record of resume_identity
+
+# Optimizer config keys that change the set or shape of saved state tensors (must match on resume).
+_STRUCTURAL_OPTIMIZER_KEYS = ("type", "param_groups", "amsgrad", "kahan_summation")
+_PARAM_GROUP_PARAMS_RE = re.compile(r"(^|/)param_groups\.\d+\.params$")
+_PROGRESS_SCALAR_KEYS = frozenset({"steps", "num_param_groups"})
 
 
 @dataclass(frozen=True)
@@ -75,17 +85,24 @@ class CheckpointSettings:
 
 def resume_identity(config: "SFTSettings") -> dict:
     """What a run that resumes a saved state must share with the run that saved it, by where its config sets it: the
-    model, its implementation and its adapters (what the saved weights belong to), the optimizer type (what its saved
-    state is), and the data and its order (what the saved position counts). The rest may change: the run length, the
-    validation and checkpoint cadence, the LR schedule, the optimizer's hyperparameters, the loss, accumulation,
-    clipping, the runner and the mesh."""
+    model, its implementation and its adapters (what the saved weights belong to), precision and the optimizer's
+    structural settings (type, param_groups, amsgrad, kahan_summation), and the data and its order (what the saved
+    position counts). The rest may change: the run length, the validation and checkpoint cadence, the LR schedule,
+    mutable optimizer hyperparameters (lr, weight_decay, betas, ...), the loss, accumulation, clipping, the runner and
+    the mesh."""
     model, data = config.model, config.data
+    opt_identity = {
+        key: config.optimizer[key]
+        for key in _STRUCTURAL_OPTIMIZER_KEYS
+        if key in config.optimizer and config.optimizer[key] is not None
+    }
     return {
         "training_config": {
             "model_source": model.name,
             "seed": config.run.seed,
             "batch_size": data.batch_size,
-            "optimizer": {"type": config.optimizer.get("type")},
+            "optimizer": opt_identity,
+            "precision": dict(config.precision) if config.precision is not None else None,
             "sft_config": {
                 "model": {"provider": model.provider, "revision": model.revision, "options": dict(model.options)},
                 "lora": model.lora.model_dump() if model.lora is not None else None,
@@ -103,6 +120,81 @@ def _differences(saved: Any, now: Any, field: str = "") -> list[str]:
             found += _differences(saved.get(key), now.get(key), f"{field}.{key}" if field else key)
         return found
     return [] if saved == now else [f"{field}: {saved!r} when it was saved, {now!r} now"]
+
+
+def _finite_or_none(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _is_config_scalar_key(path: tuple[str, ...]) -> bool:
+    leaf = path[-1]
+    if leaf in _PROGRESS_SCALAR_KEYS:
+        return False
+    joined = "/".join(path)
+    return not _PARAM_GROUP_PARAMS_RE.search(joined)
+
+
+def _snapshot_optimizer_config_scalars(optimizer: Any) -> dict[tuple[str, ...], Any]:
+    """Capture the freshly built optimizer's hyperparameter scalars before ``dcp.load`` overwrites them."""
+    if optimizer is None or not callable(getattr(optimizer, "get_state_dict", None)):
+        return {}
+    scalars: dict[tuple[str, ...], Any] = {}
+
+    def walk(node: dict, path: tuple[str, ...]) -> None:
+        for name, child in node.items():
+            key_path = path + (str(name),)
+            if isinstance(child, dict):
+                walk(child, key_path)
+            elif isinstance(child, (bool, int, float)) and _is_config_scalar_key(key_path):
+                scalars[key_path] = child
+
+    walk(optimizer.get_state_dict(), ())
+    return scalars
+
+
+def _apply_optimizer_config_scalars(optimizer: Any, scalars: dict[tuple[str, ...], Any]) -> None:
+    """Re-install the new config's optimizer hyperparameters on top of the loaded moments and step count."""
+    if not scalars or optimizer is None or not callable(getattr(optimizer, "set_state_dict", None)):
+        return
+    state = optimizer.get_state_dict()
+    changed = False
+
+    def walk(node: dict, path: tuple[str, ...]) -> None:
+        nonlocal changed
+        for name in list(node):
+            child = node[name]
+            key_path = path + (str(name),)
+            if isinstance(child, dict):
+                walk(child, key_path)
+            elif key_path in scalars and isinstance(child, (bool, int, float)):
+                desired = scalars[key_path]
+                coerced = bool(desired) if isinstance(child, bool) else type(child)(desired)
+                if node[name] != coerced:
+                    node[name] = coerced
+                    changed = True
+
+    walk(state, ())
+    if changed:
+        optimizer.set_state_dict(state)
 
 
 class _RunLosses(TrainerCallback):
@@ -132,7 +224,9 @@ class Checkpoints:
         self.output_dir = Path(self.settings.output_dir)
         # As the header stores it: JSON.
         self.identity = json.loads(json.dumps(resume_identity(config), default=str))
-        self.base_model = self.settings.base_model_name_or_path or model.base_model
+        raw_base = self.settings.base_model_name_or_path
+        self.base_model = raw_base if raw_base is not None else model.base_model
+        validate_non_empty_str(self.base_model, name="training_config.sft_config.checkpoint.base_model_name_or_path")
         self.built: Optional["BuiltModel"] = None
         self.losses = _RunLosses()
         fmt = self.settings.format
@@ -143,14 +237,23 @@ class Checkpoints:
             )
 
     def checkpoints(self) -> list[tuple[int, Path]]:
-        """The run's checkpoint directories, oldest first."""
+        """The run's checkpoint directories (excluding symlinks), oldest first."""
         found = []
         if self.output_dir.is_dir():
             for path in self.output_dir.iterdir():
+                if path.is_symlink() or not path.is_dir() or not path.name.startswith(STEP_PREFIX):
+                    continue
                 step = path.name[len(STEP_PREFIX) :]
-                if path.is_dir() and path.name.startswith(STEP_PREFIX) and step.isdigit():
+                if step.isascii() and step.isdigit():
                     found.append((int(step), path))
         return sorted(found)
+
+    def _is_complete_checkpoint(self, path: Path) -> bool:
+        if not (path / TRAINER_STATE).is_file():
+            return False
+        if self.settings.saves_state and not dcp.is_complete(str(path / STATE_DIR)):
+            return False
+        return True
 
     def latest_state(self) -> Optional[str]:
         """The newest checkpoint with a complete dcp state, or None."""
@@ -167,7 +270,7 @@ class Checkpoints:
             return None
         header = dcp.read_header(os.path.join(latest, STATE_DIR))
         saved = header.get(IDENTITY)
-        differences = _differences(saved, self.identity) if saved is not None else ["no ttml.training run saved it"]
+        differences = _differences(saved, self.identity) if saved is not None else ["no ttml.jobs run saved it"]
         if differences:
             raise ValueError(
                 f"{latest} holds a state this run can't resume:\n  "
@@ -191,7 +294,6 @@ class Checkpoints:
         """The trainer's ``checkpoint_saver``: write ``<output_dir>/ckpt-step-<N>`` for its current step; returns it."""
         from ttml.formats import hf
         from ttml.formats.peft import export_peft
-        from ttml.trainers.utils.dcp_checkpointing import tt_metal_version
 
         settings, built = self.settings, self.built
         step = int(trainer.step)
@@ -203,6 +305,7 @@ class Checkpoints:
                 built.hf_spec,
                 directory,
                 base_model_name_or_path=self.base_model,
+                revision=self.config.model.revision,
                 use_rslora=lora.use_rslora,
                 lora_dropout=lora.dropout,
             )
@@ -216,18 +319,28 @@ class Checkpoints:
         state = {
             "step": step,
             "epoch": trainer.epoch,
-            "train_loss": losses.train_loss,
-            "val_loss": losses.eval_loss if losses.eval_step == step else None,
+            "train_loss": _finite_or_none(losses.train_loss),
+            "val_loss": _finite_or_none(losses.eval_loss) if losses.eval_step == step else None,
             "format": settings.format,
             "base_model": self.base_model,
             "tt_metal_version": tt_metal_version(),
         }
-        (directory / TRAINER_STATE).write_text(json.dumps(state, indent=2) + "\n")
+        _write_json_atomic(directory / TRAINER_STATE, state)
         if settings.keep_last is not None:
-            for _, old in self.checkpoints()[: -settings.keep_last]:
+            keep_resolved = directory.resolve()
+            complete = [(s, p) for s, p in self.checkpoints() if self._is_complete_checkpoint(p)]
+            for _, old in complete[: -settings.keep_last]:
+                if old.resolve() == keep_resolved:
+                    continue
                 shutil.rmtree(old, ignore_errors=True)
         return str(directory)
 
     def load(self, trainer: Any, path: str) -> int:
-        """The trainer's ``checkpoint_loader``: restore the run from ``<path>/state``; returns its step."""
-        return self._state_io(trainer).load(trainer, os.path.join(path, STATE_DIR))
+        """The trainer's ``checkpoint_loader``: restore the run from ``<path>/state`` and re-apply the new config's
+        optimizer hyperparameters; returns its step."""
+        optimizer = getattr(trainer, "optimizer", None)
+        fresh_scalars = _snapshot_optimizer_config_scalars(optimizer)
+        step = self._state_io(trainer).load(trainer, os.path.join(path, STATE_DIR))
+        if fresh_scalars:
+            _apply_optimizer_config_scalars(optimizer, fresh_scalars)
+        return step

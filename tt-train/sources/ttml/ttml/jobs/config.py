@@ -4,7 +4,7 @@
 
 """A run's config: the YAML ``train.py`` and the GRPO examples read, with the strategy's own block.
 
-    training_config:              # read with ttml.common.config.TrainingConfig, and the keys train.py and GRPO read
+    training_config:              # same keys train.py and GRPO read, with TrainingConfig's defaults
       model_source: meta-llama/Llama-3.2-1B   # the model: a HuggingFace directory or hub id (GRPO's key)
       seed: 0
       batch_size: 8               # global: data parallel splits it
@@ -19,17 +19,19 @@
       use_clip_grad_norm: false
       clip_grad_norm_max_norm: 1.0
       scheduler_type: identity    # or warmup_linear: warmup_steps (or warmup_ratio), then down to min_lr_ratio
-      sft_config: {...}           # the strategy's own block (ttml.training.sft); unknown keys are refused
+      sft_config: {...}           # the strategy's own block (ttml.jobs.sft); unknown keys are refused
     transformer_config:           # or a file of it, training_config.model_config
-      model_type: llama           # the registered implementation that builds the model; by default the checkpoint's
+      model_type: llama           # the built-in implementation that builds the model; by default the checkpoint's
       runner_type: default        # memory_efficient: gradient checkpointing
+      embedding_placement: vocab_parallel  # optional TP embedding layout (defaults to vocab_parallel for tied Llama)
       max_sequence_length: 64
     device_config: {mesh_shape: [1, 1], enable_ddp: false, enable_tp: false}
 
-``training_config`` and ``device_config`` mean what they mean to every tool that reads them, defaults included:
-``TrainingConfig`` and ``DeviceConfig`` read them. As in GRPO, the architecture comes from the model's HuggingFace
-config: ``transformer_config`` only picks the implementation (``model_type``), the runner and the sequence length. A
-strategy's block names what the run is: ``sft_config`` (supervised fine-tuning) is the only one so far.
+``training_config`` and ``device_config`` mean what they mean to every tool that reads them, defaults included
+(matching ``TrainingConfig`` and ``DeviceConfig``). As in GRPO, the architecture comes from the model's HuggingFace
+config: ``transformer_config`` only picks the implementation (``model_type``), the runner, the TP embedding layout
+and the sequence length. A strategy's block names what the run is: ``sft_config`` (supervised fine-tuning) is the
+only one so far.
 
 ``read_config`` reads a config into the run's settings with no device, checking every value it reads; the components
 the settings name (a model provider, a dataset provider, an optimizer, a loss) are looked up after the plug-ins load,
@@ -42,9 +44,46 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
-# The training_config keys train.py's LR schedule reads, and the schedules ttml.training runs.
+from ttml.common.utils import validate_finite_float, validate_int_arg, validate_non_empty_str
+
+# The training_config keys train.py's LR schedule reads, and the schedules ttml.jobs runs.
 SCHEDULERS = ("identity", "warmup_linear")
 RUNNERS = ("default", "memory_efficient")
+
+_TOP_LEVEL_KEYS = frozenset({"training_config", "transformer_config", "device_config", "multihost_config"})
+_DEVICE_CONFIG_KEYS = frozenset(
+    {
+        "mesh_shape",
+        "device_ids",
+        "enable_tp",
+        "enable_ddp",
+        "enable_cp",
+        "cp_sharding",
+        "cp_reuse_forward_kv",
+        "moe_axis",
+        "enable_fsdp",
+        "enable_sp",
+        "lazy_parameter_init",
+        "fsdp_replicate_params",
+    }
+)
+_DEVICE_BOOL_KEYS = (
+    "enable_tp",
+    "enable_ddp",
+    "enable_cp",
+    "cp_reuse_forward_kv",
+    "enable_fsdp",
+    "enable_sp",
+    "lazy_parameter_init",
+)
+
+# Defaults matching ttml.common.config.TrainingConfig.
+DEFAULT_SEED = 42
+DEFAULT_BATCH_SIZE = 64
+DEFAULT_EVAL_EVERY = 200
+DEFAULT_SAVE_INTERVAL = 0
+DEFAULT_GRAD_ACCUM = 1
+DEFAULT_CHECKPOINT_DIR = "checkpoints"
 
 
 @dataclass(frozen=True)
@@ -119,32 +158,43 @@ def check_optimizer(optimizer: Mapping[str, Any]) -> None:
 
 
 def _whole(value: Any, field: str, minimum: int) -> int:
-    """*value* as a whole number of at least *minimum*; ``ValueError`` naming *field* otherwise."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value or value < minimum:
+    """*value* as an exact integer of at least *minimum*; ``ValueError`` naming *field* otherwise."""
+    try:
+        num = validate_int_arg(value, field)
+    except TypeError:
+        raise ValueError(f"{field} must be a whole number of at least {minimum}, got {value!r}") from None
+    if num < minimum:
         raise ValueError(f"{field} must be a whole number of at least {minimum}, got {value!r}")
-    return int(value)
+    return num
 
 
 def _number(value: Any, field: str, minimum: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < minimum:
-        raise ValueError(f"{field} must be a number of at least {minimum}, got {value!r}")
-    return float(value)
+    """*value* as a finite real number of at least *minimum*; ``ValueError`` naming *field* otherwise."""
+    try:
+        num = validate_finite_float(value, name=field)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field} must be a finite number of at least {minimum}, got {value!r}") from None
+    if num < minimum:
+        raise ValueError(f"{field} must be a finite number of at least {minimum}, got {value!r}")
+    return num
+
+
+def _check_top_level_keys(yaml_config: Mapping[str, Any]) -> None:
+    if unknown := sorted(set(yaml_config) - _TOP_LEVEL_KEYS):
+        raise ValueError(f"unknown top-level config key(s): {unknown}; expected subset of {sorted(_TOP_LEVEL_KEYS)}")
 
 
 def training_block(yaml_config: Mapping[str, Any]) -> dict:
     """The config's ``training_config`` block; ``ValueError`` when it has none."""
     block = yaml_config.get("training_config")
     if not isinstance(block, Mapping):
-        raise ValueError("the config has no training_config block (see ttml.training.config)")
+        raise ValueError("the config has no training_config block (see ttml.jobs.config)")
     return dict(block)
 
 
 def read_run(yaml_config: Mapping[str, Any], eval_on_start: bool, eval_on_end: bool) -> RunSettings:
     """``training_config``'s run length, accumulation, clipping, seed, validation interval and LR schedule."""
-    from ttml.common.config import TrainingConfig
-
     raw = training_block(yaml_config)
-    known = TrainingConfig(yaml_config)
     tc = "training_config"
     caps = {}
     for key in ("max_steps", "num_epochs"):
@@ -154,20 +204,26 @@ def read_run(yaml_config: Mapping[str, Any], eval_on_start: bool, eval_on_end: b
         raise ValueError(f"set {tc}.max_steps or {tc}.num_epochs: the run ends at whichever comes first")
     scheduler = raw.get("scheduler_type", "identity")
     if scheduler not in SCHEDULERS:
-        raise ValueError(f"{tc}.scheduler_type {scheduler!r}: ttml.training runs {list(SCHEDULERS)}")
+        raise ValueError(f"{tc}.scheduler_type {scheduler!r}: ttml.jobs runs {list(SCHEDULERS)}")
     warmup_steps = raw.get("warmup_steps")
     clip = raw.get("use_clip_grad_norm", False)
     if not isinstance(clip, bool):
         raise ValueError(f"{tc}.use_clip_grad_norm must be true or false, got {clip!r}")
+
+    grad_accum = raw.get("gradient_accumulation_steps")
+    seed = raw.get("seed")
+    eval_every = raw.get("eval_every")
     return RunSettings(
         max_steps=caps["max_steps"],
         num_epochs=caps["num_epochs"],
-        gradient_accumulation_steps=_whole(known.gradient_accumulation_steps, f"{tc}.gradient_accumulation_steps", 1),
+        gradient_accumulation_steps=_whole(
+            DEFAULT_GRAD_ACCUM if grad_accum is None else grad_accum, f"{tc}.gradient_accumulation_steps", 1
+        ),
         max_grad_norm=_number(raw.get("clip_grad_norm_max_norm", 1.0), f"{tc}.clip_grad_norm_max_norm", 0.0)
         if clip
         else 0.0,
-        seed=_whole(known.seed, f"{tc}.seed", 0),
-        eval_interval=_whole(known.eval_every, f"{tc}.eval_every", 0),
+        seed=_whole(DEFAULT_SEED if seed is None else seed, f"{tc}.seed", 0),
+        eval_interval=_whole(DEFAULT_EVAL_EVERY if eval_every is None else eval_every, f"{tc}.eval_every", 0),
         eval_on_start=eval_on_start,
         eval_on_end=eval_on_end,
         scheduler_type=scheduler,
@@ -181,7 +237,11 @@ def read_run(yaml_config: Mapping[str, Any], eval_on_start: bool, eval_on_end: b
 def read_optimizer(yaml_config: Mapping[str, Any]) -> dict:
     """``training_config.optimizer``: the dict ``ttml.optimizers.create_optimizer`` takes, its ``type`` first."""
     optimizer = training_block(yaml_config).get("optimizer")
-    if not isinstance(optimizer, Mapping) or not optimizer.get("type"):
+    if (
+        not isinstance(optimizer, Mapping)
+        or not isinstance(optimizer.get("type"), str)
+        or not optimizer["type"].strip()
+    ):
         raise ValueError(
             "training_config.optimizer must name its type, then the optimizer's own keys: {type: AdamW, lr: 1.0e-4}"
         )
@@ -189,36 +249,44 @@ def read_optimizer(yaml_config: Mapping[str, Any]) -> dict:
 
 
 def read_precision(yaml_config: Mapping[str, Any]) -> Optional[dict]:
-    """``training_config.precision`` (``TrainingConfig`` checks it), for the trainer to apply."""
-    from ttml.common.config import TrainingConfig
+    """``training_config.precision``, checked once with ``validate_precision``, for the trainer to apply."""
+    from ttml.common.utils import validate_precision
 
-    return TrainingConfig(yaml_config).precision
+    precision = training_block(yaml_config).get("precision")
+    validate_precision(precision)
+    return dict(precision) if isinstance(precision, Mapping) else precision
 
 
 @dataclass(frozen=True)
 class TransformerSettings:
     """What ``transformer_config`` picks: the implementation (None: the checkpoint's own ``model_type``), the runner
-    (None: the implementation's default) and the sequence length."""
+    (None: the implementation's default), the sequence length, and optional TP ``embedding_placement``."""
 
     model_type: Optional[str]
     runner_type: Optional[str]
     max_sequence_length: int
+    embedding_placement: Optional[str] = None
 
 
 def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
     """``transformer_config``, inline or from the file ``training_config.model_config`` names. Its other keys (the
     sizes of a from-scratch model) are not read: the architecture comes from the model's HuggingFace config."""
     from ttml.common.config import load_config
+    from ttml.models import EmbeddingPlacement
 
     inline = yaml_config.get("transformer_config")
     path = training_block(yaml_config).get("model_config")
     if inline is not None and path is not None:
         raise ValueError("set transformer_config or training_config.model_config, not both")
     if path is not None:
-        block = load_config(path).get("transformer_config") or {}
+        loaded = load_config(path) or {}
+        if not isinstance(loaded, Mapping):
+            raise ValueError(f"{path} must contain a YAML mapping, got {type(loaded).__name__}")
+        raw_block = loaded.get("transformer_config")
+        block = {} if raw_block is None else raw_block
         where = f"transformer_config of {path}"
     else:
-        block = inline or {}
+        block = {} if inline is None else inline
         where = "transformer_config"
     if not isinstance(block, Mapping):
         raise ValueError(f"{where} must be a mapping, got {block!r}")
@@ -226,40 +294,81 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
     if runner is not None and runner not in RUNNERS:
         raise ValueError(f"{where}.runner_type {runner!r}: it is one of {list(RUNNERS)}")
     model_type = block.get("model_type")
-    if model_type is not None and (not isinstance(model_type, str) or not model_type):
-        raise ValueError(f"{where}.model_type must name a registered model type, got {model_type!r}")
+    if model_type is not None:
+        try:
+            validate_non_empty_str(model_type, name=f"{where}.model_type")
+        except (TypeError, ValueError):
+            raise ValueError(f"{where}.model_type must name a supported model type, got {model_type!r}") from None
+    placement = block.get("embedding_placement")
+    if placement is not None:
+        if not isinstance(placement, str) or not placement.strip():
+            raise ValueError(f"{where}.embedding_placement must be a placement name, got {placement!r}")
+        placement = EmbeddingPlacement.from_string(placement).value
     length = _whole(block.get("max_sequence_length", 128), f"{where}.max_sequence_length", 32)
     if length % 32:
         raise ValueError(
             f"{where}.max_sequence_length ({length}) must be a multiple of 32: every batch is padded to it, and device "
             "attention takes whole 32-token tiles"
         )
-    return TransformerSettings(model_type, runner, length)
+    return TransformerSettings(model_type, runner, length, embedding_placement=placement)
 
 
 def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
     from ttml.common.config import MultiHostConfig
 
+    top = yaml_config.get("multihost_config")
+    if top is not None:
+        if isinstance(top, Mapping) and MultiHostConfig({"multihost_config": dict(top)}).enabled:
+            return True
+        if isinstance(top, str) and MultiHostConfig(top).enabled:
+            return True
     tc = yaml_config.get("training_config")
     mh = tc.get("multihost_config") if isinstance(tc, Mapping) else None
-    return MultiHostConfig(mh).enabled if mh is not None else False
+    if mh is not None:
+        if isinstance(mh, Mapping):
+            return MultiHostConfig({"multihost_config": dict(mh)}).enabled
+        if isinstance(mh, str):
+            return MultiHostConfig(mh).enabled
+    return False
+
+
+def _multi_rank_active() -> bool:
+    import ttnn
+
+    return bool(ttnn.distributed_context_is_initialized() and int(ttnn.distributed_context_get_size()) > 1)
 
 
 def read_device(yaml_config: Mapping[str, Any]) -> Any:
-    """``device_config``, read with ``ttml.common.config.DeviceConfig``. The parallelism ttml.training doesn't run yet
+    """``device_config``, read with ``ttml.common.config.DeviceConfig``. The parallelism ``ttml.jobs`` doesn't run yet
     is refused here, before a device opens."""
     from ttml.common.config import DeviceConfig
 
-    device = DeviceConfig(dict(yaml_config))
+    raw_dc = yaml_config.get("device_config")
+    if raw_dc is None:
+        dc: dict[str, Any] = {}
+    elif isinstance(raw_dc, Mapping):
+        dc = dict(raw_dc)
+    else:
+        raise ValueError(f"device_config must be a mapping, got {raw_dc!r}")
+    if unknown := sorted(set(dc) - _DEVICE_CONFIG_KEYS):
+        raise ValueError(f"unknown device_config key(s): {unknown}; expected subset of {sorted(_DEVICE_CONFIG_KEYS)}")
+    for key in _DEVICE_BOOL_KEYS:
+        if key in dc and not isinstance(dc[key], bool):
+            raise ValueError(f"device_config.{key} must be true or false, got {dc[key]!r}")
+    if "moe_axis" in dc and dc["moe_axis"] is not None:
+        _whole(dc["moe_axis"], "device_config.moe_axis", -1)
+
+    device = DeviceConfig({"device_config": dc})
     refused = {
         "device_config.enable_fsdp": device.enable_fsdp,
         "device_config.enable_cp": device.enable_cp,
         "device_config.enable_sp": device.enable_sp,
         "device_config.moe_axis": device.moe_axis >= 0,
-        "training_config.multihost_config": _multihost_enabled(yaml_config),
+        "multihost_config": _multihost_enabled(yaml_config),
+        "multi-rank distributed context": _multi_rank_active(),
     }
     if on := [key for key, value in refused.items() if value]:
-        raise ValueError(f"ttml.training doesn't run {', '.join(on)} yet: train on a data- or tensor-parallel mesh")
+        raise ValueError(f"ttml.jobs doesn't run {', '.join(on)} yet: train on a data- or tensor-parallel mesh")
     shape = device.mesh_shape
     if not isinstance(shape, (list, tuple)) or len(shape) != 2:
         raise ValueError(f"device_config.mesh_shape must be two sizes, got {shape!r}")
@@ -271,12 +380,15 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
 def read_config(yaml_config: Mapping[str, Any]) -> Any:
     """The settings of the run *yaml_config* describes, checked with no device. Its ``training_config`` names the
     strategy by its block: ``sft_config``."""
-    yaml_config = dict(yaml_config)  # TrainingConfig and DeviceConfig read a dict
+    if not isinstance(yaml_config, Mapping):
+        raise ValueError(f"the config must be a mapping, got {yaml_config!r}")
+    yaml_config = dict(yaml_config)
+    _check_top_level_keys(yaml_config)
     block = training_block(yaml_config)
     if "sft_config" in block:
         from .sft import read_sft
 
         return read_sft(yaml_config)
     if "grpo_config" in block:
-        raise ValueError("ttml.training doesn't run GRPO yet: its examples run it (tt-train/sources/examples/grpo)")
-    raise ValueError("training_config has no strategy block: ttml.training runs sft_config (supervised fine-tuning)")
+        raise ValueError("ttml.jobs doesn't run GRPO yet: its examples run it (tt-train/sources/examples/grpo)")
+    raise ValueError("training_config has no strategy block: ttml.jobs runs sft_config (supervised fine-tuning)")
