@@ -805,8 +805,7 @@ class PPrefill:
         ):  # (lane rf-phost L4 option 2: the next request's HOST-only prep in this wait)
             from models.demos.blackhole.deepseek_v41_flash.tt import ph_l4 as PL4
 
-            if PL4.pending(self):
-                self.last["ph_l4"] = PL4.run_pending(self)
+            self.last["ph_l4"] = PL4.run_pending(self)
         got = self.backend.first(fin, bool(want_logits))
         self._inflight.clear()
         self.stats["final_syncs"] += 1

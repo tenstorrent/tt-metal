@@ -1475,6 +1475,13 @@ class ApcPagedHook:
         this request's coming ``plan_hit`` are computed in a decode round's device wait (tt/admit_shadow.py) instead of inside the
         prefill admission. Only the two caches plan_hit already reads are filled; plan_hit's result does not change. -> True when queued.
         """
+        if os.environ.get("DSV41_PH_L4", "0") == "1" and request_id is not None and mm is None:
+            # (lane rf-phost L4: the waiting requests the scheduler handed over, oldest first: the candidates whose host rebuild tables a
+            #  final's wait prepares, tt/ph_l4.py; a record only, nothing reads it otherwise)
+            h = self.__dict__.setdefault("_ph_handed", OrderedDict())
+            h[request_id] = (time.monotonic(), int(num_tokens), tokens, salt)
+            while len(h) > 64:
+                h.popitem(last=False)
         if queue is None:
             if os.environ.get("DSV41_ADMIT_PREHASH", "0") != "1":
                 return False

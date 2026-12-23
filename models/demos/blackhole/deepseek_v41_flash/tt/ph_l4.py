@@ -34,7 +34,7 @@ def pending(pp):
     return list(_Q.get(id(pp), ()))
 
 
-def hit_pages(idx, tokens, total, row, salt=b""):
+def hit_pages(idx, tokens, total, row, salt=b""):  # noqa: D401
     """(hit tokens, page ids of the hit's chain on mesh row ``row``) as the index's lookup finds them now; no pins (a lookup)"""
     from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged as AP
 
@@ -69,9 +69,85 @@ def prep_one(pp, user, tokens, total, size=None):
     return dict(h=h, pieces=n)
 
 
+_DONE = {}  # id(pp) -> {rid: monotonic time prepared}
+
+
+def candidates(pp, n=None, max_age=None):
+    """(served path, no explicit queue) the next requests to prepare: the waiting requests the scheduler handed to the APC hook
+    (DSV41_ADMIT_PREHASH's prepare_model_hit, recorded under DSV41_PH_L4), oldest first, not yet bound to P, not prepared already, at
+    most DSV41_PH_L4_N (default 2), none older than DSV41_PH_L4_AGE s (default 120). -> [(rid, key tokens, total, salt)]
+    """
+    n = int(os.environ.get("DSV41_PH_L4_N", "2")) if n is None else int(n)
+    max_age = float(os.environ.get("DSV41_PH_L4_AGE", "120")) if max_age is None else float(max_age)
+    hook = getattr(getattr(pp.backend, "apc", None), "hook", None)
+    handed = list((getattr(hook, "__dict__", {}).get("_ph_handed") or {}).items())
+    done = _DONE.setdefault(id(pp), {})
+    now = time.monotonic()
+    for rid in [r for r, t in done.items() if now - t > max_age]:
+        done.pop(rid, None)
+    out = []
+    for rid, (t, total, tokens, salt) in handed:
+        if len(out) >= n:
+            break
+        if now - t > max_age or rid in done or pp.lc.user_of(rid) is not None:
+            continue
+        kt = hook._key_tokens_cached(rid, tokens, total, None, salt)
+        if kt is None:
+            continue
+        out.append((rid, kt, int(total), salt))
+    return out
+
+
+def prep_auto(pp, rid, kt, total, salt):
+    """one handed request's host prep on its deepest hit row: the KV pieces of that row's chain, the key pieces for every free user
+    of the row (the user is placed at admission). -> dict(h, row, pieces) or None"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged as AP
+
+    b = getattr(pp.backend, "inner", pp.backend)
+    idx = getattr(getattr(pp.backend, "apc", None), "idx", None)
+    st = getattr(b, "store", None)
+    if idx is None or st is None or getattr(st, "kv_cache", None) is None:
+        return None
+    best = (0, -1)
+    for ri in range(int(idx.rows)):
+        h, pages = hit_pages(idx, kt, total, ri, salt=AP._salt_of(salt))
+        if h > best[0]:
+            best = (h, ri, pages)
+    if best[0] <= 0:
+        return None
+    h, row, pages = best
+    n = st.kv_cache.prep_rebuild(h, 0, pages, row) if hasattr(st.kv_cache, "prep_rebuild") else 0
+    kb = st.key_block
+    U = int(st.U)
+    if kb is not None and hasattr(kb, "prep_rebuild"):
+        for j in range(U):
+            if pp.lc.life(row * U + j) is None:
+                n += kb.prep_rebuild(h, 0, j)
+    return dict(h=h, row=row, pieces=n)
+
+
 def run_pending(pp):
-    """the queued requests' host prep. -> [(user, h, pieces, ms)]"""
+    """the queued requests' host prep (the harness), else the handed candidates' (the served path). -> [(user or rid, h, pieces, ms)]"""
     q = _Q.pop(id(pp), [])
+    if not q:
+        out = []
+        for rid, kt, total, salt in candidates(pp):
+            t0 = time.perf_counter()
+            try:
+                got = prep_auto(pp, rid, kt, total, salt)
+            except Exception as e:  # noqa: BLE001 - a prep is a hint
+                got = None
+                pp.stats["ph_l4_failed"] = pp.stats.get("ph_l4_failed", 0) + 1
+                if pp.stats["ph_l4_failed"] == 1:
+                    pp.log(f"pone: DSV41_PH_L4 prep failed ({type(e).__name__}: {e}); the bind computes its tables")
+            _DONE.setdefault(id(pp), {})[rid] = time.monotonic()
+            ms = 1e3 * (time.perf_counter() - t0)
+            pp.stats["ph_l4_preps"] = pp.stats.get("ph_l4_preps", 0) + int(got is not None)
+            pp.stats["ph_l4_ms"] = pp.stats.get("ph_l4_ms", 0.0) + ms
+            out.append((rid, None if got is None else got["h"], None if got is None else got["pieces"], round(ms, 2)))
+        if out:
+            pp.ph_l4_last = out
+        return out
     out = []
     for u, tokens, total, size in q:
         t0 = time.perf_counter()
