@@ -156,7 +156,9 @@ def blocking_reason(pr: dict) -> str | None:
     lines = [
         f"❌ **CodeOwners ping not sent:** {len(findings)} AI review comment(s) are not acknowledged yet.",
         "",
-        "Resolve each one, reply to it, or react to it (or hide a PR-level one), then ping again:",
+        "Resolve each one, reply to it, or react to it, then ping again. One posted as a PR comment rather than on a "
+        "line can't be resolved or replied to: react to it or hide it.",
+        "",
     ]
     lines += [f"- [`{f['path']}`]({f['url']}) ({f['reviewer']})" for f in findings[:MAX_LISTED]]
     if len(findings) > MAX_LISTED:
