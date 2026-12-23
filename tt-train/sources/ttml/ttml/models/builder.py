@@ -10,89 +10,50 @@ optionally wraps the model with LoRA adapters using :func:`ttml.formats.peft.lor
 projection on fused layers, as PEFT expects).
 
 ``check_hf`` runs every check that needs no device so a run fails fast on a bad request before opening hardware.
-``from_hf`` validates arguments, ``config.json``, tensor-parallel constraints, and LoRA targets, builds the model,
-delegates safetensors validation and streaming weight placement to :func:`ttml.formats.hf.load`, and applies LoRA
-when requested.
+``from_hf`` accepts either the :class:`HfModelSpec` returned by ``check_hf`` or a checkpoint directory with options,
+builds the model, delegates safetensors validation and streaming weight placement to :func:`ttml.formats.hf.load`,
+and applies LoRA when requested.
 
-    spec = ttml.models.check_hf(path, max_sequence_length=1024, lora=ttml.models.HfLora(("q_proj", "v_proj")))
-    built = ttml.models.from_hf(path, max_sequence_length=1024, lora=...)   # after opening the device
+    spec = ttml.models.check_hf(
+        path, max_sequence_length=1024, lora=LoraConfig(target_modules=["q_proj", "v_proj"])
+    )
+    built = ttml.models.from_hf(spec)  # after opening the device
     trainer = SFTTrainer(built.model, ...)
     ttml.formats.peft.export_peft(built.model, built.hf_spec, out_dir, base_model_name_or_path=...)
 """
 
 from __future__ import annotations
 
-import math
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .llama import Llama, LlamaConfig
+from .qwen3 import Qwen3, Qwen3Config
+
 if TYPE_CHECKING:
     from ttml.formats.hf import HfSpec
+    from ttml.modules import LoraConfig
 
-
-@dataclass(frozen=True)
-class _BuiltinHfModel:
-    config: Callable[..., Any]
-    model: type
-    check_tensor_parallel: Callable[[Any, int], None] | None = None
-
-
-@dataclass(frozen=True)
-class HfLora:
-    """LoRA adapters on the HF projections named in *targets* (``q_proj``, ``k_proj``, ``v_proj``, ``o_proj``,
-    ``gate_proj``, ``up_proj``, ``down_proj``)."""
-
-    targets: tuple[str, ...]
-    rank: int = 8
-    alpha: float = 16.0
-    dropout: float = 0.0
-    use_rslora: bool = False
-
-    def __post_init__(self) -> None:
-        from ttml.common.utils import NON_SEQ_ITERABLES
-
-        if isinstance(self.targets, NON_SEQ_ITERABLES):
-            raise TypeError(f"HfLora.targets must be a sequence of projection names, not {type(self.targets).__name__}")
-        targets = tuple(self.targets)
-        if not targets:
-            raise ValueError("HfLora needs at least one target projection")
-        for target in targets:
-            if not isinstance(target, str) or not target:
-                raise ValueError(f"HfLora target names must be non-empty strings, got {target!r}")
-        object.__setattr__(self, "targets", targets)
-        if isinstance(self.rank, bool) or not isinstance(self.rank, int) or self.rank < 1:
-            raise ValueError(f"LoRA rank must be a positive int, got {self.rank!r}")
-        if (
-            isinstance(self.alpha, bool)
-            or not isinstance(self.alpha, (int, float))
-            or not math.isfinite(self.alpha)
-            or self.alpha <= 0
-        ):
-            raise ValueError(f"LoRA alpha must be a finite positive number, got {self.alpha!r}")
-        if (
-            isinstance(self.dropout, bool)
-            or not isinstance(self.dropout, (int, float))
-            or not math.isfinite(self.dropout)
-            or not 0 <= self.dropout < 1
-        ):
-            raise ValueError(f"LoRA dropout must be in [0, 1), got {self.dropout!r}")
-        if not isinstance(self.use_rslora, bool):
-            raise TypeError(f"LoRA use_rslora must be bool, got {type(self.use_rslora).__name__}")
+_BUILTINS: Mapping[str, tuple[type, type]] = {
+    "llama": (LlamaConfig, Llama),
+    "qwen3": (Qwen3Config, Qwen3),
+}
 
 
 @dataclass(frozen=True)
 class HfModelSpec:
-    """What ``check_hf`` found: the model type, model class, ttml config, HF spec, and LoRA config to apply."""
+    """What ``check_hf`` found: the directory, model type, model class, ttml config, HF spec, and LoRA config."""
 
+    hf_dir: Path
     model_type: str
     model_cls: type
     config: Any  # LlamaConfig or Qwen3Config
     hf_spec: HfSpec
-    lora_config: Any = None  # ttml.modules.LoraConfig, or None for full fine-tuning
-    lora: HfLora | None = None
+    lora_config: Any = None  # resolved ttml.modules.LoraConfig, or None for full fine-tuning
+    lora: Any = None  # caller's LoraConfig (HF target names), or None for full fine-tuning
     tp_strategy: Any = None
 
 
@@ -111,80 +72,30 @@ class HfModel:
         return self.spec.hf_spec
 
 
-def _llama_config(
-    hf_config: Mapping[str, Any],
-    max_sequence_length: int,
-    overrides: Mapping[str, Any] | None = None,
-    *,
-    override_model_type: bool = False,
-):
-    from .llama import LlamaConfig
-
-    if override_model_type:
-        hf_config = {**hf_config, "model_type": "llama"}
-    return LlamaConfig.from_hf(hf_config, max_position_embeddings=max_sequence_length, **(overrides or {}))
-
-
-def _qwen3_config(
-    hf_config: Mapping[str, Any],
-    max_sequence_length: int,
-    overrides: Mapping[str, Any] | None = None,
-    *,
-    override_model_type: bool = False,
-):
-    from .qwen3 import Qwen3Config
-
-    if override_model_type:
-        hf_config = {**hf_config, "model_type": "qwen3"}
-    return Qwen3Config.from_hf(hf_config, max_sequence_length, **(overrides or {}))
-
-
-def _builtins() -> dict[str, _BuiltinHfModel]:
-    from .llama import Llama, LlamaConfig
-    from .qwen3 import Qwen3
-
-    return {
-        "llama": _BuiltinHfModel(
-            config=_llama_config,
-            model=Llama,
-            check_tensor_parallel=LlamaConfig.check_tensor_parallel,
-        ),
-        "qwen3": _BuiltinHfModel(
-            config=_qwen3_config,
-            model=Qwen3,
-        ),
-    }
-
-
-def _build_lora_config(hf_spec: HfSpec, lora: HfLora):
+def _build_lora_config(hf_spec: HfSpec, lora: LoraConfig) -> LoraConfig:
     from ttml.formats.peft import lora_targets
-    from ttml.modules import LoraConfig
 
-    targets, blocks = lora_targets(hf_spec, lora.targets)
-    return LoraConfig(
-        rank=lora.rank,
-        alpha=lora.alpha,
-        target_modules=targets,
-        target_blocks=blocks,
-        use_rslora=lora.use_rslora,
-        lora_dropout=lora.dropout,
-    )
+    if lora.target_blocks:
+        raise ValueError("pass HF projection names in lora.target_modules, not lora.target_blocks")
+    targets, blocks = lora_targets(hf_spec, lora.target_modules)
+    return replace(lora, target_modules=targets, target_blocks=blocks)
 
 
 def _resolve_spec(
-    hf_dir: str | os.PathLike,
+    hf_dir: str | os.PathLike[str],
     *,
     max_sequence_length: int,
     tp_strategy: Any = None,
     tp_size: int | None = None,
-    lora: HfLora | None = None,
+    lora: LoraConfig | None = None,
     model_type: str | None = None,
     overrides: Mapping[str, Any] | None = None,
-    resolve_live_tp: bool = False,
+    require_tp_size: bool = False,
     check_checkpoint: bool = True,
 ) -> HfModelSpec:
     from ttml.common.utils import validate_positive_int
     from ttml.formats import hf as hf_format
+    from ttml.modules import LoraConfig
     from ttml.parallel import TPStrategy
 
     overrides = overrides or {}
@@ -193,65 +104,56 @@ def _resolve_spec(
         raise ValueError("pass max_sequence_length instead of max_position_embeddings")
     if tp_strategy is not None and not isinstance(tp_strategy, TPStrategy):
         raise TypeError(f"tp_strategy must be a TPStrategy or None, got {type(tp_strategy).__name__}")
-    if lora is not None and not isinstance(lora, HfLora):
-        raise TypeError(f"lora must be an HfLora or None, got {type(lora).__name__}")
+    if lora is not None and not isinstance(lora, LoraConfig):
+        raise TypeError(f"lora must be a LoraConfig or None, got {type(lora).__name__}")
 
     tensor_parallel = bool(tp_strategy is not None and tp_strategy.tensor_parallel)
     if not tensor_parallel and tp_size is not None:
         raise ValueError("tp_size requires a tensor-parallel tp_strategy")
 
-    config_path = Path(hf_dir) / "config.json"
+    hf_path = Path(hf_dir)
+    config_path = hf_path / "config.json"
     if not config_path.is_file():
-        raise FileNotFoundError(f"{Path(hf_dir)} has no config.json; is it a HuggingFace model directory?")
+        raise FileNotFoundError(f"{hf_path} has no config.json; is it a HuggingFace model directory?")
     hf_config = hf_format.read_hf_config(config_path)
-    if (quantization := hf_config.get("quantization_config")) is not None:
-        method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
-        raise ValueError(f"quantized checkpoints ({method}) are not supported")
 
     resolved_type = hf_config.get("model_type") if model_type is None else model_type
-    builtins = _builtins()
-    entry = builtins.get(resolved_type) if isinstance(resolved_type, str) else None
+    entry = _BUILTINS.get(resolved_type) if isinstance(resolved_type, str) else None
     if entry is None:
-        raise ValueError(f"model_type {resolved_type!r} is not supported; from_hf builds {sorted(builtins)}")
+        raise ValueError(f"model_type {resolved_type!r} is not supported; from_hf builds {sorted(_BUILTINS)}")
+    config_cls, model_cls = entry
+    check_tp = getattr(config_cls, "check_tensor_parallel", None)
 
-    if tensor_parallel and entry.check_tensor_parallel is None:
+    if tensor_parallel and check_tp is None:
         raise ValueError(
             f"the {resolved_type} model runs on one device per data-parallel replica; it has no tensor parallel"
         )
+    if require_tp_size and tensor_parallel and tp_size is None:
+        raise ValueError("check_hf requires tp_size when tp_strategy is tensor-parallel")
 
     config_overrides = dict(overrides)
-    if tp_strategy is not None and entry.check_tensor_parallel is not None:
+    if tp_strategy is not None and check_tp is not None:
         config_overrides["tp_strategy"] = tp_strategy
-    config = entry.config(
-        hf_config,
-        max_sequence_length,
-        config_overrides,
-        override_model_type=model_type is not None,
-    )
-    if tensor_parallel:
-        if resolve_live_tp:
-            import ttml
+    effective_hf_config = {**hf_config, "model_type": resolved_type} if model_type is not None else hf_config
+    config = config_cls.from_hf(effective_hf_config, max_sequence_length, **config_overrides)
+    if tensor_parallel and tp_size is not None:
+        check_tp(config, tp_size)
 
-            effective_tp_size = ttml.mesh().axis_size("tp")
-        else:
-            effective_tp_size = 1 if tp_size is None else tp_size
-        entry.check_tensor_parallel(config, effective_tp_size)
-
-    hf_spec = entry.model.hf_spec(config)
+    hf_spec = model_cls.hf_spec(config)
     if check_checkpoint:
-        hf_format.check(hf_dir, hf_spec)
+        hf_format.check(hf_path, hf_spec)
 
     lora_config = _build_lora_config(hf_spec, lora) if lora is not None else None
-    return HfModelSpec(resolved_type, entry.model, config, hf_spec, lora_config, lora, tp_strategy)
+    return HfModelSpec(hf_path, resolved_type, model_cls, config, hf_spec, lora_config, lora, tp_strategy)
 
 
 def check_hf(
-    hf_dir: str | os.PathLike,
+    hf_dir: str | os.PathLike[str],
     *,
     max_sequence_length: int,
     tp_strategy: Any = None,
     tp_size: int | None = None,
-    lora: HfLora | None = None,
+    lora: LoraConfig | None = None,
     model_type: str | None = None,
     **overrides: Any,
 ) -> HfModelSpec:
@@ -264,51 +166,56 @@ def check_hf(
         lora=lora,
         model_type=model_type,
         overrides=overrides,
-        resolve_live_tp=False,
+        require_tp_size=True,
         check_checkpoint=True,
     )
 
 
 def from_hf(
-    hf_dir: str | os.PathLike,
+    hf_dir_or_spec: str | os.PathLike[str] | HfModelSpec,
     *,
-    max_sequence_length: int,
+    max_sequence_length: int | None = None,
     tp_strategy: Any = None,
-    lora: HfLora | None = None,
+    lora: LoraConfig | None = None,
     model_type: str | None = None,
-    ranks: Sequence[int] | None = None,
     **overrides: Any,
 ) -> HfModel:
-    """Build the ttml model the HF checkpoint at *hf_dir* describes, load its weights through
-    :func:`ttml.formats.hf.load`, and wrap it with LoRA adapters on *lora*'s targets (all base weights frozen).
+    """Build the ttml model described by *hf_dir_or_spec*, load its weights through :func:`ttml.formats.hf.load`, and
+    wrap it with LoRA adapters when *lora* is given (with HF projection names in ``lora.target_modules``; all base
+    weights frozen).
 
-    Validates arguments, ``config.json``, tensor-parallel constraints, and LoRA targets before allocating device
-    tensors, then lets :func:`ttml.formats.hf.load` perform safetensors validation and streaming weight placement
-    collectively. In multi-rank ``tt-run`` jobs, *hf_dir* must be identically readable on every participating rank
-    (pass *ranks* when only a subset of ranks owns the model)."""
+    Pass either an :class:`HfModelSpec` returned by :func:`check_hf` (reusing its parsed config and LoRA setup with no
+    extra option kwargs) or a checkpoint directory with *max_sequence_length* and optional settings. In multi-rank
+    ``tt-run`` jobs, the checkpoint directory must be identically readable on every participating rank."""
     from ttml.formats import hf as hf_format
     from ttml.modules import LoraModel
 
-    spec = _resolve_spec(
-        hf_dir,
-        max_sequence_length=max_sequence_length,
-        tp_strategy=tp_strategy,
-        lora=lora,
-        model_type=model_type,
-        overrides=overrides,
-        resolve_live_tp=True,
-        check_checkpoint=False,
-    )
-    entry = _builtins()[spec.model_type]
-    base = entry.model(spec.config)
-    live_hf_spec = entry.model.hf_spec(spec.config, base.parameters())
-    loaded = hf_format.load(base, hf_dir, spec=live_hf_spec, ranks=ranks)
-    if loaded.left_at_init:
-        names = "".join(f"\n  {name}" for name in loaded.left_at_init[:8])
-        raise RuntimeError(
-            f"{Path(hf_dir)} has no tensor for {len(loaded.left_at_init)} parameters of the model, which would "
-            f"train from their initial values:{names}"
+    if isinstance(hf_dir_or_spec, HfModelSpec):
+        if (
+            max_sequence_length is not None
+            or tp_strategy is not None
+            or lora is not None
+            or model_type is not None
+            or overrides
+        ):
+            raise ValueError("pass either an HfModelSpec from check_hf or a directory with options, not both")
+        spec = hf_dir_or_spec
+    else:
+        if max_sequence_length is None:
+            raise TypeError("from_hf requires max_sequence_length when passed a checkpoint directory")
+        spec = _resolve_spec(
+            hf_dir_or_spec,
+            max_sequence_length=max_sequence_length,
+            tp_strategy=tp_strategy,
+            lora=lora,
+            model_type=model_type,
+            overrides=overrides,
+            require_tp_size=False,
+            check_checkpoint=False,
         )
+    base = spec.model_cls(spec.config)
+    live_hf_spec = spec.model_cls.hf_spec(spec.config, base.parameters())
+    loaded = hf_format.load(base, spec.hf_dir, spec=live_hf_spec)
     lora_config = _build_lora_config(live_hf_spec, spec.lora) if spec.lora is not None else None
     spec = replace(spec, hf_spec=live_hf_spec, lora_config=lora_config)
     model = LoraModel(base, spec.lora_config) if spec.lora_config is not None else base
@@ -316,7 +223,6 @@ def from_hf(
 
 
 __all__ = [
-    "HfLora",
     "HfModel",
     "HfModelSpec",
     "check_hf",
