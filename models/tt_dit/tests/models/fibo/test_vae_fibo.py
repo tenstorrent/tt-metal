@@ -11,7 +11,7 @@ from models.tt_dit.models.vae.vae_wan_2d import WanVaeDecoder2DAdapter, WanVaeEn
 from models.tt_dit.parallel.config import VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import submesh_shape
-from models.tt_dit.pipelines.fibo.pipeline_fibo import FiboPipelineConfig
+from models.tt_dit.pipelines.fibo.pipeline_fibo import FiboPipeline, FiboPipelineConfig
 from models.tt_dit.utils.check import assert_quality
 from models.tt_dit.utils.test import line_params_req_exact_devices
 
@@ -116,7 +116,7 @@ def test_vae_encoder(
 
 def _pipeline_vae_setup(mesh_device: ttnn.MeshDevice) -> tuple[CCLManager, VaeHWParallelConfig]:
     """Returns the CCL manager and parallel config the pipeline runs the VAE with, on its submesh."""
-    config = FiboPipelineConfig.default(mesh_shape=mesh_device.shape, edit=False)
+    config = FiboPipelineConfig.default(**FiboPipeline.get_pipeline_config(mesh_device.shape), edit=False)
     submesh_device = mesh_device.create_submesh(submesh_shape(config.dit_parallel_config))
     ccl_manager = CCLManager(submesh_device, num_links=config.num_links, topology=config.topology)
     return ccl_manager, config.vae_parallel_config
