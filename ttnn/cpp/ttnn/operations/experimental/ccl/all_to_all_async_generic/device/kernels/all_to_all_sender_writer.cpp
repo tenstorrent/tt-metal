@@ -4,57 +4,55 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/noc_semaphore.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
+#include "api/dataflow/global_semaphore.h"
+#include "api/core_local_mem.h"
+#include "experimental/kernel_args.h"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
 #include "cpp/ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 #include "cpp/ttnn/operations/ccl/common/types/fabric_directions.hpp"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
 #include "cpp/ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/routing_plane_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_v2_sender.hpp"
 #include "ckernel.h"
 #include "all_to_all_tilize_common.hpp"
 #include <algorithm>
 #include <cstdint>
 
-using address_t = uint32_t;
-
 ///////////////////////////////////////////////////
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
-constexpr uint32_t cb0_id = get_compile_time_arg_val(0);
-// This chip's values: common runtime args 3, 4, 5, set at kernel start.
+// This chip's index on the axis, set at kernel start.
 uint32_t current_device_id = 0;
-constexpr uint32_t num_devices = get_compile_time_arg_val(1);
-constexpr uint32_t concat_dim_size = get_compile_time_arg_val(2);
-constexpr uint32_t inner_dims_size = get_compile_time_arg_val(3);
-constexpr uint32_t has_half_tile = get_compile_time_arg_val(4);
-constexpr uint32_t output_page_size = get_compile_time_arg_val(5);
-constexpr uint32_t reserved_packet_header_cb_id = get_compile_time_arg_val(6);
-constexpr uint32_t semaphore_expected_value = get_compile_time_arg_val(7);
-constexpr uint32_t concat_num_tiles = get_compile_time_arg_val(8);
-uint32_t full_block_offset = 0;
-constexpr auto topology = static_cast<tt::tt_fabric::Topology>(get_compile_time_arg_val(9));
+constexpr uint32_t num_devices = get_arg(args::num_devices);
+constexpr uint32_t concat_dim_size = get_arg(args::concat_dim_size);
+constexpr uint32_t inner_dims_size = get_arg(args::inner_dims_size);
+constexpr uint32_t has_half_tile = get_arg(args::has_half_tile);
+constexpr uint32_t output_page_size = get_arg(args::output_page_size);
+constexpr uint32_t semaphore_expected_value = get_arg(args::semaphore_expected_value);
+constexpr uint32_t concat_num_tiles = get_arg(args::concat_num_tiles);
+constexpr auto topology = static_cast<tt::tt_fabric::Topology>(get_arg(args::topology));
 constexpr auto replicate_axis =
-    static_cast<ttnn::operations::ccl::common::ReplicateGroup>(get_compile_time_arg_val(10));
+    static_cast<ttnn::operations::ccl::common::ReplicateGroup>(get_arg(args::replicate_axis));
+// This chip's fabric chip id, set at kernel start.
 uint16_t source_chip_id = 0;
-constexpr uint16_t source_mesh_id = get_compile_time_arg_val(11);
-constexpr bool is_fabric_2d = get_compile_time_arg_val(12);
-constexpr uint32_t fabric_direction_mask = get_compile_time_arg_val(13);
-constexpr uint32_t max_pages_per_packet = get_compile_time_arg_val(14);
-constexpr bool use_multicast_initialization = get_compile_time_arg_val(15);
+constexpr uint16_t source_mesh_id = get_arg(args::source_mesh_id);
+constexpr bool is_fabric_2d = get_arg(args::is_fabric_2d);
+constexpr uint32_t fabric_direction_mask = get_arg(args::fabric_direction_mask);
+constexpr uint32_t max_pages_per_packet = get_arg(args::max_pages_per_packet);
+constexpr bool use_multicast_initialization = get_arg(args::use_multicast_initialization);
 // Physical fabric slots (eth_chan_directions) toward the +1 / -1 ends of the axis, resolved on the host.
-constexpr uint32_t mcast_positive_direction = get_compile_time_arg_val(16);
-constexpr uint32_t mcast_negative_direction = get_compile_time_arg_val(17);
-constexpr auto output_tensor_args = TensorAccessorArgs<18>();
-constexpr uint32_t mux_ct_base = output_tensor_args.next_compile_time_args_offset();
-// This flag is specialized per stream by the host. Endpoint streams without a physical egress compile against the
-// routing-plane-manager ABI even when other streams in the same program use a worker mux.
-constexpr bool stream_uses_mux = get_compile_time_arg_val(mux_ct_base) != 0;
-constexpr uint32_t mux_num_clients = get_compile_time_arg_val(mux_ct_base + 1);
+constexpr uint32_t mcast_positive_direction = get_arg(args::mcast_positive_direction);
+constexpr uint32_t mcast_negative_direction = get_arg(args::mcast_negative_direction);
+// The streams of a direction with several workers share its fabric mux; other streams bind their own connections, or
+// none when they send nothing over the fabric.
+constexpr uint32_t mux_num_clients = get_arg(args::mux_num_clients);
 constexpr uint32_t compile_safe_mux_num_clients = mux_num_clients == 0 ? 1 : mux_num_clients;
 constexpr bool has_fabric_connections = fabric_direction_mask != 0;
+constexpr bool stream_uses_mux = has_fabric_connections && mux_num_clients > 1;
 // Base record: offset, block range/stride, completion, mesh and chip. Fabric2D adds the destination's harvested drain
 // coordinate.
 constexpr uint32_t target_drain_args = is_fabric_2d ? 2 : 0;
@@ -156,13 +154,13 @@ inline void send_mux_packet_blocking(
     noc_async_writes_flushed();
 }
 
-template <tt::tt_fabric::Topology Topology, typename PacketHeader>
+template <tt::tt_fabric::Topology Topology, typename PacketHeader, typename Targets>
 void send_initialization(
     FabricMuxConnection& fabric_connection,
     uint32_t core_id,
     uint32_t link_id,
     uint32_t local_num_devices,
-    size_t device_offsets_idx,
+    const Targets& targets,
     uint64_t init_semaphore_noc_addr_in_pkt,
     uint32_t global_init_semaphore_addr,
     volatile PacketHeader* pkt_hdr_sema_forward,
@@ -187,22 +185,22 @@ void send_initialization(
         // are striped across mux clients; the client owning destination bank 0 is the single initialization owner.
         // Per-target unicast avoids assuming that a logical Linear axis follows one physical mesh row or column.
         for (uint32_t did = 0; did < local_num_devices; ++did) {
-            const size_t target_arg_idx = device_offsets_idx + did * target_runtime_args;
-            const int32_t device_offset = get_arg_val<int32_t>(target_arg_idx);
-            const uint32_t block_start = get_arg_val<uint32_t>(target_arg_idx + 1);
+            const uint32_t target_idx = did * target_runtime_args;
+            const int32_t device_offset = static_cast<int32_t>(targets[target_idx]);
+            const uint32_t block_start = targets[target_idx + 1];
             if (device_offset == 0 || block_start != 0) {
                 continue;
             }
 
             const ccl_routing_utils::line_unicast_route_info_t route_info = {
-                .dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_arg_idx + 5)),
-                .dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_arg_idx + 6))};
-            const uint64_t target_init_semaphore_noc_addr =
-                is_fabric_2d ? safe_get_noc_addr(
-                                   get_arg_val<uint32_t>(target_arg_idx + target_drain_args_idx),
-                                   get_arg_val<uint32_t>(target_arg_idx + target_drain_args_idx + 1),
-                                   global_init_semaphore_addr)
-                             : init_semaphore_noc_addr_in_pkt;
+                .dst_mesh_id = static_cast<uint16_t>(targets[target_idx + 5]),
+                .dst_chip_id = static_cast<uint16_t>(targets[target_idx + 6])};
+            const uint64_t target_init_semaphore_noc_addr = is_fabric_2d
+                                                                ? safe_get_noc_addr(
+                                                                      targets[target_idx + target_drain_args_idx],
+                                                                      targets[target_idx + target_drain_args_idx + 1],
+                                                                      global_init_semaphore_addr)
+                                                                : init_semaphore_noc_addr_in_pkt;
             auto* packet_header = device_offset > 0 ? pkt_hdr_sema_forward : pkt_hdr_sema_backward;
             const uint32_t packet_header_address =
                 device_offset > 0 ? packet_header_buffer_addr_sema_forward : packet_header_buffer_addr_sema_backward;
@@ -255,13 +253,13 @@ void send_initialization(
     }
 }
 
-template <tt::tt_fabric::Topology Topology, typename PacketHeader>
+template <tt::tt_fabric::Topology Topology, typename PacketHeader, typename Targets>
 void send_initialization(
     Fabric2DConnections& fabric_connections,
     [[maybe_unused]] uint32_t core_id,
     uint32_t link_id,
     uint32_t local_num_devices,
-    size_t device_offsets_idx,
+    const Targets& targets,
     uint64_t init_semaphore_noc_addr_in_pkt,
     uint32_t global_init_semaphore_addr,
     volatile PacketHeader* pkt_hdr_sema_forward,
@@ -315,19 +313,19 @@ void send_initialization(
     // destination owned by this stream, using the connection selected from the destination's actual first hop. Bank
     // schedules are striped across streams, so the stream owning destination bank 0 is the single initialization owner.
     for (uint32_t did = 0; did < local_num_devices; ++did) {
-        const size_t target_arg_idx = device_offsets_idx + did * target_runtime_args;
-        const int32_t device_offset = get_arg_val<int32_t>(target_arg_idx);
-        const uint32_t block_start = get_arg_val<uint32_t>(target_arg_idx + 1);
+        const uint32_t target_idx = did * target_runtime_args;
+        const int32_t device_offset = static_cast<int32_t>(targets[target_idx]);
+        const uint32_t block_start = targets[target_idx + 1];
         if (device_offset == 0 || block_start != 0) {
             continue;
         }
 
         const ccl_routing_utils::line_unicast_route_info_t route_info = {
-            .dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_arg_idx + 5)),
-            .dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_arg_idx + 6))};
+            .dst_mesh_id = static_cast<uint16_t>(targets[target_idx + 5]),
+            .dst_chip_id = static_cast<uint16_t>(targets[target_idx + 6])};
         const uint64_t target_init_semaphore_noc_addr = safe_get_noc_addr(
-            get_arg_val<uint32_t>(target_arg_idx + target_drain_args_idx),
-            get_arg_val<uint32_t>(target_arg_idx + target_drain_args_idx + 1),
+            targets[target_idx + target_drain_args_idx],
+            targets[target_idx + target_drain_args_idx + 1],
             global_init_semaphore_addr);
         auto* packet_header = device_offset > 0 ? pkt_hdr_sema_forward : pkt_hdr_sema_backward;
         const uint32_t packet_header_address =
@@ -342,13 +340,13 @@ void send_initialization(
     }
 }
 
-template <tt::tt_fabric::Topology Topology, typename PacketHeader>
+template <tt::tt_fabric::Topology Topology, typename PacketHeader, typename Targets>
 void send_initialization(
     FabricConnectionManager& fabric_connections,
     [[maybe_unused]] uint32_t core_id,
     uint32_t link_id,
     [[maybe_unused]] uint32_t local_num_devices,
-    [[maybe_unused]] size_t device_offsets_idx,
+    [[maybe_unused]] const Targets& targets,
     uint64_t init_semaphore_noc_addr_in_pkt,
     [[maybe_unused]] uint32_t global_init_semaphore_addr,
     volatile PacketHeader* pkt_hdr_sema_forward,
@@ -412,16 +410,23 @@ void write_data(
     volatile PACKET_HEADER_TYPE* pkt_hdr,
     FabricSender* target_connection,
     size_t l1_read_addr,
-    uint64_t output_semaphore_noc_addr_in_pkt,
+    GlobalSemaphore& final_barrier,
+    uint32_t drain_core_x,
+    uint32_t drain_core_y,
     int device_offset,
     bool last) {
     bool local = device_offset == 0;
     if (local) {
         if (last) {
-            noc_semaphore_inc(output_semaphore_noc_addr_in_pkt, 1);
+            final_barrier.up(noc_obj, drain_core_x, drain_core_y);
         }
         for (uint32_t part = 0; part < parts_count; ++part) {
-            noc_async_write(l1_read_addr, dest_addrs[part], payload_sizes[part]);
+            noc_obj.async_write(
+                CoreLocalMem<uint8_t>(l1_read_addr),
+                PrecomposedUnicastEndpoint{},
+                payload_sizes[part],
+                {},
+                {.noc_addr = dest_addrs[part]});
             l1_read_addr += payload_sizes[part];
         }
     } else {
@@ -448,7 +453,10 @@ void write_data(
 
             pkt_hdr->to_noc_fused_unicast_write_atomic_inc(
                 NocUnicastAtomicIncFusedCommandHeader(
-                    {dest_addrs[parts_count - 1], output_semaphore_noc_addr_in_pkt, 1, false}),
+                    {dest_addrs[parts_count - 1],
+                     safe_get_noc_addr(drain_core_x, drain_core_y, final_barrier.address()),
+                     1,
+                     false}),
                 payload_sizes[parts_count - 1]);
             perform_payload_send(*target_connection, l1_read_addr, payload_sizes[parts_count - 1], pkt_hdr);
         } else {
@@ -472,82 +480,59 @@ void kernel_main() {
     ///////////////////////////////////////////////////
     // ARGS
     ///////////////////////////////////////////////////
-    size_t arg_idx = 0;
-    address_t output_address = get_common_arg_val<address_t>(0);
-    uint32_t global_init_semaphore_addr = get_common_arg_val<uint32_t>(1);
-    uint32_t global_semaphore_addr = get_common_arg_val<uint32_t>(2);
-    current_device_id = get_common_arg_val<uint32_t>(3);
-    full_block_offset = get_common_arg_val<uint32_t>(4);
-    source_chip_id = static_cast<uint16_t>(get_common_arg_val<uint32_t>(5));
+    current_device_id = get_arg(args::device_index);
+    source_chip_id = static_cast<uint16_t>(get_arg(args::source_chip_id));
+    const uint32_t full_block_offset = get_arg(args::full_block_offset);
+    const uint32_t mcast_dest_noc_start_x = get_arg(args::mcast_dest_noc_start_x);
+    const uint32_t mcast_dest_noc_start_y = get_arg(args::mcast_dest_noc_start_y);
+    const uint32_t mcast_dest_noc_end_x = get_arg(args::mcast_dest_noc_end_x);
+    const uint32_t mcast_dest_noc_end_y = get_arg(args::mcast_dest_noc_end_y);
+    const uint32_t mcast_size = get_arg(args::mcast_size);
+    const uint32_t sender_core_x = get_arg(args::drain_core_x);
+    const uint32_t sender_core_y = get_arg(args::drain_core_y);
 
-    uint32_t core_id = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t link_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mcast_dest_noc_start_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mcast_dest_noc_start_y = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t core_id = get_arg(args::stream);
+    const uint32_t link_id = get_arg(args::link);
+    const uint32_t local_num_devices = get_arg(args::num_targets);
+    // Per target: target_runtime_args words (see above).
+    const auto targets = get_arg(args::targets);
+    uint32_t target_idx = 0;
 
-    const uint32_t mcast_dest_noc_end_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t mcast_dest_noc_end_y = get_arg_val<uint32_t>(arg_idx++);
-
-    const uint32_t mcast_size = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t sender_core_x = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t sender_core_y = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t local_num_devices = get_arg_val<uint32_t>(arg_idx++);
-    auto output_addrgen = TensorAccessor(output_tensor_args, output_address);
-    size_t device_offsets_idx = arg_idx;
-    arg_idx += local_num_devices * target_runtime_args;
+    GlobalSemaphore init_barrier(global_sem::init_barrier);
+    GlobalSemaphore final_barrier(global_sem::final_barrier);
+    const auto output_addrgen = TensorAccessor(tensor::output);
 
     auto fabric_connections = [&]() {
         if constexpr (stream_uses_mux) {
-            auto sender = FabricMuxSender::build_from_args(arg_idx);
+            auto sender = FabricMuxSender::build_from_binding(*fabric_mux::v2::get_token_if_present<"mux">());
             // Match the direct-fabric connection lifecycle: begin the mux handshake before local setup, then wait for
             // readiness at finish_all_to_all_connections() immediately before issuing initialization traffic.
             sender.open();
             return FabricMuxConnection{.sender = sender};
         } else if constexpr (is_fabric_2d) {
-            const uint32_t num_connections = get_arg_val<uint32_t>(arg_idx++);
-            return Fabric2DConnections::build_from_args<Fabric2DConnections::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
-                arg_idx, num_connections);
+            if constexpr (has_fabric_connections) {
+                return Fabric2DConnections::build_from_binding<
+                    Fabric2DConnections::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
+                    *fabric::get_token_if_present<"routes">());
+            } else {
+                return Fabric2DConnections{};
+            }
         } else {
-            return FabricConnectionManager::build_from_args<
-                FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            return FabricConnectionManager::build_from_optional_bindings<
+                FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
+                fabric::get_token_if_present<"forward">(), fabric::get_token_if_present<"backward">());
         }
     }();
-    uint64_t init_semaphore_noc_addr_in_pkt =
-        safe_get_noc_addr(sender_core_x, sender_core_y, global_init_semaphore_addr);
-    uint64_t output_semaphore_noc_addr_in_pkt = safe_get_noc_addr(sender_core_x, sender_core_y, global_semaphore_addr);
-
-    volatile tt_l1_ptr uint32_t* global_init_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(global_init_semaphore_addr);
-    volatile tt_l1_ptr uint32_t* global_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(global_semaphore_addr);
+    const uint64_t init_semaphore_noc_addr_in_pkt =
+        safe_get_noc_addr(sender_core_x, sender_core_y, init_barrier.address());
 
     Noc noc_obj;
-    CircularBuffer cb_packet_header(reserved_packet_header_cb_id);
-    CircularBuffer cb0(cb0_id);
+    DataflowBuffer dfb_packet(dfb::packet);
 
-    // packet header cb
-    cb_packet_header.reserve_back(1);
-    auto packet_header_buffer_addr_forward = cb_packet_header.get_write_ptr();
-    cb_packet_header.push_back(1);
-    cb_packet_header.reserve_back(1);
-    auto packet_header_buffer_addr_backward = cb_packet_header.get_write_ptr();
-    cb_packet_header.push_back(1);
-    cb_packet_header.reserve_back(1);
-    auto packet_header_buffer_addr_sema_forward = cb_packet_header.get_write_ptr();
-    cb_packet_header.push_back(1);
-    cb_packet_header.reserve_back(1);
-    auto packet_header_buffer_addr_sema_backward = cb_packet_header.get_write_ptr();
-    cb_packet_header.push_back(1);
-
-    // pre-populate packet headers
-    volatile PACKET_HEADER_TYPE* pkt_hdr_forward =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_forward);
-    volatile PACKET_HEADER_TYPE* pkt_hdr_backward =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_backward);
-    volatile PACKET_HEADER_TYPE* pkt_hdr_sema_forward =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_sema_forward);
-    volatile PACKET_HEADER_TYPE* pkt_hdr_sema_backward =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_sema_backward);
+    volatile PACKET_HEADER_TYPE* pkt_hdr_forward = PacketHeaderPool::allocate_header();
+    volatile PACKET_HEADER_TYPE* pkt_hdr_backward = PacketHeaderPool::allocate_header();
+    volatile PACKET_HEADER_TYPE* pkt_hdr_sema_forward = PacketHeaderPool::allocate_header();
+    volatile PACKET_HEADER_TYPE* pkt_hdr_sema_backward = PacketHeaderPool::allocate_header();
 
     {
         if constexpr ((is_fabric_2d && !stream_uses_mux) || has_fabric_connections) {
@@ -564,55 +549,48 @@ void kernel_main() {
             core_id,
             link_id,
             local_num_devices,
-            device_offsets_idx,
+            targets,
             init_semaphore_noc_addr_in_pkt,
-            global_init_semaphore_addr,
+            init_barrier.address(),
             pkt_hdr_sema_forward,
             pkt_hdr_sema_backward,
-            packet_header_buffer_addr_sema_forward,
-            packet_header_buffer_addr_sema_backward);
+            reinterpret_cast<uint32_t>(pkt_hdr_sema_forward),
+            reinterpret_cast<uint32_t>(pkt_hdr_sema_backward));
 
         if (core_id == 0 && link_id == 0) {
-            const uint64_t local_set_semaphore_noc_addr = get_noc_multicast_addr(
-                mcast_dest_noc_start_x,
-                mcast_dest_noc_start_y,
-                mcast_dest_noc_end_x,
-                mcast_dest_noc_end_y,
-                global_init_semaphore_addr);
-            uint32_t local_init_semaphore_addr_ptr = reinterpret_cast<uint32_t>(global_init_semaphore_addr_ptr);
-
             if (mcast_size > 1) {
-                noc_semaphore_wait(global_init_semaphore_addr_ptr, num_devices - 1);
-                noc_semaphore_set_multicast_loopback_src(
-                    local_init_semaphore_addr_ptr, local_set_semaphore_noc_addr, mcast_size, false);
+                init_barrier.wait(num_devices - 1);
+                init_barrier.set_multicast<NocOptions::MCAST_INCL_SRC>(
+                    noc_obj,
+                    mcast_dest_noc_start_x,
+                    mcast_dest_noc_start_y,
+                    mcast_dest_noc_end_x,
+                    mcast_dest_noc_end_y,
+                    mcast_size);
                 noc_obj.async_write_barrier();
             }
         }
 
-        noc_semaphore_wait(global_init_semaphore_addr_ptr, num_devices - 1);
-        noc_semaphore_set(global_init_semaphore_addr_ptr, 0);
+        init_barrier.wait(num_devices - 1);
+        init_barrier.set(0);
     }
 
     {
         for (uint32_t did = 0; did < local_num_devices; ++did) {
-            const int32_t device_offset = get_arg_val<int32_t>(device_offsets_idx++);
-            uint32_t block_idx = get_arg_val<uint32_t>(device_offsets_idx++);
-            const uint32_t block_end_id = get_arg_val<uint32_t>(device_offsets_idx++);
-            const uint32_t block_stride = get_arg_val<uint32_t>(device_offsets_idx++);
-            const bool signal_completion = get_arg_val<uint32_t>(device_offsets_idx++) != 0;
+            const int32_t device_offset = static_cast<int32_t>(targets[target_idx++]);
+            uint32_t block_idx = targets[target_idx++];
+            const uint32_t block_end_id = targets[target_idx++];
+            const uint32_t block_stride = targets[target_idx++];
+            const bool signal_completion = targets[target_idx++] != 0;
             const ccl_routing_utils::line_unicast_route_info_t route_info = {
-                .dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(device_offsets_idx++)),
-                .dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(device_offsets_idx++))};
-            uint32_t target_drain_sync_core_x = 0;
-            uint32_t target_drain_sync_core_y = 0;
+                .dst_mesh_id = static_cast<uint16_t>(targets[target_idx++]),
+                .dst_chip_id = static_cast<uint16_t>(targets[target_idx++])};
+            uint32_t target_drain_sync_core_x = sender_core_x;
+            uint32_t target_drain_sync_core_y = sender_core_y;
             if constexpr (is_fabric_2d) {
-                target_drain_sync_core_x = get_arg_val<uint32_t>(device_offsets_idx++);
-                target_drain_sync_core_y = get_arg_val<uint32_t>(device_offsets_idx++);
+                target_drain_sync_core_x = targets[target_idx++];
+                target_drain_sync_core_y = targets[target_idx++];
             }
-            const uint64_t target_output_semaphore_noc_addr =
-                is_fabric_2d
-                    ? safe_get_noc_addr(target_drain_sync_core_x, target_drain_sync_core_y, global_semaphore_addr)
-                    : output_semaphore_noc_addr_in_pkt;
             const uint32_t device_id = (current_device_id + device_offset + num_devices) % num_devices;
 
             volatile PACKET_HEADER_TYPE* pkt_hdr = nullptr;
@@ -649,14 +627,14 @@ void kernel_main() {
             };
 
             // The generic work split can assign an empty range when there are fewer blocks than links. The reader
-            // publishes no CB entry for that range, and the host excludes it from the completion-semaphore count.
+            // publishes no entry for that range, and the host excludes it from the completion-semaphore count.
             if (block_idx >= block_end_id) {
                 continue;
             }
 
-            // CB pages of the packet starting at block `from`: one, or with TILIZE_INPUT one per tile, where a range's
+            // Entries of the packet starting at block `from`: one, or with TILIZE_INPUT one per tile, where a range's
             // last packet holds the tiles left (such ranges have stride 1).
-            auto packet_cb_pages = [&](uint32_t from) {
+            auto entries_of_packet = [&](uint32_t from) {
 #ifdef TILIZE_INPUT
                 return std::min<uint32_t>(max_pages_per_packet, block_end_id - from);
 #else
@@ -664,10 +642,10 @@ void kernel_main() {
 #endif
             };
             [[maybe_unused]] const uint32_t range_start = block_idx;
-            uint32_t cb_pages = packet_cb_pages(block_idx);
-            cb0.wait_front(cb_pages);
-            size_t l1_read_addr = cb0.get_read_ptr();
-            uint32_t pages_in_cb = 0;
+            uint32_t packet_entries = entries_of_packet(block_idx);
+            dfb_packet.wait_front(packet_entries);
+            size_t l1_read_addr = dfb_packet.get_read_ptr();
+            uint32_t pages_in_packet = 0;
             uint32_t current_package_payload = 0;
             uint32_t current_part = 0;
             uint64_t dst_addrs[4] = {0};
@@ -681,7 +659,9 @@ void kernel_main() {
                     pkt_hdr,
                     target_connection,
                     l1_read_addr,
-                    target_output_semaphore_noc_addr,
+                    final_barrier,
+                    target_drain_sync_core_x,
+                    target_drain_sync_core_y,
                     device_offset,
                     last);
                 l1_read_addr += current_package_payload;
@@ -695,7 +675,7 @@ void kernel_main() {
                     current_part > 0 && dst_addr == dst_addrs[current_part - 1] + payload_sizes[current_part - 1];
                 if (!extends_previous_run && current_part == 4) {
                     // Four is a scatter-header limit, not a page limit. Flush these runs and continue consuming the
-                    // same CB page; a bank-owned batch normally remains one run for all seven pages.
+                    // same entry; a bank-owned batch normally remains one run for all seven pages.
                     flush_packet(false);
                 }
                 current_package_payload += payload_size;
@@ -706,27 +686,27 @@ void kernel_main() {
                     dst_addrs[current_part] = dst_addr;
                     current_part++;
                 }
-                pages_in_cb++;
+                pages_in_packet++;
                 block_idx += block_stride;
 
                 const bool schedule_complete = block_idx >= block_end_id;
-                if (pages_in_cb == max_pages_per_packet || schedule_complete) {
+                if (pages_in_packet == max_pages_per_packet || schedule_complete) {
                     flush_packet(schedule_complete && signal_completion);
-                    cb0.pop_front(cb_pages);
-                    pages_in_cb = 0;
+                    dfb_packet.pop_front(packet_entries);
+                    pages_in_packet = 0;
                     if (!schedule_complete) {
-                        cb_pages = packet_cb_pages(block_idx);
-                        cb0.wait_front(cb_pages);
-                        l1_read_addr = cb0.get_read_ptr();
+                        packet_entries = entries_of_packet(block_idx);
+                        dfb_packet.wait_front(packet_entries);
+                        l1_read_addr = dfb_packet.get_read_ptr();
                     }
                 }
             }
 #ifdef TILIZE_INPUT
             // Drop the empty pages the tilize kernel pads this range with (all_to_all_tilize_common.hpp).
-            const uint32_t pad_tiles = range_pad_tiles(block_end_id - range_start, RANGE_ALIGN_TILES);
+            const uint32_t pad_tiles = range_pad_tiles(block_end_id - range_start, get_arg(args::range_align_tiles));
             if (pad_tiles > 0) {
-                cb0.wait_front(pad_tiles);
-                cb0.pop_front(pad_tiles);
+                dfb_packet.wait_front(pad_tiles);
+                dfb_packet.pop_front(pad_tiles);
             }
 #endif
         }
@@ -739,7 +719,7 @@ void kernel_main() {
         }
     }
     if (core_id == 0 && link_id == 0) {
-        noc_semaphore_wait(global_semaphore_addr_ptr, semaphore_expected_value);
-        noc_semaphore_set(global_semaphore_addr_ptr, 0);
+        final_barrier.wait(semaphore_expected_value);
+        final_barrier.set(0);
     }
 }
