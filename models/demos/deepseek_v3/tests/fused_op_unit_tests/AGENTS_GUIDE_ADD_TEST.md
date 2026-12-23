@@ -8,7 +8,7 @@ The following should be provided by the user in order to complete this task succ
 Before you start, please read the example test in models/demos/deepseek_v3/tests/fused_op_unit_tests/mla/test_wq_kv_a_sequence_deepseek.py carefully. The new test should be similar to the example test, just for a different fused op.
 Example test command for test_mla.py:
 ```
-export DEEPSEEK_V3_HF_MODEL=/path/to/DeepSeek-R1-0528-dequantized-stacked && export DEEPSEEK_V3_CACHE=/path/to/cache && export MESH_DEVICE=TG && pytest models/demos/deepseek_v3/tests/test_mla.py::test_forward_pass -k "decode" 2>&1 | tee $TT_METAL_HOME/logs/ds_mla_$(date +%Y%m%d_%H%M%S).log
+export DEEPSEEK_V3_HF_MODEL=/path/to/DeepSeek-R1-0528-dequantized-stacked && export DEEPSEEK_V3_CACHE=/path/to/cache && export MESH_DEVICE=TG && mkdir -p "$TT_METAL_HOME/logs" && pytest models/demos/deepseek_v3/tests/test_mla.py::test_forward_pass -k "decode" 2>&1 | tee "$TT_METAL_HOME/logs/ds_mla_$(date +%Y%m%d_%H%M%S).log"
 ```
 
 Follow these steps to add a new fused op unit test:
