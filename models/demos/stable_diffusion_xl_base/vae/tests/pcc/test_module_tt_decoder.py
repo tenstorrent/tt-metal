@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 import gc
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -15,6 +16,9 @@ from models.common.utility_functions import is_blackhole, torch_random
 from models.demos.stable_diffusion_xl_base.vae.tt.model_configs import load_vae_model_optimisations
 from models.demos.stable_diffusion_xl_base.vae.tt.tt_decoder import TtDecoder
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
+
+# <repo>/models/sample_data, so that the test does not depend on the working directory
+SAMPLE_IMAGE = Path(__file__).resolve().parents[5] / "sample_data" / "huggingface_cat_image.jpg"
 
 
 @torch.no_grad()
@@ -113,7 +117,7 @@ def test_vae_decoder_output_scale(
     tt_vae = TtDecoder(device, vae.state_dict(), model_config=model_config, debug_mode=debug_mode)
 
     # A real latent: with random input a change of output scale does not show
-    image = Image.open("models/sample_data/huggingface_cat_image.jpg").convert("RGB")
+    image = Image.open(SAMPLE_IMAGE).convert("RGB")
     image = ImageOps.fit(image, image_resolution)
     image = torch.from_numpy(np.array(image)).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1
     torch_input_tensor = vae.post_quant_conv(vae.encode(image).latent_dist.mean)
