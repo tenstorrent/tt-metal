@@ -226,7 +226,7 @@ DataFormat math_format = DataFormat::Float16_b;
 // the replay buffer), so the datacopy is initialised once per kernel.
 inline void copy_init()
 {
-    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(4 * FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(ckernel::DEFAULT_TENSOR_SHAPE /*32x32*/);
 }
 
 // The topk_xl init programs the MOV-ops ALU format for its face transposes, so each copy restores the default format.

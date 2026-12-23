@@ -185,8 +185,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_wait_for_dest_available_();
                 }
                 // Datacopy and binary share math's bank0 instruction buffer.
-                _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(
-                    num_faces * TEST_FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+                _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(tensor_shape);
                 // Only the tiles phase 2 reuses: all input tiles would overrun a SyncHalf section.
                 for (std::uint32_t i = 0; i < OUTPUT_TILE_CNT; ++i)
                 {
@@ -194,9 +193,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
 
                 const DataFormat init_math_format = static_cast<DataFormat>(formats.math);
-                const DataFormat dest_src_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(init_math_format);
-                const DataFormat src_a_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : init_math_format;
-                const DataFormat src_b_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : init_math_format;
+                const DataFormat dest_src_format  = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(init_math_format);
+                const DataFormat src_a_format     = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : init_math_format;
+                const DataFormat src_b_format     = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : init_math_format;
                 if constexpr (is_fp32_dest_acc_en)
                 {
                     // In a 32-bit Dest a Float16_b operand reaches its source register from Dest as Tf32, and the phase schedule counts its mantissa bits as
