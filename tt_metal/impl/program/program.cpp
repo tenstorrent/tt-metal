@@ -4077,8 +4077,10 @@ std::vector<detail::ProgramOffsetsState> detail::ProgramImpl::compute_program_of
             index, kernel_groups_getter(index), dataflow_buffers, state.offset, state.dfb_offset, state.dfb_size);
 
         // Only now that the CB and DFB config regions are placed may local_cb_mask describe the DFBs.
-        if (!dataflow_buffers.empty()) {
-            program_dispatch::finalize_dfb_masks(metal_ctx, kernel_groups_getter(index), dataflow_buffers);
+        // Per program: programs of one workload can use the same cores with different DFBs.
+        for (ProgramImpl* program : programs) {
+            program_dispatch::finalize_dfb_masks(
+                metal_ctx, program->get_kernel_groups(index), program->dataflow_buffers());
         }
 
         TT_ASSERT(state.offset == tt::align(state.offset, hal.get_alignment(HalMemType::L1)));
