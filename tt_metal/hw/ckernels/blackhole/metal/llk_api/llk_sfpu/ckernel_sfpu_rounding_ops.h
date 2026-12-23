@@ -111,22 +111,52 @@ sfpi_inline void _calculate_frac_() {
     }
 }
 
+// Constants of the round-to-nearest-even used by _round_even_ and _round_even_pair_.
+// 2**23: for all 0 ≤ x < 2**23, x + 2**23 shifts out the fractional part with round-to-nearest-even, and
+// subtracting 2**23 again restores the exponent.
+constexpr float ROUND_EVEN_SHIFT = 0x1.p23f;
+// Width of the fp32 mantissa: a value with an exponent of 23 or more (|x| ≥ 2**23) has no fractional part and is
+// left as it is.
+constexpr int ROUND_EVEN_INTEGER_EXP = 23;
+
 sfpi_inline sfpi::vFloat _round_even_(sfpi::vFloat v) {
     // Create a temporary copy tmp = abs(v).
     sfpi::vFloat tmp = sfpi::setsgn(v, 0);
-    // For all 0 ≤ x < 2**23, x + 2**23 will shift out the fractional part with round-to-nearest-even.
-    tmp += 0x1.p23f;
+    // Shift out the fractional part (see ROUND_EVEN_SHIFT).
+    tmp += ROUND_EVEN_SHIFT;
     // Hide SFPNOP; extract exponent.
     sfpi::vInt exp = sfpi::exexp(v);
-    // Subtract 2**23 to restore exponent.
-    tmp += -0x1.p23f;
+    // Restore the exponent.
+    tmp += -ROUND_EVEN_SHIFT;
     // Hide SFPNOP; check exponent.  If x ≥ 2**23, then there is no fractional part.
-    v_if(exp < 23) {
+    v_if(exp < ROUND_EVEN_INTEGER_EXP) {
         // v.{Exp,Man}=tmp.{Exp,Man}; retaining original sign.
         v = sfpi::copysgn(tmp, v);
     }
     v_endif;
     return v;
+}
+
+// _round_even_ on two rows at once. Each multiply-add step of one row is followed by the same step of the other
+// row, so no step waits a cycle for the result of the step in front of it. The steps and their constants are those
+// of _round_even_: |v| + 2**23 - 2**23, kept (with the sign of v) where |v| < 2**23.
+sfpi_inline void _round_even_pair_(sfpi::vFloat& v0, sfpi::vFloat& v1) {
+    sfpi::vFloat tmp0 = sfpi::setsgn(v0, 0);
+    sfpi::vFloat tmp1 = sfpi::setsgn(v1, 0);
+    tmp0 += ROUND_EVEN_SHIFT;
+    tmp1 += ROUND_EVEN_SHIFT;
+    tmp0 += -ROUND_EVEN_SHIFT;
+    tmp1 += -ROUND_EVEN_SHIFT;
+    {
+        sfpi::vInt exp = sfpi::exexp(v0);
+        v_if(exp < ROUND_EVEN_INTEGER_EXP) { v0 = sfpi::copysgn(tmp0, v0); }
+        v_endif;
+    }
+    {
+        sfpi::vInt exp = sfpi::exexp(v1);
+        v_if(exp < ROUND_EVEN_INTEGER_EXP) { v1 = sfpi::copysgn(tmp1, v1); }
+        v_endif;
+    }
 }
 
 template <bool APPROXIMATE, int ITERATIONS = 8>
@@ -148,11 +178,24 @@ void _calculate_round_(const int decimals) {
     const sfpi::vFloat coeff = exp10i(decimals);
     const sfpi::vFloat inverse = exp10i(-decimals);
 
-    for (int d = 0; d < ITERATIONS; ++d) {
+    // Two rows per iteration, the steps of the two rows alternating; the stores step Dest through ADDR_MOD_6, so
+    // there is no INCRWC.
+    for (int d = 0; d + 1 < ITERATIONS; d += 2) {
+        sfpi::vFloat v0 = sfpi::dst_reg[0];
+        sfpi::vFloat v1 = sfpi::dst_reg[1];
+        v0 = v0 * coeff;
+        v1 = v1 * coeff;
+        _round_even_pair_(v0, v1);
+        v0 = inverse * v0;
+        v1 = inverse * v1;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = v0;
+        // The store above has moved Dest to the second row of the pair.
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = v1;
+    }
+    if constexpr (ITERATIONS % 2 != 0) {
         sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::vFloat result = inverse * _round_even_(v * coeff);
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
     }
 }
 
