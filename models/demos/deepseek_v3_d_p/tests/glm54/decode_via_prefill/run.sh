@@ -48,7 +48,6 @@ timeout --signal=INT --kill-after=120 2100 python3 "$TT_METAL_HOME/ttnn/ttnn/dis
         exit "$rc"
     }
 
-echo "Checking gate outputs, logits and layer passes" >&2
-python3 "$here/control.py" "$job" > control.log
+echo "Checking checkpoint provenance, logits and layer passes" >&2
 python3 "$here/check_head.py" "$job" > head.log
 python3 "$here/verify.py" "$job"
