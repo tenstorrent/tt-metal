@@ -159,6 +159,10 @@ int main(int argc, char** argv) {
             try {
                 us = benchmark_utils::time_device_avg_us(*device, num_warmup, num_measure, run);
             } catch (const std::exception& e) {
+                // The pick and 1,1 run at every shape, so their failure fails the run.
+                if (label == "pick" || label == "1,1") {
+                    throw;
+                }
                 // A forced config the shape cannot use: validation says why.
                 const std::string what = e.what();
                 fmt::print("{:<30} {:>8} {:>12}  {}\n", sc.name, label, "rejected", what.substr(0, what.find('\n')));

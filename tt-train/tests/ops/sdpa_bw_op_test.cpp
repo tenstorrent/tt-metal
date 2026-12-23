@@ -2098,6 +2098,15 @@ INSTANTIATE_TEST_SUITE_P(
             .qk_head_dim = 192U,
             .v_head_dim = 128U,
             .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 4U}},
+        // Eight query heads per dQ item and eight K/V rows per dK/dV item, as GRPO Qwen3-32B picks on a p150's 130
+        // cores. 4 batches x 2 K/V heads x 32 sequence tiles = 256 K/V rows, so both kernels pair on 110 and 130 cores.
+        SDPABackwardSkipCase{
+            .name = "Heads8_Rows8",
+            .batch_size = 4U,
+            .num_query_heads = 16U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 8U, .kv_rows_per_item = 8U}},
         // Without grad_Q the Q kernel only computes u_scaler, so its forced heads_per_item is ignored; the K/V rows
         // are still grouped.
         SDPABackwardSkipCase{
@@ -2160,41 +2169,47 @@ INSTANTIATE_TEST_SUITE_P(
             .program_config = {.heads_per_item = 0U, .kv_rows_per_item = 0U}}),
     [](const ::testing::TestParamInfo<SDPABackwardSkipCase>& info) { return info.param.name; });
 
-// What the cost model picks at the training shapes it changes, on the 110 cores CI and the QuietBox 2 runs use, with
-// every candidate fitting L1. The device rows above check that a pick runs correctly, not which one it is; these pin
-// it, so a change to the model's constants shows up here. Arguments as the program factories pass them: the dQ pick
-// takes batch * kv_heads * (St / 2) group pairs, the dK/dV pick as many row pairs.
+// What the cost model picks at the training shapes it changes, with every candidate fitting L1: on the 110 cores of a
+// p100 and the QuietBox 2, and on the 130 of a p150 (Merge Gate). The device rows above check that a pick runs
+// correctly, not which one it is; these pin it, so a change to the model's constants shows up here. Arguments as the
+// program factories pass them: the dQ pick takes batch * kv_heads * (St / 2) group pairs, the dK/dV pick as many row
+// pairs.
 TEST(SDPABackwardGroupingPickTest, PicksAtTrainingShapes) {
     using namespace ttml::metal::sdpa_bw_grouping;
-    constexpr uint32_t kCores = 110U;
     const auto fits_all = [](uint32_t) { return true; };
+    struct Pick {
+        uint32_t heads_per_item, kv_rows_per_item;
+    };
     struct Shape {
         const char* name;
         uint32_t batch, q_heads, kv_heads, seq_len, qk_dim, v_dim;
-        uint32_t heads_per_item, kv_rows_per_item;  // expected picks
+        Pick on_110, on_130;  // expected picks on 110 cores and on a p150's 130
     };
     for (const Shape& c : std::initializer_list<Shape>{
              // Qwen3.8-27B TP4 per chip: grouped at 8k and 16k, one head and one row at 1k.
-             {"qwen3_8_tp4_s1k", 1U, 6U, 1U, 1024U, 256U, 256U, 1U, 1U},
-             {"qwen3_8_tp4_s8k", 1U, 6U, 1U, 8192U, 256U, 256U, 3U, 2U},
-             {"qwen3_8_tp4_s16k", 1U, 6U, 1U, 16384U, 256U, 256U, 6U, 4U},
+             {"qwen3_8_tp4_s1k", 1U, 6U, 1U, 1024U, 256U, 256U, {1U, 1U}, {1U, 1U}},
+             {"qwen3_8_tp4_s8k", 1U, 6U, 1U, 8192U, 256U, 256U, {3U, 2U}, {6U, 2U}},
+             {"qwen3_8_tp4_s16k", 1U, 6U, 1U, 16384U, 256U, 256U, {6U, 4U}, {6U, 2U}},
              // DeepSeek-V2-Lite 16B per chip: MHA (nothing to group in dQ), qk 192 / v 128.
-             {"deepseek_16b_s4k", 2U, 2U, 2U, 4096U, 192U, 128U, 1U, 4U},
+             {"deepseek_16b_s4k", 2U, 2U, 2U, 4096U, 192U, 128U, {1U, 4U}, {1U, 2U}},
              // GRPO Qwen3-32B FSDP and the gated Qwen3.5 attention.
-             {"grpo_qwen3_32b_s1k", 8U, 64U, 8U, 1024U, 128U, 128U, 8U, 2U},
-             {"qwen3_5_gated_s1k", 1U, 16U, 4U, 1024U, 256U, 256U, 4U, 1U},
+             {"grpo_qwen3_32b_s1k", 8U, 64U, 8U, 1024U, 128U, 128U, {8U, 2U}, {8U, 8U}},
+             {"qwen3_5_gated_s1k", 1U, 16U, 4U, 1024U, 256U, 256U, {4U, 1U}, {2U, 1U}},
          }) {
-        SCOPED_TRACE(c.name);
         const uint32_t St = c.seq_len / 32U;
         const uint64_t pairs = uint64_t{c.batch} * c.kv_heads * (St / 2U);
         const uint32_t heads_per_group = c.q_heads / c.kv_heads;
-        EXPECT_EQ(
-            pick_heads_per_item(heads_per_group, pairs, St, c.qk_dim / 32U, c.v_dim / 32U, kCores, fits_all),
-            c.heads_per_item);
-        EXPECT_EQ(
-            pick_kv_rows_per_item(St, pairs, heads_per_group, c.qk_dim / 32U, c.v_dim / 32U, kCores, fits_all),
-            c.kv_rows_per_item);
+        for (const auto& [cores, expected] : {std::pair{110U, c.on_110}, std::pair{130U, c.on_130}}) {
+            SCOPED_TRACE(fmt::format("{} on {} cores", c.name, cores));
+            EXPECT_EQ(
+                pick_heads_per_item(heads_per_group, pairs, St, c.qk_dim / 32U, c.v_dim / 32U, cores, fits_all),
+                expected.heads_per_item);
+            EXPECT_EQ(
+                pick_kv_rows_per_item(St, pairs, heads_per_group, c.qk_dim / 32U, c.v_dim / 32U, cores, fits_all),
+                expected.kv_rows_per_item);
+        }
     }
+    constexpr uint32_t kCores = 110U;
     // Candidates that do not fit L1 are skipped, and one head or one row (main's layout) is always a candidate.
     EXPECT_EQ(pick_kv_rows_per_item(512U, 256U, 6U, 8U, 8U, kCores, [](uint32_t r) { return r <= 2U; }), 2U);
     EXPECT_EQ(pick_heads_per_item(6U, 256U, 512U, 8U, 8U, kCores, [](uint32_t) { return false; }), 1U);
