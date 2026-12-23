@@ -50,12 +50,11 @@ unset _XR
 #                    Pass 1 to serialize (e.g. when DPRINT ordering matters or
 #                    you suspect cross-worker contention). Errors out if used
 #                    outside sim mode.
-#   --precompile     Force-on. Precompile = the tests/plugins/up_front_collect.py plugin loaded
-#                    INTO the real pytest session: a collect pass runs every selected body under
-#                    NO_DISPATCH to gather the distinct programs, compiles them once in parallel,
-#                    then the real pass runs warm. One process, one import, one collection, one
-#                    device open. Hardware only. Tune parallelism with --precompile-workers N
-#                    (default: nproc).
+#   --precompile     Force-on. Precompile = tests/plugins/mock_warm_driver.py loaded into the real pytest
+#                    session: after collection, a child process runs the selected tests on a mock of
+#                    this board, queues every kernel build and builds them in one batch on all CPUs;
+#                    then the real pass runs on the warmed kernel cache. Best effort: a warm that fails
+#                    is logged and the tests run anyway. Hardware only.
 #   --no-precompile  Force-off: plain pytest, kernels compile on demand (inline & serial).
 #                    AUTO (neither flag given): decided from argv alone, no pre-pass. A whole
 #                    directory or whole test file -> ON. Up to $PRECOMPILE_NARROW_MAX_IDS (default 3)
@@ -64,12 +63,8 @@ unset _XR
 #                    -> ON. A -k filter -> OFF (its size is unknown from argv; pass --precompile for
 #                    a broad slice). Sim: OFF.
 #   --jit-server[=host:port] / --no-jit-server
-#                    Route the precompile COMPILE STEP to a remote JIT server (default endpoint:
-#                    $TT_METAL_JIT_SERVER_ENDPOINT). Used only when the collected program count is
-#                    at least --farm-min-programs N (default 10, or $PRECOMPILE_FARM_MIN_PROGRAMS):
-#                    below that the per-kernel round trips cost more than they save (+2.5s on a
-#                    1-program session, -3.4s at 24, -47s at 401). The real pass always compiles
-#                    locally. A configured-but-unreachable server aborts loudly (exit 4).
+#                    Accepted, not used by the mock precompile: its batch and the real pass compile
+#                    locally.
 #
 # Modes:
 #   default  - Dispatch timeout only. Lean, no debug overhead.
@@ -119,8 +114,8 @@ TT_TIMING_SOURCE="run_safe_pytest"
 TT_TIMING_TEST_PATH=""
 # Precompile outcome, recorded in the device-timing record so the route a session took is
 # observable downstream. Modes:
-#   inline_farm  - compile step ran on the remote JIT server
-#   inline_local - compile step ran locally (no server, or fewer programs than the farm threshold)
+#   inline_local - warmed on a mock of the board, kernels built locally (REASON ok), or the warm did
+#                  not complete (REASON warm_failed) and kernels compile on demand
 #   off          - not attempted; REASON says why: disabled (--no-precompile), narrow (::nodeid /
 #                  -k selection), sim
 # The post-run attribution block below overwrites these from the plugin's log lines.
@@ -192,12 +187,10 @@ PROFILE_MODE=false
 TRACY_PY_ZONES=true
 SIM_WORKERS=""
 SIM_WORKERS_GIVEN=false
-# Precompile runs INSIDE the real pytest session (tests/plugins/up_front_collect.py with
-# UP_FRONT_INLINE=1): collect pass -> parallel compile -> real pass, one process. There is no
-# separate warm-pass process any more: measured on a 1-program session it cost ~8s (a second
-# interpreter, torch/ttnn import, collection and device open) to save ~2s of compile, and most
-# agent sessions are that small. AUTO (default) turns it on for broad selections and off for
-# narrow ones (::nodeid / -k); the decision is made from argv below, after parsing.
+# Precompile = tests/plugins/mock_warm_driver.py: a child process runs the selection on a mock of the
+# board and builds the kernels in one batch, then the real pass runs. It costs a second interpreter,
+# import and collection, so AUTO (default) turns it on for broad selections and off for narrow ones
+# (::nodeid / -k); the decision is made from argv below, after parsing.
 PRECOMPILE=auto
 PRECOMPILE_WORKERS="${PRECOMPILE_WORKERS:-$(nproc 2>/dev/null || echo 8)}"
 # Farm threshold: route the compile step to the JIT server only when the collect pass gathered at
@@ -205,14 +198,10 @@ PRECOMPILE_WORKERS="${PRECOMPILE_WORKERS:-$(nproc 2>/dev/null || echo 8)}"
 # parallelism saves (measured: +2.5s at 1 program, -3.4s at 24). Overridable per run.
 PRECOMPILE_FARM_MIN_PROGRAMS="${PRECOMPILE_FARM_MIN_PROGRAMS:-10}"
 
-# JIT compile server is COMPILE-STEP-ONLY. The endpoint (if configured) is used only by the
-# plugin's compile step between the two passes; the real pass and every on-demand compile is
-# ALWAYS local. Passive endpoint comes from $TT_METAL_JIT_SERVER_ENDPOINT; override with
-# --jit-server[=host:port] / --no-jit-server. A configured-but-unreachable server aborts loudly.
+# The JIT compile server is not used by the mock precompile; its flags are still accepted.
 JIT_SERVER_ENDPOINT="${TT_METAL_JIT_SERVER_ENDPOINT:-}"
 JIT_SERVER_DISABLED=false
-# Defensive: the server-enable bit must never leak in from the ambient environment. The plugin
-# raises it only around its compile step, and only when told to (UP_FRONT_INLINE_JIT_SERVER=1).
+# Defensive: the server-enable bit must never leak in from the ambient environment.
 unset TT_METAL_JIT_SERVER_ENABLE
 
 # Wrapper flags are POSITION-INDEPENDENT: they may appear anywhere in argv, before or after the
@@ -699,37 +688,18 @@ elif [[ "$WARM_MODE" == true ]]; then
 else
     PYTEST_CMD=(pytest)
 fi
-# --- Precompile: load the collector into the real session ---
-# The plugin runs a collect pass over the selection, compiles the distinct programs in parallel,
-# then runs the real pass. Under --profile the whole session already runs inside `python -m tracy`
-# (TT_METAL_DEVICE_PROFILER=1), so the compile step and the real pass share one build_key by
-# construction. PYTHONPATH is PREPENDED, not replaced: overwriting it broke any suite whose imports
-# live outside the repo root (the eval golden tests, for one).
+# --- Precompile: load the mock warm driver into the real session ---
+# After collection the driver warms the kernel cache in a child process on a mock of this board, then the
+# real pass runs. The child inherits this environment (--dev, --profile), so it builds the kernels this
+# run needs. PYTHONPATH is PREPENDED, not replaced: overwriting it broke any suite whose imports live
+# outside the repo root (the eval golden tests, for one).
 if [[ "$PRECOMPILE" == true ]]; then
-    # JIT server: endpoint/preprocess/keepalive go into the process env, but the ENABLE bit is
-    # raised by the plugin only around its compile step, and only if the collected program count
-    # reaches the farm threshold (UP_FRONT_INLINE_JIT_SERVER=1 + UP_FRONT_INLINE_FARM_MIN_PROGRAMS).
-    # The real pass's on-demand compiles always stay local.
-    PRECOMPILE_SRV_ENV=()
     if [[ -n "$JIT_SERVER_ENDPOINT" && "$JIT_SERVER_DISABLED" == false ]]; then
-        _h="${JIT_SERVER_ENDPOINT%:*}"; _p="${JIT_SERVER_ENDPOINT##*:}"
-        if ! timeout 5 bash -c "exec 3<>/dev/tcp/${_h}/${_p}" 2>/dev/null; then
-            TT_TIMING_PRECOMPILE_REASON="jit_unreachable"
-            echo "SAFE_PYTEST_ERROR: JIT server '${JIT_SERVER_ENDPOINT}' unreachable — aborting." >&2
-            echo "SAFE_PYTEST_ERROR: start the server, fix --jit-server, or pass --no-jit-server to compile locally." >&2
-            exit 4
-        fi
-        PRECOMPILE_SRV_ENV=(UP_FRONT_INLINE_JIT_SERVER=1 UP_FRONT_INLINE_FARM_MIN_PROGRAMS="$PRECOMPILE_FARM_MIN_PROGRAMS" \
-                            TT_METAL_JIT_SERVER_ENDPOINT="$JIT_SERVER_ENDPOINT" \
-                            TT_METAL_JIT_PREPROCESS=1 TT_METAL_JIT_SERVER_KEEPALIVE=1)
-        echo "PRECOMPILE: on — compile step -> JIT server ${JIT_SERVER_ENDPOINT} when >= ${PRECOMPILE_FARM_MIN_PROGRAMS} programs, else local (real pass always local)" >&2
-    else
-        echo "PRECOMPILE: on — collect + parallel compile (x${PRECOMPILE_WORKERS}) inside the pytest session, local" >&2
+        echo "PRECOMPILE: JIT server ${JIT_SERVER_ENDPOINT} not used: the mock precompile builds locally" >&2
     fi
-    PYTEST_CMD=(env "${PRECOMPILE_SRV_ENV[@]}" UP_FRONT_INLINE=1 UP_FRONT_COLLECT=1 UP_FRONT_REAL_ALLOC=1 \
-                UP_FRONT_COLLECT_WORKERS="$PRECOMPILE_WORKERS" \
-                PYTHONPATH="$PRECOMPILE_PLUGIN_DIR${PYTHONPATH:+:$PYTHONPATH}" \
-                "${PYTEST_CMD[@]}" -p tests.plugins.up_front_collect)
+    echo "PRECOMPILE: on — kernel builds queued on a mock of the board, built in one batch before the tests" >&2
+    PYTEST_CMD=(env PYTHONPATH="$PRECOMPILE_PLUGIN_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+                "${PYTEST_CMD[@]}" -p tests.plugins.mock_warm_driver)
 else
     echo "PRECOMPILE: off (${TT_TIMING_PRECOMPILE_REASON}) — kernels compile on demand" >&2
 fi
@@ -808,25 +778,21 @@ echo "========================================"
 # The triage-log guard matters in profile mode: the tracy wrapper exits 0 even
 # when the underlying test failed OR hung, so without it a hang would be reported
 # PASS and skip the device reset. An empty triage log means no hang fired.
-# Precompile attribution: the plugin's RESULT line (one line of key=value fields) lives in the
-# session's stdout. Best-effort, for the device-timing record only; a missing line degrades the
-# reason, never the run.
+# Precompile attribution, from the driver's summary line in the session's stdout:
+#   MOCK_WARM_DRIVER: warm ended with rc 0 in 41.2 s; kernels built 120 present 3 failed 0 dropped 0 in 30.1 s; ...
+# Best-effort, for the device-timing record only; a missing line degrades the reason, never the run.
 if [[ "$PRECOMPILE" == true ]]; then
-    _iline=$(grep -a '^UP_FRONT_COLLECT_RESULT:' "$PYTEST_STDOUT_LOG" 2>/dev/null | tail -1 || true)
-    _ireason=""; _iprogs=""; _ibuilt=""; _iroute=""; _icollect_s=""; _icompile_s=""
-    [[ "$_iline" =~ reason=([^[:space:]]+) ]] && _ireason="${BASH_REMATCH[1]}"
-    [[ "$_iline" =~ programs=([0-9]+) ]] && _iprogs="${BASH_REMATCH[1]}"
-    [[ "$_iline" =~ built=([0-9]+) ]] && _ibuilt="${BASH_REMATCH[1]}"
-    [[ "$_iline" =~ route=([^[:space:]]+) ]] && _iroute="${BASH_REMATCH[1]}"
-    [[ "$_iline" =~ collect_s=([0-9]+(\.[0-9]+)?) ]] && _icollect_s="${BASH_REMATCH[1]}"
-    [[ "$_iline" =~ compile_s=([0-9]+(\.[0-9]+)?) ]] && _icompile_s="${BASH_REMATCH[1]}"
-    TT_TIMING_PRECOMPILE_MODE="inline_${_iroute:-local}"
-    TT_TIMING_PRECOMPILE_REASON="${_ireason:-no_result_line}"
-    TT_TIMING_PRECOMPILE_PROGRAMS="${_iprogs:--1}"
-    TT_TIMING_PRECOMPILE_BUILT="${_ibuilt:--1}"
-    # Integer seconds, rounded, of collect pass + compile step.
-    TT_TIMING_PRECOMPILE_S=$(awk -v a="${_icollect_s:-0}" -v b="${_icompile_s:-0}" 'BEGIN{printf "%d", a+b+0.5}')
-    grep -a '^UP_FRONT_INLINE:\|^UP_FRONT_COLLECT:' "$PYTEST_STDOUT_LOG" 2>/dev/null | sed 's/^/PRECOMPILE: /' >&2
+    _iline=$(grep -a 'MOCK_WARM_DRIVER: warm .* s; kernels built' "$PYTEST_STDOUT_LOG" 2>/dev/null | tail -1 || true)
+    TT_TIMING_PRECOMPILE_MODE="inline_local"
+    TT_TIMING_PRECOMPILE_REASON="warm_failed"
+    if [[ "$_iline" =~ \ in\ ([0-9]+)\.[0-9]+\ s\;\ kernels\ built\ ([0-9]+)\ present\ ([0-9]+) ]]; then
+        TT_TIMING_PRECOMPILE_REASON="ok"
+        TT_TIMING_PRECOMPILE_S="${BASH_REMATCH[1]}"
+        # Kernels, not programs: the mock precompile queues per kernel.
+        TT_TIMING_PRECOMPILE_BUILT="${BASH_REMATCH[2]}"
+        TT_TIMING_PRECOMPILE_PROGRAMS=$(( BASH_REMATCH[2] + BASH_REMATCH[3] ))
+    fi
+    grep -a '^MOCK_WARM_DRIVER:' "$PYTEST_STDOUT_LOG" 2>/dev/null | sed 's/^/PRECOMPILE: /' >&2
 fi
 
 # Active Ethernet cores that did not return to base firmware. On Blackhole, a process built with

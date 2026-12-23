@@ -79,6 +79,15 @@ def test_unusable_warm_directory_does_not_stop_the_real_tests(tmp_path):
     assert "REAL_TEST_RAN" in output
 
 
+def test_warm_only_runs_no_real_test(tmp_path):
+    warm_dir = tmp_path / "occupied"
+    warm_dir.write_text("a file, not a directory")
+    source = "def test_real():\n    print('REAL_TEST_RAN')\n"
+    output = _run(tmp_path, source, f"--mock-warm-dir={warm_dir}", "--mock-warm-only")
+    assert "warm failed: FileExistsError" in output
+    assert "REAL_TEST_RAN" not in output
+
+
 def test_capture_cannot_outwait_a_short_jobs_warm_budget(tmp_path, monkeypatch):
     options = {"mock_warm_descriptor": None, "mock_warm_timeout": None, "mock_warm_job_timeout": 3}
     config = SimpleNamespace(getoption=options.get, pluginmanager=SimpleNamespace(get_plugin=lambda name: None))

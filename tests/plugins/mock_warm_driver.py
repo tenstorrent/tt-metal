@@ -27,6 +27,8 @@ Options:
   --mock-warm-timeout=<s>        limit of capture and the warm's tests (default 1200 s); its batched build runs to its end,
                                  unless the tests do not stop within STOP_GRACE_S
   --mock-warm-job-timeout=<min>  the CI job's own timeout: without --mock-warm-timeout the limit is a third of it
+  --mock-warm-only               end the session after the warm: no real test runs (a runner that starts pytest several
+                                 times, as eval_test_runner.sh does after a hang, warms once before the first)
 Inert in a process that already runs on a mock, on a simulator or Emule, in a pytest-xdist worker, and with --collect-only.
 """
 
@@ -77,6 +79,7 @@ def pytest_addoption(parser):
         type=float,
         help="the CI job's own timeout, min: the warm's limit is then a third of it (--mock-warm-timeout wins)",
     )
+    group.addoption("--mock-warm-only", action="store_true", help="end the session after the warm, run no real test")
     # Passed by the driver to its warm process, which runs only these tests.
     group.addoption("--mock-warm-node-ids", help="(set by the driver) file of the node ids the warm process runs")
 
@@ -162,6 +165,9 @@ def _run_warm(config, warm_dir, ids_file, descriptor, limit):
         "TT_METAL_EMULE_SOC_DESC_PATH",
         "TT_METAL_VISIBLE_DEVICES",
         "TT_VISIBLE_DEVICES",
+        # run_safe_pytest.sh's hang detection: nothing is launched on the mock, and its triage log means "board hung".
+        "TT_METAL_OPERATION_TIMEOUT_SECONDS",
+        "TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE",
     ):
         env.pop(key, None)
     (warm_dir / "mock_warm.json").unlink(missing_ok=True)
@@ -281,6 +287,8 @@ def pytest_collection_finish(session):
     reason = _inert_reason(config)
     if reason is not None:
         _say(config, f"inert ({reason})")
+        if config.getoption("mock_warm_only"):
+            pytest.exit("--mock-warm-only: inert, no warm", returncode=0)
         return
     if not session.items:
         return
@@ -303,4 +311,6 @@ def pytest_collection_finish(session):
                 _say(config, "capture used the warm's time budget: no warm")
     except Exception as error:  # best effort: the real run goes on
         _say(config, f"warm failed: {error!r}")
+    if config.getoption("mock_warm_only"):
+        pytest.exit("--mock-warm-only: warm done, no real run", returncode=0)
     _say(config, "real run starts")
