@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quasar 2.0 matmul: in0, in1 -> matmul (accumulating over kt in Dest) -> pack -> out0, using only the id-free
-// 2.0 compute API (legacy tile_regs_* Dest sections; for an unpack-to-Dest copy the caller borrows Dest from MATH
-// once per block, see compute_api_2_0_copy.h). The readers stream each section's operand tiles in the order the section
-// consumes them, so every tile is used once and popped.
+// 2.0 matmul (Quasar and Blackhole): in0, in1 -> matmul (accumulating over kt in Dest) -> pack -> out0, using only the
+// id-free 2.0 compute API (legacy tile_regs_* Dest sections; for an unpack-to-Dest copy the caller borrows Dest from
+// MATH once per block, see compute_api_2_0_copy.h). The readers stream each section's operand tiles in the order the
+// section consumes them, so every tile is used once and popped.
 //
 // Compile-time args: num_tiles (output tiles), kt, block, mode, transpose.
 //   block = 0 (tile mode): tiles_per_section output tiles per section; output tile j of a section is
