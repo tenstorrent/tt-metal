@@ -15,6 +15,7 @@ Run `fabric_decode` per rank (directly, via `tt-run`, or through `fabric_debug_t
 tt-run <workload options> build/tools/fabric_decode --capture-id <id>
 
 # Emit TypeScript declarations for DecodedFile (to stdout, or to --output)
+cmake --build build --target fabric_visualizer_types  # build/fabric_visualizer/decoded_types.d.ts
 build/tools/fabric_decode --emit-ts --output decoded.d.ts
 ```
 
