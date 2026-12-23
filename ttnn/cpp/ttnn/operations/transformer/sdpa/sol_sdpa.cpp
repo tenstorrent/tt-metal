@@ -216,17 +216,15 @@ ttnn::Tensor sol_ring_sdpa(
             barrier_kv = owned_sems[2];
         }
 
-        std::optional<uint32_t> pooled_num_workers = 1u;
+        std::optional<uint32_t> pooled_num_workers = 2u;
         if (const char* env_w = std::getenv("SOL_POOLED_AG_WORKERS")) {
             const int w = std::atoi(env_w);
             pooled_num_workers = (w > 0) ? std::optional<uint32_t>(static_cast<uint32_t>(w)) : std::nullopt;
         }
-        std::optional<uint32_t> pooled_num_buffers = std::nullopt;
+        std::optional<uint32_t> pooled_num_buffers = 2u;
         if (const char* env_b = std::getenv("SOL_POOLED_AG_BUFFERS")) {
             const int b = std::atoi(env_b);
-            if (b > 0) {
-                pooled_num_buffers = static_cast<uint32_t>(b);
-            }
+            pooled_num_buffers = (b > 0) ? std::optional<uint32_t>(static_cast<uint32_t>(b)) : std::nullopt;
         }
 
         const auto ag_topology = ttnn::ccl::convert_2d_to_1d_topology(topology);

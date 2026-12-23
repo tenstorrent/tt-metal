@@ -229,7 +229,7 @@ tt::tt_metal::ProgramDescriptor build_sol_threshold_program_descriptor(
     compute_kernel.core_ranges = core_grid_set;
     compute_kernel.compile_time_args = base_ct_args;
     compute_kernel.config = ComputeConfigDescriptor{
-        .math_fidelity = is_exact ? MathFidelity::HiFi4 : MathFidelity::HiFi2,
+        .math_fidelity = MathFidelity::HiFi4,
         .fp32_dest_acc_en = true,
         .dst_full_sync_en = true,
         .math_approx_mode = false,

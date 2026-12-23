@@ -29,7 +29,7 @@ constexpr uint32_t kComputeKernelIndex = 2;
 // Reader common runtime arg indices: 0 q_in, 1 k_in, 2 v_in, 3 shard_idx, 4 logical_n (or logical_n_tensor addr).
 constexpr uint32_t kReaderLogicalNCommonArgIdx = 4;
 
-constexpr uint32_t kRowsPerBatch = 8;
+constexpr uint32_t kRowsPerBatch = 4;
 constexpr uint32_t kBatchesInCb = 3;
 
 constexpr uint32_t kCbData = 0;
@@ -80,7 +80,7 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     const uint32_t nb = tt::div_up(shard_rows, args.block_size);
     const uint32_t nb_pad = tt::round_up(nb, tt::constants::TILE_HEIGHT);
     const uint32_t shard_block_tiles = nb_pad / tt::constants::TILE_HEIGHT;
-    const uint32_t num_units = 3u * num_heads * shard_block_tiles * head_dim_tiles;
+    const uint32_t num_units = 3u * num_heads * shard_block_tiles;
 
     const bool kv_diff_dtype = input_k.dtype() != input_q.dtype();
     const bool has_logical_n_tensor = tensor_args.logical_n_tensor.has_value();
@@ -105,7 +105,7 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
         });
     };
 
-    const uint32_t data_cb_tiles = kBatchesInCb * kRowsPerBatch;
+    const uint32_t data_cb_tiles = kBatchesInCb * kRowsPerBatch * head_dim_tiles;
     add_cb(kCbData, data_cb_tiles, kv_tile_bytes, kv_df);
     if (kv_diff_dtype) {
         add_cb(kCbQData, data_cb_tiles, bf16_tile_bytes, bf16_df);
@@ -114,9 +114,9 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     add_cb(kCbZero, 1, bf16_tile_bytes, bf16_df);
     add_cb(kCbMeta, 1, 64, tt::DataFormat::RawUInt32);
     add_cb(kCbPoolTable, tt::constants::TILE_HEIGHT, bf16_tile_bytes, bf16_df);
-    add_cb(kCbOutKv, 4, kv_tile_bytes, kv_df);
+    add_cb(kCbOutKv, 2u * head_dim_tiles, kv_tile_bytes, kv_df);
     if (kv_diff_dtype) {
-        add_cb(kCbOutQ, 4, bf16_tile_bytes, bf16_df);
+        add_cb(kCbOutQ, 2u * head_dim_tiles, bf16_tile_bytes, bf16_df);
     }
 
     const std::vector<uint32_t> base_ct_args = {
