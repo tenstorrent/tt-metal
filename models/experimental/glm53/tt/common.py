@@ -509,11 +509,33 @@ class MatmulDecodeDram:
             ttnn.ShardSpec(self.a_grid, [self.batch * m, self.k // self.a_cores], ttnn.ShardOrientation.ROW_MAJOR),
         )
 
-    def __call__(self, x: ttnn.Tensor, dtype=ttnn.bfloat16, output_core_grid=None) -> ttnn.Tensor:
+    def slot(self) -> ttnn.Tensor:
+        """A zeroed L1 tensor of this weight's shape, one slab on each weight core: what ``w_l1`` takes, filled from
+        ``self.w`` (``self.order[p]`` the slab of core p) by a prefetch."""
+        rank4 = [1, 1, self.k, self.batch * self.n]
+        return ttnn.from_torch(
+            torch.zeros(rank4),
+            dtype=self.w.dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.ctx.device,
+            memory_config=ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(self.b_grid, [self.k, rank4[-1] // self.b_cores], ttnn.ShardOrientation.ROW_MAJOR),
+            ),
+            mesh_mapper=self.ctx.replicate(),
+        )
+
+    def __call__(self, x: ttnn.Tensor, dtype=ttnn.bfloat16, output_core_grid=None, w_l1=None) -> ttnn.Tensor:
         """x as ``a_mem`` (or replicated, see there) -> the op's own output, no reshard either side: WIDTH_SHARDED
         ``[M, N / b_cores]`` on ``b_grid``; with ``output_core_grid`` (batched) the block-diagonal result folded to the
         token-major row ``[M, batch * N]`` and multicast whole to every core of that grid (HEIGHT_SHARDED) -- the
-        replicated A of the next ``MatmulDecodeDram`` when the grid is its ``b_grid``."""
+        replicated A of the next ``MatmulDecodeDram`` when the grid is its ``b_grid``. ``w_l1``: the weight in L1
+        (:meth:`slot`, already filled) instead of the DRAM slabs."""
+        if w_l1 is not None:
+            return ttnn.experimental.matmul_decode(
+                x, w_l1, dtype=dtype, output_core_grid=output_core_grid, swiglu=self.swiglu
+            )
         return ttnn.experimental.matmul_decode(
             x,
             self.w,

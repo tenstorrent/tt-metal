@@ -51,11 +51,16 @@ struct PersistentMoeRequestParams {
     uint32_t layer;
     tt::tt_metal::distributed::MeshSocket request_socket;
     Tensor partials;
+    // Per prefetch pair: the source shard each destination core (in shard order) reads; empty: its own index.
+    std::vector<std::vector<uint32_t>> prefetch_order;
 
     // Not an aggregate: reflection would try to default-construct the socket.
     PersistentMoeRequestParams(
-        uint32_t layer, const tt::tt_metal::distributed::MeshSocket& request_socket, const Tensor& partials) :
-        layer(layer), request_socket(request_socket), partials(partials) {}
+        uint32_t layer,
+        const tt::tt_metal::distributed::MeshSocket& request_socket,
+        const Tensor& partials,
+        std::vector<std::vector<uint32_t>> prefetch_order = {}) :
+        layer(layer), request_socket(request_socket), partials(partials), prefetch_order(std::move(prefetch_order)) {}
 
     auto attributes() const {
         using ttsl::reflection::Attribute;
@@ -63,6 +68,7 @@ struct PersistentMoeRequestParams {
         attrs.emplace_back("layer", layer);
         attrs.emplace_back("request_socket", request_socket);
         attrs.emplace_back("partials", partials);
+        attrs.emplace_back("prefetch_order", prefetch_order);
         return attrs;
     }
 };
@@ -74,6 +80,12 @@ struct PersistentMoeRequestInputs {
     std::optional<Tensor> streams;  // [1, 1, hc, D] bf16 ROW_MAJOR, L1 WIDTH_SHARDED over the partials' cores
     std::optional<Tensor> post;     // [1, 1, hc, 1] bf16 TILE
     std::optional<Tensor> comb;     // [1, 1, hc, hc] bf16 TILE
+    // The prefetch: while the MoE runs, this mesh's idle cores copy each prefetch_src (DRAM, ND-sharded) into the
+    // paired prefetch_dst (L1, sharded, the same shard size), one source shard a destination core. A source may have
+    // fewer shards than its destination has cores: the last cores' shards are left as they are. The op ends when both
+    // the sum and the copies are done; the destinations are overwritten in place.
+    std::vector<Tensor> prefetch_src;
+    std::vector<Tensor> prefetch_dst;
 };
 
 struct PersistentMoeRequestDeviceOperation {
@@ -119,6 +131,9 @@ Tensor persistent_moe_request(
     const Tensor& partials,
     const std::optional<Tensor>& streams = std::nullopt,
     const std::optional<Tensor>& post = std::nullopt,
-    const std::optional<Tensor>& comb = std::nullopt);
+    const std::optional<Tensor>& comb = std::nullopt,
+    const std::vector<Tensor>& prefetch_src = {},
+    const std::vector<Tensor>& prefetch_dst = {},
+    const std::vector<std::vector<uint32_t>>& prefetch_order = {});
 
 }  // namespace ttnn::prim

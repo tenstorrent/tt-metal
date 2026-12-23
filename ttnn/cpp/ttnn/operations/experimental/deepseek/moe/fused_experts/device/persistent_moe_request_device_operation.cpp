@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <variant>
 
 #include <tt-metalium/experimental/fabric/fabric.hpp>
@@ -25,6 +26,89 @@ using tt::tt_metal::distributed::SocketEndpoint;
 constexpr uint32_t kRequestHeaderBytes = 64;
 constexpr uint32_t kRequestStopLayer = 0xFFFFFFFFu;
 constexpr uint32_t kMinPartnerPackets = 4;
+constexpr uint32_t kNoShard = 0xFFFFFFFFu;  // moe_request_prefetch.cpp: no shard of this pair on the core
+
+uint32_t prefetch_shards(const Tensor& src) {
+    return static_cast<uint32_t>(src.buffer()->buffer_distribution_spec()->num_shards());
+}
+
+uint32_t prefetch_shard_bytes(const Tensor& src) {
+    return static_cast<uint32_t>(
+        src.buffer()->buffer_distribution_spec()->shard_shape_in_pages().volume() * src.buffer()->page_size());
+}
+
+std::vector<tt::tt_metal::CoreCoord> prefetch_cores(const Tensor& dst) {
+    const auto& spec = *dst.memory_config().shard_spec();
+    return tt::tt_metal::corerange_to_cores(
+        spec.grid, std::nullopt, spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+}
+
+void validate_prefetch(const PersistentMoeRequestParams& attributes, const PersistentMoeRequestInputs& tensors) {
+    TT_FATAL(
+        tensors.prefetch_src.size() == tensors.prefetch_dst.size() &&
+            tensors.prefetch_src.size() == attributes.prefetch_order.size(),
+        "persistent_moe_request: {} prefetch sources, {} destinations and {} orders must pair up",
+        tensors.prefetch_src.size(),
+        tensors.prefetch_dst.size(),
+        attributes.prefetch_order.size());
+    for (size_t i = 0; i < tensors.prefetch_src.size(); ++i) {
+        const auto& src = tensors.prefetch_src[i];
+        const auto& dst = tensors.prefetch_dst[i];
+        TT_FATAL(
+            src.storage_type() == StorageType::DEVICE && dst.storage_type() == StorageType::DEVICE &&
+                src.device() == tensors.input.device() && dst.device() == tensors.input.device(),
+            "persistent_moe_request: prefetch pair {} must be on the input's mesh",
+            i);
+        TT_FATAL(
+            src.memory_config().buffer_type() == BufferType::DRAM &&
+                src.buffer()->buffer_distribution_spec().has_value() &&
+                dst.memory_config().buffer_type() == BufferType::L1 && dst.memory_config().shard_spec().has_value(),
+            "persistent_moe_request: prefetch pair {} must be an ND-sharded DRAM source and a sharded L1 destination",
+            i);
+        const uint32_t dst_bytes = static_cast<uint32_t>(dst.buffer()->aligned_size_per_bank());
+        const uint32_t shards = prefetch_shards(src);
+        const auto cores = prefetch_cores(dst);
+        TT_FATAL(
+            src.dtype() == dst.dtype() && prefetch_shard_bytes(src) == dst_bytes && shards <= cores.size(),
+            "persistent_moe_request: prefetch pair {}: {} source shards of {} B do not fit {} destination shards of {} "
+            "B of the same dtype",
+            i,
+            shards,
+            prefetch_shard_bytes(src),
+            cores.size(),
+            dst_bytes);
+        const auto& order = attributes.prefetch_order[i];
+        TT_FATAL(
+            order.empty() || (order.size() == shards &&
+                              std::all_of(order.begin(), order.end(), [&](uint32_t s) { return s < shards; })),
+            "persistent_moe_request: prefetch pair {}'s order must name one of the {} source shards per core",
+            i,
+            shards);
+    }
+}
+
+// Every prefetching core and its runtime args (moe_request_prefetch.cpp): per pair {shard, source, destination}.
+std::map<tt::tt_metal::CoreCoord, std::vector<uint32_t>> prefetch_args(
+    const PersistentMoeRequestParams& attributes, const PersistentMoeRequestInputs& tensors) {
+    std::map<tt::tt_metal::CoreCoord, std::vector<uint32_t>> args;
+    const bool stop = attributes.layer == kRequestStopLayer;
+    const size_t pairs = tensors.prefetch_src.size();
+    for (size_t i = 0; i < pairs; ++i) {
+        const auto cores = prefetch_cores(tensors.prefetch_dst[i]);
+        const uint32_t shards = prefetch_shards(tensors.prefetch_src[i]);
+        const auto& order = attributes.prefetch_order[i];
+        for (uint32_t c = 0; c < shards; ++c) {
+            auto& a = args[cores[c]];
+            if (a.empty()) {
+                a.assign(3 * pairs, kNoShard);
+            }
+            a[3 * i] = stop ? kNoShard : (order.empty() ? c : order[c]);
+            a[3 * i + 1] = static_cast<uint32_t>(tensors.prefetch_src[i].buffer()->address());
+            a[3 * i + 2] = static_cast<uint32_t>(tensors.prefetch_dst[i].buffer()->address());
+        }
+    }
+    return args;
+}
 
 // This chip's side of the request socket: the core that sends the request, and the request's receivers.
 struct RequestEndpoints {
@@ -378,6 +462,7 @@ void PersistentMoeRequestDeviceOperation::validate_on_program_cache_miss(
             partials.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED,
         "persistent_moe_request: partials must be an L1 HEIGHT_SHARDED tensor on the input's mesh");
     partials_layout(attributes, input_row_bytes(input), request_page(attributes, input).block_rows);
+    validate_prefetch(attributes, tensors);
     if (hc_post(tensors)) {
         validate_hc_post(attributes, tensors);
     } else {
@@ -407,7 +492,10 @@ ttsl::hash::hash_t PersistentMoeRequestDeviceOperation::compute_program_hash(
         tensors.input,
         tensors.streams,
         tensors.post,
-        tensors.comb);
+        tensors.comb,
+        tensors.prefetch_src,
+        tensors.prefetch_dst,
+        attributes.prefetch_order);
 }
 
 tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::create_descriptor(
@@ -424,6 +512,7 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
     const uint32_t row_bytes = input_row_bytes(input);
     const bool stop = attributes.layer == kRequestStopLayer;
     ProgramDescriptor desc;
+    CoreRangeSet send_set;
     if (endpoints.has_value()) {
         auto* mesh = input.device();
         const auto src = mesh->get_fabric_node_id(coord);
@@ -445,6 +534,8 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
                 desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = senders, .initial_value = 0});
             }
         }
+
+        send_set = senders;
 
         constexpr uint32_t cb_page = tt::CBIndex::c_0;
         desc.cbs.push_back(CBDescriptor{
@@ -729,6 +820,50 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
     }
     desc.kernels.push_back(std::move(sum_reader));
     desc.kernels.push_back(std::move(sum_compute));
+
+    if (!tensors.prefetch_src.empty()) {
+        const auto args = prefetch_args(attributes, tensors);
+        std::vector<uint32_t> ct_args = {static_cast<uint32_t>(tensors.prefetch_src.size())};
+        for (const auto& src : tensors.prefetch_src) {
+            ct_args.push_back(prefetch_shard_bytes(src));
+        }
+        for (const auto& src : tensors.prefetch_src) {
+            TensorAccessorArgs(*src.buffer()).append_to(ct_args);
+        }
+        // RISCV_0, which only the request's senders use; on a sender that sums nothing, RISCV_1.
+        for (const bool on_sender : {false, true}) {
+            std::vector<CoreRange> ranges;
+            for (const auto& [core, a] : args) {
+                if (send_set.contains(core) == on_sender) {
+                    TT_FATAL(
+                        !on_sender || !sum_set.contains(core),
+                        "persistent_moe_request: core {} sends and sums, it has no data movement core to prefetch with",
+                        core);
+                    ranges.emplace_back(core, core);
+                }
+            }
+            if (ranges.empty()) {
+                continue;
+            }
+            KernelDescriptor kernel;
+            kernel.kernel_source =
+                "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/fused_experts/device/kernels/dataflow/"
+                "moe_request_prefetch.cpp";
+            kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+            kernel.core_ranges = CoreRangeSet(ranges).merge_ranges();
+            kernel.compile_time_args = ct_args;
+            kernel.config =
+                on_sender
+                    ? DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1}
+                    : DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
+            for (const auto& range : ranges) {
+                const auto& a = args.at(range.start_coord);
+                kernel.runtime_args.emplace_back(
+                    range.start_coord, KernelDescriptor::CoreRuntimeArgs(a.begin(), a.end()));
+            }
+            desc.kernels.push_back(std::move(kernel));
+        }
+    }
     return desc;
 }
 
@@ -744,6 +879,7 @@ void PersistentMoeRequestDeviceOperation::MultiCore::override_runtime_arguments(
     const uint32_t skip = attributes.layer == kRequestStopLayer ? 1u : 0u;
     // Kernel 0 is the request on a sending chip; the sums' data movement and compute follow, on every sum core.
     uint32_t sum_kernel = 0;
+    CoreRangeSet send_set;
     if (endpoints.has_value()) {
         auto* mesh = input.device();
         const auto src = mesh->get_fabric_node_id(*mesh_dispatch_coordinate);
@@ -760,6 +896,7 @@ void PersistentMoeRequestDeviceOperation::MultiCore::override_runtime_arguments(
             auto& args = tt::tt_metal::GetRuntimeArgs(program, 0, c);
             args[0] = attributes.layer;
             args[1] = input.buffer()->address();
+            send_set = send_set.merge(CoreRangeSet(CoreRange(c, c)));
         }
         sum_kernel = 1;
     }
@@ -777,6 +914,22 @@ void PersistentMoeRequestDeviceOperation::MultiCore::override_runtime_arguments(
         }
         tt::tt_metal::GetRuntimeArgs(program, sum_kernel + 1, c)[0] = skip;
     }
+    // The prefetch: the kernel off the senders, then the one on them, each if it has a core.
+    if (!tensors.prefetch_src.empty()) {
+        uint32_t kernel = sum_kernel + 2;
+        const auto prefetch = prefetch_args(attributes, tensors);
+        for (const bool on_sender : {false, true}) {
+            bool any = false;
+            for (const auto& [core, a] : prefetch) {
+                if (send_set.contains(core) == on_sender) {
+                    auto& args = tt::tt_metal::GetRuntimeArgs(program, kernel, core);
+                    std::copy(a.begin(), a.end(), args.data());
+                    any = true;
+                }
+            }
+            kernel += any ? 1u : 0u;
+        }
+    }
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::moe::fused_experts
@@ -790,12 +943,15 @@ Tensor persistent_moe_request(
     const Tensor& partials,
     const std::optional<Tensor>& streams,
     const std::optional<Tensor>& post,
-    const std::optional<Tensor>& comb) {
+    const std::optional<Tensor>& comb,
+    const std::vector<Tensor>& prefetch_src,
+    const std::vector<Tensor>& prefetch_dst,
+    const std::vector<std::vector<uint32_t>>& prefetch_order) {
     using OperationType =
         ttnn::operations::experimental::deepseek::moe::fused_experts::PersistentMoeRequestDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t(layer, request_socket, partials),
-        OperationType::tensor_args_t{input_tensor, streams, post, comb});
+        OperationType::operation_attributes_t(layer, request_socket, partials, prefetch_order),
+        OperationType::tensor_args_t{input_tensor, streams, post, comb, prefetch_src, prefetch_dst});
 }
 
 }  // namespace ttnn::prim

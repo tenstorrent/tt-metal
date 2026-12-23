@@ -219,6 +219,11 @@ void bind_fused_experts(nb::module_& mod) {
                 bfloat16 ROW_MAJOR, L1 WIDTH_SHARDED on the partials' cores in their order (hc <= 4).
             post: [1, 1, hc, 1] bfloat16 TILE, interleaved.
             comb: [1, 1, hc, hc] bfloat16 TILE, interleaved.
+            prefetch_src: DRAM ND-sharded tensors (e.g. the next layer's weights) that this mesh's idle cores copy
+                into L1 while the request is out, one shard a core.
+            prefetch_dst: Per source, the sharded L1 tensor it is copied into, in place: the same dtype and shard
+                bytes, at least as many shards (any past the source's are left as they are).
+            prefetch_order: Per source, the source shard each destination core reads; empty for its own index.
 
         Returns:
             ttnn.Tensor: the reduced row, in the input's spec, or with ``streams`` the new streams, in the
@@ -232,7 +237,10 @@ void bind_fused_experts(nb::module_& mod) {
         nb::arg("partials"),
         nb::arg("streams") = std::nullopt,
         nb::arg("post") = std::nullopt,
-        nb::arg("comb") = std::nullopt);
+        nb::arg("comb") = std::nullopt,
+        nb::arg("prefetch_src") = std::vector<ttnn::Tensor>{},
+        nb::arg("prefetch_dst") = std::vector<ttnn::Tensor>{},
+        nb::arg("prefetch_order") = std::vector<std::vector<uint32_t>>{});
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::moe::fused_experts::detail
