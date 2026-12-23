@@ -1057,7 +1057,7 @@ private:
         }
     }
 
-    // Every worker reads it: keep its line clean when the CPU hasn't changed.
+    // Every worker reads last_caller_cpu_: don't dirty its cache line when the CPU hasn't changed.
     void note_last_caller_cpu(int cpu) noexcept {
         if (last_caller_cpu_.load(std::memory_order_relaxed) != cpu) {
             last_caller_cpu_.store(cpu, std::memory_order_relaxed);
