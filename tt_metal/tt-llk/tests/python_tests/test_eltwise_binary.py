@@ -353,7 +353,7 @@ def _accumulated_output_dimensions(
 
 
 def _fp32_dest_pair(formats):
-    """32-bit DEST when either operand format or the output is Float32."""
+    """Pairs the dest_acc=Yes sweep keeps: Float32 on either side."""
     return (
         formats.input_format == DataFormat.Float32
         or formats.output_format == DataFormat.Float32
@@ -460,8 +460,10 @@ def _run_eltwise_binary_test(
     # Blackhole only for now. Wormhole keeps the default tolerance for Float32 x Float32 until a
     # Wormhole run across fidelities, acc_to_dest, transpose and broadcast (HiFi4 repeated, for
     # the HiFi4 + fp32 Dest issue #38306) confirms these budgets there.
+    # 32-bit Dest only: the golden sums the phases in fp32, and a 16-bit Dest rounds every phase.
     fp32_operands = (
         get_chip_architecture() == ChipArchitecture.BLACKHOLE
+        and dest_acc == DestAccumulation.Yes
         and formats.input_format == DataFormat.Float32
         and formats.input_format_B == DataFormat.Float32
         and formats.output_format in (DataFormat.Float32, DataFormat.Float16_b)

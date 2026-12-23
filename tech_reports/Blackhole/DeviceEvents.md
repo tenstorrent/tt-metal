@@ -88,8 +88,8 @@ the tile kind; the halt listener decodes x, y only for a tile source.
 4. **Test**: check the record, the mailbox word and the event end to end, as `ArcPmmCoreTypeTest` does for Tensix,
    Ethernet and DRAM cores, and for a kernel sending through `arc_pmm_prepare_message()`. What to expect depends on two
    things, which `device_event_test_utils.hpp` checks separately:
-   - **ARC takes the record**: ARC firmware 19.18 or later with device events on in its firmware table (telemetry
-     `FW_ACTIVE_CONFIG_0` bit 3), and coordinate translation on.
+   - **ARC takes the record**: ARC firmware with device events enabled (UMD's `FirmwareCapability::DEVICE_EVENTS`),
+     and coordinate translation on.
    - **The host reads the event**: KMD 2.14.0 or later, delivering this chip's firmware events.
 
    With both, the test checks the record, the mailbox word and the event. With ARC only, it checks the record and the
@@ -104,6 +104,7 @@ the tile kind; the halt listener decodes x, y only for a tile source.
 | A chip without its own PCIe link | It gets no events. Every Blackhole chip tt-metal opens has one. |
 | Coordinate translation off on the core's NoC | ARC reads tile records at translated coordinates, so without translation it does not take them, and the core skips its message (on NOC1 it would not reach ARC). |
 | KMD older than 2.14.0 | No listener starts. ARC still takes tile records (it clears the mailbox word and the magic), and drops them once its ring fills. |
+| KMD 2.14.0 or later that has not attached to ARC's ring | Only KMD's own events arrive. UMD logs a warning when the firmware has events enabled. |
 | ARC firmware without device events, or with them off in its firmware table | The listener runs but receives nothing. |
 
 For the L1 ECC halt, the host then falls back to polling: each host wait reads the halt records once it has been stalled

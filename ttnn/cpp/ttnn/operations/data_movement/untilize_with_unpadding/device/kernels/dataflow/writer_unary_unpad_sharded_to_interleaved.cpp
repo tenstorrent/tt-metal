@@ -32,6 +32,7 @@ void kernel_main() {
     auto num_rows = get_arg(args::num_rows);                    // padded rows owned by this core (multiple of 32)
     auto matrix_h_padded = get_arg(args::matrix_h_padded);      // padded height of one matrix
     auto matrix_h_logical = get_arg(args::matrix_h_logical);    // logical (real) height of one matrix
+    auto num_matrices = get_arg(args::num_matrices);            // matrices in the tensor
     auto block_row_size = get_arg(args::block_row_size);        // DFB row stride in bytes (padded width)
     auto row_size_unpadded = get_arg(args::row_size_unpadded);  // bytes written per row (logical width)
     auto ntiles_per_row = get_arg(args::ntiles_per_row);        // tiles per tile-row (DFB wait/pop granularity)
@@ -53,7 +54,8 @@ void kernel_main() {
         dfb_out0.wait_front(ntiles_per_row);
         uint32_t l1_read_addr = dfb_out0.get_read_ptr();
         for (uint32_t j = 0; j < TILE_HEIGHT; j++) {
-            if (rr < matrix_h_logical) {
+            // Rows past the last matrix are padding of the last shard and map to no output page.
+            if (m < num_matrices && rr < matrix_h_logical) {
                 CoreLocalMem<uint32_t> src(l1_read_addr);
                 noc.async_write(
                     src,

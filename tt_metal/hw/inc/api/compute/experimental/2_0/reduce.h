@@ -61,7 +61,7 @@ ALWI void reduce_init(LLKOperand<DF, DS> /*data*/, LLKOperand<SF, SS> /*scaler*/
     static_assert(is_legal_tile_shape(SS), "reduce_init: illegal scaler tile shape.");
     static_assert(is_legal_tile_shape(OS), "reduce_init: illegal output tile shape.");
     static_assert(
-        !(reduce_dim == ReduceDim::REDUCE_ROW && reduce_type != PoolType::MAX) || same_tile_shape(DS, SS),
+        !(reduce_dim == ReduceDim::REDUCE_ROW && reduce_type != PoolType::MAX) || DS == SS,
         "reduce_init: REDUCE_ROW (non-MAX) unpacks the scaler with the data's face geometry, so they need the same "
         "tile shape.");
     UNPACK((llk_unpack_AB_reduce_init_impl<reduce_type, reduce_dim>(DS, SS)));

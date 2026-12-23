@@ -56,7 +56,7 @@ Conv3dOpTest.ForwardBackwardNoBias
 
 # MLP and MoE
 SwiGLUBackwardTest.BackwardAccuracy_1x1x32x32
-MoeFfnSwigluForwardTest.Small_E2_H64_I128
+MoeFfnSwigluOpTest.Silu_MatchesReference_E2_H64_I128
 MoeGroupTest.BasicShape
 MoeUngroupTest.Basic
 VariableMatmulTest.MinimalParity_OnDeviceInputAndWeightK_TransposeA

@@ -91,3 +91,12 @@ def test_moreh_abs_pow_rejects_other_output_dtype(device, expect_error):
     )
     with expect_error(RuntimeError, "must match the input dtype"):
         ttnn.moreh_abs_pow(x, 2.0, output=out)
+
+
+@pytest.mark.merge_gate
+def test_moreh_abs_pow_rejects_smaller_output(device, expect_error):
+    # The program writes the whole result, sized from the input; a smaller output would be overrun.
+    x = ttnn.from_torch(torch.rand(1, 1, 512, 512) + 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.from_torch(torch.zeros(1, 1, 32, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "must match the input shape"):
+        ttnn.moreh_abs_pow(x, 2, output=out)

@@ -54,7 +54,7 @@ from models.demos.common.prefill.runners.migration import (
     migration_table_path,
     setup_kv_chunk_table,
 )
-from models.demos.common.prefill.runners.pass_schedule import builds_kv_chunk_table
+from models.demos.common.prefill.runners.pass_schedule import RankSlice, builds_kv_chunk_table
 from models.demos.common.prefill.runners.runner_utils import (
     MTP_PAD_TOKEN_ID,
     SP_AXIS,
@@ -1734,6 +1734,18 @@ def _runner_mesh(rank: int, num_ranks: int):
     ttnn.close_mesh_device(mesh_device)
 
 
+def _rank_layer_fields(first_pos: int, num_pos: int, rank_slice: RankSlice | None) -> str:
+    """Rank log fields used by the CI summary to associate completions with stages."""
+    positions = f"[{first_pos}, {first_pos + num_pos})"
+    if rank_slice is None:
+        return f"layers={positions}"
+    first = rank_slice.first_layer
+    return (
+        f"passes={positions} loop_passes={rank_slice.loop_passes} "
+        f"layers=[{first}, {first + rank_slice.num_layers}) acks={positions}"
+    )
+
+
 def main() -> None:
     if ADAPTER is None:
         raise ValueError("Set PREFILL_MODEL or PREFILL_MANIFEST before loading the runner")
@@ -1775,26 +1787,18 @@ def main() -> None:
         ), f"PREFILL_PP_LAYER_OFFSET={PP_LAYER_OFFSET} puts rank {rank} past layer {MODEL_POSITIONS}"
         kv_only_last_layer = kv_only_last_layer and first_layer_idx + num_my_layers == MODEL_POSITIONS
     loop_passes = None
-    positions = ""
-    acks = ""
-    if PASS_SCHEDULE is not None:
-        # The ids its trunk positions ack under, in run order (pass_schedule.loop_ack_id): a later loop pass acks
-        # past the model's layers, so the CI summary times this rank's stage by these, not by its layers.
-        ack_runs = PASS_SCHEDULE.ack_ranges(first_layer_idx, num_my_layers)
-        acks = "acks=" + "+".join(f"[{lo}, {hi})" for lo, hi in ack_runs) + " "
-        # The rank's pass positions -> the blocks it builds and the loop passes it runs them in.
-        first_pos, num_pos = first_layer_idx, num_my_layers
-        rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos)
+    first_pos, num_pos = first_layer_idx, num_my_layers
+    rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos) if PASS_SCHEDULE is not None else None
+    if rank_slice is not None:
         first_layer_idx, num_my_layers, loop_passes = (
             rank_slice.first_layer,
             rank_slice.num_layers,
             rank_slice.loop_passes,
         )
-        positions = f"passes=[{first_pos}, {first_pos + num_pos}) loop_passes={loop_passes} "
     print(
         f"[pp rank {rank}/{num_ranks}] stage={stage}/{num_stages} host_rank={layout.host_rank_of(rank)} "
-        f"mesh={GLOBAL_MESH_SHAPE} {positions}layers=[{first_layer_idx}, "
-        f"{first_layer_idx + num_my_layers}) {acks}is_first={is_first_rank} is_last={is_last_rank} "
+        f"mesh={GLOBAL_MESH_SHAPE} {_rank_layer_fields(first_pos, num_pos, rank_slice)} "
+        f"is_first={is_first_rank} is_last={is_last_rank} "
         f"chunk_size={CHUNK_SIZE} forward_chunks={FORWARD_CHUNKS} max_seq_len={MAX_SEQ_LEN} num_users={NUM_USERS} "
         f"sp={_sp} tp={_tp} sp_axis={SP_AXIS} traced={int(USE_TRACE)}",
         flush=True,

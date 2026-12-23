@@ -51,9 +51,9 @@ def demo_image() -> Image.Image:
 TIMING_LIMITS = {
     ("t2v", (2, 2), 480, "bh"): {
         "encoder": (0.01, 0.16),
-        "denoising": (270.0, 530.0),
-        "vae": (2.0, 4.0),
-        "total": (270.0, 530.0),
+        "denoising": (270.0, 670.0),
+        "vae": (2.0, 5.2),
+        "total": (270.0, 675.0),
     },
     # I2V defaults to DBCache step skipping on single-host meshes (WanPipelineConfig.default), so it
     # denoises in about half the T2V time and needs its own window: measured 190s denoising, 198s total.

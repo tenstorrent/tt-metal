@@ -71,21 +71,6 @@ inline void check_device_tensor(
     }
 }
 
-// Checks that `tensor` uses the default 32x32 tiles. Kernels that count 32x32 tiles and walk the tensor's own pages
-// agree on the tile count only then.
-inline void check_default_tile(const ttnn::Tensor& tensor, std::string_view op, std::string_view name) {
-    const auto& tile = tensor.tensor_spec().tile();
-    TT_FATAL(
-        tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH,
-        "{}: {} tiles must be {}x{}, got {}x{}",
-        op,
-        name,
-        tt::constants::TILE_HEIGHT,
-        tt::constants::TILE_WIDTH,
-        tile.get_height(),
-        tile.get_width());
-}
-
 // Checks that `tensor` is padded only up to whole tiles. Kernels that take tile counts from the padded shape and masks
 // from the logical one misplace tiles under custom padding, even when the logical shapes match. TILE layout holds a 1D
 // tensor [N] as the one row [1, N], so its padded shape has two dims.
@@ -101,6 +86,23 @@ inline void check_tile_padding(const ttnn::Tensor& tensor, std::string_view op, 
         name,
         tensor.padded_shape(),
         tensor.logical_shape());
+}
+
+// Checks that `tensor` uses the default tile: 32x32, not transposed. Kernels that take page sizes and in-tile offsets
+// from the tile constants read any other tile geometry as if it were the default one.
+inline void check_default_tile(const ttnn::Tensor& tensor, std::string_view op, std::string_view name) {
+    const auto& tile = tensor.tensor_spec().tile();
+    const bool transposed = tile.get_transpose_within_face() || tile.get_transpose_of_faces();
+    TT_FATAL(
+        tile == tt::tt_metal::Tile() && !transposed,
+        "{}: {} tiles must be {}x{}, got {}x{}{}. Transposed tiles are not supported",
+        op,
+        name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tile.get_height(),
+        tile.get_width(),
+        transposed ? " transposed" : "");
 }
 
 // Checks that `tensor` has the logical shape `expected` and only tile padding, so its tile grid follows from it.
