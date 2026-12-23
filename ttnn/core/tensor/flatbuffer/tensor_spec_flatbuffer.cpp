@@ -299,16 +299,21 @@ flatbuffers::Offset<flatbuffer::MemoryConfig> to_flatbuffer(
 }
 
 tt::tt_metal::MemoryConfig from_flatbuffer(const flatbuffer::MemoryConfig* config) {
+    const auto memory_layout = from_flatbuffer(config->memory_layout());
     std::optional<tt::tt_metal::ShardSpec> shard_spec;
     std::optional<tt::tt_metal::NdShardSpec> nd_shard_spec;
-    if (config->shard_spec()) {
-        shard_spec = from_flatbuffer(config->shard_spec());
-    }
-    if (config->nd_shard_spec()) {
-        nd_shard_spec = from_flatbuffer(config->nd_shard_spec());
+    // A file written before MemoryConfig rejected it can hold an INTERLEAVED config with a shard spec, and the ND spec
+    // derived from it. Allocation ignores both, and an op rebuilding the config from them would throw, so drop them.
+    if (memory_layout != tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
+        if (config->shard_spec()) {
+            shard_spec = from_flatbuffer(config->shard_spec());
+        }
+        if (config->nd_shard_spec()) {
+            nd_shard_spec = from_flatbuffer(config->nd_shard_spec());
+        }
     }
     return tt::tt_metal::create_memory_config_with_prepopulated_shard_specs({
-        .memory_layout = from_flatbuffer(config->memory_layout()),
+        .memory_layout = memory_layout,
         .buffer_type = from_flatbuffer(config->buffer_type()),
         .shard_spec = shard_spec,
         .nd_shard_spec = nd_shard_spec,

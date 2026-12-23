@@ -3,23 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Chunked-prefill test for TtPrefillTransformer (DeepSeek V3, N layers).
-
-Runs chunked prefill through a specified number of layers (5, 10, or 61 = full model), processing
-the sequence in 5*1024 = 5120-token chunks into a KV cache for ONE user of length 55*1024 = 56320.
-Each layer attends to its own cache slot; chunks are driven in order so a layer's KV is populated
-before the next chunk reads it. The MoE path is unchanged from the single-shot transformer; only
-the MLA path runs chunked (is_chunked=True).
-
-Per-layer decoder outputs are PCC-compared against the precomputed golden DeepSeek-R1 trace. To keep
-host memory bounded (61 full-sequence tensors would be ~100GB) the comparison is done per chunk per
-layer, reading only each layer's chunk slice from the trace.
-
-Requires an 8x4 Blackhole mesh and (env from the task):
-    TT_DS_PREFILL_TTNN_CACHE=/mnt/models/DeepSeek-R1-0528-Cache/DeepSeek-R1-0528-Cache-prefill_secure
-    DEEPSEEK_V3_HF_MODEL=/mnt/models/deepseek-ai/DeepSeek-R1-0528
-    TT_DS_PREFILL_HOST_REF_CACHE=/mnt/models/deepseek-prefill-cache/goldened
-Override the trace dir with PREFILL_TRACE_DIR.
+Chunked prefill accuracy and performance for GLM and Kimi K3.
+Override the trace directory with PREFILL_TRACE_DIR.
 
 Capturing a real prompt's layer outputs: see LayerOutputCapture.
 """
@@ -42,15 +27,11 @@ import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole, profiler
 from models.demos.common.prefill.runners.runner_utils import resolve_trace_dir
-from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.tests._reuse import acquire_transformer, finish_transformer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    moe_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
 )
@@ -112,14 +93,14 @@ SEQ_CACHE_NOPCC = 100 * 1024  # 102400 KV cache length (1 user)
 # The real-data capture (LayerOutputCapture): one chunk past a 512K cache.
 CAPTURE_CHUNKS = 101
 
-# GLM rows only; the Kimi/Mistral rows keep their own device params.
+# GLM rows only; the Kimi rows keep their own device params.
 GLM_L1_SMALL_SIZE = GLM53Config.L1_SMALL_SIZE
 
 
 def _glm_payload():
     """GLM's fabric payload, the runner's: TtMoe's through moe_block_fabric_payload_size (GLM's MoE is the MoE block,
     tt/moe_impl.py: its split row's payload, 6208 B)."""
-    return moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config))
+    return moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE)
 
 
 def _k3_device_params():
@@ -128,7 +109,7 @@ def _k3_device_params():
     return moe_block_device_params(
         KimiK3Config,
         fabric2d_device_params(
-            fabric_payload_size=moe_fabric_payload(KimiK3Config),
+            fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE,
             l1_small_size=KimiK3Config.L1_SMALL_SIZE,
             trace_region_size=256 * 1024 * 1024,
             fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
@@ -150,7 +131,7 @@ def _resolve_trace_dir(variant) -> Path:
     return resolve_trace_dir(configured)
 
 
-# Full 55k (56320) sequence in varied chunks (same split as test_prefill_block_chunked's full55k):
+# Full 55k (56320) sequence in varied chunks:
 # requested prefix [1k,2k,3k,4k,5k,3k,2k,5k] (=25600) + a varied tail (=30720) of non-1024-aligned
 # sizes that exercise mid-tile rotation offsets. Every split is a multiple of 32 and <= CHUNK.
 _PADDED_FULL_55K = [
@@ -234,7 +215,7 @@ def _pad_overrun_summary(seq_len_cache, overruns):
 # DEVICE_FP32 rename because the gate is only one of several drift sources and FP32 does not
 # meaningfully improve the depth-dominated tail: on DEVICE_FP32 the measured min per-layer PCC at
 # L61 is 0.888930 (deepseek_v3, torus-xy-8x4, chunks11, layer 60), so 0.88 stays the tightest safe
-# floor across all L61 variants (Kimi/GLM/Mistral share this constant).
+# floor across all L61 variants (Kimi/GLM share this constant).
 LAYER_PCC_THRESHOLD = 0.88
 # Floors for the deep KV / indexer-K cache PCC so a future regression fails the test. KVPE nope bottoms
 # ~0.86 (glm_5_3 @L75); indexer-K nope 0.980 (glm_5_3 captures layers 0-2 + every 4th).
@@ -255,27 +236,6 @@ def _sparse_cache_format(has_indexer, kv_cache_format):
     return kv_cache_format or MlaKvCacheFormat.BF16_RM
 
 
-# Per-chunk baseline medians (seconds) for the perf gate, derived from completed Galaxy runs. Keyed by
-# (num_layers, n_chunks, num_iters) so only exact calibrated configs are gated; every other combo
-# in the sweep stays record-only. Each list has one entry per chunk (index c == chunk c). Recalibrate
-# from completed Galaxy runs using the exact CI configuration and flags, and record the source run.
-#
-# Traced and untraced get SEPARATE tables and SEPARATE margins, selected by mode in
-# `kimi_chunked_perf_gate` -- a traced baseline can never gate an untraced run or vice versa. The two
-# are different regimes: traced follows the KV-depth ramp, while untraced also pays host-dispatch
-# overhead, which can dominate the early chunks and obscure that ramp.
-KIMI_TRACED_BASELINE_CHUNK_TIMES_S = {
-    # test_kimi_prefill_transformer_chunked_perf[...-L61-preload0-chunks_eleven-ten_iters-traced]
-    # (55k / code_debug), TP-deduped KV cache. Per-chunk median of CI run 42221158458 / job 127907825353.
-    (61, 11, 10): [0.302, 0.317, 0.348, 0.378, 0.409, 0.440, 0.464, 0.499, 0.537, 0.576, 0.612],
-}
-KIMI_UNTRACED_BASELINE_CHUNK_TIMES_S = {
-    # test_kimi_prefill_transformer_chunked_perf[...-L61-preload0-chunks_eleven-ten_iters-notrace]
-    # 55k / code_debug, TP-deduped KV cache; medians over nine post-warmup iterations, with the routed
-    # expert overlapped with combine_fabric2d. CI run 42214174243 / job 127885734290.
-    (61, 11, 10): [0.310, 0.319, 0.351, 0.381, 0.413, 0.444, 0.468, 0.503, 0.543, 0.582, 0.616],
-}
-
 # Per-mode +/- tolerance band around each baseline chunk median (fraction). Traced replays a captured
 # program, so the device is its only noise source; untraced re-dispatches from host every iteration and
 # carries the op2op gap, so it needs the wider band. Overridable per test via the perf_margin pytest
@@ -295,68 +255,6 @@ GLM_TRACED_BASELINE_CHUNK_TIMES_S = {
 
 GLM_TRACED_PERF_MARGIN = TRACED_PERF_MARGIN
 
-MISTRAL4_TRACED_PERF_MARGIN = 0.10
-# Untraced also tolerates one out-of-band chunk: isolated single-chunk spikes are ordinary here.
-MISTRAL4_UNTRACED_PERF_MARGIN = 0.10
-MISTRAL4_UNTRACED_MAX_OUT_OF_BAND = 1
-
-# Traced and untraced are different regimes, so neither table can gate the other. Only (36, 20, 10)
-# is armed; other parametrizations have no key and stay record-only. Values are per-chunk medians
-# from a CI run, not a galaxy box.
-MISTRAL4_TRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] = {
-    # Cut on bh_sc1_high_power (run 40610708699 / job 122574403753), with the routed expert overlapped with
-    # combine_fabric2d.
-    # On plain bh_sc1 the same rows split into two clusters 1.5x apart depending on the box.
-    (36, 20, 10): [
-        0.076,
-        0.081,
-        0.086,
-        0.092,
-        0.097,
-        0.102,
-        0.110,
-        0.113,
-        0.118,
-        0.124,
-        0.131,
-        0.132,
-        0.138,
-        0.143,
-        0.148,
-        0.154,
-        0.159,
-        0.166,
-        0.170,
-        0.175,
-    ],
-}
-MISTRAL4_UNTRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] = {
-    # Mean of per-chunk medians on bh_sc1_high_power (runs 48718004576 and 48934224239).
-    # Host-dispatch bound and flat with depth, so this row catches an eager-dispatch regression.
-    (36, 20, 10): [
-        0.210,
-        0.210,
-        0.210,
-        0.211,
-        0.212,
-        0.212,
-        0.210,
-        0.210,
-        0.210,
-        0.211,
-        0.212,
-        0.210,
-        0.212,
-        0.212,
-        0.210,
-        0.212,
-        0.212,
-        0.212,
-        0.212,
-        0.209,
-    ],
-}
-
 # Deepest config whose per-layer PCC is asserted; deeper runs (L61) stay record-only until their
 # accumulation headroom is pinned.
 GATED_LAYER_DEPTH = 10
@@ -369,8 +267,7 @@ TRACE_KV_CACHE_PCC_THRESHOLD = 0.96
 
 def _load_metadata_token_ids(trace_dir: Path, total_len: int, require_full: bool = False) -> torch.Tensor:
     """Input token ids from a golden, truncated to total_len. `require_full` for the PCC callers: a
-    golden shorter than the row indexes past every golden tensor, not just this one (Mistral's is
-    15,360, so full55k raises IndexError), and a missing prerequisite should skip rather than fail.
+    short golden must skip the row before a caller indexes beyond it.
     The no-PCC caller tiles a short golden instead -- it compares nothing."""
     with open(trace_dir / "metadata.json") as f:
         md = json.load(f)
@@ -745,559 +642,6 @@ def _preload_indexer_k_prefix_from_trace(
     ttnn.synchronize_device(mesh_device)
 
 
-def run_chunked_transformer_padded(
-    variant,
-    config,
-    mesh_device,
-    weight_cache_path,
-    num_layers,
-    splits,
-    gate_fallback_mode,
-    num_links,
-    topology,
-    routing_use_l1_small_for_semaphores=False,
-):
-    """Chunked prefill through num_layers with VARIABLE/partial chunks `splits` (each run as a full
-    CHUNK-wide tile padded with a pad token). Exercises the rotated + partial MLA path across the full
-    55k sequence. One shared num_layers-slot KV cache; per chunk per layer we un-rotate, scatter the
-    VALID rows, and PCC the valid region [kv_actual:valid_end) against the trace."""
-    if weight_cache_path is None:
-        pytest.skip(f"pretrained weights unavailable (set {variant.ttnn_cache_env} + {variant.env_var})")
-    trace_dir = _resolve_trace_dir(variant)
-    if not trace_dir.exists():
-        pytest.skip(f"golden trace not found: {trace_dir}")
-    layout = variant.prefill_trace_layout
-
-    profiler.clear()
-    profiler.start("total_test_time")
-
-    sp_axis, tp_axis = 0, 1
-    mesh_shape = list(mesh_device.shape)
-    sp = mesh_shape[sp_axis]
-    tp = mesh_shape[tp_axis]
-    assert (sp, tp) == (8, 4), f"this test targets mesh-8x4, got {mesh_shape}"
-    tile = ttnn.TILE_SIZE
-
-    chunk_local = CHUNK // sp
-    total_len = sum(splits)
-    for v in splits:
-        assert 0 < v <= CHUNK and v % tile == 0, f"split {v} must be tile-aligned and <= {CHUNK}"
-
-    # Real-token cache, pad tail off the end (see _padded_cache_len).
-    seq_len_cache, pad_overruns = _padded_cache_len(splits)
-
-    emb_dim = config.hidden_size
-    kvpe_dim = config.qk_rope_head_dim + config.kv_lora_rank
-    config.max_seq_len = seq_len_cache
-
-    logger.info(
-        f"chunked-padded transformer: num_layers={num_layers} mesh={mesh_shape} splits={splits} "
-        f"total_len={total_len} cache={seq_len_cache} chunk={CHUNK}"
-    )
-    logger.info(_pad_overrun_summary(seq_len_cache, pad_overruns))
-
-    token_ids_full = _load_metadata_token_ids(trace_dir, total_len, require_full=True)
-
-    effective_cache_path = weight_cache_path / f"{sp}x{tp}"
-    experts_per_chip = variant.model_config.NUM_ROUTED_EXPERTS // (sp * tp)
-    assert TtPrefillTransformer.check_cache_complete(
-        effective_cache_path,
-        num_layers,
-        experts_per_chip=experts_per_chip,
-        first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
-        model_cfg=variant.model_config,
-    ), f"TTNN cache incomplete for {num_layers} layers at {effective_cache_path}"
-
-    profiler.start("tt_transformer_creation")
-    transformer = TtPrefillTransformer(
-        mesh_device=mesh_device,
-        config=config,
-        model_cfg=variant.model_config,
-        state_dict={},
-        num_layers=num_layers,
-        seq_len=CHUNK,
-        max_seq_len=seq_len_cache,
-        dispatch_buffer_capacity_factor=8,
-        num_links=num_links,
-        topology=topology,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_balanced=False,
-        gate_fallback_mode=gate_fallback_mode,
-        weight_cache_path=effective_cache_path,
-        is_chunked=True,
-        slot_num=1,
-        routing_use_l1_small_for_semaphores=routing_use_l1_small_for_semaphores,
-    )
-    ttnn.synchronize_device(mesh_device)
-    gc.collect()
-    profiler.end("tt_transformer_creation")
-
-    tt_kvpe_cache = init_mla_kv_cache(
-        cache_format=MlaKvCacheFormat.BFP8_TILE,
-        hf_config=config,
-        mesh_device=mesh_device,
-        seq_len=seq_len_cache,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        num_kvpe_cache_layers=num_layers,
-        num_users=1,
-    )
-
-    mesh_device.enable_program_cache()
-    layer_min_pcc = {i: 1.0 for i in range(num_layers)}
-
-    profiler.start("tt_forward")
-    ka = 0
-    for c, isl in enumerate(splits):
-        kv_actual = ka
-        valid_end = kv_actual + isl
-        ka += isl
-
-        positions = rotated_chip_positions(kv_actual, sp, chunk_local)
-        flat = [positions[ch][r] for ch in range(sp) for r in range(chunk_local)]  # global pos, len CHUNK
-        gather_idx = torch.tensor([min(gp, total_len - 1) for gp in flat], dtype=torch.long)
-        chunk_tok = token_ids_full[gather_idx].clone()  # REORDER (block-cyclic gather)
-        chunk_tok[torch.tensor([gp >= valid_end for gp in flat])] = 0  # PAD positions -> pad token (masked)
-
-        tt_tokens = ttnn.from_torch(
-            chunk_tok.reshape(sp, 1, chunk_local),
-            device=mesh_device,
-            dtype=ttnn.uint32,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_shape), dims=(0, None)),
-        )
-
-        # forward (not a separate forward_chunk) drives the chunked path via actual_start/actual_end;
-        # it uses self.indexed_rope, and with return_intermediates snapshots each layer to host as
-        # intermediates["layer_i"] (the last rank returns that dict; there is no norm/LM-head tail).
-        layer_outputs = transformer.forward(
-            tt_tokens,
-            tt_kvpe_cache,
-            actual_isl=isl,
-            actual_start=kv_actual,
-            actual_end=valid_end,
-            cache_user_id=0,
-            return_intermediates=True,
-        )
-        ttnn.synchronize_device(mesh_device)
-
-        valid_pairs = [(row, gp) for row, gp in enumerate(flat) if gp < valid_end]
-        src = torch.tensor([row for row, _ in valid_pairs], dtype=torch.long)
-        dst = torch.tensor([gp - kv_actual for _, gp in valid_pairs], dtype=torch.long)  # 0..isl-1
-
-        for i in range(num_layers):
-            # host snapshot [1, CHUNK, emb] (SP-seq + TP-hidden concatenated); index [0] -> [CHUNK, emb].
-            out_flat = layer_outputs[f"layer_{i}"][0].to(torch.float32)
-
-            natural = torch.zeros(isl, emb_dim, dtype=torch.float32)
-            natural[dst] = out_flat[src]  # un-rotate valid rows -> natural order [kv_actual, valid_end)
-            ref = _ref_layer_slice(trace_dir, layout, i, kv_actual, valid_end)
-            _, pcc = comp_pcc(ref, natural)
-            layer_min_pcc[i] = min(layer_min_pcc[i], pcc)
-            # Log every per-layer/per-chunk PCC so a failure localises to the first bad (chunk, layer);
-            # the run-wide minimum is asserted after the loop.
-            logger.info(f"  chunk {c} (kv_actual={kv_actual} isl={isl}) layer {i} PCC: {pcc:.6f}")
-            if pcc < LAYER_PCC_THRESHOLD:
-                logger.warning(f"  chunk {c} layer {i} PCC {pcc:.6f} below {LAYER_PCC_THRESHOLD}")
-        logger.info(f"  chunk {c} done (kv_actual={kv_actual} isl={isl}, {num_layers} layers)")
-    profiler.end("tt_forward")
-
-    logger.info("Per-layer min PCC across chunks:")
-    for i in range(num_layers):
-        logger.info(f"  layer {i}: {layer_min_pcc[i]:.6f}")
-
-    # Asserted at every depth, full-depth included: a routing/layout regression here (e.g. a wrong
-    # per-chip real-token split under rotation) collapses PCC, and a record-only run would go green.
-    overall_min = min(layer_min_pcc.values())
-    assert overall_min >= LAYER_PCC_THRESHOLD, f"min per-layer PCC {overall_min:.6f} < {LAYER_PCC_THRESHOLD}"
-
-    _record_kv_cache_pcc(
-        trace_dir,
-        layout,
-        tt_kvpe_cache,
-        mesh_device,
-        sp,
-        num_layers,
-        seq_len_cache,
-        total_len,
-        config.kv_lora_rank,
-    )
-
-    profiler.end("total_test_time")
-    logger.success(
-        f"Chunked-padded transformer passed (num_layers={num_layers}, {len(splits)} chunks, "
-        f"min PCC {overall_min:.6f})"
-    )
-    for key in profiler.times:
-        logger.info(f"  {key}: {profiler.get(key) * 1000:.2f} ms")
-
-
-def run_chunked_transformer(
-    variant,
-    config,
-    mesh_device,
-    weight_cache_path,
-    num_layers,
-    n_chunks,
-    gate_fallback_mode,
-    num_links,
-    topology,
-    routing_use_l1_small_for_semaphores=False,
-    preload_isl=0,
-):
-    if weight_cache_path is None:
-        pytest.skip(f"pretrained weights unavailable (set {variant.ttnn_cache_env} + {variant.env_var})")
-    trace_dir = _resolve_trace_dir(variant)
-    # KV dedup is DERIVED, not a test axis: the sparse (DSA) path stripes its KVPE + indexer-key caches
-    # across SP*TP and has no other layout (ttMLA derives the same thing from the config), while dense
-    # models keep TP-replicated caches. Deriving it from the SAME helper the model builds from is what
-    # keeps this test's cache allocation and readback un-rotation in step with the model -- a mismatch
-    # here reads back 1/tp of the tokens, or broadcasts the wrong way, rather than failing cleanly.
-    tp_shard_kv = resolve_has_indexer(config)
-    if not trace_dir.exists():
-        pytest.skip(f"golden trace not found: {trace_dir}")
-    layout = variant.prefill_trace_layout
-
-    profiler.clear()
-    profiler.start("total_test_time")
-
-    sp_axis, tp_axis = 0, 1
-    mesh_shape = list(mesh_device.shape)
-    sp = mesh_shape[sp_axis]
-    tp = mesh_shape[tp_axis]
-    assert (sp, tp) == (8, 4), f"this test targets mesh-8x4, got {mesh_shape}"
-
-    chunk_local = CHUNK // sp  # 640
-    assert preload_isl % CHUNK == 0, f"preload_isl ({preload_isl}) must be a multiple of CHUNK ({CHUNK})"
-    measured_len = n_chunks * CHUNK
-    total_len = preload_isl + measured_len
-    assert (
-        total_len <= SEQ_CACHE
-    ), f"preload_isl {preload_isl} + {n_chunks} chunks ({measured_len}) = {total_len} exceed cache {SEQ_CACHE}"
-
-    # conftest's _resolve_config_only is lru_cache'd, so this object is shared process-wide: mutating
-    # max_seq_len / rope_scaling in place would leak into every later test of the same variant in the same
-    # session. Deep-copy first, as test_prefill_block_loop.py does for the same reason.
-    config = copy.deepcopy(config)
-    emb_dim = config.hidden_size
-    kvpe_dim = config.qk_rope_head_dim + config.kv_lora_rank
-    config.max_seq_len = SEQ_CACHE
-
-    # YaRN-DISABLED variants only. GLM sets factor=1.0, where "disables YaRN" is not a full short-circuit:
-    # the two configs still produce cos/sin tables differing by up to 3.8e-6, which is why this test and the
-    # runner reported slightly different KV PCC (0.861237 vs 0.860911) on identical tokens and goldens.
-    # For a real YaRN config the rewrite is NOT harmless -- it moves yarn_find_correction_range and rescales
-    # most rope frequencies, while the goldens come from the untouched AutoConfig. DeepSeek (factor 40),
-    # Kimi (64) and Mistral (128) all reach these drivers, so gate on the factor rather than on the presence
-    # of a config_builder (Mistral has one and still runs real YaRN).
-    rope_scaling = getattr(config, "rope_scaling", None)
-    if isinstance(rope_scaling, dict) and rope_scaling.get("factor", 1.0) == 1.0:
-        rope_scaling["original_max_position_embeddings"] = SEQ_CACHE
-
-    logger.info(
-        f"chunked transformer: num_layers={num_layers} mesh={mesh_shape} n_chunks={n_chunks} "
-        f"preload_isl={preload_isl} total_len={total_len} cache={SEQ_CACHE} chunk={CHUNK}"
-    )
-
-    token_ids_full = _load_metadata_token_ids(trace_dir, total_len, require_full=True)
-
-    # --- Weights from the prebuilt TTNN cache (empty state_dict when complete). ---
-    effective_cache_path = weight_cache_path / f"{sp}x{tp}"
-    experts_per_chip = variant.model_config.NUM_ROUTED_EXPERTS // (sp * tp)
-    assert TtPrefillTransformer.check_cache_complete(
-        effective_cache_path,
-        num_layers,
-        experts_per_chip=experts_per_chip,
-        first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
-        model_cfg=variant.model_config,
-    ), f"TTNN cache incomplete for {num_layers} layers at {effective_cache_path}"
-
-    profiler.start("tt_transformer_creation")
-    transformer = TtPrefillTransformer(
-        mesh_device=mesh_device,
-        config=config,
-        model_cfg=variant.model_config,
-        state_dict={},
-        num_layers=num_layers,
-        seq_len=CHUNK,  # per-chunk size -> MoE/FFN dispatch buffers
-        max_seq_len=SEQ_CACHE,  # KV ring buffer = full cache
-        dispatch_buffer_capacity_factor=8,
-        num_links=num_links,
-        topology=topology,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_balanced=False,
-        gate_fallback_mode=gate_fallback_mode,
-        weight_cache_path=effective_cache_path,
-        is_chunked=True,
-        slot_num=1,
-        routing_use_l1_small_for_semaphores=routing_use_l1_small_for_semaphores,
-    )
-    ttnn.synchronize_device(mesh_device)
-    gc.collect()
-    profiler.end("tt_transformer_creation")
-
-    # ONE shared KV cache holding all layers' slots [num_layers, 1, seq_local, 576]; layer i uses
-    # cache_layer_idx=i. The ring scratch buffer is shared across layers inside TtPrefillTransformer.
-    # Sparse (DSA) requires an UNCOMPRESSED bf16/fp8_e4m3 ROW_MAJOR KVPE cache (sparse_sdpa reads it
-    # natively; mla.forward asserts) — NOT the init_kvpe_cache bfloat8_b/TILE default that dense
-    # ring_mla wants. Match the cache format to the path.
-    has_indexer = resolve_has_indexer(config)
-    cache_format = MlaKvCacheFormat.BF16_RM if has_indexer else MlaKvCacheFormat.BFP8_TILE
-    tt_kvpe_cache = init_mla_kv_cache(
-        cache_format=cache_format,
-        hf_config=config,
-        mesh_device=mesh_device,
-        seq_len=SEQ_CACHE,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis if tp_shard_kv else None,
-        num_kvpe_cache_layers=num_layers,
-        num_users=1,
-    )
-
-    # Sparse (DSA) layers read a block-cyclic indexer key cache that is caller-owned and passed into
-    # forward, exactly like the KVPE cache. It is user-major layer-stacked
-    # [num_users*index_cache_layers, 1, T, D_idx], so the indexer addresses slot
-    # user*index_cache_layers + cache_layer_idx. Unlike the per-layer KVPE cache, the indexer stride is the
-    # COMPACTED full-indexer count over the layers this instance builds — GLM-5.3 "shared" layers reuse a
-    # "full" layer's cache and get no slot of their own, and full_indexer_rank returns num_layers unchanged
-    # without an indexer_types map. bf8 (half the memory, top-k within bf16 noise). Dense variants get None.
-    tt_index_kv_cache = None
-    if has_indexer:
-        # A sparse config must carry index_head_dim; assert rather than silently defaulting so a
-        # misconfigured (missing-field) sparse setup fails loudly with a clear message.
-        assert getattr(config, "index_head_dim", None) is not None, "sparse config must provide index_head_dim"
-        index_cache_layers = full_indexer_rank(config, num_layers)
-        tt_index_kv_cache = init_kvpe_cache(
-            kvpe_cache_head_dim=config.index_head_dim,
-            mesh_device=mesh_device,
-            seq_len=SEQ_CACHE,
-            mesh_shape=mesh_shape,
-            sp_axis=sp_axis,
-            tp_axis=tp_axis if tp_shard_kv else None,
-            num_kvpe_cache_layers=index_cache_layers,
-            num_users=1,
-            dtype=ttnn.bfloat8_b,
-        )
-
-    if preload_isl > 0:
-        trace_native_len = token_ids_full.numel()
-        _preload_kvpe_prefix_from_trace(
-            tt_kvpe_cache,
-            trace_dir,
-            layout,
-            num_layers,
-            preload_isl,
-            trace_native_len,
-            sp,
-            SEQ_CACHE,
-            kvpe_dim,
-            config.kv_lora_rank,
-            mesh_device,
-            sp_axis,
-            cache_format.storage_dtype,
-            cache_format.storage_layout,
-            tp_shard_kv=tp_shard_kv,
-        )
-        if tt_index_kv_cache is not None:
-            _preload_indexer_k_prefix_from_trace(
-                tt_index_kv_cache,
-                trace_dir,
-                layout,
-                config,
-                num_layers,
-                preload_isl,
-                trace_native_len,
-                sp,
-                SEQ_CACHE,
-                config.index_head_dim,
-                mesh_device,
-                sp_axis,
-                tp_shard_kv=tp_shard_kv,
-            )
-
-    mesh_device.enable_program_cache()
-
-    # min PCC per layer across chunks (for the summary)
-    layer_min_pcc = {i: 1.0 for i in range(num_layers)}
-
-    profiler.start("tt_forward")
-    for c in range(n_chunks):
-        kv_actual = preload_isl + c * CHUNK  # chunk-aligned -> rotation degenerates
-        positions = rotated_chip_positions(kv_actual, sp, chunk_local)
-        flat = torch.tensor([positions[ch][r] for ch in range(sp) for r in range(chunk_local)], dtype=torch.long)
-        local_pos = flat - kv_actual  # permutation of [0, CHUNK)
-
-        # token_ids in block-cyclic chip-major order -> [sp, 1, chunk_local], SP-sharded on dim 0.
-        chunk_tok = token_ids_full[flat].reshape(sp, 1, chunk_local)
-        tt_tokens = ttnn.from_torch(
-            chunk_tok,
-            device=mesh_device,
-            dtype=ttnn.uint32,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_shape), dims=(0, None)),
-        )
-
-        # forward (not a separate forward_chunk): full chunk, all positions real, so actual_end is
-        # kv_actual + CHUNK. With return_intermediates it snapshots each layer to host as
-        # intermediates["layer_i"]; forward uses self.indexed_rope.
-        layer_outputs = transformer.forward(
-            tt_tokens,
-            tt_kvpe_cache,
-            actual_isl=CHUNK,
-            actual_start=kv_actual,
-            actual_end=kv_actual + CHUNK,
-            cache_user_id=0,
-            return_intermediates=True,
-            index_kv_cache=tt_index_kv_cache,
-        )
-        ttnn.synchronize_device(mesh_device)
-
-        for i in range(num_layers):
-            # host snapshot [1, CHUNK, emb] (SP-seq + TP-hidden concatenated); index [0] -> [CHUNK, emb].
-            out_flat = layer_outputs[f"layer_{i}"][0].to(torch.float32)
-
-            natural = torch.zeros(CHUNK, emb_dim, dtype=torch.float32)
-            natural[local_pos] = out_flat  # un-rotate block-cyclic -> natural chunk order
-            ref = _ref_layer_slice(trace_dir, layout, i, kv_actual, kv_actual + CHUNK)
-            _, pcc = comp_pcc(ref, natural)
-            layer_min_pcc[i] = min(layer_min_pcc[i], pcc)
-            logger.info(f"  chunk {c} layer {i} PCC: {pcc:.6f}")
-            if pcc < LAYER_PCC_THRESHOLD:
-                logger.warning(f"  chunk {c} layer {i} PCC {pcc:.6f} below {LAYER_PCC_THRESHOLD}")
-        logger.info(f"  chunk {c} done ({num_layers} layers)")
-    profiler.end("tt_forward")
-
-    logger.info("Per-layer min PCC across chunks:")
-    for i in range(num_layers):
-        logger.info(f"  layer {i}: {layer_min_pcc[i]:.6f}")
-
-    overall_min = min(layer_min_pcc.values())
-    assert overall_min >= LAYER_PCC_THRESHOLD, f"min per-layer PCC {overall_min:.6f} < {LAYER_PCC_THRESHOLD}"
-
-    _record_kv_cache_pcc(
-        trace_dir,
-        layout,
-        tt_kvpe_cache,
-        mesh_device,
-        sp,
-        num_layers,
-        SEQ_CACHE,
-        total_len,
-        config.kv_lora_rank,
-        tp_shard_kv=tp_shard_kv,
-    )
-    if tt_index_kv_cache is not None and (trace_dir / "dsa" / "indexer_k_layer_0").exists():
-        _record_indexer_k_cache_pcc(
-            trace_dir,
-            layout,
-            tt_index_kv_cache,
-            mesh_device,
-            sp,
-            num_layers,
-            SEQ_CACHE,
-            total_len,
-            config,
-            tp_shard_kv=tp_shard_kv,
-        )
-
-    profiler.end("total_test_time")
-    logger.success(
-        f"Chunked prefill transformer passed (num_layers={num_layers}, n_chunks={n_chunks}, "
-        f"min PCC {overall_min:.6f})"
-    )
-    for key in profiler.times:
-        logger.info(f"  {key}: {profiler.get(key) * 1000:.2f} ms")
-
-
-@pytest.mark.parametrize("n_chunks", [11], ids=["chunks11"])
-@pytest.mark.parametrize("num_layers", [1, 10, 61], ids=["L1", "L10", "L61"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["deepseek_v3_d_p"], indirect=True, ids=["deepseek_v3"])
-@pytest.mark.skipif(not is_blackhole(), reason="DeepSeek prefill requires Blackhole")
-@pytest.mark.timeout(0)
-def test_ds_prefill_transformer_chunked(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    n_chunks,
-    num_links,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    run_chunked_transformer(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        n_chunks,
-        GateComputeMode.DEVICE_FP32,
-        num_links,
-        topology,
-    )
-
-
-@pytest.mark.parametrize("splits", [_PADDED_FULL_55K], ids=["full55k"])
-@pytest.mark.parametrize("num_layers", [1, 10, 61], ids=["L1", "L10", "L61"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["deepseek_v3_d_p"], indirect=True, ids=["deepseek_v3"])
-@pytest.mark.skipif(not is_blackhole(), reason="DeepSeek prefill requires Blackhole")
-@pytest.mark.timeout(0)
-def test_ds_prefill_transformer_chunked_padded(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    splits,
-    num_links,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    run_chunked_transformer_padded(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        splits,
-        GateComputeMode.DEVICE_FP32,
-        num_links,
-        topology,
-    )
-
-
 # Execution modes for the padded chunked test (pytest param `mode`). Both run the SAME splits through
 # the SAME harness (run_chunked_transformer_padded_trace) and assert the same thing — per-layer
 # KV-cache PCC vs the golden — so the pair is a direct trace-vs-no-trace comparison:
@@ -1309,65 +653,6 @@ def test_ds_prefill_transformer_chunked_padded(
 # NOTE when selecting with -k: "notrace" CONTAINS the substring "trace", so `-k trace` matches BOTH
 # modes. Use `-k notrace` / `-k traced` to pin one.
 _PADDED_MODES = ["notrace", "traced"]
-
-
-@pytest.mark.parametrize("mode", _PADDED_MODES, ids=_PADDED_MODES)
-@pytest.mark.parametrize("splits", [_PADDED_MID_15K, _PADDED_FULL_55K], ids=["mid15k", "full55k"])
-@pytest.mark.parametrize("num_layers", [1, 10, 61], ids=["L1", "L10", "L61"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            # L1_SMALL holds the routing semaphores plus sparse-MLA high-bandwidth-gather semaphores.
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(KimiK27Config),
-                l1_small_size=768,
-                trace_region_size=256 * 1024 * 1024,
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["kimi_k2_7"], indirect=True, ids=["kimi_k2_7"])
-@pytest.mark.skipif(not is_blackhole(), reason="Kimi requires Blackhole")
-@pytest.mark.timeout(0)
-def test_kimi_prefill_transformer_chunked_padded(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    splits,
-    num_links,
-    mode,
-):
-    """Padded/rotated chunked prefill, traced vs untraced (see _PADDED_MODES). Both modes exercise
-    padding-aware MoE over the same `splits` and assert per-layer KV-cache PCC against the golden, so
-    a traced-vs-notrace diff isolates the trace/metadata path itself rather than harness differences."""
-    topology = per_axis_topology(device_params["fabric_config"])
-    common = (
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        splits,
-        GateComputeMode.DEVICE_FP32,
-        num_links,
-        topology,
-    )
-    # The harness names its untraced variant "scalar"; here the only question is trace or no trace.
-    run_chunked_transformer_padded_trace(
-        *common,
-        routing_use_l1_small_for_semaphores=True,
-        mode="traced" if mode == "traced" else "scalar",
-        tp_shard_kv=True,
-    )
 
 
 @pytest.mark.parametrize("mode", _PADDED_MODES, ids=_PADDED_MODES)
@@ -1428,182 +713,6 @@ def test_glm_prefill_transformer_chunked_padded(
     )
 
 
-# Mistral counterpart of the padded/rotated chunked row above. Three deviations, all forced by the
-# config rather than chosen:
-#   * GPT_DEVICE, not DEVICE_FP32. moe_grouped_topk.cpp's parse_score_func takes only sigmoid and
-#     sqrtsoftplus, so the sigmoid device gate cannot express Mistral's softmax -> top-4 ->
-#     renormalize router. DEVICE_FP32 would apply a sigmoid affinity and produce wrong routing
-#     weights without failing -- no crash, and invisible to a KV-only assertion.
-#   * L1/L36, since the model is 36 layers deep (Kimi is 61).
-#   * The golden is host-generated (adapter's prefill_trace_default; PREFILL_TRACE_DIR overrides).
-#     It runs the same torch path the device is compared against, so it localises per layer but is
-#     NOT independent of the reference.
-# It also needs a TTNN weight cache for `num_layers`; the row asserts completeness rather than
-# building one, so stage the cache first (TT_MISTRAL4_PREFILL_TTNN_CACHE).
-@pytest.mark.parametrize("mode", _PADDED_MODES, ids=_PADDED_MODES)
-@pytest.mark.parametrize("splits", [_PADDED_MID_15K, _PADDED_FULL_55K], ids=["mid15k", "full55k"])
-@pytest.mark.parametrize("num_layers", [1, 36], ids=["L1", "L36"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(MistralSmall4Config),
-                l1_small_size=768,
-                trace_region_size=256 * 1024 * 1024,
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral4"])
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 targets the Blackhole galaxy")
-@pytest.mark.timeout(0)
-def test_mistral4_prefill_transformer_chunked_padded(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    splits,
-    num_links,
-    mode,
-):
-    """Padded/rotated chunked prefill for Mistral, traced vs untraced, asserted per-layer against the
-    golden KV cache.
-
-    The llama4 query temperature is NOT exercised at L1: the transformer is built kv_only_last_layer,
-    so at one layer the only layer is the kv-only one -- it runs attn_norm and the KV branch, never
-    _q_stem, and the temperature scales Q alone. L36 does reach it (layers 0..34 are full), above
-    8192. test_mla.py and tests/torch/test_mistral_small_4_mla_reference.py cover the term itself."""
-    topology = per_axis_topology(device_params["fabric_config"])
-    run_chunked_transformer_padded_trace(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        splits,
-        GateComputeMode.GPT_DEVICE,
-        num_links,
-        topology,
-        routing_use_l1_small_for_semaphores=True,
-        mode="traced" if mode == "traced" else "scalar",
-    )
-
-
-def mistral4_chunked_perf_gate(use_trace, num_layers, n_chunks, num_iters):
-    """``(baseline_chunk_times_s, margin, max_out_of_band)`` for one Mistral parametrization,
-    mirroring ``kimi_chunked_perf_gate`` but with a third element Kimi does not need.
-
-    No ``preload_isl`` axis: the Mistral rows always start from an empty cache, so there is no
-    preload depth to disqualify a baseline. Everything else is the same contract -- a baseline of
-    None leaves the run record-only, and the mode picks both the table and the default margin so a
-    traced baseline can never arm an untraced run.
-
-    Both modes are armed at (36, 20, 10). ``max_out_of_band`` is 0 for traced: only untraced
-    exhibits the isolated single-chunk spike the allowance exists for.
-    """
-    table, default_margin, max_oob = (
-        (MISTRAL4_TRACED_BASELINE_CHUNK_TIMES_S, MISTRAL4_TRACED_PERF_MARGIN, 0)
-        if use_trace
-        else (
-            MISTRAL4_UNTRACED_BASELINE_CHUNK_TIMES_S,
-            MISTRAL4_UNTRACED_PERF_MARGIN,
-            MISTRAL4_UNTRACED_MAX_OUT_OF_BAND,
-        )
-    )
-    baseline = table.get((num_layers, n_chunks, num_iters))
-    return baseline, default_margin, max_oob
-
-
-@pytest.mark.parametrize("use_trace", [False, True], ids=["notrace", "traced"])
-# Only the 10-iter row is gate-capable: the gate reads the median of the post-warmup iterations.
-@pytest.mark.parametrize("num_iters", [2, 10], ids=["two_iters", "ten_iters"])
-# Zero-padded: `-k chunks5` would substring-match chunks51 (the rows below hack around the same
-# collision with the ad-hoc id `chunks_eleven`).
-@pytest.mark.parametrize(
-    "n_chunks",
-    [1, 2, 5, 10, 20, 51],
-    ids=["chunks01", "chunks02", "chunks05", "chunks10", "chunks20", "chunks51"],
-)
-# L1 is the perf-analysis lever, not a smoke row: it keeps a Tracy capture of one layer tractable
-# (0.09 MB / 1 segment, against 17 MB / 71 for L36).
-@pytest.mark.parametrize("num_layers", [1, 36], ids=["L1", "L36"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            # trace_region_size: without it the captured buffers fall back to general DRAM and
-            # trace_bytes() reads 0.
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(MistralSmall4Config),
-                l1_small_size=768,
-                trace_region_size=256 * 1024 * 1024,
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral4"])
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 prefill requires Blackhole")
-@pytest.mark.timeout(0)
-def test_mistral4_prefill_transformer_chunked_no_pcc(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    n_chunks,
-    num_iters,
-    use_trace,
-    num_links,
-):
-    """Long-context chunked-prefill TIMING at n_chunks x CHUNK tokens: no PCC and no golden trace
-    (synthetic in-vocab ids at preload_isl=0), which is what makes rows past Mistral's 15,360-token
-    golden reachable. Accuracy lives in test_mistral4_prefill_transformer_chunked_padded.
-
-    Two traps. Run `traced`: untraced, per-chunk time is flat (~0.67 s/chunk) at any KV depth because
-    it measures host dispatch, which hides attention growth entirely. And read the PER-CHUNK MEDIAN
-    from the rendered table, not `iter N done ... in Xs` -- the iteration total carries fixed overhead
-    that does not scale with the window, so window/iter_total understates throughput by 17-30%.
-    """
-    baseline_chunk_times_s, perf_margin, max_out_of_band = mistral4_chunked_perf_gate(
-        use_trace, num_layers, n_chunks, num_iters
-    )
-    run_chunked_transformer_updated(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        n_chunks,
-        GateComputeMode.GPT_DEVICE,
-        num_links,
-        per_axis_topology(device_params["fabric_config"]),
-        num_iters,
-        routing_use_l1_small_for_semaphores=True,
-        use_trace=use_trace,
-        # chunks51 is 261,120 tokens; sized per-row so the longest sweep needs no env var and the
-        # other variants' baselines keep the 100k default.
-        seq_cache=max(SEQ_CACHE_NOPCC, n_chunks * CHUNK),
-        baseline_chunk_times_s=baseline_chunk_times_s,
-        perf_margin=perf_margin,
-        max_out_of_band=max_out_of_band,
-    )
-
-
-# GLM variants
 # ---------------------------------------------------------------------------
 # Same chunked-prefill validation as the DeepSeek/Kimi tests, for the glm_5_3 variant and the
 # on-device gate (GateComputeMode.DEVICE_FP32 — GLM's noaux_tc gate uses the grouped-topk fp32 device path)
@@ -1623,8 +732,7 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
 # readback inside begin_trace_capture() is a hard TT_FATAL ("Reads are not supported during trace
 # capture"). The traced arm's correctness claim therefore rests on the two CACHE PCCs, which are read back
 # after the run and so behave identically in both modes — and which are the actual product of chunked
-# prefill. This mirrors test_kimi_prefill_transformer_chunked, whose accuracy story is likewise cache-PCC
-# in both modes.
+# prefill.
 # notrace/traced, not trace: "notrace" CONTAINS "trace", so `-k trace` would select both modes.
 @pytest.mark.parametrize("use_trace", [False, True], ids=["notrace", "traced"])
 @pytest.mark.parametrize(
@@ -1741,18 +849,6 @@ def test_glm_prefill_transformer_chunked(
         kv_cache_format=GLM_KV_CACHE_FORMAT,
         sp_axis=sp_axis,
     )
-
-
-def _llama4_scale_buffer(transformer, chunk_size_global):
-    """Mistral's persistent query-scale buffer, or None for every other variant.
-
-    `make_llama4_scale_buffer` already returns None unless the config carries llama_4_scaling_beta,
-    so the only thing separating variants here is whether there is a `rope_setup` to ask. Kimi-K3 is
-    NoPE and builds none, and reaching through the missing attribute is an AttributeError rather than
-    the None the call would have produced anyway.
-    """
-    rope_setup = getattr(transformer, "rope_setup", None)
-    return rope_setup.make_llama4_scale_buffer(chunk_size_global) if rope_setup is not None else None
 
 
 def _kv_divergence_by_iteration(det_copies, chips):
@@ -1915,7 +1011,7 @@ def run_chunked_transformer_updated(
                 f"baseline_chunk_times_s has {len(baseline_chunk_times_s)} entries but n_chunks={n_chunks}"
             )
         if gated and perf_margin is None:
-            # perf_margin defaults to None ("use the mode default", resolved by kimi_chunked_perf_gate).
+            # perf_margin defaults to None ("use the mode default", resolved by the model gate).
             # Reaching the gate with it still None means a caller wired up a baseline without a band;
             # falling through to 0.0 would collapse the band to zero width and fail every chunk.
             raise ValueError("baseline_chunk_times_s was given without a perf_margin")
@@ -2027,8 +1123,7 @@ def run_chunked_transformer_updated(
     # runner reported slightly different KV PCC (0.861237 vs 0.860911) on identical tokens and goldens.
     # For a real YaRN config the rewrite is NOT harmless -- it moves yarn_find_correction_range and rescales
     # most rope frequencies, while the goldens come from the untouched AutoConfig. DeepSeek (factor 40),
-    # Kimi (64) and Mistral (128) all reach these drivers, so gate on the factor rather than on the presence
-    # of a config_builder (Mistral has one and still runs real YaRN).
+    # and Kimi (64) both reach these drivers.
     rope_scaling = getattr(config, "rope_scaling", None)
     if isinstance(rope_scaling, dict) and rope_scaling.get("factor", 1.0) == 1.0:
         rope_scaling["original_max_position_embeddings"] = seq_cache
@@ -2381,14 +1476,10 @@ def run_chunked_transformer_updated(
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_shape), dims=token_dims),
         )
-        # ChunkMetadata, not a bare 3-tuple: the replay reads llama4_scale at a captured address
-        # (mirrors TtPrefillRuntime._setup_trace). None for every non-Mistral variant -- including,
-        # via getattr, a NoPE variant that builds no RotarySetup to ask at all.
         trace_metadata = ChunkMetadata(
             _meta1(0),
             _meta1(preload_isl),
             _meta1(preload_isl + chunk_size),
-            _llama4_scale_buffer(transformer, chunk_size),
         )
         host_tok = [
             ttnn.from_torch(
@@ -2438,13 +1529,9 @@ def run_chunked_transformer_updated(
             kv_actual = preload_isl + c * chunk_size
             if use_trace:
                 ttnn.copy_host_to_device_tensor(host_tok[c], trace_input)
-                # One call: on Mistral this also refreshes the llama4 scale buffer the replay reads.
-                # Writing the scalars alone leaves it at ones -- no temperature, and no PCC gate here
-                # would see it. No-op for variants without one.
                 write_chunk_metadata(
                     trace_metadata,
                     (0, kv_actual, kv_actual + chunk_size),
-                    hf_config=config,
                     mesh_device=mesh_device,
                     chunk_size_global=chunk_size,
                     sp_axis=sp_axis,
@@ -2772,38 +1859,13 @@ def run_chunked_transformer_updated(
     assert_perf_gate(not perf_failures, "chunk timing out of baseline tolerance:\n  " + "\n  ".join(perf_failures))
 
 
-def kimi_chunked_perf_gate(use_trace, num_layers, n_chunks, num_iters, preload_isl, perf_margin=None):
-    """Resolve the chunked-Kimi perf gate for one parametrization: returns
-    ``(baseline_chunk_times_s, margin)`` for run_chunked_transformer_updated.
-
-    A baseline of None leaves the run record-only (print_duration_table prints the table and does not
-    assert), which is what every combo outside the two calibrated CI configs gets. Two conditions on
-    top of the table lookup:
-
-      use_trace   -- picks WHICH table and WHICH default margin. The two modes are separate regimes
-                     (see the tables), so this is a hard fork, not a shared table with a mode column:
-                     a traced baseline can never arm an untraced run, or the reverse.
-      preload_isl -- the baselines only mean anything at 0 (the recorded runs started from an empty
-                     cache); any preload depth stays record-only.
-
-    `perf_margin` overrides the mode default when not None, so a caller can still pin a band explicitly.
-    """
-    table, default_margin = (
-        (KIMI_TRACED_BASELINE_CHUNK_TIMES_S, TRACED_PERF_MARGIN)
-        if use_trace
-        else (KIMI_UNTRACED_BASELINE_CHUNK_TIMES_S, UNTRACED_PERF_MARGIN)
-    )
-    baseline = table.get((num_layers, n_chunks, num_iters)) if preload_isl == 0 else None
-    return baseline, (default_margin if perf_margin is None else perf_margin)
-
-
 def glm_chunked_perf_gate(use_trace, num_layers, n_chunks, num_iters, preload_isl, perf_margin=None):
-    """GLM counterpart of kimi_chunked_perf_gate: returns ``(baseline_chunk_times_s, margin)``.
+    """Return ``(baseline_chunk_times_s, margin)``.
 
-    As in the Kimi gate, only preload_isl == 0 is gated, since the recorded runs start from an empty
+    Only preload_isl == 0 is gated, since the recorded runs start from an empty
     cache. One condition differs:
 
-      use_trace -- only the TRACED path has a baseline. Unlike Kimi, GLM has no untraced table at all,
+      use_trace -- only the TRACED path has a baseline. GLM has no untraced table at all,
                    so an untraced run is always record-only; the reasoning is in the long comment above
                    GLM_TRACED_PERF_MARGIN (short version: the untraced per-chunk stddev is 9-25%, which
                    swamps any band worth setting). This is a deliberate absence, not a gap to fill in
@@ -2831,207 +1893,7 @@ def glm_chunked_perf_gate(use_trace, num_layers, n_chunks, num_iters, preload_is
     return baseline, (GLM_TRACED_PERF_MARGIN if perf_margin is None else perf_margin)
 
 
-# No-PCC perf/smoke variant: runs the full n_chunks-chunk prefill `num_iters` times with no golden
-# trace dependency, no intermediate readback, and no PCC. Requires only the Kimi TTNN weight cache (set
-# TT_KIMI_PREFILL_TTNN_CACHE + KIMI_K2_7_HF_MODEL); the golden trace is optional.
-# Two independent axes on top of the existing perf sweep:
-#   check_pcc — also PCC the populated KV against the golden (needs PREFILL_TRACE_DIR)
-#   use_trace — capture the chunk forward once and replay it per chunk
-# The nopcc x {trace, notrace} pair is what CI runs: it times the real path and passes on
-# completion, with no golden dependency. Renamed from *_no_pcc now that PCC is optional, so the
-# name no longer contradicts the flag.
-# ids: "traced" not "trace" — "notrace" CONTAINS "trace", so a -k "trace" term would match BOTH
-# modes and silently double a CI job. Matches the padded test's convention.
-@pytest.mark.parametrize("use_trace", [False, True], ids=["notrace", "traced"])
-# None = take the band from the mode (TRACED_PERF_MARGIN / UNTRACED_PERF_MARGIN, resolved by
-# kimi_chunked_perf_gate). The two bands differ by more than 3x, so no single literal serves both.
-@pytest.mark.parametrize("perf_margin", [None], ids=["margin_auto"])
-@pytest.mark.parametrize(
-    "num_iters",
-    [1, 2, 10, 20, 25, 600],
-    ids=["iters1", "two_iters", "ten_iters", "iters20", "iters25", "iters600"],
-)
-@pytest.mark.parametrize(
-    "n_chunks",
-    [1, 2, 5, 10, 11, 20],
-    ids=["chunks1", "chunks2", "chunks5", "chunks10", "chunks_eleven", "chunks20"],
-)
-# preload_isl (multiple of CHUNK): pretend the cache already holds this many prior KV tokens so the
-# measured chunks run at KV depth [preload_isl, preload_isl + n_chunks*CHUNK) WITHOUT first running prefill
-# up to that point. Pair with n_chunks=1 to sweep the single-chunk MLA/MoE ratio vs depth. 0 = start from
-# empty cache. Depths within the golden trace use real KV; the rest fill random KV beyond the trace (still
-# non-degenerate for routing) so larger ISLs than the trace can be measured. Requires a golden trace when >0.
-@pytest.mark.parametrize(
-    "preload_isl",
-    [0, 5 * CHUNK, 10 * CHUNK, 19 * CHUNK],
-    ids=["preload0", "preload25k", "preload50k", "preload95k"],
-)
-@pytest.mark.parametrize("num_layers", [1, 10, 61], ids=["L1", "L10", "L61"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(KimiK27Config),
-                l1_small_size=768,
-                trace_region_size=256 * 1024 * 1024,
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["kimi_k2_7"], indirect=True, ids=["kimi_k2_7"])
-@pytest.mark.skipif(not is_blackhole(), reason="Kimi requires Blackhole")
-@pytest.mark.skipif(
-    not (is_high_power() or os.environ.get("DS_PERF_IGNORE_POWER") == "1"),
-    reason="perf job requires a high-power (>=130W TDP) galaxy; guards the exabox.tenstorrent.com/power=14kw label. "
-    "DS_PERF_IGNORE_POWER=1 runs it anyway, for bring-up only",
-)
-@pytest.mark.timeout(0)
-def test_kimi_prefill_transformer_chunked_perf(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    n_chunks,
-    num_iters,
-    num_links,
-    perf_margin,
-    use_trace,
-    preload_isl,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    if preload_isl + n_chunks * CHUNK > SEQ_CACHE_NOPCC:
-        pytest.skip(f"preload_isl {preload_isl} + {n_chunks} chunks exceeds the {SEQ_CACHE_NOPCC}-token cache")
-    # Gate against the CI baseline only for the exact configs we have recorded numbers for; every other
-    # combo in the sweep stays record-only (baseline None -> print_duration_table does not assert). Both
-    # modes are gated, each against its own table and its own band -- see kimi_chunked_perf_gate.
-    baseline_chunk_times_s, perf_margin = kimi_chunked_perf_gate(
-        use_trace, num_layers, n_chunks, num_iters, preload_isl, perf_margin
-    )
-    run_chunked_transformer_updated(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        n_chunks,
-        GateComputeMode.DEVICE_FP32,
-        num_links,
-        topology,
-        num_iters,
-        routing_use_l1_small_for_semaphores=True,
-        baseline_chunk_times_s=baseline_chunk_times_s,
-        perf_margin=perf_margin,
-        preload_isl=preload_isl,
-        check_pcc=False,  # timing only — accuracy lives in test_kimi_prefill_transformer_chunked
-        use_trace=use_trace,
-        tp_shard_kv=True,
-    )
-
-
-# ids: "traced" not "trace" — "notrace" CONTAINS "trace", so a -k "trace" term would match BOTH
-# modes and silently double a CI job. Matches the padded test's convention.
-@pytest.mark.parametrize("use_trace", [False, True], ids=["notrace", "traced"])
-# None = take the band from the mode (TRACED_PERF_MARGIN / UNTRACED_PERF_MARGIN, resolved by
-# kimi_chunked_perf_gate). The two bands differ by more than 3x, so no single literal serves both.
-@pytest.mark.parametrize("perf_margin", [None], ids=["margin_auto"])
-@pytest.mark.parametrize(
-    "num_iters", [1, 2, 10, 20, 25], ids=["iters1", "two_iters", "ten_iters", "iters20", "iters25"]
-)
-@pytest.mark.parametrize(
-    "n_chunks",
-    [1, 2, 5, 10, 11, 20],
-    ids=["chunks1", "chunks2", "chunks5", "chunks10", "chunks_eleven", "chunks20"],
-)
-# preload_isl (multiple of CHUNK): pretend the cache already holds this many prior KV tokens so the
-# measured chunks run at KV depth [preload_isl, preload_isl + n_chunks*CHUNK) WITHOUT first running prefill
-# up to that point. Pair with n_chunks=1 to sweep the single-chunk MLA/MoE ratio vs depth. 0 = start from
-# empty cache. Depths within the golden trace use real KV; the rest fill random KV beyond the trace (still
-# non-degenerate for routing) so larger ISLs than the trace can be measured. Requires a golden trace when >0.
-@pytest.mark.parametrize(
-    "preload_isl",
-    [0, 5 * CHUNK, 10 * CHUNK, 19 * CHUNK],
-    ids=["preload0", "preload25k", "preload50k", "preload95k"],
-)
-@pytest.mark.parametrize("num_layers", [1, 10, 61], ids=["L1", "L10", "L61"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(KimiK27Config),
-                l1_small_size=768,
-                trace_region_size=256 * 1024 * 1024,
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["kimi_k2_7"], indirect=True, ids=["kimi_k2_7"])
-@pytest.mark.skipif(not is_blackhole(), reason="Kimi requires Blackhole")
-@pytest.mark.timeout(0)
-def test_kimi_prefill_transformer_chunked(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    n_chunks,
-    num_iters,
-    num_links,
-    perf_margin,
-    use_trace,
-    preload_isl,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    if preload_isl + n_chunks * CHUNK > SEQ_CACHE_NOPCC:
-        pytest.skip(f"preload_isl {preload_isl} + {n_chunks} chunks exceeds the {SEQ_CACHE_NOPCC}-token cache")
-    # ALWAYS record-only -- this accuracy test is never perf-gated. It shares the perf test's
-    # parametrization but NOT its is_high_power() skipif, so it can run on a standard-power Blackhole,
-    # where the baseline tables -- measured on a >=130W galaxy -- describe nothing. Gating here would fail
-    # an accuracy run for a timing reason, on hardware the baseline never covered, and the timing table is
-    # incidental to this test anyway (see check_pcc below). The perf gate belongs to, and stays in,
-    # test_kimi_prefill_transformer_chunked_perf.
-    baseline_chunk_times_s = None
-    run_chunked_transformer_updated(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        n_chunks,
-        GateComputeMode.DEVICE_FP32,
-        num_links,
-        topology,
-        num_iters,
-        routing_use_l1_small_for_semaphores=True,
-        baseline_chunk_times_s=baseline_chunk_times_s,
-        # Inert while baseline_chunk_times_s is None (print_duration_table only uses the margin when it
-        # has a baseline); kept for id/signature symmetry with the perf test.
-        perf_margin=perf_margin,
-        preload_isl=preload_isl,
-        check_pcc=True,  # this test exists for the KV PCC; the timing table is incidental
-        use_trace=use_trace,
-        tp_shard_kv=True,
-    )
-
-
-# ---------------------------------------------------------------------------------------------
-# Kimi-K3. Separate from the K2.6 test above for three reasons, each of which would break if the
-# two shared a parametrization:
-#
+# Kimi-K3 trace coverage
 #   * FABRIC_2D. #54835's deadlock was fixed at source by #53318, so this is now a choice rather
 #     than a constraint -- a torus arm would be a straight addition, not a migration.
 #   * l1_small_size from KimiK3Config. 24576 starves MLA chunked attention of circular buffers;
@@ -3110,61 +1972,6 @@ def test_kimi_k3_prefill_transformer_chunked(
         use_trace=use_trace,
         determinism_check=determinism_check,
         tp_shard_kv=True,
-    )
-
-
-# DeepSeek counterpart of the no-PCC perf sweep above: same chunked driver, deepseek_v3_d_p variant
-# (DeepSeekV3Config fabric payload, no L1_SMALL routing semaphores). Used to compare DeepSeek vs Kimi
-# chunked-prefill perf at matched ISL (n_chunks x CHUNK) and num_layers.
-@pytest.mark.parametrize(
-    "num_iters", [1, 2, 10, 20, 25], ids=["iters1", "two_iters", "ten_iters", "iters20", "iters25"]
-)
-@pytest.mark.parametrize(
-    "n_chunks",
-    [1, 2, 5, 10, 11, 20],
-    ids=["chunks1", "chunks2", "chunks5", "chunks10", "chunks_eleven", "chunks20"],
-)
-@pytest.mark.parametrize("num_layers", [1, 10, 61], ids=["L1", "L10", "L61"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["deepseek_v3_d_p"], indirect=True, ids=["deepseek_v3"])
-@pytest.mark.skipif(not is_blackhole(), reason="DeepSeek prefill requires Blackhole")
-@pytest.mark.timeout(0)
-def test_ds_prefill_transformer_chunked_no_pcc(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    n_chunks,
-    num_iters,
-    num_links,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    run_chunked_transformer_updated(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        n_chunks,
-        GateComputeMode.DEVICE_FP32,
-        num_links,
-        topology,
-        num_iters,
-        routing_use_l1_small_for_semaphores=False,
     )
 
 
@@ -3350,16 +2157,8 @@ def run_chunked_transformer_padded_trace(
     Each mode runs a single pass and asserts its per-layer KV-cache PCC (vs the golden) meets
     LAYER_PCC_THRESHOLD for the asserted layer depth.
 
-    All three modes DO exercise padding-aware MoE (they did not while the trace layer force-disabled it
-    by clearing actual_isl), and they cover both producers of the padding config:
-      * "scalar" builds it on HOST (build_padding_config, rotated branch: metadata=None with a real
-        partial actual_isl and actual_start). `splits` repeats ISLs at different starts (e.g. 5120 at
-        10240/20480/35168), so this also covers the build_padding_config memo being keyed on
-        actual_start -- keying on actual_isl alone silently reused the first chunk's rotated config.
-      * "eager"/"traced" build it ON DEVICE (moe_padding_config) from the actual_start/actual_end
-        metadata tensors. They pass actual_isl=CHUNK, which now only flags padding awareness as ON --
-        the real per-chunk bound comes from those tensors, which is what makes ONE capture replay
-        correctly across chunks."""
+    The MoE block reads the bounds from host scalars in scalar mode and from the device metadata
+    in eager and traced modes. Replay must follow the new bounds for each split."""
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
     assert_gate_mode_matches_adapter(variant, gate_fallback_mode)
@@ -3599,9 +2398,6 @@ def run_chunked_transformer_padded_trace(
         emb_dim = config.hidden_size
         n_decoder_layers = num_layers - 1
         layer_min_pcc = {i: 1.0 for i in range(n_decoder_layers)}
-        # Declared by the adapter, not keyed on the variant name: a model with massive activation
-        # channels needs the RMS-normalised score (see PrefillModelAdapter).
-        gate_on_npcc = variant.gate_hidden_states_on_npcc
         for c, ((ks, e), tok) in enumerate(zip(starts, chunk_tok_host)):
             isl = e - ks
             # Same rotated layout _padded_chunk_tok gathered with: recomputed here (cheap, host-side)
@@ -3639,17 +2435,13 @@ def run_chunked_transformer_padded_trace(
                 natural[dst] = out_flat[src]  # un-rotate valid rows -> natural [ks, e)
                 ref = _ref_layer_slice(trace_dir, layout, i, ks, e)
                 _, pcc = comp_pcc(ref, natural)
-                # Both scores always: the gated one is asserted, the other is context in the log.
-                # Row-subsampled when it is only context -- at full resolution this second comp_pcc
-                # costs ~75 s per row, which the non-gated variants (Kimi/DeepSeek/GLM) would pay for
-                # a number nothing asserts. Stride 8 still correlates 1.6M elements.
-                nstride = 1 if gate_on_npcc else 8
-                _, npcc = comp_pcc(token_normalized(ref[::nstride]), token_normalized(natural[::nstride]))
-                score = npcc if gate_on_npcc else pcc
+                # Log nPCC on a sample to limit the host cost. Gate on full-resolution PCC.
+                _, npcc = comp_pcc(token_normalized(ref[::8]), token_normalized(natural[::8]))
+                score = pcc
                 layer_min_pcc[i] = min(layer_min_pcc[i], score)
                 logger.info(
                     f"  chunk {c} (kv_actual={ks} isl={isl}) layer {i} decoder "
-                    f"PCC: {pcc:.6f} nPCC: {npcc:.6f} ({'npcc' if gate_on_npcc else 'pcc'} gated)"
+                    f"PCC: {pcc:.6f} nPCC: {npcc:.6f} (pcc gated)"
                 )
                 if score < LAYER_PCC_THRESHOLD:
                     logger.warning(f"  chunk {c} layer {i} decoder score {score:.6f} below {LAYER_PCC_THRESHOLD}")
@@ -3700,14 +2492,10 @@ def run_chunked_transformer_padded_trace(
             mesh_mapper=rep_mapper,
         )
 
-    # ChunkMetadata, not a bare 3-tuple: the replay reads llama4_scale at a captured address
-    # (mirrors TtPrefillRuntime._setup_trace). None for every non-Mistral variant -- including, via
-    # getattr, a NoPE variant that builds no RotarySetup to ask at all.
     trace_metadata = ChunkMetadata(
         _meta1_dev(0),
         _meta1_dev(starts[0][0]),
         _meta1_dev(starts[0][1]),
-        _llama4_scale_buffer(transformer, CHUNK),
     )
     tok_host_tt = [
         ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=sp_mapper)
@@ -3752,7 +2540,6 @@ def run_chunked_transformer_padded_trace(
             write_chunk_metadata(
                 trace_metadata,
                 (0, ks, e),
-                hf_config=config,
                 mesh_device=mesh_device,
                 chunk_size_global=CHUNK,
                 sp_axis=sp_axis,
@@ -3768,7 +2555,6 @@ def run_chunked_transformer_padded_trace(
             write_chunk_metadata(
                 trace_metadata,
                 (0, ks, e),
-                hf_config=config,
                 mesh_device=mesh_device,
                 chunk_size_global=CHUNK,
                 sp_axis=sp_axis,
@@ -3776,7 +2562,6 @@ def run_chunked_transformer_padded_trace(
             _fwd_meta()
         ttnn.synchronize_device(mesh_device)
     ttnn.deallocate(trace_input)
-    # [:3]: field 3 is the persistent llama4 buffer, not per-chunk state (see ChunkMetadata).
     for t in trace_metadata[:3]:
         ttnn.deallocate(t)
     logger.info(f"[padded-trace] {mode} metadata path done; recording per-layer KV PCC vs GOLDEN")

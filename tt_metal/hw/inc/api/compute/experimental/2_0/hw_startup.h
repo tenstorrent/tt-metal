@@ -7,12 +7,9 @@
 #include "api/compute/common.h"                        // ALWI, UNPACK/MATH/PACK, DST_ACCUM_MODE, PackMode
 #include "api/compute/src_order.h"                     // SrcOrder
 #include "api/compute/experimental/2_0/llk_operand.h"  // LLKOperand
+#include "experimental/2_0/llk_formats.h"              // per-arch operand legality (llk_*_format)
 #include "experimental/2_0/llk_hw_configure.h"  // id-free llk_{unpack,math,pack}_hw_configure (+ pack_dest_init / math_pack_sync_init per TRISC)
-#include "api/compute/experimental/semaphore_compute_impl.h"  // compute_semaphore_hw_startup (Blackhole compute semaphore seed)
-
-#ifdef TRISC_PACK
-#include "experimental/2_0/llk_pack_tile.h"  // id-free llk_pack_init<DESC>
-#endif
+#include "api/compute/experimental/semaphore_compute_impl.h"  // compute_semaphore_hw_startup (compute semaphore seed)
 
 // =====================================================================================================
 // Id-free (2.0) compute_kernel_hw_startup: an OVERLOAD of the shipping compute_kernel_hw_startup
@@ -28,7 +25,7 @@
 //
 // src_order selects how (in0, in1) map onto SrcA/SrcB (Reverse for matmul), exactly as the CB-id
 // overload. The two source-register formats are reconciled to a common exponent-width family inside
-// the LLK hw_configure. Blackhole only (2.0 scope).
+// the LLK hw_configure.
 //
 // CAVEAT: hw_startup writes the shared per-engine UNPACK/MATH/PACK config registers and must run
 // exactly ONCE, at the top of the kernel, before any op-specific init or tile traffic on that engine --
@@ -42,23 +39,29 @@ namespace ckernel {
 /**
  * Id-free (2.0) two-input hardware startup. Programs the UNPACK/MATH/PACK register formats + tile geometry
  * from the operand descriptors (NTTPs) -- no CB ids, no runtime L1-format inference. Call exactly once at the
- * top of the kernel, before any op-specific init. src_order selects how (in0, in1) map onto SrcA/SrcB
+ * top of the kernel, on every thread, before any op-specific init. src_order selects how (in0, in1) map onto SrcA/SrcB
  * (SrcOrder::Reverse for matmul: in0 -> SrcB, in1 -> SrcA). The operands' runtime l1_address is unused here.
- * The two source-register formats are reconciled to a common exponent-width family; a mixed-width pairing
- * that is not Float32-rebiasable is a hard compile error.
+ * Then sets up the legacy Dest sync (tile_regs_acquire / commit / wait / release) and seeds the compute semaphore
+ * (Value 0, Max = its capacity; Quasar: only when the kernel binds one).
  *
- * | Param Type | Name             | Description                                      | Type                   | Valid Range | Required |
- * |------------|------------------|--------------------------------------------------|------------------------|-------------|----------|
- * | Template   | src_order           | (in0,in1) -> SrcA/SrcB mapping (Reverse=matmul)  | SrcOrder               | N/A         | False    |
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                         | bool                   |             | False    |
- * | Template   | FA/SA, FB/SB, FO/SO | in0 / in1 / out L1 format + geometry (deduced) | DataFormat/TensorShape | N/A         | True     |
- * | Function   | in0 / in1        | Input operands (natural order)                   | LLKOperand             | N/A         | True     |
- * | Function   | out              | Output operand                                   | LLKOperand             | N/A         | True     |
+ * Blackhole: the two source-register formats are reconciled to a common exponent-width family; a mixed-width
+ * pairing that is not Float32-rebiasable is a hard compile error.
+ * Quasar: buffer descriptors are not programmed here: every op init programs its own, so each op's init must still
+ * run before the op. Inputs: Float16_b, Float32 and MxFp8R / MxFp8P / MxInt8 (Src register format: MX expands to
+ * Float16_b, Float32 narrows to Tf32 at a 32-bit Dest or Float16_b at a 16-bit Dest); output: Float16_b, or Float32 at
+ * a 32-bit Dest. Float16 is not supported. Which op takes which input is checked by that op's init.
+ *
+ * | Param Type | Name                | Description                                    | Type                   | Valid Range        | Required |
+ * |------------|---------------------|------------------------------------------------|------------------------|--------------------|----------|
+ * | Template   | src_order           | (in0,in1) -> SrcA/SrcB mapping (Reverse=matmul)| SrcOrder               | Regular, Reverse   | False    |
+ * | Template   | FA/SA, FB/SB        | in0 / in1 L1 format + geometry (deduced)       | DataFormat/TensorShape | Quasar: Float16_b, Float32, MxFp8R, MxFp8P, MxInt8 | True     |
+ * | Template   | FO/SO               | out L1 format + geometry (deduced)             | DataFormat/TensorShape | Quasar: Float16_b, Float32 (32-bit Dest) | True     |
+ * | Function   | in0 / in1           | Input operands (natural order)                 | LLKOperand             | N/A                | True     |
+ * | Function   | out                 | Output operand                                 | LLKOperand             | N/A                | True     |
  */
 // clang-format on
 template <
     SrcOrder src_order = SrcOrder::Regular,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     DataFormat FA,
     TensorShape SA,
     DataFormat FB,
@@ -83,17 +86,15 @@ ALWI void compute_kernel_hw_startup(
         reverse ? experimental::LLKOperand<FA, SA>::descriptor : experimental::LLKOperand<FB, SB>::descriptor;
     [[maybe_unused]] constexpr experimental::LLKMemDescriptor OUT = experimental::LLKOperand<FO, SO>::descriptor;
 
-    UNPACK((llk_unpack_hw_configure<is_fp32_dest_acc_en, SRCA, SRCB>()));
+    UNPACK((llk_unpack_hw_configure<DST_ACCUM_MODE, SRCA, SRCB>()));
 
-    MATH((llk_math_pack_sync_init<is_fp32_dest_acc_en>()));
-    MATH((llk_math_hw_configure<is_fp32_dest_acc_en, SRCA, SRCB>()));
+    MATH((llk_math_pack_sync_init<DST_ACCUM_MODE>()));
+    MATH((llk_math_hw_configure<DST_ACCUM_MODE, SRCA, SRCB>()));
 
-    PACK((llk_pack_hw_configure<is_fp32_dest_acc_en, OUT>()));
-    PACK((llk_pack_init<OUT, is_fp32_dest_acc_en, PackMode::Default>()));
-    PACK((_llk_pack_dest_init_<DST_SYNC_MODE, is_fp32_dest_acc_en>()));
-    // Seed the Blackhole compute semaphore (SemScope::COMPUTE_ATOMIC): Value 0, Max = the host-baked
-    // capacity. PACK is its producer, so this needs no handshake with UNPACK; see
-    // compute_semaphore_hw_startup().
+    // Packer formats + geometry, and Dest bank 0 (Blackhole also runs the default pack init here).
+    PACK((llk_pack_hw_configure<DST_ACCUM_MODE, OUT>()));
+    // Seed the compute semaphore (SemScope::COMPUTE_ATOMIC): Value 0, Max = the host-baked capacity. PACK is its
+    // producer, so this needs no handshake with UNPACK; see compute_semaphore_hw_startup().
     PACK((compute_semaphore_hw_startup()));
 }
 
@@ -103,24 +104,17 @@ ALWI void compute_kernel_hw_startup(
  * the same operand. Equivalent to the two-input overload with in0 == in1. Used by single-operand ops
  * (copy/tilize/pack_untilize).
  *
- * | Param Type | Name       | Description                              | Type                   | Valid Range | Required |
- * |------------|------------|------------------------------------------|------------------------|-------------|----------|
- * | Template   | src_order           | (in,in) -> SrcA/SrcB mapping             | SrcOrder               | N/A         | False    |
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                | bool                   |             | False    |
- * | Template   | F/S, FO/SO          | in / out L1 format + geometry (deduced)  | DataFormat/TensorShape | N/A         | True     |
- * | Function   | in         | The single input operand                 | LLKOperand             | N/A         | True     |
- * | Function   | out        | Output operand                           | LLKOperand             | N/A         | True     |
+ * | Param Type | Name                | Description                              | Type                   | Valid Range | Required |
+ * |------------|---------------------|------------------------------------------|------------------------|-------------|----------|
+ * | Template   | F/S                 | in L1 format + geometry (deduced)        | DataFormat/TensorShape | Quasar: Float16_b, Float32, MxFp8R, MxFp8P, MxInt8 | True |
+ * | Template   | FO/SO               | out L1 format + geometry (deduced)       | DataFormat/TensorShape | Quasar: Float16_b, Float32 (32-bit Dest) | True |
+ * | Function   | in                  | The single input operand                 | LLKOperand             | N/A         | True     |
+ * | Function   | out                 | Output operand                           | LLKOperand             | N/A         | True     |
  */
 // clang-format on
-template <
-    SrcOrder src_order = SrcOrder::Regular,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat F,
-    TensorShape S,
-    DataFormat FO,
-    TensorShape SO>
+template <DataFormat F, TensorShape S, DataFormat FO, TensorShape SO>
 ALWI void compute_kernel_hw_startup(experimental::LLKOperand<F, S> in, experimental::LLKOperand<FO, SO> out) {
-    compute_kernel_hw_startup<src_order, is_fp32_dest_acc_en>(in, in, out);
+    compute_kernel_hw_startup<SrcOrder::Regular>(in, in, out);
 }
 
 }  // namespace ckernel

@@ -123,20 +123,20 @@ sfpi_inline void logsigmoid_x2(const std::uint32_t in, sfpi::vFloat& result0, sf
         x0 = sfpi::dst_reg[in];
         result0 = sfpi::min(x0, 0.0f) - residual0;
         v_if(sfpi::exexp(x0, sfpi::ExponentMode::Biased) >= 255 && sfpi::exman(x0) != 0) { result0 = x0; }
-        v_endif;
+        v_endif
         x1 = sfpi::dst_reg[in + 1];
         result1 = sfpi::min(x1, 0.0f) - residual1;
         v_if(sfpi::exexp(x1, sfpi::ExponentMode::Biased) >= 255 && sfpi::exman(x1) != 0) { result1 = x1; }
-        v_endif;
+        v_endif
     } else {
         sfpi::vFloat xm0 = sfpi::min(x0, 0.0f);
         sfpi::vFloat xm1 = sfpi::min(x1, 0.0f);
         result0 = xm0 - residual0;
         result1 = xm1 - residual1;
         v_if(sfpi::exexp(x0, sfpi::ExponentMode::Biased) >= 255 && sfpi::exman(x0) != 0) { result0 = x0; }
-        v_endif;
+        v_endif
         v_if(sfpi::exexp(x1, sfpi::ExponentMode::Biased) >= 255 && sfpi::exman(x1) != 0) { result1 = x1; }
-        v_endif;
+        v_endif
     }
     if constexpr (!is_fp32_dest_acc_en) {
         result0 = sfpi::convert<sfpi::vFloat16b>(result0, sfpi::RoundMode::Nearest);
