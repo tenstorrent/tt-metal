@@ -17,15 +17,12 @@ It does not check pcc as the afformentioned test does this.
 The deinterleave patterns are the exact ones as gotten from the base tests, as such this is a directed test is is not general.
 
 ## Running the Tests
-The tests use slow dispatch mode. Run with the slow dispatch environment variable:
+The tests use slow dispatch mode. Set the slow dispatch environment variable, without it the tests are skipped:
 ```
-TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*DeinterleaveHardcoded*"
+TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*TensixDataMovementDeinterleave*"
 ```
 
-Or run normally (the MeshDeviceFixture will automatically enforce slow dispatch mode):
-```
-./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*DeinterleaveHardcoded*"
-```
+The tests run on Wormhole B0 only and are skipped on other architectures.
 
 ## Test Parameters
 | Parameter                 | Data Type                          | Description |
