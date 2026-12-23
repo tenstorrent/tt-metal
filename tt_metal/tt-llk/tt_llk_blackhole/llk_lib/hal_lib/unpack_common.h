@@ -322,7 +322,8 @@ inline void set_unpacker_x_end()
 // Wait (on the unpacker) until math has freed dest for an unpack-to-dest tile.
 inline void wait_for_dest_available()
 {
-    // t6_semaphore_wait_on_max<p_stall::STALL_UNPACK>(semaphore::UNPACK_TO_DEST)
+    hal::sync::wait::semaphore<hal::sync::StallTarget::Unpack | hal::sync::StallTarget::Sync, hal::sync::SemaphoreCondition::WhileZero, MATH_DONE_SEM>();
+    hal::sync::semaphore::get<MATH_DONE_SEM>();
     hal::sync::wait::semaphore<hal::sync::StallTarget::Unpack, hal::sync::SemaphoreCondition::WhileMaximum, UNPACK_TO_DEST_SEM>();
 }
 

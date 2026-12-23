@@ -70,8 +70,7 @@ inline void set_disable_implied_srca_fmt()
     cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, V>();
 }
 
-// UNPACK_TO_DEST_SEM, shared with the unpack thread, is in hal_lib/semaphores.h.
-inline constexpr sync::Semaphore MATH_DONE_SEM = sync::Semaphore::S7;
+// UNPACK_TO_DEST_SEM and MATH_DONE_SEM, shared with the unpack thread, are in hal_lib/semaphores.h.
 
 // MOVD2B writes SrcB, so it is outside the Src auto-wait.
 inline void srcb_bank_wait()
@@ -86,10 +85,6 @@ inline void math_unpack_to_dest_math_ready()
     // t6_semaphore_post<MATH | WAIT_SFPU>(MATH_DONE)
     sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::MathIdle | sync::StallCondition::SfpuIdle>();
     sync::semaphore::post<MATH_DONE_SEM>();
-    while (sync::semaphore::read<MATH_DONE_SEM>() == 0)
-    {
-    }
-    sync::semaphore::get<sync::Access::MMIO, MATH_DONE_SEM>();
 }
 
 inline void math_unpack_to_dest_tile_ready()
@@ -97,7 +92,6 @@ inline void math_unpack_to_dest_tile_ready()
     // t6_semaphore_wait_on_zero<STALL_SYNC>(UNPACK_TO_DEST)
     sync::wait::semaphore<sync::StallTarget::Sync, sync::SemaphoreCondition::WhileZero, UNPACK_TO_DEST_SEM>();
     // t6_semaphore_get<MATH | WAIT_SFPU>(UNPACK_TO_DEST)
-    sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::MathIdle | sync::StallCondition::SfpuIdle>();
     sync::semaphore::get<UNPACK_TO_DEST_SEM>();
 }
 
