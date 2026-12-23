@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <string>
+#include <tuple>
 
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
@@ -230,11 +231,58 @@ const PortCores& MoEBlockResources::ports(const std::optional<std::vector<tt::tt
     return it->second;
 }
 
+namespace {
+// (MoEBlockConfig.dram_share_group) the per-call DRAM scratch blocks of one group may share: the combine's y rows and
+// the head's dispatch buffer - written by a call before that call reads them, nothing carried from one call to the next
+bool shareable_dram_scratch(const std::string& name) {
+    return name == "routed_experts_combine/y" || name == "moe_head/xbuf";
+}
+struct SharedDram {
+    tt::tt_metal::TensorSpec spec;
+    Tensor tensor;
+    uint32_t users = 0;
+};
+using SharedDramKey = std::tuple<const void*, uint32_t, std::string>;  // (mesh, group, name)
+std::map<SharedDramKey, SharedDram>& shared_dram_pool() {
+    static std::map<SharedDramKey, SharedDram> pool;
+    return pool;
+}
+}  // namespace
+
 const Tensor& MoEBlockResources::persistent_tensor(const std::string& name, const tt::tt_metal::TensorSpec& spec) {
     check_alive();
     if (auto it = tensors_.find(name); it != tensors_.end()) {
         TT_FATAL(tensor_specs_.at(name) == spec, "moe_block: persistent tensor '{}' requested with another spec", name);
         return it->second;
+    }
+    if (config_.dram_share_group != 0 && shareable_dram_scratch(name) &&
+        spec.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM) {
+        auto& pool = shared_dram_pool();
+        const SharedDramKey key{static_cast<const void*>(mesh_device_), config_.dram_share_group, name};
+        auto it = pool.find(key);
+        if (it == pool.end()) {
+            auto t = ttnn::zeros(
+                spec.logical_shape(), spec.data_type(), spec.layout(), std::ref(*mesh_device_), spec.memory_config());
+            it = pool.emplace(key, SharedDram{spec, std::move(t), 0}).first;
+        }
+        if (it->second.spec == spec) {
+            if (std::find(shared_names_.begin(), shared_names_.end(), name) == shared_names_.end()) {
+                shared_names_.push_back(name);
+                ++it->second.users;
+                log_info(
+                    tt::LogOp,
+                    "moe_block: DRAM scratch '{}' shared in group {} ({} block(s))",
+                    name,
+                    config_.dram_share_group,
+                    it->second.users);
+            }
+            return it->second.tensor;
+        }
+        log_info(
+            tt::LogOp,
+            "moe_block: DRAM scratch '{}' of group {} has another spec here: this block's own",
+            name,
+            config_.dram_share_group);
     }
     auto t = ttnn::zeros(
         spec.logical_shape(), spec.data_type(), spec.layout(), std::ref(*mesh_device_), spec.memory_config());
@@ -347,6 +395,17 @@ void MoEBlockResources::release() {
 
 void MoEBlockResources::drop_state() {
     plans_.clear();
+    if (!shared_names_.empty()) {  // (the shared DRAM scratch: freed with its group's last block)
+        auto& pool = shared_dram_pool();
+        for (const auto& name : shared_names_) {
+            auto it = pool.find(SharedDramKey{static_cast<const void*>(mesh_device_), config_.dram_share_group, name});
+            if (it != pool.end() && --it->second.users == 0) {
+                it->second.tensor.deallocate(true);
+                pool.erase(it);
+            }
+        }
+        shared_names_.clear();
+    }
     for (auto& [name, t] : tensors_) {
         t.deallocate(true);  // (a packed words slot: a view - marks it released, frees nothing)
     }

@@ -122,6 +122,8 @@ void bind_config(nb::module_& mod) {
     cfg.def_rw("combine_snap", &MoEBlockConfig::combine_snap)
         .def_rw("head_router_iterations", &MoEBlockConfig::head_router_iterations)
         .def_rw("replica_slots", &MoEBlockConfig::replica_slots)
+        .def_rw("rows_capacity_floor", &MoEBlockConfig::rows_capacity_floor)
+        .def_rw("dram_share_group", &MoEBlockConfig::dram_share_group)
         .def_rw("num_links", &MoEBlockConfig::num_links)
         .def_rw("sp_axis", &MoEBlockConfig::sp_axis)
         .def_rw("chunk_tokens", &MoEBlockConfig::chunk_tokens)

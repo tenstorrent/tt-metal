@@ -118,6 +118,14 @@ struct MoEBlockConfig {
     // place); the MoE head routes picks to slots by its weights' replica LUT (prepare_moe_head_weights replica_lut).
     // 0: one slot an expert (slot id = block expert id)
     uint32_t replica_slots = 0;
+    // (rf-pstep, B=16 P replicas) the MoE head's routed-rows capacity at least this (0: the worst case of this block's
+    // own expert slots, routing_worst_rows) - the blocks of one chunk with and without replica slots then plan the
+    // same rows (the combine's y, the hand-off table) and can share them (dram_share_group)
+    uint32_t rows_capacity_floor = 0;
+    // (rf-pstep) non-zero: the blocks on one mesh with the same group share their per-call DRAM scratch (the combine's
+    // y rows, the head's dispatch buffer) when the specs match - for blocks whose calls never overlap (one chunk's
+    // blocks with and without replica slots, run layer after layer on one queue). 0: every block its own
+    uint32_t dram_share_group = 0;
     uint32_t splits() const { return chunk_splits == 0 ? 1u : chunk_splits; }
     // the tokens the ops run: the chunk and its padding rows
     uint32_t plan_tokens() const { return chunk_tokens + pad_tokens; }

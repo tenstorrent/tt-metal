@@ -179,6 +179,8 @@ private:
     std::map<std::optional<std::vector<std::pair<size_t, size_t>>>, PortCores> ports_;
     std::map<std::string, Tensor> tensors_;
     std::map<std::string, tt::tt_metal::TensorSpec> tensor_specs_;
+    // (MoEBlockConfig.dram_share_group) the names this instance takes from the mesh's shared DRAM scratch pool
+    std::vector<std::string> shared_names_;
     std::map<std::string, std::any> plans_;
     // persistent_words: the slab and each core's occupied [offset, end) ranges in it
     std::optional<Tensor> words_slab_;

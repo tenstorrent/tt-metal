@@ -82,6 +82,8 @@ struct HeadShape {
     uint32_t forward_chunks = 1;
     // (rf-pstep) replica slots a chip (MoEBlockConfig.replica_slots): the routing rows carry slot ids, chip id / EPC
     uint32_t replica_slots = 0;
+    // (MoEBlockConfig.rows_capacity_floor) the routed rows' capacity at least this (0: the worst case only)
+    uint32_t rows_capacity_floor = 0;
 
     int reduce_scatter_dim() const { return latent ? -1 : -2; }
     uint32_t num_chips() const { return sp_rows * tp_size; }

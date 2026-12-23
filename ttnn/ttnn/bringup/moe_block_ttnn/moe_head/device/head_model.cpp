@@ -586,6 +586,8 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.accumulators = shape.accumulators;
     model.rows_capacity =
         u32(routing_worst_rows(model.num_chips, model.tokens_per_chip_all_blocks, model.top_k, model.experts_per_chip));
+    // (rows_capacity_floor: a capacity shared with another block of the chunk - more rows are only room; 32-row pages)
+    model.rows_capacity = std::max(model.rows_capacity, (shape.rows_capacity_floor + 31) / 32 * 32);
     {
         const uint32_t router_core_count = u32(model.router_cores.size());
         // (row blocks: planner-only cores in the cells no head piece takes)

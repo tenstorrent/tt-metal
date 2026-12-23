@@ -269,6 +269,18 @@ class TtMoEBlockV2Layer:
             cfg = mb.MoEBlockConfig(chunk_tokens=self.chunk, num_links=LINKS, persist_l1_small=True)
             cfg.combine_snap = COMBINE_SNAP
             cfg.replica_slots = self.rc
+            # (rf-pstep, DSV41_RFP_P_DRAM_SHARE=1, default off) one chunk's blocks with and without replica slots (B=16: RC on
+            # 18 of 40 layers) plan the same routed rows (the worst case with decode's R) and share their DRAM scratch (the
+            # combine's y, the head's dispatch buffer): one block's worth instead of two (s16_on4: +44.9 MiB/bank)
+            if os.environ.get("DSV41_RFP_P_DRAM_SHARE") == "1":
+                rows, cols = tuple(self.mesh.shape)
+                chips = rows * cols
+                R = 0
+                if os.environ.get("DSV41_RFP_P_RC") == "1" and _rc_chunk_ok(self.chunk):
+                    R = int(os.environ.get("DSV41_MOE_RC", "0") or 0)
+                epc, tpc, k = self.epc + R, int(self.chunk) // chips, int(self.cfg.topk_experts)
+                cfg.rows_capacity_floor = -(-chips * tpc * min(k, epc) // 32) * 32 + 32 * epc
+                cfg.dram_share_group = int(self.chunk)
             t0 = time.time()
             res = mb.MoEBlockResources(self.mesh, self.dims, cfg, self.dtypes)
             blk = _ForkMoEBlock(

@@ -65,6 +65,7 @@ HeadShape head_shape_of(
     shape.latent = dims.latent_dim;
     shape.fold = dims.router.fold;
     shape.replica_slots = config.replica_slots;
+    shape.rows_capacity_floor = config.rows_capacity_floor;
     shape.links = config.num_links;
     shape.ring = topology.wrap_x;
     shape.grid = {uint32_t(grid.x), uint32_t(grid.y)};
