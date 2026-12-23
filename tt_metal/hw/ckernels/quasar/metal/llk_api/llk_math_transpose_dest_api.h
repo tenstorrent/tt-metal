@@ -70,7 +70,7 @@ NOINLINE NOCLONE void llk_math_transpose_dest_init_cfg(const std::uint32_t opera
 }
 
 /**
- * @brief Writes the transpose addr mods and loads the MOP and replay that @ref llk_math_transpose_dest_init_cfg left
+ * @brief Loads the transpose MOP and replay and writes the addr mods that @ref llk_math_transpose_dest_init_cfg left
  * pending; no-op otherwise.
  *
  * @tparam transpose_of_faces Transpose faces as well; must match @ref llk_math_transpose_dest_init_cfg.
