@@ -13,6 +13,7 @@
 #include "api/debug/dprint.h"
 #include "api/debug/dprint_pages.h"
 #include "api/tile_constants.h"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/pipes/pipe_common.hpp"
 #include "ttnn/operations/kernel_helper_functions/pad_tile.hpp"
 
@@ -195,11 +196,8 @@ inline bool fill_zeros_from_any_offset(const Noc& noc, uint32_t cb_id, uint32_t 
     if (head > bytes) {
         head = bytes;
     }
-    auto* head_bytes = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(start);
-    for (uint32_t i = 0; i < head; ++i) {
-        head_bytes[i] = 0U;
-    }
     if (head > 0U) {
+        dataflow_kernel_lib::fill_l1_range<sizeof(uint8_t)>(start, head, 0U);
         // cb_push_back signals through a register outside L1, which the core's stores to L1 are not ordered with.
         dataflow_kernel_lib::l1_stores_landed(start + head - 1U);
     }

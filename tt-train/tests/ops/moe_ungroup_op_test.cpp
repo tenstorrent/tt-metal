@@ -156,8 +156,8 @@ TEST_F(MoeUngroupTest, NonTileAlignedH) {
     run_and_check(make_inputs(D, B, S, H, E, K), leids, K);
 }
 
-// 20 values are 40 bytes: a row ends in the middle of a 16-byte word, so the zero-fill of its tail starts at an
-// address the NoC cannot take, in moe_group's row fetch and in moe_ungroup's writer.
+// 20 values are 40 bytes: a row ends in the middle of a 16-byte word, so in moe_group's row fetch the zero-fill of
+// its tail starts at an address the NoC cannot take, and moe_ungroup reads and writes rows that end there.
 TEST_F(MoeUngroupTest, RowWidthNotAMultipleOf8) {
     constexpr uint32_t D = 2, B = 1, S = 32, H = 20;
     constexpr uint32_t E = 4, K = 2;
