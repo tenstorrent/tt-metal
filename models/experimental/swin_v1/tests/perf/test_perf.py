@@ -11,17 +11,17 @@ from models.perf.device_perf_utils import check_device_perf, prep_device_perf_re
 @pytest.mark.parametrize(
     "batch_size, model_name, expected_perf",
     [
-        # Blackhole P100 (11x10 grid) and Wormhole (8x8 grid).
-        (1, "Swin_s", 87.05 if is_blackhole() else 45.00),
+        # The default variant, small, on Blackhole P100 (11x10 grid) and Wormhole (8x8 grid).
+        (1, "Swin_v1", 87.05 if is_blackhole() else 45.00),
     ],
 )
 @pytest.mark.models_device_performance_bare_metal
-def test_perf_device_bare_metal_swin_s(batch_size, model_name, expected_perf):
+def test_perf_device_bare_metal_swin_v1(batch_size, model_name, expected_perf):
     subdir = model_name
     num_iterations = 1
     margin = 0.03
 
-    command = f"pytest models/experimental/swin_v1/tests/pcc/test_ttnn_swin_transformer.py::test_swin_s_transformer[pretrained_weight_true-0]"
+    command = f"pytest models/experimental/swin_v1/tests/pcc/test_ttnn_swin_transformer.py::test_swin_transformer[224x224-pretrained_weight_true-0]"
 
     cols = ["DEVICE FW", "DEVICE KERNEL", "DEVICE BRISC KERNEL"]
 

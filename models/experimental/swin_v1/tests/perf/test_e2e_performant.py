@@ -7,15 +7,15 @@ import pytest
 import torch
 from loguru import logger
 import ttnn
-from models.experimental.swin_v1.runner.performant_runner import SwinSPerformantRunner
-from models.experimental.swin_v1.common import SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.runner.performant_runner import SwinPerformantRunner
+from models.experimental.swin_v1.common import SWIN_L1_SMALL_SIZE
 
 
 def run_e2e_performant(
     device, device_batch_size, act_dtype, weight_dtype, model_location_generator, resolution, channels=3
 ):
     batch_size = device_batch_size * device.get_num_devices()
-    performant_runner = SwinSPerformantRunner(
+    performant_runner = SwinPerformantRunner(
         device,
         device_batch_size,
         act_dtype,
@@ -56,7 +56,7 @@ def run_e2e_performant(
 @pytest.mark.models_performance_bare_metal
 @pytest.mark.parametrize(
     "device_params",
-    [{"l1_small_size": SWIN_S_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
+    [{"l1_small_size": SWIN_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
     indirect=True,
 )
 def test_e2e_performant(
@@ -90,7 +90,7 @@ def test_e2e_performant(
 @pytest.mark.models_performance_bare_metal
 @pytest.mark.parametrize(
     "device_params",
-    [{"l1_small_size": SWIN_S_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
+    [{"l1_small_size": SWIN_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
     indirect=True,
 )
 def test_e2e_performant_dp(

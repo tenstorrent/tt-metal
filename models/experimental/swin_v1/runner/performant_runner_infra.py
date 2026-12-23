@@ -6,20 +6,17 @@
 import torch
 from loguru import logger
 import ttnn
-from models.experimental.swin_v1.tests.pcc.test_ttnn_swin_transformer import (
-    create_custom_mesh_preprocessor,
-    preprocess_attn_mask,
-)
-from models.experimental.swin_v1.tt.common import input_memory_config
+from models.experimental.swin_v1.tests.pcc.test_ttnn_swin_transformer import create_custom_mesh_preprocessor
+from models.experimental.swin_v1.tt.common import input_memory_config, preprocess_attn_mask
 from models.experimental.swin_v1.tt.tt_swin_transformer import TtSwinTransformer
 from models.common.utility_functions import divup
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters
-from models.experimental.swin_v1.common import load_torch_model
+from models.experimental.swin_v1.common import load_torch_model, model_args
 from models.demos.utils.common_demo_utils import get_mesh_mappers
 
 
-class SwinSPerformanceRunnerInfra:
+class SwinPerformanceRunnerInfra:
     def __init__(
         self,
         device,
@@ -44,7 +41,7 @@ class SwinSPerformanceRunnerInfra:
         self.num_devices = self.device.get_num_devices()
         self.mesh_mapper, self.weights_mesh_mapper, self.mesh_composer = get_mesh_mappers(self.device)
         self.torch_model = load_torch_model(model_location_generator=model_location_generator)
-        depths = list(self.torch_model.config.depths)
+        args = model_args(self.torch_model.config)
 
         self.torch_input_tensor = (
             torch.randn(
@@ -61,19 +58,15 @@ class SwinSPerformanceRunnerInfra:
         )
 
         attn_mask_tuple = preprocess_attn_mask(
-            [1, 3, *resolution], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=self.weights_mesh_mapper
+            [1, channels, resolution[0], resolution[1]],
+            args["patch_size"],
+            args["window_size"],
+            [w // 2 for w in args["window_size"]],
+            device,
+            weights_mesh_mapper=self.weights_mesh_mapper,
         )
 
-        self.ttnn_swin_model = TtSwinTransformer(
-            self.device,
-            self.parameters,
-            patch_size=[4, 4],
-            embed_dim=96,
-            depths=depths,
-            num_heads=[3, 6, 12, 24],
-            window_size=[7, 7],
-            attn_mask_tuple=attn_mask_tuple,
-        )
+        self.ttnn_swin_model = TtSwinTransformer(self.device, self.parameters, attn_mask_tuple=attn_mask_tuple, **args)
 
         self.torch_output_tensor = self.torch_model(self.torch_input_tensor).logits
 
@@ -126,7 +119,7 @@ class SwinSPerformanceRunnerInfra:
         self.pcc_passed, self.pcc_message = assert_with_pcc(self.torch_output_tensor, output_tensor, pcc=0.97)
 
         logger.info(
-            f"Swin S - batch_size={self.batch_size* self.num_devices}, act_dtype={self.act_dtype}, weight_dtype={self.weight_dtype}, PCC={self.pcc_message}"
+            f"Swin - batch_size={self.batch_size* self.num_devices}, act_dtype={self.act_dtype}, weight_dtype={self.weight_dtype}, PCC={self.pcc_message}"
         )
 
     def dealloc_output(self):

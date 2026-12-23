@@ -17,56 +17,15 @@ from models.experimental.swin_v1.tests.pcc.test_ttnn_swin_transformer_block impo
 from models.experimental.swin_v1.tests.pcc.test_ttnn_patchmerging import (
     create_custom_mesh_preprocessor as create_custom_mesh_preprocessor_patch_merging,
 )
-from models.experimental.swin_v1.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.common import load_torch_model, model_args, SWIN_L1_SMALL_SIZE
 from models.experimental.swin_v1.tt.common import (
     input_memory_config,
+    preprocess_attn_mask,
     preprocess_layernorm_parameter,
     preprocess_linear_bias,
     preprocess_linear_weight,
 )
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-
-
-def preprocess_attn_mask(input_shape, patch_size, window_size, shift_size, device, weights_mesh_mapper=None):
-    h, w = input_shape[2], input_shape[3]
-    attention_h = ((h - (patch_size[0] - 1) - 1) // patch_size[0]) + 1
-    attention_w = ((w - (patch_size[0] - 1) - 1) // patch_size[0]) + 1
-    attn_mask_tuple = ()
-    for i in range(4):
-        pad_r = (window_size[1] - attention_w % window_size[1]) % window_size[1]
-        pad_b = (window_size[0] - attention_h % window_size[0]) % window_size[0]
-        pad_H = attention_h + pad_b
-        pad_W = attention_w + pad_r
-        num_windows = (pad_H // window_size[0]) * (pad_W // window_size[1])
-
-        attn_mask = torch.zeros((pad_H, pad_W))
-        h_slices = (
-            (0, -window_size[0]),
-            (-window_size[0], -shift_size[0]),
-            (-shift_size[0], None),
-        )
-        w_slices = (
-            (0, -window_size[1]),
-            (-window_size[1], -shift_size[1]),
-            (-shift_size[1], None),
-        )
-        count = 0
-        for h in h_slices:
-            for w in w_slices:
-                attn_mask[h[0] : h[1], w[0] : w[1]] = count
-                count += 1
-        attn_mask = attn_mask.view(pad_H // window_size[0], window_size[0], pad_W // window_size[1], window_size[1])
-        attn_mask = attn_mask.permute(0, 2, 1, 3).reshape(num_windows, window_size[0] * window_size[1])
-        attn_mask = attn_mask.unsqueeze(1) - attn_mask.unsqueeze(2)
-        attn_mask = attn_mask.masked_fill(attn_mask != 0, float(-100.0)).masked_fill(attn_mask == 0, float(0.0))
-        attn_mask = attn_mask.unsqueeze(1).unsqueeze(0)
-        attn_mask = ttnn.from_torch(attn_mask, device=device, layout=ttnn.TILE_LAYOUT, mesh_mapper=weights_mesh_mapper)
-        attention_h = attention_h // 2
-        attention_w = attention_w // 2
-
-        attn_mask_tuple += (attn_mask,)
-
-    return attn_mask_tuple
 
 
 def custom_preprocessor(torch_model, name, mesh_mapper=None):
@@ -130,7 +89,7 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     return custom_mesh_preprocessor
 
 
-@pytest.mark.parametrize("device_params", [{"l1_small_size": SWIN_S_L1_SMALL_SIZE}], indirect=True, ids=["0"])
+@pytest.mark.parametrize("device_params", [{"l1_small_size": SWIN_L1_SMALL_SIZE}], indirect=True, ids=["0"])
 @pytest.mark.parametrize(
     "use_pretrained_weight",
     [
@@ -142,14 +101,15 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
         "pretrained_weight_true",
     ],
 )
-def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_location_generator):
+@pytest.mark.parametrize("resolution", [(224, 224)], ids=["224x224"])
+def test_swin_transformer(device, use_pretrained_weight, resolution, reset_seeds, model_location_generator):
+    # The SWIN_VARIANT classifier, with its blocks per stage capped at SWIN_NUM_LAYERS when it is set.
     torch_model = load_torch_model(
         model_location_generator=model_location_generator, use_pretrained_weight=use_pretrained_weight
     )
-    depths = list(torch_model.config.depths)
+    args = model_args(torch_model.config)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
-    # Input tensor for testing
-    torch_input_tensor = torch.randn(1, 3, 224, 224)  # Sample input tensor
+    torch_input_tensor = torch.randn(1, 3, *resolution)
     torch_output_tensor = torch_model(torch_input_tensor).logits
 
     parameters = preprocess_model_parameters(
@@ -159,20 +119,15 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
     )
 
     attn_mask_tuple = preprocess_attn_mask(
-        [1, 3, 224, 224], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=weights_mesh_mapper
+        list(torch_input_tensor.shape),
+        args["patch_size"],
+        args["window_size"],
+        [w // 2 for w in args["window_size"]],
+        device,
+        weights_mesh_mapper=weights_mesh_mapper,
     )
 
-    # Convert the model to TTNN
-    ttnn_model = TtSwinTransformer(
-        device,
-        parameters,
-        patch_size=[4, 4],
-        embed_dim=96,
-        depths=depths,
-        num_heads=[3, 6, 12, 24],
-        window_size=[7, 7],
-        attn_mask_tuple=attn_mask_tuple,
-    )
+    ttnn_model = TtSwinTransformer(device, parameters, attn_mask_tuple=attn_mask_tuple, **args)
 
     # Convert input tensor to TTNN format
     n, c, h, w = torch_input_tensor.shape
@@ -199,4 +154,4 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
     _, pcc_message = assert_with_pcc(
         torch_output_tensor, output_tensor, pcc=0.98 if use_pretrained_weight else 0.99  # pcc=0.9753986334439912
     )  # The drop starts as we use shard MM in patch_mergig & mlp sub_module sub_module
-    logger.info(f"Swin-S output: {pcc_message}")
+    logger.info(f"Swin output: {pcc_message}")

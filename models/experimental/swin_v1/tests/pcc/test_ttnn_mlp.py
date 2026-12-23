@@ -10,7 +10,7 @@ import ttnn
 from ttnn.model_preprocessing import preprocess_model_parameters
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from models.experimental.swin_v1.tt.tt_mlp import TtMLP
-from models.experimental.swin_v1.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.common import load_torch_model, SWIN_L1_SMALL_SIZE
 from models.experimental.swin_v1.tt.common import (
     model_memory_config,
     preprocess_linear_bias,
@@ -38,28 +38,21 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     return custom_mesh_preprocessor
 
 
-@pytest.mark.parametrize("device_params", [{"l1_small_size": SWIN_S_L1_SMALL_SIZE}], indirect=True)
-@pytest.mark.parametrize(
-    "batch_size",
-    [
-        1,
-    ],
-)
-@pytest.mark.parametrize(
-    "in_channels,hidden_channels,seq_len,stage",
-    [
-        (96, [384, 96], 56, 0),
-        (192, [768, 192], 28, 1),
-        (384, [1536, 384], 14, 2),
-        (768, [3072, 768], 7, 3),
-    ],
-)
-def test_mlp(device, in_channels, hidden_channels, batch_size, seq_len, stage, reset_seeds, model_location_generator):
-    # The MLP of the stage's first block in the Hugging Face model.
-    hf_model = load_torch_model(model_location_generator=model_location_generator, depths=SWIN_S_DEPTHS)
+@pytest.mark.parametrize("device_params", [{"l1_small_size": SWIN_L1_SMALL_SIZE}], indirect=True)
+@pytest.mark.parametrize("batch_size", [1])
+@pytest.mark.parametrize("resolution", [(224, 224)], ids=["224x224"])
+@pytest.mark.parametrize("stage", [0, 1, 2, 3])
+def test_mlp(device, batch_size, resolution, stage, reset_seeds, model_location_generator):
+    # The MLP of the stage's first block in the SWIN_VARIANT model.
+    hf_model = load_torch_model(model_location_generator=model_location_generator, full_depth=True)
+    config = hf_model.config
     torch_model = hf_model.swin.encoder.layers[stage].blocks[0].mlp
+    in_channels = config.embed_dim * 2**stage
+    hidden_channels = [int(in_channels * config.mlp_ratio), in_channels]
+    height = resolution[0] // config.patch_size // 2**stage
+    width = resolution[1] // config.patch_size // 2**stage
 
-    torch_input_tensor = torch.randn(batch_size, seq_len, seq_len, in_channels)
+    torch_input_tensor = torch.randn(batch_size, height, width, in_channels)
     torch_output_tensor = torch_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
     parameters = preprocess_model_parameters(
@@ -68,8 +61,8 @@ def test_mlp(device, in_channels, hidden_channels, batch_size, seq_len, stage, r
         device=device,
     )
 
-    # Activations in L1 or DRAM, as the whole model places them.
-    memory_config = model_memory_config(device)
+    # Activations in L1 or DRAM, as the whole model places them at this resolution.
+    memory_config = model_memory_config(device, config, resolution)
     ttnn_model = TtMLP(hidden_channels, device, parameters, activation_layer="gelu", memory_config=memory_config)
 
     input_tensor = ttnn.from_torch(

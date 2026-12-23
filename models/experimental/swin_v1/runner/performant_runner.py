@@ -3,11 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
-from models.experimental.swin_v1.runner.performant_runner_infra import SwinSPerformanceRunnerInfra
+from models.experimental.swin_v1.runner.performant_runner_infra import SwinPerformanceRunnerInfra
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
-class SwinSPerformantRunner:
+class SwinPerformantRunner:
     def __init__(
         self,
         device,
@@ -20,7 +20,7 @@ class SwinSPerformantRunner:
     ):
         self.device = device
         self.resolution = resolution
-        self.runner_infra = SwinSPerformanceRunnerInfra(
+        self.runner_infra = SwinPerformanceRunnerInfra(
             device,
             device_batch_size,
             act_dtype,

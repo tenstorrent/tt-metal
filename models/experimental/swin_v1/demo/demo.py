@@ -15,8 +15,8 @@ from PIL import Image
 from tqdm import tqdm
 
 from models.demos.utils.common_demo_utils import InputExample
-from models.experimental.swin_v1.common import SWIN_S_L1_SMALL_SIZE, get_batch
-from models.experimental.swin_v1.runner.performant_runner import SwinSPerformantRunner
+from models.experimental.swin_v1.common import SWIN_L1_SMALL_SIZE, get_batch
+from models.experimental.swin_v1.runner.performant_runner import SwinPerformantRunner
 
 # A labelled image folder: one subfolder per class, named by the classifier's class index (0 to 999),
 # holding that class's images. Without it, the demo runs on random images and reports no accuracy.
@@ -79,7 +79,7 @@ def get_data_loader(batch_size, iterations, resolution, seed=0):
             ]
 
 
-def run_swin_s_demo(
+def run_swin_demo(
     device,
     device_batch_size,
     act_dtype,
@@ -92,7 +92,7 @@ def run_swin_s_demo(
     iterations = available_iterations(batch_size, iterations // batch_size)
     labelled = image_dir() is not None
     with torch.no_grad():
-        swin_s_trace_2cq = SwinSPerformantRunner(
+        swin_trace_2cq = SwinPerformantRunner(
             device,
             device_batch_size,
             act_dtype,
@@ -101,7 +101,7 @@ def run_swin_s_demo(
             model_location_generator=model_location_generator,
         )
         # The classifier's label of each of its outputs, from the Hugging Face model's config.
-        class_labels = swin_s_trace_2cq.runner_infra.torch_model.config.id2label
+        class_labels = swin_trace_2cq.runner_infra.torch_model.config.id2label
         logger.info(
             f"Inputs: labelled images from {image_dir()}"
             if labelled
@@ -118,8 +118,8 @@ def run_swin_s_demo(
         logger.info("Starting inference")
         correct = 0
         for index in range(iterations):
-            output = swin_s_trace_2cq.run(input_tensors_all[index])
-            output = ttnn.to_torch(output, mesh_composer=swin_s_trace_2cq.runner_infra.mesh_composer).to(torch.float)
+            output = swin_trace_2cq.run(input_tensors_all[index])
+            output = ttnn.to_torch(output, mesh_composer=swin_trace_2cq.runner_infra.mesh_composer).to(torch.float)
             prediction = output.argmax(dim=-1)
             if labelled:
                 labels = input_labels_all[index]
@@ -129,7 +129,7 @@ def run_swin_s_demo(
                         f"Iter: {index}  - Expected Label: {class_labels[labels[i]]} -- Predicted Label: {class_labels[predicted]}"
                     )
                     correct += predicted == labels[i]
-        swin_s_trace_2cq.release()
+        swin_trace_2cq.release()
         if labelled:
             logger.info(f"=============")
             logger.info(f"Top-1 accuracy over {batch_size * iterations} images: {correct / (batch_size * iterations)}")
@@ -137,7 +137,7 @@ def run_swin_s_demo(
 
 @pytest.mark.parametrize(
     "device_params",
-    [{"l1_small_size": SWIN_S_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
+    [{"l1_small_size": SWIN_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
     indirect=True,
 )
 @pytest.mark.parametrize(
@@ -150,7 +150,7 @@ def run_swin_s_demo(
         (224, 224),
     ],
 )
-def test_swin_s_demo(
+def test_swin_demo(
     device,
     batch_size,
     act_dtype,
@@ -159,7 +159,7 @@ def test_swin_s_demo(
     resolution,
     iterations=100,
 ):
-    return run_swin_s_demo(
+    return run_swin_demo(
         device,
         batch_size,
         act_dtype,
@@ -171,7 +171,7 @@ def test_swin_s_demo(
 
 @pytest.mark.parametrize(
     "device_params",
-    [{"l1_small_size": SWIN_S_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
+    [{"l1_small_size": SWIN_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
     indirect=True,
 )
 @pytest.mark.parametrize(
@@ -184,7 +184,7 @@ def test_swin_s_demo(
         (224, 224),
     ],
 )
-def test_swin_s_demo_dp(
+def test_swin_demo_dp(
     mesh_device,
     device_batch_size,
     act_dtype,
@@ -192,7 +192,7 @@ def test_swin_s_demo_dp(
     model_location_generator,
     resolution,
 ):
-    return run_swin_s_demo(
+    return run_swin_demo(
         mesh_device,
         device_batch_size,
         act_dtype,

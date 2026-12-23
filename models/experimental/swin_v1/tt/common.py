@@ -4,9 +4,10 @@
 
 import math
 
+import torch
 import ttnn
 from tt_py_test_utils_common.ttnn_utility_functions import get_shard_grid_from_num_cores
-from models.experimental.swin_v1.common import SWIN_S_MATH_FIDELITY
+from models.experimental.swin_v1.common import SWIN_MATH_FIDELITY
 
 
 class Conv:
@@ -59,7 +60,7 @@ class Conv:
 
         compute_config = ttnn.init_device_compute_kernel_config(
             device.arch(),
-            math_fidelity=SWIN_S_MATH_FIDELITY,
+            math_fidelity=SWIN_MATH_FIDELITY,
             fp32_dest_acc_en=False,
             packer_l1_acc=False,
             math_approx_mode=True,
@@ -109,9 +110,56 @@ class Conv:
         return output_tensor
 
 
+def preprocess_attn_mask(input_shape, patch_size, window_size, shift_size, device, weights_mesh_mapper=None):
+    """The attention masks of the shifted windows of each of the four stages, for an NCHW input of input_shape.
+
+    A stage's mask is (1, windows, 1, tokens per window, tokens per window): 0 between tokens that came from the same
+    part of the feature map before the shift, -100 between tokens that the shift brought together.
+    """
+    h, w = input_shape[2], input_shape[3]
+    attention_h = ((h - (patch_size[0] - 1) - 1) // patch_size[0]) + 1
+    attention_w = ((w - (patch_size[1] - 1) - 1) // patch_size[1]) + 1
+    attn_mask_tuple = ()
+    for _ in range(4):
+        pad_r = (window_size[1] - attention_w % window_size[1]) % window_size[1]
+        pad_b = (window_size[0] - attention_h % window_size[0]) % window_size[0]
+        pad_H = attention_h + pad_b
+        pad_W = attention_w + pad_r
+        num_windows = (pad_H // window_size[0]) * (pad_W // window_size[1])
+
+        attn_mask = torch.zeros((pad_H, pad_W))
+        h_slices = (
+            (0, -window_size[0]),
+            (-window_size[0], -shift_size[0]),
+            (-shift_size[0], None),
+        )
+        w_slices = (
+            (0, -window_size[1]),
+            (-window_size[1], -shift_size[1]),
+            (-shift_size[1], None),
+        )
+        count = 0
+        for h_slice in h_slices:
+            for w_slice in w_slices:
+                attn_mask[h_slice[0] : h_slice[1], w_slice[0] : w_slice[1]] = count
+                count += 1
+        attn_mask = attn_mask.view(pad_H // window_size[0], window_size[0], pad_W // window_size[1], window_size[1])
+        attn_mask = attn_mask.permute(0, 2, 1, 3).reshape(num_windows, window_size[0] * window_size[1])
+        attn_mask = attn_mask.unsqueeze(1) - attn_mask.unsqueeze(2)
+        attn_mask = attn_mask.masked_fill(attn_mask != 0, float(-100.0)).masked_fill(attn_mask == 0, float(0.0))
+        attn_mask = attn_mask.unsqueeze(1).unsqueeze(0)
+        attn_mask = ttnn.from_torch(attn_mask, device=device, layout=ttnn.TILE_LAYOUT, mesh_mapper=weights_mesh_mapper)
+        attention_h = attention_h // 2
+        attention_w = attention_w // 2
+
+        attn_mask_tuple += (attn_mask,)
+
+    return attn_mask_tuple
+
+
 def matmul_compute_config():
-    """Compute config of the model's matmuls, at SWIN_S_MATH_FIDELITY."""
-    return ttnn.WormholeComputeKernelConfig(math_fidelity=SWIN_S_MATH_FIDELITY)
+    """Compute config of the model's matmuls, at SWIN_MATH_FIDELITY."""
+    return ttnn.WormholeComputeKernelConfig(math_fidelity=SWIN_MATH_FIDELITY)
 
 
 def largest_divisor_at_most(n, limit):
@@ -141,12 +189,13 @@ def activation_memory_config(device, tokens, channels):
     return ttnn.DRAM_MEMORY_CONFIG
 
 
-def model_memory_config(device, resolution=(224, 224), patch_size=4, window_size=7, embed_dim=96):
+def model_memory_config(device, config, resolution):
     """The memory config TtSwinTransformer gives the activations of every stage at resolution: the first stage's
-    activation_memory_config, with its tokens counted over the padded windows. The defaults are Swin-S's."""
-    rows = math.ceil(resolution[0] / patch_size / window_size) * window_size
-    cols = math.ceil(resolution[1] / patch_size / window_size) * window_size
-    return activation_memory_config(device, rows * cols, embed_dim)
+    activation_memory_config, with its tokens counted over the padded windows."""
+    window = config.window_size
+    rows = math.ceil(resolution[0] / config.patch_size / window) * window
+    cols = math.ceil(resolution[1] / config.patch_size / window) * window
+    return activation_memory_config(device, rows * cols, config.embed_dim)
 
 
 def input_memory_config(device, shape):

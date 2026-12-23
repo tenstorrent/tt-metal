@@ -5,9 +5,8 @@
 
 ## Introduction
 This directory runs Swin-S, the small Swin Transformer, as an image classifier on device,
-at batch size 1 and a 224x224 input, the resolution the Hugging Face classifier was trained at:
-the patch embedding, four stages of 2, 2, 18 and 2 Swin blocks with patch merging between them,
-the final LayerNorm and the classification head.
+at batch size 1 and a 512x512 input: the patch embedding, four stages of 2, 2, 18 and 2 Swin
+blocks with patch merging between them, the final LayerNorm and the classification head.
 
 Swin is a hierarchical vision transformer that computes self-attention within non-overlapping
 7x7 windows, shifting the windows in every second block so that neighbouring windows exchange
@@ -24,10 +23,10 @@ https://arxiv.org/abs/2103.14030
 From the repository root, classify images with trace and two command queues:
 
 ```sh
-pytest models/experimental/swin_v1/demo/demo.py::test_swin_s_demo
+pytest models/experimental/swin_v1/demo/demo.py::test_swin_demo
 ```
 
-By default the demo runs 100 random 224x224 images, which only shows that the model runs end to end.
+By default the demo runs 100 random 512x512 images, which only shows that the model runs end to end.
 
 To see the predictions, set `SWIN_IMAGE_DIR` to a labelled image folder: one subfolder per class,
 named by the classifier's class index (`0` to `999`), holding that class's images. The demo then
@@ -35,24 +34,21 @@ classifies the first 100 images, taking one class after another, logs the expect
 label of each, and the top-1 accuracy over them:
 
 ```sh
-SWIN_IMAGE_DIR=<folder> pytest models/experimental/swin_v1/demo/demo.py::test_swin_s_demo
+SWIN_IMAGE_DIR=<folder> pytest models/experimental/swin_v1/demo/demo.py::test_swin_demo
 ```
 
-The images are prepared as the Hugging Face model's image processor prepares its inputs: the whole
-image resized to 224x224 with bicubic interpolation, then normalized.
-
-`test_swin_s_demo_dp` runs the same demo on every device of a mesh, one image per device.
+`test_swin_demo_dp` runs the same demo on every device of a mesh, one image per device.
 
 ## Performance
 
-Batch 1 per device, 224x224 input, full grid, HiFi2 math fidelity, Release build:
+Batch 1 per device, 512x512 input, full grid, Release build:
 
 | Card | End-to-end, trace + 2CQ | Device kernel | Commit |
 |---|---|---|---|
-| Blackhole P100 (11x10) | 83 FPS | 87.05 samples/s | 03752256e9d |
-| Wormhole N300, one chip (8x8) | 42 FPS | 45.00 samples/s | 03752256e9d |
+| Blackhole P100 (11x10) | 31 FPS | 31.76 samples/s | b23e2f3f26f |
+| Wormhole N300, one chip (8x8) | 16 FPS | 16.68 samples/s | b23e2f3f26f |
 
-On both chips of an N300 (`test_e2e_performant_dp`), the end-to-end throughput is 84 FPS.
+On both chips of an N300 (`test_e2e_performant_dp`), the end-to-end throughput is 32 FPS.
 
 - Trace + 2CQ end-to-end throughput at batch 1, on one device and on every device of a mesh:
 
@@ -60,10 +56,11 @@ On both chips of an N300 (`test_e2e_performant_dp`), the end-to-end throughput i
 pytest models/experimental/swin_v1/tests/perf/test_e2e_performant.py::test_e2e_performant
 pytest models/experimental/swin_v1/tests/perf/test_e2e_performant.py::test_e2e_performant_dp
 ```
-- Device kernel throughput, against a target for each architecture:
+- Device kernel throughput; its target is a Wormhole one, so on another device it reports the
+  throughput outside the expected range without failing:
 
 ```sh
-pytest models/experimental/swin_v1/tests/perf/test_perf.py::test_perf_device_bare_metal_swin_s
+pytest models/experimental/swin_v1/tests/perf/test_perf.py::test_perf_device_bare_metal_swin_v1
 ```
 
 ### Minimum requirements
@@ -72,12 +69,12 @@ pytest models/experimental/swin_v1/tests/perf/test_perf.py::test_perf_device_bar
 |---|---|
 | Chips | 1 (Blackhole P100) |
 | Tensix cores | 2 worker cores (2x1, `TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0`), dispatch cores not counted |
-| Peak DRAM | 122.3 MiB, one 1x3x224x224 image |
+| Peak DRAM | 181.9 MiB, one 1x3x512x512 image |
 | Layers | full depth: the 2 cores run the whole model, `SWIN_NUM_LAYERS` is not needed |
 
 ## Testing
 
-- `test_ttnn_swin_transformer.py` runs the whole model on a random 224x224 input, with random and
+- `test_ttnn_swin_transformer.py` runs the whole model on a random 512x512 input, with random and
   with pretrained weights, and checks its logits against the PyTorch reference:
 
 ```sh
@@ -127,14 +124,14 @@ SWIN_NUM_LAYERS=1 pytest models/experimental/swin_v1/tests/pcc/test_ttnn_swin_tr
 
 ```
 models/experimental/swin_v1/
-├── common.py              # Reference model and image preprocessing from Hugging Face, math fidelity, SWIN_NUM_LAYERS
+├── common.py              # Reference model from Hugging Face, SWIN_VARIANT, SWIN_NUM_LAYERS
 ├── demo/demo.py           # Image classification demo, trace + 2CQ
 ├── runner/
 │   ├── performant_runner.py        # Trace + 2CQ capture and execution
 │   └── performant_runner_infra.py  # Model setup, input placement, PCC check
 ├── tests/
 │   ├── pcc/
-│   │   ├── test_ttnn_swin_transformer.py           # E2E PCC; parameter and attention-mask preprocessing
+│   │   ├── test_ttnn_swin_transformer.py           # E2E PCC; parameter preprocessing
 │   │   ├── test_ttnn_swin_transformer_block.py     # Swin block PCC
 │   │   ├── test_ttnn_shifted_window_attention.py   # Shifted window attention PCC
 │   │   ├── test_ttnn_mlp.py                        # MLP PCC
@@ -145,7 +142,7 @@ models/experimental/swin_v1/
 │       ├── test_e2e_performant.py  # End-to-end throughput
 │       └── test_perf.py            # Device kernel throughput
 └── tt/
-    ├── common.py                        # Conv, linear, grid and L1/DRAM helpers
+    ├── common.py                        # Conv, linear, attention masks, grid and L1/DRAM helpers
     ├── tt_swin_transformer.py           # TTNN implementation of the whole model
     ├── tt_swin_transformer_block.py     # Swin block
     ├── tt_shifted_window_attention.py   # Window attention, shifted or not
@@ -230,13 +227,11 @@ tt/common.py
 
 ## Details
 - Entry point is `TtSwinTransformer` in `tt/tt_swin_transformer.py`; it derives its grids from the
-  device. `create_custom_mesh_preprocessor` and `preprocess_attn_mask` in
-  `tests/pcc/test_ttnn_swin_transformer.py` prepare its parameters from the Hugging Face model and
-  its shifted-window attention masks.
+  device. `create_custom_mesh_preprocessor` in `tests/pcc/test_ttnn_swin_transformer.py` prepares its
+  parameters from the Hugging Face model, and `preprocess_attn_mask` in `tt/common.py` its
+  shifted-window attention masks.
 - Batch size: 1 per device
-- Input: 3x224x224, bfloat16; output: 1000 class logits.
-- Math fidelity: HiFi2 for the matmuls and the convolution; with LoFi the pretrained classifier's
-  PCC falls below 0.98.
+- Input: 3x512x512, bfloat16; output: 1000 class logits.
 - Parameters: 49.6M; weights: 99 MB in bfloat16. The patch embedding's LayerNorm and the
   classifier are bfloat8_b.
 
