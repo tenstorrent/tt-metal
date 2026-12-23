@@ -41,10 +41,11 @@ still before a device opens.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
-from ttml.common.utils import validate_finite_float, validate_int_arg, validate_non_empty_str
+from ttml.common.utils import NON_SEQ_ITERABLES, validate_finite_float, validate_int_arg, validate_non_empty_str
 
 # The training_config keys train.py's LR schedule reads, and the schedules ttml.jobs runs.
 SCHEDULERS = ("identity", "warmup_linear")
@@ -168,14 +169,19 @@ def _whole(value: Any, field: str, minimum: int) -> int:
     return num
 
 
-def _number(value: Any, field: str, minimum: float) -> float:
-    """*value* as a finite real number of at least *minimum*; ``ValueError`` naming *field* otherwise."""
+def _number(
+    value: Any, field: str, minimum: float, *, maximum: Optional[float] = None, exclusive_min: bool = False
+) -> float:
+    """*value* as a finite real number within bounds; ``ValueError`` naming *field* otherwise."""
     try:
         num = validate_finite_float(value, name=field)
     except (TypeError, ValueError):
-        raise ValueError(f"{field} must be a finite number of at least {minimum}, got {value!r}") from None
-    if num < minimum:
-        raise ValueError(f"{field} must be a finite number of at least {minimum}, got {value!r}")
+        raise ValueError(f"{field} must be a finite number, got {value!r}") from None
+    if (exclusive_min and num <= minimum) or (not exclusive_min and num < minimum):
+        op = "greater than" if exclusive_min else "of at least"
+        raise ValueError(f"{field} must be a finite number {op} {minimum}, got {value!r}")
+    if maximum is not None and num > maximum:
+        raise ValueError(f"{field} must be at most {maximum}, got {value!r}")
     return num
 
 
@@ -219,7 +225,9 @@ def read_run(yaml_config: Mapping[str, Any], eval_on_start: bool, eval_on_end: b
         gradient_accumulation_steps=_whole(
             DEFAULT_GRAD_ACCUM if grad_accum is None else grad_accum, f"{tc}.gradient_accumulation_steps", 1
         ),
-        max_grad_norm=_number(raw.get("clip_grad_norm_max_norm", 1.0), f"{tc}.clip_grad_norm_max_norm", 0.0)
+        max_grad_norm=_number(
+            raw.get("clip_grad_norm_max_norm", 1.0), f"{tc}.clip_grad_norm_max_norm", 0.0, exclusive_min=True
+        )
         if clip
         else 0.0,
         seed=_whole(DEFAULT_SEED if seed is None else seed, f"{tc}.seed", 0),
@@ -228,8 +236,8 @@ def read_run(yaml_config: Mapping[str, Any], eval_on_start: bool, eval_on_end: b
         eval_on_end=eval_on_end,
         scheduler_type=scheduler,
         warmup_steps=None if warmup_steps is None else _whole(warmup_steps, f"{tc}.warmup_steps", 0),
-        warmup_ratio=_number(raw.get("warmup_ratio", 0.1), f"{tc}.warmup_ratio", 0.0),
-        min_lr_ratio=_number(raw.get("min_lr_ratio", 0.01), f"{tc}.min_lr_ratio", 0.0),
+        warmup_ratio=_number(raw.get("warmup_ratio", 0.1), f"{tc}.warmup_ratio", 0.0, maximum=1.0),
+        min_lr_ratio=_number(raw.get("min_lr_ratio", 0.01), f"{tc}.min_lr_ratio", 0.0, maximum=1.0),
         lr_schedule_steps=_whole(raw.get("lr_schedule_steps", 0), f"{tc}.lr_schedule_steps", 0),
     )
 
@@ -279,6 +287,10 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
     if inline is not None and path is not None:
         raise ValueError("set transformer_config or training_config.model_config, not both")
     if path is not None:
+        try:
+            validate_non_empty_str(path, name="training_config.model_config")
+        except (TypeError, ValueError):
+            raise ValueError(f"training_config.model_config must be a file path, got {path!r}") from None
         loaded = load_config(path) or {}
         if not isinstance(loaded, Mapping):
             raise ValueError(f"{path} must contain a YAML mapping, got {type(loaded).__name__}")
@@ -313,22 +325,27 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
     return TransformerSettings(model_type, runner, length, embedding_placement=placement)
 
 
-def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
-    from ttml.common.config import MultiHostConfig
+def _parse_multihost_entry(value: Any, where: str) -> bool:
+    from ttml.common.config import MultiHostConfig, load_config
 
+    if isinstance(value, Mapping):
+        return MultiHostConfig({"multihost_config": dict(value)}).enabled
+    if isinstance(value, str) and value.strip():
+        loaded = load_config(value) or {}
+        if not isinstance(loaded, Mapping):
+            raise ValueError(f"{where} file {value!r} must contain a YAML mapping, got {type(loaded).__name__}")
+        return MultiHostConfig(dict(loaded)).enabled
+    raise ValueError(f"{where} must be a mapping or file path, got {value!r}")
+
+
+def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
     top = yaml_config.get("multihost_config")
-    if top is not None:
-        if isinstance(top, Mapping) and MultiHostConfig({"multihost_config": dict(top)}).enabled:
-            return True
-        if isinstance(top, str) and MultiHostConfig(top).enabled:
-            return True
+    if top is not None and _parse_multihost_entry(top, "multihost_config"):
+        return True
     tc = yaml_config.get("training_config")
     mh = tc.get("multihost_config") if isinstance(tc, Mapping) else None
-    if mh is not None:
-        if isinstance(mh, Mapping):
-            return MultiHostConfig({"multihost_config": dict(mh)}).enabled
-        if isinstance(mh, str):
-            return MultiHostConfig(mh).enabled
+    if mh is not None and _parse_multihost_entry(mh, "training_config.multihost_config"):
+        return True
     return False
 
 
@@ -342,6 +359,7 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
     """``device_config``, read with ``ttml.common.config.DeviceConfig``. The parallelism ``ttml.jobs`` doesn't run yet
     is refused here, before a device opens."""
     from ttml.common.config import DeviceConfig
+    from ttml.common.utils import build_mesh
 
     raw_dc = yaml_config.get("device_config")
     if raw_dc is None:
@@ -355,8 +373,11 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
     for key in _DEVICE_BOOL_KEYS:
         if key in dc and not isinstance(dc[key], bool):
             raise ValueError(f"device_config.{key} must be true or false, got {dc[key]!r}")
-    if "moe_axis" in dc and dc["moe_axis"] is not None:
-        _whole(dc["moe_axis"], "device_config.moe_axis", -1)
+    if "moe_axis" in dc:
+        if dc["moe_axis"] is None:
+            dc["moe_axis"] = -1
+        else:
+            _whole(dc["moe_axis"], "device_config.moe_axis", -1)
 
     device = DeviceConfig({"device_config": dc})
     refused = {
@@ -372,8 +393,26 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
     shape = device.mesh_shape
     if not isinstance(shape, (list, tuple)) or len(shape) != 2:
         raise ValueError(f"device_config.mesh_shape must be two sizes, got {shape!r}")
-    for size in shape:
-        _whole(size, "device_config.mesh_shape", 1)
+    dims = [_whole(size, "device_config.mesh_shape", 1) for size in shape]
+    total = dims[0] * dims[1]
+    if total > 1 and not (device.enable_ddp or device.enable_tp):
+        raise ValueError(
+            f"device_config.mesh_shape {dims} opens {total} devices with no parallelism enabled: "
+            "set enable_ddp or enable_tp"
+        )
+    if device.device_ids is not None:
+        if isinstance(device.device_ids, NON_SEQ_ITERABLES) or not isinstance(device.device_ids, Sequence):
+            raise ValueError(
+                f"device_config.device_ids must be a sequence of device indices, got {device.device_ids!r}"
+            )
+        ids = [_whole(idx, "device_config.device_ids", 0) for idx in device.device_ids]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"device_config.device_ids must not contain duplicates, got {ids!r}")
+        if ids and len(ids) != total:
+            raise ValueError(
+                f"device_config.device_ids has {len(ids)} device(s), expected {total} for mesh_shape {dims}"
+            )
+    build_mesh(device)
     return device
 
 

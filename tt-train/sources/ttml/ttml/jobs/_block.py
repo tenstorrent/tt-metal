@@ -6,35 +6,29 @@
 
 from __future__ import annotations
 
-import math
-from typing import Annotated, Any
+from typing import Annotated, Any, Optional
 
-import numpy as np
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, StrictBool, StrictInt
+from pydantic import BaseModel, BeforeValidator, ConfigDict, StrictBool, StrictInt
+
+from ttml.common.utils import validate_finite_float, validate_non_empty_str
 
 
 def _non_empty_str(value: Any) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"must be a string, got {type(value).__name__}")
-    if not value.strip():
-        raise ValueError("must be a non-empty string")
-    return value
+    try:
+        return validate_non_empty_str(value, name="value")
+    except (TypeError, ValueError) as error:
+        raise ValueError(str(error)) from None
 
 
 def _finite_float(value: Any) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
-        raise ValueError(f"must be a finite number, got {type(value).__name__}")
     try:
-        result = float(value)
-    except OverflowError as error:
-        raise ValueError(f"must be finite, got {value!r}") from error
-    if not math.isfinite(result):
-        raise ValueError(f"must be finite, got {value!r}")
-    return result
+        return validate_finite_float(value, name="value")
+    except (TypeError, ValueError) as error:
+        raise ValueError(str(error)) from None
 
 
 NonEmptyStr = Annotated[str, BeforeValidator(_non_empty_str)]
-OptionalNonEmptyStr = Annotated[str | None, AfterValidator(lambda v: _non_empty_str(v) if v is not None else None)]
+OptionalNonEmptyStr = Optional[NonEmptyStr]
 FiniteFloat = Annotated[float, BeforeValidator(_finite_float)]
 
 

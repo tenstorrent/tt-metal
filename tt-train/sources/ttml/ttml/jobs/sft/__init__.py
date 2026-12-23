@@ -243,8 +243,17 @@ def check(config: SFTSettings) -> None:
 def _pad_token_id(tokenizer: Any) -> int:
     if tokenizer is None:
         return 0
-    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-    return 0 if pad is None else int(pad)
+    pad = getattr(tokenizer, "pad_token_id", None)
+    if pad is None:
+        pad = getattr(tokenizer, "eos_token_id", None)
+    if pad is None:
+        return 0
+    from ttml.common.utils import validate_int_arg
+
+    pad_int = validate_int_arg(pad, "pad_token_id")
+    if pad_int < 0:
+        raise ValueError(f"tokenizer pad/eos token id must be non-negative, got {pad_int}")
+    return pad_int
 
 
 def build_trainer(

@@ -27,7 +27,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import validate_non_empty_str
@@ -45,10 +45,10 @@ TRAINER_STATE = "trainer_state.json"
 STEP_PREFIX = "ckpt-step-"
 IDENTITY = "job"  # the state header's record of resume_identity
 
-# Optimizer config keys that change the set or shape of saved state tensors (must match on resume).
-_STRUCTURAL_OPTIMIZER_KEYS = ("type", "param_groups", "amsgrad", "kahan_summation")
-_PARAM_GROUP_PARAMS_RE = re.compile(r"(^|/)param_groups\.\d+\.params$")
-_PROGRESS_SCALAR_KEYS = frozenset({"steps", "num_param_groups"})
+# Allowlist for re-applying mutable optimizer hyperparameters on resume (never resets progress scalars like "steps",
+# "step", "loss_scale", or per-parameter state in custom Python optimizers).
+_PARAM_GROUP_OPTION_RE = re.compile(r"^param_groups\.\d+\.(?!params$)[^/]+$")
+_TOP_LEVEL_CONFIG_SCALARS = frozenset({"stochastic_rounding", "nesterov", "ns_steps"})
 
 
 @dataclass(frozen=True)
@@ -83,26 +83,52 @@ class CheckpointSettings:
         return self.format == "tt" or self.resume_state
 
 
+def _optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonical structural optimizer fields that govern which state tensors exist on disk."""
+    identity: dict[str, Any] = {"type": optimizer.get("type")}
+    for flag in ("amsgrad", "kahan_summation"):
+        if bool(optimizer.get(flag, False)):
+            identity[flag] = True
+    if optimizer.get("type") in ("SGD", "SGDComposite") and bool(optimizer.get("momentum", 0.0)):
+        identity["has_momentum"] = True
+    raw_groups = optimizer.get("param_groups")
+    if isinstance(raw_groups, list) and raw_groups:
+        identity["param_groups"] = [g.get("modules") if isinstance(g, Mapping) else g for g in raw_groups]
+    if optimizer.get("type") == "MuonWithAdamW":
+        if optimizer.get("adamw_modules") is not None:
+            identity["adamw_modules"] = optimizer["adamw_modules"]
+        if isinstance(optimizer.get("adamw"), Mapping):
+            nested = _optimizer_identity({"type": "AdamW", **optimizer["adamw"]})
+            nested.pop("type", None)
+            if nested:
+                identity["adamw"] = nested
+    return identity
+
+
+def _precision_identity(precision: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    if not precision:
+        return None
+    from ttml.common.utils import _precision_block_as_yaml
+
+    normalized = _precision_block_as_yaml(precision)
+    return normalized or None
+
+
 def resume_identity(config: "SFTSettings") -> dict:
     """What a run that resumes a saved state must share with the run that saved it, by where its config sets it: the
     model, its implementation and its adapters (what the saved weights belong to), precision and the optimizer's
-    structural settings (type, param_groups, amsgrad, kahan_summation), and the data and its order (what the saved
-    position counts). The rest may change: the run length, the validation and checkpoint cadence, the LR schedule,
-    mutable optimizer hyperparameters (lr, weight_decay, betas, ...), the loss, accumulation, clipping, the runner and
-    the mesh."""
+    structural settings (type, param_groups membership, amsgrad, kahan_summation, SGD momentum presence), and the
+    data and its order (what the saved position counts). The rest may change: the run length, the validation and
+    checkpoint cadence, the LR schedule, mutable optimizer hyperparameters (lr, weight_decay, betas, ...), the loss,
+    accumulation, clipping, the runner and the mesh."""
     model, data = config.model, config.data
-    opt_identity = {
-        key: config.optimizer[key]
-        for key in _STRUCTURAL_OPTIMIZER_KEYS
-        if key in config.optimizer and config.optimizer[key] is not None
-    }
     return {
         "training_config": {
             "model_source": model.name,
             "seed": config.run.seed,
             "batch_size": data.batch_size,
-            "optimizer": opt_identity,
-            "precision": dict(config.precision) if config.precision is not None else None,
+            "optimizer": _optimizer_identity(config.optimizer),
+            "precision": _precision_identity(config.precision),
             "sft_config": {
                 "model": {"provider": model.provider, "revision": model.revision, "options": dict(model.options)},
                 "lora": model.lora.model_dump() if model.lora is not None else None,
@@ -147,10 +173,7 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 def _is_config_scalar_key(path: tuple[str, ...]) -> bool:
     leaf = path[-1]
-    if leaf in _PROGRESS_SCALAR_KEYS:
-        return False
-    joined = "/".join(path)
-    return not _PARAM_GROUP_PARAMS_RE.search(joined)
+    return bool(_PARAM_GROUP_OPTION_RE.match(leaf) or leaf in _TOP_LEVEL_CONFIG_SCALARS)
 
 
 def _snapshot_optimizer_config_scalars(optimizer: Any) -> dict[tuple[str, ...], Any]:
@@ -278,9 +301,15 @@ class Checkpoints:
                 + f"\nTrain into another training_config.checkpoint_dir than {self.output_dir}, or with the settings it "
                 "was saved with."
             )
-        if (step := int(header["step"])) >= total_steps:
+        raw_step = header.get("step")
+        if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 0:
+            raise ValueError(f"{latest} checkpoint header has invalid 'step': {raw_step!r}")
+        if raw_step >= total_steps:
             logger.warning(
-                "%s is at step %d, and the run ends at step %d: it has nothing left to train", latest, step, total_steps
+                "%s is at step %d, and the run ends at step %d: it has nothing left to train",
+                latest,
+                raw_step,
+                total_steps,
             )
         return latest
 

@@ -40,7 +40,15 @@ from .data import (
 )
 from .device import MeshPlan
 from .job import TrainingJob
-from .model import BuiltModel, LoraSettings, ModelProvider, ModelSettings, model_provider_names, register_model_provider
+from .model import (
+    BuiltModel,
+    LoraSettings,
+    ModelProvider,
+    ModelSettings,
+    build_model_provider,
+    model_provider_names,
+    register_model_provider,
+)
 from .plugins import PluginError, load_plugins, loaded_plugins, registered_components
 from .sft import LossSettings, SFTSettings
 
@@ -61,6 +69,7 @@ __all__ = [
     "SFTSettings",
     "TrainingJob",
     "build_dataset_provider",
+    "build_model_provider",
     "dataset_provider_names",
     "load_plugins",
     "loaded_plugins",
