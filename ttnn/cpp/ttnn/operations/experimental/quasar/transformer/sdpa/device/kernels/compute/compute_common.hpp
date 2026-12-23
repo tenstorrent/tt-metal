@@ -643,7 +643,7 @@ void mul_block_bcast_cols(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out) {
         constexpr uint32_t dst_tiles = 1;
         constexpr uint32_t granularity = cols;
 #endif
-        PACK((llk_pack_reconfig_l1_acc(pack_accumulate)));
+        pack_reconfig_l1_acc(pack_accumulate);
         if (!pack_accumulate) {
             dfb_out.reserve_back(num_tiles);
         }
@@ -666,7 +666,7 @@ void mul_block_bcast_cols(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out) {
         dfb_in1.pop_front(rows);
         dfb_in0.pop_front(num_tiles);
         if (pack_accumulate) {
-            PACK((llk_pack_reconfig_l1_acc(false)));
+            pack_reconfig_l1_acc(false);
             dfb_out.pop_front(num_tiles);
             dfb_out.reserve_back(num_tiles);
             // Requires Quasar pack-side drain
@@ -1511,7 +1511,7 @@ void matmul_reduce(In1DFB& dfb_in1, OutDFB& dfb_out) {
 
 /**
  * Batch-stamp a single tile onto a range of positions in out_dfb using L1 accumulate.
- * Caller must have already called copy_init and llk_pack_reconfig_l1_acc(1).
+ * Caller must have already called copy_init and pack_reconfig_l1_acc(1).
  *
  * @tparam dst_batch  Max tiles per DST cycle (DST register capacity, typically 8 for fp16b half-sync).
  */
@@ -1547,14 +1547,14 @@ void apply_padded_mask_lightweight_runtime(
     reconfig_data_format_srca(neginf_dfb);
     pack_reconfig_out(out_dfb);
     copy_init(neginf_dfb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    pack_reconfig_l1_acc(1);
 
     for (uint32_t row = 0; row < num_rows; row++) {
         stamp_tile_range_l1_acc<dst_batch>(
             neginf_dfb, neginf_tile_idx, out_dfb, (row_base + row) * num_cols + start, num_padded);
     }
 
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    pack_reconfig_l1_acc(0);
 }
 
 /**
@@ -1579,7 +1579,7 @@ void apply_partial_mask_lightweight(
     reconfig_data_format_srca(mask_dfb);
     pack_reconfig_out(out_dfb);
     copy_init(mask_dfb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    pack_reconfig_l1_acc(1);
 
     for (uint32_t row = 0; row < num_rows; row++) {
         tile_regs_acquire();
@@ -1590,7 +1590,7 @@ void apply_partial_mask_lightweight(
         tile_regs_release();
     }
 
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    pack_reconfig_l1_acc(0);
 }
 
 /**
@@ -1617,7 +1617,7 @@ void apply_causal_mask_lightweight(
     reconfig_data_format_srca(mask_dfb);
     pack_reconfig_out(out_dfb);
     copy_init(mask_dfb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    pack_reconfig_l1_acc(1);
 
     for (uint32_t row = 0; row < num_rows; row++) {
         uint32_t row_offset = row * num_cols;
@@ -1668,7 +1668,7 @@ void apply_causal_mask_lightweight(
         }
     }
 
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    pack_reconfig_l1_acc(0);
 }
 
 /**
