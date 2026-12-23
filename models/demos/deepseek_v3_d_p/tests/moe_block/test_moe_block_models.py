@@ -1252,7 +1252,7 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
 
     def count(x, weights, span, split=0):
         out = forward(x, weights, span, split=split)
-        calls.append((split, span.get("active_chunks"), block.last_head.row_blocks))
+        calls.append((split, span["live_chunks"], block.last_head.row_blocks, block.last_head.active_blocks))
         return out
 
     def host(out, slots=capacity):
@@ -1262,7 +1262,8 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
 
     monkeypatch.setattr(block, "_forward", count)
     try:
-        assert block.chunk_aligned and block.row_blocks * block.splits == capacity
+        per_split = block.chunks_per_split
+        assert block.chunk_aligned and per_split * block.splits == capacity
         # Allocate staging on a partial call first, then alternate schedules.
         for n in [1, *range(capacity, 0, -1), capacity]:
             chunks = [(i, 0, chunk) for i in range(n)] + [(0, 0, 0)] * (capacity - n)
@@ -1271,25 +1272,29 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
             calls.clear()
             # Eager infers the live count from host chunks. Only a trace supplies it explicitly.
             y = host(run.ffn(run.x_tt, chunks=chunks, forward_chunks=capacity))
-            assert [(split, bound) for split, bound, _ in calls] == [
-                (i // block.row_blocks, n - i if n - i < block.row_blocks else None)
-                for i in range(0, n, block.row_blocks)
+            assert [(split, live) for split, live, _, _ in calls] == [
+                (i // per_split, min(n - i, per_split)) for i in range(0, n, per_split)
             ]
-            grouped = any(blocks < block.row_blocks for _, _, blocks in calls)
+            assert all(active * per_split == live * total for _, live, total, active in calls)
+            grouped = any(total < block.row_blocks for _, _, total, _ in calls)
             if capacity == 8:
                 assert block.splits == 2
-                assert grouped == (n >= block.row_blocks)
+                assert grouped == (n >= per_split or n == 2)
+            if n == 2 and capacity == 4 and case.model == "kimi_k3":
+                assert (block.last_head.active_blocks, block.last_head.row_blocks) == (1, 2)
             if n == capacity == 4:
                 # The four-chunk production shapes can all reuse grouped full packs.
                 assert block.splits == 1 and block.last_head.row_blocks < capacity
             # Check the last executed split before the control can clear stale routes.
-            live = calls[-1][1] or block.row_blocks
-            if live < block.row_blocks:
+            _, live, total, active = calls[-1]
+            if live < per_split:
                 for shard in ttnn.get_device_tensors(block.last_head.route_words):
-                    routes = ttnn.to_torch(shard).reshape(block.row_blocks, -1)
-                    assert not torch.count_nonzero(routes[live:].to(torch.int64))
+                    routes = ttnn.to_torch(shard).reshape(total, -1)
+                    assert not torch.count_nonzero(routes[active:].to(torch.int64))
             # Force the one-chunk layout for the reference, even for a full pack.
-            ref = host(block(run.x_tt, run.ffn._weights(block), chunks=chunks, active_chunks=capacity))
+            ref = host(
+                block(run.x_tt, run.ffn._weights(block), chunks=chunks, live_chunks=capacity, allow_grouping=False)
+            )
             assert torch.isfinite(y).all()
             if grouped:
                 # Grouping chunks changes the BF16 accumulation order.
@@ -1311,6 +1316,36 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
 
         for n in (max(1, capacity // 2 - 1), capacity // 2 + 1):
             _check_compact_replay(run, block, mesh_device, chunk, capacity, n, MODELS[case.model].cfg.EMB_SIZE)
+    finally:
+        _release_blocks(mesh_device)
+
+
+@_parametrize([BlockCase("glm53", "4x4", 2 * 5120)])
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(1200)
+def test_moe_block_packed_subdivisions(case, mesh_device, device_params, monkeypatch):
+    """Exercise two blocks per chunk even on machines where the larger block would fit."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import moe_block_utils
+
+    make_config = moe_block_utils.MoEBlockConfig
+
+    def subdivided(**kwargs):
+        config = make_config(**kwargs)
+        config.force_head_row_blocks = 4
+        return config
+
+    monkeypatch.setattr(moe_block_utils, "MoEBlockConfig", subdivided)
+    run = _setup(case, mesh_device)
+    try:
+        block = run.ffn._block(case.chunk, 2)
+        assert block.chunk_aligned and block.chunks_per_split == 2 and block.row_blocks == 4
+        y = run.ffn(run.x_tt, chunks=[(0, 0, 5120), (0, 0, 0)], forward_chunks=2)
+        assert block.last_head.active_blocks == 2
+        width = MODELS[case.model].cfg.EMB_SIZE
+        got = _to_host(y, mesh_device, case.chunk, width).reshape(mesh_device.shape[0], 2, -1, width)
+        assert not torch.count_nonzero(got[:, 1])
+        ttnn.deallocate(y)
+        _check_compact_replay(run, block, mesh_device, 5120, 2, 1, width)
     finally:
         _release_blocks(mesh_device)
 

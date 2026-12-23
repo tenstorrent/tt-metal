@@ -63,8 +63,7 @@ HeadShape head_shape_of(
     shape.splits = config.splits();
     shape.row_tokens = config.chunk_tokens / topology.R;  // (the caller's SP row: its real rows' closed form)
     shape.forward_chunks = std::max<uint32_t>(1, config.forward_chunks);
-    shape.chunk_aligned =
-        config.chunk_aligned && !config.pad_tokens && row_blocks * shape.splits == shape.forward_chunks;
+    shape.chunk_aligned = config.aligns_chunks(row_blocks);
     shape.hidden_dim = dims.emb_dim;
     shape.shared_expert_dim = dims.shared_expert_hidden_dim.value_or(0) / topology.C;
     shape.tp_size = topology.C;
@@ -144,11 +143,9 @@ std::vector<uint32_t> row_block_counts(MoEBlockResources& resources, bool align_
                 continue;
             }
         }
-        // A split owns consecutive chunks. Restrict the search only if a whole
-        // chunk fits the head's tile, TP ownership and DRAM bank boundaries.
-        if (align_chunks && !config.pad_tokens && k * config.splits() == config.forward_chunks &&
-            block_rows % (tp_size * tile) == 0) {
-            return {k};
+        // Try one block per chunk first, then equal subdivisions when a whole chunk does not fit.
+        if (align_chunks && (!config.aligns_chunks(k) || block_rows % (tp_size * tile) != 0)) {
+            continue;
         }
         out.push_back(k);
     }
@@ -226,6 +223,9 @@ static const HeadFit& plan_head(
             if (!fit.ok || fit.planned.empty()) {
                 continue;
             }
+            if (align_chunks) {
+                return fit;
+            }
             // (this count's least predicted layout of at most kMaxRowChunks chunks, a copy with it in front)
             const auto few = std::find_if(fit.planned.begin(), fit.planned.end(), [&](const HeadPlanned& p) {
                 return p.layout.row_chunks <= kMaxRowChunks;
@@ -281,7 +281,7 @@ const HeadFit& plan_moe_head(
     std::optional<int64_t> cb_floor) {
     // If chunk alignment fails, try ordinary grouping before adding a split
     // that would reread all expert weights.
-    if (resources.config().chunk_aligned) {
+    if (resources.config().chunks_per_split()) {
         const auto& aligned = plan_head(resources, dtypes, accumulators, l1_free, cb_floor, true);
         if (aligned.ok && !aligned.planned.empty()) {
             return aligned;
@@ -400,9 +400,10 @@ bool can_share_buffers(const HeadModel& primary, const HeadModel& full) {
 
 // Group adjacent chunks only when the automatic schedule can use the same
 // packed weights, routing buffers and persistent handshakes as the prefix loop.
-std::optional<HeadSchedule> full_schedule(
+std::optional<HeadSchedule> grouped_schedule(
     MoEBlockResources& resources, const HeadSchedule& primary, const HeadFit& fit) {
-    if (!fit.ok || fit.planned.empty() || fit.row_blocks >= primary.config.shape.row_blocks) {
+    const auto chunks = resources.config().chunks_per_split();
+    if (!fit.ok || fit.planned.empty() || fit.row_blocks >= chunks || chunks % fit.row_blocks != 0) {
         return std::nullopt;
     }
     const auto& single = primary.config.layout;
@@ -490,14 +491,14 @@ const MoEHeadSetup& setup_moe_head(
         setup.arena_bytes = head_tensor_shapes(*setup.primary.model).arena_bytes;
         if (program_config.shape.chunk_aligned) {
             const auto& automatic = plan_head(resources, dtypes, accumulators, free_l1, floor, false);
-            setup.full = full_schedule(resources, setup.primary, automatic);
-            if (automatic.ok && automatic.row_blocks < fit.row_blocks && !setup.full) {
+            setup.grouped = grouped_schedule(resources, setup.primary, automatic);
+            if (automatic.ok && automatic.row_blocks < block_config.chunks_per_split() && !setup.grouped) {
                 log_warning(
                     tt::LogOp,
                     "moe_head: automatic layout cannot share the packed plan, keeping {} row blocks for full packs",
                     fit.row_blocks);
             }
-            if (setup.full) {
+            if (setup.grouped) {
                 const auto grouped =
                     resources.plan<uint32_t>(moe_tail::kGroupedRowBlocks, [&] { return automatic.row_blocks; });
                 TT_FATAL(
@@ -505,8 +506,8 @@ const MoEHeadSetup& setup_moe_head(
                     "moe_head: a resource cannot share tail schedules with different grouped block counts ({} and {})",
                     grouped,
                     automatic.row_blocks);
-                bind_words(resources, key, *setup.full);
-                setup.arena_bytes = std::max(setup.arena_bytes, head_tensor_shapes(*setup.full->model).arena_bytes);
+                bind_words(resources, key, *setup.grouped);
+                setup.arena_bytes = std::max(setup.arena_bytes, head_tensor_shapes(*setup.grouped->model).arena_bytes);
             }
         }
         return setup;
@@ -553,7 +554,8 @@ MoEHeadOutputs moe_head(
     const std::optional<Tensor>& actual_end,
     uint32_t split,
     const std::optional<Tensor>& metadata,
-    uint32_t active_chunks) {
+    uint32_t live_chunks,
+    bool allow_grouping) {
     ZoneScopedN("moe_head: entry");
     using namespace moe_head_entry_detail;
     TT_FATAL(
@@ -561,11 +563,18 @@ MoEHeadOutputs moe_head(
         "moe_head: a chunk with padding rows (MoEBlockConfig.pad_tokens) takes actual_start / actual_end");
     TT_FATAL(split < resources.config().splits(), "moe_head: split {} of {}", split, resources.config().splits());
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
-    const HeadSchedule& schedule = !active_chunks && setup.full ? *setup.full : setup.primary;
-    const uint32_t blocks = schedule.config.shape.row_blocks;
+    const auto chunks = resources.config().chunks_per_split();
+    const bool aligned = setup.primary.config.shape.chunk_aligned;
     TT_FATAL(
-        !active_chunks || (metadata && schedule.config.shape.chunk_aligned && active_chunks <= blocks),
-        "moe_head: active_chunks requires a packed prefix with one row block per chunk");
+        !live_chunks || (metadata && aligned && live_chunks <= chunks),
+        "moe_head: live_chunks requires a chunk-aligned split and packed metadata");
+    // Only group a prefix ending at a block boundary. The primary plan divides
+    // each chunk into one or more blocks, so it can execute any prefix.
+    const auto live = live_chunks ? live_chunks : chunks;
+    const bool group = allow_grouping && setup.grouped && (live * setup.grouped->config.shape.row_blocks) % chunks == 0;
+    const auto& schedule = group ? *setup.grouped : setup.primary;
+    const auto blocks = schedule.config.shape.row_blocks;
+    const auto active = aligned ? live * blocks / chunks : blocks;
     MoEHeadParams params{
         .config = schedule.config,
         .plan_key = resources.plan_key(),
@@ -573,7 +582,7 @@ MoEHeadOutputs moe_head(
         .words = schedule.words,
         .arena = arena ? *arena : default_arena(resources, setup),
         .split = split,
-        .active_blocks = active_chunks ? active_chunks : blocks};
+        .active_blocks = active};
     auto inputs = call_inputs(setup, x, weights);
     inputs.actual_start = actual_start;
     inputs.metadata = metadata;
@@ -588,7 +597,8 @@ MoEHeadOutputs moe_head(
         .token_index = inputs.token_index,
         .table = inputs.table,
         .plan = inputs.plan,
-        .row_blocks = blocks};
+        .row_blocks = blocks,
+        .active_blocks = active};
     ttnn::prim::moe_block_head(params, inputs);
     return out;
 }

@@ -582,8 +582,8 @@ class TtMoEBlockFfn:
         words as one uint32 device tensor (traceable), or chunks = its PrefillChunks (eager); forward_chunks defaults to
         len(chunks), else 1. Padding tokens are not routed, dispatched or computed by the routed experts; the shared
         expert and tail can skip trailing empty chunks. active_chunks bounds the traced prefix in a chunk-aligned
-        plan. Eager calls infer the prefix from the chunks. Full packs use automatic grouping when the weights
-        and buffers are compatible. residual_chunks describes the physical height when trailing empty
+        plan. Eager calls infer the prefix from the chunks. Whole groups within that prefix can share one block
+        when their weights and buffers are compatible. residual_chunks describes the physical height when trailing empty
         slots were removed. The plan still uses the original capacity and every executed split is whole."""
         R = sp_tp(self.mesh.shape, self.options.sp_axis)[0]  # (SP: the token shards)
         F = int(forward_chunks) if forward_chunks is not None else (len(chunks) if chunks is not None else 1)
@@ -617,14 +617,15 @@ class TtMoEBlockFfn:
             else:
                 start = int(actual_start or 0)
                 span = dict(actual_start=start, actual_end=start + int(actual_isl))
-        if active_chunks is not None and active_chunks < F:
+        if active_chunks is not None and F > 1:
             # Even a plan that runs all rows must validate the prefix against host metadata.
-            span["active_chunks"] = active_chunks
+            span["live_chunks"] = active_chunks
         if retained < F:
             # The kernels have a fixed stride per split. Unaligned plans still need all splits.
             required = capacity_rows
             if block.chunk_aligned:
-                required = ((retained + block.row_blocks - 1) // block.row_blocks) * block.split_rows
+                per_split = block.chunks_per_split
+                required = ((retained + per_split - 1) // per_split) * block.split_rows
             if rows < required:
                 padded = pad_activation(x, required, consume=False)
                 if tmp is not None:

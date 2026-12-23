@@ -94,21 +94,24 @@ Tensor moe_tail(
     const std::optional<Tensor>& actual_end,
     const std::optional<Tensor>& metadata,
     uint32_t split,
-    uint32_t active_chunks) {
+    uint32_t active_blocks) {
     ZoneScopedN("moe_tail: entry");
     const auto& dims = resources.dims();
     TT_FATAL(row_blocks >= 1, "moe_tail: row_blocks {} (the head's MoEHeadOutputs.row_blocks)", row_blocks);
     TT_FATAL(y_own.logical_shape()[-2] % row_blocks == 0, "moe_tail: y_own's rows over {} row blocks", row_blocks);
     const auto& config = resources.config();
+    const auto chunks = config.chunks_per_split();
     TT_FATAL(
-        !active_chunks || (metadata && config.chunk_aligned && !config.pad_tokens &&
-                           row_blocks * config.splits() == config.forward_chunks && active_chunks <= row_blocks),
-        "moe_tail: active_chunks requires a packed prefix with one row block per chunk");
+        !active_blocks || active_blocks == row_blocks ||
+            (metadata && chunks && active_blocks < row_blocks &&
+             (config.aligns_chunks(row_blocks) || chunks % row_blocks == 0) &&
+             (active_blocks * chunks) % row_blocks == 0),
+        "moe_tail: active_blocks must cover a whole prefix of chunks in this split");
     MoETailParams params{
         .plan_key = resources.plan_key(),
         .math_fidelity = math_fidelity,
         .row_blocks = row_blocks,
-        .active_blocks = active_chunks ? active_chunks : row_blocks,
+        .active_blocks = active_blocks ? active_blocks : row_blocks,
         .output_memory_config = output.has_value() ? output->memory_config() : ttnn::DRAM_MEMORY_CONFIG,
     };
     MoETailInputs inputs{.y_own = y_own, .shared_expert = shared_expert, .w_up = w_up, .output = output};

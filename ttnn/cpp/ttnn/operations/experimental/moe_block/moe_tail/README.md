@@ -1,11 +1,11 @@
 # moe_tail
 
-`ttnn.experimental.moe_block.moe_tail(y_own, shared_expert, *, resources, w_up=None, math_fidelity=HiFi2, output=None)`
+`ttnn.experimental.moe_block.moe_tail(y_own, shared_expert, *, resources, row_blocks, active_blocks=0, w_up=None, math_fidelity=HiFi2, output=None)`
 
 The last op of the MoE block: it brings the routed experts' combined rows back into the residual's layout
 `[1, 1, S/SP, H/TP]` and adds the shared expert's output. The TP group is the mesh row.
 
-The optional grouped schedule for a full packed split plans the latent projection with BF8
+The optional grouped schedule for whole groups of live chunks plans the latent projection with BF8
 `W_up` weights. Use the primary schedule for BF16 weights. Activations and outputs remain BF16.
 
 ## What it does
@@ -47,7 +47,7 @@ program; the tensor addresses are fixups the kernels add from their common args,
 
 A padded forward (moe_head's `actual_start` / `actual_end` or `metadata`): the all-to-all skips the row tiles with no
 real row and writes zeros to the output's padding row tiles. The latent engine computes every row of each active
-block. For a chunk-aligned plan, pass the same `active_chunks` prefix as the head. Both tails limit compute and
+block. For a chunk-aligned plan, pass both `row_blocks` and `active_blocks` from the head. Both tails limit compute and
 communication to that prefix. The writer zeros the remaining output so the residual retains its packed shape.
 The all-to-all tail allocates one staging buffer sized for the larger grouped block, even when the first
 forward is partial. Each smaller block reuses the start of that buffer.

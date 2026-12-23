@@ -254,7 +254,7 @@ def test_compact_input_must_cover_host_chunks(rows, aligned, record, monkeypatch
     ffn = _ffn(False)
     block = object.__new__(mbf.MoEBlock)
     block.resources = SimpleNamespace(config=SimpleNamespace(forward_chunks=4))
-    block.chunk_aligned, block.row_blocks, block.split_rows = aligned, 4, 4 * rows
+    block.chunk_aligned, block.chunks_per_split, block.split_rows = aligned, 4, 4 * rows
     monkeypatch.setattr(ffn, "_block", lambda *args: block)
     monkeypatch.setattr(ffn, "_weights", lambda block: None)
     monkeypatch.setattr(mbf, "pad_activation", lambda x, rows, consume: x)

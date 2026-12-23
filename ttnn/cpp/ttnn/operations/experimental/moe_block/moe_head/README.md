@@ -74,18 +74,17 @@ count, within 1.3x of its predicted time). The counts give every block whole til
 bank of x and the shared expert's output (the kernels step a block's stride a bank). Tests can force it
 (`MoEBlockConfig.force_head_row_blocks`, test only).
 
-For packed forwards with either tail, `MoEBlockConfig.chunk_aligned` requests one row block per chunk in each split.
-`row_blocks` still determines buffer sizes and strides. The `active_chunks` argument selects a prefix within the
-split, compiled as `active_blocks`. The last active block plans only the written routing
-rows and clears unused route words before dispatch. A subsequent shorter trace can reuse the same buffers.
+For packed forwards, `MoEBlockConfig.chunk_aligned` requests whole chunks per split and one or more
+equal row blocks per chunk. The head first tries one block per chunk. When that does not fit, it tries
+equal subdivisions before falling back to the ordinary masked schedule. `live_chunks` selects a prefix
+within a split. Omitting the count and passing the full count select the same program.
 
-When `active_chunks` is zero or omitted the head covers the entire split. It can use the automatic planner's
-larger blocks if the weight packing, router and planner placement, and persistent buffers are compatible.
-When the grouped router needs more cores, the planner also tries the same block count with additional
-router iterations to keep both schedules on the same cores. If neither layout fits, the full pack runs
-one block per chunk. Both schedules share one arena sized for the larger requirement. The caller passes the actual
-`MoEHeadOutputs.row_blocks` to the tail. At four K3.1 chunks on SP4 × TP4 the full forward uses two blocks,
-while the shorter forwards run one block per live chunk.
+The automatic schedule may group whole chunks when the prefix ends on a group boundary and both schedules
+can share the weights, router and planner cores, and persistent buffers. The planner can increase the router
+iteration count to retain the same cores. Both schedules use one arena sized to the larger requirement.
+Use `allow_grouping=False` to run the ungrouped reference. Pass both `MoEHeadOutputs.row_blocks` (layout
+capacity) and `active_blocks` (executed prefix) to the tail. The final active block clears unused routes
+before dispatch so a shorter replay can safely reuse the buffers.
 
 The dispatch, the routed experts and the combine run once on the call's rows whatever k is, so every expert's weights
 are read once. The owner-order outputs are in the block layout: block b's owned tokens after block b - 1's (a chip owns

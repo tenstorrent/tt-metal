@@ -89,7 +89,8 @@ void bind_moe_head(nb::module_& mod) {
         .def_ro("token_index", &MoEHeadOutputs::token_index)
         .def_ro("table", &MoEHeadOutputs::table)
         .def_ro("plan", &MoEHeadOutputs::plan)
-        .def_ro("row_blocks", &MoEHeadOutputs::row_blocks);
+        .def_ro("row_blocks", &MoEHeadOutputs::row_blocks)
+        .def_ro("active_blocks", &MoEHeadOutputs::active_blocks);
 
     ttnn::bind_function<"prepare_moe_head_weights", "ttnn.experimental.moe_block.">(
         mod,
@@ -148,8 +149,8 @@ void bind_moe_head(nb::module_& mod) {
                 computed by the routed experts, not combined (their combined rows are zero). None: every row is real.
             split: this call's piece of the chunk when MoEBlock runs it as MoEBlockConfig.chunk_splits pieces (x:
                 the piece's rows of every chip; a padded chunk's real rows offset by it).
-            active_chunks: positive for a prefix of the chunk-aligned split, with empty trailing records.
-                Zero runs the full split with compatible automatic grouping.
+            live_chunks: live prefix in this split. Omitted or zero runs the whole split.
+            allow_grouping: use compatible groups of whole chunks. False selects the ungrouped reference.
             metadata: a padded forward as the forward's metadata words (common/prefill/prefill_chunk.py: at
                 MoEBlockConfig.forward_chunks 1 (slot, start, end), above {num_chunks, 0} then forward_chunks
                 (slot, start, end) records, unused ones (INVALID, 0, 0)), one uint32 DRAM tensor of one page,
@@ -163,8 +164,8 @@ void bind_moe_head(nb::module_& mod) {
         Returns:
             MoEHeadOutputs: shared_expert_output, routing_rows, dispatch_buffer, route_words and the combine
             plan (counts, regions, token_index, table, plan) use persistent storage. The returned row_blocks
-            describes the layout for moe_tail, including any grouping. When active_chunks limits this split,
-            only the executed blocks of shared_expert_output, routing_rows and dispatch_buffer are valid.
+            describes the layout for moe_tail, including any grouping. Pass active_blocks to moe_tail as well.
+            Only the executed blocks of shared_expert_output, routing_rows and dispatch_buffer are valid.
             Skipped blocks have cleared route_words and can retain old data in the other buffers.
 
         The plan, the host model and the persistent words are made on the first call and kept in the resources; a
@@ -183,7 +184,8 @@ void bind_moe_head(nb::module_& mod) {
         nb::arg("actual_end") = nb::none(),
         nb::arg("split") = 0,
         nb::arg("metadata") = nb::none(),
-        nb::arg("active_chunks") = 0);
+        nb::arg("live_chunks") = 0,
+        nb::arg("allow_grouping") = true);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::moe_head
