@@ -266,4 +266,44 @@ ALWI void custom_mm_block_uninit(const std::uint32_t out_cb_id) {
 
 #endif  // ARCH_BLACKHOLE || ARCH_WORMHOLE
 
+#if defined(ARCH_WORMHOLE)
+
+// clang-format off
+/**
+ * custom_mm_block for in1 stored as exponents-first runs: a run of block-float tiles laid out as all their exponents, then
+ * all their mantissas, in [k][n] order. The unpacker then steps from tile to tile by itself. Call
+ * custom_mm_block_exps_first_begin(run_tiles) after custom_mm_block_init_short, and custom_mm_block_exps_first_end()
+ * before any other op unpacks to SrcA. in1 is [32, 32] bf4 / bf8 tiles without transpose; in0's CB page must be exactly
+ * the in0 tile's two faces.
+ *
+ * | Argument       | Description                                                           | Type     | Valid Range       | Required |
+ * |----------------|-----------------------------------------------------------------------|----------|-------------------|----------|
+ * | run_tiles      | Tiles in a stored run                                                 | uint32_t | 1 to 64           | True     |
+ * | in0_cb_id      | The identifier of the first input circular buffer (CB)                | uint32_t | 0 to 31           | True     |
+ * | in1_cb_id      | The identifier of the second input CB, its read pointer a run's start | uint32_t | 0 to 31           | True     |
+ * | in0_tile_index | The first in0 tile                                                    | uint32_t | Within the CB     | True     |
+ * | dst_index      | The first DST output tile                                             | uint32_t | As custom_mm_block | True     |
+ * | kt_dim, ct_dim | The block's inner dimension and output width, in tiles                | uint32_t | product <= run_tiles | True  |
+ */
+// clang-format on
+ALWI void custom_mm_block_exps_first_begin(const std::uint32_t run_tiles) {
+    UNPACK((llk_unpack_AB_custom_mm_set_run(run_tiles)));
+}
+
+ALWI void custom_mm_block_exps_first_end() { UNPACK((llk_unpack_AB_custom_mm_set_run(0))); }
+
+template <CustomMmDestLayout layout = CustomMmDestLayout::Default, bool finalize = custom_mm_split_acc(layout)>
+ALWI void custom_mm_block_exps_first(
+    const std::uint32_t in0_cb_id,
+    const std::uint32_t in1_cb_id,
+    const std::uint32_t in0_tile_index,
+    const std::uint32_t dst_index,
+    const std::uint32_t kt_dim,
+    const std::uint32_t ct_dim) {
+    UNPACK((llk_unpack_AB_custom_mm_exps_first(in0_cb_id, in1_cb_id, in0_tile_index, kt_dim, ct_dim)));
+    MATH((llk_math_custom_mm<layout, finalize>(in0_cb_id, in1_cb_id, dst_index, kt_dim, ct_dim)));
+}
+
+#endif  // ARCH_WORMHOLE
+
 }  // namespace ckernel
