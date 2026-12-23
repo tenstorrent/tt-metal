@@ -266,6 +266,11 @@ _PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"
 #: Requests a pipeline remembers for a repeat. One seen twice keeps its prompt encode on the host: about 22 MB with
 #: two keyframes.
 _PROMPT_REUSE_KEPT = 4
+#: =1, read per request: a request whose pictures repeat, all of them in the same order, skips the vision tower.
+_VISION_REUSE_ENV = "MINIMAX_H3_VISION_REUSE"
+#: Picture sets a pipeline remembers. One seen twice keeps its tower output on the host, about 340 MB for two 1344x768
+#: pictures on a 4x8 mesh.
+_VISION_REUSE_KEPT = 4
 _KEYFRAME_REUSE_ENV = "MINIMAX_H3_KEYFRAME_REUSE"
 _CONDITION_SHORT_ENV = "MINIMAX_H3_CONDITION_SHORT_ROWS"  # =0: every request uploads its cap's condition rows
 #: Keyframe sets a pipeline keeps the VAE rows of, for a request that sends the same pictures again.
@@ -277,6 +282,10 @@ _REFINE_SEED_OFFSET = 1000
 def _refine_seed(seed: int) -> int:
     """The seed a refine pass draws from: the request's plus `_REFINE_SEED_OFFSET`, in `manual_seed`'s range."""
     return (seed + _REFINE_SEED_OFFSET) % 2**64
+
+
+def _picture_digest(image: Image.Image, label: str = "") -> str:
+    return hashlib.sha256(f"{label}{image.mode}:{image.size}".encode() + image.tobytes()).hexdigest()
 
 
 def prompt_reuse_key(
@@ -291,8 +300,7 @@ def prompt_reuse_key(
     def reference_key(reference: MiniMaxH3PreparedReference) -> str:
         label = f"{reference.kind}:{reference.has_audio}"
         if reference.kind == "image":
-            image = reference.image
-            return hashlib.sha256(f"{label}:{image.mode}:{image.size}".encode() + image.tobytes()).hexdigest()
+            return _picture_digest(reference.image, f"{label}:")
         if reference.kind == "video":
             digest = hashlib.sha256(label.encode())
             for frame in sample_reference_video_frames(reference.frames)[0]:
@@ -304,7 +312,7 @@ def prompt_reuse_key(
     return (
         flavor,
         prompt,
-        *(hashlib.sha256(f"{k.mode}:{k.size}".encode() + k.tobytes()).hexdigest() for k in keyframes),
+        *(_picture_digest(k) for k in keyframes),
         *(reference_key(reference) for reference in references),
     )
 
@@ -1157,6 +1165,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._force_vision_pad: int | None = None
         self._warm_encoder_layers: int | None = None
         self._prompt_reuse: dict[tuple[str, ...], tuple[torch.Tensor, torch.Tensor] | None] = {}
+        # Per picture set: its patch grids and the tower's outputs, SP-sharded host tensors; None once seen.
+        self._vision_reuse: dict[tuple, tuple[torch.Tensor, list[ttnn.Tensor]] | None] = {}
         self._reference_rows: dict = {}  # `encode_references`' kept rows, of this pipeline's encoders
         self._keyframe_reuse: dict[tuple[str, ...], torch.Tensor] = {}
         self._tt_video = StateTensor()
@@ -1677,10 +1687,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._image_processor = AutoImageProcessor.from_pretrained(str(self.weights_dir), subfolder="text_encoder")
         return self._image_processor
 
-    def _build_presentation(self, prompt: str, keyframes: Sequence[Image.Image]):
+    def _build_presentation(self, prompt: str, keyframes: Sequence[Image.Image], image_grids=None):
         """MiniMax-H3's token presentation, exactly as `encoders.py::encode_prompt` assembles it.
 
         Returns `(input_ids [1, L], token_tags [L], mm_token_type_ids [1, L], pixel_values, grid_thw)`.
+        With `image_grids`, the keyframes' known patch grids, they are not processed and `pixel_values` is None.
 
         Per keyframe: a `"<Picture i>: "` label, then `<|vision_start|>`, then one `<|image_pad|>` per
         *merged* vision patch, then `<|vision_end|>`. Then the prompt, verbatim. No chat template and
@@ -1703,8 +1714,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         pixel_values = grid_thw = None
         if keyframes:
             processor = self.image_processor
-            vision = processor(images=list(keyframes), return_tensors="pt")
-            pixel_values, grid_thw = vision["pixel_values"], vision["image_grid_thw"]
+            grid_thw = image_grids
+            if grid_thw is None:
+                vision = processor(images=list(keyframes), return_tensors="pt")
+                pixel_values, grid_thw = vision["pixel_values"], vision["image_grid_thw"]
             merge = processor.merge_size**2
             for index in range(len(keyframes)):
                 num_image_tokens = int(grid_thw[index].prod()) // merge
@@ -1739,7 +1752,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._video_processor = AutoVideoProcessor.from_pretrained(str(self.weights_dir), subfolder="text_encoder")
         return self._video_processor
 
-    def _build_ref2va_presentation(self, prompt: str, references: Sequence):
+    def _build_ref2va_presentation(self, prompt: str, references: Sequence, image_grids=None):
         """H3's token presentation of a `ref2va` request, and the vision patches behind it.
 
         Returns `(input_ids [1, L], token_tags [L], mm_token_type_ids [1, L], pixel_values, grid_thw)`,
@@ -1749,6 +1762,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         the wrong rows for any request whose video reference precedes an image. Concatenating both here,
         in reference order, makes the tower's output already correct and removes the reordering step
         that could disagree with the layout.
+
+        With `image_grids`, the known patch grids of a request whose only vision is pictures, those are
+        not processed and `pixel_values` is None.
 
         Two taggings come out of this and conflating them is silent:
 
@@ -1780,11 +1796,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         merge = self.image_processor.merge_size**2
 
         images = [reference.image for reference in references if reference.kind == "image"]
-        image_patches, image_grids, image_token_counts = [], [], []
+        image_patches, image_token_counts = [], []
         if images:
-            vision = self.image_processor(images=images, return_tensors="pt")
-            image_grids = list(vision["image_grid_thw"])
-            image_patches = split(vision["pixel_values"], image_grids)
+            if image_grids is None:
+                vision = self.image_processor(images=images, return_tensors="pt")
+                image_grids = list(vision["image_grid_thw"])
+                image_patches = split(vision["pixel_values"], image_grids)
             image_token_counts = [int(grid.prod()) // merge for grid in image_grids]
 
         videos = [reference for reference in references if reference.kind == "video"]
@@ -1828,7 +1845,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         image_index = video_index = 0
         for reference in references:
             if reference.kind == "image":
-                ordered_patches.append(image_patches[image_index])
+                ordered_patches += image_patches[image_index : image_index + 1]
                 ordered_grids.append(image_grids[image_index])
                 kinds.append("image")
                 image_index += 1
@@ -1934,12 +1951,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if keyframes and references:
             raise ValueError("keyframes (fl2va) and references (ref2va) are different tasks; pass one or neither")
 
+        vision_key = self._vision_reuse_key(keyframes, references)
+        vision_seen = vision_key in self._vision_reuse
+        vision_kept = self._vision_reuse.pop(vision_key, None)
+        image_grids = vision_kept[0] if vision_kept else None
         if references:
             input_ids, tags, type_ids, pixel_values, grid_thw, vision_kinds = self._build_ref2va_presentation(
-                prompt, references
+                prompt, references, image_grids
             )
         else:
-            input_ids, tags, type_ids, pixel_values, grid_thw = self._build_presentation(prompt, keyframes)
+            input_ids, tags, type_ids, pixel_values, grid_thw = self._build_presentation(prompt, keyframes, image_grids)
             # An fl2va keyframe is an image, and t2va has no vision entries at all.
             vision_kinds = ["image"] * (0 if grid_thw is None else len(grid_thw))
         # The vision path is taken by any request with an image or video reference.
@@ -1952,8 +1973,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         elif keyframes:
             detail = f" ({int(type_ids.sum())} of them vision, {len(keyframes)} keyframe(s))"
         vision_pad = None
-        if has_vision and self.vision_patch_ladder is not None:
-            num_patches = pixel_values.shape[0]
+        num_patches = int(grid_thw.prod(dim=-1).sum()) if has_vision else 0
+        if vision_kept:
+            detail += ", vision output reused"
+        elif has_vision and self.vision_patch_ladder is not None:
             vision_pad = self._force_vision_pad
             if vision_pad is None:
                 vision_pad = select_bucket(num_patches, self.vision_patch_ladder)
@@ -1994,26 +2017,29 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         vision_kwargs = {}
         if has_vision:
             tower = self._prepare_vision_tower()
-            vis_cos, vis_sin = tower.prepare_rope(grid_thw)
-            p_patches, p_pos, (p_cos, p_sin), p_cu, logical = pad_patches_for_sp(
-                pixel_values.float(),
-                tower.prepare_pos_embeds(grid_thw),
-                (vis_cos, vis_sin),
-                vision_cu_seqlens(grid_thw),
-                sp_factor=self.sp_factor,
-                pad_to=vision_pad,
-            )
+            if vision_kept:
+                merged, *deepstack = (tower.gather_tokens(ttnn.to_device(x, self.mesh_device)) for x in vision_kept[1])
+            else:
+                vis_cos, vis_sin = tower.prepare_rope(grid_thw)
+                p_patches, p_pos, (p_cos, p_sin), p_cu, _ = pad_patches_for_sp(
+                    pixel_values.float(),
+                    tower.prepare_pos_embeds(grid_thw),
+                    (vis_cos, vis_sin),
+                    vision_cu_seqlens(grid_thw),
+                    sp_factor=self.sp_factor,
+                    pad_to=vision_pad,
+                )
 
-            sp_kw = {"mesh_axis": self.sp_axis, "shard_dim": 0} if self.sp_factor > 1 else {}
-            merged, deepstack = tower.forward(
-                bf16_tensor(p_patches, device=self.mesh_device, **sp_kw),
-                pos_embeds=bf16_tensor(p_pos, device=self.mesh_device, **sp_kw),
-                rope=(
-                    bf16_tensor(p_cos, device=self.mesh_device, **sp_kw),
-                    bf16_tensor(p_sin, device=self.mesh_device, **sp_kw),
-                ),
-                cu_seqlens=p_cu,
-            )
+                sp_kw = {"mesh_axis": self.sp_axis, "shard_dim": 0} if self.sp_factor > 1 else {}
+                merged, deepstack = tower.forward(
+                    bf16_tensor(p_patches, device=self.mesh_device, **sp_kw),
+                    pos_embeds=bf16_tensor(p_pos, device=self.mesh_device, **sp_kw),
+                    rope=(
+                        bf16_tensor(p_cos, device=self.mesh_device, **sp_kw),
+                        bf16_tensor(p_sin, device=self.mesh_device, **sp_kw),
+                    ),
+                    cu_seqlens=p_cu,
+                )
             # Both pad ids, in sequence order. `merge_vision` consumes the tower's rows in run
             # order and the patches were concatenated in presentation order, so the two match.
             pad_ids = [self.tokenizer.convert_tokens_to_ids(token) for token in ("<|image_pad|>", "<|video_pad|>")]
@@ -2026,7 +2052,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 len(runs) == expected_runs
             ), f"expected {expected_runs} vision run(s) in the presentation, found {len(runs)}"
             covered = sum(length for _, length in runs)
-            real_tokens = logical // tower.spatial_merge_size**2
+            real_tokens = num_patches // tower.spatial_merge_size**2
             assert covered == real_tokens, f"vision runs cover {covered} rows but the tower has {real_tokens} tokens"
             # merged tokens REPLACE the `<|image_pad|>` row embeddings; deepstack features are ADDED to
             # those same rows after the first three decoder layers. Not interchangeable.
@@ -2068,7 +2094,33 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         taps = encoder.forward(
             tt_ids, attention_mask=None, pos_embeds=pos_embeds, num_layers=self._warm_encoder_layers, **vision_kwargs
         )
+        if vision_key is not None:
+            if vision_seen and vision_kept is None:
+                # Kept on the host, since the denoise trace replays over whatever was allocated after its capture. Read
+                # once the encoder is under way, so the read and the encoder overlap; every device holds the same rows.
+                sp_kw = {"mesh_axis": self.sp_axis, "shard_dim": -2} if self.sp_factor > 1 else {}
+                vision_kept = grid_thw, [
+                    bf16_tensor(local_device_to_torch(x), device=self.mesh_device, on_host=True, **sp_kw)
+                    for x in (merged, *deepstack)
+                ]
+            # Most recent last: the oldest goes first.
+            self._vision_reuse[vision_key] = vision_kept
+            while len(self._vision_reuse) > _VISION_REUSE_KEPT:
+                del self._vision_reuse[next(iter(self._vision_reuse))]
         return taps[0], tags
+
+    def _vision_reuse_key(
+        self, keyframes: Sequence[Image.Image], references: Sequence[MiniMaxH3PreparedReference]
+    ) -> tuple | None:
+        """What the vision tower's output depends on besides the weights: every picture's size and pixels, in order (a
+        picture's rows change with its place in the batch), and a forced pad. None when the key is off, without a
+        picture, or with a reference video."""
+        if os.environ.get(_VISION_REUSE_ENV, "0").strip() != "1":
+            return None
+        if any(reference.kind == "video" for reference in references):
+            return None
+        pictures = [*keyframes, *(reference.image for reference in references if reference.kind == "image")]
+        return (self._force_vision_pad, *map(_picture_digest, pictures)) if pictures else None
 
     def _encode_request_prompt(
         self,

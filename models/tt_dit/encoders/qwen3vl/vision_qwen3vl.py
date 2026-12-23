@@ -547,11 +547,11 @@ class Qwen3VlVisionModel(Module):
             hidden_states = block.forward(hidden_states, pos_embeds=rope, cu_seqlens=cu_seqlens)
             if layer_idx in self.deepstack_visual_indexes:
                 merger = self.deepstack_merger_list[self.deepstack_visual_indexes.index(layer_idx)]
-                deepstack_features.append(self._gather_tokens(merger.forward(hidden_states)))
+                deepstack_features.append(self.gather_tokens(merger.forward(hidden_states)))
 
-        return self._gather_tokens(self.merger.forward(hidden_states)), deepstack_features
+        return self.gather_tokens(self.merger.forward(hidden_states)), deepstack_features
 
-    def _gather_tokens(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def gather_tokens(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """Reassemble merged tokens across the SP axis.
 
         The decoder consumes these through `merge_vision`, which walks `vision_runs` over the whole
