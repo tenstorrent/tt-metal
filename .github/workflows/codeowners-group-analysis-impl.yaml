@@ -1220,6 +1220,48 @@ jobs:
             echo "⚠️  WARNING: Large PR detected ($CHANGED_FILES_COUNT files). Comment generation may be slow."
           fi
 
+          # Display names are optional: they must not use the quota that the posts
+          # and the ping need. One request per login in the shell steps of this job:
+          # each answer, also a failed one, is a line "login, HTTP code, requests
+          # left, name" in the names file. No request after NAME_LOOKUPS_MAX lines, or when the last
+          # answer left fewer than NAME_LOOKUPS_KEEP requests. Sets USER_NAME (empty:
+          # show the login) and USER_NAME_REFUSED (rate limit). Never fails.
+          NAME_LOOKUPS_MAX=100
+          NAME_LOOKUPS_KEEP=200
+          # shellcheck disable=SC2034 # USER_NAME_REFUSED is read in the Slack step
+          get_user_name() {
+            local names="$RUNNER_TEMP/user_names.tsv" answer code left name
+            USER_NAME="" USER_NAME_REFUSED=false
+            [ -n "$1" ] || return 0
+            [ -f "$names" ] || : > "$names"
+            if ! awk -F'\t' -v l="$1" 'tolower($1) == tolower(l) { f = 1; exit } END { exit !f }' "$names"; then
+              left=$(awk -F'\t' '$3 != "" { n = $3 } END { print n }' "$names")
+              if [ -n "$left" ] && [ "$left" -lt "$NAME_LOOKUPS_KEEP" ]; then
+                USER_NAME_REFUSED=true
+                return 0
+              fi
+              [ "$(wc -l < "$names")" -lt "$NAME_LOOKUPS_MAX" ] || return 0
+              answer=$(curl -s -g --max-time 5 -w '\n%{http_code} %header{x-ratelimit-remaining}' \
+                -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.v3+json" \
+                "https://api.github.com/users/$1" 2>/dev/null) || true
+              read -r code left <<< "$(tail -n 1 <<< "$answer")" || true
+              [[ "$left" =~ ^[0-9]+$ ]] || left=""
+              case "$code" in 403 | 429) left=0 ;; esac
+              name=$(sed '$d' <<< "$answer" | jq -r '.name // empty | gsub("[\\t\\r\\n]"; " ")' 2>/dev/null) || true
+              printf '%s\t%s\t%s\t%s\n' "$1" "$code" "$left" "$name" >> "$names"
+            fi
+            answer=$(awk -F'\t' -v l="$1" 'tolower($1) == tolower(l) { print; exit }' "$names")
+            USER_NAME=$(cut -f4- <<< "$answer")
+            case "$(cut -f2 <<< "$answer")" in 403 | 429) USER_NAME_REFUSED=true ;; esac
+            return 0
+          }
+          # The ping steps use the same function and names file. They need the names
+          # to find people in Slack, so they may go further than the summary.
+          {
+            declare -f get_user_name
+            echo "NAME_LOOKUPS_MAX=150 NAME_LOOKUPS_KEEP=20"
+          } > "$RUNNER_TEMP/user_names.sh"
+
           # Team members come from the shared team member list (job team-members).
           # Same "team:logins|" form and the same markers as before. A team that
           # was not sent (another org, not a valid slug) reads as not found. A team
@@ -1248,6 +1290,7 @@ jobs:
           fi
           echo "$TEAM_MEMBERS" > "${RUNNER_TEMP}/team_members.txt"
 
+          MEMBERS_SHOWN_MAX=30 # names in one "Members:" line
           declare -A GROUP_TYPE GROUP_NAME GROUP_MEMBERS_INFO GROUP_MEMBERS_LIST GROUP_FILES GROUP_FILES_HTML
           declare -A GROUP_APPROVED_BY GROUP_IS_APPROVED
           GROUP_KEYS=()
@@ -1283,17 +1326,16 @@ jobs:
                   elif [ "$team_owners" = "no-members" ]; then
                     team_members_info="Members: (no members)"
                   else
+                    # Only the text is cut. team_members_list keeps every member.
                     all_members=""
                     IFS=',' read -ra MEMBERS_ARRAY <<< "$team_owners"
-                    for member in "${MEMBERS_ARRAY[@]}"; do
-                      member_name="$member"
-                      if [ -n "$member" ] && [ "$member" != " " ]; then
-                        USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.v3+json" "https://api.github.com/users/$member" 2>/dev/null)
-                        USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
-                        [ -n "$USER_NAME" ] && [ "$USER_NAME" != "null" ] && member_name="$USER_NAME"
-                      fi
-                      all_members="$all_members$member_name, "
+                    for member in "${MEMBERS_ARRAY[@]:0:$MEMBERS_SHOWN_MAX}"; do
+                      get_user_name "$member"
+                      all_members="$all_members${USER_NAME:-$member}, "
                     done
+                    if [ "${#MEMBERS_ARRAY[@]}" -gt "$MEMBERS_SHOWN_MAX" ]; then
+                      all_members="$all_members... and $((${#MEMBERS_ARRAY[@]} - MEMBERS_SHOWN_MAX)) more"
+                    fi
                     team_members_info="Members: $(echo "$all_members" | sed 's/, $//')"
                     team_members_list="$team_owners"
                   fi
@@ -1433,10 +1475,8 @@ jobs:
                 IFS=',' read -ra DIRECT_ARRAY <<< "$direct_approvers_set"
                 for member in "${DIRECT_ARRAY[@]}"; do
                   [ -z "$member" ] && continue
-                  USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.v3+json" "https://api.github.com/users/$member" 2>/dev/null)
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
-                  [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ] && USER_NAME="$member"
-                  direct_approved="$direct_approved$USER_NAME, "
+                  get_user_name "$member"
+                  direct_approved="$direct_approved${USER_NAME:-$member}, "
                 done
                 direct_approved=$(echo "$direct_approved" | sed 's/, $//')
               fi
@@ -1445,10 +1485,8 @@ jobs:
                 IFS=',' read -ra SHARED_ARRAY <<< "$shared_approvers_set"
                 for member in "${SHARED_ARRAY[@]}"; do
                   [ -z "$member" ] && continue
-                  USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.v3+json" "https://api.github.com/users/$member" 2>/dev/null)
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
-                  [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ] && USER_NAME="$member"
-                  shared_approved="$shared_approved$USER_NAME, "
+                  get_user_name "$member"
+                  shared_approved="$shared_approved${USER_NAME:-$member}, "
                 done
                 shared_approved=$(echo "$shared_approved" | sed 's/, $//')
               fi
@@ -1532,7 +1570,33 @@ jobs:
 
             # Output comment for next step (use temp file for large comments)
             DELIM="EOF_$(openssl rand -hex 8)"
-            printf '%b\n' "$COMMENT" > "$RUNNER_TEMP/codeowners_comment.md"
+            COMMENT_FILE="$RUNNER_TEMP/codeowners_comment.md"
+            printf '%b\n' "$COMMENT" > "$COMMENT_FILE"
+
+            # GitHub refuses a comment above 65536 characters. Count bytes (never
+            # fewer than the characters) and shorten in a fixed order until it fits:
+            # the file lists, then the member names, then the end of the text.
+            COMMENT_BYTES_MAX=60000
+            LEFT_OUT=""
+            if [ "$(wc -c < "$COMMENT_FILE")" -gt "$COMMENT_BYTES_MAX" ]; then
+              LEFT_OUT="file lists"
+              LC_ALL=C sed '/^  <details><summary>&#128193; Files owned by this /,/^  <\/details>$/d' "$COMMENT_FILE" > "$COMMENT_FILE.cut"
+              mv "$COMMENT_FILE.cut" "$COMMENT_FILE"
+            fi
+            if [ "$(wc -c < "$COMMENT_FILE")" -gt "$COMMENT_BYTES_MAX" ]; then
+              LEFT_OUT="$LEFT_OUT, member names"
+              LC_ALL=C sed -E 's/^(- .* \((Team|Group)\) - Members: )[^(].*( \| \*\*(Pending approval|Approved by:)\*\*)/\1(not shown)\3/' "$COMMENT_FILE" > "$COMMENT_FILE.cut"
+              mv "$COMMENT_FILE.cut" "$COMMENT_FILE"
+            fi
+            if [ "$(wc -c < "$COMMENT_FILE")" -gt "$COMMENT_BYTES_MAX" ]; then
+              LEFT_OUT="$LEFT_OUT, end of the text"
+              head -c "$COMMENT_BYTES_MAX" "$COMMENT_FILE" | LC_ALL=C sed '$d' > "$COMMENT_FILE.cut"
+              mv "$COMMENT_FILE.cut" "$COMMENT_FILE"
+            fi
+            if [ -n "$LEFT_OUT" ]; then
+              echo "::notice::The summary was too long for one comment. Left out: $LEFT_OUT."
+              printf '\n**Note:** This summary was too long for one comment and was shortened. Left out: %s.\n' "$LEFT_OUT" >> "$COMMENT_FILE"
+            fi
 
             # Output other data for next steps
             {
@@ -1734,6 +1798,8 @@ jobs:
           TOTAL_DELETIONS: ${{ needs.find-teams.outputs.total-deletions || 0 }}
           REQUESTER_LOGIN: ${{ needs.find-teams.outputs.comment-author }}
         run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/user_names.sh" # get_user_name
           REQUESTER_NAME="$REQUESTER_LOGIN"
 
           # Load Slack users from file (set in previous step)
@@ -1745,11 +1811,8 @@ jobs:
           echo "DEBUG: REQUESTER_LOGIN='$REQUESTER_LOGIN', PR_AUTHOR_LOGIN='$PR_AUTHOR_LOGIN'"
           if [ -n "$REQUESTER_LOGIN" ] && [ "$REQUESTER_LOGIN" != "$PR_AUTHOR_LOGIN" ]; then
             echo "DEBUG: Requester and PR author are different users"
-            REQUESTER_USER_API="https://api.github.com/users/$REQUESTER_LOGIN"
-            REQUESTER_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" \
-                                   -H "Accept: application/vnd.github.v3+json" \
-                                   "$REQUESTER_USER_API" 2>/dev/null)
-            REQUESTER_FULL_NAME=$(echo "$REQUESTER_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+            get_user_name "$REQUESTER_LOGIN"
+            REQUESTER_FULL_NAME="$USER_NAME"
             if [ -n "$REQUESTER_FULL_NAME" ] && [ "$REQUESTER_FULL_NAME" != "null" ]; then
               REQUESTER_NAME="$REQUESTER_FULL_NAME"
             else
@@ -1833,11 +1896,8 @@ jobs:
           # Get full name for PR author
           PR_AUTHOR_FULL_NAME="$PR_AUTHOR_NAME"
           if [ "$PR_AUTHOR_FULL_NAME" = "$PR_AUTHOR_LOGIN" ] || [ -z "$PR_AUTHOR_FULL_NAME" ] || [ "$PR_AUTHOR_FULL_NAME" = "null" ]; then
-            AUTHOR_USER_API="https://api.github.com/users/$PR_AUTHOR_LOGIN"
-            AUTHOR_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" \
-                                   -H "Accept: application/vnd.github.v3+json" \
-                                   "$AUTHOR_USER_API" 2>/dev/null)
-            AUTHOR_FULL_NAME=$(echo "$AUTHOR_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+            get_user_name "$PR_AUTHOR_LOGIN"
+            AUTHOR_FULL_NAME="$USER_NAME"
             if [ -n "$AUTHOR_FULL_NAME" ] && [ "$AUTHOR_FULL_NAME" != "null" ]; then
               PR_AUTHOR_FULL_NAME="$AUTHOR_FULL_NAME"
             fi
@@ -1983,11 +2043,7 @@ jobs:
                 else
                   # This is an individual user
                   # Get full name from GitHub API
-                  USER_API="https://api.github.com/users/$clean_item"
-                  USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" \
-                                 -H "Accept: application/vnd.github.v3+json" \
-                                 "$USER_API" 2>/dev/null)
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                  get_user_name "$clean_item"
                   if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ]; then
                     USER_NAME="$clean_item"
                   fi
@@ -2055,11 +2111,7 @@ jobs:
                     continue
                   fi
 
-                  USER_API="https://api.github.com/users/$clean_username"
-                  USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" \
-                                 -H "Accept: application/vnd.github.v3+json" \
-                                 "$USER_API" 2>/dev/null)
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                  get_user_name "$clean_username"
                   if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ]; then
                     USER_NAME="$clean_username"
                   fi
@@ -2255,6 +2307,8 @@ jobs:
           AUTHOR_NOTES: ${{ steps.generate-comment.outputs.author-notes }}
           PR_NUMBER: ${{ steps.generate-comment.outputs.pr-number }}
         run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/user_names.sh" # get_user_name
           # Fetch PR title safely to avoid shell injection
           PR_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/$PR_NUMBER"
           PR_DATA=$(curl -s --max-time 30 -H "Authorization: Bearer ${GH_TOKEN}" \
@@ -2280,11 +2334,7 @@ jobs:
               owner="${SELECTED_ARRAY[$i]}"
               if [ -n "$owner" ]; then
                 # Get user info
-                USER_API="https://api.github.com/users/$owner"
-                USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" \
-                               -H "Accept: application/vnd.github.v3+json" \
-                               "$USER_API" 2>/dev/null)
-                USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                get_user_name "$owner"
                 if [ -n "$USER_NAME" ] && [ "$USER_NAME" != "null" ]; then
                   PING_MESSAGE="$PING_MESSAGE $USER_NAME (@$owner)"
                 else
@@ -2302,11 +2352,8 @@ jobs:
             PR_AUTHOR_FULL_NAME="$PR_AUTHOR_NAME"  # Default to what we got from PR API
             if [ "$PR_AUTHOR_FULL_NAME" = "$PR_AUTHOR_LOGIN" ] || [ -z "$PR_AUTHOR_FULL_NAME" ] || [ "$PR_AUTHOR_FULL_NAME" = "null" ]; then
               # Try to fetch full name from GitHub API
-              AUTHOR_USER_API="https://api.github.com/users/$PR_AUTHOR_LOGIN"
-              AUTHOR_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" \
-                                     -H "Accept: application/vnd.github.v3+json" \
-                                     "$AUTHOR_USER_API" 2>/dev/null)
-              AUTHOR_FULL_NAME=$(echo "$AUTHOR_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+              get_user_name "$PR_AUTHOR_LOGIN"
+              AUTHOR_FULL_NAME="$USER_NAME"
               if [ -n "$AUTHOR_FULL_NAME" ] && [ "$AUTHOR_FULL_NAME" != "null" ]; then
                 PR_AUTHOR_FULL_NAME="$AUTHOR_FULL_NAME"
               fi
@@ -2344,6 +2391,8 @@ jobs:
           CHANGED_FILES_COUNT: ${{ needs.find-teams.outputs.changed-files-count || 0 }}
           REQUESTER_LOGIN: ${{ needs.find-teams.outputs.comment-author || '' }}
         run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/user_names.sh" # get_user_name
           REQUESTER_NAME="$REQUESTER_LOGIN"
 
           # Load Slack users from file (set in Setup for notifications step)
@@ -2518,14 +2567,8 @@ jobs:
               for owner in "${SELECTED_ARRAY[@]}"; do
                 if [ -n "$owner" ]; then
                   # Get full name for this owner
-                  USER_API="https://api.github.com/users/$owner"
-                  USER_RESPONSE=$(curl -s -g -w '\n%{http_code}' -H "Authorization: Bearer ${GH_TOKEN}" \
-                                 -H "Accept: application/vnd.github.v3+json" \
-                                 "$USER_API" 2>/dev/null)
-                  USER_HTTP_CODE=$(echo "$USER_RESPONSE" | tail -n1)
-                  USER_DATA=$(echo "$USER_RESPONSE" | sed '$d')
-                  [ "$USER_HTTP_CODE" = "403" ] && PING_RATE_LIMITED=true
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                  get_user_name "$owner"
+                  [ "$USER_NAME_REFUSED" = "true" ] && PING_RATE_LIMITED=true
                   if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ]; then
                     USER_NAME="$owner"
                   fi
@@ -2549,11 +2592,8 @@ jobs:
             # Get PR author Slack ID
             PR_AUTHOR_FULL_NAME="$PR_AUTHOR_NAME"
             if [ "$PR_AUTHOR_FULL_NAME" = "$PR_AUTHOR_LOGIN" ] || [ -z "$PR_AUTHOR_FULL_NAME" ] || [ "$PR_AUTHOR_FULL_NAME" = "null" ]; then
-              AUTHOR_USER_API="https://api.github.com/users/$PR_AUTHOR_LOGIN"
-              AUTHOR_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" \
-                                     -H "Accept: application/vnd.github.v3+json" \
-                                     "$AUTHOR_USER_API" 2>/dev/null)
-              AUTHOR_FULL_NAME=$(echo "$AUTHOR_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+              get_user_name "$PR_AUTHOR_LOGIN"
+              AUTHOR_FULL_NAME="$USER_NAME"
               if [ -n "$AUTHOR_FULL_NAME" ] && [ "$AUTHOR_FULL_NAME" != "null" ]; then
                 PR_AUTHOR_FULL_NAME="$AUTHOR_FULL_NAME"
               fi
@@ -2571,11 +2611,8 @@ jobs:
             # Add author and requested by information (combine on same line if different)
             if [ -n "$REQUESTER_LOGIN" ] && [ "$REQUESTER_LOGIN" != "$PR_AUTHOR_LOGIN" ]; then
               # Get full name for requester if available
-              REQUESTER_USER_API="https://api.github.com/users/$REQUESTER_LOGIN"
-              REQUESTER_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" \
-                                     -H "Accept: application/vnd.github.v3+json" \
-                                     "$REQUESTER_USER_API" 2>/dev/null)
-              REQUESTER_FULL_NAME=$(echo "$REQUESTER_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+              get_user_name "$REQUESTER_LOGIN"
+              REQUESTER_FULL_NAME="$USER_NAME"
               if [ -n "$REQUESTER_FULL_NAME" ] && [ "$REQUESTER_FULL_NAME" != "null" ]; then
                 REQUESTER_NAME="$REQUESTER_FULL_NAME"
               fi
@@ -2640,11 +2677,7 @@ jobs:
                     fi
 
                     # Get full name from GitHub API
-                    USER_API="https://api.github.com/users/$clean_username"
-                    USER_DATA=$(curl -s -g -H "Authorization: Bearer ${GH_TOKEN}" \
-                                   -H "Accept: application/vnd.github.v3+json" \
-                                   "$USER_API" 2>/dev/null)
-                    USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                    get_user_name "$clean_username"
                     if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ]; then
                       USER_NAME="$clean_username"
                     fi
