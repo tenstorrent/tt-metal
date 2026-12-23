@@ -472,7 +472,7 @@ inline void program_packer_destination(const std::uint32_t addr)
     // sampled at PACR start -- before the next call's WRCFG reprograms it, and the Last=1 PACR that ends each
     // pack MOP drains the packer and forces the next pack to re-sample L1_Dest_addr. The STALLWAIT below is
     // only the GPR-producer fence: it ensures the SETDMAREG write to OUTPUT_ADDR retires before WRCFG reads it.
-    // The address halves are computed once: bit 31 is set in the high half for the WRCFG, then cleared again.
+    // The address halves are computed once: bit 31 is set in the high half for the WRCFG.
     constexpr auto output_addr  = hal::gpr<p_gpr_pack::OUTPUT_ADDR>();
     const std::uint32_t addr_hi = UPPER_HALFWORD(addr);
     hal::scalar::set_low(output_addr, LOWER_HALFWORD(addr));
@@ -482,7 +482,6 @@ inline void program_packer_destination(const std::uint32_t addr)
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
         output_addr);
 
-    hal::scalar::set_high(output_addr, addr_hi);
     hal::nop::scalar(); // One NOP should be enough for WRCFG due to SETDMAREG above.
 }
 

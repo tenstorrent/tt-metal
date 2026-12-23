@@ -514,10 +514,4 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
     hal_lib::program_packer_destination(address);
 
     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-
-    {
-        hal_lib::AdcMutexGuard<mutex_ADC> guard;
-        hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.z = 0}}
-                                    .for_clients<hal::counters::adc::Client::Packers>()>(); // reset z counters
-    }
 }
