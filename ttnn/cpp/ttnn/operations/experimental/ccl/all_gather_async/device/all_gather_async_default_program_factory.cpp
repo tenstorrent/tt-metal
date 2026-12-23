@@ -5,22 +5,27 @@
 #include "all_gather_async_default_program_factory.hpp"
 #include <algorithm>
 #include <array>
+#include <set>
 
+#include <fmt/format.h>
+
+#include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 #include "ttnn/operations/experimental/ccl/composite_common.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_mux_spec.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn {
 
 using namespace ccl;
 
 namespace {
-
-// The default factory builds each program from an empty descriptor, so its reader and writer are kernels 0 and 1.
-constexpr AllGatherDescriptorArtifacts kDefaultKernels{.reader_kernel_index = 0, .writer_kernel_index = 1};
 
 // barrier, semaphore_0, semaphore_1: the last three AllGatherCommonArgs slots.
 std::array<uint32_t, 3> all_gather_semaphore_args(
@@ -92,28 +97,48 @@ uint32_t default_workers(
         num_links);
 }
 
-}  // namespace
+// What the minimal default all-gather's program on one device is built from, whichever builder makes it.
+struct MinimalDefaultConfig {
+    // Worker and mux cores, flat per link: [dir 0: mux, workers][dir 1: mux, workers], no mux with one worker.
+    uint32_t num_workers_per_direction;
+    uint32_t num_mux_cores_per_direction_per_link;
+    uint32_t num_cores_per_link;
+    std::vector<CoreCoord> all_cores;
 
-AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_descriptor(
-    tt::tt_metal::ProgramDescriptor& desc,
+    uint32_t page_size;
+    uint32_t num_tiles_to_write_per_packet;
+    uint32_t cb_num_pages;
+    tt::DataFormat data_format;
+
+    uint32_t num_targets_forward;
+    uint32_t num_targets_backward;
+    std::array<uint32_t, 2> unicast_forward_args;
+    std::array<uint32_t, 2> unicast_backward_args;
+    std::array<uint32_t, 6> barrier_mcast_forward_args;
+    std::array<uint32_t, 6> barrier_mcast_backward_args;
+    uint32_t barrier_target_count;
+
+    uint32_t normalized_dim;
+    uint32_t batch_head_size;
+    uint32_t input_tensor_Wt;
+    uint32_t input_tensor_C;
+    uint32_t output_tensor_Wt;
+    uint32_t output_tensor_C;
+};
+
+MinimalDefaultConfig get_minimal_default_config(
     const Tensor& input_tensor,
     const MeshCoordinate& sender_device_coord,
     const std::optional<MeshCoordinate>& forward_coord,
     const std::optional<MeshCoordinate>& backward_coord,
-    Tensor& output_tensor,
+    const Tensor& output_tensor,
     const int32_t dim,
     const uint32_t num_links,
     const uint32_t ring_size,
     const uint32_t ring_index,
     ccl::Topology topology,
-    const std::vector<GlobalSemaphore>& semaphore,
-    const std::optional<GlobalSemaphore>& barrier_semaphore,
-    bool using_persistent_buffers,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
-    std::optional<experimental::ccl::AllGatherFusedOpSignaler>& fused_op_signaler,
-    std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_direction_opt,
-    std::optional<uint32_t> num_buffers_per_channel,
     const CoreCoord core_grid_offset,
     const bool reverse_order,
     const std::optional<CoreRangeSet>& sub_core_grid) {
@@ -164,7 +189,6 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
         num_workers_per_direction, num_directions_per_link, num_mux_cores_per_direction_per_link);
 
     log_trace(tt::LogOp, "DEBUG: num_workers_per_direction: {}", num_workers_per_direction);
-    uint32_t num_buffers_full_size_channels = num_buffers_per_channel.value_or(1);
 
     [[maybe_unused]] bool is_first_chip = ring_index == 0;
     [[maybe_unused]] bool is_last_chip = ring_index == ring_size - 1;
@@ -174,19 +198,6 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
         sender_device_coord,
         is_first_chip,
         is_last_chip);
-
-    /* All gather fusion */
-    const bool fuse_op = fused_op_signaler.has_value();
-
-    // Need a separate signaler for the sender workers, to handle the first tensor slice that is locally available
-    std::optional<experimental::ccl::AllGatherFusedOpSignaler> fused_op_signaler_sender_workers;
-    std::optional<experimental::ccl::AllGatherFusedOpSignaler> fused_op_signaler_forward;
-    std::optional<experimental::ccl::AllGatherFusedOpSignaler> fused_op_signaler_backward;
-    if (fuse_op) {
-        fused_op_signaler_sender_workers = fused_op_signaler.value();
-        fused_op_signaler_forward = fused_op_signaler.value();
-        fused_op_signaler_backward = fused_op_signaler.value();
-    }
 
     // Get OP Config, topology config
     uint32_t page_size = input_tensor.mesh_buffer().page_size();
@@ -217,73 +228,8 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
                                           : (use_fabric_2d_neighbor_barrier ? 1u : ring_size - 1),
         mesh_device);
 
-    TT_FATAL(
-        !((topology == ccl::Topology::Linear) && fuse_op), "linear is not support when using fused for all-gather");
     [[maybe_unused]] const auto [all_core_range, all_cores] = ttnn::ccl::choose_worker_cores(
         num_links, num_cores_per_link, mesh_device, sub_device_id, core_grid_offset, sub_core_grid);
-
-    std::vector<CoreRange> sender_worker_core_ranges;
-    sender_worker_core_ranges.reserve(num_links * num_directions_per_link * num_workers_per_direction);
-    std::vector<CoreRange> mux_core_ranges;
-    mux_core_ranges.reserve(num_links * num_directions_per_link);
-    std::vector<CoreRange> termination_master_core_ranges;
-    termination_master_core_ranges.reserve(num_links * num_directions_per_link);
-
-    std::set<CoreRange> sender_forward_core_ranges;
-    std::set<CoreRange> sender_backward_core_ranges;
-
-    const auto mux_connection_valid = [&backward_coord, &forward_coord](const uint32_t dir) {
-        return (dir && backward_coord.has_value()) || (!dir && forward_coord.has_value());
-    };
-
-    if (num_mux_cores_per_direction_per_link) {
-        // collect cores
-        uint32_t core_id = 0;
-        for (uint32_t link = 0; link < num_links; link++) {
-            for (uint32_t dir = 0; dir < num_directions_per_link; dir++) {
-                const auto& mux_core = all_cores[core_id++];
-
-                if (mux_connection_valid(dir)) {
-                    mux_core_ranges.emplace_back(mux_core);
-                }
-
-                for (uint32_t worker = 0; worker < num_workers_per_direction; worker++) {
-                    const auto& worker_core = all_cores[core_id++];
-
-                    if (worker == 0) {
-                        termination_master_core_ranges.emplace_back(worker_core);
-                    }
-
-                    if (dir) {
-                        sender_forward_core_ranges.emplace(worker_core);
-                    } else {
-                        sender_backward_core_ranges.emplace(worker_core);
-                    }
-                    sender_worker_core_ranges.emplace_back(worker_core);
-                }
-            }
-        }
-    } else {
-        // collect cores
-        uint32_t core_id = 0;
-        for (uint32_t link = 0; link < num_links; link++) {
-            for (uint32_t dir = 0; dir < num_directions_per_link; dir++) {
-                for (uint32_t worker = 0; worker < num_workers_per_direction; worker++) {
-                    const auto& worker_core = all_cores[core_id++];
-
-                    if (dir) {
-                        sender_forward_core_ranges.emplace(worker_core);
-                    } else {
-                        sender_backward_core_ranges.emplace(worker_core);
-                    }
-                    sender_worker_core_ranges.emplace_back(worker_core);
-                }
-            }
-        }
-    }
-
-    CoreRangeSet sender_worker_core_range_set = CoreRangeSet(sender_worker_core_ranges);
-    CoreRangeSet mux_core_range_set = CoreRangeSet(mux_core_ranges);
 
     // L1 Scratch CB Creation
     const size_t packet_size_bytes = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device);
@@ -303,46 +249,6 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
     uint32_t num_tiles_to_write_per_packet = std::min(max_target_noc_addresses_per_packet, num_pages_per_packet);
     uint32_t cb_num_pages = 3 * num_tiles_to_write_per_packet;  // triple buffering
     tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-
-    // CBs for transferring data between sender_reader and sender_writer
-    uint32_t sender_cb_index = tt::CB::c_in0;
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = cb_num_pages * l1_scratch_cb_page_size_bytes,
-        .core_ranges = sender_worker_core_range_set,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(sender_cb_index),
-            .data_format = df,
-            .page_size = l1_scratch_cb_page_size_bytes,
-        }}},
-    });
-
-    bool input_is_sharded = input_tensor.is_sharded();
-    bool output_is_sharded = output_tensor.is_sharded();
-
-    tt::tt_metal::KernelDescriptor::Defines reader_compute_defines;
-    tt::tt_metal::KernelDescriptor::Defines writer_compute_defines;
-
-    if (input_is_sharded) {
-        reader_compute_defines.emplace_back("INPUT_IS_SHARDED", "1");
-    }
-    if (output_is_sharded) {
-        reader_compute_defines.emplace_back("OUTPUT_IS_SHARDED", "1");
-        writer_compute_defines.emplace_back("OUTPUT_IS_SHARDED", "1");
-    }
-    if (num_mux_cores_per_direction_per_link) {
-        writer_compute_defines.emplace_back("USE_WORKER_MUX", "1");
-    }
-
-    if (fuse_op) {
-        auto sender_workers_forward = corerange_to_cores(sender_forward_core_ranges, std::nullopt, true);
-        auto sender_workers_backward = corerange_to_cores(sender_backward_core_ranges, std::nullopt, true);
-        fused_op_signaler_forward->init_all_gather(
-            desc, mesh_device, sender_forward_core_ranges, sender_workers_forward);
-        fused_op_signaler_backward->init_all_gather(
-            desc, mesh_device, sender_backward_core_ranges, sender_workers_backward);
-        fused_op_signaler_sender_workers->init_all_gather(
-            desc, mesh_device, sender_forward_core_ranges, sender_workers_forward);
-    }
 
     auto map_nd_to_4d = [&]() {
         // Here we do a couple of tricks so that the kernels can handle ND tensors
@@ -413,11 +319,201 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
     }
 
     uint32_t input_tensor_Wt = input_tensor_shape[-1] / tile_width;
-    uint32_t input_tensor_Ht = experimental::prim::all_gather_input_Ht(input_tensor);
 
     uint32_t output_tensor_Wt = output_tensor_shape[-1] / tile_width;
 
-    auto num_full_size_channels = num_workers_per_direction;
+    return MinimalDefaultConfig{
+        .num_workers_per_direction = num_workers_per_direction,
+        .num_mux_cores_per_direction_per_link = num_mux_cores_per_direction_per_link,
+        .num_cores_per_link = num_cores_per_link,
+        .all_cores = all_cores,
+        .page_size = page_size,
+        .num_tiles_to_write_per_packet = num_tiles_to_write_per_packet,
+        .cb_num_pages = cb_num_pages,
+        .data_format = df,
+        .num_targets_forward = static_cast<uint32_t>(num_targets_forward),
+        .num_targets_backward = static_cast<uint32_t>(num_targets_backward),
+        .unicast_forward_args = unicast_forward_args,
+        .unicast_backward_args = unicast_backward_args,
+        .barrier_mcast_forward_args = barrier_mcast_forward_args,
+        .barrier_mcast_backward_args = barrier_mcast_backward_args,
+        .barrier_target_count = use_fabric_2d_neighbor_barrier
+                                    ? static_cast<uint32_t>((num_targets_forward != 0) + (num_targets_backward != 0))
+                                    : ring_size - 1,
+        .normalized_dim = normalized_dim,
+        .batch_head_size = batch_head_size,
+        .input_tensor_Wt = input_tensor_Wt,
+        .input_tensor_C = input_tensor_C,
+        .output_tensor_Wt = output_tensor_Wt,
+        .output_tensor_C = output_tensor_C,
+    };
+}
+
+}  // namespace
+
+AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_descriptor(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const Tensor& input_tensor,
+    const MeshCoordinate& sender_device_coord,
+    const std::optional<MeshCoordinate>& forward_coord,
+    const std::optional<MeshCoordinate>& backward_coord,
+    Tensor& output_tensor,
+    const int32_t dim,
+    const uint32_t num_links,
+    const uint32_t ring_size,
+    const uint32_t ring_index,
+    ccl::Topology topology,
+    const std::vector<GlobalSemaphore>& semaphore,
+    const std::optional<GlobalSemaphore>& barrier_semaphore,
+    bool using_persistent_buffers,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
+    std::optional<experimental::ccl::AllGatherFusedOpSignaler>& fused_op_signaler,
+    std::optional<uint32_t> chunks_per_sync,
+    std::optional<uint32_t> num_workers_per_direction_opt,
+    std::optional<uint32_t> num_buffers_per_channel,
+    const CoreCoord core_grid_offset,
+    const bool reverse_order,
+    const std::optional<CoreRangeSet>& sub_core_grid) {
+    auto* mesh_device = input_tensor.device();
+    constexpr uint32_t num_directions_per_link = 2;
+    const MinimalDefaultConfig config = get_minimal_default_config(
+        input_tensor,
+        sender_device_coord,
+        forward_coord,
+        backward_coord,
+        output_tensor,
+        dim,
+        num_links,
+        ring_size,
+        ring_index,
+        topology,
+        sub_device_id,
+        num_workers_per_direction_opt,
+        core_grid_offset,
+        reverse_order,
+        sub_core_grid);
+    const uint32_t input_tensor_Ht = experimental::prim::all_gather_input_Ht(input_tensor);
+    uint32_t num_buffers_full_size_channels = num_buffers_per_channel.value_or(1);
+
+    /* All gather fusion */
+    const bool fuse_op = fused_op_signaler.has_value();
+
+    // Need a separate signaler for the sender workers, to handle the first tensor slice that is locally available
+    std::optional<experimental::ccl::AllGatherFusedOpSignaler> fused_op_signaler_sender_workers;
+    std::optional<experimental::ccl::AllGatherFusedOpSignaler> fused_op_signaler_forward;
+    std::optional<experimental::ccl::AllGatherFusedOpSignaler> fused_op_signaler_backward;
+    if (fuse_op) {
+        fused_op_signaler_sender_workers = fused_op_signaler.value();
+        fused_op_signaler_forward = fused_op_signaler.value();
+        fused_op_signaler_backward = fused_op_signaler.value();
+    }
+
+    TT_FATAL(
+        !((topology == ccl::Topology::Linear) && fuse_op), "linear is not support when using fused for all-gather");
+    std::vector<CoreRange> sender_worker_core_ranges;
+    sender_worker_core_ranges.reserve(num_links * num_directions_per_link * config.num_workers_per_direction);
+    std::vector<CoreRange> mux_core_ranges;
+    mux_core_ranges.reserve(num_links * num_directions_per_link);
+    std::vector<CoreRange> termination_master_core_ranges;
+    termination_master_core_ranges.reserve(num_links * num_directions_per_link);
+
+    std::set<CoreRange> sender_forward_core_ranges;
+    std::set<CoreRange> sender_backward_core_ranges;
+
+    const auto mux_connection_valid = [&backward_coord, &forward_coord](const uint32_t dir) {
+        return (dir && backward_coord.has_value()) || (!dir && forward_coord.has_value());
+    };
+
+    if (config.num_mux_cores_per_direction_per_link) {
+        // collect cores
+        uint32_t core_id = 0;
+        for (uint32_t link = 0; link < num_links; link++) {
+            for (uint32_t dir = 0; dir < num_directions_per_link; dir++) {
+                const auto& mux_core = config.all_cores[core_id++];
+
+                if (mux_connection_valid(dir)) {
+                    mux_core_ranges.emplace_back(mux_core);
+                }
+
+                for (uint32_t worker = 0; worker < config.num_workers_per_direction; worker++) {
+                    const auto& worker_core = config.all_cores[core_id++];
+
+                    if (worker == 0) {
+                        termination_master_core_ranges.emplace_back(worker_core);
+                    }
+
+                    if (dir) {
+                        sender_forward_core_ranges.emplace(worker_core);
+                    } else {
+                        sender_backward_core_ranges.emplace(worker_core);
+                    }
+                    sender_worker_core_ranges.emplace_back(worker_core);
+                }
+            }
+        }
+    } else {
+        // collect cores
+        uint32_t core_id = 0;
+        for (uint32_t link = 0; link < num_links; link++) {
+            for (uint32_t dir = 0; dir < num_directions_per_link; dir++) {
+                for (uint32_t worker = 0; worker < config.num_workers_per_direction; worker++) {
+                    const auto& worker_core = config.all_cores[core_id++];
+
+                    if (dir) {
+                        sender_forward_core_ranges.emplace(worker_core);
+                    } else {
+                        sender_backward_core_ranges.emplace(worker_core);
+                    }
+                    sender_worker_core_ranges.emplace_back(worker_core);
+                }
+            }
+        }
+    }
+
+    CoreRangeSet sender_worker_core_range_set = CoreRangeSet(sender_worker_core_ranges);
+    CoreRangeSet mux_core_range_set = CoreRangeSet(mux_core_ranges);
+
+    // CBs for transferring data between sender_reader and sender_writer
+    uint32_t sender_cb_index = tt::CB::c_in0;
+    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
+        .total_size = config.cb_num_pages * config.page_size,
+        .core_ranges = sender_worker_core_range_set,
+        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
+            .buffer_index = static_cast<uint8_t>(sender_cb_index),
+            .data_format = config.data_format,
+            .page_size = config.page_size,
+        }}},
+    });
+
+    bool input_is_sharded = input_tensor.is_sharded();
+    bool output_is_sharded = output_tensor.is_sharded();
+
+    tt::tt_metal::KernelDescriptor::Defines reader_compute_defines;
+    tt::tt_metal::KernelDescriptor::Defines writer_compute_defines;
+
+    if (input_is_sharded) {
+        reader_compute_defines.emplace_back("INPUT_IS_SHARDED", "1");
+    }
+    if (output_is_sharded) {
+        reader_compute_defines.emplace_back("OUTPUT_IS_SHARDED", "1");
+        writer_compute_defines.emplace_back("OUTPUT_IS_SHARDED", "1");
+    }
+    if (config.num_mux_cores_per_direction_per_link) {
+        writer_compute_defines.emplace_back("USE_WORKER_MUX", "1");
+    }
+
+    if (fuse_op) {
+        auto sender_workers_forward = corerange_to_cores(sender_forward_core_ranges, std::nullopt, true);
+        auto sender_workers_backward = corerange_to_cores(sender_backward_core_ranges, std::nullopt, true);
+        fused_op_signaler_forward->init_all_gather(
+            desc, mesh_device, sender_forward_core_ranges, sender_workers_forward);
+        fused_op_signaler_backward->init_all_gather(
+            desc, mesh_device, sender_backward_core_ranges, sender_workers_backward);
+        fused_op_signaler_sender_workers->init_all_gather(
+            desc, mesh_device, sender_forward_core_ranges, sender_workers_forward);
+    }
+
+    auto num_full_size_channels = config.num_workers_per_direction;
     auto num_header_only_channels = 0;
     size_t buffer_size_bytes_full_size_channel = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device);
     // The mux's map goes in program-local L1 rather than at a fixed address, so it stays clear of persistent L1
@@ -436,22 +532,22 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
 
     // Create Reader Kernels
     std::vector<uint32_t> sender_reader_compile_args = {
-        ring_size,                        // ring_size
-        ring_index,                       // my_chip_id
-        sender_cb_index,                  // cb_forward_id
-        num_tiles_to_write_per_packet,    // num_tiles_to_write_per_packet
-        page_size,                        // page_size
-        num_targets_forward,              // num_slices_forward_direction
-        num_targets_backward,             // num_slices_backward_direction
-        static_cast<uint32_t>(topology),  // topology
-        normalized_dim,                   // gather_dim
-        batch_head_size,                  // input_batch_head_count (product of the first two dims)
-        input_tensor_Wt,                  // input_tensor_Wt
-        input_tensor_C,                   // input_tensor_C
-        output_tensor_Wt,                 // output_tensor_Wt
-        output_tensor_C,                  // output_tensor_C
-        fuse_op,                          // fuse_op
-        reverse_order,                    // reverse
+        ring_size,                             // ring_size
+        ring_index,                            // my_chip_id
+        sender_cb_index,                       // cb_forward_id
+        config.num_tiles_to_write_per_packet,  // num_tiles_to_write_per_packet
+        config.page_size,                      // page_size
+        config.num_targets_forward,            // num_slices_forward_direction
+        config.num_targets_backward,           // num_slices_backward_direction
+        static_cast<uint32_t>(topology),       // topology
+        config.normalized_dim,                 // gather_dim
+        config.batch_head_size,                // input_batch_head_count (product of the first two dims)
+        config.input_tensor_Wt,                // input_tensor_Wt
+        config.input_tensor_C,                 // input_tensor_C
+        config.output_tensor_Wt,               // output_tensor_Wt
+        config.output_tensor_C,                // output_tensor_C
+        fuse_op,                               // fuse_op
+        reverse_order,                         // reverse
     };
     if (input_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(input_tensor, sender_reader_compile_args);
@@ -477,42 +573,45 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
 
     // Create Writer kernels
     std::vector<uint32_t> sender_writer_compile_args = {
-        ring_size,                        // ring_size
-        ring_index,                       // my_chip_id
-        sender_cb_index,                  // cb_output_id
-        num_tiles_to_write_per_packet,    // num_tiles_to_write_per_packet
-        page_size,                        // page_size
-        num_targets_forward,              // num_targets_forward_direction
-        num_targets_backward,             // num_targets_backward_direction
-        static_cast<uint32_t>(topology),  // topology
-        normalized_dim,                   // gather_dim
-        batch_head_size,                  // input_batch_head_count (product of the first two dims)
-        input_tensor_Wt,                  // input_tensor_Wt
-        input_tensor_C,                   // input_tensor_C
-        output_tensor_Wt,                 // output_tensor_Wt
-        output_tensor_C,                  // output_tensor_C
-        fuse_op,                          // fuse_op
-        reverse_order,                    // reverse
-        use_fabric_2d_neighbor_barrier ? static_cast<uint32_t>((num_targets_forward != 0) + (num_targets_backward != 0))
-                                       : ring_size - 1,  // barrier_target_count
+        ring_size,                             // ring_size
+        ring_index,                            // my_chip_id
+        sender_cb_index,                       // cb_output_id
+        config.num_tiles_to_write_per_packet,  // num_tiles_to_write_per_packet
+        config.page_size,                      // page_size
+        config.num_targets_forward,            // num_targets_forward_direction
+        config.num_targets_backward,           // num_targets_backward_direction
+        static_cast<uint32_t>(topology),       // topology
+        config.normalized_dim,                 // gather_dim
+        config.batch_head_size,                // input_batch_head_count (product of the first two dims)
+        config.input_tensor_Wt,                // input_tensor_Wt
+        config.input_tensor_C,                 // input_tensor_C
+        config.output_tensor_Wt,               // output_tensor_Wt
+        config.output_tensor_C,                // output_tensor_C
+        fuse_op,                               // fuse_op
+        reverse_order,                         // reverse
+        config.barrier_target_count,           // barrier_target_count
     };
 
-    if (num_mux_cores_per_direction_per_link) {
+    if (config.num_mux_cores_per_direction_per_link) {
         ccl::fabric_mux_connection_ct_args(
-            num_workers_per_direction,
+            config.num_workers_per_direction,
             tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL,
             mux_kernel_config,
             sender_writer_compile_args);
     }
 
     sender_writer_compile_args.insert(
-        sender_writer_compile_args.end(), unicast_forward_args.begin(), unicast_forward_args.end());
+        sender_writer_compile_args.end(), config.unicast_forward_args.begin(), config.unicast_forward_args.end());
     sender_writer_compile_args.insert(
-        sender_writer_compile_args.end(), barrier_mcast_forward_args.begin(), barrier_mcast_forward_args.end());
+        sender_writer_compile_args.end(),
+        config.barrier_mcast_forward_args.begin(),
+        config.barrier_mcast_forward_args.end());
     sender_writer_compile_args.insert(
-        sender_writer_compile_args.end(), unicast_backward_args.begin(), unicast_backward_args.end());
+        sender_writer_compile_args.end(), config.unicast_backward_args.begin(), config.unicast_backward_args.end());
     sender_writer_compile_args.insert(
-        sender_writer_compile_args.end(), barrier_mcast_backward_args.begin(), barrier_mcast_backward_args.end());
+        sender_writer_compile_args.end(),
+        config.barrier_mcast_backward_args.begin(),
+        config.barrier_mcast_backward_args.end());
 
     if (output_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(output_tensor, sender_writer_compile_args);
@@ -533,7 +632,7 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
 
     // create mux kernel
     std::optional<tt::tt_metal::KernelHandle> mux_kernel_index;
-    if (num_mux_cores_per_direction_per_link) {
+    if (config.num_mux_cores_per_direction_per_link) {
         tt::tt_metal::KernelDescriptor mux_kernel_desc;
         mux_kernel_desc.kernel_source = "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp";
         mux_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
@@ -554,7 +653,7 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
         for (uint32_t dir = 0; dir < num_directions_per_link; dir++) {
             CoreCoord termination_master_logical_core = {0, 0};
             CoreCoord mux_virtual_core = {0, 0};
-            if (num_mux_cores_per_direction_per_link) {
+            if (config.num_mux_cores_per_direction_per_link) {
                 if (mux_connection_valid(dir)) {
                     auto mux_logical_core = *((mux_core_iter++)->begin());
                     mux_virtual_core = mesh_device->worker_core_from_logical_core(mux_logical_core);
@@ -576,19 +675,20 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
 
                 termination_master_logical_core = *((termination_master_core_iter++)->begin());
             }
-            for (uint32_t worker = 0; worker < num_workers_per_direction; worker++) {
+            for (uint32_t worker = 0; worker < config.num_workers_per_direction; worker++) {
                 auto core = *((worker_core_iter++)->begin());
                 CoreCoord virtual_core = mesh_device->worker_core_from_logical_core(core);
-                CoreCoord supplemental_core = all_cores
-                    [(link * num_cores_per_link) +
-                     ((1 - dir) * (num_mux_cores_per_direction_per_link + num_workers_per_direction)) +
-                     num_mux_cores_per_direction_per_link + worker];
+                CoreCoord supplemental_core = config.all_cores
+                                                  [(link * config.num_cores_per_link) +
+                                                   ((1 - dir) * (config.num_mux_cores_per_direction_per_link +
+                                                                 config.num_workers_per_direction)) +
+                                                   config.num_mux_cores_per_direction_per_link + worker];
                 CoreCoord opposite_core_coord = mesh_device->worker_core_from_logical_core(supplemental_core);
 
                 // The workers derive their tile ranges on device from the common row count
                 // (all_gather_worker_split.hpp); a pinned chunks_per_sync passes through, 0 means derive.
-                uint32_t global_worker_id = (link * num_workers_per_direction) + worker;
-                uint32_t global_worker_count = num_links * num_workers_per_direction;
+                uint32_t global_worker_id = (link * config.num_workers_per_direction) + worker;
+                uint32_t global_worker_count = num_links * config.num_workers_per_direction;
                 uint32_t chunks_per_sync_val = chunks_per_sync.value_or(0);
 
                 uint32_t self_write_done_semaphore = 0;
@@ -614,14 +714,14 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
                     if (dir) {
                         fused_op_signaler_forward->push_all_gather_fused_op_rt_args(
                             reader_rt_args,
-                            num_workers_per_direction * num_links,
-                            worker + (link * num_workers_per_direction),
+                            config.num_workers_per_direction * num_links,
+                            worker + (link * config.num_workers_per_direction),
                             1);
                     } else {
                         fused_op_signaler_backward->push_all_gather_fused_op_rt_args(
                             reader_rt_args,
-                            num_workers_per_direction * num_links,
-                            worker + (link * num_workers_per_direction),
+                            config.num_workers_per_direction * num_links,
+                            worker + (link * config.num_workers_per_direction),
                             0);
                     }
                 }
@@ -641,7 +741,7 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
                     global_worker_count,                                         // global_worker_count
                     chunks_per_sync_val};                                        // chunks_per_sync (0 = derive)
 
-                if (num_mux_cores_per_direction_per_link) {
+                if (config.num_mux_cores_per_direction_per_link) {
                     ccl::fabric_mux_connection_rt_args(
                         mux_connection_valid(dir),
                         worker == 0,
@@ -658,7 +758,7 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
                 if (output_is_sharded) {
                     shard_builder::extend_sharding_run_time_args(output_tensor, writer_rt_args);
                 }
-                if (!num_mux_cores_per_direction_per_link) {
+                if (!config.num_mux_cores_per_direction_per_link) {
                     if (dir) {  // forward
                         writer_rt_args.push_back(false);
                         writer_rt_args.push_back(backward_coord.has_value());
@@ -684,8 +784,8 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
                     writer_rt_args.push_back(self_write_done_semaphore);
                     fused_op_signaler_sender_workers->push_all_gather_fused_op_rt_args(
                         writer_rt_args,
-                        num_workers_per_direction * num_links,
-                        worker + (link * num_workers_per_direction),
+                        config.num_workers_per_direction * num_links,
+                        worker + (link * config.num_workers_per_direction),
                         1);
                 }
                 desc.kernels[writer_kernel_index].runtime_args.emplace_back(core, std::move(writer_rt_args));
@@ -757,77 +857,332 @@ uint32_t all_gather_async_num_workers_per_direction(
         operation_attributes.sub_core_grid);
 }
 
-tt::tt_metal::WorkloadDescriptor DefaultMeshWorkloadFactory::create_workload_descriptor(
+namespace {
+
+const tt::tt_metal::KernelSpecName READER{"reader"};
+const tt::tt_metal::TensorParamName INPUT{"input"};
+const tt::tt_metal::TensorParamName OUTPUT{"output"};
+const tt::tt_metal::GlobalSemaphoreParamName SEMAPHORE_0{"semaphore_0"};
+const tt::tt_metal::GlobalSemaphoreParamName SEMAPHORE_1{"semaphore_1"};
+const tt::tt_metal::GlobalSemaphoreParamName BARRIER{"barrier"};
+
+constexpr uint32_t num_directions_per_link = 2;  // 0 = forward, 1 = backward
+
+// One writer kernel per (link, dir): each binds its own fabric mux or connection.
+tt::tt_metal::KernelSpecName writer_name(uint32_t link, uint32_t dir) {
+    return tt::tt_metal::KernelSpecName{fmt::format("writer_link{}_dir{}", link, dir)};
+}
+
+bool uses_barrier_semaphore(const AllGatherAsyncParams& operation_attributes) {
+    return operation_attributes.barrier_semaphore.has_value() && !operation_attributes.using_persistent_buffers;
+}
+
+// The run args a cache hit refreshes: the tensors, the caller's semaphores, which may cycle between calls, and the row
+// count, which the program hash leaves out.
+tt::tt_metal::ProgramRunArgs per_call_run_args(
+    const AllGatherAsyncParams& operation_attributes, const Tensor& input_tensor, const Tensor& output_tensor) {
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(INPUT, input_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output_tensor.mesh_tensor());
+    run_args.global_semaphore_args.emplace(SEMAPHORE_0, std::cref(operation_attributes.semaphore.at(0)));
+    run_args.global_semaphore_args.emplace(SEMAPHORE_1, std::cref(operation_attributes.semaphore.at(1)));
+    if (uses_barrier_semaphore(operation_attributes)) {
+        run_args.global_semaphore_args.emplace(BARRIER, std::cref(*operation_attributes.barrier_semaphore));
+    }
+    const uint32_t input_tensor_Ht = all_gather_input_Ht(input_tensor);
+    run_args.kernel_run_args.push_back(tt::tt_metal::KernelRunArgs{
+        .kernel = READER, .common_runtime_arg_values = {{"input_tensor_Ht", input_tensor_Ht}}});
+    for (uint32_t link = 0; link < operation_attributes.num_links; ++link) {
+        for (uint32_t dir = 0; dir < num_directions_per_link; ++dir) {
+            run_args.kernel_run_args.push_back(tt::tt_metal::KernelRunArgs{
+                .kernel = writer_name(link, dir), .common_runtime_arg_values = {{"input_tensor_Ht", input_tensor_Ht}}});
+        }
+    }
+    return run_args;
+}
+
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_default_program_at(
+    const AllGatherAsyncParams& operation_attributes,
+    const ttnn::MeshCoordinate& coord,
+    const Tensor& input_tensor,
+    const Tensor& output_tensor) {
+    using tt::tt_metal::AddRuntimeArgsForNode;
+    using tt::tt_metal::DFBBinding;
+    using tt::tt_metal::DFBEndpointType;
+    using tt::tt_metal::GlobalSemaphoreBinding;
+    using tt::tt_metal::GlobalSemaphoreParameter;
+    using tt::tt_metal::KernelSpec;
+    using tt::tt_metal::TensorBinding;
+    using tt::tt_metal::TensorParameter;
+
+    const tt::tt_metal::DFBSpecName IN0{"in0"};
+
+    const auto topology = operation_attributes.topology;
+    const uint32_t num_links = operation_attributes.num_links;
+    const uint32_t ring_size = operation_attributes.ring_size;
+    const auto forward_coord =
+        get_physical_neighbor_from_physical_coord(input_tensor, coord, 1, topology, operation_attributes.cluster_axis);
+    const auto backward_coord =
+        get_physical_neighbor_from_physical_coord(input_tensor, coord, -1, topology, operation_attributes.cluster_axis);
+    TT_FATAL(
+        forward_coord.has_value() || backward_coord.has_value(), "all_gather_async: device {} has no neighbor", coord);
+    const uint32_t ring_index =
+        get_linearized_index_from_physical_coord(input_tensor, coord, operation_attributes.cluster_axis);
+
+    const MinimalDefaultConfig config = get_minimal_default_config(
+        input_tensor,
+        coord,
+        forward_coord,
+        backward_coord,
+        output_tensor,
+        operation_attributes.dim,
+        num_links,
+        ring_size,
+        ring_index,
+        topology,
+        operation_attributes.sub_device_id,
+        operation_attributes.num_workers_per_link,
+        CoreCoord(0, 0),
+        operation_attributes.reverse_order,
+        operation_attributes.sub_core_grid);
+    auto* mesh_device = input_tensor.device();
+    const uint32_t num_workers = config.num_workers_per_direction;
+    const uint32_t num_mux_cores = config.num_mux_cores_per_direction_per_link;
+    const bool use_mux = num_mux_cores > 0;
+    // idx_in_dir: the direction's mux first, if any, then its workers.
+    auto core_at = [&](uint32_t link, uint32_t dir, uint32_t idx_in_dir) -> const CoreCoord& {
+        return config
+            .all_cores[(link * config.num_cores_per_link) + (dir * (num_mux_cores + num_workers)) + idx_in_dir];
+    };
+
+    const KernelSpec::CompileTimeArgs compile_args = {
+        {"ring_size", ring_size},
+        {"my_chip_id", ring_index},
+        {"num_tiles_to_write_per_packet", config.num_tiles_to_write_per_packet},
+        {"page_size", config.page_size},
+        {"num_targets_forward_direction", config.num_targets_forward},
+        {"num_targets_backward_direction", config.num_targets_backward},
+        {"topology", static_cast<uint32_t>(topology)},
+        {"gather_dim", config.normalized_dim},
+        {"input_batch_head_count", config.batch_head_size},  // product of the first two dims
+        {"input_tensor_Wt", config.input_tensor_Wt},
+        {"input_tensor_C", config.input_tensor_C},
+        {"output_tensor_Wt", config.output_tensor_Wt},
+        {"output_tensor_C", config.output_tensor_C},
+        {"reverse_order", static_cast<uint32_t>(operation_attributes.reverse_order)},
+    };
+
+    KernelSpec reader_kernel{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_async/device/kernels/"
+            "minimal_default_reader_metal2.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+                TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
+            },
+        .global_semaphore_bindings =
+            {
+                GlobalSemaphoreBinding{.global_semaphore_parameter_name = SEMAPHORE_0, .accessor_name = "semaphore_0"},
+                GlobalSemaphoreBinding{.global_semaphore_parameter_name = SEMAPHORE_1, .accessor_name = "semaphore_1"},
+            },
+        .compile_time_args = compile_args,
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"direction", "global_worker_id"},
+                .common_runtime_arg_names = {"input_tensor_Ht", "global_worker_count", "chunks_per_sync"},
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+
+    auto to_vector = [](const auto& route) { return std::vector<uint32_t>(route.begin(), route.end()); };
+    // The writers differ only in their direction, its semaphore and their fabric binding.
+    KernelSpec writer_kernel{
+        .unique_id = tt::tt_metal::KernelSpecName{"writer"},
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_async/device/kernels/"
+            "minimal_default_writer_metal2.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .compile_time_args = compile_args,
+        .compile_time_array_args =
+            {
+                {"forward_unicast_route", to_vector(config.unicast_forward_args)},
+                {"forward_barrier_route", to_vector(config.barrier_mcast_forward_args)},
+                {"backward_unicast_route", to_vector(config.unicast_backward_args)},
+                {"backward_barrier_route", to_vector(config.barrier_mcast_backward_args)},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"out_ready_sem_noc0_x",
+                     "out_ready_sem_noc0_y",
+                     "opposite_core_sem_noc0_x",
+                     "opposite_core_sem_noc0_y",
+                     "global_worker_id"},
+                .common_runtime_arg_names = {"input_tensor_Ht", "global_worker_count", "chunks_per_sync"},
+            },
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+    writer_kernel.compile_time_args.emplace("barrier_target_count", config.barrier_target_count);
+
+    // Neither the row count nor the row alignment is in the program hash (hash_spec_without_rows).
+    const tt::tt_metal::TensorSpecRelaxations rows_vary{
+        .dynamic_tensor_shape = true, .relax_tensor_layout_alignment = true, .match_page_size = true};
+    tt::tt_metal::ProgramSpec spec{
+        .name = "all_gather_async_default",
+        .dataflow_buffers =
+            {
+                tt::tt_metal::DataflowBufferSpec{
+                    .unique_id = IN0,
+                    .entry_size = config.page_size,
+                    .num_entries = config.cb_num_pages,
+                    .data_format_metadata = config.data_format,
+                },
+            },
+        .tensor_parameters =
+            {
+                TensorParameter{
+                    .unique_id = INPUT, .spec = input_tensor.mesh_tensor().tensor_spec(), .relaxations = rows_vary},
+                TensorParameter{
+                    .unique_id = OUTPUT, .spec = output_tensor.mesh_tensor().tensor_spec(), .relaxations = rows_vary},
+            },
+        .global_semaphore_parameters =
+            {
+                GlobalSemaphoreParameter{.unique_id = SEMAPHORE_0},
+                GlobalSemaphoreParameter{.unique_id = SEMAPHORE_1},
+            },
+    };
+    if (uses_barrier_semaphore(operation_attributes)) {
+        spec.global_semaphore_parameters.push_back(GlobalSemaphoreParameter{.unique_id = BARRIER});
+        writer_kernel.global_semaphore_bindings.push_back(
+            GlobalSemaphoreBinding{.global_semaphore_parameter_name = BARRIER, .accessor_name = "barrier"});
+        writer_kernel.compiler_options.defines.emplace("USE_BARRIER_SEM", "1");
+    }
+
+    // The workers derive their tile ranges on device from the common row count (all_gather_worker_split.hpp); a pinned
+    // chunks_per_sync passes through, 0 means derive.
+    const uint32_t global_worker_count = num_links * num_workers;
+    const uint32_t chunks_per_sync = operation_attributes.chunks_per_sync.value_or(0);
+    // FabricMuxConfig, which this mux came from, took 0 buffers as 8.
+    const auto requested_buffers = static_cast<uint8_t>(operation_attributes.num_buffers_per_channel.value_or(1));
+    const uint8_t num_buffers_per_client = requested_buffers == 0 ? uint8_t{8} : requested_buffers;
+    const auto src_node = mesh_device->get_fabric_node_id(coord);
+
+    auto run_args = per_call_run_args(operation_attributes, input_tensor, output_tensor);
+    auto& reader_run_args = run_args.kernel_run_args.front();
+    reader_run_args.common_runtime_arg_values.emplace("global_worker_count", global_worker_count);
+    reader_run_args.common_runtime_arg_values.emplace("chunks_per_sync", chunks_per_sync);
+    for (uint32_t link = 0; link < num_links; ++link) {
+        for (uint32_t dir = 0; dir < num_directions_per_link; ++dir) {
+            KernelSpec writer = writer_kernel;
+            writer.unique_id = writer_name(link, dir);
+            writer.compile_time_args.emplace("direction", dir);
+            writer.global_semaphore_bindings.push_back(GlobalSemaphoreBinding{
+                .global_semaphore_parameter_name = dir == 0 ? SEMAPHORE_0 : SEMAPHORE_1, .accessor_name = "out_ready"});
+
+            // A direction with no neighbor binds no fabric; its writer only writes the local slice.
+            const auto& neighbor = dir == 0 ? forward_coord : backward_coord;
+            if (neighbor.has_value() && use_mux) {
+                const tt::tt_metal::experimental::FabricMuxSpecName mux{fmt::format("mux_link{}_dir{}", link, dir)};
+                spec.advanced_options.fabric_muxes.push_back(tt::tt_metal::experimental::FabricMuxSpec{
+                    .unique_id = mux,
+                    .node = core_at(link, dir, 0),
+                    .target = ttnn::operations::ccl::common::get_fabric_target(
+                        *mesh_device, src_node, mesh_device->get_fabric_node_id(*neighbor)),
+                    .link = link,
+                    .num_buffers_per_client = num_buffers_per_client,
+                    .version_specific_config = tt::tt_metal::experimental::FabricMuxSpecV1Config{
+                        .noc = tt::tt_metal::NOC::RISCV_0_default,
+                        .termination_master = {
+                            .kernel = writer.unique_id, .node = core_at(link, dir, num_mux_cores)}}});
+                writer.advanced_options.fabric_mux_bindings.push_back(
+                    tt::tt_metal::experimental::FabricMuxBinding{.fabric_mux_spec_name = mux, .accessor_name = "mux"});
+                writer.compiler_options.defines.emplace("USE_WORKER_MUX", "1");
+            } else if (neighbor.has_value()) {
+                const tt::tt_metal::experimental::FabricConnectionsSpecName router{
+                    fmt::format("router_link{}_dir{}", link, dir)};
+                spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+                    .unique_id = router,
+                    .targets = ttnn::operations::ccl::common::get_fabric_targets(
+                        *mesh_device, src_node, {mesh_device->get_fabric_node_id(*neighbor)}),
+                    .links = {{core_at(link, dir, 0), link}},
+                });
+                writer.advanced_options.fabric_connection_bindings.push_back(
+                    tt::tt_metal::experimental::FabricConnectionBinding{
+                        .fabric_connections_spec_name = router, .accessor_name = dir == 0 ? "forward" : "backward"});
+            }
+
+            auto& writer_run_args = run_args.kernel_run_args[1 + (link * num_directions_per_link) + dir];
+            writer_run_args.common_runtime_arg_values.emplace("global_worker_count", global_worker_count);
+            writer_run_args.common_runtime_arg_values.emplace("chunks_per_sync", chunks_per_sync);
+            std::set<CoreRange> worker_cores;
+            for (uint32_t worker = 0; worker < num_workers; ++worker) {
+                const CoreCoord& core = core_at(link, dir, num_mux_cores + worker);
+                const CoreCoord virtual_core = mesh_device->worker_core_from_logical_core(core);
+                const CoreCoord opposite_core =
+                    mesh_device->worker_core_from_logical_core(core_at(link, 1 - dir, num_mux_cores + worker));
+                const uint32_t global_worker_id = (link * num_workers) + worker;
+                worker_cores.emplace(core);
+                AddRuntimeArgsForNode(
+                    reader_run_args.runtime_arg_values,
+                    core,
+                    {{"direction", dir}, {"global_worker_id", global_worker_id}});
+                AddRuntimeArgsForNode(
+                    writer_run_args.runtime_arg_values,
+                    core,
+                    {
+                        {"out_ready_sem_noc0_x", static_cast<uint32_t>(virtual_core.x)},
+                        {"out_ready_sem_noc0_y", static_cast<uint32_t>(virtual_core.y)},
+                        {"opposite_core_sem_noc0_x", static_cast<uint32_t>(opposite_core.x)},
+                        {"opposite_core_sem_noc0_y", static_cast<uint32_t>(opposite_core.y)},
+                        {"global_worker_id", global_worker_id},
+                    });
+            }
+            spec.work_units.push_back(tt::tt_metal::WorkUnitSpec{
+                .name = fmt::format("link{}_dir{}", link, dir),
+                .kernels = {READER, writer.unique_id},
+                .target_nodes = CoreRangeSet(worker_cores),
+            });
+            spec.kernels.push_back(std::move(writer));
+        }
+    }
+    spec.kernels.push_back(std::move(reader_kernel));
+
+    return {
+        .range = ttnn::MeshCoordinateRange(coord),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
+}
+
+}  // namespace
+
+ttnn::device_operation::MeshWorkloadArtifacts DefaultMeshWorkloadFactory::create_mesh_workload_artifacts(
     const AllGatherAsyncParams& operation_attributes,
     const AllGatherAsyncInputs& tensor_args,
     Tensor& output_tensor,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
     const auto coords = tensor_coords.coords();
-    workload_descriptor.programs.reserve(coords.size());
+    artifacts.programs.reserve(coords.size());
     for (const auto& coord : coords) {
-        const auto& input_tensor = tensor_args.input_tensor;
-        const auto forward_coord = get_physical_neighbor_from_physical_coord(
-            input_tensor, coord, 1, operation_attributes.topology, operation_attributes.cluster_axis);
-        const auto backward_coord = get_physical_neighbor_from_physical_coord(
-            input_tensor, coord, -1, operation_attributes.topology, operation_attributes.cluster_axis);
-        TT_FATAL(
-            forward_coord.has_value() || backward_coord.has_value(), "DEBUG: forward_coord or backward_coord is null");
-
-        const auto ring_index =
-            get_linearized_index_from_physical_coord(input_tensor, coord, operation_attributes.cluster_axis);
-
-        log_trace(tt::LogOp, "Detected all gather specialized shape. all_gather_async_minimal_default is called");
-
-        tt::tt_metal::ProgramDescriptor desc;
-        std::optional<ttnn::experimental::ccl::AllGatherFusedOpSignaler> no_fused_op_signaler;
-        const auto kernels = build_all_gather_async_minimal_default_program_descriptor(
-            desc,
-            input_tensor,
-            coord,
-            forward_coord,
-            backward_coord,
-            output_tensor,
-            operation_attributes.dim,
-            operation_attributes.num_links,
-            operation_attributes.ring_size,
-            ring_index,
-            operation_attributes.topology,
-            operation_attributes.semaphore,
-            operation_attributes.barrier_semaphore,
-            operation_attributes.using_persistent_buffers,
-            operation_attributes.sub_device_id,
-            no_fused_op_signaler,
-            operation_attributes.chunks_per_sync,
-            operation_attributes.num_workers_per_link,
-            operation_attributes.num_buffers_per_channel,
-            CoreCoord(0, 0),
-            operation_attributes.reverse_order,
-            operation_attributes.sub_core_grid);
-        TT_FATAL(
-            kernels.reader_kernel_index == kDefaultKernels.reader_kernel_index &&
-                kernels.writer_kernel_index == kDefaultKernels.writer_kernel_index,
-            "all_gather_async: reader and writer must be kernels {} and {}",
-            kDefaultKernels.reader_kernel_index,
-            kDefaultKernels.writer_kernel_index);
-        workload_descriptor.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
+        artifacts.programs.push_back(
+            build_default_program_at(operation_attributes, coord, tensor_args.input_tensor, output_tensor));
     }
-    return workload_descriptor;
+    return artifacts;
 }
 
-void DefaultMeshWorkloadFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+tt::tt_metal::ProgramRunArgs DefaultMeshWorkloadFactory::override_runtime_arguments(
     const AllGatherAsyncParams& operation_attributes,
     const AllGatherAsyncInputs& tensor_args,
-    Tensor& /*output_tensor*/,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
-    ttnn::apply_all_gather_async_minimal_default_semaphore_args(
-        program, kDefaultKernels, operation_attributes.barrier_semaphore, operation_attributes.semaphore);
-    // A hit may serve a new length: rewrite the common row count.
-    const uint32_t input_Ht = all_gather_input_Ht(tensor_args.input_tensor);
-    for (const size_t kernel_index : {kDefaultKernels.reader_kernel_index, kDefaultKernels.writer_kernel_index}) {
-        tt::tt_metal::GetCommonRuntimeArgs(program, kernel_index)[ttnn::ccl::AllGatherCommonArgs::input_Ht] = input_Ht;
-    }
+    Tensor& output_tensor,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    return per_call_run_args(operation_attributes, tensor_args.input_tensor, output_tensor);
 }
 
 }  // namespace experimental::prim
