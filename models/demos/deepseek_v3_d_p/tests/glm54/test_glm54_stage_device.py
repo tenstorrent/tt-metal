@@ -47,7 +47,11 @@ from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule, stage_indexer_types
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    model_fabric_payload,
+    torus_x_device_params,
+    torus_xy_device_params,
+)
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     GLM54ReducedConfig,
@@ -622,7 +626,18 @@ PACKED_MESH = pytest.mark.parametrize(
             2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
-        )
+        ),
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(
+                fabric_payload_size=model_fabric_payload("glm_5_4"),
+                l1_small_size=8192,
+                trace_region_size=512 * 1024 * 1024,
+            ),
+            2,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
     ],
     indirect=["mesh_device", "device_params"],
 )
@@ -646,11 +661,16 @@ def test_glm54_packed_stages(mesh_device, device_params, num_links):
     size = PREFILL_CHUNK_TOKENS_PER_CHIP * mesh_device.shape[SP_AXIS]
     rng = torch.Generator().manual_seed(TOKEN_SEED)
     prompts = [
-        torch.randint(0, config.vocab_size, (n,), generator=rng).tolist() for n in (size, size + 256, 512, 2 * size)
+        torch.randint(0, config.vocab_size, (n,), generator=rng).tolist() for n in (CHUNK, CHUNK + 256, 512, 2 * CHUNK)
     ]
     # (request, chunk number, slot). B continues in position zero after A leaves,
     # C reuses A's slot, then D issues two consecutive chunks in the same forward.
-    packed = [[(0, 0, 0), (1, 0, 1)], [(1, 1, 1), (2, 0, 0)], [(3, 0, 0), (3, 1, 0)], [(2, 0, 0)]]
+    # Hold token IDs, lengths and slot assignments fixed as the per-stage chunk size halves.
+    ratio = CHUNK // size
+    packed = [[(0, i, 0), (1, i, 1)] for i in range(ratio)]
+    packed.append([(1, ratio, 1), (2, 0, 0)])
+    packed.extend([[(3, i, 0), (3, i + 1, 0)] for i in range(0, 2 * ratio, 2)])
+    packed.append([(2, 0, 0)])
     isolated = [[(r, i, 0)] for r, tokens in enumerate(prompts) for i in range((len(tokens) + size - 1) // size)]
     expected = {}
     failures = []
