@@ -71,10 +71,10 @@ ttnn:
   pr_gate:
     wh_n150_civ2: 30
   merge_gate:
-    wh_n150_civ2: 45
+    wh_n150_civ2: 50
     wh_n300_civ2: 55
     wh_llmbox_civ2_viommu: 15
-    bh_p150b_civ2_viommu: 45
+    bh_p150b_civ2_viommu: 50
     sim_wh_n150: 40
     sim_bh_p150: 40
     sim_quasar: 27
@@ -220,6 +220,7 @@ scaleout:
     bh_loudbox: 240
     bh_p300: 195
     bh_quietbox_2: 195
+    bh_galaxy: 45
   stress:
     wh_galaxy_perf: 120
   integration:
