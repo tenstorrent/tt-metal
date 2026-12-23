@@ -16,11 +16,11 @@
  * when EN_32BIT_DEST is set, then, on the 4-row arch, records the bank0 replay buffer. The bank0 MOP is programmed in
  * the 4-row 16-bit and 32-bit faces-No modes only; 4-row 32-bit faces-Yes records only the F1/F2 swap and programs no MOP.
  *
- * @note On the 8-row arch init records no replay and programs no MOP: @ref llk_math_transpose_dest issues the moves
- * from the RISC.
+ * @note On the 8-row arch init writes only ADDR_MOD_2, records no replay and programs no MOP, leaving datacopy's
+ * ADDR_MOD_0/1 and bank-0 MOP intact; @ref llk_math_transpose_dest issues the moves from the RISC.
  *
- * @note Programs @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT, so a following op
- * (datacopy/matmul/reduce/binary) sees a different tracked state and reconfigures back to default.
+ * @note Programs @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT when EN_32BIT_DEST is set (so a following op reconfigures
+ * back to default) and @ref AluCfgType::DEFAULT on 16-bit Dest, where both configs produce identical ALU words.
  *
  * @tparam transpose_of_faces Transpose faces as well.
  * @tparam EN_32BIT_DEST True if dest is in 32-bit mode.
@@ -30,7 +30,8 @@ template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
 inline void llk_math_transpose_dest_init(const std::uint32_t operand) {
     const std::uint32_t operand_id = get_operand_id(operand);
     const DataFormat operand_format = static_cast<DataFormat>(get_operand_dst_format(operand_id));
-    _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, EN_32BIT_DEST>(operand_format, operand_format);
+    constexpr AluCfgType alu_cfg_type = EN_32BIT_DEST ? AluCfgType::MOV_OPS_EXPLICIT_FORMAT : AluCfgType::DEFAULT;
+    _configure_alu_cfg_<alu_cfg_type, EN_32BIT_DEST>(operand_format, operand_format);
     _llk_math_transpose_dest_init_<transpose_of_faces, EN_32BIT_DEST>();
 }
 
