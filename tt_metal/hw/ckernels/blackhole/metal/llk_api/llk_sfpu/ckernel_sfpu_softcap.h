@@ -33,6 +33,14 @@ inline void softcap_init() { tanh_init</*APPROXIMATION_MODE=*/false, /*is_fp32_d
 // The arithmetic of each row is that of _sfpu_softcap_ (same operations, same operands, same order), so the
 // results are bit-identical. Keep the two in step.
 //
+// The Horner chain, the clamp and the sign restore below are also in ckernel_sfpu_tanh.h, as _sfpu_tanh_polynomial_
+// (one row; _sfpu_softcap_ calls it) and as _sfpu_tanh_polynomial_x2_ (two rows): a change to the polynomial must be
+// made in all three. _sfpu_tanh_polynomial_x2_ is not called here because that changes the instruction stream of
+// this kernel (tried with sfpi 8.7.0; it compiles). Its multiply-adds take the accumulator as the first factor
+// instead of the second and its last step is an SFPMUL instead of an SFPMAD; it clamps and restores the sign row by
+// row (SFPSWAP, SFPSETSGN, SFPSWAP, SFPSETSGN) where this body issues both SFPSWAPs first; and the 16-bit Dest
+// build gets one more instruction per pair of rows (an SFPMOV).
+//
 // Six LRegs hold the two rows (x * inv_beta, its magnitude, the Horner accumulator). One more holds c1 for the
 // whole call (see calculate_softcap) and the last one takes inv_beta, c3, c2 and beta in turn, each loaded once
 // and used by both rows. The first store advances Dest by one row through ADDR_MOD_6 (dest += 2, set by the hw
