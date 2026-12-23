@@ -213,15 +213,24 @@ inline void _llk_math_eltwise_unary_datacopy_(
         hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_index);
         hal_lib::math_unpack_to_dest_tile_ready();
 
-        // Pin the math dest offset to the bank base: hardware adds it to the MOVD2B/MOVB2D immediates
-        // (dst_index * 64 + row) of the broadcast sequences below, and a preceding op may have left another
-        // tile's offset here. A plain copy (NONE) only issues the budabackend#2730 ZEROACC below, whose CLR_16
-        // block index is absolute within the bank: the offset only feeds its bank select, which flips once
-        // offset + index reaches 512 (tt-metal#53693), and a 32-bit bank never gets there (offset <= 240,
-        // index <= 15). So NONE skips the write, as on Wormhole, and keeps its per-tile cost unchanged.
+        // ROW and SCALAR pin the math dest offset to the bank base: hardware adds it to the MOVD2B/MOVB2D immediates
+        // (dst_index * 64 + row) of their sequences below, and a preceding op may have left another tile's offset here.
+        // The column moves take intra-tile rows, so their offset points at the tile. A plain copy (NONE) only issues the
+        // budabackend#2730 ZEROACC below, whose CLR_16 block index is absolute within the bank: the offset only feeds its
+        // bank select, which flips once offset + index reaches 256 for 32-bit data (ZeroScope note, tt-metal#53693). Sync half stays below that
+        // (offset at most base + 192, index <= 15), sync full does not: its tiles 4 to 7 reach an offset of 256 to 448. So NONE relies on the
+        // previous op leaving the offset below 256 (the column broadcast below restores the bank base for that) and skips the write, as on
+        // Wormhole, keeping its per-tile cost unchanged. Another op that leaves such an offset at those tiles is not covered.
         if constexpr (src_b_bcast_type != BroadcastType::NONE)
         {
-            cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(ckernel::get_dest_buffer_base());
+            if constexpr (src_b_bcast_type == BroadcastType::COL)
+            {
+                hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+            }
+            else
+            {
+                cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(ckernel::get_dest_buffer_base());
+            }
         }
 
         // Due to bug in Blackhole Tensix (more details in budabackend/#2730) when an event with side effect of clearing DEST zero flags
@@ -305,17 +314,17 @@ inline void _llk_math_eltwise_unary_datacopy_(
         {
             // Column broadcast for 32-bit unpack-to-dest: each source row's datum[0] is
             // replicated across all 16 datums of that row, preserving per-row uniqueness.
-            // Processes 2 face pairs (offset 0: faces 0+1, offset 1: faces 2+3). Within
+            // Processes 2 face pairs (row 0: faces 0+1, row 32: faces 2+3). Within
             // each pair, all 16 source rows are extracted in groups of 4, then broadcast
             // via MOV_4_ROWS_D0_BRCST to both the left face (rows 0-15) and the right
             // face (rows 16-31). Same hi16/lo16 split as ROW/SCALAR broadcasts.
             // _llk_unpack_A_ hands this thread the SrcB bank (SETDVALID is unsupported on Blackhole)
-            const std::uint32_t tile_base = dst_index * 64;
 
 #pragma GCC unroll 2
             for (int offset = 0; offset < 2; ++offset)
             {
-                const std::uint32_t face_base = tile_base + offset * 32;
+                // Intra-tile row, a constant once unrolled: the math dest offset points at the tile.
+                const std::uint32_t face_base = offset * 2 * FACE_R_DIM;
 
                 // All 16 source rows of the left face, then column 0 broadcast into the left and right faces.
                 datacopy::split_dest_into_srcb<hal::move::rows::Face>(face_base);
@@ -328,6 +337,13 @@ inline void _llk_math_eltwise_unary_datacopy_(
         if constexpr (src_b_bcast_type != BroadcastType::NONE)
         {
             hal_lib::set_disable_implied_srca_fmt<0>();
+
+            // Sync half leaves the offset at most at base + 192, below the 256 bound; sync full reaches 256 to 448 at DEST tiles 4 to 7
+            if constexpr (src_b_bcast_type == BroadcastType::COL && Dst == DstSync::SyncFull)
+            {
+                // Restore the bank base: a following 32-bit plain copy's ZEROACC runs without programming the offset.
+                cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(ckernel::get_dest_buffer_base());
+            }
 
             // The 32b path manipulated the flag directly above (tt-llk#449 Fp32_enabled dance); invalidate the
             // tracked state so the next op re-applies the Src zero-substitution flag.
