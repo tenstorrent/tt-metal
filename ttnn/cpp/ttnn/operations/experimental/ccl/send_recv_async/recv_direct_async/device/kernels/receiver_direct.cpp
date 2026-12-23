@@ -4,6 +4,7 @@
 
 #include <cstdint>
 
+#include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/endpoints.h"
 #include "api/socket_api.h"
@@ -48,7 +49,12 @@ void kernel_main() {
     // STEP 1: receive the sender's advertised handshake-buffer address
     //////////////////////////////////////////////////
     socket_wait_for_pages(receiver_socket, 1);
-    uint32_t sender_handshake_addr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receiver_socket.read_ptr)[0];
+    uint32_t sender_handshake_addr = 0;
+    {
+        const CoreLocalMem<volatile uint32_t> advertised(receiver_socket.read_ptr);
+        const auto lock = advertised.scoped_lock(1);
+        sender_handshake_addr = advertised[0];
+    }
     socket_pop_pages(receiver_socket, 1);
     fabric_socket_notify_sender(receiver_socket, fabric_connection, socket_packet_header_addr);
 

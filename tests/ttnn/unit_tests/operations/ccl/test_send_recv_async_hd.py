@@ -832,6 +832,49 @@ def test_host_sockets_reject_invalid_l1_tensors(mesh_device, expect_error):
         ttnn.H2DSocket.required_l1_size(mesh_device, 0xFFFFFFC0)
 
 
+@skip_for_wormhole_b0("This test is for blackhole")
+@pytest.mark.parametrize("mesh_device", [(1, 2)], indirect=True)
+@pytest.mark.parametrize("op", ["recv_async_h2d", "send_async_d2h"])
+def test_host_socket_ops_reject_socket_on_another_mesh_device(mesh_device, op, expect_error):
+    """A cached program is not reused for a socket on the same core of another MeshDevice."""
+    device = mesh_device.create_submesh(ttnn.MeshShape(1, 1), ttnn.MeshCoordinate(0, 0))
+    other_device = mesh_device.create_submesh(ttnn.MeshShape(1, 1), ttnn.MeshCoordinate(0, 1))
+    socket_core = ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), ttnn.CoreCoord(0, 0))
+    page_size_bytes, num_pages, fifo_size_bytes = 64, 4, 1024
+    torch_input = torch.arange(num_pages * page_size_bytes // 4, dtype=torch.int32).reshape(num_pages, -1)
+    tensor = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+
+    def make_socket(socket_device):
+        if op == "recv_async_h2d":
+            socket = ttnn.H2DSocket(
+                socket_device, socket_core, ttnn.BufferType.L1, fifo_size_bytes, ttnn.H2DMode.HOST_PUSH
+            )
+        else:
+            socket = ttnn.D2HSocket(socket_device, socket_core, fifo_size_bytes)
+        socket.set_page_size(page_size_bytes)
+        return socket
+
+    socket = make_socket(device)
+    if op == "recv_async_h2d":
+        ttnn.experimental.recv_async_h2d(tensor, socket)
+        socket.write_tensor(torch_input)
+    else:
+        ttnn.experimental.send_async_d2h(tensor, socket)
+        socket.read_tensor(torch.zeros_like(torch_input))
+    ttnn.synchronize_device(device)
+    _assert_num_program_cache_entries(device, 1, op)
+
+    other_socket = make_socket(other_device)
+    with expect_error(RuntimeError, "must be on the same MeshDevice"):
+        getattr(ttnn.experimental, op)(tensor, other_socket)
+
+
 # Runs in a second process: attaches to the exported H2D socket, writes num_pages pages of 0, 1, 2, ..., reports that
 # on the written_fd pipe, then waits for the receiver to acknowledge them.
 _H2D_CONNECTOR = """
