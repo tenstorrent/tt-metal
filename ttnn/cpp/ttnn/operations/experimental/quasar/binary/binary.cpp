@@ -119,7 +119,7 @@
         const std::optional<Tensor>& output) {                                                                        \
         TT_FATAL(                                                                                                     \
             rhs.dtype() != DataType::UINT8 && rhs.dtype() != DataType::UINT16,                                        \
-            "Scalar-first {} does not support {}. The compare accepts INT32 and UINT32.",                             \
+            "Scalar-first {} does not support {}; integer tensors must be INT32 or UINT32.",                          \
             #NAME,                                                                                                    \
             enchantum::to_string(rhs.dtype()));                                                                       \
         return operations::experimental::quasar::binary::relational_binary<                                           \
