@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections import OrderedDict
 
 import torch
 
@@ -546,6 +547,10 @@ class PagedPStore(Store):
         self.ring_loader = None  # (ST-3: attach_ring_loader)
         # (PONE_STORE_VIEW_PREFIX: the binding's keys / src, its views' contents, the chunk whose writes are not yet committed)
         self._vkeys, self._vsrc, self._vcont, self._vpend = None, None, [], None
+        self._vlin, self._blin = (
+            OrderedDict(),
+            None,
+        )  # (DSV41_PH_VLIN: rid -> (src, h) of its bind; this binding's chain)
         self._rb_iter, self._rb_done = (
             None,
             lambda: None,
@@ -742,6 +747,16 @@ class PagedPStore(Store):
         self._vpend, self._vcont = None, []
         self._vkeys = None if keys is None else torch.as_tensor(keys, dtype=torch.int64).reshape(-1)
         self._vsrc = src
+        self._blin = None
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import vlin_on
+
+        if vlin_on() and src is not None:
+            if write_from > 0 and tag is not None and src != tag:
+                self._vlin[tag] = (src, int(write_from))
+                self._vlin.move_to_end(tag)
+                while len(self._vlin) > 4096:
+                    self._vlin.popitem(last=False)
+            self._blin = ((src, 1 << 62),) + self._chain(src, 1 << 62)
         mode = view_prefix_mode()
         if self._vkeys is not None:
             assert int(self._vkeys.shape[0]) >= write_from, (int(self._vkeys.shape[0]), write_from)
@@ -752,6 +767,26 @@ class PagedPStore(Store):
                 v.content = None if self._vkeys is None else ViewContent(self._vkeys, 0, tag)
                 if v.content is not None:
                     self._vcont.append(v.content)
+
+    def _chain(self, rid, cap):
+        """(DSV41_PH_VLIN) rid's recorded ancestors: ((parent, p), ...), p = the rows [0, p) rid shares with that parent along the chain"""
+        out, seen = [], set()
+        while rid is not None and rid not in seen and len(out) < 32:
+            seen.add(rid)
+            e = self._vlin.get(rid)
+            if e is None:
+                break
+            rid, cap = e[0], min(int(cap), int(e[1]))
+            out.append((rid, cap))
+        return tuple(out)
+
+    def _content(self, h):
+        """the views' content after this binding's rebuild to h (+ its chain under DSV41_PH_VLIN)"""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import ViewContent
+
+        tag = self._bound().tag
+        lin = self._chain(tag, 1 << 62) if self._blin is not None else ()
+        return ViewContent(self._vkeys, h, tag, lin)
 
     def _prefix_views(self):
         """the views a request's chunks write (the bound size's block cache only)"""
@@ -836,7 +871,7 @@ class PagedPStore(Store):
         """D1 (a) at bind (an APC resume at h / a user switch): every attached view rebuilt for entries [0, h / r) from rel7's state
         (KVCache from the pool, BlockKeyCache from the key slabs; KeyCache, the natural-order test view, by its load); each in fixed-
         shape pieces, eager (outside P's chunk traces), its programs warmed before rel7's capture (warm_rebuild)."""
-        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import ViewContent, rebuild_batch_on, view_prefix_mode
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import rebuild_batch_on, view_prefix_mode
 
         mode = view_prefix_mode()
         # (PONE_STORE_VIEW_PREFIX: each view's kept prefix (positions); its content is void until its rebuild is done)
@@ -844,7 +879,7 @@ class PagedPStore(Store):
         for v in self._prefix_views():
             c = getattr(v, "content", None)
             v.content = None
-            k = 0 if c is None else c.prefix(self._vkeys, h, self._vsrc, mode)
+            k = 0 if c is None else c.prefix(self._vkeys, h, self._vsrc, mode, lin=self._blin)
             m[id(v)] = k // v.prefix_unit() * v.prefix_unit() if k else 0
         if defer:
             from models.demos.blackhole.deepseek_v41_flash.tt.p_views import rebuild_trace_on
@@ -879,7 +914,7 @@ class PagedPStore(Store):
                     mode is not None and self._vkeys is not None
                 ):  # (complete: the views hold this binding's rows of [0, h))
                     for v in self._prefix_views():
-                        v.content = ViewContent(self._vkeys, h, self._bound().tag)
+                        v.content = self._content(h)
                         self._vcont.append(v.content)
                 self.stats["rebuilds"] = self.stats.get("rebuilds", 0) + 1
 
@@ -914,7 +949,7 @@ class PagedPStore(Store):
         self.stats["rebuild_h"] = int(h)
         if mode is not None and self._vkeys is not None:  # (rebuilt: the views hold this binding's pool rows of [0, h))
             for v in self._prefix_views():
-                v.content = ViewContent(self._vkeys, h, self._bound().tag)
+                v.content = self._content(h)
                 self._vcont.append(v.content)
         if self.key_cache is not None:
             for L in sorted(self.key_cache.buf):

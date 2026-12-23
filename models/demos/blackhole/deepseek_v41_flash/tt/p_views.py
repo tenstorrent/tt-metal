@@ -342,6 +342,15 @@ def gather_raw(pool, ids, out, n, c0=0, base_row=0, n_cores=64, g=8, n_max=None,
     return ttnn.generic_op([ids, pool, out], prog)
 
 
+def vlin_on():
+    """DSV41_PH_VLIN=1 (lane rf-phost L2, default off; read at each bind; needs PONE_STORE_VIEW_PREFIX=1): the views' content also
+    remembers the APC chain its rows came from, so a bind whose src shares an ancestor with it keeps the common prefix (exact: the same
+    pool pages, plus the keys check)"""
+    import os
+
+    return os.environ.get("DSV41_PH_VLIN", "0") == "1"
+
+
 def view_prefix_mode():
     """PONE_STORE_VIEW_PREFIX (wire 12-03; default off): a bind at h rebuilds only [m, h) of a read view, m = the longest prefix of
     positions the view already holds for this binding. "1": the bind's keys AND its src (the request whose pool rows the binding's
@@ -360,18 +369,36 @@ class ViewContent:
     tokens are ``keys`` (int64 [>= end]: the whole request; image spans as APC key tokens). Advanced by the store's chunk().
     """
 
-    __slots__ = ("keys", "end", "rid")
+    __slots__ = ("keys", "end", "rid", "lin")
 
-    def __init__(self, keys, end, rid):
+    def __init__(self, keys, end, rid, lin=()):
         self.keys, self.end, self.rid = keys, int(end), rid
+        self.lin = tuple(
+            lin
+        )  # (DSV41_PH_VLIN) ((ancestor rid, p), ...): rows [0, p) of rid's chain are also rows [0, p) of this content
 
-    def prefix(self, keys, h, src, mode):
-        """-> the longest m <= h such that [0, m) of this content is the binding's (``keys``, ``src``), before the unit floor"""
+    def prefix(self, keys, h, src, mode, lin=None):
+        """-> the longest m <= h such that [0, m) of this content is the binding's (``keys``, ``src``), before the unit floor.
+        ``lin`` (DSV41_PH_VLIN, lane rf-phost L2; None = off): the binding's chain ((src, big), (src's parent, p), ...): rows [0, p) of the
+        binding are rows [0, p) of each listed request (local APC hits share their path's pages). A request in both chains gives the
+        common rows, so a sibling of this content's request (same parent, e.g. a repeated prefix) keeps the parent's rows.
+        """
         if mode is None or keys is None or self.keys is None:
             return 0
-        if src is None or self.rid is None or src != self.rid:
+        if src is None or self.rid is None:
             return 0
-        n = min(int(h), self.end, int(self.keys.shape[0]), int(keys.shape[0]))
+        if src == self.rid:
+            cap = self.end
+        elif lin:
+            mine = {self.rid: self.end}
+            for r, p in self.lin:
+                mine[r] = max(mine.get(r, 0), min(int(p), self.end))
+            cap = max([min(int(p), mine[r]) for r, p in lin if r in mine] or [0])
+            if cap <= 0:
+                return 0
+        else:
+            return 0
+        n = min(int(h), int(cap), int(self.keys.shape[0]), int(keys.shape[0]))
         if n <= 0:
             return 0
         if self.keys is keys:
