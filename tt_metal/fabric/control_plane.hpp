@@ -95,6 +95,8 @@ struct PortDescriptor {
 // Keyed src_mesh -> neighbor_mesh -> one PortDescriptor per physical cable channel.
 using PortDescriptorTable = std::unordered_map<MeshId, std::unordered_map<MeshId, std::vector<PortDescriptor>>>;
 
+class ExpressMeshRings;
+
 class ControlPlane {
 public:
     // Create control plane with auto-discovery
@@ -201,6 +203,10 @@ public:
     // a per-node answer would elide the guard on leaf chips. The per-mesh axis query below is the one
     // that feeds it.
     bool has_protected_ring(FabricNodeId fabric_node_id, RoutingDimension dimension) const;
+
+    // The mesh's rings, which the queries below answer from. Empty for a mesh without express links: axis_topology()
+    // covers every mesh. A view into this control plane.
+    ExpressMeshRings express_mesh_rings(MeshId mesh_id) const;
 
     // Whether the edge leaving `local` in `egress` belongs to a protected ring.
     bool is_protected_ring_edge(FabricNodeId local, RoutingDirection egress) const;
@@ -458,10 +464,6 @@ private:
     // Every rank's FabricSettings, gathered once in gather_fabric_config_descriptors(). Indexed by rank.
     // Used to build each mesh's config in MeshGraph and to cross-check compatibility, without a second all-gather.
     std::vector<tt_metal::FabricSettings> gathered_fabric_configs_;
-
-    // Coordinate along that ring's axis of the neighbor reached by `direction`.
-    std::optional<int> ring_coord_of_neighbor(
-        const AxisRouteTopology& rings, FabricNodeId local, RoutingDirection direction) const;
 
     // TODO: remove this from local node control plane. Can get it from the global control plane
     std::unique_ptr<tt::tt_metal::PhysicalSystemDescriptor> physical_system_descriptor_;
