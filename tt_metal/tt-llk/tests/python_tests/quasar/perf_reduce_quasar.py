@@ -8,6 +8,7 @@ from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
     PERF_RUN_TYPES_QUASAR,
+    DestAccumulation,
     MathFidelity,
     ReduceDimension,
     ReducePool,
@@ -65,6 +66,7 @@ def _run_reduce_quasar_perf(
     loop_factor,
     is_perf,
     tile_cnt=PERF_TILE_COUNT,
+    operand_formats=False,
 ):
     run_reduce_quasar(
         formats,
@@ -81,6 +83,7 @@ def _run_reduce_quasar_perf(
         perf_report=perf_report,
         input_dimensions=perf_input_dimensions(tile_dimensions, tile_cnt),
         dense_tiles=False,
+        operand_formats=operand_formats,
     )
 
 
@@ -128,6 +131,55 @@ def test_perf_reduce_quasar(
         run_types,
         loop_factor,
         is_perf,
+    )
+
+
+# Perf counterpart of the functional operand-format test, narrowed to the Float32 data, Float16_b scaler Row SUM pair;
+# the softmax row sum folds 1 or 3 tiles per row at HiFi3 or HiFi4.
+@pytest.mark.perf
+@pytest.mark.quasar
+@pytest.mark.nightly
+@parametrize(
+    data_format=[DataFormat.Float32],
+    scaler_format=[DataFormat.Float16_b],
+    formats=lambda data_format, scaler_format: [
+        InputOutputFormat(data_format, DataFormat.Float32, input_format_B=scaler_format)
+    ],
+    pool_type=[ReducePool.Sum],
+    math_fidelity=[MathFidelity.HiFi3, MathFidelity.HiFi4],
+    is_reduce_to_one=[True],
+    tile_cnt=[1, 3],
+    **PERF_MEASUREMENT,
+)
+def test_perf_reduce_quasar_tile_bank_operand_formats(
+    perf_report,
+    data_format,
+    scaler_format,
+    formats,
+    pool_type,
+    math_fidelity,
+    is_reduce_to_one,
+    tile_cnt,
+    dest_sync,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _run_reduce_quasar_perf(
+        perf_report,
+        formats,
+        tile_dimensions=(32, 32),
+        dest_acc=DestAccumulation.Yes,
+        reduce_dim=ReduceDimension.Row,
+        pool_type=pool_type,
+        math_fidelity=math_fidelity,
+        is_reduce_to_one=is_reduce_to_one,
+        dest_sync=dest_sync,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        tile_cnt=tile_cnt,
+        operand_formats=True,
     )
 
 
