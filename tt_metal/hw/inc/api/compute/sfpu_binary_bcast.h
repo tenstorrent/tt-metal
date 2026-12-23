@@ -449,7 +449,8 @@ ALWI void sfpu_bcast_scalar_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, s
  * consumed by `sfpu_mul_bcast_scalar()` and stays valid across any number of
  * tiles and across the `sfpu_*_bcast_*` operations, until an init that
  * programs the constant registers LREG12..14 runs (`exp_tile_init`,
- * `sfpu_normalize_bcast_scalar`, the sqrt / rsqrt inits): after such an init
+ * `sfpu_normalize_bcast_scalar`, the sqrt / rsqrt inits), or an op that writes
+ * LREG14 on every call (`clamped_silu_glu_tile` on Blackhole): after either,
  * call `sfpu_bcast_scalar_init()` and load again. The load itself runs sfpi
  * code and may use LREG0..7, so it invalidates the persistent column-broadcast
  * lane mask: a column-broadcast op that follows a load runs its init first,

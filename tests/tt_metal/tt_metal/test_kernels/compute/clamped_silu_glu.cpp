@@ -48,6 +48,10 @@ void kernel_main() {
     // stops repairing Prgm0 fails the ULP bar. Any value but 2.0 does it: Prgm0 is read only as
     // `x*y - Prgm0` to gate a Newton step, and x*y is ~1, so anything below ~1 skips refinement.
     MATH((sfpi::vConstFloatPrgm0 = 0.125f));
+    // The same for Prgm1, which the Blackhole kernel's exp reads as 1/ln2 (1.4427): programmable constants
+    // outlive a program, so without this an init that stopped programming Prgm1 would still pass whenever an
+    // earlier sigmoid, silu or exp run had left the right value behind.
+    MATH((sfpi::vConstFloatPrgm1 = 0.125f));
     clamped_silu_glu_tile_init();
 
     for (uint32_t t = 0; t < num_tiles; ++t) {
