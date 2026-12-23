@@ -1187,6 +1187,46 @@ TEST_F(DriscService, SharedSeatKeepsEveryByte) {
     expect_all_stopped({0});
 }
 
+// Each page carries its own client's count.
+TEST_F(DriscService, SharedSeatPublishesEachClientsOwnCount) {
+    constexpr uint32_t num_clients = 2;
+    constexpr uint32_t copies = 100000;
+    constexpr uint32_t head_start = 1000;
+    constexpr std::array<uint32_t, num_clients> sizes = {abi::CHUNK_SIZE, 4096};
+    for (uint32_t noc = 0; noc < NUM_NOCS; noc++) {
+        HostMemory host(device(), num_clients * slot_size);
+        std::array<std::optional<Client>, num_clients> clients;
+        std::array<uint32_t, num_clients> issued{};
+        std::array<uint32_t, num_clients> seen{};
+        const auto step = [&](uint32_t i) {
+            SeatClient& seat = clients[i]->seat(0, noc);
+            const Copy copy{
+                clients[i]->dram(0, dram_test_offset), clients[i]->host(host.device_addr(i * slot_size)), sizes[i]};
+            issued[i] += seat.issue(copy).has_value() ? 1 : 0;
+            const uint32_t done = seat.done_count();
+            const bool own = done >= seen[i] && done <= issued[i];
+            EXPECT_TRUE(own) << "NoC" << noc << " client " << i << ": done_count " << done << " after " << seen[i]
+                             << ", with " << issued[i] << " issued";
+            seen[i] = done;
+            return own;
+        };
+        for (auto& client : clients) {
+            attach(client, {0});
+        }
+        // Unequal counts, so a swapped page shows.
+        while (issued[0] < head_start) {
+            ASSERT_TRUE(step(0));
+        }
+        while (issued[1] < copies) {
+            ASSERT_TRUE(step(0));
+            ASSERT_TRUE(step(1));
+        }
+        for (auto& client : clients) {
+            client->drain(drain_timeout);
+        }
+    }
+}
+
 // A client on IssuePath::Shared maps no window, and runs random verified rounds on both seats of two banks.
 TEST_F(DriscService, SharedIssueKeepsEveryByte) {
     std::optional<Client> client;

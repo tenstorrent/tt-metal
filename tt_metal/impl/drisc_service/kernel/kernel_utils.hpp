@@ -194,6 +194,8 @@ inline uint32_t noc_try_write_packet_with_trid(
     }
     NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_COORDINATE, dst.noc_xy_addr);
     NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+    // publish_control_page() waits on this count.
+    noc_increment_nonposted_writes_issued(noc_index, 1);
     return n;
 }
 
