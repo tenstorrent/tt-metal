@@ -808,7 +808,7 @@ def deepseek_prefill(ctx, x, idx, w, conf="inferred"):
     emit(
         ctx,
         "ttnn.experimental.deepseek_prefill.dispatch",
-        DS + "tt_dispatch.py:281",
+        DS + "tt_dispatch.py:252",
         [],
         {
             "input_tensor": x3,
@@ -816,8 +816,6 @@ def deepseek_prefill(ctx, x, idx, w, conf="inferred"):
             "expert_offsets_tensor": expr("global_dispatch_offsets from offset_cumsum"),
             "expert_dispatch_table_tensor": expr("[1,128] int32 RM dispatch table (sharded by dispatch group)"),
             "padding_config": lit(None),
-            "scales_tensor": lit(None),
-            "fp8_scaled_input": lit(False),
             "dispatch_group_size": lit(4),
             "experts_per_chip": lit(4),
             "num_routed_experts": lit(E),
@@ -827,7 +825,6 @@ def deepseek_prefill(ctx, x, idx, w, conf="inferred"):
             "cluster_axis": lit(0),
             "num_links": lit(links),
             "topology": lit("Linear"),
-            "fp8_output": lit(False),
             "subdevice_id": lit(None),
             "num_workers_per_sender": lit(1),
         },
@@ -976,7 +973,7 @@ def deepseek_prefill(ctx, x, idx, w, conf="inferred"):
     emit(
         ctx,
         "ttnn.experimental.deepseek_prefill.combine",
-        DS + "tt_combine.py:144",
+        DS + "tt_combine.py:122",
         [er4, meta, expr("total_counts_per_expert"), expr("expert_region_offsets")],
         {
             "dispatch_group_size": lit(4),
@@ -988,7 +985,6 @@ def deepseek_prefill(ctx, x, idx, w, conf="inferred"):
             "topology": lit("Linear"),
             "memory_config": M(DRAM),
             "init_zeros": lit(True),
-            "use_fp8_combine": lit(False),
         },
         [combined],
         conf,
