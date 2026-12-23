@@ -8,10 +8,12 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -47,6 +49,57 @@ std::pair<uint32_t, uint32_t> extract_nc_strides(const ShapeT& padded_shape, int
     return {inner_tile_size, reduce_tile_size};
 }
 
+// How a ROW_MAJOR input reducing along `dim` (any dim but the last) is cut into compute tiles.
+// The reduction is element-wise across the slabs of `dim`, so a tile only has to hold the same
+// elements of every slab; it does not have to be a 32x32 block of the tensor. A slab is
+// `inner_rows` rows (pages) of `width` elements, cut along page boundaries: a tile holds
+// `rows_per_tile` whole rows when a row fits in a tile, otherwise one of the `segments_per_row`
+// pieces of a row. The reader and writer kernels map a tile id back to rows with
+// argmax_nc_row_major_tile() in kernels/argmax_nc_common.hpp.
+//
+// Row r of a tile starts at tile element r * row_stride_elems. A NOC transfer between a page and L1
+// needs both ends equally aligned, and pages start on the NOC alignment, so the stride keeps every
+// row on it in the input tile and (4 bytes per index) in the output tile alike.
+struct RowMajorTiling {
+    uint32_t width = 0;             // elements per row (the last dim)
+    uint32_t inner_rows = 0;        // rows per slab: product of the dims between `dim` and the last
+    uint32_t outer_size = 0;        // product of the dims before `dim`
+    uint32_t rows_per_tile = 0;     // 1 when a row is wider than a tile
+    uint32_t segments_per_row = 0;  // 1 when a row fits in a tile
+    uint32_t tiles_per_slab = 0;
+    uint32_t row_stride_elems = 0;
+};
+
+// The widest NOC alignment of a page transfer: Blackhole DRAM reads (Wormhole: 32, L1: 16).
+constexpr uint32_t ROW_MAJOR_NOC_ALIGNMENT_BYTES = 64;
+
+template <typename ShapeT>
+RowMajorTiling compute_row_major_tiling(const ShapeT& shape, int32_t dim, uint32_t element_bytes) {
+    const int32_t rank = static_cast<int32_t>(shape.rank());
+    RowMajorTiling tiling;
+    tiling.width = shape[rank - 1];
+    tiling.inner_rows = 1;
+    for (int32_t i = dim + 1; i < rank - 1; ++i) {
+        tiling.inner_rows *= shape[i];
+    }
+    tiling.outer_size = 1;
+    for (int32_t i = 0; i < dim; ++i) {
+        tiling.outer_size *= shape[i];
+    }
+    tiling.row_stride_elems =
+        tt::round_up(std::min<uint32_t>(tiling.width, TILE_HW), ROW_MAJOR_NOC_ALIGNMENT_BYTES / element_bytes);
+    if (tiling.width <= TILE_HW) {
+        tiling.rows_per_tile = TILE_HW / tiling.row_stride_elems;
+        tiling.segments_per_row = 1;
+        tiling.tiles_per_slab = tt::div_up(tiling.inner_rows, tiling.rows_per_tile);
+    } else {
+        tiling.rows_per_tile = 1;
+        tiling.segments_per_row = tt::div_up(tiling.width, TILE_HW);
+        tiling.tiles_per_slab = tiling.inner_rows * tiling.segments_per_row;
+    }
+    return tiling;
+}
+
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts ArgMaxNCProgramFactory::create_program_artifacts(
@@ -61,11 +114,26 @@ ttnn::device_operation::ProgramArtifacts ArgMaxNCProgramFactory::create_program_
     const int32_t normalized_dim =
         operation_attributes.dim < 0 ? operation_attributes.dim + rank : operation_attributes.dim;
 
-    const auto [inner_tile_size, reduce_tile_size] = extract_nc_strides(input_shape, normalized_dim);
-    const uint32_t num_reduce_tiles = input_shape[normalized_dim];
-    const uint32_t num_output_tiles = output.physical_volume() / TILE_HW;
+    // A ROW_MAJOR input is read as stored and its result written as stored: see RowMajorTiling.
+    const bool row_major = input.layout() == Layout::ROW_MAJOR;
+    const RowMajorTiling tiling =
+        row_major ? compute_row_major_tiling(input_shape, normalized_dim, input.element_size()) : RowMajorTiling{};
 
-    const DataFormat input_data_format = datatype_to_dataformat_converter(input.dtype());
+    const auto [inner_tile_size, reduce_tile_size] =
+        row_major ? std::pair<uint32_t, uint32_t>{0, 0} : extract_nc_strides(input_shape, normalized_dim);
+    const uint32_t num_reduce_tiles = input_shape[normalized_dim];
+    const uint32_t num_output_tiles =
+        row_major ? tiling.outer_size * tiling.tiles_per_slab : output.physical_volume() / TILE_HW;
+
+    // The NaN-aware compare needs each value in Dest bit for bit. Float32 gets there with
+    // UnpackToDest. BFLOAT16 cannot: the unpacker takes only 32-bit formats straight to Dest, and as
+    // a float through SrcA, which has no NaN encoding, a NaN arrives as an infinity of the same sign
+    // (and -0 as +0). So the BFLOAT16 value DFB is declared UInt16: an integer goes through SrcA
+    // unchanged, and the compute kernel shifts the 16 bits up into the float32 that has the same
+    // value (a bfloat16 is the upper half of that float32).
+    const bool widen_bfloat16 = input.dtype() == DataType::BFLOAT16;
+    const DataFormat input_data_format =
+        widen_bfloat16 ? DataFormat::UInt16 : datatype_to_dataformat_converter(input.dtype());
     // Indices live entirely in DST: the compute kernel materializes them as
     // uint32 via fill_tile_int<UInt32> rather than staging them through a DFB.
     // The uint32 result is packed straight to the UInt32 output DFB (no typecast).
@@ -125,11 +193,42 @@ ttnn::device_operation::ProgramArtifacts ArgMaxNCProgramFactory::create_program_
 
     // Kernels
     const auto* const reader_kernel_file =
-        "ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/reader_argmax_nc.cpp";
+        row_major ? "ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/reader_argmax_nc_row_major.cpp"
+                  : "ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/reader_argmax_nc.cpp";
     const auto* const writer_kernel_file =
-        "ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/writer_argmax_nc.cpp";
+        row_major ? "ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/writer_argmax_nc_row_major.cpp"
+                  : "ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/writer_argmax_nc.cpp";
     const auto* const compute_kernel_file =
         "ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/argmax_nc_compute.cpp";
+
+    // The two reader/writer pairs take different argument sets, matching the kernel sources.
+    KernelSpec::CompileTimeArgs reader_ctime_args;
+    KernelSpec::CompileTimeArgs writer_ctime_args;
+    std::vector<std::string> reader_runtime_arg_names;
+    if (row_major) {
+        reader_ctime_args = {
+            {"width", tiling.width},
+            {"inner_rows", tiling.inner_rows},
+            {"reduce_size", num_reduce_tiles},
+            {"rows_per_tile", tiling.rows_per_tile},
+            {"segments_per_row", tiling.segments_per_row},
+            {"tiles_per_slab", tiling.tiles_per_slab},
+            {"row_stride_elems", tiling.row_stride_elems},
+            {"src_element_bytes", input.element_size()},
+        };
+        writer_ctime_args = {
+            {"width", tiling.width},
+            {"inner_rows", tiling.inner_rows},
+            {"rows_per_tile", tiling.rows_per_tile},
+            {"segments_per_row", tiling.segments_per_row},
+            {"tiles_per_slab", tiling.tiles_per_slab},
+            {"row_stride_elems", tiling.row_stride_elems},
+        };
+        reader_runtime_arg_names = {"num_output_tiles", "start_id"};
+    } else {
+        reader_runtime_arg_names = {
+            "num_output_tiles", "start_id", "num_reduce_tiles", "reduce_tile_size", "inner_tile_size", "dim_is_zero"};
+    }
 
     KernelSpec reader_kernel{
         .unique_id = READER,
@@ -137,14 +236,8 @@ ttnn::device_operation::ProgramArtifacts ArgMaxNCProgramFactory::create_program_
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = SRC, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
-        .runtime_arg_schema =
-            {.runtime_arg_names =
-                 {"num_output_tiles",
-                  "start_id",
-                  "num_reduce_tiles",
-                  "reduce_tile_size",
-                  "inner_tile_size",
-                  "dim_is_zero"}},
+        .compile_time_args = std::move(reader_ctime_args),
+        .runtime_arg_schema = {.runtime_arg_names = std::move(reader_runtime_arg_names)},
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
@@ -154,16 +247,14 @@ ttnn::device_operation::ProgramArtifacts ArgMaxNCProgramFactory::create_program_
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = OUT, .accessor_name = "out0", .endpoint_type = DFBEndpointType::CONSUMER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .compile_time_args = std::move(writer_ctime_args),
         .runtime_arg_schema = {.runtime_arg_names = {"num_output_tiles", "start_id"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    // Route the unpacker directly to DST for the fp32 value DFB so 32-bit precision
-    // is preserved end-to-end. Without this, `copy_tile` funnels data through SrcA
-    // (bf16 precision) and the argmax picks a different index than torch whenever
-    // two bf16-rounded values tie but their fp32 originals differ. bf16 inputs
-    // don't need the override — bf16 unpack widens into the full 32-bit DST slot
-    // on its own.
+    // Route the unpacker directly to DST for the fp32 value DFB so all 32 bits reach the compare:
+    // through SrcA (bf16 precision) two values that differ only below it would tie, and a NaN would
+    // arrive as an infinity. The bf16 value DFB is UInt16 (see above) and goes through SrcA.
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
     if (input_data_format == DataFormat::Float32) {
         unpack_modes.emplace(SRC, UnpackMode::UnpackToDest);
@@ -177,13 +268,19 @@ ttnn::device_operation::ProgramArtifacts ArgMaxNCProgramFactory::create_program_
             .dfb_bindings =
                 {DFBBinding{.dfb_spec_name = SRC, .accessor_name = "val", .endpoint_type = DFBEndpointType::CONSUMER},
                  DFBBinding{.dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
-            .compile_time_args = {{"num_output_tiles", ntiles_per_core}, {"num_reduce_tiles", num_reduce_tiles}},
+            .compile_time_args =
+                {{"num_output_tiles", ntiles_per_core},
+                 {"num_reduce_tiles", num_reduce_tiles},
+                 {"widen_bfloat16", static_cast<uint32_t>(widen_bfloat16)}},
             .hw_config =
                 ComputeHardwareConfig{
                     .fpu_math_fidelity = math_fidelity,
                     .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
                     .enable_32_bit_dest = fp32_dest_acc_en,
-                    .double_buffer_dest = !dst_full_sync_en,
+                    // The kernel keeps five 32-bit tiles in Dest (two accumulators, three
+                    // scratch); half of Dest holds four. Pack runs once per output tile, after
+                    // all of its reduce steps, so there is little for it to overlap with.
+                    .double_buffer_dest = false,
                     .unpack_modes = unpack_modes,
                 },
         };
@@ -227,15 +324,22 @@ ttnn::device_operation::ProgramArtifacts ArgMaxNCProgramFactory::create_program_
             TT_THROW("argmax_nc: core not in any core group");
         }
 
-        AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values,
-            core,
-            {{"num_output_tiles", num_tiles_this_core},
-             {"start_id", tile_offset},
-             {"num_reduce_tiles", num_reduce_tiles},
-             {"reduce_tile_size", reduce_tile_size},
-             {"inner_tile_size", inner_tile_size},
-             {"dim_is_zero", dim_is_zero}});
+        if (row_major) {
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core,
+                {{"num_output_tiles", num_tiles_this_core}, {"start_id", tile_offset}});
+        } else {
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core,
+                {{"num_output_tiles", num_tiles_this_core},
+                 {"start_id", tile_offset},
+                 {"num_reduce_tiles", num_reduce_tiles},
+                 {"reduce_tile_size", reduce_tile_size},
+                 {"inner_tile_size", inner_tile_size},
+                 {"dim_is_zero", dim_is_zero}});
+        }
 
         AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values,

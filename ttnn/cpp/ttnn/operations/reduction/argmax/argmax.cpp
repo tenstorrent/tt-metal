@@ -21,60 +21,19 @@ using tt::tt_metal::Layout;
 
 namespace {
 
-bool should_row_major_h_via_tile(
-    const Tensor& input, const std::optional<int>& dim, const MemoryConfig& output_memory_config) {
-    if (!dim.has_value() || input.layout() != Layout::ROW_MAJOR) {
-        return false;
-    }
-    const int32_t rank = static_cast<int32_t>(input.logical_shape().rank());
-    if (rank < 2) {
-        return false;
-    }
-    const int32_t normalized_dim = dim.value() < 0 ? dim.value() + rank : dim.value();
-    if (normalized_dim != rank - 2) {
-        return false;
-    }
-    if (input.dtype() != DataType::BFLOAT16 && input.dtype() != DataType::FLOAT32) {
-        return false;
-    }
-    if (input.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
-        return false;
-    }
-    if (output_memory_config.memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
-        return false;
-    }
-    return true;
-}
-
-// Returns true if a ROW_MAJOR reduction over dim == rank-2 can be turned into a non-HW reduction by
-// splitting the last dim W into (W/32, 32). The reduced dim then sits before the two innermost dims, so the
-// multi-core NC path applies instead of the single-core TILE path. The split is a pure view of contiguous
-// ROW_MAJOR data, and per-element argmax indices along the reduced dim are unchanged.
-bool should_split_w_for_nc(
-    const Tensor& input, const std::optional<int>& dim, const MemoryConfig& output_memory_config) {
-    if (!should_row_major_h_via_tile(input, dim, output_memory_config)) {
-        return false;
-    }
-    const auto& shape = input.logical_shape();
-    const uint32_t width = shape[-1];
-    return width != 0 && width % 32 == 0;
-}
-
-// Returns true if we should dispatch the reduction to the register-based NC
-// path (compute-kernel + DST accumulation). The NC path supports reducing
-// along any non-HW dim (i.e., dim < rank - 2) and assumes BFLOAT16 / FLOAT32
-// values.
+// Returns true if we should dispatch the reduction to the register-based NC path (compute kernel +
+// DST accumulation), which reduces BFLOAT16 / FLOAT32 values element-wise across the reduced dim:
+//   TILE input:      any non-HW dim (dim < rank - 2), tile against tile.
+//   ROW_MAJOR input: any dim but the last (dim < rank - 1), row against row.
 bool should_use_nc_path(const Tensor& input, const std::optional<int>& dim, const MemoryConfig& output_memory_config) {
     if (!dim.has_value()) {
         return false;
     }
     const auto rank = static_cast<int32_t>(input.logical_shape().rank());
-    if (rank < 3) {
-        // Rank 2 only has H and W; nothing is "non-HW".
-        return false;
-    }
+    // The dims that cannot be reduced element-wise: H and W of a tile, W of a row.
+    const int32_t inner_dims = input.layout() == Layout::ROW_MAJOR ? 1 : 2;
     const int32_t normalized_dim = dim.value() < 0 ? dim.value() + rank : dim.value();
-    if (normalized_dim < 0 || normalized_dim >= rank - 2) {
+    if (normalized_dim < 0 || normalized_dim >= rank - inner_dims) {
         return false;
     }
     const auto dtype = input.dtype();
@@ -90,38 +49,49 @@ bool should_use_nc_path(const Tensor& input, const std::optional<int>& dim, cons
     return true;
 }
 
-// Run the register-based argmax for a non-HW dim. Returns a ROW_MAJOR UINT32
+// Run the register-based argmax (see should_use_nc_path). Returns a ROW_MAJOR UINT32
 // tensor with the user-visible logical output shape.
 Tensor run_argmax_nc(
     const Tensor& input_tensor,
     int dim,
     bool keepdim,
     const MemoryConfig& output_memory_config,
-    const std::optional<CoreRangeSet>& sub_core_grids) {
-    using tt::tt_metal::Layout;
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<Tensor>& row_major_output) {
+    auto compute_kernel_config = init_device_compute_kernel_config(
+        input_tensor.device()->arch(), std::nullopt, tt::tt_metal::MathFidelity::HiFi4);
 
-    // 1) Ensure the input is in TILE layout for the compute kernel.
-    Tensor tiled_input = input_tensor;
-    if (tiled_input.layout() != Layout::TILE) {
-        tiled_input = ttnn::to_layout(tiled_input, Layout::TILE);
+    // A ROW_MAJOR input is not tilized first. The device tilize takes BFLOAT16 through SrcA, which
+    // has no NaN encoding: a NaN comes out as an infinity of the same sign, and argmax would then
+    // rank it below an earlier +inf (or, for -NaN, below everything). The NC device op reads the
+    // rows as they are stored instead, and writes the ROW_MAJOR result in its final shape
+    // (into `row_major_output` if given).
+    if (input_tensor.layout() == Layout::ROW_MAJOR) {
+        return ttnn::prim::argmax_nc(
+            input_tensor,
+            /*dim=*/dim,
+            keepdim,
+            /*preallocated_output=*/row_major_output,
+            /*output_mem_config=*/output_memory_config,
+            compute_kernel_config,
+            sub_core_grids);
     }
 
-    // 2) Run the NC device op. Returns a TILE UINT32 tensor with the reduced
+    // 1) Run the NC device op. Returns a TILE UINT32 tensor with the reduced
     //    dim's logical size collapsed to 1 (keepdim=True semantics).
-    auto compute_kernel_config = init_device_compute_kernel_config(
-        tiled_input.device()->arch(), std::nullopt, tt::tt_metal::MathFidelity::HiFi4);
     Tensor tile_out = ttnn::prim::argmax_nc(
-        tiled_input,
+        input_tensor,
         /*dim=*/dim,
+        /*keepdim=*/true,
         /*preallocated_output=*/std::nullopt,
         /*output_mem_config=*/output_memory_config,
         compute_kernel_config,
         sub_core_grids);
 
-    // 3) Convert the TILE UINT32 output back to ROW_MAJOR UINT32.
+    // 2) Convert the TILE UINT32 output back to ROW_MAJOR UINT32.
     Tensor row_major_out = ttnn::to_layout(tile_out, Layout::ROW_MAJOR);
 
-    // 4) Apply keepdim semantics: if keepdim=false, remove the reduced dim.
+    // 3) Apply keepdim semantics: if keepdim=false, remove the reduced dim.
     if (!keepdim) {
         const auto& logical_shape = row_major_out.logical_shape();
         const int32_t rank = static_cast<int32_t>(logical_shape.rank());
@@ -262,55 +232,31 @@ Tensor argmax(
         return preallocated_tensor;
     }
 
-    // Register-based NC path for reductions along any non-HW dimension.
-    // Uses DST accumulation (similar to fast_reduce_nc). Supports sub_core_grids.
+    // Register-based NC path: any non-HW dim of a TILE input, any dim but the last of a ROW_MAJOR
+    // input. Uses DST accumulation (similar to fast_reduce_nc). Supports sub_core_grids.
     if (should_use_nc_path(input_tensor, dim, output_memory_config)) {
-        Tensor nc_result = run_argmax_nc(input_tensor, dim.value(), keepdim, output_memory_config, sub_core_grids);
-        if (optional_output_tensor.has_value()) {
+        // For a ROW_MAJOR input the device op can fill a preallocated output whose pages match the
+        // result's directly. Anything else goes through a copy.
+        const bool write_in_place =
+            optional_output_tensor.has_value() && input_tensor.layout() == Layout::ROW_MAJOR &&
+            optional_output_tensor->layout() == Layout::ROW_MAJOR &&
+            optional_output_tensor->dtype() == DataType::UINT32 &&
+            optional_output_tensor->memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
+            ttnn::prim::is_page_compatible_row_major_output(
+                input_tensor, dim.value(), keepdim, *optional_output_tensor);
+        Tensor nc_result = run_argmax_nc(
+            input_tensor,
+            dim.value(),
+            keepdim,
+            output_memory_config,
+            sub_core_grids,
+            write_in_place ? optional_output_tensor : std::nullopt);
+        if (optional_output_tensor.has_value() && !write_in_place) {
             // nc_result is already on device; copy_to_device is host → device only.
             ttnn::copy(nc_result, optional_output_tensor.value());
             return optional_output_tensor.value();
         }
         return nc_result;
-    }
-
-    // ROW_MAJOR reduction over dim == rank-2 with W % 32 == 0: view (..., H, W) as (..., H, W/32, 32) so the
-    // reduced dim is a non-HW dim and the multi-core NC path can be used (the TILE path below is single-core).
-    if (should_split_w_for_nc(input_tensor, dim, output_memory_config)) {
-        const int32_t r = static_cast<int32_t>(rank);
-        const int32_t reduce_dim = dim.value() < 0 ? dim.value() + r : dim.value();
-
-        ttsl::SmallVector<uint32_t> split_shape;
-        split_shape.reserve(rank + 1);
-        for (size_t i = 0; i < rank; ++i) {
-            split_shape.push_back(input_shape[i]);
-        }
-        split_shape.back() /= 32;
-        split_shape.push_back(32);
-
-        const Tensor split_input = ttnn::reshape(input_tensor, ttnn::Shape(split_shape));
-        // keepdim=true here; the final reshape below applies the user-visible keepdim/shape.
-        Tensor nc_result =
-            run_argmax_nc(split_input, reduce_dim, /*keepdim=*/true, output_memory_config, sub_core_grids);
-        nc_result = ttnn::reshape(nc_result, ttnn::Shape(ttnn::prim::get_output_shape(input_tensor, dim, keepdim)));
-        if (optional_output_tensor.has_value()) {
-            ttnn::copy(nc_result, optional_output_tensor.value());
-            return optional_output_tensor.value();
-        }
-        return nc_result;
-    }
-
-    if (should_row_major_h_via_tile(input_tensor, dim, output_memory_config)) {
-        const Tensor tiled_input = ttnn::to_layout(input_tensor, Layout::TILE);
-        return prim::argmax(
-            tiled_input,
-            DataType::UINT32,
-            dim,
-            keepdim,
-            sub_core_grids,
-            output_memory_config,
-            std::move(optional_output_tensor),
-            enable_secondary_dm);
     }
 
     return prim::argmax(
