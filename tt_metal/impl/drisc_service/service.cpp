@@ -482,10 +482,6 @@ void SeatClientImpl::request_attach(uint32_t slot) {
                                                  : 0u;
     core_.write_l1_u32(abi::L1CommandBlockLayout::mpfe_weights_addr(slot), packed_weights);
     core_.write_l1_u32(abi::L1CommandBlockLayout::doorbell_addr(slot), 0);
-    // Zero per-slot CMD_STREAM receiver ACK slots while holding SeatGate on a free/reset slot so stale L1
-    // values from prior runs or clients can never bypass GRANT pacing.
-    constexpr std::array<uint32_t, l1::STREAM_ACK_BYTES / sizeof(uint32_t)> zero_stream_acks{};
-    core_.write_l1(l1::stream_ack_addr(slot, 0), zero_stream_acks.data(), l1::STREAM_ACK_BYTES);
     tt_driver_atomics::sfence();
     core_.write_l1_u32(abi::L1CommandBlockLayout::request_addr(slot), abi::slot_word(abi::SLOT_ATTACH, gen_));
 }
@@ -749,7 +745,6 @@ DeviceSeat SeatClientImpl::device_seat() const {
         .bank_noc_xy_addr = seat_.bank_endpoint,
         .bank_size = seat_.bank_size,
         .stream_desc_addr = l1::stream_desc_addr(slot_, 0),
-        .stream_ack_base = l1::stream_ack_addr(slot_, 0),
     };
 }
 

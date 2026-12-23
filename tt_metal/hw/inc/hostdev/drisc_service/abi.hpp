@@ -129,12 +129,12 @@ struct StreamDesc {
     uint64_t dram_src_base;                 // bank-local GDDR base offset
     uint32_t dram_recv_stride;              // Pipe RecvContig: slab stride | Pipe KRow: row_stride
     uint32_t dram_layer_blocks;             // Pipe: config_page_addr in DRISC L1
-    uint32_t recv_l1_base;                  // Pipe KRow: block_stride_bytes
+    uint32_t recv_l1_base;                  // ignored: the kernel takes the ring base from the config page
     uint32_t recv_sent_l1_addr;             // Pipe KRow: row_bytes_per_recv | WaitSig: slot_addr
     uint32_t block_bytes;                   // bytes per receiver block | WaitSig: wait_value
     uint32_t window_blocks;                 // WaitSig: forward_noc_xy (0=none)
     uint32_t total_blocks;                  // total blocks (chunks) to deliver per receiver
-    uint16_t num_receivers;                 // 1..STREAM_MAX_RECV
+    uint16_t num_receivers;                 // ignored: the kernel takes it from the config page
     uint16_t max_coalesce;                  // max contiguous blocks per txn (0=auto)
     uint16_t recv_noc_xy[STREAM_MAX_RECV];  // Pipe streaming: rotation[r]
     uint8_t reserved[5];                    // reserved for future CMD_STREAM modes (must be 0)
