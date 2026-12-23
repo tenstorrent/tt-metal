@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/scratchpad.h"
 #include "api/tile_constants.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
@@ -31,10 +32,8 @@ void kernel_main() {
     const auto dst = TensorAccessor(tensor::dst);
     Noc noc;
     DataflowBuffer input_cb(dfb::src1);
-    DataflowBuffer scratch_cb(dfb::src2);
-
-    // scratch_cb holds one full output row; touched only by this kernel, so raw pointer + local ordering.
-    const uint32_t scratch_base = scratch_cb.get_write_ptr();
+    // Holds one full output row; touched only by this kernel's NoC copies.
+    Scratchpad<uint8_t> scratch(scratch::src2);
 
     const uint32_t end_super_block_id = start_super_block_id + num_super_blocks;
     for (uint32_t sb = start_super_block_id; sb < end_super_block_id; ++sb) {
@@ -56,8 +55,8 @@ void kernel_main() {
                     // guaranteed_16B_aligned=true enforced by the c_bytes % 16 gate, so no per-pixel fallback.
                     tt_memmove<true, true, false, c_bytes>(
                         noc,
-                        scratch_base + out_w * output_stick_bytes + patch_idx * c_bytes,
-                        src_base + local_w * c_padded_bytes,
+                        scratch.local_mem() + (out_w * output_stick_bytes + patch_idx * c_bytes),
+                        CoreLocalMem<uint8_t>(src_base + local_w * c_padded_bytes),
                         c_bytes);
                 }
                 remaining_width -= tt::constants::TILE_HEIGHT;
@@ -70,10 +69,10 @@ void kernel_main() {
         const uint32_t output_page_base = sb * output_width;
         for (uint32_t out_w = 0; out_w < output_width; ++out_w) {
             noc.async_write(
-                CoreLocalMem<uint32_t>(scratch_base + out_w * output_stick_bytes),
+                scratch,
                 dst,
                 output_stick_bytes,
-                {},
+                {.offset_bytes = out_w * output_stick_bytes},
                 {.page_id = output_page_base + out_w});
         }
         noc.async_write_barrier();
