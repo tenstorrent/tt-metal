@@ -342,7 +342,8 @@ void Kernel::process_dataflow_buffer_binding_handles(const std::function<void(
                                                          uint8_t prefetcher_pipe_id,
                                                          const std::optional<LLKMetadata>&,
                                                          uint8_t pap,
-                                                         uint8_t cap)>& callback) const {
+                                                         uint8_t cap,
+                                                         uint8_t trisc_roles)>& callback) const {
     for (const auto& [accessor_name, handle] : this->dataflow_buffer_binding_handles_) {
         callback(
             accessor_name,
@@ -351,7 +352,8 @@ void Kernel::process_dataflow_buffer_binding_handles(const std::function<void(
             handle.prefetcher_pipe_id,
             handle.llk_metadata,
             handle.pap,
-            handle.cap);
+            handle.cap,
+            handle.trisc_roles);
     }
 }
 
@@ -431,6 +433,23 @@ void Kernel::write_fabric_connection_runtime_args() {
         for (const CoreCoord& node : this->logical_cores()) {
             std::ranges::copy(
                 handle.words_by_device.front().second.at(node), this->runtime_args_data(node).data() + handle.rta_word);
+        }
+    }
+}
+
+void Kernel::process_fabric_mux_binding_handles(
+    std::function<
+        void(const std::string& accessor_name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_client)>
+        callback) const {
+    for (const auto& handle : this->fabric_mux_binding_handles_) {
+        callback(handle.accessor_name, handle.version, handle.rta_word, handle.num_buffers_per_client);
+    }
+}
+
+void Kernel::write_fabric_mux_runtime_args() {
+    for (const auto& handle : this->fabric_mux_binding_handles_) {
+        for (const CoreCoord& node : this->logical_cores()) {
+            std::ranges::copy(handle.words_by_node.at(node), this->runtime_args_data(node).data() + handle.rta_word);
         }
     }
 }
@@ -800,6 +819,7 @@ uint64_t Kernel::compute_hash() const {
         }
         hasher.update(static_cast<uint64_t>(it->second.pap));
         hasher.update(static_cast<uint64_t>(it->second.cap));
+        hasher.update(static_cast<uint64_t>(it->second.trisc_roles));
         hash_watcher_node_ranges(it->second.watcher_node_ranges);
     }
     for (const auto& it : sorted_iters(this->semaphore_binding_handles_)) {
@@ -858,6 +878,16 @@ uint64_t Kernel::compute_hash() const {
         hasher.update(handle.accessor_name);
         hasher.update(static_cast<uint64_t>(handle.rta_word));
         hasher.update(static_cast<uint64_t>(handle.num_targets));
+    }
+    // Fabric mux binding handles: the accessor name, the version, the first RTA word and the buffers per client are
+    // baked into the generated `fabric_mux::` token. The client words are runtime args, so they are not part of the
+    // cache key.
+    hasher.update(static_cast<uint64_t>(this->fabric_mux_binding_handles_.size()));
+    for (const auto& handle : this->fabric_mux_binding_handles_) {
+        hasher.update(handle.accessor_name);
+        hasher.update(static_cast<uint64_t>(handle.version));
+        hasher.update(static_cast<uint64_t>(handle.rta_word));
+        hasher.update(static_cast<uint64_t>(handle.num_buffers_per_client));
     }
     // PrefetcherPipe binding handles: the slot id is baked into the generated `pipe::` token.
     hasher.update(static_cast<uint64_t>(this->prefetcher_pipe_binding_handles_.size()));

@@ -11,6 +11,10 @@
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
 #include "cunpack_common.h"
+#include "hal/cfg.h"
+#include "hal/sync.h"
+#include "hal/tensix_counters.h"
+#include "hal/unpack.h"
 #include "llk_assert.h"
 #include "llk_unpack_common.h"
 
@@ -19,32 +23,33 @@ using namespace ckernel::unpacker;
 
 inline void _llk_unpack_A_custom_(const std::uint32_t address)
 {
+    namespace hcfg = hal::cfg;
+    namespace sync = hal::sync;
+    namespace adc  = hal::counters::adc;
     LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
     // Clear z/w start counters
-    TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
+    adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
 
     // Should be propagated to the unpacker as parameter if we wish to use this LLK standalone
     // cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(1); // Disable haloize mode
 
     // Program srcA base address
-    volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer(); // get pointer to registers for current state ID
-
+    const hal::cfg::StateBank bank = hal::cfg::state_bank();
     // Wait for free context
-    wait_for_next_context(2);
+    hal_lib::wait_for_next_context(2);
 
-    const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
-    cfg[upk0_reg]                = address;
+    bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(unp_cfg_context, address);
 
     // Trisc::SEMPOST for context acquire
-    semaphore_post(semaphore::UNPACK_SYNC);
+    sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
 
     // Stall unpacker until pending CFG writes from Trisc have completed
-    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
-    TTI_SETADCXX(p_setadc::UNP_A, 1023, 0x0);
-    TTI_UNPACR(p_srcs::SrcA, 0b0 /*Z inc*/, 0, 0, 0, 1 /* Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
+    adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = 1023}}.for_clients<adc::Client::Unpacker0>()>();
+    hal::unpack::Unpacker0.transfer<hal::unpack::Transfer {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
     // T6::SEMGET for context release
-    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
 
     // Switch unpacker config context
-    switch_config_context(unp_cfg_context);
+    hal_lib::switch_config_context(unp_cfg_context);
 }

@@ -46,6 +46,7 @@
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
 #include "cmath_common.h"
+#include "hal/sync.h"
 #include "llk_defs.h"
 #include "llk_math_common.h"
 #include "sfpi.h"
@@ -73,22 +74,18 @@ constexpr int LREG_ZERO  = 3; // 0 constant, for clearing dest rows
 /**
  * @brief Seed the per-lane FNV23 accumulators and configure DEST addressing.
  *
- * Configures the SFPU config register and ADDR_MOD_1 (Dst auto-increment) so the
+ * Configures the SFPU config register and hal::AddressModifier::AddrMod1 (Dst auto-increment) so the
  * tile/store loops can use plain TTI_SFPLOAD/TTI_SFPSTORE(..., ADDR_MOD_1, 0).
  *
  * @pre Call once before any @ref _llk_math_hash_cb_tile_ in this probe.
- * @note Overwrites ADDR_MOD_1, LREG_H and LREG_PRIME.
+ * @note Overwrites hal::AddressModifier::AddrMod1, LREG_H and LREG_PRIME.
  */
 inline void _llk_math_hash_cb_init_()
 {
     sfpu::_init_sfpu_config_reg();
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = DEST_ROW_STRIDE},
-    }
-        .set(ADDR_MOD_1);
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    constexpr hal_lib::addr_mod::Math next_32bit_dest_row {.dest = {.incr = DEST_ROW_STRIDE}};
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_32bit_dest_row>();
+    hal_lib::reset_counters_abd_f();
 
     // Load FNV23 init constant into LREG_H (broadcast across all 32 lanes).
     TTI_SFPLOADI(LREG_H, sfpi::SFPLOADI_MOD0_LOWER, FNV23_INIT & 0xFFFFu);
@@ -102,7 +99,7 @@ inline void _llk_math_hash_cb_init_()
 /**
  * @brief Fold one INT32 DEST tile into the 32 per-lane FNV23 accumulators.
  *
- * Walks all 32 SFPU rows of the tile via ADDR_MOD_1's auto-incrementing Dst
+ * Walks all 32 SFPU rows of the tile via hal::AddressModifier::AddrMod1's auto-incrementing Dst
  * counter, folding each row's 32 lanes into LREG_H.
  *
  * @param dst_tile_idx: Unused — the orchestration always folds DEST slot 0.
@@ -110,7 +107,7 @@ inline void _llk_math_hash_cb_init_()
  */
 inline void _llk_math_hash_cb_tile_(std::uint32_t /*dst_tile_idx*/)
 {
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
 
 #pragma GCC unroll 0
     for (int row = 0; row < DEST_ROWS; ++row)
@@ -144,7 +141,7 @@ inline void _llk_math_hash_cb_store_to_dest_()
     TTI_SFPLOADI(LREG_ZERO, sfpi::SFPLOADI_MOD0_UPPER, 0u);
 
     // Zero every row of the tile (ADDR_MOD_1 auto-advances the Dst row).
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
 #pragma GCC unroll 0
     for (int row = 0; row < DEST_ROWS; ++row)
     {
@@ -152,11 +149,11 @@ inline void _llk_math_hash_cb_store_to_dest_()
     }
 
     // Overwrite row 0 with the 32 per-lane accumulators.
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
     TTI_SFPSTORE(LREG_H, InstrModLoadStore::INT32, ADDR_MOD_1, 0);
 
     // Drain the SFPU pipeline so the packer sees the final dest contents.
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
+    hal::sync::wait::stall<hal::sync::StallTarget::Math, hal::sync::StallCondition::SfpuIdle>();
 }
 
 } // namespace ckernel::sfpu

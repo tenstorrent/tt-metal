@@ -399,8 +399,6 @@ See [`framework/compute_sweep_matrix_README.md`](framework/compute_sweep_matrix_
 
 | Run Type          | Schedule                         | Suite          | Description                         |
 | ----------------- | -------------------------------- | -------------- | ----------------------------------- |
-| **Nightly**       | Sun, Mon, Tue, Thu, Fri @ 4:30 AM UTC | `nightly`      | Standard parameter sweeps           |
-| **Comprehensive** | Wed, Sat @ 4:00 AM UTC           | All suites     | Exhaustive testing                  |
 | **Model Traced**  | Daily @ 3:00 AM UTC              | `model_traced` | Configs from real model traces      |
 | **Lead Models**   | Daily @ 2:00 AM UTC              | `model_traced` | Lead models with multi-chip routing |
 

@@ -25,6 +25,7 @@
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
 #include "ttnn/operations/experimental/moe_block/common/port_placement.hpp"
+#include "ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/sparse_dispatch_2d_plan.hpp"
 
 namespace {
 
@@ -144,6 +145,16 @@ TEST_F(RingRing4x4Fixture, ExchangeRecoversAfterAFailedExchange) {
     for (const auto& record : records) {
         EXPECT_EQ(record, (std::vector<uint32_t>{3})) << "a failed exchange must not leave a cached result";
     }
+}
+
+TEST(SparseDispatch2D, PortCandidatesExcludeCodecWorkers) {
+    const auto candidates = moe_block::sparse_dispatch_2d::port_candidate_grid({12, 10});
+    // Chip 28's X+ links share a nearest core, so the second port needs the next row.
+    EXPECT_TRUE(candidates.contains(CoreCoord{9, 0}));
+    EXPECT_TRUE(candidates.contains(CoreCoord{9, 1}));
+    EXPECT_FALSE(candidates.contains(CoreCoord{9, 2}));
+    EXPECT_FALSE(candidates.contains(CoreCoord{9, 9}));
+    EXPECT_FALSE(candidates.intersects(moe_block::sparse_dispatch_2d::codec_worker_grid()));
 }
 
 TEST_F(RingRing4x4Fixture, MoeBlockPortPlacementAgreesAcrossRanks) {
