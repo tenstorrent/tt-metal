@@ -105,7 +105,7 @@ To run one test directly, use a gtest filter:
 
 To stop a test before it is finished, press Ctrl+C one time. The test stops after the current work and shows the results that it has. The test then shows as skipped.
 
-The script `../test_runner.sh` runs the full deployment suite (Ethernet, DRAM, PCIe, and DIDT). It sets `TT_MESH_GRAPH_DESC_PATH` for the DRAM tests.
+The full deployment suite (Ethernet, DRAM, PCIe, NOC and DIDT) is the exabox health check's `install` tier, `tools/scaleout/exabox/health_check_test_suite/run_diag.sh install`; `../test_runner.sh` is a shim onto it. It sets `TT_MESH_GRAPH_DESC_PATH` for the DRAM tests.
 
 ## Environment variables
 

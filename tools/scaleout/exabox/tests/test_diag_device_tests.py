@@ -256,6 +256,24 @@ class TestMemBench(unittest.TestCase):
         self.assertEqual(check.status, FAIL)
         self.assertIn("no device", check.details)
 
+    def test_the_all_chip_benches_run_the_deployment_tests_full_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            binary = tt_metal / MEM_BENCH_CANDIDATES[0]
+            binary.parent.mkdir(parents=True)
+            binary.write_text(FAKE_MEM_BENCH)
+            binary.chmod(0o755)
+            phase = Phase(name="tests")
+            with redirect_stdout(io.StringIO()):
+                run_tests(tt_metal, ["pcie_read_all", "pcie_write_all"], phase, dry_run=False, logs_dir=tt_metal / "l")
+        for check, verb in zip(phase.checks, ("Reading", "Writing")):
+            with self.subTest(check.name):
+                self.assertEqual(check.status, PASS, check.details)
+                self.assertIn(" --full ", check.data["command"])
+                self.assertNotIn("--device-id", check.data["command"])
+                self.assertTrue(check.data["filter"].startswith(f"All MMIO Devices {verb} Host/"), check.data["filter"])
+                self.assertIn("all MMIO chips: 24.5 GB/s", check.details)
+
     def test_missing_binary_is_a_setup_error_not_a_pcie_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             phase = Phase(name="tests")
@@ -344,8 +362,8 @@ sys.exit(0 if mode in ("pass", "empty") else 1)
 
 
 class TestDidtRunnerGrading(unittest.TestCase):
-    def run_fake(self, mode, name="didt_runner_daily", spec=None, config=None):
-        """*config*, when given, replaces the shipped daily.json in the fake tree."""
+    def run_fake(self, mode, name="didt_runner_daily", spec=None, config=None, **kwargs):
+        """*config*, when given, replaces the shipped daily.json in the fake tree. *kwargs* go to run_tests."""
         with tempfile.TemporaryDirectory() as tmp:
             tt_metal = Path(tmp)
             runner = tt_metal / DIDT_RUNNER
@@ -367,7 +385,7 @@ class TestDidtRunnerGrading(unittest.TestCase):
             ), redirect_stderr(
                 io.StringIO()
             ):
-                run_tests(tt_metal, [name], phase, dry_run=False, logs_dir=tt_metal / "out" / "logs")
+                run_tests(tt_metal, [name], phase, dry_run=False, logs_dir=tt_metal / "out" / "logs", **kwargs)
             args = json.loads(args_file.read_text()) if args_file.is_file() else None
             if args and args[1].endswith(".json"):  # the config copy goes with the temp tree: keep its text
                 args[1] = (args[1], json.loads(Path(args[1]).read_text()))
@@ -403,6 +421,17 @@ class TestDidtRunnerGrading(unittest.TestCase):
         config["reset"]["cmd"] = "tt-smi -r"
         _, args, _ = self.run_fake("pass", config=config)
         self.assertEqual(args[:2], ["--config", "daily"])
+
+    def test_install_runs_the_install_config(self):
+        check, args, _ = self.run_fake("pass", name="didt_runner_install")
+        self.assertEqual(check.status, PASS, check.details)
+        self.assertEqual(args[:2], ["--config", "install"])
+        self.assertNotIn("--mgd", args)
+
+    def test_mgd_reaches_the_runner_as_its_mgd(self):
+        # The runner drops an inherited TT_MESH_GRAPH_DESC_PATH, so --mgd is how the caller's descriptor reaches it.
+        _, args, _ = self.run_fake("pass", name="didt_runner_install", mgd=Path("/x/custom.textproto"))
+        self.assertEqual(args[-2:], ["--mgd", "/x/custom.textproto"])
 
     def test_weekly_runs_the_weekly_config(self):
         check, args, _ = self.run_fake("pass", name="didt_runner_weekly")
@@ -487,7 +516,7 @@ class TestDidtRunnerGrading(unittest.TestCase):
         events = []
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             with mock.patch("diag.device_tests.capture", lambda *a: events.append(a)), mock.patch(
-                "diag.device_tests.run_didt_runner", lambda *a: events.append("runner")
+                "diag.device_tests.run_didt_runner", lambda *a, **_kw: events.append("runner")
             ):
                 run_tests(Path(tmp), ["didt_runner_daily"], Phase(name="tests"), False, Path(tmp) / "logs")
         reset = ("reset", "didt_runner_daily")
@@ -535,6 +564,66 @@ class TestGddrMbytes(unittest.TestCase):
             "gddr_full"
         ]
         self.assertEqual(check.data["env_overrides"]["DRAM_TEST_MBYTES"], "2048")
+
+
+# One testcase passes and one skips; exits with $FAKE_RC (default 0).
+FAKE_PARTIAL = """\
+#!/bin/sh
+echo "[ RUN      ] F.A"
+echo "[       OK ] F.A (1 ms)"
+echo "[ RUN      ] F.B"
+echo "[  SKIPPED ] F.B (1 ms)"
+exit ${FAKE_RC:-0}
+"""
+
+
+class TestInstallSettings(unittest.TestCase):
+    """What the install tier passes run_tests: the ETH link count, the mesh descriptor and skip grading."""
+
+    run_fake = TestGtestGrading.run_fake
+
+    def run_partial(self, name, rc=0, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            binary = tt_metal / DEPLOYMENT_BIN_CANDIDATES[0]
+            binary.parent.mkdir(parents=True)
+            binary.write_text(FAKE_PARTIAL)
+            binary.chmod(0o755)
+            phase = Phase(name="tests")
+            with mock.patch.dict(os.environ, {"FAKE_RC": str(rc)}), redirect_stdout(io.StringIO()):
+                run_tests(tt_metal, [name], phase, dry_run=False, logs_dir=tt_metal / "logs", **kwargs)
+        return phase.checks[0]
+
+    def test_eth_expected_links_reaches_the_eth_tests_only(self):
+        checks = self.run_fake(["eth_link_up", "eth_bandwidth", "gddr_full"], dry_run=True, eth_expected_links=10)
+        for name in ("eth_link_up", "eth_bandwidth"):
+            with self.subTest(name):
+                self.assertEqual(checks[name].data["env_overrides"]["ETH_TEST_EXPECTED_LINKS"], "10")
+        self.assertNotIn("ETH_TEST_EXPECTED_LINKS", checks["gddr_full"].data["env_overrides"])
+
+    def test_mgd_overrides_the_callers_descriptor(self):
+        checks = self.run_fake(
+            ["eth_link_up", "gddr_full"],
+            dry_run=True,
+            env={"TT_MESH_GRAPH_DESC_PATH": "/ambient.textproto"},
+            mgd=Path("/x/custom.textproto"),
+        )
+        for name, check in checks.items():
+            with self.subTest(name):
+                self.assertEqual(check.data["env_overrides"]["TT_MESH_GRAPH_DESC_PATH"], "/x/custom.textproto")
+
+    def test_a_skipped_testcase_fails_only_with_skipped_fails(self):
+        self.assertEqual(self.run_partial("gddr_full").status, PASS)
+        check = self.run_partial("gddr_full", skipped_fails=True)
+        self.assertEqual(check.status, FAIL)
+        self.assertTrue(check.details.startswith("1 testcase(s) skipped"), check.details)
+        self.assertEqual(check.parts, [], "a skip is no fault of the unit")
+
+    def test_a_noc_run_that_left_chips_wedged_says_to_reset(self):
+        check = self.run_partial("noc_integrity", rc=2)
+        self.assertEqual(check.status, FAIL)
+        self.assertIn("chips left wedged: reset the boards (tt-smi -glx_reset)", check.details)
+        self.assertNotIn("wedged", self.run_partial("gddr_full", rc=2).details)
 
 
 if __name__ == "__main__":

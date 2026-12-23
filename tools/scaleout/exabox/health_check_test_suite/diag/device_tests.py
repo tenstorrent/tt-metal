@@ -35,6 +35,8 @@ ETH_DATA_INTEGRITY = "eth_data_integrity"
 NOC_INTEGRITY = "noc_integrity"
 PCIE_READ = "pcie_read"
 PCIE_WRITE = "pcie_write"
+PCIE_READ_ALL = "pcie_read_all"
+PCIE_WRITE_ALL = "pcie_write_all"
 GDDR_FAST = "gddr_fast"
 GDDR_FULL = "gddr_full"
 GDDR_ACT_C3 = "gddr_act_c3"
@@ -62,7 +64,8 @@ TESTS = {
     ETH_LINK_UP: {"filter": "*TensixDeploymentEthernet*LinkUp", "env": SLOW_DISPATCH, "ip": "eth"},
     ETH_BANDWIDTH: {"filter": "*TensixDeploymentEthernet*Bandwidth*", "env": SLOW_DISPATCH, "ip": "eth"},
     ETH_DATA_INTEGRITY: {"filter": "*TensixDeploymentEthernet03DataIntegrityDram", "env": SLOW_DISPATCH, "ip": "eth"},
-    NOC_INTEGRITY: {"filter": "*TensixDeploymentNoc*", "env": SLOW_DISPATCH, "ip": "asic"},
+    # Exit code 2: the NOC tests left chips wedged (EXIT_DEVICES_LEFT_OPEN in noc/test_noc_data_integrity.cpp).
+    NOC_INTEGRITY: {"filter": "*TensixDeploymentNoc*", "env": SLOW_DISPATCH, "ip": "asic", "wedged_rc": 2},
     GDDR_FAST: {
         "filter": "*DramDeployment_PersistentOptimalWorkersAllDramBanks",
         "env": {"DRAM_TEST_FAST": "1"},
@@ -78,11 +81,20 @@ _BENCH_ARGS = "size:1073741824/page_size:32768/readers:{}/writers:{}/host_copy:0
 BENCHES = {
     PCIE_READ: f"Device Reading Host/{_BENCH_ARGS.format(1, 0)}",
     PCIE_WRITE: f"Device Writing Host/{_BENCH_ARGS.format(0, 1)}",
+    # The deployment test's own (test_runner.sh): every MMIO chip at once, in mem_bench's --full set.
+    PCIE_READ_ALL: "All MMIO Devices Reading Host/size:1073741824/page_size:32768/readers:1/writers:0/iterations:5/manual_time",
+    PCIE_WRITE_ALL: "All MMIO Devices Writing Host/size:1073741824/page_size:32768/readers:0/writers:1/iterations:5/manual_time",
 }
+# mem_bench arguments that pick the chips, and how the check names them: chip 0 unless listed.
+BENCH_CHIP_0 = (["--device-id=0"], "chip 0")
+BENCH_CHIPS = {PCIE_READ_ALL: (["--full"], "all MMIO chips"), PCIE_WRITE_ALL: (["--full"], "all MMIO chips")}
 
 # Without a mesh graph descriptor the deployment fixtures' suite setup fails on a Galaxy
 # and every test skips. The deployment test's runner passes this one; a caller's own wins.
 MGD_ENV = "TT_MESH_GRAPH_DESC_PATH"
+# Ethernet links each chip must have up, read by the TensixDeploymentEthernet gtests; unset, they do not count them.
+ETH_EXPECTED_LINKS_ENV = "ETH_TEST_EXPECTED_LINKS"
+ETH_TESTS = (ETH_LINK_UP, ETH_BANDWIDTH, ETH_DATA_INTEGRITY)
 MGD = "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
 
 # The GDDR entries (the DramDeployment_* gtests).
@@ -105,7 +117,14 @@ DRAM_TEST_ENV_KEYS = (
 # overridden, so a variable inherited from the caller's environment is on the
 # record too.
 GTEST_ENV_KEYS = tuple(
-    dict.fromkeys([MGD_ENV, *(k for spec in TESTS.values() for k in spec.get("env", {})), *DRAM_TEST_ENV_KEYS])
+    dict.fromkeys(
+        [
+            MGD_ENV,
+            ETH_EXPECTED_LINKS_ENV,
+            *(k for spec in TESTS.values() for k in spec.get("env", {})),
+            *DRAM_TEST_ENV_KEYS,
+        ]
+    )
 )
 
 
@@ -139,12 +158,16 @@ PYTESTS = {
         "ip": "gddr",
         "target": "tests/dram/test_dram_act_patterns.py::test_dram_act_c3_screen",
         "args": ["-s"],
+        # The JSON reports, with the failing addresses, go to the check's log directory (as test_runner.sh's did).
+        "env": {"STRESS_OUT_DIR": "{logs_dir}"},
     },
     # Superset of gddr_act_c3: all 8 ctrls, then corner ctrls 7, 3, 4, 0 alone, 300 s each (~25.5 min).
     GDDR_ACT_ALL: {
         "ip": "gddr",
         "target": "tests/dram/test_dram_act_patterns.py::test_dram_act_all_ctrls_screen",
         "args": ["-s"],
+        # The JSON reports, with the failing addresses, go to the check's log directory (as test_runner.sh's did).
+        "env": {"STRESS_OUT_DIR": "{logs_dir}"},
     },
     # gddr_retention: 99.9999% of each DRAM bank is written once, then read
     # back and compared 2, 4 and 6 s later. gddr_fast/gddr_full read each
@@ -168,10 +191,12 @@ PYTESTS = {
 # sweeping in the run). timeout_s bounds a wedged run; the fleet harness's own 30-minute wall still applies.
 DIDT_RUNNER = "tests/didt/didt_runner.py"
 # The runner configs a health check may start: its --config argument is looked up here, never passed on as given.
-DIDT_CONFIGS = {"daily": "daily", "weekly": "weekly"}
+DIDT_CONFIGS = {"daily": "daily", "weekly": "weekly", "install": "install"}
 DIDT_RUNNERS = {
     "didt_runner_daily": {"config": "daily", "timeout_s": 45 * 60},
     "didt_runner_weekly": {"config": "weekly", "timeout_s": 120 * 60},
+    # The deployment test's: the install config (tests/didt/runner_configs/install.json), screened like weekly.
+    "didt_runner_install": {"config": "install", "timeout_s": 120 * 60},
 }
 DIDT_CONFIG_DIR = "tests/didt/runner_configs"
 # A Galaxy resets with tt-smi -glx_reset, never tt-smi -r, so a runner fallback's hang reset becomes this there.
@@ -458,12 +483,20 @@ def didt_config_arg(config: str, tt_metal: Path, copy_path: Path) -> str:
 
 
 def run_didt_runner(
-    name: str, spec: dict, tt_metal: Path, env: dict, phase: Phase, dry_run: bool, logs_dir: Path
+    name: str,
+    spec: dict,
+    tt_metal: Path,
+    env: dict,
+    phase: Phase,
+    dry_run: bool,
+    logs_dir: Path,
+    mgd: Path | None = None,
 ) -> None:
     """Run one DIDT_RUNNERS entry. PASS needs exit code 0, the runner's status.json, and at least one step that
     passed with none failed. A step that failed or hung, or a timeout, is a FAIL. A run that failed no step but
     never wrote its status, ran nothing, or had a step whose test does not collect is a setup error: not a fault of
-    the unit, and never a PASS."""
+    the unit, and never a PASS. ``mgd`` (--mgd) goes to the runner as its --mgd: it drops an inherited
+    TT_MESH_GRAPH_DESC_PATH, so the caller's descriptor reaches its full-mesh steps only that way."""
     out_dir = logs_dir.parent / name
     # cmd is built exclusively from the DIDT_CONFIGS and DIDT_RUNNERS tables, the DIDT_RUNNER constant, this
     # interpreter, the run's own logs dir and the config copy didt_config_arg writes there (no user-controlled input),
@@ -473,6 +506,8 @@ def run_didt_runner(
     config = DIDT_CONFIGS[spec["config"]]
     config_arg = didt_config_arg(config, tt_metal, logs_dir / f"{name}_config.json")
     cmd = [sys.executable, DIDT_RUNNER, "--config", config_arg, "--out", str(out_dir)]
+    if mgd is not None:
+        cmd += ["--mgd", str(mgd)]
     test_env = env.copy()
     test_env.setdefault("PYTHONPATH", str(tt_metal))
     log_path = logs_dir / f"{name}.log"
@@ -579,11 +614,18 @@ def run_tests(
     name_suffix: str = "",
     skip_reset: bool = False,
     gddr_mbytes: int | None = None,
+    eth_expected_links: int | None = None,
+    skipped_fails: bool = False,
+    mgd: Path | None = None,
 ) -> None:
     """Run the named TESTS / PYTESTS / DIDT_RUNNERS entries, in order. ``name_suffix`` keeps a rerun's checks and logs apart.
     ``skip_reset`` (--skip-reset) skips the DIDT_RUNNERS entries: the runner resets the galaxy before every attempt.
     ``gddr_mbytes``, if set, is passed to the GDDR entries as DRAM_TEST_MBYTES: the MB tested per GDDR controller, in
-    place of the test's 32 MB default."""
+    place of the test's 32 MB default. ``eth_expected_links``, if set, is passed to the ETH entries as
+    ETH_TEST_EXPECTED_LINKS: the links each chip must have up (0: not counted). ``skipped_fails`` FAILs a gtest entry
+    with any skipped testcase, as the deployment test does; otherwise only one where nothing ran FAILs. ``mgd``
+    (--mgd), if set, is the mesh graph descriptor every entry opens the mesh with, in place of the caller's
+    TT_MESH_GRAPH_DESC_PATH or the single-galaxy default."""
     binary = next(
         (tt_metal / c for c in DEPLOYMENT_BIN_CANDIDATES if (tt_metal / c).is_file()),
         None,
@@ -604,6 +646,8 @@ def run_tests(
     env = os.environ.copy()
     env["TT_METAL_HOME"] = str(tt_metal)
     env["TT_METAL_RUNTIME_ROOT"] = str(tt_metal)  # newer name post-rename
+    if mgd is not None:
+        env[MGD_ENV] = str(mgd)
     env.setdefault(MGD_ENV, str(tt_metal / MGD))
     if binary is not None:
         # LD_LIBRARY_PATH: match the build dir of the binary we picked
@@ -625,7 +669,7 @@ def run_tests(
             # keeps the hang guard from taking those chips off PCIe while it runs.
             capture("reset", name, "-")
             try:
-                run_didt_runner(name, DIDT_RUNNERS[test], tt_metal, env, phase, dry_run, logs_dir)
+                run_didt_runner(name, DIDT_RUNNERS[test], tt_metal, env, phase, dry_run, logs_dir, mgd=mgd)
             finally:
                 capture("reset", name, "done")
             continue
@@ -639,6 +683,8 @@ def run_tests(
         test_env = {**env, **spec.get("env", {})}
         if gddr_mbytes is not None and test in GDDR_TESTS:
             test_env["DRAM_TEST_MBYTES"] = str(gddr_mbytes)
+        if eth_expected_links is not None and test in ETH_TESTS:
+            test_env[ETH_EXPECTED_LINKS_ENV] = str(eth_expected_links)
         env_overrides = {k: test_env[k] for k in GTEST_ENV_KEYS if k in test_env}
         cmd = [str(binary), f"--gtest_filter={filt}"]
         log_path = logs_dir / f"{name}.log"
@@ -719,6 +765,12 @@ def run_tests(
             f"filter={filt} rc={rc} dur={dt:.1f}s passed={passed} failed={failed} skipped={skipped} log={log_path}"
         )
         status, details = grade(rc, passed, failed, log_path, details)
+        # A step that fails only for its skips names no part: nothing in the unit failed.
+        skips_only = skipped_fails and skipped and status == PASS
+        if skips_only:
+            status, details = FAIL, f"{skipped} testcase(s) skipped {details}"
+        if rc == spec.get("wedged_rc"):
+            details += " chips left wedged: reset the boards (tt-smi -glx_reset) before running anything else on them"
         telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
         suffix = f"({dt:.1f}s)"
         if status != PASS:
@@ -734,7 +786,7 @@ def run_tests(
             "testcases": {"passed": passed, "failed": failed, "skipped": skipped, "failures": failures},
         }
         parts: list[str] = []
-        if status == FAIL and not details.startswith("not run:"):
+        if status == FAIL and not details.startswith("not run:") and not skips_only:
             details, parts = name_faults(log_path, details, data)
         phase.add(Check(name=name, status=status, details=details, data=data, ip=spec["ip"], parts=parts))
 
@@ -758,10 +810,11 @@ def run_bench(
         return
     log_path = logs_dir / f"{name}.log"
     out_path = logs_dir / f"{name}.json"
+    chips, where = BENCH_CHIPS.get(test, BENCH_CHIP_0)
     cmd = [
         str(binary or "mem_bench"),
+        *chips,
         f"--benchmark_filter={filt}",
-        "--device-id=0",
         f"--benchmark_out={out_path}",
         "--benchmark_out_format=json",
     ]
@@ -799,9 +852,9 @@ def run_bench(
     telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
     data.update(rc=rc, duration_s=dt, result_file=str(out_path), gbps=gbps, errors=errors)
     rate = ", ".join(f"{v} GB/s" for v in gbps.values()) or "no result"
-    emit_result(name, status, suffix=f"({dt:.1f}s)  chip 0: {rate}")
+    emit_result(name, status, suffix=f"({dt:.1f}s)  {where}: {rate}")
     details = (
-        f"{'; '.join(errors) + ' ' if errors else ''}chip 0: {rate} rc={rc} dur={dt:.1f}s "
+        f"{'; '.join(errors) + ' ' if errors else ''}{where}: {rate} rc={rc} dur={dt:.1f}s "
         f"passed={len(runs) - len(errors)} failed={len(errors)} log={log_path}"
     )
     phase.add(Check(name=name, status=status, details=details, data=data, ip="pcie"))

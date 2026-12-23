@@ -57,7 +57,8 @@ TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_deployment --gtes
 - Run one test with `--gtest_filter='*DeploymentNoc00*'` or `'*DeploymentNoc01*'`.
 - Test only the chips on one tray with `--ubb N` (N = 1-4). All trays are tested by default.
 - Add `TT_LOGGER_TYPES=Test` for quieter output.
-- `test_runner.sh` in the parent directory runs these as the "NOC tests" step.
+- The exabox health check's `weekly`, `full` and `install` tiers (`install` is the deployment test suite,
+  `tools/scaleout/exabox/health_check_test_suite/run_diag.sh install`) run these as their `noc_integrity` step.
 
 Example, more passes and only worker rows 0/1:
 ```sh
@@ -140,7 +141,7 @@ chip 31 (0000:c8:00.0, ubb: 3, chip: 8) wedged in noc 0 batch 1/3: 1 source(s) s
   including the `NOC hang` line for the stuck source.
 - Wedged chips can't be closed cleanly, so after the report the test exits
   with code 2 without the usual teardown (the watchdog uses the same code).
-  `test_runner.sh` runs the NOC tests last in each iteration and asks for a
-  reset if this happens. Later tests in the same run (for
+  The health check runs the NOC tests once a run, and its
+  `noc_integrity` check asks for a reset if this happens. Later tests in the same run (for
   example `Noc01` after `Noc00`) don't run. Reset the boards before the next
   run.

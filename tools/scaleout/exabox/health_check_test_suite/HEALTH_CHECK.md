@@ -25,6 +25,9 @@ cd $TT_METAL_HOME
 # Daily tier (2 resets + GDDR fast + eth link_up/bandwidth + triage + QSFP tests)
 ./tools/scaleout/exabox/health_check_test_suite/run_diag.sh daily
 
+# Deployment qualification, by hand: every deployment test on 5 boots (replaces test_runner.sh)
+./tools/scaleout/exabox/health_check_test_suite/run_diag.sh install --output ./deploy/diag_report.json
+
 # Snapshot smoke: no resets, tests, triage or QSFP; the end fabric open still runs
 ./tools/scaleout/exabox/health_check_test_suite/run_diag.sh daily --skip-reset --skip-tests --skip-triage --skip-qsfp-tests
 
@@ -100,6 +103,7 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 | `daily` | `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + pcie_read + pcie_write + didt_runner_daily (~7 min) + the [galaxy load](#the-galaxy-load) at `daily`: `busbar` (two quiet bursts, CCL-mix chunks of 1, 2 and 3 min with math checks, the step load and the heavy chunk, about 14 min planned) + `links` (pair link test, sweep on a fault, fabric open/close) + HSC input-voltage and chip recount around the tests; ETH status after each reset | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | — | yes, if installed | — | ~12 min + galaxy load (~24 min at `daily`, estimated) + triage + ~7 min (more when the DIDT screen fails; tier limit 120 min); over the 30-minute fleet wall | The scheduled fleet run |
 | `weekly` | `tt-smi -glx_reset` × 3, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + eth_data_integrity + noc_integrity + pcie_read + pcie_write + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep) + the galaxy load at `weekly` (~36 min planned) + HSC input-voltage and chip recount around the tests; ETH status after each reset; then `tt-smi -glx_reset`, a snapshot and the GDDR and eth tests that passed, again, then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | — | yes, if installed | — | ~65 min + galaxy load (~46 min at `weekly`, estimated) + triage + ~7 min (up to ~3.5 h when DIDT screens fail; tier limit 240 min); over the 30-minute fleet wall | Every test, less often |
 | `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too, and the galaxy load at `full` (~104 min planned) | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | yes | yes, if installed | yes, if installed and BMC credentials set | `weekly`'s other tests + ~30 min + galaxy load (~114 min at `full`, estimated) + triage + ~7 min + ETH status + sys-triage | A unit with an issue: everything, for the logs on its bug report |
+| `install` | `tt-smi -glx_reset`; `-glx_reset` and a snapshot before each further boot | full gddr matrix + gddr_retention + gddr_act_c3 (~10.3 min) + eth_link_up + eth_bandwidth (10 links per chip) + pcie_read_all + pcie_write_all (mem_bench, every MMIO chip), each on 5 boots (`--boots`), stopping at a failure; noc_integrity and didt_runner_install (~18-28 min) once, on the first boot | — | — | — | — | 5 × (gddr_act_c3 + the other per-boot tests + ~1.4 min reset and snapshot) + NOC + DIDT | Deployment qualification, by hand; see [The install tier](#the-install-tier) |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
 
@@ -156,6 +160,65 @@ is no `post_test_reset` phase.
 `post_bmc_reboot` runs after the reboot. For now it runs the same steps as
 `pre_bmc_reboot`; it has its own entry in `tiers.py` so the two can change
 independently.
+
+### The install tier
+
+`install` is the deployment test suite. It replaces
+`tests/tt_metal/tt_metal/deployment/test_runner.sh`, which is now a shim that
+runs it (see [Migrating from `test_runner.sh`](#migrating-from-test_runnersh)).
+It runs tests only: no galaxy load, links stage, post-test reset, triage, ETH
+status read, QSFP tests, firmware reads, AER diff, sys-triage or ERISC debug
+dump. It is run by hand at deployment, so the fleet harness
+(`run_health_check.py`) does not offer it (`MANUAL_ONLY_TIERS` in `tiers.py`).
+
+- **Boots.** Each reset trains GDDR afresh, and some faults only show on some
+  boots. So every per-boot test (the full GDDR matrix, gddr_retention,
+  gddr_act_c3, eth_link_up, eth_bandwidth, pcie_read_all and pcie_write_all)
+  runs on 5 boots: the first run, then 4 retest rounds (`Tier.retest_boots`, as
+  for gddr_retention in `weekly`), each after `tt-smi -glx_reset` and a fresh
+  snapshot. Any FAIL on the first boot (its reset or any of its tests), a
+  round that fails, or a reset or snapshot that leaves the unit degraded ends
+  the boots, as the deployment test stopped at its first failing iteration
+  (`Tier.stop_at_failure`). `--boots N` changes the count; `--boots 1` runs
+  each test once.
+- **NOC and DIDT run once,** on the first boot, after the per-boot tests.
+  `noc_integrity` (as in `weekly`) can leave chips wedged: exit code 2, which
+  its check names. The reset before the next boot, or the DIDT runner's own
+  reset, recovers them. `didt_runner_install` runs
+  `tests/didt/didt_runner.py --config install` last, because it resets before
+  each of its attempts. `--skip-reset` skips it.
+- **ETH links.** The ETH tests get `ETH_TEST_EXPECTED_LINKS=10`: every chip
+  must have its 10 links up. A count the caller exported wins, and
+  `--eth-expected-links N` over both; `0` turns the count off for a partly
+  cabled system.
+- **PCIe.** `pcie_read_all` and `pcie_write_all` are the deployment test's
+  `mem_bench --full` runs: every MMIO chip reads (writes) host memory at once,
+  1 GiB in 32 KiB pages, where `pcie_read`/`pcie_write` measure chip 0 alone.
+  They are judged like `pcie_read`.
+- **Skips fail.** A gtest step with any skipped testcase is a FAIL, as the
+  deployment test graded it (`Tier.skipped_fails`). The other tiers pass a step
+  with at least one pass and no failure.
+- **Mesh.** `--mgd PATH` names the mesh graph descriptor for every test and
+  for the DIDT runner (as its `--mgd`). Without it the tests use the caller's
+  `TT_MESH_GRAPH_DESC_PATH`, else the single BH galaxy descriptor, and the DIDT
+  runner uses its config's. The `test_runner.sh` shim always passes one: the
+  single BH galaxy descriptor unless given `--mgd`, as the old runner did.
+
+#### Migrating from `test_runner.sh`
+
+| `test_runner.sh` | `run_diag.sh install` |
+|---|---|
+| `--output DIR` (one log per run) | `--output DIR/diag_report.json`: the JSON report, the per-test logs in `DIR/logs/`. The shim also keeps the console in `DIR/deployment_<host>_<date>.log`. |
+| `--iterations N` (default 5) | `--boots N` (default 5) |
+| `--skip-reset` | `--skip-reset`: one boot, and no DIDT, since its runner resets |
+| `--continue-on-failure` | not supported: a failing boot ends the rounds. The shim warns and ignores it. |
+| `--no-eth-links` | `--eth-expected-links 0` |
+| `--mgd PATH` | `--mgd PATH` |
+
+Other differences:
+- `eth_bandwidth` runs the unidirectional bandwidth test as well as the bidirectional one.
+- The run starts with a validated tt-smi snapshot, and every later boot takes one as well.
+- `--skip-reset` with `--iterations N` no longer repeats the tests without resets.
 
 ### The galaxy load
 
@@ -1107,7 +1170,7 @@ but never WARN: at 100 ms the collector's own CPU limit causes dozens a run.
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `--tier {flash,daily,weekly,full,pre_bmc_reboot,post_bmc_reboot}` | required | Selects reset cadence + gtest matrix |
+| `--tier {flash,daily,weekly,full,install,pre_bmc_reboot,post_bmc_reboot}` | required | Selects reset cadence + gtest matrix |
 | `--trays LIST` | every tray | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): trays 1-4, comma-separated, passed as `--trays LIST` to each `part` step of the stage config's `busbar_steps` and `busbar_extra`; an error with no `part` step. |
 | `--dry-run` | off | Print intended subprocess calls; skip destructive steps |
 | `--skip-reset` | off | Skip every reset, and so the retest: the reset loop, the post-test reset and the `tt-smi -glx_reset` before the links sweep. The sweep itself and the end open (`end_fabric`) still run, on the unit as it is. The DIDT runner, which resets the galaxy before every attempt, is SKIP. |
@@ -1130,6 +1193,9 @@ but never WARN: at 100 ms the collector's own CPU limit causes dozens a run.
 | `--input-snapshot PATH` | — | Use a stored snapshot instead of calling tt-smi |
 | `--tt-smi-path PATH` | `/opt/tt_metal_infra/.../tt-smi` else `tt-smi` on PATH | Override tt-smi binary or repo path |
 | `--tt-metal-path PATH` | `$TT_METAL_HOME` | tt-metal repo root. The deployment-test binary is looked up under `build_Release/`, `build/`, `build_Debug/` and `build_RelWithDebInfo/`, in that order (`DEPLOYMENT_BIN_CANDIDATES`). |
+| `--boots N` | the tier's (`install`: 5) | Boots every retest test runs on, counting the first run. `1` runs each test once, with no retest round. |
+| `--eth-expected-links N` | the tier's (`install`: 10) | ETH links each chip must have up in the ETH tests (`ETH_TEST_EXPECTED_LINKS`). `0` turns the count off. |
+| `--mgd PATH` | the caller's `TT_MESH_GRAPH_DESC_PATH`, else the single BH galaxy descriptor | Mesh graph descriptor every test and the DIDT runner (as its `--mgd`) open the mesh with. Relative to `--tt-metal-path`; checked before the run starts. |
 | `--hsc-clear` | off | After a loaded run, PMBus CLEAR_FAULTS once per HSC, none when any reads OFF |
 | `--output PATH` | `./diag_report.json` | Where to write the JSON report. Gtest logs go to `<output_dir>/logs/`. |
 | `--snapshot-out PATH` | `$TMPDIR/diag_snapshot.json`, else `/tmp/diag_snapshot.json` | Where `tt-smi -f` writes the raw snapshot |
@@ -1381,6 +1447,8 @@ not in `build_metal.sh`'s default target list. Build with either:
 ./build_metal.sh --build-tests
 # or, after configure (build_Release/ or build/, whichever your configure used):
 ninja -C build_Release unit_tests_deployment
+# the PCIe tests (pcie_read, pcie_write, and install's pcie_*_all) also need mem_bench:
+ninja -C build_Release mem_bench
 ```
 
 The `flash` tier needs no build, only triage's Python requirements, which

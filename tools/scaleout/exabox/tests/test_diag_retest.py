@@ -64,7 +64,7 @@ class TestRetest(unittest.TestCase):
             status = reset_statuses[k - 1] if k <= len(reset_statuses) else reset_status
             ph.add(Check(name=f"reset_1_{plan[0].lstrip('-')}", status=status))
 
-        def fake_tests(tt_metal, test_names, ph, dry, logs_dir, name_suffix="", gddr_mbytes=None):
+        def fake_tests(tt_metal, test_names, ph, dry, logs_dir, name_suffix="", gddr_mbytes=None, **_settings):
             for t in test_names:
                 ph.add(Check(name=f"{t}{name_suffix}", status=FAIL if (t, name_suffix) in failing else PASS))
 
