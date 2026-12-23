@@ -1,6 +1,6 @@
 # Migrate Device Operation to TMP Pattern
 
-> **Historical.** This migration is finished: no device operation on main still uses the old vector-based structure, and the guide below describes the legacy `CachedProgram` factory structure. Newer factories, such as Dropout's, use `create_program_artifacts` (`ttnn/api/ttnn/metal_v2_artifacts.hpp`); see `ttnn/cpp/ttnn/operations/experimental/dropout/device/dropout_program_factory.hpp`.
+> **Historical.** This migration is finished: no device operation on main still uses the old vector-based structure, and the guide below describes the legacy `CachedProgram` factory structure. Newer factories, such as Dropout's, use `create_program_artifacts` (`ttnn/api/ttnn/metal_v2_artifacts.hpp`); see `ttnn/cpp/ttnn/operations/experimental/dropout/device/dropout_program_factory.hpp`. **Do not use this command for new work**: there is nothing left to migrate, and new device operations and factories follow the factory kinds in `ttnn/api/ttnn/operation_concepts.hpp`, not the `CachedProgram` structure below.
 
 Migrate a device operation from the old vector-based structure to the new TMP (Template Metaprogramming) device operation pattern that eliminates unnecessary heap allocations.
 
