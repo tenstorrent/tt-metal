@@ -117,5 +117,5 @@ def test_weights_ref_hf_dict_refuses_a_declaration_that_does_not_cut_the_rows(ex
     rows = HIDDEN + 2 * KV_DIM
     for declared in ((2, (("q", HIDDEN), ("k", KV_DIM))), (3, (("q", HIDDEN), ("k", KV_DIM), ("v", KV_DIM)))):
         qkv.checkpoint_layout = {"fused": declared}
-        with expect_error(RuntimeError, rf"self_attn: the fused declaration .* does not cut the weight's {rows} rows"):
+        with expect_error(RuntimeError, rf"self_attn: the fused row segments .* do not cut the weight's {rows} rows"):
             weights_ref_hf_dict(model)

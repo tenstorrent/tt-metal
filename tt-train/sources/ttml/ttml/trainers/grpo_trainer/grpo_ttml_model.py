@@ -52,7 +52,7 @@ from ttml.models import RunnerType, WeightTyingType
 from ttml.models.llama import Llama, LlamaConfig, compute_swiglu_intermediate_size, load_from_safetensors
 from ttml.models.qwen3 import Qwen3, create_qwen3_config_from_hf
 from ttml.models.qwen3.weights import load_weights_from_hf
-from ttml.modules.linear import fused_segments_of
+from ttml.modules.linear import row_segments
 
 from .distributed import resolve_batch_layout
 
@@ -360,14 +360,14 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
     def split_fused(weight: ttnn.Tensor, layer, hf_prefix: str) -> None:
         """Slice a fused weight into the projections its layer declares, in the declared row order: segment ``q``
         becomes ``<hf_prefix>.q_proj.weight``."""
-        declared = fused_segments_of(layer.weight)
+        segments = row_segments(layer.weight)
         rows_total = int(weight.shape[2])
-        if declared is None or declared[0] % 4 != 2 or sum(size for _, size in declared[1]) != rows_total:
+        if segments is None or sum(size for _, size in segments) != rows_total:
             raise RuntimeError(
-                f"{hf_prefix}: the fused declaration {declared} does not cut the weight's {rows_total} rows"
+                f"{hf_prefix}: the fused row segments {segments} do not cut the weight's {rows_total} rows"
             )
         start = 0
-        for name, size in declared[1]:
+        for name, size in segments:
             out[f"{hf_prefix}.{name}_proj.weight"] = rows(weight, start, start + size)
             start += size
 

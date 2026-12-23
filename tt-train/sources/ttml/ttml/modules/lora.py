@@ -21,8 +21,8 @@ from .linear import (
     LinearLayer,
     RowParallelLinear,
     gather_features,
-    read_fused_declaration,
     replicate_for_tp,
+    row_segments,
     shard_features,
     sum_tp_partials,
 )
@@ -311,8 +311,8 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         if blocks is not None:
             _validate_lora_blocks(blocks, self.out_features)
             tp = ttml.mesh().axis_size(self.axis_name)
-            declared = lora_b_layout(self.weight).get("fused")
-            segments = tuple(size for _, size in read_fused_declaration(declared)[1]) if declared is not None else None
+            declared = row_segments(self.weight)
+            segments = tuple(size for _, size in declared) if declared is not None else None
             if (tp > 1 or segments is not None) and segments != blocks.rows:
                 raise ValueError(
                     f"LoraBlocks rows {blocks.rows} on a column-parallel layer split over {tp} devices need the layer "

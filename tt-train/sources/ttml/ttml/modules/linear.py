@@ -72,6 +72,13 @@ def fused_segments_of(param: Parameter) -> tuple[int, tuple[tuple[str, int], ...
     return None if declared is None else read_fused_declaration(declared)
 
 
+def row_segments(param: Parameter) -> tuple[tuple[str, int], ...] | None:
+    """The fused segments ``param`` declares on its rows (dim 2 of a weight, or -2), as ``fused_segments_of`` reads
+    them, or None when it declares none there."""
+    declared = fused_segments_of(param)
+    return declared[1] if declared is not None and declared[0] in (2, -2) else None
+
+
 def _declare_fused(weight: Parameter, bias: Parameter | None, segments: tuple[tuple[str, int], ...] | None) -> None:
     """Record a fused weight's segments (``named_segments``) on it (output rows, dim 2) and on its bias (dim 3)."""
     if segments is None:
