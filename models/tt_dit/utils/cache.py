@@ -10,7 +10,7 @@ import json
 import os
 import re
 import shutil
-import tempfile
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -84,18 +84,15 @@ def module_signature(module: Module) -> str:
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
-def content_key(module: Module, sources: Sequence[str | Path] = ()) -> str:
+def content_key(module: Module, sources: Sequence[str | Path]) -> str:
     """Cache-key component binding an artifact to the weights and the code that produced it.
 
     Invalidates when the source checkpoint changes (`checkpoint_id`), when the module's weight
     structure or dtype changes (`module_signature`), or when weight-prep code changes values
     under a fixed structure (`CACHE_VERSION`). Every input is O(1) in the weight bytes.
     """
-    h = hashlib.sha256(f"v{CACHE_VERSION}".encode())
-    if sources:
-        h.update(f"|src:{checkpoint_id(*map(Path, sources))}".encode())
-    h.update(f"|sig:{module_signature(module)}".encode())
-    return h.hexdigest()[:12]
+    parts = f"v{CACHE_VERSION}|src:{checkpoint_id(*map(Path, sources))}|sig:{module_signature(module)}"
+    return hashlib.sha256(parts.encode()).hexdigest()[:12]
 
 
 def _walk_parameters(module: Module, prefix: str = ""):
@@ -353,7 +350,9 @@ def _publish_cache(tt_model: Module, cache_dir: str | Path, key: str | None) -> 
     """
     cache_dir = Path(cache_dir)
     cache_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{cache_dir.name}.staging-", dir=cache_dir.parent))
+    # A plain mkdir follows the umask, so other users of a shared cache root can read the result.
+    staging = cache_dir.parent / f".{cache_dir.name}.staging-{uuid.uuid4().hex}"
+    staging.mkdir()
 
     try:
         tt_model.save(staging)

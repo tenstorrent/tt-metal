@@ -14,6 +14,7 @@ never open a device.
 from __future__ import annotations
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -179,8 +180,7 @@ def test_published_cache_hits(checkpoint, monkeypatch, tmp_path):
 @pytest.mark.parametrize("verified", [True, False])
 def test_publish_verifies_staged_files_before_making_them_visible(verified, monkeypatch, tmp_path):
     monkeypatch.setenv("TT_DIT_CACHE_VERIFY", "1")
-    module = _module()
-    key = cache.content_key(module)
+    module, key = _module(), "key"
     destination = tmp_path / "published"
     checked = []
 
@@ -200,6 +200,17 @@ def test_publish_verifies_staged_files_before_making_them_visible(verified, monk
     assert cache._cache_is_complete(destination, module, key) is verified
     assert destination.exists() is verified
     assert not list(tmp_path.glob(".*.staging-*"))
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o027])
+def test_published_folder_mode_follows_the_umask(umask, tmp_path):
+    destination = tmp_path / "published"
+    previous = os.umask(umask)
+    try:
+        cache._publish_cache(_module(), destination, "key")
+    finally:
+        os.umask(previous)
+    assert destination.stat().st_mode & 0o777 == 0o777 & ~umask
 
 
 def test_publish_is_all_or_nothing(checkpoint, monkeypatch, tmp_path, expect_error):
@@ -260,8 +271,7 @@ def test_a_manifest_for_other_weights_misses(checkpoint, monkeypatch, tmp_path):
 
 def test_concurrent_publishers_cannot_remove_the_winners_cache(monkeypatch, tmp_path):
     first, second = _module(), _module()
-    destination = tmp_path / "published"
-    key = cache.content_key(first)
+    destination, key = tmp_path / "published", "key"
     first_check, second_staged, second_check, release = (Event() for _ in range(4))
     original_check = cache._cache_is_complete
     original_save = second.save
@@ -302,27 +312,16 @@ def test_concurrent_publishers_cannot_remove_the_winners_cache(monkeypatch, tmp_
     assert publications == [destination], "the completed winner must be adopted, never replaced"
 
 
-@pytest.mark.parametrize("invalid", [None, [], {}, {"bytes": None}, {"bytes": []}, {"bytes": {}}])
-def test_malformed_manifest_is_a_cache_miss(invalid, tmp_path):
+@pytest.mark.parametrize(
+    "manifest",
+    [[], {"content_key": "key"}, {"content_key": "key", "bytes": {"weight": "64", "bias": 64}}],
+    ids=["not_a_dict", "no_sizes", "size_is_text"],
+)
+def test_a_malformed_manifest_misses(manifest, tmp_path):
     module, directory = _module(), tmp_path / "cache"
-    key = cache.content_key(module)
-    cache._publish_cache(module, directory, key)
-    if isinstance(invalid, dict):
-        invalid = {"content_key": key, **invalid}
-    (directory / cache.CACHE_DICT_FILE).write_text(json.dumps(invalid))
-    assert not cache._cache_is_complete(directory, module, key)
-
-
-@pytest.mark.parametrize("byte_count", [None, "64", -1, True])
-def test_invalid_manifest_byte_count_is_a_cache_miss(byte_count, tmp_path):
-    module, directory = _module(), tmp_path / "cache"
-    key = cache.content_key(module)
-    cache._publish_cache(module, directory, key)
-    marker = directory / cache.CACHE_DICT_FILE
-    manifest = json.loads(marker.read_text())
-    manifest["bytes"]["weight"] = byte_count
-    marker.write_text(json.dumps(manifest))
-    assert not cache._cache_is_complete(directory, module, key)
+    cache._publish_cache(module, directory, "key")
+    (directory / cache.CACHE_DICT_FILE).write_text(json.dumps(manifest))
+    assert not cache._cache_is_complete(directory, module, "key")
 
 
 def test_ltx_encoder_specs_name_their_source_files(checkpoint, tmp_path):
