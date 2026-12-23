@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
+from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
@@ -43,14 +44,23 @@ UNPACK_TRANSPOSE_SWEEP = {
         [DataFormat.Bfp8_b, DataFormat.Float16_b],
     )
     + [
+        # Float16 pairs only with Float16_b, the other 16-bit float CB format,
+        # so Float16 CBs are covered without a full cross product.
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16),
         InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
         InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
         InputOutputFormat(DataFormat.Int32, DataFormat.Int32),
     ],
+    # WH/BH promote an outlier pair (Float16_b->Float16) to dest_acc=Yes, so it
+    # keeps only Yes; asking for No too would record the same perf key twice.
     "dest_acc": lambda formats: (
         [DestAccumulation.Yes]
         if formats.input_format.is_32_bit()
-        else [DestAccumulation.No, DestAccumulation.Yes]
+        else distinct_dest_accumulation_modes(
+            formats, [DestAccumulation.No, DestAccumulation.Yes]
+        )
     ),
     "unpack_transpose_faces": [Transpose.No, Transpose.Yes],
     # Unpack to Dest has no within-face transpose; production transposes those
@@ -176,14 +186,13 @@ def _run_unpack_transpose(
     test_config_kwargs = {
         "test_name": "sources/unpack_transpose_test.cpp",
         "formats": formats,
-        "templates": [],
+        "templates": [LOOP_FACTOR(loop_factor)],
         "runtimes": [
             TILE_COUNT(tile_count),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
             UNPACK_TRANS_FACES(unpack_transpose_faces),
             UNPACK_TRANS_WITHIN_FACE(unpack_transpose_within_face),
-            LOOP_FACTOR(loop_factor),
             UNPACK_REINIT_PERIOD(unpack_reinit_period),
         ],
         "variant_stimuli": StimuliConfig(
@@ -211,9 +220,12 @@ def _run_unpack_transpose(
 
     result = configuration.run().result
     result = result_tensor(result, formats.output_format, golden_tensor)
-    if formats.input_format.is_32_bit() and formats.output_format.is_32_bit():
-        # Unpack to Dest and a 32-bit pack move the bits unchanged, so a drop to
-        # tf32 or bf16 precision must fail.
+    if (
+        formats.input_format.is_32_bit() and formats.output_format.is_32_bit()
+    ) or formats.input_format == formats.output_format == DataFormat.Float16:
+        # Unpack to Dest and a 32-bit pack move the bits unchanged, and Float16
+        # fits SrcA and either Dest width, so a drop to tf32 or bf16 precision
+        # must fail.
         assert torch.equal(result, golden_tensor), "Assert against golden failed"
     else:
         assert passed_test(golden_tensor, result, formats.output_format)

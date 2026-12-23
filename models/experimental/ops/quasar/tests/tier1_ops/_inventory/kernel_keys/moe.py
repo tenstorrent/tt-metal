@@ -9,7 +9,7 @@ the Quasar port status of every op and the file:line citations into ttnn/cpp/ttn
                                   then the path-deciding properties.
     shrink(record)     -> dict    NEW record with the smallest shapes / mesh that keep the key.
 
-Multi-device ops (dispatch / combine / dispatch_fabric2d / offset_cumsum's internal all_gather) follow the
+Multi-device ops (dispatch / combine / offset_cumsum's internal all_gather) follow the
 ccl.py convention: the key carries the ring class (line2 / line3+ / ring_even ...) and shrink() rewrites
 record["mesh"]["shape"], record["ccl"]["ring_size"] and record["ccl"]["wraps"].
 
@@ -49,7 +49,6 @@ _QDP = "ttnn.experimental.quasar.deepseek_prefill."
 _DP_OPS = [
     "combine",
     "dispatch",
-    "dispatch_fabric2d",
     "extract",
     "insert",
     "masked_bincount",
@@ -92,7 +91,6 @@ QUASAR_STATUS = {
     "update_padded_kv_cache": _GEN1,
     "combine": _GEN1 + "; fabric CCL (multi-device) -> no Quasar fabric",
     "dispatch": _GEN1 + "; fabric CCL (multi-device) -> no Quasar fabric",
-    "dispatch_fabric2d": _GEN1 + "; needs a wrapped ring of >=4 devices",
     "ttnn.experimental.deepseek.moe.deepseek_moe_gate": (
         "HOST OK (Metal 2.0) but compute JIT FAILS: custom LLK headers only for BLACKHOLE / else WORMHOLE_B0 "
         "(device/kernel_includes/tt_metal/include/compute_kernel_api/deepseek_moe_gate.h:11-18)"
@@ -104,7 +102,7 @@ QUASAR_STATUS = {
     ),
     "ttnn.experimental.topk_router_gpt": (
         "Metal 2.0 host, but needs >= 8 DRAM-bank-aligned worker cores (topk_router_gpt_program_factory.cpp:99-106); "
-        "Quasar (tt-sim soc quasar_32_arch_ttsim.yaml) has 2 DRAM channels -> TT_FATAL"
+        "Quasar (tt-sim soc quasar_32_arch.yaml) has 2 DRAM channels -> TT_FATAL"
     ),
     "ttnn.moe_routing_remap": _GEN1,
     "ttnn.dram_prefetcher": (
@@ -721,7 +719,7 @@ def _shrink_urem(r):
     )
 
 
-# ---- dispatch / combine / dispatch_fabric2d --------------------------------------------------
+# ---- dispatch / combine --------------------------------------------------
 def _ring_cls(r, axis, n, req):
     topo = _usable_topo(r, axis, n, req)
     return topo, _ccl._rclass(topo, n)
@@ -758,8 +756,6 @@ def _key_dispatch(r):
         "FABRIC_2D" if fdim == "2D" and not local else "fabric1d",
         "SPARSE_MCAST" if sparse else "no_sparse",
         "HAS_PADDING_CONFIG" if _present(r, "padding_config", None) else "no_pad",
-        "FP8_SCALED" if _val(r, "fp8_scaled_input", None, default=False) else "no_fp8_scaled",
-        "fp8_out" if _val(r, "fp8_output", None, default=False) else "bf16_out",
     )
 
 
@@ -783,20 +779,6 @@ def _key_combine(r):
         "AXIS" if axis is not None else "no_axis",
         "FABRIC_2D" if fdim == "2D" and not local else "fabric1d",
         "INIT_ZEROS=%d" % int(bool(_val(r, "init_zeros", None, default=True))),  # :653,918
-        "fp8_combine" if _val(r, "use_fp8_combine", None, default=False) else "bf16",
-    )
-
-
-def _key_dispatch_fabric2d(r):
-    _tensor(r, "input_tensor", 0)
-    axis = int(_val(r, "cluster_axis", None, default=0))
-    n = _axis_n(r, axis)
-    if n < 4 or n % 2:
-        return ("DispatchFabric2dProgramFactory", "INVALID: axis extent must be even and >= 4")
-    return (
-        "DispatchFabric2dProgramFactory",
-        _ccl._rclass("Ring", n),
-        "padding_config" if _present(r, "padding_config", None) else "no_pad",
     )
 
 
@@ -896,12 +878,6 @@ def _shrink_combine(r):
     )
 
 
-def _shrink_dispatch_fabric2d(r):
-    axis = int(_val(r, "cluster_axis", None, default=0))
-    _set_axis_mesh(r, axis, 4, True)
-    _note(r, "shrink: mesh -> 4 devices on a wrap-wired ring (minimum: even, >= 4, Ring/Torus fabric)")
-
-
 # ---- deepseek_moe_gate ---------------------------------------------------------------------------
 _GATE_T = [
     ("input_tensor", 0),
@@ -997,6 +973,18 @@ def _shrink_moe_gpt(r):
         if _is_t(mp) and len(mp["shape"]) == 2 and mp["shape"][1] == mp["shape"][0] * e:
             mp["shape"][1] = mp["shape"][0]
         _note(r, f"shrink: experts_per_device {e} -> 1 (w0_w1/w2 dim 2, expert_mapping experts = num_devices)")
+    # The mesh only enters as numbers: num_devices = mapping experts / experts_per_device, the device's mapping page
+    # is its linearized coordinate, and mesh rows/cols are named CT args (program_factory.cpp:475-486, 820-824);
+    # moe_gpt itself moves no data between devices. So 2 devices along the cluster axis keep the kernels.
+    m = list((r.get("mesh") or {}).get("shape") or [1, 1])
+    if m[0] * m[1] > 2 and _is_t(mp) and len(mp["shape"]) == 2 and _is_t(w01) and w01["shape"][2] == 1:
+        r["mesh"]["shape"] = [1, 2]
+        mp["shape"] = [2, 2]
+        if "cluster_axis" in r["kwargs"]:
+            r["kwargs"]["cluster_axis"] = {"k": "lit", "v": 1}
+        if r.get("ccl") is not None:
+            r["ccl"].update(cluster_axis=1, ring_size=2)
+        _note(r, f"shrink: mesh {m} -> [1, 2] (expert_mapping [2, 2]: one expert per device)")
     _note(
         r,
         "shrink: cannot fit 8x4 device -- needs one DRAM bank per weight slab (12 on WH) | "
@@ -1143,7 +1131,6 @@ _KEYS = {
     "unified_routed_expert_moe": _key_urem,
     "dispatch": _key_dispatch,
     "combine": _key_combine,
-    "dispatch_fabric2d": _key_dispatch_fabric2d,
     "ttnn.experimental.deepseek.moe.deepseek_moe_gate": _key_moe_gate,
     "ttnn.experimental.deepseek_moe_post_combine_tilize": _key_pct,
     "ttnn.experimental.moe_gpt": _key_moe_gpt,
@@ -1165,7 +1152,6 @@ _SHRINK = {
     "unified_routed_expert_moe": _shrink_urem,
     "dispatch": _shrink_dispatch,
     "combine": _shrink_combine,
-    "dispatch_fabric2d": _shrink_dispatch_fabric2d,
     "ttnn.experimental.deepseek.moe.deepseek_moe_gate": _shrink_moe_gate,
     "ttnn.experimental.deepseek_moe_post_combine_tilize": _shrink_pct,
     "ttnn.experimental.moe_gpt": _shrink_moe_gpt,
@@ -1581,9 +1567,6 @@ if __name__ == "__main__":
         )
     )
     # ---- unresolved forms must not crash ----
-    recs.append(
-        rec(_DP + "dispatch_fabric2d", [ex("x, weights, indices, offsets")], mesh=(4, 1), skus=("bh_quietbox_2",))
-    )
     recs.append(
         rec(
             _DP + "unified_routed_expert_moe",

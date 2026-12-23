@@ -26,7 +26,7 @@ CASES = [
         "op": "ttnn.experimental.moe_gpt",
         "models": ["gpt-oss-120b"],
         "phase": "decode",
-        "mesh": {"shape": [8, 4], "skus": ["wh_galaxy", "wh_galaxy_perf"]},
+        "mesh": {"shape": [1, 2], "skus": ["wh_galaxy", "wh_galaxy_perf"]},
         "multi_device": True,
         "args": [
             {
@@ -62,7 +62,7 @@ CASES = [
             },
             "expert_mapping": {
                 "k": "t",
-                "shape": [32, 32],
+                "shape": [2, 2],
                 "dtype": "UINT16",
                 "layout": "ROW_MAJOR",
                 "mem": {"layout": "INTERLEAVED", "buffer": "L1", "shard": None},
@@ -96,23 +96,24 @@ CASES = [
             "fused W0/W1/SwiGLU/A2A-ring/W2/combine; 4 experts per device; packed weight shap"
             "es inferred from create_fused_moe_gpt_config (12 WH DRAM banks) | mesh normalize"
             "d from [4, 8] (axis 0) | shrink: experts_per_device 4 -> 1 (w0_w1/w2 dim 2, expe"
-            "rt_mapping experts = num_devices) | shrink: cannot fit 8x4 device -- needs one D"
-            "RAM bank per weight slab (12 on WH) | shrink: cannot shrink -- weights are packe"
-            "d one slab per DRAM-bank matmul core (w0_w1 dim0 == #DRAM banks: 12 WH / 8 BH; v"
-            "alidate moe_gpt_device_operation.cpp:28-48), shapes come from create_fused_moe_g"
-            "pt_config, and the w0 CB is hard-coded Bfp4_b (program_factory.cpp:94): BFLOAT16"
-            " weights here are a placeholder | dtype BFLOAT4_B -> BFLOAT16 (Quasar has no blo"
-            "ck-float; validate accepts BFLOAT16, not MX) | merge: leftover block-float -> BF"
-            "LOAT16"
+            "rt_mapping experts = num_devices) | shrink: mesh [8, 4] -> [1, 2] (expert_mappin"
+            "g [2, 2]: one expert per device) | shrink: cannot fit 8x4 device -- needs one DR"
+            "AM bank per weight slab (12 on WH) | shrink: cannot shrink -- weights are packed"
+            " one slab per DRAM-bank matmul core (w0_w1 dim0 == #DRAM banks: 12 WH / 8 BH; va"
+            "lidate moe_gpt_device_operation.cpp:28-48), shapes come from create_fused_moe_gp"
+            "t_config, and the w0 CB is hard-coded Bfp4_b (program_factory.cpp:94): BFLOAT16 "
+            "weights here are a placeholder | dtype BFLOAT4_B -> BFLOAT16 (Quasar has no bloc"
+            "k-float; validate accepts BFLOAT16, not MX) | merge: leftover block-float -> BFL"
+            "OAT16"
         ),
-        "ccl": {"cluster_axis": 1, "topology": None, "num_links": None, "dim": None, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": None, "num_links": None, "dim": None, "ring_size": 2},
         "quasar_status": (
             "UNPORTED: factory is Gen1 ProgramDescriptor/KernelDescriptor (also in the Quasar"
             " copy) -> TT_FATAL 'DataMovementKernel is not supported on Quasar' (tt_metal/imp"
             "l/kernels/kernel.hpp:671-673); Bfp4_b weight CB hard-coded (moe_gpt_program_fact"
             "ory.cpp:94) and one matmul core per DRAM bank (12 WH) -> unreachable on Quasar"
         ),
-        "id": "00_128x2880_bf16_i-l1_mesh8x4_15a7e1",
+        "id": "00_128x2880_bf16_i-l1_mesh1x2_15a7e1",
         "kernel_key": ["MoEGPTMeshWorkloadFactory", "TILIZE_FUSED"],
         "covers": {
             "models": ["gpt-oss-120b"],

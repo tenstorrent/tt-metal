@@ -1,0 +1,452 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""HuggingFace-specific conversion spec, config-sync helpers, and model-class spec resolution."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set as AbstractSet
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Protocol
+
+import numpy as np
+
+import ttml.distributed_checkpointing as dcp
+from ttml.common.utils import (
+    BF16_DTYPE as _BF16,
+    NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
+    has_rope_scaling,
+    validate_names as _validate_names,
+)
+from ttml.formats import (
+    AddOffset,
+    FormatSpec,
+    GroupLayout,
+    Transpose,
+    WeightRule,
+    validate_positive_int,
+    validate_rules,
+)
+
+if TYPE_CHECKING:
+    from ._reader import HfCheckpoint
+
+# Float dtypes supported in HuggingFace safetensors checkpoints and exports.
+HF_FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
+    {
+        "F32": np.dtype(np.float32),
+        "BF16": _BF16,
+        "F16": np.dtype(np.float16),
+    }
+)
+HF_DTYPE_NAMES: Mapping[np.dtype, str] = MappingProxyType({dt: dt.name for dt in HF_FLOAT_DTYPES.values()})
+
+# Mutate a copied HF config.json dict in place (return value is ignored).
+ConfigPatcher = Callable[[dict[str, Any]], Any]
+
+
+def validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
+    """Validate that *aliases* maps non-empty ``str`` tensor names to non-empty ``str`` tensor names."""
+    if not isinstance(aliases, Mapping):
+        raise TypeError(f"{source} must be a mapping of str to str, got {type(aliases).__name__}")
+    validated: dict[str, str] = {}
+    for key, value in aliases.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError(f"{source} must map str to str, got ({type(key).__name__}, {type(value).__name__})")
+        if not key or not value:
+            raise ValueError(f"{source} keys and values must be non-empty strings")
+        validated[key] = value
+    return validated
+
+
+def validate_str_collection(values: Any, *, source: str, item_desc: str = "parameter names") -> tuple[str, ...]:
+    """Validate *values* as a non-mapping iterable of non-empty ``str`` items (rejecting ``str``/``bytes``/``memoryview``/``Mapping``)."""
+    return _validate_names(values, source=source, item_desc=item_desc, reject_non_seq=True)
+
+
+@dataclass(frozen=True)
+class HfLoadPlan:
+    """Optional per-checkpoint adjustments returned by :attr:`HfSpec.prepare_load`."""
+
+    rules: tuple[WeightRule, ...] | None = None
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    allow_row_padding: Collection[str] = ()
+    slice_rows: Collection[str] = ()
+
+    def __post_init__(self) -> None:
+        if self.rules is not None:
+            object.__setattr__(self, "rules", validate_rules(self.rules, source="HfLoadPlan.rules"))
+        object.__setattr__(
+            self, "aliases", MappingProxyType(validate_aliases(self.aliases, source="HfLoadPlan.aliases"))
+        )
+        object.__setattr__(
+            self,
+            "allow_row_padding",
+            validate_str_collection(self.allow_row_padding, source="HfLoadPlan.allow_row_padding"),
+        )
+        object.__setattr__(
+            self,
+            "slice_rows",
+            validate_str_collection(self.slice_rows, source="HfLoadPlan.slice_rows"),
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.rules, tuple(sorted(self.aliases.items())), self.allow_row_padding, self.slice_rows))
+
+
+@dataclass(frozen=True)
+class HfSpec(FormatSpec):
+    """Model-specific conversion contract between canonical TTML parameters and a HuggingFace checkpoint.
+
+    Model classes declare ``@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec``; ``ttml.formats.hf``
+    executes the spec's declarative :class:`~ttml.formats.WeightRule` entries and owns reading and writing safetensors
+    directories. When provided, ``patch_hf_config`` mutates a copied ``config.json`` dict in place (any return value is
+    ignored).
+    """
+
+    patch_hf_config: ConfigPatcher | None = None
+    canonical_name: Callable[[str], str] | None = None
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    ignored_key_suffixes: tuple[str, ...] = ()
+    # (embed_key, head_key) for architectures that support weight tying:
+    # - when head_key is unmapped (weight-tied model), load() refuses a checkpoint shipping a distinct head_key;
+    # - when head_key is mapped (untied model) and only head_key is missing while embed_key is present, load() hints
+    #   to enable weight tying or pass aliases={head_key: embed_key} to hf.load().
+    tied_embeddings: tuple[str, str] | None = None
+    # Called before FSDP reshard with (checkpoint, param_names, spec); ``param_names`` holds ``role == "param"`` names.
+    prepare_load: Callable[[HfCheckpoint, AbstractSet[str], HfSpec], HfLoadPlan | None] | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.patch_hf_config is not None and not callable(self.patch_hf_config):
+            raise TypeError(
+                f"HfSpec.patch_hf_config must be callable or None, got {type(self.patch_hf_config).__name__}"
+            )
+        if self.canonical_name is not None and not callable(self.canonical_name):
+            raise TypeError(f"HfSpec.canonical_name must be callable or None, got {type(self.canonical_name).__name__}")
+        object.__setattr__(self, "aliases", MappingProxyType(validate_aliases(self.aliases, source="HfSpec.aliases")))
+        object.__setattr__(
+            self,
+            "ignored_key_suffixes",
+            validate_str_collection(
+                self.ignored_key_suffixes, source="HfSpec.ignored_key_suffixes", item_desc="suffix strings"
+            ),
+        )
+        if self.tied_embeddings is not None:
+            if isinstance(self.tied_embeddings, _NON_SEQ_ITERABLES) or not isinstance(self.tied_embeddings, Sequence):
+                raise TypeError(
+                    "HfSpec.tied_embeddings must be a (embed_key, head_key) 2-tuple of str or None, "
+                    f"got {type(self.tied_embeddings).__name__}"
+                )
+            if len(self.tied_embeddings) != 2:
+                raise ValueError(f"HfSpec.tied_embeddings must have length 2, got {len(self.tied_embeddings)}")
+            embed_key, head_key = self.tied_embeddings
+            if not isinstance(embed_key, str) or not isinstance(head_key, str):
+                raise TypeError(
+                    "HfSpec.tied_embeddings elements must be str, "
+                    f"got ({type(embed_key).__name__}, {type(head_key).__name__})"
+                )
+            if not embed_key or not head_key:
+                raise ValueError("HfSpec.tied_embeddings elements must be non-empty strings")
+            if embed_key == head_key:
+                raise ValueError(f"HfSpec.tied_embeddings embed_key and head_key must differ, got {embed_key!r}")
+            object.__setattr__(self, "tied_embeddings", (embed_key, head_key))
+        if self.prepare_load is not None and not callable(self.prepare_load):
+            raise TypeError(f"HfSpec.prepare_load must be callable or None, got {type(self.prepare_load).__name__}")
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.rules,
+                self.patch_hf_config,
+                self.canonical_name,
+                tuple(sorted(self.aliases.items())),
+                self.ignored_key_suffixes,
+                self.tied_embeddings,
+                self.prepare_load,
+            )
+        )
+
+
+class HfSpecProvider(Protocol):
+    """Protocol implemented by model classes that expose ``@classmethod def hf_spec(cls, config, parameter_names=None)``."""
+
+    @classmethod
+    def hf_spec(cls, config: Any, parameter_names: Iterable[str] | None = None) -> HfSpec:
+        ...
+
+
+HfSpecLike = HfSpec | tuple[type[HfSpecProvider], Any] | Callable[[tuple[str, ...]], HfSpec]
+
+_SPEC_KIND_ERROR = (
+    "spec must be an HfSpec, a (ModelClass, config) pair where ModelClass defines hf_spec(config, parameter_names), "
+    "or a callable parameter_names -> HfSpec; got "
+)
+
+
+def chain_config_patchers(*patchers: ConfigPatcher | None) -> ConfigPatcher | None:
+    """Compose non-None ``ConfigPatcher`` callables in order (each mutating the config dict in place)."""
+    active: list[ConfigPatcher] = []
+    for patcher in patchers:
+        if patcher is None:
+            continue
+        if not callable(patcher):
+            raise TypeError(f"patch_hf_config must be callable or None, got {type(patcher).__name__}")
+        if patcher not in active:
+            active.append(patcher)
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+
+    def _chained(hf_config: dict[str, Any]) -> None:
+        for patcher in active:
+            patcher(hf_config)
+
+    return _chained
+
+
+def sync_tie_word_embeddings(tied: bool, hf_config: dict[str, Any], *, default: bool = False) -> None:
+    """Keep ``tie_word_embeddings`` in *hf_config* consistent with *tied* without inserting redundant defaults."""
+    if tied and hf_config.get("tie_word_embeddings", default) is not True:
+        hf_config["tie_word_embeddings"] = True
+    elif not tied and hf_config.get("tie_word_embeddings", default) is not False:
+        hf_config["tie_word_embeddings"] = False
+
+
+def _llama3_fields(rs: Any) -> dict[str, Any]:
+    return {
+        "factor": rs.scaling_factor,
+        "high_freq_factor": rs.high_freq_factor,
+        "low_freq_factor": rs.low_freq_factor,
+        "original_max_position_embeddings": rs.original_context_length,
+    }
+
+
+def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
+    """Keep RoPE fields (``rope_theta``, ``rope_parameters``, ``rope_scaling``) consistent with *config* across
+    ``transformers`` v4 and v5 schemas."""
+    rs = getattr(config, "rope_scaling", None)
+    llama3 = _llama3_fields(rs) if has_rope_scaling(rs) else None
+    if isinstance(hf_config.get("rope_parameters"), dict):
+        cur = hf_config["rope_parameters"]
+        if llama3 is not None:
+            expected = {"rope_type": "llama3", "rope_theta": config.rope_theta, **llama3}
+            if any(cur.get(k) != v for k, v in expected.items()):
+                hf_config["rope_parameters"] = expected
+        elif rs is not None:
+            cur_type = cur.get("rope_type", cur.get("type", "default"))
+            if cur_type != "default" or cur.get("rope_theta") != config.rope_theta:
+                hf_config["rope_parameters"] = {"rope_type": "default", "rope_theta": config.rope_theta}
+        elif cur.get("rope_theta") != config.rope_theta:
+            hf_config["rope_parameters"] = {**cur, "rope_theta": config.rope_theta}
+        if "rope_theta" in hf_config and hf_config["rope_theta"] != config.rope_theta:
+            hf_config["rope_theta"] = config.rope_theta
+        if not isinstance(hf_config.get("rope_scaling"), dict):
+            return
+    elif hf_config.get("rope_theta", 10000.0) != config.rope_theta:
+        hf_config["rope_theta"] = config.rope_theta
+
+    if rs is None:
+        return
+    cur_scaling = hf_config.get("rope_scaling")
+    if llama3 is not None:
+        expected_scaling = {"rope_type": "llama3", **llama3}
+        cur_is_matching = (
+            isinstance(cur_scaling, dict)
+            and cur_scaling.get("rope_type", cur_scaling.get("type")) == "llama3"
+            and all(cur_scaling.get(k) == v for k, v in llama3.items())
+        )
+        if not cur_is_matching:
+            hf_config["rope_scaling"] = expected_scaling
+    elif (
+        isinstance(cur_scaling, dict) and cur_scaling.get("rope_type", cur_scaling.get("type", "default")) != "default"
+    ):
+        hf_config["rope_scaling"] = None
+
+
+def _is_model_config_pair(spec: Any) -> bool:
+    return isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], type)
+
+
+def _check_model_cls_has_hf_spec(model_cls: type) -> Callable[..., Any]:
+    spec_fn = getattr(model_cls, "hf_spec", None)
+    if not callable(spec_fn):
+        raise TypeError(
+            f"{model_cls.__name__} does not define hf_spec(config, parameter_names); "
+            "cannot convert it to or from HuggingFace format"
+        )
+    return spec_fn
+
+
+def _reject_class_spec(spec: type) -> None:
+    if callable(getattr(spec, "hf_spec", None)):
+        raise TypeError(f"{_SPEC_KIND_ERROR}class {spec.__name__} (pass ({spec.__name__}, config) instead)")
+    raise TypeError(f"{_SPEC_KIND_ERROR}class {spec.__name__}")
+
+
+def _checked_hf_spec(result: Any, source: str) -> HfSpec:
+    if not isinstance(result, HfSpec):
+        raise TypeError(f"{source} must return an HfSpec, got {type(result).__name__}")
+    return result
+
+
+def _validate_spec_source(
+    model: Any | None,
+    spec: HfSpecLike | None,
+) -> Callable[[tuple[str, ...]], HfSpec]:
+    """Validate *spec* (or *model*'s ``hf_spec``) and return a resolver ``parameter_names -> HfSpec``."""
+    if spec is None:
+        if model is None:
+            raise TypeError("spec is required when no live model is provided")
+        model_cls = type(model)
+        spec_fn = _check_model_cls_has_hf_spec(model_cls)
+        if not hasattr(model, "config"):
+            raise TypeError(f"{model_cls.__name__} has no .config attribute; pass spec explicitly")
+        return lambda names: _checked_hf_spec(spec_fn(model.config, names), f"{model_cls.__name__}.hf_spec()")
+    if isinstance(spec, HfSpec):
+        return lambda _names: spec
+    if _is_model_config_pair(spec):
+        model_cls, config = spec
+        spec_fn = _check_model_cls_has_hf_spec(model_cls)
+        return lambda names: _checked_hf_spec(spec_fn(config, names), f"{model_cls.__name__}.hf_spec()")
+    if isinstance(spec, type):
+        _reject_class_spec(spec)
+    if callable(spec):
+        return lambda names: _checked_hf_spec(spec(names), "spec callable")
+    raise TypeError(f"{_SPEC_KIND_ERROR}{type(spec).__name__}")
+
+
+def check_spec_kind(model: Any | None, spec: HfSpecLike | None) -> None:
+    """Fail fast on invalid *spec* or a model class lacking ``hf_spec`` before touching device state."""
+    _validate_spec_source(model, spec)
+
+
+def resolve_spec(
+    spec: HfSpecLike | None,
+    parameter_names: tuple[str, ...],
+    *,
+    model: Any | None = None,
+) -> HfSpec:
+    """Resolve *spec* (or ``type(model).hf_spec(model.config, parameter_names)`` when omitted) into an :class:`HfSpec`.
+
+    Fail-closed: raises ``TypeError`` if the model class does not define ``hf_spec`` or if *spec* does not return an
+    :class:`HfSpec`.
+    """
+    return _validate_spec_source(model, spec)(parameter_names)
+
+
+def resolve_rule_primaries(
+    rules: Sequence[WeightRule],
+    name_to_primary: Mapping[str, str],
+    *,
+    require_known: bool = True,
+    missing_msg: str = "the spec maps parameters the model does not have:",
+) -> dict[str, str]:
+    """Resolve every TTML name referenced by *rules* to its primary model/checkpoint name, refusing duplicate aliases
+    pointing to the same tied parameter (and unknown names when *require_known* is True)."""
+    ttml_names = [ref.name for rule in rules for ref in rule.ttml.tensors]
+    if require_known and (missing := sorted(set(ttml_names) - set(name_to_primary))):
+        raise RuntimeError(f"{missing_msg} {missing}")
+    seen_primary: dict[str, str] = {}
+    for name in ttml_names:
+        primary = name_to_primary[name] if require_known else name_to_primary.get(name, name)
+        if primary in seen_primary:
+            raise ValueError(
+                f"{name} and {seen_primary[primary]} map the same tied parameter ({primary}); include only one"
+            )
+        seen_primary[primary] = name
+    return seen_primary
+
+
+def normalize_rules_to_primaries(
+    rules: Sequence[WeightRule],
+    name_to_primary: Mapping[str, str],
+    *,
+    require_known: bool = True,
+    missing_msg: str = "the spec maps parameters the model does not have:",
+) -> tuple[WeightRule, ...]:
+    """Rewrite known TTML tied-parameter aliases in *rules* to their primary names, refusing duplicate aliases pointing
+    to the same tied parameter (and optionally unknown names when *require_known* is True)."""
+    resolve_rule_primaries(rules, name_to_primary, require_known=require_known, missing_msg=missing_msg)
+    normalized: list[WeightRule] = []
+    for rule in rules:
+        if all(name_to_primary.get(ref.name, ref.name) == ref.name for ref in rule.ttml.tensors):
+            normalized.append(rule)
+            continue
+        ttml_refs = tuple(replace(ref, name=name_to_primary.get(ref.name, ref.name)) for ref in rule.ttml.tensors)
+        normalized.append(WeightRule(ttml=GroupLayout(ttml_refs, rule.ttml.combine), target=rule.target))
+    return tuple(normalized)
+
+
+def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]) -> None:
+    """Refuse a TP-sharded fused TTML parameter whose row/column layout in DCP disagrees with *rule*'s HF cuts.
+
+    Applies to ``1 TTML <-> N target`` rules with ``combine`` in ``("concat_rows", "concat_cols")``: when the parameter
+    is TP-sharded along the fused axis, DCP puts it back in canonical order using the layer's ``fused_segments``, and
+    *rule* cuts those canonical segments into HF tensors. Comparing the DCP ``transform`` against
+    :func:`~ttml.distributed_checkpointing.fused_segments` catches segment-size mismatches under TP up front (at TP=1,
+    or when two equal-size segments are swapped, both sides produce the same transform).
+    """
+    if not isinstance(rule, WeightRule):
+        raise TypeError(f"rule must be a WeightRule, got {type(rule).__name__}")
+    if not isinstance(transform, (dcp.Identity, dcp.Pad, dcp.Segments)):
+        raise TypeError(f"transform must be a DCP Transform, got {type(transform).__name__}")
+    if isinstance(tp_split, _NON_SEQ_ITERABLES) or not isinstance(tp_split, Sequence):
+        raise TypeError(f"tp_split must be a sequence of positive ints, got {type(tp_split).__name__}")
+    if len(rule.ttml.tensors) != 1 or len(rule.target.tensors) < 2:
+        return
+    combine = rule.target.combine
+    if combine not in ("concat_rows", "concat_cols"):
+        return
+
+    ttml_ref = rule.ttml.tensors[0]
+    name = ttml_ref.name
+    validated_split = tuple(validate_positive_int(s, what=f"{name}: tp_split entries") for s in tp_split)
+    is_1d = len(ttml_ref.shape) == 1
+    ndim = len(validated_split)
+    min_ndim = 1 if is_1d else 2
+    if ndim < min_ndim:
+        raise ValueError(f"{name}: expected at least {min_ndim}-D tp_split, got {validated_split}")
+
+    block_shapes = [ref.block_shape(direction="forward") for ref in rule.target.tensors]
+    if combine == "concat_cols":
+        sizes = tuple(int(s[0] if len(s) == 1 else s[1]) for s in block_shapes)
+    else:
+        sizes = tuple(int(s[0]) for s in block_shapes)
+
+    # Map the intermediate combine axis into the TTML tensor's own axis space using an allowlist.
+    ttml_combine = combine
+    for tr in ttml_ref.transforms:
+        if isinstance(tr, Transpose):
+            ttml_combine = "concat_rows" if ttml_combine == "concat_cols" else "concat_cols"
+        elif isinstance(tr, AddOffset):
+            continue
+        else:
+            raise ValueError(
+                f"{name}: cannot verify fused_segments layout through {type(tr).__name__} on the TTML tensor"
+            )
+
+    if ttml_combine == "concat_cols":
+        dim = ndim - 1
+        axis_label = "columns"
+    else:
+        dim = ndim - 2
+        axis_label = "rows"
+
+    shards = validated_split[dim]
+    target_names = ", ".join(ref.name for ref in rule.target.tensors)
+    try:
+        expected = dcp.fused_segments(dim, sizes, shards)
+    except dcp.LayoutError as err:
+        raise ValueError(
+            f"{name}: its HF tensors ({target_names}) cannot split over {shards} TP shards: {err}"
+        ) from None
+    if transform != expected:
+        raise ValueError(
+            f"{name}: dcp orders its {axis_label} as {transform.to_json()}, but the HF spec cuts them into "
+            f"{target_names} of {list(sizes)} {axis_label}, which over {shards} TP shards is {expected.to_json()}; "
+            f"the layer's fused_segments and the model's HF spec disagree"
+        )

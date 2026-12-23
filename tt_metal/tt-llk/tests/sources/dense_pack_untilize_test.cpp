@@ -29,7 +29,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
@@ -86,6 +85,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // L1_TO_L1 times each zone from unpack start to pack end, so every thread opens UNINIT.
         ZONE_SCOPED("UNINIT")
         _llk_unpack_A_uninit_<BroadcastType::NONE>();
+        PROFILER_SYNC();
     }
 }
 #endif
@@ -105,7 +105,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
@@ -192,6 +191,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         ZONE_SCOPED("UNINIT")
         _llk_math_reconfig_remap_(false);
+        PROFILER_SYNC();
     }
 }
 
@@ -210,7 +210,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
@@ -261,6 +260,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         ZONE_SCOPED("UNINIT")
         _llk_pack_untilize_uninit_(formats.pack_src);
+        PROFILER_SYNC();
     }
 }
 

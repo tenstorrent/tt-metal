@@ -37,7 +37,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // A 32-bit mixed pair hangs: unpack-to-dest waits on a handshake the B unpack skips.
     static_assert(!(mixed_src_formats && unpack_to_dest), "mixed src formats cannot unpack to dest");
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const Operand& buffer_A                = params.buffer_A;
@@ -151,7 +150,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // A 32-bit mixed pair hangs: unpack-to-dest waits on a handshake the B unpack skips.
     static_assert(!(mixed_src_formats && unpack_to_dest), "mixed src formats cannot unpack to dest");
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -263,7 +261,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             ITERATIONS,
                             formats.math,
                             SFPU_SIGN_MAGNITUDE,
-                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile);
+                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile, VECTOR_MODE);
                     }
                 }
             }
@@ -301,7 +299,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             ITERATIONS,
                             formats.math,
                             SFPU_SIGN_MAGNITUDE,
-                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile);
+                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile, VECTOR_MODE);
                     }
                     _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }
@@ -326,7 +324,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const Operand& buffer_Res              = params.buffer_Res;
@@ -357,6 +354,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         const std::uint32_t result_tile = block * NUM_TILES_IN_BLOCK + tile;
                         _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[result_tile]));
+#ifdef ARCH_BLACKHOLE
+                        // The MoE gate writes two results per pair (score over in0, key over in1),
+                        // and production packs both.
+                        if constexpr (SFPU_BINARY_OPERATION == ckernel::BinaryOp::MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS)
+                        {
+                            _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile + 1, L1_ADDRESS(buffer_Res[result_tile + 1]));
+                        }
+#endif
                     }
                     // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
                     if constexpr (PERF_PACK_SECTION_RELEASE)

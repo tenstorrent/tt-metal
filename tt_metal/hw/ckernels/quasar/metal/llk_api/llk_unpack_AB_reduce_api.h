@@ -25,7 +25,7 @@
  * For REDUCE_ROW SUM/AVG the operands are swapped (see @ref reduce_swaps_operands): operandA (data) goes
  * UNPACKER1 -> SRCB and operandB (scaler) goes UNPACKER0 -> SRCA.
  *
- * Each operand's table entry (operandA on Unp0 / UNPACR0, operandB on Unp1 / UNPACR1) is
+ * Each operand's table entry (operandA on BFD UNP0, operandB on BFD UNP1) is
  * programmed here; the DFB ids are used only to fetch buffer info, never as BFD ids. Each engine
  * has one fixed BFD id (see ckernel_buf_desc.h), so re-init before re-execute whenever the operand
  * changes.
@@ -44,6 +44,9 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandB_id);
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
+    // Before the src_2x override below. With swapped operands, unpacker 1 reads the data (operandA), not the scaler
+    // on BFD UNP1.
+    llk_unpack_set_unp1_format(reduce_swaps_operands<pool_type, reduce_dim>() ? operandA_id : operandB_id);
 
     // Only column SUM and AVG with MxFp4 data and scaler run on MxFp4_2x_B, like matmul.
     // The 4-row variant has no MxFp4_2x formats: its source registers do not pack FP4.
@@ -125,10 +128,12 @@ inline void llk_unpack_AB_reduce(
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_a, "unpack_AB_reduce operandA");
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_b, "unpack_AB_reduce operandB");
 
-    const std::uint32_t l1_tile_index_a =
-        local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx + tile_index_a;
-    const std::uint32_t l1_tile_index_b =
-        local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].rd_entry_idx + tile_index_b;
+    const std::uint32_t l1_tile_index_a = dfb_ring_entry(
+        local_dfb_interface_a,
+        local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx + tile_index_a);
+    const std::uint32_t l1_tile_index_b = dfb_ring_entry(
+        local_dfb_interface_b,
+        local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].rd_entry_idx + tile_index_b);
 
     WAYPOINT("UABW");
     _llk_unpack_reduce_<pool_type, reduce_dim>(l1_tile_index_a, l1_tile_index_b, tensor_shape);

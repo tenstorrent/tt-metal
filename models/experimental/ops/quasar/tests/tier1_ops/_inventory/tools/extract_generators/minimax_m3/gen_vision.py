@@ -134,6 +134,20 @@ def linear(r, L, kin, nout, bias, x_mem=DRAM, out_mem=DRAM, src=V + "common.py:1
     pc = pcfg(
         L, kin, nout, in0_sh=x_mem.get("layout") == "BLOCK_SHARDED", out_sh=out_mem.get("layout") == "BLOCK_SHARDED"
     )
+    if pc and x_mem.get("layout") == "BLOCK_SHARDED" and not x_mem.get("shard"):
+        # x is the block-sharded output of the previous linear: the matmul derives its shard spec from that
+        # linear's (transposed, COL_MAJOR) program config, one [per_core_M, per_core_N] block per core of the grid;
+        # the producer's per_core_N is ceil(K tiles / GY) (common.py block_placement checks the two line up)
+        f = pc["fields"]
+        assert f["transpose_mcast"], "a sharded fc2 input needs COL_MAJOR shards (transposed configs)"
+        x_mem = dict(
+            x_mem,
+            shard={
+                "grid": [[0, 0, GX - 1, GY - 1]],
+                "shape": [f["per_core_M"] * 32, math.ceil(math.ceil(kin / 32) / GY) * 32],
+                "orientation": "COL_MAJOR",
+            },
+        )
     kw = {
         "bias": T([1, 1, 1, nout]) if bias else LIT(None),
         "compute_kernel_config": LIN_CCK,

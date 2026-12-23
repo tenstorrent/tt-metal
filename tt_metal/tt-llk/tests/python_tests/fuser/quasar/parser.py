@@ -53,7 +53,6 @@ from fuser.validator import (
     reject,
     require_dest_tiles,
     require_src_a_tiles,
-    require_src_b_tiles,
 )
 from helpers.constraints import is_valid_quasar_fpu_path
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -69,6 +68,7 @@ from helpers.llk_params import (
     UnpackToDest,
 )
 from helpers.param_config import resolve_quasar_sfpu_variant
+from helpers.tile_shape import reduce_dense_output_tile_dims
 from pydantic import Field
 
 from .fpu.datacopy import DatacopyFpu
@@ -257,11 +257,7 @@ FPU_MAP = {
     ),
     "MatmulNoMop": (
         lambda s: MatmulNoMopFpu(),
-        [
-            *_matmul_checks,
-            require_src_a_tiles((32, 32)),
-            require_src_b_tiles((32, 32)),
-        ],
+        _matmul_checks,
     ),
     "ReduceBlockMaxRuntime": (
         lambda s: ReduceBlockMaxRuntimeFpu(),
@@ -357,6 +353,13 @@ PACKER_MAP = {
     "MatmulPacker": (MatmulPacker, [L1_ACC_FORMAT_SUPPORTED]),
     "PackUntilize": (PackUntilize, [PACK_NO_L1_ACC]),
 }
+
+
+def DENSE_REDUCE_DIMS(src_a, tile_dims, reduce_dim):
+    tile_r, tile_c = tile_dims
+    out_r, out_c = reduce_dense_output_tile_dims(tile_dims, reduce_dim)
+    return src_a[0] // tile_r * out_r, src_a[1] // tile_c * out_c
+
 
 OUTPUT_DIMS = {
     "Elwadd": ELTWISE_DIMS,
@@ -500,6 +503,9 @@ BINARY_SFPU_OPS = {
     MathOperation.SfpuBinaryFmod,
     MathOperation.SfpuBinaryRemainder,
     MathOperation.SfpuElwpow,
+    MathOperation.SfpuXlogy,
+    MathOperation.SfpuNextafter,
+    MathOperation.SfpuNextafterBf16,
     MathOperation.SfpuBitwiseAnd,
     MathOperation.SfpuBitwiseOr,
     MathOperation.SfpuBitwiseXor,
@@ -665,6 +671,14 @@ class FpuMathSchema(FpuMathSchemaBase):
     _unpacker_map: ClassVar = UNPACKER_MAP
     _output_dims: ClassVar = OUTPUT_DIMS
 
+    def get_output_dimensions(self, operands):
+        if self.operation != "Reduce" or not self.dense_tiles:
+            return super().get_output_dimensions(operands)
+        src_a = operands.get(self.in0)
+        return DENSE_REDUCE_DIMS(
+            src_a.dimensions, src_a.tile_shape.tile_dims, self.reduce_dim
+        )
+
 
 class QuasarUnarySfpuMathSchema(UnarySfpuMathSchema):
     _sfpu_cls: ClassVar = UnarySfpu
@@ -771,6 +785,7 @@ def _production_unpack_to_dest(operation, dest_acc: DestAccumulation):
         sfpu.operation,
         InputOutputFormat(copy.src_a.data_format, pack_nodes[0].output.data_format),
         dest_acc,
+        unpack_to_dest=True,
     )
     return copy if variant is not None and variant.unpack_to_dest else None
 

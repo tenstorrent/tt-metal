@@ -105,8 +105,7 @@ class MoEBlockFfnOptions:
 
 @dataclass
 class MoEBlockPacking:
-    """A packed forward's MoE padding for the MoE block - TtMoe's PackedPadding (moe/tt_moe_gate_prefill.py) for the
-    block, built once a forward and shared by every MoE layer. Eager: the forward's chunks (PrefillChunks, empty ones
+    """Shared padding information for all MoE layers. Eager forwards use the chunks (empty ones
     at the tail); traced: its metadata words on device (common/prefill/prefill_chunk.py forward_metadata_words - the
     runtime's persistent record, rewritten before every replay). The block's planner reads each chunk's real rows from
     them and skips the pad rows (a partial chunk's, ahead of a full one too); nothing else is built."""
@@ -117,9 +116,6 @@ class MoEBlockPacking:
     def ffn_kwargs(self) -> dict:
         assert (self.chunks is None) != (self.forward_metadata is None), "MoEBlockPacking: chunks or forward_metadata"
         return dict(chunks=self.chunks) if self.chunks is not None else dict(forward_metadata=self.forward_metadata)
-
-    def deallocate(self) -> None:  # (as PackedPadding's; the runtime owns forward_metadata)
-        pass
 
 
 def _combine_config(opts: "MoEBlockFfnOptions"):
@@ -166,12 +162,13 @@ def block_order_perm(mesh, epc, sp_axis: int = 0) -> torch.Tensor:
 def host_weights(mesh, dims, layer_idx: int, adapter, hf_config=None, sp_axis: int = 0):
     """The layer's non-routed weights (the model adapter's moe_block_nonrouted_weights) in the block's expert order:
     dict of float32 torch tensors (router weight / bias, shared gate / up / down, a latent MoE's latent down / up /
-    norm)."""
+    norm). router_bias: the score correction bias; a model whose router has none leaves it out (or None)."""
     R, C = tuple(mesh.shape)
     perm = block_order_perm(mesh, dims.num_experts // (R * C), sp_axis)
     w = adapter.moe_block_nonrouted_weights(layer_idx, hf_config)
     for k in ("router_weight", "router_bias"):
-        w[k] = w[k][perm].contiguous()
+        if w.get(k) is not None:
+            w[k] = w[k][perm].contiguous()
     return w
 
 
@@ -317,22 +314,10 @@ class TtMoEBlockFfn:
         frozen = lambda v: tuple(frozen(x) for x in v) if isinstance(v, (list, tuple)) else v  # noqa: E731
         return tuple((k, frozen(flat.get(k))) for k in cls._ROUTED_PACKING)
 
-    def _routed_layout(self, block) -> dict:
-        """The flat plan (as_dict) the block's routed experts are laid out for."""
-        R, C = tuple(self.mesh.shape)
-        N, E = R * C, self.dims.num_experts
-        kw = block.expert_kw
-        return moe_block_utils.flat_routed_expert_plan(
-            self.mesh,
-            self.dims.routed_width,
-            self.dims.routed_expert_hidden_dim,
-            E // N,
-            E,
-            kw["max_tokens_per_expert"],
-            weights_bf8=False,
-            pin=1,
-            layout=kw["layout"],
-        ).as_dict()
+    @staticmethod
+    def _routed_layout(block) -> dict:
+        """Use the streaming plan already fitted to the combine arena, including its weight layout."""
+        return block.plan.flat_plan.as_dict()
 
     def _packing(self, block) -> tuple:
         """(head key, routed key): what this layer's prepared weights' layouts depend on, for the block. The chunk picks
@@ -363,7 +348,6 @@ class TtMoEBlockFfn:
         R, C = tuple(self.mesh.shape)
         N, E = R * C, self.dims.num_experts
         epc, Hr, I = E // N, self.dims.routed_width, self.dims.routed_expert_hidden_dim
-        kw = block.expert_kw
         lay = self._routed_layout(block)
         key = (Hr, I, epc, self._routed_key(lay))  # (the face map is a function of the plan's packing fields)
         # (the layer's sources go to DRAM GATHER_EXPERTS local experts at a time and are freed after their gather:
@@ -468,9 +452,10 @@ class TtMoEBlockFfn:
         """The non-routed weights from the state dict (the model's expert order: no permutation), as host_weights."""
         sd = self.host_sd
         g, s = sd["gate_weights"], sd["shared_expert_weights"]
+        bias = g.get("e_score_correction_bias")  # (absent: a router without a score correction bias)
         w = {
             "router_weight": g["weight"].float().contiguous(),
-            "router_bias": g["e_score_correction_bias"].float().contiguous(),
+            "router_bias": None if bias is None else bias.float().contiguous(),
             "gate": s["gate_proj"].float(),
             "up": s["up_proj"].float(),
             "down": s["down_proj"].float(),
@@ -482,6 +467,16 @@ class TtMoEBlockFfn:
                 latent_down=lat["down_proj"].float(), latent_up=lat["up_proj"].float(), latent_norm=lat["norm"].float()
             )
         return w
+
+    def _router_bias(self, bias):
+        """The router's score bias as the head takes it ([E] fp32, added to every score before the top-k): the model's
+        correction bias, zeros for a router without one. A softmax router has none (the bias would enter the selection
+        but not the weights, which no model defines): one given for it is refused."""
+        softmax = self.dims.router.score_func == moe_block_utils.RouterScoreFunc.Softmax
+        if bias is None:
+            return torch.zeros(self.dims.num_experts, dtype=torch.float32)
+        assert not softmax, f"MoE block layer {self.layer_idx}: a softmax router takes no score correction bias"
+        return bias
 
     def _weights(self, block):
         """This layer's MoEBlockWeights for the block: each part laid out for the block's plans (_packing) - made for
@@ -525,6 +520,7 @@ class TtMoEBlockFfn:
             w = self._host_sd_weights() if self.host_sd is not None else fut.result()
             if pool is not None:
                 pool.shutdown()
+            w["router_bias"] = self._router_bias(w.get("router_bias"))
             host = lambda k: ttnn.from_torch(w[k], dtype=ttnn.float32)  # noqa: E731
             if head is None:
                 head = ttnn.experimental.moe_block.prepare_moe_head_weights(

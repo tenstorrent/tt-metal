@@ -16,9 +16,9 @@
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/device/device_manager.hpp"
-#include "tt_metal/api/tt-metalium/mesh/allocator.hpp"
-#include "tt_metal/api/tt-metalium/memory/buffer/buffer_types.hpp"
-#include "tt_metal/api/tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/metal_soc_descriptor.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
@@ -94,8 +94,8 @@ std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id) {
         std::uint32_t x = static_cast<std::uint32_t>(dram_noc_coord.x);
         std::uint32_t y = static_cast<std::uint32_t>(dram_noc_coord.y);
         if (!dram_is_virtualized) {
-            x = static_cast<std::uint32_t>(hal.noc_coordinate(kNoc, soc_d.grid_size.x, dram_noc_coord.x));
-            y = static_cast<std::uint32_t>(hal.noc_coordinate(kNoc, soc_d.grid_size.y, dram_noc_coord.y));
+            x = static_cast<std::uint32_t>(hal.noc_coordinate(kNoc, soc_d.get_grid_size().x, dram_noc_coord.x));
+            y = static_cast<std::uint32_t>(hal.noc_coordinate(kNoc, soc_d.get_grid_size().y, dram_noc_coord.y));
         }
         const std::int32_t bank_offset = allocator.get_bank_offset(BufferType::DRAM, bank_id);
         out.push_back(DramBankInfo{

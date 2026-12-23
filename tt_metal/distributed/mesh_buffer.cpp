@@ -13,7 +13,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_mode.hpp>
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "tt-metalium/mesh/legacy/device.hpp"
@@ -383,11 +383,8 @@ void MeshBuffer::initialize_device_buffers() {
     if (std::holds_alternative<OwnedBufferState>(state_) && device_local_config_.buffer_type == BufferType::L1 &&
         mesh_device->impl().metal_env().get_rtoptions().get_allocator_mode_hybrid()) {
         auto alloc_size = std::get<OwnedBufferState>(state_).backing_buffer->aligned_size_per_bank();
-        for (const auto& [coord, device_buffer] : buffers_) {
-            if (mesh_device->impl().is_local(coord)) {
-                auto* device = mesh_device->impl().get_device(coord);
-                device->allocator_impl()->mirror_lockstep_allocation(address_, alloc_size);
-            }
+        for (auto* device : mesh_device->impl().get_devices()) {
+            device->allocator_impl()->mirror_lockstep_allocation(address_, alloc_size);
         }
     }
 }
@@ -405,7 +402,7 @@ bool MeshBuffer::is_allocated() const {
 MeshBuffer::~MeshBuffer() { deallocate(); }
 
 MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
-    config_((Inspector::mesh_buffer_deallocated(&other), other.config_)),
+    config_(other.config_),
     device_local_config_(std::move(other.device_local_config_)),
     mesh_device_(std::move(other.mesh_device_)),
     devices_lifetime_(std::move(other.devices_lifetime_)),
@@ -416,16 +413,15 @@ MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
     state_(std::move(other.state_)),
     built_device_buffers_(std::move(other.built_device_buffers_)),
     cached_close_count_(other.cached_close_count_.load(std::memory_order_relaxed)) {
+    Inspector::mesh_buffer_moved(&other, this);
     other.state_ = DeallocatedState{};
     other.address_ = 0;
     other.device_local_size_ = 0;
-    Inspector::mesh_buffer_allocated(this);
 }
 
 MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
     if (this != &other) {
         deallocate();
-        Inspector::mesh_buffer_deallocated(&other);
         config_ = other.config_;
         device_local_config_ = std::move(other.device_local_config_);
         mesh_device_ = std::move(other.mesh_device_);
@@ -438,10 +434,10 @@ MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
         built_device_buffers_ = std::move(other.built_device_buffers_);
         cached_close_count_.store(other.cached_close_count_.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
+        Inspector::mesh_buffer_moved(&other, this);
         other.state_ = DeallocatedState{};
         other.address_ = 0;
         other.device_local_size_ = 0;
-        Inspector::mesh_buffer_allocated(this);
     }
     return *this;
 }
@@ -496,18 +492,17 @@ void MeshBuffer::deallocate() {
         // 2. During teardown, device state may be partially destroyed, causing segfaults.
         if (mesh_device->impl().metal_env().get_rtoptions().get_allocator_mode_hybrid()) {
             // Unmirror lockstep L1 allocation from each device's lockstep allocator.
+            // Iterate local Device* directly rather than buffers_ coordinates: MeshDevice::reshape()
+            // changes the view's coordinate space while preserving the underlying Device* set.
             // Skip per-device unmirror if the device has been closed (default_allocator_ reset
             // by Device::close()). This can happen at process teardown when the mesh device is
             // closed before stray tensors are destroyed by the garbage collector. Mirrors the
             // device_->is_initialized() guard in Buffer::deallocate_impl().
             if (std::holds_alternative<OwnedBufferState>(state_) &&
                 device_local_config_.buffer_type == BufferType::L1) {
-                for (const auto& [coord, device_buffer] : buffers_) {
-                    if (mesh_device->impl().is_local(coord)) {
-                        auto* device = mesh_device->impl().get_device(coord);
-                        if (device->is_initialized()) {
-                            device->allocator_impl()->unmirror_lockstep_allocation(address_);
-                        }
+                for (auto* device : mesh_device->impl().get_devices()) {
+                    if (device->is_initialized()) {
+                        device->allocator_impl()->unmirror_lockstep_allocation(address_);
                     }
                 }
             }
