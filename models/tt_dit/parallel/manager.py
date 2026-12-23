@@ -1050,12 +1050,12 @@ class CCLManager:
         dim: int,
         mesh_axis: int | None,
         use_persistent_buffer: bool = False,
-        rows: int | None = None,
+        override_intermediate_rows: int | None = None,
     ) -> ttnn.Tensor:
-        """`rows`, with `use_persistent_buffer` on the line topology, gives the
-        op one persistent intermediate for every row count up to it and lets it
-        allocate its output per call, so varying row counts keep no buffers per
-        shape. Elsewhere it is ignored."""
+        """`override_intermediate_rows`, with `use_persistent_buffer` on the line
+        topology, gives the op one persistent intermediate for every row count up
+        to it and lets it allocate its output per call, so varying row counts keep
+        no buffers per shape. Elsewhere it is ignored."""
         if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
             return tensor
 
@@ -1071,11 +1071,11 @@ class CCLManager:
 
         if (
             use_persistent_buffer
-            and rows is not None
+            and override_intermediate_rows is not None
             and self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Linear
         ):
             intermediate, _ = self.get_rs_ping_pong_buffer(
-                shape, dim, mesh_axis, return_output_buffer=False, override_shape_rows=rows
+                shape, dim, mesh_axis, return_output_buffer=False, override_shape_rows=override_intermediate_rows
             )
             persistent_output_buffers = [intermediate]
         elif use_persistent_buffer:
