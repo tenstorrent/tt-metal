@@ -6,9 +6,9 @@
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
 
-#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
 
@@ -17,15 +17,18 @@ namespace operations::ccl {
 
 struct ReduceToRootOp {
     struct operation_attributes_t {
-        const MeshCoordinate& root_coord;
+        const MeshCoordinate root_coord;
         const float scale_fp32;
         const tt::tt_fabric::Topology topology;
         const std::optional<std::vector<ttnn::CoreCoord>> input_mux_cores;
 
         const std::vector<tt::tt_metal::TensorSpec> _input_tensor_spec;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("root_coord", "scale_fp32", "topology");
-        auto attribute_values() const { return std::forward_as_tuple(root_coord, scale_fp32, topology); };
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("root_coord", "scale_fp32", "topology", "input_mux_cores");
+        auto attribute_values() const {
+            return std::forward_as_tuple(root_coord, scale_fp32, topology, input_mux_cores);
+        };
     };
 
     struct tensor_args_t {
@@ -42,44 +45,11 @@ struct ReduceToRootOp {
     using tensor_return_value_t = std::array<std::vector<ttnn::Tensor>, 2>;
 
     struct ReduceToRoot {
-        struct shared_variables_t {
-            tt::tt_metal::KernelHandle send_unary_reader_kernel_id;
-            tt::tt_metal::KernelHandle send_unary_writer_kernel_id;
-            std::vector<CoreCoord> cores;
-
-            tt::tt_metal::KernelHandle root1_reader_kernel_id;
-            tt::tt_metal::KernelHandle root1_writer_kernel_id;
-
-            tt::tt_metal::KernelHandle root2_reader_kernel_id;
-            tt::tt_metal::KernelHandle root2_writer_kernel_id;
-
-            tt::tt_metal::KernelHandle compute_kernel_id;
-
-            std::vector<tt::tt_metal::GlobalSemaphore> semaphores;
-        };
-
-        using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
-
-        static cached_mesh_workload_t create_mesh_workload(
+        static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
             const operation_attributes_t& operation_attributes,
-            const ttnn::MeshCoordinateRangeSet& tensor_coords,
-            const tensor_args_t& tensor_args,
-            tensor_return_value_t& tensor_return_value);
-
-        static ttnn::device_operation::CachedProgram<shared_variables_t> create_at(
-            const operation_attributes_t& operation_attributes,
-            const ttnn::MeshCoordinate& mesh_coordinate,
-            std::optional<MeshCoordinate>& forward_coord,
-            std::optional<MeshCoordinate>& backward_coord,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value,
-            std::vector<tt::tt_metal::GlobalSemaphore>& semaphores);
-
-        static void override_runtime_arguments(
-            cached_mesh_workload_t& cached_workload,
-            const operation_attributes_t& operation_attributes,
-            const tensor_args_t& tensor_args,
-            tensor_return_value_t& tensor_return_value);
+            const ttnn::MeshCoordinateRangeSet& tensor_coords);
     };
 
     using program_factory_t = std::variant<ReduceToRoot>;
@@ -97,16 +67,6 @@ private:
     static void validate(const operation_attributes_t&, const tensor_args_t&);
 };
 
-device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_variables_t> reduce_to_root_program_factory(
-    const ReduceToRootOp::tensor_args_t& tensor_args,
-    const ReduceToRootOp::operation_attributes_t& operation_attributes,
-    const MeshCoordinate& root_coord,
-    float scale_fp32,
-    const MeshCoordinate& device_coordinate,
-    std::optional<MeshCoordinate>& forward_coord,
-    std::optional<MeshCoordinate>& backward_coord,
-    ReduceToRootOp::tensor_return_value_t& output_tensor,
-    std::vector<tt::tt_metal::GlobalSemaphore>& semaphores);
 }  // namespace operations::ccl
 
 namespace prim {
