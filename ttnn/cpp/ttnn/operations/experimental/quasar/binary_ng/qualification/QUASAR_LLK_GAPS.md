@@ -107,6 +107,8 @@ Dtype is called out in the Quasar cell where it differs (bf16 is the model-relev
 | `power` | SFPU | ✓ | `✓*` bf16/fp32 | sim-certified on ttsim by `test_native_op_chains_match_the_model` (bf16 1 ULP, fp32 3 ULP from `torch.pow`) |
 | `xlogy` | SFPU | ✓ | `kernel` | no XLOGY branch in Quasar `calculate_sfpu_binary` (needs the `log` helper) |
 | `atan2` | SFPU | ✓ | `✓*` bf16/fp32 | sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (bf16 2 ULP, fp32 3 ULP from `torch.atan2`) |
+| `logaddexp` | SFPU | ✓ | `✓*` bf16/fp32 | sim-certified on ttsim v1.19.0 by `test_native_op_chains_match_the_model` and `test_native_logaddexp_does_not_overflow`; bridge `ckernel_sfpu_logaddexp.h` |
+| `logaddexp2` | SFPU | ✓ | `✓*` bf16/fp32 | sim-certified on ttsim v1.19.0 by `test_native_op_chains_match_the_model` and `test_native_logaddexp_does_not_overflow`; bridge `ckernel_sfpu_logaddexp2.h` |
 | `isclose` | SFPU | ✓ | `broken?` | Suspected `broken`. The LLK is present (2026-12-15): `isclose.h` → `calculate_sfpu_isclose` (`ckernel_sfpu_isclose.h`); fuser tests `sfpu_isclose_*.yaml`. But binary_ng did not build it in the census at `5a3f5aece3a` (2026-11-17), and the code does not show why. A Quasar compile settles the cell |
 
 ### Quantization
@@ -126,8 +128,6 @@ Dtype is called out in the Quasar cell where it differs (bf16 is the model-relev
 | `bias_gelu` | `ADD` + post `GELU` | ✓ | `✓` | `ADD` + post `GELU`, both supported |
 | `hypot` | `SQUARE`·`SQUARE`·`ADD`·post `SQRT` | ✓ | `✓` | all ✓ |
 | `logical_and` / `or` / `xor` | `NEZ`·`NEZ`·(`MUL`/`ADD`)·post `NEZ` | ✓ | `✓` | `NEZ` ✓ |
-| `logaddexp` | one SFPU op, `logaddexp_binary_tile` | ✓ | `✓*` | none: sim-certified on ttsim v1.19.0 through binary_ng (`test_native_op_chains_match_the_model`, `test_native_logaddexp_does_not_overflow`); bridge `ckernel_sfpu_logaddexp.h` |
-| `logaddexp2` | one SFPU op, `logaddexp2_binary_tile` | ✓ | `✓*` | none: sim-certified on ttsim v1.19.0 through binary_ng (`test_native_op_chains_match_the_model`, `test_native_logaddexp_does_not_overflow`); bridge `ckernel_sfpu_logaddexp2.h` |
 | `ldexp` | rhs `EXP2` · `MUL` | ✓ | `✓*` | none: sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`) |
 
 ## Table 2 — Fusable activations (WH baseline)

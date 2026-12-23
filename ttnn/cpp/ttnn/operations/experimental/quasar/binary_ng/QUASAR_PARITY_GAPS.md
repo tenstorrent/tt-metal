@@ -37,7 +37,7 @@ wrong or could not build on Quasar raise "not supported" now:
 |---|---|
 | fmod, isclose and xlogy (bf16 and fp32); remainder beside a tensor b | the kernel does not build on Quasar |
 | hypot and bias_gelu in fp32 | wrong results |
-| logaddexp, logaddexp2 and bias_gelu with bf16 inputs and an fp32 output | wrong results |
+| logaddexp, logaddexp2 and bias_gelu with bf16 inputs and an fp32 output | wrong results (logaddexp and logaddexp2 as the chain log(exp(a) + exp(b)); the SFPU kernel that replaced it is not validated here) |
 
 On Quasar the composites nextafter and floor_div raise in these cases. They call the compares, which run native,
 and their results are wrong:
@@ -64,7 +64,8 @@ ROW, COL or SCALAR b, which the Metal 2.0 factory refuses.
 `TTNN_QSR_NATIVE=0` still runs them on the Metal 2.0 factory, with the results above. The census also marks 13 cases
 of admitted classes WRONG (bf16 bias_gelu, logaddexp and logaddexp2, fp32 logaddexp and logaddexp2, pow with a dropped
 fp32 dtype): it compares with exact math, and the native factory gives the same max ULP, error count and PCC as the
-Metal 2.0 factory.
+Metal 2.0 factory. The logaddexp and logaddexp2 cases ran the chain log(exp(a) + exp(b)); both factories now run the
+fused SFPU kernel.
 
 ## Three ways a config can be a "gap" (read this first)
 
@@ -202,10 +203,10 @@ an output outside the rule (a's format, bfloat16 from an MX input, or MX from a 
 - **An fp32 op with an erf, i1, digamma, elu, celu or selu activation gets bf16-level accuracy.** Production's
   `add_activation_defines` adds `INP_FLOAT32` for an fp32 operand, and the Quasar copy does not. The Quasar
   ckernels select the fp32 algorithm only under `INP_FLOAT32`, so native runs the bf16 algorithm on fp32 data. An
-  fp32 op with an ERF activation has a maximum error of 3.2e-3. Issue to be filed.
+  fp32 op with an ERF activation has a maximum error of 3.2e-3. tt-metal#69716, item 2.
 - **HARDSWISH, LGAMMA and LOGSIGMOID as fused activations are dropped silently.** `get_op_init_and_func` returns
   no tile call for them, because each has a kernel of its own, and the native gate does not filter activations by
-  type. So the output equals the result without the activation. LOGIT raises an error. Issue to be filed.
+  type. So the output equals the result without the activation. LOGIT raises an error. tt-metal#69716, item 3.
 
 ## 6. Subtile broadcast (`unary_bcast`) — validated on Quasar
 

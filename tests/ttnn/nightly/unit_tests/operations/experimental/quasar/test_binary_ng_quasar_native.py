@@ -3536,17 +3536,18 @@ def test_native_prediction_tables_cover_their_cases():
 # --- Ops with an activation chain, and pow ----------------------------------------------------------------------------
 #
 # OpConfig lowers each of these ops to the FPU or the SFPU kernel with an activation chain on a, on b or on the result.
-# In bf16 rsub, the logical ops, ldexp, squared_difference, bias_gelu and hypot run the FPU kernel, and so does divide in
-# fast and approximate mode. In fp32 rsub, the logical ops, ldexp and squared_difference run the SFPU kernel.
-# logaddexp, logaddexp2, pow, atan2 and the compares run the SFPU kernel with no chain, in both formats. Each case clears the program cache, so that it builds its own program, and compares the output with a model
-# of the chain on the operands as the device holds them.
+# In bf16 rsub, the logical ops, ldexp, squared_difference, bias_gelu and hypot run the FPU kernel, and so does divide
+# in fast and approximate mode. In fp32 rsub, the logical ops, ldexp and squared_difference run the SFPU kernel.
+# logaddexp, logaddexp2, pow, atan2 and the compares run the SFPU kernel with no chain, in both formats. Each case clears
+# the program cache, so that it builds its own program, and compares the output with a model of the chain on the operands
+# as the device holds them.
 #
 # The model of each step: the FPU adds and subtracts as _fpu_add_bf16 says, and multiplies with rounding to nearest
 # even. In bf16 the SFPU square drops the low 16 bits of its fp32 product. NEG, NEZ and EXP2 of an integer are exact,
 # so the logical ops and ldexp are exact. In fp32 the SFPU adds, subtracts and multiplies with rounding to nearest
-# even. A step that approximates (SQRT, GELU, RECIP) takes the device's own unary op on the
-# model's input to that step: the unary op runs the same SFPU function in its own program, so the model holds the
-# binary op's chain to it bit for bit. A compare writes 1 or 0, so it is exact. pow and atan2 are each one SFPU function
+# even. A step that approximates (SQRT, GELU, RECIP) takes the device's own unary op on the model's input to
+# that step: the unary op runs the same SFPU function in its own program, so the model holds the binary op's chain to it
+# bit for bit. A compare writes 1 or 0, so it is exact. pow and atan2 are each one SFPU function
 # with no unary twin: each is held to its measured bound against torch on the device operands. So are logaddexp and
 # logaddexp2, by _TORCH_CHAIN_TOL: their results cross zero, where a ULP bound means nothing.
 
@@ -3725,7 +3726,8 @@ _CHAIN_CASES = [(op, dtype, form) for op, dtype, forms in _CHAIN_TABLE for form 
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize("op, dtype, form", _CHAIN_CASES, ids=["-".join(case) for case in _CHAIN_CASES])
 def test_native_op_chains_match_the_model(device, op, dtype, form):
-    """The op runs native, and its output equals the model of its chain (pow and atan2: within a measured bound)."""
+    """The op runs native, and its output equals the model of its chain (pow, atan2, logaddexp and logaddexp2:
+    within a bound of torch)."""
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
     fn_name, extra, domain = _CHAIN_OPS[op]
@@ -3768,8 +3770,8 @@ def test_native_op_chains_match_the_model(device, op, dtype, form):
         ), f"max |got - torch| {(got.float() - ref).abs().max()}"
 
 
-# logaddexp and logaddexp2 lie in [max(a, b), max(a, b) + 1], so a finite pair has a finite result. exp(a) or 2**a alone
-# overflows to inf, or underflows to 0, on every large value here. Each value meets each other one, itself included.
+# logaddexp and logaddexp2 lie in [max(a, b), max(a, b) + 1], so a finite pair has a finite result. exp(a) alone overflows or
+# underflows from |a| = 100 here, and 2**a from |a| = 200. Each value meets each other one, itself included.
 _LOGADDEXP_VALUES = (0.0, 1.0, -1.0, 100.0, -100.0, 100.5, -100.5, 200.0, -200.0, 201.0, -201.0, 1e4, -1e4, 1e30, -1e30)
 _LOGADDEXP_VALUES += (math.inf, -math.inf, math.nan)
 _LOGADDEXP_TOL = {"bfloat16": (2**-7, 2**-8), "float32": (1e-6, 1e-6)}
@@ -3791,6 +3793,47 @@ def test_native_logaddexp_does_not_overflow(device, op, dtype):
     wrong = ~torch.isclose(got, golden, rtol=rtol, atol=atol, equal_nan=True)
     failures = [(x.item(), y.item(), g.item()) for x, y, g in zip(a_held[wrong], b_held[wrong], got[wrong])]
     assert not failures, f"{len(failures)} of {wrong.numel()} pairs are wrong, as (a, b, result): {failures[:8]}"
+
+
+_LOGADDEXP_A_SHAPES = {
+    "row_a": ((1, 64), (64, 64)),
+    "col_a": ((64, 1), (64, 64)),
+    "scalar_a": ((1, 1), (64, 64)),
+    "row_a_col_b": ((1, 64), (64, 1)),
+    "row_b_col_a": ((64, 1), (1, 64)),
+}
+_LOGADDEXP_ACTS = {
+    "relu_a": "input_tensor_a_activations",
+    "relu_b": "input_tensor_b_activations",
+    "relu_post": "activations",
+}
+# In fp32 the native gate refuses a broadcast a for these ops.
+_LOGADDEXP_CASES = [("bfloat16", form) for form in _LOGADDEXP_A_SHAPES]
+_LOGADDEXP_CASES += [(dtype, act) for dtype in ("bfloat16", "float32") for act in _LOGADDEXP_ACTS]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("dtype, case", _LOGADDEXP_CASES, ids=["-".join(case) for case in _LOGADDEXP_CASES])
+@pytest.mark.parametrize("op", ["logaddexp", "logaddexp2"])
+def test_native_logaddexp_activations_and_a_broadcast(device, op, dtype, case):
+    """A RELU on a, b or the result, and a subtile broadcast of a, match torch."""
+    a_shape, b_shape = _LOGADDEXP_A_SHAPES.get(case, ((64, 64), (64, 64)))
+    a, b = _chain_operands("signed", a_shape, b_shape)
+    a[0, 0] = 200.0
+    cfg = dict(dtype=getattr(ttnn, dtype), layout=ttnn.TILE_LAYOUT, device=device)
+    ta, tb = ttnn.from_torch(a, **cfg), ttnn.from_torch(b, **cfg)
+    a_held, b_held = ttnn.to_torch(ta).double(), ttnn.to_torch(tb).double()
+    kwargs = {_LOGADDEXP_ACTS[case]: _RELU} if case in _LOGADDEXP_ACTS else {}
+    got = ttnn.to_torch(getattr(ttnn.experimental.quasar, op)(ta, tb, **kwargs)).double()
+    if case == "relu_a":
+        a_held = torch.relu(a_held)
+    elif case == "relu_b":
+        b_held = torch.relu(b_held)
+    golden = getattr(torch, op)(a_held, b_held)
+    if case == "relu_post":
+        golden = torch.relu(golden)
+    rtol, atol = _TORCH_CHAIN_TOL[dtype]
+    assert torch.allclose(got, golden, rtol=rtol, atol=atol), f"max |got - torch| {(got - golden).abs().max()}"
 
 
 # remainder with a Python scalar reaches binary_ng only with an activation or a dtype; else it runs the unary remainder.
@@ -3837,7 +3880,7 @@ _NOT_SUPPORTED = r"binary op \w+ is not supported for a DataType::"
 # shape; b's is (64, 64))
 _REFUSED_CASES = {
     # The Metal 2.0 factory computes these wrong: hypot in every element (up to 24,875 ULP), bias_gelu near a zero
-    # result, and the widening logaddexp, logaddexp2 and bias_gelu by up to 1.9e9 ULP.
+    # result, and the widening bias_gelu by up to 1.9e9 ULP. The widening logaddexp and logaddexp2 are not validated.
     "hypot-float32": ("hypot", "float32", None, "tensor", (64, 64)),
     "bias_gelu-float32": ("bias_gelu", "float32", None, "tensor", (64, 64)),
     "logaddexp-bfloat16-to-float32": ("logaddexp", "bfloat16", "float32", "tensor", (64, 64)),
