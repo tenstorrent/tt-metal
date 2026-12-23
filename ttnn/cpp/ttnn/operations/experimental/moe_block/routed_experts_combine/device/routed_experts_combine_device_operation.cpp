@@ -59,7 +59,6 @@ ttsl::hash::hash_t RoutedExpertsCombineDeviceOperation::compute_program_hash(
         t.flat.down_weights.tensor_spec(),
         t.flat.done_words.tensor_spec(),
         t.flat.arena.tensor_spec(),
-        t.flat.words.tensor_spec(),
         t.flat.output.tensor_spec(),
         t.flat.token_index.has_value() ? std::optional(t.flat.token_index->tensor_spec()) : std::nullopt);
 }

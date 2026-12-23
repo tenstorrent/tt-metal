@@ -60,11 +60,10 @@ void copy_runtimes_from_L1(struct RuntimeParams* temp_args)
 
 int main(void)
 {
-#if defined(ARCH_QUASAR) && !defined(TT_METAL_TTSIM)
+#if defined(ARCH_QUASAR)
     // Raise the memory-access timeout from the 65536-cycle reset value: a long wait (big MOP, long unpack) would otherwise
     // fire it, the queued stores and Tensix pushes are dropped and the kernel computes with missing instructions. Match
-    // trisck.cc's intent with the full range (#63869). ttsim rejects values other than 0x100000 today and does not model
-    // the timeout at all, so skip it there.
+    // trisck.cc's intent with the full range (#63869).
     constexpr std::uint16_t CSR_TIMEOUT_COUNT = 0xBD0;
     ckernel::csr_write<CSR_TIMEOUT_COUNT, false /*fence*/>(0xFFFFFFFFu);
 #endif
