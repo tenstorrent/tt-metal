@@ -1556,6 +1556,13 @@ def plan_chunks(start, end, sizes):
     return out
 
 
+def catchup_sizes(sizes, size):
+    """the sizes a lost-hit catch-up [h, st) is planned at: every size (as before), or with DSV41_RFP2_FINAL_SIZES the request's own ``size``
+    (the wire refuses a chunk of another size than the request's, and with three sizes the rest of a piece can fit a middle one)
+    """
+    return (int(size),) if PD.final_sizes() else tuple(sizes)
+
+
 # ---- the PBackend side (tt/pone_driver.py) --------------------------------------------------------------------------------------------
 class ApcBackend:
     """``PBackend`` (tt/pone_driver.py: begin / chunk / wait / first / drop) = the store / P backend ``inner`` + the APC. What the APC needs
@@ -1803,7 +1810,7 @@ class ApcBackend:
                 raise RuntimeError(
                     f"pone APC: the image request on user {u} lost its prefix hit at {st}: its stripped images cannot be recomputed here (restart from 0)"
                 )
-            for clo, chi, csz in plan_chunks(h, st, self.sizes):
+            for clo, chi, csz in plan_chunks(h, st, catchup_sizes(self.sizes, size)):
                 self._one(u, tokens, clo, chi, csz, False, None, want_logits)
                 self.stats["catchup_chunks"] += 1
         return self._one(u, tokens, lo, hi, size, final, vis, want_logits)

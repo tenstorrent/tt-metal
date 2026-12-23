@@ -62,6 +62,19 @@ class FrameFile:
         self.f.close()
 
 
+def _final_sizes(environ):
+    """DSV41_RFP2_FINAL_SIZES (tt/pone_driver.final_sizes; read here without importing the driver)"""
+    return [int(x) for x in environ.get("DSV41_RFP2_FINAL_SIZES", "").split(",") if x.strip()]
+
+
+def size_build_order(sizes, environ):
+    """the order P builds its sizes in: PONE_P_SIZES' (multi_size_sizes: largest first), with the DSV41_RFP2_FINAL_SIZES sizes moved last, so
+    the main size and the 1024 lane are built exactly as without the flag (their buffers and L1_SMALL slabs where they were) and a size that
+    does not fit fails at its own build"""
+    added = set(_final_sizes(environ))
+    return [c for c in sizes if c not in added] + [c for c in sizes if c in added]
+
+
 class PInProc:
     def __init__(self, mesh_device, nslot=2, max_seq=1044480, log=print, n_layers=None):
         import ttnn
@@ -232,15 +245,25 @@ class PInProc:
 
         from pf_two_node import p7_memprobe as MP
 
-        for c in multi_size_sizes(self.chunk):
+        added = set(_final_sizes(os.environ))
+        for c in size_build_order(multi_size_sizes(self.chunk), os.environ):
             if c == self.chunk:
                 continue
             m0 = MP.dram(self.md)
-            self.runtime.add_size(c)
-            params = dataclasses.replace(self._params, chunk_size=int(c))
-            kv = self._adapter.allocate_kv_cache(mesh_device=self.md, hf_config=self._hf, params=params)
-            with store_api.paused():
-                self.runtime.compile(kv, chunk_size=c)
+            try:
+                self.runtime.add_size(c)
+                params = dataclasses.replace(self._params, chunk_size=int(c))
+                kv = self._adapter.allocate_kv_cache(mesh_device=self.md, hf_config=self._hf, params=params)
+                with store_api.paused():
+                    self.runtime.compile(kv, chunk_size=c)
+            except Exception as e:
+                if c not in added:
+                    raise
+                raise RuntimeError(
+                    f"DSV41_RFP2_FINAL_SIZES: building P's {c} size failed ({type(e).__name__}: {e}); DRAM before it "
+                    f"{MP.dumps(dict(before=m0))}. Its MoE block needs one more L1_SMALL words slab (2304 B a core) and ~70-80 MiB/bank "
+                    "DRAM: boot without the flag, or with the mesh's l1_small_size raised"
+                ) from e
             self.kvs[c] = kv
             self.mem_stages[f"size_{c}"] = MP.dram(self.md)
             self.log(

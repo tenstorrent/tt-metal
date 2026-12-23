@@ -84,12 +84,26 @@ def _ei(name, default):
     return int(os.environ.get(name, str(default)))
 
 
+def final_sizes(environ=None):
+    """``DSV41_RFP2_FINAL_SIZES`` (comma list, default empty = off; rel11 rf-pstep2 option A): traced final sizes P serves between the 1024
+    lane and the main size, e.g. "3072". Each is added to DSV41_PONE_SIZES / PONE_P_SIZES (pone_wire.apply_final_sizes) and a request runs the
+    smallest size its computed span fits (``request_size``). -> sorted tuple"""
+    env = os.environ if environ is None else environ
+    v = env.get("DSV41_RFP2_FINAL_SIZES", "")
+    out = tuple(sorted({int(x) for x in v.split(",") if x.strip()}))
+    bad = [s for s in out if s <= 0 or s % QUANTUM]
+    if bad:
+        raise ValueError(f"DSV41_RFP2_FINAL_SIZES={v!r}: {bad} are not positive multiples of {QUANTUM}")
+    return out
+
+
 def legal_sizes(step_tokens):
     """chunk sizes P runs, ascending: the multiples of ``QUANTUM`` up to ``step_tokens``. ``DSV41_PONE_SIZES`` (comma list) restricts them to the geometries that are compiled / warmed
-    (TODO(perf H3): the measured chunk-time table decides the default set)."""
+    (TODO(perf H3): the measured chunk-time table decides the default set). ``final_sizes`` are added to an explicit list (the catalog's
+    "1024,5120" may be read before compose_env rewrites it)."""
     env = os.environ.get("DSV41_PONE_SIZES", "")
     sizes = (
-        sorted({int(x) for x in env.split(",") if x.strip()})
+        sorted({int(x) for x in env.split(",") if x.strip()} | set(final_sizes()))
         if env.strip()
         else list(range(QUANTUM, int(step_tokens) + 1, QUANTUM))
     )
@@ -117,12 +131,19 @@ def lane_max():
 
 def request_size(start, total, sizes, image=False):
     """the ONE chunk size a request runs, end to end (P's slot state and KV slots are per size: d_p DS41PrefillRuntime.add_size): the smallest
-    of ``sizes`` when the part P computes, total - start, is at most ``lane_max()``, else the largest. With one size: that size.
+    of ``sizes`` when the part P computes, total - start, is at most ``lane_max()``, else the largest. With one size: that size. With
+    DSV41_RFP2_FINAL_SIZES and more than two sizes: the smallest size above the lane that holds the span, else the largest.
     ``image`` (an image request, tail 12-04): always the largest. P's VisionP is the main model's (its selector, override buffers, warmed
     programs and the chunk it checks, vision_p.VisionP.begin: n = the main model's chunk), so an image chunk on the lane kills the engine
     (c9z g4k2 / g4l2 / g4kd [M]: "P_VIS: VisChunk [0, +1024) for the chunk [0, +5120)")."""
     sizes = sorted(int(s) for s in sizes)
-    if len(sizes) > 1 and not image and int(total) - int(start) <= lane_max():
+    span = int(total) - int(start)
+    if len(sizes) > 2 and not image and final_sizes():
+        # (DSV41_RFP2_FINAL_SIZES: the lane up to lane_max(), else the smallest size the span fits, else the largest)
+        if span <= lane_max():
+            return sizes[0]
+        return next((s for s in sizes[1:] if span <= s), sizes[-1])
+    if len(sizes) > 1 and not image and span <= lane_max():
         return sizes[0]
     return sizes[-1]
 

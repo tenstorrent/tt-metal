@@ -626,6 +626,7 @@ def compose_env(environ=None, log=print):
         log(f"pone wire: DSV41_PONE=1 composed {done}")
     if forced:
         log(f"pone wire: DSV41_PONE=1 (Phase A) overrides {forced} (old -> new)")
+    apply_final_sizes(env, log=log)
     if environ is None and env.get("PONE_TRACE_OVERLAP", "off") in ("log", "strict"):
         # (perf-trace §12's scratch-overlap logger wraps ttnn's trace entry points; compose_env runs before rel7's first capture, so every
         # trace (rel7's and P's) is covered. pb7 [M .46]: nothing installed it and it logged nothing)
@@ -633,6 +634,111 @@ def compose_env(environ=None, log=print):
 
         trace_overlap.install(log=log)
     return done
+
+
+# ---- DSV41_RFP2_FINAL_SIZES (rel11 rf-pstep2 option A, default off): one more traced final size ------------------------------------------
+# Off (empty): every list and check below is the two-size one, unchanged. "3072": P serves 1024 (the lane), 3072 and 5120; a request runs the
+# smallest size its computed span fits (pone_driver.request_size), so a 3072 request is ONE final chunk. Its traces are the minimal set
+# (PoneBackend._size_key_plan), each with its +fin, 18 keys at 3072:
+#   cold  (junk n = 3072 / 2560 / 2600):  zone_cold+out r0, zone_p_cold+out r0, zone_p_cold+out+pin r0
+#   hits  (h = 3072 / 1024 / 2048 on the 1024 grid, suffix 2048 / 2000; START_CLASS keys at 3072: ring = h mod 192 = 0 / 64 / 128):
+#         zone_p+out r0, zone_p+out+pin r0, zone_p@1024+out r64, zone_p@1024+out+pin r64, zone_p@2048+out r128, zone_p@2048+out+pin r128
+# Not captured: zone_p_cold+out+s0 / +s64 (a span < 128 always runs on the lane), the off-grid hits @512 / @1536 / @2560 and a full-span
+# zone@q hit (eager, as 5120's off-grid finals before DSV41_PFOPT_HIT_TRACES; the boot warm still builds their programs). The keys are captured
+# after the lane's and before the main size's APC-hit keys, which keep their free_min stop; the 3072 keys fail the boot instead
+# (check_size_trace_budget) when the trace region cannot hold them.
+
+
+def apply_final_sizes(env, log=print):
+    """DSV41_RFP2_FINAL_SIZES on: its sizes added to DSV41_PONE_SIZES (the driver's), PONE_P_SIZES (P's build; appended, so the main size
+    stays first) and a non-empty PONE_P_TRACE_START_CLASS_SIZES ("" = every size already), also where the catalog sets them explicitly.
+    -> {name: (old, new)}; {} when off"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+
+    fs = PD.final_sizes(env)
+    if not fs:
+        return {}
+    out = {}
+    for name in ("DSV41_PONE_SIZES", "PONE_P_SIZES", "PONE_P_TRACE_START_CLASS_SIZES"):
+        old = env.get(name)
+        if old is None or not old.strip():
+            continue
+        cur = [int(x) for x in old.split(",") if x.strip()]
+        new = ",".join(str(x) for x in cur + [s for s in fs if s not in cur])
+        if new != old:
+            env[name] = new
+            out[name] = (old, new)
+    if out:
+        log(f"pone wire: DSV41_RFP2_FINAL_SIZES={','.join(map(str, fs))} sets {out} (old -> new)")
+    return out
+
+
+def final_sizes_errors(env, sizes, step, max_seq):
+    """[reasons] the DSV41_RFP2_FINAL_SIZES sizes cannot be served with the driver's ``sizes`` (ascending), step ``step`` and P's ``max_seq``"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+
+    fs, sizes, bad = PD.final_sizes(env), tuple(int(s) for s in sizes), []
+    if not fs:
+        return bad
+    lane = sizes[0] if len(sizes) > 1 else None
+    if lane is None or lane in fs:
+        bad.append(f"needs the 1024 lane on (DSV41_PONE_LANE=1) and the lane below every added size; sizes {sizes}")
+    for s in fs:
+        if lane is not None and not lane < s < int(step):
+            bad.append(f"{s} is not between the lane {lane} and the step {step}")
+        if int(max_seq) % s:
+            bad.append(f"P's max_seq {max_seq} is not a multiple of {s} (add_size)")
+    want = tuple(sorted({*(sizes[:1]), *fs, int(step)}))
+    if not bad and sizes != want:
+        bad.append(f"the driver's sizes {sizes} are not {want} (DSV41_PONE_SIZES)")
+    return bad
+
+
+# MiB a DRAM bank of one P trace key (body or +fin) at chunk size S [C, DESIGN_FINAL_TAIL.md section 7]: the 1024 lane's 34 keys ~0.40 each,
+# 5120's body + fin pair ~1.77 (0.885 each), linear between (0.64 at 3072). DSV41_RFP2_KEY_MIB: a measured figure instead (the capture pass
+# logs "measured ... MiB a key" for the added sizes).
+def key_mib(size, environ=None):
+    env = os.environ if environ is None else environ
+    v = env.get("DSV41_RFP2_KEY_MIB", "")
+    if v.strip():
+        return float(v)
+    return 0.28 + 0.12 * int(size) / 1024
+
+
+def size_trace_budget(plan, trace_free_mib, dram_free_mib, margin_mib, environ=None):
+    """``plan`` {size: keys} -> dict(need, free, short, ok, msg): the MiB a bank the keys need (key_mib) against the trace region's free MiB a
+    bank less ``margin_mib``; when short, whether the free DRAM could hold a trace region raised by the shortfall. An unreadable region
+    (inf / nan): ok, not checked."""
+    need = sum(n * key_mib(s, environ) for s, n in plan.items())
+    keys = sum(plan.values())
+    sizes = ",".join(str(s) for s in sorted(plan))
+    if not math.isfinite(trace_free_mib):
+        return dict(need=need, free=trace_free_mib, short=0.0, ok=True,
+                    msg=f"DSV41_RFP2_FINAL_SIZES={sizes}: trace region not readable, {keys} keys (~{need:.1f} MiB/bank) not checked")  # fmt: skip
+    short = max(0.0, need - (trace_free_mib - margin_mib))
+    msg = (
+        f"DSV41_RFP2_FINAL_SIZES={sizes}: {keys} trace keys need {need:.1f} MiB/bank ({', '.join(f'{n} at {s}: {key_mib(s, environ):.2f} a key' for s, n in sorted(plan.items()))}), "
+        f"the trace region has {trace_free_mib:.1f} MiB/bank free (margin {margin_mib:.1f})"
+    )
+    if short <= 0:
+        return dict(need=need, free=trace_free_mib, short=0.0, ok=True, msg=msg + ": fits")
+    fits = math.isfinite(dram_free_mib) and dram_free_mib >= short
+    msg += f": short by {short:.1f} MiB/bank; " + (
+        f"free DRAM {dram_free_mib:.1f} MiB/bank holds it: raise the trace region (the server's trace_region_size) by at least "
+        f"{short:.1f} MiB a bank, or boot without DSV41_RFP2_FINAL_SIZES"
+        if fits
+        else f"free DRAM {dram_free_mib:.1f} MiB/bank cannot hold it at this B: boot without DSV41_RFP2_FINAL_SIZES"
+    )
+    return dict(need=need, free=trace_free_mib, short=short, ok=False, msg=msg)
+
+
+def check_size_trace_budget(plan, trace_free_mib, dram_free_mib, margin_mib, log=print):
+    """size_trace_budget, raising RuntimeError with its message when the keys do not fit (a boot failure, not keys dropped). -> the dict"""
+    b = size_trace_budget(plan, trace_free_mib, dram_free_mib, margin_mib)
+    if not b["ok"]:
+        raise RuntimeError(f"pone wire: {b['msg']}")
+    log(f"pone wire: {b['msg']}")
+    return b
 
 
 def check_env(environ=None, layers=None):
@@ -1999,7 +2105,168 @@ class PoneBackend:
     def _trace_b_requests(self):
         c = self.csize
         five = (3 * c + 4000, 3 * c + 3584, 2 * c, c // 2 + 40, c // 2, c)
-        return tuple(self.TRACE_B_REQUESTS or five) + (tuple(self.LANE_TRACE_REQUESTS) if self._lane_requests() else ())
+        if not self._added():
+            return tuple(self.TRACE_B_REQUESTS or five) + (
+                tuple(self.LANE_TRACE_REQUESTS) if self._lane_requests() else ()
+            )
+        # (DSV41_RFP2_FINAL_SIZES: each length still lands on the size whose keys it is for: c // 2 (+ 40) would run at 3072 now, so the main
+        #  size's cold partial keys come from 3584 / 3624; the lane list keeps its lane lengths only (1800 / 1536 / 2048 ran at 5120 before,
+        #  at 3072 now: the added size's keys come from _size_requests, after the budget check))
+        lane = tuple(n for n in self.LANE_TRACE_REQUESTS if self._request_size(0, n) == self.sizes[0])
+        return tuple(self._main_len(n) for n in (self.TRACE_B_REQUESTS or five)) + (
+            lane if self._lane_requests() else ()
+        )
+
+    # ---- DSV41_RFP2_FINAL_SIZES: the added sizes' junk requests (the key list: the comment above apply_final_sizes) -------------------------
+    SIZE_HIT_SUFFIX = (2048, 2000)  # (the tip at the end: no tap; a tap at the tip h + 1536 inside the chunk: "+pin")
+
+    def _added(self):
+        """the DSV41_RFP2_FINAL_SIZES sizes P serves (between the lane and the main size); () when the flag is off"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+
+        fs = set(PD.final_sizes())
+        return tuple(s for s in self.sizes[1:-1] if s in fs) if fs and len(self.sizes) > 2 and PD.lane_on() else ()
+
+    def _main_len(self, n):
+        """a junk request length meant for the main size: unchanged, or (it would land on an added size) moved above the largest added size
+        with the same offset on the 512 grid (2560 -> 3584, 2600 -> 3624 at 3072: a cold partial zone chunk, tip at / inside the end)
+        """
+        a = max(self._added(), default=0)
+        if not a or self._request_size(0, n) == self.csize:
+            return n
+        return a + 512 + n % 512
+
+    def _warm_requests(self):
+        """WARM_REQUESTS, each on the size it was meant for (_main_len)"""
+        return tuple(self._main_len(n) for n in self.WARM_REQUESTS) if self._added() else tuple(self.WARM_REQUESTS)
+
+    def _size_requests(self):
+        """the added sizes' cold junk requests: S (zone_cold+out), S - 512 (zone_p_cold+out, tip at the end), S - 472 (zone_p_cold+out+pin, the
+        tip S - 512 inside); () when off"""
+        return tuple(n for S in self._added() for n in (S, S - 512, S - 472) if self._request_size(0, n) == S)
+
+    def _size_hits(self, grid=1024):
+        """[(h, n)] of the added sizes' APC-hit junk requests: one h per start class (h mod S) on ``grid``, the aligned class first, each with
+        SIZE_HIT_SUFFIX. grid 1024 (the capture pass): the classes whose keys are planned, 0 / 1024 / 2048 at 3072 (rings 0 / 64 / 128); grid
+        512 (the boot warm): every class, so an off-grid hit's eager chunk finds its programs built. Needs what a lane hit needs (_lane_hits);
+        without start classes at S only the aligned class keys. [] when off"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import part_layers
+        from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PTS
+
+        if not self._added():
+            return []
+        resume_b = not self.decoder or (PT.resume_b_on() and bool(part_layers()["B"]))
+        if not (lane_resume_on() and self.resume_ok() and resume_b):
+            return []
+        maxp = int(self.p.runtime.config.max_seq_len)
+        out = []
+        for S in self._added():
+            classes = os.environ.get("PONE_P_TRACE_START_CLASS", "0") == "1" and PTS.start_class_on(S)
+            hs = [S] + [h for h in range(int(grid), S, int(grid)) if classes or int(grid) < 1024]
+            out += [
+                (h, h + s)
+                for h in hs
+                for s in self.SIZE_HIT_SUFFIX
+                if h + s <= maxp and self._request_size(h, h + s) == S
+            ]
+        return out
+
+    def _size_key_plan(self, S):
+        """the trace keys the capture pass plans at added size S (kind + ring, each + its "+fin"; the list above apply_final_sizes): the
+        cold finals of _size_requests and the hit finals of _size_hits. "+pin" only where a tap arms (DSV41_PONE_APC=1 with PONE_P_TRACE_PIN=1);
+        [] without trace B (no final keys at all)"""
+        from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PTS
+
+        if os.environ.get("PONE_P_TRACE_B", "0") != "1":
+            return []
+        pin = os.environ.get("DSV41_PONE_APC", "0") == "1" and os.environ.get("PONE_P_TRACE_PIN", "0") == "1"
+        bodies = []
+
+        def add(kind, h):
+            ring = h % PTS.RING if (h % S or PTS.ring_bucketed(S, self.chips)) else -1
+            if (kind, ring) not in bodies:
+                bodies.append((kind, ring))
+
+        cold = [n for n in self._size_requests() if self._request_size(0, n) == S]
+        for n in cold:
+            tip = n // 512 * 512
+            add(
+                "zone_cold+out"
+                if n == S
+                else "zone_p_cold+out" + ("+pin" if pin and 0 < tip < n and tip >= WINDOW else ""),
+                0,
+            )
+        for h, n in self._size_hits():
+            if self._request_size(h, n) != S:
+                continue
+            tip, q = n // 512 * 512, h % S
+            tag = f"@{q}" if q else ""
+            add(
+                ("zone" if n - h == S else "zone_p")
+                + tag
+                + "+out"
+                + ("+pin" if pin and h < tip < n and tip - WINDOW >= h else ""),
+                h,
+            )
+        return [f"{k}{f} r{r}" for k, r in bodies for f in ("", "+fin")]
+
+    def _warm_size_hits(self, user, halos, grid=512, prefix_capture=True):
+        """the added sizes' APC-hit junk requests (_size_hits on ``grid``) through _warm_hit_list. -> requests run"""
+        return self._warm_hit_list(
+            user, halos, self._size_hits(grid), "size_hits", "added-size APC-hit requests", 900, "pone-wire-shit",
+            prefix_capture=prefix_capture,
+        )  # fmt: skip
+
+    def _dram_free_mib(self):
+        """the DRAM's free MiB a bank (ttnn's DRAM memory view; nan where it cannot be read)"""
+        try:
+            tt = self.tt
+            return float(tt.get_memory_view(self.md, tt.BufferType.DRAM).total_bytes_free_per_bank) / 2**20
+        except Exception:  # noqa: BLE001
+            return float("nan")
+
+    def _capture_sizes(self, user):
+        """capture_traces, DSV41_RFP2_FINAL_SIZES: the added sizes' planned keys (_size_key_plan) checked against the trace region
+        (check_size_trace_budget: the boot fails naming the shortfall), then their cold and hit junk requests captured (the hits' prefixes
+        capture nothing); logs the measured MiB a key. -> stats dict"""
+        plan = {S: len(self._size_key_plan(S)) for S in self._added()}
+        plan = {S: n for S, n in plan.items() if n}
+        if not plan:
+            return None
+        margin = float(os.environ.get("DSV41_PFOPT_HIT_FREE_MIN", "4"))
+        free0, dram0 = self._trace_free_mib(), self._dram_free_mib()
+        stats = dict(
+            planned=plan,
+            need_mib_bank=sum(n * key_mib(S) for S, n in plan.items()),
+            free_mib_bank=free0,
+            dram_free_mib_bank=dram0,
+        )
+        self.stats["size_traces"] = stats
+        check_size_trace_budget(plan, free0, dram0, margin, log=self.log)
+        pt = getattr(self.p.runtime, "ptraces", None)
+        before = set(getattr(pt, "traces", {}) or {})
+        mib0 = self._trace_mib()
+        halos = os.environ.get("DSV41_PONE_APC", "0") == "1"
+        self.warm(user, sizes=self._size_requests(), park=False)
+        eng, self.engram = self.engram, False
+        try:
+            self._warm_size_hits(user, halos, grid=1024, prefix_capture=False)
+            self._drop_halos(user)
+        finally:
+            self.engram = eng
+        mib1 = self._trace_mib()
+        new = [k for k in getattr(pt, "traces", {}) or {} if k not in before]
+        got = {S: sum(1 for k in new if getattr(k, "chunk", None) == S) for S in plan}
+        stats.update(captured=got, trace_mib_bank=(mib0, mib1))
+        n_new = sum(got.values())
+        if n_new and math.isfinite(mib1 - mib0):
+            stats["measured_mib_key"] = round((mib1 - mib0) / n_new, 3)
+        self.log(
+            f"pone wire: DSV41_RFP2_FINAL_SIZES keys planned {plan}, captured {got}; trace region {mib0:.1f} -> {mib1:.1f} MiB/bank "
+            f"(measured {stats.get('measured_mib_key', float('nan'))} MiB a key: DSV41_RFP2_KEY_MIB)"
+        )
+        return stats
 
     # (the 1024 lane: requests the lane runs (pone_driver.request_size) in the boot warm and, under trace B, in the capture pass: a cold full
     #  lane chunk (zone, the whole request), a cold partial one with its served snapshot inside it (zone_p_cold; trace B's chunk key refuses a
@@ -2100,9 +2367,10 @@ class PoneBackend:
             and resume_b
         ):
             return []
-        sfx = [int(v) for v in os.environ.get("DSV41_PFOPT_HIT_SUFFIX", "").split(",") if v.strip()] or list(
-            self.MAIN_HIT_SUFFIX
-        )
+        a = max(self._added(), default=0)
+        sfx = [int(v) for v in os.environ.get("DSV41_PFOPT_HIT_SUFFIX", "").split(",") if v.strip()] or (
+            list(self.MAIN_HIT_SUFFIX) if not a else [a + 928]
+        )  # (DSV41_RFP2_FINAL_SIZES: a 2000 suffix runs at 3072 now; a + 928 (4000) keeps the tip tap inside the main-size chunk)
         cap = int(os.environ.get("DSV41_PFOPT_HIT_MAX", "0"))
         maxp = int(self.p.runtime.config.max_seq_len)
         period = c * PTS.RING // math.gcd(c, PTS.RING)
@@ -2142,7 +2410,9 @@ class PoneBackend:
             self._ph_extra_idx = extra
             return out
         seen, groups = set(), []
-        lo_h = (2 * (PD.lane_max() if PD.lane_on() else 0)) // 512 * 512 + 512
+        lo_h = (
+            max(2 * (PD.lane_max() if PD.lane_on() else 0), a) // 512 * 512 + 512
+        )  # (a: the prefix [0, h) above the added sizes too)
         for h in range(lo_h, lo_h + period + 1, 512):
             cls = (h % c, h % PTS.RING if h % c else -1)
             if cls in seen:
@@ -2183,9 +2453,12 @@ class PoneBackend:
         bind(size=)), the Engram history and parts A / B carried at h (seed_history, carry_restored from the rings: the APC's restore; the same
         host state as its halo rows), its lane chunk(s) [h, n) with the tap as tap_at; released. In the boot warm: every program; in
         capture_traces: the resumed lane keys (+ their +fin). -> requests run"""
+        # (DSV41_RFP2_FINAL_SIZES: the prefixes [0, h) of 1536 / 2048 / 2560 / 3072 run at 3072 now; they capture nothing, so every 3072 key
+        #  comes from _capture_sizes after its budget check. The lane / 5120 keys those prefixes captured are the warm list's anyway)
         return self._warm_hit_list(
-            user, halos, self._lane_hits(), "lane_hits", "lane APC-hit requests", 300, "pone-wire-hit"
-        )
+            user, halos, self._lane_hits(), "lane_hits", "lane APC-hit requests", 300, "pone-wire-hit",
+            prefix_capture=not self._added(),
+        )  # fmt: skip
 
     def _warm_hit_list(self, user, halos, hits, stat, label, id0, rid, free_min=None, prefix_capture=True):
         """the APC-hit junk requests ``hits`` [(h, n)] as _warm_lane_hits describes, for any size. ``free_min`` (MiB a bank): stop before a
@@ -2425,6 +2698,10 @@ class PoneBackend:
                 finally:
                     self.engram = eng
             if (
+                self._added()
+            ):  # (DSV41_RFP2_FINAL_SIZES: the added sizes' keys, budget-checked, before the main size's hits fill the region)
+                self._capture_sizes(user)
+            if (
                 self._main_hits()
             ):  # (DSV41_PFOPT_HIT_TRACES: the main size's resumed keys per start class, while the region has room)
                 eng, self.engram = self.engram, False
@@ -2635,8 +2912,9 @@ class PoneBackend:
             from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
 
             # (PONE_TAIL_STAIR=split: + a request whose cut chunk is a partial non-zone chunk, programs no other grid builds; tail 12:43Z)
-            sizes = self.WARM_REQUESTS + ((self.SPLIT_WARM,) if PT.stair_mode() == "split" else ())
+            sizes = self._warm_requests() + ((self.SPLIT_WARM,) if PT.stair_mode() == "split" else ())
             sizes += self._lane_requests()
+            sizes += self._size_requests()  # (DSV41_RFP2_FINAL_SIZES: the added sizes' cold finals; () when off)
             if (
                 os.environ.get("PONE_P_TRACE_B", "0") == "1"
             ):  # (the capture pass's lengths, eager here: their programs before rel7's captures)
@@ -2660,6 +2938,10 @@ class PoneBackend:
                 self._warm_lane_hits(
                     user, halos
                 )  # (PONE_P_TRACE_LANE_RESUME: the lane APC-hit requests' programs, before rel7's captures)
+                if (
+                    self._added()
+                ):  # (DSV41_RFP2_FINAL_SIZES: every start class of the added sizes' hits, before rel7's captures)
+                    self._warm_size_hits(user, halos)
                 self._warm_main_hits(
                     user, halos
                 )  # (DSV41_PFOPT_HIT_TRACES: the main-size hits' programs, before rel7's captures)
@@ -2960,6 +3242,22 @@ def release_p_slabs_all(p, sizes, slots, log=print):
     return out
 
 
+def log_mem_after_sizes(md, stages=None, log=print):
+    """DSV41_RFP2_FINAL_SIZES: the L1_SMALL and DRAM a bank left after P built every size, and P7's per-size DRAM stages (not checked: an
+    L1_SMALL or DRAM shortfall fails the size's build, pf_two_node/p7_inproc names it)"""
+    out = {}
+    try:
+        import ttnn
+
+        for name, bt in (("l1_small", ttnn.BufferType.L1_SMALL), ("dram", ttnn.BufferType.DRAM)):
+            mv = ttnn.get_memory_view(md, bt)
+            out[name] = dict(allocated=int(mv.total_bytes_allocated_per_bank), free=int(mv.total_bytes_free_per_bank))
+    except Exception as e:  # noqa: BLE001
+        out["unreadable"] = type(e).__name__
+    log(f"pone wire: DSV41_RFP2_FINAL_SIZES: after P's sizes, a bank: {out}; P stages {sorted(stages or {})}")
+    return out
+
+
 def build_backend(m, vision_install=None, log=print):
     """-> the PBackend of ``DSV41_PONE=1`` on rel7's model ``m``: ApcBackend(PoneBackend) when rel7 runs the paged APC (PoneApc), else
     the PoneBackend. Builds P (40 layers, or P7_P_LAYERS for the ladder), the store, the tail and warms every program; call it
@@ -2982,7 +3280,15 @@ def build_backend(m, vision_install=None, log=print):
         raise ValueError(
             f"pone wire: Phase A runs P's {cap.step_tokens} geometry only, DSV41_PONE_SIZES gives {cap.sizes}"
         )
-    if lane and (len(cap.sizes) != 2 or cap.sizes[-1] != cap.step_tokens):
+    added = PD.final_sizes()
+    if added:  # (DSV41_RFP2_FINAL_SIZES: the lane, the added sizes and the step; the two-size rule below otherwise)
+        bad = final_sizes_errors(os.environ, cap.sizes, cap.step_tokens, PD.p_max_seq())
+        if not lane or bad:
+            raise ValueError(
+                f"pone wire: DSV41_RFP2_FINAL_SIZES={','.join(map(str, added))}: {bad or ['needs the 1024 lane on']}"
+            )
+        log(f"pone wire: DSV41_RFP2_FINAL_SIZES: P serves {cap.sizes} (PONE_P_SIZES {os.environ.get('PONE_P_SIZES')})")
+    elif lane and (len(cap.sizes) != 2 or cap.sizes[-1] != cap.step_tokens):
         raise ValueError(
             f"pone wire: the 1024 lane serves two sizes, the lane and the step {cap.step_tokens}: DSV41_PONE_SIZES gives {cap.sizes}"
         )
@@ -3007,6 +3313,10 @@ def build_backend(m, vision_install=None, log=print):
         os.environ["DS41_HISTORY_SRC"], os.environ["DS41_INDEX_K_SOURCE"] = "slab", "served"
         PSET.refresh()
     p = Cls(m.md, nslot=slots, max_seq=max_seq, log=log, n_layers=nl)
+    if (
+        added
+    ):  # (each added size's MoE block took one more L1_SMALL words slab: what is left, and the DRAM, after P's build)
+        log_mem_after_sizes(m.md, getattr(p, "mem_stages", None), log=log)
     if os.environ.get("PONE_P_TRACE_RUN", "0") == "1":
         # (perf-trace: the trace set + the pinned persistent ids input: a persistent allocation, before the warm and rel7's captures;
         # PoneBackend.capture_traces captures after rel7's LAST capture)
