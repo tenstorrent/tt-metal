@@ -176,3 +176,21 @@ def test_pad_zero_volume_uint16_rounds_like_native_pad(device):
     x = ttnn.from_torch(torch.zeros((1, 1, 0, 64), dtype=torch.int32), dtype=ttnn.uint16, layout=TILE, device=device)
     out = ttnn.pad(x, [(0, 0), (0, 0), (0, 32), (0, 0)], 1.75)
     assert torch.equal(ttnn.to_torch(out).to(torch.int32), torch.full((1, 1, 32, 64), 2, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("shape", [[4, 0], [0, 0], [1, 1, 32, 0]], ids=["4x0", "0x0", "w0"])
+def test_clone_row_major_zero_width(device, shape):
+    out = ttnn.clone(_to_device(device, _ints(shape), RM))
+    assert list(out.shape) == shape
+
+
+# Codegen repeat already skips empty inputs; these route to the native repeat, which read zero-length pages.
+@pytest.mark.parametrize(
+    "shape, repeats",
+    [([4, 0], [1, 2]), ([4, 0], [2, 1]), ([1, 1, 1, 4, 0], [1, 1, 1, 1, 2])],
+    ids=["4x0_width", "4x0_height", "rank5"],
+)
+def test_repeat_row_major_zero_width(device, shape, repeats):
+    out = ttnn.repeat(_to_device(device, _ints(shape), RM), repeats)
+    ttnn.synchronize_device(device)
+    assert list(out.shape) == [d * r for d, r in zip(shape, repeats)]
