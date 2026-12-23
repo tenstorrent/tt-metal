@@ -105,7 +105,7 @@ inline void calculate_silu_bf16_dest() {
 //
 // Four more changes keep the stream short:
 //   a. The divisor is built negated as -(1 + e^-x). The multiply-add gives the sign. One SFPSETEXP sets the exponent
-//      of the divisor to 127.The scale factor of the reciprocal is multiplied by 0.5 because the divisor is negated.
+//      of the divisor to 127. The scale factor of the reciprocal is multiplied by 0.5 because the divisor is negated.
 //   b. A trip handles two rows. The first row has x in LREG4 and the second row has x in LREG7. Each row loads the x of
 //   the
 //      next row into the other register, which removes the copy of x. The second row of a trip is the same code with
@@ -113,7 +113,87 @@ inline void calculate_silu_bf16_dest() {
 //      the last trip.
 //   c. The polynomial for e^-f uses c2 = 0.5 and a c5 that fp16 holds exactly. Each of the two takes one SFPLOADI
 //      instead of two. c3 and c4 are fitted for these two values. The error of the polynomial is 0.09 * 2^-24.
-//   d. When a call starts, -ln2_hi lol sits between the first multiply and the rounding.
+//   d. At the start of a call, the load of -ln2_hi sits between the first multiply and the rounding. An SFPNOP would
+//      wait there otherwise.
+//
+// One row of the fp32 kernel: CUR is the register that holds x of the row. NEXT is the register that receives x of the
+// next row. A trip handles two rows. The first row has CUR = LREG4 and NEXT = LREG7 and the second row has them the
+// other way round. The head is the first 14 instructions of a row, the polynomial. The first row records them in the
+// replay buffer once and replays them afterwards. The second row does not use the replay buffer.
+template <int CUR, int NEXT>
+sfpi_inline void silu_fp32_row_head() {
+    TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG2, CUR, NEXT, 0);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, 0x15a5);
+    TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, NEXT, p_sfpu::LREG1, 0);
+    TTI_SFPLOADI(NEXT, sfpi::SFPLOADI_MOD0_FLOATA, 0xa049);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, NEXT, p_sfpu::LREG0, 0);
+    TTI_SFPLOADI(NEXT, sfpi::SFPLOADI_MOD0_USHORT, 0xac38);
+    TTI_SFPLOADI(NEXT, sfpi::SFPLOADI_MOD0_UPPER, 0x3d2a);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, NEXT, p_sfpu::LREG0, 0);
+    TTI_SFPLOADI(NEXT, sfpi::SFPLOADI_MOD0_USHORT, 0xaa48);
+    TTI_SFPLOADI(NEXT, sfpi::SFPLOADI_MOD0_UPPER, 0xbe2a);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, NEXT, p_sfpu::LREG0, 0);
+    TTI_SFPLOADI(NEXT, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f00);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, NEXT, p_sfpu::LREG0, 0);
+    TTI_SFPABS(0, p_sfpu::LREG6, p_sfpu::LREG6, 0);
+}
+
+template <int CUR, int NEXT>
+sfpi_inline void silu_fp32_row_rest() {
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
+    TTI_SFPSETSGN(0, p_sfpu::LREG6, p_sfpu::LREG5, 0);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
+    TTI_SFPIADD(4095, p_sfpu::LREG0, p_sfpu::LREG0, 5);
+    TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+    TTI_SFPEXEXP(0, p_sfpu::LREG1, p_sfpu::LREG6, 1);
+    TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG5, 6);
+    // Lanes with e >= 190: e -= 8 and x *= 2^-8
+    TTI_SFPIADD(3906, p_sfpu::LREG5, p_sfpu::LREG6, 9);
+    TTI_SFPIADD(4088, p_sfpu::LREG5, p_sfpu::LREG5, 5);
+    TTI_SFPMULI(0x3b80, CUR, 0);
+    TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
+    TTI_SFPIADD(4095, p_sfpu::LREG5, p_sfpu::LREG6, 9);
+    TTI_SFPADDI(32640, p_sfpu::LREG0, 0);
+    TTI_SFPIADD(3841, p_sfpu::LREG5, p_sfpu::LREG6, 1);
+    TTI_SFPMOV(0, p_sfpu::LREG5, p_sfpu::LREG0, 0);
+    TTI_SFPSETEXP(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+    TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
+    // The negated divisor -(1 + e^-x) and its mantissa with exponent 127
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
+    TTI_SFPLOAD(NEXT, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 2);
+    TTI_SFPSETEXP(127, p_sfpu::LREG0, p_sfpu::LREG1, 1);
+    TTI_SFPMAD(p_sfpu::LREG12, p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG5, 0);
+    TTI_SFPNOT(0, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+    TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG14, p_sfpu::LREG5, 0);
+    TTI_SFPSETMAN(0, p_sfpu::LREG0, p_sfpu::LREG0, 1);
+    TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG6, 0);
+    TTI_SFPMULI(16128, p_sfpu::LREG0, 0);
+    TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::LREG5, 0);
+    TTI_SFPMUL(p_sfpu::LREG3, NEXT, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
+    TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG6, p_sfpu::LREG6, 7);
+    TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LREG5, 0);
+    TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, 0xbe8e);
+    TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+    TTI_SFPCAST(p_sfpu::LREG6, p_sfpu::LREG5, 0);
+    TTI_SFPMUL(CUR, p_sfpu::LREG0, p_sfpu::LCONST_0, CUR, 0);
+    TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_UPPER, 0xb5bf);
+    TTI_SFPSTORE(CUR, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
+    TTI_INCRWC(0, 2, 0, 0);
+}
+
+// The head of a row that has CUR = LREG4: RECORD is true for the first row of a call which records the head.
+// Every other row of that kind replays it.
+template <bool RECORD>
+sfpi_inline void silu_fp32_first_row_head() {
+    if constexpr (RECORD) {
+        TTI_REPLAY(0, 14, 1, 1);
+        silu_fp32_row_head<p_sfpu::LREG4, p_sfpu::LREG7>();
+    } else {
+        TTI_REPLAY(0, 14, 0, 0);
+    }
+}
+
 template <int ITERATIONS>
 inline void calculate_silu_fp32_dest() {
     TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_USHORT, 0xaa3b);
@@ -130,181 +210,19 @@ inline void calculate_silu_fp32_dest() {
     #pragma GCC unroll 1
     for (int d = 0; d + 1 < ITERATIONS; d += 2) {
         if (d == 0) {
-            TTI_REPLAY(0, 14, 1, 1);
-            TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG2, p_sfpu::LREG4, p_sfpu::LREG7, 0);
-            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, 0x15a5);
-            TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG1, 0);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATA, 0xa049);
-            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_USHORT, 0xac38);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, 0x3d2a);
-            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_USHORT, 0xaa48);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, 0xbe2a);
-            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f00);
-            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
-            TTI_SFPABS(0, p_sfpu::LREG6, p_sfpu::LREG6, 0);
+            silu_fp32_first_row_head<true>();
         } else {
-            TTI_REPLAY(0, 14, 0, 0);
+            silu_fp32_first_row_head<false>();
         }
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
-        TTI_SFPSETSGN(0, p_sfpu::LREG6, p_sfpu::LREG5, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
-        TTI_SFPIADD(4095, p_sfpu::LREG0, p_sfpu::LREG0, 5);
-        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
-        TTI_SFPEXEXP(0, p_sfpu::LREG1, p_sfpu::LREG6, 1);
-        TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG5, 6);
-        // Lanes with e >= 190: e -= 8 and x *= 2^-8
-        TTI_SFPIADD(3906, p_sfpu::LREG5, p_sfpu::LREG6, 9);
-        TTI_SFPIADD(4088, p_sfpu::LREG5, p_sfpu::LREG5, 5);
-        TTI_SFPMULI(0x3b80, p_sfpu::LREG4, 0);
-        TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
-        TTI_SFPIADD(4095, p_sfpu::LREG5, p_sfpu::LREG6, 9);
-        TTI_SFPADDI(32640, p_sfpu::LREG0, 0);
-        TTI_SFPIADD(3841, p_sfpu::LREG5, p_sfpu::LREG6, 1);
-        TTI_SFPMOV(0, p_sfpu::LREG5, p_sfpu::LREG0, 0);
-        TTI_SFPSETEXP(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
-        TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
-        // The negated divisor -(1 + e^-x) and its mantissa with exponent 127
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
-        TTI_SFPLOAD(p_sfpu::LREG7, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 2);
-        TTI_SFPSETEXP(127, p_sfpu::LREG0, p_sfpu::LREG1, 1);
-        TTI_SFPMAD(p_sfpu::LREG12, p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG5, 0);
-        TTI_SFPNOT(0, p_sfpu::LREG0, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG14, p_sfpu::LREG5, 0);
-        TTI_SFPSETMAN(0, p_sfpu::LREG0, p_sfpu::LREG0, 1);
-        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG6, 0);
-        TTI_SFPMULI(16128, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::LREG5, 0);
-        TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
-        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG6, p_sfpu::LREG6, 7);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LREG5, 0);
-        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, 0xbe8e);
-        TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
-        TTI_SFPCAST(p_sfpu::LREG6, p_sfpu::LREG5, 0);
-        TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
-        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_UPPER, 0xb5bf);
-        TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
-        TTI_INCRWC(0, 2, 0, 0);
-        // Second row where LREG4 and LREG7 swapped
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG2, p_sfpu::LREG7, p_sfpu::LREG4, 0);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, 0x15a5);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG1, 0);
-        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATA, 0xa049);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG0, 0);
-        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_USHORT, 0xac38);
-        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_UPPER, 0x3d2a);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG0, 0);
-        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_USHORT, 0xaa48);
-        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_UPPER, 0xbe2a);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG0, 0);
-        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f00);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG0, 0);
-        TTI_SFPABS(0, p_sfpu::LREG6, p_sfpu::LREG6, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
-        TTI_SFPSETSGN(0, p_sfpu::LREG6, p_sfpu::LREG5, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
-        TTI_SFPIADD(4095, p_sfpu::LREG0, p_sfpu::LREG0, 5);
-        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
-        TTI_SFPEXEXP(0, p_sfpu::LREG1, p_sfpu::LREG6, 1);
-        TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG5, 6);
-        // Lanes with e >= 190: e -= 8 and x *= 2^-8
-        TTI_SFPIADD(3906, p_sfpu::LREG5, p_sfpu::LREG6, 9);
-        TTI_SFPIADD(4088, p_sfpu::LREG5, p_sfpu::LREG5, 5);
-        TTI_SFPMULI(0x3b80, p_sfpu::LREG7, 0);
-        TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
-        TTI_SFPIADD(4095, p_sfpu::LREG5, p_sfpu::LREG6, 9);
-        TTI_SFPADDI(32640, p_sfpu::LREG0, 0);
-        TTI_SFPIADD(3841, p_sfpu::LREG5, p_sfpu::LREG6, 1);
-        TTI_SFPMOV(0, p_sfpu::LREG5, p_sfpu::LREG0, 0);
-        TTI_SFPSETEXP(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
-        TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
-        // The negated divisor -(1 + e^-x) and its mantissa with exponent 127
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
-        TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 2);
-        TTI_SFPSETEXP(127, p_sfpu::LREG0, p_sfpu::LREG1, 1);
-        TTI_SFPMAD(p_sfpu::LREG12, p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG5, 0);
-        TTI_SFPNOT(0, p_sfpu::LREG0, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG14, p_sfpu::LREG5, 0);
-        TTI_SFPSETMAN(0, p_sfpu::LREG0, p_sfpu::LREG0, 1);
-        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG6, 0);
-        TTI_SFPMULI(16128, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::LREG5, 0);
-        TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG4, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
-        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG6, p_sfpu::LREG6, 7);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LREG5, 0);
-        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, 0xbe8e);
-        TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
-        TTI_SFPCAST(p_sfpu::LREG6, p_sfpu::LREG5, 0);
-        TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG7, 0);
-        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_UPPER, 0xb5bf);
-        TTI_SFPSTORE(p_sfpu::LREG7, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
-        TTI_INCRWC(0, 2, 0, 0);
+        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>();
+        // The next row: x is already in place and needs no copy.
+        silu_fp32_row_head<p_sfpu::LREG7, p_sfpu::LREG4>();
+        silu_fp32_row_rest<p_sfpu::LREG7, p_sfpu::LREG4>();
     }
     if constexpr (ITERATIONS % 2 == 1) {
         // An odd count ends with one more row of the first kind.
-        if (ITERATIONS == 1) {
-            TTI_REPLAY(0, 14, 1, 1);
-            TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG2, p_sfpu::LREG4, p_sfpu::LREG7, 0);
-            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, 0x15a5);
-            TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG1, 0);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATA, 0xa049);
-            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_USHORT, 0xac38);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, 0x3d2a);
-            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_USHORT, 0xaa48);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, 0xbe2a);
-            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
-            TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f00);
-            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
-            TTI_SFPABS(0, p_sfpu::LREG6, p_sfpu::LREG6, 0);
-        } else {
-            TTI_REPLAY(0, 14, 0, 0);
-        }
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
-        TTI_SFPSETSGN(0, p_sfpu::LREG6, p_sfpu::LREG5, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
-        TTI_SFPIADD(4095, p_sfpu::LREG0, p_sfpu::LREG0, 5);
-        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
-        TTI_SFPEXEXP(0, p_sfpu::LREG1, p_sfpu::LREG6, 1);
-        TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG5, 6);
-        // Lanes with e >= 190: e -= 8 and x *= 2^-8
-        TTI_SFPIADD(3906, p_sfpu::LREG5, p_sfpu::LREG6, 9);
-        TTI_SFPIADD(4088, p_sfpu::LREG5, p_sfpu::LREG5, 5);
-        TTI_SFPMULI(0x3b80, p_sfpu::LREG4, 0);
-        TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
-        TTI_SFPIADD(4095, p_sfpu::LREG5, p_sfpu::LREG6, 9);
-        TTI_SFPADDI(32640, p_sfpu::LREG0, 0);
-        TTI_SFPIADD(3841, p_sfpu::LREG5, p_sfpu::LREG6, 1);
-        TTI_SFPMOV(0, p_sfpu::LREG5, p_sfpu::LREG0, 0);
-        TTI_SFPSETEXP(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
-        TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
-        // The negated divisor -(1 + e^-x) and its mantissa with exponent 127
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
-        TTI_SFPLOAD(p_sfpu::LREG7, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 2);
-        TTI_SFPSETEXP(127, p_sfpu::LREG0, p_sfpu::LREG1, 1);
-        TTI_SFPMAD(p_sfpu::LREG12, p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG5, 0);
-        TTI_SFPNOT(0, p_sfpu::LREG0, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG14, p_sfpu::LREG5, 0);
-        TTI_SFPSETMAN(0, p_sfpu::LREG0, p_sfpu::LREG0, 1);
-        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG6, 0);
-        TTI_SFPMULI(16128, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::LREG5, 0);
-        TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
-        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG6, p_sfpu::LREG6, 7);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LREG5, 0);
-        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, 0xbe8e);
-        TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
-        TTI_SFPCAST(p_sfpu::LREG6, p_sfpu::LREG5, 0);
-        TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
-        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_UPPER, 0xb5bf);
-        TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
-        TTI_INCRWC(0, 2, 0, 0);
+        silu_fp32_first_row_head<ITERATIONS == 1>();
+        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>();
     }
 }
 
