@@ -61,16 +61,16 @@ class SFTConfig:
             memory usage at the cost of ~30 % extra compute.  Sets the
             model's ``runner_type`` to ``MemoryEfficient``.
         eval_on_start: Also validate before the first step, after
-            ``on_train_begin``, when the run starts fresh at step 0 (a resumed
-            run does not, even if resumed from step 0). Without an eval
-            dataloader it does nothing, as ``eval_interval`` does.
-        eval_on_end: Also validate after the last step, before
-            ``on_train_end``, unless the run already validated at that step
-            (via ``eval_interval`` or, when 0 steps ran, ``eval_on_start``).
-            Without an eval dataloader it does nothing.
-        save_on_end: Also save the last step (when ``step > 0``), after its
-            validation and before ``on_train_end``, unless the run just did at
-            its ``save_interval`` or resumed from that step.
+            ``on_train_begin``, when ``self.step == 0`` (a resumed run at
+            ``step > 0`` does not). Without an eval dataloader it does nothing,
+            as ``eval_interval`` does.
+        eval_on_end: Also validate after the last training step, before
+            ``on_train_end``, unless the run already validated at that step via
+            ``eval_interval``. Without an eval dataloader (or when 0 steps run)
+            it does nothing.
+        save_on_end: Also save after the last training step (when ``step > 0``),
+            after its validation and before ``on_train_end``, unless the run
+            already saved at that step via ``save_interval``.
     """
 
     # ---- loop ----
@@ -210,7 +210,9 @@ class SFTTrainer:
             ``runner_type`` is switched to ``MemoryEfficient``, which
             recomputes activations during backward instead of caching them.
         """
-        if (config.save_interval > 0 or config.save_on_end) and not config.checkpoint_dir:
+        if (config.save_interval > 0 or config.save_on_end) and (
+            not config.checkpoint_dir or (isinstance(config.checkpoint_dir, str) and not config.checkpoint_dir.strip())
+        ):
             raise ValueError("checkpoint_dir must be a non-empty path when save_interval > 0 or save_on_end is True")
 
         if config.seed is not None:
@@ -229,7 +231,6 @@ class SFTTrainer:
         self.eval_dataloader = eval_dataloader
         self.config = config
         self.step = 0  # 0-based; incremented after each optimizer step
-        self._saved_step: Optional[int] = None  # the step of the newest checkpoint saved or loaded
 
         self._optimizer = self._build_optimizer(optimizer, precision)
         self._warn_about_fp32_frozen_parameters()
@@ -253,7 +254,7 @@ class SFTTrainer:
         self._loss_composer = self._build_loss_composer(loss_composer)
         self._checkpoint_saver = checkpoint_saver
         self._checkpoint_loader = checkpoint_loader
-        self._mask_validated = False
+        self._validated_masks: set[str] = set()
 
     # ------------------------------------------------------------------
     # Public API
@@ -265,9 +266,9 @@ class SFTTrainer:
 
     @property
     def epoch(self) -> Optional[int]:
-        """The 0-based epoch of the training data the last step trained on (before the first step, of the data the
-        run starts on), as the train dataloader counts it (``InMemoryDataloader.epoch``); None for a dataloader that
-        counts no epochs. A step whose micro-batches run past the end of an epoch is in the next one."""
+        """The 0-based epoch of the training data the last step trained on, as the train dataloader counts it
+        (``InMemoryDataloader.epoch``); None for a dataloader that counts no epochs. A step whose micro-batches run
+        past the end of an epoch is in the next one."""
         return getattr(self.train_dataloader, "epoch", None)
 
     def train(self) -> None:
@@ -285,10 +286,8 @@ class SFTTrainer:
         for cb in list(self._callbacks):
             cb.on_train_begin(self)
         cfg = self.config
-        validated = None  # the step this run last validated, which its end doesn't validate again
-        if cfg.eval_on_start and self.step == 0 and self._saved_step is None and self.eval_dataloader is not None:
+        if cfg.eval_on_start and self.step == 0 and self.eval_dataloader is not None:
             self._eval()
-            validated = self.step
         data_iter = iter(self.train_dataloader)
 
         def _next_batch() -> Batch:
@@ -363,29 +362,26 @@ class SFTTrainer:
                 (cfg.eval_interval > 0 and self.step % cfg.eval_interval == 0) or (is_last and cfg.eval_on_end)
             )
             if should_eval:
-                self._eval(
-                    report=lambda val_loss: bar.set_postfix(
-                        {
-                            "loss": f"{step_loss:.4f}",
-                            "val_loss": f"{val_loss:.4f}",
-                            "lr": f"{lr:.2e}",
-                        },
-                        refresh=False,
-                    )
+                val_loss = self._eval()
+                bar.set_postfix(
+                    {
+                        "loss": f"{step_loss:.4f}",
+                        "val_loss": f"{val_loss:.4f}",
+                        "lr": f"{lr:.2e}",
+                    },
+                    refresh=False,
                 )
-                validated = self.step
 
-            if cfg.save_interval > 0 and self.step % cfg.save_interval == 0 and self.step > 0:
+            should_save = (
+                (cfg.save_interval > 0 and self.step % cfg.save_interval == 0) or (is_last and cfg.save_on_end)
+            ) and self.step > 0
+            if should_save:
                 self._save()
 
             profiler_marker(None, f"iteration_{self.step}", dump_results=True)
             if self.step == start_step + 1:
                 profiler_marker(None, "compilation_finished")
 
-        if cfg.eval_on_end and validated != self.step and self.eval_dataloader is not None:
-            self._eval()
-        if cfg.save_on_end and self.step > 0 and self._saved_step != self.step:
-            self._save()
         for cb in list(self._callbacks):
             cb.on_train_end(self)
 
@@ -413,7 +409,7 @@ class SFTTrainer:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _compute_loss(self, batch: Batch):
+    def _compute_loss(self, batch: Batch, *, split: str = "train"):
         """Forward pass + loss computation.
 
         If *compute_loss_func* was provided it is called instead of the
@@ -426,10 +422,10 @@ class SFTTrainer:
         # Validate loss_mask normalisation: for a standard SFT collate the mask
         # should sum to B*T (one entry per token position).  A large deviation
         # usually indicates a custom collate that forgot to normalise.
-        # Checked once on the first batch — repeating it would force a
+        # Checked once on the first batch per split — repeating it would force a
         # device→host sync every step.
-        if batch.loss_mask is not None and not self._mask_validated:
-            self._mask_validated = True
+        if batch.loss_mask is not None and split not in self._validated_masks:
+            self._validated_masks.add(split)
             mask_np = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
             B, _, T, _ = mask_np.shape
             expected = float(B * T)
@@ -445,30 +441,20 @@ class SFTTrainer:
                 )
 
         loss = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE)  # [B, 1, T, 1]
-        if batch.loss_mask is not None:
-            loss = loss * batch.loss_mask  # zero out prompt + padding
+        loss = loss * batch.loss_mask  # zero out prompt + padding
         return ttml.ops.unary.mean(loss)
 
-    def _eval(self, report: Optional[Callable[[float], None]] = None) -> float:
-        """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the mean batch loss.
-
-        Returns ``float("nan")`` when *eval_dataloader* yields no batches. ``report(loss)``, when given, runs before
-        ``on_eval_end``; the loop shows the loss on its progress bar.
-        """
+    def _eval(self) -> float:
+        """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the mean batch loss."""
         self.model.eval()
         losses = []
         with no_grad():
             for batch in self.eval_dataloader:
-                loss = self._compute_loss(batch)
+                loss = self._compute_loss(batch, split="eval")
                 losses.append(float(loss.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer).mean()))
                 ttml.autograd.AutoContext.get_instance().reset_graph()
-        for _, mod in getattr(self.model, "named_modules", lambda: ())():
-            if getattr(mod, "_fsdp_state", None) is not None:
-                mod.reshard()
         self.model.train()
-        val_loss = float(np.mean(losses)) if losses else float("nan")
-        if report is not None:
-            report(val_loss)
+        val_loss = float(np.mean(losses))
         for cb in list(self._callbacks):
             cb.on_eval_end(self, self.step, val_loss)
         return val_loss
@@ -476,7 +462,6 @@ class SFTTrainer:
     def _save(self) -> None:
         """Save the current step through :meth:`_save_checkpoint` and fire ``on_save(step, path)``."""
         save_path = self._save_checkpoint()
-        self._saved_step = self.step
         for cb in list(self._callbacks):
             cb.on_save(self, self.step, save_path)
 
@@ -548,7 +533,7 @@ class SFTTrainer:
         """
         if self._checkpoint_loader is not None:
             step = int(self._checkpoint_loader(self, path))
-            self.step = self._saved_step = step
+            self.step = step
             return step
 
         with open(path, "rb") as f:
@@ -562,7 +547,7 @@ class SFTTrainer:
                 continue
             ttml.autograd.assign_numpy(params[name], arr)
 
-        self.step = self._saved_step = step
+        self.step = step
         return step
 
     def _build_optimizer(self, optimizer: Any, precision: Optional[dict] = None):
