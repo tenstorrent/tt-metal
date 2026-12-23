@@ -366,10 +366,11 @@ inline void row_pass_tile_end_slots()
  * unread.
  *
  * The pass records its replay body at the top of replay bank 0 (@ref broadcast_replay_base): column GROUPS 1 slots 28 to 30, column GROUPS 2 slots 24 to 30,
- * row slots 19 to 30 (4 for phase 0, 3 for a later phase, @ref ROW_PASS_TILE_END_LEN for the end of the tile). An SFPU op that records a body into those
- * slots and the pass overwrite each other: gcd (slots 0 to 28) overlaps every pass, lcm (0 to 27) every pass but column GROUPS 1, and a body that ends below
- * slot 19 (tanh, gelu, mac, the quant family 0 to 18, ...) overlaps none of them. A flow that runs such an op and this multiply with one init each loses
- * whichever recorded first: run the init of the one that ran first again before its next use (the lcm init has the same note).
+ * row slots 19 to 30 (4 for phase 0, 3 for a later phase, @ref ROW_PASS_TILE_END_LEN for the end of the tile; 23 to 30 with acc_to_dest, where phase 0 is a
+ * later phase). An SFPU op that records a body into those slots and the pass overwrite each other: gcd (slots 0 to 28) overlaps every pass, lcm (0 to 27)
+ * every pass but column GROUPS 1, and a body that ends below slot 19 (tanh, gelu, mac, the quant family 0 to 18, ...) overlaps none of them. A flow that
+ * runs such an op and this multiply with one init each loses whichever recorded first: run the init of the one that ran first again before its next use (the
+ * lcm init has the same note).
  *
  * Only ELWMUL has a fidelity above LoFi (init static_asserts it), so the gate that reaches this function is false for ELWADD and ELWSUB.
  *
@@ -423,31 +424,51 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
         constexpr std::uint32_t TILE_END_SLOTS    = ROW_PASS ? ROW_PASS_TILE_END_LEN : 0;
         constexpr std::uint32_t REPLAY_LEN        = PHASE0_SLOTS + LATER_PHASE_SLOTS + TILE_END_SLOTS;
         constexpr std::uint32_t REPLAY_BASE       = broadcast_replay_base<REPLAY_LEN>();
-        load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
-            [acc_to_dest]
-            {
-                if (acc_to_dest)
+        // A row pass releases no SrcB post inside a phase, so its accumulating phase 0 is a later phase: init records no phase 0 slots.
+        const bool phase0_is_later = ROW_PASS && acc_to_dest;
+        if (phase0_is_later)
+        {
+            load_replay_buf<REPLAY_BASE + PHASE0_SLOTS, LATER_PHASE_SLOTS + TILE_END_SLOTS>(
+                []
                 {
-                    face_pairs_phase0_slots<BROADCAST_TYPE, GROUPS, 1 /*ACC*/>();
-                }
-                else
+                    face_pairs_later_phase_slots<BROADCAST_TYPE, GROUPS>();
+                    if constexpr (ROW_PASS)
+                    {
+                        row_pass_tile_end_slots();
+                    }
+                });
+        }
+        else
+        {
+            load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
+                [acc_to_dest]
                 {
-                    face_pairs_phase0_slots<BROADCAST_TYPE, GROUPS, 0 /*ACC*/>();
-                }
-                face_pairs_later_phase_slots<BROADCAST_TYPE, GROUPS>();
-                if constexpr (ROW_PASS)
-                {
-                    row_pass_tile_end_slots();
-                }
-            });
+                    if (acc_to_dest)
+                    {
+                        face_pairs_phase0_slots<BROADCAST_TYPE, GROUPS, 1 /*ACC*/>();
+                    }
+                    else
+                    {
+                        face_pairs_phase0_slots<BROADCAST_TYPE, GROUPS, 0 /*ACC*/>();
+                    }
+                    face_pairs_later_phase_slots<BROADCAST_TYPE, GROUPS>();
+                    if constexpr (ROW_PASS)
+                    {
+                        row_pass_tile_end_slots();
+                    }
+                });
+        }
         ckernel_template temp(
             GROUPS /*outer loop: passes, as many as the row groups per face*/,
-            fidelity.phase_count - 1 /*inner loop: later phases*/,
+            phase0_is_later ? fidelity.phase_count : fidelity.phase_count - 1 /*inner loop: the phases after the start op*/,
             TT_OP_REPLAY(
                 REPLAY_BASE + PHASE0_SLOTS /*start_idx*/, LATER_PHASE_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
             TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
-        temp.set_start_op(
-            TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, PHASE0_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        if (!phase0_is_later)
+        {
+            temp.set_start_op(
+                TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, PHASE0_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        }
         temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
         if constexpr (ROW_PASS)
         {
