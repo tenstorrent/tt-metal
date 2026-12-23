@@ -388,7 +388,6 @@ from ttml.trainers import GRPOConfig
 | `num_iterations` | `int` | — | `num_iterations` | Number of training passes over each batch of completions (mini-epochs). |
 | `epsilon` | `float` | — | `epsilon` | Clipping parameter for the GRPO surrogate loss (analogous to PPO clip range). |
 | `loss_type` | `str` | `"grpo"` | `loss_type` | How the surrogate loss sums the tokens. `"grpo"`: each completion's token sum is divided by its length, then averaged over completions. `"dr_grpo"`: the token sum of all completions is divided by `completions * max_completion_length`. Other TRL values are not supported; TRL's default is `"dapo"`. The advantages subtract the group mean and are not divided by the group std, as TRL `scale_rewards="none"` (TRL's default is `"group"`). |
-| `mask_truncated_completions` | `bool` | `False` | `mask_truncated_completions` | When `True`, a completion that does not end with a stop token (it reached `max_completion_length`) gets no loss. Its reward still counts in the group mean of the advantages. |
 | `importance_sampling` | `str` | `"ppo-is"` | — | `"ppo-is"` or `"decoupled-tis"`; see [Importance sampling](#importance-sampling). TRL has no PPO-IS. TRL's `vllm_importance_sampling_mode="token_truncate"` is `"decoupled-tis"` only without `top_k` and `top_p`: TRL computes the trainer's log-probs over the top-k/top-p tokens of each step, and this trainer uses the full vocabulary. TRL's default since v0.26.0 is `"sequence_mask"`, which is neither of the two. |
 | `tis_cap` | `float` | `2.0` | `vllm_importance_sampling_clip_max` | The cap C of the `"decoupled-tis"` weight `min(pi_prox / pi_rollout, C)`. Must be finite and > 0. Checked only with `"decoupled-tis"`. |
 | `prompts_to_train` | `int` | — | *(use `max_steps`)* | Total number of prompts to train on. Unlike TRL which uses `max_steps`, this directly specifies the data budget. Equivalent to `max_steps * (per_device_train_batch_size * num_devices * gradient_accumulation_steps / num_generations)`. **Currently, `prompts_to_train` must be divisible by the generation batch size in prompts (`per_device_train_batch_size * num_devices * gradient_accumulation_steps / num_generations`) to avoid a ragged final batch.** |
@@ -546,9 +545,7 @@ messages gets the chat template, with the tool schemas in the system prompt. The
 
 A completion holds all turns and the tool responses. The tool-response tokens have log-prob 0.0 and
 `RolloutBatch.loss_mask` 0.0, so the GRPO loss uses only the sampled tokens (also the `<|im_end|>` after
-`</tool_call>`). The reward functions get the decoded completion with all turns. A row that ends on a tool call
-(the tool responses do not fit `max_completion_length`, or `max_turns` ends) ends with `<|im_end|>`, so
-`mask_truncated_completions` keeps it, as in TRL.
+`</tool_call>`). The reward functions get the decoded completion with all turns.
 
 ---
 

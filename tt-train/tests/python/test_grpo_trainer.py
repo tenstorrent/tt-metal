@@ -75,7 +75,6 @@ from ttml.trainers.grpo_trainer import (
     build_rollout_sampler,
     grpo_ttml_model,
     layout_microbatch,
-    mask_truncated,
     place_old_nlog_probs,
     save_checkpoint,
 )
@@ -1077,30 +1076,6 @@ def test_optimize_decoupled_tis_gives_each_micro_batch_its_prox(monkeypatch):
     assert trainer.metrics["prox_mismatch_mean"] == pytest.approx(1.35)
 
 
-def test_optimize_masks_truncated_completions(monkeypatch):
-    masks = []
-    monkeypatch.setattr(
-        GRPOTrainer, "_compute_loss_and_backward", lambda self, nlog_new, m, old, adv, n, **kwargs: masks.append(m)
-    )
-    monkeypatch.setattr(
-        GRPOTrainer,
-        "_compute_policy_nlog_probs",
-        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32)),
-    )
-    trainer = _host_optimize_trainer(mask_truncated_completions=True)
-    trainer.tokenizer = SimpleNamespace(
-        eos_token_id=9, pad_token_id=None, unk_token_id=None, convert_tokens_to_ids=lambda token: None
-    )
-    batch = RolloutBatch(
-        weight_version=0,
-        prompts=[[1, 2], [1, 2]],
-        completions=[[3, 4, 9], [3, 4, 5]],
-        logprobs=np.full((2, 4), -0.5, dtype=np.float32),
-    )
-    trainer._optimize(batch, np.zeros(2, dtype=np.float32))
-    np.testing.assert_array_equal(masks[0][:, :5], [[0.0, 1.0, 1.0, 1.0, 0.0], [0.0] * 5])
-
-
 def test_optimize_gives_each_micro_batch_its_loss_mask_rows(monkeypatch):
     masks = []
     monkeypatch.setattr(
@@ -1125,15 +1100,6 @@ def test_optimize_gives_each_micro_batch_its_loss_mask_rows(monkeypatch):
     trainer._optimize(batch, np.zeros(4, dtype=np.float32))
     np.testing.assert_array_equal(masks[0][:, :5], [[0.0, 1.0, 0.0, 1.0, 0.0]] * 2)
     np.testing.assert_array_equal(masks[1][:, :5], [[0.0, 0.0, 1.0, 1.0, 0.0]] * 2)
-
-
-def test_mask_truncated_zeroes_completions_without_a_stop_token():
-    loss_mask = np.zeros((3, 4), dtype=np.float32)
-    loss_mask[:, :3] = [1.0, 0.0, 1.0]
-    mask = mask_truncated([[3, 4, 9], [3, 4, 5], []], loss_mask, {9}, 4)
-    np.testing.assert_array_equal(mask, [[1.0, 0.0, 1.0, 0.0], [0.0] * 4, [0.0] * 4])
-    np.testing.assert_array_equal(loss_mask[1, :3], [1.0, 0.0, 1.0])
-    np.testing.assert_array_equal(mask_truncated([[9], [5]], None, {9}, 2), [[1.0, 1.0], [0.0, 0.0]])
 
 
 def _to_capitals_chat_prompt(tokenizer, user_text: str) -> str:
