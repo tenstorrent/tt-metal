@@ -287,3 +287,9 @@ def test_kv_cache_pcc_check_gates_image_from_metadata(
 def test_runspec_rejects_isl_on_image_trace(image_trace, expect_error):
     with expect_error(ValueError, "has images"):
         h.RunSpec.parse(f"trace={image_trace[0]} isl=8", None)
+
+
+def test_runspec_images(golden_root, image_trace, expect_error):
+    assert h.RunSpec.parse(f"trace={image_trace[0]} images=1", None).images == 1
+    with expect_error(ValueError, "has 0"):
+        h.RunSpec.parse("trace=t_5k images=1", golden_root)

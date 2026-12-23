@@ -58,6 +58,7 @@ The script generates a trace directory with:
 {out_dir}/
     metadata.json           # Prompt, token IDs, model info, images
     image_rows.safetensors  # With --image-rows: the image's rows ("rows", bf16)
+    image_rows.safetensors.sha256  # Their checksum: `sha256sum -c image_rows.safetensors.sha256`
     kv_cache/
         layer_0.safetensors # Contains separate K and V caches
         layer_1.safetensors

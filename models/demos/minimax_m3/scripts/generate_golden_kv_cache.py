@@ -57,6 +57,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import resource
@@ -247,13 +248,10 @@ def main():
     }
     dtype = dtype_map[args.dtype]
 
-    out_dir = args.out
-    out_dir.mkdir(parents=True, exist_ok=True)
-    kv_cache_dir = out_dir / "kv_cache"
-    kv_cache_dir.mkdir(exist_ok=True)
-
     if args.token_ids_from:
         source = json.loads((args.token_ids_from / "metadata.json").read_text())
+        if source.get("images"):
+            raise ValueError(f"{args.token_ids_from} has images: its token ids alone would drop their rows")
         prompt, prompt_length_chars = source["prompt"], source["prompt_length_chars"]
         use_chat_template = source["chat_template"]
         token_ids = source["token_ids"][: args.max_tokens]
@@ -269,11 +267,20 @@ def main():
         use_chat_template = not args.no_chat_template
         token_ids, seq_len = tokenize_prompt(tokenizer, prompt, args.max_tokens, use_chat_template)
         print(f"[load] tokenized to {seq_len} tokens", flush=True)
+
+    out_dir = args.out
+    out_dir.mkdir(parents=True, exist_ok=True)
+    kv_cache_dir = out_dir / "kv_cache"
+    kv_cache_dir.mkdir(exist_ok=True)
+
     images = []
     if args.image_rows:
         token_ids, image_start, rows = insert_image(model_path, token_ids, args.image_rows, args.image_at)
         seq_len = len(token_ids)
-        save_file({"rows": rows.contiguous()}, str(out_dir / "image_rows.safetensors"))
+        rows_path = out_dir / "image_rows.safetensors"
+        save_file({"rows": rows.contiguous()}, str(rows_path))
+        digest = hashlib.sha256(rows_path.read_bytes()).hexdigest()
+        (out_dir / "image_rows.safetensors.sha256").write_text(f"{digest}  image_rows.safetensors\n")
         images.append({"start_pos": image_start, "num_tokens": len(rows), "source": str(args.image_rows)})
         print(f"[load] image of {len(rows)} tokens at {image_start}: {seq_len} tokens", flush=True)
 

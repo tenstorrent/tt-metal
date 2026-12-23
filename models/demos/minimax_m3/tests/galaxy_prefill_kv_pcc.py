@@ -57,6 +57,7 @@ Multi-run mode (load weights + compile ONCE, then run many specs against the res
                                                                                      [default: trace length]
                         capacity=N         KV-cache capacity for this run (tokens; rounded up to a chunk
                                            multiple)                          [default: PREFILL_MAX_SEQ_LEN or fit]
+                        images=N           fail unless the trace has N images
                         label=<str>        tag for the log lines / summary
   PREFILL_GOLDEN_ROOT dir that bare trace names resolve under
                       [default: dirname(PREFILL_TRACE_DIR), else the variant's golden dir (<cache root>/golden)]
@@ -265,6 +266,7 @@ class RunSpec:
         None  # KV-cache tokens for this run; None -> fit the padded length (from_env pre-fills PREFILL_MAX_SEQ_LEN)
     )
     isl: int | None = None  # tokens to prefill (trace tiled cyclically / truncated); None -> the trace length
+    images: int | None = None  # images the trace must have; None -> unchecked
     label: str = ""
 
     @classmethod
@@ -315,6 +317,8 @@ class RunSpec:
                 spec.capacity = int(v)
             elif k == "isl":
                 spec.isl = int(v)
+            elif k == "images":
+                spec.images = int(v)
             elif k == "label":
                 spec.label = v
             else:
@@ -329,8 +333,13 @@ class RunSpec:
             raise ValueError(f"isl={self.isl}: need >= 1")
         if self.capacity is not None and self.capacity < 1:
             raise ValueError(f"capacity={self.capacity}: need >= 1")
-        if self.isl is not None and json.load(open(Path(self.trace_dir) / "metadata.json")).get("images"):
+        if self.isl is None and self.images is None:
+            return self
+        n_images = len(json.load(open(Path(self.trace_dir) / "metadata.json")).get("images", []))
+        if self.isl is not None and n_images:
             raise ValueError(f"isl={self.isl}: trace {self.trace_dir} has images, run it at its own length")
+        if self.images not in (None, n_images):
+            raise ValueError(f"images={self.images}: trace {self.trace_dir} has {n_images}")
         return self
 
     @property
@@ -430,7 +439,7 @@ def iter_run_specs(source: str, golden_root: str | None):
         print(
             f"[prefill-pcc] multi-run: SERVING on {path} — weights stay resident.\n"
             f"    echo 'trace=<dir|name> [isl=N] [capacity=N] [iters=N] [skip_pcc=1] [expected_tps=X] "
-            f"[perf_margin=F] [pcc_threshold=F] [label=..]' > {path}\n"
+            f"[perf_margin=F] [pcc_threshold=F] [images=N] [label=..]' > {path}\n"
             f"    echo quit > {path}",
             flush=True,
         )
