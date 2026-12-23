@@ -111,6 +111,20 @@ class LoraConfig:
     verbose: bool = False
     target_blocks: dict[str, LoraBlocks] = field(default_factory=dict, kw_only=True)
 
+    def __post_init__(self) -> None:
+        from ttml.common.utils import is_positive_finite, validate_finite_float, validate_positive_int
+
+        self.rank = validate_positive_int(self.rank, what="LoraConfig.rank")
+        if not is_positive_finite(self.alpha):
+            raise ValueError(f"LoraConfig.alpha must be a finite positive number, got {self.alpha!r}")
+        self.alpha = float(self.alpha)
+        self.lora_dropout = validate_finite_float(self.lora_dropout, name="LoraConfig.lora_dropout")
+        if not 0.0 <= self.lora_dropout < 1.0:
+            raise ValueError(f"LoraConfig.lora_dropout must be in [0, 1), got {self.lora_dropout!r}")
+        for flag_name in ("use_rslora", "is_bias_trainable", "verbose"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise TypeError(f"LoraConfig.{flag_name} must be bool, got {type(getattr(self, flag_name)).__name__}")
+
 
 def _create_lora_A(in_features: int, rank: int, mapper=None):
     """Initialize LoRA A (down-projection) with kaiming uniform, shape (1, 1, rank, in_features)."""

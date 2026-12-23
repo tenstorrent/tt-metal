@@ -887,6 +887,31 @@ def test_lora_blocks_and_model_config_validation(expect_error):
     assert not frozen, "invalid LoraConfig must fail before freezing base parameters"
 
 
+@pytest.mark.parametrize(
+    "kwargs, error, message",
+    [
+        ({"rank": 0}, ValueError, "rank must be positive"),
+        ({"rank": -1}, ValueError, "rank must be positive"),
+        ({"rank": True}, TypeError, "rank must be int"),
+        ({"rank": 4.5}, TypeError, "rank must be int"),
+        ({"alpha": 0}, ValueError, "alpha must be a finite positive"),
+        ({"alpha": float("inf")}, ValueError, "alpha must be a finite positive"),
+        ({"alpha": float("nan")}, ValueError, "alpha must be a finite positive"),
+        ({"alpha": True}, ValueError, "alpha must be a finite positive"),
+        ({"lora_dropout": -0.1}, ValueError, "lora_dropout"),
+        ({"lora_dropout": 1.0}, ValueError, "lora_dropout"),
+        ({"lora_dropout": float("nan")}, ValueError, "lora_dropout"),
+        ({"lora_dropout": False}, TypeError, "lora_dropout"),
+        ({"use_rslora": 1}, TypeError, "use_rslora must be bool"),
+        ({"is_bias_trainable": 1}, TypeError, "is_bias_trainable must be bool"),
+        ({"verbose": 1}, TypeError, "verbose must be bool"),
+    ],
+)
+def test_lora_config_validates_scalar_fields(expect_error, kwargs, error, message):
+    with expect_error(error, message):
+        LoraConfig(**kwargs)
+
+
 def test_lora_model_refuses_deepseek_mlp_and_expert_projections(expect_error):
     from ttml.models.deepseek.moe import Expert
     from ttml.models.deepseek.transformer import DeepSeekMLP

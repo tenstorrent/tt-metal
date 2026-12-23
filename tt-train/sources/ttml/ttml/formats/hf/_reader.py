@@ -408,6 +408,64 @@ def _validate_checkpoint_sources(
     return resolved_sources
 
 
+def _resolve_load_plan(
+    ckpt: HfCheckpoint,
+    spec: HfSpec,
+    param_names: Collection[str],
+    *,
+    pre_by_name: Mapping[str, str] | None = None,
+    caller_aliases: Mapping[str, str] | None = None,
+    caller_pad_allowed: Sequence[str] | None = None,
+    caller_slice_rows: Sequence[str] | None = None,
+) -> tuple[tuple[WeightRule, ...], dict[str, str], tuple[str, ...], tuple[str, ...], Callable[[str], str | None],]:
+    """Run ``spec.prepare_load`` (when set), merge aliases and overrides, and build the checkpoint-key lookup."""
+    plan_aliases: Mapping[str, str] = {}
+    plan_pad: tuple[str, ...] = ()
+    plan_slices: tuple[str, ...] = ()
+    active_rules: Sequence[WeightRule] = spec.rules
+
+    if spec.prepare_load is not None:
+        if pre_by_name is not None:
+            normalized_rules = normalize_rules_to_primaries(spec.rules, pre_by_name, require_known=False)
+            prepare_spec = replace(spec, rules=normalized_rules)
+            active_rules = normalized_rules
+        else:
+            prepare_spec = spec
+        load_plan = spec.prepare_load(ckpt, frozenset(param_names), prepare_spec)
+        if load_plan is not None:
+            if not isinstance(load_plan, HfLoadPlan):
+                raise TypeError(f"prepare_load must return an HfLoadPlan or None, got {type(load_plan).__name__}")
+            if load_plan.rules is not None:
+                active_rules = load_plan.rules
+            plan_aliases = load_plan.aliases
+            plan_pad = tuple(load_plan.allow_row_padding)
+            plan_slices = tuple(load_plan.slice_rows)
+
+    merged_aliases: dict[str, str] = {**spec.aliases, **plan_aliases, **(caller_aliases or {})}
+    effective_pad = plan_pad if caller_pad_allowed is None else tuple(caller_pad_allowed)
+    effective_slices = plan_slices if caller_slice_rows is None else tuple(caller_slice_rows)
+    if pre_by_name is not None:
+        pad_allowed = tuple(sorted({pre_by_name.get(name, name) for name in effective_pad}))
+        slice_names = tuple(sorted({pre_by_name.get(name, name) for name in effective_slices}))
+        active_rules = normalize_rules_to_primaries(
+            active_rules,
+            pre_by_name,
+            require_known=True,
+            missing_msg="the spec maps parameters the model does not have:",
+        )
+    else:
+        pad_allowed = tuple(effective_pad)
+        slice_names = tuple(effective_slices)
+
+    def source(name: str) -> str | None:
+        if name in ckpt.names:
+            return name
+        alias = merged_aliases.get(name)
+        return alias if alias in ckpt.names else None
+
+    return tuple(active_rules), merged_aliases, pad_allowed, slice_names, source
+
+
 def check(directory: PathLike | HfCheckpoint, spec: HfSpec) -> None:
     """Validate on the host (with no device) that *directory* holds every float tensor *spec* requires with matching
     shapes, aliases, ``prepare_load`` plans, and tied-embedding equality."""
@@ -419,30 +477,9 @@ def check(directory: PathLike | HfCheckpoint, spec: HfSpec) -> None:
             if isinstance(directory, HfCheckpoint)
             else stack.enter_context(HfCheckpoint(directory, spec.canonical_name))
         )
-        active_rules = spec.rules
-        plan_aliases: Mapping[str, str] = {}
-        plan_pad: tuple[str, ...] = ()
-        plan_slices: tuple[str, ...] = ()
-        if spec.prepare_load is not None:
-            load_plan = spec.prepare_load(ckpt, frozenset(spec.ttml_names), spec)
-            if load_plan is not None:
-                if not isinstance(load_plan, HfLoadPlan):
-                    raise TypeError(f"prepare_load must return an HfLoadPlan or None, got {type(load_plan).__name__}")
-                if load_plan.rules is not None:
-                    active_rules = load_plan.rules
-                plan_aliases = load_plan.aliases
-                plan_pad = tuple(load_plan.allow_row_padding)
-                plan_slices = tuple(load_plan.slice_rows)
-        merged_aliases = {**spec.aliases, **plan_aliases}
+        active_rules, _, pad_allowed, slice_names, source = _resolve_load_plan(ckpt, spec, spec.ttml_names)
         ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
-        target_slices = _validate_plan_overrides(ttml_to_rule, plan_slices, plan_pad)
-
-        def source(name: str) -> str | None:
-            if name in ckpt.names:
-                return name
-            alias = merged_aliases.get(name)
-            return alias if alias in ckpt.names else None
-
+        target_slices = _validate_plan_overrides(ttml_to_rule, slice_names, pad_allowed)
         _validate_checkpoint_sources(
             ckpt,
             active_rules,
@@ -521,46 +558,18 @@ def load(
             else stack.enter_context(HfCheckpoint(directory, resolved_canon))
         )
 
-        plan_aliases: Mapping[str, str] = {}
-        plan_pad: tuple[str, ...] = ()
-        plan_slices: tuple[str, ...] = ()
-        active_rules = resolved.rules
-
-        if resolved.prepare_load is not None:
-            normalized_rules = normalize_rules_to_primaries(resolved.rules, pre_by_name, require_known=False)
-            normalized_spec = replace(resolved, rules=normalized_rules)
-            active_rules = normalized_rules
-            load_plan = resolved.prepare_load(ckpt, frozenset(param_names), normalized_spec)
-            if load_plan is not None:
-                if not isinstance(load_plan, HfLoadPlan):
-                    raise TypeError(f"prepare_load must return an HfLoadPlan or None, got {type(load_plan).__name__}")
-                if load_plan.rules is not None:
-                    active_rules = load_plan.rules
-                plan_aliases = load_plan.aliases
-                plan_pad = tuple(load_plan.allow_row_padding)
-                plan_slices = tuple(load_plan.slice_rows)
-
-        merged_aliases: dict[str, str] = {**resolved.aliases, **plan_aliases, **caller_aliases}
-        effective_pad = plan_pad if caller_pad_allowed is None else caller_pad_allowed
-        effective_slices = plan_slices if caller_slice_rows is None else caller_slice_rows
-        pad_allowed: tuple[str, ...] = tuple(sorted({pre_by_name.get(name, name) for name in effective_pad}))
-        pad_allowed_set = frozenset(pad_allowed)
-        slice_names: tuple[str, ...] = tuple(sorted({pre_by_name.get(name, name) for name in effective_slices}))
-
-        active_rules = normalize_rules_to_primaries(
-            active_rules,
-            pre_by_name,
-            require_known=True,
-            missing_msg="the spec maps parameters the model does not have:",
+        active_rules, merged_aliases, pad_allowed, slice_names, source = _resolve_load_plan(
+            ckpt,
+            resolved,
+            param_names,
+            pre_by_name=pre_by_name,
+            caller_aliases=caller_aliases,
+            caller_pad_allowed=caller_pad_allowed,
+            caller_slice_rows=caller_slice_rows,
         )
+        pad_allowed_set = frozenset(pad_allowed)
         ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
         target_slices = _validate_plan_overrides(ttml_to_rule, slice_names, pad_allowed)
-
-        def source(name: str) -> str | None:
-            if name in ckpt.names:
-                return name
-            alias = merged_aliases.get(name)
-            return alias if alias in ckpt.names else None
 
         resolved_sources = _validate_checkpoint_sources(
             ckpt,

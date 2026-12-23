@@ -89,7 +89,6 @@ from .llama import Llama, LlamaConfig
 from .deepseek import DeepSeek, DeepSeekConfig
 from .qwen3 import Qwen3, Qwen3Config
 from .builder import (
-    HfLora,
     HfModel,
     HfModelSpec,
     check_hf,
@@ -109,7 +108,6 @@ __all__ = [
     "DeepSeek",
     "DeepSeekConfig",
     "EmbeddingPlacement",
-    "HfLora",
     "HfModel",
     "HfModelSpec",
     "Llama",

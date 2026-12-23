@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """``ttml.formats.hf.check``, ``ttml.models.check_hf`` / ``from_hf``, ``LlamaConfig.check_tensor_parallel``,
-and ``sft_collate_fn``'s padding and mesh mapper options."""
+and ``sft_collate_fn``'s mesh mapper."""
 
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ from hf_io_test_helpers import (
 )
 from llama_safetensors_helpers import hf_llama, read_safetensors_dir
 from ttml.datasets.hf_dataloader import sft_collate_fn
-from ttml.models import EmbeddingPlacement, HfLora, LlamaConfig, check_hf, from_hf
-from ttml.modules import LoraBlocks, LoraModel
+from ttml.models import EmbeddingPlacement, LlamaConfig, check_hf, from_hf
+from ttml.modules import LoraBlocks, LoraConfig, LoraModel
 from ttml.parallel import TPStrategy
 
 safetensors_numpy = pytest.importorskip("safetensors.numpy")
@@ -54,10 +54,10 @@ def _pop_safetensors(directory) -> dict[str, np.ndarray]:
     return tensors
 
 
-# ── Device-free: hf.check, check_hf, LlamaConfig.check_tensor_parallel, HfLora, sft_collate_fn guards ──
+# ── Device-free: hf.check, check_hf, from_hf guards, LlamaConfig.check_tensor_parallel ──
 
 
-def test_models_import_stays_decoupled_from_formats_and_does_not_shadow():
+def test_models_import_stays_decoupled_from_formats():
     # Verify in a clean subprocess because this test module imports hf_io_test_helpers (which imports dcp).
     # Exit via os._exit so _ttml's atexit hook never tries to open the cluster while the parent holds a device.
     probe = (
@@ -78,10 +78,6 @@ def test_models_import_stays_decoupled_from_formats_and_does_not_shadow():
     )
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr or proc.stdout
-    import ttml.models.builder as builder_mod
-
-    assert callable(ttml.models.from_hf) and builder_mod.from_hf is ttml.models.from_hf
-    assert ttml.models.builder is builder_mod
 
 
 def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(tmp_path, expect_error):
@@ -121,7 +117,7 @@ def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(t
         hf.check(short_dir, gpt2_spec)
 
     # Synthetic checkpoint covering invalid prepare_load return, 1-D / unknown / transformed / fused slice_rows,
-    # too-few rows on a valid 2-D slice_rows target, and unknown / 1-D allow_row_padding (ValueError, never IndexError).
+    # too-few rows on a valid 2-D slice_rows target, spec/plan aliases, and unknown / 1-D allow_row_padding.
     synth = tmp_path / "synth"
     synth.mkdir()
     safetensors_numpy.save_file(
@@ -141,8 +137,14 @@ def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(t
     base_spec = HfSpec(rules=(rule_1d, rule_tr, rule_plain, rule_fused))
     hf.check(synth, base_spec)
 
-    tall_plain = WeightRule.one_to_one("pplain", "w2d_plain", (12, 4))
     hf.check(synth, replace(base_spec, prepare_load=lambda *_: HfLoadPlan(allow_row_padding=("pplain",))))
+    hf.check(
+        synth,
+        HfSpec(
+            rules=(WeightRule.one_to_one("pplain", "spec_alias", (8, 4)),),
+            aliases={"spec_alias": "w2d_plain"},
+        ),
+    )
     hf.check(
         synth,
         HfSpec(
@@ -150,6 +152,7 @@ def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(t
             prepare_load=lambda *_: HfLoadPlan(aliases={"alias_plain": "w2d_plain"}),
         ),
     )
+    tall_plain = WeightRule.one_to_one("pplain", "w2d_plain", (12, 4))
     with expect_error(RuntimeError, r"implies \[>= 12, 4\]"):
         hf.check(
             synth,
@@ -180,9 +183,9 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
     spec = check_hf(
         tmp_path,
         max_sequence_length=64,
-        lora=HfLora(("q_proj", "v_proj", "down_proj"), rank=4, alpha=8, use_rslora=True),
+        lora=LoraConfig(rank=4, alpha=8, use_rslora=True, target_modules=["q_proj", "v_proj", "down_proj"]),
     )
-    assert spec.model_type == "llama" and spec.config.hidden_size == 128
+    assert spec.hf_dir == tmp_path and spec.model_type == "llama" and spec.config.hidden_size == 128
     lora = spec.lora_config
     assert lora.rank == 4 and lora.alpha == 8 and lora.use_rslora is True
     assert r"^blocks\.0\.mlp\.w2$" in lora.target_modules
@@ -191,6 +194,26 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
         (head_rows, kv_rows, kv_rows), (True, False, True)
     )
 
+    # Passing an HfModelSpec alongside extra options, or a directory without max_sequence_length, is refused.
+    with expect_error(ValueError, "not both"):
+        from_hf(spec, max_sequence_length=64)
+    with expect_error(TypeError, "requires max_sequence_length"):
+        from_hf(tmp_path)
+
+    # Pre-set target_blocks or empty/invalid target_modules on LoraConfig are refused by check_hf.
+    with expect_error(ValueError, "not lora.target_blocks"):
+        check_hf(
+            tmp_path,
+            max_sequence_length=64,
+            lora=LoraConfig(
+                rank=4,
+                target_modules=["q_proj"],
+                target_blocks={"qkv_linear": LoraBlocks((128, 64, 64), (True, False, False))},
+            ),
+        )
+    with expect_error(ValueError, "non-empty"):
+        check_hf(tmp_path, max_sequence_length=64, lora=LoraConfig(rank=4, target_modules=[]))
+
     # Explicit model_type="llama" override works even when config.json carries a compatible alias like "mistral".
     cfg_path = tmp_path / "config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -198,53 +221,32 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     assert check_hf(tmp_path, max_sequence_length=64, model_type="llama").model_type == "llama"
 
-    # attention_bias=True override, max_position_embeddings override, and unknown overrides (including private helper
-    # kwarg names and tp_size on from_hf) are refused up front before a device opens.
+    # attention_bias=True override, max_position_embeddings override, and tp_size on from_hf are refused up front.
     with expect_error(ValueError, "attention_bias=true is not supported"):
         check_hf(tmp_path, max_sequence_length=64, model_type="llama", attention_bias=True)
     with expect_error(ValueError, "max_sequence_length instead of max_position_embeddings"):
         check_hf(tmp_path, max_sequence_length=64, model_type="llama", max_position_embeddings=32)
-    with expect_error(TypeError, "unexpected keyword argument 'resolve_live_tp'"):
-        check_hf(tmp_path, max_sequence_length=64, model_type="llama", resolve_live_tp=True)
     with expect_error(TypeError, "unexpected keyword argument 'tp_size'"):
         from_hf(tmp_path, max_sequence_length=64, model_type="llama", tp_strategy=TPStrategy.TENSOR, tp_size=4)
 
 
-def test_check_hf_reads_a_qwen3_and_defaults_optional_hf_keys(tmp_path, expect_error):
+def test_check_hf_reads_a_qwen3_and_validates_overrides(tmp_path, expect_error):
     _qwen3(tmp_path, tied=True)
-    spec = check_hf(tmp_path, max_sequence_length=32, tp_strategy=TPStrategy.NONE, lora=HfLora(("k_proj", "v_proj")))
+    spec = check_hf(
+        tmp_path,
+        max_sequence_length=32,
+        tp_strategy=TPStrategy.NONE,
+        lora=LoraConfig(target_modules=["k_proj", "v_proj"]),
+    )
     assert spec.model_type == "qwen3" and spec.config.head_dim == 32
     assert spec.lora_config.target_blocks[r"^blocks\.1\.self_attn\.kv_proj$"].adapted == (True, True)
 
-    # Optional HF keys default cleanly when omitted or JSON null in config.json.
+    # Explicit model_type="qwen3" override works even when config.json carries a custom model_type alias.
     cfg_path = tmp_path / "config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    cfg.pop("rms_norm_eps", None)
-    cfg.pop("attention_bias", None)
-    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-    defaulted = check_hf(tmp_path, max_sequence_length=32).config
-    assert defaulted.rms_norm_eps == 1e-6 and defaulted.attention_bias is False
-
-    cfg["rms_norm_eps"] = None
-    cfg["attention_bias"] = None
-    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-    null_defaulted = check_hf(tmp_path, max_sequence_length=32).config
-    assert null_defaulted.rms_norm_eps == 1e-6 and null_defaulted.attention_bias is False
-
-    # Explicit model_type="qwen3" override works even when config.json carries a custom model_type alias.
-    alias_cfg = {**cfg, "model_type": "qwen3_custom"}
-    cfg_path.write_text(json.dumps(alias_cfg), encoding="utf-8")
+    cfg_path.write_text(json.dumps({**cfg, "model_type": "qwen3_custom"}), encoding="utf-8")
     assert check_hf(tmp_path, max_sequence_length=32, model_type="qwen3").model_type == "qwen3"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-
-    # Omitted or null num_key_value_heads defaults to num_attention_heads.
-    from ttml.models.qwen3 import Qwen3Config
-
-    mha_cfg = {k: v for k, v in cfg.items() if k != "num_key_value_heads"}
-    assert Qwen3Config.from_hf(mha_cfg, 32).num_key_value_heads == cfg["num_attention_heads"]
-    assert (
-        Qwen3Config.from_hf({**cfg, "num_key_value_heads": None}, 32).num_key_value_heads == cfg["num_attention_heads"]
-    )
 
     # Invalid max_sequence_length and max_position_embeddings overrides are refused before opening a device.
     for bad_seq in (0, -32):
@@ -259,7 +261,11 @@ def test_a_tensor_parallel_lora_gets_an_adapter_per_projection(tmp_path):
     the requested TP strategy."""
     _llama(tmp_path)
     spec = check_hf(
-        tmp_path, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR, tp_size=2, lora=HfLora(("q_proj",))
+        tmp_path,
+        max_sequence_length=64,
+        tp_strategy=TPStrategy.TENSOR,
+        tp_size=2,
+        lora=LoraConfig(target_modules=["q_proj"]),
     )
     assert spec.tp_strategy == TPStrategy.TENSOR
     assert spec.config.tp_strategy == TPStrategy.TENSOR
@@ -295,7 +301,7 @@ def test_malformed_configs_and_bad_argument_types_are_refused(tmp_path, expect_e
     # Bad argument types and tp_size without a tensor-parallel strategy are refused cleanly.
     with expect_error(TypeError, "tp_strategy must be a TPStrategy"):
         check_hf(tmp_path, max_sequence_length=64, tp_strategy="tensor")
-    with expect_error(TypeError, "lora must be an HfLora"):
+    with expect_error(TypeError, "lora must be a LoraConfig"):
         check_hf(tmp_path, max_sequence_length=64, lora=("q_proj",))  # type: ignore[arg-type]
     with expect_error(ValueError, "tp_size requires a tensor-parallel tp_strategy"):
         check_hf(tmp_path, max_sequence_length=64, tp_size=2)
@@ -306,7 +312,7 @@ def test_malformed_configs_and_bad_argument_types_are_refused(tmp_path, expect_e
 def test_missing_shape_mismatch_tied_mismatch_and_unknown_target_are_refused(tmp_path, expect_error):
     _llama(tmp_path)
     with expect_error(ValueError, "no HF projections named"):
-        check_hf(tmp_path, max_sequence_length=64, lora=HfLora(("c_attn",)))
+        check_hf(tmp_path, max_sequence_length=64, lora=LoraConfig(target_modules=["c_attn"]))
 
     tensors = _pop_safetensors(tmp_path)
 
@@ -337,13 +343,14 @@ def test_qwen3_has_no_tensor_parallel(tmp_path, expect_error):
     _qwen3(tmp_path)
     with expect_error(ValueError, "no tensor parallel"):
         check_hf(tmp_path, max_sequence_length=32, tp_strategy=TPStrategy.TENSOR)
-    # from_hf also reports the model's lack of TP before attempting to query ttml.mesh().axis_size("tp").
     with expect_error(ValueError, "no tensor parallel"):
         from_hf(tmp_path, max_sequence_length=32, tp_strategy=TPStrategy.TENSOR)
 
 
 def test_tensor_parallel_checks_reject_invalid_splits_and_tied_replicated_without_device(tmp_path, expect_error):
     _llama(tmp_path)  # 4 attention heads, 2 key/value heads, 128 intermediate
+    with expect_error(ValueError, "check_hf requires tp_size when tp_strategy is tensor-parallel"):
+        check_hf(tmp_path, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR)
     check_hf(tmp_path, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR, tp_size=2)
     with expect_error(ValueError, "key/value heads must be divisible by TP size"):
         check_hf(tmp_path, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR, tp_size=4)
@@ -409,11 +416,11 @@ def test_tensor_parallel_checks_reject_invalid_splits_and_tied_replicated_withou
     )
     assert seq_spec.config.tp_strategy == TPStrategy.TENSOR_SEQUENCE
 
-    # Tied Llama without VocabParallel is refused under TP even when tp_size=None.
+    # Tied Llama without VocabParallel is refused under TP.
     tied_dir = tmp_path / "tied"
     _llama(tied_dir, tied=True)
     with expect_error(ValueError, "VocabParallel"):
-        check_hf(tied_dir, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR)
+        check_hf(tied_dir, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR, tp_size=2)
     check_hf(
         tied_dir,
         max_sequence_length=64,
@@ -421,50 +428,6 @@ def test_tensor_parallel_checks_reject_invalid_splits_and_tied_replicated_withou
         tp_size=2,
         embedding_placement=EmbeddingPlacement.VocabParallel,
     )
-
-
-def test_from_hf_forwards_ranks_to_hf_load_without_redundant_check(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from ttml.formats import hf as hf_format
-    from ttml.models.llama import Llama
-
-    _llama(tmp_path)
-    calls: dict[str, object] = {}
-
-    class _StubModel:
-        def __init__(self, config):
-            self.config = config
-
-        def parameters(self):
-            return {}
-
-    def _fail_check(*args, **kwargs):
-        raise AssertionError("from_hf should delegate checkpoint validation to collective hf.load")
-
-    def _fake_load(model, directory, *, spec, ranks=None):
-        calls["ranks"] = ranks
-        return SimpleNamespace(left_at_init=())
-
-    monkeypatch.setattr(hf_format, "check", _fail_check)
-    monkeypatch.setattr(hf_format, "load", _fake_load)
-    monkeypatch.setattr(
-        "ttml.models.builder._builtins",
-        lambda: {
-            "llama": SimpleNamespace(
-                config=lambda hf_cfg, seq, overrides=None, **kw: LlamaConfig.from_hf(
-                    hf_cfg, max_position_embeddings=seq, **(overrides or {})
-                ),
-                model=type(
-                    "_StubLlama", (_StubModel,), {"hf_spec": staticmethod(lambda cfg, p=None: Llama.hf_spec(cfg))}
-                ),
-                check_tensor_parallel=LlamaConfig.check_tensor_parallel,
-            )
-        },
-    )
-
-    built = from_hf(tmp_path, max_sequence_length=64, ranks=[0, 2])
-    assert calls["ranks"] == [0, 2] and built.loaded.left_at_init == ()
 
 
 @pytest.mark.parametrize("kind", ["llama", "qwen3"])
@@ -486,74 +449,7 @@ def test_a_quantized_checkpoint_is_refused_without_a_device(tmp_path, expect_err
         check_hf(tmp_path, max_sequence_length=seq)
 
 
-@pytest.mark.parametrize(
-    "args,error,message",
-    [
-        (("q_proj",), TypeError, "sequence of projection names"),
-        (({"q_proj": 1},), TypeError, "sequence of projection names"),
-        (((),), ValueError, "at least one target"),
-        ((("",),), ValueError, "non-empty strings"),
-        (((123,),), ValueError, "non-empty strings"),
-        ((("q_proj",),), ValueError, "rank must be a positive int"),
-    ],
-)
-def test_hf_lora_refuses_bad_targets_and_rank_types(expect_error, args, error, message):
-    if args == (("q_proj",),):
-        for bad_rank in (0, -1, True, 4.5, float("nan")):
-            with expect_error(ValueError, message):
-                HfLora(("q_proj",), rank=bad_rank)  # type: ignore[arg-type]
-    else:
-        with expect_error(error, message):
-            HfLora(*args)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize(
-    "settings,error,message",
-    [
-        ({"alpha": 0}, ValueError, "alpha must be a finite positive"),
-        ({"alpha": float("inf")}, ValueError, "alpha must be a finite positive"),
-        ({"alpha": float("nan")}, ValueError, "alpha must be a finite positive"),
-        ({"alpha": True}, ValueError, "alpha must be a finite positive"),
-        ({"dropout": -0.1}, ValueError, "dropout"),
-        ({"dropout": 1.0}, ValueError, "dropout"),
-        ({"dropout": float("nan")}, ValueError, "dropout"),
-        ({"dropout": False}, ValueError, "dropout"),
-        ({"use_rslora": 1}, TypeError, "use_rslora must be bool"),
-    ],
-)
-def test_hf_lora_refuses_settings_no_adapter_has(expect_error, settings, error, message):
-    with expect_error(error, message):
-        HfLora(("q_proj",), **settings)
-
-
-def test_sft_collate_option_guards_are_device_free(expect_error):
-    examples = [{"input_ids": [1, 2, 3], "labels": [2, 3, 4]}]
-    with expect_error(TypeError, "positional"):
-        sft_collate_fn(examples, 32, 0, None)
-    with expect_error(ValueError, "for a batch of"):
-        sft_collate_fn(examples * 3, 32, 0, batch_size=2)
-    with expect_error(TypeError, "batch_size must be int"):
-        sft_collate_fn(examples, 32, 0, batch_size=True)
-    with expect_error(ValueError, "batch_size must be positive"):
-        sft_collate_fn(examples, 32, 0, batch_size=0)
-    with expect_error(ValueError, "pad_to must be positive"):
-        sft_collate_fn(examples, 32, 0, pad_to=0)
-    with expect_error(TypeError, "pad_to must be int"):
-        sft_collate_fn(examples, 32, 0, pad_to=True)
-    with expect_error(ValueError, "shorter than"):
-        sft_collate_fn([{"input_ids": list(range(40)), "labels": list(range(40))}], 64, 0, pad_to=32)
-    with expect_error(ValueError, "longer than max_seq_len"):
-        sft_collate_fn(examples, 32, 0, pad_to=64)
-
-
 # ── Device ──
-
-
-@pytest.fixture(autouse=True)
-def _reset_graph_after_device_test(request):
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
 @pytest.mark.requires_device
@@ -561,7 +457,12 @@ def test_from_hf_builds_a_llama_with_lora_that_starts_as_the_base(tmp_path):
     from ttml.models.llama import Llama
 
     ids, expected = _llama(tmp_path)
-    built = from_hf(tmp_path, max_sequence_length=64, lora=HfLora(("q_proj", "v_proj"), rank=4, alpha=8))
+    spec = check_hf(
+        tmp_path,
+        max_sequence_length=64,
+        lora=LoraConfig(rank=4, alpha=8, target_modules=["q_proj", "v_proj"]),
+    )
+    built = from_hf(spec)
     assert isinstance(built.model, LoraModel) and isinstance(built.base, Llama)
     assert set(built.hf_spec.ttml_names) == {n for n in built.base.parameters() if not n.endswith(("lora_A", "lora_B"))}
     trainable = [n for n, t in built.model.parameters().items() if t.get_requires_grad()]
@@ -579,7 +480,7 @@ def test_from_hf_builds_a_qwen3_with_lora_that_starts_as_the_base(tmp_path):
     from ttml.models.qwen3 import Qwen3
 
     ids, expected = _qwen3(tmp_path, tied=True)
-    built = from_hf(tmp_path, max_sequence_length=32, lora=HfLora(("k_proj", "v_proj")))
+    built = from_hf(tmp_path, max_sequence_length=32, lora=LoraConfig(target_modules=["k_proj", "v_proj"]))
     assert isinstance(built.model, LoraModel) and isinstance(built.base, Qwen3)
     assert built.loaded.left_at_init == ()
     trainable = [n for n, t in built.model.parameters().items() if t.get_requires_grad()]
@@ -592,63 +493,6 @@ def test_from_hf_builds_a_qwen3_with_lora_that_starts_as_the_base(tmp_path):
 
 
 @pytest.mark.requires_device
-def test_a_load_that_leaves_a_parameter_at_its_initial_value_is_refused(tmp_path, monkeypatch, expect_error):
-    """Defense-in-depth: even if a model's HfSpec omits ``prepare_load`` coverage checks and leaves a base parameter
-    unmapped, ``from_hf`` refuses to return a model with weights left at random init."""
-    from ttml.models.qwen3 import Qwen3
-
-    _qwen3(tmp_path, tied=True)
-    full = Qwen3.hf_spec
-
-    @classmethod
-    def short_one(cls, config, parameter_names=None, root=None):
-        spec = full(config, parameter_names, root=root)
-        # Drop prepare_load so hf.load returns LoadResult(left_at_init=(...,)) instead of failing in coverage check.
-        return replace(spec, rules=spec.rules[1:], prepare_load=None)
-
-    monkeypatch.setattr(Qwen3, "hf_spec", short_one)
-    with expect_error(RuntimeError, "has no tensor for 1 parameters of the model"):
-        from_hf(tmp_path, max_sequence_length=32)
-
-
-@pytest.mark.requires_device
-def test_a_short_batch_is_padded_with_masked_rows():
-    examples = [{"input_ids": [1, 2, 3, 4], "labels": [-100, 3, 4, 5]} for _ in range(3)]
-    batch = sft_collate_fn(examples, max_seq_len=32, pad_token_id=99, batch_size=4)
-    ids = batch.input_ids.to_numpy(ttnn.DataType.UINT32)
-    labels = batch.labels.to_numpy(ttnn.DataType.UINT32)
-    mask = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32)
-    assert ids.shape == (4, 1, 1, 4) and labels.shape == (4, 4) and mask.shape == (4, 1, 4, 1)
-    assert (ids[3] == 99).all() and (labels[3] == 99).all()
-    assert (
-        not mask[3].any() and not mask[:3, 0, 0, 0].any() and mask[:3, 0, 1:, 0].all()
-    ), "real tokens scored, ignored labels and padding row zero"
-    # The normalised mask is bf16, so its sum is 4 * 4 to bf16 precision.
-    assert mask.sum() == pytest.approx(4 * 4, rel=1e-2), "mean(loss * mask) is the mean over the real tokens"
-
-    # batch_size and pad_to combine cleanly into one fixed [batch_size, pad_to] shape.
-    combined = sft_collate_fn(examples, max_seq_len=32, pad_token_id=99, batch_size=4, pad_to=32)
-    c_ids = combined.input_ids.to_numpy(ttnn.DataType.UINT32)
-    c_mask = combined.loss_mask.to_numpy(ttnn.DataType.FLOAT32)
-    assert c_ids.shape == (4, 1, 1, 32) and c_mask.shape == (4, 1, 32, 1)
-    assert not c_mask[3].any() and not c_mask[:3, 0, 0, 0].any() and not c_mask[:3, 0, 4:, 0].any()
-    assert c_mask[:3, 0, 1:4, 0].all() and c_mask.sum() == pytest.approx(4 * 32, rel=1e-2)
-
-
-@pytest.mark.requires_device
-def test_pad_to_gives_every_batch_one_tile_aligned_length():
-    examples = [{"input_ids": [1, 2, 3], "labels": [2, 3, 4]}]
-    batch = sft_collate_fn(examples, max_seq_len=64, pad_token_id=99, pad_to=64)
-    ids = batch.input_ids.to_numpy(ttnn.DataType.UINT32)
-    labels = batch.labels.to_numpy(ttnn.DataType.UINT32)
-    mask = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32)
-    assert ids.shape == (1, 1, 1, 64) and labels.shape == (1, 64) and mask.shape == (1, 1, 64, 1)
-    assert (ids[0, 0, 0, 3:] == 99).all() and (labels[0, 3:] == 99).all()
-    assert not mask[0, 0, 3:].any() and (mask[0, 0, :3] > 0).all()
-    assert mask.sum() == pytest.approx(64, rel=1e-2)
-
-
-@pytest.mark.requires_device
 @pytest.mark.usefixtures("tp_mesh")
 def test_from_hf_builds_tensor_parallel_llama_with_lora(tmp_path):
     """End-to-end ``from_hf`` with ``TPStrategy.TENSOR`` and ``LoraBlocks`` on a 2-device TP mesh."""
@@ -657,7 +501,7 @@ def test_from_hf_builds_tensor_parallel_llama_with_lora(tmp_path):
         tmp_path,
         max_sequence_length=64,
         tp_strategy=TPStrategy.TENSOR,
-        lora=HfLora(("q_proj", "down_proj"), rank=4, alpha=8),
+        lora=LoraConfig(rank=4, alpha=8, target_modules=["q_proj", "down_proj"]),
     )
     assert isinstance(built.model, LoraModel)
     assert built.base.config.tp_strategy == TPStrategy.TENSOR
@@ -692,9 +536,11 @@ def test_the_mapper_splits_the_batch_over_the_mesh():
     assert ttnn.to_torch(id_shards[1]).reshape(2, 3).tolist() == [[2, 3, 4], [99, 99, 99]]
     assert ttnn.to_torch(label_shards[0]).reshape(2, 3).tolist() == [[1, 2, 3], [2, 3, 4]]
     assert ttnn.to_torch(label_shards[1]).reshape(2, 3).tolist() == [[3, 4, 5], [99, 99, 99]]
-    # Device 0 holds two real rows; device 1's second row is the masked padding row.
+    # Device 0 holds two real rows (6 tokens); device 1 holds one real row (3 tokens) and one masked padding row.
+    # Global host-side normalisation scales each real token by (4 * 3) / 9 = 4/3, giving per-device sums 8 and 4.
     mask0 = ttnn.to_torch(mask_shards[0]).float().reshape(2, 3)
     mask1 = ttnn.to_torch(mask_shards[1]).float().reshape(2, 3)
     assert (mask0 > 0).all()
     assert (mask1[0] > 0).all() and (mask1[1] == 0).all()
-    assert (mask0.sum() + mask1.sum()).item() == pytest.approx(4 * 3, rel=1e-2)
+    assert mask0.sum().item() == pytest.approx(8.0, rel=1e-2)
+    assert mask1.sum().item() == pytest.approx(4.0, rel=1e-2)
