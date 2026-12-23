@@ -8,7 +8,14 @@ import torch
 import pytest
 import math
 from tt_py_test_utils_common.utility_functions import skip_for_wormhole_b0
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_allclose, assert_with_pcc
+from tests.ttnn.utils.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    docstring_sharded_params,
+    interleaved_memory_config,
+)
 from tt_lib.utils import _nearest_32
 import ttnn
 
@@ -213,3 +220,70 @@ def test_global_avg_pool2d_nd_sharded_row_major_non_tile_aligned_h(device, h_w, 
     output_tensor = ttnn.to_torch(output_tensor)
 
     assert_with_pcc(torch_output, output_tensor, 0.99)
+
+
+# Docstring-driven tests: run ttnn.global_avg_pool2d on every input the table and the Memory Support list of its
+# docstring name, and compare with torch on the values the input tensor holds.
+def _docstring_global_avg_pool2d(
+    device, *, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, shard_layout=None
+):
+    """Averages a [2, 8, 8, 64] input and checks the output's format, data type and every value."""
+    torch.manual_seed(0)
+    input_tensor = ttnn.from_torch(
+        torch.randn(2, 8, 8, 64), dtype=dtype, layout=layout, device=device, memory_config=memory_config
+    )
+    if shard_layout is not None:
+        strategy = {
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED: ttnn.ShardStrategy.HEIGHT,
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED: ttnn.ShardStrategy.WIDTH,
+            ttnn.TensorMemoryLayout.BLOCK_SHARDED: ttnn.ShardStrategy.BLOCK,
+        }[shard_layout]
+        core_grid = (
+            ttnn.CoreGrid(y=2, x=2)
+            if shard_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
+            else ttnn.CoreGrid(y=1, x=2)
+        )
+        input_tensor = ttnn.to_memory_config(
+            input_tensor,
+            ttnn.create_sharded_memory_config(
+                input_tensor.padded_shape,
+                core_grid=core_grid,
+                strategy=strategy,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+        assert input_tensor.memory_config().buffer_type == memory_config.buffer_type
+    held = ttnn.to_torch(input_tensor).float()
+
+    output = ttnn.global_avg_pool2d(input_tensor)
+    assert list(output.shape) == [2, 1, 1, 64]
+    assert (output.dtype, output.layout) == (dtype, ttnn.TILE_LAYOUT)
+    assert not output.memory_config().is_sharded()
+    assert output.memory_config().buffer_type == input_tensor.memory_config().buffer_type
+
+    expected = held.mean(dim=(1, 2), keepdim=True)
+    actual = ttnn.to_torch(output).float()
+    assert_with_pcc(expected, actual, 0.999)
+    assert_allclose(expected, actual, rtol=0, atol=0.02 * expected.abs().max().item())
+
+
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.global_avg_pool2d))
+def test_global_avg_pool2d_docstring_dtypes(device, dtype, layout):
+    """Averages an input in every dtype and layout the docstring lists; the output keeps the input's data type."""
+    check_readable(dtype, layout)
+    _docstring_global_avg_pool2d(device, dtype=dtype, layout=layout)
+
+
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.global_avg_pool2d))
+def test_global_avg_pool2d_docstring_interleaved_input(device, buffer_type):
+    """Averages an interleaved input in every buffer type the docstring lists."""
+    _docstring_global_avg_pool2d(device, memory_config=interleaved_memory_config(buffer_type))
+
+
+@pytest.mark.parametrize("shard_layout, buffer_type", docstring_sharded_params(ttnn.global_avg_pool2d, "Sharded"))
+def test_global_avg_pool2d_docstring_sharded_input(device, shard_layout, buffer_type):
+    """Averages a sharded input in every shard layout and buffer type the docstring lists."""
+    check_readable(shard_layout, buffer_type)
+    _docstring_global_avg_pool2d(
+        device, memory_config=interleaved_memory_config(buffer_type), shard_layout=shard_layout
+    )
