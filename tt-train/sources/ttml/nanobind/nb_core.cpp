@@ -122,6 +122,21 @@ void py_module_types(nb::module_& m) {
             ttml::core::SubDeviceOrdering::Explicit,
             "The split adds no waits: wait_for_sub_device orders the work, and work left unordered may overlap.");
 
+    nb::enum_<ttml::core::SubDeviceQueues>(
+        m, "SubDeviceQueues", "Which command queues a sub-device split's work runs on.")
+        .value(
+            "SHARED",
+            ttml::core::SubDeviceQueues::Shared,
+            "Every sub-device's work runs on the queue the split was loaded on, so a program waiting to launch holds "
+            "back every sub-device's work behind it. Host transfers wait for every sub-device.")
+        .value(
+            "ONE_PER_SUB_DEVICE",
+            ttml::core::SubDeviceQueues::OnePerSubDevice,
+            "Sub-device i's work runs on command queue i, which its scopes select, so a program waiting to launch "
+            "holds back only its own sub-device's work. wait_for_sub_device still holds back all later work. Host "
+            "transfers wait only for the work on their own queue. Needs EXPLICIT ordering, a command queue for each "
+            "sub-device, and the loading thread on queue 0.");
+
     nb::class_<SubDeviceScopeContext>(m, "SubDeviceScope")
         .def(
             "__enter__",
@@ -264,8 +279,9 @@ void py_module(nb::module_& m) {
         &ttml::core::wait_for_sub_device,
         nb::arg("device"),
         nb::arg("sub_device"),
-        "Make later work on `device` wait until the work issued so far on `sub_device` is done; the host doesn't "
-        "wait. Takes a ttnn.SubDeviceId or a number. Needed only with SubDeviceOrdering.EXPLICIT, between ops on "
+        "Make all later work on `device`, host transfers included, wait until the work issued so far on "
+        "`sub_device` is done; the host doesn't wait. Takes a ttnn.SubDeviceId or a number. Needed only with "
+        "SubDeviceOrdering.EXPLICIT, between ops on "
         "different sub-devices when one writes memory the other reads or writes; when one frees memory the other is "
         "given, including temporaries an op frees as it returns; when one uses an L1 tensor on the other's cores; and "
         "when both use the fabric, as collectives do. See tt-train/docs/SUB_DEVICES.md. Does nothing if `device` "

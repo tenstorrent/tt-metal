@@ -7,6 +7,7 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <tt-metalium/discovery/system_mesh.hpp>
@@ -128,10 +129,11 @@ protected:
     }
 };
 
-// A 1x2 mesh opened once for the whole suite instead of once per test. Each test still starts on an empty program
-// cache, as on a freshly opened mesh. GTEST_SKIP() in SetUpTestSuite does not skip the tests, so the suite opens the
-// mesh only if the system can hold it, and SetUp skips each test otherwise.
-class Mesh1x2SuiteFixture : public ::testing::Test {
+// A 1x2 mesh with `CommandQueues` command queues, opened once for the whole suite instead of once per test. Each test
+// still starts on an empty program cache, as on a freshly opened mesh. GTEST_SKIP() in SetUpTestSuite does not skip
+// the tests, so the suite opens the mesh only if the system can hold it, and SetUp skips each test otherwise.
+template <std::size_t CommandQueues>
+class BasicMesh1x2SuiteFixture : public ::testing::Test {
 protected:
     static tt::tt_metal::distributed::MeshShape mesh_shape() {
         return tt::tt_metal::distributed::MeshShape(1, 2);
@@ -140,7 +142,7 @@ protected:
     static void SetUpTestSuite() {
         if (system_supports_mesh(mesh_shape())) {
             ttml::ttnn_fixed::distributed::enable_fabric(static_cast<uint32_t>(mesh_shape().mesh_size()));
-            ttml::autograd::ctx().open_device(mesh_shape());
+            ttml::autograd::ctx().open_device(mesh_shape(), {}, CommandQueues);
         }
     }
 
@@ -155,6 +157,9 @@ protected:
         ttml::autograd::ctx().get_device().clear_program_cache();
     }
 };
+
+// A class rather than an alias, so that suites deriving from it can name it as their base.
+class Mesh1x2SuiteFixture : public BasicMesh1x2SuiteFixture<1> {};
 
 // The system mesh (the cluster, or the submesh TT_MESH_GRAPH_DESC_PATH describes) opened once for the whole suite.
 // Each test starts on an empty program cache and is skipped on a single device. The suite name must start with

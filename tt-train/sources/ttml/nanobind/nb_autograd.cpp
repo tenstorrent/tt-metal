@@ -339,12 +339,14 @@ void py_module(nb::module_& m) {
             &AutoContext::load_sub_devices,
             nb::arg("cores"),
             nb::arg("ordering") = ttml::core::SubDeviceOrdering::InOrder,
+            nb::arg("queues") = ttml::core::SubDeviceQueues::Shared,
             "Split the open device into one sub-device per set of Tensix cores, until unload_sub_devices or "
             "close_device. With more than one, the sets must cover every Tensix core. The device must hold no traces "
             "or command lists. This thread's work runs on sub-device 0, or on the one the innermost "
             "ttml.core.sub_device names. With ordering IN_ORDER, every switch of sub-device waits for the other "
             "sub-devices, so nothing overlaps. With EXPLICIT, ttml.core.wait_for_sub_device orders the work, and "
-            "work left unordered may overlap.");
+            "work left unordered may overlap. With queues SHARED, the work runs on this thread's command queue; with "
+            "ONE_PER_SUB_DEVICE, sub-device i's runs on queue i.");
         py_auto_context.def(
             "unload_sub_devices",
             &AutoContext::unload_sub_devices,
