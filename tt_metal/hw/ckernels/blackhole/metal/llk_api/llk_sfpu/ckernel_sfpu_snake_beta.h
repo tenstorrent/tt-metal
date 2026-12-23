@@ -22,7 +22,11 @@ constexpr float SNAKE_BETA_PI = 3.141592653589793f;
 // Low half: LReg = {0, bits[15:0]}, writes the whole register.
 sfpi_inline sfpi::vFloat snake_beta_literal_low(float literal) {
     return __builtin_rvtt_sfploadi(
-        ckernel::instrn_buffer, __builtin_bit_cast(std::uint32_t, literal) & 0xFFFFu, 0, 0, sfpi::SFPLOADI_MOD0_USHORT);
+        ckernel::instrn_buffer,
+        __builtin_bit_cast(std::uint32_t, literal) & 0xFFFFu,
+        0 /*insn*/,
+        0 /*id*/,
+        sfpi::SFPLOADI_MOD0_USHORT);
 }
 // High half: LReg[31:16] = bits[31:16], LReg[15:0] kept. `low` is the value snake_beta_literal_low returned for
 // the same literal.
@@ -31,8 +35,8 @@ sfpi_inline sfpi::vFloat snake_beta_literal_high(sfpi::vFloat low, float literal
         ckernel::instrn_buffer,
         low.get(),
         __builtin_bit_cast(std::uint32_t, literal) >> 16,
-        0,
-        0,
+        0 /*insn*/,
+        0 /*id*/,
         sfpi::SFPLOADI_MOD0_UPPER);
 }
 
