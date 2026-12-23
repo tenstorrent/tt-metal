@@ -23,9 +23,7 @@ enum PipeSubState : uint8_t {
 struct alignas(256) StreamState {
     abi::StreamDesc desc;
     uint32_t ack_base;
-    uint32_t target_seq;
-    uint8_t stream_mode;  // 2 = PrefetcherPipe RecvContig/Streaming, 3 = PrefetcherPipe KRowMajor
-    bool all_issued;
+    uint8_t stream_mode;   // 2 = PrefetcherPipe RecvContig/Streaming, 3 = PrefetcherPipe KRowMajor
     uint8_t stream_noc;    // NIU index for CMD_STREAM posted writes & SENT atomics (0 on noc0; 0 or 1 on noc1)
     uint8_t dma_read_cap;  // 1..4 in load_stream_desc() (0 in desc -> auto for Pipe)
     struct {
@@ -71,7 +69,6 @@ struct alignas(256) StreamState {
                 uint16_t krow_block;
                 uint16_t krow_row;
                 uint16_t krow_recv;
-                uint16_t krow_enabled;
                 uint16_t krow_active_plan;
             };
         };
@@ -178,7 +175,6 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
     st.desc.dma_read_cap = src->dma_read_cap;
     const uint32_t raw_cap = st.desc.dma_read_cap;
     st.dma_read_cap = static_cast<uint8_t>((raw_cap == 0u || raw_cap > 4u) ? 4u : raw_cap);
-    st.all_issued = false;
     if constexpr (noc_index == 0) {
         st.stream_noc = 0u;
     } else {
@@ -242,7 +238,6 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
         uint32_t eff_chunk = 0u;
         bool krow_contig = false;
         if (is_krow) {
-            st.pipe.krow_enabled = 0u;
             const uint32_t rbytes = st.pipe.krow_row_bytes;
             if (!is_streaming && num_recv >= 1u && rbytes > 0u && rbytes <= NOC_MAX_BURST_SIZE && blk >= rbytes) {
                 const uint32_t rows_per_block = blk / rbytes;
@@ -294,7 +289,6 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
                     st.pipe.krow_block = 0u;
                     st.pipe.krow_row = 0u;
                     st.pipe.krow_recv = 0u;
-                    st.pipe.krow_enabled = 1u;
                     st.pipe.krow_active_plan = 0u;
                     st.pipe.krow_dram_pos = static_cast<uint32_t>(st.desc.dram_src_base);
                     st.pipe.krow_chunk_bytes = st.pipe.krow_plan_chunk_bytes[0];
@@ -340,7 +334,6 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
         st.pipe.sub_state = (applied_entry == blk) ? PIPE_SUB_RUN : PIPE_SUB_RESIZE;
         return;
     }
-    st.all_issued = true;
 }
 
 // Shared KRowMajor all-receiver credit watermark refresh (only scans all receivers when krow_free_units runs dry).

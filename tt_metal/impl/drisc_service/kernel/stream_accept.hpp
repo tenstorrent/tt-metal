@@ -21,7 +21,6 @@
 __attribute__((noinline, optimize("Os"))) void finish_pipe_stream(StreamState& st, Client& client, uint32_t next_wr) {
     volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(st.desc.dram_layer_blocks);
     cfg[PREFETCHER_PIPE_CFG_FIFO_PTR_CHECKPOINT] = st.desc.recv_l1_base + next_wr;
-    st.all_issued = true;
     client.carve.state = CARVE_IDLE;
     ++client.accepted;
 }
@@ -245,10 +244,8 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
             offsetof(Transaction, stream_fan) == 54u && offsetof(Transaction, scatter_idx) == 55u &&
             offsetof(Transaction, stream_noc) == 56u && offsetof(Transaction, last_of_cmd) == 57u &&
             offsetof(Transaction, dma_read_pending) == 58u && offsetof(Transaction, noc_read_pending) == 59u &&
-            offsetof(Transaction, dma_write) == 60u && offsetof(Transaction, krow_rows) == 61u &&
-            offsetof(Transaction, krow_row_idx) == 62u);
-        // Bytes 52..63 as three words: scatter_idx, noc_read_pending, dma_write, krow_row_idx = 0; dma_read_pending
-        // = 1.
+            offsetof(Transaction, dma_write) == 60u && offsetof(Transaction, krow_rows) == 61u);
+        // Bytes 52..63 as three words: scatter_idx, noc_read_pending, dma_write = 0; dma_read_pending = 1.
         uint32_t flags[3];
         flags[0] = slot | (cur_recv << 8) | (count << 16);
         flags[1] = ((noc_index != 0) ? st.stream_noc : 0u) | (static_cast<uint32_t>(last) << 8) | (1u << 16);
@@ -605,7 +602,6 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
         t.stream_fan = 1u;
         t.scatter_idx = 0u;
         t.krow_rows = 0u;
-        t.krow_row_idx = 0u;
         if constexpr (noc_index != 0) {
             t.stream_noc = st.stream_noc;
         }
