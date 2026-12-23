@@ -72,15 +72,22 @@ for i, (a, b) in enumerate([(0, 26), (26, 54), (26, 54), (54, 78)]):
     )
 assert summary["manifest_sha256"] == manifest["cache_manifest_sha256"] and manifest["matched_shards"] == 282
 steps = [json.loads(f.read_text()) for f in sorted(j.glob("step-*.json"))]
-answers = [json.loads((j / f"answer-{q}.json").read_text()) for q in range(3)]
+answers = [json.loads((j / f"answer-{q}.json").read_text()) for q in range(len(questions))]
 # Check the two unambiguous one-word answers. Preserve the free-form correction verbatim.
-assert [a["answer"].strip().rstrip(".") for a in answers[:2]] == ["Paris", "Tokyo"]
-assert "france" in answers[2]["answer"].lower()
+if len(questions) == 3:
+    assert [a["answer"].strip().rstrip(".") for a in answers[:2]] == ["Paris", "Tokyo"]
+assert "france" in answers[-1]["answer"].lower()
+timings = rows(0, "prefill")
+assert len(timings) == len(steps)
+for k, (record, step) in enumerate(zip(timings, steps)):
+    assert record["request"] == k and record["chunk_size"] == 5120
+    assert record["valid_tokens"] == step["position"] + 1 and record["seconds"] > 0
 pos = 0
 for q, answer in enumerate(answers):
     expected_text, inputs = prompt(questions[q])
     saved = rows(0, "prompt")[q]
     assert saved["text"] == expected_text and saved["ids"] == inputs
+    first = pos
     ids = answer["ids"]
     assert answer["ended"] and answer["answer"] == tok.decode(ids, skip_special_tokens=False)
     assert answer["prompt"] == questions[q]
@@ -94,6 +101,10 @@ for q, answer in enumerate(answers):
             assert s["id"] in stop
         pos += 1
     answer["stop_id"] = s["id"]
+    answer["output_prefill_s"] = sum(t["seconds"] for t in timings[first : pos - 1])
+    answer["stop_prefill_s"] = timings[pos - 1]["seconds"]
+    answer["total_prefill_s"] = answer["output_prefill_s"] + answer["stop_prefill_s"]
+    assert 0 < answer["total_prefill_s"] <= answer["generation_s"]
 assert pos == len(steps)
 summary.update(
     answers=answers,
@@ -118,7 +129,7 @@ for i in (1, 2):
         assert (g["gate"], g["question"], g["token"], g["n"]) == (i, s["question"], s["step"], s["position"] + 1)
         assert g["copies_equal"] and g["max_abs"] < 0.01
     init = [v for v in control if v["gate"] == i]
-    assert len(init) == 3
+    assert len(init) == len(questions)
     assert all(v["real_max"] < v["old_max"] and v["real_mae"] < v["old_mae"] for v in init)
     summary["gates"].append(
         dict(
@@ -135,8 +146,13 @@ for i in (1, 2):
         )
     )
 (j / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+print(
+    "GLM-5.4 used SC4 prefill as decode by rerunning the full prefix in one padded 5,120-token chunk per step and selecting the highest-scoring token with the CPU LM head."
+)
 for a in answers:
     print(f"\nQ: {a['prompt']}\nA: {a['answer']}")
-for g in summary["gates"]:
-    print(f"Gate {g['gate']} maximum absolute beta error vs release = {g['all_max_abs']:.6f}")
-print(f"PASS  {pos} forwards with 106 layer passes each. Evidence in {j}/summary.json")
+    print(f"\nSummed prefill time for {len(a['ids'])} answer tokens = {a['output_prefill_s']:.3f} s")
+    print(f"Including the extra stop-token pass = {a['total_prefill_s']:.3f} s")
+    print(f"Generation including host work = {a['generation_s']:.3f} s")
+sys.stdout.flush()
+print(f"PASS  {pos} forwards with 106 layer passes each. Evidence in {j}/summary.json", file=sys.stderr)
