@@ -1,8 +1,8 @@
-"""The lanes server (``--lanes B``) without a device: the flag's start-up admission, the lanes DRAM admission, the
-lanes session's host-side override and source pins."""
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+"""The lanes server (``--lanes B``) without a device: the flag's start-up admission, the lanes DRAM admission, the
+lanes session's host-side override and source pins."""
 
 from __future__ import annotations
 

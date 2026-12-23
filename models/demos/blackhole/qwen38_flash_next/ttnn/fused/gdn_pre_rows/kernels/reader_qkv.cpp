@@ -20,11 +20,20 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 
+// Multi-user pack (host define SEG_CHUNKS = S / 32, set only for a pack): the pass is a row of segments of SEG_CHUNKS
+// tile rows, each a fresh sequence whose FIR window starts from the history tile, so a tile row with
+// chunk % SEG_CHUNKS == 0 reads the history tile like tile row 0. Undefined: only tile row 0 does.
+#ifndef SEG_CHUNKS
+#define SEG_CHUNKS 0
+#endif
+
 namespace {
+constexpr uint32_t segment_chunks = SEG_CHUNKS;
+constexpr bool segment_start(uint32_t chunk) { return segment_chunks == 0 ? chunk == 0 : chunk % segment_chunks == 0; }
 constexpr uint32_t cb_in = 0, cb_sel = 1, cb_tap = 2, cb_scaler = 8, cb_eps = 9, cb_scale = 10, cb_mask = 15;
-constexpr uint32_t head_tiles = 4, conv_taps = 4, qk_heads = 4, qk_groups = 8;
+constexpr uint32_t head_tiles = 4, conv_taps = 4, qk_heads = GDN_QK_HEADS, qk_groups = GDN_QK_GROUPS;
 constexpr uint32_t window_tiles = 2 * head_tiles;  // the previous tile row's four column tiles, then this one's
-constexpr uint32_t k_tile0 = 16, v_tile0 = 32, projection_tiles = 130;
+constexpr uint32_t k_tile0 = GDN_K_TILE0, v_tile0 = GDN_V_TILE0, projection_tiles = GDN_PROJECTION_TILES;
 constexpr uint32_t select_tiles = 9, bf16_tile_bytes = 2048;
 constexpr uint32_t tile_rows = 32, face_elements = 256, face_columns = 16;
 constexpr uint16_t bf16_one_bits = 0x3F80;
@@ -167,7 +176,7 @@ void kernel_main() {
         {
             CircularBuffer(cb_in).reserve_back(window_tiles);
             for (uint32_t d = 0; d < head_tiles; ++d) {
-                if (chunk == 0) {
+                if (segment_start(chunk)) {
                     noc.async_read(
                         history,
                         CircularBuffer(cb_in),

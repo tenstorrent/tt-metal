@@ -20,9 +20,9 @@
 namespace {
 constexpr uint32_t cb_x = 0, cb_sig = 1, cb_scaler = 2, cb_eps = 3, cb_gamma = 4, cb_proj = 5;
 constexpr uint32_t head_tiles = 4;          // 128 / 32
-constexpr uint32_t value_tiles = 48;        // 1536 / 32
-constexpr uint32_t projection_tiles = 130;  // 4160 / 32
-constexpr uint32_t history_heads = 10;      // 80 q|k|v column tiles over 8 tiles per head
+constexpr uint32_t value_tiles = GDN_VALUE_TILES;
+constexpr uint32_t projection_tiles = GDN_PROJECTION_TILES;
+constexpr uint32_t history_heads = GDN_HISTORY_HEADS;  // q|k|v column tiles over 8 tiles per head
 constexpr uint32_t history_columns = 8;
 constexpr uint32_t bf16_tile_bytes = 2048;
 }  // namespace

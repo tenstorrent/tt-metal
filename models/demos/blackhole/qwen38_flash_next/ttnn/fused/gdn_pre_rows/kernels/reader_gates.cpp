@@ -16,7 +16,8 @@
 
 namespace {
 constexpr uint32_t cb_ab = 20, cb_z = 21, cb_const = 22;
-constexpr uint32_t head_tiles = 4, projection_tiles = 130, z_tile0 = 80, a_tile = 128, b_tile = 129;
+constexpr uint32_t head_tiles = 4, projection_tiles = GDN_PROJECTION_TILES, z_tile0 = GDN_Z_TILE0, a_tile = GDN_A_TILE,
+                   b_tile = GDN_B_TILE;
 constexpr uint32_t constant_tiles = 2, bf16_tile_bytes = 2048, fp32_tile_bytes = 4096;
 }  // namespace
 
