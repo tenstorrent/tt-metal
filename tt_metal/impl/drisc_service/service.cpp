@@ -698,12 +698,14 @@ std::array<uint32_t, num_mpfe_ports> SeatClientImpl::mpfe_status() const {
 std::string SeatClientImpl::describe_state() const {
     const auto status = mpfe_status();
     return fmt::format(
-        "state {:#x} heartbeat {} free pull TRIDs {} mpfe_status [{:#x}] slot {} request {:#x} ack {:#x} "
+        "state {:#x} heartbeat {} free pull TRIDs {} mpfe_status [{:#x}] stream_refused {:#x} slot {} request {:#x} "
+        "ack {:#x} "
         "exit {:#x} done_count {}",
         state(),
         l1_heartbeat(),
         core_.read_l1_u32(abi::L1CommandBlockLayout::free_pull_trid_count_addr),
         fmt::join(status, ","),
+        core_.read_l1_u32(abi::L1CommandBlockLayout::stream_refused_addr),
         slot_,
         core_.read_l1_u32(abi::L1CommandBlockLayout::request_addr(slot_)),
         core_.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot_)),

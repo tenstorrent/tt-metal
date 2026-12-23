@@ -305,6 +305,10 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
     const uint32_t ack_base = st.ack_base;
     continue_run = false;
 
+    if (st.pipe.sub_state == PIPE_SUB_REFUSED) {
+        return ACCEPT_STALL_CREDIT;
+    }
+
     if (st.pipe.sub_state == PIPE_SUB_WAIT_SIG) {
         if (client.inflight != 0u) {
             return ACCEPT_STALL_CREDIT;
