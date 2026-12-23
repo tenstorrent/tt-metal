@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only: GLM-5.4's four-stage placement, without a device.
+"""Host-only: GLM-5.4's four- and eight-stage placements, without a device.
 
 * The runner splits the 106 layer passes, and four ranks land on the approved stages G0 L1-26, G1 L27-54 pass 1,
   G2 L27-54 pass 2, G3 L55-78 (with and without the MTP tail); a split cutting a loop pass is rejected. The
@@ -11,6 +11,9 @@
 * The glm_5_4 adapter reads GLM-5.3's TTNN cache directory and never creates one of its own.
 * TtGlm54Transformer runs exactly its stage's steps, gates and ack ids.
 """
+
+import json
+from pathlib import Path
 
 import pytest
 
@@ -295,3 +298,55 @@ def test_two_positions_with_mtp_and_gapped_pass_ids(schedule):
     assert ids == [*range(54), *range(104, 132), *range(54, 82)]
     assert all(layout.completions_per_chunk == 110 for layout in layouts)
     assert sum(layout.rank_record_count for layout in layouts) * 2 == 220
+
+
+@pytest.mark.parametrize("suffix, width", [("", 1), ("_packed", 2)])
+def test_sc4_tray_halves_keep_whole_loop_passes_and_ack_ids(schedule, monkeypatch, suffix, width):
+    from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
+    from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowLayout
+    from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, MlaKvCacheGeometry
+
+    path = Path(__file__).resolve().parents[2] / "tt/runners/manifests" / f"glm54_4x4{suffix}.json"
+    env = json.loads(path.read_text())["env"]
+    assert (env["PREFILL_MODEL"], env["PREFILL_TP_SHARD_KV"]) == ("glm_5_4", "1")
+    mesh = (int(env["PREFILL_SP"]), int(env["PREFILL_TP"]))
+    chunk = int(env["PREFILL_CHUNK_SIZE"])
+    assert (mesh, chunk, int(env["PREFILL_NUM_USERS"])) == ((4, 4), 2560, 2)
+    assert int(env.get("PREFILL_FORWARD_TOKENS_BUDGET", chunk)) == width * chunk
+    assert int(env["PREFILL_MAX_SEQ_LEN"]) == 1064960
+    monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", env["PREFILL_PP_LAYER_COUNTS"])
+    split = compute_layer_split(106, 8, GLM54Adapter().layer_split_boundaries(106), 1)
+    assert split == [(0, 14), (14, 12), (26, 28), (54, 28), (82, 8), (90, 8), (98, 4), (102, 4)]
+    assert [schedule.rank_slice(first, count) for first, count in split] == [
+        RankSlice(0, 14, ()),
+        RankSlice(14, 12, ()),
+        RankSlice(26, 28, (1,)),
+        RankSlice(26, 28, (2,)),
+        RankSlice(54, 8, ()),
+        RankSlice(62, 8, ()),
+        RankSlice(70, 4, ()),
+        RankSlice(74, 4, ()),
+    ]
+    layouts = [layer_completion_layout(split, rank, extra_layers=4, pass_schedule=schedule) for rank in range(8)]
+    assert [i for layout in layouts for i in layout.rank_layer_ids] == [*range(54), *range(104, 132), *range(54, 82)]
+    assert sum(layout.rank_record_count for layout in layouts) == 110
+    config = glm_5_4_hf_config()
+    assert all(config.indexer_types[schedule.passes[f][0]] == "full" for f, _ in split)
+    window = SlidingWindowLayout(2, 28, chunk, 16)
+    assert (window.slot_stride, window.saved_rows) == (32, 512)
+    assert window.entry(1, 27) == (11, 384)
+    fmt = MlaKvCacheFormat.SCALED_FP8
+    handoff = LoopHandoff(
+        mesh,
+        chunk,
+        28,
+        MlaKvCacheGeometry.from_config(config).packed_row_bytes,
+        fmt.storage_dtype,
+        (1, 1, 160 * width, config.index_topk),
+        7,
+        width,
+    )
+    assert handoff.chunk_rows == 160
+    assert handoff.kvpe_rows_shape() == [1, 1, 4480, 656]
+    assert len(handoff.segments()) == 7 + width

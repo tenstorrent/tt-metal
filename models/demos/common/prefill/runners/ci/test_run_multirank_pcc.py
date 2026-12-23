@@ -110,6 +110,8 @@ elif args and args[0].endswith("ttrun.py"):
             hosts = args[args.index("--hosts") + 1].split(",")
             hosts = hosts[1:] + hosts[:1]
             ranks = [host for host in hosts for _ in range(2)]
+            if os.environ.get("TEST_TTRUN_UNEVEN"):
+                ranks[2] = hosts[0]
             if os.environ.get("TEST_TTRUN_INTERLEAVE"):
                 ranks = hosts + hosts
             lines = ["rank %d=%s slot=%d\n" % (i, host, ranks[:i].count(host)) for i, host in enumerate(ranks)]
@@ -341,6 +343,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53_mtp_kv_share_packed.json",
             "glm54.json",
             "glm54_packed.json",
+            "glm54_4x4.json",
+            "glm54_4x4_packed.json",
             "mistral_large_4_4x4.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
@@ -366,6 +370,16 @@ class MultirankPccHarnessTests(unittest.TestCase):
             (cache / "glm_5_3_bh_16dev" / "4x4" / "layer_0.tensorbin").touch()
             (cache / "mistral_large_4_bh_16dev/4x4").mkdir(parents=True)
             (cache / "mistral_large_4_bh_16dev/4x4/layer_0.tensorbin").touch()
+        if model == "glm54" and config == "sc4_4x4":
+            # Exercise the per-host MTP check without access to the production mount.
+            manifest = manifest_dir / "glm53_mtp_kv_share.json"
+            spec = json.loads(manifest.read_text())
+            spec["env"]["TT_GLM53_MTP_TTNN_CACHE"] = str(root / "mtp")
+            manifest.write_text(json.dumps(spec))
+            if not missing_cache:
+                mtp = root / "mtp/glm_5_3_bh_16dev/4x4"
+                mtp.mkdir(parents=True)
+                (mtp / "layer_78.mla.tensorbin").touch()
         golden = root / "golden"
         golden.mkdir()
         harness = metal / "run_multirank_pcc.sh"
@@ -1529,7 +1543,55 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
-    def test_glm54_runs_sc4_and_sc1_only(self):
+    def test_glm54_sc4_4x4_uses_eight_stages_with_mtp(self):
+        for args, suffix in (([], ""), (["--variant", "packed"], "_packed")):
+            with self.subTest(suffix=suffix):
+                result, records = self.run_harness(
+                    "glm54",
+                    config="sc4_4x4",
+                    hosts=self.SC4_HOSTS,
+                    args=args,
+                    extra_env={
+                        "TEST_TPS": "1000",
+                        "TEST_READY_RANKS": "8",
+                        "PREFILL_PRODUCER_NUM_USERS": "2",
+                        "PREFILL_PRODUCER_MAX_REQUESTS": "3",
+                    },
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                launch = self.one_record(records, "runner_launch")["args"]
+                self.assertTrue(
+                    launch[launch.index("--mesh-graph-descriptor") + 1].endswith("ci/sc4_4x4_sp1_mgd.textproto")
+                )
+                runner = self.one_record(records, "runner")["env"]
+                producer = self.one_record(records, "producer")["env"]
+                self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"manifests/glm54_4x4{suffix}.json"))
+                self.assertEqual(runner["PREFILL_MANIFEST"], producer["PREFILL_PRODUCER_MANIFEST"])
+                for env in (runner, producer):
+                    self.assertEqual(env["PREFILL_CHUNK_SIZE"], "2560")
+                    self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+                self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "408")
+                self.assertEqual(producer["PREFILL_PRODUCER_DRAIN_ACKS"], "1")
+                self.assertEqual(producer["PREFILL_PRODUCER_MAX_REQUESTS"], "3")
+
+    def test_glm54_rejects_4x4_placement_that_splits_the_loop_across_hosts(self):
+        result, records = self.run_harness(
+            "glm54",
+            config="sc4_4x4",
+            hosts=self.SC4_HOSTS,
+            extra_env={"TEST_READY_RANKS": "8", "TEST_TTRUN_UNEVEN": "1"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("two consecutive 4x4 ranks per host", result.stderr)
+        self.assertFalse(any(record["kind"] == "producer" for record in records))
+
+    def test_glm54_checks_4x4_mtp_cache_before_launch(self):
+        result, records = self.run_harness("glm54", config="sc4_4x4", hosts=self.SC4_HOSTS, missing_cache=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no GLM MTP cache", result.stderr)
+        self.assertFalse(any(record["kind"] == "runner_launch" for record in records))
+
+    def test_glm54_rejects_sc1_4x4(self):
         result, records = self.run_harness("glm54", config="sc1_4x4")
         self.assertEqual(result.returncode, 2)
         self.assertIn("glm54 does not support config 'sc1_4x4'", result.stderr)

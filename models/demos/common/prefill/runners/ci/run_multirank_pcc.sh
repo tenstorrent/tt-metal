@@ -30,7 +30,7 @@ case "${MODEL}" in
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
-  glm54)               MODEL_CONFIGS="sc4 sc1" ;;
+  glm54)               MODEL_CONFIGS="sc4 sc1 sc4_4x4" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -171,6 +171,15 @@ SC1_REQUEST_LEN=""
 # every rank's layer acks into CHUNK_RETIRE lines (PREFILL_PRODUCER_DRAIN_ACKS), and the PCC gate is skipped.
 PERF_ONLY=0
 READY_RANKS=0
+PP_MTP_CACHE_DIR=""
+
+set_glm_4x4_cache() {
+  # The cache the runner resolves for a [4,4] stage on 16 visible chips (mesh_cache_key), tray half or
+  # [RING,RING]. Checked non-empty on every host before launch.
+  GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill}"
+  PP_CACHE_DIR="${GLM_CACHE}/glm_5_3_bh_16dev/4x4"
+  RUNNER_ENV+=" export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
+}
 
 case "${MODEL}" in
   gptoss120b)
@@ -246,11 +255,7 @@ case "${MODEL}" in
         elif [ "${CONFIG}" = sc4_rr ]; then
           sc4_rr_layout
         fi
-        # The cache the runner resolves for a [4,4] stage on 16 visible chips (mesh_cache_key), tray half or
-        # [RING,RING]. Checked non-empty on every host before launch.
-        GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill}"
-        PP_CACHE_DIR="${GLM_CACHE}/glm_5_3_bh_16dev/4x4"
-        RUNNER_ENV+=" export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
+        set_glm_4x4_cache
         ;;
     esac
     ;;
@@ -284,6 +289,16 @@ case "${MODEL}" in
     PRODUCER_ENV+=" export PREFILL_PRODUCER_INTERLEAVE=round_robin;"
     if [ -z "${VARIANT}" ]; then
       PRODUCER_ENV+=" export PREFILL_PRODUCER_MAX_REQUESTS=${PRODUCER_REQUESTS};"
+    fi
+    if [ "${CONFIG}" = sc4_4x4 ]; then
+      # Two contiguous ranks per host. The two complete loop passes share host 1.
+      MANIFEST="${MANIFEST_DIR}/glm54_4x4${VARIANT}.json"
+      CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
+      PP_4X4_HOSTS=4
+      PP_RANKS=$((2 * PP_4X4_HOSTS))
+      READY_RANKS=${PP_RANKS}
+      set_glm_4x4_cache
+      PP_MTP_CACHE_DIR="$(MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json" manifest_env TT_GLM53_MTP_TTNN_CACHE)/glm_5_3_bh_16dev/4x4"
     fi
     REQUEST_LEN=1044480
     # G1 limits capacity. Keep some margin below its previous single-stage limit of 35 slots.
@@ -746,6 +761,9 @@ if [ "${PP_4X4_HOSTS}" -ne 0 ]; then
     CACHE_PROBE="d='${PP_CACHE_DIR}'/\$(cd '${TT_METAL_HOME}' && PYTHONPATH='${TT_METAL_HOME}' python3 -m models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout '${PP_CACHE_CHECKPOINT}' 4 4 1) || \
       { echo \"\$(hostname): no ${MODEL} checkpoint index at ${PP_CACHE_CHECKPOINT} to key its weight cache by (set PREFILL_HF_MODEL)\" >&2; exit 1; };"
   fi
+  if [ -n "${PP_MTP_CACHE_DIR}" ]; then
+    CACHE_PROBE+=" compgen -G '${PP_MTP_CACHE_DIR}/layer_78.*.tensorbin' >/dev/null || { echo \"\$(hostname): no GLM MTP cache at ${PP_MTP_CACHE_DIR}\" >&2; exit 1; };"
+  fi
   "${MPIRUN}" -np "${PP_4X4_HOSTS}" --host "$(printf '%s:1,' "${HOST_LIST[@]}" | sed 's/,$//')" --map-by slot \
     --bind-to none --allow-run-as-root \
     bash -lc "${CACHE_PROBE} [ -n \"\$(ls -A \"\$d\" 2>/dev/null)\" ] || { echo \"\$(hostname): no 4x4 weight cache at \$d (or set PREFILL_TTNN_CACHE)\" >&2; exit 1; }; echo \"\$(hostname): 4x4 weight cache \$d\""
@@ -903,6 +921,13 @@ if [ "${PP_RANKS}" -ne 0 ] && [ "${EXPECTED_RANKS}" -ne "${PP_RANKS}" ]; then
 fi
 if [ "${READY_RANKS}" -ne 0 ] && [ "${EXPECTED_RANKS}" -ne "${READY_RANKS}" ]; then
   echo "tt-run discovery bound ${EXPECTED_RANKS} ranks; ${MODEL}/${CONFIG} is ${READY_RANKS} stages"; exit 1
+fi
+# GLM-5.4 keeps stages 2 and 3, the entire loop handoff, on one host.
+# Four contiguous runs alone would also accept a 3/1/2/2 assignment.
+if [ "${MODEL}" = glm54 ] && [ "${CONFIG}" = sc4_4x4 ]; then
+  if ! awk 'NR%2 {if (seen[$1]++) exit 1; host=$1} !(NR%2) && host!=$1 {exit 1}' <<< "${RANK_HOSTS}"; then
+    echo "GLM-5.4 needs two consecutive 4x4 ranks per host, got ${HOSTS}" >&2; exit 1
+  fi
 fi
 # The binding tt-run solved, kept with the run's evidence.
 BINDING="${RANKFILE%/*}/rank_bindings.yaml"
