@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A broadcast (BROADCAST_TYPE: column, row or scalar) with unpack to dest runs under the math DEST offset of the broadcast tile (dst_index << 6 plus
-// the bank base). A plain unpack to dest copy that follows in the same section clears its DEST zero flags with an index that is absolute within
-// the bank, so it relies on the broadcast having restored the bank base. Per section (full sync, 32-bit DEST: 8 tiles), from DEST tile 4: for each
-// pair, the broadcast of a tile of A to slot 4 + 2 * pair, then a plain copy of a tile of B to the next slot. The whole of [4, 4 + 2 * pairs) is packed.
+// the bank base). A plain unpack to dest copy that follows in the same section is exact after it. Per section (full sync, 32-bit DEST: 8 tiles), from
+// DEST tile 4: for each pair, the broadcast of a tile of A to slot 4 + 2 * pair, then a plain copy of a tile of B to the next slot. The whole of
+// [4, 4 + 2 * pairs) is packed, so these cases check the tiles the section writes. The zero flag clear of the copy, and the bank base restore the
+// broadcast ends with, are covered by unpack_A_bcast_lower_copy_test.cpp.
 
 #include <cstdint>
 

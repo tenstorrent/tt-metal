@@ -231,11 +231,13 @@ inline void _llk_math_eltwise_unary_datacopy_(
         hal_lib::math_unpack_to_dest_tile_ready();
 
         // The moves take intra-tile rows, so a broadcast points the math dest offset at the tile. A plain copy (NONE) only issues the
-        // budabackend#2730 ZEROACC below, whose CLR_16 block index is absolute within the bank: the offset only feeds its
-        // bank select, which flips once offset + index reaches 256 for 32-bit data (ZeroScope note, tt-metal#53693). Sync half stays below that
-        // (offset at most base + 192, index <= 15), sync full does not: its tiles 4 to 7 reach an offset of 256 to 448. So NONE relies on the
-        // previous op leaving the offset below 256 (every broadcast ends by restoring the bank base, the offset write at the end of the broadcast section) and
-        // skips the write, as on Wormhole, keeping its per-tile cost unchanged. Another op that leaves such an offset at those tiles is not covered.
+        // budabackend#2730 ZEROACC below and, as on Wormhole, does not program the offset: its CLR_16 index is local to a bank (local_tile) and
+        // the offset only feeds the bank select, which flips once offset + index reaches 256 for 32-bit data (ZeroScope note, tt-metal#53693).
+        // So it clears tile local_tile of the bank the previous op left. Sync half stays below 256 (offset at most base + 192, index <= 15).
+        // In sync full a broadcast to DEST tile 4 to 7 leaves an offset of 256 to 448, and every broadcast ends by restoring the bank base
+        // (the offset write at the end of the broadcast section), so a plain copy to DEST tile 0 to 3 after it clears its own tile and not the one four above
+        // it (test_unpack_a_bcast_restore_lower_copy). A plain copy to DEST tile 4 to 7 under the bank base clears tile - 4, as it does
+        // with no broadcast before it; that case is not covered here.
         if constexpr (src_b_bcast_type != BroadcastType::NONE)
         {
             hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
@@ -343,9 +345,10 @@ inline void _llk_math_eltwise_unary_datacopy_(
         {
             hal_lib::set_disable_implied_srca_fmt<0>();
 
-            // Restore the bank base: a following 32-bit plain copy's ZEROACC runs without programming the offset. Only sync full needs it
-            // (sync half stays below the 256 bound), but it is kept unconditional on purpose: a sync guard here is a branch to keep in
-            // step with every op that moves the offset.
+            // Restore the bank base: a following 32-bit plain copy's ZEROACC runs without programming the offset, and in sync full a
+            // broadcast to DEST tile 4 or above leaves an offset of 256 or more, which would aim the clear of a plain copy to a lower tile at the tile
+            // four above it. Only sync full needs it (sync half stays below the 256 bound), but it is kept unconditional on purpose: a sync
+            // guard here is a branch to keep in step with every op that moves the offset.
             cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(ckernel::get_dest_buffer_base());
 
             // The 32b path manipulated the flag directly above (tt-llk#449 Fp32_enabled dance); invalidate the
