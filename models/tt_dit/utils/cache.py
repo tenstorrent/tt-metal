@@ -26,9 +26,6 @@ if TYPE_CHECKING:
 
 CACHE_DICT_FILE = "cache_dict.json"
 
-# Manifest schema. Bump to make every content-keyed cache miss and rebuild.
-CACHE_FORMAT = 1
-
 # Bump when weight-prep code changes the VALUES it writes without changing any parameter's
 # shape or dtype — e.g. GemmaFeatureExtractor's D-major→layer-major column permutation.
 # Shape, dtype, layout and sharding changes need no bump: `module_signature` already sees them.
@@ -70,23 +67,6 @@ def cache_dir_is_set() -> bool:
     return _cache_root() is not None
 
 
-def source_id(path: str | Path) -> str:
-    """Content identity of a source checkpoint, cheap enough to recompute every process start.
-
-    A HuggingFace hub blob is stored under its own git-lfs sha256, so for the common case the
-    resolved filename *is* an exact content hash and costs one `readlink` — no read of the 46GB
-    file. Anything else falls back to size, mtime, ctime and inode. A re-download or a swapped
-    file changes at least one; ctime closes the aliasing gap a plain size+mtime key leaves, since
-    the kernel bumps it on any write and userspace cannot reset it, so even a metadata-preserving
-    copy that restores size and mtime is still caught (its ctime and inode differ).
-    """
-    p = Path(path).resolve()
-    st = p.stat()
-    if p.parent.name == "blobs" and len(p.name) == 64 and all(c in "0123456789abcdef" for c in p.name):
-        return f"sha256:{p.name}"
-    return f"stat:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}"
-
-
 def module_signature(module: Module) -> str:
     """Hash the structure of every parameter the cache will hold.
 
@@ -107,13 +87,13 @@ def module_signature(module: Module) -> str:
 def content_key(module: Module, sources: Sequence[str | Path] = ()) -> str:
     """Cache-key component binding an artifact to the weights and the code that produced it.
 
-    Invalidates when the source checkpoint changes (`source_id`), when the module's weight
+    Invalidates when the source checkpoint changes (`checkpoint_id`), when the module's weight
     structure or dtype changes (`module_signature`), or when weight-prep code changes values
     under a fixed structure (`CACHE_VERSION`). Every input is O(1) in the weight bytes.
     """
-    h = hashlib.sha256(f"fmt{CACHE_FORMAT}|v{CACHE_VERSION}".encode())
-    for s in sources:
-        h.update(f"|src:{source_id(s)}".encode())
+    h = hashlib.sha256(f"v{CACHE_VERSION}".encode())
+    if sources:
+        h.update(f"|src:{checkpoint_id(*map(Path, sources))}".encode())
     h.update(f"|sig:{module_signature(module)}".encode())
     return h.hexdigest()[:12]
 
@@ -123,14 +103,6 @@ def _walk_parameters(module: Module, prefix: str = ""):
         yield from _walk_parameters(child, f"{prefix}{name}.")
     for name, parameter in module.named_parameters():
         yield f"{prefix}{name}", parameter
-
-
-def _kernel_capture_only() -> bool:
-    """True during a kernel-prewarm capture pass, which records compile recipes with dispatch off.
-
-    Gated on TT_METAL_KERNEL_CAPTURE_ONLY: any non-empty value enables it.
-    """
-    return os.environ.get("TT_METAL_KERNEL_CAPTURE_ONLY", "") != ""
 
 
 def load_model(
@@ -146,7 +118,6 @@ def load_model(
     sources: Sequence[str | Path] = (),
     get_torch_state_dict: Callable[[], dict] | None = None,
     create_cache: bool = True,
-    post_load_hook: Callable[[Module], None] | None = None,
 ) -> None:
     """
     Load model weights from cache or PyTorch state dict.
@@ -182,16 +153,17 @@ def load_model(
 
     key = content_key(tt_model, sources) if sources else None
 
-    key_args = {
-        "model_name": model_name,
-        "subfolder": subfolder,
-        "parallel_config": parallel_config,
-        "mesh_shape": mesh_shape,
-        "mesh_device": mesh_device,
-        "dtype": dtype,
-        "is_fsdp": is_fsdp,
-    }
-    cache_dir = model_cache_dir(**key_args, content=key, required=get_torch_state_dict is None)
+    cache_dir = model_cache_dir(
+        model_name=model_name,
+        subfolder=subfolder,
+        parallel_config=parallel_config,
+        mesh_shape=mesh_shape,
+        mesh_device=mesh_device,
+        dtype=dtype,
+        is_fsdp=is_fsdp,
+        content=key,
+        required=get_torch_state_dict is None,
+    )
 
     if cache_dir is None:
         assert get_torch_state_dict is not None
@@ -202,8 +174,6 @@ def load_model(
         )
         with walltime.timed("weight_load", f"{model_name}/{subfolder}", cached=False):
             tt_model.load_torch_state_dict(get_torch_state_dict())
-        if post_load_hook is not None:
-            post_load_hook(tt_model)
         ttnn.distributed_context_barrier()
         return
 
@@ -211,8 +181,6 @@ def load_model(
         logger.info(f"loading cache at '{cache_dir}'.")
         with walltime.timed("weight_load", f"{model_name}/{subfolder}", cached=True):
             tt_model.load(cache_dir)
-        if post_load_hook is not None:
-            post_load_hook(tt_model)
         ttnn.distributed_context_barrier()
         return
 
@@ -223,26 +191,11 @@ def load_model(
     with walltime.timed("weight_load", f"{model_name}/{subfolder}", cached=False):
         tt_model.load_torch_state_dict(get_torch_state_dict())
 
-    # Hook (e.g. quant typecast) must run BEFORE save so the cache holds the post-hook
-    # weight dtype; otherwise a dynamic-load reload reads stale-dtype tensorbins into a
-    # hook-mutated module and the dtype check fails.
-    if post_load_hook is not None:
-        post_load_hook(tt_model)
-
     # If distributed, ensure that all processes have completed the check whether cache_dir exists,
     # before any rank might proceed to create that dir to save.
     ttnn.distributed_context_barrier()
 
-    if create_cache and _kernel_capture_only():
-        # Weight prep runs on device, and this pass has dispatch disabled, so the tensors above hold
-        # whatever the skipped ops left behind. Publishing them poisons the cache for every later run:
-        # a content key would at least refuse the artifact, but the legacy content-blind entries have
-        # no manifest to check it against, so the garbage is served silently. Re-prepping costs one
-        # weight load; a bad cache costs every run until someone deletes it by hand.
-        logger.warning(f"kernel capture-only pass: NOT writing weight cache to '{cache_dir}'")
-    elif create_cache:
-        if key is not None:
-            _reclaim_superseded(model_cache_dir(**key_args, content=None, required=False))
+    if create_cache:
         logger.info(f"Writing cache to '{cache_dir}'.")
         _publish_cache(tt_model, cache_dir, key)
 
@@ -340,8 +293,8 @@ def _cache_is_complete(cache_dir: str | Path, tt_model: Module, key: str | None)
 
     Without a content key the caller has opted out of verification and only the completion
     marker is checked, which keeps every pre-existing cache loadable. With one, the manifest
-    must agree with the module we are about to load into — a disagreement is reported as a miss
-    so the weights are rebuilt, never quietly read back as something they are not.
+    must name that key and the size of every tensorbin the module will read — a disagreement is
+    reported as a miss so the weights are rebuilt, never quietly read back as something they are not.
     """
     marker = Path(cache_dir) / CACHE_DICT_FILE
     if not marker.is_file():
@@ -355,26 +308,15 @@ def _cache_is_complete(cache_dir: str | Path, tt_model: Module, key: str | None)
         logger.warning(f"cache at '{cache_dir}' has an unreadable manifest ({err}); rebuilding.")
         return False
 
-    if not isinstance(manifest, dict) or manifest.get("format") != CACHE_FORMAT or manifest.get("content_key") != key:
+    if not isinstance(manifest, dict) or manifest.get("content_key") != key:
         logger.warning(f"cache at '{cache_dir}' was built for another key; rebuilding.")
         return False
 
-    recorded = manifest.get("parameters")
-    if not isinstance(recorded, dict) or any(
-        not isinstance(spec, dict) or type(spec.get("bytes")) is not int or spec["bytes"] < 0
-        for spec in recorded.values()
-    ):
-        logger.warning(f"cache at '{cache_dir}' has invalid parameter metadata; rebuilding.")
-        return False
-    if {name: dict(spec, bytes=None) for name, spec in recorded.items()} != _structure(tt_model):
-        logger.warning(f"cache at '{cache_dir}' does not describe this module; rebuilding.")
-        return False
-
-    for name, spec in recorded.items():
-        path = Path(cache_dir) / f"{name}.tensorbin"
+    sizes = manifest.get("bytes")
+    for name, _ in _walk_parameters(tt_model):
         try:
-            complete = path.is_file() and path.stat().st_size == spec["bytes"]
-        except OSError:
+            complete = (Path(cache_dir) / f"{name}.tensorbin").stat().st_size == sizes[name]
+        except (OSError, KeyError, TypeError):
             complete = False
         if not complete:
             logger.warning(f"cache at '{cache_dir}' is missing or truncated at '{name}'; rebuilding.")
@@ -402,29 +344,6 @@ def _cache_ownership_suffix(mesh_device: ttnn.MeshDevice) -> str:
     return f"host_coords_r{min(rows)}-{max(rows)}_c{min(cols)}-{max(cols)}"
 
 
-def _structure(tt_model: Module) -> dict:
-    """What each tensorbin must contain, as recorded in the manifest (byte count filled at save)."""
-    return {
-        name: {"shape": list(p.total_shape), "dtype": str(p.dtype), "layout": str(p.layout), "bytes": None}
-        for name, p in _walk_parameters(tt_model)
-    }
-
-
-def _reclaim_superseded(legacy_dir: Path | None) -> None:
-    """Drop the content-blind directory that a content key replaces, before rebuilding over it.
-
-    Once a module keys on content, nothing constructs its old path again, so whatever sits there
-    is unreachable — and for the 22B transformer it is 37GB. Freeing it first makes the one-time
-    migration disk-neutral; leaving it would need room for two copies of a checkpoint that only
-    just fits once. It is not a fallback: an unverifiable artifact is exactly what is being
-    retired, so there is nothing to keep.
-    """
-    if legacy_dir is None or not legacy_dir.is_dir():
-        return
-    logger.info(f"Reclaiming superseded content-blind cache at '{legacy_dir}'.")
-    shutil.rmtree(legacy_dir, ignore_errors=True)
-
-
 def _publish_cache(tt_model: Module, cache_dir: str | Path, key: str | None) -> None:
     """Write the cache to a scratch directory and move it into place in one step.
 
@@ -443,12 +362,10 @@ def _publish_cache(tt_model: Module, cache_dir: str | Path, key: str | None) -> 
             logger.error(f"cache at '{cache_dir}' did not verify; discarding the staged files.")
             return
 
-        manifest = {"format": CACHE_FORMAT}
+        manifest = {}
         if key is not None:
-            parameters = _structure(tt_model)
-            for name, spec in parameters.items():
-                spec["bytes"] = (staging / f"{name}.tensorbin").stat().st_size
-            manifest |= {"content_key": key, "parameters": parameters}
+            sizes = {name: (staging / f"{name}.tensorbin").stat().st_size for name, _ in _walk_parameters(tt_model)}
+            manifest = {"content_key": key, "bytes": sizes}
         (staging / CACHE_DICT_FILE).write_text(json.dumps(manifest, indent=2, sort_keys=True))
 
         # Serialize the completeness check and replacement. Without the lock, a writer can

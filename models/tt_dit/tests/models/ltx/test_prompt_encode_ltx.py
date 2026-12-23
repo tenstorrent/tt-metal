@@ -21,7 +21,6 @@ Two invariants the existing tests could not see:
 Encoder-only (no DiT/VAE), so it is cheap enough to gate on.
 """
 
-import os
 
 import pytest
 import torch
@@ -31,7 +30,8 @@ import ttnn
 
 from ....pipelines.ltx.pipeline_ltx import LTXPipeline
 from ....utils import cache
-from ....utils.ltx import DEFAULT_LTX_PROMPT, default_ltx_checkpoint, default_ltx_gemma
+from ....utils.ltx import DEFAULT_LTX_PROMPT, default_ltx_checkpoint, default_ltx_gemma, skip_without_checkpoint
+from .test_pipeline_ltx_distilled import _ltx_checkpoint_cached
 
 # Shares no subject, setting, or palette with DEFAULT_LTX_PROMPT (a woman with an acoustic
 # guitar), so an identical embedding can only mean the encoder ignored its input.
@@ -46,32 +46,6 @@ def _maxdiff(a: torch.Tensor, b: torch.Tensor) -> float:
     return (a.float() - b.float()).abs().max().item()
 
 
-def _ltx_checkpoint_cached(filename: str) -> bool:
-    """True if the LTX checkpoint is available -- a real local file (LTX_CHECKPOINT / flat
-    ~/.cache/ltx-checkpoints) OR already in the HF hub cache. os.path.exists on
-    default_ltx_checkpoint(...) alone always skips under HF_HOME CI, since a hub-resolved
-    checkpoint is returned as a "repo:file" ref, never a path (see
-    test_pipeline_ltx_distilled._ltx_checkpoint_cached)."""
-    ref = default_ltx_checkpoint(filename)
-    if os.path.exists(ref):
-        return True
-    if ":" in ref:  # "repo_id:filename" -> resolvable from the local hub cache without a network call
-        repo_id, fname = ref.split(":", 1)
-        from huggingface_hub import hf_hub_download
-        from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
-
-        try:
-            hf_hub_download(repo_id=repo_id, filename=fname, local_files_only=True)
-            return True
-        except (LocalEntryNotFoundError, EntryNotFoundError, FileNotFoundError):
-            return False
-    return False
-
-
-@pytest.mark.skipif(
-    not _ltx_checkpoint_cached("ltx-2.3-22b-distilled-1.1.safetensors"),
-    reason="needs the LTX checkpoint (set LTX_CHECKPOINT to a local .safetensors)",
-)
 @pytest.mark.parametrize(
     ("mesh_device", "device_params"),
     [pytest.param((4, 8), {"l1_small_size": 8192, "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}, id="4x8")],
@@ -79,7 +53,10 @@ def _ltx_checkpoint_cached(filename: str) -> bool:
 )
 def test_prompt_conditioning(mesh_device):
     """Two different prompts must encode to two different, finite, non-zero embeddings."""
-    ckpt = default_ltx_checkpoint("ltx-2.3-22b-distilled-1.1.safetensors")
+    filename = "ltx-2.3-22b-distilled-1.1.safetensors"
+    if not _ltx_checkpoint_cached(filename):
+        skip_without_checkpoint("needs the LTX checkpoint (set LTX_CHECKPOINT to a local .safetensors)")
+    ckpt = default_ltx_checkpoint(filename)
     gemma = default_ltx_gemma()
 
     # Construct only the encoder, then bind the resolved checkpoint before loading so the

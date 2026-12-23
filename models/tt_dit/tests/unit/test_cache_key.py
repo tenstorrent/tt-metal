@@ -4,10 +4,8 @@
 
 """The on-disk weight cache must never serve weights that aren't the ones its key names.
 
-A cache whose key encoded only shape/mesh/dtype-label once served LTX connector tensorbins that
-did not hold the checkpoint's weights at all. They deserialized as finite, plausibly-scaled
-floats, so nothing raised: the aggregate projection overflowed, the embedding collapsed to zero,
-and zero is the DiT's unconditional input — every prompt rendered the same clip, silently.
+Wrong weights of the right shape load as finite, plausible floats, so nothing downstream raises.
+The key and the manifest are what must reject them.
 
 These are host-only: they drive the cache key and manifest directly, with a stub module, and
 never open a device.
@@ -131,10 +129,20 @@ def test_key_tracks_the_source_weights(checkpoint, monkeypatch, tmp_path):
     assert _key(_module(), [checkpoint]) != before
 
 
+def test_key_names_sources_by_checkpoint_id(tmp_path):
+    """A Hugging Face blob is named by its hash, so another copy of it must keep the same key."""
+    keys = set()
+    for store in ("first", "second"):
+        blob = tmp_path / store / "blobs" / ("a" * 40)
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(b"weights")
+        keys.add(cache.content_key(_module(), [str(blob)]))
+    assert len(keys) == 1
+
+
 def test_key_tracks_the_weight_dtype_not_the_preset_name(checkpoint, monkeypatch, tmp_path):
     """A quant preset that only retunes compute leaves the weights byte-identical, so it must keep
-    the cache — re-materializing 22B to change a fidelity flag is the bug this replaces. A preset
-    that restages a weight must not."""
+    the cache. A preset that restages a weight must not."""
     monkeypatch.setenv("TT_DIT_CACHE_DIR", str(tmp_path / "cache"))
     baseline = _key(_module(), [checkpoint])
 
@@ -209,38 +217,17 @@ def test_publish_is_all_or_nothing(checkpoint, monkeypatch, tmp_path, expect_err
     assert not list(cache_dir.parent.glob("*.staging-*")), "staging directory leaked"
 
 
-def test_the_superseded_directory_is_reclaimed(checkpoint, monkeypatch, tmp_path):
-    """Once a module keys on content, its content-blind directory is unreachable — and for the 22B
-    transformer that is 37GB. The migration has to free it, not ask the disk for room for both."""
-    monkeypatch.setenv("TT_DIT_CACHE_DIR", str(tmp_path / "cache"))
-    legacy = cache.model_cache_dir(
-        model_name="m",
-        subfolder="connector",
-        parallel_config=SimpleNamespace(_asdict=dict),
-        mesh_shape=(4, 8),
-        mesh_device=None,
-        content=None,
-    )
-    _module().save(legacy)
-    assert legacy.is_dir()
-
-    cache._reclaim_superseded(legacy)
-
-    assert not legacy.exists()
-    assert legacy != _key(_module(), [checkpoint]), "the content-keyed cache must not be the one reclaimed"
-
-
 def test_a_cache_with_no_manifest_misses(checkpoint, monkeypatch, tmp_path):
-    """Every artifact written before this manifest existed is unverifiable, so it must not be
-    served — including the poisoned one. The empty `cache_dict.json` of the old format is exactly
-    this case."""
+    """An artifact with only the empty completion marker is unverifiable: it counts as complete
+    without a content key, and must not be served under one."""
     monkeypatch.setenv("TT_DIT_CACHE_DIR", str(tmp_path / "cache"))
     module, key = _module(), cache.content_key(_module(), [checkpoint])
     cache_dir = _key(module, [checkpoint])
 
     module.save(cache_dir)
-    (cache_dir / cache.CACHE_DICT_FILE).touch()  # the old completion marker: an empty file
+    (cache_dir / cache.CACHE_DICT_FILE).touch()
 
+    assert cache._cache_is_complete(cache_dir, module, None)
     assert not cache._cache_is_complete(cache_dir, module, key)
 
 
@@ -269,31 +256,6 @@ def test_a_manifest_for_other_weights_misses(checkpoint, monkeypatch, tmp_path):
     marker.write_text(json.dumps(manifest))
 
     assert not cache._cache_is_complete(cache_dir, module, key)
-
-
-# The tensorbins that shipped the silent-unconditional bug, kept as the one reproduction of a
-# poisoned artifact. Their payloads are densely-packed bfloat16 inside a buffer the header
-# declares float32, so they load as finite garbage of the right shape and size.
-POISONED = Path("~/.cache/tt-dit-ltxrt/ltx-2.3-22b-distilled-1.1").expanduser()
-
-
-@pytest.mark.parametrize("subfolder", ["feature_extractor", "video_connector", "audio_connector"])
-def test_the_poisoned_cache_is_not_servable(subfolder, checkpoint, monkeypatch, tmp_path):
-    """The real artifact, against the real loader. Size and shape agree with the module, so no
-    structural check can reject it — it is rejected because it carries no manifest binding it to
-    the weights it claims, which is true of every artifact written before this key existed."""
-    poisoned = next(POISONED.glob(f"{subfolder}.stale-jul7/*/"), None)
-    if poisoned is None:
-        pytest.skip(f"quarantined {subfolder} not on this box")
-
-    monkeypatch.setenv("TT_DIT_CACHE_DIR", str(tmp_path / "cache"))
-    module, key = _module(), cache.content_key(_module(), [checkpoint])
-
-    # Negative control: the content-blind key this replaces reads the poison as a complete cache
-    # and serves it. That is the bug, reproduced.
-    assert cache._cache_is_complete(poisoned, module, None)
-
-    assert not cache._cache_is_complete(poisoned, module, key)
 
 
 def test_concurrent_publishers_cannot_remove_the_winners_cache(monkeypatch, tmp_path):
@@ -340,15 +302,13 @@ def test_concurrent_publishers_cannot_remove_the_winners_cache(monkeypatch, tmp_
     assert publications == [destination], "the completed winner must be adopted, never replaced"
 
 
-@pytest.mark.parametrize(
-    "invalid", [None, [], {"parameters": None}, {"parameters": []}, {"parameters": {"weight": None}}]
-)
+@pytest.mark.parametrize("invalid", [None, [], {}, {"bytes": None}, {"bytes": []}, {"bytes": {}}])
 def test_malformed_manifest_is_a_cache_miss(invalid, tmp_path):
     module, directory = _module(), tmp_path / "cache"
     key = cache.content_key(module)
     cache._publish_cache(module, directory, key)
     if isinstance(invalid, dict):
-        invalid = {"format": cache.CACHE_FORMAT, "content_key": key, **invalid}
+        invalid = {"content_key": key, **invalid}
     (directory / cache.CACHE_DICT_FILE).write_text(json.dumps(invalid))
     assert not cache._cache_is_complete(directory, module, key)
 
@@ -360,7 +320,7 @@ def test_invalid_manifest_byte_count_is_a_cache_miss(byte_count, tmp_path):
     cache._publish_cache(module, directory, key)
     marker = directory / cache.CACHE_DICT_FILE
     manifest = json.loads(marker.read_text())
-    manifest["parameters"]["weight"]["bytes"] = byte_count
+    manifest["bytes"]["weight"] = byte_count
     marker.write_text(json.dumps(manifest))
     assert not cache._cache_is_complete(directory, module, key)
 
