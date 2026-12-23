@@ -2118,7 +2118,8 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_RelayDFB_HostRelationshipValidation
                                                                 uint8_t prefetcher_pipe_id,
                                                                 const std::optional<LLKMetadata>& llk_metadata,
                                                                 uint8_t /*pap*/,
-                                                                uint8_t /*cap*/) {
+                                                                uint8_t /*cap*/,
+                                                                uint8_t /*trisc_roles*/) {
                 EXPECT_EQ(name, "relay_dfb");
                 EXPECT_EQ(logical_id, expected_slot);
                 EXPECT_TRUE(is_relay);

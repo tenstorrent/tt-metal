@@ -654,6 +654,7 @@ static DfbSideTensors dfb_dm_side_tensors(
                     uint8_t,
                     const std::optional<LLKMetadata>&,
                     uint8_t,
+                    uint8_t,
                     uint8_t) { binds_dfb |= logical_dfb_id == dfb.device_slot; });
             if (!binds_dfb) {
                 continue;
@@ -1740,6 +1741,17 @@ static bool dfb_side_uses_txn_ids(const DataflowBufferConfig& config, bool is_pr
     return implicit_sync && (has_dm_risc(mask) || !has_tensix_risc(mask));
 }
 
+uint8_t tensix_trisc_mask_for(const DataflowBufferConfig& config) {
+    uint8_t mask = 0;
+    if (has_tensix_risc(config.producer_risc_mask)) {
+        mask |= config.pack_on_trisc3 ? DFB_TRISC_ROLE_PRODUCER_T3 : DFB_TRISC_ROLE_PRODUCER_T2;
+    }
+    if (has_tensix_risc(config.consumer_risc_mask)) {
+        mask |= config.unpack_on_trisc3 ? DFB_TRISC_ROLE_CONSUMER_T3 : DFB_TRISC_ROLE_CONSUMER_T0;
+    }
+    return mask;
+}
+
 static std::pair<uint8_t, uint8_t> get_tc_counts(const DfbGroup& group) {
     uint8_t num_producer_tcs = 0;
     uint8_t num_consumer_tcs = 0;
@@ -2802,13 +2814,7 @@ void ProgramImpl::finalize_single_dfb_config(
         !config.is_relay || !(config.pack_on_trisc3 || config.unpack_on_trisc3),
         "DFB {}: a relay DFB cannot be packed or unpacked on trisc3 (relays run on trisc0 / trisc2 only)",
         dfb->id);
-    dfb->tensix_trisc_mask = 0;
-    if (has_tensix_risc(config.producer_risc_mask)) {
-        dfb->tensix_trisc_mask |= config.pack_on_trisc3 ? DFB_TRISC_ROLE_PRODUCER_T3 : DFB_TRISC_ROLE_PRODUCER_T2;
-    }
-    if (has_tensix_risc(config.consumer_risc_mask)) {
-        dfb->tensix_trisc_mask |= config.unpack_on_trisc3 ? DFB_TRISC_ROLE_CONSUMER_T3 : DFB_TRISC_ROLE_CONSUMER_T0;
-    }
+    dfb->tensix_trisc_mask = tensix_trisc_mask_for(config);
 
     const bool is_intra_tensix = config.tensix_scope.has_value() && *config.tensix_scope == TensixScope::INTRA;
 

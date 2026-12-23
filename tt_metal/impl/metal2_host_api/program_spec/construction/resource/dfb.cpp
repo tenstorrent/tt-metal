@@ -79,7 +79,8 @@ tt::tt_metal::DataflowBufferBindingHandleMap MakeDataflowBufferBindingHandles(
     const std::unordered_map<DFBSpecName, uint8_t>& dfb_name_to_prefetcher_pipe_id,
     const std::unordered_map<DFBSpecName, const DataflowBufferSpec*>& dfb_by_name,
     const DFBNameToIdMap& dfb_name_to_id,
-    const DFBNameToPatternsMap& dfb_name_to_patterns) {
+    const DFBNameToPatternsMap& dfb_name_to_patterns,
+    const std::unordered_map<DFBSpecName, uint8_t>& dfb_name_to_trisc_roles) {
     tt::tt_metal::DataflowBufferBindingHandleMap out;
     out.reserve(kernel_spec.dfb_bindings.size());
     for (const auto& dfb_binding : kernel_spec.dfb_bindings) {
@@ -97,6 +98,7 @@ tt::tt_metal::DataflowBufferBindingHandleMap MakeDataflowBufferBindingHandles(
         const DFBSidePatterns& patterns = dfb_name_to_patterns.at(dfb_binding.dfb_spec_name);
         handle.pap = patterns.pap;
         handle.cap = patterns.cap;
+        handle.trisc_roles = dfb_name_to_trisc_roles.at(dfb_binding.dfb_spec_name);
         if (!handle.is_relay) {
             handle.llk_metadata = LLKMetadataFromDfb(*dfb_by_name.at(dfb_binding.dfb_spec_name));
         }
@@ -243,6 +245,7 @@ DataflowBufferHandles RegisterDataflowBuffers(
     DFBNameToIdMap dfb_name_to_id;
     DFBNameToSlotMap dfb_name_to_slot;
     std::unordered_map<DFBSpecName, bool> dfb_name_to_is_relay;
+    std::unordered_map<DFBSpecName, uint8_t> dfb_name_to_trisc_roles;
     for (const auto& dfb_spec : spec.dataflow_buffers) {
         const DFBSpecName& dfb_name = dfb_spec.unique_id;
         const auto& dfb_endpoint_info = collected.dfb_endpoints.at(dfb_name);
@@ -260,6 +263,7 @@ DataflowBufferHandles RegisterDataflowBuffers(
         const auto& created_config = program_impl.get_dataflow_buffer(dfb_id)->config;
         dfb_name_to_slot[dfb_name] = program_impl.get_dataflow_buffer(dfb_id)->device_slot;
         dfb_name_to_is_relay[dfb_name] = created_config.is_relay;
+        dfb_name_to_trisc_roles[dfb_name] = experimental::dfb::detail::tensix_trisc_mask_for(created_config);
 
         if (const auto& tensor = dfb_spec.borrowed_from) {
             program_impl.register_dfb_storage_binding({.dfb_id = dfb_id, .source = *tensor});
@@ -274,7 +278,8 @@ DataflowBufferHandles RegisterDataflowBuffers(
         .slot = std::move(dfb_name_to_slot),
         .is_relay = std::move(dfb_name_to_is_relay),
         .relay_pipe_id = {},
-        .patterns = MakeDFBNameToPatterns(collected)};
+        .patterns = MakeDFBNameToPatterns(collected),
+        .trisc_roles = std::move(dfb_name_to_trisc_roles)};
 }
 
 void WireDFBAliases(const ProgramSpec& spec, const DFBNameToIdMap& dfb_name_to_id, detail::ProgramImpl& program_impl) {
