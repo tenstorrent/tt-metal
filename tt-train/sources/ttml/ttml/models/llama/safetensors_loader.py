@@ -164,12 +164,18 @@ def _tp_axis() -> _TpAxis | None:
 
 def _sharded_dim(sharding: ttml.Sharding, tp: _TpAxis | None, subject: str) -> int | None:
     """Which tensor dim a parameter laid out as *sharding* shards over 'tp', or ``None`` if replicated. A
-    shard over any other axis raises."""
+    shard over any axis other than 'tp' or 'fsdp' raises (FSDP shards the global host tensor via
+    ``Sharding.derive_mapper()`` without TP block interleaving)."""
     placements = sharding.placements
     tp_index = tp.index if tp else None
+    mesh = ttml.maybe_mesh()
+    fsdp_index = mesh.axis_index("fsdp") if mesh is not None and mesh.has_axis("fsdp") else None
+    allowed_axes = {idx for idx in (tp_index, fsdp_index) if idx is not None}
     for axis, placement in enumerate(placements):
-        if isinstance(placement, ttnn.PlacementShard) and axis != tp_index:
-            raise RuntimeError(f"{subject}: sharded over mesh axis {axis}; this loader places weights over 'tp' only.")
+        if isinstance(placement, ttnn.PlacementShard) and axis not in allowed_axes:
+            raise RuntimeError(
+                f"{subject}: sharded over mesh axis {axis}; this loader places weights over 'tp'/'fsdp' only."
+            )
     placement = placements[tp_index] if tp else None
     if not isinstance(placement, ttnn.PlacementShard):
         return None

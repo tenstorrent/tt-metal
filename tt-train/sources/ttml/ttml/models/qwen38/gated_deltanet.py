@@ -180,15 +180,15 @@ class Qwen38GatedDeltaNet(AbstractModuleBase):
         # one [C, 1, K] tensor; it is held here as K separate [1, 1, 1, C] taps
         # so each is a plain broadcast multiplicand needing no slice per step.
         #
-        # Each tap is assigned to its own attribute because registration happens
-        # in AbstractModuleBase.__setattr__: parameters kept only in a list are
-        # never registered, so they would silently not train, load or save.
+        # Each tap is explicitly registered with CppModuleBase via
+        # _bind_parameter: parameters kept only in a Python list are never
+        # registered, so they would silently not train, load or save.
         # Depthwise, so each tap is per-channel and follows the same shard as
         # the fused projection it multiplies.
         self.conv_taps = []
         for tap_idx in range(self.conv_kernel):
             tap = make_sharded_parameter(config, init, (1, 1, 1, config.qkv_proj_dim))
-            setattr(self, f"conv_tap_{tap_idx}", tap)
+            self._bind_parameter(tap.tensor, f"conv_tap_{tap_idx}")
             self.conv_taps.append(tap)
 
         # Decay parameters, one per value head, laid out for broadcasting over

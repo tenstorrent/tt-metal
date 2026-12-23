@@ -42,6 +42,7 @@ import os
 import time
 from typing import Any, Optional, Tuple
 
+import numpy as np
 import torch
 import ttnn
 
@@ -176,7 +177,7 @@ def open_device(model_kind: str, device_config: DeviceConfig, num_command_queues
     """
     if device_config.enable_cp:
         raise NotImplementedError("Context parallelism is supported by examples/train/train.py only")
-    if model_kind == "llama":
+    if model_kind == "llama" and not getattr(device_config, "enable_fsdp", False):
         if device_config.total_devices() > 1 and ttnn.get_fabric_config() == ttnn.FabricConfig.DISABLED:
             ttml.core.distributed.enable_fabric(device_config.total_devices())
         autograd_ctx = ttml.autograd.AutoContext.get_instance()
@@ -195,6 +196,7 @@ def _build_llama(
     from transformers import AutoTokenizer
 
     autograd_ctx = ttml.autograd.AutoContext.get_instance()
+    fsdp_enabled = resolve_batch_layout().fsdp_enabled
 
     tokenizer = AutoTokenizer.from_pretrained(model_source)
     hf_path = model_source if os.path.isdir(model_source) else _download_hf_repo(model_source)
@@ -208,10 +210,18 @@ def _build_llama(
     if len(tokenizer) > llama_cfg.vocab_size:
         raise ValueError(f"the tokenizer has {len(tokenizer)} tokens but the checkpoint embeds {llama_cfg.vocab_size}")
 
-    tt_model = Llama(llama_cfg)
+    if fsdp_enabled and bool(getattr(device_config, "lazy_parameter_init", False)):
+        with ttml.lazy_init():
+            tt_model = Llama(llama_cfg)
+        _fully_shard(tt_model, getattr(device_config, "fsdp_replicate_params", []))
+        ttml.materialize_module(tt_model)
+    else:
+        tt_model = Llama(llama_cfg)
+        if fsdp_enabled:
+            _fully_shard(tt_model, getattr(device_config, "fsdp_replicate_params", []))
     apply_precision(tt_model, precision)  # before the weights or a trainer checkpoint load
 
-    if device_config.enable_ddp:
+    if device_config.enable_ddp and not fsdp_enabled:
         # NOTE: TP is intentionally disabled here. cross_entropy_loss assumes full-vocab logits.
         autograd_ctx.initialize_parallelism_context(ttml.autograd.DistributedConfig(enable_ddp=True, enable_tp=False))
 
@@ -400,7 +410,8 @@ def _qwen38_weights_ref_hf_dict(model: Any) -> dict[str, ttnn.Tensor]:
 def push_weights(client: Any, model: Any, version: int) -> float:
     """Sends the policy weights through ``client`` as ``version``; returns the push time in seconds."""
     start = time.perf_counter()
-    hf_dict = weights_ref_hf_dict(model)
+    extract_fn = getattr(client, "extract_weights", None)
+    hf_dict = extract_fn(model) if extract_fn is not None else weights_ref_hf_dict(model)
     try:
         client.send_weights(hf_dict, version=version)
     finally:
@@ -410,38 +421,14 @@ def push_weights(client: Any, model: Any, version: int) -> float:
 
 
 def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
-    """Export this ttml model's parameters as an HF-keyed dict of on-device
-    ``ttnn.Tensor`` handles, shaped for tt-transformers'
-    ``Transformer.update_weights(hf_state_dict, hf_rope=False)`` (HF
-    safetensors dot-keys; HF shapes wrapped in two leading unit dims;
-    bf16, TILE, DRAM-interleaved, replicated).
+    """Export this ttml Llama model's parameters as an HF-keyed dict of on-device
+    ``ttnn.Tensor`` handles (supports both tied Llama-3.2-1B and untied Llama-3.1-8B).
 
-    Q/K row order: both ttml and TTT store Meta-permuted rows for
-    Llama-3.2-1B, so the consumer uses ``hf_rope=False`` (no permutation).
-
-    Tied embeddings: with ``weight_tying=Enabled``, ``embed_tokens`` and
-    ``lm_head`` point at the same handle; safe because the consumer
-    ``ttnn.copy``s into a separate destination and never aliases the source.
-
-    Norms, o_proj and down_proj are live handles into ttml's parameter
-    store; do not mutate ttml's parameters between this call and
-    ``update_weights``. The fused projections are the exception: ttml
-    stores Q, K and V as one ``qkv_linear/weight`` (rows Q, then K, then V)
-    and gate/up as one ``w_gate_up/weight`` (rows gate, then up), so
-    q/k/v_proj and gate/up_proj are ``ttnn.slice`` copies (newly allocated,
-    ~1.2 GB in total for Llama-3.2-1B-Instruct; freed with the dict).
-
-    Single-device assumption: parameters must be replicated across the mesh
-    (no DDP/TP shard mapper). The grpo single-device config satisfies this;
-    DDP/TP would need a host-side per-parameter concat first, and under TP
-    the fused weights are per-rank interleaved, which plain row slices do
-    not undo. The shape checks below reject a TP-sharded model.
+    Q/K row order: ``ttml`` stores Meta-permuted rows, so downstream consumers use
+    ``hf_rope=False``.
     """
     cfg = model.config
-    assert cfg.weight_tying == WeightTyingType.Enabled, (
-        "weights_ref_hf_dict requires weight_tying=Enabled (Llama-3.2-1B/-Instruct "
-        f"tie embed_tokens and lm_head). Got weight_tying={cfg.weight_tying!r}."
-    )
+    tie = cfg.weight_tying == WeightTyingType.Enabled
 
     n_heads = cfg.num_attention_heads
     n_kv = cfg.num_key_value_heads
@@ -462,21 +449,17 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
         return params[name].get_value()
 
     def rows(weight: ttnn.Tensor, start: int, end: int) -> ttnn.Tensor:
-        # Each call allocates a fresh device copy, and all of them (5 per layer, 80 in
-        # total, ~1.2 GB for Llama-3.2-1B) stay live until send_weights drops the dict,
-        # which happens only after the receiver has finished update_weights.
-        # Fine today: the sync runs after the optimizer step, when the chip holds ~2.3 GB
-        # of weights and ~4.6 GB of AdamW state out of 32 GB. If a bigger model ever OOMs
-        # here, cut the slices on access instead of up front: send_weights visits one key
-        # at a time, so only one slice would be live.
         return ttnn.slice(weight, [0, 0, start, 0], [1, 1, end, H])
 
     out: dict[str, ttnn.Tensor] = {}
 
-    # Tied: same handle exposed under both HF keys.
     fc = get("Llama/fc/weight")
-    out["model.embed_tokens.weight"] = fc
-    out["lm_head.weight"] = fc
+    if tie:
+        out["model.embed_tokens.weight"] = fc
+        out["lm_head.weight"] = fc
+    else:
+        out["model.embed_tokens.weight"] = get("Llama/tok_emb/weight")
+        out["lm_head.weight"] = fc
     out["model.norm.weight"] = get("Llama/ln_fc/gamma")
 
     for i in range(len(model.blocks)):
@@ -617,5 +600,83 @@ def _qwen3_weights_ref_hf_dict(qwen3_model: Any, tie_word_embeddings: Optional[b
         out[f"{hp}.mlp.down_proj.weight"] = _effective_layer_weight(
             block.mlp.down_proj, get(f"{tp}/mlp/down_proj/weight")
         )
+
+    return out
+
+
+def weights_hf_host_dict(model: Any) -> dict[str, torch.Tensor]:
+    """Gather a ttml Llama model's parameters (single-device, DDP, or FSDP) to a host HF-keyed dict.
+
+    Returns 2D/1D ``torch.bfloat16`` tensors in canonical HuggingFace shapes
+    (unpadded to ``vocab_size`` / ``hidden_size`` / ``intermediate_size``), with
+    Q/K projection rows in Meta-interleaved order (pass ``hf_rope=False`` to
+    downstream packers).
+    """
+    if not isinstance(model, Llama):
+        raise TypeError(f"weights_hf_host_dict currently supports ttml Llama models, got {type(model).__name__}")
+
+    cfg = model.config
+    tie = cfg.weight_tying == WeightTyingType.Enabled
+    n_heads = int(cfg.num_attention_heads)
+    n_kv = int(cfg.num_key_value_heads)
+    H = int(cfg.hidden_size)
+    head_dim = H // n_heads
+    kv_dim = n_kv * head_dim
+    intermediate = int(cfg.intermediate_size or compute_swiglu_intermediate_size(H))
+    vocab_size = int(cfg.vocab_size)
+    params = model.parameters()
+
+    def _np_to_bf16_tensor(arr: np.ndarray) -> torch.Tensor:
+        if arr.dtype.name == "bfloat16":
+            return torch.from_numpy(np.ascontiguousarray(arr).view(np.uint16)).view(torch.bfloat16).clone()
+        return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to(torch.bfloat16)
+
+    def gather_2d(name: str, rows: int, cols: int) -> torch.Tensor:
+        if name not in params:
+            raise RuntimeError(
+                f"ttml parameter {name!r} not found; available keys (first 10): {sorted(params.keys())[:10]}"
+            )
+        p = params[name]
+        arr = ttml.Sharding.from_tensor(p).gather(p)
+        t = _np_to_bf16_tensor(arr)
+        if t.ndim == 4:
+            t = t[0, 0]
+        return t[:rows, :cols].contiguous()
+
+    def gather_1d(name: str, length: int) -> torch.Tensor:
+        if name not in params:
+            raise RuntimeError(
+                f"ttml parameter {name!r} not found; available keys (first 10): {sorted(params.keys())[:10]}"
+            )
+        p = params[name]
+        arr = ttml.Sharding.from_tensor(p).gather(p)
+        return _np_to_bf16_tensor(arr).reshape(-1)[:length].contiguous()
+
+    out: dict[str, torch.Tensor] = {}
+    fc = gather_2d("Llama/fc/weight", vocab_size, H)
+    if tie:
+        out["model.embed_tokens.weight"] = fc
+        out["lm_head.weight"] = fc
+    else:
+        out["model.embed_tokens.weight"] = gather_2d("Llama/tok_emb/weight", vocab_size, H)
+        out["lm_head.weight"] = fc
+    out["model.norm.weight"] = gather_1d("Llama/ln_fc/gamma", H)
+
+    for i in range(len(model.blocks)):
+        tp = f"Llama/blocks/{i}"
+        hp = f"model.layers.{i}"
+        out[f"{hp}.input_layernorm.weight"] = gather_1d(f"{tp}/attention_norm/gamma", H)
+        out[f"{hp}.post_attention_layernorm.weight"] = gather_1d(f"{tp}/mlp_norm/gamma", H)
+
+        qkv = gather_2d(f"{tp}/attention/qkv_linear/weight", H + 2 * kv_dim, H)
+        out[f"{hp}.self_attn.q_proj.weight"] = qkv[:H, :].contiguous()
+        out[f"{hp}.self_attn.k_proj.weight"] = qkv[H : H + kv_dim, :].contiguous()
+        out[f"{hp}.self_attn.v_proj.weight"] = qkv[H + kv_dim : H + 2 * kv_dim, :].contiguous()
+        out[f"{hp}.self_attn.o_proj.weight"] = gather_2d(f"{tp}/attention/out_linear/weight", H, H)
+
+        gate_up = gather_2d(f"{tp}/mlp/w_gate_up/weight", 2 * intermediate, H)
+        out[f"{hp}.mlp.gate_proj.weight"] = gate_up[:intermediate, :].contiguous()
+        out[f"{hp}.mlp.up_proj.weight"] = gate_up[intermediate : 2 * intermediate, :].contiguous()
+        out[f"{hp}.mlp.down_proj.weight"] = gather_2d(f"{tp}/mlp/w2/weight", H, intermediate)
 
     return out
