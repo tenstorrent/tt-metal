@@ -6,10 +6,10 @@
 
 // neighbor_pad_halo padded-output mode: copies this core's interior sticks into the padded output.
 void kernel_main() {
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);    // interior source (input)
-    const uint32_t dst_addr = get_arg_val<uint32_t>(1);  // padded output
-    const uint32_t stick_start = get_arg_val<uint32_t>(2);
-    const uint32_t stick_count = get_arg_val<uint32_t>(3);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);    // interior source (input)
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(1);  // padded output
+    const uint32_t stick_start = get_arg_val<uint32_t>(0);
+    const uint32_t stick_count = get_arg_val<uint32_t>(1);
 
     constexpr uint32_t page_size = get_compile_time_arg_val(0);
     constexpr uint32_t Hp = get_compile_time_arg_val(1);
