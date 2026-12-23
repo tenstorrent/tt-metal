@@ -316,6 +316,22 @@ constexpr bool is_tensor_shape_2x1_face_grid(const TensorShape& tensor_shape)
 }
 
 /**
+ * @brief Whether the WH unpack A ROW broadcast with acc_to_dest supports a tile shape.
+ *
+ * Its MOP unpacks SrcB faces 0, 1, 0, 1, so on a 2x1 face grid (32x16) the bottom face is broadcast from
+ * tile row 16 instead of row 0: wrong output, not a hang. With asserts on, the math-side ROW datacopy
+ * assert on 32x16 stops the core first, so relaxing only this check shows up as a timeout.
+ *
+ * @param row_broadcast: BType == BroadcastType::ROW.
+ * @param acc_to_dest: The acc_to_dest template argument of unpack A.
+ * @param tensor_shape: The operand's tile shape.
+ **/
+constexpr bool is_unpack_A_row_acc_to_dest_supported(const bool row_broadcast, const bool acc_to_dest, const TensorShape& tensor_shape)
+{
+    return !(row_broadcast && acc_to_dest && is_tensor_shape_2x1_face_grid(tensor_shape));
+}
+
+/**
  * @brief Whether matmul unpacks this operand one face at a time.
  *
  * A tile with one row of faces (fewer than 32 rows) is unpacked face by face, so each face lands in its

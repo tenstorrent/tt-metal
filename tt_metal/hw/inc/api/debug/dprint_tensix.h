@@ -330,11 +330,13 @@ inline void dprint_tensix_dest_row(DataFormat data_format, uint32_t row) {
 // window is what provides it: math owns DEST there and pack is still waiting on it. Called outside
 // that window, this races an in-flight pack.
 // With unpack-to-dest, call it after tile_regs_return<MATH, UNPACK>(), and there is no rendezvous: unpack writes DEST
-// only inside a loan, and the return gives the section back to math once unpack's DEST writes have drained.
+// only inside a loan, and the return gives the section back to math once unpack's DEST writes have drained. The
+// return's wait is in math's Tensix thread, and tensix_sync can return while it is still pending, so this RISC also
+// waits until unpack has taken MATH_UNPACK back (its last step after the drain) before it reads DEST.
 inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
     if constexpr (UnpackToDestEn) {
-        // The return's wait is a Tensix instruction the math RISC runs ahead of; the sync retires it.
         MATH(ckernel::tensix_sync());
+        MATH(while (ckernel::semaphore_read(ckernel::trisc::semaphore::MATH_UNPACK) != 0){});
     } else {
         UNPACK(ckernel::dbg_thread_halt<ckernel::ThreadId::UnpackThreadId>());
         MATH(ckernel::dbg_thread_halt<ckernel::ThreadId::MathThreadId>());
@@ -347,7 +349,8 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
         // As on WH/BH, integers are printed as the raw bits DEST holds, rendered as two's complement. That
         // is right for tensors the host wrote and a datacopy moved into DEST; sign-magnitude results of
         // the FPU (e.g. integer matmul) print their negatives wrong, as they do on WH/BH. Int32 is read
-        // through the window's Float32 leg, which returns each 32-bit word unchanged.
+        // through the window's Float32 leg, which returns each 32-bit word unchanged. AIHWE-6061: the window's
+        // Int32 leg skips DEST's INT32 slice reorder and returns mag[30:16] byte-rotated.
         const DataFormat read_format = data_format == DataFormat::Int32 ? DataFormat::Float32 : data_format;
         if (data_format != DataFormat::Float32 && data_format != DataFormat::Float16 &&
             data_format != DataFormat::Float16_b && data_format != DataFormat::Int32 &&

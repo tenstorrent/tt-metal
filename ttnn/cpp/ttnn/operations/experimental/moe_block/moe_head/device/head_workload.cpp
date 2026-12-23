@@ -294,6 +294,7 @@ void attach_engine_mcasts(const HeadModel& model, ProgramDescriptor& program_des
         mcast.attach(program_descriptor, name, kernels, next_id);
         next_id = mcast.next_semaphore_id();
     }
+    TT_FATAL(next_id <= 16, "moe_head: {} semaphores exceed the 16 available", next_id);
 }
 
 HeadWorkload build_head_workload(
@@ -434,7 +435,6 @@ HeadWorkload build_head_workload(
                 }
             }
         }
-        addresses.arena_cbs = arena_backed_cbs(program.descriptor, buffers[SOURCE_ARENA]);
         out.addresses.push_back(std::move(addresses));
     }
     out.workload = std::move(workload);

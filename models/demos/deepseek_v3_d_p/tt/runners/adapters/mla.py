@@ -3,18 +3,8 @@
 
 """``MLAPrefillAdapter`` — shared adapter base for the DeepSeek-V3 model family.
 
-DeepSeek-V3 and Kimi-K2.7 share one architecture (MLA attention + MoE) and one TT
-implementation (``TtPrefillTransformer`` driven by ``TtPrefillRuntime``); they
-differ only in static dimensions, default paths, HF-config quirks, and a couple of
-device knobs. The adapter is pure glue: it tells the engine where this model's
-config / weights / trace live and how to build its runtime. All operational behavior
-(running a chunk, the KV layout, the migration table, PCC) lives on the runtime
-(``TtPrefillRuntime``) the build returns; the engine drives those + owns all comms.
-
-Concrete models (``deepseek_v3.py``, ``kimi_k2_7.py``) subclass this and set the
-identity / default-path attributes, overriding a method only where they genuinely
-diverge (e.g. Kimi's L1-small routing semaphores). A non-MLA architecture subclasses
-``PrefillModelAdapter`` directly and builds its own runtime.
+Each implementation supplies model dimensions, checkpoint metadata and runtime
+options. The engine handles communication and the runtime owns the cache layout.
 """
 
 from __future__ import annotations
@@ -26,7 +16,6 @@ from typing import Optional
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.adapter import PrefillModelAdapter, PrefillRunParams
 from models.demos.common.prefill.runners.stage_layout import has_multi_host_stage
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
@@ -39,7 +28,7 @@ from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import mesh_cache_key
 
 
 def unwrap_multimodal_config(cfg):
-    """Unwrap a multimodal wrapper config (Kimi K2.7-Code) to its inner text_config.
+    """Unwrap a multimodal wrapper config to its inner text_config.
 
     The LM fields the rest of the code reads (hidden_size, n_routed_experts, ...)
     live under ``text_config``. Also stubs ``quantization_config.weight_block_size``
@@ -66,11 +55,6 @@ class MLAPrefillAdapter(PrefillModelAdapter):
     # model's cache unchanged (GLM-5.4 reads GLM-5.3's) names that model, so no directory of its own is created.
     weight_cache_model: Optional[str] = None
 
-    def fabric_payload_size(self) -> int:
-        from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import moe_fabric_payload_size
-
-        return moe_fabric_payload_size(self.model_config)
-
     # ------------------------------------------------------------------
     # HF config
     # ------------------------------------------------------------------
@@ -95,9 +79,17 @@ class MLAPrefillAdapter(PrefillModelAdapter):
         files the cache-populate run wrote:
           $PREFILL_TTNN_CACHE / {name}_{arch}_{N}dev / weight_cache_key(mesh_shape, sp_axis)
         Defaults to ``ttnn_cache_default``; None only if explicitly empty."""
+        path = self._weight_cache_directory(mesh_shape, sp_axis)
+        if path is not None:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _weight_cache_directory(self, mesh_shape: tuple, sp_axis: int) -> Optional[Path]:
         env_cache = os.environ.get("PREFILL_TTNN_CACHE", self.ttnn_cache_default)
         if not env_cache:
             return None
+        from models.common.utility_functions import is_blackhole
+
         arch = "bh" if is_blackhole() else "wh"
         num_devices = ttnn.get_num_devices()
         if has_multi_host_stage():
@@ -105,9 +97,7 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             # chips; the cache is keyed by the stage mesh, which every stage of the run shares.
             num_devices = int(mesh_shape[0]) * int(mesh_shape[1])
         model = self.weight_cache_model or self.name
-        path = Path(env_cache) / f"{model}_{arch}_{num_devices}dev" / self.weight_cache_key(mesh_shape, sp_axis)
-        path.mkdir(parents=True, exist_ok=True)
-        return path
+        return Path(env_cache) / f"{model}_{arch}_{num_devices}dev" / self.weight_cache_key(mesh_shape, sp_axis)
 
     def weight_cache_key(self, mesh_shape: tuple, sp_axis: int) -> Path:
         """The cache's path below the model directory: ``{rows}x{cols}[_sp1]`` (``mesh_cache_key``; ``mesh_shape``

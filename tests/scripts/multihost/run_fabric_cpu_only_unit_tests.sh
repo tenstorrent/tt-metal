@@ -1245,7 +1245,7 @@ if run_group "teardown-sanity-mpi"; then
 # the user's signals) and, with the C probe, OpenMPI and PRRTE alone (TT_SANITY_MPI_PREFIX picks another MPI
 # install); rows that fail today are xfail(strict) with the error id of the plan, so a fix flips them. Each row
 # kills what it left; the outer cap only guards the whole directory. See the README next to it.
-TT_FABRIC_TEST_TIMEOUT=1500s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_teardown_sanity_mpi.py -v -p no:cacheprovider -p no:benchmark
+TT_FABRIC_TEST_TIMEOUT=1080s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_teardown_sanity_mpi.py -v -p no:cacheprovider -p no:benchmark
 
 # tt-run in isolation, the whole file: its CLI and launch lines, and (group C of the README) the clock, signal
 # forwarding, leftover sweep, exit-code pass-through and the pre-launch /dev/shm sweep. Pure Python, no device.
@@ -1258,7 +1258,7 @@ fi # teardown-sanity-mpi
 ######################################
 if run_group "teardown-sanity-ttmetal"; then
 
-TT_FABRIC_TEST_TIMEOUT=1080s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
+TT_FABRIC_TEST_TIMEOUT=540s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
 
 fi # teardown-sanity-ttmetal
 
@@ -1271,14 +1271,16 @@ run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-des
 fi # fabric-builder
 
 ######################################
-# Fabric builder, inter-domain: an inter-domain domain of half a Blackhole Galaxy (one 4x4 mesh, no VC1). Its
-# perimeter includes Z ports, which get no router (the stock boundary router they would reuse needs VC1).
+# Fabric builder, inter-domain: an inter-domain domain of half a Blackhole Galaxy (one 4x4 mesh, no VC1). Every
+# perimeter port gets a router, Z ports included. The torus run (no MGD given: the mapper realizes half a's TORUS_XY as
+# TORUS_Y) puts inter-domain routers on a ring axis, where they must not take the ring's deadlock avoidance.
 ######################################
 if run_group "fabric-builder-inter-domain"; then
 
 for half in a:46 b:48; do
     run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tests/tt_metal/tt_fabric/inter_domain/cluster_descriptors/bh_galaxy_half_${half%%:*}_cluster_desc.yaml TT_MESH_GRAPH_DESC_PATH=tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_4x4_domain.textproto TT_FABRIC_EXPECT_PERIMETER=${half##*:} ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="GraphFabricInterDomain.*"
 done
+run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tests/tt_metal/tt_fabric/inter_domain/cluster_descriptors/bh_galaxy_half_a_cluster_desc.yaml TT_FABRIC_EXPECT_PERIMETER=46 TT_INTER_DOMAIN_FABRIC=FABRIC_2D_TORUS_XY ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="GraphFabricInterDomain.PerimeterLeavesTheDomain"
 
 fi # fabric-builder-inter-domain
 

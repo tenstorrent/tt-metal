@@ -27,6 +27,7 @@ Run all (the perf-check needs the real-time profiler, i.e. a host-IOMMU sku; it 
 """
 
 import os
+import statistics
 import time
 
 import pytest
@@ -679,6 +680,39 @@ def test_indexer_score_determinism(device, case_id, heads):
     logger.info(f"indexer_score {case_id} determinism verified: all {num_iterations} outputs identical")
 
 
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("case_id, heads", GLX_CASES, ids=GLX_IDS)
+def test_indexer_score_back_to_back_no_readback(device, case_id, heads):
+    """Queue many launches back to back with no host readback in between, then sync once. The GLX shape has
+    group_rows>1 and cols_used>1, so both the k and q multicast senders are active; consecutive launches
+    must not let a sender's mcast write land in a receiver still finishing the previous launch. Every output
+    must be bit-identical to a single-call reference."""
+    num_calls = 64
+    chunk_start = GLX_HISTORY + 7 * GLX_SQ
+    cfg = glx_config(heads)
+    q, k, w = make_inputs(heads, GLX_DIM, GLX_SQ, GLX_T)
+    q_dev = to_device(q, device, dtype=ttnn.bfloat16)
+    k_dev = to_device(k, device, dtype=ttnn.bfloat8_b)
+    w_dev = to_device(w, device)
+
+    reference = ttnn.to_torch(
+        ttnn.experimental.indexer_score_dsa(q_dev, k_dev, w_dev, chunk_start_idx=chunk_start, program_config=cfg)
+    )
+
+    outs = [
+        ttnn.experimental.indexer_score_dsa(q_dev, k_dev, w_dev, chunk_start_idx=chunk_start, program_config=cfg)
+        for _ in range(num_calls)
+    ]
+    ttnn.synchronize_device(device)
+
+    bad = []
+    for i, o in enumerate(outs):
+        if not torch.equal(reference, ttnn.to_torch(o)):
+            bad.append(i)
+    assert not bad, f"{len(bad)}/{num_calls} back-to-back outputs differ from the single-call reference: {bad}"
+    logger.info(f"indexer_score {case_id}: {num_calls} back-to-back calls bit-identical to the reference")
+
+
 # Post-commit reuses test_indexer_score_accuracy: the CI entry in tests/pipeline_reorg/ttnn-tests.yaml
 # selects its sp_rank-7 cases via `-k "accuracy and rank7"`.
 
@@ -1005,7 +1039,7 @@ def test_indexer_score_genmcast_regimes(device, heads, dim, sq, t, chunk_start, 
         (8, 128, 160, 2816, 1024, 32, 64),  # G=5 -> group_rows=5, num_blocks=2 (target 64h/160 shape)
         (8, 128, 64, 3584, 1536, 32, 64),  # G=2 -> group_rows=2, num_blocks=5 (deep split, 2 rows/block)
         (8, 128, 96, 2176, 768, 32, 64),  # G=3 -> group_rows=3, num_blocks=3 (9 rows used)
-        (8, 128, 160, 2880, 1024, 32, 128),  # G=5, num_blocks=2 + KC not dividing Tt (partial last band)
+        (8, 128, 160, 3264, 1024, 32, 128),  # G=5, num_blocks=2 + KC not dividing Tt (partial last band)
     ],
     ids=["fill_5x2", "fill_2x5", "fill_3x3", "fill_5x2_partial"],
 )
@@ -1164,7 +1198,7 @@ def run_indexer_m3(device):
 # ---------------------------------------------------------------------------
 # The math-utilization band checks (CI runs these on the IOMMU-enabled BH sku): deployed TP=4/SP=8 shapes
 # GLM5 at LoFi, MiniMax-M3 at HiFi2, plus the resharded TP=1/SP=32 grid-fill shape glm5_tp1
-# at LoFi (block-split, fullest causal). Each profiles one dispatch of its op with the real-time
+# at LoFi (block-split, fullest causal). Each profiles its op with the real-time
 # device profiler, reads the device kernel duration, computes
 # math_util = matmul FLOPs / (cores x device cycles x matmul peak), and asserts it within +/-
 # the per-case margin of the value measured on a Blackhole dev board. mm_flops is a thunk so the shape-derived
@@ -1178,7 +1212,7 @@ _MATH_UTIL_CASES = [
         "glm5",
         lambda device: run_indexer_sp7(device, 8),
         lambda: indexer_mm_flops(sp7_valid_tiles(), 8),
-        37.7,
+        38.4,
         "LoFi",
         0.04,
     ),
@@ -1216,7 +1250,7 @@ _MATH_UTIL_CASES = [
 def test_indexer_score_math_util(device, case_id, run_fn, mm_flops_thunk, expected_util, math_fidelity, margin):
     """Per-deployment matmul math utilization via real-time device program records, asserted within +/-
     the per-case margin: GLM5 / MiniMax-M3 at the deployed TP=4/SP=8, plus
-    glm5_tp1 at the resharded TP=1/SP=32 grid-fill shapes. Profiles one dispatch of the case's op
+    glm5_tp1 at the resharded TP=1/SP=32 grid-fill shapes. Profiles each case
     with the real-time device profiler and compares the achieved math_util to the expected value (measured on
     a BH dev board). Marked requires_host_iommu so the marker-selected IOMMU job runs it and broad non-IOMMU
     jobs exclude it; an inactive profiler here is therefore a regression -> fail."""
@@ -1225,8 +1259,12 @@ def test_indexer_score_math_util(device, case_id, run_fn, mm_flops_thunk, expect
         # profiler means it regressed on a sku that should have it -- fail (not skip), matching the sprint /
         # ring-joint perf checks.
         pytest.fail("Real-time profiler must be active for indexer_score perf checks (needs IOMMU)")
-    _, perf_record = profile_realtime_program(device, lambda: run_fn(device))
-    duration_ns = perf_record["duration_ns"]
+    # GLM5 ranged from 37.1% to 40.1% across 400 dispatches on eight P150s.
+    # Use the median to keep a single unusually fast or slow dispatch from deciding the gate.
+    samples = 9 if case_id == "glm5" else 1
+    duration_ns = statistics.median(
+        profile_realtime_program(device, lambda: run_fn(device))[1]["duration_ns"] for _ in range(samples)
+    )
     core_count = INDEXER_PERF_CORES
     peak = _MM_FLOPS_PER_CYCLE_PER_CORE[math_fidelity]
     cycles = duration_ns * _BH_CLOCK_GHZ

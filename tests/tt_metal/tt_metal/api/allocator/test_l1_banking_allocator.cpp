@@ -34,7 +34,7 @@ uint64_t get_alloc_limit(distributed::MeshDevice& mesh_device) {
     const metal_SocDescriptor& soc_desc =
         tt::tt_metal::MetalContext::instance().get_cluster().get_soc_desc(mesh_device.get_device_ids()[0]);
     uint32_t l1_unreserved_base = mesh_device.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const uint32_t interleaved_l1_bank_size = soc_desc.worker_l1_size - l1_unreserved_base;
+    const uint32_t interleaved_l1_bank_size = soc_desc.get_worker_l1_size() - l1_unreserved_base;
     return interleaved_l1_bank_size;
 }
 

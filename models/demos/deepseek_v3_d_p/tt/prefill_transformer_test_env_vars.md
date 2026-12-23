@@ -1,16 +1,14 @@
 # Environment variables for `test_prefill_transformer.py`
 
-This documents every environment variable reachable from
+This documents the main environment variables reachable from
 `models/demos/deepseek_v3_d_p/tests/test_prefill_transformer.py` — the test file
 itself, its `conftest.py`, and the helper modules it imports.
 
 ## How env vars get resolved
 
-The test runs the **`DSV3` variant** by default (from `tests/model_variants.py`).
-Several env var *names* are indirected through the variant definition — that's why
-the DSV3 run uses `DEEPSEEK_V3_HF_MODEL`, `TT_DS_PREFILL_TTNN_CACHE`, and
-`TT_DS_PREFILL_HOST_REF_CACHE`. For the Kimi variant the same roles map to
-different names (see the Kimi section).
+Tests select GLM-5.3 through their parametrized adapter.
+Use `GLM53_HF_MODEL` and `TT_GLM53_PREFILL_TTNN_CACHE` for GLM. Shared dense
+reference helpers still use the `DEEPSEEK_V3_*` and `TT_DS_*` variables below.
 
 The three reference sources for PCC checks are tried in priority order:
 
@@ -159,6 +157,16 @@ the smoke rows, and any pcc run where no golden resolved. Falls back under `HF_H
 ### `TT_DS_PREFILL_DEBUG_TOKEN_COUNT`
 `1/true/yes` enables a token-count debug path inside the MoE block (`tt_moe.py`).
 
+### `PREFILL_REF_ATTN`
+Attention backend for the host reference forward (`utils/transformer_helpers.py`). Default `eager`,
+which every PCC path assumes; set `sdpa` for golden generation past ~55k tokens, where eager's
+`[heads, seq, seq]` score matrix does not fit.
+
+### `PREFILL_TORUS_XY_CERTIFIED`
+Set to `1` on a cabling-certified Galaxy allocation to run the wrapped-fabric cases (`FABRIC_2D_TORUS_XY`,
+or `FABRIC_2D_TORUS_X` for a 4x4 stage descriptor) that CI otherwise skips on Galaxy. Requires an explicit
+`TT_MESH_GRAPH_DESC_PATH`; if it is unset while such a case is collected, `conftest.py` exits with code 2.
+
 ### `MESH_DEVICE`
 If `TG`/`GALAXY`, the code treats the device as a Galaxy (`is_tg` in `perf_utils.py`).
 
@@ -169,15 +177,18 @@ and concatenates into `$GITHUB_STEP_SUMMARY`. Default `/tmp/prefill_summaries_<u
 separate and still go to the trace dir, not here.)
 
 ### `DEEPSEEK_V3_MLA_REF_CACHE`  (`variant.mla_ref_cache_env`)
-MLA-layer reference cache dir. Primarily exercised by `test_mla.py`, defined on the variant.
+MLA-layer reference cache dir. Used by `sparse_mla/test_sparse_mla.py`, defined on the variant.
+
+### `TT_PREFILL_PCC_PLOTS`
+Set to `1` to render PCC plot PNGs into the trace dir (opt-in; off by default). Only takes effect
+when a trace dir was resolved and `GITHUB_ACTIONS` is unset.
 
 ---
 
 ## Tier 3 — CI-only (no effect on a normal local run)
 
 ### `GITHUB_ACTIONS`
-When **unset** and a trace dir exists, the test does an extra local-only branch
-(line 826). Set by CI.
+When set, suppresses the PCC-plot branch even if `TT_PREFILL_PCC_PLOTS=1`. Set by CI.
 
 ### `EXPECT_NUM_TESTS`
 Optional guardrail: warns (never fails) if collected test count ≠ this. Inert unless set.
@@ -185,29 +196,13 @@ Optional guardrail: warns (never fails) if collected test count ≠ this. Inert 
 ### `GITHUB_STEP_SUMMARY`
 Path where the above warning is also appended (CI job summary).
 
----
-
-## Kimi variant equivalents (only if you run the `kimi_k2_7` variant)
-
-Same roles as the DSV3 names above:
-
-- `DEEPSEEK_V3_HF_MODEL` → `KIMI_K2_7_HF_MODEL`
-- `TT_DS_PREFILL_TTNN_CACHE` → `TT_KIMI_PREFILL_TTNN_CACHE`
-- `TT_DS_PREFILL_HOST_REF_CACHE` → `TT_KIMI_PREFILL_HOST_REF_CACHE`
-- `DEEPSEEK_V3_MLA_REF_CACHE` → `KIMI_MLA_REF_CACHE`
+### `CI` / `TT_GH_CI_INFRA`
+`CI=true`, or `TT_GH_CI_INFRA` being set to any value, marks a CI run: test-defined `uncollect_if`
+deselections apply (e.g. `test_ds_prefill_transformer` keeps only the `DEVICE_FP32` gate mode), and on
+Galaxy wrapped (ring/torus) fabric cases are skipped unless certified (see `PREFILL_TORUS_XY_CERTIFIED`).
 
 ---
 
-## Mistral variant equivalents (only if you run the `mistral_small_4` variant)
-
-Same roles again:
-
-- `DEEPSEEK_V3_HF_MODEL` → `MISTRAL4_HF_MODEL`
-- `TT_DS_PREFILL_TTNN_CACHE` → `TT_MISTRAL4_PREFILL_TTNN_CACHE`
-- `TT_DS_PREFILL_HOST_REF_CACHE` → `TT_MISTRAL4_PREFILL_HOST_REF_CACHE`
-- `DEEPSEEK_V3_MLA_REF_CACHE` → `MISTRAL4_MLA_REF_CACHE`
-
-`TT_MISTRAL4_PREFILL_TTNN_CACHE` has no default — point it at a writable directory of your own.
 
 ---
 
@@ -227,16 +222,3 @@ so setting them here has no effect. Note the runner uses `PREFILL_TTNN_CACHE` /
 names — don't confuse the two families.
 
 ---
-
-## Minimal working example (DSV3)
-
-```bash
-TT_DS_PREFILL_TTNN_CACHE=/mnt/models/DeepSeek-R1-0528-Cache/DeepSeek-R1-0528-Cache-prefill_secure \
-DEEPSEEK_V3_HF_MODEL=/mnt/models/deepseek-ai/DeepSeek-R1-0528 \
-TT_DS_PREFILL_HOST_REF_CACHE=/mnt/models/deepseek-prefill-cache/golden/ \
-pytest models/demos/deepseek_v3_d_p/tests/test_prefill_transformer.py
-```
-
-The effective working set for this test is: `DEEPSEEK_V3_HF_MODEL`,
-`TT_DS_PREFILL_TTNN_CACHE`, `TT_DS_PREFILL_HOST_REF_CACHE` (+ optionally
-`DEEPSEEK_V3_TRACE_DIR` and `HF_HOME`).

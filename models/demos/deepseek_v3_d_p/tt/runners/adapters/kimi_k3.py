@@ -48,7 +48,7 @@ class KimiK3Adapter(MLAPrefillAdapter):
     # Repo-local, dot-free (transformers' trust_remote_code import chokes on "." in a path). The dir
     # holds the TRIMMED upstream MLA reference, not a loadable full-model checkpoint.
     hf_model_default = "models/demos/deepseek_v3_d_p/reference/kimi_k3"
-    default_gate_mode = "DEVICE_FP32"  # single expert group, as Kimi-K2.7
+    default_gate_mode = "DEVICE_FP32"  # single expert group
     builds_missing_weight_cache = False  # LatentMoE: the checkpoint reader has no latent-projection tensors
 
     # Single expert group + device gate: route routing-all-gather semaphores to L1_SMALL. Inherited

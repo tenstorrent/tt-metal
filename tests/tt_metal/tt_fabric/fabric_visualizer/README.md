@@ -1,8 +1,8 @@
 # Fabric visualizer tests
 
 The tests for the fabric visualizer's components: `common` (code the components share), `manifest` (the file that
-describes a run's fabric), `capture` (reading a run's router cores into a capture) and `decode` (turning a capture
-into typed values). Each component has two kinds of
+describes a run's fabric), `capture` (reading a run's router cores into a capture), `decode` (turning a capture
+into typed values), and `ui` (type checking and model/loader tests for the browser UI). Each C++ component has two kinds of
 tests:
 
 - **Unit tests** need no device. Each component builds its own unit test binary.
@@ -29,16 +29,21 @@ fabric_visualizer/
     device/                    capture's checks for the device fixtures
   decode/
     unit/                      decode's unit tests
+  ui/
+    run_ui_checks.sh           runs tsc --noEmit and Node unit tests (also wired into pre-commit)
+    test_capture_model.mjs     unit tests for capture_model.js and load_capture.js
+    node_test.d.ts             minimal node:test/node:assert declarations for tsc
 ```
 
 ## Unit tests
 
-| Binary | Sources | Tests |
+| Binary / Runner | Sources | Tests |
 |---|---|---|
 | `fabric_visualizer_common_unit_tests` | `common/unit/` | The serializer's generic rules, TypeScript emitter, and enum/kind spellings. Links no `tt_metal`. |
 | `fabric_manifest_unit_tests` | `manifest/unit/`, `manifest/support/` | The manifest's model, writer, reader, and validators, on hand-built facts. |
 | `fabric_capture_unit_tests` | `capture/unit/` | Matching a plan to the chips, the capture's files, and its record. |
-| `fabric_decode_unit_tests` | `decode/unit/` | Typed read, value interpreters and `DecodedFile` / `.d.ts` emission, stream registers and `uncredited_at_peer`, and mesh geometry. |
+| `fabric_decode_unit_tests` | `decode/unit/` | Typed read, value interpreters and `DecodedFile` / `.d.ts` emission (including exact match against `ui/js/decoded_types.d.ts`), stream registers and `uncredited_at_peer`, and mesh geometry. |
+| `ui/run_ui_checks.sh` | `ui/test_capture_model.mjs` | `tsc --noEmit` across all UI JS modules and tests, plus Node unit tests for `describeDecodedFile`, variant narrowing, multi-rank `buildCaptureModel`, and `loadCapture`. Runs via the `fabric-visualizer-ui-checks` pre-commit hook. |
 
 ## Device tests
 

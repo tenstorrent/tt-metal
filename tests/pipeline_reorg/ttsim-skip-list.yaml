@@ -1,6 +1,22 @@
 # TTSim Skip List
 # Tests that currently do not work on TTSim simulator
 #
+# Rules for new entries (cite them in review as "skip-list rule N"):
+# 1. A skip is the exception, not the fix. When ttsim refuses a test, fix the
+#    kernel or the test, or back out the change that started the refusal.
+# 2. UndefinedBehavior, UnpredictableValue and NonContractualBehavior mean the
+#    kernel or the test depends on something the hardware doesn't guarantee,
+#    even if it passes on hardware today. Fix the kernel or the test.
+# 3. UnsupportedFunctionality is deliberate: change the kernel or the test so it
+#    doesn't need the feature. UnimplementedFunctionality is a ttsim gap: file a
+#    ttsim issue, and if a ttsim release will add it, wait for that release and
+#    the tt_metal/ttsim-version bump instead of adding an entry.
+# 4. Every new entry has a comment directly above it with the ttsim message (or
+#    the failure, e.g. a timeout), a link to the issue that tracks it, and an
+#    "exit:" line saying what has to happen for the entry to be removed.
+# 5. A tt_metal/ttsim-version bump follows these rules for each test the new
+#    release refuses: fixed, or its own entry under rule 4, never in bulk.
+#
 # Structure: Each architecture has its own section with all tests to skip.
 # Tests that apply to all architectures are duplicated in each section.
 # Paths are pytest node ids from the repo root, the same form ttnn sim legs pass
@@ -20,13 +36,6 @@ wormhole_b0:
   - tests/ttnn/unit_tests/operations/reduce/test_cumsum.py
   - tests/ttnn/unit_tests/operations/reduce/test_topk.py
 
-  # ttsim: UnpredictableValue noc_check_self_overlap. conv3d's reader shifts retained W
-  # columns with one NOC read whose source and destination overlap in the same L1.
-  # Issue: https://github.com/tenstorrent/tt-metal/issues/64557
-  # exit: #64557's fix lands; then the file moves back to the timeouts above (it also
-  # takes over 40 minutes on the simulator).
-  - tests/ttnn/unit_tests/operations/conv/test_conv3d.py
-
   # GDN chunk prefill and decode long test cases
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=0-NC3]
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=0-NC4]
@@ -42,20 +51,9 @@ blackhole:
   - tests/ttnn/unit_tests/operations/reduce/test_cumsum.py
   - tests/ttnn/unit_tests/operations/reduce/test_topk.py
 
-  # ttsim: UnpredictableValue noc_check_self_overlap. conv3d's reader shifts retained W
-  # columns with one NOC read whose source and destination overlap in the same L1.
-  # Issue: https://github.com/tenstorrent/tt-metal/issues/64557
-  # exit: #64557's fix lands; then the file moves back to the timeouts above (it also
-  # takes over 40 minutes on the simulator).
-  - tests/ttnn/unit_tests/operations/conv/test_conv3d.py
-
   # fp8 operands in tensix_elw_op (e.g. src_a_fmt=4 src_b_fmt=10) are not modeled by ttsim
   - tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py
   - tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa_msa.py
-
-  # ZEROACC failures
-  # https://github.com/tenstorrent/ttsim-private/issues/326
-  - tests/ttnn/unit_tests/operations/eltwise/test_broadcast_to.py
 
   # GDN chunk prefill and decode long test cases
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=0-T128-batch16]
@@ -135,6 +133,5 @@ quasar:
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_rand_dest32__op1_math2_Rand__op1_math3_Neg__op1_math4_Add1__op1_math5_Add1__op1_math6_Abs__op1_math7_Neg__op1_math8_Add1__op1_math9_GreaterThanEqualZero__operand1_format_Float32]
   # ttsim refuses the PRNG seed config words 80, 82 and 83 (82 is PRNG_SEED_OVERRIDE_CTRL, dropout's seeding) as unsupported: the PRNG is out of scope.
   - tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_dropout_reseed_quasar
-  - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_eltwise_unary_sfpu_quasar[mathop_formats_dest_acc_sync_input_dims:(<MathOperation.Dropout:"
   - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_eltwise_unary_sfpu_qsr_extra_quasar[mathop:Dropout-"
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_dropout_

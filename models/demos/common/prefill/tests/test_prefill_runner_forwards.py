@@ -5,6 +5,7 @@
 
 import os
 import runpy
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -766,6 +767,54 @@ def test_a_failed_release_after_a_served_runtime_raises(monkeypatch, expect_erro
     monkeypatch.setattr(runner, "_serve_request", lambda *args: None)
     with expect_error(RuntimeError, "release failed"):
         runner._serve_then_release(SimpleNamespace(release_trace=_failing_release), None, None, None, None, 0, True)
+
+
+@pytest.mark.parametrize(
+    "rdma_enabled, startup_fails, expected_events",
+    [
+        (False, False, ["disable", "close"]),
+        (True, False, ["stop", "disable", "close"]),
+        (False, True, []),
+        (True, True, ["stop"]),
+    ],
+)
+def test_runner_mesh_teardown(monkeypatch, tmp_path, expect_error, rdma_enabled, startup_fails, expected_events):
+    events = []
+    mesh = object()
+    handle = SimpleNamespace(chips=lambda: [], describe=lambda: "", stop=lambda: events.append("stop"))
+    if rdma_enabled:
+        monkeypatch.setenv("TT_METAL_HOST_RDMA_MAP_DIR", str(tmp_path))
+        monkeypatch.setenv("TT_METAL_ENABLE_FABRIC_HOST_RDMA", "1")
+    else:
+        monkeypatch.delenv("TT_METAL_HOST_RDMA_MAP_DIR", raising=False)
+        monkeypatch.delenv("TT_METAL_ENABLE_FABRIC_HOST_RDMA", raising=False)
+    monkeypatch.setattr(runner, "open_mesh_device", lambda *args, **kwargs: mesh)
+    monkeypatch.setattr(runner.ttnn._ttnn.fabric, "start_host_rdma_services", lambda *args: handle)
+    monkeypatch.setattr(runner.ttnn, "set_fabric_config", lambda config: events.append("disable"))
+    monkeypatch.setattr(runner.ttnn, "close_mesh_device", lambda device: events.append("close"))
+    with expect_error(ValueError, "model startup failed") if startup_fails else nullcontext():
+        with runner._runner_mesh(0, 2) as opened:
+            assert opened is mesh
+            assert bool(list(tmp_path.glob("*.r0.json"))) == rdma_enabled
+            if startup_fails:
+                raise ValueError("model startup failed")
+    assert events == expected_events
+    assert not list(tmp_path.iterdir())
+
+
+def test_ranks_with_different_host_rdma_seats_stop_before_launch(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(name="minimax_m3", default_sparse_kv_cache_format=None))
+    monkeypatch.setenv("TT_METAL_HOST_RDMA_MAP_DIR", "/rank0")
+    monkeypatch.delenv("TT_METAL_DRAM_KERNEL_SEATS", raising=False)
+    rank0 = []
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: rank0.append(d) or [d, d])
+    runner._assert_ranks_agree_on_config(0, 2)
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
+    monkeypatch.setenv("TT_METAL_HOST_RDMA_MAP_DIR", "/rank1")
+    runner._assert_ranks_agree_on_config(1, 2)
+    monkeypatch.setenv("TT_METAL_DRAM_KERNEL_SEATS", "3:1")
+    with expect_error(RuntimeError, "DIFFERENT prefill configs"):
+        runner._assert_ranks_agree_on_config(1, 2)
 
 
 def test_ranks_with_different_media_max_refs_stop_the_run(monkeypatch, expect_error):

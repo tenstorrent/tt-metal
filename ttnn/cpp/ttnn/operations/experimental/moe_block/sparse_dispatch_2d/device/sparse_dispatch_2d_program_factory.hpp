@@ -15,8 +15,8 @@ namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 // One program for the whole mesh: per port core a reader (RISCV_1, NoC0) and a sender (RISCV_0, NoC1, the port's
 // fabric link). Each core's values (its wiring, neighbours, fabric connection) sit in per-chip DRAM tables, written
 // once with the program (common/args_table.hpp); the launch carries only the tensors' addresses (xbuf, route, sems,
-// arena), as common args, which a cache hit rewrites with the arena-backed CBs (write_program_addresses). Nothing
-// else is hash-excluded.
+// packed, arena), as common args, which a cache hit rewrites with the arena-backed CBs (write_program_addresses).
+// Nothing else is hash-excluded.
 struct SparseDispatch2dProgramFactory {
     struct shared_variables_t {
         ProgramAddresses addresses;  // what a cache hit writes (and the DRAM tables, kept with the program)

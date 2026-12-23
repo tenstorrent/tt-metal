@@ -97,20 +97,6 @@ void kernel_main() {
         get_compile_time_arg_val(padding_cfg_args.next_compile_time_args_offset());
 #endif
 
-#ifdef FP8_SCALED
-    // Per-token fp8 scales CB id + aligned page size + word count, appended AFTER padding_config.
-    // The writer reads scales straight from the CB (the reader filled it), so no DRAM accessor.
-#ifdef HAS_PADDING_CONFIG
-    constexpr uint32_t scales_args_offset = padding_cfg_args.next_compile_time_args_offset() + 1;
-#else
-    constexpr uint32_t scales_args_offset = metadata_args.next_compile_time_args_offset();
-#endif
-    constexpr uint32_t cb_scales_id = get_compile_time_arg_val(scales_args_offset);
-    CircularBuffer cb_scales(cb_scales_id);
-    constexpr uint32_t aligned_scales_page_size = get_compile_time_arg_val(scales_args_offset + 1);
-    constexpr uint32_t num_scale_words = get_compile_time_arg_val(scales_args_offset + 2);
-#endif
-
     // ===== Runtime args =====
     uint32_t rt_idx = 0;
     uint32_t sender_noc_x = get_arg_val<uint32_t>(rt_idx++);
@@ -185,13 +171,6 @@ void kernel_main() {
     // destination's metadata ([src chip, global token idx, top-k slot]), so on the default path no
     // metadata is staged here at all.
     //
-    // Under FP8_SCALED the metadata page additionally carries the token's fp32 scale tail (fields
-    // 3..metadata_len-1), which the sender cannot produce — the scales live in this worker's scales CB.
-    // A group is always one token fanned out to several chips, and of the metadata fields only the top-k
-    // slot varies per destination: [0], [1] and the whole tail are per-token constants. So the tail is
-    // staged once per slot here (see emit_slot) and the sender simply overwrites [0..2] per destination
-    // and forwards the full page. Cost is one extra NOC write per group slot, on the fp8 path only.
-    //
     // One bound shapes a slot: at most NOC_SPARSE_MCAST_WRITE_MAX_DESTS total pages (the fabric packet header holds
     // that many address slots). Same-distance (same-chip) destinations may share a slot — the sender emits them as
     // multiple pages to that one chip in a single sparse multicast. A direction whose pages exceed the cap spills into
@@ -218,12 +197,6 @@ void kernel_main() {
     uint32_t cur_token_valid = 0;  // 0 until the first cross-device entry of a token is bucketed
     uint32_t cur_token_t = 0;      // token row (into the current batch's untilize CB)
     uint32_t cur_token_idx = 0;    // global token index (shared metadata field for the group)
-#ifdef FP8_SCALED
-    // Current batch's scales CB read pointer. flush_group captures this by reference (like the other
-    // cur_* state) rather than taking it as a parameter, so the two call sites stay layout-agnostic;
-    // the per-batch loop republishes it alongside cb_scales.wait_front below.
-    uint32_t cur_scales_read_ptr = 0;
-#endif
 
     // Emit the buffered token's direction groups as grouped ring slots, then reset the buckets. Called
     // at each token boundary and at batch end (src base = this batch's untilize read pointer).
@@ -264,31 +237,6 @@ void kernel_main() {
                 noc_async_write_one_packet_with_trid(src_addr + off, c5_slot + off, chunk, TRID_NON_LOCAL_WRITE);
                 off += chunk;
             }
-#ifdef FP8_SCALED
-            // Stage the metadata page so its fp8 scale tail reaches the sender. [0]/[1] and the tail are
-            // per-token constants shared by every destination in this group; [2] is per-destination and
-            // is overwritten by the sender from route_info, so the value written here is irrelevant.
-            // Reuses the single trailing xdev scratch slot — safe because the barrier below retires this
-            // write before the next emit_slot call can touch the scratch again.
-            {
-                volatile tt_l1_ptr int32_t* meta =
-                    reinterpret_cast<volatile tt_l1_ptr int32_t*>(xdev_metadata_scratch_addr);
-                meta[0] = (int32_t)linearized_mesh_coord;
-                meta[1] = (int32_t)cur_token_idx;
-                meta[2] = 0;  // placeholder; sender writes the real top-k slot per destination
-                // Same bit-for-bit fp32 scale copy as the local and legacy cross-device paths.
-                tt_l1_ptr uint32_t* src_scales =
-                    reinterpret_cast<tt_l1_ptr uint32_t*>(cur_scales_read_ptr + cur_token_t * aligned_scales_page_size);
-                for (uint32_t w = 0; w < num_scale_words; w++) {
-                    meta[3 + w] = (int32_t)src_scales[w];
-                }
-                uint64_t c6_slot = sender_c6_base_noc_addr + slot * aligned_metadata_page_size;
-                noc_async_write_one_packet_with_trid(
-                    xdev_metadata_scratch_addr, c6_slot, aligned_metadata_page_size, TRID_NON_LOCAL_WRITE);
-            }
-#else
-            // No metadata staged: the sender builds each destination's metadata from route_info.
-#endif
 
             noc_async_write_barrier_with_trid(TRID_NON_LOCAL_WRITE);
             noc_semaphore_inc<true>(sender_data_avail_noc_addr, 1);
@@ -375,16 +323,6 @@ void kernel_main() {
 
         uint32_t untilize_read_ptr = cb_untilize.get_read_ptr();
 
-#ifdef FP8_SCALED
-        // Wait for the reader to publish this batch's per-token scale rows (lockstep with c_0).
-        cb_scales.wait_front(read_batch_size);
-        uint32_t scales_read_ptr = cb_scales.get_read_ptr();
-#ifdef SPARSE_MCAST_DISPATCH
-        // Republish for flush_group, which is defined before this loop and reads it by reference.
-        cur_scales_read_ptr = scales_read_ptr;
-#endif
-#endif
-
         // Wait for reader to publish the per-batch route plan
         cb_plan.wait_front(1);
         uint32_t plan_addr = cb_plan.get_read_ptr();
@@ -435,17 +373,6 @@ void kernel_main() {
                     meta[0] = (int32_t)linearized_mesh_coord;
                     meta[1] = (int32_t)token_idx;
                     meta[2] = (int32_t)k;
-#ifdef FP8_SCALED
-                    // Copy this token's fp32 scale words (bit-for-bit) into the metadata tail so the
-                    // routed buffer can be dequantized downstream. token_t indexes the scales CB.
-                    {
-                        tt_l1_ptr uint32_t* src_scales =
-                            reinterpret_cast<tt_l1_ptr uint32_t*>(scales_read_ptr + token_t * aligned_scales_page_size);
-                        for (uint32_t w = 0; w < num_scale_words; w++) {
-                            meta[3 + w] = (int32_t)src_scales[w];
-                        }
-                    }
-#endif
                     noc.async_write(
                         cb_metadata_scratch,
                         metadata_addr_gen,
@@ -526,17 +453,6 @@ void kernel_main() {
                     meta[0] = (int32_t)linearized_mesh_coord;
                     meta[1] = (int32_t)token_idx;
                     meta[2] = (int32_t)k;
-#ifdef FP8_SCALED
-                    // Same scale-tail copy as the local path; the full aligned_metadata_page_size
-                    // (which already accounts for the scale fields) is sent to the sender's c_6 slot.
-                    {
-                        tt_l1_ptr uint32_t* src_scales =
-                            reinterpret_cast<tt_l1_ptr uint32_t*>(scales_read_ptr + token_t * aligned_scales_page_size);
-                        for (uint32_t w = 0; w < num_scale_words; w++) {
-                            meta[3 + w] = (int32_t)src_scales[w];
-                        }
-                    }
-#endif
                     uint64_t c6_slot = sender_c6_base_noc_addr + slot * aligned_metadata_page_size;
                     noc_async_write_one_packet_with_trid(
                         xdev_metadata_scratch_addr, c6_slot, aligned_metadata_page_size, TRID_NON_LOCAL_WRITE);
@@ -570,9 +486,6 @@ void kernel_main() {
 
         cb_plan.pop_front(1);
         cb_untilize.pop_front(read_batch_size);
-#ifdef FP8_SCALED
-        cb_scales.pop_front(read_batch_size);
-#endif
     }
 
     // Teardown: the reader pushes one extra end-of-plan sentinel page after the last batch.

@@ -26,13 +26,12 @@ from models.common.utility_functions import is_blackhole, is_wormhole_b0
 from models.demos.common.prefill.adapter import ADAPTER_PATHS, PrefillModelAdapter, get_adapter
 from models.demos.deepseek_v3.utils.config_helpers import sub_state_dict
 from models.demos.deepseek_v3.utils.test_utils import load_state_dict
+from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
 
-# The per-model registry now lives in models/demos/common/prefill/adapter.py and is shared by the
-# runner and the tests. These aliases keep the existing fixture/test references (TestVariant /
-# TEST_VARIANTS / DSV3) working.
 TestVariant = PrefillModelAdapter
 TEST_VARIANTS = {name: get_adapter(name) for name in ADAPTER_PATHS}
-DSV3 = get_adapter("deepseek_v3_d_p")
+DENSE_REFERENCE = DenseReference()
+TEST_VARIANTS[DENSE_REFERENCE.name] = DENSE_REFERENCE
 
 from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -42,14 +41,6 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
-
-# glm_5_3 is a TEST-ONLY variant here: its adapter is intentionally kept out of the shared common
-# ADAPTER_PATHS (prefill serving is not wired), so register it locally for the `variant` fixture
-# without modifying the common prefill registry.
-from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
-
-TEST_VARIANTS["glm_5_3"] = GLM53Adapter()
-
 from models.demos.deepseek_v3_d_p.utils.test_utils import convert_state_dict, detect_language_model_prefix
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     download_infinitebench_subset,
@@ -414,7 +405,7 @@ def _assert_certified_torus_profile(request):
 def variant(request) -> TestVariant:
     param = getattr(request, "param", None)
     if param is None:
-        return DSV3
+        return DENSE_REFERENCE
     return TEST_VARIANTS[param] if isinstance(param, str) else param
 
 
@@ -940,7 +931,9 @@ def weight_cache_path(variant, model_path):
     env_name = variant.ttnn_cache_env or "TT_DS_PREFILL_TTNN_CACHE"
     env_cache = os.getenv(env_name)
     if env_cache:
-        cache_dir = Path(env_cache) / f"{variant.name}_{arch}_{num_devices}dev"
+        # Reuse existing component-test tensors after separating the fixture from the serving registry.
+        cache_name = "deepseek_v3_d_p" if variant is DENSE_REFERENCE else variant.name
+        cache_dir = Path(env_cache) / f"{cache_name}_{arch}_{num_devices}dev"
     else:
         cache_dir = model_path / f"tensor_cache_{arch}_{num_devices}dev"
     cache_dir.mkdir(parents=True, exist_ok=True)

@@ -4,7 +4,7 @@
 
 """
 PCC tests for the DeepSeek-V4 Compressed Sparse Attention (CSA) block (prefill), against the
-reference modeling_deepseek_v4.py.
+reference attention_ops.py.
 
 Every test drives a public forward -- no TtCSA private method is called directly:
   - TtCSA.forward, single-shot     1 per-chip prompt length
@@ -34,13 +34,12 @@ from tracy import signpost
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.modeling_deepseek_v4 import (
+from models.demos.deepseek_v3_d_p.reference.attention_ops import (
+    AttentionConfig,
     DeepseekV4Attention,
     apply_rotary_pos_emb,
 )
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import V4_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tests.pcc.v4_test_utils import V4_CACHE_PCC, report_chunk_pccs
 from models.demos.deepseek_v3_d_p.tt.mla.compressed_sparse_attention import TtCSA
@@ -66,14 +65,14 @@ def _config(model_config, num_hidden_layers=1):
     """Reference config from one variant's dimension constants, with layer 0 forced to CSA.
 
     Everything that differs between the variants is passed explicitly, including the indexer fields:
-    DeepseekV4Config's defaults happen to be Flash's values, so a Pro config that left them out would
+    AttentionConfig's defaults happen to be Flash's values, so a Pro config that left them out would
     build Pro widths with Flash's indexer, and the reference would agree with it -- PCC would pass on
     the wrong model.
 
     ``index_topk`` is the production value. Raising it to make the index list deterministic would turn
     CSA back into dense causal attention and leave the sparse selection path untested."""
     m = model_config
-    cfg = DeepseekV4Config(
+    cfg = AttentionConfig(
         hidden_size=m.EMB_SIZE,
         head_dim=m.HEAD_DIM,
         num_attention_heads=m.NUM_ATTENTION_HEADS,
@@ -81,7 +80,6 @@ def _config(model_config, num_hidden_layers=1):
         o_groups=m.O_GROUPS,
         num_hidden_layers=num_hidden_layers,
         layer_types=["compressed_sparse_attention"] * num_hidden_layers,
-        mlp_layer_types=["moe"] * num_hidden_layers,
         compress_rates=dict(m.COMPRESS_RATES),
         compress_rope_theta=m.COMPRESS_ROPE_THETA,
         rms_norm_eps=m.RMS_NORM_EPS,
@@ -118,8 +116,8 @@ def _reference(config):
 # candidates at the selection boundary; recall judges that selection directly, while the chunked output
 # floor allows its downstream effect.
 _VARIANTS = [
-    ("flash", DeepSeekV4FlashConfig, 0.98, 0.998),
-    ("pro", DeepSeekV4ProConfig, 0.98, 0.997),
+    ("flash", FlashShape, 0.98, 0.998),
+    ("pro", ProShape, 0.98, 0.997),
 ]
 _MODEL_CONFIGS_CHUNKED = [pytest.param(cfg, chunked, id=name) for name, cfg, chunked, _ in _VARIANTS]
 _MODEL_CONFIGS_FORWARD = [pytest.param(cfg, fwd, id=name) for name, cfg, _, fwd in _VARIANTS]

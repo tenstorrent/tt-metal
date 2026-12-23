@@ -12,6 +12,7 @@
 namespace ttnn::experimental::prim::stockham_spec {
 
 using namespace tt::tt_metal;
+using namespace tt::tt_metal::experimental;
 
 inline constexpr uint32_t kTileElems = 1024u;
 inline constexpr uint32_t kTileBytesFp32 = 4096u;

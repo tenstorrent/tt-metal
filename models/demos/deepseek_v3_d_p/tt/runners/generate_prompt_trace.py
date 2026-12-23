@@ -31,7 +31,7 @@ from loguru import logger
 from safetensors.torch import save_file
 from transformers import AutoConfig, AutoTokenizer
 
-from models.demos.common.prefill.adapter import DEFAULT_MODEL, get_adapter
+from models.demos.common.prefill.adapter import ADAPTER_PATHS, get_adapter
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     load_and_compute_layer_by_layer,
     tokenize_prompt_to_isl,
@@ -64,11 +64,7 @@ def _load_config(variant, model_path: Path, isl: int):
     """The config the reference forward runs on.
 
     Prefers the variant's ``config_builder`` -- the same hook ``conftest._resolve_config_only`` uses
-    -- so a variant needing normalization gets it here too. Without this, the golden is generated
-    from a raw AutoConfig: Mistral Small 4 then has no ``rope_theta`` (AttributeError in rope setup)
-    and, worse, no ``mla_disable_yarn_mscale``, so the reference would bake DeepSeek's mscale**2 =
-    2.2058 softmax scale into the golden -- a wrong golden that every downstream comparison agrees
-    with. Variants without a builder (DeepSeek, Kimi) take the AutoConfig path exactly as before.
+    -- so the golden trace uses the same normalized config as the test.
     """
     builder = variant.config_builder
     if builder is not None:
@@ -252,7 +248,12 @@ def generate(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model", default=os.environ.get("PREFILL_MODEL", DEFAULT_MODEL))
+    p.add_argument(
+        "--model",
+        choices=sorted(ADAPTER_PATHS),
+        default=os.environ.get("PREFILL_MODEL"),
+        required=not os.environ.get("PREFILL_MODEL"),
+    )
     p.add_argument("--prompt", default=None, help="raw prompt text")
     p.add_argument("--prompt-file", default=None, help='JSON prompt file ([{"prompt": ...}] or {"prompts": [...]})')
     p.add_argument("--isl", type=int, default=int(os.environ.get("PREFILL_MAX_SEQ_LEN", "1024")))

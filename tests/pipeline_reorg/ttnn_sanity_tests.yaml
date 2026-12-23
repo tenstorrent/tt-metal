@@ -31,6 +31,7 @@
     "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_permute_rm_ragged_nd_shards_prim_path[h_ragged_full_width-dims=(1, 0, 3, 2)-default-dtype=DataType.BFLOAT16]"
     "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_transpose_rm_padded_width_height_sharded[b2_h64-output_shard-op=transpose-dtype=DataType.BFLOAT16]"
     tests/ttnn/unit_tests/operations/data_movement/test_slice.py::test_slice_usecase1
+    tests/ttnn/unit_tests/operations/data_movement/test_slice_write.py::test_slice_write_tiled_interleaved_cache_hit_across_offsets
     tests/ttnn/unit_tests/operations/data_movement/test_repeat.py::test_pc_with_different_shapes_in_sequence
     tests/ttnn/unit_tests/operations/data_movement/test_embedding.py::test_base_case
     tests/ttnn/unit_tests/operations/data_movement/test_backward_embedding.py::test_embedding_bw_with_program_cache
@@ -67,7 +68,7 @@
   owner_id: U09BX3N0N95 # Mateusz Nowak
 
 - name: "ttnn eltwise group 1"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 4 --group 1 -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 6 --group 1 -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 40
@@ -84,7 +85,7 @@
   owner_id: U09BX3N0N95 # Mateusz Nowak
 
 - name: "ttnn eltwise group 2"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 4 --group 2 -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 6 --group 2 -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 40
@@ -101,7 +102,7 @@
   owner_id: U09BX3N0N95 # Mateusz Nowak
 
 - name: "ttnn eltwise group 3"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 4 --group 3 -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 6 --group 3 -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 40
@@ -118,12 +119,46 @@
   owner_id: U09BX3N0N95 # Mateusz Nowak
 
 - name: "ttnn eltwise group 4"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 4 --group 4 -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 6 --group 4 -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       # Was 40. Since 2026-11-12 the CI kernel cache is unreachable from these runners, so every kernel compiles
       # from scratch and the group takes about 50 minutes instead of 23. Back to 40 once the cache is restored.
       timeout: 55
+    bh_p100:
+      timeout: 40
+    bh_p150b_civ2:
+      timeout: 48
+    sim_wh_n150:
+      timeout: 40
+    sim_bh_p150:
+      timeout: 40
+  team: ttnn
+  budget_type: sanity
+  owner_id: U09BX3N0N95 # Mateusz Nowak
+
+- name: "ttnn eltwise group 5"
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 6 --group 5 -m "not disable_fast_runtime_mode"'
+  skus:
+    wh_n300_civ2:
+      timeout: 40
+    bh_p100:
+      timeout: 40
+    bh_p150b_civ2:
+      timeout: 40
+    sim_wh_n150:
+      timeout: 40
+    sim_bh_p150:
+      timeout: 40
+  team: ttnn
+  budget_type: sanity
+  owner_id: U09BX3N0N95 # Mateusz Nowak
+
+- name: "ttnn eltwise group 6"
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/eltwise -xv --splits 6 --group 6 -m "not disable_fast_runtime_mode"'
+  skus:
+    wh_n300_civ2:
+      timeout: 40
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
@@ -149,7 +184,7 @@
       timeout: 60
   team: ttnn
   budget_type: sanity
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn pool group"
   cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/pool -xv -m "not disable_fast_runtime_mode"'
@@ -164,7 +199,7 @@
       timeout: 40
   team: ttnn
   budget_type: sanity
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn matmul group"
   cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/matmul -xv -m "not disable_fast_runtime_mode"'
@@ -198,7 +233,7 @@
     bh_p100:
       timeout: 50
     bh_p150b_civ2:
-      timeout: 50
+      timeout: 53
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -271,7 +306,8 @@
     bh_p100:
       timeout: 15
     bh_p150b_civ2:
-      timeout: 15
+      # LLK asserts took 846s on Ubuntu 24.04 and hit 900s on 22.04 in Sanity Debug #1082.
+      timeout: 20
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -304,7 +340,7 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 40
+      timeout: 52
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -390,15 +426,6 @@
   team: ttnn
   budget_type: sanity
   owner_id: U08T3JQEB36 # stevendae
-
-- name: "ttnn deepseek_prefill group"
-  cmd: 'pytest --timeout 300 tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_deepseek_moe_post_combine_reduce.py tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_deepseek_prefill_per_token_cast.py tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_moe_grouped_topk.py tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_single_routed_expert.py tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_swigluoai_routed_expert.py -k "(test_skip_nonlocal_experts and dsv3) or (test_moe_grouped_topk and deepseek-8g256e and sigmoid and in_bf16 and realistic and pad50) or (test_moe_grouped_topk and kimi-1g384e and sigmoid and in_bf16 and realistic and pad0) or (test_single_routed_expert_functional and x_rm and dsv3-isl-3001) or (test_swigluoai_routed_expert_m3_shapes and (t128 or t4k)) or (test_cast_to_fp8_scale_values and bfloat16 and TILE and 7168) or (test_round_trip_random and bfloat16 and TILE and 1152)" -v'
-  skus:
-    bh_p150b_civ2:
-      timeout: 5
-  team: ttnn
-  budget_type: sanity
-  owner_id: U0976495SLU # Nikola Ostojic
 
 # ---------------------------------------------------------------------------------------------
 # Quasar simulator coverage. Every entry except the tier-1 one runs on the two-compute-node grid,

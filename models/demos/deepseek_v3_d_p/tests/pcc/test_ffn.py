@@ -20,7 +20,6 @@ from tracy import signpost
 import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert
@@ -29,6 +28,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
@@ -182,7 +182,7 @@ def test_ffn_pcc(
     # Only read on the clamped path. The reference's default weight init leaves the projections
     # far short of the clamp, so the gate and up weights are scaled up to reach it.
     is_clamped = activation == ACTIVATION_CLAMPED_SILU_GLU
-    clamp_limit = DeepSeekV4ProConfig.SWIGLU_LIMIT
+    clamp_limit = ProShape.SWIGLU_LIMIT
     gate_up_scale = 4.5 if is_clamped else 1.0
 
     topology = per_axis_topology(device_params["fabric_config"])[tp_axis]

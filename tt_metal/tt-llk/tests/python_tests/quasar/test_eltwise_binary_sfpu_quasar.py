@@ -56,6 +56,7 @@ from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
+    ELTWISE_BCAST_HIFI_INIT,
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
@@ -786,6 +787,85 @@ def test_eltwise_binary_sfpu_float_quasar(
         perf_report=perf_report,
         format_variant=format_variant,
         max_ulp=max_ulp,
+    )
+
+
+# NEXTAFTER on the operands the fuser stimuli cannot reach (they are finite intervals): every ordered pair of
+# the bit patterns below — both zeros, both smallest denormals, the smallest normals, a few ordinary values,
+# +-FLT_MAX, both infinities, quiet and signalling NaNs of both signs — checked bitwise against numpy. The
+# result path reads a denormal back as a zero of its sign, so a denormal expected result becomes that zero.
+_NEXTAFTER_SPECIAL_BITS = (
+    0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x00800000, 0x80800000,
+    0x3F800000, 0xBF800000, 0x3FC00000, 0xC0400000, 0x40A00000, 0x7F7FFFFF,
+    0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001,
+    0xFF800001, 0x40000000, 0xC0000000, 0x3F000000, 0x0DA24260, 0x8DA24260,
+)  # fmt: skip
+_NEXTAFTER_SPECIAL_PAIRS = len(_NEXTAFTER_SPECIAL_BITS) ** 2
+
+
+def _nextafter_special_operands():
+    """Operand bit patterns for every ordered pair, padded to a tile with nextafter(1, 2)."""
+    op0 = [x for x in _NEXTAFTER_SPECIAL_BITS for _ in _NEXTAFTER_SPECIAL_BITS]
+    op1 = [y for _ in _NEXTAFTER_SPECIAL_BITS for y in _NEXTAFTER_SPECIAL_BITS]
+    pad = MAX_TILE_ELEMENTS - len(op0)
+    op0 += [0x3F800000] * pad
+    op1 += [0x40000000] * pad
+    return np.array(op0, dtype=np.uint32), np.array(op1, dtype=np.uint32)
+
+
+def _prepare_nextafter_special_stimuli(
+    formats, input_dimensions, src0_idx, src1_idx, mathop
+):
+    op0, op1 = (
+        torch.from_numpy(bits.view(np.float32).copy())
+        for bits in _nextafter_special_operands()
+    )
+    src_A, tile_cnt = _stage_binary_operands(
+        op0, op1, (src0_idx, src1_idx, 0), torch.float32
+    )
+    return src_A, tile_cnt, torch.zeros_like(src_A)
+
+
+def _check_nextafter_special_lanes(res_tensor):
+    op0, op1 = _nextafter_special_operands()
+    n = _NEXTAFTER_SPECIAL_PAIRS
+    with np.errstate(invalid="ignore"):
+        want = np.nextafter(op0[:n].view(np.float32), op1[:n].view(np.float32))
+    want = want.view(np.uint32).copy()
+    denormal = ((want & 0x7F800000) == 0) & ((want & 0x007FFFFF) != 0)
+    want[denormal] &= 0x80000000
+    have = res_tensor[:n].numpy().astype(np.float32).view(np.uint32)
+    want_nan = np.isnan(want.view(np.float32))
+    have_nan = np.isnan(have.view(np.float32))
+    wrong = (want_nan != have_nan) | (~want_nan & (want != have))
+    for i in np.flatnonzero(wrong)[:8]:
+        print(
+            f"nextafter({op0[i]:#010x}, {op1[i]:#010x}): want {want[i]:#010x}, got {have[i]:#010x}"
+        )
+    assert not wrong.any(), f"{int(wrong.sum())} of {n} special NEXTAFTER lanes differ"
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.SfpuNextafter],
+    tile_indices=runtime(_TILE_INDEX_VARIANTS),
+)
+def test_eltwise_binary_sfpu_nextafter_specials_quasar(mathop, tile_indices):
+    """NEXTAFTER on zeros, denormals, infinities and NaNs (fp32, 32-bit Dest), bitwise."""
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    _run_sfpu_binary_llk_golden(
+        formats,
+        DestAccumulation.Yes,
+        tile_indices,
+        mathop,
+        prepare_stimuli=_prepare_nextafter_special_stimuli,
+        post_check=_check_nextafter_special_lanes,
+        format_variant=resolve_quasar_sfpu_variant(
+            MathOperation.SfpuElwadd,
+            formats,
+            DestAccumulation.Yes,
+            unpack_to_dest=True,
+        ),
     )
 
 
@@ -1771,6 +1851,7 @@ def _run_quant(
     loop_factor=1,
     is_perf=False,
     perf_report=None,
+    bcast_hifi_init=None,
 ):
     src0_idx, src1_idx, dst_idx = tile_indices
     dest_acc = DestAccumulation.Yes  # all quant endpoints are 32-bit
@@ -1867,7 +1948,12 @@ def _run_quant(
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(BroadcastType.None_),
             VECTOR_MODE(),
-        ],
+        ]
+        + (
+            [compile_only(ELTWISE_BCAST_HIFI_INIT(bcast_hifi_init))]
+            if bcast_hifi_init
+            else []
+        ),
         "runtimes": [
             TILE_COUNT(tile_cnt),
             NUM_FACES(num_faces),
@@ -1955,6 +2041,30 @@ def test_eltwise_binary_sfpu_quant_quasar(
         is_perf=is_perf,
         perf_report=perf_report,
     )
+
+
+# A HiFi3 Float32 Elwmul broadcast init after the SFPU init, before the SFPU calculate. The broadcast schedule records
+# its replay body at the top of bank 0 so that the quant body recorded from slot 0 upwards survives it: scalar (15 slots,
+# 16 to 30) with requant (6 to 14), row (two slots, 29 and 30) with quant (0 to 5). Dequant (15 to 18) overlaps the scalar schedule.
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.SfpuRequant, MathOperation.SfpuQuant],
+    bcast_hifi_init=lambda mathop: [
+        (
+            BroadcastType.Scalar
+            if mathop == MathOperation.SfpuRequant
+            else BroadcastType.Row
+        )
+    ],
+    tile_indices=runtime([DEFAULT_SFPU_BINARY_TILE_INDICES]),
+)
+def test_eltwise_binary_sfpu_quant_after_bcast_hifi_init_quasar(
+    mathop,
+    bcast_hifi_init,
+    tile_indices,
+):
+    """Quant or requant as the Compute API runs it, with a HiFi3 Elwmul broadcast init between the SFPU init and its calculate."""
+    _run_quant(mathop, tile_indices, False, bcast_hifi_init=bcast_hifi_init)
 
 
 # ===========================================================================

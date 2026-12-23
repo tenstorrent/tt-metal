@@ -592,6 +592,8 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         in_w,
         output_layout,
         mesh_device->arch());
+    // This factory packs through the scratch CB on every arch, not only on Quasar.
+    params.has_scratch_cb = !return_indices;
     // The raw-view DFBs below (raw_view_geometry) give every reader lane its own 16 B-aligned entry. When the
     // output shard is smaller than 16 B per lane (e.g. one output stick of a 16-channel width shard is 32 B, less
     // than 4 lanes x 16 B), it cannot be split across lanes, so run on a single lane. raw_view_geometry still
@@ -619,8 +621,8 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
     // then reads the unwritten tail rows [window_size, 32), which hold STALE L1 (leftover halo output),
     // inflating a MAX to the global input max. This is invisible to a constant-per-channel input probe
     // (every stick equal per channel, so stale == correct) but corrupts real/per-stick data. Size the
-    // in_cb to a full TILE_HEIGHT so the tail rows exist in-page and the reader fills them with the pool
-    // identity (-inf max / 0 avg via the tail-fill + clear_value_cb); reducing them is then a no-op.
+    // in_cb to a full TILE_HEIGHT so the tail rows exist in-page and the reader's start-up clear fills them with the
+    // pool identity (-inf max / 0 avg, from clear_value_cb); reducing them is then a no-op.
     // (MPWI/return_indices uses a different in_cb geometry -- left unchanged.)
     if (!return_indices) {
         params.num_tilized_rows = tt::constants::TILE_HEIGHT;
@@ -744,8 +746,8 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
     // window out as row-major sticks of the whole c-block, and the strided tilize expects the 16-row face pitch
     // of a full 32x32 tile: a shorter face_r_dim (window <= 8, e.g. 1x1 or 2x2) misplaces the right-hand face,
     // so channels 16..31 of every 32-channel tile come out as the pool identity. The page holds 32 rows (the
-    // num_tilized_rows = TILE_HEIGHT override above), and for windows that fit in one chunk the reader's tail
-    // fill writes the pool identity into rows [window_size, 32) on every push, so reducing them is a no-op.
+    // num_tilized_rows = TILE_HEIGHT override above), and for windows that fit in one chunk the reader writes only
+    // rows [0, window_size): the rest keep the pool identity from its start-up clear, so reducing them is a no-op.
     // WH/BH: the face covers only the window's rows, rounded up to a power of 2, so small windows tilize and
     // reduce fewer rows.
     uint32_t raw_face_r = tt::constants::FACE_HEIGHT;
@@ -892,10 +894,13 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         // [DEBUG scratch 32x32] FULL-TILE pack target: the default 32x32 tile (four 16x16 faces) so the
         // pack reads DEST as a full 32x32 tile (not the narrow face_r_dim=1 pool output). Sized for one full
         // 32-row write: output_shard_width * out_nbytes * TILE_HEIGHT (page = FACE_WIDTH*nbytes face unit).
-        const uint32_t scratch_npages = params.num_threads_per_cluster;
-        const uint32_t scratch_pagesize = params.in_ntiles_c * tt::constants::TILE_HW * params.nbytes;
+        // Sized by calculate_pool_cb_sizes (2 entries per thread for row-major output).
         dfbs.push_back(local_dfb(
-            DFB_SCRATCH_0, scratch_pagesize, scratch_npages, params.output_data_format, tt::tt_metal::Tile()));
+            DFB_SCRATCH_0,
+            cb_sizes.scratch_cb_pagesize,
+            cb_sizes.scratch_cb_npages,
+            params.output_data_format,
+            tt::tt_metal::Tile()));
         // [DEBUG scratch->out] borrowed OUTPUT view (per-stick RM rows) that the DM readers write into
         // via NoC. page = output row bytes; npages = output sticks per core. Mirrors DFB_IN_SHARD.
         const uint32_t out_row_bytes = output_shard_shape[1] * params.nbytes;
@@ -958,8 +963,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         {"in_nbytes_c", in_nbytes_c},
         // [DEBUG scratch->out] output row stride (bytes) for the DM NoC copy of scratch row 0.
         {"out_row_bytes", output_shard_shape[1] * params.nbytes},
-        // [DEBUG scratch->out] full page count of one scratch CB; the reader waits/pops the WHOLE CB per
-        // stick (single-tile scratch, serialized) so it never reads a partially/overlapping-written tile.
+        // [DEBUG scratch->out] unused by the kernel (it waits/pops one scratch entry per stick).
         {"scratch_npages", (output_shard_shape[1] / tt::constants::FACE_WIDTH) * tt::constants::TILE_HEIGHT},
         {"shard_width_bytes", shard_width_bytes},
         {"multi_buffering_factor", params.multi_buffering_factor},
@@ -1214,8 +1218,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         {"is_output_tiled", static_cast<uint32_t>(is_output_tiled)},
         {"is_output_block_format", static_cast<uint32_t>(is_output_block_format)},
         {"max_tiles_per_reduction", params.MAX_TILES_PER_REDUCTION},
-        // [DEBUG scratch->out] full page count of one scratch CB (one full-tile write). Compute
-        // reserves/pushes the WHOLE CB per stick so the single-tile scratch serializes cleanly.
+        // [DEBUG scratch->out] unused by the kernel (it reserves/pushes one scratch entry per stick).
         {"scratch_npages", (output_shard_shape[1] / tt::constants::FACE_WIDTH) * tt::constants::TILE_HEIGHT},
     };
     if (return_indices) {

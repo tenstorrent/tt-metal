@@ -14,7 +14,7 @@
 namespace ttnn::experimental::prim::qsr {
 
 struct OffsetCumsumProgramFactory {
-    using tensor_return_value_t = std::array<Tensor, 4>;
+    using tensor_return_value_t = std::array<Tensor, 3>;
 
     // Only row_idx varies with the mesh coordinate. Chips at the same position
     // along cluster_axis share a program while reading their own local histograms.

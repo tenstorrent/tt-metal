@@ -525,6 +525,10 @@ post-steps:
       finish_ok=1
 
 safe-outputs:
+  # Failures stay visible in the Actions tab. Without these keys gh-aw files an
+  # "[aw] ... failed" / "[aw] Failed jobs: ..." issue in tt-metal on every failing run.
+  report-failure-as-issue: false
+  report-failed-jobs: false
   mentions: false
   add-comment:
     # Exactly one report per invocation: what was selected, why, and links to the runs.

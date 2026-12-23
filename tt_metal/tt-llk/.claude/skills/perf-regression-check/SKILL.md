@@ -126,7 +126,7 @@ from `tests/python_tests` with `tests/.venv`; the commands below are building bl
 a script.
 
 1. **Snapshot both builds** right after each `--compile-producer`: later runs may replace
-   them. ELFs are in `/tmp/tt-llk-build/sources/<kernel>.cpp/<variant-hash>/elf/{unpack,math,pack}.elf`,
+   them. ELFs are in `/tmp/tt-llk-build-<uid>/sources/<kernel>.cpp/<variant-hash>/elf/{unpack,math,pack}.elf`,
    next to the generated `build.h`. Pair variants by the constants in `build.h`
    (`LOOP_FACTOR`, `NUM_BLOCKS`, `L1_ACC`, …), not by hash.
 2. **Diff `build.h`.** Identical means same configuration.
