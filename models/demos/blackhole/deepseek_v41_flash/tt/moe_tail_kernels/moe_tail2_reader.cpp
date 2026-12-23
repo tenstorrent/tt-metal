@@ -64,6 +64,50 @@ void kernel_main() {
     }
     noc.async_read(colA, tmp, 256, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = OFF_COL});
     noc.async_read(mapA, tmp, map_page, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = OFF_MAP});
+#ifdef COMB_WAIT
+    {
+        // DSV41_RFL_COMB_DEFER: moe_compute's combine returned without its final cross-device barrier. Reader core 0
+        // (j0 == 0) polls the final semaphore on every link-sync core until it reaches CW_EXP (every device of the
+        // replicate group has finished its combine writes into this chip: the fabric orders a source's data before its
+        // increment), resets it to 0 (the next call's init barrier orders this before its increments), then releases
+        // the other reader cores; no combine row is read before that.
+        DeviceZoneScopedN("TAIL_CWAIT");
+        volatile tt_l1_ptr uint32_t* rel = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(CW_SEM));
+        if (j0 == 0) {
+            const uint32_t sem_addr = get_common_arg_val<uint32_t>(CW_BASE);
+            const uint32_t nls = get_common_arg_val<uint32_t>(CW_BASE + 1);
+            const uint32_t scr = tbase + ((OFF_MAP + map_page + 63) / 64) * 64;
+            volatile tt_l1_ptr uint32_t* sv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);
+            for (uint32_t l = 0; l < nls; ++l) {
+                const uint64_t a = get_noc_addr(
+                    get_common_arg_val<uint32_t>(CW_BASE + 2 + 2 * l),
+                    get_common_arg_val<uint32_t>(CW_BASE + 3 + 2 * l),
+                    sem_addr);
+                do {
+                    noc_async_read(a, scr, 4);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                } while (*sv < CW_EXP);
+                noc_inline_dw_write(a, 0);
+            }
+            noc_async_write_barrier();
+            const uint32_t b = CW_BASE + 2 + 2 * nls;
+            const uint32_t nrd = get_common_arg_val<uint32_t>(b);
+            for (uint32_t r = 1; r < nrd; ++r) {
+                noc_semaphore_inc(
+                    get_noc_addr(
+                        get_common_arg_val<uint32_t>(b + 1 + 2 * r),
+                        get_common_arg_val<uint32_t>(b + 2 + 2 * r),
+                        get_semaphore(CW_SEM)),
+                    1);
+            }
+            noc_async_atomic_barrier();
+        } else {
+            noc_semaphore_wait_min(rel, 1);
+            *rel = 0;
+        }
+    }
+#endif
     for (uint32_t k = 0; k < K; ++k) {
         for (uint32_t t = 0; t < T; ++t) {
             noc.async_read(

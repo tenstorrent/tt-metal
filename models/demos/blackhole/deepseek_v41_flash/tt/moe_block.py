@@ -190,18 +190,28 @@ class _TailDecode(TTMoEDecode):
 
         # DSV41_OVL_SHMOE: the shared expert the layer posted runs inside this moe_compute's program (tt/ovl_shmoe.py)
         ovl_shmoe.arm(self._mesh, cfg, self.expert_state.tt_w2)
-        _, _, _, l1_out, _, combine = ttnn.experimental.moe_compute(
-            sparse,
-            o_idx,
-            o_sc,
-            cmp_map,
-            self.expert_state.tt_w0_w1,
-            self.expert_state.tt_w2,
-            layer_id=layer_id,
-            **moe_compute_kwargs(cfg),
-            optional_output_tensor=self.buffers.tt_combine_output,
-            optional_cross_device_semaphore=self.buffers.combine_global_semaphore,
-        )
+        # DSV41_RFL_COMB_DEFER=1 (call time, default off; needs rf-dram's libs with MOE_COMBINE_DEFER_BARRIER, 25677e2c40c): this
+        # moe_compute's combine skips its final cross-device wait; the MoE tail below waits for it before its first combine read. Only
+        # when the plain moe_tail consumes the combine (not the TAR / TAR2 call_post tails)
+        comb_wait = self._comb_defer(cfg, tt_scores) if os.environ.get("DSV41_RFL_COMB_DEFER", "0") == "1" else None
+        if comb_wait is not None:
+            os.environ["MOE_COMBINE_DEFER_BARRIER"] = "1"
+        try:
+            _, _, _, l1_out, _, combine = ttnn.experimental.moe_compute(
+                sparse,
+                o_idx,
+                o_sc,
+                cmp_map,
+                self.expert_state.tt_w0_w1,
+                self.expert_state.tt_w2,
+                layer_id=layer_id,
+                **moe_compute_kwargs(cfg),
+                optional_output_tensor=self.buffers.tt_combine_output,
+                optional_cross_device_semaphore=self.buffers.combine_global_semaphore,
+            )
+        finally:
+            if comb_wait is not None:
+                os.environ.pop("MOE_COMBINE_DEFER_BARRIER", None)
         ttnn.deallocate(l1_out)
         fold_in_tail = (
             self.fold is not None
@@ -263,6 +273,7 @@ class _TailDecode(TTMoEDecode):
             self.expert_state.tt_expert_mapping,
             self._col,
             fold=self.fold if fold_in_tail else None,
+            comb_wait=comb_wait,
         )
         if d_i:
             ttnn.deallocate(i_t)
@@ -499,6 +510,53 @@ class DSV41MoEBlock:
         ttnn.deallocate(out)
         ttnn.deallocate(fence)
         self._l1("warmup: end")
+
+    def _comb_defer(self, cfg, tt_scores):
+        """DSV41_RFL_COMB_DEFER: (final semaphore address, link-sync cores (phys x, y), expected increments) for moe_tail's wait, or None
+        when the deferred combine barrier must not be used (a TAR / TAR2 call_post tail consumes the combine, or the libs lack it)
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as _FT
+
+        T = int(tt_scores.shape[0])
+        if self.ft_defer and (_FT.tar2_applies(self._mesh, T) or _FT.tar_applies(self._mesh, T)):
+            return None
+        info_fn = getattr(
+            getattr(ttnn._ttnn.operations, "experimental", None) and ttnn._ttnn.operations.experimental,
+            "ccl_experimental",
+            None,
+        )
+        info_fn = getattr(info_fn, "moe_combine_barrier_info", None)
+        if info_fn is None:
+            raise RuntimeError(
+                "DSV41_RFL_COMB_DEFER needs moe_combine_barrier_info (rf-dram libs with MOE_COMBINE_DEFER_BARRIER)"
+            )
+        key = id(cfg)
+        cache = self.__dict__.setdefault("_comb_info", {})
+        if key not in cache:
+            kw = moe_compute_kwargs(cfg)
+            names = (
+                "combine_token_parallel_cores",
+                "combine_data_parallel_cores",
+                "hidden_size",
+                "cluster_axis",
+                "num_links",
+                "topology",
+            )
+            missing = [n for n in names if n not in kw]
+            if missing:
+                raise RuntimeError(
+                    f"DSV41_RFL_COMB_DEFER: moe_compute kwargs lack {missing} for moe_combine_barrier_info"
+                )
+            extra = {n: kw[n] for n in ("mux_core_range_set", "ring_size") if n in kw}
+            cores, expected = info_fn(self._mesh, *[kw[n] for n in names], **extra)
+            phys = [self._mesh.worker_core_from_logical_core(ttnn.CoreCoord(int(c[0]), int(c[1]))) for c in cores]
+            sem = ttnn.get_global_semaphore_address(self.buffers.combine_global_semaphore)
+            cache[key] = (int(sem), [(p.x, p.y) for p in phys], int(expected))
+            print(
+                f"DSV41_RFL_COMB_DEFER: semaphore 0x{int(sem):x} link-sync cores {cores} expected {int(expected)}",
+                flush=True,
+            )
+        return cache[key]
 
     def can_fold(self):
         """True when ``forward(..., fold=partial)`` is supported (fused tail path)."""

@@ -52,7 +52,11 @@ def _v2():
     return os.environ.get("DSV41_MOE_TAIL_V2", "0") == "1"
 
 
-def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None):
+def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None, comb_wait=None):
+    """``comb_wait`` = (final semaphore address, [(phys x, y) of the combine's link-sync cores], expected increments): DSV41_RFL_COMB_DEFER,
+    moe_compute's combine returned without its final cross-device wait; reader core 0 waits for every link-sync core's semaphore to reach
+    ``expected``, resets it to 0 and releases the other reader cores before any combine row is read (tilize reader only).
+    """
     fold_on = (
         fold is not None
     )  # DSV41_TAIL_FOLD=1: out = bf16(bf16(sum) + fold) in the kernel (fold bf16 TILE [1,1,T,H])
@@ -94,7 +98,9 @@ def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None):
     v2 = _v2()
     if v2:
         assert mesh_cols & (mesh_cols - 1) == 0
-    tmp_bytes = (0 if tilize else K * T * tpc * 64) + 2 * T * 64 + 256 + map_page
+    tmp_bytes = (0 if tilize else K * T * tpc * 64) + 2 * T * 64 + 256 + map_page + (64 if comb_wait is not None else 0)
+    if comb_wait is not None:
+        assert tilize, "DSV41_RFL_COMB_DEFER: the tilize tail reader (DSV41_TAIL_TILIZE=1) only"
     cbs = (
         [
             _cb(core_set, A, K * tpc, 2048, bf),
@@ -121,6 +127,16 @@ def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None):
                 + ([("TAIL_V2", "1")] if v2 and name == "moe_tail_reader.cpp" else [])
                 + ([("TAIL_FOLD", "1"), ("CB_FOLD", "5")] if fold_on and "reader" in name else [])
                 + ([("TAIL_FOLD", "1"), ("CB_FOLD", "5"), ("CB_MID", "6")] if fold_on and "compute" in name else [])
+                + (
+                    [
+                        ("COMB_WAIT", "1"),
+                        ("CW_BASE", str(5 + (1 if fold_on else 0))),
+                        ("CW_EXP", str(int(comb_wait[2]))),
+                        ("CW_SEM", "7"),
+                    ]
+                    if comb_wait is not None and "reader" in name
+                    else []
+                )
             ),
         )
 
@@ -141,7 +157,19 @@ def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None):
             mapping.buffer_address(),
             col.buffer_address(),
         ]
-        + ([fold.buffer_address()] if fold_on else []),
+        + ([fold.buffer_address()] if fold_on else [])
+        + (
+            [int(comb_wait[0]), len(comb_wait[1])]
+            + [v for xy in comb_wait[1] for v in xy]
+            + [len(cores)]
+            + [
+                v
+                for cx, cy in cores
+                for v in (lambda p: (p.x, p.y))(mesh.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy)))
+            ]
+            if comb_wait is not None
+            else []
+        ),
     )
     writer = kern("moe_tail_writer.cpp", [O, tpc] + _acc(out), ttnn.WriterConfigDescriptor(), [out.buffer_address()])
     compute = kern(
@@ -150,7 +178,13 @@ def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None):
         ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
         [],
     )
-    prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    prog = ttnn.ProgramDescriptor(
+        kernels=[reader, writer, compute],
+        semaphores=[ttnn.SemaphoreDescriptor(id=7, core_ranges=core_set, initial_value=0)]
+        if comb_wait is not None
+        else [],
+        cbs=cbs,
+    )
     prog.custom_program_hash = (0x7A1 << 40) | (
         hash(
             (
@@ -171,6 +205,7 @@ def moe_tail(combine, scores, indices, mapping, col, n_cores=80, fold=None):
                 fold_on,
                 tuple(_acc(fold)) if fold_on else (),
                 tuple(_acc(out)),
+                (int(comb_wait[2]), len(comb_wait[1])) if comb_wait is not None else (),
             )
         )
         & ((1 << 40) - 1)
