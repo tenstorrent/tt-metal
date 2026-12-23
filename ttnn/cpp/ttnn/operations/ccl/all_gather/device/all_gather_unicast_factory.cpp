@@ -8,18 +8,21 @@
 
 #include <algorithm>
 #include <map>
-#include <optional>
 #include <set>
+#include <string>
 
+#include <fmt/format.h>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_mux_spec.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include "ttnn/operations/ccl/ccl_op_fusion.hpp"
-#include "ttnn/operations/ccl/common/host/descriptor_runtime_args.hpp"
+#include "ttnn/operations/ccl/common/host/moe_utils.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::ccl {
 
@@ -34,9 +37,10 @@ namespace {
 // re-forwarded at each hop. Forward and backward directions run on separate cores. Per direction: the reader
 // (CB producer, no fabric) reads iteration 0 from local input and later iterations from what upstream relayed
 // into our output; the writer (CB consumer) unicasts each packet one hop to the neighbor's output (same
-// address on every device). Direction/topology are runtime args, so both kernels compile once and run on all
-// cores. Two semaphores: barrier_sem (init handshake) and data_valid_sem (relay gate + completion).
-// Terms (relay, slice, iteration, antipode, ...): the glossary in shared_with_host/all_gather_walk.hpp.
+// address on every device). Direction/topology are runtime args, so the reader is one kernel on all worker cores,
+// and the writer one per link and direction, since each binds its own fabric mux or connection. Two semaphores:
+// barrier_sem (init handshake) and data_valid_sem (relay gate + completion). Terms (relay, slice, iteration, antipode,
+// ...): the glossary in shared_with_host/all_gather_walk.hpp.
 ////////////////////////////////////////////////////////////////
 
 // The unicast cores, flat per link: [dir 0: cores_per_dir][dir 1: cores_per_dir]. Each direction's cores sit on one
@@ -99,7 +103,7 @@ std::vector<CoreCoord> place_unicast_cores(
     return cores;
 }
 
-tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_unicast_program_at(
     const AllGatherParams& operation_attributes,
     const ttnn::MeshCoordinate& sender_device_coord,
     const AllGatherInputs& tensor_args,
@@ -107,8 +111,27 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     const tt::tt_metal::GlobalSemaphore& barrier_sem,
     const tt::tt_metal::GlobalSemaphore& data_valid_sem,
     const CoreRangeSet& available_cores) {
+    using tt::tt_metal::AddRuntimeArgsForNode;
+    using tt::tt_metal::DFBBinding;
+    using tt::tt_metal::DFBEndpointType;
+    using tt::tt_metal::GlobalSemaphoreBinding;
+    using tt::tt_metal::GlobalSemaphoreParameter;
+    using tt::tt_metal::GlobalSemaphoreParamName;
+    using tt::tt_metal::KernelRunArgs;
+    using tt::tt_metal::KernelSpec;
+    using tt::tt_metal::KernelSpecName;
+    using tt::tt_metal::TensorBinding;
+    using tt::tt_metal::TensorParameter;
+    using tt::tt_metal::TensorParamName;
+
+    const KernelSpecName READER{"reader"};
+    const tt::tt_metal::DFBSpecName IN0{"in0"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+    const GlobalSemaphoreParamName BARRIER{"barrier"};
+    const GlobalSemaphoreParamName DATA_VALID{"data_valid"};
+
     const auto& input_tensor = tensor_args.input_tensor;
-    tt::tt_metal::ProgramDescriptor desc;
     TT_FATAL(input_tensor.is_allocated(), "all_gather unicast requires an allocated input buffer");
     TT_FATAL(output_tensor.is_allocated(), "all_gather unicast requires an allocated output buffer");
     auto* mesh_device = input_tensor.device();
@@ -292,43 +315,9 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
         return core_at(link, dir, mux_per_dir + w);
     };
     auto dir_neighbor = [&](uint32_t dir) { return dir == 0 ? fwd_coord : bwd_coord; };
-    auto dir_active = [&](uint32_t dir) { return dir_neighbor(dir).has_value(); };
-
-    // The reader/writer kernels and the walk's CB run on the worker cores only. The mux kernel and its map's CB (index
-    // 0 there) run on their own cores, one per link and direction with a neighbor.
-    std::set<CoreRange> worker_core_set;
-    std::set<CoreRange> mux_core_set;
-    for (uint32_t link = 0; link < num_links; ++link) {
-        for (uint32_t dir = 0; dir < num_directions; ++dir) {
-            if (use_mux && dir_active(dir)) {
-                mux_core_set.emplace(mux_core(link, dir));
-            }
-            for (uint32_t w = 0; w < workers_per_dir; ++w) {
-                worker_core_set.emplace(worker_core(link, dir, w));
-            }
-        }
-    }
-    const CoreRangeSet worker_core_range(worker_core_set);
-
-    // Fabric mux config. The mux map goes in program-local L1 (a circular buffer on the mux cores), so it stays clear
-    // of persistent L1 there and the program's L1 validation keeps it below L1 buffers; its addresses are offsets until
-    // the mux publishes the map's base. It must be placed before add_fabric_mux_v2_to_program and
-    // append_client_connection_rt_args, which read its CB index and semaphore id.
-    std::optional<tt::tt_fabric::FabricMuxV2Config> mux_config;
-    if (use_mux) {
-        mux_config.emplace(
-            *mesh_device,
-            static_cast<uint8_t>(workers_per_dir),
-            mux_buffers_per_channel,
-            tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device),
-            /*base_l1_address=*/0);
-        if (!mux_core_set.empty()) {
-            mux_config->place_in_program_local_l1(desc, CoreRangeSet(mux_core_set));
-        }
-    }
 
     ////////////////////////////////////////////////////////////////
-    // Circular Buffer and Kernel creation
+    // DataflowBuffer and Kernel creation
     ////////////////////////////////////////////////////////////////
 
     // --- CB sizing ---
@@ -341,62 +330,81 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     const uint32_t slot_bytes =
         all_gather_walk::slot_offsets(packets_per_slot, unit_bytes, packet_header_size, packet_cap).slot_bytes;
 
-    // Input and relay CB: slots of records, headers and payload.
-    uint32_t cb0_id = tt::CB::c_in0;
-    desc.cbs.push_back(slot_cb_descriptor(cb0_id, slot_bytes, worker_core_range));
-
     // KERNEL CREATION
-    const auto writer_noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_0 : tt::tt_metal::NOC::NOC_1;
-    const auto reader_noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
+    auto reader_hw_config = ttnn::create_reader_datamovement_config();
+    auto writer_hw_config = ttnn::create_writer_datamovement_config();
+    writer_hw_config.config_1xx->noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_0 : tt::tt_metal::NOC::NOC_1;
+    reader_hw_config.config_1xx->noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
 
     // Reader
-    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs reader_named_compile_args;
-    append_walk_ct_args(reader_named_compile_args, geo, packet_cap);
-    reader_named_compile_args.insert(
-        reader_named_compile_args.end(),
-        {{"packets_per_slot", packets_per_slot},
-         {"packet_header_size", packet_header_size},
-         {"cb0_id", cb0_id},
-         {"slot_bytes", slot_bytes}});
-    std::vector<uint32_t> reader_compile_args;
-    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_compile_args);
-
-    // Writer
-    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs writer_named_compile_args = {
-        {"unit_bytes", unit_bytes},
-        {"packet_cap", packet_cap},
-        {"packets_per_slot", packets_per_slot},
-        {"packet_header_size", packet_header_size},
-        {"cb0_id", cb0_id},
-        {"slot_bytes", slot_bytes},
-        {"mux_num_buffers_per_channel", mux_buffers_per_channel},
-        {"use_mux", use_mux},  // through the direction's mux, else straight to the fabric router
+    KernelSpec::CompileTimeArgs reader_compile_args = {
+        {"packets_per_slot", packets_per_slot}, {"packet_header_size", packet_header_size}, {"slot_bytes", slot_bytes}};
+    append_walk_ct_args(reader_compile_args, geo, packet_cap);
+    KernelSpec reader_kernel{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_reader.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+                TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
+            },
+        .global_semaphore_bindings = {GlobalSemaphoreBinding{
+            .global_semaphore_parameter_name = DATA_VALID, .accessor_name = "data_valid"}},
+        .compile_time_args = std::move(reader_compile_args),
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"device_index_step",
+                     "num_iters",
+                     "total_units",
+                     "slice_start",
+                     "slice_count",
+                     "final_skip",
+                     "final_count",
+                     "local_copy"},
+                .common_runtime_arg_names = {"device_idx"},
+            },
+        .hw_config = reader_hw_config,
     };
 
-    const auto reader_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
-    tt::tt_metal::KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_reader.cpp";
-    reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = worker_core_range;
-    reader_kernel_desc.compile_time_args = std::move(reader_compile_args);
-    reader_kernel_desc.named_compile_time_args = std::move(reader_named_compile_args);
-    reader_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = reader_noc};
-    desc.kernels.push_back(std::move(reader_kernel_desc));
-
-    auto writer_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
-    tt::tt_metal::KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp";
-    writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = worker_core_range;
-    writer_kernel_desc.named_compile_time_args = std::move(writer_named_compile_args);
-    writer_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = writer_noc};
-    desc.kernels.push_back(std::move(writer_kernel_desc));
+    // The writers differ only in their fabric binding.
+    const KernelSpec writer_kernel{
+        .unique_id = KernelSpecName{"writer"},
+        .source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .global_semaphore_bindings =
+            {
+                GlobalSemaphoreBinding{.global_semaphore_parameter_name = BARRIER, .accessor_name = "barrier"},
+                GlobalSemaphoreBinding{.global_semaphore_parameter_name = DATA_VALID, .accessor_name = "data_valid"},
+            },
+        .compile_time_args =
+            {
+                {"unit_bytes", unit_bytes},
+                {"packet_cap", packet_cap},
+                {"packets_per_slot", packets_per_slot},
+                {"packet_header_size", packet_header_size},
+                {"slot_bytes", slot_bytes},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"slice_count",
+                     "final_count",
+                     "barrier_sem_noc0_x",
+                     "barrier_sem_noc0_y",
+                     "data_valid_sem_noc0_x",
+                     "data_valid_sem_noc0_y",
+                     "slots_per_sync"},
+                .common_runtime_arg_names = {"num_iters", "neighbor_chip_id", "neighbor_mesh_id"},
+            },
+        .hw_config = writer_hw_config,
+    };
 
     ////////////////////////////////////////////////////////////////
-    // Runtime args
+    // Fabric muxes and connections, runtime args
     //
     // The element split is per (link, worker) -- num_links * workers_per_dir slices -- and direction-independent,
     // so a (link, worker)'s forward and backward directions relay the same slice. Core assignment is
@@ -406,25 +414,95 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
 
     const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(sender_device_coord);
 
-    // Mux kernels: one fabric connection per active direction per link, to that direction's neighbor. The forwarder
-    // writes every packet into an ethernet core from NOC0, the mux's default NOC.
-    if (use_mux) {
-        for (uint32_t link = 0; link < num_links; ++link) {
-            for (uint32_t dir = 0; dir < num_directions; ++dir) {
-                if (dir_active(dir)) {
-                    tt::tt_fabric::add_fabric_mux_v2_to_program(
-                        *mesh_device,
-                        desc,
-                        *mux_config,
-                        mux_core(link, dir),
-                        sender_fabric_node_id,
-                        mesh_device->get_fabric_node_id(*dir_neighbor(dir)),
-                        link,
-                        tt::tt_metal::NOC::NOC_0);
-                }
+    // A slot (all_gather_walk::slot_offsets) is untyped bytes; the format only sizes the entry.
+    tt::tt_metal::ProgramSpec spec{
+        .name = "all_gather_unicast",
+        .kernels = {std::move(reader_kernel)},
+        .dataflow_buffers =
+            {
+                tt::tt_metal::DataflowBufferSpec{
+                    .unique_id = IN0,
+                    .entry_size = slot_bytes,
+                    .num_entries = all_gather_walk::kNumSlots,
+                    .data_format_metadata = tt::DataFormat::RawUInt8,
+                },
+            },
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input_tensor.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.mesh_tensor().tensor_spec()},
+            },
+        .global_semaphore_parameters =
+            {
+                GlobalSemaphoreParameter{.unique_id = BARRIER},
+                GlobalSemaphoreParameter{.unique_id = DATA_VALID},
+            },
+    };
+
+    // One writer kernel per (link, dir), each with its direction's mux on its link, or a connection straight to the
+    // router when it is the direction's only worker. A direction with no neighbor binds neither; its writer returns at
+    // once.
+    std::vector<KernelRunArgs> writer_run_args;  // [link * num_directions + dir]
+    writer_run_args.reserve(static_cast<size_t>(num_links) * num_directions);
+    for (uint32_t link = 0; link < num_links; ++link) {
+        for (uint32_t dir = 0; dir < num_directions; ++dir) {
+            const uint32_t num_iters = dir == 0 ? fwd_iters : bwd_iters;
+            const auto neighbor = dir_neighbor(dir);
+            TT_FATAL((num_iters > 0) == neighbor.has_value(), "exactly the directions with a neighbor are active");
+            const auto route_node =
+                neighbor.has_value() ? mesh_device->get_fabric_node_id(*neighbor) : sender_fabric_node_id;
+
+            KernelSpec writer = writer_kernel;
+            writer.unique_id = KernelSpecName{fmt::format("writer_link{}_dir{}", link, dir)};
+            if (neighbor.has_value() && use_mux) {
+                // The forwarder writes every packet into an ethernet core from NOC0, the mux's default NOC.
+                const tt::tt_metal::experimental::FabricMuxSpecName mux{fmt::format("mux_link{}_dir{}", link, dir)};
+                spec.advanced_options.fabric_muxes.push_back(tt::tt_metal::experimental::FabricMuxSpec{
+                    .unique_id = mux,
+                    .node = mux_core(link, dir),
+                    .target = common::get_fabric_target(*mesh_device, sender_fabric_node_id, route_node),
+                    .link = link,
+                    .num_buffers_per_client = mux_buffers_per_channel,
+                    .version_specific_config =
+                        tt::tt_metal::experimental::FabricMuxSpecV2Config{.forwarder_noc = tt::tt_metal::NOC::NOC_0},
+                });
+                writer.advanced_options.fabric_mux_bindings.push_back(
+                    tt::tt_metal::experimental::FabricMuxBinding{.fabric_mux_spec_name = mux, .accessor_name = "mux"});
+            } else if (neighbor.has_value()) {
+                const tt::tt_metal::experimental::FabricConnectionsSpecName router{
+                    fmt::format("router_link{}_dir{}", link, dir)};
+                spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+                    .unique_id = router,
+                    .targets = common::get_fabric_targets(*mesh_device, sender_fabric_node_id, {route_node}),
+                    .links = {{worker_core(link, dir, 0), link}},
+                });
+                writer.advanced_options.fabric_connection_bindings.push_back(
+                    tt::tt_metal::experimental::FabricConnectionBinding{
+                        .fabric_connections_spec_name = router, .accessor_name = "router"});
             }
+
+            writer_run_args.push_back(KernelRunArgs{
+                .kernel = writer.unique_id,
+                .common_runtime_arg_values = {
+                    {"num_iters", num_iters},                                         // iterations this direction runs
+                    {"neighbor_chip_id", static_cast<uint32_t>(route_node.chip_id)},  // packet header 2D route
+                    {"neighbor_mesh_id", static_cast<uint32_t>(*route_node.mesh_id)},
+                }});
+            std::set<CoreRange> writer_cores;
+            for (uint32_t w = 0; w < workers_per_dir; ++w) {
+                writer_cores.emplace(worker_core(link, dir, w));
+            }
+            spec.work_units.push_back(tt::tt_metal::WorkUnitSpec{
+                .name = fmt::format("link{}_dir{}", link, dir),
+                .kernels = {READER, writer.unique_id},
+                .target_nodes = CoreRangeSet(writer_cores),
+            });
+            spec.kernels.push_back(std::move(writer));
         }
     }
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    reader_run_args.common_runtime_arg_values = {{"device_idx", device_idx}};  // iteration 0's contribution
 
     // data_valid: signals_per_iter signals per worker iteration (above), every 2 to 64 packets. Each signal is a
     // packet: fewer signals save link time, more start the downstream relay sooner.
@@ -451,7 +529,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
                 const CoreCoord partner = worker_core(link, 1 - dir, w);
                 const CoreCoord mirror_core = mesh_device->worker_core_from_logical_core(core);
                 const CoreCoord partner_core = mesh_device->worker_core_from_logical_core(partner);
-                const auto neighbor = dir_neighbor(dir);
 
                 const uint32_t device_index_step = is_forward ? num_devices - 1 : 1;
                 const uint32_t num_iters = is_forward ? fwd_iters : bwd_iters;
@@ -474,88 +551,60 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
                 const uint32_t total_units =
                     num_recv * iter_units - (ring_even_split ? (slice_count - final_count) * geo.element_units : 0);
 
-                std::vector<uint32_t> reader_rt_args = {
-                    0u,                    // input tensor address (Buffer* binding)
-                    0u,                    // output tensor address (Buffer* binding)
-                    device_idx,            // this device's index (iteration 0's contribution)
-                    device_index_step,     // step of the relayed contribution's device index per iteration
-                    num_iters,             // iterations this direction runs
-                    total_units,           // units upstream delivers (completion wait)
-                    slice_start,           // this worker's slice start (elements)
-                    slice_count,           // this worker's slice length (elements)
-                    final_skip,            // last-iteration slice skip (even-ring split)
-                    final_count,           // last-iteration slice length (even-ring split)
-                    local_copy ? 1u : 0u,  // write local data into local output on iteration 0
-                    data_valid_sem
-                        .address(),  // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor)
-                };
-                emplace_runtime_args_with_leading_buffers(
-                    desc.kernels[reader_kernel_id],
+                AddRuntimeArgsForNode(
+                    reader_run_args.runtime_arg_values,
                     core,
-                    {input_tensor.buffer(), output_tensor.buffer()},
-                    reader_rt_args);
-
-                const auto route_node =
-                    neighbor.has_value() ? mesh_device->get_fabric_node_id(*neighbor) : sender_fabric_node_id;
-                std::vector<uint32_t> writer_rt_args = {
-                    num_iters,    // iterations this direction runs
-                    slice_count,  // this worker's slice length (elements)
-                    final_count,  // last-iteration slice length (even-ring split)
-                    barrier_sem
-                        .address(),  // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor)
-                    data_valid_sem
-                        .address(),  // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor)
-                    (uint32_t)partner_core.x,         // barrier_sem target (neighbor partner core x)
-                    (uint32_t)partner_core.y,         // barrier_sem target (neighbor partner core y)
-                    (uint32_t)mirror_core.x,          // data_valid_sem target (neighbor mirror core x)
-                    (uint32_t)mirror_core.y,          // data_valid_sem target (neighbor mirror core y)
-                    slots_per_sync,                   // signal data_valid every this many slots
-                    (uint32_t)route_node.chip_id,     // neighbor chip id (packet header 2D route)
-                    (uint32_t)(*route_node.mesh_id),  // neighbor mesh id (packet header 2D route)
-                };
-                TT_FATAL(num_iters == 0 || neighbor.has_value(), "an active direction must have a neighbor");
-                if (num_iters > 0 && use_mux) {
-                    // Connect this worker to its channel (== worker index w) on the direction's mux; two local
-                    // semaphores back the connection.
-                    const uint32_t flow_control_sem =
-                        ttnn::experimental::ccl::add_semaphore_descriptor(desc, CoreRangeSet(CoreRange(core)));
-                    const uint32_t teardown_sem =
-                        ttnn::experimental::ccl::add_semaphore_descriptor(desc, CoreRangeSet(CoreRange(core)));
-                    mux_config->append_client_connection_rt_args(
-                        mesh_device->worker_core_from_logical_core(mux_core(link, dir)),
-                        static_cast<uint8_t>(w),
-                        tt::tt_fabric::FabricMuxV2Config::ClientSemaphores{
-                            .flow_control_sem_id = flow_control_sem, .teardown_sem_id = teardown_sem},
-                        writer_rt_args);
-                } else if (num_iters > 0) {
-                    // Connect this worker straight to the direction's fabric router on this link.
-                    tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
-                        *mesh_device,
-                        sender_fabric_node_id,
-                        {route_node},
-                        {link},
-                        desc,
-                        writer_kernel_id,
-                        core,
-                        writer_rt_args,
-                        tt::tt_fabric::FabricApiType::Linear);
-                }
-                desc.kernels[writer_kernel_id].runtime_args.emplace_back(core, std::move(writer_rt_args));
+                    {
+                        {"device_index_step", device_index_step},  // the relayed contribution's step per iteration
+                        {"num_iters", num_iters},                  // iterations this direction runs
+                        {"total_units", total_units},              // units upstream delivers (completion wait)
+                        {"slice_start", slice_start},              // this worker's slice (elements)
+                        {"slice_count", slice_count},
+                        {"final_skip", final_skip},  // last-iteration slice skip and length (even-ring split)
+                        {"final_count", final_count},
+                        {"local_copy", local_copy ? 1u : 0u},  // write local data into local output on iteration 0
+                    });
+                AddRuntimeArgsForNode(
+                    writer_run_args[(link * num_directions) + dir].runtime_arg_values,
+                    core,
+                    {
+                        {"slice_count", slice_count},
+                        {"final_count", final_count},
+                        {"barrier_sem_noc0_x", static_cast<uint32_t>(partner_core.x)},
+                        {"barrier_sem_noc0_y", static_cast<uint32_t>(partner_core.y)},
+                        {"data_valid_sem_noc0_x", static_cast<uint32_t>(mirror_core.x)},
+                        {"data_valid_sem_noc0_y", static_cast<uint32_t>(mirror_core.y)},
+                        {"slots_per_sync", slots_per_sync},  // signal data_valid every this many slots
+                    });
             }
         }
     }
 
-    return desc;
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    for (auto& args : writer_run_args) {
+        run_args.kernel_run_args.push_back(std::move(args));
+    }
+    run_args.tensor_args.emplace(INPUT, input_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output_tensor.mesh_tensor());
+    run_args.global_semaphore_args.emplace(BARRIER, std::cref(barrier_sem));
+    run_args.global_semaphore_args.emplace(DATA_VALID, std::cref(data_valid_sem));
+
+    return {
+        .range = ttnn::MeshCoordinateRange(sender_device_coord),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace
 
-tt::tt_metal::WorkloadDescriptor AllGatherUnicastFactory::create_workload_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts AllGatherUnicastFactory::create_mesh_workload_artifacts(
     const AllGatherParams& operation_attributes,
     const AllGatherInputs& tensor_args,
     Tensor& output_tensor,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
 
     auto* mesh_device = tensor_args.input_tensor.device();
     auto subdevice_id = operation_attributes.subdevice_id.value_or(mesh_device->get_sub_device_ids().at(0));
@@ -571,24 +620,24 @@ tt::tt_metal::WorkloadDescriptor AllGatherUnicastFactory::create_workload_descri
     // - data_valid_sem: units upstream has relayed into our output (relay gate + completion).
     const auto sem_buffer_type = ttnn::ccl::prefer_l1_small_buffer_type(*mesh_device);
     ttnn::ccl::warn_if_semaphores_fall_back_to_l1(sem_buffer_type);
-    workload_descriptor.semaphores.push_back(
+    // Fill the vector before taking references: growing it moves its elements.
+    artifacts.global_semaphores.push_back(
         ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0, sem_buffer_type));
-    workload_descriptor.semaphores.push_back(
+    artifacts.global_semaphores.push_back(
         ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0, sem_buffer_type));
-    const auto& barrier_sem = workload_descriptor.semaphores[0];
-    const auto& data_valid_sem = workload_descriptor.semaphores[1];
+    const auto& barrier_sem = artifacts.global_semaphores[0];
+    const auto& data_valid_sem = artifacts.global_semaphores[1];
     log_debug(tt::LogOp, "Semaphores allocated and waiting for all devices to be ready");
     tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, subdevices);
     log_debug(tt::LogOp, "All devices are ready, starting program execution");
 
-    workload_descriptor.programs.reserve(tensor_coords.coords().size());
+    artifacts.programs.reserve(tensor_coords.coords().size());
     for (const auto& coord : tensor_coords.coords()) {
-        auto desc = build_unicast_descriptor_at(
-            operation_attributes, coord, tensor_args, output_tensor, barrier_sem, data_valid_sem, available_cores);
-        workload_descriptor.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
+        artifacts.programs.push_back(build_unicast_program_at(
+            operation_attributes, coord, tensor_args, output_tensor, barrier_sem, data_valid_sem, available_cores));
     }
 
-    return workload_descriptor;
+    return artifacts;
 }
 
 }  // namespace ttnn::operations::ccl
