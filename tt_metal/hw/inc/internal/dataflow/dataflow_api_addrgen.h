@@ -33,12 +33,22 @@ FORCE_INLINE uint32_t get_bank_offset_index(uint32_t id) {
     }
 }
 
+// bank_offset_index is get_bank_offset_index<DRAM>(id). With a power-of-2 bank count the bank is the low bits of id,
+// which is one instruction instead of a multiply-subtract the compiler doesn't reduce.
 template <bool DRAM>
 FORCE_INLINE uint32_t get_bank_index(uint32_t id, uint32_t bank_offset_index) {
     if constexpr (DRAM) {  // DRAM
+#ifdef IS_NOT_POW2_NUM_DRAM_BANKS
         return id - bank_offset_index * NUM_DRAM_BANKS;
+#else
+        return id & (NUM_DRAM_BANKS - 1);
+#endif
     } else {  // L1
+#ifdef IS_NOT_POW2_NUM_L1_BANKS
         return id - bank_offset_index * NUM_L1_BANKS;
+#else
+        return id & (NUM_L1_BANKS - 1);
+#endif
     }
 }
 
@@ -291,8 +301,17 @@ struct InterleavedAddrGen {
         const uint32_t bank_offset_index,
         const uint32_t bank_index,
         const uint32_t offset = 0) const {
-        return (bank_offset_index * this->aligned_page_size) + this->bank_base_address + offset +
-               interleaved_addr_gen::get_bank_offset<DRAM>(bank_index);
+        // The bank's base (tensor base + bank offset + byte offset) is summed first, and the page product added to it
+        // last. The empty asm only pins that order: the compiler otherwise reassociates the loop-invariant tensor base
+        // to the end, which puts the multiply's consumer right after the multiply and stalls the in-order DM core for
+        // its latency. No instruction is emitted for it. With a page size known at compile time (TensorAccessor's
+        // PageSizeCT) the product is a shift or two, with no latency to hide, and the compiler's own order lets
+        // accessors of one page size share the bank offset + page offset sum, so the order is left free then.
+        uint32_t bank_base = interleaved_addr_gen::get_bank_offset<DRAM>(bank_index) + this->bank_base_address + offset;
+        if (!__builtin_constant_p(this->aligned_page_size)) {
+            asm("" : "+r"(bank_base));
+        }
+        return bank_base + (bank_offset_index * this->aligned_page_size);
     }
 
     FORCE_INLINE
