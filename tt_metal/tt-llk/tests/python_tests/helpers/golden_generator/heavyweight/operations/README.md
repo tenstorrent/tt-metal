@@ -137,7 +137,7 @@ needs its own input slots.
 | `len(chain)`, `iter(chain)` | |
 | `repr(chain)` | `Chain(l1_to_srcA(in0) -> datacopy -> dest_to_l1(out))` — what a failure prints. |
 
-### `Chain.run(registers=None, *, result=None, trace=None, block=None)`
+### `Chain.run(registers=None, *, result=None, trace=None)`
 
 The whole engine:
 
@@ -155,7 +155,6 @@ return regs[result] if result is not None else regs
 | `registers` | Pre-populated namespace. A fresh one if omitted. |
 | `result` | Return just this slot instead of the whole namespace. `Golden.run` takes the whole namespace and reads every `Out` tile. |
 | `trace` | A list **you** own; the chain appends one `StageRecord` per step, in place. `None` (default) skips the machinery entirely. |
-| `block` | Tags each record with a block index. `Golden.run` runs one chain over every output tile, so it leaves this `None`. |
 
 The check is `if trace is not None`, not `if trace` — an empty list is falsy, and
 an empty list is the only sensible thing to pass.
@@ -186,11 +185,10 @@ many records.
 
 | Field | Notes |
 |---|---|
-| `index` | Position **within one chain run** — it restarts at 0 for each block of a multi-block op. |
+| `index` | Position **within one chain run**. `Golden.run` runs one chain over every output tile, so it counts every step of the run. |
 | `name` | Copied from the step. |
 | `writes` | Copied from the step, as a tuple. |
 | `summary` | `summarise()` of each written slot, **as a string computed at that moment**. |
-| `block` | Which block of a blocked run the step came from, `None` outside one. The index restarts each block, so without this two blocks read as one repeating chain. |
 
 That `summary` is text, not a tensor reference, is the point: `dest` is
 overwritten repeatedly, so a reference would show the final value in every row.

@@ -148,14 +148,10 @@ class StageRecord:
     name: str
     writes: Sequence[Slot]
     summary: str
-    #: Which block of a blocked run this step came from. The index restarts
-    #: each block, so without this two blocks read as one repeating chain.
-    block: Optional[int] = None
 
     def __str__(self) -> str:
         wrote = ",".join(str(w) for w in self.writes) or "-"
-        where = "    " if self.block is None else f"b{self.block:<3}"
-        return f"{where}{self.index:>2}. {self.name:24} -> {wrote:10} {self.summary}"
+        return f"{self.index:>2}. {self.name:24} -> {wrote:10} {self.summary}"
 
 
 def summarise(value: Any) -> str:
@@ -203,13 +199,11 @@ class Chain:
         *,
         result: Optional[Slot] = None,
         trace: Optional[List[StageRecord]] = None,
-        block: Optional[int] = None,
     ) -> Any:
         """Run every step in order.
 
         Returns the whole :class:`Registers` namespace, or one slot when
-        `result` names it. Pass a list as `trace` to collect a per-step record,
-        and `block` to tag those records with the block they came from.
+        `result` names it. Pass a list as `trace` to collect a per-step record.
         """
         regs = registers if registers is not None else Registers()
         for index, step in enumerate(self.steps):
@@ -222,7 +216,6 @@ class Chain:
                         tuple(step.writes),
                         " | ".join(summarise(regs.get(w)) for w in step.writes)
                         or summarise(None),
-                        block,
                     )
                 )
         return regs[result] if result is not None else regs
