@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "ckernel_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_add_top_row.h"
@@ -80,6 +82,9 @@
 #include "llk_sfpu/ckernel_sfpu_logsigmoid.h"
 #include "llk_sfpu/ckernel_sfpu_mac.h"
 #include "llk_sfpu/ckernel_sfpu_mask.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/mask.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_mish.h"
 #ifdef ARCH_BLACKHOLE
 #include "llk_sfpu/ckernel_sfpu_moe_gate_sqrt_softplus.h"
@@ -193,6 +198,26 @@ namespace test_utils
 {
 using namespace ckernel;
 using namespace ckernel::sfpu;
+
+#ifdef ARCH_BLACKHOLE
+/**
+ * Calls @p functor with the Dest region a harness call of (vector_mode, ITERATIONS) covers, for operations that run
+ * through an llk::sfpu operation class: 32 iterations are one whole tile, fewer are one face and @p vector_mode
+ * picks the faces.
+ */
+template <int ITERATIONS, typename Functor>
+__attribute__((always_inline)) inline void with_harness_shape(const VectorMode vector_mode, Functor&& functor)
+{
+    if constexpr (ITERATIONS == 32)
+    {
+        functor(std::integral_constant<ckernel::TensorShape, ckernel::DEFAULT_TENSOR_SHAPE> {});
+    }
+    else
+    {
+        llk::sfpu::detail::with_legacy_shape<ITERATIONS>(vector_mode, std::forward<Functor>(functor));
+    }
+}
+#endif
 
 // lerp kernel selector, set by the LERP_FAST_INTERPOLATE test parameter.
 #ifdef LERP_FAST_INTERPOLATE
@@ -2494,6 +2519,15 @@ void call_binary_sfpu_operation(
     }
     else if constexpr (BINOP == BinaryOp::MASK || BINOP == BinaryOp::MASK_POSINF)
     {
+#ifdef ARCH_BLACKHOLE
+        // float mask: data = (mask != 0) ? data : fill, in place, with data at in0 and mask at in1; the fill is
+        // 0 for MASK and +inf for MASK_POSINF.
+        constexpr llk::sfpu::MaskFill MASK_FILL = BINOP == BinaryOp::MASK_POSINF ? llk::sfpu::MaskFill::FloatPosInf : llk::sfpu::MaskFill::Zero;
+        with_harness_shape<PER_FACE_ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::Mask::execute<MASK_FILL, DataFormat::Float16_b, DST_SYNC_MODE, decltype(shape)::value>(dst_index_in0, dst_index_in1); });
+#else
         // float mask: out = (mask != 0) ? data : fill, with data at in0 and mask at in1; the
         // fill is 0 for MASK and +inf for MASK_POSINF. Driven through the test-only adapter
         // since calculate_mask / calculate_mask_posinf use fixed dst offsets rather than the
@@ -2508,6 +2542,7 @@ void call_binary_sfpu_operation(
             dst_index_in1,
             dst_index_out,
             vector_mode);
+#endif
     }
     else if constexpr (BINOP == BinaryOp::ATAN2)
     {
