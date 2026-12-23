@@ -122,26 +122,44 @@ ttnn.attach_golden_function(ttnn.max_pool2d, golden_maxpool2d)
 
 
 def global_avg_pool2d(input_tensor, *, memory_config=None, dtype=None):
-    """Global average pooling. Wrapper around avg_pool2d.
+    """Averages each channel of each image over its height and width.
 
-    Mirrors PyTorch where global pooling has no dedicated op — it always routes through
-    pool2d/adaptive_avg_pool2d. avg_pool2d's pool2d() entry point detects the global-pool
-    case (kernel == input spatial, no padding/dilation) and runs a single pool_sum reduction.
-
-    The caller does not need to flatten to (1, 1, N*H*W, C); the fast path inside pool2d()
-    handles rank-4 NHWC directly. Interleaved pad-to-tile padding (W padded on every H row)
-    is stripped before that fold so the reduce does not sum pad rows.
+    The input is on the device, in [N, H, W, C], [H, W, C] or [H, W] format. The output is in [N, 1, 1, C] format, or
+    [1, 1, 1, C] and [1, 1, 1, 1] for the other two, in TILE layout and in the input's data type. A BFLOAT8_B input
+    needs H * W to be a multiple of 32.
 
     Args:
-        input_tensor: Input tensor in NHWC format. Rank 2 [H,W], 3 [H,W,C], or 4 [N,H,W,C] accepted.
+        input_tensor (ttnn.Tensor): the input.
 
     Keyword Args:
-        memory_config: Optional output memory config.
-        dtype: Optional output data type.
+        memory_config (ttnn.MemoryConfig, optional): an interleaved memory configuration for the output. Defaults to `None`, which keeps the output interleaved in the input's buffer type.
+        dtype (ttnn.DataType, optional): Must be `None` or the input's data type. Defaults to `None`.
 
     Returns:
-        ttnn.Tensor of shape (N, 1, 1, C) in TILE layout.
+        ttnn.Tensor: the output.
+
+    Note:
+        Supported dtypes and layouts:
+
+        .. list-table::
+           :header-rows: 1
+
+           * - Dtypes
+             - Layouts
+           * - BFLOAT16, FLOAT32
+             - ROW_MAJOR, TILE
+           * - BFLOAT8_B
+             - TILE
+
+    Memory Support:
+        - Interleaved: DRAM and L1
+        - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
+        - Output: interleaved in the input's buffer type, or `memory_config`
     """
+    # There is no dedicated global pool: avg_pool2d's pool2d() entry point sees a kernel equal to the input's spatial
+    # size with no padding or dilation, and runs a single pool_sum reduction. The caller does not need to flatten to
+    # (1, 1, N*H*W, C); that path handles rank-4 NHWC directly, and strips interleaved pad-to-tile padding (W padded
+    # on every H row) before the fold so the reduction does not sum pad rows.
     shape = list(input_tensor.shape)
     rank = len(shape)
     if rank == 4:
