@@ -36,20 +36,6 @@ std::uint64_t push_memory_owner(std::string_view owner);
 void pop_memory_owner(std::uint64_t scope_id);
 std::string current_memory_owner();
 
-class MemoryOwnerGuard {
-public:
-    explicit MemoryOwnerGuard(std::string_view owner);
-    // Restores the owner set when the guard was made; never throws.
-    ~MemoryOwnerGuard();
-    MemoryOwnerGuard(const MemoryOwnerGuard&) = delete;
-    MemoryOwnerGuard& operator=(const MemoryOwnerGuard&) = delete;
-    MemoryOwnerGuard(MemoryOwnerGuard&&) = delete;
-    MemoryOwnerGuard& operator=(MemoryOwnerGuard&&) = delete;
-
-private:
-    std::uint64_t scope_id_;
-};
-
 struct MemoryUsageByOwner {
     std::string owner;  // empty: allocated while no owner was set
     BufferType buffer_type{};

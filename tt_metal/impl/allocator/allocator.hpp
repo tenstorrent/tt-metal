@@ -165,6 +165,7 @@ public:
     void unmirror_lockstep_allocation(DeviceAddr address);
 
     // Per-owner accounting of live buffers (see tt-metalium/experimental/memory_owner.hpp).
+    using MemoryUsageKey = std::pair<std::string, BufferType>;  // owner, buffer type
     struct MemoryUsageEntry {
         size_t num_buffers = 0;
         DeviceAddr total_bytes = 0;
@@ -173,7 +174,7 @@ public:
         DeviceAddr largest_per_core_bytes = 0;
     };
     struct MemoryUsageAccumulator {
-        std::map<std::pair<uint32_t, BufferType>, MemoryUsageEntry> entries;
+        std::map<MemoryUsageKey, MemoryUsageEntry> entries;
         std::unordered_set<size_t> counted_buffer_ids;
     };
     void accumulate_memory_usage_by_owner(MemoryUsageAccumulator& usage) const;
@@ -224,8 +225,6 @@ private:
     // buffer type without a region, such as SYSTEM_MEMORY, has no manager.
     std::array<BankedRegion, enchantum::count<BufferType>> regions_;
     std::unordered_set<Buffer*> allocated_buffers_;
-    // Owner id (see current_memory_owner_id) of each live buffer allocated while an owner was set.
-    std::unordered_map<const Buffer*, uint32_t> buffer_owners_;
 
     // HYBRID mode: device allocators to query per-bank ranges during lockstep allocation.
     std::vector<AllocatorImpl*> hybrid_device_allocators_;
@@ -261,9 +260,6 @@ private:
     std::unordered_map<size_t, std::string> unsafe_allocation_contexts_;
 };
 
-// Memory owner attribution (tt-metalium/experimental/memory_owner.hpp): 0 means no owner.
-uint32_t current_memory_owner_id();
-std::string memory_owner_name(uint32_t owner_id);
 namespace experimental {
 struct MemoryUsageByOwner;
 std::vector<MemoryUsageByOwner> memory_usage_by_owner(const std::vector<AllocatorImpl*>& allocators);
