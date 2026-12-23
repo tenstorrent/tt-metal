@@ -12,13 +12,13 @@ from test_block_max8 import (
     PERF_VALID_COUNTS,
     _run_block_max8,
 )
-from tt_llk_harness import blackhole_only
+from tt_llk_harness import blackhole_only, skip_for_quasar
 
 LOOP_FACTOR = 32
 
 
 @pytest.mark.perf
-@blackhole_only
+@skip_for_quasar
 @pytest.mark.parametrize("dst_index", DST_INDICES)
 @pytest.mark.parametrize("valid", PERF_VALID_COUNTS)
 @pytest.mark.parametrize("pattern", PERF_SFPU_PATTERNS)

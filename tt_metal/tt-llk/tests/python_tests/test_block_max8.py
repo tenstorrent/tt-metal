@@ -14,6 +14,7 @@ from tt_llk_harness import (
     blackhole_only,
     input_output_formats,
     params,
+    skip_for_quasar,
     tilize_block,
 )
 
@@ -184,7 +185,7 @@ def _run_block_max8(
         ), "Another DST tile changed"
 
 
-@blackhole_only
+@skip_for_quasar
 @pytest.mark.parametrize("dest_sync, dst_index", DST_CASES)
 @pytest.mark.parametrize("valid", VALID_COUNTS)
 @pytest.mark.parametrize("pattern", PATTERNS)

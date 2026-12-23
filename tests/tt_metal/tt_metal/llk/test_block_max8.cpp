@@ -183,7 +183,10 @@ void run_block_max8(distributed::MeshDevice& mesh, BlockMax8Variant variant, boo
 
 }  // namespace
 
-TEST_F(LLKBlackholeSingleCardFixture, BlockMax8CompactRowsAndNeighborPreservation) {
+TEST_F(LLKMeshDeviceSingleCardFixture, BlockMax8CompactRowsAndNeighborPreservation) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "block_max8 is not available on Quasar";
+    }
     run_block_max8(*devices_.at(0), BlockMax8Variant::Sfpu);
 }
 
@@ -195,7 +198,10 @@ TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FpuOutOfPlaceKeepsSource) {
     run_block_max8(*devices_.at(0), BlockMax8Variant::FpuOutOfPlace);
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FullSync) {
+TEST_F(LLKMeshDeviceSingleCardFixture, BlockMax8FullSync) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "block_max8 is not available on Quasar";
+    }
     run_block_max8(*devices_.at(0), BlockMax8Variant::Sfpu, true /*full_sync*/);
 }
 

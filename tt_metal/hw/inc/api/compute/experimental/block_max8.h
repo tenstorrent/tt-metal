@@ -2,23 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if !defined(ARCH_BLACKHOLE)
-#error "experimental/block_max8.h is supported on Blackhole only"
+#if !defined(ARCH_BLACKHOLE) && !defined(ARCH_WORMHOLE)
+#error "experimental/block_max8.h is supported on Blackhole and Wormhole only"
 #else
 
 #include "api/compute/common.h"
 #ifdef TRISC_MATH
 #include "experimental/llk_sfpu/llk_math_block_max8.h"
+#ifdef ARCH_BLACKHOLE
 #include "experimental/llk_math_block_max8_fpu_api.h"
 #endif
-#ifdef TRISC_UNPACK
+#endif
+#if defined(TRISC_UNPACK) && defined(ARCH_BLACKHOLE)
 #include "experimental/llk_unpack_block_max8_fpu_api.h"
 #endif
 
 namespace ckernel {
 
 /**
- * @brief Initialize Blackhole BF16 group-of-eight max pooling on the math thread.
+ * @brief Initialize BF16 group-of-eight max pooling on the math thread.
  *
  * Call before block_max8. The SFPU reads DST directly and needs no unpack
  * operation. The caller owns DST acquire/commit/wait/release and CB publication.
@@ -43,6 +45,8 @@ ALWI void block_max8(uint32_t dst_index, uint32_t valid_scores = TILE_R_DIM * TI
     MATH((llk_math_block_max8<DST_ACCUM_MODE>(dst_index, valid_scores)));
 }
 
+// The FPU (GMPOOL) variant is Blackhole only.
+#ifdef ARCH_BLACKHOLE
 /**
  * @brief Initialize the FPU (GMPOOL) variant of block_max8 on the math thread.
  *
@@ -90,6 +94,7 @@ ALWI void block_max8_fpu_out_of_place(uint32_t dst_index) {
     UNPACK((llk_unpack_block_max8_fpu()));
     MATH((llk_math_block_max8_fpu_out_of_place<DST_ACCUM_MODE>(dst_index)));
 }
+#endif  // ARCH_BLACKHOLE
 
 }  // namespace ckernel
 
