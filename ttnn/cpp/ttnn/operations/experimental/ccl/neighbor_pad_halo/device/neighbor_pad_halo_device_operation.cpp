@@ -111,7 +111,12 @@ ttsl::hash::hash_t NpHaloDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input_tensor;
     operation::Hash hash = operation::hash_operation<NpHaloDeviceOperation>(
-        args, input_tensor.dtype(), input_tensor.memory_config(), input_tensor.logical_shape());
+        args,
+        input_tensor.dtype(),
+        input_tensor.memory_config(),
+        input_tensor.logical_shape(),
+        tensor_args.halo_buffer.tensor_spec(),
+        args.output_padded ? tensor_args.padded_output : std::nullopt);
     return hash;
 }
 
