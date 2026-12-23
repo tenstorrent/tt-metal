@@ -553,15 +553,9 @@ std::vector<CoreUnits> paired_units(
     return per_core;
 }
 
-// From this head width on, an uncut causal schedule keeps main's heavy/light pairs instead of going longest
-// first. The model ranks the two placements right up to D = 128 but not at D = 256, where it under-rates
-// longest first (pred/meas 0.93 to 0.98 against 1.25 to 1.38 at D <= 128). p150b, 110 cores, warmup 3 and
-// 20 launches, longest first against pairs at the same chunking (us):
-//   D = 256: qwen3_8_tp4_s8192 6562.5 / 6098.4 (+7.6%), gemma7b_h16_s8k 17598.4 / 17512.7 (+0.5%),
-//            qwen38_h6kv1_s16k 26121.6 / 26561.3 (-1.7%)
-//   D <= 128: longest first 1.6% (llama3_8b_s16k) to 43% (gpt2s_h12_s2k) faster on every shape where
-//            the two placements differ
-// So at D = 256 the uncut program is main's, never slower than it; a cut schedule still has to beat it.
+// From this head width on, an uncut causal schedule keeps main's heavy/light pairs where the pairs apply (they
+// cover the cores) instead of going longest first, which the model under-rates at wide heads. A cut schedule
+// still has to beat the pairs.
 constexpr uint32_t kPairsFromQkTiles = 8U;
 
 }  // namespace
@@ -626,11 +620,8 @@ SDPAForwardSchedule schedule_for(
     const SDPAForwardShape& shape,
     const SDPAForwardChunks& chunks,
     uint32_t grid_cores) {
-    // All of the config's cores, even when the items (or their pieces) can not fill them: the idle trailing
-    // cores are dropped by make_schedule, and rating every chunking on one core count is what lets the pick
-    // compare them. Capping at items * max_pieces rated a one-row chunking of 16 items on 64 cores against a
-    // two-row one on 32, giving the two-row items twice the DRAM share, and the pick took them: 21 to 33%
-    // slower on device for a single head at S <= 1024.
+    // All of the config's cores, even when the items (or their pieces) can not fill them: make_schedule drops
+    // the idle trailing cores, and rating every chunking on one core count is what lets the pick compare them.
     return make_schedule(
         shape,
         chunks,
@@ -727,10 +718,8 @@ SDPAForwardPlan resolve_plan(
     // being refused; validate checks the floor without them for the same reason.
     const bool may_cut = may_split(config, shape);
     user.allow_split = l1_bytes(cb_tiles(shape, floor_chunks(user), /* with_partials */ true)) <= l1_budget_bytes;
-    // One make_schedule per distinct chunking. The pick rates a candidate, asks the same candidate whether
-    // it cuts (for the L1 filter) and the L1 shrink asks again, and the factory wants the schedule of the
-    // chunking that wins; building each from scratch cost nine make_schedule calls on a miss, tens of
-    // milliseconds at 32 heads and S=16k.
+    // One make_schedule per distinct chunking: the pick, the L1 filter, the L1 shrink and the factory all ask
+    // for the same candidates' schedules.
     std::map<std::array<uint32_t, 4>, SDPAForwardSchedule> rated;
     const auto schedule_of = [&](const SDPAForwardChunks& candidate) -> const SDPAForwardSchedule& {
         const std::array<uint32_t, 4> key{
@@ -806,20 +795,9 @@ SDPAForwardPlan resolve_plan(
     }
     if (user.Sq_chunk_t == 0U && may_cut) {
         // Each candidate is rated by the schedule the factory would build for it (schedule_for), so the
-        // pick, the L1 filter above and the program agree on whether it cuts. The model over-predicts a
-        // cut schedule against an uncut one by about a tenth (p150b calibration), so a smaller chunk,
-        // whose schedule cuts less, must win by that much; the larger chunk also reads K/V fewer times,
-        // which the model only approximates.
-        //
-        // At wide heads the factor is doing all the work, so it is measured there too. p150b, 110 cores,
-        // warmup 3 and 20 launches, the default against the same shape at max_pieces = 1:
-        //   B=1 Hq=6 Hkv=1 S=2048 D=256: cut 550.9 us (16.9 MiB), uncut 681.1 us (7.6 MiB) -- 24% faster
-        //                                for 9.3 MiB, where the model rates them 750.9 and 742.2, 1.2% apart
-        //   qwen3_8_tp4_s1024 (D=256):   cut 250.2 us (8.5 MiB), uncut 320.9 us (3.8 MiB) -- 28% faster
-        //                                for 4.7 MiB, rated 303.0 and 351.3
-        // So the cut is worth its scratch at this head width, and the ratings landing within 1% at S=2048
-        // is the model's own cut over-prediction (pred/meas 1.36 cut against 1.09 uncut in the benchmark),
-        // which is what this factor absorbs. Re-measure it if those two columns converge.
+        // pick, the L1 filter above and the program agree on whether it cuts. The model over-predicts a cut
+        // schedule against an uncut one by about a tenth, so a smaller chunk, whose schedule cuts less, must
+        // win by that much.
         constexpr double kSmallerChunkMustWinBy = 0.9;
         SDPAForwardChunks best = chunks;
         double best_us = std::numeric_limits<double>::infinity();
@@ -827,11 +805,8 @@ SDPAForwardPlan resolve_plan(
             if (shape.St % Sq_chunk_t != 0U) {
                 continue;
             }
-            // The L1 shrink below halves the picked K/V step before the rows, so a row count that does not
-            // fit at the step picked above can still fit at a smaller one. Shrink the candidate's step here
-            // too, or a wide head is rejected at every row count but the smallest and loses its rows: at
-            // D=512 that left the default rated 1.2 to 1.7x slower than the same shape at max_pieces = 1.
-            // Each candidate starts from the picked step again, since a smaller one only costs L1.
+            // The L1 shrink below halves the K/V step before the rows, so each candidate shrinks its step
+            // the same way until it fits, starting from the picked step again.
             SDPAForwardChunks candidate = chunks;
             candidate.Sq_chunk_t = Sq_chunk_t;
             while (l1_bytes(cb_tiles(shape, candidate, cuts(candidate))) > l1_budget_bytes &&

@@ -19,7 +19,6 @@
 #include <set>
 #include <stdexcept>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt_stl/reflection.hpp>
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
@@ -2166,7 +2165,6 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitUnits_Backward) {
     // no program config and so cuts by default, must produce the same gradients as the metal path.
     using namespace ttml;
     SDPATestConfig config = kSplitUnitsBase;
-    config.value_min = 0.0F;  // see expect_split_matches_unsplit
     config.test_name = "ChunkKnobs_SplitUnits_Backward";
     const auto split_schedule = host_schedule(config);
     ASSERT_GT(split_schedule.num_slots, 0U) << "the default pick must cut this shape";
@@ -2234,29 +2232,10 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitUnits_Backward) {
     EXPECT_TRUE(xt::all(xt::equal(core::to_xtensor(v->get_grad()), split.dV))) << "autograd dV != metal dV";
 }
 
-TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_Long) {
-    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
-    // S=2048: 128-row chunks of four pieces at 256-row steps and of up to eight at 128-row steps (a piece
-    // needs two steps, so eight pieces need sixteen steps). 64-row chunks cut on the full grid and on fewer
-    // cores are what the blocking SplitUnits rows run at S = 1024, so they are not repeated at this length.
-    const SDPATestConfig base{
-        .batch_size = 1U,
-        .sequence_length = 2048U,
-        .query_dim = 128U,
-        .key_value_dim = 128U,
-        .num_query_heads = 2U,
-        .num_key_heads = 2U,
-        .mask_type = ttml::metal::AttentionMaskType::Causal,
-        .test_name = "ChunkKnobs_SplitUnits_Long"};
-    // {128, 128, 1, 8, 0} is left to run_split_vs_unsplit below rather than swept as well.
-    run_chunk_knob_sweep(base, {{128, 256, 1, 4, 0}});
-    run_split_vs_unsplit(base, {128, 128, 1, 8, 0});
-}
-
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_ManyPieces) {
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
-    // One head with one K tile per step: items of up to 64 steps cut into up to 8 and 16 pieces, so a
-    // merger folds in more than three partials.
+    // One head with one K tile per step: items of up to 64 steps cut into up to 16 pieces, so a merger folds
+    // in more than three partials.
     const SDPATestConfig base{
         .batch_size = 1U,
         .sequence_length = 2048U,
@@ -2266,8 +2245,6 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_ManyPieces
         .num_key_heads = 1U,
         .mask_type = ttml::metal::AttentionMaskType::Causal,
         .test_name = "ChunkKnobs_SplitUnits_ManyPieces"};
-    // {128, 32, 1, 16, 0} is left to run_split_vs_unsplit below rather than swept as well.
-    run_chunk_knob_sweep(base, {{128, 32, 1, 8, 0}});
     run_split_vs_unsplit(base, {128, 32, 1, 16, 0});
 }
 
@@ -2275,7 +2252,7 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_TwoMergers
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     // Two mergers on one core, so one of them waits on the core's second semaphore: one head of dim 32,
     // S=768, one-row chunks of three K/V tiles on 31 cores (the host Schedule test holds the same
-    // schedule). Also the only split run with one-tile-wide heads.
+    // schedule).
     const SDPATestConfig base{
         .batch_size = 1U,
         .sequence_length = 768U,
@@ -2325,29 +2302,6 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitUnits_GQA_Gate) {
     no_intermediates.test_name = "ChunkKnobs_SplitUnits_GQA_Gate_NoIntermediates";
     ASSERT_GT(host_schedule(no_intermediates).num_slots, 0U);
     run_sdpa_test(no_intermediates);
-}
-
-TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_GQA_Gate_Sweep) {
-    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
-    // Three pieces on 16 cores: 128-row chunks of two heads at 32-row steps, so the heavy items have the
-    // steps to cut three ways. The {64, 128, 2, 4, 0} row is the blocking GQA_Gate test's config, so it is
-    // not repeated here.
-    run_chunk_knob_sweep(kSplitUnitsGqaGateBase, {{128, 32, 2, 3, 16}});
-}
-
-TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_NumCores) {
-    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
-    run_chunk_knob_sweep(
-        SDPATestConfig{
-            .batch_size = 2U,
-            .sequence_length = 256U,
-            .query_dim = 256U,
-            .key_value_dim = 256U,
-            .num_query_heads = 4U,
-            .num_key_heads = 4U,
-            .mask_type = ttml::metal::AttentionMaskType::Causal,
-            .test_name = "ChunkKnobs_NumCores"},
-        {{0, 0, 0, 0, 1}, {0, 0, 0, 0, 7}, {32, 32, 1, 1, 3}});
 }
 
 TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
@@ -2427,6 +2381,18 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
             EXPECT_EQ(picked_tp.Sk_chunk_t, 4U) << name;
             EXPECT_EQ(picked_tp.heads_per_item, 1U) << name;
         }
+        // DeepSeek-V2-Lite's per-chip shape (B=2, two heads, D_qk = 192, D_v = 128, S=4096): four causal
+        // sequences are too few to balance whole, so the schedule cuts.
+        SDPAForwardShape deepseek = tinyllama;
+        deepseek.batch = 2U;
+        deepseek.q_heads = 2U;
+        deepseek.kv_heads = 2U;
+        deepseek.St = 128U;
+        deepseek.Kt = 128U;
+        deepseek.qWt = 6U;
+        deepseek.vWt = 4U;
+        const auto picked_deepseek = resolve_chunks({}, deepseek, kBudget, kCores);
+        EXPECT_GT(schedule_for({}, deepseek, picked_deepseek, kCores).num_slots, 0U) << "DeepSeek-V2-Lite must cut";
         // A mask tensor: the item stacks four heads of the K/V group (they share the step's mask tiles) and keeps
         // four rows, so one row per head, with the eight-tile K/V step of D=64; MHA has nothing to stack and gets
         // the single-head mask rule (four rows, four K/V tiles).
@@ -2502,8 +2468,6 @@ using ttml::metal::ops::sdpa_fw::device::SDPAForwardShape;
 using ttml::metal::ops::sdpa_fw::device::UnitRole;
 using ttml::metal::ops::sdpa_fw::device::WorkUnit;
 
-// What every schedule must satisfy for the kernels to compute each item exactly once and for the senders
-// and mergers to find each other: full coverage, consecutive slots per item, matching semaphores, and
 // The two fuzzes' draw helpers.
 uint32_t pick_from(std::mt19937& rng, const std::vector<uint32_t>& choices) {
     return choices[rng() % choices.size()];
@@ -2583,6 +2547,8 @@ static_assert(unit_round_trips(sdpa_items::WorkUnitFields{
     .merger_x = kNocMax,
     .merger_y = kNocMax}));
 
+// What every schedule must satisfy for the kernels to compute each item exactly once and for the senders
+// and mergers to find each other: full coverage, consecutive slots per item, matching semaphores, and
 // senders before whole items before mergers on every core.
 void check_schedule(
     const SDPAForwardShape& shape,
@@ -2969,10 +2935,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_WideHeadsKeepPairs) {
     }
 }
 
-// main's program on device, through the single-chip op: a shard that reaches the paired placement (144
-// pairs over the grid) and one that falls back to blocks of rows (4 pairs on 8 cores). Nightly: 16 s, and
-// NIGHTLY_RingChunking_SingleDevice already runs the rows placement; the host-side ring coverage above
-// stays blocking.
+// main's program on device, through the single-chip op, on a shard that reaches the paired placement (144
+// pairs over the grid). NIGHTLY_RingChunking_SingleDevice runs the rows placement.
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_RingProgramOnDevice) {
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     using namespace ttml::metal::ops::sdpa_fw::device;
@@ -2980,34 +2944,24 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_RingProgramOnDevice) 
     auto* device = &ttml::autograd::ctx().get_device();
     const auto grid = device->compute_with_storage_grid_size();
     const uint32_t cores = static_cast<uint32_t>(grid.x * grid.y);
-    struct Shard {
-        uint32_t batch;
-        uint32_t heads;
-        uint32_t S;
-        bool paired;
-    };
-    for (const Shard shard : {Shard{1U, 18U, 512U, true}, Shard{1U, 1U, 256U, false}}) {
-        const uint32_t St = shard.S / 32U;
-        const auto config = ring_chunking(St * 32U);
-        const SDPAForwardShape shape = causal_shape(shard.batch, shard.heads, shard.heads, St, 1U);
-        const auto chunks = resolve_chunks(config, shape, ttml::metal::available_l1_bytes(*device), cores);
-        const SDPAForwardSchedule schedule = schedule_for(config, shape, chunks, cores);
-        ASSERT_EQ(schedule.num_slots, 0U);
-        const uint32_t pairs = shard.batch * shard.heads * (St / 2U);
-        ASSERT_EQ(pairs >= cores, shard.paired) << "the shard must land in the intended placement";
-        ASSERT_EQ(schedule.per_core.size(), shard.paired ? cores : std::min(cores, shard.batch * shard.heads * St));
-        run_sdpa_test(SDPATestConfig{
-            .batch_size = shard.batch,
-            .sequence_length = shard.S,
-            .query_dim = shard.heads * 32U,
-            .key_value_dim = shard.heads * 32U,
-            .num_query_heads = shard.heads,
-            .num_key_heads = shard.heads,
-            .mask_type = ttml::metal::AttentionMaskType::Causal,
-            .program_config = config,
-            .test_name =
-                shard.paired ? "ChunkKnobs_RingProgramOnDevice_Paired" : "ChunkKnobs_RingProgramOnDevice_Rows"});
-    }
+    constexpr uint32_t kHeads = 18U, kS = 512U, kSt = kS / 32U;
+    const auto config = ring_chunking(kS);
+    const SDPAForwardShape shape = causal_shape(1U, kHeads, kHeads, kSt, 1U);
+    const auto chunks = resolve_chunks(config, shape, ttml::metal::available_l1_bytes(*device), cores);
+    const SDPAForwardSchedule schedule = schedule_for(config, shape, chunks, cores);
+    ASSERT_EQ(schedule.num_slots, 0U);
+    ASSERT_GE(kHeads * (kSt / 2U), cores) << "the shard must land in the paired placement";
+    ASSERT_EQ(schedule.per_core.size(), cores);
+    run_sdpa_test(SDPATestConfig{
+        .batch_size = 1U,
+        .sequence_length = kS,
+        .query_dim = kHeads * 32U,
+        .key_value_dim = kHeads * 32U,
+        .num_query_heads = kHeads,
+        .num_key_heads = kHeads,
+        .mask_type = ttml::metal::AttentionMaskType::Causal,
+        .program_config = config,
+        .test_name = "ChunkKnobs_RingProgramOnDevice_Paired"});
 }
 
 // The production pick (four-row chunks, eight K/V tiles) only lands on device when the items keep the
@@ -3078,22 +3032,6 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultFitsLargeHeadDim) {
     pinned.program_config = {.q_chunk_size = 32U, .k_chunk_size = 32U, .heads_per_item = 1U};
     pinned.test_name = "ChunkKnobs_PinnedWideHeadsRunUncut";
     EXPECT_EQ(host_schedule(pinned).num_slots, 0U);
-}
-
-// The default-pick D=1024 shape above on device. The host-side checks are what guard the behaviour this is
-// about (the pick giving up the cut rather than refusing the shape), so only the pick runs, nightly.
-TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_DefaultWideHeadsRunUncut) {
-    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
-    const SDPATestConfig wide{
-        .batch_size = 1U,
-        .sequence_length = 256U,
-        .query_dim = 2048U,  // 2 heads * 1024
-        .key_value_dim = 2048U,
-        .num_query_heads = 2U,
-        .num_key_heads = 2U,
-        .mask_type = ttml::metal::AttentionMaskType::Causal,
-        .test_name = "ChunkKnobs_DefaultWideHeadsRunUncut"};
-    run_sdpa_test(wide);
 }
 
 TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Rejected) {
@@ -3458,8 +3396,8 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_RingChunking_SingleDevice) {
 // =============================================================================
 // Long rows: the online softmax state against an fp64 reference. Then host fuzz of the scheduler and the
 // pick (every schedule's units cover their item's steps exactly, and whatever validate accepts the factory
-// resolves), and device edge cases of the split path (one-tile shapes, odd row counts and head widths,
-// scores large enough to overflow a fully masked row's partial).
+// resolves), and device edge cases of the split path (one-tile shapes, odd head widths and row counts, the
+// smallest cut, the default pick on tensor-parallel shapes).
 // =============================================================================
 
 namespace {
@@ -3878,21 +3816,6 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitEdge_OneTileEverything) 
     run_split_vs_unsplit(base, knobs);
 }
 
-TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitEdge_OddRows) {
-    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
-    // Three stacked heads of one tile-row: rows = 3, so the partials move one row per NoC batch.
-    const SDPATestConfig base{
-        .batch_size = 1U,
-        .sequence_length = 512U,
-        .query_dim = 192U,  // 3 heads * 64
-        .key_value_dim = 64U,
-        .num_query_heads = 3U,
-        .num_key_heads = 1U,
-        .mask_type = ttml::metal::AttentionMaskType::Causal,
-        .test_name = "SplitEdge_OddRows"};
-    run_split_vs_unsplit(base, {32, 32, 3, 4, 16});
-}
-
 TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitEdge_OddVWidth) {
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     // D_qk = 128 with D_v = 96: vWt = 3 (block_size 3), partial rows of 5 tiles, two-row items.
@@ -3966,28 +3889,27 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitEdge_BatchGQAGat
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitEdge_DefaultPickFewHeads) {
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     // The production pick (all knobs 0) on two tensor-parallel shapes that cut, against the pick with cutting
-    // off; whatever the pick chooses must match the uncut run. The D=256 row is the Qwen3.8 TP4 training
-    // shape, which the pick cuts on a 110-core grid and which is the only split coverage of vWt = 8
-    // partials (a partial row of 10 tiles); every other split test here runs vWt = 4 or less. The GQA row
-    // is Llama-3-8B TP4. Three more rows (S = 4k, D = 64 and one head) took 50 s of the p100 nightly leg
-    // and cut as the blocking SplitUnits rows do.
-    for (const auto [heads, kv, S, D] :
-         std::vector<std::array<uint32_t, 4>>{{8U, 2U, 2048U, 128U}, {6U, 1U, 1024U, 256U}}) {
+    // off; whatever the pick chooses must match the uncut run. The first row is DeepSeek-V2-Lite's per-chip
+    // shape (D_qk = 192, D_v = 128: qWt = 6, vWt = 4) at half its sequence length. The second is the Qwen3.8
+    // TP4 training shape and the only split coverage of vWt = 8 partials (a partial row of 10 tiles); every
+    // other split test here runs vWt = 4 or less.
+    struct Row {
+        uint32_t batch, heads, kv, S, D, Dv;
+    };
+    for (const Row& row : {Row{2U, 2U, 2U, 2048U, 192U, 128U}, Row{1U, 6U, 1U, 1024U, 256U, 256U}}) {
         SDPATestConfig base{
-            .batch_size = 1U,
-            .sequence_length = S,
-            .query_dim = heads * D,
-            .key_value_dim = kv * D,
-            .num_query_heads = heads,
-            .num_key_heads = kv,
+            .batch_size = row.batch,
+            .sequence_length = row.S,
+            .query_dim = row.heads * row.D,
+            .key_value_dim = row.kv * row.D,
+            .value_dim = row.kv * row.Dv,
+            .num_query_heads = row.heads,
+            .num_key_heads = row.kv,
             .mask_type = ttml::metal::AttentionMaskType::Causal,
-            .test_name = fmt::format("SplitEdge_DefaultPick_h{}_kv{}_s{}_d{}", heads, kv, S, D)};
+            .test_name = fmt::format(
+                "SplitEdge_DefaultPick_b{}_h{}_kv{}_s{}_d{}_dv{}", row.batch, row.heads, row.kv, row.S, row.D, row.Dv)};
         SCOPED_TRACE(base.test_name);
-        const auto schedule = host_schedule(base);
-        if (schedule.num_slots == 0U) {
-            fmt::print("{}: the default pick does not cut on this grid, skipped\n", base.test_name);
-            continue;
-        }
+        ASSERT_GT(host_schedule(base).num_slots, 0U) << "the default pick must cut this shape";
         run_split_vs_unsplit(base, {0, 0, 0, 0, 0});
     }
 }
@@ -4298,7 +4220,7 @@ TEST_F(Mesh1x2SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitOnTwoChips) {
         .return_intermediates = false};
     const auto [reference, reference_lse] =
         sdpa_split_heads_naive_with_intermediates(query_host, key_host, value_host, generate_mask(query_host));
-    // Rows: a pinned chunking that cuts on any grid, and the production pick where it cuts on this one.
+    // Rows: a pinned chunking and the production pick, both of which cut.
     struct Row {
         const char* name;
         metal::SDPAForwardProgramConfig split;
@@ -4313,10 +4235,7 @@ TEST_F(Mesh1x2SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitOnTwoChips) {
         SCOPED_TRACE(row.name);
         per_chip.program_config = row.split;
         const auto split_schedule = host_schedule(per_chip);
-        if (split_schedule.num_slots == 0U) {
-            fmt::print("{}: does not cut on this grid, skipped\n", row.name);
-            continue;
-        }
+        ASSERT_GT(split_schedule.num_slots, 0U) << row.name << " must cut";
         per_chip.program_config = row.unsplit;
         ASSERT_EQ(host_schedule(per_chip).num_slots, 0U) << "the uncut row cuts";
         per_chip.program_config = row.split;

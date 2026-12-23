@@ -21,21 +21,11 @@ namespace ttml::metal {
  *                 one otherwise (without a mask tensor the stacking measured flat).
  * max_pieces:     a causal work item heavier than its fair share of a core is cut into up to this many
  *                 pieces along its K/V steps, computed on different cores and merged (0 = 4, 1 = never
- *                 cut, at most 63). The partials' circular buffers are reserved only when the resolved
- *                 schedule actually cuts, not whenever this is above 1: validate checks the chunks
- *                 without them, and a causal run that cuts nothing keeps the full L1 for its chunks.
- *                 A program that cuts owns a DRAM scratch for the pieces' partials, allocated on the
- *                 program-cache miss and held for the life of the cache entry, not of the call:
- *                 slots * item rows * (d_v / 32 + 2) fp32 tiles, about 5 to 12 MiB at d = 128 with the
- *                 default picks (at most one slot per core, scaling with the rows of an item). Every
- *                 distinct shape that cuts holds its own, so a workload with many sequence lengths
- *                 would want 1 unless its cut shapes are few. Setting it needs the metal::sdpa_fw entry
- *                 point above: ops::scaled_dot_product_attention and its Python binding take no config,
- *                 so a model always runs the pick. No consumer needs the opt-out today -- a padded
- *                 rollout reaches the cut only through a causal run of the fused op, and the rollout
- *                 paths do not (the Llama completer runs the composite op, Qwen3's passes a mask tensor,
- *                 which makes the mask Arbitrary and may_split false). Give the autograd op a config
- *                 before one does.
+ *                 cut, at most 63). The partials' CBs are reserved only when the schedule cuts. A program
+ *                 that cuts owns a DRAM scratch for the partials for the life of its cache entry:
+ *                 slots * item rows * (d_v / 32 + 2) fp32 tiles, at most one slot per core. Only the
+ *                 metal::sdpa_fw entry point takes a config; ops::scaled_dot_product_attention and its
+ *                 Python binding always run the pick.
  * num_cores:      cores to use (at most the compute grid).
  * causal_pairs:   place the causal work items as main did instead of longest first: query chunk i of a
  *                 stack with chunk (n - 1 - i), the pairs in contiguous blocks over the cores (when the
