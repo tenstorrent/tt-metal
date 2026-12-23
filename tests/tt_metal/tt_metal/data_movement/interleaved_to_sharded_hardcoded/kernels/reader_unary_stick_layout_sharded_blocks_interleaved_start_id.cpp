@@ -16,12 +16,12 @@ void kernel_main() {
     const uint32_t aligned_offset = get_arg_val<uint32_t>(8);
     const uint32_t start_id = get_arg_val<uint32_t>(9);
 
-    constexpr uint32_t cb_id_in0 = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_id_in1 = get_compile_time_arg_val(1);
-    constexpr bool is_dram = get_compile_time_arg_val(3) != 0;
-    constexpr uint32_t page_size = get_compile_time_arg_val(4);
-    constexpr uint32_t test_id = get_compile_time_arg_val(5);
-    constexpr uint32_t num_trids = get_compile_time_arg_val(6);
+    constexpr uint32_t cb_id_in0 = get_named_compile_time_arg_val("cb_id_in0");
+    constexpr uint32_t cb_id_in1 = get_named_compile_time_arg_val("cb_id_in1");
+    constexpr bool is_dram = get_named_compile_time_arg_val("is_dram") != 0;
+    constexpr uint32_t page_size = get_named_compile_time_arg_val("page_size");
+    constexpr uint32_t test_id = get_named_compile_time_arg_val("test_id");
+    constexpr uint32_t num_trids = get_named_compile_time_arg_val("num_trids");
 
     const auto s0 = TensorAccessor(
         tensor_accessor::make_interleaved_dspec<is_dram>(), src_addr + aligned_input_width_offset_bytes, page_size);
