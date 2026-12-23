@@ -393,8 +393,9 @@ class TransformerBlock(Module):
                 persistent_buffer_rows=self.row_capacity,
             )
         else:
-            # No persistent buffer with row_capacity: the all-gather returns its persistent buffer as
-            # its output, so it would need a buffer pair per row count.
+            # No persistent buffer with row_capacity: the all-gather returns
+            # its persistent buffer as its output, so it would need a buffer
+            # pair per row count.
             spatial_normed = self.ccl_manager.all_gather(
                 spatial_normed,
                 dim=2,

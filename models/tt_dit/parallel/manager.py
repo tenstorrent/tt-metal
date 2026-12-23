@@ -189,11 +189,11 @@ class CCLManager:
             mesh_axis: Mesh axis for parallelization
             return_output_buffer: True/False
             return_intermediate: True/False
-            override_shape_rows: Rows to allocate the intermediate with along the row dim (-2)
-                instead of `shape`'s, so varying row counts up to it share one
-                pair. Only the line topology's tiled intermediate takes a larger
-                buffer, and the output must match the input's rows, so it needs
-                `return_output_buffer=False`.
+            override_shape_rows: Rows to allocate the intermediate with along
+                the row dim (-2) instead of `shape`'s, so varying row counts up
+                to it share one pair. Only the line topology's tiled intermediate
+                takes a larger buffer, and the output must match the input's
+                rows, so it needs `return_output_buffer=False`.
 
         Returns:
             [intermediate buffer, output buffer]

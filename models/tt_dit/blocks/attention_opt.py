@@ -707,9 +707,9 @@ class Attention(Module):
         def _whole_tiles(*tensors: ttnn.Tensor) -> bool:
             return all(t.shape[2] == t.padded_shape[2] for t in tensors)
 
-        # A prompt not split over SP (shard_prompt=False) would repeat its keys on every device.
-        # A tensor sequence_1_length (a caller's own run-time length) takes the
-        # sequence-parallel path below.
+        # A prompt not split over SP (shard_prompt=False) would repeat its keys
+        # on every device. A tensor sequence_1_length (a caller's own run-time
+        # length) takes the sequence-parallel path below.
         dynamic_sdpa = (
             runtime_rows
             and not isinstance(sequence_1_length, ttnn.Tensor)
@@ -719,10 +719,11 @@ class Attention(Module):
         )
 
         if dynamic_sdpa and total_sequence_length is None:
-            # total_sequence_length holds the attended token count (sequence_1_length, plus
-            # sequence_2_length with a prompt projection) for the ring SDPA that takes the token
-            # count at run time. Without it, one is built for this call, so a traced caller must
-            # pass it.
+            # total_sequence_length holds the attended token count
+            # (sequence_1_length, plus sequence_2_length with a prompt
+            # projection) for the ring SDPA that takes the token count at run
+            # time. Without it, one is built for this call, so a traced caller
+            # must pass it.
             count = sequence_1_length + sequence_2_length if has_prompt else sequence_1_length
             total_sequence_length = total_sequence_length_tensor(count, self.mesh_device)
 
