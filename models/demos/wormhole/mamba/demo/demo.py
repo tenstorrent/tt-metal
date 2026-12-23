@@ -276,7 +276,6 @@ def run_mamba_demo(
         )
         model.to_prefill(prefill_model_config)
 
-        prefill_tokens = tokenized_prompts[:, :-1]  # Omit the last token in the sequence (B, L - 1)
         run_mamba_prefill(device, model, prefill_tokens[:1, :], prefill_chunk_size)
     profiler.end("compile_prefill")
 
@@ -324,7 +323,7 @@ def run_mamba_demo(
     logger.info(f"Running decode with {decode_tokens.shape[-1]} tokens")
 
     def callback(token: torch.Tensor, inference_time: float) -> None:
-        decoded_token: list[str] = tokenizer.batch_decode(token, skip_special_tokens=False)
+        decoded_token: list[str] = tokenizer.batch_decode(token.reshape(-1, 1), skip_special_tokens=False)
         token_display.add_token(decoded_token)
         if display:
             token_display.display_sequences()
