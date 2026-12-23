@@ -7,6 +7,8 @@
 #include "ckernel_defs.h"
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
+#include "hal/sync.h"
+#include "hal/unpack.h"
 
 namespace ckernel
 {
@@ -25,27 +27,13 @@ namespace ckernel
  */
 inline void _llk_unpack_block_max8_fpu_()
 {
-    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK);
-    TTI_UNPACR_NOP(
-        p_srcs::SrcA,
-        0 /*Stream_Id*/,
-        0 /*Msg_Clr_Cnt*/,
-        p_unpacr_nop::SET_DVALID,
-        0 /*Clr_to1_fmt_Ctrl*/,
-        p_unpacr_nop::WAIT_LIKE_UNPACR,
-        0 /*Bank_Clr_Ctrl*/,
-        p_unpacr_nop::CLR_SRC_NEGINF,
-        p_unpacr_nop::CLR_SRC);
-    TTI_UNPACR_NOP(
-        p_srcs::SrcB,
-        0 /*Stream_Id*/,
-        0 /*Msg_Clr_Cnt*/,
-        p_unpacr_nop::SET_DVALID,
-        p_unpacr::UNP_CLRSRC_ONE_FP16B,
-        p_unpacr_nop::WAIT_LIKE_UNPACR,
-        0 /*Bank_Clr_Ctrl*/,
-        p_unpacr_nop::CLR_SRC_1,
-        p_unpacr_nop::CLR_SRC);
+    namespace sync = hal::sync;
+    sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::Unpacker0Idle | sync::StallCondition::Unpacker1Idle>();
+    hal::unpack::Unpacker0
+        .clear<hal::unpack::Clear {.value = hal::unpack::ClearValue::NegativeInfinity, .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
+    // Clr_to1_fmt_Ctrl does not change the value; the clear writes one in the unpacker's configured format.
+    hal::unpack::experimental::clear<hal::unpack::Clear {.value = hal::unpack::ClearValue::One, .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>(
+        hal::unpack::Unpacker1);
 }
 
 } // namespace ckernel

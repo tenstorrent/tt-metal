@@ -11,7 +11,6 @@
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cunpack_common.h"
 #include "hal/cfg.h"
 #include "hal/mop.h"
@@ -765,7 +764,7 @@ inline void _llk_unpack_tilizeA_B_(
         sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
 
         // Switch unpacker config context
-        hal_lib::switch_config_context(unp_cfg_context);
+        hal_lib::switch_config_context_branched(unp_cfg_context);
     };
 
     for (std::uint32_t n = 0; n + 1 < num_faces; n++)
