@@ -23,11 +23,11 @@ Description:
     selects such a view for a moment whenever it dismisses a false error, and clears the counts as it
     leaves, so ECC_STATUS is read twice and the counts are used only if both reads agree.
 
-    Inspector gives the address of the firmware's halt record, and 0 where Metal built the firmware
-    without the halt: off Blackhole, or with the halt disabled, as it always is on a simulator. The
-    script reports nothing for such a device and does not read its ECC registers. The view numbers,
-    the fields of both registers and the layout of the halt record are read from the BRISC firmware
-    ELF (hostdev/l1_ecc_halt_constants.h), so the script needs a workload that Inspector knows.
+    The halt record is the BRISC firmware's l1_ecc_halt_slot variable. A firmware built without the
+    halt has no such variable: off Blackhole, or with the halt disabled, as it always is on a
+    simulator. The script then reports nothing and does not read the ECC registers. The view numbers
+    and the fields of both registers are read from the same ELF (hostdev/l1_ecc_halt_constants.h), so
+    the script needs a workload that Inspector knows.
 
     An uncorrected error fails the check: wrong data was read from L1. Corrected errors are shown and
     are not a failure. Their count can include false errors from the rows without memory, so one count
@@ -50,20 +50,20 @@ from dataclasses import dataclass
 
 from ttexalens.context import Context
 from ttexalens.coordinate import OnChipCoordinate
-from ttexalens.elf import ElfFile, ElfVariable
+from ttexalens.elf import ElfFile
 from ttexalens.memory_access import create_l1_memory_access
 
 from dispatcher_data import run as get_dispatcher_data
-from inspector_data import run as get_inspector_data
-from metal_device_id_mapping import run as get_metal_device_id_mapping
 from run_checks import run as get_run_checks
 from triage import ScriptConfig, hex_serializer, log_check_location, run_script, triage_field
 
-script_config = ScriptConfig(depends=["run_checks", "dispatcher_data", "inspector_data", "metal_device_id_mapping"])
+script_config = ScriptConfig(depends=["run_checks", "dispatcher_data"])
+
+HALT_SLOT_VARIABLE = "l1_ecc_halt_slot"
 
 
 class L1EccConstants:
-    """Values from hostdev/l1_ecc_halt_constants.h and the halt record's type, read from the BRISC firmware ELF."""
+    """Values from hostdev/l1_ecc_halt_constants.h, read from the BRISC firmware ELF."""
 
     def __init__(self, fw_elf: ElfFile):
         def value(name: str) -> int:
@@ -92,10 +92,7 @@ class L1EccConstants:
         self.word_bytes = constant("l1_ecc_word_bytes")
         self.reason_uncorrected = constant("L1_ECC_HALT_REASON_DBE")
         self.reason_unexpected = constant("L1_ECC_HALT_REASON_UNEXPECTED")
-        # The type is a view into the ELF's debug information, which lives only as long as the ELF object does.
         self.fw_elf = fw_elf
-        self.halt_record_type = fw_elf.find_die_by_name("l1_ecc_halt_msg_t")
-        assert self.halt_record_type is not None, "l1_ecc_halt_msg_t is not in the BRISC firmware ELF"
 
 
 @dataclass
@@ -126,9 +123,9 @@ def last_error_location(constants: L1EccConstants, banks_0_15_word: int, banks_1
     return f"bank {bank} row {row} (L1 {(row * constants.banks + bank) * constants.word_bytes:#x})"
 
 
-def read_halt_record(location: OnChipCoordinate, constants: L1EccConstants, address: int) -> HaltRecord | None:
+def read_halt_record(location: OnChipCoordinate, constants: L1EccConstants) -> HaltRecord | None:
     """The record BRISC's handler wrote before it halted the tile, or None if it has not written one."""
-    record = ElfVariable(constants.halt_record_type, address, create_l1_memory_access(location))
+    record = constants.fw_elf.get_global(HALT_SLOT_VARIABLE, create_l1_memory_access(location)).record
 
     def field(name: str) -> int:
         return int(record.get_member(name).read_value())
@@ -153,19 +150,12 @@ def read_halt_record(location: OnChipCoordinate, constants: L1EccConstants, addr
     )
 
 
-def check_l1_ecc(
-    location: OnChipCoordinate, constants: L1EccConstants, halt_addresses: dict[int, int]
-) -> L1EccRow | None:
-    # No address means this device's firmware has no L1 ECC halt. A simulator is one such device, and it exits on
-    # any access to the ECC registers.
-    halt_address = halt_addresses.get(location.device.unique_id)
-    if not halt_address:
-        return None
+def check_l1_ecc(location: OnChipCoordinate, constants: L1EccConstants) -> L1EccRow | None:
     register_store = location.noc_block.get_register_store()
     ecc_ctrl = register_store.read_register("RISCV_DEBUG_REG_ECC_CTRL")
     ecc_status = register_store.read_register("RISCV_DEBUG_REG_ECC_STATUS")
 
-    record = read_halt_record(location, constants, halt_address)
+    record = read_halt_record(location, constants)
     if record is not None:
         log_check_location(
             location,
@@ -197,19 +187,13 @@ def check_l1_ecc(
 
 def run(args, context: Context):
     run_checks = get_run_checks(args, context)
-    metal_device_id_mapping = get_metal_device_id_mapping(args, context)
-    halt_addresses = {
-        metal_device_id_mapping.get_unique_id(build_env.metalDeviceId): build_env.buildInfo.l1EccHaltAddr
-        for build_env in get_inspector_data(args, context).getAllBuildEnvs().buildEnvs
-    }
-    # Without the halt the firmware ELF does not hold the constants either.
-    if not any(halt_addresses.values()):
+    fw_elf = get_dispatcher_data(args, context)._dm0_elf
+    # A firmware built without the L1 ECC halt has neither the variable nor the constants. A simulator runs such a
+    # firmware, and it exits on any access to the ECC registers.
+    if not fw_elf.find_die_by_name(HALT_SLOT_VARIABLE):
         return None
-    constants = L1EccConstants(get_dispatcher_data(args, context)._dm0_elf)
-    return run_checks.run_per_block_check(
-        lambda location: check_l1_ecc(location, constants, halt_addresses),
-        block_filter="tensix",
-    )
+    constants = L1EccConstants(fw_elf)
+    return run_checks.run_per_block_check(lambda location: check_l1_ecc(location, constants), block_filter="tensix")
 
 
 if __name__ == "__main__":

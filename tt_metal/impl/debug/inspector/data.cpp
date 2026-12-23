@@ -318,11 +318,6 @@ void Data::rpc_get_all_build_envs(rpc::Inspector::GetAllBuildEnvsResults::Builde
         const auto tensix_core_type_idx = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
         return hal.get_jit_build_config(tensix_core_type_idx, 0, 0).fw_launch_addr_value;
     }();
-    // 0 where the firmware is built without the L1 ECC halt: off Blackhole, or with the halt disabled.
-    const uint64_t l1_ecc_halt_addr =
-        rtoptions().get_l1_ecc_halt_enabled()
-            ? hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::L1_ECC_HALT)
-            : 0;
 
     size_t i = 0;
     for (const auto& build_env : build_envs_info) {
@@ -337,7 +332,6 @@ void Data::rpc_get_all_build_envs(rpc::Inspector::GetAllBuildEnvsResults::Builde
         // Reflects what the HAL registered at init; see MetalEnvImpl for the enable conditions.
         build_info.setDramProgrammableCoresEnabled(hal.has_programmable_core_type(HalProgrammableCoreType::DRAM));
         build_info.setTensixFwLaunchAddrValue(tensix_fw_launch_addr_value);
-        build_info.setL1EccHaltAddr(l1_ecc_halt_addr);
     }
 }
 
