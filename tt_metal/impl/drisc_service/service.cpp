@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/system_memory/sysmem_buffer.hpp>
@@ -50,6 +51,9 @@ bool below_pcie_direct_window_end(uint64_t iova, uint64_t size) {
     return iova <= pcie_direct_window_end && size <= pcie_direct_window_end - iova;
 }
 
+// The NoC the free-tile seat runs on (bank_seats).
+constexpr uint32_t free_tile_noc = 1;
+
 // Covers a launching client's whole attach, the longest any client holds the gate.
 constexpr std::chrono::milliseconds gate_timeout{4 * abi::BOOT_TIMEOUT_MS};
 
@@ -70,6 +74,7 @@ static_assert(stream_max_recv == abi::STREAM_MAX_RECV);
 static_assert(stream_max_txn_bytes == l1::BOUNCE_BUFFER_SIZE / 2);
 static_assert(stream_dram_alignment == DRAM_ALIGNMENT);
 static_assert(num_nocs == NUM_NOCS);
+static_assert(num_mpfe_ports == abi::MPFE_NUM_PORTS);
 static_assert(__builtin_popcount(abi::NOC_ALIGNMENT) == 1, "validate_command checks it with a mask");
 
 // The kernel trusts every field.
@@ -241,11 +246,10 @@ std::array<Seat, num_nocs> bank_seats(
         seats[noc] = place_seat(soc, bank_fields, noc, logical.at(1 - noc));
     }
     // Single writer per bank (SYSIP-400): only the free-tile seat accesses GDDR MC registers, for all 3 tiles.
-    seats[0].mpfe_ports = {0, 0, 0};
-    seats[1].mpfe_ports = {
-        static_cast<uint8_t>(soc.get_gddr_mpfe_port(logical.at(0))),
-        static_cast<uint8_t>(soc.get_gddr_mpfe_port(logical.at(1))),
-        static_cast<uint8_t>(soc.get_gddr_mpfe_port(CoreCoord{bank, 0}))};
+    auto& ports = seats[free_tile_noc].mpfe_ports;
+    ports[mpfe_free_tile] = static_cast<uint8_t>(soc.get_gddr_mpfe_port(logical.at(0)));
+    ports[mpfe_noc1_endpoint_tile] = static_cast<uint8_t>(soc.get_gddr_mpfe_port(logical.at(1)));
+    ports[mpfe_noc0_endpoint_tile] = static_cast<uint8_t>(soc.get_gddr_mpfe_port(CoreCoord{bank, 0}));
     return seats;
 }
 
@@ -328,18 +332,17 @@ SeatClientImpl::SeatClientImpl(
             break;
     }
     const auto status = mpfe_status();
-    if (((status[0] | status[1] | status[2]) & abi::MPFE_STATUS_MISMATCH_BIT) != 0) {
+    if (std::any_of(
+            status.begin(), status.end(), [](uint32_t s) { return (s & abi::MPFE_STATUS_MISMATCH_BIT) != 0; })) {
         log_warning(
             tt::LogMetal,
             "drisc_service: chip {} bank {} NoC{} DRISC {} MPFE verify mismatch after attach: "
-            "mpfe_status [{:#x},{:#x},{:#x}]",
+            "mpfe_status [{:#x}]",
             seat.chip,
             seat.bank,
             seat.noc,
             seat.translated.str(),
-            status[0],
-            status[1],
-            status[2]);
+            fmt::join(status, ","));
     }
     lock_->share();
     gate_.reset();
@@ -471,19 +474,18 @@ void SeatClientImpl::request_attach(uint32_t slot) {
         control_page = abi::NocEndpoint{control_page_device_addr_, pcie_noc_xy_addr_};
     }
     core_.write_l1(abi::L1CommandBlockLayout::control_page_addr(slot), &control_page, sizeof(control_page));
-    const bool manages_mpfe =
-        seat_.mpfe_ports[0] != 0 || seat_.mpfe_ports[1] != 0 || seat_.mpfe_ports[2] != 0;
-    const uint32_t packed_weights =
-        manages_mpfe ? abi::pack_mpfe_weights(mpfe_weights_[0], mpfe_weights_[1], mpfe_weights_[2]) : 0u;
+    const bool manages_mpfe = seat_.mpfe_ports != decltype(seat_.mpfe_ports){};
+    const uint32_t packed_weights = manages_mpfe ? abi::pack_mpfe_weights(
+                                                       mpfe_weights_[mpfe_free_tile],
+                                                       mpfe_weights_[mpfe_noc1_endpoint_tile],
+                                                       mpfe_weights_[mpfe_noc0_endpoint_tile])
+                                                 : 0u;
     core_.write_l1_u32(abi::L1CommandBlockLayout::mpfe_weights_addr(slot), packed_weights);
     core_.write_l1_u32(abi::L1CommandBlockLayout::doorbell_addr(slot), 0);
-    // Zero per-slot CMD_STREAM receiver ACK slots (8 x 16 B) while holding SeatGate on a free/reset slot so stale L1
+    // Zero per-slot CMD_STREAM receiver ACK slots while holding SeatGate on a free/reset slot so stale L1
     // values from prior runs or clients can never bypass GRANT pacing.
-    constexpr std::array<uint32_t, abi::STREAM_MAX_RECV * 4> zero_stream_acks{};
-    core_.write_l1(
-        l1::stream_ack_addr(slot, 0),
-        zero_stream_acks.data(),
-        static_cast<uint32_t>(zero_stream_acks.size() * sizeof(uint32_t)));
+    constexpr std::array<uint32_t, l1::STREAM_ACK_BYTES / sizeof(uint32_t)> zero_stream_acks{};
+    core_.write_l1(l1::stream_ack_addr(slot, 0), zero_stream_acks.data(), l1::STREAM_ACK_BYTES);
     tt_driver_atomics::sfence();
     core_.write_l1_u32(abi::L1CommandBlockLayout::request_addr(slot), abi::slot_word(abi::SLOT_ATTACH, gen_));
 }
@@ -544,15 +546,13 @@ SeatClientImpl::~SeatClientImpl() {
                 log_warning(
                     tt::LogMetal,
                     "drisc_service: chip {} bank {} NoC{} DRISC {} MPFE verify mismatch after {}: "
-                    "mpfe_status [{:#x},{:#x},{:#x}]",
+                    "mpfe_status [{:#x}]",
                     seat_.chip,
                     seat_.bank,
                     seat_.noc,
                     seat_.translated.str(),
                     stopped ? "exit restore" : "detach",
-                    status[0],
-                    status[1],
-                    status[2]);
+                    fmt::join(status, ","));
             }
         } else {
             log_error(
@@ -688,23 +688,22 @@ uint32_t SeatClientImpl::heartbeat() const {
 uint32_t SeatClientImpl::l1_heartbeat() const { return core_.read_l1_u32(abi::L1CommandBlockLayout::heartbeat_addr); }
 
 std::array<uint32_t, num_mpfe_ports> SeatClientImpl::mpfe_status() const {
-    return {
-        core_.read_l1_u32(abi::L1CommandBlockLayout::mpfe_status_addr(0)),
-        core_.read_l1_u32(abi::L1CommandBlockLayout::mpfe_status_addr(1)),
-        core_.read_l1_u32(abi::L1CommandBlockLayout::mpfe_status_addr(2))};
+    std::array<uint32_t, num_mpfe_ports> status{};
+    for (uint32_t p = 0; p < num_mpfe_ports; p++) {
+        status[p] = core_.read_l1_u32(abi::L1CommandBlockLayout::mpfe_status_addr(p));
+    }
+    return status;
 }
 
 std::string SeatClientImpl::describe_state() const {
     const auto status = mpfe_status();
     return fmt::format(
-        "state {:#x} heartbeat {} free pull TRIDs {} mpfe_status [{:#x},{:#x},{:#x}] slot {} request {:#x} ack {:#x} "
+        "state {:#x} heartbeat {} free pull TRIDs {} mpfe_status [{:#x}] slot {} request {:#x} ack {:#x} "
         "exit {:#x} done_count {}",
         state(),
         l1_heartbeat(),
         core_.read_l1_u32(abi::L1CommandBlockLayout::free_pull_trid_count_addr),
-        status[0],
-        status[1],
-        status[2],
+        fmt::join(status, ","),
         slot_,
         core_.read_l1_u32(abi::L1CommandBlockLayout::request_addr(slot_)),
         core_.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot_)),
@@ -799,7 +798,7 @@ Client::Client(
     }
     seats_.reserve(seats.size());
     for (const Seat& seat : seats) {
-        const MpfeWeights seat_weights = (seat.noc == 1) ? mpfe_weights : MpfeWeights{};
+        const MpfeWeights seat_weights = (seat.noc == free_tile_noc) ? mpfe_weights : MpfeWeights{};
         std::optional<DeviceControlPage> page = device_page ? device_page(seat.bank, seat.noc) : std::nullopt;
         seats_.push_back(std::unique_ptr<SeatClient>(new SeatClient(
             std::make_unique<SeatClientImpl>(cluster, seat, images[seat.noc], issue_path, seat_weights, page))));

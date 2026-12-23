@@ -34,8 +34,12 @@ constexpr uint32_t BATCH_WINDOWS_START = (MEM_DRISC_MAP_END - BATCH_WINDOWS_SIZE
 //                   [384..511] 128 B reserved per-slot sidecar.
 constexpr uint32_t STREAM_DESC_SLOTS = 4;
 constexpr uint32_t STREAM_DESC_STRIDE = 64;
+constexpr uint32_t STREAM_ACK_SLOT_BYTES = 16;
+constexpr uint32_t STREAM_ACK_BYTES =
+    tt::tt_metal::internal::drisc_service::abi::STREAM_MAX_RECV * STREAM_ACK_SLOT_BYTES;
 constexpr uint32_t STREAM_SLOT_RESERVED_BYTES = 128u;
-constexpr uint32_t STREAM_SLOT_SIZE = STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + 128u + STREAM_SLOT_RESERVED_BYTES;
+constexpr uint32_t STREAM_SLOT_SIZE =
+    STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + STREAM_ACK_BYTES + STREAM_SLOT_RESERVED_BYTES;
 constexpr uint32_t STREAM_STATE_SIZE = tt::tt_metal::internal::drisc_service::abi::MAX_CLIENTS * STREAM_SLOT_SIZE;
 constexpr uint32_t STREAM_STATE_START = (BATCH_WINDOWS_START - STREAM_STATE_SIZE) & ~(PCIE_ALIGNMENT - 1);
 
@@ -51,7 +55,8 @@ constexpr uint32_t stream_desc_addr(uint32_t slot, uint32_t desc_idx = 0) {
     return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + (desc_idx & (STREAM_DESC_SLOTS - 1u)) * STREAM_DESC_STRIDE;
 }
 constexpr uint32_t stream_ack_addr(uint32_t slot, uint32_t r) {
-    return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + r * 16u;
+    return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + STREAM_DESC_SLOTS * STREAM_DESC_STRIDE +
+           r * STREAM_ACK_SLOT_BYTES;
 }
 constexpr uint32_t stream_sent_scratch_addr() { return SCRATCH + 16u; }
 

@@ -20,10 +20,24 @@ enum PipeSubState : uint8_t {
     PIPE_SUB_WAIT_SIG = 3,
 };
 
+enum StreamMode : uint8_t {
+    STREAM_MODE_PIPE = 2,       // PrefetcherPipe RecvContig/Streaming
+    STREAM_MODE_PIPE_KROW = 3,  // PrefetcherPipe KRowMajor scatter
+};
+
+// PrefetcherPipe credits: one counter slot per receiver, counting units of ring space.
+constexpr uint32_t credit_slot_shift = 4;
+constexpr uint32_t credit_slot_bytes = 1u << credit_slot_shift;
+static_assert(credit_slot_bytes == L1_ALIGNMENT);
+constexpr uint32_t credit_unit_bytes = L1_ALIGNMENT;  // REMOTE_CIRCULAR_BUFFER_ALIGNED_PAGE_SIZE
+
+// GDDR reads in flight at which one bank reaches its peak bandwidth.
+constexpr uint32_t dma_inflight_target_bytes = 24 * 1024;
+
 struct alignas(256) StreamState {
     abi::StreamDesc desc;
     uint32_t ack_base;
-    uint8_t stream_mode;   // 2 = PrefetcherPipe RecvContig/Streaming, 3 = PrefetcherPipe KRowMajor
+    uint8_t stream_mode;   // StreamMode
     uint8_t stream_noc;    // NIU index for CMD_STREAM posted writes & SENT atomics (0 on noc0; 0 or 1 on noc1)
     uint8_t dma_read_cap;  // 1..4 in load_stream_desc() (0 in desc -> auto for Pipe)
     struct {
@@ -34,7 +48,7 @@ struct alignas(256) StreamState {
         uint32_t local_sent_base;
         uint32_t remote_sent_base;
         uint32_t krow_row_bytes;
-        // Per receiver, except in the krow_* overlays: a KRowMajor scatter (stream_mode 3) moves every receiver
+        // Per receiver, except in the krow_* overlays: a KRowMajor scatter (STREAM_MODE_PIPE_KROW) moves every receiver
         // together. Plan [0] is for a client alone on the seat (48 KB chunks), plan [1] for a shared seat (24 KB
         // chunks).
         union {
@@ -93,7 +107,7 @@ StreamState streams[abi::MAX_CLIENTS];
 __attribute__((noinline, optimize("Os"))) static uint8_t compute_auto_dma_cap(
     uint32_t eff_chunk, bool allow_2slot_cap2) {
     if (eff_chunk == 0u) {
-        return 4u;
+        return dma_read_queue_depth;
     }
     const uint32_t aligned = align_power_of_2(eff_chunk, DRAM_ALIGNMENT);
     uint32_t slots = 0u;
@@ -108,10 +122,10 @@ __attribute__((noinline, optimize("Os"))) static uint8_t compute_auto_dma_cap(
     } else {
         hi = (slots > 1u) ? (slots - 1u) : 1u;
     }
-    if (hi > 4u) {
-        hi = 4u;
+    if (hi > dma_read_queue_depth) {
+        hi = dma_read_queue_depth;
     }
-    const uint32_t need = (24576u + eff_chunk - 1u) / eff_chunk;
+    const uint32_t need = (dma_inflight_target_bytes + eff_chunk - 1u) / eff_chunk;
     uint32_t cap = (need > 2u) ? need : 2u;
     if (cap > hi) {
         cap = hi;
@@ -174,7 +188,8 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
     st.desc.stream_opts = src->stream_opts;
     st.desc.dma_read_cap = src->dma_read_cap;
     const uint32_t raw_cap = st.desc.dma_read_cap;
-    st.dma_read_cap = static_cast<uint8_t>((raw_cap == 0u || raw_cap > 4u) ? 4u : raw_cap);
+    st.dma_read_cap =
+        static_cast<uint8_t>((raw_cap == 0u || raw_cap > dma_read_queue_depth) ? dma_read_queue_depth : raw_cap);
     if constexpr (noc_index == 0) {
         st.stream_noc = 0u;
     } else {
@@ -182,7 +197,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
     }
 
     if (st.desc.pipe_flags != 0u) {
-        st.stream_mode = 2u;
+        st.stream_mode = STREAM_MODE_PIPE;
         st.pipe.flags = st.desc.pipe_flags;
         if (st.pipe.flags & abi::STREAM_PIPE_WAIT_SIG) {
             st.pipe.sub_state = PIPE_SUB_WAIT_SIG;
@@ -209,9 +224,9 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
         const uint32_t blk = st.desc.block_bytes;
         const uint32_t gap_bytes = ring_bytes % blk;
         st.pipe.usable_bytes = ring_bytes - gap_bytes;
-        st.pipe.ring_units = ring_bytes >> 4;
-        st.pipe.blk_units = blk >> 4;
-        st.pipe.gap_units = gap_bytes >> 4;
+        st.pipe.ring_units = ring_bytes / credit_unit_bytes;
+        st.pipe.blk_units = blk / credit_unit_bytes;
+        st.pipe.gap_units = gap_bytes / credit_unit_bytes;
         st.pipe.krow_row_bytes = st.desc.recv_sent_l1_addr;
         const bool is_krow = (st.pipe.flags & abi::STREAM_PIPE_KROW) != 0u;
         const bool is_streaming = (st.pipe.flags & abi::STREAM_PIPE_STREAMING) != 0u;
@@ -222,8 +237,9 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
         for (uint32_t r = 0; r < num_recv; ++r) {
             const uint32_t rx = xy_ptr[2u * r];
             const uint32_t ry = xy_ptr[2u * r + 1u];
-            st.desc.recv_noc_xy[r] = static_cast<uint16_t>((ry << 6) | rx);
-            const volatile uint32_t* sslot = reinterpret_cast<const volatile uint32_t*>(local_sent_base + (r << 4));
+            st.desc.recv_noc_xy[r] = static_cast<uint16_t>((ry << abi::NOC_COORD_BITS) | rx);
+            const volatile uint32_t* sslot =
+                reinterpret_cast<const volatile uint32_t*>(local_sent_base + (r << credit_slot_shift));
             st.pipe.sent_units[r] = sslot[0];
             st.pipe.wr_off[r] = sslot[1];
             st.pipe.blocks_done[r] = 0u;
@@ -253,7 +269,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
                 if (blk_rem == 0u && rows_per_block > 0u && rows_per_block <= 0xFFFFu &&
                     row_bytes == num_recv * rbytes && same_wr) {
                     krow_contig = true;
-                    st.stream_mode = 3u;
+                    st.stream_mode = STREAM_MODE_PIPE_KROW;
                     compute_krow_plan(
                         l1::BOUNCE_BUFFER_SIZE / 2u,
                         row_bytes,
@@ -344,7 +360,7 @@ __attribute__((noinline, optimize("Os"))) bool krow_refresh_space(StreamState& s
     const uint32_t sent_delta = st.pipe.krow_reserved_units;
     uint32_t min_avail = ring_u;
     for (uint32_t r = 0u; r < nrecv; ++r) {
-        const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
+        const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
         const uint32_t out_u = (st.pipe.sent_units[r] + sent_delta) - acked;
         const uint32_t avail_u = (out_u >= ring_u) ? 0u : (ring_u - out_u);
         if (avail_u < min_avail) {
@@ -372,8 +388,9 @@ __attribute__((noinline, optimize("Os"))) bool pipe_carve_ready(uint32_t slot) {
             return false;
         }
         for (uint32_t r = 0; r < nrecv; ++r) {
-            const uint32_t sent = *reinterpret_cast<const volatile uint32_t*>(st.pipe.local_sent_base + (r << 4));
-            const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
+            const uint32_t sent =
+                *reinterpret_cast<const volatile uint32_t*>(st.pipe.local_sent_base + (r << credit_slot_shift));
+            const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
             if (acked != sent) {
                 return false;
             }
@@ -392,7 +409,7 @@ __attribute__((noinline, optimize("Os"))) bool pipe_carve_ready(uint32_t slot) {
     const uint32_t blk_u = st.pipe.blk_units;
     const uint32_t gap_u = st.pipe.gap_units;
     const uint32_t usable = st.pipe.usable_bytes;
-    if (st.stream_mode == 3u) {
+    if (st.stream_mode == STREAM_MODE_PIPE_KROW) {
         if (st.pipe.krow_block >= total) {
             return false;
         }
@@ -409,7 +426,7 @@ __attribute__((noinline, optimize("Os"))) bool pipe_carve_ready(uint32_t slot) {
                 st.pipe.next_r = static_cast<uint8_t>(r);
                 return true;
             }
-            const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
+            const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
             const uint32_t out_u = st.pipe.sent_units[r] - acked;
             const uint32_t avail_u = (out_u >= ring_u) ? 0u : (ring_u - out_u);
             const uint32_t need_u = blk_u + ((st.pipe.wr_off[r] + blk == usable) ? gap_u : 0u);
