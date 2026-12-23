@@ -57,9 +57,10 @@ inline void calculate_sfpu_logaddexp2(
     [[maybe_unused]] sfpi::vFloat exp_c2 = EXP_21F_BF16_C2;
     [[maybe_unused]] sfpi::vFloat log2_e = LOG2_E;
 
-    // The operands of the first row. A row loads operands of the next row itself, at its end, as
-    // in logaddexp and for the reason given there: both of them for a bfloat16 destination, the
-    // second one for an fp32 destination, which then loads the first at its start.
+    // The operands of the first row. A row other than the last loads operands of the next row
+    // itself, at its end, as in logaddexp and for the reason given there: both of them for a
+    // bfloat16 destination, the second one for an fp32 destination, which then loads the first at
+    // its start.
     sfpi::vFloat a;
     if constexpr (!is_fp32_dest_acc_en) {
         a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -72,6 +73,8 @@ inline void calculate_sfpu_logaddexp2(
 
         sfpi::vFloat result;
         sfpi::vFloat gap = _sfpu_logaddexp_max_gap_(a, b, result);
+        // The last row of the call loads no next row, as in logaddexp and for the reason given there.
+        const bool has_next_row = d + 1 < ITERATIONS;
         // The exponential follows the destination precision, as in logaddexp. For fp32 it is
         // the guarded exponential, for the reason given there, entered in base 2 so that -|a - b|
         // is reduced exactly rather than rounded by a multiply with ln 2. For bfloat16, _sfpu_exp2_bf16_
@@ -83,16 +86,22 @@ inline void calculate_sfpu_logaddexp2(
             result = result + calculate_log1p_fp32<true>(_sfpu_exp_fp32_accurate_base2_(-gap)) * LOG2_E;
 
             // Between the multiply-add and the store of its result.
-            b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
+            if (has_next_row) {
+                b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
+            }
         } else {
             sfpi::vFloat correction = _sfpu_logaddexp_log1p_unit_bf16_(_sfpu_exp2_bf16_(-gap, exp_c0, exp_c1, exp_c2));
 
             // Between the correction and the multiply-add that reads it, and between that and
             // its rounding. The second operand goes first: the register of the first still
             // holds max(a, b) until the multiply-add has read it.
-            b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
+            if (has_next_row) {
+                b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
+            }
             result = result + correction * log2_e;
-            a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi + 1];
+            if (has_next_row) {
+                a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi + 1];
+            }
 
             // Rounded as in logaddexp: SFPSTORE would truncate, and the hardware rounds a tie
             // away from zero rather than to even.

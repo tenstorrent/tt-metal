@@ -91,9 +91,9 @@ inline void calculate_sfpu_logaddexp(
     [[maybe_unused]] sfpi::vFloat exp_c1 = EXP_21F_BF16_C1;
     [[maybe_unused]] sfpi::vFloat exp_c2 = EXP_21F_BF16_C2;
 
-    // The operands of the first row. A row loads operands of the next row itself, at its end,
-    // where the loads cost nothing (see there): both of them for a bfloat16 destination, the
-    // second one for an fp32 destination, which then loads the first at its start.
+    // The operands of the first row. A row other than the last loads operands of the next row
+    // itself, at its end, where the loads cost nothing (see there): both of them for a bfloat16
+    // destination, the second one for an fp32 destination, which then loads the first at its start.
     sfpi::vFloat a;
     if constexpr (!is_fp32_dest_acc_en) {
         a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -110,15 +110,21 @@ inline void calculate_sfpu_logaddexp(
         // A word that directly follows the multiply-add whose result it reads is held for a
         // cycle. At the end of the row such pairs are separated by the loads of the next row's
         // operands: the registers they go to are free by then. Row d + 1 of an operand is read
-        // before row d of the result is stored, which is safe when the tiles alias, and the last
-        // row reads one row past the end without using it.
+        // before row d of the result is stored, which is safe when the tiles alias.
+        // The last row of the call issues no such load: the row behind it is outside the call's
+        // range, and behind the last face of the last tile it is a Dest row that may be marked
+        // undefined. An SFPLOAD of an undefined row is undefined behaviour on Blackhole (ZEROACC
+        // in the public ISA documentation), also when the loaded value is not used.
+        const bool has_next_row = d + 1 < ITERATIONS;
         if constexpr (is_fp32_dest_acc_en) {
             // Guarded against the large negative values -|a-b| reaches, which the unguarded
             // _sfpu_exp_fp32_accurate_unsafe_ is not.
             result = result + calculate_log1p_fp32<true>(_sfpu_exp_fp32_accurate_(-gap));
 
             // Between the sum and its store.
-            b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
+            if (has_next_row) {
+                b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
+            }
         } else {
             // exp_21f, the exponential exp itself uses for a bfloat16 result. Its argument
             // is -|a-b| <= 0, so the only bound it needs is the lower one: capping the gap at
@@ -134,9 +140,13 @@ inline void calculate_sfpu_logaddexp(
             // Between the correction and the sum, and between the sum and its rounding. The
             // second operand goes first: the register of the first still holds max(a, b)
             // until the sum has read it.
-            b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
+            if (has_next_row) {
+                b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
+            }
             result = result + correction;
-            a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi + 1];
+            if (has_next_row) {
+                a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi + 1];
+            }
 
             // SFPSTORE would truncate to bfloat16, so round first, the way calculate_log1p and
             // exp round their own bfloat16 results. The hardware rounds a tie away from zero
