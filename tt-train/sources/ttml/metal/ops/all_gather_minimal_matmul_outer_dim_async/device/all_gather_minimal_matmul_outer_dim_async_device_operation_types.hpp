@@ -34,6 +34,8 @@ struct AllGatherMinimalMatmulOuterDimAsyncParams {
     bool gather_in0 = false;  // the gathered tensor is the matmul's first operand (in0), otherwise it's in1
     // The gather buffer gets the device's own stripe too.
     bool copy_local_stripe = false;
+    // With it the senders start behind a barrier.
+    std::optional<ttnn::GlobalSemaphore> barrier_semaphore;
 };
 
 struct AllGatherMinimalMatmulOuterDimAsyncInputs {

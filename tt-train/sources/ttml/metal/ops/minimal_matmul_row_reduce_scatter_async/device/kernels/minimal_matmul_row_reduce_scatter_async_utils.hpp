@@ -14,7 +14,7 @@ inline constexpr uint32_t kForward = 0;
 inline constexpr uint32_t kBackward = 1;
 // Compile-time args of the data movers and of send_on_grid.cpp before their tensor accessors (and the sender's route).
 inline constexpr uint32_t kDmScalarCtArgs = 31;
-inline constexpr uint32_t kSendScalarCtArgs = 18;
+inline constexpr uint32_t kSendScalarCtArgs = 19;
 // Devices use different Ethernet cores for the same link, so the layout is per device.
 // DST tiles every compute config has (fp32 accumulation, half sync).
 inline constexpr uint32_t kMinDstTiles = 4;

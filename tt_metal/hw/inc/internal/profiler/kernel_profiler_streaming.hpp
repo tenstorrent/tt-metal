@@ -554,33 +554,33 @@ struct stackCanaryScope {};  // FW builds and active ERISC: no kernel stack floo
 // NOT SUPPORTED on this backend, kept as null macros so the shared call sites compile: sum zones
 // (llk_io_{pack,unpack}.h "CB-COMPUTE-*" accumulators) are a DRAM-profiler feature; the streaming wire ships
 // every zone whole instead of summing on device.
-#define DeviceZoneScopedSumN1(name) (void(name))
-#define DeviceZoneScopedSumN2(name) (void(name))
+#define DeviceZoneScopedSumN1(name) (static_cast<void>(name))
+#define DeviceZoneScopedSumN2(name) (static_cast<void>(name))
 
 #else
 
 // Zero codegen when profiling is off.
-#define DeviceValidateProfiler(condition) (void(sizeof(condition)))
+#define DeviceValidateProfiler(condition) (static_cast<void>(sizeof(condition)))
 
-#define DeviceZoneScopedMainN(name) (void(name))
+#define DeviceZoneScopedMainN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedMainChildN(name) (void(name))
+#define DeviceZoneScopedMainChildN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedN(name) (void(name))
+#define DeviceZoneScopedN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedNIf(name, active) (void(name), void(sizeof(active)))
+#define DeviceZoneScopedNIf(name, active) (static_cast<void>(name), static_cast<void>(sizeof(active)))
 
-#define DeviceZoneScopedSumN1(name) (void(name))
+#define DeviceZoneScopedSumN1(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedSumN2(name) (void(name))
+#define DeviceZoneScopedSumN2(name) (static_cast<void>(name))
 
-#define DeviceRecordEvent(event_id) (void(sizeof(event_id)))
+#define DeviceRecordEvent(event_id) (static_cast<void>(sizeof(event_id)))
 
 #define DeviceTraceOnlyProfilerInit()
 
-#define DeviceZoneSetCounter(counter) (void(sizeof(counter)))
+#define DeviceZoneSetCounter(counter) (static_cast<void>(sizeof(counter)))
 
-#define DeviceTimestampedData(data_id, data) (void(sizeof(data_id) + sizeof(data)))
+#define DeviceTimestampedData(data_id, data) (static_cast<void>(sizeof(data_id) + sizeof(data)))
 
 #define DeviceProfilerInit()
 
@@ -600,10 +600,10 @@ struct stackCanaryScope {};  // FW builds and active ERISC: no kernel stack floo
 #define StopPerfCounters()
 #define RecordPerfCounters()
 
-#define SYNC_WAIT(name, key) (void(sizeof(key)))
+#define SYNC_WAIT(name, key) (static_cast<void>(sizeof(key)))
 #define SYNC_WAIT_ZONE(name)
-#define SYNC_WAIT_KEY(name, key) (void(sizeof(key)))
-#define SYNC_SIGNAL(name, key) (void(sizeof(key)))
-#define SYNC_SIGNAL_NOC_ADDR(name, addr, noc) (void(sizeof(addr) + sizeof(noc)))
+#define SYNC_WAIT_KEY(name, key) (static_cast<void>(sizeof(key)))
+#define SYNC_SIGNAL(name, key) (static_cast<void>(sizeof(key)))
+#define SYNC_SIGNAL_NOC_ADDR(name, addr, noc) (static_cast<void>(sizeof(addr) + sizeof(noc)))
 
 #endif
