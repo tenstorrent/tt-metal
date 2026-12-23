@@ -55,7 +55,13 @@ def run_main(monkeypatch):
         monkeypatch.setenv("PREFILL_PRODUCER_DRAIN_ACKS", "1" if drain_acks else "0")
         pushes = []
         stats = types.SimpleNamespace(
-            total_chunks=CHUNKS, total_pushes=CHUNKS, completed=1, wall_s=1.0, push_ms=[1.0], resident={}
+            total_chunks=CHUNKS,
+            valid_tokens=CHUNKS * 1024,
+            total_pushes=CHUNKS,
+            completed=1,
+            wall_s=1.0,
+            push_ms=[1.0],
+            resident={},
         )
         with mock.patch.object(producer.ttnn, "H2DStreamService") as service, mock.patch.object(
             producer, "connect_layer_completion_channel", return_value=object() if channel else None

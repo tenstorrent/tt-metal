@@ -538,3 +538,48 @@ def test_glm54_multi_turn_resume_requires_valid_sliding_window_cache(env, monkey
         turns(159)
     for length, resume in [(96, 96), (127, 96), (129, 128), (160, 160)]:
         assert turns(length)[1][0].actual_start == resume
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_continuous_trace_refill(env, monkeypatch, width):
+    """The trace source admits C after A retires. B's prefix and lookahead stay bound to B."""
+    from queue import SimpleQueue
+    from unittest.mock import Mock
+
+    env(forward_chunks=width, sp=1)
+    monkeypatch.setattr(producer, "MTP_LEVELS", 1)
+    cfg = make_cfg(
+        num_users=2, max_requests=3, slot_lengths={0: C, 1: C + 32}, interleave="round_robin", forward_chunks=width
+    )
+    batch = producer.ContinuousBatch(2, C, MAX_SEQ_LEN, width)
+    retired = SimpleQueue()
+    sent = []
+    sources = iter([[7] * C, [11] * C + [13] * 32, [17] * C])
+
+    def push(pushes):
+        rows, mtp, _ = producer._forward_payload(pushes, batch.tokens)
+        for k, p in enumerate(producer._partial_runs_last(pushes)):
+            sent.append((rows[0, 0, k * C], mtp[0, 0, k * (mtp.shape[-1] // width)]))
+            retired.put(((p.slot_id, p.actual_start, p.actual_end), False))
+        return 1.0
+
+    stats = producer._run_continuous(cfg, batch, lambda _: next(sources), push, retired, Mock())
+    pad = producer.MTP_PAD_TOKEN_ID
+    assert sent == [(7, pad), (11, 13), (17, pad), (13, pad)]
+    assert (stats.completed, stats.total_chunks, stats.valid_tokens) == (3, 4, 3 * C + 32)
+    assert not batch.active
+
+
+def test_continuous_rejects_acks_outside_ownership(expect_error):
+    from models.demos.common.prefill.runners.layer_completion_ring_reader import Completion
+
+    clock = producer._ChunkRetireClock()
+    key = (0, 0, 1024)
+    ack = Completion(*key, 0, 1, 0)
+    with expect_error(ValueError, "unpublished"):
+        clock.on_ack(ack, require_push=True)
+    clock.on_push(key)
+    clock.on_ack(ack, require_push=True)
+    clock.on_retire(key, 1.0)
+    with expect_error(ValueError, "retired"):
+        clock.on_ack(ack, require_push=True)

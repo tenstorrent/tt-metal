@@ -86,7 +86,7 @@ class LayerCompletionRingReader:
             side-queued per chunk instead of stalling the ring. Default: always ready.
         on_completion(completion): action for each processed message. Default: none.
         on_chunk_complete(key, coverage): fired when a chunk covers chunk_layers layers,
-            just before it is evicted. Default: none.
+            after its coverage has been evicted. Default: none.
         poll_idle_s: sleep quantum for wait_for when nothing is actionable.
     """
 
@@ -132,16 +132,17 @@ class LayerCompletionRingReader:
         cov = self._coverage(c)
         cov.add_span(c, self._num_layers)
         self._on_completion(c)
-        self.total_layers += c.layer_end - c.layer_start
-        self.processed += 1
         if cov.is_complete(self._chunk_layers):
-            self._on_chunk_complete(cov.key, cov)
             if cov.side_queue:
                 raise RuntimeError(
                     f"[ring-reader] chunk {cov.key} completed with blocked completions: {list(cov.side_queue)}"
                 )
             del self._chunks[cov.key]
             self.completed_chunks += 1
+            self._on_chunk_complete(cov.key, cov)
+        # A cumulative waiter may reuse a key as soon as it observes this count.
+        self.processed += 1
+        self.total_layers += c.layer_end - c.layer_start
 
     def _retry_side_queues(self) -> bool:
         """Re-test side-queued messages, oldest chunk first. True if any became actionable."""
@@ -246,14 +247,18 @@ class LayerCompletionDrain:
         except BaseException as e:  # surfaced on the caller's thread by wait_for() / stop()
             self._error = e
 
+    def check(self) -> None:
+        """Surface a reader failure while the producer is issuing or waiting for a free slot."""
+        if not self._thread.is_alive():
+            if self._error is not None:
+                raise self._error
+            raise RuntimeError("[ring-reader] drain thread stopped before the expected completions arrived")
+
     def wait_for(self, expected_layers: int, timeout_s: float = 600.0) -> int:
         """Block until `expected_layers` (span-summed, cumulative since start()) are processed."""
         deadline = time.perf_counter() + timeout_s
         while self.reader.total_layers < expected_layers:
-            if not self._thread.is_alive():
-                if self._error is not None:
-                    raise self._error
-                raise RuntimeError("[ring-reader] drain thread stopped before the expected completions arrived")
+            self.check()
             if time.perf_counter() > deadline:
                 snapshot = ", ".join(
                     f"chunk {key}: {cov.layers_accounted}/{self.reader._chunk_layers} layers"

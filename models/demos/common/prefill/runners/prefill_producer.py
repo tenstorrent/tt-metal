@@ -8,6 +8,7 @@ import functools
 import json
 import math
 import os
+import queue
 import random
 import sys
 import threading
@@ -36,6 +37,7 @@ from models.demos.common.prefill.prefill_chunk import (
     sentinel_metadata,
     validate_media_refs,
 )
+from models.demos.common.prefill.runners.continuous_batch import ChunkPush, ContinuousBatch
 from models.demos.common.prefill.runners.kv_error_bars import KvErrorBars
 from models.demos.common.prefill.runners.layer_completion_ring_reader import (
     chunk_key,
@@ -244,14 +246,6 @@ def _h2d_forward_rows(chunks, starts):
     assert all(len(t) == CHUNK_SIZE for t in chunks), f"every chunk is {CHUNK_SIZE} tokens"
     tokens = pack_forward_tokens(chunks, starts, sp)
     return _to_host_array(torch.tensor(tokens, dtype=torch.int64).view(sp, 1, len(tokens) // sp))
-
-
-class ChunkPush(NamedTuple):
-    slot_id: int
-    chunk_idx: int
-    actual_start: int
-    actual_end: int
-    actual_isl: int
 
 
 def _forward_payload(pushes: list, pool_of) -> tuple:
@@ -709,6 +703,7 @@ class RunStats:
     completed: int
     wall_s: float
     total_chunks: int = 0
+    valid_tokens: int = 0
 
 
 class _ChunkRetireClock:
@@ -731,9 +726,11 @@ class _ChunkRetireClock:
         with self._lock:
             self._pushed.setdefault(key, deque()).append(self.warmup)
 
-    def on_ack(self, c) -> None:
+    def on_ack(self, c, *, require_push: bool = False) -> None:
         key = chunk_key(c)
         with self._lock:
+            if require_push and not self._pushed.get(key):
+                raise ValueError(f"completion for an unpublished or retired chunk {key}")
             now = time.perf_counter()
             self._first_ack.setdefault(key, now)
             self._acks[key] = self._acks.get(key, 0) + 1
@@ -759,6 +756,70 @@ class _ChunkRetireClock:
         )
 
 
+def _run_continuous(cfg, batch, pool_of, push_fn, retired, drain) -> RunStats:
+    """Feed fresh trace requests through the same admission and packed payload path as live inputs."""
+    start = time.perf_counter()
+    stats = RunStats({}, 0, [], 0, 0.0)
+    rng = random.Random(cfg.seed)
+    submitted = 0
+    admitted = {}
+    latency_ms = []
+    deadline = start + cfg.duration_s
+    last_progress = start
+    while True:
+        # An exhausted request still owns its slot until its last outstanding range retires.
+        while not retired.empty():
+            key, failed = retired.get_nowait()
+            result = batch.retire(key, failed)
+            last_progress = time.perf_counter()
+            if result:
+                _, entered = admitted.pop(key[0])
+                elapsed = last_progress - entered
+                logger.info(
+                    f"[producer] REQUEST_DONE id={result.request_id} slot={key[0]} status={result.status} "
+                    f"tokens={result.length} elapsed_ms={elapsed * 1000:.3f}"
+                )
+                if result.status == "completed":
+                    stats.completed += 1
+                    latency_ms.append(elapsed * 1000)
+        drain.check()
+        while batch.free_slot is not None and submitted < cfg.max_requests and time.perf_counter() < deadline:
+            slot = _Slot(batch.free_slot)
+            _new_request(slot, submitted, cfg, rng)
+            tokens = pool_of(slot.slot_id)
+            if len(tokens) < slot.actual_isl:
+                raise ValueError(f"slot {slot.slot_id} has too few prompt tokens")
+            admitted[slot.slot_id] = (submitted, time.perf_counter())
+            batch.submit(submitted, tokens[: slot.actual_isl])
+            submitted += 1
+        if not batch.active:
+            break
+        pushes = batch.issue(rng if cfg.interleave == "random" else None)
+        if pushes:
+            if cfg.p_gap and rng.random() < cfg.p_gap:
+                time.sleep(rng.uniform(*cfg.gap_ms) / 1000.0)
+            for p in pushes:
+                if p.actual_start == 0:
+                    request_id, entered = admitted[p.slot_id]
+                    elapsed_ms = (time.perf_counter() - entered) * 1000
+                    logger.info(f"[producer] FIRST_PUSH id={request_id} slot={p.slot_id} elapsed_ms={elapsed_ms:.3f}")
+            stats.push_ms.append(push_fn(pushes))
+            stats.total_pushes += 1
+            stats.total_chunks += len(pushes)
+            stats.valid_tokens += sum(p.actual_end - p.actual_start for p in pushes)
+            last_progress = time.perf_counter()
+        else:
+            if time.perf_counter() - last_progress > 600:
+                raise TimeoutError(f"no completions for live slots {list(admitted)}")
+            time.sleep(0.001)
+    stats.wall_s = time.perf_counter() - start
+    if latency_ms:
+        logger.info(
+            f"[producer] REQUEST_LATENCY_MS p95={_percentile(sorted(latency_ms), 0.95):.3f} n={len(latency_ms)}"
+        )
+    return stats
+
+
 def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, sleep_fn=time.sleep, rng=None):
     """Push cfg's requests as forwards: ``push_fn(pushes) -> ms`` gets one forward's ChunkPush list, a single chunk
     at forward_chunks == 1. Above that, each forward takes one run of consecutive chunks per slot (round-robin or
@@ -778,6 +839,7 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
     push_ms: list = []
     total_pushes = 0
     total_chunks = 0
+    valid_tokens = 0
     completed = 0
     round_robin_cursor = -1
     start = now_fn()
@@ -816,11 +878,12 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
                 next_req_id += 1
 
     def send(runs: list) -> None:
-        nonlocal total_pushes, total_chunks
+        nonlocal total_pushes, total_chunks, valid_tokens
         pushes = [push for _, run in runs for push in run]
         push_ms.append(push_fn(pushes))
         total_pushes += 1
         total_chunks += len(pushes)
+        valid_tokens += sum(p.actual_end - p.actual_start for p in pushes)
         for slot, run in runs:
             for push in run:
                 advance(slot, push)
@@ -889,6 +952,7 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
         completed=completed,
         wall_s=now_fn() - start,
         total_chunks=total_chunks,
+        valid_tokens=valid_tokens,
     )
 
 
@@ -2181,6 +2245,32 @@ def main() -> None:
     cfg.slot_lengths = slot_lengths
 
     retire_clock = _ChunkRetireClock()
+    # Loop requests share an ordered, forward-only pipeline. A fresh request may reuse a slot
+    # only once the reader has consumed every old range, including any remote MTP records.
+    continuous = PASS_SCHEDULE is not None and not cfg.multi_turn_prob and cfg.max_requests > 1
+    if continuous and not cfg.drain_acks:
+        raise ValueError("fresh loop requests require PREFILL_PRODUCER_DRAIN_ACKS=1 for safe slot reuse")
+    batch = ContinuousBatch(cfg.num_users, CHUNK_SIZE, MAX_SEQ_LEN, FORWARD_CHUNKS) if continuous else None
+    retired = queue.SimpleQueue()
+    if continuous:
+        if cfg.p_burst or cfg.verify:
+            raise ValueError("continuous loop prefill needs a draining producer without burst or migration")
+        expected_ids = set(PASS_SCHEDULE.ack_ids(0, NUM_LAYERS))
+        expected_ids.update(range(PASS_SCHEDULE.num_layers, PASS_SCHEDULE.num_layers + MTP_DECODE_LEVELS))
+
+    def trace_tokens(slot_id):
+        return pools_by_trace[slot_traces[slot_id]]
+
+    def on_retired(key, cov):
+        retire_clock.on_retire(key, time.perf_counter())
+        if continuous:
+            actual_ids = {i for lo, hi in cov.intervals for i in range(lo, hi)}
+            if actual_ids != expected_ids:
+                raise ValueError(f"unexpected completion IDs for {key}: {actual_ids ^ expected_ids}")
+            if not retire_clock.warmup:
+                retired.put((key, cov.failed))
+            elif cov.failed:
+                raise RuntimeError(f"warmup failed for {key}")
 
     def push_forward(pushes: list) -> float:
         for p in pushes:
@@ -2190,7 +2280,8 @@ def main() -> None:
         for p in pushes:
             retire_clock.on_push((p.slot_id, p.actual_start, p.actual_end))
         push_start = time.perf_counter()
-        _push(service, payload_bytes, *_forward_payload(pushes, lambda slot_id: pools_by_trace[slot_traces[slot_id]]))
+        tokens = batch.tokens if continuous and not retire_clock.warmup else trace_tokens
+        _push(service, payload_bytes, *_forward_payload(pushes, tokens))
         return (time.perf_counter() - push_start) * 1000.0
 
     # Drains from the first push to the last barrier: the completion rings are bounded, so a drain that waited
@@ -2199,8 +2290,8 @@ def main() -> None:
         completion_channel,
         num_layers=layer_bound,
         chunk_layers=chunk_layers,
-        on_completion=retire_clock.on_ack,
-        on_chunk_complete=lambda key, cov: retire_clock.on_retire(key, time.perf_counter()),
+        on_completion=functools.partial(retire_clock.on_ack, require_push=continuous),
+        on_chunk_complete=on_retired,
     )
     try:
         warmup = _warmup_pushes(cfg, kv_table, slot_traces, pools_by_trace)
@@ -2210,11 +2301,17 @@ def main() -> None:
             for i in range(0, len(warmup), FORWARD_CHUNKS):
                 push_forward(warmup[i : i + FORWARD_CHUNKS])
             service.barrier()
-            wait_for_layer_completions(drain, chunk_layers * len(warmup))
+            if continuous:
+                drain.wait_for(chunk_layers * len(warmup))
+            else:
+                wait_for_layer_completions(drain, chunk_layers * len(warmup))
             retire_clock.warmup = False
             logger.info("[producer] warmup complete; starting the measured request")
 
-        stats = run_schedule(cfg, push_fn=push_forward)
+        if continuous:
+            stats = _run_continuous(cfg, batch, trace_tokens, push_forward, retired, drain)
+        else:
+            stats = run_schedule(cfg, push_fn=push_forward)
         service.barrier()
         # One completion per layer per chunk; chunk_layers is what the runner emits (KV-writing layers plus
         # MTP/DFlash extras), not NUM_LAYERS. The count is cumulative, so it includes the warm-up.
@@ -2225,7 +2322,7 @@ def main() -> None:
             drain.stop()
 
     sorted_ms = sorted(stats.push_ms)
-    total_tokens = stats.total_chunks * CHUNK_SIZE
+    total_tokens = stats.valid_tokens
     packing = ""
     if FORWARD_CHUNKS > 1:
         fill = stats.total_chunks / (stats.total_pushes * FORWARD_CHUNKS) if stats.total_pushes else 0.0
