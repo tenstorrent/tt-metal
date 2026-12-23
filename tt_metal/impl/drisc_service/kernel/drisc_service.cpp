@@ -39,11 +39,7 @@ FORCE_INLINE bool carve_ready(uint32_t slot) {
         carve.off = 0;
         const abi::CommandKind kind = abi::command_kind(carve.cmd);
         if (kind == abi::CMD_STREAM) {
-            load_stream_desc(
-                streams[slot],
-                slot,
-                static_cast<uint32_t>(carve.cmd.src_addr),
-                static_cast<uint32_t>(carve.cmd.dst_addr));
+            load_stream_desc(streams[slot], slot, static_cast<uint32_t>(carve.cmd.src_addr));
             carve.state = CARVE_STREAM_NEXT;
         } else if (kind != abi::CMD_BATCH) {
             carve.state = CARVE_SINGLE;
