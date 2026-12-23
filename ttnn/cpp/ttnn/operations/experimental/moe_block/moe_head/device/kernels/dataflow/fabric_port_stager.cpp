@@ -174,7 +174,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
             }
         }
     }
-    if constexpr (row_block::CAPACITY > 1) {
+    if constexpr (row_block::TOTAL_BLOCKS > 1) {
         if (packets_pushed % packets_per_group) {  // (row blocks: the last group padded - the next block's gather
                                                    // writes whole groups from here)
             cb_reserve_back(0, (packets_per_group - packets_pushed % packets_per_group) * tiles_per_packet);
@@ -186,7 +186,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const FabricPortStagerArgs args = read_fabric_port_stager_args();
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(block, args);
         row_block::end(block);

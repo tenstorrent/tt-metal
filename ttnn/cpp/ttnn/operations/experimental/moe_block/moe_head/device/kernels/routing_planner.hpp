@@ -511,7 +511,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
 
     // Keep the full layout for indexing, but never read or route an unwritten
     // suffix. Trace warmup can mark every metadata record real even for a short loop.
-    constexpr uint32_t active_tokens = planner_tokens * row_block::BLOCKS / row_block::CAPACITY;
+    constexpr uint32_t active_tokens = planner_tokens * row_block::ACTIVE_BLOCKS / row_block::TOTAL_BLOCKS;
     static_assert(active_tokens % tokens_per_page == 0);
     const uint32_t planned_tokens = idle ? 0 : active_tokens;
     if (!idle) {  // (an earlier row block's planner plans no token: no rows to read)

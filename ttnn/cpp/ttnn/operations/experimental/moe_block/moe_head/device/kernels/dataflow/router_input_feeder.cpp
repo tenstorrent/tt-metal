@@ -216,7 +216,7 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kNcriscRowsDone) = 1;
         }
     }  // (router iterations)
-    if constexpr (padded_chunk && row_block::CAPACITY > 1) {
+    if constexpr (padded_chunk && row_block::TOTAL_BLOCKS > 1) {
         // (the live row tiles read: zero for the next row block's BRISC write - see the top)
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kLiveRowTiles) = 0;
     }
@@ -236,7 +236,7 @@ void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const InputFeederArgs args = read_input_feeder_args(
         moe_block_args::arg_pointer(0), read_router_common_args(moe_block_args::common_pointer(0)));
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args, block);
         row_block::end(block);
