@@ -149,6 +149,20 @@ __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w
 template <uint32_t FULL>
 FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows) {
     if (rows == FULL) [[likely]] {
+#if defined(ARCH_BLACKHOLE) && defined(TRISC_UNPACK)
+        // Two X tile rows reuse the same weight tiles. Issue each row explicitly so the
+        // unpacker can alternate its two contexts without a runtime row loop. MATH still
+        // accumulates the whole 2x2 block, and the short path keeps the runtime row count.
+        if constexpr (FULL == 2 && row_width == 2 && x_block_k_tiles == 8 && !half_width && !units) {
+            state_configure(weight_cb, x_cb, __builtin_LINE());
+            for (uint32_t k = 0; k < x_block_k_tiles; ++k) {
+                const uint32_t w = w_index + k * row_width;
+                llk_unpack_AB_matmul(x_cb, weight_cb, x_index + k, w, row_width, 1, x_block_k_tiles);
+                llk_unpack_AB_matmul(x_cb, weight_cb, x_index + x_block_k_tiles + k, w, row_width, 1, x_block_k_tiles);
+            }
+            return;
+        }
+#endif
         matmul_block_k(
             x_cb, weight_cb, x_index, w_index, 0, false, row_width, FULL, x_block_k_tiles, x_block_k_tiles, row_width);
     } else {
