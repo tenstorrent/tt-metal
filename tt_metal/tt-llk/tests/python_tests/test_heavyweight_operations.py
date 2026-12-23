@@ -37,6 +37,7 @@ from helpers.golden_generator.heavyweight.operations import (
     MatmulLayout,
     MatmulSpec,
     Op,
+    OpConfig,
     Out,
     Registers,
     ReuseDestLayout,
@@ -125,7 +126,6 @@ def test_the_float32_src_family_matches_the_harness(arch):
                 out_format,
                 operands=2,
                 geometry=Geometry(num_faces=4, face_r_dim=16),
-                tiles_per_output=1,
                 dest_format=dest_format,
                 dest_acc=dest_acc,
             )
@@ -414,13 +414,13 @@ def test_get_golden_refuses_anything_but_a_spec(not_a_spec):
 # Building a chain versus running one
 
 
-def _int8_config(golden, tiles_per_output=1):
+def _int8_config(golden, layout=None):
     _, cfg = golden._make_config(
         DataFormat.Int8,
         DataFormat.Int8,
         operands=2,
         geometry=Geometry(num_faces=4, face_r_dim=16),
-        tiles_per_output=tiles_per_output,
+        layout=layout,
         dest_format=None,
         dest_acc=True,
     )
@@ -437,7 +437,7 @@ def test_building_a_chain_does_not_warn_and_running_one_warns_once(monkeypatch):
     monkeypatch.setattr(
         golden.blocks, "fpu_warn_split_unmodelled", lambda label: said.append(label)
     )
-    cfg = _int8_config(golden, tiles_per_output=4)
+    cfg = _int8_config(golden, FoldLayout(num_tiles_per_output=4))
     golden.build_chain(cfg)
     golden.build_chain(cfg)
     assert said == []
@@ -522,7 +522,6 @@ def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
         l1_format,
         operands=1,
         geometry=geometry,
-        tiles_per_output=1,
         dest_format=None,
         dest_acc=True,
     )
@@ -538,13 +537,13 @@ def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
 # Golden.run_l1 inputs
 
 
-def _config(golden, operands, tiles_per_output=1):
+def _config(golden, operands, layout=None):
     _, cfg = golden._make_config(
         DataFormat.Float16_b,
         DataFormat.Float16_b,
         operands=operands,
         geometry=Geometry(num_faces=4, face_r_dim=16),
-        tiles_per_output=tiles_per_output,
+        layout=layout,
         dest_format=None,
         dest_acc=False,
     )
@@ -577,7 +576,7 @@ def test_run_l1_takes_named_tile_slots_for_a_folding_chain():
         golden.source(0, 1): _l1(golden, 10),
         golden.source(1, 1): _l1(golden, 20),
     }
-    out = golden.run_l1(buffers, _config(golden, 2, tiles_per_output=2))
+    out = golden.run_l1(buffers, _config(golden, 2, FoldLayout(num_tiles_per_output=2)))
     assert _unpacked(golden, out) == [33.0]
 
 
@@ -594,7 +593,7 @@ def test_run_l1_takes_the_reuse_dest_seed_as_operand_0s_own_tile():
         golden.source(1, 0): _l1(golden, 2),
         golden.source(1, 1): _l1(golden, 20),
     }
-    out = golden.run_l1(buffers, _config(golden, 2, tiles_per_output=2))
+    out = golden.run_l1(buffers, _config(golden, 2, ReuseDestLayout(inner_dim=2)))
     # Dest = seed + B0, then Dest += B1: 1 + 2 + 20.
     assert _unpacked(golden, out) == [23.0]
 
@@ -605,7 +604,8 @@ def test_run_l1_names_the_inputs_a_sequence_cannot_supply():
         ValueError, match="missing.*in0_t1"
     ):  # allow-pytest.raises: host-only test
         golden.run_l1(
-            [_l1(golden, 1), _l1(golden, 2)], _config(golden, 2, tiles_per_output=2)
+            [_l1(golden, 1), _l1(golden, 2)],
+            _config(golden, 2, FoldLayout(num_tiles_per_output=2)),
         )
 
 
@@ -616,6 +616,22 @@ def test_run_l1_refuses_a_buffer_the_chain_never_reads():
         ValueError, match="never reads.*in2"
     ):  # allow-pytest.raises: host-only test
         golden.run_l1(buffers, _config(golden, 2))
+
+
+def test_run_l1_refuses_a_config_without_the_ops_layout():
+    """A hand-built matmul config left at the default FoldLayout has no
+    ct_dim, so it is refused up front rather than failing mid-build."""
+    golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
+    cfg = OpConfig(
+        in_formats=[DataFormat.Float16_b] * 2,
+        out_format=DataFormat.Float16_b,
+        dest_format=DataFormat.Float16_b,
+        geometry=Geometry(num_faces=4, face_r_dim=16),
+    )
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        TypeError, match="needs cfg.layout to be a MatmulLayout, got FoldLayout"
+    ):  # allow-pytest.raises: host-only test
+        golden.run_l1([_l1(golden, 1), _l1(golden, 2)], cfg)
 
 
 # ---------------------------------------------------------------------------

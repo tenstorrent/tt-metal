@@ -76,13 +76,16 @@ class OpConfig:
     out_format: DataFormat
     dest_format: DataFormat
     geometry: Geometry = field(default_factory=Geometry)
-    #: Input tiles folded into each output tile.
-    tiles_per_output: int = 1
     #: Output tiles, one ``Out`` slot each.
     output_tiles: int = 1
     #: Instance of the op's :attr:`Golden.LAYOUT`.
     layout: object = field(default_factory=FoldLayout)
     pack: PackEffects = field(default_factory=PackEffects)
+
+    @property
+    def tiles_per_output(self) -> int:
+        """Input tiles folded into each output tile, read off the layout."""
+        return self.layout.tiles_per_output
 
 
 def check_source_layout(
@@ -145,6 +148,12 @@ class Golden:
 
     def chain_for(self, cfg: OpConfig) -> Chain:
         """Build the chain for a run, record it and warn once."""
+        # run resolves the layout, but a hand-built cfg for run_l1 may not.
+        if not isinstance(cfg.layout, self.LAYOUT):
+            raise TypeError(
+                f"{type(self).__name__} needs cfg.layout to be a "
+                f"{self.LAYOUT.__name__}, got {type(cfg.layout).__name__}"
+            )
         chain = self.build_chain(cfg)
         self.last_chain = chain
         self.warn_unmodelled(cfg)
@@ -464,7 +473,6 @@ class Golden:
         *,
         operands: int,
         geometry: Geometry,
-        tiles_per_output: int,
         dest_format: Optional[DataFormat],
         dest_acc: Union[bool, DestAccumulation],
         output_tiles: int = 1,
@@ -492,7 +500,6 @@ class Golden:
                 dest_format, in_formats[0], dest_acc
             ),
             geometry=geometry,
-            tiles_per_output=tiles_per_output,
             output_tiles=output_tiles,
             layout=layout,
             pack=pack,
@@ -583,7 +590,6 @@ class Golden:
             out_format,
             operands=len(stimuli),
             geometry=geometry,
-            tiles_per_output=layout.tiles_per_output,
             output_tiles=output_tiles,
             layout=layout,
             dest_format=dest_format,

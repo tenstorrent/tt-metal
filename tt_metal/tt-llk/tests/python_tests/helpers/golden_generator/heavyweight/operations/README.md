@@ -228,9 +228,8 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `out_format` | required | L1 format to pack to. |
 | `dest_format` | required | **Cannot be inferred from `out_format`.** Dest follows the *unpacker's* output, i.e. the input format. Derive it with `blocks.dest_format_for(in_format, dest_acc)`. |
 | `geometry` | `Geometry()` | The run's tile shape (`num_faces`, `face_r_dim`) and L1 layout flags, passed as `geometry=` to every block call. |
-| `tiles_per_output` | `1` | Input tiles folded into one output tile. *How* they fold is the operation's business. |
 | `output_tiles` | `1` | Output tiles the chain produces, one `Out` slot each. |
-| `layout` | `FoldLayout()` | An instance of the op's `LAYOUT` as the run passed it, read as attributes (`cfg.layout.ct_dim`), for a chain whose indexing needs more than the two counts above (matmul's `ct_dim`, reuse-dest's `output_tiles_in_block`). |
+| `layout` | `FoldLayout()` | An instance of the op's `LAYOUT` as the run passed it, read as attributes (`cfg.layout.ct_dim`). `cfg.tiles_per_output`, the input tiles folded into one output tile, is read off it. `chain_for` refuses another op's layout class. |
 | `pack` | `PackEffects()` | The packer's effects, below. |
 
 `PackEffects` fields:

@@ -174,7 +174,7 @@ class MatmulGolden(Golden):
 
         K tile is the outer loop, as in the kernel, and every Dest write rounds.
         """
-        ct, kt = cfg.layout.ct_dim, cfg.tiles_per_output
+        ct, kt = cfg.layout.ct_dim, cfg.layout.kt_dim
         unpack = {Reg.SRC_A: self.l1_to_srcA, Reg.SRC_B: self.l1_to_srcB}
         chain = Chain()
         for out in range(cfg.output_tiles):
