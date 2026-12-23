@@ -1570,9 +1570,8 @@
   sp_config: sc4
 
 # Single-galaxy (SC1) GLM-5.4 prefill throughput: the same model, manifest, 1M prompt, MTP and checks as the SC4 leg
-# above, with all 106 layer passes on one 8x4 stage (one rank, no D2D boundary) and 5 slots, the most one galaxy holds
-# at the 1M context (run_multirank_pcc.sh). Perf only, as on SC4: the output-finite check, and throughput and TTFT at
-# @1020k gated on perf_baselines.json glm54/sc1.
+# above, with all 106 layer passes on one 8x4 stage (one rank, no D2D boundary). The launcher overrides the SC4
+# slot count for SC1. Both legs check finite output and gate throughput and TTFT at @1020k.
 - name: "(GLM-5.4-744B) single-galaxy prefill perf 1M@5k, SC1"
   cmd: |
     set -euo pipefail

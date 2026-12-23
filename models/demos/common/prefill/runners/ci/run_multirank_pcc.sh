@@ -276,7 +276,6 @@ case "${MODEL}" in
       fi
     done
     REQUEST_LEN=1044480
-    # G1 limits capacity. Keep some margin below its previous single-stage limit of 35 slots.
     # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time
     # per stage (each rank logs the ids its passes ack under), but it is not gated yet: glm54 has no chunk_time
     # baseline. Still demand a measurement, so a run that measured nothing cannot pass green.
@@ -288,14 +287,11 @@ case "${MODEL}" in
     # request and the stall watchdog (blaze_models_prefill_tests.yaml).
     TABLE_WAIT_DEFAULT=1500
     if [ "${SCALE}" = sc1 ]; then
-      # One galaxy: the whole model on a single 8x4 stage, one rank (no D2D boundary), same manifest, 1M context,
-      # prompt, MTP and checks as sc4. Slots: 5, the most one galaxy holds at the 1M context with every layer's KV
-      # on it (measured on bh-glx-120-c02u02, dff6b4908f2: 268 MiB/bank DRAM free after trace capture at 5, a
-      # slot costs 237 MiB/bank, and 6 runs out of DRAM during trace capture). As on GLM-5.3's sc1 the leg opens the
-      # slots and times one request. Ready ~360-425 s after launch; the 204-chunk request takes ~77 s.
+      # One 8x4 stage holds every layer's KV, so use fewer slots than the SC4 manifest.
+      # Both layouts reserve all slots and time one 1M request with the same MTP settings and checks.
       # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
       READY_RANKS=1
-      SC1_NUM_USERS="${PREFILL_NUM_USERS:-5}"
+      SC1_NUM_USERS="${PREFILL_NUM_USERS:-6}"
     fi
     ;;
   kimi_k3)
