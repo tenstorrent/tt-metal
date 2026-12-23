@@ -40,7 +40,7 @@ from ...utils import cache, tensor
 from ...utils.dbcache import DBCacheConfig
 from ...utils.dbcache_runner import DBCache
 from ...utils.tracing import Tracer
-from ..events import PipelineEventCallback
+from ..events import PipelineEventCallback, event_section, null_callback
 from ..pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 from .dbcache_flux3_klein import Flux3KleinCachedBranch, dbcache_diff_mask
 from .packing import (
@@ -275,10 +275,12 @@ class Flux3KleinPipeline(PipelineAPIMixin):
         num_inference_steps: int,
         seed: int = 0,
         on_event: PipelineEventCallback | None = None,
-    ) -> Flux3KleinResult:
+    ) -> list[Image.Image]:
         if negative_prompt is not None:
             raise ValueError("Flux3KleinPipeline takes no negative prompt")
-        return self.generate(Flux3KleinRequest(prompt, seed=seed, steps=num_inference_steps))
+        with event_section(on_event or null_callback, "total"):
+            result = self.generate(Flux3KleinRequest(prompt, seed=seed, steps=num_inference_steps))
+        return [result.image]
 
     def __init__(
         self,
