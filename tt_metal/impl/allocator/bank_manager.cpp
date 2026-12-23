@@ -174,8 +174,13 @@ const allocator::Algorithm* BankManager::get_allocator(uint32_t index) const {
 }
 
 void BankManager::invalidate_allocated_ranges_cache_for_dependent_allocators(uint32_t index) {
-    for (const auto dependent_index : this->dependent_allocators(index)) {
-        allocated_ranges_cache_[dependent_index].reset();
+    // Runs on every allocation and deallocation, so avoid building the dependent_allocators list.
+    if (index != lockstep_index) {
+        allocated_ranges_cache_[lockstep_index].reset();
+        return;
+    }
+    for (uint32_t node = 0; node < num_node_allocators(); ++node) {
+        allocated_ranges_cache_[this->allocator_index(node)].reset();
     }
 }
 
@@ -274,13 +279,11 @@ uint64_t BankManager::allocate_buffer(
     const DeviceAddr size_per_bank = request.size_per_bank;
     const DeviceAddr address_limit = request.address_limit;
 
-    // If there are no dependent allocators, fall back to allocator's single allocator strategy
-    const auto dependent_allocators = this->dependent_allocators(index);
-
+    // If there are no node allocators, fall back to allocator's single allocator strategy.
     // If using single allocator strategy, Algorithm::allocate handles address limit, which means it can only be used
     // with top-down allocation. Otherwise, address limit is used to trim the available ranges regardless of bottom_up
     // vs. top-down allocation
-    if (dependent_allocators.empty()) {
+    if (num_node_allocators() == 0) {
         auto address = alloc->allocate(size_per_bank, bottom_up, address_limit);
         if (!address.has_value()) {
             auto mem_stats = alloc->get_statistics();
