@@ -45,7 +45,7 @@ class DatasetProvider(Protocol):
         ...
 
 
-_DATASET_PROVIDERS: Registry = Registry("dataset provider", "training_config.sft_config.data.provider")
+_DATASET_PROVIDERS: Registry = Registry("dataset provider", "data.provider")
 
 
 def register_dataset_provider(name: str, factory: Callable[..., DatasetProvider]) -> None:

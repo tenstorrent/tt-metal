@@ -2,17 +2,18 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The model a run fine-tunes: its settings, and the providers that find, check and build it.
+"""The model a run trains: its settings, and the providers that find, check and build it.
 
 A model provider makes the model in two steps, so a bad request fails before a device opens. Its factory,
 ``factory(settings, mesh)``, runs with no device open: it finds or fetches the model and checks it against the mesh
-(``MeshPlan``). Its ``build()`` then runs on the open device. ``training_config.sft_config.model.provider`` names it:
+(``MeshPlan``). Its ``build()`` then runs on the open device. ``model.provider`` names it:
 
 - ``hf`` (the default) builds a HuggingFace checkpoint, a local directory or a hub id (``training_config.model_source``),
   with ``ttml.models.check_hf`` and ``from_hf`` (built-in architectures ``llama`` and ``qwen3``;
   ``transformer_config.model_type`` overrides the checkpoint's ``model_type`` when needed).
-- ``register_model_provider`` adds one, for a model that comes from elsewhere (a service's own store, say) or in
-  another format.
+- ``register_model_provider`` adds one, for a model from elsewhere (a service's store, random init, or a non-HF
+  architecture). Non-HF providers set ``exports_hf = False`` and return ``BuiltModel(model, base, hf_spec=None)``;
+  they train with ``tt`` checkpoints (or no checkpoints) and do not need ``model_source`` or ``hf_spec``.
 """
 
 from __future__ import annotations
@@ -30,8 +31,7 @@ from .registry import Registry
 
 
 class LoraSettings(Block):
-    """``training_config.sft_config.lora``: LoRA adapters on the HF projections named in ``target_modules``
-    (``q_proj``, ``v_proj``, ...)."""
+    """LoRA adapters on the projections named in ``target_modules`` (e.g. ``q_proj``, ``v_proj``, ...)."""
 
     r: StrictInt = Field(gt=0)
     alpha: FiniteFloat = Field(gt=0)
@@ -42,13 +42,13 @@ class LoraSettings(Block):
 
 @dataclass(frozen=True)
 class ModelSettings:
-    """The model a run trains, as its config names it: the provider that builds it (``sft_config.model.provider``) and
-    from what (``training_config.model_source``, and ``sft_config.model``'s ``revision`` and ``options``), the
-    implementation and runner (``transformer_config.model_type`` and ``runner_type``; None for the defaults), the
-    sequence length, optional TP ``embedding_placement``, and LoRA (``sft_config.lora``; None trains every weight)."""
+    """The model a run trains, as its config names it: the provider that builds it (``model.provider``) and from what
+    (``training_config.model_source`` — optional for non-HF providers — plus ``revision`` and ``options``), the
+    implementation and runner (``transformer_config.model_type`` and ``runner_type``; None for defaults), the
+    sequence length, optional TP ``embedding_placement``, and LoRA (None trains every weight)."""
 
     provider: str
-    name: str
+    name: Optional[str]
     max_sequence_length: int
     revision: Optional[str] = None
     options: Mapping[str, Any] = field(default_factory=dict)
@@ -77,17 +77,18 @@ class BuiltModel:
 
 
 class ModelProvider(Protocol):
-    """A model a run fine-tunes, as its factory ``factory(settings: ModelSettings, mesh: MeshPlan)`` returns it with no
+    """A model a run trains, as its factory ``factory(settings: ModelSettings, mesh: MeshPlan)`` returns it with no
     device open, after every check it can make there.
 
     Attributes:
         tokenizer: What the data is tokenized with; None when the model ships none.
-        base_model: The base model's name in checkpoints (``adapter_config.json``, ``trainer_state.json``).
+        base_model: The base model's name in checkpoints (``adapter_config.json``, ``trainer_state.json``); may be
+            None for non-HF providers using ``tt`` checkpoints.
         exports_hf: Whether ``build()`` gives an ``hf_spec``, which the ``peft`` and ``hf`` formats need.
     """
 
     tokenizer: Any
-    base_model: str
+    base_model: Optional[str]
     exports_hf: bool
 
     def build(self) -> BuiltModel:
@@ -95,12 +96,11 @@ class ModelProvider(Protocol):
         ...
 
 
-_MODEL_PROVIDERS: Registry = Registry("model provider", "training_config.sft_config.model.provider")
+_MODEL_PROVIDERS: Registry = Registry("model provider", "model.provider")
 
 
 def register_model_provider(name: str, factory: Any) -> None:
-    """Make ``sft_config.model.provider: <name>`` build the model with ``factory(settings, mesh)``, a
-    ``ModelProvider``."""
+    """Make ``model.provider: <name>`` build the model with ``factory(settings, mesh)``, a ``ModelProvider``."""
     _MODEL_PROVIDERS.register(name, factory)
 
 
@@ -127,7 +127,7 @@ def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
     if expanded.is_dir():
         if revision is not None:
             raise ValueError(
-                f"training_config.sft_config.model.revision ({revision!r}) picks a version of a hub model, but "
+                f"model.revision ({revision!r}) picks a version of a hub model, but "
                 f"training_config.model_source {name!r} is a local directory"
             )
         return str(expanded)
@@ -208,10 +208,10 @@ class HfModelProvider:
     def __init__(self, settings: ModelSettings, mesh: MeshPlan) -> None:
         from ttml.models import HfLora, check_hf
 
+        if not isinstance(settings.name, str) or not settings.name.strip():
+            raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
         if settings.options:
-            raise ValueError(
-                f"the hf model provider takes no training_config.sft_config.model.options, got {sorted(settings.options)}"
-            )
+            raise ValueError(f"the hf model provider takes no model.options, got {sorted(settings.options)}")
         self.settings, self.mesh = settings, mesh
         self.directory = resolve_hf_dir(settings.name, settings.revision)
         self.overrides = {**runner_overrides(settings), **_placement_overrides(settings, mesh, self.directory)}

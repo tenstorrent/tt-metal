@@ -2,27 +2,28 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Training jobs: one config in, one training run out, on the existing trainers, from components that plug in.
+"""Training jobs: one config in, one training run out, on registered strategies and pluggable components.
 
     from ttml.jobs import TrainingJob
 
     job = TrainingJob(callbacks=[...])
     try:
-        job.setup(config)   # the YAML train.py reads, as a dict, with a strategy block: sft_config
+        job.setup(config)   # the YAML train.py reads, as a dict, with a strategy block (e.g. sft_config)
         job.train()
     finally:
         job.cleanup()
 
 A run's config is the YAML ``train.py`` and the GRPO examples read (``training_config``, ``device_config``,
-``transformer_config``), with the strategy's own block in ``training_config``: ``sft_config`` for supervised
-fine-tuning. ``ttml.jobs.config`` describes it; ``read_config`` reads it into the run's settings with no device.
-Each component is a module of its own (``model``, ``device``, ``data``, ``checkpoint``, ``sft``), and the ones a model
-bring-up or a service brings its own of are registered by name, for a config to name:
+``transformer_config``), with a registered strategy block in ``training_config`` (``sft_config`` is built in).
+``ttml.jobs.config`` describes it; ``read_config`` reads it into the run's settings with no device. Each component is
+a module of its own (``strategy``, ``model``, ``device``, ``data``, ``checkpoint``, ``sft``), and components a model
+bring-up or service adds are registered by name:
 
-- how the model is provided: ``register_model_provider`` (``sft_config.model.provider``);
-- the data: ``register_dataset_provider`` (``sft_config.data.provider``);
-- the SFT loss: ``ttml.jobs.sft.register_loss`` (``sft_config.loss.type``);
-- the optimizer: ``ttml.optimizers.register_optimizer`` (``training_config.optimizer.type``).
+- a training strategy (e.g. GRPO, or a fused model+loss trainer): ``register_strategy``;
+- a model provider: ``register_model_provider``;
+- a dataset provider: ``register_dataset_provider``;
+- a loss: ``register_loss``;
+- an optimizer: ``ttml.optimizers.register_optimizer``.
 
 Code outside ttml registers them as a plug-in, which ``load_plugins`` loads (see ``ttml.jobs.plugins``).
 """
@@ -50,7 +51,8 @@ from .model import (
     register_model_provider,
 )
 from .plugins import PluginError, load_plugins, loaded_plugins, registered_components
-from .sft import LossSettings, SFTSettings
+from .sft import LossContext, LossSettings, SFTSettings, loss_names, register_loss
+from .strategy import JobStrategy, PreparedRun, register_strategy, strategy_names
 
 __all__ = [
     "BuiltModel",
@@ -59,12 +61,15 @@ __all__ = [
     "DatasetProvider",
     "InMemoryProvider",
     "JobCallback",
+    "JobStrategy",
     "LoraSettings",
+    "LossContext",
     "LossSettings",
     "MeshPlan",
     "ModelProvider",
     "ModelSettings",
     "PluginError",
+    "PreparedRun",
     "RunSettings",
     "SFTSettings",
     "TrainingJob",
@@ -73,9 +78,13 @@ __all__ = [
     "dataset_provider_names",
     "load_plugins",
     "loaded_plugins",
+    "loss_names",
     "model_provider_names",
     "read_config",
     "register_dataset_provider",
+    "register_loss",
     "register_model_provider",
+    "register_strategy",
     "registered_components",
+    "strategy_names",
 ]

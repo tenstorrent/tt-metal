@@ -417,17 +417,18 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
 
 
 def read_config(yaml_config: Mapping[str, Any]) -> Any:
-    """The settings of the run *yaml_config* describes, checked with no device. Its ``training_config`` names the
-    strategy by its block: ``sft_config``."""
+    """The settings of the run *yaml_config* describes, checked with no device. Its ``training_config`` selects a
+    registered :class:`~ttml.jobs.strategy.JobStrategy` by its ``config_key`` (``sft_config`` is built in)."""
+    from .strategy import strategy_config_keys, strategy_for_block
+
     if not isinstance(yaml_config, Mapping):
         raise ValueError(f"the config must be a mapping, got {yaml_config!r}")
     yaml_config = dict(yaml_config)
     _check_top_level_keys(yaml_config)
     block = training_block(yaml_config)
-    if "sft_config" in block:
-        from .sft import read_sft
-
-        return read_sft(yaml_config)
+    strategy = strategy_for_block(block)
+    if strategy is not None:
+        return strategy.read_config(yaml_config)
     if "grpo_config" in block:
         raise ValueError("ttml.jobs doesn't run GRPO yet: its examples run it (tt-train/sources/examples/grpo)")
-    raise ValueError("training_config has no strategy block: ttml.jobs runs sft_config (supervised fine-tuning)")
+    raise ValueError(f"training_config has no strategy block: ttml.jobs runs {', '.join(strategy_config_keys())}")

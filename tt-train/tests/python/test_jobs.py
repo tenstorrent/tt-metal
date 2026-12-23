@@ -87,6 +87,15 @@ def tied_hf_dir(tmp_path_factory):
     return directory
 
 
+@pytest.fixture(scope="module")
+def qwen3_hf_dir(tmp_path_factory):
+    from hf_io_test_helpers import hf_qwen3
+
+    directory = tmp_path_factory.mktemp("qwen3")
+    hf_qwen3(directory, tied=True)
+    return directory
+
+
 @pytest.fixture
 def registries():
     """Every registry as the test found it, afterwards: what a test registers doesn't outlive it."""
@@ -94,10 +103,13 @@ def registries():
     data = importlib.import_module("ttml.jobs.data")
     sft = importlib.import_module("ttml.jobs.sft")
     plugins = importlib.import_module("ttml.jobs.plugins")
+    strategy = importlib.import_module("ttml.jobs.strategy")
     saved = [
         (model._MODEL_PROVIDERS._factories, dict(model._MODEL_PROVIDERS._factories)),
         (data._DATASET_PROVIDERS._factories, dict(data._DATASET_PROVIDERS._factories)),
         (sft._LOSSES._factories, dict(sft._LOSSES._factories)),
+        (strategy._STRATEGIES, dict(strategy._STRATEGIES)),
+        (strategy._BY_CONFIG_KEY, dict(strategy._BY_CONFIG_KEY)),
         (plugins._loaded, dict(plugins._loaded)),
         (ttml.optimizers._py_optimizer_registry, dict(ttml.optimizers._py_optimizer_registry)),
     ]
@@ -519,9 +531,9 @@ def test_an_unknown_component_is_refused_before_a_device_opens(hf_dir, change, m
 
 def test_cheap_checks_fail_before_model_provider_runs(monkeypatch, expect_error):
     """Typos in optimizer/loss/provider/DP batch fail before build_model_provider touches disk or downloads weights."""
-    job_mod = importlib.import_module("ttml.jobs.job")
+    sft_mod = importlib.import_module("ttml.jobs.sft")
     called = []
-    monkeypatch.setattr(job_mod, "build_model_provider", lambda *a, **kw: called.append(a))
+    monkeypatch.setattr(sft_mod, "build_model_provider", lambda *a, **kw: called.append(a))
 
     for bad, msg in [
         (_config(optimizer={"type": "Lion"}), "not an optimizer ttml has"),
@@ -685,10 +697,11 @@ def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(monkeyp
         def load_checkpoint(self, path):
             raise RuntimeError("corrupt checkpoint chunk")
 
-    monkeypatch.setattr(job_mod, "plan_mesh", lambda *_: FakeMesh())
-    monkeypatch.setattr(job_mod, "build_model_provider", lambda *_: FakeModelProvider())
-    monkeypatch.setattr(job_mod.Checkpoints, "find_resume", lambda *_: "/fake/ckpt-step-2")
-    monkeypatch.setattr(job_mod.sft, "build_trainer", lambda *_: FailingTrainer())
+    sft_mod = importlib.import_module("ttml.jobs.sft")
+    monkeypatch.setattr(sft_mod, "plan_mesh", lambda *_: FakeMesh())
+    monkeypatch.setattr(sft_mod, "build_model_provider", lambda *_: FakeModelProvider())
+    monkeypatch.setattr(sft_mod.Checkpoints, "find_resume", lambda *_: "/fake/ckpt-step-2")
+    monkeypatch.setattr(sft_mod, "build_trainer", lambda *_: FailingTrainer())
 
     job = TrainingJob([BrokenCb(), plain, record], dataset=_provider())
     try:
@@ -715,8 +728,8 @@ def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(monkeyp
             if self.fail:
                 raise RuntimeError("boom in train")
 
-    monkeypatch.setattr(job_mod.Checkpoints, "find_resume", lambda *_: None)
-    monkeypatch.setattr(job_mod.sft, "build_trainer", lambda *_: OkThenFailTrainer())
+    monkeypatch.setattr(sft_mod.Checkpoints, "find_resume", lambda *_: None)
+    monkeypatch.setattr(sft_mod, "build_trainer", lambda *_: OkThenFailTrainer())
     record2 = Record()
     job2 = TrainingJob([BrokenCb(), plain, record2], dataset=_provider())
     try:
@@ -725,7 +738,7 @@ def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(monkeyp
         with expect_error(RuntimeError, r"train\(\) runs once per setup\(\)"):
             job2.train()
         # Consecutive setup() without cleanup() closes the previous mesh first.
-        monkeypatch.setattr(job_mod.sft, "build_trainer", lambda *_: OkThenFailTrainer(fail=True))
+        monkeypatch.setattr(sft_mod, "build_trainer", lambda *_: OkThenFailTrainer(fail=True))
         job2.setup(_config())
         assert len(closed) == 2
         with expect_error(RuntimeError, "boom in train"):
@@ -739,7 +752,17 @@ def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(monkeyp
 def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeypatch, expect_error):
     """Device-free checks on Checkpoints: symlink/Unicode safety, keep_last protection, resume identity, revision,
     atomic JSON, and optimizer hyperparameter re-application on resume."""
-    from ttml.jobs.checkpoint import Checkpoints, IDENTITY, STATE_DIR, TRAINER_STATE
+    from ttml.jobs.checkpoint import Checkpoints, IDENTITY, STATE_DIR, TRAINER_STATE, resume_identity
+
+    def make_ckpts(cfg, provider):
+        return Checkpoints(
+            cfg.checkpoint,
+            resume_identity(cfg),
+            provider,
+            lora=cfg.model.lora,
+            revision=cfg.model.revision,
+            provider_name=cfg.model.provider,
+        )
 
     fake_provider = SimpleNamespace(base_model="org/base", exports_hf=True)
     base_peft = _config(out=tmp_path, fmt="peft")
@@ -771,7 +794,7 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     peft_mod = importlib.import_module("ttml.formats.peft")
     monkeypatch.setattr(peft_mod, "export_peft", fake_export_peft)
 
-    ckpts = Checkpoints(_sft_cfg, fake_provider)
+    ckpts = make_ckpts(_sft_cfg, fake_provider)
     ckpts.built = SimpleNamespace(model=object(), base=object(), hf_spec=object(), hf_source_dir=None)
     ckpts.losses.train_loss = float("nan")  # non-finite loss must serialize as null, not NaN
     trainer = SimpleNamespace(step=2, epoch=0)
@@ -793,7 +816,7 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
 
     tt_dir = tmp_path / "tt_runs"
     tt_cfg = read_config(_config(out=tt_dir, fmt="tt"))
-    tt_ckpts = Checkpoints(tt_cfg, fake_provider)
+    tt_ckpts = make_ckpts(tt_cfg, fake_provider)
     (tt_dir / "ckpt-step-4" / STATE_DIR).mkdir(parents=True)  # incomplete (no index.json)
     (tt_dir / "ckpt-step-4" / TRAINER_STATE).write_text("{}\n")
     (tt_dir / "ckpt-step-2" / STATE_DIR).mkdir(parents=True)
@@ -826,13 +849,13 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
             },
         }
     )
-    assert Checkpoints(default_equivalent, fake_provider).find_resume(10) == str(tt_dir / "ckpt-step-2")
+    assert make_ckpts(default_equivalent, fake_provider).find_resume(10) == str(tt_dir / "ckpt-step-2")
 
-    sgd_plain = Checkpoints(
+    sgd_plain = make_ckpts(
         read_config(_config(out=tt_dir, fmt="tt", optimizer={"type": "SGD", "lr": 1e-3})), fake_provider
     )
     monkeypatch.setattr(dcp, "read_header", lambda p: {"step": 2, IDENTITY: sgd_plain.identity})
-    sgd_mom = Checkpoints(
+    sgd_mom = make_ckpts(
         read_config(_config(out=tt_dir, fmt="tt", optimizer={"type": "SGD", "lr": 1e-3, "momentum": 0.9})),
         fake_provider,
     )
@@ -851,11 +874,11 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
         }
     )
     with expect_error(ValueError, r"training_config\.precision"):
-        Checkpoints(prec_cfg, fake_provider).find_resume(10)
+        make_ckpts(prec_cfg, fake_provider).find_resume(10)
 
     amsgrad_cfg = read_config(_config(out=tt_dir, fmt="tt", optimizer={"type": "AdamW", "lr": 1e-3, "amsgrad": True}))
     with expect_error(ValueError, r"training_config\.optimizer\.amsgrad"):
-        Checkpoints(amsgrad_cfg, fake_provider).find_resume(10)
+        make_ckpts(amsgrad_cfg, fake_provider).find_resume(10)
 
     # Checkpoints.load re-applies fresh config scalars while keeping restored steps and moments.
     class FakeOpt:
@@ -941,7 +964,7 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
     # HfModelProvider refuses options; runner_overrides validates runner_type; _pad_token_id handles None ids.
     settings = read_config(_config(hf_dir))
     bad_model = ModelSettings("hf", str(hf_dir), SEQ, options={"extra": 1})
-    with expect_error(ValueError, "takes no training_config.sft_config.model.options"):
+    with expect_error(ValueError, "takes no model.options"):
         HfModelProvider(bad_model, plan_mesh(settings.device))
     with expect_error(ValueError, "runner_type 'bogus'"):
         runner_overrides(ModelSettings("hf", str(hf_dir), SEQ, runner_type="bogus"))
@@ -951,11 +974,149 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
     with expect_error(ValueError, "must be non-negative"):
         _pad_token_id(SimpleNamespace(pad_token_id=-1, eos_token_id=None))
     assert set(registered_components()) == {
-        "training_config.sft_config.model.provider",
-        "training_config.sft_config.data.provider",
-        "training_config.sft_config.loss.type",
-        "training_config.optimizer.type",
+        "strategies",
+        "model_providers",
+        "dataset_providers",
+        "losses",
+        "optimizers",
     }
+    assert ttml.jobs.register_loss is importlib.import_module("ttml.jobs.sft").register_loss
+    assert ttml.jobs.loss_names is importlib.import_module("ttml.jobs.sft").loss_names
+
+
+def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, monkeypatch, expect_error):
+    """A specialized strategy with a fused model+loss trainer plugs into TrainingJob via register_strategy."""
+    from ttml.jobs import PreparedRun, register_strategy, strategy_names
+
+    events: list[str] = []
+    job_mod = importlib.import_module("ttml.jobs.job")
+    monkeypatch.setattr(job_mod, "close_mesh", lambda: events.append("close_mesh"))
+
+    class FusedMesh:
+        def open(self):
+            events.append("open_mesh")
+
+    class FusedModelProvider:
+        tokenizer = None
+        base_model = None
+        exports_hf = False
+
+        def build(self):
+            events.append("build_model")
+            return SimpleNamespace(model="fused_model_and_loss", base="fused_model_and_loss", hf_spec=None)
+
+    class FusedTrainer:
+        def train(self):
+            events.append("fused_step_train")
+
+    class FusedStrategy:
+        name = "fused_sft"
+        config_key = "fused_sft_config"
+
+        def read_config(self, yaml_config):
+            return SimpleNamespace(strategy=self.name, raw=dict(yaml_config["training_config"]["fused_sft_config"]))
+
+        def resume_identity(self, config):
+            return {"strategy": self.name}
+
+        def prepare(self, config, *, dataset=None):
+            events.append("prepare")
+            return PreparedRun(
+                strategy=self,
+                config=config,
+                mesh=FusedMesh(),
+                model_provider=FusedModelProvider(),
+                seed=0,
+                total_steps=3,
+            )
+
+        def build_trainer(self, prepared, built, callbacks):
+            events.append(f"build_trainer:{built.model}")
+            return FusedTrainer()
+
+    register_strategy(FusedStrategy())
+    assert "fused_sft" in strategy_names()
+
+    with expect_error(ValueError, "already registered"):
+        register_strategy(FusedStrategy())
+    with expect_error(ValueError, "more than one strategy block"):
+        read_config({"training_config": {"sft_config": {}, "fused_sft_config": {}}})
+
+    job = TrainingJob()
+    try:
+        job.setup({"training_config": {"fused_sft_config": {"chunk_size": 128}}})
+        assert job.total_steps == 3
+        job.train()
+    finally:
+        job.cleanup()
+    assert events == [
+        "prepare",
+        "open_mesh",
+        "build_model",
+        "build_trainer:fused_model_and_loss",
+        "fused_step_train",
+        "close_mesh",
+    ]
+
+
+def test_non_hf_model_provider_allows_omitted_model_source_and_tt_or_no_checkpoints(tmp_path, registries, expect_error):
+    """Non-HF providers (exports_hf=False, base_model=None) can omit model_source and use format='tt' or no checkpoints."""
+    from ttml.jobs.checkpoint import Checkpoints, resume_identity
+
+    class CustomNonHfProvider:
+        tokenizer = None
+        base_model = None
+        exports_hf = False
+
+        def __init__(self, settings, mesh):
+            self.settings = settings
+
+        def build(self):
+            raise AssertionError("device-free test")
+
+    register_model_provider("custom_non_hf", CustomNonHfProvider)
+
+    base = {
+        "training_config": {
+            "max_steps": 2,
+            "batch_size": 2,
+            "optimizer": {"type": "AdamW", "lr": 1e-3},
+            "sft_config": {
+                "model": {"provider": "custom_non_hf"},
+                "data": {"provider": "in_memory"},
+            },
+        },
+        "transformer_config": {"max_sequence_length": SEQ},
+    }
+    no_ckpt = read_config(base)
+    assert no_ckpt.model.name is None and no_ckpt.checkpoint is None
+
+    tt_cfg = read_config(
+        {
+            **base,
+            "training_config": {
+                **base["training_config"],
+                "checkpoint_dir": str(tmp_path),
+                "sft_config": {**base["training_config"]["sft_config"], "checkpoint": {"format": "tt"}},
+            },
+        }
+    )
+    provider = CustomNonHfProvider(tt_cfg.model, None)
+    ckpts = Checkpoints(tt_cfg.checkpoint, resume_identity(tt_cfg), provider, provider_name="custom_non_hf")
+    assert ckpts.base_model == "custom_non_hf"
+
+    hf_cfg = read_config(
+        {
+            **base,
+            "training_config": {
+                **base["training_config"],
+                "checkpoint_dir": str(tmp_path),
+                "sft_config": {**base["training_config"]["sft_config"], "checkpoint": {"format": "hf"}},
+            },
+        }
+    )
+    with expect_error(ValueError, "save 'tt' checkpoints"):
+        Checkpoints(hf_cfg.checkpoint, resume_identity(hf_cfg), provider, provider_name="custom_non_hf")
 
 
 # ── Device-free: plug-ins ──
@@ -1488,3 +1649,117 @@ def test_a_data_parallel_run_trains_as_one_device_does(hf_dir, fresh_metal_env, 
     # All-reduce gradient averaging across 2 bf16 replicas accumulates ~1-2% relative drift over 3 steps.
     assert two.train == pytest.approx(one.train, rel=2e-2)
     assert two.val == pytest.approx(one.val, rel=2e-2)
+
+
+@pytest.mark.requires_device
+def test_a_non_hf_model_trains_with_tt_and_without_checkpoints(tmp_path, registries):
+    """A custom non-HF ModelProvider (exports_hf=False, hf_spec=None, no model_source) trains with format='tt'
+    (saving and resuming DCP state only) and with no checkpoints."""
+    from ttml.jobs import BuiltModel
+    from ttml.models.llama import Llama, LlamaConfig
+
+    class RandomLlamaProvider:
+        tokenizer = None
+        base_model = None
+        exports_hf = False
+
+        def __init__(self, settings, mesh):
+            self.seq = settings.max_sequence_length
+
+        def build(self):
+            cfg = LlamaConfig(
+                vocab_size=128,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                max_position_embeddings=self.seq,
+            )
+            model = Llama(cfg)
+            return BuiltModel(model=model, base=model, hf_spec=None, hf_source_dir=None)
+
+    register_model_provider("random_llama", RandomLlamaProvider)
+
+    base = {
+        "training_config": {
+            "seed": 0,
+            "batch_size": 2,
+            "validation_batch_size": 2,
+            "max_steps": 2,
+            "eval_every": 0,
+            "optimizer": {"type": "AdamW", "lr": 1e-3},
+            "sft_config": {
+                "model": {"provider": "random_llama"},
+                "data": {"provider": "in_memory"},
+                "eval_on_start": False,
+                "eval_on_end": False,
+            },
+        },
+        "transformer_config": {"max_sequence_length": SEQ},
+    }
+    # 1) No checkpoints at all.
+    record = Record()
+    _run(TrainingJob([record], dataset=_provider()), base)
+    assert record.of("end") == [()] and record.of("save") == []
+
+    # 2) format='tt' saves DCP state only (no HF/PEFT files) and resumes cleanly.
+    tt_cfg = {
+        **base,
+        "training_config": {
+            **base["training_config"],
+            "checkpoint_dir": str(tmp_path),
+            "model_save_interval": 2,
+            "sft_config": {**base["training_config"]["sft_config"], "checkpoint": {"format": "tt"}},
+        },
+    }
+    _run(TrainingJob(dataset=_provider()), tt_cfg)
+    ckpt_dir = tmp_path / "ckpt-step-2"
+    assert sorted(p.name for p in ckpt_dir.iterdir()) == ["state", "trainer_state.json"]
+
+    resumed_cfg = {**tt_cfg, "training_config": {**tt_cfg["training_config"], "max_steps": 3}}
+    job = TrainingJob(dataset=_provider())
+    try:
+        job.setup(resumed_cfg)
+        assert job.trainer.step == 2
+        job.train()
+    finally:
+        job.cleanup()
+    assert (tmp_path / "ckpt-step-3" / "trainer_state.json").is_file()
+
+
+@pytest.mark.requires_device
+def test_a_qwen3_lora_run_validates_and_saves_peft_adapters(qwen3_hf_dir, tmp_path):
+    """Built-in Qwen3 trains through TrainingJob, validates, and writes a PEFT adapter."""
+    record = Record()
+    config = _config(qwen3_hf_dir, tmp_path, max_steps=2, eval_every=2)
+    _run(TrainingJob([record], dataset=_provider()), config)
+    assert [step for step, _ in record.of("eval")] == [0, 2]
+    assert [step for step, _ in record.of("save")] == [2]
+    files = sorted(p.name for p in (tmp_path / "ckpt-step-2").iterdir())
+    assert files == ["adapter_config.json", "adapter_model.safetensors", "trainer_state.json"]
+    adapter = json.loads((tmp_path / "ckpt-step-2" / "adapter_config.json").read_text())
+    assert adapter["base_model_name_or_path"] == str(qwen3_hf_dir) and adapter["r"] == 4
+
+
+@pytest.mark.requires_device
+def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
+    tied_hf_dir, tmp_path, fresh_metal_env, skip_if_host_too_small
+):
+    """Tied-embedding Llama (like Llama-3.2-1B) trains under enable_tp: true via auto-VocabParallel."""
+    skip_if_host_too_small((1, 2), "a tensor-parallel run")
+    record = Record()
+    config = {
+        **_config(tied_hf_dir, tmp_path, max_steps=2, eval_on_start=False, eval_on_end=False),
+        "device_config": {"mesh_shape": [1, 2], "enable_tp": True},
+    }
+    with fresh_metal_env((1, 2), what="a tensor-parallel run"):
+        job = TrainingJob([record], dataset=_provider())
+        try:
+            job.setup(config)
+            assert job.built.base.config.embedding_placement == ttml.models.EmbeddingPlacement.VocabParallel
+            job.train()
+        finally:
+            job.cleanup()
+    assert record.of("end") == [()]
+    assert (tmp_path / "ckpt-step-2" / "adapter_model.safetensors").is_file()
