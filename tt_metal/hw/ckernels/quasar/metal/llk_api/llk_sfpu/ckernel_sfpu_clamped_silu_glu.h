@@ -7,6 +7,8 @@
 #include <cstdint>
 
 #include "cmath_common.h"
+#include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_sigmoid.h"
 
 // Clamped SwiGLU (DeepSeek-V4), a fused binary SFPU op:
@@ -16,11 +18,97 @@
 // gate and up are pinned in dst simultaneously, so the activation runs in one pass with no
 // intermediate materialized to L1/DRAM. See api/compute/clamped_silu_glu.h for the kernel-facing API.
 //
-// _sfpu_sigmoid_ takes its reciprocal from sfpu_reciprocal_iter, which requires vConstFloatPrgm0
-// to hold 2.0f. Nothing on the binary SFPU init path programs it, and a wrong value yields a
-// wrong reciprocal with no fault, so clamped_silu_glu_init below is mandatory.
+// silu comes from _sfpu_silu_bf16_ and _sfpu_silu_fp32_ below. Both take their reciprocal from _sfpu_reciprocal_,
+// which requires vConstFloatPrgm0 to hold 2.0f. Nothing on the binary SFPU init path programs it, so
+// clamped_silu_glu_init is used.
 
 namespace ckernel::sfpu {
+
+// silu(x) = x * sigmoid(x). Below x = -87.34, sigmoid(x) is subnormal, so the SFPU flushes it to 0.
+// But x * sigmoid(x) is still a normal float until x = -91.9. We scale t = e^-|x| by a power of two
+// so that no intermediate value leaves the normal range. The bf16 arm scales by 2^32. The fp32 arm
+// scales by 2^49 and its clamp value is -122.
+constexpr int SILU_BF16_SHIFT = 32;
+constexpr float SILU_BF16_UNSCALE = __builtin_ldexpf(1.0f, -SILU_BF16_SHIFT);  // 2^-32
+constexpr int SILU_FP32_SHIFT = 49;
+constexpr float SILU_FP32_UNSCALE = __builtin_ldexpf(1.0f, -SILU_FP32_SHIFT);  // 2^-49
+constexpr float SILU_FP32_CLAMP = -122.0f;
+constexpr float SILU_ONE_LN2 = 1.442695f;
+
+// t = e^-|x| is in (0, 1] and does not overflow.
+//   silu(x) = x / (1 + t)         for x >= 0
+//   silu(x) = (x * t) / (1 + t)   for x < 0
+// tk = t * 2^32 is a normal float until |x| = 109.5. So x * t = (x * tk) * 2^-32 is a normal float
+// wherever silu(x) is one and 0 elsewhere.
+// The exp_21f construction of _sfpu_exp_21f_bf16_ gives tk. Its bias is 127 + 32 and its xlog2 clamps at 0.
+sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x) {
+    sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);  // -|x|
+    sfpi::vFloat xlog2 = sfpi::max(na * SILU_ONE_LN2 + (127.0f + SILU_BF16_SHIFT), 0.0f);
+    sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
+    sfpi::vInt e = sfpi::exexp(z, sfpi::ExponentMode::Biased);
+    sfpi::vMag m = sfpi::exman(z);
+    sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest);
+    frac = PolynomialEvaluator::eval(frac, EXP_21F_BF16_C0, EXP_21F_BF16_C1, EXP_21F_BF16_C2);
+    sfpi::vFloat tk = sfpi::setexp(frac, e);
+    sfpi::vFloat d = tk * SILU_BF16_UNSCALE + 1.0f;  // 1 + t, in [1, 2]
+    sfpi::vFloat y = _sfpu_reciprocal_<1>(d);
+    // Numerator is x for x >= 0 and x * t for x < 0
+    v_if(x < 0.0f) {
+        x = x * tk;
+        x = x * SILU_BF16_UNSCALE;
+    }
+    v_endif;
+    return x * y;
+}
+
+// t = e^-|x| is in (0, 1] and does not overflow.
+//
+// Below x = -87.34, the product x * t is still normal until x = -91.9. To keep it, the kernel works with
+// tk = t * 2^49 and removes the 2^49 after the multiplication by x. The steps are:
+//   1. -|x| is clamped at -122. For |x| > 122, j = round(-122/ln2) = -176 (j is defined in step 2). Reduction stays
+//      valid (f is tiny).
+//   2. j = round(-|x|/ln2) and
+//      f = -|x| - j * ln2 (Cody-Waite)
+//      The polynomial r = exp(f) is the same as in _sfpu_exp_fp32_accurate_.
+//   3. tk = r * P where P = 2^(j + 49)
+//      P is built from its exponent field j + 176, which is 0 when j = -176. When |x| > 122, tk = 0.
+//      So -inf gives x * tk = -inf * 0 = NaN and +inf gives denominator d = 1 + t = 1.
+//      For x >= -91.9 (j >= -133) the field is at least 43 and P is a normal float.
+//   4. t = tk * 2^-49. When 2^j is subnormal, t flushes to 0 and d = 1 + t = 1.
+//   5. For x < 0, the numerator is (x * tk) * 2^-49.
+//      x * tk is 2^49 times larger than x * t, so it is a normal float. If x * tk is subnormal, the result flushes to
+//      0.
+//   6. 1/d is _sfpu_reciprocal_<2>.
+sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x) {
+    sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);  // -|x|
+    sfpi::vFloat nc = sfpi::max(na, SILU_FP32_CLAMP);
+    sfpi::vInt i;
+    sfpi::vFloat j = _sfpu_round_to_nearest_int32_(nc * SILU_ONE_LN2, i);
+    sfpi::vFloat f = j * -6.93145752e-1f + nc;
+    f = j * -1.42860677e-6f + f;
+
+    // r = exp(f) on [-ln2/2, ln2/2], the polynomial of _sfpu_exp_fp32_accurate_.
+    sfpi::vFloat r = 1.37805939e-3f;
+    r = r * f + 8.37312452e-3f;
+    r = r * f + 4.16695364e-2f;
+    r = r * f + 1.66664720e-1f;
+    r = r * f + 4.99999851e-1f;
+    r = r * f + 1.0f;
+    r = r * f + 1.0f;
+
+    sfpi::vFloat one = 1.0f;
+    sfpi::vFloat p = sfpi::setexp(one, i + (SILU_FP32_SHIFT + 127));
+    sfpi::vFloat tk = r * p;
+    sfpi::vFloat d = tk * SILU_FP32_UNSCALE + 1.0f;  // 1 + t
+    sfpi::vFloat y = _sfpu_reciprocal_<2>(d);
+    // Numerator is x for x >= 0 and x * t for x < 0
+    v_if(x < 0.0f) {
+        x = x * tk;
+        x = x * SILU_FP32_UNSCALE;
+    }
+    v_endif;
+    return x * y;
+}
 
 // Distinct from ckernel::sfpu::calculate_swiglu (moe_gpt/device/kernels/swiglu_sfpu.h), the
 // gpt-oss / MiniMax-M3 activation reached as RoutedExpertActivation::SwiGluOai: that one shifts
@@ -54,7 +142,14 @@ inline void calculate_clamped_silu_glu(const uint gate_tile_idx, const uint up_t
         up = sfpi::clamp(up, -limit, limit);
 
         // V4's alpha is 1, so the gate half is a plain SiLU over the clamped value.
-        sfpi::vFloat result = gate * _sfpu_sigmoid_<is_fp32_dest_acc_en>(gate) * up;
+        sfpi::vFloat silu;
+        if constexpr (is_fp32_dest_acc_en) {
+            silu = _sfpu_silu_fp32_(gate);
+        } else {
+            silu = _sfpu_silu_bf16_(gate);
+        }
+
+        sfpi::vFloat result = silu * up;
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
@@ -65,7 +160,7 @@ inline void calculate_clamped_silu_glu(const uint gate_tile_idx, const uint up_t
 }
 
 inline void clamped_silu_glu_init() {
-    // _sfpu_sigmoid_'s own init: it owns the Prgm0 requirement noted above.
+    // sigmoid_init programs the Prgm0 constant noted above.
     sigmoid_init</*APPROXIMATION_MODE=*/false>();
 }
 

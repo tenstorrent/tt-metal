@@ -18,7 +18,7 @@ namespace ckernel {
 namespace sfpu {
 
 // Two sigmoid implementations: the TTI SFPNONLINEAR sequence and the SFPI body `_sfpu_sigmoid_` (used by
-// `clamped_silu_glu` / ttnn swiglu_sfpu). Not bit-equivalent. The TTI sequence has two copies:
+// swiglu_sfpu). Not bit-equivalent. The TTI sequence has two copies:
 // `_calculate_sigmoid_group_` (`calculate_sigmoid` / `_calculate_sigmoid_`, up to four row pairs interleaved) and
 // `_calculate_silu_group_` (ckernel_sfpu_silu.h, inlined into silu). With DISABLE_SFPLOADMACRO keep the op sequences of
 // the `#else` branch here and of `_calculate_silu_group_` in sync; with SFPLOADMACRO keep the macro branch here,
@@ -127,7 +127,7 @@ inline void _calculate_sigmoid_() {
     }
 }
 
-// SFPI sigmoid body used by clamped_silu_glu and ttnn's minimal_matmul swiglu_sfpu.
+// SFPI sigmoid body used by ttnn's minimal_matmul swiglu_sfpu.
 // See the file-top comment for how this relates to calculate_sigmoid / _calculate_sigmoid_.
 template <bool is_fp32_acc_to_dest_mode = true>
 sfpi_inline sfpi::vFloat _sfpu_sigmoid_(sfpi::vFloat x) {
