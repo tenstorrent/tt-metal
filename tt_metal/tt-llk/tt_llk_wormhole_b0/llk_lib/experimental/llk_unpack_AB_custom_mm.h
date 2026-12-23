@@ -210,3 +210,68 @@ inline void _llk_unpack_AB_custom_mm_(
 
     _llk_unpack_AB_custom_mm_run_(cfg, address_a, address_b, tile_size_b, block_increment, inner_increment, kt_dim, ct_dim);
 }
+
+/**
+ * @brief Unpacker 0 geometry of an exponents-first run: @p run_tiles block-float in1 tiles stored as all their exponents,
+ * then all their mantissas, i.e. one tile of run_tiles 1024-datum faces, so the Z counter alone steps from tile to tile.
+ * run_tiles = 0 restores the standard tile (four 256-datum faces).
+ * @note Call after @ref _llk_unpack_AB_custom_mm_init_; restore before any other op unpacks to SrcA.
+ */
+inline void _llk_unpack_AB_custom_mm_set_run_(const std::uint32_t run_tiles)
+{
+    const std::uint32_t x_dim = run_tiles == 0 ? FACE_R_DIM * FACE_C_DIM : TILE_NUM_FACES * FACE_R_DIM * FACE_C_DIM;
+    const std::uint32_t z_dim = run_tiles == 0 ? TILE_NUM_FACES : run_tiles;
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::UNPACK0);
+    cfg_reg_rmw_tensix<THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32, 0, 0xffffffff>(x_dim | (x_dim << 16));
+    cfg_reg_rmw_tensix<THCON_SEC0_REG0_TileDescriptor_ADDR32 + 1, 16, 0xffff0000>(z_dim);
+}
+
+/**
+ * @brief Unpack one custom_mm block whose in1 is an exponents-first run of kt_dim * ct_dim tiles in [k][n] order.
+ *
+ * Neither side's base address moves: UNPACR steps in1 a tile and in0 a face (or a tile's two) through its Z counter.
+ *
+ * @param base_address_a: The run's address (its first exponent), as the THCON base (16-byte words, less one).
+ * @param base_address_b: The first in0 tile's.
+ * @note Set the run's geometry with @ref _llk_unpack_AB_custom_mm_set_run_ (run_tiles = the stored run's length).
+ */
+inline void _llk_unpack_AB_custom_mm_run_exps_first_(
+    const std::uint32_t base_address_a, const std::uint32_t base_address_b, const std::uint32_t kt_dim, const std::uint32_t ct_dim)
+{
+    LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1 && kt_dim * ct_dim <= 64 && kt_dim <= 64, "custom_mm: an exponents-first run holds at most 64 tiles");
+    volatile std::uint32_t* cfg = get_cfg_pointer();
+
+    wait_for_next_context(1);
+    reset_config_context();
+
+    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = base_address_a;
+    cfg[THCON_SEC1_REG3_Base_address_ADDR32] = base_address_b;
+    semaphore_post(semaphore::UNPACK_SYNC);
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+
+    for (std::uint32_t kt = 0; kt < kt_dim; kt++)
+    {
+        TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000001, 1); // in1 tile, ch0_z += 1, set dvalid
+        if (custom_mm_wh::b_face_split)
+        {
+            TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);    // face 0 to SrcB row 0, then face 1 to row 16
+            TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 1);    // set dvalid
+            TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0100); // ch1_z = 0; ch0_z stays on the next tile
+        }
+        else
+        {
+            TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00000010, 1); // in0 tile (both faces), ch0_z += 2, set dvalid
+        }
+        for (std::uint32_t ct = 1; ct < ct_dim; ct++)
+        {
+            TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000001, 1);
+        }
+    }
+
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    wait_for_next_context(1);
+    reset_config_context();
+
+    TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
+    TTI_SETADCXY(0b011, 0, 0, 0, 0, 0b1010);
+}
