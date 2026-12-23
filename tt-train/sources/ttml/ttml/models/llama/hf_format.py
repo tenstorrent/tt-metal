@@ -33,9 +33,6 @@ _NAME_ALIASES = {
 # Shipped by some checkpoints; TTML derives these at runtime.
 _NOT_WEIGHTS = ("rotary_emb.inv_freq",)
 
-# Tying makes these one parameter, so the model keeps whichever name it walks first.
-_TIED_SUFFIXES = ("fc/weight", "tok_emb/weight")
-
 
 def _canonical(name: str) -> str:
     stripped = name.removeprefix("model.")
@@ -58,8 +55,9 @@ def _check_coverage(
     """Every parameter must be mapped by *spec* or be a bias the checkpoint does not carry,
     and every spec rule must land. A renamed or newly fused module shows up here instead of as a quietly
     untrained weight; so does a checkpoint that ships the biases the model was built with."""
+    from ttml.formats.hf import check_parameter_coverage
+
     by_ttml = {ref.name: rule for rule in spec.rules for ref in rule.ttml.tensors}
-    targets = set(by_ttml)
 
     def checkpoint_ships(bias: str) -> bool:
         """True if the checkpoint has a ``.bias`` beside a source of the sibling weight rule."""
@@ -69,23 +67,20 @@ def _check_coverage(
 
     biases = _biases(parameter_names)
     shipped_biases = sorted(bias for bias in biases if checkpoint_ships(bias))
-    uncovered = sorted(parameter_names - targets - biases)
-    unknown = sorted(targets - parameter_names)
-    if not uncovered and not unknown and not shipped_biases:
-        return
-
-    def line(label: str, name: str) -> str:
-        return f"\n  {label:<20}{name}"
-
-    detail = "".join(line("no rule feeds", name) for name in uncovered)
-    detail += "".join(line("no such parameter", name) for name in unknown)
-    detail += "".join(line("bias shipped for", name) for name in shipped_biases)
+    targets = set(by_ttml)
     hints = []
-    if uncovered or unknown:
+    if (parameter_names - targets - biases) or (targets - parameter_names):
         hints.append(f"Update _build_hf_spec() in {Path(__file__).name} to match the model.")
     if shipped_biases:
         hints.append("This loader leaves biases at their init values and cannot load the ones this checkpoint ships.")
-    raise RuntimeError(f"the loader and this Llama disagree about its parameters:{detail}\n" + "\n".join(hints))
+    check_parameter_coverage(
+        parameter_names,
+        spec.rules,
+        model_name="Llama",
+        exempt=biases,
+        extra_lines=[("bias shipped for", name) for name in shipped_biases],
+        hint="\n".join(hints),
+    )
 
 
 def _prepare_load(
@@ -98,25 +93,26 @@ def _prepare_load(
 
 def patch_hf_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
     """Keep a copied Llama ``config.json`` consistent with the exported model weights."""
-    from ttml.formats.hf import sync_rope_config, sync_tie_word_embeddings
+    from ttml.formats.hf import sync_hf_fields, sync_rope_config, sync_tie_word_embeddings
 
     sync_tie_word_embeddings(config.weight_tying == WeightTyingType.Enabled, hf_config)
     intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(config.hidden_size)
     head_dim = config.hidden_size // config.num_attention_heads
-    for key, value in (
-        ("vocab_size", config.vocab_size),
-        ("hidden_size", config.hidden_size),
-        ("num_hidden_layers", config.num_hidden_layers),
-        ("num_attention_heads", config.num_attention_heads),
-        ("num_key_value_heads", config.num_key_value_heads),
-        ("intermediate_size", intermediate_size),
-    ):
-        if hf_config.get(key) != value:
-            hf_config[key] = value
+    sync_hf_fields(
+        hf_config,
+        {
+            "vocab_size": config.vocab_size,
+            "hidden_size": config.hidden_size,
+            "num_hidden_layers": config.num_hidden_layers,
+            "num_attention_heads": config.num_attention_heads,
+            "num_key_value_heads": config.num_key_value_heads,
+            "intermediate_size": intermediate_size,
+            "rms_norm_eps": config.rms_norm_eps,
+        },
+        defaults={"rms_norm_eps": 1e-6},
+    )
     if "head_dim" in hf_config and hf_config["head_dim"] != head_dim:
         hf_config["head_dim"] = head_dim
-    if hf_config.get("rms_norm_eps", 1e-6) != config.rms_norm_eps:
-        hf_config["rms_norm_eps"] = config.rms_norm_eps
     sync_rope_config(config, hf_config)
 
 
@@ -127,27 +123,17 @@ def _build_hf_spec(
 ) -> HfSpec:
     """Build the declarative HuggingFace conversion spec for a Llama configured by *config*."""
     from ttml.formats import RopePermute, TensorRef, WeightRule, resolve_root
-    from ttml.formats.hf import HfSpec
+    from ttml.formats.hf import HfSpec, embedding_rules
 
     resolved_root, names = resolve_root(parameter_names, root, anchor="/ln_fc/gamma", default="Llama")
     hidden = config.hidden_size
-    embedding_shape = (config.vocab_size, hidden)
-    rules: list[WeightRule] = []
-    if config.weight_tying == WeightTyingType.Enabled:
-        tied = next(
-            (
-                f"{resolved_root}/{suffix}"
-                for suffix in _TIED_SUFFIXES
-                if names and f"{resolved_root}/{suffix}" in names
-            ),
-            f"{resolved_root}/{_TIED_SUFFIXES[0]}",
-        )
-        rules.append(WeightRule.one_to_one(tied, "model.embed_tokens.weight", embedding_shape))
-    else:
-        rules.append(
-            WeightRule.one_to_one(f"{resolved_root}/tok_emb/weight", "model.embed_tokens.weight", embedding_shape)
-        )
-        rules.append(WeightRule.one_to_one(f"{resolved_root}/fc/weight", "lm_head.weight", embedding_shape))
+    rules: list[WeightRule] = embedding_rules(
+        resolved_root,
+        names,
+        vocab_size=config.vocab_size,
+        hidden_size=hidden,
+        tied=config.weight_tying == WeightTyingType.Enabled,
+    )
     rules.append(WeightRule.one_to_one(f"{resolved_root}/ln_fc/gamma", "model.norm.weight", (hidden,)))
 
     # As the model sizes them: GroupedQueryAttention and LlamaMLP.
