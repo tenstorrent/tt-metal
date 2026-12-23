@@ -188,7 +188,7 @@ struct KernelSpec {
     };
     Group<TensorBinding> tensor_bindings;
 
-    // GlobalSemaphore bindings (data-movement kernels only)
+    // GlobalSemaphore bindings (data-movement kernels; on Quasar, compute kernels too)
     // Declares that this kernel uses a GlobalSemaphore parameter (declared at the ProgramSpec level)
     // The kernel constructs a GlobalSemaphore from the binding token:
     //   GlobalSemaphore(global_sem::<accessor_name>)

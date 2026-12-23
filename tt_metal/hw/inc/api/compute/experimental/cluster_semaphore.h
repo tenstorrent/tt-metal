@@ -114,14 +114,10 @@ public:
 
     ALWI std::uint32_t value() const { return tensix_global_sem_read(index_) & TENSIX_GLOBAL_SEM_VALUE_MASK; }
 
-private:
-    // The read aliases move the count by at most 7 per access.
-    static constexpr std::uint32_t kMaxStep = TENSIX_GLOBAL_SEM_MAX_STEP;
-
-    static ALWI void fence() { asm volatile("fence rw, rw" ::: "memory"); }
-
-    // Wait until none of this thread's work for its replay buffer, MOP expander, or engine (packer or
-    // unpacker) is queued or running.
+    /**
+     * @brief Wait until none of this thread's work for its replay buffer, MOP expander, or engine (packer or
+     * unpacker) is queued or running. up() and down() call it; GlobalSemaphore (compute) reuses it.
+     */
     static ALWI void wait_engine_done() {
         bstatus_u mine{};
         mine.replay = 1;
@@ -138,6 +134,12 @@ private:
         }
         WAYPOINT("CSED");
     }
+
+private:
+    // The read aliases move the count by at most 7 per access.
+    static constexpr std::uint32_t kMaxStep = TENSIX_GLOBAL_SEM_MAX_STEP;
+
+    static ALWI void fence() { asm volatile("fence rw, rw" ::: "memory"); }
 
     std::uint32_t index_;
     std::uint32_t capacity_;

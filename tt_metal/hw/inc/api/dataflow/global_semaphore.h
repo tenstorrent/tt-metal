@@ -4,15 +4,148 @@
 
 #pragma once
 
-#if defined(COMPILE_FOR_TRISC)
-#error "GlobalSemaphore is only available to data-movement kernels"
+#if defined(COMPILE_FOR_TRISC) && !defined(ARCH_QUASAR)
+#error "GlobalSemaphore is only available to data-movement kernels, and to compute kernels on Quasar"
 #endif
 
 #include <cstdint>
+
+#include "api/dataflow/global_semaphore_binding_token.h"
+
+#if defined(COMPILE_FOR_TRISC)
+
+#include "api/compute/common.h"
+#include "api/compute/experimental/cluster_semaphore.h"
+
+/**
+ * @brief GlobalSemaphore in a Quasar compute kernel: the local methods of the data-movement class below, with
+ * the same names. No NoC, multicast or fabric methods.
+ *
+ * Construct it from the generated binding token:
+ *   GlobalSemaphore ready(global_sem::ready);
+ * It is this node's copy of the semaphore: one L1 word that the node's data-movement cores and compute
+ * threads all reach.
+ *
+ * How each side updates the word:
+ *  - compute threads: a RISC-V atomic add (up(), and the subtract of down()).
+ *  - data-movement cores: a NoC atomic increment.
+ * A count shared by both sides relies on those two being atomic against each other on an L1 word, as the
+ * Quasar watcher assert claim does (api/debug/assert.h).
+ *
+ * Contract:
+ *  - Any number of producers call up(). One consumer (a single thread on the node) calls down().
+ *  - Every thread of every NEO runs kernel_main: select the one consumer thread in the kernel.
+ *  - up() and down() are available on the UNPACK and PACK threads only. Both first wait until this thread's
+ *    own engine work has finished (for PACK, including its L1 writes). So up() publishes data that is in
+ *    L1, and down() releases a slot after the read of it finished.
+ *  - wait_min(), wait(), value(), set() and address() work on every compute thread, the math thread and the
+ *    SFPU thread included.
+ *  - The waits block the calling RISC; the engine instructions it issues afterwards run after the wait.
+ *  - set() is a plain store and wait() can miss a value that changes quickly. Use them only while nothing
+ *    else is changing the semaphore.
+ */
+class GlobalSemaphore {
+    // up() and down() need this thread's engine-done wait, which only the UNPACK and PACK threads have.
+#if defined(TRISC_UNPACK) || defined(TRISC_PACK)
+    static constexpr bool kEngineThread = true;
+#else
+    static constexpr bool kEngineThread = false;
+#endif
+
+public:
+    /**
+     * @brief Binds this node's copy of the GlobalSemaphore behind a generated token.
+     * @param token global_sem::<accessor_name>, from the kernel's GlobalSemaphoreBinding.
+     */
+    explicit ALWI GlobalSemaphore(const GlobalSemaphoreBindingToken& token) :
+        l1_addr_(get_common_arg_val<std::uint32_t>(token.crta_offset_)) {}
+
+    /**
+     * @brief Adds v atomically, after this thread's engine work has finished. UNPACK and PACK threads only.
+     * @param v The amount to add.
+     */
+    template <bool engine_thread = kEngineThread>
+    ALWI void up(std::uint32_t v = 1) {
+        add_after_engine_done<engine_thread>(v);
+    }
+
+    /**
+     * @brief Waits until the value is at least v, then subtracts v atomically, after this thread's engine
+     * work has finished. UNPACK and PACK threads only. Only one thread may call down() on a given semaphore.
+     * @param v The amount to take.
+     */
+    template <bool engine_thread = kEngineThread>
+    ALWI void down(std::uint32_t v = 1) {
+        wait_min(v);
+        add_after_engine_done<engine_thread>(0u - v);
+    }
+
+    /**
+     * @brief Waits until the value is at least v. Does not change it.
+     * @param v The minimum value to wait for.
+     */
+    ALWI void wait_min(std::uint32_t v) const {
+        WAYPOINT("NSMW");
+        while (value() < v) {
+        }
+        WAYPOINT("NSMD");
+    }
+
+    /**
+     * @brief Reads the current value from L1, so it can be polled.
+     * @return The value. Any L1 read this thread has cached is dropped first.
+     */
+    ALWI std::uint32_t value() const {
+        invalidate_l1_cache();
+        return *word();
+    }
+
+    /**
+     * @brief Advanced: waits until the value equals v exactly. Does not change it.
+     * @param v The value to wait for.
+     */
+    ALWI void wait(std::uint32_t v) const {
+        WAYPOINT("NSW");
+        while (value() != v) {
+        }
+        WAYPOINT("NSD");
+    }
+
+    /**
+     * @brief Advanced: writes v. Not atomic.
+     * @param v The value to write.
+     */
+    ALWI void set(std::uint32_t v) { *word() = v; }
+
+    /**
+     * @brief Advanced: the semaphore's L1 address, the host's GlobalSemaphore::address().
+     * @return The address, the same on every node the semaphore was created on.
+     */
+    ALWI std::uint32_t address() const { return l1_addr_; }
+
+private:
+    ALWI volatile tt_l1_ptr std::uint32_t* word() const {
+        return reinterpret_cast<volatile tt_l1_ptr std::uint32_t*>(l1_addr_);
+    }
+
+    template <bool engine_thread>
+    ALWI void add_after_engine_done(std::uint32_t v) {
+        static_assert(
+            engine_thread, "GlobalSemaphore::up() and down() are available on the UNPACK and PACK threads only");
+#if defined(TRISC_UNPACK) || defined(TRISC_PACK)
+        ckernel::ClusterSemaphore::wait_engine_done();
+        __atomic_fetch_add(word(), v, __ATOMIC_SEQ_CST);
+#endif
+    }
+
+    std::uint32_t l1_addr_;
+};
+
+#else  // data-movement kernels
+
 #include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/global_semaphore_binding_token.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/semaphore_dm_impl.h"
 #include "internal/risc_attribs.h"
@@ -382,3 +515,5 @@ private:
 #endif
     uint32_t l1_addr_;
 };
+
+#endif  // COMPILE_FOR_TRISC
