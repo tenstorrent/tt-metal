@@ -6,9 +6,7 @@
 
 #include "all_to_all_async_generic_device_operation_types.hpp"
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -20,7 +18,8 @@ struct AllToAllAsyncGenericProgram {
         bool axis_is_straight;
     };
 
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    // One ProgramSpec per coordinate: the target schedule and the fabric routes differ per device.
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllToAllAsyncGenericParams& operation_attributes,
         const AllToAllAsyncGenericInputs& tensor_args,
         Tensor& tensor_return_value,
