@@ -2,16 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
+#include "api/dataflow/global_semaphore.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_v2_sender.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
-#include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
 #include "cpp/ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
@@ -23,7 +22,6 @@
 #include <utility>
 #include "api/tensor/noc_traits.h"
 
-using address_t = uint32_t;
 using ttnn::ccl::Topology;
 using namespace tt::tt_fabric::linear::experimental;
 
@@ -31,89 +29,58 @@ using namespace tt::tt_fabric::linear::experimental;
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t my_chip_id = get_named_compile_time_arg_val("my_chip_id");
-constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
-constexpr uint32_t cb_compute_output_id = get_named_compile_time_arg_val("cb_compute_output_id");
-constexpr uint32_t cb_reader_output_id = get_named_compile_time_arg_val("cb_reader_output_id");
-constexpr uint32_t tile_granularity = get_named_compile_time_arg_val("tile_granularity");
-constexpr uint32_t page_size = get_named_compile_time_arg_val("page_size");
-constexpr uint32_t num_tiles_to_write_per_packet = get_named_compile_time_arg_val("num_tiles_to_write_per_packet");
-constexpr uint32_t output_num_pages = get_named_compile_time_arg_val("output_num_pages");
-constexpr uint32_t batch_num_pages = get_named_compile_time_arg_val("batch_num_pages");
-constexpr uint32_t slice_B = get_named_compile_time_arg_val("slice_B");
+constexpr uint32_t my_chip_id = get_arg(args::my_chip_id);
+constexpr uint32_t ring_size = get_arg(args::ring_size);
+constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
+constexpr uint32_t page_size = get_arg(args::page_size);
+constexpr uint32_t num_tiles_to_write_per_packet = get_arg(args::num_tiles_to_write_per_packet);
+constexpr uint32_t output_num_pages = get_arg(args::output_num_pages);
+constexpr uint32_t batch_num_pages = get_arg(args::batch_num_pages);
+constexpr uint32_t slice_B = get_arg(args::slice_B);
 
-// The V2 fabric mux client (FabricMuxV2Sender) is built entirely from runtime args, so there are no
-// worker-side mux compile-time args in either the mux or the direct-fabric path.
-constexpr uint32_t num_ct_args = 0;
+constexpr bool direction = get_arg(args::direction);  // 1 is forward, 0 is backward
 
-constexpr ccl_routing_utils::line_unicast_route_info_t forward_unicast_route_info =
-    ccl_routing_utils::get_line_unicast_route_info_from_args<num_ct_args>();
-constexpr ccl_routing_utils::line_multicast_route_info_t forward_multicast_route_info =
-    ccl_routing_utils::get_line_multicast_route_info_from_args<
-        num_ct_args + ccl_routing_utils::num_line_unicast_args>();
-
-constexpr ccl_routing_utils::line_unicast_route_info_t backward_unicast_route_info =
-    ccl_routing_utils::get_line_unicast_route_info_from_args<
-        num_ct_args + ccl_routing_utils::num_line_unicast_args + ccl_routing_utils::num_line_multicast_args>();
-constexpr ccl_routing_utils::line_multicast_route_info_t backward_multicast_route_info =
-    ccl_routing_utils::get_line_multicast_route_info_from_args<
-        num_ct_args + 2 * ccl_routing_utils::num_line_unicast_args + ccl_routing_utils::num_line_multicast_args>();
+// Route to the neighbour in this writer's direction.
+constexpr ccl_routing_utils::line_unicast_route_info_t unicast_route_info = {
+    .dst_mesh_id = static_cast<uint16_t>(get_arg(args::route_dst_mesh_id)),
+    .dst_chip_id = static_cast<uint16_t>(get_arg(args::route_dst_chip_id))};
 
 void kernel_main() {
     ///////////////////////////////////////////////////
     // ARGS
     ///////////////////////////////////////////////////
 
-    uint32_t arg_idx = 0;
-    address_t intermediate_address = get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::intermediate);
-    address_t output_address = get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::output);
-    const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t opposite_core_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t opposite_core_y = get_arg_val<uint32_t>(arg_idx++);
-    size_t batch_ready_sem = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::ack);
-    bool use_barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    size_t barrier_sem = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::barrier);
-    const bool direction = get_arg_val<uint32_t>(arg_idx++);  // 1 is forward, 0 is backward
-    size_t out_ready_sem = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::semaphore_0 + direction);
-    const uint32_t chunks_per_sync = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
+    const uint8_t out_ready_sem_noc0_x = get_arg(args::this_core_x);
+    const uint8_t out_ready_sem_noc0_y = get_arg(args::this_core_y);
+    const uint32_t opposite_core_x = get_arg(args::opposite_core_x);
+    const uint32_t opposite_core_y = get_arg(args::opposite_core_y);
+    GlobalSemaphore batch_ready_sem(global_sem::batch_ready);
+    const uint32_t out_ready_sem = GlobalSemaphore(global_sem::out_ready).address();
+    const uint32_t chunks_per_sync = get_arg(args::chunks_per_sync);
+    const uint32_t start_tiles_read = get_arg(args::start_tiles_read);
+    const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
 
 #ifdef USE_WORKER_MUX
-    // The V2 mux client args are the last runtime args; FabricMuxV2Sender::build_from_args consumes
-    // exactly what FabricMuxV2Config::append_client_connection_rt_args serialized on the host.
-    size_t mux_arg_idx = arg_idx;
-    auto mux_sender = tt::tt_fabric::FabricMuxV2Sender<>::build_from_args(mux_arg_idx);
-    arg_idx = mux_arg_idx;
+    auto mux_sender =
+        tt::tt_fabric::FabricMuxV2Sender<>::build_from_binding(*fabric_mux::v2::get_token_if_present<"mux">());
 #endif
 
-    const auto& unicast_route_info = (direction == 1) ? forward_unicast_route_info : backward_unicast_route_info;
-    const auto& multicast_route_info = (direction == 1) ? forward_multicast_route_info : backward_multicast_route_info;
-
-    constexpr uint32_t ct_idx =
-        num_ct_args + 2 * (ccl_routing_utils::num_line_unicast_args + ccl_routing_utils::num_line_multicast_args);
-
-    constexpr auto intermediate_tensor_args = TensorAccessorArgs<ct_idx>();
-    auto intermediate_addrgen = TensorAccessor(intermediate_tensor_args, intermediate_address);
-
-    constexpr auto output_tensor_args = TensorAccessorArgs<intermediate_tensor_args.next_compile_time_args_offset()>();
-    auto output_addrgen = TensorAccessor(output_tensor_args, output_address);
+    const auto intermediate_addrgen = TensorAccessor(tensor::interm);
+    const auto output_addrgen = TensorAccessor(tensor::output);
 
     Noc noc_obj;
-    CircularBuffer cb_compute_output(cb_compute_output_id);
-    CircularBuffer cb_reader_output(cb_reader_output_id);
+    DataflowBuffer cb_compute_output(dfb::compute_output);
+    DataflowBuffer cb_reader_output(dfb::reader_output);
 
 #ifndef USE_WORKER_MUX
-    size_t arg_for_fab = arg_idx;
-    auto fabric_connection = FabricConnectionManager::build_from_args(arg_for_fab);
+    auto fabric_connection = FabricConnectionManager::build_from_optional_bindings(
+        fabric::get_token_if_present<"forward">(), fabric::get_token_if_present<"backward">());
 #endif
 
     // pre-populate packet headers
     auto pkt_scatter_hdr = PacketHeaderPool::allocate_header();
     auto pkt_unicast_hdr = PacketHeaderPool::allocate_header();
     auto pkt_hdr_seminc = PacketHeaderPool::allocate_header();
-    auto pkt_hdr_mcastseminc = PacketHeaderPool::allocate_header();
     ccl_routing_utils::fabric_set_line_unicast_route(pkt_unicast_hdr, unicast_route_info);
     ccl_routing_utils::fabric_set_line_unicast_route(pkt_scatter_hdr, unicast_route_info);
     ccl_routing_utils::fabric_set_line_unicast_route(pkt_hdr_seminc, unicast_route_info);
@@ -130,34 +97,28 @@ void kernel_main() {
         direction ? &fabric_connection.get_forward_connection() : &fabric_connection.get_backward_connection();
 #endif
 
-    fabric_multicast_noc_unicast_atomic_inc_set_state<
+#ifdef USE_BARRIER_SEM
+    GlobalSemaphore barrier_sem(global_sem::barrier);
+    // Use neighbor unicast instead of multicast to support reshaped 'logical linear' mesh devices
+    ccl_routing_utils::fabric_set_line_unicast_route(pkt_hdr_seminc, unicast_route_info);
+    fabric_unicast_noc_unicast_atomic_inc_set_state<
         UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
-        pkt_hdr_mcastseminc,
-        static_cast<uint8_t>(multicast_route_info.start_distance_in_hops),
-        static_cast<uint8_t>(multicast_route_info.range_hops),
+        pkt_hdr_seminc,
+        static_cast<uint8_t>(unicast_route_info.distance_in_hops),
         tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
             0,                           // ignore
             static_cast<uint32_t>(1)});  // increment 1
-    if (use_barrier_sem) {
-        // Use neighbor unicast instead of multicast to support reshaped 'logical linear' mesh devices
-        ccl_routing_utils::fabric_set_line_unicast_route(pkt_hdr_seminc, unicast_route_info);
-        fabric_unicast_noc_unicast_atomic_inc_set_state<
-            UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
-            pkt_hdr_seminc,
-            static_cast<uint8_t>(unicast_route_info.distance_in_hops),
-            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
-                0,                           // ignore
-                static_cast<uint32_t>(1)});  // increment 1
 
-        uint64_t opposite_barrier_sem_noc_addr = safe_get_noc_addr(opposite_core_x, opposite_core_y, barrier_sem, 0);
-        fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
-            fabric_connection_ptr,
-            pkt_hdr_seminc,
-            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{opposite_barrier_sem_noc_addr, 0});
+    uint64_t opposite_barrier_sem_noc_addr =
+        safe_get_noc_addr(opposite_core_x, opposite_core_y, barrier_sem.address(), 0);
+    fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
+        fabric_connection_ptr,
+        pkt_hdr_seminc,
+        tt::tt_fabric::NocUnicastAtomicIncCommandHeader{opposite_barrier_sem_noc_addr, 0});
 
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 1);
-        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 0);
-    }
+    barrier_sem.wait_min(1);
+    barrier_sem.set(0);
+#endif
 
     fabric_unicast_noc_scatter_write_set_state<
         UnicastScatterWriteUpdateMask::ChunkSizes | UnicastScatterWriteUpdateMask::PayloadSize>(
@@ -180,7 +141,7 @@ void kernel_main() {
     int slice_idx = direction ? my_chip_id - 1 : my_chip_id + 1;
     for (uint32_t i = 0; i < ring_size; ++i) {
         // If not the last slice, write what's on cb_output forward
-        CircularBuffer& cb_output = i > 0 ? cb_compute_output : cb_reader_output;
+        DataflowBufferAnyPattern& cb_output = i > 0 ? cb_compute_output : cb_reader_output;
 
         uint32_t actual_slice_idx;
         if (direction) {
@@ -359,7 +320,7 @@ void kernel_main() {
 
     // Use neighbor unicast instead of multicast to support reshaped 'logical linear' mesh devices
     uint64_t opposite_batch_ready_sem_noc_addr =
-        safe_get_noc_addr(opposite_core_x, opposite_core_y, batch_ready_sem, 0);
+        safe_get_noc_addr(opposite_core_x, opposite_core_y, batch_ready_sem.address(), 0);
     fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
         fabric_connection_ptr,
         pkt_hdr_seminc,
@@ -367,8 +328,8 @@ void kernel_main() {
     noc_obj.async_writes_flushed();
 
     // Reset the global semaphore
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(batch_ready_sem), 1);
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(batch_ready_sem), 0);
+    batch_ready_sem.wait_min(1);
+    batch_ready_sem.set(0);
 
     noc_obj.async_write_barrier();
     noc_obj.async_atomic_barrier();

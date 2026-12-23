@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "reduce_scatter_minimal_async_op_device_operation.hpp"
+#include "ttnn/device_operation.hpp"
 #include "ttnn/operations/functions.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -35,14 +36,6 @@ bool uses_contiguous_staging(
         operation_attributes.ring_size,
         ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config));
 }
-
-template <typename ProgramFactory>
-using DescriptorAdapter = ttnn::device_operation::MeshDeviceOperationAdapter<
-    ReduceScatterMinimalAsyncDeviceOperation>::DescriptorMeshWorkloadAdapter<ProgramFactory>;
-
-// The cache-hit re-application of the caller-owned semaphores depends on the adapter reaching these hooks.
-static_assert(DescriptorAdapter<RingReduceScatterProgramFactory>::has_override_runtime_arguments());
-static_assert(DescriptorAdapter<LineReduceScatterProgramFactory>::has_override_runtime_arguments());
 
 }  // unnamed namespace
 
