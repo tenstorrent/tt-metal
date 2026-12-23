@@ -17,6 +17,7 @@ from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
+    BROADCAST_TYPE,
     DEST_SYNC,
     LOOP_FACTOR,
     NUM_BLOCKS,
@@ -26,18 +27,13 @@ from helpers.test_variant_parameters import (
 )
 from helpers.utils import passed_test, result_tensor
 
-# DEST tiles per pair: the column broadcast of a tile of A, then the plain copy of a tile of B, from DEST tile 4 of the 8 tile full sync
-# section, where the column moves leave a math DEST offset of 256 and more (the bank base restore after the broadcast)
+# DEST tiles per pair: the broadcast (column, row or scalar) of a tile of A, then the plain copy of a tile of B, from DEST tile 4 of the 8 tile
+# full sync section, where the broadcast leaves a math DEST offset of 256 and more (the bank base restore after the broadcast)
 PAIRS = 2
 
 
-@skip_for_wormhole
-@parametrize(
-    formats=input_output_formats([DataFormat.Float32, DataFormat.Int32], same=True),
-    sections=[1, 3],
-)
-def test_unpack_a_bcast_col_restore(formats, sections):
-    """A plain unpack to dest copy after a column broadcast in the same full sync section is exact."""
+def _run_bcast_col_restore(formats, sections, broadcast_type):
+    """A plain unpack to dest copy after a column, row or scalar broadcast in the same full sync section is exact."""
     tiles = sections * PAIRS
     dimensions = [32, 32 * tiles]
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -48,7 +44,7 @@ def test_unpack_a_bcast_col_restore(formats, sections):
     )
 
     column = get_golden_generator(BroadcastGolden)(
-        BroadcastType.Column,
+        broadcast_type,
         src_A,
         formats.output_format,
         num_faces=4,
@@ -68,7 +64,11 @@ def test_unpack_a_bcast_col_restore(formats, sections):
         test_config_kwargs={
             "test_name": "sources/unpack_A_bcast_col_restore_test.cpp",
             "formats": formats,
-            "templates": [DEST_SYNC(DestSync.Full), LOOP_FACTOR(1)],
+            "templates": [
+                DEST_SYNC(DestSync.Full),
+                BROADCAST_TYPE(broadcast_type),
+                LOOP_FACTOR(1),
+            ],
             "runtimes": [
                 NUM_FACES(4),
                 TILE_COUNT(2 * tiles),
@@ -98,3 +98,24 @@ def test_unpack_a_bcast_col_restore(formats, sections):
 
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
     assert torch.equal(golden_tensor, res_tensor), "the copy must be exact"
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats([DataFormat.Float32, DataFormat.Int32], same=True),
+    sections=[1, 3],
+)
+def test_unpack_a_bcast_col_restore(formats, sections):
+    """A plain unpack to dest copy after a column broadcast in the same full sync section is exact."""
+    _run_bcast_col_restore(formats, sections, BroadcastType.Column)
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats([DataFormat.Float32, DataFormat.Int32], same=True),
+    sections=[1, 3],
+    broadcast_type=[BroadcastType.Row, BroadcastType.Scalar],
+)
+def test_unpack_a_bcast_restore_row_scalar(formats, sections, broadcast_type):
+    """The same after a row or scalar broadcast."""
+    _run_bcast_col_restore(formats, sections, broadcast_type)

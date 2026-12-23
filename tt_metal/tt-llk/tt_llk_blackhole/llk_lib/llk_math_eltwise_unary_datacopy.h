@@ -74,22 +74,22 @@ namespace move = hal::move;
 inline constexpr std::uint32_t SRCB_HI16 = move::face(1).row(0);
 inline constexpr std::uint32_t SRCB_LO16 = move::face(0).row(0);
 
-// Copy Rows rows of 32-bit Dest, from dest_row, into SrcB as their hi16 and lo16 halves.
-template <move::RowCount Rows>
+// Copy Rows rows of 32-bit Dest, from dest_row, into SrcB as their hi16 and lo16 halves, at row SrcbRow of each half.
+template <move::RowCount Rows, std::uint32_t SrcbRow = 0>
 inline __attribute__((always_inline)) void split_dest_into_srcb(const std::uint32_t dest_row)
 {
     hal::fpu::MatrixUnit.transfer(
-        move::Span<move::Dst, move::SrcB> {.from_row = dest_row, .to_row = SRCB_HI16, .rows = Rows, .address_modifier = hal::AddressModifier::AddrMod3});
+        move::Span<move::Dst, move::SrcB> {.from_row = dest_row, .to_row = SRCB_HI16 + SrcbRow, .rows = Rows, .address_modifier = hal::AddressModifier::AddrMod3});
     hal::fpu::MatrixUnit.transfer(move::Span<move::Dst, move::SrcB> {
-        .from_row = dest_row, .to_row = SRCB_LO16, .rows = Rows, .address_modifier = hal::AddressModifier::AddrMod3, .source_32bit_low = true});
+        .from_row = dest_row, .to_row = SRCB_LO16 + SrcbRow, .rows = Rows, .address_modifier = hal::AddressModifier::AddrMod3, .source_32bit_low = true});
 }
 
 // One SrcB half into 32-bit Dest with broadcast B.
-template <move::Broadcast B, move::RowCount Rows, bool Lo32>
+template <move::Broadcast B, move::RowCount Rows, bool Lo32, std::uint32_t SrcbRow = 0>
 inline __attribute__((always_inline)) void srcb_half_into_dest(const std::uint32_t dest_row)
 {
     hal::fpu::MatrixUnit.transfer(move::Span<move::SrcB, move::Dst> {
-        .from_row              = Lo32 ? SRCB_LO16 : SRCB_HI16,
+        .from_row              = (Lo32 ? SRCB_LO16 : SRCB_HI16) + SrcbRow,
         .to_row                = dest_row,
         .rows                  = Rows,
         .broadcast             = B,
@@ -109,6 +109,23 @@ inline __attribute__((always_inline)) void broadcast_srcb_into_dest(const std::u
     set_fp32_enabled<0>();
     set_srca_format<DataFormat::Float32>();
     (srcb_half_into_dest<B, Rows, true>(dest_base + Offsets), ...);
+
+    set_fp32_enabled<1>();
+}
+
+// broadcast_srcb_into_dest for two SrcB rows under one set of format switches: SrcB row 0 to dest_base + each of Offsets,
+// then SrcB row SecondSrcbRow to dest_base + SecondDestRow + each of Offsets.
+template <move::Broadcast B, move::RowCount Rows, std::uint32_t SecondSrcbRow, std::uint32_t SecondDestRow, std::uint32_t... Offsets>
+inline __attribute__((always_inline)) void broadcast_two_srcb_rows_into_dest(const std::uint32_t dest_base)
+{
+    set_srca_format<DataFormat::Tf32>();
+    (srcb_half_into_dest<B, Rows, false>(dest_base + Offsets), ...);
+    (srcb_half_into_dest<B, Rows, false, SecondSrcbRow>(dest_base + SecondDestRow + Offsets), ...);
+
+    set_fp32_enabled<0>();
+    set_srca_format<DataFormat::Float32>();
+    (srcb_half_into_dest<B, Rows, true>(dest_base + Offsets), ...);
+    (srcb_half_into_dest<B, Rows, true, SecondSrcbRow>(dest_base + SecondDestRow + Offsets), ...);
 
     set_fp32_enabled<1>();
 }
@@ -213,24 +230,15 @@ inline void _llk_math_eltwise_unary_datacopy_(
         hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_index);
         hal_lib::math_unpack_to_dest_tile_ready();
 
-        // ROW and SCALAR pin the math dest offset to the bank base: hardware adds it to the MOVD2B/MOVB2D immediates
-        // (dst_index * 64 + row) of their sequences below, and a preceding op may have left another tile's offset here.
-        // The column moves take intra-tile rows, so their offset points at the tile. A plain copy (NONE) only issues the
+        // The moves take intra-tile rows, so a broadcast points the math dest offset at the tile. A plain copy (NONE) only issues the
         // budabackend#2730 ZEROACC below, whose CLR_16 block index is absolute within the bank: the offset only feeds its
         // bank select, which flips once offset + index reaches 256 for 32-bit data (ZeroScope note, tt-metal#53693). Sync half stays below that
         // (offset at most base + 192, index <= 15), sync full does not: its tiles 4 to 7 reach an offset of 256 to 448. So NONE relies on the
-        // previous op leaving the offset below 256 (the column broadcast below restores the bank base for that) and skips the write, as on
-        // Wormhole, keeping its per-tile cost unchanged. Another op that leaves such an offset at those tiles is not covered.
+        // previous op leaving the offset below 256 (every broadcast ends by restoring the bank base, the offset write at the end of the broadcast section) and
+        // skips the write, as on Wormhole, keeping its per-tile cost unchanged. Another op that leaves such an offset at those tiles is not covered.
         if constexpr (src_b_bcast_type != BroadcastType::NONE)
         {
-            if constexpr (src_b_bcast_type == BroadcastType::COL)
-            {
-                hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-            }
-            else
-            {
-                cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(ckernel::get_dest_buffer_base());
-            }
+            hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
         }
 
         // Due to bug in Blackhole Tensix (more details in budabackend/#2730) when an event with side effect of clearing DEST zero flags
@@ -275,7 +283,7 @@ inline void _llk_math_eltwise_unary_datacopy_(
             // rows of each face pair. 32-bit dest values are written in two passes (hi16 then lo16)
             // because MOVB2D can only write 16 bits at a time.
             //
-            // The sequence per source row is:
+            // The sequence, for both source rows at once:
             //   1. MOVD2B(DEST_NORM):    copy hi16 of source row from dest into B register
             //   2. MOVD2B(DEST_32B_LOW): copy lo16 of source row from dest into B register
             //   3. SrcA=Tf32 + MOVB2D(DEST_NORM, MOV_8_ROW_BRCST): broadcast hi16 from B to dest
@@ -283,15 +291,13 @@ inline void _llk_math_eltwise_unary_datacopy_(
             //      SrcA=Float32 + MOVB2D(DEST_32B_LOW, MOV_8_ROW_BRCST): broadcast lo16 from B to dest
             //   5. Fp32_enabled=1: restore FP32 dest mode
             // _llk_unpack_A_ hands this thread the SrcB bank (SETDVALID is unsupported on Blackhole)
-            const std::uint32_t tile_base = dst_index * 64;
-
-            // Source row 0 -> faces 0 (rows 0-15) and 2 (rows 32-47)
-            datacopy::split_dest_into_srcb<hal::move::rows::One>(tile_base + 0);
-            datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Row, hal::move::rows::Eight, 0, 8, 32, 40>(tile_base);
-
-            // Source row 16 -> faces 1 (rows 16-31) and 3 (rows 48-63)
-            datacopy::split_dest_into_srcb<hal::move::rows::One>(tile_base + 16);
-            datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Row, hal::move::rows::Eight, 16, 24, 48, 56>(tile_base);
+            // Both rows go to SrcB first, so each 16-bit half takes one switch set. Source row 0 (DEST row 0, face 0) sits in the first SrcB
+            // row of each half, source row 16 (DEST row FACE_R_DIM, face 1) in the row second_row_slot above it.
+            constexpr std::uint32_t second_row_slot = 4;
+            datacopy::split_dest_into_srcb<hal::move::rows::One>(0);
+            datacopy::split_dest_into_srcb<hal::move::rows::One, second_row_slot>(FACE_R_DIM);
+            // Row 0 -> faces 0 (rows 0-15) and 2 (rows 32-47), row 16 -> faces 1 (rows 16-31) and 3 (rows 48-63)
+            datacopy::broadcast_two_srcb_rows_into_dest<hal::move::Broadcast::Row, hal::move::rows::Eight, second_row_slot, FACE_R_DIM, 0, 8, 32, 40>(0);
 
             hal::tensix_registers::SrcB.release();
         }
@@ -302,11 +308,10 @@ inline void _llk_math_eltwise_unary_datacopy_(
             // but uses MOV_8_ROW_BRCST_D0_BRCST which broadcasts both across rows AND across
             // all 16 datums within each row.
             // _llk_unpack_A_ hands this thread the SrcB bank (SETDVALID is unsupported on Blackhole)
-            const std::uint32_t tile_base = dst_index * 64;
 
             // Source scalar is datum 0 of Dest row 0; broadcast over the four faces.
-            datacopy::split_dest_into_srcb<hal::move::rows::One>(tile_base + 0);
-            datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Scalar, hal::move::rows::faces(4), 0>(tile_base);
+            datacopy::split_dest_into_srcb<hal::move::rows::One>(0);
+            datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Scalar, hal::move::rows::faces(4), 0>(0);
 
             hal::tensix_registers::SrcB.release();
         }
@@ -338,12 +343,10 @@ inline void _llk_math_eltwise_unary_datacopy_(
         {
             hal_lib::set_disable_implied_srca_fmt<0>();
 
-            // Sync half leaves the offset at most at base + 192, below the 256 bound; sync full reaches 256 to 448 at DEST tiles 4 to 7
-            if constexpr (src_b_bcast_type == BroadcastType::COL && Dst == DstSync::SyncFull)
-            {
-                // Restore the bank base: a following 32-bit plain copy's ZEROACC runs without programming the offset.
-                cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(ckernel::get_dest_buffer_base());
-            }
+            // Restore the bank base: a following 32-bit plain copy's ZEROACC runs without programming the offset. Only sync full needs it
+            // (sync half stays below the 256 bound), but it is kept unconditional on purpose: a sync guard here is a branch to keep in
+            // step with every op that moves the offset.
+            cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(ckernel::get_dest_buffer_base());
 
             // The 32b path manipulated the flag directly above (tt-llk#449 Fp32_enabled dance); invalidate the
             // tracked state so the next op re-applies the Src zero-substitution flag.
