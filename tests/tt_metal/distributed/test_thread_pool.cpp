@@ -143,7 +143,9 @@ TEST(ThreadPoolTest, ParallelForUsesWorkers) {
 // With the caller on any worker's CPU, including a non-root one with its own subtree, each call runs once and most run
 // on the workers: the caller runs the calls of the worker it shares a CPU with, and the others are still woken.
 TEST(ThreadPoolTest, ParallelForWithCallerOnEachWorkerCpu) {
-    constexpr uint32_t NUM_WORKERS = 6;  // A wake tree two levels deep.
+    // A wake tree two levels deep, where participant 1 has 4 children: if the tree stopped passing over the caller's
+    // participant, the caller would also run those, more than half the calls.
+    constexpr uint32_t NUM_WORKERS = 9;
     auto thread_pool = create_device_bound_thread_pool(DEFAULT_CONTEXT_ID, NUM_WORKERS);
     std::vector<uint32_t> device_ids(NUM_WORKERS);
     std::iota(device_ids.begin(), device_ids.end(), 0);
@@ -158,6 +160,11 @@ TEST(ThreadPoolTest, ParallelForWithCallerOnEachWorkerCpu) {
     }
     cpu_set_t saved;
     ASSERT_EQ(pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved), 0);
+    // Restores the caller's affinity however the test ends, so later tests don't inherit the pin.
+    struct RestoreAffinity {
+        const cpu_set_t& saved;
+        ~RestoreAffinity() { pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved); }
+    } restore{saved};
     for (const int cpu : worker_cpus) {
         cpu_set_t one;
         CPU_ZERO(&one);
@@ -176,7 +183,6 @@ TEST(ThreadPoolTest, ParallelForWithCallerOnEachWorkerCpu) {
         const auto on_caller = std::count(ran_on.begin(), ran_on.end(), std::this_thread::get_id());
         EXPECT_LE(on_caller, NUM_WORKERS / 2) << "caller on CPU " << cpu;
     }
-    ASSERT_EQ(pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved), 0);
 }
 
 // Worker placement over explicit per-node CPU lists, as thread_binding::pick_cpu sees them.
