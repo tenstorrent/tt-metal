@@ -140,11 +140,14 @@ def test_perf_reduce_quasar(
 @pytest.mark.quasar
 @pytest.mark.nightly
 @parametrize(
-    data_format=[DataFormat.Float32],
-    scaler_format=[DataFormat.Float16_b],
-    formats=lambda data_format, scaler_format: [
-        InputOutputFormat(data_format, DataFormat.Float32, input_format_B=scaler_format)
+    formats=[
+        InputOutputFormat(
+            DataFormat.Float32,
+            DataFormat.Float32,
+            input_format_B=DataFormat.Float16_b,
+        )
     ],
+    tile_dimensions=CORE_TILE_DIMENSIONS,
     pool_type=[ReducePool.Sum],
     math_fidelity=[MathFidelity.HiFi3, MathFidelity.HiFi4],
     is_reduce_to_one=[True],
@@ -153,9 +156,8 @@ def test_perf_reduce_quasar(
 )
 def test_perf_reduce_quasar_tile_bank_operand_formats(
     perf_report,
-    data_format,
-    scaler_format,
     formats,
+    tile_dimensions,
     pool_type,
     math_fidelity,
     is_reduce_to_one,
@@ -168,7 +170,7 @@ def test_perf_reduce_quasar_tile_bank_operand_formats(
     _run_reduce_quasar_perf(
         perf_report,
         formats,
-        tile_dimensions=(32, 32),
+        tile_dimensions=tile_dimensions,
         dest_acc=DestAccumulation.Yes,
         reduce_dim=ReduceDimension.Row,
         pool_type=pool_type,
