@@ -2915,22 +2915,23 @@ void ControlPlane::write_routing_info_to_devices(
     this->cluster_.get().l1_barrier(physical_chip_id);
 }
 
-// Write connection info to Tensix cores' L1 on a specific chip
-void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, ChipId chip_id) const {
-    if (this->fabric_context_ == nullptr) {
-        log_warning(
-            tt::LogFabric,
-            "ControlPlane: Fabric context is not set, cannot write fabric connections to Tensix cores for M{}D{}",
-            *mesh_id,
-            chip_id);
-        return;
-    }
-    FabricNodeId src_fabric_node_id{mesh_id, static_cast<uint32_t>(chip_id)};
-    auto physical_chip_id = this->logical_mesh_chip_id_to_physical_chip_id_mapping_.at(src_fabric_node_id);
-
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_worker_connections = {};
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_dispatcher_connections = {};
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_tensix_connections = {};
+// The connection info a chip's Tensix cores get: computed only, written by write_worker_connection_tables_to_all_chips
+ControlPlane::WorkerConnectionTables ControlPlane::compute_worker_connection_table(
+    const FabricNodeId& fabric_node_id) const {
+    TT_FATAL(
+        this->fabric_context_ != nullptr,
+        "ControlPlane: no fabric context, no fabric connections for {}",
+        fabric_node_id);
+    const auto& src_fabric_node_id = fabric_node_id;
+    const auto mesh_id = fabric_node_id.mesh_id;
+    const auto chip_id = fabric_node_id.chip_id;
+    WorkerConnectionTables tables;
+    tables.node = fabric_node_id;
+    tables.physical_chip_id = this->logical_mesh_chip_id_to_physical_chip_id_mapping_.at(src_fabric_node_id);
+    const auto physical_chip_id = tables.physical_chip_id;
+    auto& fabric_worker_connections = tables.worker;
+    auto& fabric_dispatcher_connections = tables.dispatcher;
+    auto& fabric_tensix_connections = tables.tensix;
 
     // Get all physically connected ethernet channels directly from the cluster
     const auto& cluster = this->cluster_.get();
@@ -2978,25 +2979,67 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
             num_eth_endpoint++;
         }
     }
+    return tables;
+}
 
-    const auto& fabric_tensix_config = this->get_fabric_tensix_config();
-    if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::UDM) {
-        // UDM mode: use per-worker connections
-        this->write_udm_fabric_connections_to_tensix_cores(
-            physical_chip_id, fabric_worker_connections, fabric_dispatcher_connections);
-    } else {
-        // Non UDM mode: same connection info for all workers
-        write_to_worker_or_fabric_tensix_cores(
-            *this,
-            this->cluster_,
-            this->hal_,
-            &fabric_worker_connections,      // worker_data - goes to mux cores
-            &fabric_dispatcher_connections,  // dispatcher_data - goes to dispatcher cores
-            &fabric_tensix_connections,      // tensix_extension_data - goes to worker cores
-            sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
-            tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS,
-            physical_chip_id);
+std::vector<FabricNodeId> ControlPlane::local_user_fabric_nodes(MeshId mesh_id) const {
+    std::vector<FabricNodeId> out;
+    for (const auto& mesh_coord : this->get_coord_range(mesh_id, MeshScope::LOCAL)) {
+        out.emplace_back(mesh_id, this->mesh_graph_->coordinate_to_chip(mesh_id, mesh_coord));
     }
+    return out;
+}
+
+std::vector<ControlPlane::WorkerConnectionTables> ControlPlane::compute_worker_connection_tables() const {
+    std::vector<WorkerConnectionTables> out;
+    if (this->fabric_uses_flat_addressing()) {
+        return out;  // flat addressing: Tensix cores reach other chips over the NoC, no router connections
+    }
+    for (auto mesh_id : this->get_user_physical_mesh_ids()) {
+        for (const auto& node : this->local_user_fabric_nodes(mesh_id)) {
+            if (this->fabric_context_ == nullptr) {
+                log_warning(
+                    tt::LogFabric,
+                    "ControlPlane: Fabric context is not set, cannot write fabric connections to Tensix cores for "
+                    "M{}D{}",
+                    *node.mesh_id,
+                    node.chip_id);
+                continue;
+            }
+            out.push_back(this->compute_worker_connection_table(node));
+        }
+    }
+    return out;
+}
+
+void ControlPlane::write_worker_connection_tables_to_all_chips() const {
+    const auto all_tables = this->compute_worker_connection_tables();
+    for (const auto& tables : all_tables) {
+        const auto physical_chip_id = tables.physical_chip_id;
+        const auto& fabric_worker_connections = tables.worker;
+        const auto& fabric_dispatcher_connections = tables.dispatcher;
+        const auto& fabric_tensix_connections = tables.tensix;
+        const auto& fabric_tensix_config = this->get_fabric_tensix_config();
+        if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::UDM) {
+            // UDM mode: use per-worker connections
+            this->write_udm_fabric_connections_to_tensix_cores(
+                physical_chip_id, fabric_worker_connections, fabric_dispatcher_connections);
+        } else {
+            // Non UDM mode: same connection info for all workers
+            write_to_worker_or_fabric_tensix_cores(
+                *this,
+                this->cluster_,
+                this->hal_,
+                &fabric_worker_connections,      // worker_data - goes to mux cores
+                &fabric_dispatcher_connections,  // dispatcher_data - goes to dispatcher cores
+                &fabric_tensix_connections,      // tensix_extension_data - goes to worker cores
+                sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
+                tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS,
+                physical_chip_id);
+        }
+        this->cluster_.get().l1_barrier(physical_chip_id);
+    }
+    log_info(tt::LogFabric, "Fabric worker connection tables written on {} chips", all_tables.size());
 }
 
 std::vector<chan_id_t> ControlPlane::get_active_fabric_eth_routing_planes_in_direction(
@@ -3137,10 +3180,7 @@ void ControlPlane::write_routing_tables_for_fabric_ethernet_() const {
             action_vectors_2d = this->compute_2d_routing_action_vectors(mesh_id, mesh_shape, intra_mesh_routing_table);
         }
 
-        const auto& local_mesh_coord_range = this->get_coord_range(mesh_id, MeshScope::LOCAL);
-        for (const auto& mesh_coord : local_mesh_coord_range) {
-            auto fabric_chip_id = this->mesh_graph_->coordinate_to_chip(mesh_id, mesh_coord);
-            auto fabric_node_id = FabricNodeId(mesh_id, fabric_chip_id);
+        for (const auto& fabric_node_id : this->local_user_fabric_nodes(mesh_id)) {
             TT_ASSERT(
                 this->inter_mesh_routing_tables_.contains(fabric_node_id),
                 "Intra mesh routing tables keys mismatch with inter mesh routing tables");
@@ -3151,7 +3191,7 @@ void ControlPlane::write_routing_tables_for_fabric_ethernet_() const {
                 intra_mesh_routing_table,
                 inter_mesh_routing_table,
                 action_vectors_2d ? &*action_vectors_2d : nullptr);
-            this->write_fabric_connections_to_tensix_cores(fabric_node_id.mesh_id, fabric_node_id.chip_id);
+            // the worker connection table is written later, once the routers' layouts are resolved
             this->write_fabric_telemetry_to_all_chips(fabric_node_id);
         }
     }
