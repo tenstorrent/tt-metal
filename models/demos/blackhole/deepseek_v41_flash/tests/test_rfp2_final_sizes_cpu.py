@@ -455,3 +455,19 @@ def test_added_size_words_slab(env, expect_error):
     env.setenv("DSV41_RFP2_SIZE_WORDS_SLAB", "1000")
     with expect_error(ValueError, "multiple of 16"):
         MBA.added_size_words_slab(3072)
+    # (auto: the largest use of the blocks built before it on the same mesh, the main size's and the lane's, rounded up to 16 B)
+    mesh, other = object(), object()
+
+    class Res:
+        def __init__(self, used):
+            self.words_slab_used, self.words_slab_capacity = used, 2304
+
+    env.setenv("DSV41_RFP2_SIZE_WORDS_SLAB", "auto")
+    env.setattr(MBA, "_BLOCKS", {})
+    assert MBA.added_size_words_slab(3072, mesh=mesh) is None  # (nothing built yet: the default)
+    MBA._BLOCKS.update({(id(mesh), 5120, 0, None): (mesh, Res(1890), None), (id(mesh), 1024, 0, None): (mesh, Res(1700), None),
+                        (id(other), 5120, 0, None): (other, Res(2300), None)})  # fmt: skip
+    assert MBA.added_size_words_slab(3072, mesh=mesh) == 1904 and MBA.words_slabs(mesh) == {
+        5120: (1890, 2304),
+        1024: (1700, 2304),
+    }

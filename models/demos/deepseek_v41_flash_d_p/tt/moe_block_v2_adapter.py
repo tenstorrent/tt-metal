@@ -64,21 +64,29 @@ WDTYPES = {"bfp4": "bf4", "bfp4_mse": "bf4", "bfp8": "bf8"}  # EXPERTS_IMPL -> t
 _BLOCKS: dict = {}  # (id(mesh), chunk, x pieces) -> (mesh, MoEBlockResources, MoEBlock)
 
 
-def added_size_words_slab(chunk, environ=None):
-    """DSV41_RFP2_SIZE_WORDS_SLAB (bytes a core, default unset): the persistent words slab (MoEBlockConfig.words_slab_bytes, 2304 B)
-    of the MoE block of a size DSV41_RFP2_FINAL_SIZES adds, so a third size's slab fits the mesh's L1_SMALL. The served B=4 boot
-    (szs_b4 [M]) had 128 B a bank left after three 2304 B slabs, and the APC's slots then ran out. Kimi-K3 uses 1904 of its 2304 B at
-    8x4 chunk 5120 (moe_block_main moe_impl). A word set the slab cannot hold gets its own L1_SMALL tensor (logged by the block). The
-    block slab logs after P's sizes give each block's words_slab_used. -> bytes, or None: the config's default (always for the main
-    size and the lane)"""
+def added_size_words_slab(chunk, environ=None, mesh=None):
+    """DSV41_RFP2_SIZE_WORDS_SLAB (default unset): the persistent words slab (MoEBlockConfig.words_slab_bytes, 2304 B a core) of the MoE
+    block of a size DSV41_RFP2_FINAL_SIZES adds, so a third size's slab fits the mesh's L1_SMALL. The served B=4 boot (szs_b4 [M]) had
+    128 B a bank left after three 2304 B slabs, and the APC's slots then ran out.
+    Values: bytes a core (a multiple of 16), or "auto": the largest words_slab_used of the blocks already built on ``mesh`` (the main size
+    and the lane, built before the added sizes: p7_inproc.size_build_order), rounded up to 16 B. DSV4.1's own use is not measured yet;
+    the only figure in the tree is another model's (Kimi-K3: 1904 of 2304 B at 8x4 chunk 5120, moe_block_main/tt/moe_impl.py).
+    A word set the slab cannot hold gets its own L1_SMALL tensor (the block logs it); the headroom check in pone_wire.build_backend then
+    stops the boot if L1_SMALL is short. -> bytes, or None: the config's default (always for the main size and the lane)
+    """
     env = os.environ if environ is None else environ
     v = env.get("DSV41_RFP2_SIZE_WORDS_SLAB", "").strip()
     added = {int(x) for x in env.get("DSV41_RFP2_FINAL_SIZES", "").split(",") if x.strip()}
     if not v or int(chunk) not in added:
         return None
+    if v == "auto":
+        used = [u for c, (u, _cap) in words_slabs(mesh).items() if c not in added and u > 0]
+        return -(-max(used) // 16) * 16 if used else None
     b = int(v)
     if b <= 0 or b % 16:
-        raise ValueError(f"DSV41_RFP2_SIZE_WORDS_SLAB={v!r}: a positive multiple of 16 B (the words rows' alignment)")
+        raise ValueError(
+            f"DSV41_RFP2_SIZE_WORDS_SLAB={v!r}: a positive multiple of 16 B (the words rows' alignment), or auto"
+        )
     return b
 
 
@@ -319,7 +327,7 @@ class TtMoEBlockV2Layer:
                 epc, tpc, k = self.epc + R, int(self.chunk) // chips, int(self.cfg.topk_experts)
                 cfg.rows_capacity_floor = -(-chips * tpc * min(k, epc) // 32) * 32 + 32 * epc
                 cfg.dram_share_group = int(self.chunk)
-            slab = added_size_words_slab(self.chunk)
+            slab = added_size_words_slab(self.chunk, mesh=self.mesh)
             if (
                 slab is not None
             ):  # (DSV41_RFP2_SIZE_WORDS_SLAB: an added P size's persistent words slab, trimmed; L1_SMALL is full)
