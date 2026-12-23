@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Format the three direct-answer prompts with the released tokenizer and chat template."""
+"""Format the direct-answer prompts with the released tokenizer and chat template."""
 
 import json
 import os
@@ -21,6 +21,8 @@ questions = [
     "What is the capital of Japan? Answer in one word.",
     "What is the capital of Paris?",
 ]
+if os.environ.get("GLM54_PROMPTS", "paris") == "paris":
+    questions = questions[-1:]
 
 
 def prompt(q):

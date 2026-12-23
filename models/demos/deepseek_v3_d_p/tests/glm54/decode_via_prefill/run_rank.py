@@ -210,6 +210,10 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
         def capture(*a, **kw):
             h, idx = layers(*a, **kw)
             y = final_norm(h)
+            # Release rank 0's timer only after the last device has finished.
+            # The host copies, CPU projection and greedy choice follow this barrier.
+            ttnn.synchronize_device(mesh)
+            barrier()
             last = host(y)[n - 1].float().clone()
             ttnn.deallocate(y)
             raw = host(h)[n - 1].float().clone()
@@ -259,12 +263,15 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
     count = 0
     # Recompute the entire prefix at offset zero. Position n-1 is the final real token.
     for question_idx, q in enumerate(questions):
+        generation_start = time.perf_counter()
         text, ids = prompt(q)
         output = []
         if rank == 0:
             audit("prompt", question=question_idx, text=text, ids=ids)
         for step in range(80):
-            start = time.time()
+            # A single monotonic clock on rank 0 spans all stages and handoffs.
+            barrier()
+            start = time.perf_counter()
             n = len(ids)
             assert n <= 640  # Keep these short prompts in the first sequence-parallel shard.
             scores = {}
@@ -292,10 +299,15 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
             if sender is not None:
                 r._d2d_send(sender, out, rank, meta)
                 sender.release_fabric_links()
+            if rank != 3:
+                barrier()  # Matches the barrier in capture() on the last stage.
+            if rank == 0:
+                elapsed = time.perf_counter() - start
+                audit("prefill", request=count, seconds=elapsed, chunk_size=5120, valid_tokens=n)
             event = job / f"step-{count:04d}.json"
             if rank == 3:
                 assert scores
-                scores.update(question=question_idx, step=step, position=n - 1, time_s=time.time() - start)
+                scores.update(question=question_idx, step=step, position=n - 1, step_s=time.perf_counter() - start)
                 event.write_text(json.dumps(scores))
             audit("layer", request=count, ack_ids=completed)
             barrier()
@@ -310,7 +322,7 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
                     step,
                     next_id,
                     repr(tok.decode([next_id], skip_special_tokens=False)),
-                    round(time.time() - start, 3),
+                    round(time.perf_counter() - start, 3),
                     flush=True,
                 )
             if next_id in stop:
@@ -319,7 +331,14 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
             output.append(next_id)
         if rank == 0:
             answer = tok.decode(output, skip_special_tokens=False)
-            result = dict(question=question_idx, prompt=q, answer=answer, ids=output, ended=next_id in stop)
+            result = dict(
+                question=question_idx,
+                prompt=q,
+                answer=answer,
+                ids=output,
+                ended=next_id in stop,
+                generation_s=time.perf_counter() - generation_start,
+            )
             (job / f"answer-{question_idx}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
             audit("answer", **result)
     r._lease_reclaim(r.D2DBoundary(), outbound)

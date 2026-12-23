@@ -9,6 +9,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from prompts import questions
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gate_weights
 
@@ -46,5 +47,5 @@ for i in [1, 2]:
         )
         print(row)
         res.append(row)
-assert len(res) == 6
+assert len(res) == 2 * len(questions)
 (j / "control.json").write_text(json.dumps(res, indent=2) + "\n")

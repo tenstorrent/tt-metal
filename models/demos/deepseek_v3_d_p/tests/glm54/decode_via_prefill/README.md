@@ -6,7 +6,13 @@ Run this manual correctness test from an allocated four-Galaxy quad. Use a built
 bash models/demos/deepseek_v3_d_p/tests/glm54/decode_via_prefill/run.sh
 ```
 
-The script prints each answer as it finishes, then a readable transcript and `PASS` after verification. It asks for the capitals of France and Japan and then asks the literal question “What is the capital of Paris?” The first two answers must be Paris and Tokyo. The free-form third answer must mention France. The expected answers are checked only after inference.
+By default the script asks “What is the capital of Paris?” and prints the model’s answer and timings. Use `run.sh --all` to reproduce the original three-prompt test including France and Japan. The two one-word answers must be Paris and Tokyo. The free-form Paris answer must mention France. The expected answers are checked only after inference.
+
+## Timing
+
+Each generated token costs one prefill of a single 5,120-token chunk. The first reported time sums those passes for visible output tokens. The second includes the additional pass that produces the stop token. A monotonic clock on rank 0 starts before the input is staged and stops at a barrier after rank 3 synchronizes final RMSNorm. These times include device handoffs, eager dispatch, live gate instrumentation and synchronization. They exclude checkpoint loading, model warmup, the host LM head and token feedback. The generation time additionally includes tokenization, CPU logits, feedback, stopping and detokenization.
+
+These are serial, instrumented prefill times. SC4 performance CI measures traced, pipelined stage work with layer acknowledgments. The numbers are not directly comparable. Per-pass timings are in `evidence-0.jsonl` under `prefill`.
 
 ## Configuration
 

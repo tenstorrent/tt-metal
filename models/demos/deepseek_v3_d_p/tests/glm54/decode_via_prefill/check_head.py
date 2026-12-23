@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 import torch
-from prompts import tok
+from prompts import questions, tok
 from safetensors import safe_open
 
 j = Path(sys.argv[1])
@@ -33,7 +33,7 @@ def load(name, sha):
 head = load("lm_head.weight", source["head_sha256"])
 gain = load("model.language_model.norm.weight", source["norm_sha256"])
 result = []
-for q in range(3):
+for q in range(len(questions)):
     sample = torch.load(j / f"last-q{q}.pt", weights_only=True, map_location="cpu")
     raw, norm, logits = [sample[k].as_subclass(torch.Tensor) for k in ("hidden", "normed", "logits")]
     step = next(v for file in sorted(j.glob("step-*.json")) if (v := json.loads(file.read_text()))["question"] == q)
