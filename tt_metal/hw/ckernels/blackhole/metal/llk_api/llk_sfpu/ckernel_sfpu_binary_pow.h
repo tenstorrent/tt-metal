@@ -203,9 +203,11 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_special_cases_(sfpi::vFloat base
  *
  * @return sfpi::vFloat Result of base**pow
  *
- * @note Two consumers, both via _sfpu_binary_power_: calculate_sfpu_binary_pow, and
- * calculate_rpow, which passes its scalar as `base`. So ttnn.rpow(y, 0.0) is pow(0, y)
- * and the zero-base semantics below apply to it too.
+ * @note One consumer, via _sfpu_binary_power_: calculate_sfpu_binary_pow. calculate_rpow does
+ * not call this function: it runs the same steps itself (_sfpu_log2x2_df_ once per call, then
+ * _sfpu_pow_z_from_log2x2_df_, _sfpu_pow2_df_ and _sfpu_binary_power_f32_special_cases_ per
+ * row) and passes its scalar as `base`. So ttnn.rpow(y, 0.0) is pow(0, y) and the zero-base
+ * semantics below apply to it too.
  *
  * Special Cases:
  * - base = +/-0, pow > 0: Returns +/-0 for finite pow, preserving the base sign only for odd integer pow; +inf returns

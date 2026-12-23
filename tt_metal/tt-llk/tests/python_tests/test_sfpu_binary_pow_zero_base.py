@@ -5,14 +5,18 @@
 Zero-base coverage for the binary power kernel(FP32 only).
 
 Drives the entry point of
-hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_rpow.h:
+hw/ckernels/<arch>/metal/llk_api/llk_sfpu/ckernel_sfpu_rpow.h:
 
     calculate_rpow<APPROX, ITERATIONS, fp32_dest_acc_en>(base)
         ->  dst = base ** dst
 
-which calls _sfpu_binary_power_<fp32_dest_acc_en>. rpow is the entry point used here because
-its base is a compile-time scalar and its exponent comes from DEST, so the base pins at a
-zero while the tile sweeps the exponent classes.
+On Wormhole it calls _sfpu_binary_power_<fp32_dest_acc_en>. On Blackhole it does not go through
+the _sfpu_binary_power_f32_ / _sfpu_binary_power_21f_ wrappers: it computes log2|base| once per
+call and runs the rest of the same body per row (on fp32 Dest _sfpu_pow_z_from_log2x2_df_,
+_sfpu_pow2_df_ and _sfpu_binary_power_f32_special_cases_, which holds the zero-base block this
+test asserts). rpow is the entry point used here because its base is a compile-time scalar and
+its exponent comes from DEST, so the base pins at a zero while the tile sweeps the exponent
+classes.
 
 Asserted, for base in {+0, -0} and per IEEE-754 pow:
 

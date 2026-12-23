@@ -11,8 +11,10 @@
 namespace ckernel {
 namespace sfpu {
 
-// fp32 core shared by pow(tensor, tensor), pow(tensor, scalar) and rpow, identical on Wormhole and
-// Blackhole (plain SFPI only).
+// fp32 core shared by pow(tensor, tensor), pow(tensor, scalar) and rpow (plain SFPI only). The Wormhole
+// copy of this file runs the same operations in the same order; this copy differs from it in one place:
+// the second half of _sfpu_pow_z_df_ is a function of its own (_sfpu_pow_z_from_log2x2_df_), so that the
+// Blackhole rpow computes 2*log2|base| once per call.
 //
 // pow(x, y) = 2^(y * log2|x|). The error of z = y*log2|x| reaches the result as |dz| * ln2 relative,
 // so for |z| up to 126 log2|x| has to be good to ~2^-29 of |y*log2 m|, not to one fp32 ulp. Here

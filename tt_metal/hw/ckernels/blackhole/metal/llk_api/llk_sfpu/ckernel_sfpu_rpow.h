@@ -31,7 +31,7 @@ inline void calculate_rpow(const uint32_t base_val) {
             sfpi::vFloat z_hi, z_lo;
             _sfpu_pow_z_from_log2x2_df_(sfpi::vConstFloatPrgm0, sfpi::vConstFloatPrgm1, pow, z_hi, z_lo);
             sfpi::vFloat y = _sfpu_pow2_df_(z_hi, z_lo);
-            // ADDR_MOD_6 steps Dest by one row on the store, in place of dst_reg++.
+            // The store goes through ADDR_MOD_6 (Dest += 2, same step as dst_reg++).
             sfpi::dst_reg[0].mode(ADDR_MOD_6) = _sfpu_binary_power_f32_special_cases_(base_val_v, pow, y);
         }
     } else {
@@ -42,8 +42,8 @@ inline void calculate_rpow(const uint32_t base_val) {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vFloat pow = sfpi::dst_reg[0];
-            sfpi::dst_reg[0].mode(ADDR_MOD_6) =
-                _sfpu_binary_power_21f_from_log2_<false>(base_val_v, absbase, sfpi::vConstFloatPrgm2, pow);
+            sfpi::dst_reg[0].mode(ADDR_MOD_6) = _sfpu_binary_power_21f_from_log2_<false /*is_fp32_dest_acc_en*/>(
+                base_val_v, absbase, sfpi::vConstFloatPrgm2, pow);
         }
     }
 }
