@@ -19,7 +19,9 @@ Description:
     counts when it arms the halt and again whenever its handler dismisses a false error from the L1
     rows that have no memory (3072 and up), so they cover the time since the last of those. This
     script never selects a view, because that is a write to a register the firmware's interrupt
-    handler also writes. While a view without the counts is selected it reports no counts.
+    handler also writes. While a view without the counts is selected it reports no counts. The handler
+    selects such a view for a moment whenever it dismisses a false error, and clears the counts as it
+    leaves, so ECC_STATUS is read twice and the counts are used only if both reads agree.
 
     Inspector gives the address of the firmware's halt record, and 0 where Metal built the firmware
     without the halt: off Blackhole, or with the halt disabled, as it always is on a simulator. The
@@ -172,6 +174,9 @@ def check_l1_ecc(
         )
         return L1EccRow(record.uncorrected, record.corrected, record.cause, ecc_ctrl, ecc_status)
     if ecc_ctrl & constants.view_mask not in constants.count_views:
+        return None
+    # A status read while BRISC's handler had another view selected is not the counts. See the description.
+    if register_store.read_register("RISCV_DEBUG_REG_ECC_STATUS") != ecc_status:
         return None
 
     uncorrected = ecc_status & constants.dbe_count_mask
