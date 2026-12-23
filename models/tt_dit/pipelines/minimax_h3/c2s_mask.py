@@ -125,12 +125,9 @@ def _check_grid(grid: Sequence[int]) -> Grid:
 
 
 def packed_prefix_rows(sequence_length: int, num_condition_video_rows: int, video_indices, grid: Sequence[int]) -> int:
-    """Rows ahead of the target video rows of a packed H3 layout whose target video is the tail: the text, every
-    condition block (the keyframe anchors of fl2va; a ref2va request's reference images and videos, their
-    soundtracks and the audio references) and the target audio. They are the prefix of a window mask, dense both
-    ways, as the model attends them. ``video_indices`` lists the condition video rows first and then the target rows
-    (``MiniMaxH3PackedSequence``); the first target row must sit right after the prefix, which is where every H3
-    layout puts it (``build_packed_sequence``, ``build_ref2va_packed_sequence``)."""
+    """Rows ahead of the target video rows of a packed H3 layout: the text, every condition block and the target
+    audio, the prefix of a window mask (dense both ways). ``video_indices`` lists the condition video rows first and
+    then the target rows, which must be the tail of the sequence (where every H3 layout puts them)."""
     grid = _check_grid(grid)
     video = grid[0] * grid[1] * grid[2]
     n_prefix_rows = int(sequence_length) - video
@@ -150,11 +147,12 @@ def packed_prefix_rows(sequence_length: int, num_condition_video_rows: int, vide
     return n_prefix_rows
 
 
-def mask_bytes_per_chip(max_sequence_length: int, sp_factor: int, heads: int, block_size: int = COMPUTE_BLOCK_ROWS) -> int:
+def mask_bytes_per_chip(
+    max_sequence_length: int, sp_factor: int, heads: int, block_size: int = COMPUTE_BLOCK_ROWS
+) -> int:
     """Bytes of one window mask on one chip on the dynamic-length path: uint32 ``[1, heads, nb_pad / F, sp_factor x
-    nb_pad / F]`` with ``nb_pad`` from the capacity ``max_sequence_length`` (``C2SSparseLayout.for_request``'s rule).
-    29,360,128 B (29.4 MB) at 14 heads, block 64 and the t2va capacity 120,320 rows on 8 chips (nb_pad 256);
-    183,500,800 B (183.5 MB) at the ref2va capacity 326,656 (nb_pad 640)."""
+    nb_pad / F]`` with ``nb_pad`` from the capacity ``max_sequence_length``. 29.4 MB at 14 heads, block 64 and the
+    t2va capacity 120,320 rows on 8 chips; 183.5 MB at the ref2va capacity 326,656."""
     factor = int(block_size) // COMPUTE_BLOCK_ROWS
     step = TILE_ROWS * factor
     nb_pad = -(-nb_pad_for_rows(int(max_sequence_length) // int(sp_factor)) // step) * step

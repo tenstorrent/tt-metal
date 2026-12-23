@@ -814,9 +814,9 @@ def test_command_line_json_and_options(capsys, expect_error):
     capsys.readouterr()
 
 
-# ------------------------------------------------- 7. Fixed grids of the distilled students, and plans without re-timing
+# ------------------------------------------- 7. Fixed grids of the distilled students, and plans without re-timing
 
-# H3's own fitted spatial law (fitted in the C2S work, measured on one Blackhole Galaxy) and the clean setting's delta.
+# H3's fitted spatial law and the clean setting's delta.
 H3_SPATIAL = PowerLaw(40.81406110037094, 1.9691963311140177)
 # The HyperFlow 8-step adapter's header grid and the FastH3 4-step ladder (raw, before the video shift of 12).
 HYPERFLOW_RAW_GRID = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)
@@ -867,7 +867,14 @@ def test_plan_without_retime_runs_every_forward_at_its_scheduled_sigma(source):
     assert len(plain.stages) == len(retimed.stages) >= 2
     for a, b in zip(retimed.forwards, plain.forwards):
         # same grids, growth and expansions; only the model sigma of a grown forward differs
-        assert (a.grid, a.grew, a.ratio, a.stage, a.sigma, a.cutoff) == (b.grid, b.grew, b.ratio, b.stage, b.sigma, b.cutoff)
+        assert (a.grid, a.grew, a.ratio, a.stage, a.sigma, a.cutoff) == (
+            b.grid,
+            b.grew,
+            b.ratio,
+            b.stage,
+            b.sigma,
+            b.cutoff,
+        )
         assert a.aligned_sigma == b.aligned_sigma
         assert b.model_sigma == b.sigma
         if a.grew:
@@ -877,7 +884,12 @@ def test_plan_without_retime_runs_every_forward_at_its_scheduled_sigma(source):
             assert a.model_sigma == a.sigma and a.aligned_sigma is None and b.aligned_sigma is None
     for a, b in zip(retimed.stages, plain.stages):
         assert (a.grid, a.first, a.count, a.entry_sigma, a.ratio, a.aligned_sigma) == (
-            b.grid, b.first, b.count, b.entry_sigma, b.ratio, b.aligned_sigma
+            b.grid,
+            b.first,
+            b.count,
+            b.entry_sigma,
+            b.ratio,
+            b.aligned_sigma,
         )
         # without re-timing the stage's sigma list is the schedule's own slice, boundaries included
         assert list(b.sigmas) == sigmas[b.first : b.first + b.count + 1]

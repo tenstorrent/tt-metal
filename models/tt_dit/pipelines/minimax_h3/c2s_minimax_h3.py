@@ -76,10 +76,8 @@ C2S_CLEAN_GAINS = {
     "token": "token",
 }
 C2S_GAIN_SEED_STRIDE = 20000
-# How the reference blocks of a ref2va request ride through the coarse stages (`ref_pool`). stage: every reference
-# image and video is pooled to the stage grid with the keyframe DCT-crop operator and the plain rows come back at
-# the full-grid stage (the design's option (b)); none: the references keep their own grid at every stage (option
-# (a): the fallback and the comparison arm).
+# How a ref2va request's reference blocks ride through the coarse stages (`ref_pool`): pooled to the stage grid with
+# the keyframe DCT-crop operator (stage), or kept at their own grid (none).
 C2S_REF_POOLS = ("stage", "none")
 
 
@@ -97,17 +95,12 @@ def dct_resize_latents(latents: torch.Tensor, height: int, width: int) -> torch.
 
 # ---------------------------------------------------------------------------------------------- keyframe anchors
 #
-# FL2VA on the base pipeline (`pipeline_minimax_h3.MiniMaxH3Pipeline.__call__`, steps 3-5): each keyframe is encoded
-# by the video VAE at the request's canvas into one latent frame = `rows_per_frame` packed rows, noise-augmented once
-# (`scheduler.scale_noise(rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)`: 0.999 x clean + 0.001 x noise, the
-# noise being the first draw off the request generator), and packed as one block per anchor between the text and
-# the audio rows (`packing.build_packed_sequence(..., keyframe_anchors)`, anchor time = the text length for "first",
-# the last frame's time for "last"); the base loop never writes those rows and the decode drops them. On a staged
-# request the anchors must exist at every stage grid with the target frames' row rule (`rows_per_frame` follows the
-# grid: 252 rows at 12x21 tokens, 448 at 16x28, 700 at 20x35, 1008 at 24x42 per keyframe), while the keyframe's
-# vision block in the text stream (1016 rows at 1344x768) comes from the conditioner at the full canvas and never
-# changes. The anchors of a stage are the plain full-grid request's rows resized to the stage grid, taken from those
-# full-grid rows at every stage (never from the expanded state of a hand-over).
+# FL2VA on the base pipeline: each keyframe is encoded at the request's canvas into one latent frame of packed rows,
+# noise-augmented once (`MINIMAX_H3_KEYFRAME_NOISE_AUG`, the first draw off the request generator) and packed as one
+# anchor block between the text and the audio rows; the loop never writes those rows and the decode drops them. On a
+# staged request the anchors exist at every stage grid with the grid's rows-per-frame, re-taken from the full-grid
+# rows at every stage (never from a hand-over's expanded state); the keyframe's vision block in the text stream
+# never changes.
 
 
 def keyframe_rows_per_frame(grid: Sequence[int], patch_hw: tuple[int, int] = (2, 2)) -> int:
@@ -123,25 +116,22 @@ def condition_block_rows(
     channels: int,
     patch_size: tuple[int, int, int],
 ) -> torch.Tensor:
-    """One condition block (`num_frames` latent frames packed as rows at latent `src_grid`) re-taken at `dst_grid`.
-
-    The block is unpacked to `(1, C, T, H, W)`, resized with `dct_resize_latents` (the noise-free orthonormal-DCT crop
-    scaled by the square root of the area ratio, applied per (channel, frame) slice: the same low block the coupled
-    noise takes from the full-grid noise field, `coupled_initial_noise`, and that the spectral expansion copies back
-    unscaled at a hand-over) and packed again. At the same grid the result is a copy. Returned in `rows`'s dtype.
-    A keyframe anchor is the one-frame case; a reference video block has its own frame count.
-    """
+    """One condition block (`num_frames` latent frames packed as rows at latent `src_grid`) re-taken at `dst_grid`:
+    unpacked to `(1, C, T, H, W)`, resized with `dct_resize_latents` (the coupled noise's crop operator) and packed
+    again. A copy at the same grid. Returned in `rows`'s dtype."""
     num_frames = int(num_frames)
     patch = tuple(int(v) for v in patch_size)
     src_h, src_w = int(src_grid[0]), int(src_grid[1])
     dst_h, dst_w = int(dst_grid[0]), int(dst_grid[1])
     if num_frames < 1 or src_h % patch[1] or src_w % patch[2]:
-        raise ValueError(f"a condition block needs frames >= 1 on a grid of whole patches, got {num_frames} at {src_h}x{src_w}")
+        raise ValueError(
+            f"a condition block needs frames >= 1 on a grid of whole patches, got {num_frames} at {src_h}x{src_w}"
+        )
     expected = num_frames * (src_h // patch[1]) * (src_w // patch[2])
     if rows.ndim != 2 or rows.shape[0] != expected:
         raise ValueError(
-            f"condition rows {tuple(rows.shape)} are not {num_frames} frame(s) of {(src_h // patch[1]) * (src_w // patch[2])} "
-            f"rows (grid {src_h}x{src_w})"
+            f"condition rows {tuple(rows.shape)} are not {num_frames} frame(s) of "
+            f"{(src_h // patch[1]) * (src_w // patch[2])} rows (grid {src_h}x{src_w})"
         )
     if dst_h < patch[1] or dst_w < patch[2] or dst_h % patch[1] or dst_w % patch[2]:
         raise ValueError(f"condition block grid {dst_h}x{dst_w} must be whole patches of {patch[1:]}")
@@ -157,12 +147,8 @@ def keyframe_anchor_rows(
     channels: int,
     patch_size: tuple[int, int, int],
 ) -> torch.Tensor:
-    """The anchor rows of `count` keyframes at latent `grid`, from their rows at `full_grid`.
-
-    `rows_full` holds one block of `rows_per_frame(full_grid)` rows per keyframe in packed order. Per keyframe the
-    block goes through `condition_block_rows` (one frame: unpacked to `(1, C, 1, H, W)`, DCT-cropped to `grid`,
-    packed again). At the full grid the result is a copy of `rows_full`. Returned in `rows_full`'s dtype.
-    """
+    """The anchor rows of `count` keyframes at latent `grid`, from their rows at `full_grid` (one block of
+    `rows_per_frame(full_grid)` rows per keyframe, in packed order; a copy at the full grid)."""
     count = int(count)
     patch_hw = (int(patch_size[1]), int(patch_size[2]))
     full_h, full_w = int(full_grid[0]), int(full_grid[1])
@@ -173,33 +159,34 @@ def keyframe_anchor_rows(
             f"keyframe rows {tuple(rows_full.shape)} are not {count} blocks of {per_full} rows (grid {full_h}x{full_w})"
         )
     if height > full_h or width > full_w or height % patch_hw[0] or width % patch_hw[1]:
-        raise ValueError(f"anchor grid {height}x{width} must fit the full grid {full_h}x{full_w} and the patch {patch_hw}")
+        raise ValueError(
+            f"anchor grid {height}x{width} must fit the full grid {full_h}x{full_w} and the patch {patch_hw}"
+        )
     blocks = [
         condition_block_rows(
-            rows_full[index * per_full : (index + 1) * per_full], 1, (full_h, full_w), (height, width), channels, patch_size
+            rows_full[index * per_full : (index + 1) * per_full],
+            1,
+            (full_h, full_w),
+            (height, width),
+            channels,
+            patch_size,
         )
         for index in range(count)
     ]
     return torch.cat(blocks).to(rows_full.dtype)
 
 
-# The two kinds of condition blocks a staged request carries share one interface, so the stage loop of the
-# pipeline has one path for keyframes (fl2va) and references (ref2va): per stage grid `layout_at(grid, text tags,
-# frames, audio latents)` builds the packed layout of that stage, `spec_at(grid)` the `condition_spec` its
-# `_denoise` call needs (None where the base derives it), `rows_at(grid)` the condition video rows packed in front
-# of the target, `num_rows(grid)` their count (what the call's layout holds and the decode drops), and
-# `num_audio_rows` the condition audio rows, which do not depend on the grid (0 for keyframes).
+# The two kinds of condition blocks share one interface, so the pipeline's stage loop has one path for keyframes
+# and references: per stage grid `layout_at` (the packed layout), `spec_at` (the `condition_spec` of the `_denoise`
+# call, None where the base derives it), `rows_at` (the condition video rows packed in front of the target),
+# `num_rows` (their count), and `num_audio_rows` (condition audio rows, grid-independent).
 
 
 @dataclass(frozen=True)
 class C2SKeyframeAnchors:
-    """The keyframe anchors of one staged request: the plain full-grid request's rows, re-taken at every stage grid.
-
-    `rows_full` are the rows that request carries (`[count x rows_per_frame(full_grid), C x patch]`: encoded at the
-    full canvas, noise-augmented once with the request's condition noise); `rows_at(grid)` is the anchor block of a
-    stage on `grid`, by `keyframe_anchor_rows` from `rows_full` every time, never from a stage's expanded state.
-    `anchors` is the packed order (`"first"`, `"last"`) the layout is built with (`build_packed_sequence`).
-    """
+    """The keyframe anchors of one staged request: the plain full-grid request's rows (`rows_full`: encoded at the
+    full canvas, noise-augmented once), re-taken at every stage grid by `keyframe_anchor_rows`. `anchors` is the
+    packed order (`"first"`, `"last"`)."""
 
     anchors: tuple[str, ...]
     rows_full: torch.Tensor
@@ -213,7 +200,8 @@ class C2SKeyframeAnchors:
         expected = self.count * self.rows_per_frame(self.full_grid)
         if self.rows_full.ndim != 2 or self.rows_full.shape[0] != expected:
             raise ValueError(
-                f"{self.count} keyframe(s) at grid {self.full_grid} make {expected} rows, got {tuple(self.rows_full.shape)}"
+                f"{self.count} keyframe(s) at grid {self.full_grid} make {expected} rows, "
+                f"got {tuple(self.rows_full.shape)}"
             )
 
     @property
@@ -240,11 +228,18 @@ class C2SKeyframeAnchors:
         """The anchor block for a stage on `grid` (a copy at the full grid), always from `rows_full`."""
         return keyframe_anchor_rows(self.rows_full, self.count, self.full_grid, grid, self.channels, self.patch_size)
 
-    def layout_at(self, grid: Sequence[int], text_token_tags: torch.Tensor, num_latent_frames: int, num_audio_latents: int):
-        """The packed layout of a stage on `grid`: the base's fl2va layout at that grid, one anchor block per keyframe
-        between the text and the audio rows (`packing.build_packed_sequence`), anchor times as at the full grid."""
+    def layout_at(
+        self, grid: Sequence[int], text_token_tags: torch.Tensor, num_latent_frames: int, num_audio_latents: int
+    ):
+        """The base's fl2va layout at `grid` (`build_packed_sequence`), anchor times as at the full grid."""
         return build_packed_sequence(
-            text_token_tags, int(num_latent_frames), int(grid[0]), int(grid[1]), int(num_audio_latents), self.patch_size, self.anchors
+            text_token_tags,
+            int(num_latent_frames),
+            int(grid[0]),
+            int(grid[1]),
+            int(num_audio_latents),
+            self.patch_size,
+            self.anchors,
         )
 
     def spec_at(self, grid: Sequence[int]):
@@ -268,36 +263,21 @@ class C2SKeyframeAnchors:
 
 # ---------------------------------------------------------------------------------------------- reference blocks
 #
-# REF2VA on the base pipeline (`MiniMaxH3Pipeline._call_ref2va`): the references are prepared at their own size
-# (`match`: area-matched to the target canvas, so every 16:9 kit asset lands on the target's 48x84 latent grid), the
-# VAEs encode them and resolve their latent geometry (`references.encode_references`, in place on the prepared list),
-# the visual rows are noise-augmented once with the request's condition noise (the first draw of the seed, one draw
-# per visual block at its own shape), the audio rows (soundtracks, audio references) stay clean, and the layout
-# `[text | reference block 1 | ... | target audio | target video]` comes from `build_ref2va_packed_sequence` with the
-# prepared list (`packing_ref2va`: a reference never binds the target geometry; a video block packs its soundtrack
-# rows right before its frames). The base loop writes only the target rows and the decode drops the condition rows
-# by the layout's counts.
-#
-# On a staged request the target runs on the stage grid and the reference blocks ride along. With `pool == "stage"`
-# (option (b) of the design) every reference image and video is pooled to the stage grid with the keyframe operator
-# (`condition_block_rows`: the DCT crop of the plain request's augmented rows, re-taken from those rows at every
-# stage, never from a stage's state; a copy at the full grid, so the full-grid stage carries exactly the plain
-# request's rows); the stage layout and its `condition_spec` come from copies of the prepared list with the pooled
-# geometry (`dataclasses.replace`), so the rotary (h, w) coordinates of a block follow its grid exactly as the
-# target's do and the shared rotary clock (text length, 1 per image, latents per audio, max(audio, frame span) per
-# video) does not change with the grid. With `pool == "none"` (option (a)) the references keep their own grid at
-# every stage: the prepared list, the spec and the rows are the plain request's throughout. The reference audio rows
-# are the plain request's at every stage in both cases; the conditioner's text stream (one vision block per image
-# or merged frame pair) is the plain request's too, it never sees a grid.
+# REF2VA on the base pipeline (`_call_ref2va`): the references are prepared at their own size, encoded, the visual
+# rows noise-augmented once with the request's condition noise, the audio rows kept clean, and laid out as
+# `[text | reference block 1 | ... | target audio | target video]` (`build_ref2va_packed_sequence`). On a staged
+# request the blocks ride along: with `pool == "stage"` every image and video is pooled to the stage grid with the
+# keyframe operator (re-taken from the plain request's rows at every stage; a copy at the full grid) and the stage
+# layout and `condition_spec` come from copies of the prepared list with the pooled geometry, so the rotary (h, w)
+# coordinates follow the grid as the target's do; with `pool == "none"` the references keep their own grid. The
+# reference audio rows and the conditioner's text stream are the plain request's in both cases.
 
 
 def pooled_reference_grid(
     reference_grid: Sequence[int], full_grid: Sequence[int], grid: Sequence[int], patch_hw: tuple[int, int] = (2, 2)
 ) -> tuple[int, int]:
     """The latent grid a reference block is pooled to for a stage on `grid`: the reference's own `(H, W)` scaled per
-    axis by the stage's ratio to the full grid, rounded to the nearest whole patch (at least one). A reference at
-    the full grid (every `match` reference of the 16:9 canvas) lands exactly on the stage grid; at the full grid
-    the reference's own grid comes back."""
+    axis by the stage's ratio to the full grid, rounded to whole patches (at least one); unchanged at the full grid."""
     if tuple(int(v) for v in grid) == tuple(int(v) for v in full_grid):
         return int(reference_grid[0]), int(reference_grid[1])
     out = []
@@ -309,13 +289,9 @@ def pooled_reference_grid(
 
 @dataclass(frozen=True)
 class C2SReferenceBlocks:
-    """The reference blocks of one staged ref2va request, beside `C2SKeyframeAnchors` with the same interface.
-
-    `prepared` is the plain request's prepared list in packed order with its geometry resolved (the objects the
-    base call encoded; `encode_prompt` captures them); `rows_full` the augmented visual condition rows the base call
-    packed in front of the target at the full grid (every image and video block in packed order; what the plain
-    request's `_denoise` saw); `full_grid` the target's full latent `(H, W)`; `pool` one of `C2S_REF_POOLS`.
-    """
+    """The reference blocks of one staged ref2va request, with `C2SKeyframeAnchors`'s interface. `prepared` is the
+    plain request's prepared list in packed order with its geometry resolved; `rows_full` the augmented visual
+    condition rows the base call packed in front of the target at the full grid; `pool` one of `C2S_REF_POOLS`."""
 
     prepared: tuple
     rows_full: torch.Tensor
@@ -328,7 +304,9 @@ class C2SReferenceBlocks:
         if self.pool not in C2S_REF_POOLS:
             raise ValueError(f"ref_pool must be one of {C2S_REF_POOLS}, got {self.pool!r}")
         if not self.prepared or any(not isinstance(r, MiniMaxH3PreparedReference) for r in self.prepared):
-            raise ValueError("reference blocks need the prepared references of the request (MiniMaxH3PreparedReference)")
+            raise ValueError(
+                "reference blocks need the prepared references of the request (MiniMaxH3PreparedReference)"
+            )
         patch_h, patch_w = self.patch_hw
         for index, reference in enumerate(self.prepared):
             if reference.kind == "audio":
@@ -341,8 +319,9 @@ class C2SReferenceBlocks:
                 or reference.latent_width % patch_w
             ):
                 raise ValueError(
-                    f"references[{index}] ({reference.kind}) has no resolved latent geometry: {reference.num_latent_frames} "
-                    f"frames at {reference.latent_height}x{reference.latent_width} (encode_references must run first)"
+                    f"references[{index}] ({reference.kind}) has no resolved latent geometry: "
+                    f"{reference.num_latent_frames} frames at {reference.latent_height}x{reference.latent_width} "
+                    "(encode_references must run first)"
                 )
         if not self.visual:
             raise ValueError("a ref2va request carries at least one image or video reference")
@@ -350,8 +329,8 @@ class C2SReferenceBlocks:
         width = int(self.channels) * int(self.patch_size[0]) * patch_h * patch_w
         if self.rows_full.ndim != 2 or tuple(self.rows_full.shape) != (expected, width):
             raise ValueError(
-                f"the reference video rows must be [{expected}, {width}] ({len(self.visual)} visual block(s) at the full "
-                f"grid), got {tuple(self.rows_full.shape)}"
+                f"the reference video rows must be [{expected}, {width}] ({len(self.visual)} visual block(s) at the "
+                f"full grid), got {tuple(self.rows_full.shape)}"
             )
 
     @property
@@ -430,9 +409,11 @@ class C2SReferenceBlocks:
             )
         return torch.cat(blocks).to(self.rows_full.dtype)
 
-    def layout_at(self, grid: Sequence[int], text_token_tags: torch.Tensor, num_latent_frames: int, num_audio_latents: int):
-        """The packed layout of a stage on `grid`: the base's ref2va layout (`build_ref2va_packed_sequence`) with the
-        target at the stage grid and the reference blocks at `prepared_at(grid)`'s geometry."""
+    def layout_at(
+        self, grid: Sequence[int], text_token_tags: torch.Tensor, num_latent_frames: int, num_audio_latents: int
+    ):
+        """The base's ref2va layout at `grid` (`build_ref2va_packed_sequence`), the blocks at `prepared_at(grid)`'s
+        geometry."""
         return build_ref2va_packed_sequence(
             text_token_tags,
             self.prepared_at(grid),
@@ -444,8 +425,7 @@ class C2SReferenceBlocks:
         )
 
     def spec_at(self, grid: Sequence[int]) -> list:
-        """The `condition_spec` of a stage on `grid` (`references.reference_condition_spec` of `prepared_at(grid)`): the
-        typed blocks in packed order, a video block with its pooled `(t, h, w)` token grid (a VSA region)."""
+        """The `condition_spec` of a stage on `grid`: `reference_condition_spec` of `prepared_at(grid)`."""
         return reference_condition_spec(self.prepared_at(grid))
 
     def describe(self, stage_grids: Sequence[Sequence[int] | None] = ()) -> dict:
@@ -1122,21 +1102,17 @@ class C2SRequest:
     `stage_forwards` = `[n1, n2, ..]` puts the plan in by hand instead of `delta`: that many forwards on each
     listed grid in order and then on the full grid (one number per listed grid plus one; 0 skips a grid). The
     expansions and the aligned sigmas are the plan's as usual.
-    `retime` (default True, the paper): the first forward after an expansion runs at the aligned sigma the
-    expansion left the latents at. False: it runs at its scheduled sigma, so a distilled model with a fixed
-    grid (HyperFlow, FastH3) is only ever asked for its own grid times; the latents are then a little noisier
-    than the model is told (the plan records both values). Goes with gain `none` or a plain gain only: no
-    `catchup`, `channel` or `restart_sigma`.
+    `retime` (default True, the paper): the first forward after an expansion runs at the aligned sigma. False: it
+    runs at its scheduled sigma, so a distilled model with a fixed grid is only asked for its own grid times (the
+    latents are then a little noisier than the model is told). Goes with gain `none` or a plain gain only.
 
     Every mode but `off`: `start` (`C2SStart`: a state file and its sigma instead of the noise draw; the request
     then begins at `start.forward`) and `dump_states` (keep the latents right before and right after every
     stage change, and the first state, on the output).
 
-    Every mode but `off`, for a request with references (ref2va; the pipeline serves them in mode `c2s`):
-    `ref_pool` = `"stage"` (default: every reference image and video pooled to the stage grid with the keyframe
-    DCT-crop operator, the plain rows back at the full-grid stage; `C2SReferenceBlocks`) or `"none"` (the
-    references at their own grid at every stage). `vsa_coarse` (default false): on a pipeline built with VSA the
-    coarse stages run dense and only the full-grid stage takes the pipeline's VSA; true runs VSA on every stage.
+    Every mode but `off`, for a request with references (ref2va, mode `c2s`): `ref_pool` = `"stage"` (default:
+    every reference image and video pooled to the stage grid; `C2SReferenceBlocks`) or `"none"` (their own grid at
+    every stage). `vsa_coarse` (default false): on a pipeline built with VSA, run it on the coarse stages too.
 
     `return_latents` puts the final normalised latents on the output; `dump_dir` also writes them as .npy.
     """
@@ -1179,7 +1155,6 @@ class C2SRequest:
     retime: bool = True
     start: C2SStart | None = None
     dump_states: bool = False
-    # Reference blocks of a ref2va request through the coarse stages (`C2S_REF_POOLS`); VSA on the coarse stages.
     ref_pool: str = "stage"
     vsa_coarse: bool = False
 
@@ -1407,9 +1382,7 @@ class C2SRequest:
                 retime = True
             if not isinstance(retime, bool):
                 raise ValueError(f"'retime' must be true or false, got {retime!r}")
-            if not retime and (
-                handover_catchup > 0.0 or handover_channel is not None or handover_restart is not None
-            ):
+            if not retime and (handover_catchup > 0.0 or handover_channel is not None or handover_restart is not None):
                 raise ValueError(
                     "'retime' false goes with the plain expansion only: no handover catchup, channel or restart_sigma "
                     "(they put the model at the sigma the expansion leaves the latents at)"
@@ -1564,9 +1537,8 @@ class C2SPlannedStage:
     audio_sigmas: torch.Tensor  # float32, forwards + 1: the request's audio list at the same forward indices
     regrid: str | RegridFn | None = None
     part: str = ""  # "catchup": the rest of a stage after its first forward (`split_for_catchup`)
-    # The sigma the re-grid into this stage leaves the latents at when it is not the stage's first sigma (a plan
-    # without re-timing: the model is told `video_sigmas[0]`, the scheduled value). None: the re-grid's sigma, if
-    # it returns one, must be `video_sigmas[0]`.
+    # Without re-timing: the sigma the re-grid into this stage leaves the latents at (the model is told
+    # `video_sigmas[0]`). None: a re-grid's returned sigma must be `video_sigmas[0]`.
     aligned_sigma: float | None = None
 
     @property

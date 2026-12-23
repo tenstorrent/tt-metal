@@ -2,31 +2,16 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Job files of the C2S bench harness (`test_c2s_bench_minimax_h3.py`), without the pipeline code.
+"""Job files of the C2S bench harness (`test_c2s_bench_minimax_h3.py`), without the pipeline code: the job key set,
+the pipeline block (`defaults["pipeline"]`), a job's conditioning inputs (keyframes or references by asset file
+name under `assets_dir`), its task, and the converted-weight-cache key the pipeline class will look up. Plain
+Python (no ttnn, torch or PIL), so a job file can be checked on any machine before a pipeline is built.
 
-What lives here: the job key set, the pipeline block (`defaults["pipeline"]`), the conditioning inputs of a job
-(a keyframe pair or a reference list, by asset file name), the task family a job belongs to, and the
-converted-weight-cache key the pipeline class will look up when it is built. Plain Python on purpose: no ttnn, no
-torch, no PIL, so a job file can be checked on any machine, and on a device host beside a running job, before a
-pipeline is built. The harness imports this and adds the device side (media decode, the classes, the run).
-
-Conditioning keys of a job (all names are plain file names, resolved against `assets_dir`):
-
-    assets_dir    the folder holding the asset files (usually in the defaults)
-    image         first keyframe (fl2va); last_image: last keyframe
-    references    [{"image": name} | {"video": name, "with_audio": bool} | {"audio": name}, ...] in the order the
-                  model reads them (ref2va); with_audio defaults to true (the file's soundtrack is a reference
-                  of its own, as `reference_from_video_file` does); a silent file carries none either way
-    ref_pool      "stage" (default) | "none": how the reference blocks ride through the coarse stages of a C2S
-                  request (`C2SRequest.ref_pool`); vsa_coarse: VSA on the coarse stages of a VSA pipeline (default
-                  false). Both are request keys of every mode but off.
-
-Pipeline block keys (besides the ones the harness documents): "task" (t2va | ref2va; left out, it follows the
-jobs: any references job makes it ref2va), "flash_path" (flash; the snapshot directory holding the task's
-partition; left out, the class's MINIMAX_H3_FLASH_PATH is taken, and without either the file is refused),
-"pdd_export_dir" (pdd; required: the export directory holding transformer_ref/ and its contract), "env"
-(environment variables set before the build, e.g. MINIMAX_H3_DIT_FSDP), "allow_cache_miss" (build even when the
-converted-weight cache has no entry for the key: a miss converts tens of GB into the shared cache folder).
+Conditioning keys: `image` / `last_image` (fl2va), `references` (`[{"image": name} | {"video": name, "with_audio":
+bool} | {"audio": name}, ...]` in the order the model reads them; with_audio defaults to true), `ref_pool` and
+`vsa_coarse` (`C2SRequest`). Pipeline block keys beyond the harness's: `task`, `flash_path` (else
+MINIMAX_H3_FLASH_PATH), `pdd_export_dir` (required for pdd), `env` (set before the build) and `allow_cache_miss`
+(a miss converts tens of GB into the shared cache folder).
 """
 
 from __future__ import annotations
@@ -84,7 +69,7 @@ JOB_KEYS = frozenset(
         "last_image",
         "references",
         "assets_dir",
-        # Request keys of the reference path (`C2SRequest`): the pooling of the reference blocks, VSA on the coarse stages.
+        # Request keys of the reference path (`C2SRequest.ref_pool`, `vsa_coarse`).
         "ref_pool",
         "vsa_coarse",
     }
@@ -92,9 +77,7 @@ JOB_KEYS = frozenset(
 
 PIPELINE_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
 ADAPTER_CLASSES = ("turbo", "hyperflow", "fast")
-# The pipeline code has a C2S class for every class (`pipeline_minimax_h3_c2s`). A C2S mode other than off serves
-# t2va and fl2va jobs on every C2S class, and ref2va jobs (mode c2s) on the classes whose student serves the task
-# (`C2S_REFERENCE_CLASSES`, the mixin's `c2s_references`); the Fast and Turbo classes take none.
+# References in a C2S mode run on the classes whose student serves ref2va (the mixin's `c2s_references`).
 C2S_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
 C2S_TASKS = ("t2va", "fl2va", "ref2va")
 C2S_REFERENCE_CLASSES = ("base", "hyperflow", "flash", "pdd")
@@ -123,11 +106,9 @@ PIPELINE_BLOCK_KEYS = (
     "allow_cache_miss",
 ) + PIPELINE_PLAIN_KEYS
 
-# The Flash checkpoint's partition per task (`pipeline_minimax_h3_flash.FLASH_SUBFOLDERS`; the harness checks they
-# agree) and the variable the Flash class reads for its snapshot directory when no `flash_path` is given
-# (`pipeline_minimax_h3_flash.FLASH_PATH_ENV`). The converted-cache key is derived from the partition at the given
-# path (`flash_partition_digest`), so a snapshot other than the one already converted keys a new entry and
-# converts ~40 GB on first use; only `allow_cache_miss` permits that (the harness checks before it builds).
+# The Flash checkpoint's partition per task (`pipeline_minimax_h3_flash.FLASH_SUBFOLDERS`) and the variable the Flash
+# class reads for its snapshot directory when no `flash_path` is given; the cache key derives from the partition's
+# files (`flash_partition_digest`), so a snapshot other than the converted one keys a new entry.
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
 FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # The PDD class takes its export directory as a kwarg only (`pipeline_minimax_h3_pdd`: no environment variable).
@@ -387,17 +368,11 @@ class PipelineSpec:
 
 
 def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
-    """Resolve `defaults["pipeline"]`; with `jobs` (the merged jobs of the file) the task is derived from them when
-    the block gives none, and the jobs are checked against the class and the task:
-
-    - one pipeline per process serves one task: `t2va` (t2va and fl2va jobs) or `ref2va` (references jobs); a mix is
-      refused, and so is a job of the other family;
-    - `fast` takes no keyframes (the class refuses them); `pdd` is ref2va only (`MiniMaxH3C2SPDDPipeline`); `flash`
-      runs every mode (`MiniMaxH3C2SFlashPipeline`); references in a C2S mode run on `C2S_REFERENCE_CLASSES` only
-      (the mixin refuses them on the Fast and Turbo classes);
-    - `flash` needs `flash_path` (or MINIMAX_H3_FLASH_PATH, from the block's `env` or the process environment) and
-      `pdd` needs `pdd_export_dir`: the converted-cache key is derived from the files there, so neither has a
-      default; a missing one is refused here, before anything is built."""
+    """Resolve `defaults["pipeline"]`; with `jobs` (the merged jobs of the file) the task follows them when the block
+    gives none, and the jobs are checked against the class: one pipeline serves one task (`t2va` for t2va and fl2va
+    jobs, `ref2va` for references; a mix is refused), `fast` takes no keyframes, `pdd` is ref2va only, references in
+    a C2S mode need `C2S_REFERENCE_CLASSES`. `flash` needs `flash_path` (or MINIMAX_H3_FLASH_PATH) and `pdd` needs
+    `pdd_export_dir`: the cache key derives from the files there, so neither has a default."""
     block = defaults.get("pipeline") or {}
     if not isinstance(block, dict):
         raise ValueError("defaults['pipeline'] must be an object")
@@ -453,8 +428,8 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
             ]
             if with_references:
                 raise ValueError(
-                    f"the {name!r} class takes no references in a C2S mode (references run on {C2S_REFERENCE_CLASSES}): "
-                    f"jobs {with_references}"
+                    f"the {name!r} class takes no references in a C2S mode (references run on "
+                    f"{C2S_REFERENCE_CLASSES}): jobs {with_references}"
                 )
 
     spec = PipelineSpec(class_name=name, task=task, task_source=source)
@@ -472,13 +447,17 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
         elif key == "sol_config":
             if value is not None:
                 if not isinstance(value, dict):
-                    raise ValueError("defaults['pipeline']['sol_config'] must be an object of MiniMaxH3SolConfig fields")
+                    raise ValueError(
+                        "defaults['pipeline']['sol_config'] must be an object of MiniMaxH3SolConfig fields"
+                    )
                 spec.kwargs[key] = dict(value)
         elif key == "bucket_ladder":
             spec.kwargs[key] = [int(rung) for rung in value]
         elif key in ("lora_path", "lora_strength"):
             if name not in ADAPTER_CLASSES:
-                raise ValueError(f"defaults['pipeline'] key {key!r} needs an adapter class ({ADAPTER_CLASSES}), not {name!r}")
+                raise ValueError(
+                    f"defaults['pipeline'] key {key!r} needs an adapter class ({ADAPTER_CLASSES}), not {name!r}"
+                )
             if value is not None:
                 spec.kwargs[key] = str(value) if key == "lora_path" else float(value)
         elif key == "vsa_sparsity":
@@ -523,13 +502,10 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
 
 # ------------------------------------------------------------------------------------------- the converted-cache key
 #
-# `MiniMaxH3Pipeline._transformer_spec` names an entry `<transformer|transformer_ref>_<weight mode><vsa>` under
-# `TT_DIT_CACHE_DIR/minimax-h3/`, and `utils.cache.model_cache_dir` puts the converted files in
-# `TP<tp>_<axis>_SP<sp>_<axis>_mesh<R>x<C>_bf16/` below it, complete when `cache_dict.json` is there. The weight
-# mode is `resident_adaln` or `resident_adaln_fsdp` (`_dit_weight_mode`), and each class appends its own part:
-# Turbo / HyperFlow / Fast `_<adapter stem>_<sha256 of the file>[:12]_x<strength>`, Flash
-# `_flash_<partition>_<flash digest>[:12]`, PDD `_pdd_<export digest>[:12]`; `_vsa` follows when the pipeline is
-# built with a VSA config (Fast unless MINIMAX_H3_VSA_SPARSITY=0; PDD from its contract unless the env says 0).
+# `MiniMaxH3Pipeline._transformer_spec` names an entry `<transformer|transformer_ref>_<weight mode><class part>[_vsa]`
+# under `TT_DIT_CACHE_DIR/minimax-h3/`, complete when `cache_dict.json` is in its mesh subfolder
+# (`utils.cache.model_cache_dir`). The weight mode is `resident_adaln[_fsdp]`; the class part is the adapter stem and
+# digest (Turbo / HyperFlow / Fast), `_flash_<partition>_<digest>` or `_pdd_<digest>`.
 
 
 def file_sha256(path) -> str:

@@ -5,30 +5,14 @@
 """CPU-only checks of C2S with references (REF2VA): the reference blocks per stage, the window mask with reference
 rows, the request keys, and the PDD class's two hooks. No device.
 
-Three groups that need less and less of the tree (the pattern of `test_c2s_keyframes_minimax_h3.py`):
-
-- standard library only (run anywhere, `python3 -I`): the row counts of the four tracker rows (1 image + 1 video +
-  1 audio; 3 + 2 + 2; 6 + 3 + 3; one 8 s video) at 5 / 10 / 15 s per stage grid for both `ref_pool` modes, against
-  the design's table; the clean plans of the four pipelines (Base, HyperFlow, Flash, the PDD node grid) with the
-  per-stage rows; the mask-cache budget; the source-level claims about the mixin, the PDD module and the bench job
-  module;
-- torch (the host's venv, no ttnn): fabricated `MiniMaxH3PreparedReference` lists of the four rows through
-  `C2SReferenceBlocks` (`layout_at`, `spec_at`, `rows_at`, `num_rows` per stage grid: the layouts' counts, the
-  target rows as the tail, the audio rows in front of each video block, the totals), the DCT pooling of a T-frame
-  reference block and its exact re-insertion at the full grid, the window mask keeping the reference blocks dense,
-  the request keys, the PDD contract's node sigmas and plan;
-- ttnn (pytest in the tree): the window-mask layout with reference rows, a stand-in run of the mixin through
-  `__call__` with fabricated encoders (mode off with references = the null plan bit for bit, the staged plan = a
-  written-out loop with the references re-pooled from the plain rows at every stage, the counts every stage and
-  the decode see, both `ref_pool` modes, the refusals), and the PDD class's head-index offset and first-stage
-  pre-scale on a stand-in.
-
-Runs under pytest in the tree and as a plain script by path on a machine without ttnn:
+Three groups: standard library only (the row counts of four reference layouts at 5 / 10 / 15 s per stage grid for
+both `ref_pool` modes, the clean plans of the four pipelines, the mask-cache budget, source claims); torch (the
+layouts through `C2SReferenceBlocks`, the DCT pooling of a T-frame block and its re-insertion, the window mask
+keeping the blocks dense, the request keys, the PDD contract); ttnn, under pytest in the tree (the window-mask
+layout with reference rows, a stand-in run of the mixin through `__call__` with fabricated encoders, the PDD hooks).
+Runs under pytest and as a plain script by path on a machine without ttnn:
 
     python3 -I test_c2s_references_minimax_h3.py            (tree root = four folders up, or C2S_TREE_ROOT)
-
-Sizes are the served ones: 1344x768 = latent 48x84 = 24x42 tokens, 24 latent channels, patch 1x2x2; every kit
-reference is 16:9 and lands on the target's 48x84 grid under the served `match` resize.
 """
 
 from __future__ import annotations
@@ -130,36 +114,35 @@ LATENT_GRIDS = tuple((h * 2, w * 2) for h, w in TOKEN_GRIDS)
 CHANNELS = 24  # vae_minimax_h3.py: latent_channels 24 (shape only here)
 PATCH = (1, 2, 2)
 AUDIO_CHANNELS = 3  # the stand-in's audio latent width (shape only)
-# Duration -> (frames, latent frames, audio latents): 124 / 243 / 362 frames = 17n + 5 -> 5n + 2; audio = round(frames / 24 * 40).
+# Duration -> (frames, latent frames, audio latents): 124 / 243 / 362 frames = 17n + 5 -> 5n + 2 latent frames;
+# audio = round(frames / 24 * 40).
 DURATIONS = {5: (124, 37, 207), 10: (243, 72, 405), 15: (362, 107, 603)}
 VIDEO_SHIFT, AUDIO_SHIFT = 12.0, 3.0
 FLASH_RAW_GRID = (1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0.0)
 HYPERFLOW_RAW_GRID = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)
-# The PDD-8 export's grid (`pdd_minimax_h3`): 32 heads, 8 forwards, uniform blocks assumed (the json is on the host).
+# The PDD-8 export's grid (`pdd_minimax_h3`): 32 heads, 8 forwards, uniform blocks.
 PDD_STEPS, PDD_STEP_INDICES, PDD_MAX_T = 32, (0, 4, 8, 12, 16, 20, 24, 28, 32), 0.999
 
-# The four tracker rows as the kit cases give them (images, then videos, then audio files; packed order), with the
-# clip seconds and whether a video carries its soundtrack (REF2VA-M's 5 s video is loaded silent, as the PDD bench
-# does, so the request stays at three audio references).
+# Four reference layouts (images, then videos, then audio files, in packed order) with the clip seconds and whether
+# a video carries its soundtrack (M's 5 s video is loaded silent, as the PDD bench does: three audio references).
 ROWS = {
     "L": {"images": 1, "videos": [(2.0, True)], "audios": [2.0]},
     "M": {"images": 3, "videos": [(2.0, True), (5.0, False)], "audios": [2.0, 5.0]},
     "H": {"images": 6, "videos": [(2.0, False), (5.0, False), (7.084, False)], "audios": [2.0, 5.0, 7.04]},
     "V": {"images": 0, "videos": [(8.0, True)], "audios": []},
 }
-# Text rows (the prompt plus the conditioner's vision blocks and labels) per row and length, from the design's table
-# (`notes/design_ref2va_c2s.md`, section 1; label tokens estimated, so +-50 against the tokenizer).
+# Text rows (the prompt plus the conditioner's vision blocks and labels) per layout and length (label tokens
+# estimated, so +-50 against the tokenizer).
 TEXT_ROWS = {"L": {5: 3119, 10: 3119, 15: 3119}, "M": {5: 10263, 10: 10263, 15: 10263}, "H": {5: 19439, 10: 21471, 15: 21471}, "V": {5: 6151, 10: 8183, 15: 8183}}  # fmt: skip
-# Audio latents per sounded clip at the three lengths (cut to the generated duration): the 2 s soundtrack decodes to
-# 81 latents, the 2 s file to 80, the 5 s file to 200, the 7.04 s file to 282 (207 at 5 s), the 8 s soundtrack to 320
-# (207 at 5 s). Keyed by (row, seconds): one entry per sounded clip in packed order.
+# Audio latents per sounded clip, cut to the generated duration, keyed by (layout, seconds): one entry per sounded
+# clip in packed order (the 2 s soundtrack decodes to 81 latents, the 2 s file to 80, the 5 s file to 200, ...).
 AUDIO_LATENTS = {
     ("L", 5): [81, 80], ("L", 10): [81, 80], ("L", 15): [81, 80],
     ("M", 5): [81, 80, 200], ("M", 10): [81, 80, 200], ("M", 15): [81, 80, 200],
     ("H", 5): [80, 200, 207], ("H", 10): [80, 200, 282], ("H", 15): [80, 200, 282],
     ("V", 5): [207], ("V", 10): [320], ("V", 15): [320],
 }  # fmt: skip
-# The design's totals at the full grid and at 12x21 for both pools (`runs/ref2va_c2s_calc.txt`).
+# Expected totals at the full grid and at 12x21 tokens for both pools.
 FULL_TOTALS = {"L": (54255, 89931, 125607), "M": (96071, 131747, 167423), "H": (145819, 193757, 229433), "V": (81571, 139665, 175341)}  # fmt: skip
 COARSE_TOTALS = {  # (b) pooled / (a) at the references' own grid, at 12x21 tokens
     "L": ((16455, 25671, 34887), (26283, 35499, 44715)),
@@ -213,14 +196,25 @@ def clip_latent_frames(seconds: float, target_frames: int) -> int:
 
 
 def row_blocks(row: str, seconds: int) -> list:
-    """The reference blocks of a tracker row at `seconds`, in packed order, as plain dicts: kind, has_audio, latent
-    frames, grid (every kit reference lands on the full 48x84 grid under `match`), audio latents."""
+    """The reference blocks of a layout at `seconds`, in packed order, as plain dicts: kind, has_audio, latent
+    frames, grid (every 16:9 reference lands on the full 48x84 grid under `match`), audio latents."""
     frames, _, _ = DURATIONS[seconds]
     spec = ROWS[row]
     audio = list(AUDIO_LATENTS[(row, seconds)])
-    blocks = [{"kind": "image", "has_audio": False, "frames": 1, "grid": FULL_LATENT, "audio": 0} for _ in range(spec["images"])]
+    blocks = [
+        {"kind": "image", "has_audio": False, "frames": 1, "grid": FULL_LATENT, "audio": 0}
+        for _ in range(spec["images"])
+    ]
     for clip_s, sound in spec["videos"]:
-        blocks.append({"kind": "video", "has_audio": sound, "frames": clip_latent_frames(clip_s, frames), "grid": FULL_LATENT, "audio": audio.pop(0) if sound else 0})
+        blocks.append(
+            {
+                "kind": "video",
+                "has_audio": sound,
+                "frames": clip_latent_frames(clip_s, frames),
+                "grid": FULL_LATENT,
+                "audio": audio.pop(0) if sound else 0,
+            }
+        )
     for _ in spec["audios"]:
         blocks.append({"kind": "audio", "has_audio": True, "frames": 0, "grid": None, "audio": audio.pop(0)})
     assert not audio
@@ -235,8 +229,8 @@ def pooled_grid_plain(grid, full, stage, patch=(2, 2)):
 
 
 def row_counts(row: str, seconds: int, latent_grid, pool: str) -> dict:
-    """Rows of a stage on `latent_grid` for a tracker row: text, reference video rows (pooled or not), reference
-    audio rows, target audio, target video, the total. Plain arithmetic of the packing rules."""
+    """Rows of a stage on `latent_grid` for a layout: text, reference video rows (pooled or not), reference audio
+    rows, target audio, target video, the total. Plain arithmetic of the packing rules."""
     _, latent_frames, audio_latents = DURATIONS[seconds]
     video = 0
     for block in row_blocks(row, seconds):
@@ -248,7 +242,14 @@ def row_counts(row: str, seconds: int, latent_grid, pool: str) -> dict:
     target_video = latent_frames * (latent_grid[0] // 2) * (latent_grid[1] // 2)
     text = TEXT_ROWS[row][seconds]
     total = text + video + audio + 2 * audio_latents + target_video
-    return {"text": text, "ref_video": video, "ref_audio": audio, "target_audio": 2 * audio_latents, "target_video": target_video, "total": total}
+    return {
+        "text": text,
+        "ref_video": video,
+        "ref_audio": audio,
+        "target_audio": 2 * audio_latents,
+        "target_video": target_video,
+        "total": total,
+    }
 
 
 def _module_constants(name: str, wanted: tuple[str, ...]) -> dict:
@@ -270,7 +271,9 @@ def _class_attribute(tree: ast.Module, class_name: str, attribute: str):
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == class_name:
             for statement in node.body:
-                if isinstance(statement, ast.Assign) and any(isinstance(t, ast.Name) and t.id == attribute for t in statement.targets):
+                if isinstance(statement, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == attribute for t in statement.targets
+                ):
                     return ast.literal_eval(statement.value)
     return None
 
@@ -278,10 +281,10 @@ def _class_attribute(tree: ast.Module, class_name: str, attribute: str):
 # ------------------------------------------------------------------------------- standard library: rows and plans
 
 
-def test_reference_rows_per_stage_hold_the_design_table():
-    """The four tracker rows at 5 / 10 / 15 s: the full-grid totals and the 12x21 totals of both pools are the
-    design's; pooling scales every reference video block with the stage grid (option (b)) while the reference audio,
-    the text and the target audio never change; option (a) keeps the reference rows at every grid."""
+def test_reference_rows_per_stage_hold_the_expected_totals():
+    """The four layouts at 5 / 10 / 15 s: the full-grid totals and the 12x21 totals of both pools are the expected
+    ones; pooling scales every reference video block with the stage grid while the reference audio, the text and
+    the target audio never change; `none` keeps the reference rows at every grid."""
     for row in ROWS:
         for index, seconds in enumerate((5, 10, 15)):
             full = row_counts(row, seconds, FULL_LATENT, "stage")
@@ -317,7 +320,7 @@ def test_pooled_reference_grid_rule():
 def test_plans_of_the_four_pipelines_with_reference_rows():
     """The clean plans (delta 0.002) of Base (23/4/3/19), HyperFlow (4/1/3), Flash (2/1/3) and the PDD node grid
     (4/1/3 with uniform blocks; its first sigma is 0.999, the fixed point of the export's rational shift) at every
-    length, and the rows of their stages for the L row with both pools; the PDD node sigmas are the design's."""
+    length, and the rows of their stages for layout L with both pools; the PDD node sigmas are the expected ones."""
     schedule = _load("c2s_schedule")
     nodes = pdd_node_sigmas(VIDEO_SHIFT)
     assert [round(s, 3) for s in nodes] == [0.999, 0.987, 0.972, 0.951, 0.922, 0.877, 0.799, 0.631, 0.0]
@@ -342,8 +345,8 @@ def test_plans_of_the_four_pipelines_with_reference_rows():
                 pooled = row_counts("L", seconds, latent, "stage")["total"]
                 plain = row_counts("L", seconds, latent, "none")["total"]
                 assert pooled <= plain and (pooled == plain) == (latent == FULL_LATENT), (name, seconds, latent)
-    # The PDD head index of every forward across the stages is the forward's own index: the stage's first forward plus
-    # the loop index of the stage, in order 0..7, each once; the pre-scale belongs to the stage whose first forward is 0.
+    # The PDD head index of every forward across the stages is the forward's own: the stage's first forward plus the
+    # loop index, in order 0..7, each once; the pre-scale belongs to the stage whose first forward is 0.
     plan = schedule.build_plan(nodes, (37, 24, 42), clean_config(schedule, eta=None))
     heads = [stage.first + step for stage in plan.stages for step in range(stage.count)]
     assert heads == list(range(8))
@@ -376,16 +379,25 @@ def test_c2s_module_source_claims_references():
     """What the mixin, the PDD module and the bench job module say, read from the source (the mixin imports ttnn)."""
     tree = ast.parse(_source("pipeline_minimax_h3_c2s"))
     with_references = {
-        node.name for node in tree.body if isinstance(node, ast.ClassDef) and _class_attribute(tree, node.name, "c2s_references")
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and _class_attribute(tree, node.name, "c2s_references")
     }
-    assert with_references == {"MiniMaxH3C2SPipeline", "MiniMaxH3C2SHyperFlowPipeline", "MiniMaxH3C2SFlashPipeline", "MiniMaxH3C2SPDDPipeline"}
+    assert with_references == {
+        "MiniMaxH3C2SPipeline",
+        "MiniMaxH3C2SHyperFlowPipeline",
+        "MiniMaxH3C2SFlashPipeline",
+        "MiniMaxH3C2SPDDPipeline",
+    }
     assert _class_attribute(tree, "MiniMaxH3C2SMixin", "c2s_references") is False
     for name in ("MiniMaxH3C2SFastPipeline", "MiniMaxH3C2STurboPipeline"):
         assert _class_attribute(tree, name, "c2s_references") is None  # the mixin's False
     # The PDD class: VSA on the full-grid stage, the export's forwards + 1 points, the two hooks overridden; the plain
     # PDD module routes its head swap and its pre-scale through those hooks with today's behaviour as the default.
     assert _class_attribute(tree, "MiniMaxH3C2SPDDPipeline", "c2s_vsa_full_grid") is True
-    pdd_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3C2SPDDPipeline")
+    pdd_class = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3C2SPDDPipeline"
+    )
     assert [base.id for base in pdd_class.bases] == ["MiniMaxH3C2SMixin", "MiniMaxH3PDDPipeline"]
     methods = {node.name: node for node in pdd_class.body if isinstance(node, ast.FunctionDef)}
     assert {"_c2s_default_num_inference_steps", "_pdd_step_index", "_pdd_prescale"} <= set(methods)
@@ -418,7 +430,7 @@ def test_c2s_module_source_claims_references():
         assert claim in source, claim
     # Mode off is untouched: the off branch of `_denoise_and_decode` still returns the base's call at once, and
     # `encode_prompt` reaches `super()` when nothing is captured.
-    assert "if ctx is None or ctx.request.mode == \"off\":" in source
+    assert 'if ctx is None or ctx.request.mode == "off":' in source
     assert "if ctx is not None and ctx.references_in and references:" in source
     helper = _source("c2s_minimax_h3")
     assert "class C2SReferenceBlocks" in helper and "def condition_block_rows" in helper
@@ -437,22 +449,32 @@ def test_c2s_module_source_claims_references():
     pdd = {"class": "pdd", "pdd_export_dir": "/weights/pdd-export"}
     assert jobs.pipeline_spec({"pipeline": flash}, [ref_job]).task == "ref2va"
     assert jobs.pipeline_spec({"pipeline": pdd}, [{**ref_job, "vsa_coarse": True}]).task == "ref2va"
-    raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, [ref_job]), match="pdd_export_dir")  # no default path
-    raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, [ref_job]), match="takes no references")
-    raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, [ref_job]), match="takes no references")
+    raises(
+        lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, [ref_job]), match="pdd_export_dir"
+    )  # no default path
+    raises(
+        lambda: jobs.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, [ref_job]),
+        match="takes no references",
+    )
+    raises(
+        lambda: jobs.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, [ref_job]),
+        match="takes no references",
+    )
 
 
 # ------------------------------------------------------------------------------------------- torch: blocks and layouts
 
 
 def _prepared(row: str, seconds: int) -> list:
-    """Fabricated `MiniMaxH3PreparedReference`s of a tracker row with their geometry resolved (what
-    `encode_references` leaves behind), in packed order."""
+    """Fabricated `MiniMaxH3PreparedReference`s of a layout with their geometry resolved (what `encode_references`
+    leaves behind), in packed order."""
     ref2va = _load("packing_ref2va")
     out = []
     for block in row_blocks(row, seconds):
         if block["kind"] == "audio":
-            out.append(ref2va.MiniMaxH3PreparedReference(kind="audio", has_audio=True, num_audio_latents=block["audio"]))
+            out.append(
+                ref2va.MiniMaxH3PreparedReference(kind="audio", has_audio=True, num_audio_latents=block["audio"])
+            )
         else:
             out.append(
                 ref2va.MiniMaxH3PreparedReference(
@@ -481,11 +503,11 @@ def _rows_full(prepared, seed: int = 5):
 
 
 def test_reference_layout_at_every_stage_grid():
-    """`C2SReferenceBlocks.layout_at` for the four rows at 5 / 10 / 15 s, both pools, every stage grid: the layout's
-    condition counts are the blocks' (`num_rows(grid)`, `num_audio_rows`), the spec sums are the layout's counts and
-    each video block carries its pooled token grid, the blocks sit in packed order right after the text with a video
-    block's soundtrack rows immediately before its frames, the target audio and video are the tail, the totals are
-    the design's. `prepared_at` returns the plain objects when nothing is pooled."""
+    """`C2SReferenceBlocks.layout_at` for the four layouts at 5 / 10 / 15 s, both pools, every stage grid: the
+    layout's condition counts are the blocks', the spec sums are the layout's counts and each video block carries
+    its pooled token grid, the blocks sit in packed order right after the text with a video block's soundtrack rows
+    immediately before its frames, the target audio and video are the tail, the totals are the expected ones.
+    `prepared_at` returns the plain objects when nothing is pooled."""
     _need_torch()
     c2s = _load("c2s_minimax_h3")
     packing = _load("packing")
@@ -510,7 +532,10 @@ def test_reference_layout_at_every_stage_grid():
                     rpf = (grid[0] // 2) * (grid[1] // 2)
                     target_video = frames * rpf
                     video_start = layout.sequence_length - target_video
-                    assert int(layout.video_indices[num_cond]) == video_start and int(layout.video_indices[-1]) == layout.sequence_length - 1
+                    assert (
+                        int(layout.video_indices[num_cond]) == video_start
+                        and int(layout.video_indices[-1]) == layout.sequence_length - 1
+                    )
                     assert int(layout.audio_indices[num_cond_audio]) == video_start - 2 * audio
                     assert bool((layout.audio_indices[:num_cond_audio] < video_start - 2 * audio).all())
                     assert bool((layout.token_tags[layout.audio_indices] == packing.MINIMAX_H3_AUDIO_TAG).all())
@@ -526,16 +551,27 @@ def test_reference_layout_at_every_stage_grid():
                     visual_index = 0
                     for modality, rows, region in spec:
                         rows_of = set(range(cursor, cursor + rows))
-                        assert rows_of <= (audio_set if modality == "audio" else video_set), (row, seconds, grid, modality)
+                        assert rows_of <= (audio_set if modality == "audio" else video_set), (
+                            row,
+                            seconds,
+                            grid,
+                            modality,
+                        )
                         if modality == "video":
                             reference = [r for r in at if r.kind != "audio"][visual_index]
                             visual_index += 1
                             expected_region = None
                             if reference.kind == "video":
-                                expected_region = (reference.num_latent_frames, reference.latent_height // 2, reference.latent_width // 2)
+                                expected_region = (
+                                    reference.num_latent_frames,
+                                    reference.latent_height // 2,
+                                    reference.latent_width // 2,
+                                )
                             assert region == expected_region
                             own = (reference.latent_height, reference.latent_width)
-                            assert own == (pooled_grid_plain(FULL_LATENT, FULL_LATENT, grid) if pool == "stage" else FULL_LATENT)
+                            assert own == (
+                                pooled_grid_plain(FULL_LATENT, FULL_LATENT, grid) if pool == "stage" else FULL_LATENT
+                            )
                         cursor += rows
                     assert cursor == video_start - 2 * audio
                     if pool == "none" or grid == FULL_LATENT:
@@ -543,12 +579,20 @@ def test_reference_layout_at_every_stage_grid():
                     else:
                         assert all((a is b) == (b.kind == "audio") for a, b in zip(at, prepared))
                         for a, b in zip(at, prepared):
-                            assert (a.num_latent_frames, a.has_audio, a.num_audio_latents) == (b.num_latent_frames, b.has_audio, b.num_audio_latents)
+                            assert (a.num_latent_frames, a.has_audio, a.num_audio_latents) == (
+                                b.num_latent_frames,
+                                b.has_audio,
+                                b.num_audio_latents,
+                            )
                 if pool == "stage":
                     assert blocks.layout_at(FULL_LATENT, tags, frames, audio).sequence_length == FULL_TOTALS[row][index]
-                    assert blocks.layout_at((24, 42), tags, frames, audio).sequence_length == COARSE_TOTALS[row][0][index]
+                    assert (
+                        blocks.layout_at((24, 42), tags, frames, audio).sequence_length == COARSE_TOTALS[row][0][index]
+                    )
                 else:
-                    assert blocks.layout_at((24, 42), tags, frames, audio).sequence_length == COARSE_TOTALS[row][1][index]
+                    assert (
+                        blocks.layout_at((24, 42), tags, frames, audio).sequence_length == COARSE_TOTALS[row][1][index]
+                    )
                 described = blocks.describe([(24, 42), FULL_LATENT])
                 assert described["ref_pool"] == pool and described["count"] == len(prepared)
                 assert described["rows_per_stage"][1][1] == rows_full.shape[0]
@@ -578,7 +622,9 @@ def test_reference_rows_pooling_and_reinsertion():
     rows_video = packing.patchify_video_latents(full_video, PATCH)
     prepared = (
         ref2va.MiniMaxH3PreparedReference(kind="image", num_latent_frames=1, latent_height=48, latent_width=84),
-        ref2va.MiniMaxH3PreparedReference(kind="video", has_audio=True, num_latent_frames=3, latent_height=48, latent_width=84, num_audio_latents=40),
+        ref2va.MiniMaxH3PreparedReference(
+            kind="video", has_audio=True, num_latent_frames=3, latent_height=48, latent_width=84, num_audio_latents=40
+        ),
         ref2va.MiniMaxH3PreparedReference(kind="audio", has_audio=True, num_audio_latents=80),
     )
     rows_full = torch.cat([rows_image, rows_video])
@@ -589,7 +635,11 @@ def test_reference_rows_pooling_and_reinsertion():
     assert [none.num_rows(grid) for grid in LATENT_GRIDS] == [4 * 1008] * 4
     # Full grid: a copy, equal bit for bit, not the same storage; ref_pool none: the same at every grid.
     at_full = stage.rows_at(FULL_LATENT)
-    assert torch.equal(at_full, rows_full) and at_full.data_ptr() != rows_full.data_ptr() and at_full.dtype == rows_full.dtype
+    assert (
+        torch.equal(at_full, rows_full)
+        and at_full.data_ptr() != rows_full.data_ptr()
+        and at_full.dtype == rows_full.dtype
+    )
     for grid in LATENT_GRIDS:
         plain = none.rows_at(grid)
         assert torch.equal(plain, rows_full) and plain.data_ptr() != rows_full.data_ptr()
@@ -604,13 +654,22 @@ def test_reference_rows_pooling_and_reinsertion():
     expected_video = packing.patchify_video_latents(c2s.dct_resize_latents(full_video, 32, 56), PATCH)
     assert float((middle[448:] - expected_video).abs().max()) < 1e-5
     per_frame = torch.cat(
-        [c2s.keyframe_anchor_rows(rows_video[i * 1008 : (i + 1) * 1008], 1, FULL_LATENT, (32, 56), CHANNELS, PATCH) for i in range(3)]
+        [
+            c2s.keyframe_anchor_rows(rows_video[i * 1008 : (i + 1) * 1008], 1, FULL_LATENT, (32, 56), CHANNELS, PATCH)
+            for i in range(3)
+        ]
     )
     assert float((middle[448:] - per_frame).abs().max()) < 1e-5
     assert torch.equal(middle[:448], c2s.keyframe_anchor_rows(rows_image, 1, FULL_LATENT, (32, 56), CHANNELS, PATCH))
     assert torch.equal(middle, stage.rows_at((32, 56)))  # a re-take gives the same rows
     assert torch.equal(
-        middle, torch.cat([c2s.condition_block_rows(rows_image, 1, FULL_LATENT, (32, 56), CHANNELS, PATCH), c2s.condition_block_rows(rows_video, 3, FULL_LATENT, (32, 56), CHANNELS, PATCH)])
+        middle,
+        torch.cat(
+            [
+                c2s.condition_block_rows(rows_image, 1, FULL_LATENT, (32, 56), CHANNELS, PATCH),
+                c2s.condition_block_rows(rows_video, 3, FULL_LATENT, (32, 56), CHANNELS, PATCH),
+            ]
+        ),
     )
     # The pooled block grids per stage and the describe() record.
     assert [stage.block_grid(prepared[1], grid) for grid in LATENT_GRIDS] == list(LATENT_GRIDS)
@@ -619,7 +678,9 @@ def test_reference_rows_pooling_and_reinsertion():
     raises(lambda: c2s.C2SReferenceBlocks(prepared, rows_full[:-1], FULL_LATENT, CHANNELS, PATCH))
     unresolved = (ref2va.MiniMaxH3PreparedReference(kind="image"),)
     raises(lambda: c2s.C2SReferenceBlocks(unresolved, rows_image, FULL_LATENT, CHANNELS, PATCH), match="resolved")
-    raises(lambda: c2s.C2SReferenceBlocks(prepared, rows_full, FULL_LATENT, CHANNELS, PATCH, pool="dct"), match="ref_pool")
+    raises(
+        lambda: c2s.C2SReferenceBlocks(prepared, rows_full, FULL_LATENT, CHANNELS, PATCH, pool="dct"), match="ref_pool"
+    )
     raises(lambda: c2s.C2SReferenceBlocks(prepared[2:], torch.zeros(0, CHANNELS * 4), FULL_LATENT, CHANNELS, PATCH))
     raises(lambda: c2s.C2SReferenceBlocks(("image",), rows_image, FULL_LATENT, CHANNELS, PATCH))
     raises(lambda: c2s.condition_block_rows(rows_video, 2, FULL_LATENT, (24, 42), CHANNELS, PATCH))
@@ -631,7 +692,10 @@ def test_pooled_reference_grid_matches_the_plain_rule():
     c2s = _load("c2s_minimax_h3")
     for own in (FULL_LATENT, (84, 48), (62, 62), (2, 2), (32, 32)):
         for stage in LATENT_GRIDS:
-            assert c2s.pooled_reference_grid(own, FULL_LATENT, stage) == pooled_grid_plain(own, FULL_LATENT, stage), (own, stage)
+            assert c2s.pooled_reference_grid(own, FULL_LATENT, stage) == pooled_grid_plain(own, FULL_LATENT, stage), (
+                own,
+                stage,
+            )
 
 
 def test_window_mask_keeps_reference_blocks_dense():
@@ -650,7 +714,9 @@ def test_window_mask_keeps_reference_blocks_dense():
     # target audio 20 and the target video 4 x 8 x 8 = 256 rows: 576 real rows, padded to 1024 over 4 shards of 256.
     prefix, frames, h_tok, w_tok = 320, 4, 8, 8
     padded, sp = 1024, 4
-    built, stats = mask.build_window_block_mask(prefix, frames, h_tok, w_tok, padded, (2, 4, 4), sp_factor=sp, nb_pad=32)
+    built, stats = mask.build_window_block_mask(
+        prefix, frames, h_tok, w_tok, padded, (2, 4, 4), sp_factor=sp, nb_pad=32
+    )
     built = np.asarray(built)
     assert built.shape == (sp, 32, sp * 32)
     rows_per_shard = padded // sp
@@ -673,7 +739,9 @@ def test_window_mask_keeps_reference_blocks_dense():
             assert built[s_q, qb, s_k * 32 + kb], ("a prefix Q block must keep every real K block", s_q, qb, s_k, kb)
     cut = sum(1 for s_q, qb, _, _ in video_only for s_k, kb, _, _ in video_only if not built[s_q, qb, s_k * 32 + kb])
     assert cut > 0 and stats.kept_fraction < 1.0
-    dense, dense_stats = mask.build_window_block_mask(prefix, frames, h_tok, w_tok, padded, None, sp_factor=sp, nb_pad=32)
+    dense, dense_stats = mask.build_window_block_mask(
+        prefix, frames, h_tok, w_tok, padded, None, sp_factor=sp, nb_pad=32
+    )
     assert dense_stats.kept_fraction > stats.kept_fraction
     # The prefix of a real ref2va layout (the L row at 5 s): text + reference rows + reference audio + target audio.
     prepared = _prepared("L", 5)
@@ -682,13 +750,16 @@ def test_window_mask_keeps_reference_blocks_dense():
     for grid in LATENT_GRIDS:
         layout = blocks_l.layout_at(grid, tags, 37, 207)
         tokens = (37, grid[0] // 2, grid[1] // 2)
-        n_prefix = mask.packed_prefix_rows(layout.sequence_length, layout.num_condition_video_rows, layout.video_indices, tokens)
+        n_prefix = mask.packed_prefix_rows(
+            layout.sequence_length, layout.num_condition_video_rows, layout.video_indices, tokens
+        )
         assert n_prefix == int(tags.numel()) + blocks_l.num_rows(grid) + blocks_l.num_audio_rows + 2 * 207
         assert n_prefix == layout.sequence_length - 37 * tokens[1] * tokens[2]
 
 
 def test_c2s_request_reference_keys():
-    """`ref_pool` (stage by default, none) and `vsa_coarse` (false by default) on the request; mode off takes neither."""
+    """`ref_pool` (stage by default, or none) and `vsa_coarse` (false by default) on the request; mode off takes
+    neither."""
     _need_torch()
     c2s = _load("c2s_minimax_h3")
     base = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002}
@@ -696,7 +767,12 @@ def test_c2s_request_reference_keys():
     assert request.ref_pool == "stage" and request.vsa_coarse is False
     assert c2s.C2SRequest.from_any({**base, "ref_pool": "none"}).ref_pool == "none"
     assert c2s.C2SRequest.from_any({**base, "vsa_coarse": True}).vsa_coarse is True
-    assert c2s.C2SRequest.from_any({"mode": "stages", "stages": [{"grid": [48, 84], "base_range": [0, 49]}], "ref_pool": "none"}).ref_pool == "none"
+    assert (
+        c2s.C2SRequest.from_any(
+            {"mode": "stages", "stages": [{"grid": [48, 84], "base_range": [0, 49]}], "ref_pool": "none"}
+        ).ref_pool
+        == "none"
+    )
     raises(lambda: c2s.C2SRequest.from_any({**base, "ref_pool": "dct"}), match="ref_pool")
     raises(lambda: c2s.C2SRequest.from_any({**base, "vsa_coarse": "yes"}), match="vsa_coarse")
     raises(lambda: c2s.C2SRequest.from_any({"mode": "off", "ref_pool": "stage"}), match="mode 'off'")
@@ -706,8 +782,8 @@ def test_c2s_request_reference_keys():
 
 def test_pdd_contract_node_sigmas_and_plan():
     """`MiniMaxH3PDDContract` (pure torch) with the export's shape (32 heads, 8 uniform blocks, shifts 12 / 3): the
-    node sigmas are the design's, both modalities start at 0.999 and end at 0, the clean plan is 4/1/3 at every
-    length, and the fused-head weights of a block sum to the block's sigma span."""
+    node sigmas are the expected ones, both modalities start at 0.999 and end at 0, the clean plan is 4/1/3 at
+    every length, and the fused-head weights of a block sum to the block's sigma span."""
     _need_torch()
     pdd = _load("pdd_minimax_h3")
     schedule = _load("c2s_schedule")
@@ -763,8 +839,8 @@ def test_sparse_layout_takes_reference_rows_as_prefix():
 
 class _StandIn:
     """The mixin on a pipeline object made without its constructor, with fabricated encoders (a shape-only video
-    VAE and audio encoder, as `ref2va_layout_from_inputs` uses, but with seeded latents so the rows carry content)
-    and an Euler stand-in for the base `_denoise`; the pattern of `test_c2s_keyframes_minimax_h3._StandIn`."""
+    VAE and audio encoder with seeded latents, so the rows carry content) and an Euler stand-in for the base
+    `_denoise`."""
 
     SEED = 3
     FRAMES = 37  # 5 s
@@ -839,8 +915,7 @@ class _StandIn:
         return tags
 
     def fake_encode_prompt(self, pipe, prompt, *, keyframes=(), references=()):
-        # The prepared objects themselves: the base hands them over before the VAE encode resolves their geometry
-        # (`_call_ref2va` step 2 before step 3), and `encode_references` then fills these same objects in place.
+        # The prepared objects themselves: `encode_references` fills these same objects in place afterwards.
         self.prompt_references.append(list(references))
         return "embeds", self.text_tags(references)
 
@@ -856,7 +931,19 @@ class _StandIn:
                 after_step(i, steps, float(video_sigmas[i + 1]))
         return video_rows, audio_rows
 
-    def fake_denoise(self, pipe, transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, condition_spec=None, **kwargs):
+    def fake_denoise(
+        self,
+        pipe,
+        transformer,
+        layout,
+        prompt_embeds,
+        video_rows,
+        audio_rows,
+        scheduler,
+        audio_scheduler,
+        condition_spec=None,
+        **kwargs,
+    ):
         ctx = pipe._c2s
         num_cond = int(layout.num_condition_video_rows)
         num_cond_audio = int(layout.num_condition_audio_rows)
@@ -866,12 +953,20 @@ class _StandIn:
         assert tuple(video_rows.shape) == (num_cond + self.FRAMES * rpf, CHANNELS * 4)
         assert tuple(audio_rows.shape) == (num_cond_audio + 2 * self.AUDIO, AUDIO_CHANNELS)
         spec = [("video", num_cond, None)] if condition_spec is None and num_cond else (condition_spec or [])
-        assert sum(r for m, r, _ in spec if m == "video") == num_cond and sum(r for m, r, _ in spec if m == "audio") == num_cond_audio
+        assert (
+            sum(r for m, r, _ in spec if m == "video") == num_cond
+            and sum(r for m, r, _ in spec if m == "audio") == num_cond_audio
+        )
         cond_rows = video_rows[:num_cond].clone()
         cond_audio = audio_rows[:num_cond_audio].clone()
         if ctx.reference_blocks is not None:
-            assert num_cond == ctx.reference_blocks.num_rows(grid) and num_cond_audio == ctx.reference_blocks.num_audio_rows
-            assert torch.equal(cond_rows, ctx.reference_blocks.rows_at(grid)), "the stage's reference rows are not the plain rows' crop"
+            assert (
+                num_cond == ctx.reference_blocks.num_rows(grid)
+                and num_cond_audio == ctx.reference_blocks.num_audio_rows
+            )
+            assert torch.equal(
+                cond_rows, ctx.reference_blocks.rows_at(grid)
+            ), "the stage's reference rows are not the plain rows' crop"
             assert list(condition_spec) == list(ctx.reference_blocks.spec_at(grid))
         endpoints = pipe._step_endpoints(scheduler, audio_scheduler)
         self.calls.append(
@@ -897,13 +992,23 @@ class _StandIn:
             pipe._before_step(transformer, i)
             on_event(DenoiseStep(step=i + 1, total=steps, sigma=sigma))
 
-        target, target_audio = self.euler(video_rows[num_cond:], audio_rows[num_cond_audio:], scheduler.sigmas, audio_scheduler.sigmas, after)
+        target, target_audio = self.euler(
+            video_rows[num_cond:], audio_rows[num_cond_audio:], scheduler.sigmas, audio_scheduler.sigmas, after
+        )
         video_rows = torch.cat([cond_rows, target])
         audio_rows = torch.cat([cond_audio, target_audio])
         return video_rows, audio_rows
 
-    def fake_decode_video(self, pipe, vae, rows, num_latent_frames, latent_height, latent_width, num_condition_video_rows):
-        self.decodes.append({"rows": int(rows.shape[0]), "condition_rows": int(num_condition_video_rows), "grid": (latent_height, latent_width)})
+    def fake_decode_video(
+        self, pipe, vae, rows, num_latent_frames, latent_height, latent_width, num_condition_video_rows
+    ):
+        self.decodes.append(
+            {
+                "rows": int(rows.shape[0]),
+                "condition_rows": int(num_condition_video_rows),
+                "grid": (latent_height, latent_width),
+            }
+        )
         return torch.zeros(num_latent_frames * 4, 2, 2)
 
     def fake_decode_audio(self, pipe, audio_decoder, rows, num_audio_latents, num_condition_audio_rows=0):
@@ -929,7 +1034,10 @@ class _StandIn:
         pipe.max_sequence_length = 326656
         pipe.transformer_config = {"num_attention_heads": 56, "patch_size": PATCH}
         pipe.vae_config = types.SimpleNamespace(
-            latent_channels=CHANNELS, spatial_compression_ratio=16, latents_mean=[0.0] * CHANNELS, latents_std=[1.0] * CHANNELS
+            latent_channels=CHANNELS,
+            spatial_compression_ratio=16,
+            latents_mean=[0.0] * CHANNELS,
+            latents_std=[1.0] * CHANNELS,
         )
         pipe.audio_config = {
             "latent_channels": AUDIO_CHANNELS,
@@ -981,7 +1089,9 @@ class _StandIn:
 
         @self.contextlib.contextmanager
         def context():
-            base.encode_prompt = lambda pipe, prompt, *, keyframes=(), references=(): stand_in.fake_encode_prompt(pipe, prompt, keyframes=keyframes, references=references)
+            base.encode_prompt = lambda pipe, prompt, *, keyframes=(), references=(): stand_in.fake_encode_prompt(
+                pipe, prompt, keyframes=keyframes, references=references
+            )
             base._denoise = lambda pipe, *args, **kwargs: stand_in.fake_denoise(pipe, *args, **kwargs)
             base._decode_video = lambda pipe, *args: stand_in.fake_decode_video(pipe, *args)
             base._decode_audio = lambda pipe, *args, **kwargs: stand_in.fake_decode_audio(pipe, *args, **kwargs)
@@ -1081,7 +1191,14 @@ def test_mixin_stand_in_run_with_references():
     _need_ttnn()
     stand_in = _StandIn()
     mod = stand_in.mod
-    clean = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "noise": "coupled", "decode": "none", "return_latents": True}
+    clean = {
+        "mode": "c2s",
+        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
+        "delta": 0.002,
+        "noise": "coupled",
+        "decode": "none",
+        "return_latents": True,
+    }
     null_plan = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": None, "return_latents": True}
     with stand_in.patched():
         base = stand_in.make_pipeline(mod.MiniMaxH3C2SPipeline)
@@ -1094,24 +1211,32 @@ def test_mixin_stand_in_run_with_references():
         # ---- refusals (before any base work)
         for student in (fast, turbo):
             raises(lambda: student("p", references=refs, c2s=clean, **canvas), match="takes no references")
-        raises(lambda: base("p", references=refs, c2s={"mode": "fixed_grid", "grid": [24, 42]}, **canvas), match="references run in mode 'c2s'")
-        raises(lambda: base("p", references=refs, c2s={**clean, "start": {"video": "x.npy", "sigma": 1.0}}, **canvas), match="'start' state cannot go with references")
+        raises(
+            lambda: base("p", references=refs, c2s={"mode": "fixed_grid", "grid": [24, 42]}, **canvas),
+            match="references run in mode 'c2s'",
+        )
+        raises(
+            lambda: base("p", references=refs, c2s={**clean, "start": {"video": "x.npy", "sigma": 1.0}}, **canvas),
+            match="'start' state cannot go with references",
+        )
         assert base.c2s_references and flash.c2s_references and not fast.c2s_references and not turbo.c2s_references
 
         # ---- mode off with references = the null plan (one full-grid stage), bit for bit, on the base class
         stand_in.reset()
         off = base("p", references=refs, c2s={"mode": "off", "return_latents": True}, **canvas)
         assert off.c2s["references"] is None and off.c2s["ref_pool"] is None and off.c2s["mode"] == "off"
-        # The conditioner got the prepared list once, in packed order; the VAE encode after it resolved the geometry
-        # of those same objects (12 latent frames for the 48-frame video, 1008 rows per 48x84 frame, 81 / 80 audio
-        # latents for the 2 s soundtrack and file): what the mixin's captured list carries into the stage layouts.
+        # The conditioner got the prepared list once; the encode after it resolved the geometry of those objects.
         assert [[r.kind for r in refs] for refs in stand_in.prompt_references] == [["image", "video", "audio"]]
         assert [r.num_latent_frames for r in stand_in.prompt_references[0][:2]] == [1, 12]
         assert [r.num_video_rows for r in stand_in.prompt_references[0]] == [1008, 12 * 1008, 0]
         assert [r.num_audio_latents for r in stand_in.prompt_references[0]] == [0, 81, 80]
         off_calls = list(stand_in.calls)
-        assert [c["condition_rows"] for c in off_calls] == [13 * 1008] and [c["condition_audio_rows"] for c in off_calls] == [2 * (81 + 80)]
-        assert stand_in.decodes[-1]["condition_rows"] == 13 * 1008 and stand_in.audio_decodes[-1]["condition_rows"] == 322
+        assert [c["condition_rows"] for c in off_calls] == [13 * 1008] and [
+            c["condition_audio_rows"] for c in off_calls
+        ] == [2 * (81 + 80)]
+        assert (
+            stand_in.decodes[-1]["condition_rows"] == 13 * 1008 and stand_in.audio_decodes[-1]["condition_rows"] == 322
+        )
         stand_in.reset()
         null = base("p", references=refs, c2s=null_plan, **canvas)
         assert torch.equal(off.video_latents, null.video_latents) and torch.equal(off.audio_latents, null.audio_latents)
@@ -1134,8 +1259,12 @@ def test_mixin_stand_in_run_with_references():
             assert [c["condition_rows"] for c in stand_in.calls] == expected_counts
             assert [c["condition_audio_rows"] for c in stand_in.calls] == [322, 322, 322]
             assert all(torch.equal(c["cond_rows"], e) for c, e in zip(stand_in.calls, expected_rows))
-            assert all(torch.equal(c["cond_audio"], audio_cond) for c in stand_in.calls)  # the reference audio rows ride through
-            assert torch.equal(stand_in.calls[-1]["cond_rows"], blocks.rows_full)  # the full-grid stage carries the plain rows
+            assert all(
+                torch.equal(c["cond_audio"], audio_cond) for c in stand_in.calls
+            )  # the reference audio rows ride through
+            assert torch.equal(
+                stand_in.calls[-1]["cond_rows"], blocks.rows_full
+            )  # the full-grid stage carries the plain rows
             assert all(c["spec"] == list(blocks.spec_at(c["grid"])) for c in stand_in.calls)
             assert torch.equal(out.video_latents, x) and torch.equal(out.audio_latents, audio)
             assert out.c2s["ref_pool"] == pool and out.c2s["references"]["ref_pool"] == pool
@@ -1156,16 +1285,18 @@ def test_mixin_stand_in_run_with_references():
         assert torch.equal(out2.video_latents, x2) and torch.equal(out2.audio_latents, audio2)
         assert stand_in.decodes == [{"rows": 13 * 1008 + 37 * 1008, "condition_rows": 13 * 1008, "grid": (48, 84)}]
         assert stand_in.audio_decodes == [{"rows": 322 + 2 * 207, "condition_rows": 322}]
-        assert out2.c2s["decode_mode"] == "full" and out2.c2s["references"]["kinds"] == ["image", "video+audio", "audio"]
+        assert out2.c2s["decode_mode"] == "full" and out2.c2s["references"]["kinds"] == [
+            "image",
+            "video+audio",
+            "audio",
+        ]
 
 
 def test_pdd_stand_in_hooks():
     """The PDD C2S class on a stand-in with a fabricated contract (8 uniform blocks of 32 heads) and fake head
-    pairs: mode off binds blocks 0..7 in order and pre-scales once (= the plain class); the clean plan (4/1/3) binds
-    the same blocks in the same order across the three `_denoise` calls (the head index is the forward's own, not
-    the stage's loop index) and pre-scales on the first stage only, so the staged run equals the written-out loop
-    with one pre-scale; every `_denoise` call leaves the heads unbound (the plain class's `finally`, recorded as a
-    None after the call's binds); mode off with references = the null plan bit for bit; `vsa_coarse` is recorded."""
+    pairs: mode off binds blocks 0..7 in order and pre-scales once; the clean plan (4/1/3) binds the same blocks in
+    the same order across its three `_denoise` calls and pre-scales on the first stage only, so the staged run
+    equals the written-out loop; every call leaves the heads unbound; mode off = the null plan bit for bit."""
     _need_torch()
     _need_ttnn()
     stand_in = _StandIn()
@@ -1175,8 +1306,21 @@ def test_pdd_stand_in_hooks():
         transformer_component="transformer_ref", vsa_sparsity=0.9, vsa_tile_size=128, vsa_ref_keep_rate=0.1,
     )  # fmt: skip
     heads = [(f"video head {i}", f"audio head {i}") for i in range(8)]
-    clean = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "noise": "coupled", "decode": "none", "return_latents": True}
-    null_plan = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": None, "return_latents": True, "vsa_coarse": True}
+    clean = {
+        "mode": "c2s",
+        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
+        "delta": 0.002,
+        "noise": "coupled",
+        "decode": "none",
+        "return_latents": True,
+    }
+    null_plan = {
+        "mode": "c2s",
+        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
+        "delta": None,
+        "return_latents": True,
+        "vsa_coarse": True,
+    }
     with stand_in.patched():
         pdd = stand_in.make_pipeline(mod.MiniMaxH3C2SPDDPipeline, pdd=contract, _pdd_heads=heads)
         assert pdd._c2s_default_num_inference_steps() == 9 and pdd.c2s_references and pdd.c2s_vsa_full_grid
@@ -1188,17 +1332,31 @@ def test_pdd_stand_in_hooks():
         stand_in.reset()
         off = pdd("p", references=refs, c2s={"mode": "off", "return_latents": True}, **canvas)
         assert stand_in.heads == [*heads, None] and [c["forwards"] for c in stand_in.calls] == [8]
-        assert [round(s, 3) for s in stand_in.calls[0]["video_sigmas"]] == [0.999, 0.987, 0.972, 0.951, 0.922, 0.877, 0.799, 0.631, 0.0]
+        assert [round(s, 3) for s in stand_in.calls[0]["video_sigmas"]] == [
+            0.999,
+            0.987,
+            0.972,
+            0.951,
+            0.922,
+            0.877,
+            0.799,
+            0.631,
+            0.0,
+        ]
         prepared, augmented, audio_cond, full_rows, audio_rows = stand_in.plain_request(refs)
         assert torch.equal(stand_in.calls[0]["target_in"], full_rows * float(video_nodes[0]))
         assert torch.equal(stand_in.calls[0]["audio_in"], audio_rows * float(audio_nodes[0]))
-        assert torch.equal(stand_in.calls[0]["cond_rows"], augmented) and torch.equal(stand_in.calls[0]["cond_audio"], audio_cond)
+        assert torch.equal(stand_in.calls[0]["cond_rows"], augmented) and torch.equal(
+            stand_in.calls[0]["cond_audio"], audio_cond
+        )
         assert off.c2s["vsa_coarse"] is None
         # ---- the null plan = mode off bit for bit (one call: offset 0, the pre-scale once)
         stand_in.reset()
         null = pdd("p", references=refs, c2s=null_plan, **canvas)
         assert torch.equal(off.video_latents, null.video_latents) and torch.equal(off.audio_latents, null.audio_latents)
-        assert stand_in.heads == [*heads, None] and null.c2s["vsa_coarse"] is True and null.c2s["num_inference_steps"] == 9
+        assert (
+            stand_in.heads == [*heads, None] and null.c2s["vsa_coarse"] is True and null.c2s["num_inference_steps"] == 9
+        )
 
         # ---- the clean plan (4/1/3): the head index is the forward's own across the calls; the pre-scale once
         stand_in.reset()
@@ -1207,28 +1365,33 @@ def test_pdd_stand_in_hooks():
         assert [c["forwards"] for c in stand_in.calls] == [4, 1, 3]
         # Blocks 0..3, 4, 5..7 across the three calls (the forward's own index), each call unbinding at its end.
         staged_heads = [*heads[:4], None, heads[4], None, *heads[5:], None]
-        assert stand_in.heads == staged_heads, "every forward must run with its own fused head block, whatever call it is in"
+        assert (
+            stand_in.heads == staged_heads
+        ), "every forward must run with its own fused head block, whatever call it is in"
         x, audio, plan, expected_rows, blocks, _ = stand_in.reference(pdd, clean, refs, 9, prescale=True)
         assert torch.equal(out.video_latents, x) and torch.equal(out.audio_latents, audio)
         assert all(torch.equal(c["cond_rows"], e) for c, e in zip(stand_in.calls, expected_rows))
         # The first stage's rows went in scaled by the first node sigmas, the later stages' as the expansion left them.
-        field = stand_in.spectral.dct2(stand_in.packing.unpatchify_video_tokens(full_rows, 37, *FULL_LATENT, CHANNELS, PATCH))
-        first = stand_in.packing.patchify_video_latents(stand_in.spectral.idct2(field[..., :24, :42]).to(torch.float32), PATCH)
+        field = stand_in.spectral.dct2(
+            stand_in.packing.unpatchify_video_tokens(full_rows, 37, *FULL_LATENT, CHANNELS, PATCH)
+        )
+        first = stand_in.packing.patchify_video_latents(
+            stand_in.spectral.idct2(field[..., :24, :42]).to(torch.float32), PATCH
+        )
         assert torch.equal(stand_in.calls[0]["target_in"], first * float(video_nodes[0]))
         assert torch.equal(stand_in.calls[0]["audio_in"], audio_rows * float(audio_nodes[0]))
-        assert out.c2s["vsa_coarse"] is False and all(c["vsa_grid"] is None for c in stand_in.calls)  # no vsa_config on the stand-in
+        assert out.c2s["vsa_coarse"] is False and all(
+            c["vsa_grid"] is None for c in stand_in.calls
+        )  # no vsa_config on the stand-in
         assert [stage["first_forward"] for stage in out.c2s["stages"]] == [0, 4, 5]
 
 
 def test_first_stage_rows_follow_the_grid_the_base_call_built():
     """The rows the first `_denoise` call gets, with and without a `start` state, with and without references, for
-    both noise kinds. t2va (the base class, 23/4/3/19 on 24x42 -> 32x56 -> 40x70 -> 48x84): the base call builds
-    the plan's first grid; coupled noise is the DCT crop of the baseline full-grid draw there, fresh noise the base
-    draw at that grid, the audio the baseline's. With a `start` state the base call builds the grid the state is on
-    and `_load_start_state` replaces the draw there, so the crop must be that grid's and not the plan's first (a crop
-    at the first grid raised "start video rows != the drawn rows" once the start was past stage 0, which broke every
-    restart hand-over mode); the restarted request ends on the no-start latents bit for bit. With references (Flash,
-    2/1/3) the base call builds the full grid and the first stage's rows are the crop at the plan's first grid."""
+    both noise kinds: the crop follows the grid the base call built (the plan's first grid, or the grid a `start`
+    state is on, where `_load_start_state` replaces the draw), the audio is the baseline's, and a request restarted
+    from its own state ends on the no-start latents bit for bit. With references the base call builds the full grid
+    and the first stage's rows are the crop at the plan's first grid."""
     _need_torch()
     _need_ttnn()
     import tempfile
@@ -1236,7 +1399,13 @@ def test_first_stage_rows_follow_the_grid_the_base_call_built():
     stand_in = _StandIn()
     mod, packing, spectral = stand_in.mod, stand_in.packing, stand_in.spectral
     frames, audio_latents = _StandIn.FRAMES, _StandIn.AUDIO
-    clean = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "decode": "none", "return_latents": True}
+    clean = {
+        "mode": "c2s",
+        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
+        "delta": 0.002,
+        "decode": "none",
+        "return_latents": True,
+    }
     canvas = dict(num_frames=124, height=768, width=1344, seed=_StandIn.SEED)
 
     def rows_at(grid):
@@ -1263,25 +1432,51 @@ def test_first_stage_rows_follow_the_grid_the_base_call_built():
             # ---- t2va, no start: one call per stage on the plan's grids, the first one on the first grid's noise
             stand_in.reset()
             out = base("p", c2s={**clean, "noise": noise, "dump_states": True}, **canvas)
-            assert [c["grid"] for c in stand_in.calls] == grids and [c["forwards"] for c in stand_in.calls] == [23, 4, 3, 19]
+            assert [c["grid"] for c in stand_in.calls] == grids and [c["forwards"] for c in stand_in.calls] == [
+                23,
+                4,
+                3,
+                19,
+            ]
             assert [tuple(c["target_in"].shape) for c in stand_in.calls] == [rows_at(g) for g in grids]
-            assert [c["condition_rows"] for c in stand_in.calls] == [0] * 4 and [c["condition_audio_rows"] for c in stand_in.calls] == [0] * 4
+            assert [c["condition_rows"] for c in stand_in.calls] == [0] * 4 and [
+                c["condition_audio_rows"] for c in stand_in.calls
+            ] == [0] * 4
             first_rows = coupled_crop(full_rows, grids[0]) if noise == "coupled" else draw(grids[0])[0]
             assert torch.equal(stand_in.calls[0]["target_in"], first_rows)
-            assert torch.equal(stand_in.calls[0]["audio_in"], audio_rows)  # the baseline's audio, whatever the first grid
+            assert torch.equal(
+                stand_in.calls[0]["audio_in"], audio_rows
+            )  # the baseline's audio, whatever the first grid
             assert out.c2s["c2s_plan"]["video_noise"].startswith(noise) and out.c2s["start"] is None
-            # ---- the same request restarted from its own state before the expansion into stage 2 (forward 27, on 32x56)
+            # ---- the same request restarted from its own state before the expansion into stage 2 (forward 27, 32x56)
             written = {w["name"]: w for w in out.save_states(Path(folder) / noise)}
             before = written["stage02_before"]
-            assert before["grid"] == [32, 56] and before["forward"] == 27 and before["video"]["shape"] == [1, CHANNELS, frames, 32, 56]
-            start = {"video": before["video"]["file"], "audio": before["audio"]["file"], "forward": 27, "sigma": before["sigma"]}
+            assert (
+                before["grid"] == [32, 56]
+                and before["forward"] == 27
+                and before["video"]["shape"] == [1, CHANNELS, frames, 32, 56]
+            )
+            start = {
+                "video": before["video"]["file"],
+                "audio": before["audio"]["file"],
+                "forward": 27,
+                "sigma": before["sigma"],
+            }
             stand_in.reset()
             restarted = base("p", c2s={**clean, "noise": noise, "start": start}, **canvas)
-            assert [c["grid"] for c in stand_in.calls] == grids[2:] and [c["forwards"] for c in stand_in.calls] == [3, 19]
+            assert [c["grid"] for c in stand_in.calls] == grids[2:] and [c["forwards"] for c in stand_in.calls] == [
+                3,
+                19,
+            ]
             assert [tuple(c["target_in"].shape) for c in stand_in.calls] == [rows_at(g) for g in grids[2:]]
-            assert torch.equal(restarted.video_latents, out.video_latents) and torch.equal(restarted.audio_latents, out.audio_latents)
+            assert torch.equal(restarted.video_latents, out.video_latents) and torch.equal(
+                restarted.audio_latents, out.audio_latents
+            )
             assert restarted.c2s["start"]["grid"] == [32, 56] and restarted.c2s["start"]["stages_run"] == [2, 3]
-            assert restarted.c2s["start"]["video_shape"] == [1, CHANNELS, frames, 32, 56] and restarted.c2s["start"]["forward"] == 27
+            assert (
+                restarted.c2s["start"]["video_shape"] == [1, CHANNELS, frames, 32, 56]
+                and restarted.c2s["start"]["forward"] == 27
+            )
 
         # ---- with references (Flash, 2/1/3): the base call builds the full grid, the stages start at the plan's first
         refs = stand_in.request_references()
@@ -1291,13 +1486,17 @@ def test_first_stage_rows_follow_the_grid_the_base_call_built():
         for noise in ("coupled", "fresh"):
             stand_in.reset()
             out_r = flash("p", references=refs, c2s={**clean, "noise": noise}, **canvas)
-            assert [c["grid"] for c in stand_in.calls] == ref_grids and [c["forwards"] for c in stand_in.calls] == [2, 1, 3]
+            assert [c["grid"] for c in stand_in.calls] == ref_grids and [c["forwards"] for c in stand_in.calls] == [
+                2,
+                1,
+                3,
+            ]
             assert [tuple(c["target_in"].shape) for c in stand_in.calls] == [rows_at(g) for g in ref_grids]
             assert [c["condition_rows"] for c in stand_in.calls] == [13 * 252, 13 * 448, 13 * 1008]
             if noise == "coupled":
                 first_rows = coupled_crop(full_rows_r, ref_grids[0])
             else:
-                # The base's draw order at the first grid: the reference condition noise at the plain request's shapes first.
+                # The base's draw order at the first grid: the reference condition noise first, at the plain shapes.
                 first_rows = draw(ref_grids[0], stand_in.references.reference_condition_shapes(prepared))[0]
             assert torch.equal(stand_in.calls[0]["target_in"], first_rows)
             assert torch.equal(stand_in.calls[0]["audio_in"], audio_rows_r)  # the base call's full-grid audio draw

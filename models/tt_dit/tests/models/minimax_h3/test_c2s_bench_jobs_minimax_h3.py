@@ -71,7 +71,7 @@ def raises(fn, kind=ValueError, match: str | None = None) -> bool:
     raise AssertionError(f"expected {kind.__name__}")
 
 
-# The harness's key set before the conditioning keys were added (batch-1 job files use only these).
+# The job keys before the conditioning inputs were added (older job files use only these).
 _OLD_JOB_KEYS = {
     "name", "prompt", "seed", "steps", "duration_s", "aspect", "mode", "grid", "stages", "decode", "audio_noise",
     "warm", "dump_latents", "delete_y4m", "clip", "note", "spatial", "delta", "grids", "noise", "eta", "temporal",
@@ -92,7 +92,9 @@ COMMON = {
 }
 HF_ADAPTER = "/adapters/minimax_h3_hyperflow_8step_v1.0.safetensors"
 # Fabricated Flash snapshot and PDD export locations: the loader checks neither (the cache check reads them later).
-FLASH_SNAPSHOT = "/weights/hub/models--VideoRebirthAI--hyperflow-h3-flash/snapshots/0123456789abcdef0123456789abcdef01234567"
+FLASH_SNAPSHOT = (
+    "/weights/hub/models--VideoRebirthAI--hyperflow-h3-flash/snapshots/0123456789abcdef0123456789abcdef01234567"
+)
 PDD_EXPORT = "/weights/FastVideo-FastH3-Omni-8-Step-V1"
 FLASH = {"class": "flash", "flash_path": FLASH_SNAPSHOT}
 PDD = {"class": "pdd", "pdd_export_dir": PDD_EXPORT}
@@ -123,16 +125,25 @@ def _ref_job(name: str, references: list, **extra) -> dict:
 
 def test_job_keys_hold_the_old_set_and_the_conditioning_keys():
     assert _OLD_JOB_KEYS <= set(J.JOB_KEYS)
-    assert set(J.JOB_KEYS) - _OLD_JOB_KEYS == {"image", "last_image", "references", "assets_dir", "ref_pool", "vsa_coarse"}
+    assert set(J.JOB_KEYS) - _OLD_JOB_KEYS == {
+        "image",
+        "last_image",
+        "references",
+        "assets_dir",
+        "ref_pool",
+        "vsa_coarse",
+    }
     assert J.PIPELINE_CLASSES == ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
     assert set(J.C2S_CLASSES) == {"base", "turbo", "hyperflow", "fast", "flash", "pdd"}
     assert J.C2S_TASKS == ("t2va", "fl2va", "ref2va")
-    assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"} and set(J.C2S_REFERENCE_CLASSES) <= set(J.C2S_CLASSES)
+    assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"} and set(
+        J.C2S_REFERENCE_CLASSES
+    ) <= set(J.C2S_CLASSES)
     assert set(J.PIPELINE_PLAIN_KEYS) <= set(J.PIPELINE_BLOCK_KEYS)
 
 
-def test_batch1_shaped_files_load_unchanged(tmp_path):
-    """Files of batch 1's shape (t2va only, the four classes, Sol on the bucketed path) load and resolve to t2va."""
+def test_t2va_only_files_load_unchanged(tmp_path):
+    """Files with t2va jobs only (base and the adapter classes, Sol on the bucketed path) load and resolve to t2va."""
     files = {
         "base": {"defaults": {**COMMON, "steps": 50, "pipeline": {"class": "base"}}, "jobs": [
             {"name": "g0_gate_off_5s", "mode": "off", "duration_s": 5},
@@ -184,21 +195,42 @@ def test_keyframe_jobs(tmp_path):
     assert spec.task == "fl2va" and J.job_task(job) == "fl2va"
     assert spec.keyframes == ("first.jpg", "last.jpg")
     assert [str(p) for p in spec.paths()] == [f"{ASSETS}/first.jpg", f"{ASSETS}/last.jpg"]
-    assert spec.counts() == {"keyframes": 2, "images": 0, "videos": 0, "videos_with_audio": 0, "audios": 0, "references": 0}
+    assert spec.counts() == {
+        "keyframes": 2,
+        "images": 0,
+        "videos": 0,
+        "videos_with_audio": 0,
+        "audios": 0,
+        "references": 0,
+    }
     record = spec.record()
     assert record["image"] == "first.jpg" and record["last_image"] == "last.jpg" and record["references"] == []
     assert J.conditioning_spec({"name": "t", "mode": "off"}) is None and J.job_task({"name": "t"}) == "t2va"
     only_last = J.conditioning_spec({"name": "l", "assets_dir": ASSETS, "last_image": "last.jpg"})
     assert only_last.image is None and only_last.keyframes == ("last.jpg",)
     raises(lambda: J.conditioning_spec({"name": "x", "image": "first.jpg"}), match="assets_dir")
-    raises(lambda: J.conditioning_spec({"name": "x", "assets_dir": ASSETS, "image": "../first.jpg"}), match="plain file name")
+    raises(
+        lambda: J.conditioning_spec({"name": "x", "assets_dir": ASSETS, "image": "../first.jpg"}),
+        match="plain file name",
+    )
     raises(lambda: J.conditioning_spec({"name": "x", "assets_dir": ASSETS, "image": ""}), match="plain file name")
-    raises(lambda: J.conditioning_spec({"name": "x", "assets_dir": ASSETS, "image": "a.jpg", "references": [{"image": "b.jpg"}]}), match="different tasks")
+    raises(
+        lambda: J.conditioning_spec(
+            {"name": "x", "assets_dir": ASSETS, "image": "a.jpg", "references": [{"image": "b.jpg"}]}
+        ),
+        match="different tasks",
+    )
     # Through a file: the defaults carry assets_dir, the error names the job.
-    path = _write(tmp_path, "kf.json", {"defaults": {**COMMON, "assets_dir": ASSETS}, "jobs": [{"name": "kf", "mode": "off", "image": "first.jpg"}]})
+    path = _write(
+        tmp_path,
+        "kf.json",
+        {"defaults": {**COMMON, "assets_dir": ASSETS}, "jobs": [{"name": "kf", "mode": "off", "image": "first.jpg"}]},
+    )
     defaults, jobs = J.load_jobs(path)
     assert J.conditioning_spec(jobs[0]).assets_dir == ASSETS
-    bad = _write(tmp_path, "bad.json", {"defaults": {**COMMON}, "jobs": [{"name": "kf", "mode": "off", "image": "first.jpg"}]})
+    bad = _write(
+        tmp_path, "bad.json", {"defaults": {**COMMON}, "jobs": [{"name": "kf", "mode": "off", "image": "first.jpg"}]}
+    )
     raises(lambda: J.load_jobs(bad), match="job 'kf'")
 
 
@@ -214,7 +246,14 @@ def test_reference_jobs():
     assert spec.task == "ref2va"
     assert [r.kind for r in spec.references] == ["image", "image", "video", "video", "audio"]
     assert [r.carries_audio for r in spec.references] == [False, False, True, False, False]
-    assert spec.counts() == {"keyframes": 0, "images": 2, "videos": 2, "videos_with_audio": 1, "audios": 1, "references": 5}
+    assert spec.counts() == {
+        "keyframes": 0,
+        "images": 2,
+        "videos": 2,
+        "videos_with_audio": 1,
+        "audios": 1,
+        "references": 5,
+    }
     record = spec.record()
     assert record["references"][2] == {"kind": "video", "name": "v1.mp4", "with_audio": True}
     assert record["references"][3] == {"kind": "video", "name": "v2.mp4", "with_audio": False}
@@ -230,17 +269,27 @@ def test_reference_jobs():
     bad([{"audio": f"s{i}.wav"} for i in range(4)], "at most 3 audios")
     bad([{"video": f"v{i}.mp4"} for i in range(4)], "at most 3 videos")
     bad([{"image": f"i{i}.jpg"} for i in range(10)], "at most 9 images")
-    bad([{"image": f"i{i}.jpg"} for i in range(9)] + [{"audio": f"s{i}.wav"} for i in range(3)] + [{"video": "v.mp4"}], "at most 12 references")
+    bad(
+        [{"image": f"i{i}.jpg"} for i in range(9)] + [{"audio": f"s{i}.wav"} for i in range(3)] + [{"video": "v.mp4"}],
+        "at most 12 references",
+    )
 
 
 def test_conditioning_from_case():
     assert J.conditioning_from_case({"id": "T", "task": "t2va"}) == {}
     assert J.conditioning_from_case({"id": "F1", "task": "fl2va", "images": ["a.jpg"]}) == {"image": "a.jpg"}
-    assert J.conditioning_from_case({"id": "F2", "task": "fl2va", "images": ["a.jpg", "b.jpg"]}) == {"image": "a.jpg", "last_image": "b.jpg"}
-    raises(lambda: J.conditioning_from_case({"id": "F3", "task": "fl2va", "images": ["a", "b", "c"]}), match="at most two")
+    assert J.conditioning_from_case({"id": "F2", "task": "fl2va", "images": ["a.jpg", "b.jpg"]}) == {
+        "image": "a.jpg",
+        "last_image": "b.jpg",
+    }
+    raises(
+        lambda: J.conditioning_from_case({"id": "F3", "task": "fl2va", "images": ["a", "b", "c"]}), match="at most two"
+    )
     raises(lambda: J.conditioning_from_case({"id": "F0", "task": "fl2va"}), match="at least one image")
     case = {"id": "R", "task": "ref2va", "images": ["i.jpg"], "videos": ["v1.mp4", "v2.mp4"], "audios": ["s.wav"]}
-    assert J.conditioning_from_case(case) == {"references": [{"image": "i.jpg"}, {"video": "v1.mp4"}, {"video": "v2.mp4"}, {"audio": "s.wav"}]}
+    assert J.conditioning_from_case(case) == {
+        "references": [{"image": "i.jpg"}, {"video": "v1.mp4"}, {"video": "v2.mp4"}, {"audio": "s.wav"}]
+    }
     assert J.conditioning_from_case(case, with_audio=[True, False])["references"][1:3] == [
         {"video": "v1.mp4", "with_audio": True},
         {"video": "v2.mp4", "with_audio": False},
@@ -294,21 +343,53 @@ def test_kit_cases_through_duration_series(tmp_path):
         by_family[J.pipeline_task_of(J.job_task(job))].append(job)
     assert len(by_family["t2va"]) == 9 and len(by_family["ref2va"]) == 12
     for family, members in by_family.items():
-        defaults, loaded_jobs = J.load_jobs(_write(tmp_path, f"{family}.json", {"defaults": {**COMMON, "assets_dir": ASSETS}, "jobs": members}))
+        defaults, loaded_jobs = J.load_jobs(
+            _write(tmp_path, f"{family}.json", {"defaults": {**COMMON, "assets_dir": ASSETS}, "jobs": members})
+        )
         spec = J.pipeline_spec(defaults, loaded_jobs)
         assert spec.task == family and spec.task_source == "jobs"
     tasks = {job["name"]: J.job_task(job) for job in jobs}
-    assert tasks["uc1_T2VA-L_5s"] == "t2va" and tasks["uc2_FL2VA-L_5s"] == "fl2va" and tasks["uc3_FL2VA-H_15s"] == "fl2va"
+    assert (
+        tasks["uc1_T2VA-L_5s"] == "t2va" and tasks["uc2_FL2VA-L_5s"] == "fl2va" and tasks["uc3_FL2VA-H_15s"] == "fl2va"
+    )
     kf = {job["name"]: J.conditioning_spec(job) for job in by_family["t2va"] if J.job_task(job) == "fl2va"}
     assert all(spec.last_image is None for name, spec in kf.items() if name.startswith("uc2_"))
     assert all(spec.last_image is not None for name, spec in kf.items() if name.startswith("uc3_"))
     assert kf["uc3_FL2VA-L2_5s"].keyframes == kf["uc3_FL2VA-H_15s"].keyframes
     counts = {job["name"]: J.conditioning_spec(job).counts() for job in by_family["ref2va"]}
-    assert counts["uc4_REF2VA-L_5s"] == {"keyframes": 0, "images": 1, "videos": 1, "videos_with_audio": 1, "audios": 1, "references": 3}
-    assert counts["uc5_REF2VA-M_10s"] == {"keyframes": 0, "images": 3, "videos": 2, "videos_with_audio": 1, "audios": 2, "references": 7}
+    assert counts["uc4_REF2VA-L_5s"] == {
+        "keyframes": 0,
+        "images": 1,
+        "videos": 1,
+        "videos_with_audio": 1,
+        "audios": 1,
+        "references": 3,
+    }
+    assert counts["uc5_REF2VA-M_10s"] == {
+        "keyframes": 0,
+        "images": 3,
+        "videos": 2,
+        "videos_with_audio": 1,
+        "audios": 2,
+        "references": 7,
+    }
     assert counts["uc5_REF2VA-M5_5s"] == counts["uc5_REF2VA-M_10s"]
-    assert counts["uc6_REF2VA-H_15s"] == {"keyframes": 0, "images": 6, "videos": 3, "videos_with_audio": 3, "audios": 3, "references": 12}
-    assert counts["uc7_SIZE-V_5s"] == {"keyframes": 0, "images": 0, "videos": 1, "videos_with_audio": 1, "audios": 0, "references": 1}
+    assert counts["uc6_REF2VA-H_15s"] == {
+        "keyframes": 0,
+        "images": 6,
+        "videos": 3,
+        "videos_with_audio": 3,
+        "audios": 3,
+        "references": 12,
+    }
+    assert counts["uc7_SIZE-V_5s"] == {
+        "keyframes": 0,
+        "images": 0,
+        "videos": 1,
+        "videos_with_audio": 1,
+        "audios": 0,
+        "references": 1,
+    }
     # A mixed file is refused with both families named.
     mixed = _write(tmp_path, "mixed.json", {"defaults": {**COMMON, "assets_dir": ASSETS}, "jobs": jobs})
     defaults, loaded_jobs = J.load_jobs(mixed)
@@ -336,7 +417,10 @@ def test_pipeline_block_rules():
     raises(lambda: J.pipeline_spec({"pipeline": {**PDD, "task": "t2va"}}), match="ref2va student")
     raises(lambda: J.pipeline_spec({"pipeline": PDD}, kf), match="not 'ref2va' jobs")
     assert J.pipeline_spec({"pipeline": PDD}, ref).task_source == "class"
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, kf), match="no keyframes")
+    raises(
+        lambda: J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, kf),
+        match="no keyframes",
+    )
     # Flash and PDD have C2S classes in the pipeline code (mode c2s loads; PDD with references only).
     assert J.pipeline_spec({"pipeline": FLASH}, c2s).class_name == "flash"
     assert J.pipeline_spec({"pipeline": PDD}, [{**ref[0], **c2s[0]}]).task == "ref2va"
@@ -351,14 +435,27 @@ def test_pipeline_block_rules():
     }
     for name in ("base", "hyperflow", "flash", "pdd"):
         assert J.pipeline_spec({"pipeline": {"class": name, **needs.get(name, {})}}, c2s_ref).task == "ref2va"
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, c2s_ref), match="takes no references")
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, c2s_ref), match="takes no references")
-    assert J.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, ref).task == "ref2va"  # mode off: fine
+    raises(
+        lambda: J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, c2s_ref),
+        match="takes no references",
+    )
+    raises(
+        lambda: J.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, c2s_ref),
+        match="takes no references",
+    )
+    assert (
+        J.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, ref).task == "ref2va"
+    )  # mode off: fine
     assert "ref_pool" in J.JOB_KEYS and "vsa_coarse" in J.JOB_KEYS
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "other"}}), match="class")
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "tdp_watts": 160}}), match="not ones the harness passes")
+    raises(
+        lambda: J.pipeline_spec({"pipeline": {"class": "base", "tdp_watts": 160}}), match="not ones the harness passes"
+    )
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "lora_path": "/a"}}), match="adapter class")
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "hyperflow", "lora_path": "/a", "vsa_sparsity": 0}}), match="'fast' class")
+    raises(
+        lambda: J.pipeline_spec({"pipeline": {"class": "hyperflow", "lora_path": "/a", "vsa_sparsity": 0}}),
+        match="'fast' class",
+    )
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "flash_path": "/x"}}), match="'flash' class")
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "pdd_export_dir": "/x"}}), match="'pdd' class")
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "env": "x"}}), match="env")
@@ -385,12 +482,16 @@ def test_pipeline_block_rules():
     # PDD: pdd_export_dir is required (the class reads no variable for it); env values become strings, the plain
     # keys pass through.
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "pdd"}}, ref), match="pdd_export_dir")
-    pdd = J.pipeline_spec({"pipeline": {**PDD, "env": {"MINIMAX_H3_DIT_FSDP": 0}, "coresident": False, "warmup": False}}, ref)
+    pdd = J.pipeline_spec(
+        {"pipeline": {**PDD, "env": {"MINIMAX_H3_DIT_FSDP": 0}, "coresident": False, "warmup": False}}, ref
+    )
     assert pdd.pdd_export_dir == PDD_EXPORT and pdd.env == {"MINIMAX_H3_DIT_FSDP": "0"}
     assert pdd.kwargs == {"pdd_export_dir": PDD_EXPORT, "coresident": False, "warmup": False}
     fast = J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors", "vsa_sparsity": 0}}, t2va)
     assert fast.env == {J.VSA_SPARSITY_ENV: "0.0"} and fast.lora_strength == 1.0
-    hf = J.pipeline_spec({"pipeline": {"class": "hyperflow", "lora_path": "/a.safetensors", "lora_strength": "1", "dit_fsdp": True}})
+    hf = J.pipeline_spec(
+        {"pipeline": {"class": "hyperflow", "lora_path": "/a.safetensors", "lora_strength": "1", "dit_fsdp": True}}
+    )
     assert hf.kwargs == {"lora_path": "/a.safetensors", "lora_strength": 1.0, "dit_fsdp": True}
     record = hf.record()
     assert record["class"] == "hyperflow" and record["kwargs"]["dit_fsdp"] is True
@@ -412,15 +513,22 @@ def test_dynamic_length_and_fsdp_rules():
     assert J.resolve_dit_fsdp({}, env, "ref2va", False) == (False, "default")
     assert J.resolve_dit_fsdp({"dit_fsdp": True}, env, "ref2va", False) == (True, "kwarg")
     assert J.resolve_dit_fsdp({}, env, "ref2va", False, preset_dit_fsdp=True) == (True, "preset")
-    assert J.resolve_dit_fsdp({"dit_fsdp": True}, {"MINIMAX_H3_DIT_FSDP": "0"}, "ref2va", True) == (False, "from MINIMAX_H3_DIT_FSDP")
+    assert J.resolve_dit_fsdp({"dit_fsdp": True}, {"MINIMAX_H3_DIT_FSDP": "0"}, "ref2va", True) == (
+        False,
+        "from MINIMAX_H3_DIT_FSDP",
+    )
     raises(lambda: J.resolve_dit_fsdp({}, {"MINIMAX_H3_DIT_FSDP": "2"}, "t2va", True))
 
 
 # ------------------------------------------------------------------------------------------- the converted-cache key
 
-# Digest prefixes of the converted-cache entries seen on one Blackhole Galaxy on 2026-12-21 (what the classes derived).
+# Digest prefixes of the kind the classes derive (12 hex characters, padded to a full digest).
 HF_DIGEST, TURBO_DIGEST, FAST_DIGEST = "9297f4505bfd" + "0" * 52, "c3d4a2cf618e" + "0" * 52, "42dc502a2078" + "0" * 52
-FLASH_T2VA_DIGEST, FLASH_REF_DIGEST, PDD_DIGEST = "f77e8d8073f9" + "0" * 52, "72ed15ebbbe4" + "0" * 52, "513b21834aa5" + "0" * 52
+FLASH_T2VA_DIGEST, FLASH_REF_DIGEST, PDD_DIGEST = (
+    "f77e8d8073f9" + "0" * 52,
+    "72ed15ebbbe4" + "0" * 52,
+    "513b21834aa5" + "0" * 52,
+)
 
 
 def test_cache_key_strings():
@@ -430,22 +538,53 @@ def test_cache_key_strings():
     assert key(P("base", "ref2va"), dit_fsdp=True) == "transformer_ref_resident_adaln_fsdp"
     assert key(P("base", "ref2va"), dit_fsdp=False) == "transformer_ref_resident_adaln"
     hf = P("hyperflow", "t2va", kwargs={"lora_path": HF_ADAPTER, "lora_strength": 1.0})
-    assert key(hf, dit_fsdp=False, lora_digest=HF_DIGEST) == "transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0"
+    assert (
+        key(hf, dit_fsdp=False, lora_digest=HF_DIGEST)
+        == "transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0"
+    )
     hf_ref = P("hyperflow", "ref2va", kwargs={"lora_path": HF_ADAPTER})
-    assert key(hf_ref, dit_fsdp=True, lora_digest=HF_DIGEST) == "transformer_ref_resident_adaln_fsdp_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0"
+    assert (
+        key(hf_ref, dit_fsdp=True, lora_digest=HF_DIGEST)
+        == "transformer_ref_resident_adaln_fsdp_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0"
+    )
     turbo = P("turbo", "t2va", kwargs={"lora_path": "/adapters/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors"})
-    assert key(turbo, dit_fsdp=False, lora_digest=TURBO_DIGEST) == "transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16_c3d4a2cf618e_x1.0"
+    assert (
+        key(turbo, dit_fsdp=False, lora_digest=TURBO_DIGEST)
+        == "transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16_c3d4a2cf618e_x1.0"
+    )
     fast = P("fast", "t2va", kwargs={"lora_path": "/x/vsa-datafree/adapter_model.safetensors"})
-    assert key(fast, dit_fsdp=False, vsa=True, lora_digest=FAST_DIGEST) == "transformer_resident_adaln_adapter_model_42dc502a2078_x1.0_vsa"
-    assert key(fast, dit_fsdp=False, vsa=False, lora_digest=FAST_DIGEST) == "transformer_resident_adaln_adapter_model_42dc502a2078_x1.0"
-    assert key(P("fast", "t2va", kwargs={"lora_path": "/a.safetensors", "lora_strength": 0.5}), dit_fsdp=False, lora_digest=FAST_DIGEST).endswith("_x0.5")
+    assert (
+        key(fast, dit_fsdp=False, vsa=True, lora_digest=FAST_DIGEST)
+        == "transformer_resident_adaln_adapter_model_42dc502a2078_x1.0_vsa"
+    )
+    assert (
+        key(fast, dit_fsdp=False, vsa=False, lora_digest=FAST_DIGEST)
+        == "transformer_resident_adaln_adapter_model_42dc502a2078_x1.0"
+    )
+    assert key(
+        P("fast", "t2va", kwargs={"lora_path": "/a.safetensors", "lora_strength": 0.5}),
+        dit_fsdp=False,
+        lora_digest=FAST_DIGEST,
+    ).endswith("_x0.5")
     flash = P("flash", "t2va", kwargs={"flash_path": FLASH_SNAPSHOT})
-    assert key(flash, dit_fsdp=False, flash_digest=FLASH_T2VA_DIGEST) == "transformer_resident_adaln_flash_fl2va_bf16_f77e8d8073f9"
+    assert (
+        key(flash, dit_fsdp=False, flash_digest=FLASH_T2VA_DIGEST)
+        == "transformer_resident_adaln_flash_fl2va_bf16_f77e8d8073f9"
+    )
     flash_ref = P("flash", "ref2va", kwargs={"flash_path": FLASH_SNAPSHOT})
-    assert key(flash_ref, dit_fsdp=False, flash_digest=FLASH_REF_DIGEST) == "transformer_ref_resident_adaln_flash_ref2va_bf16_72ed15ebbbe4"
-    assert key(flash_ref, dit_fsdp=True, flash_digest=FLASH_REF_DIGEST) == "transformer_ref_resident_adaln_fsdp_flash_ref2va_bf16_72ed15ebbbe4"
+    assert (
+        key(flash_ref, dit_fsdp=False, flash_digest=FLASH_REF_DIGEST)
+        == "transformer_ref_resident_adaln_flash_ref2va_bf16_72ed15ebbbe4"
+    )
+    assert (
+        key(flash_ref, dit_fsdp=True, flash_digest=FLASH_REF_DIGEST)
+        == "transformer_ref_resident_adaln_fsdp_flash_ref2va_bf16_72ed15ebbbe4"
+    )
     pdd = P("pdd", "ref2va", kwargs={"pdd_export_dir": PDD_EXPORT})
-    assert key(pdd, dit_fsdp=True, vsa=True, pdd_digest=PDD_DIGEST) == "transformer_ref_resident_adaln_fsdp_pdd_513b21834aa5_vsa"
+    assert (
+        key(pdd, dit_fsdp=True, vsa=True, pdd_digest=PDD_DIGEST)
+        == "transformer_ref_resident_adaln_fsdp_pdd_513b21834aa5_vsa"
+    )
     raises(lambda: key(hf, dit_fsdp=False), match="digest")
     raises(lambda: key(flash, dit_fsdp=False), match="digest")
     raises(lambda: key(pdd, dit_fsdp=True), match="digest")
@@ -463,7 +602,11 @@ def _fake_flash_snapshot(root: Path) -> Path:
         partition = snapshot / subfolder
         partition.mkdir(parents=True)
         (partition / "config.json").write_text(json.dumps({"hyperflow_gate": 0.25, "num_layers": 50, "task": task}))
-        weight_map = {"a.weight": "shard-1.safetensors", "b.weight": "shard-2.safetensors", "c.weight": "shard-1.safetensors"}
+        weight_map = {
+            "a.weight": "shard-1.safetensors",
+            "b.weight": "shard-2.safetensors",
+            "c.weight": "shard-1.safetensors",
+        }
         (partition / J.INDEX_FILE).write_text(json.dumps({"weight_map": weight_map}))
         for shard in set(weight_map.values()):
             content = f"{task}:{shard}".encode()
@@ -476,7 +619,9 @@ def _fake_flash_snapshot(root: Path) -> Path:
 def _fake_pdd_export(root: Path, sparsity: float = 0.9) -> Path:
     export = root / "FastVideo-FastH3-Omni-8-Step-V1"
     (export / "transformer_ref").mkdir(parents=True)
-    (export / "transformer_ref" / J.INDEX_FILE).write_text(json.dumps({"weight_map": {"proj_out.weight": "s.safetensors"}}))
+    (export / "transformer_ref" / J.INDEX_FILE).write_text(
+        json.dumps({"weight_map": {"proj_out.weight": "s.safetensors"}})
+    )
     (export / "checkpoint-identity.json").write_text(json.dumps({"aggregate_sha256": PDD_DIGEST}))
     (export / J.PDD_CONTRACT_FILE).write_text(json.dumps({"vsa_sparsity": sparsity, "pdd_steps": 32}))
     return export
@@ -514,12 +659,21 @@ def test_cache_check_with_fabricated_files(tmp_path):
     # ref2va on the dynamic path keys FSDP; MINIMAX_H3_DIT_FSDP=0 (the pipeline block's env) keys the plain one.
     _mark_complete(cache, "transformer_ref_resident_adaln")
     ref = J.PipelineSpec("base", "ref2va")
-    assert J.cache_check(ref, cache_root=cache, mesh_shape=(4, 8), environ={})["key"] == "transformer_ref_resident_adaln_fsdp"
+    assert (
+        J.cache_check(ref, cache_root=cache, mesh_shape=(4, 8), environ={})["key"]
+        == "transformer_ref_resident_adaln_fsdp"
+    )
     ref_env = J.PipelineSpec("base", "ref2va", env={"MINIMAX_H3_DIT_FSDP": "0"})
     check = J.cache_check(ref_env, cache_root=cache, mesh_shape=(4, 8))  # environ: os.environ plus the spec's env
-    assert check["key"] == "transformer_ref_resident_adaln" and check["hit"] is True and check["dit_fsdp_source"] == "from MINIMAX_H3_DIT_FSDP"
+    assert (
+        check["key"] == "transformer_ref_resident_adaln"
+        and check["hit"] is True
+        and check["dit_fsdp_source"] == "from MINIMAX_H3_DIT_FSDP"
+    )
     sol = J.PipelineSpec("base", "ref2va", kwargs={"sol_config": {}, "dynamic_length": False, "trace_denoise": False})
-    assert J.cache_check(sol, cache_root=cache, mesh_shape=(4, 8), environ={})["key"] == "transformer_ref_resident_adaln"
+    assert (
+        J.cache_check(sol, cache_root=cache, mesh_shape=(4, 8), environ={})["key"] == "transformer_ref_resident_adaln"
+    )
     # Flash: the partition digest from config + index + blob names; the task picks the partition.
     snapshot = _fake_flash_snapshot(tmp_path / "hub")
     for task, subfolder in J.FLASH_SUBFOLDERS.items():
@@ -528,16 +682,22 @@ def test_cache_check_with_fabricated_files(tmp_path):
         shards = sorted({partition / name for name in json.loads(index.read_text())["weight_map"].values()})
         layout = hashlib.sha256((partition / "config.json").read_bytes() + index.read_bytes()).hexdigest()
         ids = [Path(os.path.realpath(shard)).name[:16] for shard in shards]
-        expected = hashlib.sha256(f"{layout}:{hashlib.sha256(':'.join(ids).encode()).hexdigest()[:16]}".encode()).hexdigest()
+        expected = hashlib.sha256(
+            f"{layout}:{hashlib.sha256(':'.join(ids).encode()).hexdigest()[:16]}".encode()
+        ).hexdigest()
         assert J.flash_partition_digest(partition) == expected
         spec = J.PipelineSpec("flash", task, kwargs={"flash_path": str(snapshot)}, env={"MINIMAX_H3_DIT_FSDP": "0"})
         check = J.cache_check(spec, cache_root=cache, mesh_shape=(4, 8))
         transformer = "transformer_ref" if task == "ref2va" else "transformer"
-        assert check["key"] == f"{transformer}_resident_adaln_flash_{subfolder}_{expected[:12]}" and check["hit"] is False
+        assert (
+            check["key"] == f"{transformer}_resident_adaln_flash_{subfolder}_{expected[:12]}" and check["hit"] is False
+        )
         _mark_complete(cache, check["key"])
         assert J.cache_check(spec, cache_root=cache, mesh_shape=(4, 8))["hit"] is True
     flash_ref = J.PipelineSpec("flash", "ref2va", kwargs={"flash_path": str(snapshot)})
-    assert J.cache_check(flash_ref, cache_root=cache, mesh_shape=(4, 8), environ={})["key"].startswith("transformer_ref_resident_adaln_fsdp_flash_ref2va_bf16_")
+    assert J.cache_check(flash_ref, cache_root=cache, mesh_shape=(4, 8), environ={})["key"].startswith(
+        "transformer_ref_resident_adaln_fsdp_flash_ref2va_bf16_"
+    )
     # A shard replaced in place (a plain file instead of the blob link) changes the digest.
     partition = snapshot / "fl2va_bf16"
     (partition / "shard-1.safetensors").unlink()
@@ -557,7 +717,9 @@ def test_cache_check_with_fabricated_files(tmp_path):
     # Fast: VSA at the trained sparsity unless the block's vsa_sparsity (-> env) says 0.
     fast = J.PipelineSpec("fast", "t2va", kwargs={"lora_path": str(adapter)})
     assert J.cache_check(fast, cache_root=cache, mesh_shape=(4, 8), environ={})["key"].endswith("_x1.0_vsa")
-    assert not J.cache_check(fast, cache_root=cache, mesh_shape=(4, 8), environ={J.VSA_SPARSITY_ENV: "0.0"})["key"].endswith("_vsa")
+    assert not J.cache_check(fast, cache_root=cache, mesh_shape=(4, 8), environ={J.VSA_SPARSITY_ENV: "0.0"})[
+        "key"
+    ].endswith("_vsa")
     # checkpoint_id: a blob-named file is named by its hash prefix, a plain file by path, size and mtime.
     blob = tmp_path / ("a" * 64)
     blob.write_bytes(b"x")
@@ -590,7 +752,9 @@ def test_harness_pipeline_build_converts_the_block():
     assert kwargs["sol_config"] == MiniMaxH3SolConfig(tau=1.25) and kwargs["bucket_ladder"] == (37888, 120320)
     assert harness._pipeline_spec(defaults)[1]["dynamic_length"] is False and env == {}
     assert harness._pipeline_kwargs({"pipeline": {"class": "base"}}) == {}
-    assert harness._pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a", "vsa_sparsity": 0}})[2] == {"MINIMAX_H3_VSA_SPARSITY": "0.0"}
+    assert harness._pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a", "vsa_sparsity": 0}})[2] == {
+        "MINIMAX_H3_VSA_SPARSITY": "0.0"
+    }
 
 
 def test_harness_classes_and_default_steps():
@@ -624,7 +788,9 @@ if __name__ == "__main__":
             continue
         with tempfile.TemporaryDirectory() as folder:
             try:
-                function(Path(folder)) if "tmp_path" in function.__code__.co_varnames[: function.__code__.co_argcount] else function()
+                function(Path(folder)) if "tmp_path" in function.__code__.co_varnames[
+                    : function.__code__.co_argcount
+                ] else function()
                 print(f"PASS  {name}")
             except _Skip as reason:
                 print(f"SKIP  {name}  ({reason})")

@@ -199,9 +199,8 @@ class C2SConfig:
     window_floor   smallest window ``(wt, wh, ww)``, or a function of the grid returning it. ``None``: 1.
     temporal_window  ``False`` keeps the time window at all frames even when a temporal law is given.
     retime         ``True`` (the paper, SPEED Eq. (6)): the first forward after an expansion runs at the aligned
-                   sigma ``kappa * sigma``. ``False``: it runs at its scheduled sigma, the schedule's own grid
-                   time (for a distilled model with a fixed grid); the expansion still leaves the latents at the
-                   aligned sigma, which the plan records as ``aligned_sigma``.
+                   sigma ``kappa * sigma``. ``False``: it runs at its scheduled sigma (a distilled model's own
+                   grid time); the expansion still leaves the latents at the aligned sigma (``aligned_sigma``).
     """
 
     spatial: PowerLaw
@@ -228,7 +227,7 @@ class C2SForward:
     index: int
     sigma: float  # scheduled sigma
     grid: Grid  # (frames, h_tok, w_tok)
-    model_sigma: float  # sigma the model is called at: the aligned sigma when the grid grew (and `retime`), else `sigma`
+    model_sigma: float  # sigma the model is called at: the aligned sigma when the grid grew and `retime`, else `sigma`
     grew: bool  # the grid is larger than at the previous forward (an expansion happens before this forward)
     ratio: float  # r = sqrt(N_new / N_old); 1.0 when the grid did not grow
     window: Optional[Window]  # (wt, wh, ww) tokens, None = dense

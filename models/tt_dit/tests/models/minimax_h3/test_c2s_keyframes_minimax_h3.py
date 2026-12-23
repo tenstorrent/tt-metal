@@ -4,29 +4,14 @@
 
 """CPU-only checks of C2S with keyframes (FL2VA) and of the Flash C2S class. No device.
 
-What is checked, in three groups that need less and less of the tree:
-
-- standard library only (run anywhere, `python3 -I`): the Flash sigma grid and its clean C2S plan (2/1/3 at delta
-  0.002, the aligned sigmas, every per-stage endpoint on the grid), the scout's stage splits of the other students,
-  and the source-level claims about `pipeline_minimax_h3_c2s.py` (the Flash class, the refusals) and the bench
-  job module (`C2S_CLASSES`);
-- torch (the host's venv, no ttnn): the packed layout with one and two keyframes at every stage grid for 5 / 10 /
-  15 s at 1344x768, the per-stage anchor rows (count, position, the DCT resize round trip on a band-limited field,
-  the identity with the coupled noise's crop), the decode condition count;
-- ttnn (pytest in the tree): the window-mask layout with keyframe anchor rows, and a stand-in run of the mixin
-  through `__call__` with fabricated encoders and an Euler stand-in for the base `_denoise`: mode off with a
-  keyframe = the null plan bit for bit, the staged plan = a written-out loop with the anchors re-taken from the
-  full-grid rows at every stage, the counts every stage and the decode see, the Flash defaults, the refusals; and
-  two keyframes at 37, 72 and 107 latent frames on the Base, HyperFlow, Flash and LightX2V plans: every stage's
-  layout (anchor positions, times, no collisions), anchor content (each keyframe's own crop, in order) and the loop.
-
-Runs under pytest in the tree and as a plain script by path on a machine without ttnn (the modules are loaded from
-`<tree root>/models/tt_dit/pipelines/minimax_h3` through a stand-in package, so no package `__init__` runs):
+Three groups: standard library only (the Flash sigma grid and its clean plan, the students' stage splits, source
+claims about the mixin and the bench job module); torch (the packed layout with one and two keyframes at every
+stage grid, the per-stage anchor rows and the DCT round trip, the coupled-noise identity); ttnn, under pytest in the
+tree (the window-mask layout with anchor rows, and a stand-in run of the mixin through `__call__` with fabricated
+encoders: mode off with a keyframe = the null plan bit for bit, the staged plan = a written-out loop, two keyframes
+at every length on every plan). Runs under pytest and as a plain script by path on a machine without ttnn:
 
     python3 -I test_c2s_keyframes_minimax_h3.py            (tree root = four folders up, or C2S_TREE_ROOT)
-
-Every `test_*` function is then called in name order; the torch group skips without torch, the ttnn group
-without ttnn. Sizes are the served ones: 1344x768 = latent 48x84 = 24x42 tokens, 24 latent channels, patch 1x2x2.
 """
 
 from __future__ import annotations
@@ -121,7 +106,8 @@ CHANNELS = 24  # vae_minimax_h3.py: latent_channels 24 (shape only here)
 PATCH = (1, 2, 2)
 TEXT_TOKENS = 39  # the fox prompt
 KEYFRAME_TEXT = 1016  # one vision block per keyframe at 1344x768 (1008 pads + 8)
-# Duration -> (latent frames, audio latents): 124 / 243 / 362 frames = 17n + 5 -> 5n + 2; audio = round(frames / 24 * 40).
+# Duration -> (latent frames, audio latents): 124 / 243 / 362 frames = 17n + 5 -> 5n + 2 latent frames;
+# audio = round(frames / 24 * 40).
 DURATIONS = {5: (37, 207), 10: (72, 405), 15: (107, 603)}
 VIDEO_SHIFT, AUDIO_SHIFT = 12.0, 3.0
 FLASH_RAW_GRID = (1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0.0)
@@ -182,7 +168,11 @@ def test_flash_grid_and_c2s_plan():
     assert [forward.grew for forward in plan.forwards] == [False, False, True, True, False, False]
     # The expansion into a stage leaves the latents at kappa * sigma, and the stage runs its first forward there.
     for stage in plan.stages[1:]:
-        ratio = math.sqrt(stage.grid[1] * stage.grid[2] / (plan.stages[stage.index - 1].grid[1] * plan.stages[stage.index - 1].grid[2]))
+        ratio = math.sqrt(
+            stage.grid[1]
+            * stage.grid[2]
+            / (plan.stages[stage.index - 1].grid[1] * plan.stages[stage.index - 1].grid[2])
+        )
         aligned = schedule.aligned_sigma(stage.entry_sigma, ratio)
         assert abs(stage.ratio - ratio) < 1e-12 and abs(stage.aligned_sigma - aligned) < 1e-12
         assert stage.sigmas[0] == stage.aligned_sigma and stage.aligned_sigma > stage.entry_sigma
@@ -199,10 +189,13 @@ def test_flash_grid_and_c2s_plan():
     # Without re-timing the stage starts at its scheduled sigma and records the aligned one.
     plain = schedule.build_plan(sigmas, (107, 24, 42), clean_config(schedule, retime=False))
     assert [stage.count for stage in plain.stages] == [2, 1, 3]
-    assert plain.stages[1].sigmas[0] == plain.stages[1].entry_sigma and plain.stages[1].aligned_sigma > plain.stages[1].entry_sigma
+    assert (
+        plain.stages[1].sigmas[0] == plain.stages[1].entry_sigma
+        and plain.stages[1].aligned_sigma > plain.stages[1].entry_sigma
+    )
 
 
-def test_student_plans_hold_the_scout_splits():
+def test_student_plans_stage_splits():
     """The clean plan's stage split depends on sigma only: Base 23/4/3/19, HyperFlow 4/1/3, LightX2V (shift 6) 2/2,
     Flash 2/1/3, the same at 5, 10 and 15 s."""
     schedule = _load("c2s_schedule")
@@ -257,7 +250,9 @@ def test_c2s_module_source_claims():
     ref_job = [{**c2s_job[0], "assets_dir": "/a", "references": [{"image": "x.jpg"}]}]
     assert jobs.pipeline_spec({"pipeline": pdd}, ref_job).task == "ref2va"
     raises(lambda: jobs.pipeline_spec({"pipeline": pdd}, c2s_job), match="not 'ref2va' jobs")
-    raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, ref_job), match="pdd_export_dir")  # no default path
+    raises(
+        lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, ref_job), match="pdd_export_dir"
+    )  # no default path
 
 
 # ------------------------------------------------------------------------------------------- torch: layouts and rows
@@ -277,7 +272,7 @@ def test_keyframe_layout_at_every_stage_grid():
     """`build_packed_sequence` with one and two anchors at the four stage grids for 5 / 10 / 15 s: the anchor block
     sits right after the text, holds `rows_per_frame(grid)` rows per keyframe, keeps the full-grid request's times
     (the text length for "first", the last pixel frame's time for "last", the same at every grid) and the stage's
-    own (h, w) grid; the target rows are the tail; the totals are the scout's."""
+    own (h, w) grid; the target rows are the tail; the totals are pinned."""
     _need_torch()
     packing = _load("packing")
     c2s = _load("c2s_minimax_h3")
@@ -289,7 +284,9 @@ def test_keyframe_layout_at_every_stage_grid():
             text = int(tags.numel())
             for grid in LATENT_GRIDS:
                 rpf = c2s.keyframe_rows_per_frame(grid)
-                layout = packing.build_packed_sequence(tags, frames, grid[0], grid[1], audio, PATCH, _anchors(keyframes))
+                layout = packing.build_packed_sequence(
+                    tags, frames, grid[0], grid[1], audio, PATCH, _anchors(keyframes)
+                )
                 cond = keyframes * rpf
                 assert layout.num_condition_video_rows == cond and layout.num_condition_audio_rows == 0
                 assert layout.sequence_length == text + cond + 2 * audio + frames * rpf
@@ -299,9 +296,8 @@ def test_keyframe_layout_at_every_stage_grid():
                 assert int(layout.video_indices[-1]) == layout.sequence_length - 1
                 assert bool((layout.token_tags[text : text + cond] == packing.MINIMAX_H3_VIDEO_TAG).all())
                 ids = layout.position_ids
-                # "first": the text length; "last": the base's rule, the last PIXEL frame's time (the whole clip's
-                # rotary span less one unit: 2071 + 123 x 5/3 = 2276 at 5 s with two keyframes), which lies past the
-                # last latent frame's start (2271); both the same at every stage grid, with the frame's (h, w) grid.
+                # "first": the text length; "last": the last PIXEL frame's time (the clip's rotary span less one
+                # unit), past the last latent frame's start; both the same at every stage grid.
                 assert bool((ids[text : text + rpf, 0] == float(text)).all())
                 assert torch.equal(ids[text : text + rpf, 1:], ids[video_start : video_start + rpf, 1:])
                 if keyframes == 2:
@@ -389,7 +385,9 @@ def test_anchor_rows_are_the_coupled_noise_crop():
         expected = packing.patchify_video_latents(crop, PATCH)
         assert float((anchors.rows_at(grid) - expected).abs().max()) < 1e-5, grid
     constant = torch.full((1, CHANNELS, 1, *FULL_LATENT), 2.5)
-    kept = c2s.C2SKeyframeAnchors(("first",), packing.patchify_video_latents(constant, PATCH), FULL_LATENT, CHANNELS, PATCH)
+    kept = c2s.C2SKeyframeAnchors(
+        ("first",), packing.patchify_video_latents(constant, PATCH), FULL_LATENT, CHANNELS, PATCH
+    )
     assert float((kept.rows_at((24, 42)) - 2.5).abs().max()) < 1e-5
 
 
@@ -401,7 +399,9 @@ def test_condition_noise_is_drawn_first_at_the_full_grid():
     conditioning = _load("conditioning")
     for keyframes in (1, 2):
         generator = torch.Generator().manual_seed(5)
-        noise = conditioning.keyframe_condition_noise(((1, *FULL_LATENT),) * keyframes, CHANNELS, PATCH, generator=generator)
+        noise = conditioning.keyframe_condition_noise(
+            ((1, *FULL_LATENT),) * keyframes, CHANNELS, PATCH, generator=generator
+        )
         assert tuple(noise.shape) == (keyframes * 1008, CHANNELS * 4)
         video_after = torch.randn(3, generator=generator)
         plain = torch.randn(3, generator=torch.Generator().manual_seed(5))
@@ -427,7 +427,9 @@ def test_sparse_layout_takes_keyframe_anchor_rows_as_prefix():
     for keyframes in (0, 1, 2):
         tags = _text_tags(keyframes)
         for tokens, grid in zip(TOKEN_GRIDS, LATENT_GRIDS):
-            layout = packing.build_packed_sequence(tags, frames, grid[0], grid[1], audio, PATCH, _anchors(keyframes) if keyframes else ())
+            layout = packing.build_packed_sequence(
+                tags, frames, grid[0], grid[1], audio, PATCH, _anchors(keyframes) if keyframes else ()
+            )
             made = sparse.C2SSparseLayout.for_packed_sequence(
                 layout, grid=(frames, *tokens), padded_rows=-(-layout.sequence_length // 256) * 256,
                 sp_factor=8, max_sequence_length=120320, heads=14,
@@ -440,16 +442,34 @@ def test_sparse_layout_takes_keyframe_anchor_rows_as_prefix():
         sequence_length=10000, num_condition_video_rows=2016, num_condition_audio_rows=80,
         video_indices=torch.cat([torch.arange(100, 2116), torch.arange(10000 - 1260, 10000)]),
     )  # fmt: skip
-    ref_made = sparse.C2SSparseLayout.for_packed_sequence(ref_like, grid=(5, 12, 21), padded_rows=10240, sp_factor=8, max_sequence_length=326656, heads=14)
-    assert ref_made.n_prefix_rows == 10000 - 1260 and ref_made.nb_pad == 640 and ref_made.mask_bytes_per_chip == 183_500_800
-    no_indices = types.SimpleNamespace(sequence_length=10000, num_condition_video_rows=2016, num_condition_audio_rows=80)
-    raises(lambda: sparse.C2SSparseLayout.for_packed_sequence(no_indices, grid=(5, 12, 21), padded_rows=10240, sp_factor=8, max_sequence_length=120320, heads=14), match="video_indices")
+    ref_made = sparse.C2SSparseLayout.for_packed_sequence(
+        ref_like, grid=(5, 12, 21), padded_rows=10240, sp_factor=8, max_sequence_length=326656, heads=14
+    )
+    assert (
+        ref_made.n_prefix_rows == 10000 - 1260
+        and ref_made.nb_pad == 640
+        and ref_made.mask_bytes_per_chip == 183_500_800
+    )
+    no_indices = types.SimpleNamespace(
+        sequence_length=10000, num_condition_video_rows=2016, num_condition_audio_rows=80
+    )
+    raises(
+        lambda: sparse.C2SSparseLayout.for_packed_sequence(
+            no_indices, grid=(5, 12, 21), padded_rows=10240, sp_factor=8, max_sequence_length=120320, heads=14
+        ),
+        match="video_indices",
+    )
     layout = packing.build_packed_sequence(_text_tags(1), frames, 24, 42, audio, PATCH, ("first",))
     shifted_layout = types.SimpleNamespace(
         sequence_length=layout.sequence_length, num_condition_video_rows=layout.num_condition_video_rows,
         num_condition_audio_rows=0, video_indices=layout.video_indices + 1,
     )  # fmt: skip
-    raises(lambda: sparse.C2SSparseLayout.for_packed_sequence(shifted_layout, grid=(frames, 12, 21), padded_rows=10240, sp_factor=8, max_sequence_length=120320, heads=14), match="ahead of the target")
+    raises(
+        lambda: sparse.C2SSparseLayout.for_packed_sequence(
+            shifted_layout, grid=(frames, 12, 21), padded_rows=10240, sp_factor=8, max_sequence_length=120320, heads=14
+        ),
+        match="ahead of the target",
+    )
 
 
 class _StandIn:
@@ -505,7 +525,9 @@ class _StandIn:
                 after_step(i, steps, float(video_sigmas[i + 1]))
         return video_rows, audio_rows
 
-    def fake_denoise(self, pipe, transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, **kwargs):
+    def fake_denoise(
+        self, pipe, transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, **kwargs
+    ):
         ctx = pipe._c2s
         num_cond = int(layout.num_condition_video_rows)
         anchors = video_rows[:num_cond].clone()
@@ -515,7 +537,9 @@ class _StandIn:
         assert tuple(video_rows.shape) == (num_cond + self.FRAMES * rpf, CHANNELS * 4)
         if ctx.keyframes is not None:
             assert num_cond == ctx.keyframes.num_rows(grid)
-            assert torch.equal(anchors, ctx.keyframes.rows_at(grid)), "the stage's anchors are not the full-grid rows' crop"
+            assert torch.equal(
+                anchors, ctx.keyframes.rows_at(grid)
+            ), "the stage's anchors are not the full-grid rows' crop"
         endpoints = pipe._step_endpoints(scheduler, audio_scheduler)
         self.calls.append(
             {
@@ -534,13 +558,23 @@ class _StandIn:
             pipe._before_step(transformer, i)
             on_event(DenoiseStep(step=i + 1, total=steps, sigma=sigma))
 
-        target, audio_rows = self.euler(video_rows[num_cond:], audio_rows, scheduler.sigmas, audio_scheduler.sigmas, after)
+        target, audio_rows = self.euler(
+            video_rows[num_cond:], audio_rows, scheduler.sigmas, audio_scheduler.sigmas, after
+        )
         video_rows = torch.cat([anchors, target])
         assert torch.equal(video_rows[:num_cond], anchors)
         return video_rows, audio_rows
 
-    def fake_decode_video(self, pipe, vae, rows, num_latent_frames, latent_height, latent_width, num_condition_video_rows):
-        self.decodes.append({"rows": int(rows.shape[0]), "condition_rows": int(num_condition_video_rows), "grid": (latent_height, latent_width)})
+    def fake_decode_video(
+        self, pipe, vae, rows, num_latent_frames, latent_height, latent_width, num_condition_video_rows
+    ):
+        self.decodes.append(
+            {
+                "rows": int(rows.shape[0]),
+                "condition_rows": int(num_condition_video_rows),
+                "grid": (latent_height, latent_width),
+            }
+        )
         return torch.zeros(num_latent_frames * 4, 2, 2)
 
     @staticmethod
@@ -595,13 +629,16 @@ class _StandIn:
         mod = self.mod
         stand_in = self
         originals = {
-            name: getattr(base, name) for name in ("encode_prompt", "_encode_keyframes", "_denoise", "_decode_video", "_decode_audio")
+            name: getattr(base, name)
+            for name in ("encode_prompt", "_encode_keyframes", "_denoise", "_decode_video", "_decode_audio")
         }
         real_ttnn = mod.ttnn
 
         @self.contextlib.contextmanager
         def context():
-            base.encode_prompt = lambda pipe, prompt, *, keyframes=(), references=(): stand_in.fake_encode_prompt(pipe, prompt, keyframes=keyframes, references=references)
+            base.encode_prompt = lambda pipe, prompt, *, keyframes=(), references=(): stand_in.fake_encode_prompt(
+                pipe, prompt, keyframes=keyframes, references=references
+            )
             base._encode_keyframes = lambda pipe, vae, keyframes: stand_in.fake_encode_keyframes(pipe, vae, keyframes)
             base._denoise = lambda pipe, *args, **kwargs: stand_in.fake_denoise(pipe, *args, **kwargs)
             base._decode_video = lambda pipe, *args: stand_in.fake_decode_video(pipe, *args)
@@ -680,37 +717,66 @@ def test_mixin_stand_in_run_with_keyframes():
     stand_in = _StandIn()
     mod, c2s, packing = stand_in.mod, stand_in.c2s, stand_in.packing
     flash_mod = _load("pipeline_minimax_h3_flash")
-    clean = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "noise": "coupled", "decode": "none", "return_latents": True}
+    clean = {
+        "mode": "c2s",
+        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
+        "delta": 0.002,
+        "noise": "coupled",
+        "decode": "none",
+        "return_latents": True,
+    }
     null_plan = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": None, "return_latents": True}
     with stand_in.patched():
         flash = stand_in.make_pipeline(mod.MiniMaxH3C2SFlashPipeline, flash_layout=types.SimpleNamespace(gate=0.25))
         assert flash._c2s_default_num_inference_steps() == flash_mod.FLASH_DEFAULT_FORWARDS + 1 == 7
-        assert type(flash).__mro__[1] is mod.MiniMaxH3C2SMixin and type(flash).__mro__[2] is flash_mod.MiniMaxH3FlashPipeline
+        assert (
+            type(flash).__mro__[1] is mod.MiniMaxH3C2SMixin
+            and type(flash).__mro__[2] is flash_mod.MiniMaxH3FlashPipeline
+        )
         assert mod.MiniMaxH3C2SFlashPipeline._build_schedulers is flash_mod.MiniMaxH3FlashPipeline._build_schedulers
         assert mod.MiniMaxH3C2SFlashPipeline._step_endpoints is flash_mod.MiniMaxH3FlashPipeline._step_endpoints
         base = stand_in.make_pipeline(mod.MiniMaxH3C2SPipeline)
         image = _keyframe_images(1)[0]
 
         # ---- refusals (before any base work): references in a mode other than c2s, and on a student without them
-        raises(lambda: flash("p", references=[object()], c2s={"mode": "stages", "stages": [{"grid": [48, 84], "base_range": [0, 6]}]}, num_frames=124), match="references run in mode 'c2s'")
+        raises(
+            lambda: flash(
+                "p",
+                references=[object()],
+                c2s={"mode": "stages", "stages": [{"grid": [48, 84], "base_range": [0, 6]}]},
+                num_frames=124,
+            ),
+            match="references run in mode 'c2s'",
+        )
         fast = stand_in.make_pipeline(mod.MiniMaxH3C2SFastPipeline)
         raises(lambda: fast("p", references=[object()], c2s=clean, num_frames=124), match="takes no references")
-        raises(lambda: flash("p", image=image, c2s={"mode": "fixed_grid", "grid": [24, 42]}, num_frames=124), match="fixed_grid")
-        raises(lambda: flash("p", image=image, aspect_ratio=(16, 9), c2s=clean, num_frames=124), match="aspect_ratio must not")
+        raises(
+            lambda: flash("p", image=image, c2s={"mode": "fixed_grid", "grid": [24, 42]}, num_frames=124),
+            match="fixed_grid",
+        )
+        raises(
+            lambda: flash("p", image=image, aspect_ratio=(16, 9), c2s=clean, num_frames=124),
+            match="aspect_ratio must not",
+        )
 
         # ---- mode off with a keyframe = the null plan (one full-grid stage), bit for bit
         stand_in.reset()
         off = flash("p", image=image, c2s={"mode": "off", "return_latents": True}, num_frames=124, seed=_StandIn.SEED)
         assert off.c2s["keyframes"] is None and off.c2s["mode"] == "off" and off.c2s["num_inference_steps"] is None
         assert stand_in.prompt_keyframes == [[(1344, 768)]] and stand_in.encoded_keyframes == [[(1344, 768)]]
-        assert [call["condition_rows"] for call in stand_in.calls] == [1008] and stand_in.decodes[-1]["condition_rows"] == 1008
+        assert [call["condition_rows"] for call in stand_in.calls] == [1008] and stand_in.decodes[-1][
+            "condition_rows"
+        ] == 1008
         off_calls = list(stand_in.calls)
         stand_in.reset()
         null = flash("p", image=image, c2s=null_plan, num_frames=124, seed=_StandIn.SEED)
         assert torch.equal(off.video_latents, null.video_latents) and torch.equal(off.audio_latents, null.audio_latents)
         assert stand_in.prompt_keyframes == [[(1344, 768)]] and stand_in.encoded_keyframes == [[(1344, 768)]]
         assert torch.equal(off_calls[0]["anchors"], stand_in.calls[0]["anchors"])
-        assert null.c2s["keyframes"]["rows_per_stage"] == [[[48, 84], 1008]] and null.c2s["keyframes"]["canvas"] == [768, 1344]
+        assert null.c2s["keyframes"]["rows_per_stage"] == [[[48, 84], 1008]] and null.c2s["keyframes"]["canvas"] == [
+            768,
+            1344,
+        ]
         assert null.c2s["num_inference_steps"] == 7 and [call["forwards"] for call in stand_in.calls] == [6]
 
         # ---- the clean plan on Flash (2/1/3) with one keyframe: the written-out loop, bit for bit
@@ -744,7 +810,9 @@ def test_mixin_stand_in_run_with_keyframes():
         assert all(torch.equal(call["anchors"], expected) for call, expected in zip(stand_in.calls, expected2))
         assert torch.equal(out2.video_latents, x2) and torch.equal(out2.audio_latents, audio2)
         assert stand_in.decodes == [{"rows": 2016 + 37 * 1008, "condition_rows": 2016, "grid": (48, 84)}]
-        assert stand_in.prompt_keyframes == [[(1344, 768), (1344, 768)]] and stand_in.encoded_keyframes == [[(1344, 768), (1344, 768)]]
+        assert stand_in.prompt_keyframes == [[(1344, 768), (1344, 768)]] and stand_in.encoded_keyframes == [
+            [(1344, 768), (1344, 768)]
+        ]
         assert out2.c2s["keyframes"]["anchors"] == ["first", "last"] and out2.c2s["decode_mode"] == "full"
 
 
@@ -754,14 +822,11 @@ def _positions(ids) -> set:
 
 def test_two_keyframes_at_every_length_on_every_plan():
     """Two keyframes (first + last) at 37, 72 and 107 latent frames through the mixin's `__call__` on the Base
-    (23/4/3/19), HyperFlow (4/1/3), Flash (2/1/3) and LightX2V (2+2) plans, with fabricated encoders and the Euler
-    stand-in: one `_denoise` call per plan stage with that grid's anchor count and sigma slice; the anchor block of
-    every stage is the DCT crop of each keyframe's OWN augmented full-grid rows, first then last (never swapped, never
-    from a stage's state); every stage layout puts "first" at the text length and "last" at the last pixel frame's
-    time (the same value at every grid), the "last" block sharing no (t, h, w) with the first block, the target or
-    the audio, the "first" block sharing exactly frame 0's positions; the full-grid stage carries the plain rows; the
-    final latents equal the written-out loop bit for bit. The batch-2 cells that lost the first keyframe (Base and
-    HyperFlow at 5 and 10 s) are among these configurations: everything the host builds for them is the base's."""
+    (23/4/3/19), HyperFlow (4/1/3), Flash (2/1/3) and LightX2V (2+2) plans: one `_denoise` call per plan stage with
+    that grid's anchor count and sigma slice; every stage's anchor block is the DCT crop of each keyframe's OWN
+    augmented full-grid rows, first then last; every stage layout puts "first" at the text length and "last" at the
+    last pixel frame's time, with no position shared between the "last" block and the first block, the target or
+    the audio; the full-grid stage carries the plain rows; the final latents equal the written-out loop."""
     _need_torch()
     _need_ttnn()
     import types as _types
@@ -770,7 +835,12 @@ def test_two_keyframes_at_every_length_on_every_plan():
     mod, c2s, packing = stand_in.mod, stand_in.c2s, stand_in.packing
     hyperflow = _load("hyperflow_minimax_h3")
     contract = hyperflow.MiniMaxH3HyperFlow(
-        version="stand-in", gate=0.25, sigmas=HYPERFLOW_RAW_GRID, video_shift=VIDEO_SHIFT, audio_shift=AUDIO_SHIFT, tasks=("t2va",)
+        version="stand-in",
+        gate=0.25,
+        sigmas=HYPERFLOW_RAW_GRID,
+        video_shift=VIDEO_SHIFT,
+        audio_shift=AUDIO_SHIFT,
+        tasks=("t2va",),
     )
     plans = {
         "base": (mod.MiniMaxH3C2SPipeline, 50, {}, [23, 4, 3, 19]),
@@ -778,7 +848,14 @@ def test_two_keyframes_at_every_length_on_every_plan():
         "flash": (mod.MiniMaxH3C2SFlashPipeline, 7, {"flash_layout": _types.SimpleNamespace(gate=0.25)}, [2, 1, 3]),
         "turbo": (mod.MiniMaxH3C2STurboPipeline, 5, {"video_shift": 6.0, "audio_shift": AUDIO_SHIFT}, [2, 2]),
     }
-    clean = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "noise": "coupled", "decode": "none", "return_latents": True}
+    clean = {
+        "mode": "c2s",
+        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
+        "delta": 0.002,
+        "noise": "coupled",
+        "decode": "none",
+        "return_latents": True,
+    }
     pixel_frames = {37: 124, 72: 243, 107: 362}
     text = TEXT_TOKENS + 2 * KEYFRAME_TEXT
     first, last = _keyframe_images(2)
@@ -800,15 +877,35 @@ def test_two_keyframes_at_every_length_on_every_plan():
                     layouts.clear()
                     stand_in.FRAMES, stand_in.AUDIO = frames, audio
                     pipe = stand_in.make_pipeline(cls, **extra)
-                    out = pipe("p", image=first, last_image=last, c2s=clean, num_frames=pixel_frames[frames], seed=_StandIn.SEED)
-                    x, audio_latents, plan, expected_anchors, anchors_full = stand_in.reference(pipe, clean, [first, last], steps)
+                    out = pipe(
+                        "p",
+                        image=first,
+                        last_image=last,
+                        c2s=clean,
+                        num_frames=pixel_frames[frames],
+                        seed=_StandIn.SEED,
+                    )
+                    x, audio_latents, plan, expected_anchors, anchors_full = stand_in.reference(
+                        pipe, clean, [first, last], steps
+                    )
                     grids = [(stage.grid[1] * 2, stage.grid[2] * 2) for stage in plan.stages]
                     assert [stage.count for stage in plan.stages] == counts, (name, frames)
-                    assert [call["grid"] for call in stand_in.calls] == grids and [call["forwards"] for call in stand_in.calls] == counts
-                    assert [call["condition_rows"] for call in stand_in.calls] == [2 * (g[0] // 2) * (g[1] // 2) for g in grids]
+                    assert [call["grid"] for call in stand_in.calls] == grids and [
+                        call["forwards"] for call in stand_in.calls
+                    ] == counts
+                    assert [call["condition_rows"] for call in stand_in.calls] == [
+                        2 * (g[0] // 2) * (g[1] // 2) for g in grids
+                    ]
                     for call, stage in zip(stand_in.calls, plan.stages):
-                        assert all(abs(a - b) < 1e-6 for a, b in zip(call["video_sigmas"], stage.sigmas)), (name, frames, stage.index)
-                    assert torch.equal(out.video_latents, x) and torch.equal(out.audio_latents, audio_latents), (name, frames)
+                        assert all(abs(a - b) < 1e-6 for a, b in zip(call["video_sigmas"], stage.sigmas)), (
+                            name,
+                            frames,
+                            stage.index,
+                        )
+                    assert torch.equal(out.video_latents, x) and torch.equal(out.audio_latents, audio_latents), (
+                        name,
+                        frames,
+                    )
                     assert torch.equal(stand_in.calls[-1]["anchors"], anchors_full)
                     assert len(layouts) == len(grids)
                     for call, expected, layout, grid in zip(stand_in.calls, expected_anchors, layouts, grids):
@@ -817,12 +914,17 @@ def test_two_keyframes_at_every_length_on_every_plan():
                         own_first = c2s.keyframe_anchor_rows(anchors_full[:1008], 1, FULL_LATENT, grid, CHANNELS, PATCH)
                         own_last = c2s.keyframe_anchor_rows(anchors_full[1008:], 1, FULL_LATENT, grid, CHANNELS, PATCH)
                         assert torch.equal(call["anchors"], expected), (name, frames, grid)
-                        assert torch.equal(call["anchors"][:rpf], own_first) and torch.equal(call["anchors"][rpf:], own_last)
+                        assert torch.equal(call["anchors"][:rpf], own_first) and torch.equal(
+                            call["anchors"][rpf:], own_last
+                        )
                         assert not torch.equal(own_first, own_last), "the two fabricated keyframes must differ"
                         # The layout of that call: the base's fl2va layout at the stage grid.
                         ids = layout.position_ids
                         video_start = text + cond + 2 * audio
-                        assert int(layout.num_condition_video_rows) == cond and int(layout.video_indices[cond]) == video_start
+                        assert (
+                            int(layout.num_condition_video_rows) == cond
+                            and int(layout.video_indices[cond]) == video_start
+                        )
                         assert torch.equal(layout.video_indices[:cond], torch.arange(text, text + cond))
                         assert layout.sequence_length == text + cond + 2 * audio + frames * rpf
                         assert bool((ids[text : text + rpf, 0] == float(text)).all())
@@ -831,7 +933,9 @@ def test_two_keyframes_at_every_length_on_every_plan():
                         assert float(ids[last_frame, 0]) < last_time
                         assert torch.equal(ids[text : text + rpf, 1:], ids[video_start : video_start + rpf, 1:])
                         assert torch.equal(ids[text + rpf : text + cond, 1:], ids[last_frame : last_frame + rpf, 1:])
-                        first_set, last_set = _positions(ids[text : text + rpf]), _positions(ids[text + rpf : text + cond])
+                        first_set, last_set = _positions(ids[text : text + rpf]), _positions(
+                            ids[text + rpf : text + cond]
+                        )
                         video_set, audio_set = _positions(ids[video_start:]), _positions(ids[text + cond : video_start])
                         assert len(first_set) == rpf and len(last_set) == rpf and not (first_set & last_set)
                         assert not (last_set & video_set) and not (last_set & audio_set) and not (first_set & audio_set)
@@ -840,8 +944,12 @@ def test_two_keyframes_at_every_length_on_every_plan():
                         assert bool((row_slot[text : text + cond] == 2).all())
                     report = out.c2s
                     assert report["keyframes"]["anchors"] == ["first", "last"]
-                    assert report["keyframes"]["rows_per_stage"] == [[list(g), 2 * (g[0] // 2) * (g[1] // 2)] for g in grids]
-                    assert [stage["condition_rows"] for stage in report["stages"]] == [2 * (g[0] // 2) * (g[1] // 2) for g in grids]
+                    assert report["keyframes"]["rows_per_stage"] == [
+                        [list(g), 2 * (g[0] // 2) * (g[1] // 2)] for g in grids
+                    ]
+                    assert [stage["condition_rows"] for stage in report["stages"]] == [
+                        2 * (g[0] // 2) * (g[1] // 2) for g in grids
+                    ]
         finally:
             _StandIn.fake_denoise = original
 

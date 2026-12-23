@@ -25,36 +25,17 @@ dump_states; `dump_states` writes the kept states into <job>/states/) and the ha
     clip          score CLIP prompt alignment on 8 frames (as the e2e test does for run 0)
     note          free text, copied into the row
 
-A job may carry conditioning inputs by asset file name (`c2s_bench_jobs`): `image` / `last_image` (keyframes,
-fl2va) or `references` (a list of `{"image": name}`, `{"video": name, "with_audio": bool}`, `{"audio": name}`;
-ref2va), resolved against `assets_dir`. They are loaded as the repo's flash and PDD benches load them (PIL
-images, `reference_from_video_file`, `decode_reference_audio`) and passed to the pipeline with the job's height
-and width and no `aspect_ratio` (the pipeline's rule with a keyframe). A C2S mode other than `off` serves t2va
-and fl2va (the keyframe anchors ride along at every stage grid; the pipeline refuses keyframes in mode
-`fixed_grid`) and, in mode `c2s` on the classes with references (`c2s_bench_jobs.C2S_REFERENCE_CLASSES`), ref2va:
-the reference blocks ride along pooled to the stage grid (`ref_pool: "stage"`, the default) or at their own grid
-(`"none"`); `vsa_coarse` runs a VSA pipeline's VSA on the coarse stages too. Mode off runs every task. Every row
-records the condition video and audio rows of each stage, the `ref_pool` switch and the pipeline's `references`
-report.
+A job may carry conditioning inputs by asset file name (`c2s_bench_jobs`): `image` / `last_image` (fl2va) or
+`references` (ref2va), resolved against `assets_dir` and loaded as the repo's flash and PDD benches load them. A
+C2S mode other than `off` serves t2va and fl2va on every class and ref2va (mode `c2s`, `ref_pool`, `vsa_coarse`)
+on the classes with references. Mode off runs every task.
 
-`defaults["pipeline"]` picks the pipeline of the process (one per process): `class` base | turbo | hyperflow |
-fast | flash | pdd, `task` (t2va serves t2va and fl2va jobs, ref2va the references jobs; left out it follows the
-jobs, and a file mixing the two families is refused), `lora_path` and `lora_strength` for the adapter classes,
-`vsa_sparsity` for fast (0 = dense), `flash_path` (flash: the snapshot directory holding `fl2va_bf16` /
-`ref2va_bf16`; left out, MINIMAX_H3_FLASH_PATH), `pdd_export_dir` (pdd, ref2va only; required), `env` (variables
-set before the build, e.g. MINIMAX_H3_DIT_FSDP), and the
-`create_pipeline` kwargs `sol_config`, `bucket_ladder`, `dynamic_length`, `trace_denoise`, `bucket_denoise`,
-`max_sequence_length`, `dit_fsdp`, `coresident`, `warmup` (`_pipeline_spec`). flash runs every mode through
-`MiniMaxH3C2SFlashPipeline`, pdd through `MiniMaxH3C2SPDDPipeline` (references only; the export's forwards + 1
-sigma points, the head block per forward offset by the stage, the pre-scale on the first stage).
-
-Before the pipeline is built the harness names the converted-weight cache entry the class will look up
-(`c2s_bench_jobs.cache_check`: task, FSDP, adapter / partition / export digest, VSA) and fails unless it is
-complete, because a miss converts the transformer (tens of GB) into the shared cache folder; the pipeline block's
-`allow_cache_miss: true` overrides that. The key, the entry path and hit / miss go into every row's `pipeline`
-record, with what the built pipeline keyed itself as. Every row records what the pipeline resolved to
-(`pipeline`: class, task, adapter path and digest, Flash / PDD facts, VSA / Sol configs, the sigma grid of the
-default step count) and, per job, the task and the conditioning inputs it was given.
+`defaults["pipeline"]` picks the pipeline of the process: `class` base | turbo | hyperflow | fast | flash | pdd,
+`task` (left out, it follows the jobs; a file mixing t2va and ref2va jobs is refused), `lora_path` / `lora_strength`
+(adapter classes), `vsa_sparsity` (fast; 0 = dense), `flash_path`, `pdd_export_dir`, `env`, `allow_cache_miss` and
+the `create_pipeline` kwargs (`c2s_bench_jobs.PIPELINE_PLAIN_KEYS`). Before the build the harness names the
+converted-weight cache entry the class will look up (`cache_check`) and fails on a miss unless `allow_cache_miss`
+(a miss converts tens of GB into the shared cache). Every row records the pipeline, the task and the inputs.
 
 A failing job is recorded (traceback in its row) and the next job runs; the test fails at the very end, after
 the pipeline is released, so the mesh is always closed by the fixture.
@@ -162,18 +143,15 @@ _JOB_KEYS = {
     "retime",
     "start",
     "dump_states",
-    # Bench-only keys: "pipeline" (defaults only) = which pipeline class to build and its create_pipeline kwargs
-    # (`_pipeline_spec`); "sol_density" = the kept-fraction readback of the Sol pre-pass on chosen (forward, layer)
-    # calls of one job.
+    # Bench-only keys: "pipeline" (defaults only: the class to build and its create_pipeline kwargs), "sol_density"
+    # (the kept-fraction readback of the Sol pre-pass on chosen (forward, layer) calls).
     "pipeline",
     "sol_density",
-    # Conditioning inputs by asset file name (`c2s_bench_jobs.conditioning_spec`).
+    # Conditioning inputs by asset file name and the reference path's request keys (`c2s_bench_jobs`).
     "image",
     "last_image",
     "references",
     "assets_dir",
-    # The reference path's request keys (every mode but off): the pooling of the reference blocks, VSA on the
-    # coarse stages of a VSA pipeline.
     "ref_pool",
     "vsa_coarse",
 }
@@ -191,9 +169,7 @@ _PIPELINE_PLAIN_KEYS = (
 assert _PIPELINE_PLAIN_KEYS == c2s_bench_jobs.PIPELINE_PLAIN_KEYS, "c2s_bench_jobs.PIPELINE_PLAIN_KEYS is out of date"
 
 
-# The pipeline class per defaults["pipeline"]["class"]; the adapter classes take "lora_path" and "lora_strength".
-# Flash and PDD are the pipeline module's own C2S classes (Flash: 7 sigma points = the 6-forward grid, its partition
-# per task; PDD: the export's forwards + 1 points on its node grid, references only).
+# The pipeline class per defaults["pipeline"]["class"]; Flash and PDD are the pipeline module's own C2S classes.
 _PIPELINE_CLASSES = {
     "base": MiniMaxH3C2SPipeline,
     "turbo": MiniMaxH3C2STurboPipeline,
@@ -259,16 +235,8 @@ def load_jobs(path: str | os.PathLike) -> tuple[dict, list[dict]]:
 
 def _pipeline_build(defaults: dict, jobs: list[dict] | None = None) -> tuple[PipelineSpec, type, dict, dict]:
     """`(spec, pipeline class, create_pipeline kwargs, environment)` from defaults["pipeline"] and, when given, the
-    file's jobs (`c2s_bench_jobs.pipeline_spec` resolves the task and checks the jobs against the class):
-
-    - "class": "base" (default) | "turbo" | "hyperflow" | "fast" | "flash" | "pdd" (`_PIPELINE_CLASSES`), "task";
-    - "lora_path", "lora_strength": the adapter of a turbo / hyperflow / fast pipeline (refused for the others;
-      left out, the class falls back to MINIMAX_H3_LORA_PATH and 1.0);
-    - "vsa_sparsity" (fast only): the student's VSA sparsity, 0 = dense; set through MINIMAX_H3_VSA_SPARSITY, which
-      the Fast class reads when it builds (the only way to build it dense);
-    - "flash_path" (flash), "pdd_export_dir" (pdd), "env" (set before the build), "allow_cache_miss";
-    - "sol_config" (a dict of MiniMaxH3SolConfig fields, {} = the class defaults; null = no Sol-Attn) becomes the
-      config, "bucket_ladder" a tuple of ints, the plain keys pass through. Anything else is refused."""
+    file's jobs (`c2s_bench_jobs.pipeline_spec` resolves the task and checks the jobs against the class). A
+    `sol_config` dict becomes a `MiniMaxH3SolConfig`, `bucket_ladder` a tuple; the other kwargs pass through."""
     spec = pipeline_spec(defaults, jobs)
     kwargs: dict = {}
     for key, value in spec.kwargs.items():
@@ -292,11 +260,9 @@ def _pipeline_kwargs(defaults: dict) -> dict:
 
 
 def _conditioning_inputs(spec: ConditioningSpec) -> dict:
-    """The call kwargs of a job's keyframes or references, built as the repo benches build them
-    (`test_bench_flash_minimax_h3._conditioning`, `test_pdd_bench_samples_minimax_h3._references`): PIL images in
-    RGB, `reference_from_video_file` with the soundtrack unless the entry declines it, `decode_reference_audio`
-    waveforms at their own rate. The pipeline's resize mode stays its served default (`match`) and no
-    `aspect_ratio` goes with a keyframe: the canvas is the job's height x width, as in the flash bench."""
+    """The call kwargs of a job's keyframes or references, built as the repo benches build them: PIL images in RGB,
+    `reference_from_video_file` with the soundtrack unless the entry declines it, `decode_reference_audio`
+    waveforms. The canvas is the job's height x width; no `aspect_ratio` goes with a keyframe."""
     assets = Path(spec.assets_dir)
     if spec.task == "fl2va":
         inputs = {}
@@ -513,7 +479,8 @@ def _c2s_request(job: dict) -> dict:
         or any(job.get(key) is not None for key in _REFERENCE_KEYS)
     ):
         raise ValueError(
-            f"job {job.get('name')!r}: {list(_ATTENTION_KEYS + _STATE_KEYS + _REFERENCE_KEYS)} do not go with mode 'off'"
+            f"job {job.get('name')!r}: {list(_ATTENTION_KEYS + _STATE_KEYS + _REFERENCE_KEYS)} do not go with "
+            "mode 'off'"
         )
     return request
 
@@ -546,8 +513,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
     if prompt == "CALIBRATED_FOX_PROMPT":
         prompt = CALIBRATED_FOX_PROMPT
     seed = int(job.get("seed", 0))
-    # No "steps" (or null): the class's own sigma points (base 50, HyperFlow its header's 9, Fast 5); the key is
-    # then left out of the call, so mode off runs exactly what the plain class runs by default.
+    # No "steps": the class's own sigma points, and the key is left out of the call (mode off = the plain class).
     steps = job.get("steps")
     steps = pipeline._c2s_default_num_inference_steps() if steps is None else int(steps)
     duration_s = float(job.get("duration_s", 15))
@@ -573,8 +539,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             "frames": expected_frames,
             "canvas": f"{width}x{height}",
             "request": request,
-            # The job's task and its conditioning inputs (names, soundtrack flags, counts); `loaded` says what the
-            # decoders gave (a silent video carries no audio whatever the entry asked).
+            # The job's task and conditioning inputs; `loaded` (below) says what the decoders gave.
             "task": "t2va" if conditioning is None else conditioning.task,
             "conditioning": None if conditioning is None else conditioning.record(),
         }
@@ -605,8 +570,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             )
         ttnn.synchronize_device(pipeline.mesh_device)
         row["warmup_s"] = round(time.perf_counter() - t_warm, 3)
-        # A job without `steps` leaves the key out of the call (the class's own grid): record the resolved count.
-        row["warm_steps"] = warm_gen.get("num_inference_steps", steps)
+        row["warm_steps"] = warm_gen.get("num_inference_steps", steps)  # the resolved count when the job gave none
         row["warm_cache_misses"] = dict(pipeline.last_program_cache_misses)
         row["warm_stage_cache_misses"] = [stage["program_cache_misses"] for stage in warm_output.c2s["stages"]]
         row["warm_decode_mode"] = warm_output.c2s["decode_mode"]
@@ -629,8 +593,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
         output = pipeline(prompt, on_event=sections, c2s={**request, "return_latents": dump_latents}, **gen)
     ttnn.synchronize_device(pipeline.mesh_device)
     t_generated = time.perf_counter()
-    # The packed length of the measured request (the base pipeline's own record: reference and keyframe rows are
-    # inside the logical count; it reports no per-reference row counts).
+    # The packed length of the measured request (the base pipeline's own record; condition rows are inside it).
     seq_len = pipeline.last_seq_len
     row["seq_logical"] = None if seq_len is None else int(seq_len.logical)
     row["seq_padded_pipeline"] = None if seq_len is None else int(seq_len.padded)
@@ -717,9 +680,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             ],
             "stage_forward_sum_s": [round(sum(stage["forward_s"]), 3) for stage in report["stages"]],
             "stage_preamble_s": [stage["preamble_s"] for stage in report["stages"]],
-            # Per stage: the condition video rows (keyframe anchors or reference blocks at that grid) and the
-            # condition audio rows (reference soundtracks and audio references) the call's layout held; the
-            # reference path's switches and the pipeline's own description of the blocks it carried (None without).
+            # Per stage: the condition video and audio rows the call's layout held; the blocks the pipeline carried.
             "condition_rows_per_stage": [stage.get("condition_rows") for stage in report["stages"]],
             "condition_audio_rows_per_stage": [stage.get("condition_audio_rows") for stage in report["stages"]],
             "ref_pool": report.get("ref_pool"),
@@ -829,8 +790,7 @@ def test_c2s_bench(mesh_device, reset_seeds):
     os.environ.update(pipeline_env)
     # The base partitions the class reads for the task (Flash and PDD bring their own transformer).
     weights = weights_dir(*pipeline_cls._base_partitions(spec.task))
-    # The converted-weight cache entry the class will look up, named before anything is built: a miss converts the
-    # transformer (tens of GB) into the shared cache folder, which only the block's allow_cache_miss permits.
+    # The cache entry the class will look up, named before the build: a miss converts tens of GB into the shared cache.
     preset = resolve_mesh_preset(tuple(mesh_device.shape))
     cache = cache_check(
         spec,

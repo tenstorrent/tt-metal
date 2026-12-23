@@ -6,66 +6,17 @@
 a request may run its denoise on a smaller latent grid, or as a list of stages with a latent grid and a sigma
 list each. The released checkpoint is used as it is; nothing here changes the model.
 
-The hooks live in `MiniMaxH3C2SMixin`, which sits first in the class list of six thin classes, one per
-pipeline the method can run on: `MiniMaxH3C2SPipeline` (the base model), `MiniMaxH3C2STurboPipeline`,
-`MiniMaxH3C2SHyperFlowPipeline`, `MiniMaxH3C2SFastPipeline`, `MiniMaxH3C2SFlashPipeline` and
-`MiniMaxH3C2SPDDPipeline` (the distilled students: their own grid of sigma points, the paper's recipe for a
-distilled model is the same step count and schedule). What differs per class:
+The hooks live in `MiniMaxH3C2SMixin`, first in the class list of one thin class per pipeline: base, Turbo,
+HyperFlow, Fast, Flash and PDD. A class gives its own default step count (`_c2s_default_num_inference_steps`) and
+the plan is built on the schedule it builds, so a stage may hold a single forward. HyperFlow and Flash take their
+`_step_endpoints` per stage (the stage slices share their boundaries with the student's grid). Fast and PDD run
+their VSA on the full-grid stage only (coarse stages dense unless `vsa_coarse`) and refuse C2S windows. PDD keys
+its head block on the forward's index over the request and pre-scales on the first stage only.
 
-- the default number of sigma points of a request without `num_inference_steps` is the class's own
-  (`_c2s_default_num_inference_steps`: base 50, Turbo 5 or the HyperFlow header's 9, FastH3 5, Flash 7, PDD the
-  export's forwards + 1); the plan is built on the schedule the class builds (`_build_schedulers`), so a stage may
-  hold a single forward;
-- a PDD student swaps one fused head block per forward and pre-scales the target rows by the first node sigmas
-  once per request: the C2S class keys the block on the forward's index over the whole request and pre-scales on
-  the first stage only (`_pdd_step_index`, `_pdd_prescale`);
-- HyperFlow's two-time conditioning asks `_step_endpoints` once per `_denoise` call, i.e. per stage, with the
-  stage's own sigma slice; the slices share their boundaries with the full grid, so every endpoint `r` stays on
-  the student's grid. The first forward after an expansion runs at the aligned sigma by default (the paper's
-  re-timing); `retime: false` on the request runs it at the student's own grid time instead. Flash (its own
-  pruned checkpoint, the fused `(t, r)` time embedding made on the host by `_timestep_rows`) takes the same
-  per-stage endpoints, `r = 1 - the next sigma of the stage's slice`;
-- FastH3's video sparse attention (VSA) runs on the full-grid stage only (`vsa_grid` per stage, as the base
-  `_denoise_and_decode` passes it for the whole request); the coarse stages run dense, with the pre-pass unbound
-  first (the base binds it and never clears it). A request with C2S windows is refused on a pipeline with VSA:
-  one mask source per forward. `MINIMAX_H3_VSA_SPARSITY=0` builds the Fast pipeline dense, which then takes
-  windows like the base.
-
-Keyframes (`image`, `last_image`: the base's fl2va) run in modes `stages` and `c2s`; `references` (ref2va) run in
-mode `c2s` on the classes that serve the task (`c2s_references`: the base, HyperFlow, Flash and PDD classes; the
-Fast and Turbo students take none); keyframes are refused in mode `fixed_grid` (it runs the base call at the small
-canvas, which would encode the keyframe there) and references in every mode but `c2s` and `off`. What the base
-does with a keyframe (`MiniMaxH3Pipeline.__call__`
-steps 1-5): the first keyframe's own size decides the canvas, each keyframe is prepared for it (the first one
-stretched, a later one cover-cropped), the conditioner puts one video-tagged vision block per keyframe ahead of
-the prompt, the video VAE encodes each into one latent frame of packed rows, those rows are noise-augmented once
-with the request's condition noise (the first draw off the request generator, before the video and the audio
-draws) and packed as one anchor block per keyframe between the text and the audio rows; every forward sees them
-in the `condition_video` AdaLN slot at timestep max(t, 0.999), the solver never writes them and the decode drops
-them. Here, since the base call runs at the first stage's canvas, the mixin keeps the keyframes prepared at the
-full canvas and hands those to the conditioner (`encode_prompt`) and to the VAE encoder (`_encode_keyframes`),
-so the text stream and the full-grid rows are the plain request's; `_denoise_and_decode` takes the plain
-request's augmented full-grid rows (the base's own when the first stage is the full grid, else the same
-augmentation with the full-grid request's condition noise from `_baseline_noise`) and gives every stage its
-anchor block at the stage grid (`c2s_minimax_h3.C2SKeyframeAnchors`: the DCT crop of the full-grid rows, the
-operator of the coupled noise; a copy at the full grid), re-taken from the full-grid rows at every hand-over,
-with the layout of the stage built with the same anchors (`build_packed_sequence(..., keyframe_anchors)`). The
-window masks treat the anchor rows as prefix rows (dense both ways, as the model attends them), and the decode
-drops the final grid's anchor count as the base does. Mode `off` with keyframes is the plain class's own call.
-
-References (ref2va) in mode `c2s`: the base call runs the plain request at the FULL canvas (`_call_ref2va`:
-prepare, present, encode, draw, lay out; `ctx.canvas` stays None, so nothing is snapped), `encode_prompt` keeps the
-prepared references it is given (the objects `encode_references` then fills with their latent geometry), and
-`_denoise_and_decode` takes the base call's rows apart: the augmented reference video rows and the prepared list
-become `c2s_minimax_h3.C2SReferenceBlocks` (the same interface as the keyframe anchors: `layout_at`, `spec_at`,
-`rows_at`, `num_rows` per stage grid), the target draw at the full grid is the baseline the coupled noise is cut
-from, and the reference audio rows stay in front of the target audio through every stage (the base loop writes
-only the target audio and checks the condition rows came back unchanged). Every stage's layout comes from
-`build_ref2va_packed_sequence` with the prepared list at that stage's geometry (`ref_pool: "stage"`: images and
-videos pooled to the stage grid with the keyframe DCT-crop operator, re-taken from the plain rows at every stage,
-the plain rows back at the full-grid stage; `ref_pool: "none"`: the plain geometry and rows at every stage), its
-`_denoise` call gets that geometry's `condition_spec`, and the decode drops the full-grid counts. Mode `off` with
-references is the plain class's own call; the keyframe path is unchanged.
+Keyframes (fl2va) run in modes `stages` and `c2s`: prepared and encoded at the full canvas, every stage gets the
+anchors at its own grid (`C2SKeyframeAnchors`). References (ref2va) run in mode `c2s` on the classes with
+`c2s_references`: the base call runs the plain full-canvas request and every stage gets the reference blocks at
+its grid (`C2SReferenceBlocks`, `ref_pool`). Mode `off` with either is the plain class's own call.
 
 `__call__` takes one extra argument, `c2s=` (a dict or a `C2SRequest`; the modes and every key are documented
 on `c2s_minimax_h3.C2SRequest`). How the modes run here:
@@ -172,11 +123,8 @@ from .policy import MINIMAX_H3_DEFAULT_ASPECT_RATIO
 from .references import reference_condition_shapes, resolve_num_frames
 from .scheduler import MiniMaxH3Scheduler
 
-# Window masks kept on the device at most (least recently used freed first), and the per-chip DRAM they may take
-# together (`c2s_mask.mask_cache_entries`): at 14 heads a t2va mask (capacity 120,320 rows, nb_pad 256) is 29.4 MB,
-# so 32 fit the budget as before; a ref2va mask (capacity 326,656 rows, nb_pad 640) is 183.5 MB, so 5 do. All the
-# distinct windows of a planned request should stay resident from its warm pass to the next pass (`max_masks` on
-# the request rounds the planned windows up to that many).
+# Window masks kept on the device: at most this many, within this per-chip DRAM budget (`mask_cache_entries`: a t2va
+# mask is 29.4 MB at 14 heads, so 32 fit; a ref2va mask 183.5 MB, so 5 do). Least recently used freed first.
 C2S_MAX_CACHED_MASKS = 32
 C2S_MASK_CACHE_BUDGET_BYTES = 960_000_000
 
@@ -250,8 +198,8 @@ class _StageRecord:
     cache_before: int = 0
     cache_after: int = 0
     seq_padded: int | None = None
-    condition_rows: int = 0  # condition video rows (keyframe anchors, reference blocks) the call's layout held at this grid
-    condition_audio_rows: int = 0  # condition audio rows (reference soundtracks and audio references; 0 for t2va, fl2va)
+    condition_rows: int = 0  # condition video rows (keyframe anchors or reference blocks) at this grid
+    condition_audio_rows: int = 0  # condition audio rows (reference soundtracks and audio references)
     failed: bool = False
     # One entry per forward when the request has attention windows: what was bound before that forward.
     attention: list[dict] = field(default_factory=list)
@@ -270,17 +218,15 @@ class _C2SContext:
         self.full_canvas: tuple[int, int] | None = None  # the plain request's canvas (height, width)
         self.full_grid: tuple[int, int] | None = None
         self.grid: tuple[int, int] | None = None  # grid of the stage about to run
-        # Keyframes (modes stages and c2s): the anchors in packed order, the EXIF-transposed RGB sources, the
-        # keyframes prepared at the full canvas, their clean full-grid rows from the VAE encoder, and the anchors
-        # of the stages once `_denoise_and_decode` has built them. All empty / None in mode off and for t2va.
+        # Keyframes (modes stages and c2s): anchors in packed order, RGB sources, the keyframes prepared at the full
+        # canvas, their clean full-grid rows, and the stages' anchors once `_denoise_and_decode` built them.
         self.keyframe_anchors: tuple[str, ...] = ()
         self.keyframe_sources: list = []
         self.keyframes_full: list = []
         self.keyframe_rows_full: torch.Tensor | None = None
         self.keyframes: C2SKeyframeAnchors | None = None
-        # References (mode c2s): the request's `MiniMaxH3Reference` list (non-empty = the reference path), the
-        # prepared list the base call hands `encode_prompt` (its geometry resolved by the encode before
-        # `_denoise_and_decode` runs), and the blocks of the stages once `_denoise_and_decode` has built them.
+        # References (mode c2s): the request's `MiniMaxH3Reference` list, the prepared list the base call hands
+        # `encode_prompt`, and the stages' blocks once `_denoise_and_decode` built them.
         self.references_in: list = []
         self.references: list = []
         self.reference_blocks: C2SReferenceBlocks | None = None
@@ -318,15 +264,13 @@ class _C2SContext:
 
 class MiniMaxH3C2SMixin:
     """The C2S hooks, for a class list `(MiniMaxH3C2SMixin, <a MiniMaxH3 pipeline class>)`: `c2s=` requests
-    (t2va in every mode; keyframes, fl2va, in modes `stages` and `c2s`; references, ref2va, in mode `c2s` on the
-    classes with `c2s_references`). Mode `off` is the plain class's own path."""
+    (t2va in every mode; fl2va in modes `stages` and `c2s`; ref2va in mode `c2s` on the classes with
+    `c2s_references`). Mode `off` is the plain class's own path."""
 
-    #: Whether a request in a C2S mode may run on a pipeline built with `vsa_config`: the full-grid stage then
-    #: runs with the pipeline's VSA and every coarse stage dense (the Fast class; `vsa_coarse` on the request
-    #: runs it on every stage); False refuses the request.
+    #: A C2S mode on a pipeline built with `vsa_config`: VSA on the full-grid stage, coarse stages dense (the Fast
+    #: and PDD classes); False refuses the request.
     c2s_vsa_full_grid = False
-    #: Whether references (ref2va) may run in mode `c2s` on this class: the classes whose student serves the
-    #: task (the base, HyperFlow, Flash, PDD); the Fast and Turbo classes take none.
+    #: References (ref2va) in mode `c2s`: the classes whose student serves the task (base, HyperFlow, Flash, PDD).
     c2s_references = False
 
     def __init__(self, **kwargs) -> None:
@@ -364,8 +308,7 @@ class MiniMaxH3C2SMixin:
             references = kwargs.get("references")
             image, last_image = kwargs.get("image"), kwargs.get("last_image")
             if references is not None:
-                # References (the base's ref2va): mode c2s only, on the classes whose student serves the task. The
-                # base call runs the plain full-canvas request; `_denoise_and_decode` builds the stages from it.
+                # References: mode c2s only, on the classes with `c2s_references`.
                 if request.mode != "c2s":
                     raise ValueError(
                         f"c2s mode {request.mode!r} serves t2va and fl2va only; references run in mode 'c2s' (or 'off')"
@@ -379,7 +322,8 @@ class MiniMaxH3C2SMixin:
                     raise ValueError("references (ref2va) and image/last_image (fl2va) are different tasks")
                 if request.start is not None:
                     raise ValueError(
-                        "a 'start' state cannot go with references (the reference blocks come from the base call's rows)"
+                        "a 'start' state cannot go with references (the reference blocks come from the base call's "
+                        "rows)"
                     )
                 ctx.references_in = list(references)
             elif image is not None or last_image is not None:
@@ -389,9 +333,10 @@ class MiniMaxH3C2SMixin:
                         "would encode the keyframe there (modes 'stages' and 'c2s' take image and last_image)"
                     )
                 if kwargs.get("aspect_ratio") is not None:
-                    raise ValueError("aspect_ratio must not be set with a keyframe; the output follows the keyframe's shape")
-                # The base's own setup (`MiniMaxH3Pipeline.__call__` step 1): one anchor per keyframe in packed
-                # order, the sources EXIF-transposed and in RGB.
+                    raise ValueError(
+                        "aspect_ratio must not be set with a keyframe; the output follows the keyframe's shape"
+                    )
+                # As the base's own setup: one anchor per keyframe in packed order, sources EXIF-transposed, RGB.
                 ctx.keyframe_anchors = tuple(a for a, k in (("first", image), ("last", last_image)) if k is not None)
                 ctx.keyframe_sources = [
                     ImageOps.exif_transpose(k).convert("RGB") for k in (image, last_image) if k is not None
@@ -417,9 +362,8 @@ class MiniMaxH3C2SMixin:
                 full_canvas = resolve_canvas_size(*(kwargs.get("aspect_ratio") or MINIMAX_H3_DEFAULT_ASPECT_RATIO))
             ctx.full_canvas = full_canvas
             ctx.full_grid = (full_canvas[0] // ratio, full_canvas[1] // ratio)
-            # The keyframes at the full canvas, prepared as the base prepares them for that canvas (the first one
-            # stretched, a later one cover-cropped): what the conditioner and the VAE encoder get, whatever canvas
-            # the base call is given below (`encode_prompt` and `_encode_keyframes`).
+            # The keyframes prepared at the full canvas, as the base prepares them (the first stretched, a later one
+            # cover-cropped): what `encode_prompt` and `_encode_keyframes` hand on, whatever canvas the base call gets.
             ctx.keyframes_full = [
                 prepare_keyframe_image(k, full_canvas[0], full_canvas[1], stretch=(i == 0))
                 for i, k in enumerate(ctx.keyframe_sources)
@@ -461,9 +405,8 @@ class MiniMaxH3C2SMixin:
             if first[0] > ctx.full_grid[0] or first[1] > ctx.full_grid[1]:
                 raise ValueError(f"c2s grid {first} is larger than the request's full grid {ctx.full_grid}")
             if ctx.references_in:
-                # The base call runs the plain FULL-canvas ref2va request (its reference preparation, encodes,
-                # draws and layout are the baseline's); `_denoise_and_decode` moves the target noise to the first
-                # stage's grid and builds every stage's layout itself. No canvas override (`ctx.canvas` stays None).
+                # The base call runs the plain full-canvas ref2va request; `_denoise_and_decode` moves the target
+                # noise to the first stage's grid and builds every stage's layout itself.
                 ctx.canvas = None
             else:
                 # The base __call__ derives everything (noise shape, layout) from the canvas, so the first stage's
@@ -517,15 +460,12 @@ class MiniMaxH3C2SMixin:
             return ctx.canvas
         return super()._resolve_explicit_canvas(height, width)
 
-    # ------------------------------------------------------------------ keyframes (modes stages and c2s), references (c2s)
+    # ------------------------------------------------------------------ keyframes (stages, c2s) and references (c2s)
 
     def encode_prompt(self, prompt: str, *, keyframes=(), references=()):
-        """The base call hands over the keyframes it prepared at the first stage's canvas; the conditioner gets
-        the ones prepared at the full canvas instead, so the text stream (one video-tagged vision block per
-        keyframe, 1016 rows at 1344x768) is the plain request's. With references (the base's ref2va at the full
-        canvas) the prepared list is kept on the context: `encode_references` fills its latent geometry in place
-        right after, and `_denoise_and_decode` builds the stage layouts from it. Without `keyframes_full` or
-        `references_in` (mode off, t2va, the warm-up): the base's own call, untouched."""
+        """With keyframes the conditioner gets the ones prepared at the full canvas, so the text stream is the
+        plain request's; with references the prepared list is kept for `_denoise_and_decode` (`encode_references`
+        fills its geometry in place right after). Otherwise the base's own call."""
         ctx = self._c2s
         if ctx is not None and ctx.references_in and references:
             ctx.references = list(references)
@@ -538,11 +478,8 @@ class MiniMaxH3C2SMixin:
         return super().encode_prompt(prompt, keyframes=keyframes, references=references)
 
     def _encode_keyframes(self, vae, keyframes):
-        """The VAE encode of the keyframes prepared at the full canvas: the plain request's clean full-grid rows
-        (kept on the context for `_denoise_and_decode`). The base call gets back their DCT crop at the first stage's
-        grid, so its own augmentation, layout and assertion go through unchanged; `_denoise_and_decode` drops that
-        block and gives every stage the anchors it builds from the full-grid rows. Without `keyframes_full`: the
-        base's own encode."""
+        """Encode the keyframes prepared at the full canvas and keep those rows for `_denoise_and_decode`; the base
+        call gets their DCT crop at the first stage's grid, so its own augmentation and layout run unchanged."""
         ctx = self._c2s
         if ctx is None or not ctx.keyframes_full:
             return super()._encode_keyframes(vae, keyframes)
@@ -578,8 +515,8 @@ class MiniMaxH3C2SMixin:
     # ------------------------------------------------------------------ attention windows (never in mode off)
 
     def _window_mask_cache(self) -> C2SWindowMaskCache:
-        """The mask cache of this pipeline, made on first use; its entry count follows the mask size at the pipeline's
-        capacity (`max_sequence_length`), so the resident masks stay inside `C2S_MASK_CACHE_BUDGET_BYTES` per chip."""
+        """The mask cache, made on first use; its entry count follows the mask size at the pipeline's capacity, so
+        the resident masks stay inside `C2S_MASK_CACHE_BUDGET_BYTES` per chip."""
         if self._c2s_mask_cache is None:
             heads = self.transformer_config["num_attention_heads"] // self.tp_factor
             per_mask = mask_bytes_per_chip(self.max_sequence_length, self.sp_factor, heads)
@@ -813,10 +750,8 @@ class MiniMaxH3C2SMixin:
         return new_video_rows, new_audio_rows
 
     def _c2s_stage_vsa_grid(self, ctx: _C2SContext, grid: tuple[int, int]) -> tuple[int, int, int] | None:
-        """The VSA token grid of a stage on `grid`: the pipeline's VSA runs on the full-grid stage only (what the
-        base `_denoise_and_decode` passes for a whole request), every smaller grid is dense, unless the request
-        says `vsa_coarse` (then every stage takes it on its own grid; with references the regions come from the
-        stage's `condition_spec`). None without VSA."""
+        """The VSA token grid of a stage on `grid`: the full-grid stage only (what the base passes for a whole
+        request), every smaller grid dense unless the request says `vsa_coarse`. None without VSA."""
         if self.vsa_config is None:
             return None
         if tuple(grid) != tuple(ctx.full_grid) and not ctx.request.vsa_coarse:
@@ -827,24 +762,32 @@ class MiniMaxH3C2SMixin:
     def _reference_blocks(
         self, ctx: _C2SContext, layout, video_rows, condition_spec, grid, channels: int, patch
     ) -> C2SReferenceBlocks:
-        """The reference blocks of the request from the base call's plain full-grid ref2va request: the prepared
-        list `encode_prompt` captured (its geometry resolved by `encode_references`), the augmented reference video
-        rows the base call packed in front of the target, checked against the layout's counts and `condition_spec`
-        (the base's spec at the full grid must be the blocks' own)."""
+        """The reference blocks from the base call's plain full-grid request: the prepared list `encode_prompt`
+        captured and the augmented reference rows it packed in front of the target, checked against its layout
+        and `condition_spec`."""
         if not ctx.references:
-            raise RuntimeError("the references of the request were not captured (`encode_prompt` did not run with them)")
+            raise RuntimeError(
+                "the references of the request were not captured (`encode_prompt` did not run with them)"
+            )
         if tuple(grid) != tuple(ctx.full_grid):
-            raise RuntimeError(f"the base call built grid {grid}; with references it must build the full grid {ctx.full_grid}")
+            raise RuntimeError(
+                f"the base call built grid {grid}; with references it must build the full grid {ctx.full_grid}"
+            )
         if condition_spec is None:
             raise RuntimeError("the base call gave no condition_spec for its ref2va request")
         num_cond = int(layout.num_condition_video_rows)
         blocks = C2SReferenceBlocks(
-            tuple(ctx.references), video_rows[:num_cond].clone(), ctx.full_grid, channels, patch, pool=ctx.request.ref_pool
+            tuple(ctx.references),
+            video_rows[:num_cond].clone(),
+            ctx.full_grid,
+            channels,
+            patch,
+            pool=ctx.request.ref_pool,
         )
         if blocks.num_rows(grid) != num_cond or blocks.num_audio_rows != int(layout.num_condition_audio_rows):
             raise RuntimeError(
-                f"the reference blocks make {blocks.num_rows(grid)} video / {blocks.num_audio_rows} audio condition rows "
-                f"at the full grid, the base call's layout has {num_cond} / {int(layout.num_condition_audio_rows)}"
+                f"the reference blocks make {blocks.num_rows(grid)} video / {blocks.num_audio_rows} audio condition "
+                f"rows at the full grid, the base call's layout has {num_cond} / {int(layout.num_condition_audio_rows)}"
             )
         if list(blocks.spec_at(grid)) != list(condition_spec):
             raise RuntimeError("the reference blocks' condition_spec at the full grid is not the base call's")
@@ -910,55 +853,51 @@ class MiniMaxH3C2SMixin:
                 baseline = self._baseline_noise(ctx, num_latent_frames, num_audio_latents)
             return baseline
 
-        # The condition blocks the stages carry, one interface for both kinds (`layout_at`, `spec_at`, `rows_at`,
-        # `num_rows` per stage grid, `num_audio_rows`): the keyframe anchors of an fl2va request
-        # (`C2SKeyframeAnchors`) or the reference blocks of a ref2va request (`C2SReferenceBlocks`); None for
-        # t2va. The base call packed its condition block in front of the target rows at the grid it built; that
-        # block is dropped here and `video_rows` is the target from now on. The audio rows keep the base call's
-        # `[condition audio | target audio]` shape through every stage (`cond_audio` rows in front; the base
-        # `_denoise` writes only the target audio and checks the condition rows came back unchanged).
+        # The condition blocks the stages carry (keyframe anchors or reference blocks, one interface; None for
+        # t2va). The base call's own block at its grid is dropped here and `video_rows` is the target from now on;
+        # the audio rows keep the base call's `[condition audio | target audio]` shape through every stage.
         blocks = None
         cond_audio = 0
         if ctx.references_in:
-            # References: the base call ran the plain full-grid request; its augmented reference rows, its
-            # prepared list (geometry resolved) and its spec make the blocks, re-taken per stage grid.
+            # The base call ran the plain full-grid request: its rows, prepared list and spec make the blocks.
             blocks = self._reference_blocks(ctx, layout, video_rows, condition_spec, grid, channels, patch)
             cond_audio = blocks.num_audio_rows
             video_rows = video_rows[num_cond:]
         elif condition_spec is not None or num_cond_audio:
             raise ValueError(
-                f"c2s mode {request.mode!r}: the layout has reference conditioning rows but the request gave no references"
+                f"c2s mode {request.mode!r}: the layout has reference conditioning rows but the request gave no "
+                "references"
             )
         else:
-            # Keyframes: the base call packed its anchor block at this grid in front of the target rows. The stages
-            # carry instead the anchors re-taken at every grid from the rows of the plain full-grid request.
+            # Keyframes: the stages carry the anchors re-taken at every grid from the plain full-grid request's rows.
             if bool(num_cond) != bool(ctx.keyframe_anchors):
-                raise RuntimeError(f"the layout has {num_cond} condition rows, the request has anchors {ctx.keyframe_anchors}")
+                raise RuntimeError(
+                    f"the layout has {num_cond} condition rows, the request has anchors {ctx.keyframe_anchors}"
+                )
             if ctx.keyframe_anchors:
                 expected = len(ctx.keyframe_anchors) * keyframe_rows_per_frame(grid, (patch[1], patch[2]))
                 if num_cond != expected:
-                    raise RuntimeError(f"expected {expected} keyframe anchor rows at grid {grid}, the layout has {num_cond}")
+                    raise RuntimeError(
+                        f"expected {expected} keyframe anchor rows at grid {grid}, the layout has {num_cond}"
+                    )
                 if ctx.keyframe_rows_full is None:
-                    raise RuntimeError("the keyframes were not encoded at the full grid (`_encode_keyframes` did not run)")
+                    raise RuntimeError(
+                        "the keyframes were not encoded at the full grid (`_encode_keyframes` did not run)"
+                    )
                 if grid == ctx.full_grid:
-                    # The base call's own rows: encoded at the full grid, augmented with its condition noise.
-                    rows_full = video_rows[:num_cond].clone()
+                    rows_full = video_rows[:num_cond].clone()  # the base call's own augmented rows
                 else:
-                    # The rows the full-grid request carries: the full-canvas encode, augmented once with that
-                    # request's condition noise (the first draw at this seed), by the base's own operator.
+                    # The full-canvas encode, augmented with the full-grid request's condition noise (its first draw).
                     rows_full = scheduler.scale_noise(
                         ctx.keyframe_rows_full, MINIMAX_H3_KEYFRAME_NOISE_AUG, baseline_draw()[0]
                     )
                 blocks = C2SKeyframeAnchors(ctx.keyframe_anchors, rows_full, ctx.full_grid, channels, patch)
                 ctx.keyframes = blocks
                 video_rows = video_rows[num_cond:]
-        # The text tags of the base call's layout: every stage layout is built with them.
         text_token_tags = layout.token_tags[layout.text_indices]
 
         def stage_layout(stage_grid: tuple[int, int]):
-            """The packed layout of a stage on `stage_grid`: t2va from `build_packed_sequence`; with condition blocks
-            from the blocks object (fl2va: the anchors with their full-grid times; ref2va: `build_ref2va_packed_sequence`
-            with the prepared list at that grid's geometry, pooled or not per `ref_pool`)."""
+            """The packed layout of a stage on `stage_grid`, with its condition blocks."""
             if blocks is None:
                 return build_packed_sequence(
                     text_token_tags, num_latent_frames, stage_grid[0], stage_grid[1], num_audio_latents, patch
@@ -978,7 +917,9 @@ class MiniMaxH3C2SMixin:
                 """The noise on `crop_grid` as the coupled crop of the full-grid draw; sets the coupled expansion
                 (the whole field, so every later stage expands from it)."""
                 nonlocal coupled_expand
-                full_noise = unpatchify_video_tokens(full_video_rows, num_latent_frames, *ctx.full_grid, channels, patch)
+                full_noise = unpatchify_video_tokens(
+                    full_video_rows, num_latent_frames, *ctx.full_grid, channels, patch
+                )
                 noise_field = coupled_noise_field(full_noise)
                 if request.handover_channel is not None:
                     # Clean-part hand-over: gains per channel and frequency on `x - sigma * Z`, the noise untouched.
@@ -990,9 +931,8 @@ class MiniMaxH3C2SMixin:
                 return patchify_video_latents(coupled_initial_noise(noise_field, crop_grid), patch)
 
             if ctx.references_in:
-                # The base call built the full grid: its target draw is the baseline's video noise and its audio rows
-                # the baseline's audio (reference audio rows in front). The stages start at the plan's first grid
-                # (a `start` state is refused with references, so the crop is always the first stage's).
+                # The base call built the full grid: its target draw is the baseline's. The stages start at the
+                # plan's first grid (a `start` state is refused with references).
                 if first_grid == grid:
                     ctx.video_noise = "baseline (the base draw at the full grid)"
                 else:
@@ -1001,8 +941,7 @@ class MiniMaxH3C2SMixin:
                         video_rows = coupled_from(video_rows, first_grid)
                         ctx.video_noise = "coupled (DCT of the base call's full-grid draw)"
                     else:
-                        # What the base would draw at the first grid: the reference condition noise first, at the
-                        # plain request's shapes, then the video at that grid (the audio draw stays the base call's).
+                        # What the base would draw at the first grid (the condition noise first, then the video).
                         _, video_rows, _ = draw_request_latents(
                             torch.Generator().manual_seed(ctx.seed),
                             condition_latent_shapes=reference_condition_shapes(blocks.prepared),
@@ -1015,7 +954,9 @@ class MiniMaxH3C2SMixin:
                             patch_size=patch,
                         )
                         fresh_expand = make_fresh_expand(gains, ctx.seed)
-                        ctx.video_noise = "fresh (first grid: seed after the condition draws; expansion into stage k: seed + 10000 * k)"
+                        ctx.video_noise = (
+                            "fresh (first grid: seed after the condition draws; stage k: seed + 10000 * k)"
+                        )
                     # From here on the request is on the first stage's grid, with that stage's layout.
                     grid = first_grid
                     layout = stage_layout(grid)
@@ -1027,9 +968,8 @@ class MiniMaxH3C2SMixin:
                 # The hand-over gains of the request (None = SPEED's expansion as it is); the spectra file is read here.
                 gains = request.handover_gains()
                 if request.noise == "coupled":
-                    # Cropped to the grid the base call built: the first stage's grid, or with a `start` state the
-                    # grid that state is on (`__call__`); `_load_start_state` replaces the crop by the state, so it
-                    # must have the state's shape (the plan's first grid would not, once the start is past stage 0).
+                    # Cropped to the grid the base call built: the first stage's, or with a `start` state the grid
+                    # that state is on, since `_load_start_state` replaces the crop by the state (same shape needed).
                     video_rows = coupled_from(full_video_rows, grid)
                     ctx.video_noise = "coupled (DCT of the baseline's full-grid noise)"
                 else:
@@ -1102,8 +1042,7 @@ class MiniMaxH3C2SMixin:
             self._bind_kv_gather_pair(transformer)
         dram_probe.report("after transformer load, before denoise")
 
-        # The schedule's first sigma: 1.0 for the base grid; a student's ladder may start just below it (FastH3's
-        # 0.999 raw), where the base call still runs its first forward on the plain noise draw.
+        # The schedule's first sigma: 1.0 for the base grid; a student's ladder may start just below it (FastH3).
         first_sigma = float(scheduler.sigmas[0])
         if request.dump_states:
             self._keep_state(
@@ -1120,9 +1059,8 @@ class MiniMaxH3C2SMixin:
         with self._track_cache_misses(on_event, "denoising"):
             t_previous = time.perf_counter()
             last_sigma = start_sigma
-            # The sigma the latents are at: the schedule's first sigma (pure noise) before the first forward, then the
-            # last sigma of the stage that ran, or what a re-grid that re-times them returned. Every stage has to
-            # start exactly there.
+            # The sigma the latents are at: the schedule's first sigma before the first forward, then the last sigma
+            # of the stage that ran, or what a re-grid that re-times them returned. Every stage starts exactly there.
             state_sigma = first_sigma if start_sigma is None else float(start_sigma)
             for position, stage in enumerate(run_stages):
                 between: dict = {}
@@ -1148,7 +1086,14 @@ class MiniMaxH3C2SMixin:
                         latents = unpatchify_video_tokens(video_rows, num_latent_frames, *grid, channels, patch)
                         if request.dump_states:
                             self._keep_state(
-                                ctx, "before", stage, grid, last_sigma, latents, audio_rows[cond_audio:], num_audio_latents
+                                ctx,
+                                "before",
+                                stage,
+                                grid,
+                                last_sigma,
+                                latents,
+                                audio_rows[cond_audio:],
+                                num_audio_latents,
                             )
                         result = regrid(
                             latents,
@@ -1160,17 +1105,21 @@ class MiniMaxH3C2SMixin:
                             stage_index=stage.index,
                         )
                         if isinstance(result, tuple):
-                            # (latents, sigma the latents are now at): the stage must start exactly there, unless
-                            # the plan does not re-time (then the model is told the stage's scheduled sigma and
-                            # the latents sit at the aligned one the plan recorded).
+                            # (latents, sigma the latents are now at): the stage starts there; without re-timing the
+                            # model is told the scheduled sigma while the latents sit at the plan's aligned one.
                             latents, regrid_sigma = result
                             between["regrid_sigma"] = float(regrid_sigma)
                             expected = float(stage.video_sigmas[0]) if stage.retimed else float(stage.aligned_sigma)
                             if abs(float(regrid_sigma) - expected) > 1e-6:
                                 raise ValueError(
                                     f"stage {stage.index}: the re-grid left the latents at sigma "
-                                    f"{float(regrid_sigma)}, but the stage expects {expected} "
-                                    f"({'its sigma list starts there' if stage.retimed else 'the aligned sigma of its plan'})"
+                                    f"{float(regrid_sigma)}, but the stage expects {expected} ("
+                                    + (
+                                        "its sigma list starts there"
+                                        if stage.retimed
+                                        else "the aligned sigma of its plan"
+                                    )
+                                    + ")"
                                 )
                             if stage.retimed:
                                 state_sigma = float(regrid_sigma)
@@ -1206,9 +1155,6 @@ class MiniMaxH3C2SMixin:
                             between["catchup"] = dict(catchup_info)
                     t1 = time.perf_counter()
                     if stage.grid != grid:
-                        # The stage's layout at its grid, with its condition blocks (none for t2va): keyframe anchors
-                        # whose row count follows the grid and whose time stays the text length / the last frame;
-                        # reference blocks at the grid's pooled geometry (or the plain one with ref_pool none).
                         layout = stage_layout(stage.grid)
                     t2 = time.perf_counter()
                     if position > 0:
@@ -1243,8 +1189,7 @@ class MiniMaxH3C2SMixin:
                         "re-grid put the latents)"
                     )
                 ctx.grid = grid
-                # VSA (a pipeline built with it) on the full-grid stage only; a coarse stage runs dense, with the
-                # pre-pass a previous call bound taken off the model first (the base never clears it).
+                # A dense stage takes the pre-pass a previous call bound off the model first (the base never clears it).
                 vsa_grid = self._c2s_stage_vsa_grid(ctx, grid)
                 if self.vsa_config is not None and vsa_grid is None:
                     transformer.set_vsa_prepass(None)
@@ -1252,11 +1197,8 @@ class MiniMaxH3C2SMixin:
                 # `_denoise` frees the prompt embeddings it is given after the text refiner: every stage but the
                 # last gets a device copy, so the embeddings are encoded once per request.
                 last = position == len(run_stages) - 1
-                # With condition blocks the call's rows are `[blocks at this grid | target]`, as the base packs an
-                # fl2va or ref2va request; the blocks come from the plain request's full-grid rows (pooled per grid
-                # for references with ref_pool stage), never from the state a re-grid produced. The call's
-                # `condition_spec` is the blocks' at this grid (None for keyframes: the base derives one block from
-                # the layout). The base `_denoise` checks the condition rows came back unchanged.
+                # With condition blocks the call's rows are `[blocks at this grid | target]`, the blocks re-taken from
+                # the plain request's full-grid rows (never from a re-grid's state); `condition_spec` is theirs.
                 stage_rows = video_rows if blocks is None else torch.cat([blocks.rows_at(grid), video_rows])
                 stage_rows, audio_rows = self._denoise(
                     transformer,
@@ -1284,9 +1226,7 @@ class MiniMaxH3C2SMixin:
             ctx.decode_mode = "none"
         else:
             at_full = grid == ctx.full_grid
-            # Decoded as the base decodes an fl2va / ref2va request: the final grid's condition block in front,
-            # dropped by its count (`_decode_video` decodes the target rows only); the audio decode drops the
-            # reference audio rows by their count.
+            # Decoded as the base decodes fl2va / ref2va: the condition block in front, dropped by its count.
             decode_rows = video_rows if blocks is None else torch.cat([blocks.rows_at(grid), video_rows])
             decode_cond = 0 if blocks is None else blocks.num_rows(grid)
             if at_full or request.decode in ("auto", "native"):
@@ -1378,8 +1318,7 @@ class MiniMaxH3C2SMixin:
                     "condition_audio_rows": record.condition_audio_rows,
                     "failed": record.failed,
                     "attention": record.attention,
-                    # "vsa": the pipeline's video sparse attention on this call's grid; "dense": the ring attention
-                    # (a window mask, when bound, is in `attention`).
+                    # "vsa" on this call's grid, else "dense" ring attention (a bound window mask is in `attention`).
                     "attention_backend": "vsa" if record.vsa_grid is not None else "dense",
                     "vsa_grid": None if record.vsa_grid is None else list(record.vsa_grid),
                 }
@@ -1401,8 +1340,7 @@ class MiniMaxH3C2SMixin:
                     "to_grid": between.get("to_grid"),
                     "regrid": between.get("regrid"),
                     "sigma_scheduled": between.get("sigma_from"),
-                    # The sigma the first forward on the new grid is told, and the one the re-grid left the latents at
-                    # (the same value when re-timed, the default; `retimed` False = the request's `retime: false`).
+                    # The sigma the model is told, and the one the latents are at (the same unless `retime` is false).
                     "sigma_model": between.get("model_sigma", between.get("regrid_sigma", between.get("sigma_to"))),
                     "sigma_state": between.get("regrid_sigma"),
                     "retimed": between.get("retimed"),
@@ -1490,16 +1428,16 @@ class MiniMaxH3C2SMixin:
             "seed": ctx.seed,
             "full_grid": list(ctx.full_grid) if ctx.full_grid else None,
             "final_grid": list(ctx.grid) if ctx.grid else None,
-            # Keyframes carried by the stages (modes stages and c2s with image / last_image); None otherwise, and
-            # in mode off (where the base's own fl2va path runs).
+            # The condition blocks the stages carried (None without, and in mode off).
             "keyframes": None
             if ctx.keyframes is None
             else {**ctx.keyframes.describe([record.grid for record in ctx.records]), "canvas": list(ctx.full_canvas)},
-            # References carried by the stages (mode c2s with references); None otherwise, and in mode off (where
-            # the base's own ref2va path runs). The pooling switch and the VSA switch as the request gave them.
             "references": None
             if ctx.reference_blocks is None
-            else {**ctx.reference_blocks.describe([record.grid for record in ctx.records]), "canvas": list(ctx.full_canvas)},
+            else {
+                **ctx.reference_blocks.describe([record.grid for record in ctx.records]),
+                "canvas": list(ctx.full_canvas),
+            },
             "ref_pool": ctx.request.ref_pool if ctx.request.mode != "off" else None,
             "vsa_coarse": ctx.request.vsa_coarse if ctx.request.mode != "off" else None,
             "num_latent_frames": ctx.num_latent_frames,
@@ -1547,9 +1485,8 @@ class MiniMaxH3C2STurboPipeline(MiniMaxH3C2SMixin, MiniMaxH3TurboPipeline):
 
 
 class MiniMaxH3C2SHyperFlowPipeline(MiniMaxH3C2SMixin, MiniMaxH3HyperFlowPipeline):
-    """`MiniMaxH3HyperFlowPipeline` (the adapter's fixed grid, two-time conditioning; the endpoints `r` come per
-    stage from the stage's sigma slice) plus `c2s=` requests; references in mode `c2s` (the adapter's header lists
-    ref2va; the pipeline is built with `task="ref2va"`)."""
+    """`MiniMaxH3HyperFlowPipeline` (the adapter's fixed grid, two-time conditioning with the endpoints per stage)
+    plus `c2s=` requests; references in mode `c2s`."""
 
     c2s_references = True
 
@@ -1569,15 +1506,9 @@ class MiniMaxH3C2SFastPipeline(MiniMaxH3C2SMixin, MiniMaxH3FastPipeline):
 
 
 class MiniMaxH3C2SFlashPipeline(MiniMaxH3C2SMixin, MiniMaxH3FlashPipeline):
-    """`MiniMaxH3FlashPipeline` (HyperFlow H3 Flash: its own pruned checkpoint per task, the 7-point grid =
-    `FLASH_DEFAULT_FORWARDS` forwards, the fused `(t, r)` time embedding made on the host) plus `c2s=` requests.
-
-    Per stage the base loop asks `_step_endpoints` on the stage's sigma slice (`r = 1 - the next sigma`), as with
-    HyperFlow: the slices share their boundaries with the grid, so every endpoint stays on it; the first forward
-    after an expansion runs at the aligned sigma (`retime`, the default) or at its own grid time (`retime: false`).
-    A request with another step count is refused by the class's `_build_schedulers`, as on the plain class. Clean
-    plan at delta 0.002: 12x21 x2, 16x28 x1, 24x42 x3 (the scout's 2/1/3). References in mode `c2s` (the
-    `ref2va_bf16` partition; the pipeline is built with `task="ref2va"`)."""
+    """`MiniMaxH3FlashPipeline` (its own pruned checkpoint per task, `FLASH_DEFAULT_FORWARDS` + 1 sigma points,
+    the fused `(t, r)` time embedding made on the host) plus `c2s=` requests; the endpoints come per stage as with
+    HyperFlow; another step count is refused by the class's `_build_schedulers`. References in mode `c2s`."""
 
     c2s_references = True
 
@@ -1586,19 +1517,12 @@ class MiniMaxH3C2SFlashPipeline(MiniMaxH3C2SMixin, MiniMaxH3FlashPipeline):
 
 
 class MiniMaxH3C2SPDDPipeline(MiniMaxH3C2SMixin, MiniMaxH3PDDPipeline):
-    """`MiniMaxH3PDDPipeline` (a FastVideo PDD ref2va student, e.g. FastH3 Omni PDD-8: the export's forwards + 1
-    sigma points on its node grid, one fused head block per forward swapped in by `_before_step`, VSA from its
-    contract, `transformer_ref`) plus `c2s=` requests; references in mode `c2s` (the class serves ref2va only).
+    """`MiniMaxH3PDDPipeline` (a FastVideo PDD ref2va student: the export's forwards + 1 sigma points, one fused
+    head block per forward, VSA from its contract) plus `c2s=` requests; references in mode `c2s`.
 
-    Two of the plain class's per-call habits become per-request here. The head block of a forward is the forward's
-    own: `_pdd_step_index` adds the running `_denoise` call's first forward to the loop index, so a later stage's
-    first `_before_step` does not restart at block 0. The pre-scale of the target rows by the first node sigmas
-    (`_pdd_prescale`) runs on the first stage only: every later stage's rows already sit at their stage's sigma (the
-    expansion fills the new coefficients with sigma x noise). Mode off is the plain class: offset 0 and the pre-scale
-    on its one call. VSA runs on the full-grid stage only unless the request says `vsa_coarse` (the coarse stages
-    then take it on their own grid, with the regions of the stage's `condition_spec`); window masks are refused (a
-    VSA pipeline). Plan at delta 0.002 with uniform head blocks: 12x21 x4, 16x28 x1, 24x42 x3 (the node sigmas
-    start at 0.999, the fixed point of the export's rational shift; `build_plan` takes it)."""
+    The head block is the forward's own over the whole request (`_pdd_step_index` offsets the loop index by the
+    call's first forward) and the pre-scale by the first node sigmas runs on the first stage only
+    (`_pdd_prescale`): later stages' rows already sit at their stage's sigma. Mode off is the plain class."""
 
     c2s_vsa_full_grid = True
     c2s_references = True
@@ -1615,7 +1539,7 @@ class MiniMaxH3C2SPDDPipeline(MiniMaxH3C2SMixin, MiniMaxH3PDDPipeline):
         return int(ctx.current.first_forward) + int(step)
 
     def _pdd_prescale(self, scheduler: MiniMaxH3Scheduler, audio_scheduler: MiniMaxH3Scheduler) -> tuple[float, float]:
-        """The first node sigmas on the call that holds forward 0 (the plain class's call, the first stage), 1.0 after."""
+        """The first node sigmas on the call that holds forward 0 (the first stage), 1.0 on every later call."""
         ctx = self._c2s
         if ctx is None or ctx.current is None or int(ctx.current.first_forward) == 0:
             return super()._pdd_prescale(scheduler, audio_scheduler)

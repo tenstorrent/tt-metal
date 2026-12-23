@@ -47,7 +47,7 @@ class C2SSparseLayout:
     """What a window mask depends on besides the window: the packed layout of one ``_denoise`` call and the shape
     of the mask. Hashable: it is the layout half of the cache key."""
 
-    n_prefix_rows: int  # rows in front of the target video rows: text, condition blocks (keyframe anchors; reference images, videos, soundtracks, audio), target audio
+    n_prefix_rows: int  # rows in front of the target video rows: text, condition blocks, target audio
     frames: int  # token grid of the video rows
     h_tok: int
     w_tok: int
@@ -93,11 +93,9 @@ class C2SSparseLayout:
     @classmethod
     def for_packed_sequence(cls, packed, *, grid: Sequence[int], **kwargs) -> "C2SSparseLayout":
         """The same from the pipeline's packed layout (``MiniMaxH3PackedSequence``) and the token grid of its
-        target video rows. Every row ahead of the target video is a prefix row of the mask, dense both ways, as the
-        model attends it: the text, the keyframe anchor blocks of fl2va (``build_packed_sequence``), and a ref2va
-        request's reference blocks, images, videos, their soundtracks and audio references, with the target audio
-        (``build_ref2va_packed_sequence``; the blocks stay dense in every window). The target video rows must be the
-        tail of the sequence, where every H3 layout puts them (``c2s_mask.packed_prefix_rows``)."""
+        target video rows. Every row ahead of the target video (text, keyframe anchors, reference blocks and their
+        audio, target audio) is a prefix row, dense both ways; the target video must be the tail
+        (``c2s_mask.packed_prefix_rows``)."""
         n_prefix_rows = packed_prefix_rows(
             int(packed.sequence_length),
             int(packed.num_condition_video_rows),

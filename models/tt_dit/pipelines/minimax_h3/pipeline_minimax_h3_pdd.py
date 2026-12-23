@@ -161,15 +161,14 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
         return scheduler, audio_scheduler
 
     def _pdd_step_index(self, step: int) -> int:
-        """The head block that forward `step` of the current `_denoise` call runs with: the loop index itself (one
-        `_denoise` call per request). A staged subclass offsets it by the call's first forward, so every forward of a
-        request keeps its own block whichever call it runs in."""
+        """The head block forward `step` of this `_denoise` call runs with: the loop index (one call per request).
+        A staged subclass offsets it by the call's first forward."""
         return step
 
     def _pdd_prescale(self, scheduler: MiniMaxH3Scheduler, audio_scheduler: MiniMaxH3Scheduler) -> tuple[float, float]:
-        """The factors the target video and audio rows are multiplied by before this `_denoise` call's loop: the first
-        node sigma of each modality (the students are trained from the first node's noise level, not unit noise). A
-        staged subclass returns 1.0 for every call but the first stage's."""
+        """The factors the target video and audio rows are multiplied by before the loop: the first node sigma of
+        each modality (the students are trained from the first node's noise level). A staged subclass returns 1.0
+        for every call but the first stage's."""
         return float(scheduler.sigmas[0]), float(audio_scheduler.sigmas[0])
 
     def _denoise(

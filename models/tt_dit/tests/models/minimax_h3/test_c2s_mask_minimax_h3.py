@@ -812,9 +812,8 @@ def test_sparse_layout_takes_nb_pad_from_the_capacity(expect_error):
         packed, grid=(107, 24, 42), padded_rows=109312, sp_factor=8, max_sequence_length=120320, heads=14
     )
     assert same == layout
-    # an fl2va-like layout: one keyframe anchor block (1008 condition video rows at the 24x42 grid) between the 39
-    # text rows and the audio rows, the target video rows the tail of the sequence (the order of
-    # build_packed_sequence); every row ahead of the target is a prefix row (c2s_mask.packed_prefix_rows)
+    # an fl2va-like layout: one anchor block (1008 condition video rows at 24x42) between the 39 text rows and the
+    # audio rows, the target video the tail; every row ahead of the target is a prefix row
     fl2va = dict(grid=(107, 24, 42), padded_rows=110336, sp_factor=8, max_sequence_length=120320, heads=14)
 
     def anchored_like(rows):
