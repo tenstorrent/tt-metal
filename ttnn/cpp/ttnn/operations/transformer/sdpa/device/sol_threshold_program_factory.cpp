@@ -28,11 +28,13 @@ constexpr uint32_t kComputeKernelIndex = 2;
 
 // Reader common runtime args: 0 q_bar, 1 kc, 2 logical_n (or logical_n_tensor addr).
 constexpr uint32_t kReaderLogicalNCommonArgIdx = 2;
-// Writer common runtime args: 0 thresholds, 1 tau_bits, 2 eps_raw_bits.
-constexpr uint32_t kWriterTauCommonArgIdx = 1;
-constexpr uint32_t kWriterEpsRawCommonArgIdx = 2;
+// Compute common runtime args: 0 tau_bits, 1 eps_raw_bits.
+constexpr uint32_t kComputeTauCommonArgIdx = 0;
+constexpr uint32_t kComputeEpsRawCommonArgIdx = 1;
 
-constexpr uint32_t kKcBatch = 4;
+constexpr uint32_t kKcBatchDiag = 8;
+constexpr uint32_t kKcBatchExact = 4;
+constexpr uint32_t kPipelineSlots = 3;
 
 // Sol-Attn variance floor in base-2 log score units, mapped to raw dot-product units.
 constexpr float kLog2E = 1.4426950408889634f;
@@ -47,8 +49,7 @@ inline float compute_eps_raw(float scale) {
 constexpr uint32_t kCbKc = 0;
 constexpr uint32_t kCbQBar = 1;
 constexpr uint32_t kCbOnes = 2;
-constexpr uint32_t kCbInvN = 3;
-constexpr uint32_t kCbScratch = 4;
+constexpr uint32_t kCbMeta = 3;
 // Diag-only constant CB
 constexpr uint32_t kCbOnesF32 = 5;
 // Exact-only constant CBs
@@ -108,6 +109,7 @@ tt::tt_metal::ProgramDescriptor build_sol_threshold_program_descriptor(
 
     const bool is_exact = args.is_exact();
     const bool has_logical_n_tensor = tensor_args.logical_n_tensor.has_value();
+    const uint32_t kc_batch = is_exact ? kKcBatchExact : kKcBatchDiag;
 
     const tt::DataFormat bf16_df = tt::DataFormat::Float16_b;
     const tt::DataFormat fp32_df = tt::DataFormat::Float32;
@@ -131,37 +133,34 @@ tt::tt_metal::ProgramDescriptor build_sol_threshold_program_descriptor(
         });
     };
 
-    // Streaming inputs & shared constants
-    add_cb(kCbKc, 2 * kKcBatch * head_dim_tiles, kc_tile_bytes, kc_df);
-    add_cb(kCbQBar, 2 * head_dim_tiles, bf16_tile_bytes, bf16_df);
+    // Streaming inputs & shared constants (3-slot pipeline for TRID-overlapped DRAM reads)
+    add_cb(kCbKc, kPipelineSlots * kc_batch * head_dim_tiles, kc_tile_bytes, kc_df);
+    add_cb(kCbQBar, kPipelineSlots * head_dim_tiles, bf16_tile_bytes, bf16_df);
     add_cb(kCbOnes, 1, bf16_tile_bytes, bf16_df);
-    add_cb(kCbInvN, 1, fp32_tile_bytes, fp32_df);
-    if (has_logical_n_tensor) {
-        add_cb(kCbScratch, 1, 64, tt::DataFormat::RawUInt32);
-    }
+    add_cb(kCbMeta, 1, 64, tt::DataFormat::RawUInt32);
 
     // Shared intermediates
-    add_cb(kCbSumK, 2 * head_dim_tiles, fp32_tile_bytes, fp32_df);
+    add_cb(kCbSumK, (is_exact ? 2u : 1u) * head_dim_tiles, fp32_tile_bytes, fp32_df);
     add_cb(kCbQF32, head_dim_tiles, fp32_tile_bytes, fp32_df);
 
     if (!is_exact) {
         add_cb(kCbOnesF32, 1, fp32_tile_bytes, fp32_df);
-        add_cb(kCbSumK2, 2 * head_dim_tiles, fp32_tile_bytes, fp32_df);
+        add_cb(kCbSumK2, head_dim_tiles, fp32_tile_bytes, fp32_df);
         add_cb(kCbVarK, head_dim_tiles, fp32_tile_bytes, fp32_df);
         add_cb(kCbQSq, head_dim_tiles, fp32_tile_bytes, fp32_df);
     } else {
         add_cb(kCbEye, 1, bf16_tile_bytes, bf16_df);
         add_cb(kCbEyeF32, 1, fp32_tile_bytes, fp32_df);
         add_cb(kCbColOnesF32, 1, fp32_tile_bytes, fp32_df);
-        add_cb(kCbKcT, kKcBatch * head_dim_tiles, bf16_tile_bytes, bf16_df);
+        add_cb(kCbKcT, kc_batch * head_dim_tiles, bf16_tile_bytes, bf16_df);
         add_cb(kCbM2K, 2 * head_dim_tiles * head_dim_tiles, fp32_tile_bytes, fp32_df);
         add_cb(kCbMuKT, head_dim_tiles, fp32_tile_bytes, fp32_df);
         add_cb(kCbProj, head_dim_tiles, fp32_tile_bytes, fp32_df);
         add_cb(kCbProdSum, 1, fp32_tile_bytes, fp32_df);
     }
 
-    // Outputs: 2 pairs of FP32 tiles (mu_raw, var_raw) + 1 row-major staging page in writer
-    add_cb(kCbOutStats, 4, fp32_tile_bytes, fp32_df);
+    // Outputs: 2-slot double-buffered FP32 tau_raw tiles (1 tile per qt) + 1 row-major staging page in writer
+    add_cb(kCbOutStats, 2, fp32_tile_bytes, fp32_df);
     add_cb(kCbWriterOut, 1, out_page_bytes, tt::DataFormat::RawUInt32);
 
     const std::vector<uint32_t> base_ct_args = {
@@ -176,6 +175,7 @@ tt::tt_metal::ProgramDescriptor build_sol_threshold_program_descriptor(
         static_cast<uint32_t>(grid_size.y),                 // 8 GRID_Y
         is_exact ? 1u : 0u,                                 // 9 IS_EXACT
         has_logical_n_tensor ? 1u : 0u,                     // 10 HAS_LOGICAL_N_TENSOR
+        kc_batch,                                           // 11 KC_BATCH
     };
 
     // Reader kernel
@@ -203,7 +203,7 @@ tt::tt_metal::ProgramDescriptor build_sol_threshold_program_descriptor(
     }
     reader_kernel.emplace_common_runtime_args(reader_common_args);
 
-    // Writer kernel
+    // Writer kernel (pure col-0 word copy + DRAM write; tau_raw finalized on SFPU in compute)
     std::vector<uint32_t> writer_ct_args = base_ct_args;
     TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_ct_args);
 
@@ -215,14 +215,13 @@ tt::tt_metal::ProgramDescriptor build_sol_threshold_program_descriptor(
     writer_kernel.compile_time_args = std::move(writer_ct_args);
     writer_kernel.config = WriterConfigDescriptor{};
 
-    const float eps_raw = compute_eps_raw(args.scale);
     KernelDescriptor::RTArgList writer_common_args;
     writer_common_args.push_back(output_tensor.mesh_tensor());
-    writer_common_args.push_back(std::bit_cast<uint32_t>(args.tau));
-    writer_common_args.push_back(std::bit_cast<uint32_t>(eps_raw));
     writer_kernel.emplace_common_runtime_args(writer_common_args);
 
-    // Compute kernel (HiFi4 + FP32 DST full-sync for 8 FP32 DST tiles)
+    // Compute kernel: FP32 DST full-sync (8 FP32 DST tiles). Diag uses HiFi2 (bit-exact for BF16/BFP8_b KC
+    // moments & 2x FPU throughput); exact D x D covariance retains HiFi4.
+    const float eps_raw = compute_eps_raw(args.scale);
     KernelDescriptor compute_kernel{};
     compute_kernel.kernel_source =
         "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sol_threshold_compute.cpp";
@@ -230,11 +229,16 @@ tt::tt_metal::ProgramDescriptor build_sol_threshold_program_descriptor(
     compute_kernel.core_ranges = core_grid_set;
     compute_kernel.compile_time_args = base_ct_args;
     compute_kernel.config = ComputeConfigDescriptor{
-        .math_fidelity = MathFidelity::HiFi4,
+        .math_fidelity = is_exact ? MathFidelity::HiFi4 : MathFidelity::HiFi2,
         .fp32_dest_acc_en = true,
         .dst_full_sync_en = true,
         .math_approx_mode = false,
     };
+
+    KernelDescriptor::RTArgList compute_common_args;
+    compute_common_args.push_back(std::bit_cast<uint32_t>(args.tau));
+    compute_common_args.push_back(std::bit_cast<uint32_t>(eps_raw));
+    compute_kernel.emplace_common_runtime_args(compute_common_args);
 
     static_assert(kReaderKernelIndex == 0 && kWriterKernelIndex == 1 && kComputeKernelIndex == 2);
     desc.kernels.push_back(std::move(reader_kernel));
@@ -287,9 +291,10 @@ void SolThresholdMeshWorkloadFactory::override_runtime_arguments(
                 tt::tt_metal::GetCommonRuntimeArgs(program, sol_threshold_detail::kReaderKernelIndex);
             reader_common[sol_threshold_detail::kReaderLogicalNCommonArgIdx] = logical_n;
         }
-        auto& writer_common = tt::tt_metal::GetCommonRuntimeArgs(program, sol_threshold_detail::kWriterKernelIndex);
-        writer_common[sol_threshold_detail::kWriterTauCommonArgIdx] = tau_bits;
-        writer_common[sol_threshold_detail::kWriterEpsRawCommonArgIdx] = eps_raw_bits;
+        auto& compute_common =
+            tt::tt_metal::GetCommonRuntimeArgs(program, sol_threshold_detail::kComputeKernelIndex);
+        compute_common[sol_threshold_detail::kComputeTauCommonArgIdx] = tau_bits;
+        compute_common[sol_threshold_detail::kComputeEpsRawCommonArgIdx] = eps_raw_bits;
     }
 }
 

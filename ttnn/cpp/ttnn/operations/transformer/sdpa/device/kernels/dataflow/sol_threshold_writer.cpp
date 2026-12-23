@@ -4,18 +4,18 @@
 
 // Sol-Attn threshold computation writer kernel.
 //
-// Consumes pairs of FP32 tiles (mu_raw, var_raw) from cb_out_stats for each Q tile row of each owned head.
-// Column 0 of each tile holds the 32 per-Q-block statistics (rows 0..15 in Face 0 col 0, rows 16..31 in Face 2 col 0).
-// Evaluates tau_raw[h, qb] = mu_raw + tau * sqrt(max(var_raw, 0) + eps_raw) in exact IEEE-754 FP32 on RISC-V,
-// packs the head's nb_pad float32 values contiguously into cb_writer_out, and writes page `head` to DRAM.
+// Consumes finalized FP32 tau_raw tiles from cb_out_stats for each Q tile row of each owned head.
+// Column 0 of each tile holds the 32 per-Q-block thresholds (rows 0..15 in Face 0 col 0, rows 16..31 in Face 2 col 0).
+// Copies the head's nb_pad float32 words contiguously into cb_writer_out with zero RISC-V floating-point arithmetic,
+// and writes page `head` to DRAM.
 //
 // Compile-time args:
 //   0 NUM_HEADS, 1 SHARD_BLOCK_TILES, 2 TOTAL_K_BLOCK_TILES, 3 HEAD_DIM_TILES,
 //   4 RING_SIZE, 5 LOCAL_SEQ_LEN, 6 BLOCK_SIZE, 7 GRID_X, 8 GRID_Y,
-//   9 IS_EXACT, 10 HAS_LOGICAL_N_TENSOR,
+//   9 IS_EXACT, 10 HAS_LOGICAL_N_TENSOR, 11 KC_BATCH,
 //   then TensorAccessorArgs of output thresholds [1, H, 1, nb_pad] ROW_MAJOR FLOAT32.
 // Common runtime args:
-//   0 thresholds addr, 1 tau (fp32 bits), 2 eps_raw (fp32 bits).
+//   0 thresholds addr.
 
 #include <cstdint>
 
@@ -29,33 +29,6 @@ namespace {
 
 constexpr uint32_t cb_out_stats = 16;
 constexpr uint32_t cb_writer_out = 17;
-constexpr uint32_t FP32_TILE_BYTES = 4096;
-
-inline uint32_t f32_to_u32(float x) {
-    uint32_t u = 0;
-    __builtin_memcpy(&u, &x, sizeof(u));
-    return u;
-}
-
-inline float u32_to_f32(uint32_t u) {
-    float x = 0.0f;
-    __builtin_memcpy(&x, &u, sizeof(x));
-    return x;
-}
-
-// IEEE-754 FP32 square root without libm (1-ULP accurate for positive normals).
-inline float soft_sqrtf(float x) {
-    if (x <= 0.0f) {
-        return 0.0f;
-    }
-    const uint32_t u = f32_to_u32(x);
-    float y = u32_to_f32((u >> 1) + 0x1fc00000u);
-    y = 0.5f * (y + x / y);
-    y = 0.5f * (y + x / y);
-    y = 0.5f * (y + x / y);
-    y = 0.5f * (y + x / y);
-    return y;
-}
 
 }  // namespace
 
@@ -65,7 +38,7 @@ void kernel_main() {
     constexpr uint32_t GRID_X = get_compile_time_arg_val(7);
     constexpr uint32_t GRID_Y = get_compile_time_arg_val(8);
 
-    constexpr auto out_args = TensorAccessorArgs<11>();
+    constexpr auto out_args = TensorAccessorArgs<12>();
 
     constexpr uint32_t NUM_CORES = GRID_X * GRID_Y;
     const uint32_t core_index = static_cast<uint32_t>(get_absolute_logical_y()) * GRID_X + get_absolute_logical_x();
@@ -76,8 +49,6 @@ void kernel_main() {
     }
 
     const auto out_acc = TensorAccessor(out_args, get_common_arg_val<uint32_t>(0));
-    const float tau = u32_to_f32(get_common_arg_val<uint32_t>(1));
-    const float eps_raw = u32_to_f32(get_common_arg_val<uint32_t>(2));
 
     constexpr uint32_t NB_PAD = SHARD_BLOCK_TILES * 32;
     constexpr uint32_t OUT_PAGE_BYTES = NB_PAD * sizeof(float);
@@ -92,25 +63,21 @@ void kernel_main() {
         CoreLocalMem<volatile uint32_t> out_words(out_l1_addr);
 
         for (uint32_t qt = 0; qt < SHARD_BLOCK_TILES; ++qt) {
-            out_stats_cb.wait_front(2);
-            // Invalidate RISC-V L1 data cache before reading FP32 tiles written by the packer.
+            out_stats_cb.wait_front(1);
+            // Invalidate RISC-V L1 data cache before reading FP32 tile written by the packer.
             invalidate_l1_cache();
 
-            const uint32_t mu_addr = out_stats_cb.get_read_ptr();
-            const uint32_t var_addr = mu_addr + FP32_TILE_BYTES;
-            CoreLocalMem<volatile uint32_t> mu_words(mu_addr);
-            CoreLocalMem<volatile uint32_t> var_words(var_addr);
+            const uint32_t tau_addr = out_stats_cb.get_read_ptr();
+            CoreLocalMem<volatile uint32_t> tau_words(tau_addr);
 
             const uint32_t base_q = qt * 32;
-            for (uint32_t r = 0; r < 32; ++r) {
-                const uint32_t elem = (r < 16) ? (r * 16) : (512 + (r - 16) * 16);
-                const float mu = u32_to_f32(mu_words[elem]);
-                const float var = u32_to_f32(var_words[elem]);
-                const float pos_var = var > 0.0f ? var : 0.0f;
-                const float tau_raw = mu + tau * soft_sqrtf(pos_var + eps_raw);
-                out_words[base_q + r] = f32_to_u32(tau_raw);
+            for (uint32_t r = 0; r < 16; ++r) {
+                out_words[base_q + r] = tau_words[r * 16];
             }
-            out_stats_cb.pop_front(2);
+            for (uint32_t r = 0; r < 16; ++r) {
+                out_words[base_q + 16 + r] = tau_words[512 + r * 16];
+            }
+            out_stats_cb.pop_front(1);
         }
 
         writer_out_cb.push_back(1);
