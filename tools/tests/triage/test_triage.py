@@ -38,6 +38,7 @@ from ttexalens.context import Context
 from ttexalens.tt_exalens_init import init_ttexalens
 from ttexalens.coordinate import OnChipCoordinate
 from ttexalens.tt_exalens_lib import parse_elf
+import tt_umd
 
 
 triage.progress_disabled = True  # Disable progress bars for tests
@@ -237,6 +238,20 @@ def hang_is_in_place(context: Context, expected_results: dict) -> bool:
     return False
 
 
+def fail_if_cards_are_visible() -> None:
+    """Fail on a host with Tenstorrent cards. Unless told which simulation server to attach to, which tt-triage cannot
+    be, tt-exalens and tt-triage look for cards before they look for one, and on a card whose cores read as halted, a
+    test that writes to L1 would write to the card's."""
+    cards = tt_umd.PCIDevice.enumerate_devices()
+    if cards:
+        pytest.fail(
+            f"TT_METAL_SIMULATOR is set, but this host has Tenstorrent cards (PCI devices {cards}), and tt-exalens and "
+            "tt-triage look for cards before they look for a simulation server. Run the simulator configurations on a "
+            "host without cards.",
+            pytrace=False,
+        )
+
+
 def wait_for_simulated_hang(
     app: str,
     expected_results: dict,
@@ -310,6 +325,9 @@ def cause_hang_with_app(request):
 
     if on_simulator and min_devices > 1:
         pytest.skip(f"{app} needs {min_devices} chips, and a simulator hosts one config")
+
+    if on_simulator:
+        fail_if_cards_are_visible()
 
     attached_configuration = os.environ.get("TT_TRIAGE_TEST_ATTACH_TO_RUNNING_APP")
     if on_simulator and attached_configuration:
