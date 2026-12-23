@@ -57,7 +57,11 @@ bool conflict(const BankRows& a, const BankRows& b) {
     return false;
 }
 
-Locality door_locality(const std::vector<DoorStream>& streams, uint32_t bytes, bool write) {
+namespace {
+// PLAN1 (planning time): the cross-stream conflict mass p_other is O(K^2) in the distinct keys and is not charged
+// (probe 296529, below), so the pricing entry (door_locality_cycles) skips it; door_locality reports it. The penalty
+// depends only on the own-stream terms, so both entries price bit-identically.
+Locality locality(const std::vector<DoorStream>& streams, uint32_t bytes, bool write, bool with_other) {
     Locality L;
     L.t_bus_ns = t_bus(bytes);
     L.t_conf_ns = t_conf(L.t_bus_ns, write);
@@ -81,9 +85,9 @@ Locality door_locality(const std::vector<DoorStream>& streams, uint32_t bytes, b
     }
     // heads of two different streams: independent, each uniform over its window -> sum over stream pairs of the
     // conflicting key pairs, from per-stream key histograms (exact; O(K^2) in distinct keys)
-    std::vector<std::map<Key, double>> hist(ns);
+    std::vector<std::map<Key, double>> hist(with_other ? ns : 0);
     std::map<Key, double> all;
-    for (int j = 0; j < ns; ++j) {
+    for (int j = 0; with_other && j < ns; ++j) {
         const double w = 1.0 / static_cast<double>(keys[j].size());
         for (const auto& k : keys[j]) {
             hist[j][key_of(k)] += w;
@@ -102,7 +106,7 @@ Locality door_locality(const std::vector<DoorStream>& streams, uint32_t bytes, b
         }
         return c;
     };
-    if (ns >= 2) {
+    if (with_other && ns >= 2) {
         double same = 0;
         for (int j = 0; j < ns; ++j) {
             same += conf_mass(hist[j], hist[j]);
@@ -136,8 +140,14 @@ Locality door_locality(const std::vector<DoorStream>& streams, uint32_t bytes, b
     return L;
 }
 
+}  // namespace
+
+Locality door_locality(const std::vector<DoorStream>& streams, uint32_t bytes, bool write) {
+    return locality(streams, bytes, write, true);
+}
+
 double door_locality_cycles(const std::vector<DoorStream>& streams, uint32_t bytes, bool write, double f_ghz) {
-    return door_locality(streams, bytes, write).penalty_ns * f_ghz;
+    return locality(streams, bytes, write, false).penalty_ns * f_ghz;
 }
 
 std::vector<DoorStream> il_door_streams(uint32_t page_bytes, int Nt, int bank, int depth, uint64_t base) {
@@ -158,6 +168,16 @@ std::vector<DoorStream> il_door_streams(uint32_t page_bytes, int Nt, int bank, i
 }
 
 double rows_locality_cycles(uint32_t bytes, int n_rows, bool write, double f_ghz) {
+    // PLAN1 (planning time; cost2d prices this per candidate and clock): every stream below holds ONE request, so the
+    // own-stream bound (b) has no pair m requests apart (p_self(m) = 0 for every m >= 1) and the charged penalty is
+    // exactly 0; the cross-stream term (a) is not charged (probe 296529). This is door_locality_cycles of the streams
+    // below, bit for bit, without building them (rows_locality_ref; scratchpad/plan1/rowsloc_check.cpp checks equality).
+    // If door_locality ever charges cross-stream conflicts again, drop this shortcut.
+    (void)bytes, (void)n_rows, (void)write;
+    return 0.0 * f_ghz;
+}
+
+double rows_locality_ref(uint32_t bytes, int n_rows, bool write, double f_ghz) {
     std::vector<DoorStream> st;
     const bool single = bytes <= 256;  // fits one BG0 half when 256 B-aligned
     const int nb = single ? 16 : 8;

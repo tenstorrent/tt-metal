@@ -21,27 +21,33 @@
 namespace ttnn::experimental::prim::automatmul::cost1d {
 
 int64_t n_rects(const std::vector<Core>& cores) {
-    std::map<uint32_t, std::vector<uint32_t>> rows;
-    for (const auto& c : std::set<Core>(cores.begin(), cores.end())) {
-        rows[c.second].push_back(c.first);
+    // the distinct cores by row (y), then column (x): the rows in ascending y, each row's columns ascending (PLAN1:
+    // a sorted vector instead of a std::set + std::map; same rows, runs and merge order)
+    std::vector<Core> yx;
+    yx.reserve(cores.size());
+    for (const auto& c : cores) {
+        yx.emplace_back(c.second, c.first);
     }
+    std::sort(yx.begin(), yx.end());
+    yx.erase(std::unique(yx.begin(), yx.end()), yx.end());
     struct Box {
         uint32_t x0, x1, y0, y1;
     };
     std::vector<Box> boxes;
-    for (auto& [y, xs] : rows) {
-        std::sort(xs.begin(), xs.end());
-        std::vector<std::pair<uint32_t, uint32_t>> runs;
-        uint32_t a = xs[0];
-        for (size_t i = 0; i < xs.size(); ++i) {
-            if (i + 1 == xs.size() || xs[i + 1] != xs[i] + 1) {
-                runs.emplace_back(a, xs[i]);
-                if (i + 1 < xs.size()) {
-                    a = xs[i + 1];
-                }
-            }
+    for (size_t r0 = 0; r0 < yx.size();) {
+        const uint32_t y = yx[r0].first;
+        size_t r1 = r0;
+        while (r1 < yx.size() && yx[r1].first == y) {
+            ++r1;
         }
-        for (const auto& [x0, x1] : runs) {
+        for (size_t i = r0; i < r1;) {  // the row's runs of consecutive columns
+            const uint32_t x0 = yx[i].second;
+            size_t k = i;
+            while (k + 1 < r1 && yx[k + 1].second == yx[k].second + 1) {
+                ++k;
+            }
+            const uint32_t x1 = yx[k].second;
+            i = k + 1;
             bool merged = false;
             for (auto& bx : boxes) {
                 if (bx.x0 == x0 && bx.x1 == x1 && bx.y1 + 1 == y) {
@@ -54,42 +60,21 @@ int64_t n_rects(const std::vector<Core>& cores) {
                 boxes.push_back(Box{x0, x1, y, y});
             }
         }
+        r0 = r1;
     }
     return int64_t(boxes.size());
 }
 
-namespace {
-const Layout& need(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
-                   std::optional<Layout>& keep) {
-    keep = layout(geo, Nt, pcn, w_tb, segs, place, corner);
-    if (!keep) {
-        throw std::invalid_argument("cost1d: the placement does not fit");
-    }
-    return *keep;
-}
-std::vector<Core> others_of(const Layout& lay) {
-    std::vector<Core> o;
-    for (const auto& c : lay.holder) {
-        if (c != lay.snd) {
-            o.push_back(c);
-        }
-    }
-    return o;
-}
-}  // namespace
-
+// PLAN1 (planning time): the rectangle counts come with the memoised layout (Layout::rects_*), not recounted per call
 int64_t kernel_ranges(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
-    std::optional<Layout> keep;
-    const auto& lay = need(geo, Nt, pcn, w_tb, segs, place, corner, keep);
-    return 1 + 2 * n_rects(lay.holder) + n_rects(others_of(lay));
+    const auto [rh, ro] = layout_rects(geo, Nt, pcn, w_tb, segs, place, corner);
+    return 1 + 2 * rh + ro;
 }
 
 std::pair<int64_t, int64_t> dispatch_rects(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
-    std::optional<Layout> keep;
-    const auto& lay = need(geo, Nt, pcn, w_tb, segs, place, corner, keep);
     // kernel groups: 1 + the rectangles of the cores other than the sender; config destinations: one more
-    const int64_t n_kg = 1 + n_rects(others_of(lay));
+    const int64_t n_kg = 1 + layout_rects(geo, Nt, pcn, w_tb, segs, place, corner).second;
     return {n_kg + 1, n_kg};
 }
 
@@ -98,9 +83,7 @@ std::optional<dispatch::Terms> dispatch_terms(const Cfg& cfg, int64_t Nt, int64_
         return std::nullopt;  // tt_cfg: tt-metal's own program
     }
     if (cfg.ded) {  // FAB: the dedicated sender core (its two kernels) + the slices' rectangles, all receivers
-        std::optional<Layout> keep;
-        const auto& lay = need(*cfg.geo, Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, keep);
-        const int64_t n_kg = 1 + n_rects(lay.holder);
+        const int64_t n_kg = 1 + layout_rects(*cfg.geo, Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner).first;
         return dispatch::terms(n_kg + 1, n_kg, f);
     }
     const auto [n_cfg, n_kg] = dispatch_rects(*cfg.geo, Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner);

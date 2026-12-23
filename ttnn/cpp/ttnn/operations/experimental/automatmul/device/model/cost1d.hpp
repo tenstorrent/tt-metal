@@ -206,6 +206,9 @@ struct Layout {
     std::array<bool, 8> shared{};        // a bank's responses share a physical NoC0 link with another bank's
     int64_t link_max = 0;                // bytes per K row on the busiest physical NoC0 link
     std::array<int64_t, 8> row_reqs{};   // requests per K row per bank
+    // PLAN1 (planning time): the program's core rectangles, counted once per memoised layout (dispatch_terms asked for
+    // them per candidate and clock): n_rects(holder) and n_rects(holder less snd)
+    int64_t rects_holder = 0, rects_others = 0;
 };
 std::optional<Layout> layout(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
                              bool corner);
@@ -240,6 +243,9 @@ double kresp_clock(double f);
 double kresp_grid(double f, bool up);
 // TRC: the dispatch terms of program_1d (cost1d_dispatch.cpp; the price is max(period, in-replay dispatch))
 int64_t n_rects(const std::vector<Core>& cores);
+// PLAN1: (rects_holder, rects_others) of the memoised layout; throws std::invalid_argument when it does not fit
+std::pair<int64_t, int64_t> layout_rects(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
+                                         bool corner);
 int64_t kernel_ranges(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner);
 std::pair<int64_t, int64_t> dispatch_rects(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner);
