@@ -555,7 +555,7 @@ inline void gelu_tanh_fast_init() {
 // x * h(x²) for some function h. This halves the polynomial degree.
 //
 // Three active regions (plus zero default):
-//   x >= 3.1719:          Saturation to 1 (fp32 destination: corrected to 1 - GELU'(-x))
+//   x >= 3.1719:          Saturation to 1 (fp32 destination: 1 - GELU'(-x))
 //   -3 <= x < 3.1719:     Core: 0.5 + x * h(x²), degree-8 in u=x²
 //   -13.375 < x < -3:     Asymptotic: x * exp(-x²/2) with Mills ratio correction
 //   x <= -13.375:          Zero (BF16 natural saturation)
@@ -577,8 +577,8 @@ constexpr float GELU_DERIV_H7 = -2.3764030743e-07f;
 constexpr float GELU_DERIV_H8 = 4.2734988881e-09f;
 
 // Saturation threshold: x >= 3.1719 returns 1. GELU'(x) is still above 1 there, by at most 7.5e-3 (at
-// the threshold, under one bf16 ulp of 1); calculate_gelu_derivative_polynomial corrects this for an fp32
-// destination. Both destination arms below test it (the fp32 arm as -x <= -GELU_DERIV_SAT_ONE).
+// the threshold, under one bf16 ulp of 1); calculate_gelu_derivative_polynomial evaluates both tails for an
+// fp32 destination. Both destination arms below test it (the fp32 arm as -x <= -GELU_DERIV_SAT_ONE).
 constexpr float GELU_DERIV_SAT_ONE = 3.1719f;
 
 // Tail of GELU'(x) for x in (-13.375, -3], x2 = x * x. See calculate_gelu_derivative_simple.
@@ -659,7 +659,9 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
         if constexpr (!is_fp32_dest_acc_en) {
             x2 = x * x;
         }
-        result = gelu_derivative_negative_tail<APPROXIMATION_MODE, is_fp32_dest_acc_en>(x, x2);
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = gelu_derivative_negative_tail<APPROXIMATION_MODE, is_fp32_dest_acc_en>(x, x2);
+        }
     }
     // For x <= -13.375, saturate to 0
     v_endif
@@ -676,14 +678,18 @@ inline void calculate_gelu_derivative_polynomial() {
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         } else {
-            // GELU'(x) is still above 1 in the saturation region (1.0075 at 3.1719, 1 + 6e-8 at 5.9), so a clamp to
-            // 1.0 is up to 7.5e-3 off in fp32; the clamp is exact only for bf16. GELU'(x) = 1 - GELU'(-x), and the
-            // tail formula is accurate for -x <= -3.17. Past 13.375 the correction is under one fp32 ulp of 1.0.
+            // Both tails share one evaluation at -|x|. GELU'(x) = 1 - GELU'(-x) gives the positive side, where
+            // GELU'(x) is above 1 (1.0075 at 3.1719, 1 + 6e-8 at 5.9). Past 13.375 it is 1 in fp32.
             // Done here, on the input read back from Dest: inside calculate_gelu_derivative_simple the kernel runs
-            // out of LRegs. x < 13.375 is false for a NaN, which keeps the NaN result.
+            // out of LRegs. The bounds are false for a NaN, which keeps the NaN result.
             sfpi::vFloat x = sfpi::dst_reg[0];
-            v_if(x >= GELU_DERIV_SAT_ONE && x < 13.375f) {
-                result = 1.0f - gelu_derivative_negative_tail<APPROXIMATION_MODE, true>(-x, x * x);
+            v_if((x >= GELU_DERIV_SAT_ONE && x < 13.375f) || (x < -3.0f && x > -13.375f)) {
+                sfpi::vFloat neg = sfpi::setsgn(x, 1);
+                result = gelu_derivative_negative_tail<APPROXIMATION_MODE, true>(neg, neg * neg);
+                // The sign is read from Dest again: keeping x live across the tail runs out of LRegs.
+                sfpi::vFloat in = sfpi::dst_reg[0];
+                v_if(in > 0.0f) { result = 1.0f - result; }
+                v_endif;
             }
             v_endif;
         }

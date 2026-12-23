@@ -1,0 +1,30 @@
+# gelu'(x) on [3.18, 13.3], where it is still above 1 in fp32. rtol 1e-4 rejects a clamp to 1
+# (7.5e-3 off at 3.18), which the 0.01 of _dest32_fp32 accepts.
+
+dest_acc: true
+
+operands:
+  - name: "input_A"
+    dims: [32, 32]
+    format: [Float32]
+    stimuli:
+      include:
+        - [3.18, 4.5]
+        - [4.5, 6.0]
+        - [6.0, 13.3]
+  - name: "sfpu_out"
+    dims: [32, 32]
+    format: Float32
+    atol: 1.0e-12
+    rtol: 1.0e-4
+
+operations:
+  - math:
+      - {type: "Fpu", in0: "input_A", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: true, block_size: [32, 32]}
+      - type: "UnarySfpu"
+        operation: [GeluDerivative]
+        approximation_mode: false
+        iterations: 32
+        block_size: [32, 32]
+    pack:
+      - {output: "sfpu_out", packer: "Packer", block_size: [32, 32]}

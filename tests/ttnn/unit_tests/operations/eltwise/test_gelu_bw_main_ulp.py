@@ -473,9 +473,6 @@ def test_gelu_bw_bf16_exhaustive(device):
 def test_gelu_bw_fp32_positive_tail(device):
     """float32 gelu_bw above x = 3.1719, where GELU'(x) is still above 1 and reaches 1 only near x = 5.9.
 
-    The kernel used to clamp GELU' to exactly 1.0 from 3.1719 on, a threshold derived for bfloat16:
-    GELU'(3.1719) = 1.00751, so the float32 gradient was up to 7.5e-3 off.
-
     | x            | max abs error |
     |--------------|---------------|
     | [3.1719, 4)  | 4e-5          |

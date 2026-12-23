@@ -482,13 +482,6 @@ constexpr float GELU_DERIV_H6 = 6.0921474869e-06f;
 constexpr float GELU_DERIV_H7 = -2.3764030743e-07f;
 constexpr float GELU_DERIV_H8 = 4.2734988881e-09f;
 
-// GELU Derivative Evaluation with Polynomial Approximation
-// Saturation thresholds derived from exhaustive BF16 research (DAZ+FTZ model):
-// - Zero saturation: x <= -13.375 (GELU'(x) becomes 0 in BF16)
-// - One saturation: x >= 3.1719 (GELU'(x) becomes exactly 1 in BF16)
-// Note: GELU'(x) has a "hump" exceeding 1.0 for x in [0.77, 3.16]
-// NaN: an fp32 destination returns x (NaN in, NaN out); a bf16 destination still gives
-// 1.0 / 0 by the NaN's sign, since convert<vFloat16b> could not carry a NaN anyway.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat gelu_derivative_negative_tail(sfpi::vFloat x, sfpi::vFloat x2) {
     constexpr float INV_SQRT_2PI = 0.3989422804014327f;
@@ -504,6 +497,13 @@ sfpi_inline sfpi::vFloat gelu_derivative_negative_tail(sfpi::vFloat x, sfpi::vFl
     }
 }
 
+// GELU Derivative Evaluation with Polynomial Approximation
+// Saturation thresholds derived from exhaustive BF16 research (DAZ+FTZ model):
+// - Zero saturation: x <= -13.375 (GELU'(x) becomes 0 in BF16)
+// - One saturation: x >= 3.1719 (GELU'(x) becomes exactly 1 in BF16)
+// Note: GELU'(x) has a "hump" exceeding 1.0 for x in [0.77, 3.16]
+// NaN: an fp32 destination returns x (NaN in, NaN out); a bf16 destination still gives
+// 1.0 / 0 by the NaN's sign, since convert<vFloat16b> could not carry a NaN anyway.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
     sfpi::vFloat result = 0.0f;  // Default: 0 for x <= -13.375
@@ -517,16 +517,7 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
     }
 
     // For x >= 3.1719, output saturates to 1 (verified saturation threshold)
-    v_if(x >= 3.1719f) {
-        result = 1.0f;
-        if constexpr (is_fp32_dest_acc_en) {
-            // GELU'(x) is still above 1 here (1.0075 at 3.1719, 1 + 6e-8 at 5.9), so a clamp to 1.0 is up to 7.5e-3
-            // off in fp32; the clamp is exact only for bf16. GELU'(x) = 1 - GELU'(-x), and the tail formula below
-            // is accurate for -x <= -3.17. Past 13.375 the correction is under one fp32 ulp of 1.0.
-            v_if(x < 13.375f) { result = 1.0f - gelu_derivative_negative_tail<APPROXIMATION_MODE, true>(-x, x2_all); }
-            v_endif;
-        }
-    }
+    v_if(x >= 3.1719f) { result = 1.0f; }
     // Core region [-3, 3.1719]: GELU'(x) = 0.5 + x * h(x²)
     // Odd-function decomposition: GELU'(x) + GELU'(-x) = 1, so GELU'(x) - 0.5
     // is odd and can be written as x * h(x²). Degree-8 in u=x² (~12 ops vs ~32).
@@ -562,16 +553,26 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
     // For APPROXIMATION_MODE=true: use simple x*φ(x) (~1% relative error)
     // For APPROXIMATION_MODE=false: use Mills ratio correction (<0.01% relative error)
     v_elseif(x > -13.375f) {
-        sfpi::vFloat x2;
-        if constexpr (is_fp32_dest_acc_en) {
-            x2 = x2_all;
-        } else {
-            x2 = x * x;
+        if constexpr (!is_fp32_dest_acc_en) {
+            sfpi::vFloat x2 = x * x;
+            result = gelu_derivative_negative_tail<APPROXIMATION_MODE, is_fp32_dest_acc_en>(x, x2);
         }
-        result = gelu_derivative_negative_tail<APPROXIMATION_MODE, is_fp32_dest_acc_en>(x, x2);
     }
     // For x <= -13.375, saturate to 0
     v_endif;
+
+    // fp32 destination: both tails share one evaluation at -|x|. GELU'(x) = 1 - GELU'(-x) gives the positive side,
+    // where GELU'(x) is above 1 (1.0075 at 3.1719, 1 + 6e-8 at 5.9). Past 13.375 it is 1 in fp32.
+    if constexpr (is_fp32_dest_acc_en) {
+        sfpi::vFloat neg = sfpi::setsgn(x, 1);
+        v_if(neg < -3.0f && neg > -13.375f) {
+            sfpi::vFloat tail = gelu_derivative_negative_tail<APPROXIMATION_MODE, true>(neg, x2_all);
+            v_if(x < 0.0f) { result = tail; }
+            v_elseif(x >= 3.1719f) { result = 1.0f - tail; }
+            v_endif;
+        }
+        v_endif;
+    }
 
     // NaN (fp32 destination only; tenstorrent/tt-llk#1701 item 12). Every region test above is
     // an SFPMAD subtract followed by a sign test, and a NaN out of SFPMAD carries the product's
