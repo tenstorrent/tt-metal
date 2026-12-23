@@ -26,7 +26,7 @@ using FabricRange = uint8_t;  // under 1D each connection carries a single hop c
 inline FabricRange make_fabric_range(uint8_t e, uint8_t w, uint8_t n, uint8_t s) { return e + w + n + s; }
 #endif
 
-#include "all_gather_common_metal2.hpp"
+#include "all_gather_common.hpp"
 
 namespace ag = ttnn::operations::ccl::all_gather_walk;
 
