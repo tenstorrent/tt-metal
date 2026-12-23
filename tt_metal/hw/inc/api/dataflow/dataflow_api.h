@@ -639,6 +639,10 @@ FORCE_INLINE void noc_async_read_one_packet_with_state(
  *
  * The source node can be either a DRAM bank, a Tensix core or a PCIe controller.
  *
+ * If src_noc_addr is PCIe-routed, call \a noc_async_read_clear_pcie_state after the last read of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_TARG_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary read on read_cmd_buf.
+ *
  * Return value: None
  *
  * | Argument                          | Description                                        | Data type | Valid range                              | required |
@@ -973,6 +977,10 @@ inline void noc_async_write_multicast(
  * needed. Also, see \a noc_async_write_barrier.
  *
  * The destination node can be either a DRAM bank, a Tensix core or a PCIe controller.
+ *
+ * If dst_noc_addr is PCIe-routed, call \a noc_async_write_clear_pcie_state after the last write of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_RET_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary write on write_cmd_buf.
  *
  * Return value: None
  *
@@ -2158,7 +2166,7 @@ void noc_semaphore_wait(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val) {
  *
  * | Argument  | Description                            | Type     | Valid Range        | Required |
  * |-----------|----------------------------------------|----------|--------------------|----------|
- * | sem_addr  | Semaphore address in local L1 memory   | uint32_t | 0..1MB             | True     |
+ * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..1MB   | True     |
  * | val       | The target value of the semaphore      | uint32_t | Any uint32_t value | True     |
  */
 // clang-format on
