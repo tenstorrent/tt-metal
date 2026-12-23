@@ -386,6 +386,14 @@ consteval bool are_interpretable(manifest::TypeList<Ts...> /*types*/) {
     return (Interpretable<Ts> && ...);
 }
 
+// Whether every router ring buffer header has a packet header interpreter.
+template <typename... Headers>
+consteval bool have_packet_header_interpreters(manifest::TypeList<Headers...> /*types*/) {
+    return (requires(const Headers& header, const ValueContext& context) {
+        { Interpreter<Headers>::interpret(header, context) } -> std::same_as<PacketHeaderView>;
+    } && ...);
+}
+
 // What alternative(s) a registered type T contributes to DecodedElement:
 // - region-level interpreter (std::byte): none (shown directly as ByteCounts in ReadValue)
 // - element-level interpreter returning std::variant<As...>: flattened As...
@@ -469,6 +477,9 @@ static_assert(
     detail::are_interpretable(manifest::RegisteredTypes{}),
     "Every registered type needs a serializer rule or an Interpreter: give it a Serializer or an Interpreter "
     "(fabric_decode_interpret.hpp)");
+static_assert(
+    detail::have_packet_header_interpreters(manifest::PacketHeaderTypes{}),
+    "Every router ring buffer packet header needs an Interpreter that returns PacketHeaderView");
 
 // Sum type of every element value any registered region type can produce, derived automatically from RegisteredTypes.
 using DecodedElement = typename detail::TypeListToVariant<

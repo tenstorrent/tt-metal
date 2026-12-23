@@ -44,13 +44,6 @@ private:
     std::vector<ManifestViolation> violations_;
 };
 
-// A type name this build doesn't register is one decode couldn't read bytes as.
-void check_type_name(const std::string& type, const std::string& path, Violations& violations) {
-    if (!is_registered_type_name(type)) {
-        violations.add(path, "is \"{}\", a type this build doesn't register", type);
-    }
-}
-
 // A region nothing writes can't be multi-sampled: sampling it would say nothing.
 void check_l1(const content::L1& region, const std::string& path, Violations& violations) {
     if (region.multi_sampled.has_value() && !region.active) {
@@ -394,7 +387,9 @@ void check_arch_areas(const Arch& arch, Violations& violations) {
 
 std::vector<ManifestViolation> validate_manifest(const ManifestFacts& facts) {
     Violations violations;
-    check_type_name(facts.fabric.packet_header, "/fabric/packet_header", violations);
+    if (!is_packet_header_type_name(facts.fabric.packet_header)) {
+        violations.add("/fabric/packet_header", "is \"{}\", an unknown packet header type", facts.fabric.packet_header);
+    }
     check_host_clears(facts, violations);
     check_arch_areas(facts.arch, violations);
     std::set<MeshId> seen_meshes;
