@@ -8,6 +8,9 @@
 #if defined(TRISC_MATH) || defined(TRISC_PACK)
 #include "ckernel_sfpu_selu.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/selu.h"
+#endif
 #endif
 
 namespace ckernel {
@@ -31,17 +34,10 @@ namespace ckernel {
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void selu_tile(uint32_t idst, uint32_t scale, uint32_t alpha) {
 #ifdef ARCH_BLACKHOLE
-    // Blackhole: one call walks the whole tile, so calculate_selu loads its loop-invariant constants once per
-    // tile instead of once per face.
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        is_fp32_dest_acc_en,
-        calculate_selu,
-        (APPROX, is_fp32_dest_acc_en, 32 /* ITERATIONS */),
-        idst,
-        VectorMode::None,
-        scale,
-        alpha));
+    MATH((llk::sfpu::Selu::execute<
+          is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst, idst, scale, alpha)));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -58,7 +54,13 @@ ALWI void selu_tile(uint32_t idst, uint32_t scale, uint32_t alpha) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void selu_tile_init() { MATH(SFPU_UNARY_INIT(selu)); }
+ALWI void selu_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Selu::init()));
+#else
+    MATH(SFPU_UNARY_INIT(selu));
+#endif
+}
 
 #ifndef ARCH_QUASAR
 // Pack-thread variants: Quasar has no pack-thread SFPU, so these are gated off there.

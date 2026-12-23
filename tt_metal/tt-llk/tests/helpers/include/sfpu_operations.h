@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "ckernel_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_add_top_row.h"
@@ -96,6 +98,9 @@
 #include "llk_sfpu/ckernel_sfpu_rsqrt.h"
 #include "llk_sfpu/ckernel_sfpu_rsub_int32.h"
 #include "llk_sfpu/ckernel_sfpu_selu.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/selu.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_shift.h"
 #include "llk_sfpu/ckernel_sfpu_sigmoid.h"
 #include "llk_sfpu/ckernel_sfpu_sigmoid_appx.h"
@@ -186,6 +191,26 @@ namespace test_utils
 {
 using namespace ckernel;
 using namespace ckernel::sfpu;
+
+#ifdef ARCH_BLACKHOLE
+/**
+ * Calls @p functor with the Dest region a harness call of (vector_mode, ITERATIONS) covers, for operations that run
+ * through an llk::sfpu operation class: 32 iterations are one whole tile, fewer are one face and @p vector_mode
+ * picks the faces.
+ */
+template <int ITERATIONS, typename Functor>
+__attribute__((always_inline)) inline void with_harness_shape(const VectorMode vector_mode, Functor&& functor)
+{
+    if constexpr (ITERATIONS == 32)
+    {
+        functor(std::integral_constant<ckernel::TensorShape, ckernel::DEFAULT_TENSOR_SHAPE> {});
+    }
+    else
+    {
+        llk::sfpu::detail::with_legacy_shape<ITERATIONS>(vector_mode, std::forward<Functor>(functor));
+    }
+}
+#endif
 
 // lerp kernel selector, set by the LERP_FAST_INTERPOLATE test parameter.
 #ifdef LERP_FAST_INTERPOLATE
@@ -1389,6 +1414,17 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::selu)
     {
+#ifdef ARCH_BLACKHOLE
+        // selu constants passed as fp32 bit patterns: scale ~= 1.0507, alpha ~= 1.6733.
+        constexpr DataFormat SELU_FORMAT = is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b;
+        with_harness_shape<ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            {
+                llk::sfpu::Selu::execute<SELU_FORMAT, DST_SYNC_MODE, decltype(shape)::value>(
+                    dst_index, dst_index, 0x3f867d5fu /* scale */, 0x3fd62d7du /* alpha */);
+            });
+#else
         // selu constants passed as fp32 bit patterns: scale ~= 1.0507, alpha ~= 1.6733.
         SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -1399,6 +1435,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
             vector_mode,
             0x3f867d5fu /* scale */,
             0x3fd62d7du /* alpha */);
+#endif
     }
     else if constexpr (OPERATION == SfpuType::i0)
     {
