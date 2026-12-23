@@ -102,12 +102,18 @@ constexpr uint32_t num_pkts_completed_names = 9;
 // in, named from 1.
 constexpr uint32_t num_downstream_free_slots_names_per_vc = 4;
 
-// DOWNSTREAM_VC<v>_SENDER_POSITIONS: for each downstream entry, the fabric position of the sender channel there that
-// takes this router's traffic, in a field of this many bits, entry 0 lowest.
-constexpr uint32_t downstream_sender_position_bits = 4;
+// DOWNSTREAM_VC<v>_SENDER_NUM_BUFFERS: for each downstream entry, the number of slots in the sender channel there that
+// takes this router's traffic (its ring), in a field of this many bits, entry 0 lowest.
+constexpr uint32_t downstream_sender_num_buffers_bits = 8;
 static_assert(
-    num_downstream_free_slots_names_per_vc * downstream_sender_position_bits <= 32,
-    "a VC's downstream sender positions must fit in one word");
+    num_downstream_free_slots_names_per_vc * downstream_sender_num_buffers_bits <= 32,
+    "a VC's downstream ring sizes must fit in one word");
+
+// RECEIVER_CHANNEL_OF_VC<v>: the router has no receiver channel on the VC.
+constexpr uint32_t no_receiver_channel = 0xff;
+// REMOTE_RECEIVER_VC_<v>_ALLOC_ENTRY: the router is given no receiver across the link for the VC. It has no senders on
+// it, or is an inter-domain router, which learns its peer's receiver at connect.
+constexpr uint32_t no_remote_receiver = 0xff;
 
 // The count in a stream credit register (packets received, free slots). A count never exceeds its channel's slot
 // count, and every channel static_asserts its slot count against this mask, so the low 11 bits hold it.

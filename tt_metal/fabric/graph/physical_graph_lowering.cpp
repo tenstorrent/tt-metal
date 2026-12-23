@@ -28,7 +28,7 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
         }
         std::array<size_t, builder_config::MAX_NUM_VCS> counts{};
         std::copy(pg.sender_counts[r].begin(), pg.sender_counts[r].end(), counts.begin());
-        const RouterChannelLayout& layout = pg.layouts[r] = allocate(counts);
+        const RouterChannelLayout& layout = pg.layouts[r] = allocate(g.routers[r], counts);
         for (uint32_t vc = 0; vc < pg.sender_counts[r].size(); ++vc) {
             TT_FATAL(
                 layout.senders[vc].size() == pg.sender_counts[r][vc],

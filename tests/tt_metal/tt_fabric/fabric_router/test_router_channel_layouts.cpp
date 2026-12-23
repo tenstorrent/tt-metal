@@ -3,12 +3,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <optional>
+#include <string>
 #include <variant>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include "tt_metal/fabric/builder/router_channel_layouts.hpp"
+#include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
@@ -49,7 +52,7 @@ TEST(RouterChannelLayoutsTest, PackMergeRoundTrip) {
     Map rank0 = {{{b, 5}, layout_with({{0x2400, 4}}, {})}};
     Map rank1 = {{{a, 4}, layout_with({{0x2000, 4}}, {{0x3000, 2}})}};
     Map rank2 = {
-        {{c, 6}, layout_with({{0x2800, 2}, {0x2c00, 2}}, {{0x3400, 1}})},
+        {{c, 6}, layout_with({{0x2800, 2}, {0x2c00, 2}}, {{0x3400, 1, 7}})},
         {{c, 7}, layout_with({}, {})},
         {{c, 8}, layout_with({{0x2000, 8}}, {})},
     };
@@ -79,6 +82,7 @@ TEST(RouterChannelLayoutsTest, PackMergeRoundTrip) {
     ASSERT_EQ(remote.receivers[1].size(), 1u);
     EXPECT_EQ(remote.receivers[1][0].base_address, 0x3400u);
     EXPECT_EQ(remote.receivers[1][0].num_slots, 1u);
+    EXPECT_EQ(remote.receivers[1][0].credit_register, 7u);
 
     const auto& padded_peer = merged.at({b, 5});
     ASSERT_EQ(padded_peer.receivers[0].size(), 1u);
@@ -131,6 +135,35 @@ TEST(RouterChannelLayoutsTest, PackRejectsTooManyReceivers) {
     std::vector<RouterChannelLayout::Channel> receivers(builder_config::num_max_receiver_channels + 1, {0x2000, 1});
     const Map layouts = {{{FabricNodeId(MeshId{0}, 0), 0}, layout_with(receivers, {})}};
     EXPECT_ANY_THROW(RouterChannelLayouts::pack(layouts));
+}
+
+// Every router whose senders write over a link finds one receiver of their VC there, with slots and a register.
+TEST(RouterChannelLayoutsTest, ALinkWithNowhereToWriteIsAProblem) {
+    const FabricNodeId a(MeshId{0}, 0), b(MeshId{0}, 1), unbuilt(MeshId{0}, 2);
+    // router a:4 sends on VC0 to b:5
+    const auto problems = [&](std::optional<RouterChannelLayout> far, FabricNodeId peer, chan_id_t peer_chan) {
+        RouterChannelLayouts layouts;
+        auto near = layout_with({{0x2000, 4, 3}}, {});
+        near.link_peer = {peer, peer_chan};
+        layouts.publish(a, 4, near);
+        layouts.publish(b, 9, layout_with({}, {}));  // chip b is built
+        if (far.has_value()) {
+            layouts.publish(b, 5, *far);
+        }
+        return layouts.link_problems();
+    };
+    const auto expect = [](const std::vector<std::string>& got, const std::string& what) {
+        ASSERT_EQ(got.size(), 1u) << what;
+        EXPECT_NE(got[0].find(what), std::string::npos) << got[0];
+    };
+    EXPECT_TRUE(problems(layout_with({{0x2000, 4, 3}}, {}), b, 5).empty());
+    expect(problems(std::nullopt, b, 5), "was not built");
+    expect(problems(layout_with({}, {{0x2000, 4, 3}}), b, 5), "has 0 receivers of that VC");
+    expect(problems(layout_with({{0x2000, 4, 3}, {0x3000, 4, 3}}, {}), b, 5), "has 2 receivers of that VC");
+    expect(problems(layout_with({{0x2000, 0, 3}}, {}), b, 5), "no slots");
+    expect(problems(layout_with({{0x2000, 4}}, {}), b, 5), "no register");
+    // a chip that was not opened: its routers don't run, and this one is built against its own receivers
+    EXPECT_TRUE(problems(std::nullopt, unbuilt, 5).empty());
 }
 
 using Header = RouterChannelLayouts::LaunchHeader;

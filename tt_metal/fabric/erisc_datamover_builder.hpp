@@ -295,7 +295,8 @@ struct FabricEriscDatamoverConfig {
 
     // Fabric channel allocator for L1 memory management
     // Points to the primary allocator (typically static allocator for single-pool configs)
-    // The fabric-wide allocation here; each router's builder replaces it with one laid out for its own channels.
+    // The fabric-wide allocation. None in a router builder's config: its channels are its layout's
+    // (get_channel_layout).
     std::shared_ptr<FabricChannelAllocator> channel_allocator;
 
 private:
@@ -539,7 +540,7 @@ public:
     MemoryRegion get_unallocated_l1_region() const { return config.get_unallocated_l1_region(); }
 
     // This router's channel buffers, as its link peer and the routers feeding it address them.
-    RouterChannelLayout get_channel_layout() const;
+    const RouterChannelLayout& get_channel_layout() const { return layout_; }
 
     // Returns the resolved kernel build optimization level for this router.
     // This opt-level is per-builder/router, and should not be shared across builders.
@@ -627,7 +628,7 @@ public:
     bool inter_domain_ = false;
     bool on_domain_edge_ = false;
     std::optional<Vc2DomainInputs> vc2_domain_;
-    std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer_;
+    RouterChannelLayout layout_;  // as published
     std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> graph_first_level_ack_{};
 
     bool build_in_worker_connection_mode = false;
@@ -644,6 +645,14 @@ public:
     uint32_t local_tensix_relay_num_buffers = 0;  // Number of buffers in the local relay channel
 
 private:
+    // Helper for get_compile_time_args: the stream registers of this router's channels, from its layout, and those it
+    // writes on other routers, from theirs.
+    void emit_stream_registers(
+        std::unordered_map<std::string, uint32_t>& named_args,
+        const std::array<size_t, builder_config::MAX_NUM_VCS>& sender_channels_per_vc,
+        const std::array<std::optional<uint32_t>, builder_config::MAX_NUM_VCS>& receiver_channel_of_vc,
+        const PeerReceiversBySenderVc& far_receivers) const;
+
     // The number of sender channels this router has on a VC (its actual counts, else the config's).
     [[nodiscard]] size_t get_actual_sender_channel_count(uint32_t vc) const;
 
@@ -677,7 +686,7 @@ private:
         uint32_t num_slots = 0;
         uint32_t registration_addr = 0;
         uint32_t location_info_addr = 0;
-        uint32_t vc_relative_channel = 0;
+        uint32_t free_slots_register = 0;
         // a live router owning a plane that splits some of what it sends to the target (an aux router), not a down one
         bool split = false;
     };
@@ -699,6 +708,7 @@ private:
         uint32_t noc_y = 0;
         uint32_t first_slot_addr = 0;
         uint32_t num_slots = 0;
+        uint32_t packets_received_register = 0;
     };
     std::optional<InterDomainReceiveRelay> inter_domain_receive_relay_;
     // The owner's side: the aux router feeding its receive relay, which it credits.

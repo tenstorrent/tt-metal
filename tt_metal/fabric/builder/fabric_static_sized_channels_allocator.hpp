@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -48,26 +49,7 @@ public:
         const FabricStaticSizedChannelsAllocator& reference,
         const std::array<size_t, builder_config::MAX_NUM_VCS>& num_sender_channels_per_vc);
 
-    // The reference's channels at the addresses `layout` gives them (a fabric graph's placement).
-    FabricStaticSizedChannelsAllocator(
-        const FabricStaticSizedChannelsAllocator& reference, const RouterChannelLayout& layout);
-
     RouterChannelLayout get_layout() const;
-
-    /**
-     * Emit the router's channel allocations as named CT args, for the router kernel's channel counts:
-     * - kernel_sender_channels_per_vc: the senders the kernel services in each VC (ACTUAL_VC{v}_SENDER_CHANNELS);
-     *   must equal this allocator's per VC.
-     * - num_kernel_sender_positions: the kernel's sender channel positions (NUM_SENDER_CHANNELS), serviced or not;
-     *   positions past the allocated senders map to an empty entry.
-     * - num_kernel_receiver_channels: the kernel's receiver channels (NUM_RECEIVER_CHANNELS); must equal this
-     *   allocator's.
-     */
-    void emit_channel_allocations_ct_args(
-        std::unordered_map<std::string, uint32_t>& named_args,
-        const std::array<size_t, builder_config::MAX_NUM_VCS>& kernel_sender_channels_per_vc,
-        size_t num_kernel_sender_positions,
-        size_t num_kernel_receiver_channels) const;
 
     /**
      * Get the number of slots for a specific sender channel in a VC.
@@ -201,12 +183,36 @@ private:
         receiver_channels_base_address = {};
 };
 
-// The link peer's receivers as named CT args (no sender entries).
-void emit_peer_receiver_allocations_ct_args(
+// A router's channel allocations as named CT args, for its kernel's channel counts:
+// - kernel_sender_channels_per_vc: the senders the kernel services in each VC (ACTUAL_VC{v}_SENDER_CHANNELS); must
+// equal
+//   the layout's per VC.
+// - num_kernel_sender_positions: the kernel's sender channel positions (NUM_SENDER_CHANNELS), serviced or not;
+// positions
+//   past the router's senders map to an empty entry.
+// - num_kernel_receiver_channels: the kernel's receiver channels (NUM_RECEIVER_CHANNELS); must equal the layout's.
+void emit_channel_allocations_ct_args(
     std::unordered_map<std::string, uint32_t>& named_args,
-    const RouterChannelLayout& peer_layout,
-    const FabricStaticSizedChannelsAllocator& local_allocator,
+    const RouterChannelLayout& layout,
+    const std::array<size_t, builder_config::MAX_NUM_VCS>& kernel_sender_channels_per_vc,
+    size_t num_kernel_sender_positions,
     size_t num_kernel_receiver_channels);
+
+// By VC, the link peer's receiver that this router's senders write into; none on a VC without senders.
+using PeerReceiversBySenderVc = std::array<std::optional<RouterChannelLayout::Channel>, builder_config::MAX_NUM_VCS>;
+
+// Those receivers from the peer's published layout; fails unless the peer has exactly one of each VC with senders. An
+// inter-domain router writes every VC into the peer domain's VC2 receiver, whose values arrive at connect: until then
+// `peer_layout`'s VC2 receiver stands in, if it has one.
+PeerReceiversBySenderVc resolve_peer_receivers(
+    const RouterChannelLayout& peer_layout,
+    const std::array<size_t, builder_config::MAX_NUM_VCS>& sender_channels_per_vc,
+    bool inter_domain);
+
+// The same as named CT args: an entry per receiver (REMOTE_ALLOC_ENTRY_<e>_BASE/_SLOTS), and each VC's entry
+// (REMOTE_RECEIVER_VC_<v>_ALLOC_ENTRY).
+void emit_peer_receiver_allocations_ct_args(
+    std::unordered_map<std::string, uint32_t>& named_args, const PeerReceiversBySenderVc& receivers);
 
 // Implementation of virtual print method
 inline void FabricStaticSizedChannelsAllocator::print(std::ostream& os) const {

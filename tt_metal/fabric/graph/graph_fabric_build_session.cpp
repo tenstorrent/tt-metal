@@ -310,8 +310,11 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     // only this host's meshes: the reference is sized for them, and other hosts' receivers come from the exchange
     graph_ = lower_to_physical(
         std::move(channels),
-        [&reference](const auto& sender_counts) {
-            return FabricStaticSizedChannelsAllocator(reference, sender_counts).get_layout();
+        [&](const LogicalRouter& router, const auto& sender_counts) {
+            auto layout = FabricStaticSizedChannelsAllocator(reference, sender_counts).get_layout();
+            assign_registers_by_position(
+                layout, fabric_context.get_builder_context().get_stream_assignment(router.port.node.mesh_id));
+            return layout;
         },
         [local = local_meshes(control_plane)](const FabricNodeId& node) { return local.contains(node.mesh_id); });
     std::map<std::pair<FabricNodeId, RoutingDirection>, std::vector<chan_id_t>> perimeter_chans;

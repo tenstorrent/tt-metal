@@ -35,8 +35,8 @@ using sender::WorkerChannel;
 struct Target {
     static constexpr uint32_t num_slots = inter_domain_relay_num_slots;
     static constexpr uint32_t last_slot_offset = (num_slots - 1) * channel_buffer_size;
-    // Its free-slots register (the doorbell): the table is by fabric position, the same on every router.
-    static constexpr uint32_t remote_free_slots_stream = sender_free_slots_streams[inter_domain_relay_sender_position];
+    // Its free-slots register (the doorbell), as the host names it
+    static constexpr uint32_t remote_free_slots_stream = inter_domain_relay_remote_free_slots_stream;
     // This router's copy of the target's free slots, which the target credits (a VC0 downstream register: a perimeter
     // router has no VC0 receiver, so nothing else here uses it; the host checks).
     static constexpr uint32_t local_credit_stream = inter_domain_relay_credit_stream;
@@ -56,9 +56,8 @@ struct Target {
         }
         return static_cast<uint8_t>(NUM_NOC_CMD_BUFS);
     }();
-    // A transaction ID for the copies: receiver channel 0's first. Receiver channel 0 (VC0) is never serviced on an
-    // inter-domain router (its peer sends only into VC2), so no receiver write carries it.
-    static constexpr uint8_t trid = RX_CH_TRID_STARTS[0];
+    // The copies' transaction ID, as the host picks it
+    static constexpr uint8_t trid = inter_domain_relay_trid;
 
     static_assert(!has_inter_domain_relay_target || (num_slots > 0 && num_slots <= stream_count_mask));
     static_assert(!has_inter_domain_relay_target || local_credit_stream != tt::tt_fabric::k_unused_stream_id);
