@@ -3184,4 +3184,11 @@ void call_ternary_sfpu_operation_quasar(
     }
 }
 
+// Ops the binary SFPU test sweeps with a VECTOR_MODE other than RC: max/min and float ADD, SUB, RSUB and MUL (calculate_sfpu_binary walks the faces).
+constexpr bool quasar_binary_op_takes_vector_mode(ckernel::BinaryOp op)
+{
+    return quasar_binary_op_is_max_min(op) || op == ckernel::BinaryOp::ADD || op == ckernel::BinaryOp::SUB || op == ckernel::BinaryOp::RSUB ||
+           op == ckernel::BinaryOp::MUL;
+}
+
 } // namespace test_utils
