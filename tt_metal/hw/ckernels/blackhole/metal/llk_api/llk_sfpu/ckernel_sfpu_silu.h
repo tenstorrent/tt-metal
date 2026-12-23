@@ -158,6 +158,7 @@ inline void calculate_silu() {
         // _sfpu_silu_bf16_ ends with a multiply, and the rounding to bfloat16 reads its result. The load of the
         // next row is issued between the two, where the rounding would otherwise wait a cycle. So x is loaded
         // one row ahead, and the last row is written out after the loop without a load behind it.
+        static_assert(ITERATIONS >= 1, "calculate_silu() loads the first row before its loop on a 16-bit Dest.");
         sfpi::vFloat x = sfpi::dst_reg[0];
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS - 1; d++) {
