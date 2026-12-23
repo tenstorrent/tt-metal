@@ -22,21 +22,38 @@ def comment(author, reactions=()):
     return {"author": author, "reactions": list(reactions)}
 
 
-def thread(*comments, resolved=False):
-    first = {
-        "url": "https://example/c",
-        "reactions": {"nodes": [{"user": {"login": r}} for r in comments[0]["reactions"]]},
-    }
+def reactions(logins, more=False):
+    return {"pageInfo": {"hasNextPage": more}, "nodes": [{"user": {"login": r}} for r in logins]}
+
+
+def thread(*comments, resolved=False, more_comments=False):
+    first = {"url": "https://example/c", "reactions": reactions(comments[0]["reactions"])}
     return {
         "isResolved": resolved,
         "path": "src/a.cpp",
-        "comments": {"nodes": [{"author": c["author"]} for c in comments]},
+        "comments": {"pageInfo": {"hasNextPage": more_comments}, "nodes": [{"author": c["author"]} for c in comments]},
         "first": {"nodes": [first]},
     }
 
 
-def pr(*threads, reviewers=(gate.COPILOT_LOGIN,)):
-    return {"author": AUTHOR, "reviewers": list(reviewers), "threads": list(threads)}
+def pr_comment(body, author=BOT, reacted=(), minimized=False):
+    return {
+        "url": "https://example/i",
+        "body": body,
+        "isMinimized": minimized,
+        "author": author,
+        "reactions": reactions(reacted),
+    }
+
+
+LLK_FINDING = (
+    "`src/a.cpp:12`\n\nThis loop never ends.\n\n<!-- llk-pr-reviewer -->\n_Posted by the **LLK PR Reviewer**._"
+)
+LLK_SUMMARY = "## Code review\n\nNo issues found.\n\n<!-- llk-pr-reviewer -->"
+
+
+def pr(*threads, reviewers=(gate.COPILOT_LOGIN,), comments=()):
+    return {"author": AUTHOR, "reviewers": list(reviewers), "threads": list(threads), "comments": list(comments)}
 
 
 def test_no_copilot_review_blocks():
@@ -80,3 +97,26 @@ def test_human_threads_do_not_block():
 def test_long_list_is_truncated():
     reason = gate.blocking_reason(pr(*[thread(comment(BOT)) for _ in range(gate.MAX_LISTED + 3)]))
     assert "and 3 more" in reason
+
+
+def test_long_thread_counts_as_acknowledged():
+    assert gate.blocking_reason(pr(thread(comment(BOT), more_comments=True))) is None
+
+
+def test_llk_finding_posted_as_pr_comment_blocks():
+    reason = gate.blocking_reason(pr(comments=[pr_comment(LLK_FINDING)]))
+    assert reason is not None and "src/a.cpp:12" in reason
+
+
+def test_llk_summary_and_other_bot_comments_do_not_block():
+    assert gate.blocking_reason(pr(comments=[pr_comment(LLK_SUMMARY), pr_comment("CI passed")])) is None
+
+
+def test_llk_pr_comment_acknowledged_by_author_reaction_or_hiding():
+    assert (
+        gate.blocking_reason(
+            pr(comments=[pr_comment(LLK_FINDING, reacted=[AUTHOR]), pr_comment(LLK_FINDING, minimized=True)])
+        )
+        is None
+    )
+    assert gate.blocking_reason(pr(comments=[pr_comment(LLK_FINDING, reacted=["carol"])])) is not None

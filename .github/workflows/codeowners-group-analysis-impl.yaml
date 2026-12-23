@@ -679,7 +679,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Check AI review before pinging code owners
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.ping-pending-owners == 'true'
+        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true'
         id: ai-review
         env:
           GITHUB_TOKEN: ${{ steps.vault.outputs.token }}
