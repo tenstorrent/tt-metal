@@ -21,7 +21,7 @@ from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.glm54 import runtime as glm54_runtime
 from models.demos.deepseek_v3_d_p.tt.glm54 import transformer as glm54_transformer
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
-from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
+from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer, mtp_lookahead_media_positions
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import glm_5_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
@@ -37,8 +37,33 @@ def _params(**overrides):
 
 
 def test_only_glm54_takes_media():
-    assert GLM54Adapter.supports_media
-    assert not GLM53Adapter.supports_media
+    assert GLM54Adapter.supports_media and GLM54Adapter.supports_mtp_media_rows
+    assert not GLM53Adapter.supports_media and not GLM53Adapter.supports_mtp_media_rows
+
+
+def _runner_globals(monkeypatch, **env):
+    from models.demos.common.prefill.runners import prefill_runner
+
+    monkeypatch.delenv("PREFILL_MANIFEST", raising=False)
+    monkeypatch.delenv("PREFILL_TTNN_CACHE", raising=False)  # the runner sets its default
+    env = {
+        "PREFILL_MODEL": "glm_5_4",
+        "PREFILL_MTP_LEVELS": "1",
+        "PREFILL_MEDIA_MAX_REFS": "4",
+        "PREFILL_USE_TRACE": "0",
+        "PREFILL_MTP_MEDIA_ROWS": "1",
+        **env,
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    return runpy.run_path(prefill_runner.__file__)
+
+
+def test_runner_takes_mtp_media_rows_only_with_mtp_and_media(monkeypatch, expect_error):
+    assert _runner_globals(monkeypatch)["MTP_MEDIA_ROWS"]
+    for off in ("PREFILL_MTP_LEVELS", "PREFILL_MEDIA_MAX_REFS"):
+        with expect_error(AssertionError, "PREFILL_MTP_MEDIA_ROWS=1 needs"):
+            _runner_globals(monkeypatch, **{off: "0"})
 
 
 def _runner_globals(monkeypatch, **env):
@@ -110,7 +135,7 @@ def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(
     monkeypatch.setattr(glm54_runtime, "TtGlm54Runtime", built)
     monkeypatch.setattr(glm54_runtime.TtGlm54RuntimeConfig, "extend", classmethod(lambda cls, base, **kw: base))
     monkeypatch.setattr(GLM54Adapter, "loop_gate_weights", lambda self, hf_config: [])
-    params = _params(loop_passes=None, media_max_refs=max_refs)
+    params = _params(loop_passes=None, media_max_refs=max_refs, mtp_media_rows=False)
     kw = dict(mesh_device=None, hf_config=None, params=params, runtime_config=None)
     GLM54Adapter()._new_runtime(**kw)
     assert built.call_args.kwargs["media_embedding_reader"] is reader
@@ -143,6 +168,15 @@ def _runtime(reader=True, **config):
 def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match):
     with expect_error(ValueError, match):
         _runtime(**config).prefill_chunk(None, None, 0, 0, 32, media_refs=[REF])
+
+
+@pytest.mark.parametrize(
+    "override", [{"is_first_rank": False}, {"is_last_rank": False}, {"use_trace": True}, {"mtp_levels": 0}]
+)
+def test_runtime_refuses_mtp_media_rows_off_an_eager_single_rank_with_mtp(expect_error, override):
+    config = {"mtp_media_rows": True, "mtp_levels": 1, "is_first_rank": True, "is_last_rank": True, "use_trace": False}
+    with expect_error(ValueError, "eager single-rank runtime with MTP only"):
+        TtGlm54Runtime(None, None, {}, SimpleNamespace(**{**config, **override}))
 
 
 @pytest.mark.parametrize(
@@ -235,6 +269,54 @@ def test_transformer_splices_the_mtp_trunk_it_is_given(monkeypatch):
     model.embed.assert_not_called()
     assert spliced == [("trunk", [PrefillChunk(0, 0, 32)], (REF,))]
     assert layers["h"] == "spliced" and layers["input_is_embedded"]
+
+
+@pytest.mark.parametrize("mtp_media_rows", [False, True])
+def test_transformer_splices_the_mtp_union_only_with_mtp_media_rows(monkeypatch, mtp_media_rows):
+    spliced = []
+    monkeypatch.setattr(TtPrefillTransformer, "forward", lambda self, h, **kwargs: None)
+    model = _transformer(mtp_media_rows=mtp_media_rows)
+    model._splice_media = lambda emb, chunks, refs, **mtp: spliced.append(mtp)
+    model.forward("trunk", actual_start=0, actual_end=32, input_is_embedded=True, mtp_union="union", provided_levels=1)
+    assert spliced == [{"union": "union", "provided_levels": 1} if mtp_media_rows else {}]
+
+
+@pytest.mark.parametrize(
+    "start, end, provided_levels, want",
+    [
+        (0, 128, 2, [[64, 65], [128, 129]]),
+        (0, 128, 1, [[64, 65], [128, -1]]),  # the next chunk provides one token
+        (32, 160, 2, [[160, 161], [128, 129]]),  # chip 0 holds 32..63 and 128..159
+        (32, 100, 0, [[64, 65], [-1, -1]]),  # chip 0's second run starts past the end: chip 1's first positions
+    ],
+)
+def test_mtp_lookahead_takes_image_rows_at_its_prompt_positions(start, end, provided_levels, want):
+    positions = mtp_lookahead_media_positions(PrefillChunk(0, start, end), 2, 64, 2, 4, provided_levels)
+    assert positions.tolist() == [row + [-1, -1] for row in want]
+
+
+def test_warm_media_splices_an_mtp_union_with_mtp_media_rows(monkeypatch):
+    union, built, spliced = Mock(trunk="trunk"), [], []
+    monkeypatch.setattr(glm54_transformer.ttnn, "from_torch", lambda t, **kwargs: t.shape[-1])
+    monkeypatch.setattr(glm54_transformer.ttnn, "ShardTensor2dMesh", Mock())
+    monkeypatch.setattr(glm54_transformer.ttnn, "deallocate", Mock())
+    monkeypatch.setattr(
+        glm54_transformer.MTPUnionEmbedding,
+        "from_ids",
+        lambda ids, mtp_ids, embed_fn, **kw: built.append((ids, mtp_ids, kw)) or union,
+    )
+    model = _transformer(
+        mtp_media_rows=True,
+        num_mtp_levels=1,
+        mesh_device=SimpleNamespace(shape=(2, 4)),
+        sp_axis=0,
+        embed=SimpleNamespace(emb_dim=8),
+    )
+    model._splice_media = lambda emb, chunks, refs, rows_of, **mtp: spliced.append((emb, chunks, mtp))
+    model.warm_media([REF], 64)
+    assert built == [(32, 32, {"num_levels": 1})]  # one chip's 32 trunk ids, one 32-row lookahead block
+    assert spliced == [("trunk", [PrefillChunk(0, 0, 64)], {"union": union})]
+    union.deallocate.assert_called_once()
 
 
 def test_splice_refuses_a_forward_its_buffers_were_not_built_for(expect_error):

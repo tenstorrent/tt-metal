@@ -8,7 +8,9 @@ position 0, one straddles the two SP chips' halves of the second chunk, and the 
 forwards splice it; the request ends with it, so the third chunk is partial. The hidden state the layers get must equal
 the host embedding with the image rows written over the image positions (HF's masked_scatter), bit for bit, and serving
 must compile no program that compile() did not. With MTP, the MTP union must still hold the token embeddings after the
-layers ran, including the second chunk's lookahead, which falls on two images."""
+layers ran, including the second chunk's lookahead, which falls on two images. With mtp_media_rows the union takes the
+image rows instead: its splice is called directly, since only a last rank (whose MTP layer needs real weights) gets the
+union in its forward."""
 
 import numpy as np
 import pytest
@@ -16,7 +18,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.common.prefill.prefill_chunk import MediaRef
+from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.common.prefill.runners.runner_utils import MTP_PAD_TOKEN_ID, SP_AXIS, TP_AXIS, num_mtp_tokens
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import synthetic_gates
@@ -104,6 +106,7 @@ def _runtime(mesh_device, device_params, config, state_dict, reader, mtp_levels)
             **cache,
         ),
     )
+    rt.model.mtp_media_rows = bool(mtp_levels)  # warm the MTP splices too; this non-last rank gets no union
     rt.compile(caches)  # warms the splice too (TtGlm54Runtime._warm_media)
     return rt, caches
 
@@ -173,15 +176,29 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch, 
 
     monkeypatch.setattr(TtPrefillTransformer, "forward", tap)
     monkeypatch.setattr(MTPUnionEmbedding, "from_ids", lambda *a, **kw: unions.append(from_ids(*a, **kw)) or unions[-1])
+    chunks = [(start, min(start + CHUNK, END)) for start in (0, CHUNK, 2 * CHUNK)]
+    refs_in = lambda start, end: [r for r in refs if r.start_pos < end and r.end_pos > start]
+    spliced = []
     try:
-        for start in (0, CHUNK, 2 * CHUNK):
-            end = min(start + CHUNK, END)
-            chunk_refs = [r for r in refs if r.start_pos < end and r.end_pos > start]
+        for start, end in chunks:
             chunk_ids = ids[start : start + CHUNK].tolist()
             mtp = {}
             if mtp_levels:
                 mtp["mtp_tokens"] = rt.make_mtp_tokens_input(mtp_ids[start : start + CHUNK + n_mtp].tolist())
-            rt.prefill_chunk(rt.make_chunk_input(chunk_ids), caches, 0, start, end, media_refs=chunk_refs, **mtp)
+            rt.prefill_chunk(
+                rt.make_chunk_input(chunk_ids), caches, 0, start, end, media_refs=refs_in(start, end), **mtp
+            )
+        for start, end in chunks if mtp_levels else ():
+            union = from_ids(
+                rt.make_chunk_input(ids[start : start + CHUNK].tolist()),
+                rt.make_mtp_tokens_input(mtp_ids[start : start + CHUNK + n_mtp].tolist()),
+                rt.model.mtp_embed_ids,
+                num_levels=mtp_levels,
+            )
+            provided = mtp_levels if end == start + CHUNK else 0
+            chunk = [PrefillChunk(0, start, end)]
+            rt.model._splice_media(union.trunk, chunk, refs_in(start, end), union=union, provided_levels=provided)
+            spliced.append([rows_of(part) for part in union.parts])
         ttnn.synchronize_device(mesh_device)
         served = mesh_device.num_program_cache_entries()
     finally:
@@ -195,11 +212,16 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch, 
     assert served == programs, "serving compiled a program that compile() did not"
     if not mtp_levels:
         return
-    embed = state_dict["embed_weight"].float()
-    assert len(mtp_rows) == 3
-    for start, (trunk, lookahead) in zip((0, CHUNK, 2 * CHUNK), mtp_rows):
-        assert torch.equal(trunk, embed[ids[start : start + CHUNK]]), f"chunk at {start}: MTP trunk"
-        for c in range(SP):
-            pos = start + (c + 1) * (CHUNK // SP)  # chip c's first lookahead slot (prepare_prefill_mtp_tokens)
-            if pos < END:
-                assert torch.equal(lookahead[c * n_mtp], embed[ids[pos]]), f"chunk at {start}: chip {c}'s lookahead"
+    for union_rows, rows, what in (
+        (mtp_rows, state_dict["embed_weight"][ids].float(), "tokens"),
+        (spliced, want, "images"),
+    ):
+        assert len(union_rows) == 3
+        for (start, _), (trunk, lookahead) in zip(chunks, union_rows):
+            assert torch.equal(trunk, rows[start : start + CHUNK]), f"{what}, chunk at {start}: MTP trunk"
+            for c in range(SP):
+                pos = start + (c + 1) * (CHUNK // SP)  # chip c's first lookahead slot (prepare_prefill_mtp_tokens)
+                if pos < END:
+                    assert torch.equal(
+                        lookahead[c * n_mtp], rows[pos]
+                    ), f"{what}, chunk at {start}: chip {c}'s lookahead"

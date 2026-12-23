@@ -287,6 +287,8 @@ CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS)
 # metadata grows: D2D records, D2H acks and the indices channel keep their sizes.
 MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
 assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
+# The MTP layer takes the image rows at the media positions instead of the token embeddings.
+MTP_MEDIA_ROWS = os.environ.get("PREFILL_MTP_MEDIA_ROWS", "0") == "1"
 H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
 
 # With MTP the D2D record carries one provided-levels word per chunk after the chunk metadata.
@@ -376,6 +378,12 @@ assert not (
 assert not (
     MEDIA_MAX_REFS and DFLASH_ENABLED
 ), "PREFILL_MEDIA_MAX_REFS>0 with PREFILL_DFLASH=1 is not tested: run media without the DFlash drafter"
+assert not MTP_MEDIA_ROWS or (
+    MTP_LEVELS and MEDIA_MAX_REFS and not USE_TRACE and _CAPABILITIES.supports_mtp_media_rows
+), (
+    f"PREFILL_MTP_MEDIA_ROWS=1 needs PREFILL_MTP_LEVELS>0, PREFILL_MEDIA_MAX_REFS>0, PREFILL_USE_TRACE=0 and a model "
+    f"that splices the MTP layer's input ({ADAPTER.name!r}: {_CAPABILITIES.supports_mtp_media_rows})"
+)
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
 _H2D_PAGE_BYTES = (
@@ -1827,6 +1835,7 @@ def main() -> None:
             mtp_decode_levels=MTP_DECODE_LEVELS,
             forward_chunks=FORWARD_CHUNKS,
             media_max_refs=MEDIA_MAX_REFS,
+            mtp_media_rows=MTP_MEDIA_ROWS,
             weight_cache_path=ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS),
             tp_shard_kv=TP_SHARD_KV,
             sp_axis=SP_AXIS,

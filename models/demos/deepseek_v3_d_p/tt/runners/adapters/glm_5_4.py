@@ -13,9 +13,10 @@
 * Caches: a stage running loop pass 2 (one rank, or G2) keeps pass 2's window in a ring past each slot's pass-1
   positions (``kv_cache_slot_rows``, ``tt.mla.two_bank``).
 * Media (``supports_media``): the first rank splices image rows from the media embedding store over the token
-  embeddings (``TtGlm54Transformer.forward``), eagerly; the MTP layer keeps the image positions' token embeddings. The
-  rows are GLM-5.3-Flash's vision tower at 6144 on synthetic weights (``glm53_flash/multimodal``), and the image token
-  is Flash's, so the released checkpoint takes no media until GLM-5.4's own vision tower is wired in.
+  embeddings (``TtGlm54Transformer.forward``), eagerly. The MTP layer keeps the image positions' token embeddings, or
+  takes the image rows too on a single rank with PREFILL_MTP_MEDIA_ROWS=1 (``supports_mtp_media_rows``). The rows are
+  GLM-5.3-Flash's vision tower at 6144 on synthetic weights (``glm53_flash/multimodal``), and the image token is
+  Flash's, so the released checkpoint takes no media until GLM-5.4's own vision tower is wired in.
 * Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
   is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
 """
@@ -53,6 +54,7 @@ class GLM54Adapter(GLM53Adapter):
     supports_packed_forward_indexer_indices = False
     supports_packed_forward_mtp = False
     supports_media = True
+    supports_mtp_media_rows = True
 
     def __init__(self):
         # GLM-5.3 remains the explicit synthetic-weight baseline for the existing benchmark.
@@ -161,7 +163,10 @@ class GLM54Adapter(GLM53Adapter):
         from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 
         config = TtGlm54RuntimeConfig.extend(
-            runtime_config, loop_passes=params.loop_passes, loop_gates=self.loop_gate_weights(hf_config)
+            runtime_config,
+            loop_passes=params.loop_passes,
+            loop_gates=self.loop_gate_weights(hf_config),
+            mtp_media_rows=params.mtp_media_rows,
         )
         reader = _open_media_reader(hf_config, params)
         try:

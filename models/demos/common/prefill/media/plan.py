@@ -54,7 +54,20 @@ def plan_media_splice(
     [sp, s_local].
     """
     positions = torch.cat([_positions(c.actual_start, sp, chunk_local) for c in chunks], dim=1)
+    ends = torch.tensor([c.actual_end for c in chunks]).repeat_interleave(chunk_local)
     chunk_of = torch.arange(len(chunks)).repeat_interleave(chunk_local).expand(sp, -1)
+    return _plan(refs, rows_of, torch.where(positions < ends, positions, -1), chunk_of, by_position)
+
+
+def plan_media_splice_at(refs: list[MediaRef], positions: torch.Tensor, rows_of: Callable) -> SplicePlan:
+    """plan_media_splice by position over the caller's [sp, rows] grid of positions (-1 = keep the token), for one
+    chunk's refs."""
+    return _plan(refs, rows_of, positions, None, by_position=True)
+
+
+def _plan(refs, rows_of, positions, chunk_of, by_position) -> SplicePlan:
+    """The plan over ``positions`` (-1 = keep the token). With ``chunk_of``, a ref covers only its chunk's columns."""
+    sp = positions.shape[0]
     flat_pos = positions.flatten()
 
     ref_rows = [rows_of(ref) for ref in refs]
@@ -62,9 +75,10 @@ def plan_media_splice(
     for j, ref in enumerate(refs):
         if len(ref_rows[j]) != ref.num_tokens:
             raise ValueError(f"{ref}: rows_of returned {len(ref_rows[j])} rows")
-        c = chunks[ref.chunk_index]
-        lo, hi = max(ref.start_pos, c.actual_start), min(ref.end_pos, c.actual_end)
-        sel = ((chunk_of == ref.chunk_index) & (positions >= lo) & (positions < hi)).flatten().nonzero().flatten()
+        covered = (positions >= ref.start_pos) & (positions < ref.end_pos)
+        if chunk_of is not None:
+            covered &= chunk_of == ref.chunk_index
+        sel = covered.flatten().nonzero().flatten()
         flats.append(sel)
         ref_id.append(torch.full_like(sel, j))
         row_in_ref.append(flat_pos[sel] - ref.start_pos)

@@ -173,6 +173,14 @@ class MTPUnionEmbedding:
         assert self._parts, "union embedding already deallocated"
         return list(self._parts)
 
+    def replace_part(self, i: int, part: ttnn.Tensor) -> None:
+        """Make ``part`` row block ``i``, freeing the block it replaces. Before anything is built from the union."""
+        old = self._parts[i]
+        assert list(part.shape) == list(old.shape), f"row block {i} is {list(old.shape)}, not {list(part.shape)}"
+        assert not self.has_derived, "a row block is replaced before any window is built from the union"
+        ttnn.deallocate(old)
+        self._parts[i] = part
+
     @property
     def num_mtp_tokens(self) -> int:
         """Rows the union holds past this chip's trunk shard: ``U - window_len``."""

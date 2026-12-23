@@ -12,7 +12,8 @@ G1 returns fresh handoff buffers per chunk and G2 takes the received segments as
 
 Media: the first rank of an eager runtime takes the chunk's ``media_refs`` and its model splices their image rows, read
 from ``media_embedding_reader`` (which ``release_trace`` closes), over the token embeddings. With MTP, the MTP layer
-still takes the image positions' token embeddings: the splice leaves the MTP union's rows as they are.
+still takes the image positions' token embeddings: the splice leaves the MTP union's rows as they are, unless
+``mtp_media_rows`` (eager, single rank), with which it splices them too.
 """
 
 from __future__ import annotations
@@ -38,10 +39,12 @@ class TtGlm54RuntimeConfig(TtPrefillRuntimeConfig):
     loop_passes: Optional[tuple] = None
     # The damp gates' host weights, one dict per loop pass (reference.glm_5_4.synthetic_gates form).
     loop_gates: Optional[list] = None
+    # The MTP layer takes the image rows at the media positions (eager, single rank).
+    mtp_media_rows: bool = False
 
     @classmethod
     def extend(cls, base: TtPrefillRuntimeConfig, **loop_fields) -> "TtGlm54RuntimeConfig":
-        """``base``'s fields plus the loop fields."""
+        """``base``'s fields plus GLM-5.4's own."""
         return cls(**{f.name: getattr(base, f.name) for f in fields(base)}, **loop_fields)
 
 
@@ -52,6 +55,12 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self, mesh_device, hf_config, state_dict: dict, config: TtGlm54RuntimeConfig, media_embedding_reader=None
     ):
         """media_embedding_reader: the first rank's EmbeddingReader, or None when this run splices no images."""
+        if config.mtp_media_rows and (
+            not config.mtp_levels or config.use_trace or not (config.is_first_rank and config.is_last_rank)
+        ):
+            raise ValueError(
+                "mtp_media_rows splices the MTP layer's input on an eager single-rank runtime with MTP only"
+            )
         # The loop handoff, built at compile(): the stage's handoff shape and cache layers, the sending stage's
         # persistent buffers (traced), the receiving stage's persistent inbound buffers.
         self._loop_handoff = None
@@ -60,6 +69,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._loop_handoff_in = None
         super().__init__(mesh_device, hf_config, state_dict, config)
         self.media_embedding_reader = self.model.media_embedding_reader = media_embedding_reader
+        self.model.mtp_media_rows = config.mtp_media_rows
 
     def _mtp_config_and_cache(self, k: int):
         if getattr(self.hf_config, "model_type", None) != "glm_loop_text":
