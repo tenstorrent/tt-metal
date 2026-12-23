@@ -301,7 +301,7 @@ Tensor prod_result_computation_WH_B0(
     auto input_cpu_tensor = input_tensor.cpu();
     ttsl::Span<const float> input_buffer = tt::tt_metal::host_buffer::get_as<float>(input_cpu_tensor);
     const ttnn::Shape input_tensor_strides = input_tensor.strides();
-    // Multiply in double and round to T once.
+    // Multiply in double; only the conversion to T rounds (through float for bfloat16).
     double result = 1.0;
     for (int i = 0; i < tt::constants::TILE_HW; ++i) {
         result *= input_buffer[i];

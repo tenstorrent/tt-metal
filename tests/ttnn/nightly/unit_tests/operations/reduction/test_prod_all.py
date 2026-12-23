@@ -110,8 +110,8 @@ def test_prod(shapes, npu_dtype, device):
 
 
 # Accuracy against the exact (float64) product of the stored inputs, on ordinary non-dyadic data.
-# float32 meets the numerics spec's 1e-5 relative bound; bfloat16 is one rounding of the result.
-ACCURACY_REL_BOUND = {ttnn.float32: 1e-05, ttnn.bfloat16: 1e-02}
+# float32 meets the numerics spec's 1e-5 relative bound; bfloat16 is one round-to-nearest of the result (< 2^-8).
+ACCURACY_REL_BOUND = {ttnn.float32: 1e-05, ttnn.bfloat16: 4e-03}
 
 
 def _prod_relative_error(torch_input, device, npu_dtype):
@@ -144,6 +144,17 @@ def test_prod_all_accuracy(shape, low, high, npu_dtype, device):
 
     bound = ACCURACY_REL_BOUND[npu_dtype]
     assert abs(rel_error) <= bound, f"relative error {rel_error} exceeds {bound}"
+
+
+def test_prod_all_float32_long_reduction(device):
+    # 262144 fp32 roundings alone exceed the 1e-5 spec here: torch.prod in float32 is also above 1e-5 on this input.
+    torch.manual_seed(0)
+    torch_input = torch.empty([1, 1, 512, 512]).uniform_(0.998, 1.002)
+
+    rel_error, golden, got = _prod_relative_error(torch_input, device, ttnn.float32)
+    logger.info(f"golden={golden} got={got} rel_error={rel_error}")
+
+    assert abs(rel_error) <= 2e-05, f"relative error {rel_error} exceeds 2e-05"
 
 
 BLOCK_FLOAT_DTYPES = (ttnn.bfloat8_b, ttnn.bfloat4_b)

@@ -116,8 +116,8 @@ def test_prod_dims_block_float(dim, npu_dtype, device):
 
 
 # Bounds as in test_prod_all.py: float32 meets the numerics spec's 1e-5 relative bound; bfloat16 is
-# one rounding of the result.
-DIM_ACCURACY_REL_BOUND = {ttnn.float32: 1e-05, ttnn.bfloat16: 1e-02}
+# one round-to-nearest of the result (< 2^-8).
+DIM_ACCURACY_REL_BOUND = {ttnn.float32: 1e-05, ttnn.bfloat16: 4e-03}
 
 
 @pytest.mark.parametrize("npu_dtype", (ttnn.float32, ttnn.bfloat16), ids=["float32", "bfloat16"])
@@ -143,13 +143,16 @@ def test_prod_dim_accuracy(dim, num_factors, npu_dtype, device):
 @pytest.mark.parametrize("npu_dtype", (ttnn.float32, ttnn.bfloat16), ids=["float32", "bfloat16"])
 @pytest.mark.parametrize("dim", (None, 0, -1), ids=["all", "dim0", "dim-1"])
 def test_prod_exact(dim, npu_dtype, device):
-    # Factors of 0.5, 1 and 2 multiply exactly, so any mismatch is a wrong product rather than rounding.
+    # Factors of 0, ±0.5, ±1 and ±2 multiply exactly, so any mismatch is a wrong product rather than rounding.
     torch.manual_seed(0)
     shape = [8, 1, TILE_HEIGHT, TILE_WIDTH] if dim == 0 else [1, 1, TILE_HEIGHT, 2 * TILE_WIDTH]
     torch_input = torch.ones(shape)
     flat = torch_input.view(-1)
     num_set = 16 if dim is None else flat.numel() // 2
-    flat[torch.randperm(flat.numel())[:num_set]] = torch.tensor([0.5, 2.0])[torch.randint(0, 2, (num_set,))]
+    factors = torch.tensor([0.5, 2.0, -0.5, -2.0, -1.0])
+    flat[torch.randperm(flat.numel())[:num_set]] = factors[torch.randint(0, len(factors), (num_set,))]
+    if dim is not None:
+        flat[torch.randperm(flat.numel())[:4]] = 0.0
     golden = torch.prod(torch_input) if dim is None else torch.prod(torch_input, dim=dim)
 
     tt_input = ttnn.from_torch(torch_input, dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device)
