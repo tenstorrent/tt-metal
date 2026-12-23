@@ -176,7 +176,8 @@ core::TTProfiler& AutoContext::get_profiler() {
     return *m_profiler;
 }
 
-void AutoContext::load_sub_devices(std::vector<tt::tt_metal::CoreRangeSet> cores, core::SubDeviceOrdering ordering) {
+void AutoContext::load_sub_devices(
+    std::vector<tt::tt_metal::CoreRangeSet> cores, core::SubDeviceOrdering ordering, core::SubDeviceQueues queues) {
     if (!m_device) {
         throw std::runtime_error("load_sub_devices needs an open device.");
     }
@@ -184,7 +185,7 @@ void AutoContext::load_sub_devices(std::vector<tt::tt_metal::CoreRangeSet> cores
         throw std::runtime_error("A sub-device split is already loaded. Unload it first.");
     }
     // The split's constructor is private to AutoContext, so make_unique can't reach it.
-    m_sub_device_split.reset(new core::SubDeviceSplit(m_device->get_device(), std::move(cores), ordering));
+    m_sub_device_split.reset(new core::SubDeviceSplit(m_device->get_device(), std::move(cores), ordering, queues));
 }
 
 void AutoContext::unload_sub_devices() {

@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """What the Python bindings of the sub-device split add: scopes as context managers, the current sub-device's cores
-reaching ttnn ops, and explicit ordering. tests/core/sub_devices_test.cpp tests the split itself, including that waits
-order work. The tests split off the last two Tensix columns as sub-device 1; sub-device 0 has the rest."""
+reaching ttnn ops, explicit ordering, and the choice of queues. tests/core/sub_devices_test.cpp tests the split itself,
+including that waits order work. The tests split off the last two Tensix columns as sub-device 1; sub-device 0 has the
+rest."""
 
 from __future__ import annotations
 
@@ -143,3 +144,15 @@ def test_a_wait_needs_a_sub_device_of_the_split(device, expect_error):
             ttml.core.wait_for_sub_device(device, 2)
     with _split(device, ordering=ttml.core.SubDeviceOrdering.IN_ORDER):
         ttml.core.wait_for_sub_device(device, 1)  # Every switch waits, so this does nothing.
+
+
+def test_the_choice_of_queues_reaches_python(device, expect_error):
+    # The device has one command queue, too few for a queue per sub-device.
+    with expect_error(RuntimeError, "a command queue for each of the split's 2 sub-devices, but the device has 1"):
+        ttml.autograd.AutoContext.get_instance().load_sub_devices(
+            _split_off_last_columns(device),
+            ordering=ttml.core.SubDeviceOrdering.EXPLICIT,
+            queues=ttml.core.SubDeviceQueues.ONE_PER_SUB_DEVICE,
+        )
+    with _split(device, queues=ttml.core.SubDeviceQueues.SHARED):
+        assert ttml.core.current_sub_device(device) == ttnn.SubDeviceId(0)

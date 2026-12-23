@@ -206,11 +206,11 @@ CoreCoord origin_grid(const CoreRangeSet& cores) {
 }  // namespace
 
 SubDeviceSplit::SubDeviceSplit(
-    tt::tt_metal::distributed::MeshDevice& device, std::vector<CoreRangeSet> cores, SubDeviceOrdering ordering) :
-    m_device(&device),
-    m_cores(std::move(cores)),
-    m_ordering(ordering),
-    m_queue(ttnn::get_current_command_queue_id_for_thread()) {
+    tt::tt_metal::distributed::MeshDevice& device,
+    std::vector<CoreRangeSet> cores,
+    SubDeviceOrdering ordering,
+    SubDeviceQueues queues) :
+    m_device(&device), m_cores(std::move(cores)), m_ordering(ordering), m_queue_mode(queues) {
     const std::lock_guard lock(g_load_mutex);
     TT_FATAL(g_split.load() == nullptr, "A sub-device split is already loaded.");
     TT_FATAL(
@@ -228,8 +228,33 @@ SubDeviceSplit::SubDeviceSplit(
     for (std::size_t i = 0; i < m_cores.size(); ++i) {
         TT_FATAL(!m_cores[i].empty(), "Sub-device {} of the split has no cores.", i);
     }
+    const ttnn::QueueId loading_queue = ttnn::get_current_command_queue_id_for_thread();
     TT_FATAL(
-        *m_queue < device.num_hw_cqs(), "This thread uses command queue {}, which the device doesn't have.", *m_queue);
+        *loading_queue < device.num_hw_cqs(),
+        "This thread uses command queue {}, which the device doesn't have.",
+        *loading_queue);
+    if (queues == SubDeviceQueues::OnePerSubDevice) {
+        TT_FATAL(
+            ordering == SubDeviceOrdering::Explicit,
+            "A queue per sub-device needs explicit ordering. In order, work on different sub-devices doesn't overlap, "
+            "so a queue each would only add waits.");
+        TT_FATAL(
+            m_cores.size() <= device.num_hw_cqs(),
+            "A queue per sub-device needs a command queue for each of the split's {} sub-devices, but the device has "
+            "{}.",
+            m_cores.size(),
+            device.num_hw_cqs());
+        TT_FATAL(
+            *loading_queue == 0,
+            "With a queue per sub-device, work outside scopes runs on sub-device 0 and its queue, queue 0, but this "
+            "thread uses queue {}. Load the split from queue 0.",
+            *loading_queue);
+        for (std::size_t i = 0; i < m_cores.size(); ++i) {
+            m_queues.emplace_back(static_cast<uint8_t>(i));
+        }
+    } else {
+        m_queues.assign(m_cores.size(), loading_queue);
+    }
     std::vector<tt::tt_metal::SubDevice> sub_devices;
     sub_devices.reserve(m_cores.size());
     for (const auto& tensix_cores : m_cores) {
@@ -294,6 +319,13 @@ void SubDeviceSplit::unload() {
     if (!m_loaded) {
         return;
     }
+    // Deselect the queues the split's scopes still have selected. Only the loading thread's selection can be changed
+    // from that thread, so a split unloaded on another thread leaves them selected there.
+    if (serves_calling_thread()) {
+        for (auto left = std::exchange(m_selected_queues, 0); left > 0; --left) {
+            (void)ttnn::core::pop_current_command_queue_id_for_thread();
+        }
+    }
     // Another manager loaded over the split's isn't the split's to clear.
     if (m_device->get_active_sub_device_manager_id() == m_manager) {
         // Synchronize waits only for the stall group unless told which sub-devices to wait for.
@@ -350,10 +382,18 @@ void SubDeviceSplit::wait_for(SubDeviceId sub_device) {
 }
 
 void SubDeviceSplit::wait(SubDeviceId sub_device) {
-    // An event on the sub-device holds every later command on the queue until its work so far is done. The host doesn't
-    // wait.
-    (void)ttnn::core::current_mesh_command_queue(*m_device, m_queue)
-        .enqueue_record_event(std::array<SubDeviceId, 1>{sub_device});
+    // An event on the sub-device holds every later command on its queue until the sub-device's work so far is done.
+    // With a queue per sub-device, the other queues wait for the event too. The host doesn't wait.
+    const ttnn::QueueId queue = m_queues[*sub_device];
+    const auto event =
+        m_device->mesh_command_queue(*queue).enqueue_record_event(std::array<SubDeviceId, 1>{sub_device});
+    if (m_queue_mode == SubDeviceQueues::OnePerSubDevice) {
+        for (const ttnn::QueueId other : m_queues) {
+            if (other != queue) {
+                m_device->mesh_command_queue(*other).enqueue_wait_for_event(event);
+            }
+        }
+    }
     if (m_unwaited == sub_device) {
         m_unwaited.reset();
     }
@@ -417,6 +457,11 @@ std::optional<std::string> SubDeviceSplit::close_scope(const SubDeviceScope& sco
     }
     if (open == m_scopes.rbegin()) {
         m_scopes.pop_back();
+        // A failed split leaves the thread's queue as it is until it unloads.
+        if (m_queue_mode == SubDeviceQueues::OnePerSubDevice && !failure().has_value()) {
+            --m_selected_queues;
+            (void)ttnn::core::pop_current_command_queue_id_for_thread();
+        }
         return std::nullopt;
     }
     std::string failure = fmt::format(
@@ -445,20 +490,40 @@ std::optional<std::string> SubDeviceSplit::fail_scope_closed_elsewhere(SubDevice
 
 SubDeviceId SubDeviceSplit::current_sub_device() const {
     check_thread();
+    return innermost_sub_device();
+}
+
+SubDeviceId SubDeviceSplit::innermost_sub_device() const {
     return m_scopes.empty() ? SubDeviceId{0} : m_scopes.back().second;
 }
 
 void SubDeviceSplit::check_orderable(std::string_view what) const {
     const ttnn::QueueId queue = ttnn::get_current_command_queue_id_for_thread();
+    const SubDeviceId current = innermost_sub_device();
+    const ttnn::QueueId expected = m_queues[*current];
+    if (queue != expected) {
+        if (m_queue_mode == SubDeviceQueues::Shared) {
+            TT_THROW(
+                "{} runs on command queue {}, but the sub-device split orders only queue {}, where it was loaded.",
+                what,
+                *queue,
+                *expected);
+        }
+        TT_THROW(
+            "{} runs on command queue {}, but sub-device {} runs on queue {}. Its scope selects that queue, so don't "
+            "select another one while it is current.",
+            what,
+            *queue,
+            *current,
+            *expected);
+    }
+    const auto captures = [this](ttnn::QueueId split_queue) {
+        return m_device->mesh_command_queue(*split_queue).trace_id().has_value();
+    };
+    const bool capturing = ttnn::device_operation::detail::is_recording_command_list() ||
+                           std::any_of(m_queues.begin(), m_queues.end(), captures);
     TT_FATAL(
-        queue == m_queue,
-        "{} runs on command queue {}, but the sub-device split orders only queue {}, where it was loaded.",
-        what,
-        *queue,
-        *m_queue);
-    TT_FATAL(
-        !ttnn::device_operation::detail::is_recording_command_list() &&
-            !ttnn::core::current_mesh_command_queue(*m_device, queue).trace_id().has_value(),
+        !capturing,
         "{} is being captured into a trace or command list. The sub-device split can't order replays, so captures "
         "need a split with one sub-device, or none.",
         what);
@@ -530,6 +595,10 @@ SubDeviceScope::SubDeviceScope(SubDeviceId sub_device) : m_sub_device(sub_device
     (void)split->cores(sub_device);  // Throws if there is no such sub-device.
     m_split = split->m_manager;
     split->m_scopes.emplace_back(this, sub_device);
+    if (split->m_queue_mode == SubDeviceQueues::OnePerSubDevice) {
+        ttnn::core::push_current_command_queue_id_for_thread(split->m_queues[*sub_device]);
+        ++split->m_selected_queues;
+    }
 }
 
 SubDeviceScope::~SubDeviceScope() {
