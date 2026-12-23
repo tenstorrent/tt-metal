@@ -123,7 +123,8 @@ def check_noc_status(
 
 def run(args, context: Context):
     BLOCK_TYPES_TO_CHECK = ["tensix", "idle_eth"]
-    RISC_CORES_TO_CHECK = ["brisc", "erisc", "erisc0", "erisc1"]
+    # erisc1 is not checked as its own counts stay 0, erisc0 handles the main traffic.
+    RISC_CORES_TO_CHECK = ["brisc", "erisc", "erisc0"]
     # Dictionary of corresponding variables and registers to check
     VAR_TO_REG_MAP = {
         "noc_reads_num_issued": "NIU_MST_RD_RESP_RECEIVED",
