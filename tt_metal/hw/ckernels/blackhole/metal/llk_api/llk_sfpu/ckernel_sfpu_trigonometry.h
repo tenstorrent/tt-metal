@@ -659,12 +659,10 @@ inline void calculate_acos() {
     }
 }
 
-// Constants of _sfpu_quarter_exp_abs_ that calculate_cosh keeps in LRegs across its row loop (sfpi does not hoist
-// a literal out of a loop: each fp32 literal is an SFPLOADI pair per row). The rest stay literals in the row,
-// placed where the row needs a word between two dependent SFPMADs anyway.
-constexpr float COSH_FP32_NEG_LN2_LO = -1.42860677e-6f;
-constexpr float COSH_FP32_C1 = 8.37312452e-3f;
-constexpr float COSH_FP32_C2 = 4.16695364e-2f;
+// Constants of _sfpu_quarter_exp_abs_ that calculate_cosh keeps in LRegs across its row loop (sfpi 8.7.0 does not
+// hoist a literal out of a loop: each fp32 literal is an SFPLOADI pair per row). On an fp32 Dest they are
+// EXP_FP32_NEG_LN2_LO, EXP_FP32_P1 and EXP_FP32_C2 of ckernel_sfpu_exp.h; on a 16-bit Dest the two below. The
+// rest stay literals in the row, placed where the row needs a word between two dependent SFPMADs anyway.
 constexpr float COSH_BF16_C0 = 0.038877178f;
 constexpr float COSH_BF16_C1 = 0.168174848f;
 
@@ -673,9 +671,9 @@ constexpr float COSH_BF16_C1 = 0.168174848f;
 // k0, k1 and k2 are the constants above, held by the caller: on an fp32 Dest -ln(2)_lo and the two polynomial
 // coefficients, on a 16-bit Dest the two leading polynomial coefficients (k2 is not read).
 //
-// Statement order is instruction order. An SFPMAD result can be read two instructions later, so each statement
-// that does not depend on the SFPMAD before it (the |x| copy, a literal, the exponent bias, the overflow value)
-// sits between two SFPMADs that do.
+// Statement order is instruction order (sfpi 8.7.0). An SFPMAD result can be read two instructions later, so each
+// statement that does not depend on the SFPMAD before it (the |x| copy, a literal, the exponent bias, the overflow
+// value) sits between two SFPMADs that do.
 template <bool is_fp32_dest_acc_en, typename K0, typename K1, typename K2>
 sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x, K0 k0, K1 k1, K2 k2) {
     // j = x * log2(e); i = round(abs(j)); j = (float)i;
@@ -730,9 +728,9 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x, K0 k0, K1 k1, K2
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_cosh() {
     // Loaded once per call and kept in LRegs for the whole loop. Not const: see HoistedIf in ckernel_sfpu_exp.h.
-    sfpi::vFloat k0 = is_fp32_dest_acc_en ? COSH_FP32_NEG_LN2_LO : COSH_BF16_C0;
-    sfpi::vFloat k1 = is_fp32_dest_acc_en ? COSH_FP32_C1 : COSH_BF16_C1;
-    HoistedIf<is_fp32_dest_acc_en> k2 = COSH_FP32_C2;
+    sfpi::vFloat k0 = is_fp32_dest_acc_en ? EXP_FP32_NEG_LN2_LO : COSH_BF16_C0;
+    sfpi::vFloat k1 = is_fp32_dest_acc_en ? EXP_FP32_P1 : COSH_BF16_C1;
+    HoistedIf<is_fp32_dest_acc_en> k2 = EXP_FP32_C2;
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
@@ -774,9 +772,9 @@ constexpr float SINH_QUARTER = 0.25f;
 // computes expm1(abs(x))/4 without overflow
 //
 // k0 and k1 are held by the caller: on an fp32 Dest SINH_FP32_C4 and SINH_FP32_C0, on a 16-bit Dest SINH_BF16_C2
-// and SINH_QUARTER. Statement order is instruction order, as in _sfpu_quarter_exp_abs_: the statements that do
-// not depend on the SFPMAD before them (literals, f * f, the overflow value, the scale) sit between two SFPMADs
-// that do.
+// and SINH_QUARTER. Statement order is instruction order (sfpi 8.7.0), as in _sfpu_quarter_exp_abs_: the statements
+// that do not depend on the SFPMAD before them (literals, f * f, the overflow value, the scale) sit between two
+// SFPMADs that do.
 template <bool is_fp32_dest_acc_en, typename K0, typename K1>
 sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x, K0 k0, K1 k1) {
     sfpi::vFloat j = x * sfpi::vConstFloatPrgm0;  // j = x * log2(e)
@@ -806,7 +804,7 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x, K0 k0, K1 k1) 
         scale = sfpi::as<sfpi::vFloat>((i << 23) + sfpi::as<sfpi::vInt>(k1));
     } else {
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)_hi
-        f = j * -1.42860677e-6f + f;         // f = f - j * ln(2)_lo
+        f = j * EXP_FP32_NEG_LN2_LO + f;     // f = f - j * ln(2)_lo
 
         r = 1.974105835e-04f;
         r = r * f + k0;
@@ -852,16 +850,16 @@ inline void calculate_sinh() {
         // reads of the input, which do not depend on them, sit between the dependent SFPMADs.
         sfpi::vInt q_exp = sfpi::exexp(q);
         sfpi::vFloat r = sfpi::approx_recip(e);
-        sfpi::vFloat t = -e * r + 1.0f;
-        // t < 2^-25: t + 1 rounds to 1, so sinh(x) rounds to x. Since q = t / 4, this is q < 2^-27.
+        sfpi::vFloat err = -e * r + 1.0f;
         sfpi::vFloat y = sfpi::dst_reg[0];
-        r = r * t + r;
+        r = r * err + r;
         sfpi::vFloat x = sfpi::dst_reg[0];
         if constexpr (is_fp32_dest_acc_en) {
-            t = -e * r + 1.0f;
-            r = r * t + r;
+            err = -e * r + 1.0f;
+            r = r * err + r;
         }
 
+        // t < 2^-25: t + 1 rounds to 1, so sinh(x) rounds to x (y holds x). Since q = t / 4, this is q < 2^-27.
         v_if(q_exp >= -27) {
             // t >= 2^25: t + 1 rounds to t, so sinh(abs(x)) = expm1(abs(x)) / 2 = 2q.
             y = q + q;
