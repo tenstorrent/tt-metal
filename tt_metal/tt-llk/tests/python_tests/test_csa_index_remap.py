@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from itertools import product
 
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import DestAccumulation, DestSync
 from helpers.param_config import parametrize
@@ -21,7 +21,7 @@ from helpers.test_variant_parameters import (
     TemplateParameter,
 )
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 
 @dataclass

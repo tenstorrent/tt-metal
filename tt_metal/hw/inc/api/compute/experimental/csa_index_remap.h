@@ -5,7 +5,7 @@
 
 #include "api/compute/compute_kernel_api.h"
 
-#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+#if defined(TRISC_MATH) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
 #include "sfpu/experimental/ckernel_sfpu_csa_index_remap.h"
 #elif defined(TRISC_MATH) && defined(ARCH_QUASAR)
 // Quasar's tt-llk tree keeps its experimental SFPU kernels in common/inc/experimental (it has no common/inc/sfpu).
@@ -14,7 +14,7 @@
 
 namespace ckernel {
 
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE) || defined(ARCH_QUASAR)
 // Call before csa_index_remap, including when switching from another operation.
 // Re-establish the common SFPU configuration, address modifiers and counters.
 ALWI void csa_index_remap_init() { MATH(SFPU_UNARY_INIT(unused)); }

@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.llk_params import DestSync
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_csa_index_remap import test_csa_index_remap as _test_csa_index_remap
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 
 @pytest.mark.perf
