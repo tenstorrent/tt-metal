@@ -156,7 +156,7 @@ sfpi_inline void piecewise_rational_unroll_segment(
             piecewise_rational_dispatch_numer_denom<NUM_DEGREE, DEN_DEGREE, USE_PARITY>(
                 &lut[CO + SEG * CPS], &lut[CO + SEG * CPS + NUM_COEFFS], x, numer, denom, x2);
         }
-        v_endif;
+        v_endif
         piecewise_rational_unroll_segment<SEG + 1, NUM_DEGREE, DEN_DEGREE, NUM_SEGMENTS, LUT_SIZE, USE_PARITY>(
             lut, x, numer, denom, x2);
     }

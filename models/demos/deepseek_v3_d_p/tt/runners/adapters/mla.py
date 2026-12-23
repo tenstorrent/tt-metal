@@ -55,11 +55,6 @@ class MLAPrefillAdapter(PrefillModelAdapter):
     # model's cache unchanged (GLM-5.4 reads GLM-5.3's) names that model, so no directory of its own is created.
     weight_cache_model: Optional[str] = None
 
-    def fabric_payload_size(self) -> int:
-        from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import moe_fabric_payload_size
-
-        return moe_fabric_payload_size(self.model_config)
-
     # ------------------------------------------------------------------
     # HF config
     # ------------------------------------------------------------------
