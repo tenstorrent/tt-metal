@@ -122,7 +122,7 @@ void kernel_main() {
     {
         CoreLocalMem<volatile uint32_t> meta_words(meta_addr);
         meta_words[0] = inv_n_bits;
-        (void)meta_words[0];
+        [[maybe_unused]] const uint32_t meta_fence = meta_words[0];
     }
     meta_cb.push_back(1);
 
