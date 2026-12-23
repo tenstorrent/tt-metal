@@ -229,6 +229,8 @@ void MeshTrace::populate_mesh_buffer(
         }
         write_offset_per_device_range.at(device_range) += mesh_trace_data.data.size() * sizeof(uint32_t);
     }
+    // The command stream is now in the trace buffer and replay does not read the host copy.
+    trace_buffer->desc->ordered_trace_data.clear();
 }
 
 MeshTraceBuffer::~MeshTraceBuffer() {
