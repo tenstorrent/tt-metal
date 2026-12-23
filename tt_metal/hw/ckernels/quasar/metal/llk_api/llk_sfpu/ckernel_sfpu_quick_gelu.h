@@ -43,7 +43,7 @@ inline void calculate_quick_gelu() {
         w = sfpi::setexp(w, sfpi::exexp(w_y, ExponentMode::Biased));
         vFloat input_n = input_x;
         v_if(input_x < 0.0f) { input_n = input_n * w; }
-        v_endif;
+        v_endif
         vFloat w1 = w + 1.0f;
         vFloat num = input_n;
         // Every input's NaN reaches the product through a multiply-add.

@@ -109,6 +109,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces       = params.num_faces;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
 #endif
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
     // Binary SFPU: there are 2 input tiles (gate, up) and 1 output tile.
     // gate lives at Dest tile index 0, up at Dest tile index 1,
     // output written to Dest tile index 2. One SFPU "section" covers all
@@ -132,7 +133,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // FPU path: datacopy BOTH input tiles from SrcA to Dest before the
         // SFPU section reads them. Tile 0 = gate at Dest[0], tile 1 = up at
         // Dest[1].
-        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
 
         for (std::uint32_t i = 0; i < 2 /*gate + up*/; ++i)
         {

@@ -48,7 +48,7 @@ inline void calculate_heaviside(const std::uint32_t value) {
             v_and(v >= neg_zero);  // the two zeros
             sfpi::dst_reg[0].mode(ADDR_MOD_6) = s;
         }
-        v_endif;
+        v_endif
     }
 }
 

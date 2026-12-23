@@ -17,11 +17,18 @@ LABEL org.opencontainers.image.licenses=MIT
 USER user
 
 # Everything under /home/user ends up mode 777 (for cross-user MPI runs). Each step sets
-# that mode on the files it writes: a mode change in a later step stores the whole file
-# again. Clone and reset share a step because reset would undo the mode on every file.
-RUN git clone https://github.com/tenstorrent/tt-metal --recurse-submodules /home/user/tt-metal \
+# that mode on the files it writes: a mode change in a later step stores the whole file again.
+#
+# Fetch only the commit under test. The tests don't read the history, and a full clone
+# adds about 3 GB of already-compressed pack to every image. An empty SHA would make the
+# fetch take every branch, so fail instead.
+RUN test -n "${TT_METAL_COMMIT_SHA}" \
+    && git init -q /home/user/tt-metal \
     && cd /home/user/tt-metal \
-    && git reset --hard ${TT_METAL_COMMIT_SHA} && git submodule update --init --recursive \
+    && git remote add origin https://github.com/tenstorrent/tt-metal \
+    && git fetch -q --depth 1 origin ${TT_METAL_COMMIT_SHA} \
+    && git checkout -q FETCH_HEAD \
+    && git submodule update --init --recursive --depth 1 \
     && chmod -R 777 /home/user/tt-metal
 
 WORKDIR /home/user/tt-metal
@@ -45,7 +52,9 @@ ENV UMD_DESCRIPTORS_PATH=/home/user/tt-metal/tt_metal/third_party/umd/descriptor
 RUN --mount=type=bind,from=wheel,target=/tmp/wheel uv pip install --no-cache /tmp/wheel/ttnn-*.whl
 
 RUN TRACY_NO_INVARIANT_CHECK=1 TT_METAL_SKIP_ETH_CORES_WITH_RETRAIN=1 ./build/test/tt_metal/unit_tests_dispatch --gtest_filter="UnitMeshCQSingleCardBufferFixture.ShardedBufferLarge*ReadWrites" --gtest_list_tests
-RUN TRACY_NO_INVARIANT_CHECK=1 python3 -c 'import ttnn'
+# Python 3.10 writes frozenset constants into .pyc files in string-hash order, which is
+# random per process. A fixed seed keeps that order the same from build to build.
+RUN PYTHONHASHSEED=0 TRACY_NO_INVARIANT_CHECK=1 python3 -c 'import ttnn'
 
 # Give other full access to the user directory (for cross-user MPI runs). Only touch
 # what isn't 777 yet, so this layer holds just the few files written since.

@@ -57,7 +57,7 @@
   env:
     PYTEST_MARKERS: "not perf and not nightly and not quasar and not accuracy"
 
-- name: llk_smoke_blackhole group 1/3
+- name: llk_smoke_blackhole group 1/5
   split_group: 1
   team: llk
   budget_type: [pr_gate, sanity]
@@ -67,7 +67,7 @@
     cd tests/python_tests
     pytest -q --override-ini=log_cli=false -n auto -x \
       --dist=worksteal -m "$PYTEST_MARKERS" \
-      --splits 3 --group 1 --splitting-algorithm least_duration \
+      --splits 5 --group 1 --splitting-algorithm least_duration \
       --timeout=60 \
       --junitxml=pytest-report-blackhole-1.xml .
   skus:
@@ -78,7 +78,7 @@
   env:
     PYTEST_MARKERS: "not perf and not nightly and not quasar and not accuracy"
 
-- name: llk_smoke_blackhole group 2/3
+- name: llk_smoke_blackhole group 2/5
   split_group: 2
   team: llk
   budget_type: [pr_gate, sanity]
@@ -88,7 +88,7 @@
     cd tests/python_tests
     pytest -q --override-ini=log_cli=false -n auto -x \
       --dist=worksteal -m "$PYTEST_MARKERS" \
-      --splits 3 --group 2 --splitting-algorithm least_duration \
+      --splits 5 --group 2 --splitting-algorithm least_duration \
       --timeout=60 \
       --junitxml=pytest-report-blackhole-2.xml .
   skus:
@@ -99,7 +99,7 @@
   env:
     PYTEST_MARKERS: "not perf and not nightly and not quasar and not accuracy"
 
-- name: llk_smoke_blackhole group 3/3
+- name: llk_smoke_blackhole group 3/5
   split_group: 3
   team: llk
   budget_type: [pr_gate, sanity]
@@ -109,9 +109,51 @@
     cd tests/python_tests
     pytest -q --override-ini=log_cli=false -n auto -x \
       --dist=worksteal -m "$PYTEST_MARKERS" \
-      --splits 3 --group 3 --splitting-algorithm least_duration \
+      --splits 5 --group 3 --splitting-algorithm least_duration \
       --timeout=60 \
       --junitxml=pytest-report-blackhole-3.xml .
+  skus:
+    bh_p150b_civ2_viommu:
+      timeout: 15
+  owner_id: U09UC143684 # Nemanja Divnic
+  workdir: tt_metal/tt-llk
+  env:
+    PYTEST_MARKERS: "not perf and not nightly and not quasar and not accuracy"
+
+- name: llk_smoke_blackhole group 4/5
+  split_group: 4
+  team: llk
+  budget_type: [pr_gate, sanity]
+  coverage: false
+  cmd: |
+    set -euo pipefail
+    cd tests/python_tests
+    pytest -q --override-ini=log_cli=false -n auto -x \
+      --dist=worksteal -m "$PYTEST_MARKERS" \
+      --splits 5 --group 4 --splitting-algorithm least_duration \
+      --timeout=60 \
+      --junitxml=pytest-report-blackhole-4.xml .
+  skus:
+    bh_p150b_civ2_viommu:
+      timeout: 15
+  owner_id: U09UC143684 # Nemanja Divnic
+  workdir: tt_metal/tt-llk
+  env:
+    PYTEST_MARKERS: "not perf and not nightly and not quasar and not accuracy"
+
+- name: llk_smoke_blackhole group 5/5
+  split_group: 5
+  team: llk
+  budget_type: [pr_gate, sanity]
+  coverage: false
+  cmd: |
+    set -euo pipefail
+    cd tests/python_tests
+    pytest -q --override-ini=log_cli=false -n auto -x \
+      --dist=worksteal -m "$PYTEST_MARKERS" \
+      --splits 5 --group 5 --splitting-algorithm least_duration \
+      --timeout=60 \
+      --junitxml=pytest-report-blackhole-5.xml .
   skus:
     bh_p150b_civ2_viommu:
       timeout: 15

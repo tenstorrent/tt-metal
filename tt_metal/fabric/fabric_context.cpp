@@ -317,7 +317,15 @@ const FabricBuilderContext& FabricContext::get_builder_context() const {
     return *builder_context_;
 }
 
-bool FabricContext::need_deadlock_avoidance_support(
+bool FabricContext::router_needs_deadlock_avoidance(
+    const ControlPlane& control_plane,
+    const FabricNodeId& fabric_node_id,
+    eth_chan_directions direction,
+    EdgeCapability capability) const {
+    return link_is_on_ring(capability) && axis_has_protected_ring(control_plane, fabric_node_id, direction);
+}
+
+bool FabricContext::axis_has_protected_ring(
     const ControlPlane& control_plane, const FabricNodeId& fabric_node_id, eth_chan_directions direction) const {
     // The topology token cannot answer this under express routing: express chords can close a protected
     // ring on an axis the descriptor advertises as a line, so Topology::Torus would drop the bubble on a
@@ -332,7 +340,7 @@ bool FabricContext::need_deadlock_avoidance_support(
         return true;
     }
     if (topology_ == Topology::Torus) {
-        // Express meshes returned above, so a Z port here is an inter-mesh link or inter-domain cable: on no ring.
+        // Express meshes returned above, so Z is no axis here: it closes no ring.
         if (direction == eth_chan_directions::Z) {
             return false;
         }

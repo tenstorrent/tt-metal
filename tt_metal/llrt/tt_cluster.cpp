@@ -69,11 +69,11 @@ bool is_in_core_memory(
     uint64_t memory_size = 0;
     switch (core.core_type) {
         case tt::CoreType::TENSIX:
-        case tt::CoreType::WORKER: memory_size = soc_desc.worker_l1_size; break;
+        case tt::CoreType::WORKER: memory_size = soc_desc.get_worker_l1_size(); break;
         case tt::CoreType::ETH:
         case tt::CoreType::ACTIVE_ETH:
-        case tt::CoreType::IDLE_ETH: memory_size = soc_desc.eth_l1_size; break;
-        case tt::CoreType::DRAM: memory_size = soc_desc.dram_bank_size; break;
+        case tt::CoreType::IDLE_ETH: memory_size = soc_desc.get_eth_l1_size(); break;
+        case tt::CoreType::DRAM: memory_size = soc_desc.get_dram_bank_size(); break;
         default: return false;
     }
     return (addr < memory_size) && (size <= (memory_size - addr));
@@ -334,7 +334,7 @@ void Cluster::validate_harvesting_masks() const {
     // Metal expects all chips to have same number of harvested cores for a given core type
     std::optional<HarvestingMasks> harvesting_mask_tracker = std::nullopt;
     for (const auto device_id : this->user_exposed_chip_ids()) {
-        HarvestingMasks masks = sdesc_per_chip_.at(device_id).harvesting_masks;
+        HarvestingMasks masks = sdesc_per_chip_.at(device_id).get_harvesting_masks();
         if (!harvesting_mask_tracker.has_value()) {
             harvesting_mask_tracker = masks;
         } else {
@@ -545,7 +545,7 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
             mock_cluster_desc = get_mock_cluster_desc(rtoptions_);
             device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
                 .chip_type = tt::umd::ChipType::SIMULATION,
-                .num_host_mem_ch_per_mmio_device = 1,
+                .num_host_mem_ch_per_mmio_device = std::nullopt,  // As on silicon, sized from the topology.
                 .cluster_descriptor = mock_cluster_desc.get(),
                 .simulator_directory = rtoptions_.get_simulator_path(),
                 .serve_simulation_devices_over_sockets = rtoptions_.get_simulator_serve_over_sockets(),
@@ -554,7 +554,7 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
         } else {
             device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
                 .chip_type = tt::umd::ChipType::SIMULATION,
-                .num_host_mem_ch_per_mmio_device = 1,
+                .num_host_mem_ch_per_mmio_device = std::nullopt,  // As on silicon, sized from the topology.
                 .target_devices = simulator_target_devices(rtoptions_.get_simulator_path(), this->arch_),
                 .simulator_directory = rtoptions_.get_simulator_path(),
                 .serve_simulation_devices_over_sockets = rtoptions_.get_simulator_serve_over_sockets(),

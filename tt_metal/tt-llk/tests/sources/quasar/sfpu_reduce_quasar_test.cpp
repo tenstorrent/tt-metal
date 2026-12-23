@@ -211,7 +211,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // The SrcA route copies each tile into Dest with the A2D datacopy MOP, as copy_init programs it.
         if constexpr (!unpack_to_dest)
         {
-            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces));
         }
         _llk_math_eltwise_sfpu_init_();
         ckernel::sfpu::init_reduce<POOL_TYPE, REDUCE_DEST_FORMAT, is_fp32_dest_acc_en>();

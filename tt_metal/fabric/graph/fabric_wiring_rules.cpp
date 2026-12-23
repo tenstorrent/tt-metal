@@ -15,7 +15,7 @@ namespace tt::tt_fabric::graph {
 
 namespace {
 
-bool is_z_boundary(const Port& p) { return is_z_boundary_router(*p.direction, p.capability); }
+bool is_z_intermesh(const Port& p) { return is_z_intermesh_router(*p.direction, p.capability); }
 
 class StockWiringRules : public WiringRules {
 public:
@@ -45,7 +45,7 @@ public:
         if (vc == 2 && options_.vc_config.vc2_forwards) {
             return port.capability == EdgeCapability::INTERDOMAIN || vc2_direction(port).has_value();
         }
-        return vc != 2 || !is_z_boundary(port);
+        return vc != 2 || !is_z_intermesh(port);
     }
 
     bool has_worker(const Port&, uint32_t vc) const override {

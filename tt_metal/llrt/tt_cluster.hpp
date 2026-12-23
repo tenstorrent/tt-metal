@@ -134,7 +134,7 @@ public:
     IpVariant get_quasar_ip_variant() const;
 
     uint32_t get_harvesting_mask(ChipId chip) const {
-        return this->driver_->get_soc_descriptor(chip).harvesting_masks.tensix_harvesting_mask;
+        return this->driver_->get_soc_descriptor(chip).get_harvesting_masks().tensix_harvesting_mask;
     }
 
     uint16_t get_bus_id(ChipId chip) const;

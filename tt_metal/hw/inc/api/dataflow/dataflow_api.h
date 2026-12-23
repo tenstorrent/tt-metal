@@ -509,6 +509,7 @@ void cb_wait_front(int32_t operand, int32_t num_pages) {
  * | dst_local_l1_addr                 | Address in local L1 memory                         | uint32_t  | 0..1MB                           | True     |
  * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB                           | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 or 1                           | False    |
+ * | enable_noc_tracing (template argument) | NOC tracing enable                                 | bool      | true or false                    | False    |
  */
 // clang-format on
 template <bool enable_noc_tracing = true>
@@ -541,6 +542,7 @@ FORCE_INLINE void noc_async_read_one_packet(
  * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB                           | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 or 1                           | False    |
  * | max_page_size (template argument) | Maximum size of a single transaction in bytes      | uint32_t  | Any uint32_t number              | False    |
+ * | enable_noc_tracing (template argument) | NOC tracing enable                                 | bool      | true or false                    | False    |
  */
 // clang-format on
 template <uint32_t max_page_size = NOC_MAX_BURST_SIZE + 1, bool enable_noc_tracing = true>
@@ -558,6 +560,10 @@ inline void noc_async_read(
 /**
  * Sets the stateful registers for an asynchronous read for a single packet with size <= NOC_MAX_BURST_SIZE (i.e. maximum packet size).
  * Refer to \a noc_async_read_set_state for more details.
+ *
+ * If src_noc_addr is PCIe-routed, call \a noc_async_read_clear_pcie_state after the last read of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_TARG_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary read on read_cmd_buf.
  *
  * Return value: None
  *
@@ -591,7 +597,7 @@ FORCE_INLINE void noc_async_read_one_packet_set_state(
  * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..1MB              | True     |
  * | vc                                | Which VC to use for the transaction                | uint32_t  | 0-3 (Unicast VCs)   | False    |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 or 1              | False    |
- * | inc_num_issued (template argument)| Whether issued read counter should be increment    | uint32_t  | Any uint32_t number | False    |
+ * | inc_num_issued (template argument)| Whether issued read counter should be incremented  | bool      | true or false       | False    |
  * | use_vc (template argument)        | Enable custom VC usage                             | bool      | True or False       | False    |
  */
 // clang-format on
@@ -632,6 +638,10 @@ FORCE_INLINE void noc_async_read_one_packet_with_state(
  * needed. Also, see \a noc_async_read_barrier.
  *
  * The source node can be either a DRAM bank, a Tensix core or a PCIe controller.
+ *
+ * If src_noc_addr is PCIe-routed, call \a noc_async_read_clear_pcie_state after the last read of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_TARG_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary read on read_cmd_buf.
  *
  * Return value: None
  *
@@ -712,7 +722,7 @@ FORCE_INLINE void noc_async_read_with_state(
  * Returns a command buffer to non-PCIe routing by clearing NOC_TARG_ADDR_MID. Call this once at the end of
  * a batch opened with \a noc_async_read_set_pcie_state. The \a noc_async_read_set_state and
  * \a noc_async_read_one_packet_set_state functions also set MID when given a PCIe-routed address, so they
- * need this too. Nothing else clears MID, since the \a _with_state issuers never write it.
+ * need this too. The \a _with_state issuers never write MID.
  *
  * Waits for NOC_CMD_CTRL to be ready, nothing else; no preceding barrier is required. No-op on
  * architectures that do not encode PCIe routing in the NOC address.
@@ -967,6 +977,10 @@ inline void noc_async_write_multicast(
  * needed. Also, see \a noc_async_write_barrier.
  *
  * The destination node can be either a DRAM bank, a Tensix core or a PCIe controller.
+ *
+ * If dst_noc_addr is PCIe-routed, call \a noc_async_write_clear_pcie_state after the last write of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_RET_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary write on write_cmd_buf.
  *
  * Return value: None
  *
@@ -1617,6 +1631,7 @@ FORCE_INLINE void noc_async_write_page(
  * | s                          | TensorAccessor object                            | TensorAccessor | Any TensorAccessor object, refer to \a tensor_accessor.h | True     |
  * | dst_local_l1_addr          | Destination address in local L1 memory           | uint32_t       | 0..1MB                                                   | True     |
  * | noc                        | Which NOC to use for the transaction             | uint8_t        | 0 or 1                                                   | False    |
+ * | DSpec (template parameter) | DistributionSpec type                            | typename       | Deduced from s                                           | False    |
  */
 // clang-format on
 template <typename DSpec>
@@ -2122,7 +2137,7 @@ void noc_async_full_barrier(uint8_t noc_idx = noc_index) {
  *
  * | Argument  | Description                            | Type     | Valid Range        | Required |
  * |-----------|----------------------------------------|----------|--------------------|----------|
- * | sem_addr  | Semaphore address in local L1 memory   | uint32_t | 0..1MB             | True     |
+ * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..1MB   | True     |
  * | val       | The target value of the semaphore      | uint32_t | Any uint32_t value | True     |
  */
 // clang-format on
@@ -2151,7 +2166,7 @@ void noc_semaphore_wait(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val) {
  *
  * | Argument  | Description                            | Type     | Valid Range        | Required |
  * |-----------|----------------------------------------|----------|--------------------|----------|
- * | sem_addr  | Semaphore address in local L1 memory   | uint32_t | 0..1MB             | True     |
+ * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..1MB   | True     |
  * | val       | The target value of the semaphore      | uint32_t | Any uint32_t value | True     |
  */
 // clang-format on
@@ -2180,7 +2195,7 @@ void noc_semaphore_wait_min(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val)
  *
  * | Argument  | Description                             | Type     | Valid Range        |Required |
  * |-----------|-----------------------------------------|----------|--------------------|---------|
- * | sem_addr  | Semaphore address in local L1 memory    | uint32_t | 0..1MB             | True    |
+ * | sem_addr  | Semaphore address in local L1 memory    | volatile uint32_t* | 0..1MB   | True    |
  * | val       | Value to set the semaphore to           | uint32_t | Any uint32_t value | True    |
  */
 // clang-format on
@@ -2446,7 +2461,7 @@ FORCE_INLINE void noc_inline_dw_write_with_state(
  * | incr                       | The value to increment by                                        | uint32_t | Any uint32_t value               | True     |
  * | noc_id                     | Which NOC to use for the transaction                             | uint8_t  | 0 or 1                           | False    |
  * | vc                         | Which VC to use for the transaction                              | uint8_t  | 0-3 (Unicast VCs)                | False    |
- * | posted (template argument) | Whether the call is posted or nonposted (i.e. needs to be acked) | uint32_t | true or false                    | False    |
+ * | posted (template argument) | Whether the call is posted or nonposted (i.e. needs to be acked) | bool     | true or false                    | False    |
  */
 // clang-format on
 template <bool posted = false>
