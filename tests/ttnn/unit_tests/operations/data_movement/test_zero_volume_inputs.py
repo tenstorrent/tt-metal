@@ -224,8 +224,20 @@ def test_clone_zero_volume_keeps_sharding(device):
         ([2, 0, 32, 32], [1, 1, 2, 2], TILE),
         ([0, 29], [2, 2], TILE),
         ([1, 1, 1, 0, 32], [2, 1, 1, 1, 1], TILE),
+        ([0], [1], TILE),
     ],
-    ids=["4x0_w", "4x0_h", "0x32_h", "4x0_ones", "rank5", "tile", "tile_hw", "tile_unaligned", "tile_rank5"],
+    ids=[
+        "4x0_w",
+        "4x0_h",
+        "0x32_h",
+        "4x0_ones",
+        "rank5",
+        "tile",
+        "tile_hw",
+        "tile_unaligned",
+        "tile_rank5",
+        "tile_rank1",
+    ],
 )
 def test_repeat_zero_volume(device, repeat, shape, repeats, layout):
     out = repeat(_to_device(device, _ints(shape), layout), repeats)

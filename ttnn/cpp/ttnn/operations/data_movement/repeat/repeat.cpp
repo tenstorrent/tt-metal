@@ -530,17 +530,22 @@ ttnn::Tensor repeat_native(
                                   .value_or(MemoryConfig(TensorMemoryLayout::INTERLEAVED, all_ones_mc.buffer_type()));
             }
         }
-        // to_memory_config can launch a copy program even for an empty tensor, so only allocate.
-        if (working_tensor.logical_volume() == 0 && working_tensor.storage_type() == StorageType::DEVICE) {
-            const auto& spec = working_tensor.tensor_spec();
-            return finalize_into_preallocated(
-                create_device_tensor(
-                    tt::tt_metal::TensorSpec(
-                        spec.logical_shape(),
-                        tt::tt_metal::TensorLayout(spec.data_type(), spec.page_config(), all_ones_mc)),
-                    working_tensor.device(),
-                    working_tensor.tensor_topology()),
-                optional_output_tensor);
+        // to_memory_config can launch a copy program even for an empty tensor. The repeat prim skips the launch and
+        // still places the output as for any device operation.
+        if (working_tensor.logical_volume() == 0) {
+            auto empty_out =
+                working_tensor.layout() == ttnn::TILE_LAYOUT
+                    ? ttnn::prim::repeat_tile(
+                          working_tensor,
+                          /*num_repeats=*/1,
+                          /*repeat_dim=*/working_tensor.logical_shape().rank() - 1,
+                          all_ones_mc,
+                          /*tile_higher_pages=*/0,
+                          /*tile_rep_dim_pages=*/0,
+                          /*tile_lower_pages=*/0,
+                          tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(working_tensor.dtype())))
+                    : ttnn::prim::repeat(working_tensor, 1, /*m_is_last_dim=*/true, all_ones_mc);
+            return finalize_into_preallocated(empty_out, optional_output_tensor);
         }
         return finalize_into_preallocated(ttnn::to_memory_config(working_tensor, all_ones_mc), optional_output_tensor);
     }
