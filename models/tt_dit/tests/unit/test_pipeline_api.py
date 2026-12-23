@@ -46,7 +46,7 @@ def test_device_overrides_go_last_and_must_be_device_params(expect_error):
         _Pipeline.get_device_params((2, 4), topology=ttnn.Topology.Ring)
 
 
-def test_preset_row_builds_a_row_or_skips_a_missing_preset():
+def test_preset_row_builds_a_row_or_skips_a_missing_preset(expect_error):
     ring = {"topology": ttnn.Topology.Ring}
     device = {**REQ_EXACT, "l1_small_size": 1, "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}
     row = preset_row(_Pipeline, (2, 4), id="ring", config=ring, device=device, extra=(True,))
@@ -57,6 +57,8 @@ def test_preset_row_builds_a_row_or_skips_a_missing_preset():
     assert pipeline_config["topology"] == ttnn.Topology.Ring
     unset = preset_row(_Pipeline, (2, 4), id="unset", device={"l1_small_size": None})
     assert "l1_small_size" not in unset.values[1]
+    with expect_error(ValueError, "l1_smal_size"):
+        preset_row(_Pipeline, (2, 4), id="typo", device={"l1_smal_size": 1})
     skipped = preset_row(_Pipeline, (4, 8), id="missing")
     assert skipped.id == "missing" and [mark.name for mark in skipped.marks] == ["skip"]
 
