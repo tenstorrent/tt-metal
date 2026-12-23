@@ -121,19 +121,23 @@ def test_std_var_hw_compact_partial_width(device, enabled_program_cache, dtype, 
     reference_input = ttnn.to_torch(tt_input).double()
     dim = (1, 2, 3)
     tolerance = 2e-4 if dtype == ttnn.float32 else 0.02 if dtype == ttnn.bfloat16 else 0.04
+    # correction and var/std hash to different programs. Repeat one scalar-tail case so the
+    # second dispatch is a cache hit and still checks rebinding and padding.
+    repeats = 2 if (dtype, tail_columns, batches, height) == (ttnn.bfloat16, 1, 1, 33) else 1
     for correction in (False, True):
         for torch_op, ttnn_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
             expected = torch_op(reference_input, dim=dim, keepdim=True, correction=int(correction))
-            output = ttnn_op(tt_input, dim=dim, keepdim=True, correction=correction)
-            padded = output.cpu().to_torch_with_padded_shape()
-            actual = padded[..., :1, :1].double()
-            assert torch.isfinite(padded).all()
-            assert_numeric_metrics(
-                expected, actual, rtol=tolerance, atol=1e-6, frobenius_threshold=tolerance, check_pcc=False
-            )
-            padding = padded.clone()
-            padding[..., 0, 0] = 0
-            assert torch.count_nonzero(padding) == 0
+            for _ in range(repeats):
+                output = ttnn_op(tt_input, dim=dim, keepdim=True, correction=correction)
+                padded = output.cpu().to_torch_with_padded_shape()
+                actual = padded[..., :1, :1].double()
+                assert torch.isfinite(padded).all()
+                assert_numeric_metrics(
+                    expected, actual, rtol=tolerance, atol=1e-6, frobenius_threshold=tolerance, check_pcc=False
+                )
+                padding = padded.clone()
+                padding[..., 0, 0] = 0
+                assert torch.count_nonzero(padding) == 0
 
 
 def test_std_w_streaming_output_padding_is_finite(device):
@@ -330,7 +334,8 @@ def test_std_var_hw_output_padding_is_zero(device, torch_dtype, ttnn_dtype, ttnn
     )
 
 
-# scalar is a runtime argument, so 2.5 is not a separate program. Width 96 repeats the 3-tile path.
+# Width 96 repeats the 3-tile path. A non-unit scalar is still a separate padding path for variance:
+# H clears physical padding only for std, or for var when the post-multiply is not 1.
 _WH_PADDING_CASES = [
     pytest.param(ttnn.std, torch.std, ttnn.float32, -1, 33, 1.0, id="std-fp32-W-width33"),
     pytest.param(ttnn.std, torch.std, ttnn.float32, -2, 33, 1.0, id="std-fp32-H-width33"),
@@ -339,6 +344,7 @@ _WH_PADDING_CASES = [
     pytest.param(ttnn.std, torch.std, ttnn.bfloat16, -1, 33, 1.0, id="std-bf16-W-width33"),
     pytest.param(ttnn.std, torch.std, ttnn.bfloat16, -2, 33, 1.0, id="std-bf16-H-width33"),
     pytest.param(ttnn.var, torch.var, ttnn.float32, -1, 33, 1.0, id="var-fp32-W-width33"),
+    pytest.param(ttnn.var, torch.var, ttnn.float32, -2, 33, 2.5, id="var-fp32-H-width33-scaled"),
     pytest.param(ttnn.std, torch.std, ttnn.bfloat8_b, -2, 128, 1.0, id="std-bfp8-H-width128"),
 ]
 
