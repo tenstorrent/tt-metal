@@ -17,7 +17,7 @@ using address_t = uint32_t;
 ///////////////////////////////////////////////////
 constexpr uint32_t cb0_id = get_compile_time_arg_val(0);
 constexpr uint32_t input_page_size = get_compile_time_arg_val(1);
-// This chip's index on the axis: common runtime arg 1 (per device), set at kernel start.
+// This chip's index on the axis: common runtime arg 1, set at kernel start.
 uint32_t current_device_id = 0;
 constexpr uint32_t num_devices = get_compile_time_arg_val(2);
 constexpr uint32_t split_dim_size = get_compile_time_arg_val(3);
