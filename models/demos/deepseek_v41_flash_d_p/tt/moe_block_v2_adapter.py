@@ -62,6 +62,39 @@ COMBINE_SNAP = 2.0**-15
 FABRIC_PAYLOAD_SPLIT = 6208  # B: MOE_BLOCK_SPLIT_ROWS=on (half a 10240 B row + 32 B trailer fits; owner 2026-11-18)
 WDTYPES = {"bfp4": "bf4", "bfp4_mse": "bf4", "bfp8": "bf8"}  # EXPERTS_IMPL -> the flat op's one weight format
 _BLOCKS: dict = {}  # (id(mesh), chunk, x pieces) -> (mesh, MoEBlockResources, MoEBlock)
+
+
+def added_size_words_slab(chunk, environ=None):
+    """DSV41_RFP2_SIZE_WORDS_SLAB (bytes a core, default unset): the persistent words slab (MoEBlockConfig.words_slab_bytes, 2304 B)
+    of the MoE block of a size DSV41_RFP2_FINAL_SIZES adds, so a third size's slab fits the mesh's L1_SMALL. The served B=4 boot
+    (szs_b4 [M]) had 128 B a bank left after three 2304 B slabs, and the APC's slots then ran out. Kimi-K3 uses 1904 of its 2304 B at
+    8x4 chunk 5120 (moe_block_main moe_impl). A word set the slab cannot hold gets its own L1_SMALL tensor (logged by the block). The
+    block slab logs after P's sizes give each block's words_slab_used. -> bytes, or None: the config's default (always for the main
+    size and the lane)"""
+    env = os.environ if environ is None else environ
+    v = env.get("DSV41_RFP2_SIZE_WORDS_SLAB", "").strip()
+    added = {int(x) for x in env.get("DSV41_RFP2_FINAL_SIZES", "").split(",") if x.strip()}
+    if not v or int(chunk) not in added:
+        return None
+    b = int(v)
+    if b <= 0 or b % 16:
+        raise ValueError(f"DSV41_RFP2_SIZE_WORDS_SLAB={v!r}: a positive multiple of 16 B (the words rows' alignment)")
+    return b
+
+
+def words_slabs(mesh=None) -> dict:
+    """{chunk: (words_slab_used, words_slab_capacity)} of the MoE blocks built (on ``mesh``; None: any), bytes a core"""
+    out = {}
+    for key, (m, res, _blk) in list(_BLOCKS.items()):
+        if mesh is not None and m is not mesh:
+            continue
+        try:
+            out[int(key[1])] = (int(res.words_slab_used), int(res.words_slab_capacity))
+        except Exception:  # noqa: BLE001 (a resources object without the properties)
+            pass
+    return out
+
+
 _INPUTS: dict = {}  # (id(mesh), chunk) -> (mesh, x bf16): NORM_INTO_MOE's input buffer
 _FEED: dict = {}  # (id(mesh), chunk) -> (mesh, x bf16): FFN_FEED's head input (P.36)
 _REUSE: dict = {}  # (new plan facts, old plan facts) -> bool
@@ -286,6 +319,11 @@ class TtMoEBlockV2Layer:
                 epc, tpc, k = self.epc + R, int(self.chunk) // chips, int(self.cfg.topk_experts)
                 cfg.rows_capacity_floor = -(-chips * tpc * min(k, epc) // 32) * 32 + 32 * epc
                 cfg.dram_share_group = int(self.chunk)
+            slab = added_size_words_slab(self.chunk)
+            if (
+                slab is not None
+            ):  # (DSV41_RFP2_SIZE_WORDS_SLAB: an added P size's persistent words slab, trimmed; L1_SMALL is full)
+                cfg.words_slab_bytes = slab
             t0 = time.time()
             pin = combine_arena.pin_from_env()
             res = mb.MoEBlockResources(self.mesh, self.dims, cfg, self.dtypes)

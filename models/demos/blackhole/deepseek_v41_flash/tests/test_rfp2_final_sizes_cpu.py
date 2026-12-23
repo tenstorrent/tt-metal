@@ -420,3 +420,38 @@ def test_apc_catchup_runs_the_request_size(env):
     assert PA.catchup_sizes((LANE, S3, CH), S3) == (LANE, S3, CH)  # (off: every size, as before)
     env.setenv("DSV41_RFP2_FINAL_SIZES", "3072")
     assert PA.catchup_sizes((LANE, S3, CH), S3) == (S3,)
+
+
+# ---- L1_SMALL: the third size's MoE words slab (szs_b4 [M]: 128 B a bank left after three 2304 B slabs, the APC's 16 B slots failed) -----
+def test_l1_small_headroom_fails_early_with_the_fix(env, expect_error):
+    ok, msg = PW.l1_small_headroom(
+        128, l1_small_size=24576, slabs={5120: (1904, 2304), 1024: (1904, 2304), 3072: (1904, 2304)}
+    )
+    assert not ok and "128 B a bank free" in msg and "short by 384 B" in msg and "l1_small_size >= 24960" in msg
+    assert "DSV41_RFP2_SIZE_WORDS_SLAB" in msg and "3072: (1904, 2304)" in msg
+    assert PW.l1_small_headroom(2432, l1_small_size=24576)[0]  # (what a working two-size boot leaves there)
+    assert PW.l1_small_headroom(None)[0]  # (unreadable: not checked)
+    env.setenv("DSV41_RFP2_L1_SMALL_RESERVE", "100")
+    assert PW.l1_small_headroom(128)[0]
+    env.delenv("DSV41_RFP2_L1_SMALL_RESERVE")
+    mem = {"l1_small": {"allocated": 24448, "free": 128}, "words_slabs": {3072: (1904, 2304)}}
+    with expect_error(ValueError, r"short by 384 B.*l1_small_size >= 24960"):
+        PW.check_l1_small_headroom(mem, l1_small_size=24576, log=lambda s: None)
+    mem["l1_small"]["free"] = 512 + 128
+    assert "fits" in PW.check_l1_small_headroom(mem, l1_small_size=24576, log=lambda s: None)
+
+
+def test_added_size_words_slab(env, expect_error):
+    from models.demos.deepseek_v41_flash_d_p.tt import moe_block_v2_adapter as MBA
+
+    assert MBA.added_size_words_slab(3072) is None  # (off: every block keeps the config's 2304 B)
+    env.setenv("DSV41_RFP2_FINAL_SIZES", "3072")
+    assert MBA.added_size_words_slab(3072) is None  # (no trim asked)
+    env.setenv("DSV41_RFP2_SIZE_WORDS_SLAB", "1920")
+    assert MBA.added_size_words_slab(3072) == 1920
+    assert (
+        MBA.added_size_words_slab(1024) is None and MBA.added_size_words_slab(5120) is None
+    )  # (the lane and the main size as before)
+    env.setenv("DSV41_RFP2_SIZE_WORDS_SLAB", "1000")
+    with expect_error(ValueError, "multiple of 16"):
+        MBA.added_size_words_slab(3072)

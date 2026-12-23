@@ -2731,6 +2731,10 @@ class PoneBackend:
             self.log(
                 f"pone wire: WARNING: the trace capture built {out['new_programs']} device programs after rel7's captures (F-S10)"
             )
+        if (
+            self._added()
+        ):  # (DSV41_RFP2_FINAL_SIZES: the L1_SMALL left at the end of the boot: the reserve the headroom check needs)
+            log_mem_after_sizes(self.md, log=self.log, tag="after P's captures")
         if hasattr(
             self.m, "mem_report"
         ):  # (perf-trace c7: the trace region after P's traces (~14 MiB/bank [E] for trace B + the lane))
@@ -3205,6 +3209,17 @@ LANE_L1_SMALL = 24576  # (the 1024 lane: its sibling's MoE words slab, ~2.3 KB a
 # TT_FATAL L1_SMALL OOM; coordinator 12-04 ~09:50Z: rel8 opens the mesh at 24576)
 
 
+def _mesh_l1_small(md):
+    """the opened mesh's L1_SMALL bank size, or None"""
+    try:
+        import ttnn
+
+        mv = ttnn.get_memory_view(md, ttnn.BufferType.L1_SMALL)
+        return int(mv.total_bytes_allocated_per_bank) + int(mv.total_bytes_free_per_bank)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def check_mesh_l1_small(md, lane, log=print):
     """-> the opened mesh's L1_SMALL bank size (allocated + free, from ttnn's memory view), or None when it cannot be read. The 1024 lane
     refuses a mesh opened below LANE_L1_SMALL (fails here, before P's build, not as an L1_SMALL OOM in the sibling's MoE build).
@@ -3245,9 +3260,9 @@ def release_p_slabs_all(p, sizes, slots, log=print):
     return out
 
 
-def log_mem_after_sizes(md, stages=None, log=print):
-    """DSV41_RFP2_FINAL_SIZES: the L1_SMALL and DRAM a bank left after P built every size, and P7's per-size DRAM stages (not checked: an
-    L1_SMALL or DRAM shortfall fails the size's build, pf_two_node/p7_inproc names it)"""
+def log_mem_after_sizes(md, stages=None, log=print, tag="after P's sizes"):
+    """DSV41_RFP2_FINAL_SIZES: the L1_SMALL and DRAM a bank left (after P built every size, and at the end of the boot's captures), each
+    MoE block's persistent words slab (used / capacity, bytes a core) and P7's per-size DRAM stages. -> dict"""
     out = {}
     try:
         import ttnn
@@ -3257,8 +3272,52 @@ def log_mem_after_sizes(md, stages=None, log=print):
             out[name] = dict(allocated=int(mv.total_bytes_allocated_per_bank), free=int(mv.total_bytes_free_per_bank))
     except Exception as e:  # noqa: BLE001
         out["unreadable"] = type(e).__name__
-    log(f"pone wire: DSV41_RFP2_FINAL_SIZES: after P's sizes, a bank: {out}; P stages {sorted(stages or {})}")
+    try:
+        from models.demos.deepseek_v41_flash_d_p.tt import moe_block_v2_adapter as MBA
+
+        out["words_slabs"] = MBA.words_slabs()
+    except Exception as e:  # noqa: BLE001
+        out["words_slabs"] = type(e).__name__
+    log(f"pone wire: DSV41_RFP2_FINAL_SIZES: {tag}, a bank: {out}; P stages {sorted(stages or {})}")
     return out
+
+
+# L1_SMALL a bank the serving warm after P's build still allocates (the APC's slots, 16 B a bank, and the rest of the boot): >= 144 B
+# measured (szs_b4: 128 B taken after P's sizes, then the APC's 16 B failed); a working two-size boot leaves 2432 B there (128 + one
+# 2304 B slab). DSV41_RFP2_L1_SMALL_RESERVE overrides; the end-of-boot log ("after P's captures") gives the real figure.
+L1_SMALL_RESERVE = 512
+
+
+def l1_small_headroom(free_bytes, reserve=None, slabs=None, l1_small_size=None, environ=None):
+    """DSV41_RFP2_FINAL_SIZES: the mesh's L1_SMALL left after P's sizes (``free_bytes`` a bank) against what the serving warm still takes
+    (``reserve``; DSV41_RFP2_L1_SMALL_RESERVE, else L1_SMALL_RESERVE). -> (ok, message)"""
+    env = os.environ if environ is None else environ
+    r = int(env.get("DSV41_RFP2_L1_SMALL_RESERVE", "") or (L1_SMALL_RESERVE if reserve is None else reserve))
+    if free_bytes is None:
+        return True, "L1_SMALL not readable: headroom not checked"
+    if int(free_bytes) >= r:
+        return True, f"L1_SMALL {free_bytes} B a bank free after P's sizes (reserve {r} B): fits"
+    short = r - int(free_bytes)
+    grow = -(-short // 64) * 64
+    want = f"{int(l1_small_size) + grow}" if l1_small_size else f"its size + {grow}"
+    msg = (
+        f"DSV41_RFP2_FINAL_SIZES: after P's sizes the mesh's L1_SMALL has {free_bytes} B a bank free, the serving warm still allocates "
+        f"about {r} B (the APC's slots and the rest of the boot; DSV41_RFP2_L1_SMALL_RESERVE): short by {short} B. Open the mesh with "
+        f"l1_small_size >= {want}, or trim the added sizes' MoE words slab (DSV41_RFP2_SIZE_WORDS_SLAB, bytes a core; the blocks "
+        f"use {slabs or 'see the block logs'} (used, capacity)), or boot without DSV41_RFP2_FINAL_SIZES"
+    )
+    return False, msg
+
+
+def check_l1_small_headroom(mem, l1_small_size=None, log=print):
+    """raise ValueError (the boot fails here, before the warm) when l1_small_headroom refuses ``mem`` (log_mem_after_sizes' dict)"""
+    l1 = mem.get("l1_small") if isinstance(mem, dict) else None
+    slabs = mem.get("words_slabs") if isinstance(mem, dict) else None
+    ok, msg = l1_small_headroom(None if l1 is None else l1.get("free"), slabs=slabs, l1_small_size=l1_small_size)
+    if not ok:
+        raise ValueError(f"pone wire: {msg}")
+    log(f"pone wire: {msg}")
+    return msg
 
 
 def build_backend(m, vision_install=None, log=print):
@@ -3319,7 +3378,8 @@ def build_backend(m, vision_install=None, log=print):
     if (
         added
     ):  # (each added size's MoE block took one more L1_SMALL words slab: what is left, and the DRAM, after P's build)
-        log_mem_after_sizes(m.md, getattr(p, "mem_stages", None), log=log)
+        mem = log_mem_after_sizes(m.md, getattr(p, "mem_stages", None), log=log)
+        check_l1_small_headroom(mem, l1_small_size=_mesh_l1_small(m.md), log=log)
     if os.environ.get("PONE_P_TRACE_RUN", "0") == "1":
         # (perf-trace: the trace set + the pinned persistent ids input: a persistent allocation, before the warm and rel7's captures;
         # PoneBackend.capture_traces captures after rel7's LAST capture)
