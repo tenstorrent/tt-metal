@@ -297,9 +297,9 @@ jobs:
       # Same account as the writer gate: comment author, the account that ticked
       # the box (checkbox-gate checks it is the workflow_run actor), or the actor.
       user-id: >-
-        ${{ github.event_name == 'issue_comment' && github.event.comment.user.id
+        ${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.user.id
         || github.event_name == 'workflow_run' && github.event.workflow_run.actor.id
-        || github.actor_id }}
+        || github.actor_id) }}
 
   # Parses the request, reads the PR and finds the code owner teams. No id-token.
   find-teams:
