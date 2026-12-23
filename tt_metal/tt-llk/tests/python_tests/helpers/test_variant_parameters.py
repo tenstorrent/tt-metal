@@ -277,6 +277,31 @@ class SFPU_BCAST_KERNEL(TemplateParameter):
 
 
 @dataclass
+class SFPU_BCAST_SCALAR(TemplateParameter):
+    """``sfpu_mul_bcast_scalar`` arguments for ``quasar/sfpu_binary_bcast_forms_quasar_test.cpp``.
+
+    ``sfpu_bcast_tiles`` are the Dest operand tiles T0..T2 (data, scalar, data; see the C++ header comment)
+    plus a filler fourth tile; the iterations and vector mode are the ``sfpu_mul_bcast_scalar`` arguments.
+    """
+
+    sfpu_bcast_tiles: tuple = (0, 1, 2, 3)
+    sfpu_bcast_scalar_iterations: int = 8
+    sfpu_bcast_vector_mode: VectorMode = VectorMode.RC
+
+    def convert_to_cpp(self) -> str:
+        t0, t1, t2, _ = self.sfpu_bcast_tiles
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t SFPU_BCAST_T0 = {t0};",
+                f"constexpr std::uint32_t SFPU_BCAST_T1 = {t1};",
+                f"constexpr std::uint32_t SFPU_BCAST_T2 = {t2};",
+                f"constexpr int SFPU_BCAST_SCALAR_ITERATIONS = {self.sfpu_bcast_scalar_iterations};",
+                f"constexpr auto SFPU_BCAST_VECTOR_MODE = {self.sfpu_bcast_vector_mode.cpp_enum_value};",
+            ]
+        )
+
+
+@dataclass
 class ACC_TO_DEST(TemplateParameter):
     acc_to_dest: bool
 
@@ -1551,6 +1576,16 @@ class UNPACKER_ENGINE_SEL(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr std::uint32_t UNPACKER_ENGINE_SEL = p_unpacr::{self.unpacker_engine_sel.value};"
+
+
+@dataclass
+class DENSE_TILES(TemplateParameter):
+    """Reduce writes its result in the compact Dest layout of the tiny output tile."""
+
+    dense_tiles: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool DENSE_TILES = {str(self.dense_tiles).lower()};"
 
 
 @dataclass
