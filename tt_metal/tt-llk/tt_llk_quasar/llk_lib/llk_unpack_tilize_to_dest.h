@@ -99,7 +99,6 @@ inline void _llk_unpack_tilize_to_dest_init_(
  */
 inline void _llk_unpack_tilize_to_dest_set_src_offset_(const TensorShape& tensor_shape, const std::uint32_t l1_base_idx)
 {
-    _llk_stall_cfg_on_<p_stall::UNPACK0>();
     cfg_rmw(THCON_UNPACKER0_REG0_TILIZE_SRC_ADDR_OFFSET_RMW, l1_base_idx * tensor_shape.num_faces_c_dim);
 }
 

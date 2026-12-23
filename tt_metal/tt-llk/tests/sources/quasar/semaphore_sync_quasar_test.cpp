@@ -202,7 +202,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             if constexpr (dest_sync == ckernel::DstSync::SyncHalf)
             {
                 ckernel::trisc::_update_dest_register_offset_<is_fp32_dest_acc_en>();
-                _llk_stall_cfg_on_<p_stall::PACK0>();
                 ckernel::trisc::_set_packer_dest_registers_<p_pacr::PACK0, dest_sync>();
             }
         }
