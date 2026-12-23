@@ -1344,7 +1344,7 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
     bool& v_waited,
     const bool is_last_group) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
-    constexpr uint32_t kRunStride = kMaxExactBlocks;
+    constexpr uint32_t kRunStride = (kMaxExactBlocks + 1u) / 2u;
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
     constexpr uint32_t max_cols_per_acq = kDst / Sq_chunk_t;
 
@@ -1512,6 +1512,7 @@ void sol_process_pooled_chunk(
     const uint32_t logical_n,
     uint32_t& initialized) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
+    constexpr uint32_t kRunStride = (kMaxExactBlocks + 1u) / 2u;
     constexpr uint32_t kBlockTokens = Sq_chunk_t * 32;
     constexpr uint32_t kC = C_t * 32;
     constexpr uint32_t kKvSlotTiles = kMaxExactTiles * DHt;
@@ -1621,8 +1622,8 @@ void sol_process_pooled_chunk(
             uint8_t ap_slots[proxy_group_slots];
             uint8_t ap_W[proxy_group_slots];
             uint16_t ap_off[proxy_group_slots];
-            uint8_t ap_run_cols[proxy_group_slots * kMaxExactBlocks];
-            uint8_t ap_run_ws[proxy_group_slots * kMaxExactBlocks];
+            uint8_t ap_run_cols[proxy_group_slots * kRunStride];
+            uint8_t ap_run_ws[proxy_group_slots * kRunStride];
             uint8_t ap_n_runs[proxy_group_slots];
             uint32_t n_ap = 0;
 
@@ -1649,8 +1650,8 @@ void sol_process_pooled_chunk(
                 ap_slots[n_ap] = static_cast<uint8_t>(pg0 + lg);
                 ap_W[n_ap] = static_cast<uint8_t>(active_t);
                 ap_off[n_ap] = static_cast<uint16_t>(lg * Sq_chunk_t * active_t);
-                ap_run_cols[n_ap * kMaxExactBlocks] = 0;
-                ap_run_ws[n_ap * kMaxExactBlocks] = static_cast<uint8_t>(active_t);
+                ap_run_cols[n_ap * kRunStride] = 0;
+                ap_run_ws[n_ap * kRunStride] = static_cast<uint8_t>(active_t);
                 ap_n_runs[n_ap] = 1;
                 ++n_ap;
             }
@@ -1664,7 +1665,7 @@ void sol_process_pooled_chunk(
                 Sq_chunk_t,
                 DHt,
                 scale_fp32,
-                kMaxExactBlocks,
+                kRunStride,
                 max_group_slots,
                 cb_v_in,
                 cb_qkt_im,
@@ -1733,11 +1734,12 @@ void sol_process_pooled_chunk(
         }
 
         // Collect active resident slots and merge contiguous kept exact blocks into runs.
-        uint8_t m_slots[kMaxResidentSlots];
-        uint8_t m_width[kMaxResidentSlots];
-        uint8_t m_nruns[kMaxResidentSlots];
-        uint8_t m_cols[kMaxResidentSlots * kMaxExactBlocks];
-        uint8_t m_ws[kMaxResidentSlots * kMaxExactBlocks];
+        // At most (kMaxExactBlocks + 1) / 2 non-adjacent runs can exist per slot.
+        uint8_t m_slots[resident_slots];
+        uint8_t m_width[resident_slots];
+        uint8_t m_nruns[resident_slots];
+        uint8_t m_cols[resident_slots * kRunStride];
+        uint8_t m_ws[resident_slots * kRunStride];
         uint32_t n_group = 0;
 
         for (uint32_t g = 0; g < n_res; ++g) {
@@ -1750,10 +1752,10 @@ void sol_process_pooled_chunk(
                 const bool kept = ((sbits[t >> 5] >> (t & 31u)) & 1u) != 0u;
                 if (kept) {
                     if (prev_kept) {
-                        m_ws[n_group * kMaxExactBlocks + cnt - 1] += blk_tiles[j];
+                        m_ws[n_group * kRunStride + cnt - 1] += blk_tiles[j];
                     } else {
-                        m_cols[n_group * kMaxExactBlocks + cnt] = blk_col0[j];
-                        m_ws[n_group * kMaxExactBlocks + cnt] = blk_tiles[j];
+                        m_cols[n_group * kRunStride + cnt] = blk_col0[j];
+                        m_ws[n_group * kRunStride + cnt] = blk_tiles[j];
                         ++cnt;
                     }
                     width += blk_tiles[j];
@@ -1793,9 +1795,9 @@ void sol_process_pooled_chunk(
                     swap8(m_slots, j - 1, j);
                     swap8(m_width, j - 1, j);
                     swap8(m_nruns, j - 1, j);
-                    for (uint32_t s = 0; s < kMaxExactBlocks; ++s) {
-                        swap8(m_cols, (j - 1) * kMaxExactBlocks + s, j * kMaxExactBlocks + s);
-                        swap8(m_ws, (j - 1) * kMaxExactBlocks + s, j * kMaxExactBlocks + s);
+                    for (uint32_t s = 0; s < kRunStride; ++s) {
+                        swap8(m_cols, (j - 1) * kRunStride + s, j * kRunStride + s);
+                        swap8(m_ws, (j - 1) * kRunStride + s, j * kRunStride + s);
                     }
                 }
             }
@@ -1834,8 +1836,8 @@ void sol_process_pooled_chunk(
                     m_slots + g0,
                     g1 - g0,
                     m_width + g0,
-                    m_cols + g0 * kMaxExactBlocks,
-                    m_ws + g0 * kMaxExactBlocks,
+                    m_cols + g0 * kRunStride,
+                    m_ws + g0 * kRunStride,
                     m_nruns + g0,
                     initialized,
                     batch_tiles,
