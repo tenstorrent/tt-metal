@@ -29,7 +29,6 @@ struct alignas(64) Transaction {
     bool noc_read_pending;  // a NoC read leg that has not landed
     bool dma_write;         // GDDR DMA write leg, addressed as a bank offset; else a TRID-tagged NOC write
     uint8_t krow_rows;      // 0 = not KRowMajor scatter; 1..255 = KRowMajor multi-receiver row count
-    uint8_t krow_row_idx;   // next row [0..krow_rows) if NIU cmd buf stalled mid-KRowMajor scatter
 };
 static_assert(sizeof(Transaction) == 64, "Transaction must be power-of-two sized for shift indexing");
 
