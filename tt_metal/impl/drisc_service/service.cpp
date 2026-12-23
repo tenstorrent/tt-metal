@@ -667,6 +667,13 @@ uint32_t SeatClientImpl::done_count() const {
 }
 
 void SeatClientImpl::drain_until(std::chrono::steady_clock::time_point deadline) const {
+    TT_FATAL(
+        !device_page_.has_value(),
+        "drisc_service: chip {} DRISC {} slot {} was attached with a device control page; its issuer must wait for its "
+        "own commands",
+        seat_.chip,
+        seat_.translated.str(),
+        slot_);
     while (in_flight() > 0) {
         TT_FATAL(
             std::chrono::steady_clock::now() < deadline,
