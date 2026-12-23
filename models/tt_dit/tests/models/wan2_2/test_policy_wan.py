@@ -27,7 +27,9 @@ def arch(monkeypatch):
 def test_config_default_takes_the_served_resolutions(arch, blackhole, presets):
     arch(blackhole)
     for mesh_shape in presets:
-        config = pipeline_wan.WanPipelineConfig.default(mesh_shape=mesh_shape)
+        config = pipeline_wan.WanPipelineConfig.default(
+            mesh_shape=mesh_shape, **pipeline_wan.WanPipeline.get_pipeline_config(mesh_shape)
+        )
         assert config.resolutions == policy.served_resolutions(mesh_shape), mesh_shape
 
 
