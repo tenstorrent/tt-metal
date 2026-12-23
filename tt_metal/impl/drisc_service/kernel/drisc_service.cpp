@@ -374,14 +374,14 @@ FORCE_INLINE void issue_writes(
                 }
             }
             if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
-                const uint32_t n = noc_try_posted_write_packet_niu<0>(t.l1_addr, t.dst, t.payload_bytes);
+                const uint32_t n = noc_try_posted_write_packet(t.l1_addr, t.dst, t.payload_bytes, 0);
                 if (n == 0) {
                     break;
                 }
                 t.posted_sent_target = noc_posted_writes_num_issued[0];
                 if (t.stream_blocks != 0u) {
-                    noc_inc_sent_credit_niu<0>(
-                        static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks);
+                    noc_inc_sent_credit(
+                        static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks, 0);
                 }
                 txn_ring.mark_write_issued();
                 continue;
@@ -390,7 +390,7 @@ FORCE_INLINE void issue_writes(
             uint32_t done = txn_ring.write_issued_bytes();
             while (done < total_len) {
                 const uint32_t n =
-                    noc_try_posted_write_packet_niu<0>(t.l1_addr + done, t.dst.at_offset(done), total_len - done);
+                    noc_try_posted_write_packet(t.l1_addr + done, t.dst.at_offset(done), total_len - done, 0);
                 if (n == 0) {
                     break;
                 }
@@ -402,8 +402,8 @@ FORCE_INLINE void issue_writes(
             }
             t.posted_sent_target = noc_posted_writes_num_issued[0];
             if (t.stream_blocks != 0u) {
-                noc_inc_sent_credit_niu<0>(
-                    static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks);
+                noc_inc_sent_credit(
+                    static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks, 0);
             }
             txn_ring.mark_write_issued();
             continue;
