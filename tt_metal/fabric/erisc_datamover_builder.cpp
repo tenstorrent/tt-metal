@@ -1652,7 +1652,12 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["NUM_ACTIVE_ERISCS"] = static_cast<uint32_t>(this->get_configured_risc_count());
     named_args["FORCE_ALL_PATHS_TO_USE_SAME_NOC"] = config.requires_forced_assignment_to_noc1();
     named_args["IS_INTERMESH_ROUTER_ON_EDGE"] = is_intermesh_router_on_edge;
-    named_args["IS_INTRAMESH_ROUTER_ON_EDGE"] = is_intramesh_router_on_edge || on_domain_edge_;
+    // Exits (a packet to deliver here bound for another mesh leaves toward it) run on routers whose packets may leave
+    // the mesh at this chip. With pass-through that includes an intermesh router: a packet landing from one mesh may
+    // have its exit to the next on this same chip, which a landed route otherwise delivers here.
+    named_args["IS_INTRAMESH_ROUTER_ON_EDGE"] =
+        is_intramesh_router_on_edge || on_domain_edge_ ||
+        (is_intermesh_router_on_edge && builder_context.requires_intermesh_vc_mesh_pass_through());
 
     // --- 2D action-map args (every 2D router; the kernel reads them under FABRIC_2D) ---
     // No longer keyed on express_routing_enabled: every 2D mesh runs the action-map decode, so every 2D
