@@ -98,6 +98,7 @@ set(TTNN_OP_EXPERIMENTAL_CCL_SRCS
     strided_all_gather_async/strided_all_gather_async.cpp
     strided_all_gather_async/device/strided_all_gather_async_op.cpp
     strided_all_gather_async/device/strided_all_gather_async_program.cpp
+    strided_all_gather_async/device/strided_all_gather_async_program_factory.cpp
     strided_reduce_scatter_async/strided_reduce_scatter_async.cpp
     strided_reduce_scatter_async/device/strided_reduce_scatter_async_op_device_operation.cpp
     strided_reduce_scatter_async/device/strided_reduce_scatter_async_program.cpp
