@@ -105,7 +105,7 @@ const MoEHeadSetup& setup_moe_head(
 // e.g. one the block shares between its ops; default one the resources keep. actual_start / actual_end: a padded chunk
 // - main's chunked-prefill metadata scalars (the chunk's first real token's absolute position, one past its last; one
 // uint32 each in DRAM, replicated), read on device each call (traceable: replays take the values of the moment). The
-// chunk is in main's KV-pad-aware rotated layout over the SP rows (moe_padding_config): a row's real rows are a prefix,
+// chunk is in main's KV-pad-aware rotated layout over the SP rows: a row's real rows are a prefix,
 // TP chip p owns its rows p S ..; padding tokens get no routes, so the dispatch, the routed experts and the combine
 // never see them (their combined rows are zero). Absent: every row is real (the programs are the unpadded ones). split:
 // the piece of the chunk this call runs when MoEBlock runs it as MoEBlockConfig.chunk_splits pieces (x: the piece's

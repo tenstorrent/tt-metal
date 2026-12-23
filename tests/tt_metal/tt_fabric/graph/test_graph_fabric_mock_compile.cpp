@@ -102,6 +102,34 @@ TEST_F(GraphFabricMockTest, TensixFabricsUseStockBuilder) {
     }
 }
 
+// On a protected ring axis only a link inside the mesh runs deadlock avoidance: one that leaves the mesh or the domain,
+// or a domain's VC2-only link, never does. Varies the link's capability on fixed directions, so it doesn't depend on
+// which directions the mapper hands perimeter or VC2-only links.
+TEST_F(GraphFabricMockTest, DeadlockAvoidanceOnlyOnRingLinks) {
+    SetFabricConfig(FabricConfig::FABRIC_2D_TORUS_X);
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    const auto& fabric_context = control_plane.get_fabric_context();
+    const FabricNodeId node(MeshId{0}, 0);
+    for (const auto d :
+         {eth_chan_directions::EAST,
+          eth_chan_directions::WEST,
+          eth_chan_directions::NORTH,
+          eth_chan_directions::SOUTH}) {
+        const bool ring_axis = d == eth_chan_directions::EAST || d == eth_chan_directions::WEST;
+        EXPECT_EQ(
+            fabric_context.router_needs_deadlock_avoidance(control_plane, node, d, EdgeCapability::INTRAMESH_CARDINAL),
+            ring_axis)
+            << enchantum::to_string(d);
+        for (const auto capability :
+             {EdgeCapability::INTERMESH, EdgeCapability::INTERDOMAIN, EdgeCapability::INTRADOMAIN}) {
+            EXPECT_FALSE(fabric_context.router_needs_deadlock_avoidance(control_plane, node, d, capability))
+                << enchantum::to_string(d) << " " << enchantum::to_string(capability);
+        }
+    }
+    // Z is no axis outside an express mesh
+    EXPECT_FALSE(fabric_context.axis_has_protected_ring(control_plane, node, eth_chan_directions::Z));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     BaseFabricConfigs,
     GraphFabricMockCompile,
@@ -282,21 +310,21 @@ TEST_F(GraphFabricInterDomain, PerimeterLeavesTheDomain) {
     if (const auto it = owned_by_plane.find(0); it != owned_by_plane.end()) {
         EXPECT_EQ(it->second.second, it->second.first) << "a routed port on plane 0 owns no plane";
     }
-    // a port on Z gets a router only where the stock inter-mesh boundary router it would reuse can be built
-    const bool z_ports_get_routers = stock_z_boundary_router_fits(
-        tt::tt_metal::MetalContext::instance().get_control_plane().get_fabric_context().get_builder_context()
-            .get_intermesh_vc_config());
+    // every live perimeter port gets a router, on Z (an interior chip, or any chip of a wrapped axis) as on a cardinal
+    size_t z_routers = 0;
     for (const auto& port : api_ports) {
-        if (port.direction == RoutingDirection::Z && !z_ports_get_routers) {
-            EXPECT_FALSE(port.has_router) << port.node << " chan " << int(port.eth_chan) << " is on Z";
+        if (port.link_trained) {
+            EXPECT_TRUE(port.has_router) << port.node << " chan " << int(port.eth_chan) << " has no router";
         }
         if (!port.has_router) {
             continue;
         }
+        z_routers += port.direction == RoutingDirection::Z;
         const auto md = internal::get_inter_domain_metadata(port, 1);
         EXPECT_NE(md.vc2_receiver_channel_addr, 0u) << port.node << " chan " << int(port.eth_chan);
         EXPECT_GT(md.vc2_receiver_channel_slots, 0u);
     }
+    std::cout << z_routers << " inter-domain routers on Z" << std::endl;
     mesh->close();
 }
 

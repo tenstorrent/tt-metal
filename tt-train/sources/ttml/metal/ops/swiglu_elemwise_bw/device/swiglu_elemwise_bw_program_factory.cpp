@@ -4,6 +4,7 @@
 
 #include "swiglu_elemwise_bw_program_factory.hpp"
 
+#include <bit>
 #include <cstdint>
 #include <enchantum/enchantum.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -94,13 +95,19 @@ tt::tt_metal::ProgramDescriptor SwigluElemwiseBwProgramFactory::create_descripto
     program.kernels.push_back(  // kWriterKernelIdx
         make_writer_kernel_descriptor(all_cores, writer_ct_args, {}, kWriterKernelPath));
 
-    std::vector<uint32_t> compute_g1_args = {num_rows_g1, block_size, Wt};
-    // BF16 DEST: swiglu_gate_bw_block's swiglu_gate_bw_tile evaluates a BF16 DEST (see swiglu_gate_bw_compute.hpp).
+    // The activation and, for swigluoai, its two constants as the bit patterns of two fp32 values.
+    const auto activation = static_cast<uint32_t>(args.activation.kind);
+    const uint32_t alpha_bits = std::bit_cast<uint32_t>(args.activation.alpha);
+    const uint32_t limit_bits = std::bit_cast<uint32_t>(args.activation.limit);
+
+    std::vector<uint32_t> compute_g1_args = {num_rows_g1, block_size, Wt, activation, alpha_bits, limit_bits};
+    // BF16 DEST: the gate blocks' SFPU passes evaluate a BF16 DEST (see swiglu_gate_bw_compute.hpp and
+    // swigluoai_gate_bw_sfpu.h).
     program.kernels.push_back(make_compute_kernel_descriptor(
         core_group_1, compute_g1_args, {}, kComputeKernelPath, /*fp32_dest_acc_en=*/false));
 
     if (!core_group_2.ranges().empty()) {
-        std::vector<uint32_t> compute_g2_args = {num_rows_g2, block_size, Wt};
+        std::vector<uint32_t> compute_g2_args = {num_rows_g2, block_size, Wt, activation, alpha_bits, limit_bits};
         program.kernels.push_back(make_compute_kernel_descriptor(
             core_group_2, compute_g2_args, {}, kComputeKernelPath, /*fp32_dest_acc_en=*/false));
     }
