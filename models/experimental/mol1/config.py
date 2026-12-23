@@ -132,8 +132,8 @@ class Mol1Config:
             BFP8_B linear weights with HiFi2 (keeping FP32 residual streams s/z/m, FP32 1D single
             track, and HiFi4 Welford LayerNorm intact).
           - Diffusion: BF16 DiffusionTransformer + BF16 AtomTransformer with fused SDPA
-            (output_concat_heads=True, exp_approx_mode=True) + BFP8_B linear weights + FP32 outer
-            EDM schedule / coordinate updates / residual stream + 200-step trace capture.
+            (output_concat_heads=True, HiFi3, fp32_dest_acc_en=True) + BFP8_B linear weights +
+            FP32 outer EDM schedule / coordinate updates / residual stream + 200-step trace capture.
           - ConfidenceHead: BF16 4-block Pairformer with Streaming SDPA v2 + BFP8_B linear weights,
             FP32 residual stream, FP32 1D single track, and FP32 final logit heads.
         """
@@ -177,11 +177,11 @@ class Mol1Config:
         )
         diff_prec = Mol1OpPrecision(
             weight_dtype=_parse_wdt("MOL1_LP_DIFF_WEIGHT", ttnn.bfloat8_b),
-            math_fidelity=_parse_fid("MOL1_LP_DIFF_FIDELITY", ttnn.MathFidelity.HiFi2),
+            math_fidelity=_parse_fid("MOL1_LP_DIFF_FIDELITY", ttnn.MathFidelity.HiFi3),
             mm_fp32_dest_acc=_parse_bool("MOL1_LP_DIFF_MM_FP32D", True),
-            sdpa_math_fidelity=_parse_fid("MOL1_LP_DIFF_SDPA_FIDELITY", ttnn.MathFidelity.HiFi2),
-            sdpa_fp32_dest_acc=_parse_bool("MOL1_LP_DIFF_SDPA_FP32D", False),
-            sdpa_exp_approx=_parse_bool("MOL1_LP_DIFF_SDPA_APPROX", True),
+            sdpa_math_fidelity=_parse_fid("MOL1_LP_DIFF_SDPA_FIDELITY", ttnn.MathFidelity.HiFi3),
+            sdpa_fp32_dest_acc=_parse_bool("MOL1_LP_DIFF_SDPA_FP32D", True),
+            sdpa_exp_approx=_parse_bool("MOL1_LP_DIFF_SDPA_APPROX", False),
         )
         conf_prec = Mol1OpPrecision(
             weight_dtype=_parse_wdt("MOL1_LP_CONF_WEIGHT", ttnn.bfloat8_b),
