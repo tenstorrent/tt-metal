@@ -945,8 +945,8 @@ class TtPrefillTransformer(LightweightModule):
         (run_mtp_packed_traced).
 
         ``active_chunks`` (traced form): only the first ``active_chunks`` positions run their trunk attention half;
-        the empty tail can be dropped across the trunk (TtPrefillBlock.forward_packed). The MTP layer still runs every position
-        (empty ones in the scratch slot).
+        the empty tail can be dropped across the trunk (TtPrefillBlock.forward_packed). MTP retains fixed
+        slot strides but uses the same attention and MoE prefix as eager execution.
         """
         assert self.is_chunked, "a packed forward is chunked prefill; build with is_chunked=True"
         n = len(metadata) if metadata is not None else len(chunks)
@@ -1061,6 +1061,7 @@ class TtPrefillTransformer(LightweightModule):
                     unions=mtp_unions,
                     geometries=mtp_geometries,
                     metadata=metadata,
+                    active_chunks=active_chunks,
                     padding_config=padding_config,
                     zero_pad=zero_pad,
                     index_kv_cache=index_kv_cache,
