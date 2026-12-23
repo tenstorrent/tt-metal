@@ -146,8 +146,8 @@ def _edit_spatial_buckets(resolutions: Sequence[tuple[int, int]], max_images: in
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (2, 4): dict(
         cfg=(1, 0),
-        dit_sp=(2, 0),
-        dit_tp=(4, 1),
+        sp=(2, 0),
+        tp=(4, 1),
         encoder_tp=(4, 1),
         encoder_fsdp=(2, 0),
         num_links=1,
@@ -157,8 +157,8 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
     ),
     (4, 8): dict(
         cfg=(2, 1),
-        dit_sp=(4, 0),
-        dit_tp=(4, 1),
+        sp=(4, 0),
+        tp=(4, 1),
         encoder_tp=(4, 1),
         encoder_fsdp=(4, 0),
         num_links=4,
@@ -169,8 +169,8 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
     (2, 2): dict(
         cfg=(2, 0),
-        dit_sp=(1, 0),
-        dit_tp=(2, 1),
+        sp=(1, 0),
+        tp=(2, 1),
         encoder_tp=(2, 1),
         encoder_fsdp=None,
         num_links=2,
@@ -178,8 +178,8 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
     ),
     (2, 4): dict(
         cfg=(2, 0),
-        dit_sp=(1, 0),
-        dit_tp=(4, 1),
+        sp=(1, 0),
+        tp=(4, 1),
         encoder_tp=(4, 1),
         encoder_fsdp=None,
         num_links=2,
@@ -187,8 +187,8 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
     ),
     (4, 8): dict(
         cfg=(2, 1),
-        dit_sp=(4, 0),
-        dit_tp=(4, 1),
+        sp=(4, 0),
+        tp=(4, 1),
         encoder_tp=(4, 1),
         encoder_fsdp=None,
         num_links=2,
@@ -264,9 +264,7 @@ class QwenImagePipelineConfig:
         mode = _mode(checkpoint_name)
 
         if dit_parallel_config is None:
-            dit_parallel_config = DiTParallelConfig.from_tuples(
-                cfg=preset["cfg"], sp=preset["dit_sp"], tp=preset["dit_tp"]
-            )
+            dit_parallel_config = DiTParallelConfig.from_tuples(cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"])
 
         if encoder_parallel_config is None:
             encoder_parallel_config = EncoderParallelConfig.from_tuples(
@@ -415,7 +413,7 @@ class QwenImagePipeline(PipelineAPIMixin):
             topology=pipeline_config["topology"],
             num_links=pipeline_config["num_links"],
             dit_parallel_config=DiTParallelConfig.from_tuples(
-                cfg=pipeline_config["cfg"], sp=pipeline_config["dit_sp"], tp=pipeline_config["dit_tp"]
+                cfg=pipeline_config["cfg"], sp=pipeline_config["sp"], tp=pipeline_config["tp"]
             ),
             encoder_parallel_config=EncoderParallelConfig.from_tuples(
                 tp=pipeline_config["encoder_tp"], sp=None, fsdp=pipeline_config["encoder_fsdp"]
