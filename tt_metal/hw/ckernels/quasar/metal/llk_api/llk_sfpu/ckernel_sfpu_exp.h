@@ -172,7 +172,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
     // +inf. Blackhole's final bf16 rounding (SFPSTOCHRND) turns that NaN into +inf; Quasar's SFP_STOCH_RND
     // keeps the NaN, so saturate explicitly.
     v_if(exponential_part >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     if constexpr (!is_fp32_dest_acc_en) {
         // LRegs work on float32 data. If DST is bfloat16 then SFPSTORE will truncate it.
@@ -276,9 +276,9 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
     v_if(e < 255) {
         y = sfpi::setexp(r, e);
         v_if(e < 1) { y = 0.0f; }  // underflow, incl. subnormals
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
     return y;
 }
 
