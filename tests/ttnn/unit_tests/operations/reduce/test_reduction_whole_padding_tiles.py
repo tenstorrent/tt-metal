@@ -38,13 +38,22 @@ def _padded(device, x, padded_shape, dtype=ttnn.bfloat16):
     return padded
 
 
+def _assert_same(expected, actual):
+    """Equal values, with NaN equal to NaN: var and std over a dim of size 1 are NaN."""
+    expected, actual = ttnn.to_torch(expected), ttnn.to_torch(actual)
+    assert expected.shape == actual.shape
+    same = (expected == actual) | ((expected != expected) & (actual != actual))
+    assert same.all(), f"{(~same).sum().item()} of {same.numel()} values differ"
+
+
 def _check(device, op, logical, padded_shape):
     torch.manual_seed(0)
     x = torch.randn(logical).bfloat16()
     padded = _padded(device, x, padded_shape)
     expected = op(_plain(device, x))
     actual = op(padded)
-    assert_equal(ttnn.to_torch(expected), ttnn.to_torch(actual))
+    _assert_same(expected, actual)
+    # The reductions used to fill tile padding in the input's own buffer, over real tiles.
     assert_equal(x, ttnn.to_torch(padded))
 
 

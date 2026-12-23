@@ -9,6 +9,8 @@
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/core/to_layout/to_layout_op.hpp"
+#include "ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp"
 
 namespace reduction_common {
 
@@ -105,11 +107,14 @@ void copy_into_output(const ttnn::Tensor& result, const ttnn::Tensor& output, st
         op_name,
         output.logical_shape(),
         result.logical_shape());
-    if (result.dtype() == output.dtype()) {
-        ttnn::copy(result, output);
-    } else {
-        ttnn::typecast(result, output.dtype(), output.memory_config(), output);
+    ttnn::Tensor source = result.dtype() == output.dtype() ? result : ttnn::typecast(result, output.dtype());
+    // Interleaved tiles are copied in page order, so the source first takes the output's padded shape.
+    if (source.layout() == ttnn::Layout::TILE && !output.is_sharded() &&
+        source.padded_shape() != output.padded_shape()) {
+        source = ttnn::tilize_with_val_padding(
+            ttnn::to_layout(source, ttnn::Layout::ROW_MAJOR), output.padded_shape(), 0.0f, std::nullopt);
     }
+    ttnn::copy(source, output);
 }
 
 }  // namespace reduction_common
