@@ -17728,73 +17728,95 @@ scripts in scratchpad/nob2/ (HANDOFF.md). [M unless marked]
     floor (the head's pick did not build): new 263.3 / 263.4 vs old 263.1 / 263.2, new/tt 0.840 (new/old 1.001: a tie;
     clk 0.800 both). Races nobil_go / nobil_pad 100 k clean; test_automatmul.py 185 / io 631 passed.
 
-### 2.114 QB2's fused all-gather with S > N: the transposed plan first (GCL15, 2026-12-22)
+### 2.114 QB2's fused all-gather: the transposed plan where untransposed in0 binds; kbw_free keeps the weight's ibws on matmul-bound calls (GCL15, 2026-12-22)
 
 Branch `tcheda/automatmul-gcl15`. Release-blocking cells (coordinator): QB2 flux_o / flux_o8 bf16 S 8192 at 1.026-1.049
-of tt_dit in both ABBA halves on two hosts (p02t03, p04t01; 48e2014a54a, §2.109). Tools: `scratchpad/gcl15/`
-(scripts/p_zone15.py: zone stamps of the bench's own call, the drop-in on a replicated weight, so the zoned plan is
-the bench's plan; zone15_an.py: the gather workers' cycles per packet, the forwarding phase XG_PHB -> XG_SENT, the in0
-senders' loop per K block I0_GATE / I0_READ / I0_RECV / I0_MCAST; krn harness arg pin=<MHz>: a pinned clock).
-[D] source / route analysis, [M] measured.
+of tt_dit in both ABBA halves on two hosts (48e2014a54a, §2.109). Then (coordinator review of the q4 table) every q4 AG
+cell <= the head. All device numbers here are at the release cap: HOST_FMAX 1000 MHz on all 4 dies with
+AMM_AICLK_MHZ=1000 (stamped clk 0.999-1.0005; no DVFS, so sust = cycles per call). Tools: `scratchpad/gcl15/`
+(p_zone15.py: zone stamps of the bench's own call; zone15_an.py; phase F of gcl15_inner.sh: one fresh process per
+measurement, new / head alternating; ftab.py). [D] source / route analysis, [M] measured.
 
-**What the over was [M].** 48e2014a54a picked for flux_o S 8192 an untransposed 8x9 plan (ibw 6, kbw 6, mixed sender
-NoCs), priced 505.7 us against the transposed 11x8's 514.4 (1.7 % apart). The bench measured 586-675 us across hosts.
-p_zone13.py's zones (§2.109) were of another plan: the io test's per-die weight runs kbw 12. QB2 302292 (p04t04,
-HOST_FMAX 850 + AMM_AICLK_MHZ=850, both rounds within 0.5 %):
-- Calls: untransposed 8x9 998 us (priced 849.7); transposed 11x8 864 us (priced 844.2); tt_dit 968.6.
-- Zones: the 8x9 plan's gather workers ran 295-342 cycles per packet against 247-288 under the 11x8 plan on the same
-  dies (last arrival 898-931 vs 776-785 us). The forwarding phase made up the difference: 666-758 vs 520-604 us.
-  The matmul tails were alike (41-74 vs 59-61 us).
-- The 8x9 in0 sender took ~28 us per K block to issue its 174 pages as 348 NoC1 commands of 1 KiB (gate end -> read
-  start), then read 4-6 us and multicast 7.9 us. The 11x8's issue took 8-18 us (192 NoC0 pages).
-- At S 4096 the two forms tied (437 / 441 us).
+**Fresh processes [M].** A bench process that runs several cells leaves DRAM allocations behind (gather buffers and
+held tensors), and each arm's process does so differently. J6 (302534) showed per-arm offsets of up to 5 % that repeated
+in both halves: q4_attn_qkv bf16 S 1024 new 318.2 / 333.5. With one cell per fresh process the spread is <= 0.2 %
+(302792, 303072, 303203): the same cell measures 300.3 / 300.6. Every new / head ratio below is fresh-process.
 
-**Mechanism [D].** Untransposed, the in0 senders are grid column 0 on NoC1 (program_2d: n_in0s = wr): the fabric bit's
-1 KiB read commands, their west-door responses and the row multicast from the west (H_WRONG) run westward round the
-grid rows on NoC1. The fabric routers write the gather into DRAM on NoC1 as well, through the NoC1 doors in grid rows
-4 / 7 / 10, so the receive floor and the forwarding reads share those row links. Transposed, the in0 senders are row 0
-on NoC0: their reads and the column multicast stay off the gather's NoC1 legs. The size of the interaction depends on
-the die: on p01t01 at 1000 MHz (302534) the 8x9 gather ended only ~1 % later (671-693 vs 668-672 us) and the call was
-3.5 % slower; on p04t04 at 850 it was 15 % slower. 48e2014a54a's S 8192 rows spread 586-675 us across hosts while
-tt_dit's spread 3 %. The gather's link law has no in0 term, so the price cannot see it.
+**1. flux_o S 8192: the untransposed in0 senders bind on NoC1 [M, D].** 48e2014a54a picked an untransposed 8x9 plan
+(ibw 6, kbw 6, mixed NoCs) priced 505.7 us against the transposed 11x8's 514.4.
+- Zones of the bench's call at HOST_FMAX 850 (302292, p04t04): the 8x9 gather workers ran 295-342 cycles per packet,
+  against 247-288 under 11x8 on the same dies. Last arrival 898-931 vs 776-785 us; the forwarding phase took 666-758 vs
+  520-604 us. Calls 998 / 864 us, priced 849.7 / 844.2.
+- The 8x9 in0 senders' loop was bound: ~28 us per K block issuing 174 pages as 348 NoC1 commands of 1 KiB, then the
+  row multicast.
+- Route [D]: untransposed, the in0 senders are grid column 0 on NoC1 (program_2d n_in0s = wr). Their west-door responses
+  and the row multicast from the west (H_WRONG) go round the grid rows on NoC1, the NoC the fabric routers write the
+  gather into DRAM with (NoC1 doors in grid rows). Transposed, in0 reads and multicasts on NoC0, down the columns.
+- The size depends on the die: 15 % on p04t04 at 850, 3.5 % on p01t01 at 1000 (302534).
+- Where the untransposed in0 senders have slack (the 2D price exposes no in0 time) there is no penalty: wan_o S 2048 /
+  4096 and q4_gdn_out bf8 S 4096 measured 1.7-7.6 % faster untransposed (302534, 302792).
 
-**The rule.** price_ag on QB2's 4-die ring (ring4, not Galaxy, not 2D) with more activation rows per die than weight
-columns (S > N: the in0 stream is the larger operand) prices the transposed plans only, wherever one exists (as
-CCL_TR=2). This is margin over an unpriced, die-dependent interaction (user decision 2026-12-17), and it takes the form
-that measured robust on every host. tt_dit chooses the same way (force_transpose = S > N). Hook CCL_TRS=0 brings back
-the untransposed candidates (A / B). Offline: 80 of the 365 collective cases move, all QB2 4-ring AG with S > N
-(flux_o / wan_o S 2048-8192, flux_o S 1024, q4_gdn_out S 2048 / 4096), from untransposed to 11x8 / 8x8 transposed,
-priced 0.4-5 % dearer. Galaxy, 2D-fabric and RS programs are unchanged.
+Rule (price_ag, add_cand): on QB2's 4-die ring with S > N, where a transposed plan exists, an untransposed candidate
+whose 2D price exposes in0 time (Terms::exp_in0 > 0) is not priced. The gather's link law has no in0 term; this is
+margin over an unpriced, die-dependent interaction (user decision 2026-12-17). Exposures of the old picks at pin 1000:
+flux_o S 8192 128, S 4096 15, S 2048 9.9, S 1024 7.4; wan_o S 8192 206 (all of them move to transposed); wan_o S 2048 /
+4096 and q4_gdn_out S 2048 / 4096 have 0 (they keep the untransposed plan). Hook CCL_TRS=0 turns the rule off.
 
-**io test.** test_ag_transposed asserted the planner's own orientation (tr 1) for a flux_o-shaped S 2048 call. Under
-48e2014a54a that call planned untransposed, so 6 cases failed on the assertion, before any numerics. The test now
-forces CCL_TR=2 (transposed only) for the transposed options and CCL_TR=0 for "untransposed", so it covers both paths
-whatever the planner picks.
+**2. kbw_free's extra ibws on matmul-bound calls [M].** On q4_mlp_gu bf8 S 1024 / 2048, kbw_free (§2.109) widened the
+in0 K block search beyond the weight's divisors. The bench picked ibw 8 (20 K blocks), priced 335.67 against ibw 10
+(16 blocks) at 335.76: a 2D close call.
+- Zones (302916): both stall-free; the gather ends at +126-142 us of a ~333 us call. Compute ended 332.0 vs 329.8 us.
+- Fresh processes: 343.0 vs 339.1 (S 1024), 686.4 vs 675.2 (S 2048). The CCL_KBWF=0 arm equals the head.
+- The free gather K block itself is a gain on other cells: bf8 q4_attn_qkv / gdn_in S 512 / 1024 measured 0.89-0.95 of
+  the head, and 1.000 with CCL_KBWF=0 (303072).
 
-**Device gates [M].** QB2 302534 (p01t01, fw 19.15 host, HOST_FMAX 1000 set and checked on all 4 chips, AMM_AICLK_MHZ=
-1000; tree bbe4ce6c085). ABBA (new a, old a, head a, tt, tt, head b, old b, new b; old = CCL_TRS=0, head =
-CCL_ROW2=0,CCL_KBWF=0,CCL_XMIX=0,CCL_TRS=0), sust us, new / best tt (tt_dit or tt_fused) per half:
+Rule: when the head-ibw plan at the weight's kbw is matmul-bound (its gather ends within its matmul's time: gather <=
+amm_grid), only plans whose ibws divide kbw are priced (the head's ibw search); the gather K block stays free. Offline
+moves: q4 S 128 cells, bf8 q4_attn_qkv / gdn_in S 4096 at pin 1000 (ibw 8 -> 10), mlp_gu bf8 S 512, mlp_gu bf16 S 4096
+(+0.2 % priced at pin 1000). Hook CCL_KFIX=0 turns it off.
+
+**io test.** test_ag_transposed forces CCL_TR=2 (transposed) or CCL_TR=0 (untransposed), so it covers both paths
+whatever the planner picks. Under 48e2014a54a its assertion on the planner's orientation failed 6 cases.
+
+**Device gates [M].** QB2 303203 (qb2-120-p02t05; HOST_FMAX 1000 checked on all 4 chips before and after;
+AMM_AICLK_MHZ=1000; tree d62d1d5c8ac = head fbbf8ee4c5e + GCL13 / 14 / 15). One fresh process per (cell, arm), 2
+rounds new / head / head / new; tt (tt_dit, tt_fused) once per cell. Head arm = CCL_ROW2=0,CCL_KBWF=0,CCL_XMIX=0,CCL_TRS=0.
+
+DiT, new / best tt (tt_dit), half a / half b:
 | op | S1024 | S2048 | S4096 | S8192 |
 |---|---|---|---|---|
-| flux_o | 0.823 / 0.823 | 0.843 / 0.843 | 0.867 / 0.867 | 0.898 / 0.897 (740.3 / 739.8 vs tt_dit 824.7 / 824.8) |
-| flux_o8 | 0.777 / 0.777 | 0.847 / 0.845 | 0.869 / 0.870 | 0.900 / 0.902 (740.9 / 742.4 vs 823.1 / 823.0) |
-| wan_o | 0.727 / 0.727 | 0.896 / 0.896 | 0.916 / 0.916 | 0.921 / 0.920 |
-| wan_o8 | 0.722 / 0.723 | 0.869 / 0.869 | 0.898 / 0.898 | 0.922 / 0.921 |
-- new / old (CCL_TRS=0): S 8192 0.947-0.978 (flux_o 0.967 / 0.964). The rule costs wan_o bf16 S 2048 1.066 / 1.076,
-  wan_o S 4096 1.047 / 1.053 and flux_o S 1024 1.034 (§4 GCL15-1); wan_o8 S 2048 / 4096 1.004-1.011; the rest are ties.
-- The head arm is 1.25-1.53x new on every DiT cell at this clock.
-- q4 AG ABBA (bf16 and bf8, S 512-4096, 32 cells): new / tt_fused 0.43-0.85 in both halves (worst q4_gdn_in bf16 S
-  4096 0.849); new / head 0.65-1.02 (q4_gdn_out bf8 S 4096 1.016 / 1.017: the rule's move). Head arm q4_mlp_gu S 4096
-  failed to build under the pinned clock: a head defect (§4 GCL15-2).
-- io 94 pass / 30 skip / 0 fail (test_ag_transposed 7/7); test_automatmul_ccl 49/49; test_automatmul_epi 118/118.
-  Planning on the QB2 host: max 57 ms (head arm 53).
-- Power at 1000 MHz (pwrcap, 1 ms grid not available on fw 19.15: 10 ms): box max 1477 W, 0 samples >= 1600 W, card max
-  755 W, ASIC max 70 C. No race: no kernel path is new (the transposed mixed form's races ran clean in GCL14 J3).
+| flux_o | 0.807 / 0.807 | 0.822 / 0.822 | 0.848 / 0.848 | 0.884 / 0.884 (732.0 vs 828.1 us) |
+| flux_o8 | 0.764 / 0.764 | 0.819 / 0.819 | 0.846 / 0.846 | 0.885 / 0.885 (731.2 vs 826.3) |
+| wan_o | 0.731 / 0.732 | 0.853 / 0.853 | 0.874 / 0.874 | 0.919 / 0.918 |
+| wan_o8 | 0.735 / 0.735 | 0.869 / 0.869 | 0.883 / 0.883 | 0.913 / 0.913 |
+DiT new / head: 0.65-0.80.
 
-**Offline gates (bbe4ce6c085 vs head fa22c3ae6ae).** 0 / 332 and 0 / 498 picks move, determinism OK; 551 accuracy
-identical; krn 830 fabric off / on, 0 exposed, diff 0; kspl / kspl2 / natw clean; LINT_RM ok; ccl / cov doors OK, GRD /
-fence / rvl / VCMAP 0 (11 known RS refusals); f2d and torus identical; AMM_PLAN_THREADS=1 identical; planning
-sequential max 75 ms (re-timed under a Mac load of ~44). -Werror sandbox build OK, 0 warnings.
+q4 AG, 32 cells (x bf16 / bf8, S 512-4096), new / tt_fused 0.44-0.85 and new / head (half a / b):
+| x | op | S512 | S1024 | S2048 | S4096 |
+|---|---|---|---|---|---|
+| bf16 | attn_qkv | 0.750 / 0.750 | 0.942 / 0.942 | 1.001 / 1.002 | 0.905 / 0.899 |
+| bf16 | gdn_in | 0.787 / 0.786 | 0.999 / 1.000 | 0.998 / 1.000 | 0.999 / 1.005 |
+| bf16 | gdn_out | 0.777 / 0.777 | 0.758 / 0.758 | 0.688 / 0.687 | 0.642 / 0.642 |
+| bf16 | mlp_gu | 0.979 / 0.979 | 0.998 / 0.998 | 0.880 / 0.880 | 0.868 / 0.868 |
+| bf8 | attn_qkv | 0.901 / 0.902 | 0.860 / 0.860 | 1.000 / 1.000 | 1.000 / 1.000 |
+| bf8 | gdn_in | 0.924 / 0.924 | 0.898 / 0.898 | 1.000 / 1.000 | 0.993 / 0.993 |
+| bf8 | gdn_out | 0.838 / 0.837 | 1.000 / 1.000 | 1.000 / 1.000 | 0.999 / 1.000 |
+| bf8 | mlp_gu | 1.000 / 1.000 | 0.993 / 0.993 | 0.987 / 0.988 | 0.869 / 0.868 |
+- Every cell is <= tt.
+- Above 1.000: bf16 attn_qkv S 2048 1.001 / 1.002 (the same plan as the head but the gather forms; within the 0.2 % run
+  spread); bf16 gdn_in S 4096 0.999 / 1.005 (the head's own halves differ by 0.7 %: 1252.1 / 1243.6).
+- io 94 pass / 30 skip / 0 fail; test_automatmul_ccl 49 / 49; test_automatmul_epi 118 / 118. No race: no new kernel path.
+- Power: box max 1434 W, 0 samples >= 1.6 kW, card max 734 W, ASIC max 66 C.
+
+**Offline gates (land.sh, d62d1d5c8ac vs head fbbf8ee4c5e).**
+- 332 / 498: 0 picks move; determinism OK; 551 accuracy identical.
+- krn 830 fabric off / on: 0 exposed, diff 0. kspl / kspl2 / natw clean; LINT_RM ok.
+- f2g / tor: 0 structural differences, 0 price differences.
+- ccl off / on / vi2: GRD / fence / rvl / VCMAP 0 (the 11 known RS refusals), 0 PICKDIFF; AMM_PLAN_THREADS=1 identical.
+- Planning: sequential max 75 ms.
+- Device-JIT gate (kjit, pinned clocks): 4815 kernel classes all compiled, device_fail_runs 0, not_compiled 0 (head 4692
+  / 0 / 0).
+- -Werror sandbox build OK, 0 warnings.
 
 ## 3. Rejected or removed: do not retry
 
@@ -20283,15 +20305,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   swapped (XNOC); the 100 k race of the mixed placement on QB2 is held with every 4-die collective race (QB2 power-offs
   under 4-die fused-collective load, 2026-12-21) and is due when the hold lifts. Done: PWR2's GCL14 J3 (TTOP t20261221T164908_PWR2, p04t01) ran the 7 race
   cases on 48e2014a54a (mixed form included), 100 k producer calls on both consumer NoCs: 0 bad words.
-- **GCL15-1: the transposed-first rule's cost at S <= 4096 (§2.114).** On p01t01 at 1000 MHz the untransposed plans
-  measured faster for wan_o bf16 S 2048 / 4096 (6.6-7.6 % / 4.7-5.3 %) and for flux_o S 1024 (3.4 %). All of these
-  stay at 0.82-0.92 of tt. The in0 / gather NoC1 interaction is die-dependent (p04t04 at 850: 15 % at flux_o S 8192;
-  p01t01 at 1000: 3.5 %). A priced interaction (the in0 senders' NoC1 bytes on the grid rows the routers' door writes
-  cross, per row and door) would win those cells back. It needs zones on two or more hosts per form.
+- **GCL15-1: the in0 / gather NoC1 interaction is not priced (§2.114).** The rule drops untransposed candidates whose
+  in0 senders bind; the size of the interaction depends on the die (p04t04 at 850: 15 % at flux_o S 8192; p01t01 at
+  1000: 3.5 %). A priced form (the in0 senders' NoC1 bytes on the grid-row links the routers' door writes cross, per row
+  and door) needs zones on two or more hosts per form.
+- **GCL15-3: the mixed sender NoCs lose on some untransposed matmul-bound cells.** q4_gdn_out bf16 S 2048 / 4096 measured
+  362.0 / 686.4 us with CCL_XMIX=0 against 385.8 / 709.7 mixed (302792), and bf16 gdn_in S 1024 1.003 vs 1.011 of the
+  head (303072). All are under tt and at or under the head; the placement price does not separate them (§4 GCL14-1).
 - **GCL15-2: AMM_NOB with the IN1_STRIPS in1 writer does not compile (head defect, pinned clock).** Under
   AMM_AICLK_MHZ=1000 a split path's 2D matmul picks nob (q4_mlp_gu S 4096, x bf16 / bf8, head-equivalent hooks,
   302534): mm2d_in1_sender_writer.cpp uses amm_nz_w_full / amm_sbw_full / amm_skip_full under AMM_NOB but declares them
-  only outside IN1_STRIPS. The unpinned 332 / 498 gates never reach the nob pass. Reported to the coordinator 2026-12-22.
+  only outside IN1_STRIPS. The unpinned 332 / 498 gates never reach the nob pass. Reported to the coordinator 2026-12-22; fixed by NOB2 (item 90, fbbf8ee4c5e).
 - **GCL12-3: a caller's gather buffer keeps the 4-chunk scatter.** Its tile pages admit no <= 2-chunk 4-tile packet in
   the gather's K-block order, and 2-tile packets measured slower (0.82-0.93 of them, 298182); only a reshard (barred:
   native I/O) or a K-block order of 32-column spans would pack it.
