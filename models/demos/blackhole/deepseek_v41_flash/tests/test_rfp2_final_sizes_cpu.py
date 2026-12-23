@@ -534,6 +534,19 @@ def test_head_share_layout(env):
     }
     assert seen == ["r5120"]  # (the main block of this mesh, pieces and ring source)
     assert MBA.head_share_layout(1024, mesh, 0, 0) is None  # (the lane is not an added size)
+    env.setenv("PONE_P_SIZES", "5120,1024,3072")
+    env.setenv("DSV41_RFP2_LANE_HEAD_SHARE", "1")  # (separate flag: the lane on 5120's layout too)
+    assert MBA.head_share_layout(1024, mesh, 0, 0) == like
+    env.setenv("DSV41_RFP2_SIZE_HEAD_SHARE", "0")
+    assert (
+        MBA.head_share_layout(3072, mesh, 0, 0) is None and MBA.head_share_layout(1024, mesh, 0, 0) == like
+    )  # (independent flags)
+    assert MBA.head_share_layout(5120, mesh, 0, 0) is None  # (the main size itself: never)
+    env.setenv("PONE_P_SIZES", "5120")
+    assert MBA.head_share_layout(1024, mesh, 0, 0) is None  # (no lane)
+    env.setenv("PONE_P_SIZES", "5120,1024,3072")
+    env.setenv("DSV41_RFP2_LANE_HEAD_SHARE", "0")
+    env.setenv("DSV41_RFP2_SIZE_HEAD_SHARE", "1")
     assert MBA.head_share_layout(3072, object(), 0, 0) is None  # (no main block on that mesh)
 
     class Cfg:

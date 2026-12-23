@@ -99,10 +99,17 @@ HEAD_LAYOUT_FIELDS = (  # (HeadLayout field, MoEBlockConfig field): the head pla
 
 
 def head_share_on(chunk, environ=None) -> bool:
-    """DSV41_RFP2_SIZE_HEAD_SHARE=1 (default off) and ``chunk`` is a DSV41_RFP2_FINAL_SIZES size"""
+    """DSV41_RFP2_SIZE_HEAD_SHARE=1 (default off) and ``chunk`` is a DSV41_RFP2_FINAL_SIZES size; or DSV41_RFP2_LANE_HEAD_SHARE=1 (default
+    off, separate) and ``chunk`` is the 1024 lane (the smallest of PONE_P_SIZES when it names more than one size): the lane plans
+    9x8 / 1 / 1 row chunk / K 10 and carries its own head weights (~24.8 MiB/bank [E]); on 5120's K 5 it shares them (~+1..2 ms a lane
+    final [E])"""
     env = os.environ if environ is None else environ
     added = {int(x) for x in env.get("DSV41_RFP2_FINAL_SIZES", "").split(",") if x.strip()}
-    return env.get("DSV41_RFP2_SIZE_HEAD_SHARE", "0") == "1" and int(chunk) in added
+    if env.get("DSV41_RFP2_SIZE_HEAD_SHARE", "0") == "1" and int(chunk) in added:
+        return True
+    sizes = sorted({int(x) for x in env.get("PONE_P_SIZES", "").split(",") if x.strip()})
+    lane = sizes[0] if len(sizes) > 1 else None
+    return env.get("DSV41_RFP2_LANE_HEAD_SHARE", "0") == "1" and lane is not None and int(chunk) == lane
 
 
 def head_share_layout(chunk, mesh, pieces, ring, environ=None):
