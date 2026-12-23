@@ -219,16 +219,6 @@ class FlashMLAOptimalGridNOC0:
         return (first_physical.x, first_physical.y, last_physical.x, last_physical.y, num_mcast_dests)
 
 
-def get_interleaved_tensor_accessor_args(tensor):
-    """
-    Construct tensor accessor compile-time args for interleaved tensors (DRAM or L1).
-
-    Returns [args_config] where args_config = IsDram (2) for DRAM, 0 for L1.
-    """
-    is_dram = tensor.memory_config().buffer_type == ttnn.BufferType.DRAM
-    return [2 if is_dram else 0]
-
-
 def get_tensor_accessor_args(tensor):
     """
     Construct tensor accessor compile-time args for any tensor (interleaved or sharded).
