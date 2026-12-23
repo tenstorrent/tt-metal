@@ -60,6 +60,7 @@ from ....pipelines.minimax_h3.policy import (
     FIRST_LATENT_HOLD_ENV,
     MINIMAX_H3_DURATIONS_S,
     PROMPT_KEYFRAMES_ENV,
+    REFINE_AUDIO_SIGMA_ENV,
     REFINE_COLOR_ENV,
     REFINE_DENOISE_ENV,
     REFINE_SOUND_ENV,
@@ -437,6 +438,7 @@ def _frame_request(
         REFINE_COLOR_ENV,
         REFINE_SOUND_ENV,
         FAST_SOUND_ENV,
+        REFINE_AUDIO_SIGMA_ENV,
         SAMPLER_ENV,
         FIRST_LATENT_HOLD_ENV,
     ):
@@ -1317,8 +1319,10 @@ def test_the_served_two_pass_recipes_decode_their_refine_passs_sound(monkeypatch
     assert not _plain_request_keeps_first_passs_sound(monkeypatch, env, weights, forwards)
 
 
-def _fast_sound_requests(monkeypatch, sounds, env, forwards=3, references=None):
-    """One request per value of `MINIMAX_H3_FAST_SOUND` in `sounds` (None: unset), in turn on one LightX2V pipeline,
+def _fast_sound_requests(
+    monkeypatch, sounds, env, forwards=3, references=None, switch=FAST_SOUND_ENV, shifts=(6.0, 3.0)
+):
+    """One request per value of `switch` in `sounds` (None: unset), in turn on one LightX2V pipeline at `shifts`,
     each with a start and a last picture or with `references`: its denoise passes (the rows and the noise levels of
     the picture and the sound each was given, and the sound it left), the sound it decoded, and the switch's log
     lines. The stand-in model adds a pass's number of forwards to the target rows."""
@@ -1337,15 +1341,15 @@ def _fast_sound_requests(monkeypatch, sounds, env, forwards=3, references=None):
     def request(pipeline):
         pipeline.__class__, pipeline._denoise = MiniMaxH3TurboPipeline, denoise
         pipeline.lora_path = Path("lightx2v/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors")
-        pipeline.hyperflow, pipeline.video_shift, pipeline.audio_shift = None, 6.0, 3.0
+        pipeline.hyperflow, (pipeline.video_shift, pipeline.audio_shift) = None, shifts
         for sound in sounds:
-            monkeypatch.delenv(FAST_SOUND_ENV, raising=False)
+            monkeypatch.delenv(switch, raising=False)
             if sound is not None:
-                monkeypatch.setenv(FAST_SOUND_ENV, sound)
+                monkeypatch.setenv(switch, sound)
             runs.append(SimpleNamespace(passes=[]))
             log.clear()
             pipeline("a prompt", **job)
-            runs[-1].sound, runs[-1].log = pipeline.sounds[-1], [line for line in log if FAST_SOUND_ENV in line]
+            runs[-1].sound, runs[-1].log = pipeline.sounds[-1], [line for line in log if switch in line]
 
     _frame_request(monkeypatch, env, references=references, request=request, log=log)
     return runs
@@ -1432,13 +1436,93 @@ def test_fast_sound_changes_nothing_on_any_other_request_and_says_so(
         ({FAST_SOUND_ENV: ""}, "MINIMAX_H3_FAST_SOUND is 'last' or 'grid4', or unset for today's sound, got ''"),
         ({FAST_SOUND_ENV: "last", REFINE_SOUND_ENV: "off"}, "unset MINIMAX_H3_REFINE_SOUND=off"),
         ({FAST_SOUND_ENV: "grid4", SAMPLER_ENV: "lcm"}, "MINIMAX_H3_FAST_SOUND=grid4 has no form for the LCM sampler"),
+        *[
+            ({REFINE_AUDIO_SIGMA_ENV: raw}, "MINIMAX_H3_REFINE_AUDIO_SIGMA is a noise level above 0 and below 1, got ")
+            for raw in ("", "on", "0", "1", "-0.39", "nan", "inf")
+        ],
+        ({REFINE_AUDIO_SIGMA_ENV: "2", REFINE_STEPS_ENV: "0"}, "is a noise level above 0 and below 1, got '2'"),
+        ({REFINE_AUDIO_SIGMA_ENV: "0.39", REFINE_STEPS_ENV: "2"}, "is the level of a refine pass of one forward"),
+        ({REFINE_AUDIO_SIGMA_ENV: "0.39", FAST_SOUND_ENV: "grid4"}, "both set the refine pass's sound level"),
     ],
 )
-def test_a_request_with_a_bad_fast_sound_is_refused_before_any_device_work(monkeypatch, expect_error, env, message):
+def test_a_request_with_a_bad_sound_switch_is_refused_before_any_device_work(monkeypatch, expect_error, env, message):
     prompts = _prompt_encodes(monkeypatch)
     with expect_error(ValueError, message):
         _frame_request(monkeypatch, _asks(3, 1, None) | env, forwards=3)
     assert prompts == []
+
+
+@pytest.mark.parametrize(
+    ("audio_shift", "small", "level"), [(3.0, [1.0, 0.857, 0.6, 0.0], 0.390), (9.0, [1.0, 0.947, 0.818, 0.0], 0.657)]
+)
+def test_refine_audio_sigma_sets_the_level_the_last_step_gives_the_sound_and_nothing_else(
+    monkeypatch, audio_shift, small, level
+):
+    """LightX2V Fast with a voice: the small forwards keep the audio shift's levels, whatever the last one takes."""
+    levels, references = ("0.39", "0.657"), [*_pictures("first", "last"), MiniMaxH3Reference(audio=VOICE)]
+    today, *asked, again = _fast_sound_requests(
+        monkeypatch,
+        (None, *levels, None),
+        _asks(3, 1, "euler"),
+        references=references,
+        switch=REFINE_AUDIO_SIGMA_ENV,
+        shifts=(12.0, audio_shift),
+    )
+    first_pass, _no_forwards, refine = today.passes
+    assert first_pass.sound_levels == pytest.approx(small, abs=1e-3)
+    assert refine.sound_levels == pytest.approx([level, 0.0], abs=1e-3) and today.log == again.log == []
+    assert refine.picture_levels == pytest.approx([0.719, 0.0], abs=1e-3)
+    assert _same_passes(again, today, "video", "picture_levels", "audio", "sound_levels", "left")
+
+    voice, clean = VOICE_ROWS.shape[0], first_pass.left
+    was = refine.sound_levels[0]
+    noise = (refine.audio[voice:] - (1 - was) * clean[voice:]) / was
+    for raw, run in zip(levels, asked):
+        *before, last = run.passes
+        assert _same_passes(run, today, "video", "picture_levels")
+        assert _same_passes(SimpleNamespace(passes=before), SimpleNamespace(passes=today.passes[:2]), "audio", "left")
+        assert [seen.sound_levels for seen in before] == [seen.sound_levels for seen in today.passes[:2]]
+        assert last.sound_levels == pytest.approx([float(raw), 0.0]) and run.log == [f"{REFINE_AUDIO_SIGMA_ENV}={raw}"]
+        # The same clean sound under the same noise at that level, beside the voice's rows as they were.
+        put_back = (1 - float(raw)) * clean[voice:] + float(raw) * noise
+        assert torch.allclose(last.audio[voice:], put_back, atol=1e-5) and torch.equal(last.audio[:voice], VOICE_ROWS)
+        assert run.sound is last.left
+
+
+@pytest.mark.parametrize(
+    ("env", "references"),
+    [
+        (_asks(3, 1, "euler"), None),  # no voice: the sound is the small forwards'
+        (_asks(3, 1, "euler") | {REFINE_SOUND_ENV: "off"}, [*_pictures("first"), MiniMaxH3Reference(audio=VOICE)]),
+        (_asks(3, 1, "euler"), _pictures("first")),  # one pass at full size
+        ({REFINE_STEPS_ENV: "1"}, None),
+        ({}, None),
+    ],
+)
+def test_refine_audio_sigma_changes_nothing_where_no_refine_pass_gives_the_sound_and_says_so(
+    monkeypatch, env, references
+):
+    today, asked = _fast_sound_requests(
+        monkeypatch, (None, "0.2"), env, references=references, switch=REFINE_AUDIO_SIGMA_ENV
+    )
+    assert _same_passes(asked, today, "video", "picture_levels", "audio", "sound_levels", "left")
+    assert torch.equal(asked.sound, today.sound) and today.log == []
+    assert asked.log == [f"{REFINE_AUDIO_SIGMA_ENV}=0.2 changes nothing: no refine pass gives this clip its sound"]
+
+
+def test_refine_audio_sigma_sets_the_level_of_a_fast_sound_without_a_voice(monkeypatch):
+    env = _asks(3, 1, "euler") | {FAST_SOUND_ENV: "last"}
+    (asked,) = _fast_sound_requests(monkeypatch, ("0.2",), env, switch=REFINE_AUDIO_SIGMA_ENV)
+    assert asked.passes[2].sound_levels == pytest.approx([0.2, 0.0]) and asked.sound is asked.passes[2].left
+
+
+def test_refine_audio_sigma_is_refused_for_the_refine_pass_of_a_file_with_pdd_heads(monkeypatch, expect_error):
+    pipeline = _refine_pipeline()
+    pipeline._pdd = {}
+    monkeypatch.setenv(REFINE_STEPS_ENV, "1")
+    monkeypatch.setenv(REFINE_AUDIO_SIGMA_ENV, "0.39")
+    with expect_error(ValueError, "MINIMAX_H3_REFINE_AUDIO_SIGMA has no form for a file with PDD heads: unset it"):
+        pipeline._refine_schedulers()
 
 
 @pytest.mark.parametrize("file", ["hyperflow", "flash", "pdd", "fasth3"])

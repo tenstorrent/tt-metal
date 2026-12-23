@@ -171,6 +171,7 @@ from .policy import (
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
     PRUNED_SPEED_DEFAULTS_OFF,
+    REFINE_AUDIO_SIGMA_ENV,
     REFINE_STEPS_ENV,
     SAMPLER_ENV,
     SOL_DEFAULT_ON_REF,
@@ -193,6 +194,7 @@ from .policy import (
     pdd_step_nodes,
     prompt_keyframes,
     prompt_references,
+    refine_audio_sigma,
     refine_color,
     refine_denoise,
     refine_sound,
@@ -3038,6 +3040,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
         refine_sound(os.environ)  # and so is a bad `MINIMAX_H3_REFINE_SOUND`
+        refine_audio_sigma(os.environ)  # and a bad `MINIMAX_H3_REFINE_AUDIO_SIGMA`
         self._check_fast_sound(num_inference_steps)  # and a `MINIMAX_H3_FAST_SOUND` this pipeline has no form for
         sol_sparse_steps(os.environ)  # and so is a bad `H3_SOL_SPARSE_STEPS` or `H3_SOL_SPARSE_STEPS_JOB`
         kinds = ("bicubic", "trilinear", "learned")[: 3 if self._latent_upscaler else 2]
@@ -3582,6 +3585,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
         sigmas = refine_sigmas(steps, refine_denoise(os.environ))
         if self._pdd is not None:
+            if refine_audio_sigma(os.environ) is not None:
+                raise ValueError(f"{REFINE_AUDIO_SIGMA_ENV} has no form for a file with PDD heads: unset it")
             nodes = self._pdd_refine_nodes()
             for modality, sched in (("video", scheduler), ("audio", audio_scheduler)):
                 node_sigmas, _ = comfy_h3.pdd_plan(self._pdd["contract"], nodes, self._pdd["shifts"][modality])
@@ -3733,6 +3738,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 grid.set_timesteps(forwards + refine[1].num_inference_steps + 1)
                 audio_scheduler = grid.window(0, forwards)
                 refine = refine[0], grid.window(forwards, grid.num_inference_steps)
+            own_sound = (
+                refine is not None
+                and isinstance(first_pass, tuple)
+                and refine_sound(os.environ)
+                and (
+                    bool(layout.num_condition_audio_rows)
+                    or sound is not None
+                    or refine_sound_listed(os.environ, listed_weights, recipe)
+                )
+            )
+            sigma = refine_audio_sigma(os.environ)
+            if sigma is not None and not self._warming:
+                if own_sound:
+                    refine[1].set_timesteps(sigmas=[sigma, 0.0])
+                why = "" if own_sound else " changes nothing: no refine pass gives this clip its sound"
+                self._log(f"{REFINE_AUDIO_SIGMA_ENV}={sigma:g}{why}")
             lcm_on_device = not self.trace_denoise and lcm_device_step(
                 os.environ,
                 listed_weights,
@@ -3805,13 +3826,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     on_event=on_event,
                     vsa_grid=vsa_grid,
                     keep_color=keep_color,
-                    own_sound=isinstance(first_pass, tuple)
-                    and refine_sound(os.environ)
-                    and (
-                        bool(layout.num_condition_audio_rows)
-                        or sound is not None
-                        or refine_sound_listed(os.environ, listed_weights, recipe)
-                    ),
+                    own_sound=own_sound,
                     canvas=(latent_height, latent_width),
                     lcm_on_device=lcm_on_device,
                 )

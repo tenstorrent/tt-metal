@@ -794,6 +794,30 @@ def refine_denoise(env: Mapping[str, str]) -> float:
     return denoise
 
 
+#: `MINIMAX_H3_REFINE_AUDIO_SIGMA=s` is the noise level at which the one forward of a refine pass takes the sound, for a
+#: job whose sound that pass gives. Unset, the level its `refine_denoise` and the two shifts give: 0.390 at video/audio
+#: shift 12/3, 0.657 at 12/9. The first stage's sound levels and the picture's schedule and noise stay as they are.
+REFINE_AUDIO_SIGMA_ENV = "MINIMAX_H3_REFINE_AUDIO_SIGMA"
+
+
+def refine_audio_sigma(env: Mapping[str, str]) -> float | None:
+    """The noise level `MINIMAX_H3_REFINE_AUDIO_SIGMA` asks for; None when unset."""
+    raw = env.get(REFINE_AUDIO_SIGMA_ENV)
+    if raw is None:
+        return None
+    try:
+        sigma = float(raw)
+    except ValueError:
+        sigma = 0.0
+    if not 0.0 < sigma < 1.0:
+        raise ValueError(f"{REFINE_AUDIO_SIGMA_ENV} is a noise level above 0 and below 1, got {raw!r}")
+    if refine_steps(env) > 1:
+        raise ValueError(f"{REFINE_AUDIO_SIGMA_ENV} is the level of a refine pass of one forward: {REFINE_STEPS_ENV}=1")
+    if fast_sound(env) == "grid4":
+        raise ValueError(f"{REFINE_AUDIO_SIGMA_ENV} and {FAST_SOUND_ENV}=grid4 both set the refine pass's sound level")
+    return sigma
+
+
 #: `MINIMAX_H3_REFINE_COLOR=const` has the refine pass keep the clip's colour: the pass's own first latent frame
 #: stays, and every later one moves, per channel, by one amount, the mean of what would put each back where it
 #: stood against the first before the pass. `off` leaves the pass's rows alone. Unset, `REFINE_COLOR_CONST` picks.
