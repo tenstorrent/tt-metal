@@ -158,18 +158,21 @@ inline void calculate_silu() {
         // _sfpu_silu_bf16_ ends with a multiply, and the rounding to bfloat16 reads its result. The load of the
         // next row is issued between the two, where the rounding would otherwise wait a cycle. So x is loaded
         // one row ahead, and the last row is written out after the loop without a load behind it.
-        static_assert(ITERATIONS >= 1, "calculate_silu() loads the first row before its loop on a 16-bit Dest.");
-        sfpi::vFloat x = sfpi::dst_reg[0];
+        // The first load and the last row are outside the loop, so they are skipped for a call with no rows:
+        // like the fp32 arm, such a call writes nothing and leaves Dest where it is.
+        if constexpr (ITERATIONS > 0) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
 #pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS - 1; d++) {
+            for (int d = 0; d < ITERATIONS - 1; d++) {
+                sfpi::vFloat result = _sfpu_silu_bf16_(x, c0, c1, c2);
+                x = sfpi::dst_reg[1];
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+                sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
+            }
             sfpi::vFloat result = _sfpu_silu_bf16_(x, c0, c1, c2);
-            x = sfpi::dst_reg[1];
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
         }
-        sfpi::vFloat result = _sfpu_silu_bf16_(x, c0, c1, c2);
-        result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-        sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
     }
 }
 
