@@ -10,7 +10,11 @@
 
 namespace ckernel::sfpu {
 
-// Reciprocal of two softsign denominators in lockstep: out = 1 / in for in = |v| + 1.
+// SFPARECIP returns 0 for inputs >= 2^126, so the denominator is scaled by this power of two
+// and the result scaled back. The last multiply is by the scale so that small v do not flush.
+constexpr float SOFTSIGN_SCALE = 0x1p-64f;
+
+// Reciprocal of two softsign denominators in lockstep: out = 1 / in for in = (|v| + 1) * SOFTSIGN_SCALE.
 //
 // The reciprocal is _sfpu_reciprocal_<max_iter> from ckernel_sfpu_recip.h (same seed and
 // Newton-Raphson steps, same NaN check; keep the two in sync) with the two rows' chains interleaved
@@ -48,8 +52,8 @@ inline void calculate_softsign() {
     for (int d = 0; d < ITERATIONS / 2; d++) {
         sfpi::vFloat v0 = sfpi::dst_reg[0];
         sfpi::vFloat v1 = sfpi::dst_reg[1];
-        sfpi::vFloat denominator0 = sfpi::abs(v0) + 1.0f;
-        sfpi::vFloat denominator1 = sfpi::abs(v1) + 1.0f;
+        sfpi::vFloat denominator0 = sfpi::abs(v0) * sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm1;
+        sfpi::vFloat denominator1 = sfpi::abs(v1) * sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm1;
         sfpi::vFloat reciprocal0, reciprocal1;
         _softsign_x2_<APPROXIMATION_MODE ? 0 : 2 /*max_iter*/>(reciprocal0, reciprocal1, denominator0, denominator1);
         if constexpr (!APPROXIMATION_MODE) {
@@ -58,8 +62,12 @@ inline void calculate_softsign() {
             v0 = sfpi::dst_reg[0];
             v1 = sfpi::dst_reg[1];
         }
-        sfpi::dst_reg[0] = v0 * reciprocal0;
-        sfpi::dst_reg[1] = v1 * reciprocal1;
+        sfpi::vFloat out0 = v0 * reciprocal0;
+        sfpi::vFloat out1 = v1 * reciprocal1;
+        out0 = out0 * sfpi::vConstFloatPrgm1;
+        out1 = out1 * sfpi::vConstFloatPrgm1;
+        sfpi::dst_reg[0] = out0;
+        sfpi::dst_reg[1] = out1;
         sfpi::dst_reg += 2;
     }
 }
@@ -68,6 +76,7 @@ template <bool APPROXIMATION_MODE>
 void init_softsign() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     _init_reciprocal_<APPROXIMATION_MODE>();
+    sfpi::vConstFloatPrgm1 = SOFTSIGN_SCALE;
 }
 
 }  // namespace ckernel::sfpu
