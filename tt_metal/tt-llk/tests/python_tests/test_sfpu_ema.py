@@ -25,7 +25,7 @@ import struct
 
 import pytest
 import torch
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import ELEMENTS_PER_TILE, TILE_DIM
 from helpers.llk_params import (
@@ -61,7 +61,7 @@ SFPU_EMA_PERF_SWEEP = dict(
         [DataFormat.Float16_b, DataFormat.Float32],
         same=True,
     ),
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
 )
 
 # Time tiles per sweep case. Kept small because the sweep is 1000 cases wide;

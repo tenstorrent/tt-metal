@@ -26,6 +26,9 @@ struct LayerNormInterleavedPlan {
     bool compact_fp32_finalizer = false;
     bool fused_pre_add_replay = false;
     bool affine_mcast = false;
+    bool accumulate_squares = false;
+    bool pipelined_reader = false;
+    std::uint32_t affine_chunk_tiles = 0;
     std::uint32_t width_block_tiles = 0;
     std::uint32_t input_tiles = 0;
     std::uint32_t residual_tiles = 0;

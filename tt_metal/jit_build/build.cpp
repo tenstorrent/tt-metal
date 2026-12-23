@@ -9,12 +9,15 @@
 #include "jit_device_config.hpp"
 
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -186,15 +189,73 @@ void hard_link_or_copy(const std::filesystem::path& target, const std::filesyste
     }
 }
 
+// `path` if it names an existing directory, else empty.
+std::string existing_dir(const char* path) {
+    std::error_code ec;
+    if (path == nullptr || *path == '\0' || !fs::is_directory(path, ec)) {
+        return {};
+    }
+    return path;
+}
+
+// The user's home directory from the passwd entry, used when HOME is unset.
+std::string passwd_home_dir() {
+    const long size_hint = sysconf(_SC_GETPW_R_SIZE_MAX);
+    std::vector<char> buf(size_hint > 0 ? static_cast<size_t>(size_hint) : 16384);
+    struct passwd pw{};
+    struct passwd* result = nullptr;
+    if (getpwuid_r(geteuid(), &pw, buf.data(), buf.size(), &result) != 0 || result == nullptr) {
+        return {};
+    }
+    return result->pw_dir != nullptr && is_private_home_dir(result->pw_dir) ? result->pw_dir : std::string{};
+}
+
 }  // namespace
 
-std::string get_default_root_path() {
-    const std::string emptyString;
-    const std::string home_path = parse_env<std::string>("HOME", emptyString);
-    if (!home_path.empty() && std::filesystem::exists(home_path)) {
-        return home_path + "/.cache/tt-metal-cache/";
+bool is_private_home_dir(const std::string& dir) {
+    struct stat st{};
+    // Write and search: a 0600 home passes W_OK but can't be traversed to create .cache.
+    // The owner bits make root, which passes faccessat here, behave the same.
+    constexpr mode_t owner_wx = S_IWUSR | S_IXUSR;
+    return !dir.empty() && stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+           (st.st_mode & 022) == 0 && (st.st_mode & owner_wx) == owner_wx &&
+           faccessat(AT_FDCWD, dir.c_str(), W_OK | X_OK, AT_EACCESS) == 0;
+}
+
+std::string get_per_user_tmp_cache_root() {
+    const char* tmpdir = std::getenv("TMPDIR");
+    std::string base = (tmpdir != nullptr && tmpdir[0] == '/') ? existing_dir(tmpdir) : std::string{};
+    if (base.empty()) {
+        base = "/tmp";
     }
-    return "/tmp/tt-metal-cache/";
+    const uid_t uid = geteuid();
+    const std::string root = fmt::format("{}/tt-metal-cache-{}", base, uid);
+    // The parent is shared and world-writable, so the directory must be private and ours:
+    // anyone could have created the path (or a symlink there) first.
+    if (mkdir(root.c_str(), 0700) != 0 && errno != EEXIST) {
+        TT_THROW("Cannot create cache directory {}: {}. Set TT_METAL_CACHE.", root, std::strerror(errno));
+    }
+    struct stat st{};
+    if (lstat(root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid || (st.st_mode & 0777) != 0700) {
+        TT_THROW("{} is not a directory owned by uid {} with mode 0700. Set TT_METAL_CACHE.", root, uid);
+    }
+    return root + "/";
+}
+
+std::string get_default_root_path() {
+    const char* xdg_cache_home = std::getenv("XDG_CACHE_HOME");
+    // The XDG spec says to ignore a relative XDG_CACHE_HOME.
+    if (xdg_cache_home != nullptr && xdg_cache_home[0] == '/') {
+        return std::string(xdg_cache_home) + "/tt-metal-cache/";
+    }
+    std::string home = existing_dir(std::getenv("HOME"));
+    if (home.empty()) {
+        home = passwd_home_dir();
+    }
+    if (!home.empty()) {
+        return home + "/.cache/tt-metal-cache/";
+    }
+    return get_per_user_tmp_cache_root();
 }
 
 std::string get_cache_root(const llrt::RunTimeOptions& rtoptions) {
@@ -879,8 +940,32 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 
     // Add the machine-local PCH here so exported recipes remain portable.
     // Exclude build-map dump flags from the PCH profile.
-    const std::string pch = tt::jit_build::ensure_pch(
-        env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
+    // Blackhole compute kernels use the compute PCH (STL, ckernel.h and the HAL); everything else, or a failed build,
+    // uses the STL PCH. The JIT compile server only builds the recipe's STL PCH.
+    std::string pch;
+    std::string pch_umbrella = recipe.pch_umbrella;
+    std::string pch_header_hashes;
+    if (this->is_compute_ && !this->is_fw_ && env_.get_arch() == tt::ARCH::BLACKHOLE) {
+        const std::string umbrella = (fs::path(env_.root_) / jit_build::COMPUTE_PCH_UMBRELLA).string();
+        pch = tt::jit_build::ensure_pch(
+            env_.gpp_,
+            recipe.compiler_opt_level,
+            recipe.cflags,
+            umbrella,
+            fs::path(env_.out_root_) / "pch",
+            includes_,
+            defines_);
+        if (!pch.empty()) {
+            // Read before the compile, so a concurrent rebuild of the PCH cannot give this object the new hashes.
+            std::ifstream hashes(pch + std::string(jit_build::PCH_DEPHASH_SUFFIX));
+            pch_header_hashes.assign(std::istreambuf_iterator<char>(hashes), std::istreambuf_iterator<char>());
+            pch_umbrella = umbrella;
+        }
+    }
+    if (pch.empty()) {
+        pch = tt::jit_build::ensure_pch(
+            env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
+    }
 
     // Preserve the recipe's defines for watcher logging.
     std::vector<std::string> defines = recipe.defines;
@@ -938,7 +1023,8 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     fs::remove(log_file.path());
     bool result = tt::jit_build::utils::exec_command(args, out_dir, log_file.path());
     report_result(this->target_name_, "compile", fmt::format("{}", fmt::join(args, " ")), log_file.path(), result);
-    jit_build::write_dependency_hashes(out_dir, obj_temp_path, obj_temp_path + ".dephash", recipe.pch_umbrella);
+    jit_build::write_dependency_hashes(
+        out_dir, obj_temp_path, obj_temp_path + ".dephash", pch_umbrella, pch_header_hashes);
     fs::remove(temp_d_path);  // .d file not needed after hash is written
 }
 
