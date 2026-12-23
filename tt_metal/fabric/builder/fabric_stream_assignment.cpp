@@ -108,7 +108,7 @@ StreamRequirements stream_requirements(const StreamPlacementInputs& placement, c
         need.add(
             StreamRole::SENDER_FREE_SLOTS,
             2,
-            placement.max_sender_counts[2] - 1);
+            placement.vc2_forwarding_by_role ? placement.max_sender_counts[2] : placement.max_sender_counts[2] - 1);
     }
 
     need.vc2_present = placement.vc2_present;

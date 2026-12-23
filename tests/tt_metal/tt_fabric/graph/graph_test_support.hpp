@@ -34,9 +34,14 @@
 #include "tt_metal/fabric/builder/fabric_slot_allocator.hpp"
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
+#include "tt_metal/fabric/graph/channel_allocator.hpp"
 #include "tt_metal/fabric/graph/channel_graph_lowering.hpp"
+#include "tt_metal/fabric/graph/channel_inventory.hpp"
+#include "tt_metal/fabric/graph/channel_layout.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 #include <hostdevcommon/fabric_inter_domain_peer.h>
+#include "tt_metal/fabric/graph/channel_placement.hpp"
+#include "tt_metal/fabric/graph/channel_targets.hpp"
 #include "tt_metal/fabric/graph/fabric_graph_inputs.hpp"
 #include "tt_metal/fabric/graph/fabric_wiring_rules.hpp"
 #include "tt_metal/fabric/graph/logical_graph_lowering.hpp"
@@ -414,6 +419,75 @@ inline bool mentions(const std::vector<std::string>& problems, std::string_view 
     return std::any_of(
         problems.begin(), problems.end(), [&](const std::string& p) { return p.find(text) != std::string::npos; });
 }
+
+// ---------------------------------------------------------------- channel inventory
+
+inline InventoryOptions inventory_options(const WiringOptions& w) {
+    return InventoryOptions{.vc2_forwards = w.vc_config.vc2_forwards};
+}
+
+inline ChannelKey key_named(const ChannelInventory& inv, const std::string& name) {
+    for (const auto& f : inv.channels) {
+        if (to_string(f.key) == name) {
+            return f.key;
+        }
+    }
+    ADD_FAILURE() << "no channel " << name;
+    return ChannelKey{};
+}
+
+// A perimeter graph's wiring options (lower_with_perimeter_on's), for the inventory
+inline WiringOptions perimeter_options_on(
+    tt::tt_metal::ClusterType cluster, const std::string& descriptor, const std::vector<Port>& ports, bool with_vc1) {
+    MeshGraph mesh_graph(cluster, metal_mgd(descriptor).string());
+    auto vc_config = vc2_only();
+    vc_config.vc2_forwards = true;
+    vc_config.requires_vc1 = with_vc1;
+    return WiringOptions{
+        .topology = Topology::Mesh,
+        .vc_config = vc_config,
+        .vc2_directions = vc2_directions(ports, make_inter_domain_mesh(mesh_graph))};
+}
+
+inline WiringOptions perimeter_options(const std::vector<Port>& ports, bool with_vc1) {
+    return perimeter_options_on(kP300, "p300_mesh_graph_descriptor.textproto", ports, with_vc1);
+}
+
+// ---------------------------------------------------------------- full-rate targets
+
+const RouterKey kSomeRouter{FabricNodeId(MeshId{0}, 5), PortDirection{RoutingDirection::E}, 0};
+
+constexpr TargetConditions kMeshTargets{.max_payload_bytes = 4352, .is_2d = true};
+
+constexpr TargetConditions targets_for(bool is_2d) { return {.max_payload_bytes = 4352, .is_2d = is_2d}; }
+
+// ---------------------------------------------------------------- placement and its validator
+
+inline RouterBudget budget_of(uint32_t slot_bytes, uint32_t slots, uint32_t base = 0x20000) {
+    return RouterBudget{.buffer_base = base, .buffer_end = base + slots * slot_bytes, .slot_bytes = slot_bytes};
+}
+
+const RouterBudget kSmallBudget = budget_of(4352, 81);
+
+inline std::map<RouterKey, RouterLayout> place_all(
+    const ChannelInventory& inv, const RouterBudget& budget = kSmallBudget, bool is_2d = true) {
+    std::map<RouterKey, RouterLayout> out;
+    for (const auto& [router, a] : allocate_routers(inv, targets_for(is_2d), budget.slots())) {
+        out.emplace(router, place(a, inv, budget));
+    }
+    return out;
+}
+
+inline const PlacedChannel* placed(const RouterLayout& layout, const std::string& name) {
+    for (const auto& p : layout.channels) {
+        if (to_string(p.key) == name) {
+            return &p;
+        }
+    }
+    return nullptr;
+}
+
+const RouterKey kRelayOwner{FabricNodeId(MeshId{0}, 0), PortDirection{RoutingDirection::N}, 0};
 
 inline WiringOptions routed(WiringOptions options) {
     options.only_turns_routes_take = true;

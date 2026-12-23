@@ -103,6 +103,11 @@ struct StreamPlacementInputs {
     bool vc2_present;           // IntermeshVCConfig::requires_vc2 -- config, not per router
     bool tensix_relay_present;  // UDM mode -- config, not per router
     bool vc2_forwards = false;
+    // Where each router sizes its own channels: registers by role and rank within the role. VC2's forwarding senders
+    // get max_sender_counts[2] ids, one per possible forwarding rank: the stock rule's "- 1" assumes one VC2 sender
+    // rides the pinned worker register, but with domain-routed VC2 all of a router's VC2 senders can be forwarding.
+    // Register 30 stays the VC2 worker's alone. Stock tables never set it.
+    bool vc2_forwarding_by_role = false;
 };
 
 // What one fabric configuration needs, derived from the placement inputs (the fabric's family

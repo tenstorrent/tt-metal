@@ -52,6 +52,11 @@ set(FABRIC_SOURCES
     graph/logical_graph_validation.cpp
     graph/ring_lowering.cpp
     graph/channel_graph_lowering.cpp
+    graph/channel_inventory.cpp
+    graph/channel_allocator.cpp
+    graph/channel_targets.cpp
+    graph/channel_placement.cpp
+    graph/channel_layout.cpp
     graph/physical_graph_lowering.cpp
     graph/graph_fabric_build_session.cpp
     graph/graph_fabric_builder.cpp
