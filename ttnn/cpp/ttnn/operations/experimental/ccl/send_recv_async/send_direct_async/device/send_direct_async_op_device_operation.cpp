@@ -33,9 +33,9 @@ void SendDirectAsyncDeviceOperation::validate_on_program_cache_miss(
         mesh_socket.get_config().socket_mem_config.socket_storage_type == tt::tt_metal::BufferType::L1,
         "send_direct_async requires an L1 socket storage type");
 
-    // The program factory builds per mesh coordinate and emits an empty descriptor (no program) for
-    // devices that hold no sender core. Catch a socket that misses the tensor's mesh entirely here,
-    // otherwise it would dispatch an empty workload instead of reporting the mismatch.
+    // The program factory only builds programs for devices that hold a sender core. Catch a socket that
+    // misses the tensor's mesh entirely here, otherwise it would dispatch an empty workload instead of
+    // reporting the mismatch.
     const ttnn::MeshCoordinateRange tensor_mesh_range(input_tensor.device()->shape());
     const auto& connections = mesh_socket.get_config().socket_connection_config;
     TT_FATAL(
