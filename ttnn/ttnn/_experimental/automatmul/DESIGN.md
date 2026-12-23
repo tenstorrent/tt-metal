@@ -17868,6 +17868,13 @@ walk's per-configuration bounds, and the cold first fill of the thread-local mem
 All picks, prices, determinism (fresh threads), 551 accuracy, krn / kspl / natw / f2d / torus / ccl audits and the
 device-JIT gate identical to the head (scratchpad/plan1/intg/land_p1.out).
 
+**Device (TTOP QB2 qb2-120-p03t08 die 0, t20261223T015000_PLAN1, tree 7d625d694b8) [M].** Single-die test files all
+pass (io 631, raw 132, act 127, act_fast 254, 1d 82, l1s 81, test_automatmul 185, nat12 577, tiny 232, sparse 151 / 151
+per test, ...; no kill, no hang). The op's own cold planning time on the device host (amm.stats() plan_ns around the
+first call, one fresh process per call; p_plan_rm.py): row-major max 70.2 ms (q27_down_p4k in place; l70_ff2_p4k in
+place 69.4), tiled max 46.9 ms (q27_down_p256 prepared), PCC >= 0.993 (bf4 prepared) on all 28. INT A (cmp7r, 17
+measured vs tt): geomean 0.826, max 0.963, 0 over; its planning cold median 17.4 ms, max 45.3 ms.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
