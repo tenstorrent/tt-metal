@@ -69,7 +69,12 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_physical_system_descriptor_diff.cpp
     fabric_router/test_link_health.cpp
     graph/test_logical_graph_lowering.cpp
+    graph/test_channel_inventory.cpp
+    graph/test_channel_targets.cpp
+    graph/test_slot_policy.cpp
+    graph/test_channel_layout.cpp
     graph/test_fabric_graph_turns.cpp
+    graph/test_channel_allocator.cpp
     graph/test_graph_fabric_mock_compile.cpp
     inter_domain/test_domain_protocol.cpp
     inter_domain/test_inter_domain.cpp

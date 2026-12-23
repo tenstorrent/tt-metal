@@ -166,6 +166,54 @@ TEST(StreamAssignmentTest, Vc2ReceiverRegisterDependsOnVc1) {
     EXPECT_NE(vc2_register(true), vc2_register(false));
 }
 
+// Where each router sizes its own channels, a router whose four VC2 senders all forward gets four ids for them, and
+// register 30 is only a VC2 worker's. The stock table has one fewer, at the same ids.
+TEST(StreamAssignmentTest, Vc2ForwardingByRoleGetsOneIdPerRank) {
+    CreditTransportPlan plan;
+    plan.vc0_uses_counters = plan.vc1_uses_counters = plan.vc2_uses_counters = true;
+    for (const uint32_t vc1 : {0u, 4u}) {
+        SCOPED_TRACE("vc1 senders " + std::to_string(vc1));
+        StreamPlacementInputs placement{
+            .max_sender_counts = {6, vc1, 4},
+            .max_receiver_counts = {1, vc1 != 0 ? 1u : 0u, 1},
+            .vc2_present = true,
+            .tensix_relay_present = false,
+            .vc2_forwards = true};
+        const auto stock_need = stream_requirements(placement, plan);
+        const auto stock = make_stream_assignment(stock_need);
+        placement.vc2_forwarding_by_role = true;
+        const auto by_role_need = stream_requirements(placement, plan);
+        const auto by_role = make_stream_assignment(by_role_need);
+
+        auto total = [](const StreamRequirements& need) {
+            uint32_t n = 0;
+            for (const auto& g : need.groups) {
+                n += g.count;
+            }
+            return n;
+        };
+        EXPECT_EQ(total(stock_need), vc1 == 0 ? 19u : 28u);
+        EXPECT_EQ(total(by_role_need), vc1 == 0 ? 20u : 29u);
+
+        std::set<uint32_t> forwarding;
+        for (uint32_t rank = 0; rank < 4; ++rank) {
+            ASSERT_TRUE(by_role.has(StreamRole::SENDER_FREE_SLOTS, 2, rank));
+            const uint32_t id = by_role.id(StreamRole::SENDER_FREE_SLOTS, 2, rank);
+            EXPECT_LT(id, StreamRegAssignments::IncrementOnWrite::vc2_sender_free_slots_stream_id);
+            forwarding.insert(id);
+        }
+        EXPECT_EQ(forwarding.size(), 4u);
+        const uint32_t first = vc1 == 0 ? 16u : 25u;  // where the stock table has them
+        EXPECT_EQ(forwarding, (std::set<uint32_t>{first, first + 1, first + 2, first + 3}));
+
+        // Stock: three forwarding ids, and no fourth.
+        for (uint32_t rank = 0; rank < 3; ++rank) {
+            EXPECT_EQ(stock.id(StreamRole::SENDER_FREE_SLOTS, 2, rank), first + rank);
+        }
+        EXPECT_FALSE(stock.has(StreamRole::SENDER_FREE_SLOTS, 2, 3));
+    }
+}
+
 TEST(StreamAssignmentTest, ExpressFullWithVc1OnRegistersOverruns) {
     // Maximal express with VC1 on registers needs 33 registers, exceeding the 30 below the pinned
     // pair. VC2 stays on counters so this isolates the register budget.
