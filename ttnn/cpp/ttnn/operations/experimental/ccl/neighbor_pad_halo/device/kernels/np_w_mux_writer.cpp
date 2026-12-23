@@ -133,7 +133,7 @@ void kernel_main() {
                 }
                 cb_wait_front(send_cb_id, W_COALESCE);
                 const uint32_t l1_read_addr = get_read_ptr(send_cb_id);
-                const uint64_t dst_noc_addr = get_noc_addr(base + r, dst_accessor);
+                const uint64_t dst_noc_addr = get_noc_addr(base + r, dst_accessor, 0, 0);
                 // Tail groups on a bank are shorter than W_COALESCE, so update PayloadSize too.
                 fabric_unicast_noc_unicast_write_with_state<
                     UnicastWriteUpdateMask::DstAddr | UnicastWriteUpdateMask::PayloadSize>(
