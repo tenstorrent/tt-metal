@@ -305,28 +305,42 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     }
     const uint32_t mcast_union_bytes = tt::round_up(max_g_size * 16u, 64u);
 
+    const auto calc_exp_diff_cap = [&](uint32_t mg_slots) -> uint32_t {
+        if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+            return mg_slots * kSolBlockTiles;
+        }
+        const uint32_t k_dst = (fp32_dest_acc_en ? 4u : 8u) * (dst_full_sync_en ? 2u : 1u);
+        const uint32_t s2b_slots = std::max(1u, k_dst / kSolBlockTiles);
+        const uint32_t alpha_slots = std::max(1u, k_dst / (2u * kSolBlockTiles));
+        return std::max(alpha_slots * kSolBlockTiles, tt::div_up(mg_slots, s2b_slots));
+    };
+
     const auto lay_out_cbs = [&](uint32_t slots,
                                  uint32_t pg_slots,
                                  uint32_t mg_slots,
+                                 uint32_t qk_cap_arg,
                                  uint32_t max_exact_blks,
-                                 uint32_t kv_buf_mult,
+                                 uint32_t kt_buf_mult,
+                                 uint32_t v_buf_mult,
                                  const auto& alloc) -> SolCbLayout {
         const auto tile_cb = [&](uint32_t num_tiles, uint32_t tile_bytes, tt::DataFormat fmt) {
             return alloc(tile_bytes, num_tiles, fmt);
         };
         const uint32_t max_exact_tiles = max_exact_blks * kSolBlockTiles;
         const uint32_t kv_slot_tiles = max_exact_tiles * DHt;
-        const uint32_t qk_cap =
-            std::max(pg_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * max_exact_tiles);
+        const uint32_t qk_cap = std::max(
+            qk_cap_arg,
+            std::max(pg_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * max_exact_tiles));
         const uint32_t stats_cap = slots * kSolBlockTiles;
         const uint32_t group_stats_cap = mg_slots * kSolBlockTiles;
+        const uint32_t exp_diff_cap = calc_exp_diff_cap(mg_slots);
         const uint32_t out_cap = slots * q_block_tiles;
         const uint32_t route_plan_bytes = tt::round_up((5u + 4u * slots) * sizeof(uint32_t), 64u);
 
         SolCbLayout l{};
         l.q_in = tile_cb(slots * q_block_tiles, q_tile_size, q_df);
-        l.kt_in = tile_cb(kv_buf_mult * kv_slot_tiles, k_tile_size, k_df);
-        l.v_in = tile_cb(kv_buf_mult * kv_slot_tiles, v_tile_size, v_df);
+        l.kt_in = tile_cb(kt_buf_mult * kv_slot_tiles, k_tile_size, k_df);
+        l.v_in = tile_cb(v_buf_mult * kv_slot_tiles, v_tile_size, v_df);
         l.qkt_im = tile_cb(qk_cap, bf16_tile_size, bf16_df);
         // Keep prev_out in FP32 when fp32_dest_acc_en is enabled (lossless bf16/HiFi2 long-seq L1-acc, RMSE~0.005-0.007)
         // and compact to BF16 when fp32_dest_acc_en is off (bf8/LoFi: unlocks 1-pass at 10s/15s and 3-pass at sc_32768).
@@ -336,7 +350,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.sum_in = tile_cb(stats_cap, state_tile_size, state_df);
         l.max_in = tile_cb(stats_cap, bf16_tile_size, bf16_df);
         l.max_scratch = tile_cb(group_stats_cap, bf16_tile_size, bf16_df);
-        l.exp_max_diff = tile_cb(group_stats_cap, bf16_tile_size, bf16_df);
+        l.exp_max_diff = tile_cb(exp_diff_cap, bf16_tile_size, bf16_df);
         l.out = tile_cb(DHt, out_tile_size, out_df);
         l.identity_scale_in = tile_cb(1u, bf16_tile_size, bf16_df);
         l.col_identity = tile_cb(1u, bf16_tile_size, bf16_df);
@@ -344,7 +358,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.q_avg_row = tile_cb(4u, bf16_tile_size, bf16_df);
         l.proxy_scores = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
         l.pooled_bias = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
-        l.key_bias = tile_cb(kv_buf_mult * max_exact_blks, bf16_tile_size, bf16_df);
+        // At most one partial-tile tail block exists per sequence (geometric_len), so 1 tile per K-buffer slot suffices.
+        l.key_bias = tile_cb(kt_buf_mult, bf16_tile_size, bf16_df);
         l.route_plan = alloc(route_plan_bytes, 1u, tt::DataFormat::UInt32);
         l.thresholds = alloc(thresholds_cb_bytes, 1u, tt::DataFormat::UInt32);
         l.meta = alloc(64u, 1u, tt::DataFormat::UInt32);
@@ -359,16 +374,20 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const auto cb_bytes_for_cfg = [&](uint32_t slots,
                                       uint32_t pg_slots,
                                       uint32_t mg_slots,
+                                      uint32_t qk_cap_arg,
                                       uint32_t max_exact_blks,
-                                      uint32_t kv_buf_mult) -> uint64_t {
+                                      uint32_t kt_buf_mult,
+                                      uint32_t v_buf_mult) -> uint64_t {
         uint64_t bytes = 0;
         uint32_t idx = 0;
         lay_out_cbs(
             slots,
             pg_slots,
             mg_slots,
+            qk_cap_arg,
             max_exact_blks,
-            kv_buf_mult,
+            kt_buf_mult,
+            v_buf_mult,
             [&](uint32_t page_size_bytes, uint32_t num_pages, tt::DataFormat) -> uint32_t {
                 bytes += tt::align(static_cast<uint64_t>(page_size_bytes) * num_pages, cb_alignment);
                 return idx++;
@@ -385,59 +404,133 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint64_t cap_from_avail = avail_l1 > kPostCacheHeadroom ? avail_l1 - kPostCacheHeadroom : 0u;
     const uint64_t usable_l1 = std::min(cap_from_total, cap_from_avail);
 
-    // First maximize resident_slots (minimize Q passes using early-pop 1x KV & minimal Step 1+3 sub-group width),
-    // then upgrade to 2x KV double-buffering whenever it fits without adding a Q pass, then widen Step 1+3/Step 4 groups.
+    // Plan L1 allocation for a candidate exact batch width B: maximize resident_slots (minimize Q passes),
+    // widen Step 1+3/Step 4 groups, independently upgrade K/V double-buffering, and grow qk_cap into remaining L1.
+    struct SolL1Plan {
+        bool valid = false;
+        uint32_t max_exact_blocks = 0;
+        uint32_t num_passes = 0;
+        uint32_t resident_slots = 0;
+        uint32_t proxy_group_slots = 0;
+        uint32_t num_pg_groups = 0;
+        uint32_t max_group_slots = 0;
+        uint32_t kt_buf_mult = 1;
+        uint32_t v_buf_mult = 1;
+        uint32_t qk_cap = 0;
+        uint32_t exp_diff_cap = 0;
+    };
     const uint32_t max_candidate_slots = std::min(kSolMaxResidentSlots, std::max(1u, max_q_per_core_per_head));
-    const uint32_t max_exact_blocks = kSolMaxExactBlocks;
-    uint32_t fit_slots = max_candidate_slots;
-    while (fit_slots > 0) {
-        const uint32_t min_pg = std::min(fit_slots, kSolMinProxyGroupSlots);
-        if (cb_bytes_for_cfg(fit_slots, min_pg, min_pg, max_exact_blocks, 1u) <= usable_l1) {
-            break;
+    const auto plan_l1_for_b = [&](uint32_t cand_b) -> SolL1Plan {
+        SolL1Plan p{};
+        p.max_exact_blocks = cand_b;
+        uint32_t fit_slots = max_candidate_slots;
+        while (fit_slots > 0) {
+            const uint32_t min_pg = std::min(fit_slots, kSolMinProxyGroupSlots);
+            if (cb_bytes_for_cfg(fit_slots, min_pg, min_pg, 0u, cand_b, 1u, 1u) <= usable_l1) {
+                break;
+            }
+            --fit_slots;
         }
-        --fit_slots;
-    }
+        if (fit_slots == 0) {
+            return p;
+        }
+        p.valid = true;
+        p.resident_slots = fit_slots;
+        p.num_passes = (max_q_per_core_per_head > 0) ? tt::div_up(max_q_per_core_per_head, fit_slots) : 1u;
+        if (max_q_per_core_per_head > 0) {
+            p.resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, p.num_passes));
+        }
+
+        const uint32_t min_pg = std::min(p.resident_slots, kSolMinProxyGroupSlots);
+        uint32_t fit_pg = p.resident_slots;
+        while (fit_pg > min_pg && cb_bytes_for_cfg(p.resident_slots, fit_pg, fit_pg, 0u, cand_b, 1u, 1u) > usable_l1) {
+            --fit_pg;
+        }
+        p.num_pg_groups = tt::div_up(p.resident_slots, fit_pg);
+        p.proxy_group_slots = std::min(fit_pg, tt::div_up(p.resident_slots, p.num_pg_groups));
+
+        const uint32_t cand_exact_tiles = cand_b * kSolBlockTiles;
+        p.qk_cap =
+            std::max(p.proxy_group_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * cand_exact_tiles);
+
+        p.max_group_slots = p.resident_slots;
+        while (p.max_group_slots > p.proxy_group_slots &&
+               cb_bytes_for_cfg(p.resident_slots, p.proxy_group_slots, p.max_group_slots, p.qk_cap, cand_b, 1u, 1u) >
+                   usable_l1) {
+            --p.max_group_slots;
+        }
+
+        p.kt_buf_mult =
+            (cb_bytes_for_cfg(p.resident_slots, p.proxy_group_slots, p.max_group_slots, p.qk_cap, cand_b, 2u, 1u) <=
+             usable_l1)
+                ? 2u
+                : 1u;
+        p.v_buf_mult =
+            (p.kt_buf_mult == 2u &&
+             cb_bytes_for_cfg(p.resident_slots, p.proxy_group_slots, p.max_group_slots, p.qk_cap, cand_b, 2u, 2u) <=
+                 usable_l1)
+                ? 2u
+                : 1u;
+
+        const uint32_t max_useful_qk_cap = p.max_group_slots * kSolBlockTiles * cand_exact_tiles;
+        const uint64_t used_before_qk = cb_bytes_for_cfg(
+            p.resident_slots, p.proxy_group_slots, p.max_group_slots, p.qk_cap, cand_b, p.kt_buf_mult, p.v_buf_mult);
+        if (usable_l1 > used_before_qk && p.qk_cap < max_useful_qk_cap) {
+            const uint32_t extra_tiles = static_cast<uint32_t>((usable_l1 - used_before_qk) / bf16_tile_size);
+            uint32_t cand_qk = std::min(max_useful_qk_cap, p.qk_cap + extra_tiles);
+            while (cand_qk > p.qk_cap &&
+                   cb_bytes_for_cfg(
+                       p.resident_slots,
+                       p.proxy_group_slots,
+                       p.max_group_slots,
+                       cand_qk,
+                       cand_b,
+                       p.kt_buf_mult,
+                       p.v_buf_mult) > usable_l1) {
+                --cand_qk;
+            }
+            p.qk_cap = cand_qk;
+        }
+        p.exp_diff_cap = calc_exp_diff_cap(p.max_group_slots);
+        return p;
+    };
+
+    SolL1Plan l1_plan = plan_l1_for_b(kSolMaxExactBlocks);
     TT_FATAL(
-        fit_slots > 0,
+        l1_plan.valid,
         "SolSDPA CBs require {} B for 1 resident slot, exceeding usable L1 {} B (avail {}, total {})",
-        cb_bytes_for_cfg(1, 1, 1, max_exact_blocks, 1u),
+        cb_bytes_for_cfg(1, 1, 1, 0u, kSolMaxExactBlocks, 1u, 1u),
         usable_l1,
         avail_l1,
         total_l1);
 
-    // Tighten resident_slots to the actual balanced pass width so leftover L1 can upgrade KV buffering & group width.
-    uint32_t resident_slots = fit_slots;
-    if (max_q_per_core_per_head > 0) {
-        const uint32_t num_passes = tt::div_up(max_q_per_core_per_head, fit_slots);
-        resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, num_passes));
+    // Adaptive exact batch width:
+    // - Compact K/V formats (bf8, multi-pass): widen to B=16 when it achieves 1 Step 1+3 wave (halves batch count
+    //   and S2/S2b/sync overhead while filling DEST cleanly).
+    // - Wide K/V formats (bf16, L1-constrained with >=3 Step 1+3 waves): tighten to B=6 when doing so keeps the
+    //   same pass count while cutting Step 1+3 waves and widening max_group_slots/qk_cap.
+    if (k_tile_size < bf16_tile_size && l1_plan.num_passes >= 2u) {
+        const SolL1Plan wide = plan_l1_for_b(16u);
+        if (wide.valid && wide.num_pg_groups == 1u && wide.num_passes <= l1_plan.num_passes + 1u) {
+            l1_plan = wide;
+        }
+    } else if (k_tile_size >= bf16_tile_size && l1_plan.num_pg_groups >= 3u) {
+        const SolL1Plan tight = plan_l1_for_b(6u);
+        if (tight.valid && tight.num_passes == l1_plan.num_passes && tight.num_pg_groups < l1_plan.num_pg_groups) {
+            l1_plan = tight;
+        }
     }
 
-    // Widen proxy_group_slots FIRST (using early-pop 1x KV buffering) so Step 1+3 runs in one batch and
-    // Step 4 gets full qk_cap without extra sub-groups; only upgrade to 2x KV buffering if it fits without
-    // shrinking proxy_group_slots or max_group_slots.
-    const uint32_t min_pg = std::min(resident_slots, kSolMinProxyGroupSlots);
-    uint32_t fit_pg = resident_slots;
-    while (fit_pg > min_pg && cb_bytes_for_cfg(resident_slots, fit_pg, fit_pg, max_exact_blocks, 1u) > usable_l1) {
-        --fit_pg;
-    }
-    const uint32_t num_pg_groups = tt::div_up(resident_slots, fit_pg);
-    const uint32_t proxy_group_slots = std::min(fit_pg, tt::div_up(resident_slots, num_pg_groups));
+    const uint32_t max_exact_blocks = l1_plan.max_exact_blocks;
     const uint32_t max_exact_tiles = max_exact_blocks * kSolBlockTiles;
-    const uint32_t qk_cap =
-        std::max(proxy_group_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * max_exact_tiles);
-
-    // Widen max_group_slots (for Step 4 exact grouping) up to min(resident_slots, qk_cap / Sq_chunk_t).
-    const uint32_t max_mg_candidate = std::min(resident_slots, qk_cap / kSolBlockTiles);
-    uint32_t max_group_slots = max_mg_candidate;
-    while (max_group_slots > proxy_group_slots &&
-           cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, 1u) > usable_l1) {
-        --max_group_slots;
-    }
-
-    const uint32_t kv_buf_mult =
-        (cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, 2u) <= usable_l1)
-            ? 2u
-            : 1u;
+    const uint32_t num_passes_plan = l1_plan.num_passes;
+    const uint32_t resident_slots = l1_plan.resident_slots;
+    const uint32_t proxy_group_slots = l1_plan.proxy_group_slots;
+    const uint32_t max_group_slots = l1_plan.max_group_slots;
+    const uint32_t kt_buf_mult = l1_plan.kt_buf_mult;
+    const uint32_t v_buf_mult = l1_plan.v_buf_mult;
+    const uint32_t qk_cap = l1_plan.qk_cap;
+    const uint32_t exp_diff_cap = l1_plan.exp_diff_cap;
 
     for (uint32_t c = 0; c < num_cores; ++c) {
         assignments[c].waves_per_pass = 1u;
@@ -446,7 +539,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     log_debug(
         tt::LogOp,
         "SolSDPA: H={}, R={}, D={}, nb={}, nb_pad={}, ring_size={}, resident_slots={}, proxy_group_slots={}, "
-        "max_group_slots={}, max_exact_blocks={}, kv_buf_mult={}, qk_cap={}, CBs={} B / {} B",
+        "max_group_slots={}, max_exact_blocks={}, kv_buf_mult=({},{}), qk_cap={}, exp_diff_cap={}, CBs={} B / {} B",
         NH,
         R,
         D,
@@ -457,9 +550,12 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         proxy_group_slots,
         max_group_slots,
         max_exact_blocks,
-        kv_buf_mult,
+        kt_buf_mult,
+        v_buf_mult,
         qk_cap,
-        cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, kv_buf_mult),
+        exp_diff_cap,
+        cb_bytes_for_cfg(
+            resident_slots, proxy_group_slots, max_group_slots, qk_cap, max_exact_blocks, kt_buf_mult, v_buf_mult),
         usable_l1);
 
     // Allocate CBs on worker cores.
@@ -477,8 +573,15 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         });
         return cb_index;
     };
-    const SolCbLayout cbs =
-        lay_out_cbs(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, kv_buf_mult, allocate_cb);
+    const SolCbLayout cbs = lay_out_cbs(
+        resident_slots,
+        proxy_group_slots,
+        max_group_slots,
+        qk_cap,
+        max_exact_blocks,
+        kt_buf_mult,
+        v_buf_mult,
+        allocate_cb);
 
     // Ring fused-op signaler (ONLY when ring_size > 1).
     std::optional<ttnn::prim::RingSDPAFusedOpSignaler> sdpa_fused_op_signaler = std::nullopt;
@@ -628,6 +731,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"proxy_group_slots", proxy_group_slots},
         {"max_group_slots", max_group_slots},
         {"qk_cap", qk_cap},
+        {"exp_diff_cap", exp_diff_cap},
         {"scale_fp32", scale_packed},
         {"identity_scalar_packed", packed_identity_scalar},
         {"logical_n", has_logical_n_tensor ? 0u : static_cast<uint32_t>(args.logical_n)},
@@ -759,11 +863,12 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         compute_kernel.emplace_common_runtime_args(compute_common);
     }
 
-    // Compute head-group K/V NoC multicast rectangles for DRAM-heavy K/V formats (bf16/fp16, >= 2048 B/tile).
-    // For compact bf8 K/V (1088 B/tile), per-core 2x double-buffered DRAM reads avoid lockstep group sync.
+    // Compute head-group K/V NoC multicast rectangles (optionally split into balanced sub-groups <= mcast_max_group).
     struct McastCoreConfig {
         uint32_t enabled = 0;
         uint32_t is_leader = 0;
+        uint32_t n_followers = 0;
+        uint32_t local_idx = 0;
         uint32_t leader_x = 0;
         uint32_t leader_y = 0;
         uint32_t seg_x0[2] = {0, 0};
@@ -773,65 +878,83 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         uint32_t seg_ndests[2] = {0, 0};
     };
     std::vector<McastCoreConfig> mcast_cfgs(num_cores);
-    const bool allow_kv_mcast = (k_tile_size >= bf16_tile_size);
-    if (allow_kv_mcast && num_cores >= NH && nb > 0u) {
+    // Adaptive sub-group K/V forwarding width:
+    // - Single-pass with 2x K buffering: full head-group mcast eliminates DRAM contention with zero lockstep tax.
+    // - Multi-pass with 2x K buffering: 3-core sub-groups balance 3x DRAM savings against low union inflation.
+    // - 1x K buffering (L1-tight long-seq bf16 & bf8): 2-core pairwise unicast cuts DRAM 2x with minimal lockstep
+    //   barrier and adjacent-Q union inflation.
+    const uint32_t mcast_max_group =
+        (num_passes_plan == 1u && kt_buf_mult >= 2u) ? max_g_size : ((kt_buf_mult >= 2u) ? 3u : 2u);
+    if (mcast_max_group >= 2u && num_cores >= NH && nb > 0u) {
         uint32_t c0 = 0;
         while (c0 < num_cores) {
             const uint32_t g_size = assignments[c0].q_stride;
             if (g_size >= 2u && c0 + g_size <= num_cores) {
                 const uint32_t n_passes = sol_work::compute_head_n_passes(nb, g_size, resident_slots);
-                bool ok = (n_passes > 0u);
-                for (uint32_t g = 0; g < g_size && ok; ++g) {
-                    for (uint32_t p = 0; p < n_passes; ++p) {
-                        if (sol_work::compute_pass_q_count(nb, g, g_size, n_passes, 1u, p) == 0u) {
-                            ok = false;
-                            break;
+                const uint32_t n_sub = tt::div_up(g_size, mcast_max_group);
+                for (uint32_t s_idx = 0; s_idx < n_sub; ++s_idx) {
+                    const uint32_t g_lo = (s_idx * g_size) / n_sub;
+                    const uint32_t g_hi = ((s_idx + 1u) * g_size) / n_sub;
+                    const uint32_t sub_size = g_hi - g_lo;
+                    const uint32_t sub_c0 = c0 + g_lo;
+                    if (sub_size < 2u) {
+                        continue;
+                    }
+                    bool ok = (n_passes > 0u);
+                    for (uint32_t g = g_lo; g < g_hi && ok; ++g) {
+                        for (uint32_t p = 0; p < n_passes; ++p) {
+                            if (sol_work::compute_pass_q_count(nb, g, g_size, n_passes, 1u, p) == 0u) {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
-                }
-                // Group follower cores c = c0 + 1 .. c0 + g_size - 1 into horizontal contiguous segments.
-                struct Seg {
-                    CoreCoord p0;
-                    CoreCoord p1;
-                    uint32_t n = 0;
-                };
-                std::vector<Seg> segs;
-                if (ok) {
-                    uint32_t f = c0 + 1u;
-                    while (f < c0 + g_size) {
-                        const uint32_t row_y = f / grid_size.x;
-                        const uint32_t x_lo = f % grid_size.x;
-                        uint32_t f_end = f;
-                        while (f_end + 1u < c0 + g_size && (f_end + 1u) / grid_size.x == row_y) {
-                            ++f_end;
+                    // Group follower cores c = sub_c0 + 1 .. sub_c0 + sub_size - 1 into horizontal contiguous segments.
+                    struct Seg {
+                        CoreCoord p0;
+                        CoreCoord p1;
+                        uint32_t n = 0;
+                    };
+                    std::vector<Seg> segs;
+                    if (ok) {
+                        uint32_t f = sub_c0 + 1u;
+                        while (f < sub_c0 + sub_size) {
+                            const uint32_t row_y = f / grid_size.x;
+                            const uint32_t x_lo = f % grid_size.x;
+                            uint32_t f_end = f;
+                            while (f_end + 1u < sub_c0 + sub_size && (f_end + 1u) / grid_size.x == row_y) {
+                                ++f_end;
+                            }
+                            const uint32_t x_hi = f_end % grid_size.x;
+                            const CoreCoord p0 = mesh_device->worker_core_from_logical_core({x_lo, row_y});
+                            const CoreCoord p1 = mesh_device->worker_core_from_logical_core({x_hi, row_y});
+                            if (p0.x > p1.x || p0.y != p1.y) {
+                                ok = false;
+                                break;
+                            }
+                            segs.push_back(Seg{p0, p1, x_hi - x_lo + 1u});
+                            f = f_end + 1u;
                         }
-                        const uint32_t x_hi = f_end % grid_size.x;
-                        const CoreCoord p0 = mesh_device->worker_core_from_logical_core({x_lo, row_y});
-                        const CoreCoord p1 = mesh_device->worker_core_from_logical_core({x_hi, row_y});
-                        if (p0.x > p1.x || p0.y != p1.y) {
-                            ok = false;
-                            break;
-                        }
-                        segs.push_back(Seg{p0, p1, x_hi - x_lo + 1u});
-                        f = f_end + 1u;
                     }
-                }
-                if (ok && !segs.empty() && segs.size() <= 2u) {
-                    const CoreCoord leader_phys =
-                        mesh_device->worker_core_from_logical_core({c0 % grid_size.x, c0 / grid_size.x});
-                    for (uint32_t g = 0; g < g_size; ++g) {
-                        auto& mc = mcast_cfgs[c0 + g];
-                        mc.enabled = 1u;
-                        mc.is_leader = (g == 0u) ? 1u : 0u;
-                        mc.leader_x = static_cast<uint32_t>(leader_phys.x);
-                        mc.leader_y = static_cast<uint32_t>(leader_phys.y);
-                        if (g == 0u) {
-                            for (size_t s = 0; s < segs.size(); ++s) {
-                                mc.seg_x0[s] = static_cast<uint32_t>(segs[s].p0.x);
-                                mc.seg_y0[s] = static_cast<uint32_t>(segs[s].p0.y);
-                                mc.seg_x1[s] = static_cast<uint32_t>(segs[s].p1.x);
-                                mc.seg_y1[s] = static_cast<uint32_t>(segs[s].p1.y);
-                                mc.seg_ndests[s] = segs[s].n;
+                    if (ok && !segs.empty() && segs.size() <= 2u) {
+                        const CoreCoord leader_phys =
+                            mesh_device->worker_core_from_logical_core({sub_c0 % grid_size.x, sub_c0 / grid_size.x});
+                        for (uint32_t lg = 0; lg < sub_size; ++lg) {
+                            auto& mc = mcast_cfgs[sub_c0 + lg];
+                            mc.enabled = 1u;
+                            mc.is_leader = (lg == 0u) ? 1u : 0u;
+                            mc.n_followers = sub_size - 1u;
+                            mc.local_idx = lg;
+                            mc.leader_x = static_cast<uint32_t>(leader_phys.x);
+                            mc.leader_y = static_cast<uint32_t>(leader_phys.y);
+                            if (lg == 0u) {
+                                for (size_t s = 0; s < segs.size(); ++s) {
+                                    mc.seg_x0[s] = static_cast<uint32_t>(segs[s].p0.x);
+                                    mc.seg_y0[s] = static_cast<uint32_t>(segs[s].p0.y);
+                                    mc.seg_x1[s] = static_cast<uint32_t>(segs[s].p1.x);
+                                    mc.seg_y1[s] = static_cast<uint32_t>(segs[s].p1.y);
+                                    mc.seg_ndests[s] = segs[s].n;
+                                }
                             }
                         }
                     }
@@ -841,7 +964,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         }
     }
 
-    // Per-core runtime args.
+    // Per-core runtime args (pack mcast coords into 4 words to keep Tensix kernel config buffer compact).
     std::vector<uint32_t> reader_signaler_args;
     if (ring_size > 1) {
         sdpa_fused_op_signaler->push_ring_sdpa_fused_op_rt_args(reader_signaler_args);
@@ -851,6 +974,15 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         const auto& a = assignments[c];
         const auto& mc = mcast_cfgs[c];
 
+        const uint32_t mc_meta = (mc.enabled & 1u) | ((mc.is_leader & 1u) << 1u) | ((mc.n_followers & 0x3Fu) << 2u) |
+                                 ((mc.local_idx & 0x3Fu) << 8u) | ((mc.seg_ndests[0] & 0xFFu) << 16u) |
+                                 ((mc.seg_ndests[1] & 0xFFu) << 24u);
+        const uint32_t mc_leader = (mc.leader_x & 0xFFu) | ((mc.leader_y & 0xFFu) << 8u);
+        const uint32_t mc_seg0 = (mc.seg_x0[0] & 0xFFu) | ((mc.seg_y0[0] & 0xFFu) << 8u) |
+                                 ((mc.seg_x1[0] & 0xFFu) << 16u) | ((mc.seg_y1[0] & 0xFFu) << 24u);
+        const uint32_t mc_seg1 = (mc.seg_x0[1] & 0xFFu) | ((mc.seg_y0[1] & 0xFFu) << 8u) |
+                                 ((mc.seg_x1[1] & 0xFFu) << 16u) | ((mc.seg_y1[1] & 0xFFu) << 24u);
+
         KernelDescriptor::RTArgList r_args;
         r_args.push_back(c);
         r_args.push_back(a.head_start);
@@ -858,20 +990,10 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         r_args.push_back(a.q_start);
         r_args.push_back(a.q_stride);
         r_args.push_back(a.waves_per_pass);
-        r_args.push_back(mc.enabled);
-        r_args.push_back(mc.is_leader);
-        r_args.push_back(mc.leader_x);
-        r_args.push_back(mc.leader_y);
-        r_args.push_back(mc.seg_x0[0]);
-        r_args.push_back(mc.seg_y0[0]);
-        r_args.push_back(mc.seg_x1[0]);
-        r_args.push_back(mc.seg_y1[0]);
-        r_args.push_back(mc.seg_ndests[0]);
-        r_args.push_back(mc.seg_x0[1]);
-        r_args.push_back(mc.seg_y0[1]);
-        r_args.push_back(mc.seg_x1[1]);
-        r_args.push_back(mc.seg_y1[1]);
-        r_args.push_back(mc.seg_ndests[1]);
+        r_args.push_back(mc_meta);
+        r_args.push_back(mc_leader);
+        r_args.push_back(mc_seg0);
+        r_args.push_back(mc_seg1);
         if (ring_size > 1) {
             r_args.append(reader_signaler_args);
         }

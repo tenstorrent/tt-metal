@@ -31,6 +31,7 @@ void kernel_main() {
     constexpr uint32_t proxy_group_slots = get_named_compile_time_arg_val("proxy_group_slots");
     constexpr uint32_t max_group_slots = get_named_compile_time_arg_val("max_group_slots");
     constexpr uint32_t kQkCap = get_named_compile_time_arg_val("qk_cap");
+    constexpr uint32_t kExpDiffCap = get_named_compile_time_arg_val("exp_diff_cap");
     constexpr uint32_t scale_fp32 = get_named_compile_time_arg_val("scale_fp32");
     constexpr uint32_t logical_n_ct = get_named_compile_time_arg_val("logical_n");
     constexpr bool has_logical_n_tensor = get_named_compile_time_arg_val("has_logical_n_tensor") == 1;
@@ -156,6 +157,7 @@ void kernel_main() {
                             proxy_group_slots,
                             max_group_slots,
                             kQkCap,
+                            kExpDiffCap,
                             cb_q_in,
                             cb_kt_in,
                             cb_v_in,
@@ -192,6 +194,7 @@ void kernel_main() {
                             proxy_group_slots,
                             max_group_slots,
                             kQkCap,
+                            kExpDiffCap,
                             cb_q_in,
                             cb_kt_in,
                             cb_v_in,
