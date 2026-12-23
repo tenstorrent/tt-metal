@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "ckernel_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_add_top_row.h"
@@ -51,6 +53,9 @@
 #include "llk_sfpu/ckernel_sfpu_expm1.h"
 #include "llk_sfpu/ckernel_sfpu_expm1_cw.h"
 #include "llk_sfpu/ckernel_sfpu_fill.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/fill.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_fmod.h"
 #include "llk_sfpu/ckernel_sfpu_gcd.h"
 #ifdef ARCH_BLACKHOLE
@@ -186,6 +191,26 @@ namespace test_utils
 {
 using namespace ckernel;
 using namespace ckernel::sfpu;
+
+#ifdef ARCH_BLACKHOLE
+/**
+ * Calls @p functor with the Dest region a harness call of (vector_mode, ITERATIONS) covers, for operations that run
+ * through an llk::sfpu operation class: 32 iterations are one whole tile, fewer are one face and @p vector_mode
+ * picks the faces.
+ */
+template <int ITERATIONS, typename Functor>
+__attribute__((always_inline)) inline void with_harness_shape(const VectorMode vector_mode, Functor&& functor)
+{
+    if constexpr (ITERATIONS == 32)
+    {
+        functor(std::integral_constant<ckernel::TensorShape, ckernel::DEFAULT_TENSOR_SHAPE> {});
+    }
+    else
+    {
+        llk::sfpu::detail::with_legacy_shape<ITERATIONS>(vector_mode, std::forward<Functor>(functor));
+    }
+}
+#endif
 
 // lerp kernel selector, set by the LERP_FAST_INTERPOLATE test parameter.
 #ifdef LERP_FAST_INTERPOLATE
@@ -1054,6 +1079,31 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::fill)
     {
+#ifdef ARCH_BLACKHOLE
+        with_harness_shape<ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            {
+                constexpr ckernel::TensorShape SHAPE = decltype(shape)::value;
+                const auto int_value                 = static_cast<std::uint32_t>(fill_const_value);
+                if (math_format == ckernel::to_underlying(DataFormat::Int32))
+                {
+                    llk::sfpu::Fill::execute_int<DataFormat::Int32, DST_SYNC_MODE, SHAPE>(dst_index, int_value);
+                }
+                else if (math_format == ckernel::to_underlying(DataFormat::UInt16))
+                {
+                    llk::sfpu::Fill::execute_int<DataFormat::UInt16, DST_SYNC_MODE, SHAPE>(dst_index, int_value);
+                }
+                else if (math_format == ckernel::to_underlying(DataFormat::UInt32))
+                {
+                    llk::sfpu::Fill::execute_int<DataFormat::UInt32, DST_SYNC_MODE, SHAPE>(dst_index, int_value);
+                }
+                else
+                {
+                    llk::sfpu::Fill::execute<DST_SYNC_MODE, SHAPE>(dst_index, fill_const_value);
+                }
+            });
+#else
         if (math_format == ckernel::to_underlying(DataFormat::Int32))
         {
             SFPU_UNARY_CALL(
@@ -1091,6 +1141,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
         {
             SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, _calculate_fill_, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, fill_const_value);
         }
+#endif
     }
     else if constexpr (OPERATION == SfpuType::gelu)
     {
