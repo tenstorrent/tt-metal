@@ -7,6 +7,7 @@
 #include "ckernel.h"
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
+#include "ckernel_trisc_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_log1p.h"
@@ -69,7 +70,7 @@ sfpi_inline sfpi::vFloat _sfpu_logaddexp_log1p_unit_bf16_(const sfpi::vFloat& y)
 // not accurate enough here.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_sfpu_logaddexp(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    constexpr uint dst_tile_size_sfpi = 32;
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     // The first two of exp_21f's fractional-part coefficients, loaded once for the whole loop
     // instead of as two SFPLOADIs each per element. Only the bfloat16 path uses them. The third,
     // or the 88 and 1/ln 2 below, would not fit: holding one more constant across the loop runs

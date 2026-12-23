@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_sfpu_replay_bank1.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_defs.h"
 #include "sfpi.h"
@@ -103,12 +104,16 @@ inline void mac_init() {
 // Because the replay slots mac_init records into are shared with other SFPU ops, this must be
 // replayed while mac_init's recording is still the resident one - i.e. a
 // mac_tile call is only valid immediately after mac_tile_init.
+//
+// The baked offsets are those of 32x32 tiles, so the kernel takes trisc::Tile32x32Only: its faces are the faces of a
+// 32x32 tile, whatever tile stride the last math init recorded.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, DataFormat data_format, int ITERATIONS>
 inline void calculate_mac(
     [[maybe_unused]] const uint dst_index_in0,  // input a  (fixed at 0)
     [[maybe_unused]] const uint dst_index_in1,  // input b  (fixed at 1)
     [[maybe_unused]] const uint dst_index_in2,  // input c  (fixed at 2)
-    [[maybe_unused]] const uint dst_index_out) {  // output  (fixed at 0)
+    [[maybe_unused]] const uint dst_index_out,  // output  (fixed at 0)
+    trisc::Tile32x32Only = {}) {
     static_assert(
         data_format == DataFormat::Float32 || data_format == DataFormat::Float16_b,
         "Unsupported data format for calculate_mac(). Supported data formats are: Float32, Float16_b.");

@@ -8,6 +8,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -19,6 +20,8 @@ namespace sfpu {
  *        Automatically chooses between integer and floating-point implementations based on the data format.
  *        Adds the top four rows of tile 0 (rows 0-3 of faces 0 and 1) to the top four rows of tile 1
  *        and stores the sums in the top four rows of the result tile; its other rows are left unchanged.
+ *        The face offsets are those of a 32x32 tile, so the kernel takes trisc::Tile32x32Only and sizes the
+ *        tile indices in 32x32 tiles, whatever tile shape the last math init recorded.
  * @tparam format The data format that determines which implementation to use.
  *                Supported formats:
  *                - DataFormat::Int32: Use integer implementation with INT32 instruction mode
@@ -30,7 +33,10 @@ namespace sfpu {
  */
 template <DataFormat format>
 inline void calculate_add_top_row(
-    const std::uint32_t tile_idx_0 = 0, const std::uint32_t tile_idx_1 = 0, const std::uint32_t tile_idx_dst = 0) {
+    const std::uint32_t tile_idx_0 = 0,
+    const std::uint32_t tile_idx_1 = 0,
+    const std::uint32_t tile_idx_dst = 0,
+    trisc::Tile32x32Only = {}) {
     static_assert(
         format == DataFormat::Int32 || format == DataFormat::Float32,
         "Unsupported data format. Supported formats are: DataFormat::Int32, DataFormat::Float32");
@@ -39,7 +45,7 @@ inline void calculate_add_top_row(
     // lanes as on Blackhole (4 Dest rows x 8 even or odd columns). The Blackhole indices
     // {0, +1, +8, +9} therefore cover the same datums here: rows 0-3 of face 0 (index 0 even and
     // 1 odd columns) and of face 1 (index 8, 9), i.e. the top four rows of the tile.
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    constexpr std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows<trisc::DstTileShape::Tile32x32>();
     const std::uint32_t off0 = tile_idx_0 * dst_tile_size_sfpi;
     const std::uint32_t off1 = tile_idx_1 * dst_tile_size_sfpi;
     const std::uint32_t offd = tile_idx_dst * dst_tile_size_sfpi;

@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_trisc_common.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -13,13 +14,10 @@ namespace ckernel::sfpu {
 // 32-bit integer division.
 // Template parameter `floor` indicates whether "floor" (true) or "trunc"
 // (false) rounding mode should be used.
+// The operands are Dest offsets in sfpi::dst_reg units; the caller forms them once per call.
 template <bool floor>
-sfpi_inline void calculate_div_int32_body(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
-
-    sfpi::vInt b_orig = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+sfpi_inline void calculate_div_int32_body(const uint in0_offset, const uint in1_offset, const uint out_offset) {
+    sfpi::vInt b_orig = sfpi::dst_reg[in1_offset];
 
     // When converting to float, the integers are treated as sign-magnitude.
     // Convert inputs to positive values to avoid conversion problems, as the
@@ -39,7 +37,7 @@ sfpi_inline void calculate_div_int32_body(
     // We interleave SFPMAD with the loading and conversion of `a`.
     sfpi::vFloat inv_b_f = sfpi::approx_recip(b_f);
     sfpi::vFloat e = -inv_b_f * b_f + 1.0f;
-    sfpi::vInt a_orig = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+    sfpi::vInt a_orig = sfpi::dst_reg[in0_offset];
     e = e * e + e;
     sfpi::vMag a = sfpi::abs(a_orig);
     inv_b_f = e * inv_b_f + inv_b_f;
@@ -126,8 +124,8 @@ sfpi_inline void calculate_div_int32_body(
     // Quasar deviation: the sign is recomputed from Dest (both inputs are still there; the output
     // is stored below) rather than held from the top of the body. Held live through the correction
     // sequence it exceeds the LReg file at -O2, the metal JIT's level ("too few lregs").
-    sfpi::vInt a_reload = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    sfpi::vInt sign = a_reload ^ sfpi::vInt(sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi]);
+    sfpi::vInt a_reload = sfpi::dst_reg[in0_offset];
+    sfpi::vInt sign = a_reload ^ sfpi::vInt(sfpi::dst_reg[in1_offset]);
 
     // If a ^ b >= 0, then the result will be positive, otherwise negative.
     // Finally, if we expect a negative result, negate the value (two's complement).
@@ -145,15 +143,20 @@ sfpi_inline void calculate_div_int32_body(
     }
     v_endif
 
-    sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
+    sfpi::dst_reg[out_offset] = result;
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_div_int32_floor(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
+    const uint in0_offset = dst_index_in0 * dst_tile_size_sfpi;
+    const uint in1_offset = dst_index_in1 * dst_tile_size_sfpi;
+    const uint out_offset = dst_index_out * dst_tile_size_sfpi;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_div_int32_body<true>(dst_index_in0, dst_index_in1, dst_index_out);
+        calculate_div_int32_body<true>(in0_offset, in1_offset, out_offset);
         sfpi::dst_reg++;
     }
 }
@@ -161,9 +164,14 @@ sfpi_inline void calculate_div_int32_floor(
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_div_int32_trunc(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
+    const uint in0_offset = dst_index_in0 * dst_tile_size_sfpi;
+    const uint in1_offset = dst_index_in1 * dst_tile_size_sfpi;
+    const uint out_offset = dst_index_out * dst_tile_size_sfpi;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_div_int32_body<false>(dst_index_in0, dst_index_in1, dst_index_out);
+        calculate_div_int32_body<false>(in0_offset, in1_offset, out_offset);
         sfpi::dst_reg++;
     }
 }

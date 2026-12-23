@@ -32,6 +32,14 @@ namespace ckernel {
  * SrcB sets unpacker 1 back. Eltwise-unary / SFPU kernels use this same init:
  * compute_kernel_hw_startup(icb, ocb) once, then copy_init(icb).
  *
+ * DST indices on Quasar: this init, like every FPU op init, records the tile shape of its operand, and a DST index
+ * is sized by the shape recorded last (64 DST rows for a 32x32 tile, 32 for 16x32 or 32x16, 16 for 16x16). copy_tile,
+ * the FPU ops, pack_tile and the SFPU ops (unary, binary and ternary) all size an index this way, so an SFPU op at
+ * index i works on the tile the copy placed at index i. VectorMode::RC covers the faces of that tile. R and C select
+ * faces of a 32x32 tile only: on a smaller tile they cover the whole tile. An SFPU op that is written for 32x32 tiles
+ * only (for example topk, cumsum, reshuffle_rows, mac_tile and the Welford statistics) always takes 64 DST rows per
+ * index and the faces of a 32x32 tile.
+ *
  * Numerics: the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src zero-substitution flag
  * disabled), so sign-sensitive SFPU ops such as signbit / copysign read the exact value back out of DST.
  * Matmul and eltwise-binary re-establish the format-driven default themselves, so this preservation never

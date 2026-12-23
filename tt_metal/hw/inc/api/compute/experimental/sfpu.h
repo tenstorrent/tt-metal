@@ -51,9 +51,12 @@ struct Exp;
  * | Tag                      | The tiles                                                                          |
  * |--------------------------|------------------------------------------------------------------------------------|
  * | Dest<DFB_IDS...>         | Float tiles in Dest that came from these DFBs: copied (copy_tile) or left by an    |
- * |                          | FPU op that read them. Every DFB named must give the same Dest layout.             |
+ * |                          | FPU op that read them. Every DFB named must give the same Dest layout and hold     |
+ * |                          | 32x32 tiles.                                                                       |
  * | Dest<sfpi::DataLayout>   | Tiles in Dest in this layout, stated outright. Integer tiles are always stated:    |
  * |                          | I32 is two's-complement Int32, SM32 is sign-magnitude Int32 (what the FPU leaves). |
+ * |                          | The tiles have the shape the last math init recorded: a tile index is sized by     |
+ * |                          | that Dest stride.                                                                  |
  * | Unpack<DFB_IDS...>       | The L1 inputs of a SrcS op, one DFB per input, in the order unpack() takes them.   |
  * | Pack<DFB_ID>             | The L1 output of a SrcS op: the DFB pack() takes.                                  |
  */
@@ -109,6 +112,11 @@ struct sfpu_dest_tiles<Dest<FIRST, MORE...>> {
             return sfpu_dest_layout_of<FIRST>();
         }
     }();
+    // DFBs are checked to hold 32x32 tiles, so their Dest stride is a compile-time constant. A layout alone names no
+    // tile shape and takes the stride the last math init recorded.
+    static constexpr trisc::DstTileShape tile_shape = std::is_same_v<decltype(FIRST), sfpi::DataLayout>
+                                                          ? trisc::DstTileShape::Recorded
+                                                          : trisc::DstTileShape::Tile32x32;
 };
 #endif
 
@@ -145,8 +153,9 @@ ALWI void sfpu_srcs_check_dfb(const DFB& dfb, const std::uint32_t dfb_id) {
 
 // clang-format off
 /**
- * One SFPU op on one route, on 32x32 tiles. Name it once with a using-alias and call its functions; every function
- * expands to nothing on the threads that do not run the op.
+ * One SFPU op on one route. Name it once with a using-alias and call its functions; every function expands to nothing
+ * on the threads that do not run the op. The tiles are 32x32, except those of Dest<sfpi::DataLayout>, which have the
+ * shape the last math init recorded.
  *
  * | Template Parameter | Description                                             | Type          | Valid Range                  | Required |
  * |--------------------|---------------------------------------------------------|---------------|------------------------------|----------|
@@ -224,7 +233,7 @@ private:
     static constexpr sfpi::DataLayout layout = detail::sfpu_dest_tiles<DEST>::layout;
     static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
     static constexpr int inputs = sfpu::math_arity<sfpu::math_for_t<OP, layout>>;
-    using Op = sfpu::dest_op_t<OP, layout>;
+    using Op = sfpu::dest_op_t<OP, layout, SFPU_ITERATIONS, detail::sfpu_dest_tiles<DEST>::tile_shape>;
 #endif
 };
 

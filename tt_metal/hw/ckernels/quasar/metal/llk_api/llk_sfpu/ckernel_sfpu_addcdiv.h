@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "ckernel_trisc_common.h"
 #include "llk_defs.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_converter.h"
@@ -23,8 +24,8 @@ inline void calculate_addcdiv(
         data_format == DataFormat::Float32 || data_format == DataFormat::Float16_b,
         "Unsupported data format for calculate_addcdiv(). Supported data formats are: Float32, Float16_b");
 
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     const sfpi::vFloat value_float = Converter::as_float(value);
 
 #pragma GCC unroll 8

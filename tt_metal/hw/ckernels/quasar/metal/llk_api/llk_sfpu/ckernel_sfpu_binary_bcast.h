@@ -18,6 +18,9 @@ namespace ckernel {
 namespace sfpu {
 
 // One SFPLOAD covers four face rows x 8 datums; address bit 1 picks the even or odd columns.
+// Every kernel here sizes a Dest index in 32x32 tiles. The entry points the SFPU params functions call take
+// trisc::Tile32x32Only, so the call's bound check and Dest base use that size too, whatever the last math init
+// recorded.
 constexpr std::uint32_t BCAST_DEST_TILE_STRIDE = 1U << trisc::get_dest_tile_size_log2(trisc::DstTileShape::Tile32x32);
 constexpr std::uint32_t BCAST_FACE_STRIDE = FACE_R_DIM;
 constexpr std::uint32_t BCAST_FACE_PAIR_STRIDE = 2 * FACE_R_DIM;
@@ -362,7 +365,10 @@ inline void _sfpu_binary_bcast_init_() {
 
 template <BinaryOp BINOP, BroadcastType DIM>
 inline void _calculate_sfpu_binary_bcast_full_tile_(
-    const std::uint32_t dst_index_data, const std::uint32_t dst_index_bcast, const std::uint32_t dst_index_out) {
+    const std::uint32_t dst_index_data,
+    const std::uint32_t dst_index_bcast,
+    const std::uint32_t dst_index_out,
+    trisc::Tile32x32Only = {}) {
     init_binary_bcast<BINOP, DIM>();
     calculate_binary_bcast<BINOP, DIM>(dst_index_data, dst_index_bcast, dst_index_out);
 }
@@ -381,7 +387,10 @@ inline void _calculate_sfpu_binary_bcast_full_tile_(
  */
 template <BinaryOp BINOP>
 inline void _calculate_sfpu_binary_bcast_col_rows_0_15_(
-    const std::uint32_t dst_index_data, const std::uint32_t dst_index_bcast, const std::uint32_t dst_index_out) {
+    const std::uint32_t dst_index_data,
+    const std::uint32_t dst_index_bcast,
+    const std::uint32_t dst_index_out,
+    trisc::Tile32x32Only = {}) {
     init_binary_bcast<BINOP, BroadcastType::COL>();
 
     const std::uint32_t data_base = dst_index_data * BCAST_DEST_TILE_STRIDE;
@@ -411,7 +420,8 @@ inline void _calculate_sfpu_binary_bcast_col_band_(
     const std::uint32_t dst_index_bcast,
     const std::uint32_t dst_index_out,
     const std::uint32_t data_band,
-    const std::uint32_t bcast_band) {
+    const std::uint32_t bcast_band,
+    trisc::Tile32x32Only = {}) {
     init_binary_bcast<BINOP, BroadcastType::COL>();
 
     const std::uint32_t data_offset = data_band * BCAST_ROW_BAND_STRIDE;
@@ -508,7 +518,8 @@ inline void _calculate_sfpu_normalize_bcast_col_full_tile_(
     const std::uint32_t dst_index_data,
     const std::uint32_t dst_index_mean,
     const std::uint32_t dst_index_out,
-    const std::uint32_t dst_index_inv_std) {
+    const std::uint32_t dst_index_inv_std,
+    trisc::Tile32x32Only = {}) {
     init_binary_bcast<BinaryOp::MUL, BroadcastType::COL>();
 
     const std::uint32_t data_base = dst_index_data * BCAST_DEST_TILE_STRIDE;
@@ -539,7 +550,8 @@ inline void _calculate_sfpu_normalize_bcast_col_two_tiles_(
     const std::uint32_t dst_index_second_data,
     [[maybe_unused]] const std::uint32_t dst_index_out,
     const std::uint32_t dst_index_mean,
-    const std::uint32_t dst_index_inv_std) {
+    const std::uint32_t dst_index_inv_std,
+    trisc::Tile32x32Only = {}) {
     constexpr std::uint32_t B = BCAST_COL_LREG_BCAST;
     constexpr std::uint32_t S = BCAST_COL_LREG_SCRATCH;
     constexpr std::uint32_t D0 = BCAST_COL_LREG_DATA0;
@@ -588,7 +600,8 @@ inline void _calculate_sfpu_residual_normalize_bcast_col_full_tile_(
     const std::uint32_t dst_index_residual,
     const std::uint32_t dst_index_out,
     const std::uint32_t dst_index_mean,
-    const std::uint32_t dst_index_inv_std) {
+    const std::uint32_t dst_index_inv_std,
+    trisc::Tile32x32Only = {}) {
     constexpr std::uint32_t B = BCAST_COL_LREG_BCAST;
     constexpr std::uint32_t T = BCAST_COL_LREG_TMP;
     constexpr std::uint32_t S = BCAST_COL_LREG_SCRATCH;
@@ -739,7 +752,8 @@ inline void _calculate_sfpu_normalize_bcast_scalar_full_tile_(
     const std::uint32_t dst_index_data,
     const std::uint32_t dst_index_mean,
     const std::uint32_t dst_index_out,
-    const std::uint32_t dst_index_inv_std) {
+    const std::uint32_t dst_index_inv_std,
+    trisc::Tile32x32Only = {}) {
     const std::uint32_t data_base = dst_index_data * BCAST_DEST_TILE_STRIDE;
     const std::uint32_t out_base = dst_index_out * BCAST_DEST_TILE_STRIDE;
 

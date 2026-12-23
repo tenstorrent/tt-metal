@@ -9,6 +9,7 @@
 #include "ckernel.h"
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 
 using namespace sfpi;
@@ -53,7 +54,7 @@ inline void tiled_prod_init() {
  * @note Call @ref tiled_prod_init first. The body overwrites replay slots [0, TILED_PROD_REPLAY_LEN).
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
-inline void calculate_tiled_prod() {
+inline void calculate_tiled_prod(trisc::Tile32x32Only = {}) {
     static_assert(
         ITERATIONS * static_cast<int>(SFP_DESTREG_STRIDE) == static_cast<int>(FACE_R_DIM),
         "calculate_tiled_prod: ITERATIONS steps of SFP_DESTREG_STRIDE Dest rows must cover one face");

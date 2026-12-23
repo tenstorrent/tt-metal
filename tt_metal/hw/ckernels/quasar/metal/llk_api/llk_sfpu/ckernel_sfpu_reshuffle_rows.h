@@ -138,7 +138,7 @@ inline __attribute__((always_inline)) void _reshuffle_rows_row_(const std::uint3
  * @note Once per tile (VectorMode::RC_custom); the caller must ensure idst+1 is a valid Dest tile.
  */
 template <bool APPROXIMATION_MODE /*unused*/>
-inline void calculate_reshuffle_rows(const std::uint32_t idx_addr) {
+inline void calculate_reshuffle_rows(const std::uint32_t idx_addr, trisc::Tile32x32Only = {}) {
     LLK_ASSERT((idx_addr & 0x3) == 0, "reshuffle_rows mask must be 4-byte aligned");
     // One 32-bit word holds the targets of a 4-row group (little-endian, row 4g in the low byte).
     volatile tt_l1_ptr std::uint32_t* mask =

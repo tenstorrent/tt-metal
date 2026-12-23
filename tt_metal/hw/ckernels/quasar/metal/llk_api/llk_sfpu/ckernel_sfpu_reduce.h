@@ -700,7 +700,9 @@ template <
     bool IS_FP32_DEST_ACC_EN,
     DstSync DST_SYNC = DstSync::SyncHalf>
 inline void calculate_reduce(
-    [[maybe_unused]] const std::uint32_t block_ct_dim = 1, [[maybe_unused]] const std::uint32_t block_rt_dim = 1) {
+    [[maybe_unused]] const std::uint32_t block_ct_dim = 1,
+    [[maybe_unused]] const std::uint32_t block_rt_dim = 1,
+    trisc::Tile32x32Only = {}) {
     static_assert(
         is_supported_reduce_format(FORMAT), "Unsupported reduce format: expected Float32, Float16_b, Float16 or Int32");
     static_assert(

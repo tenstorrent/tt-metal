@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_is_fp16_zero.h"
@@ -17,9 +18,13 @@ namespace sfpu {
 
 inline void mask_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
+// The mask is the Dest tile after the data tile, one tile stride on in sfpi::dst_reg units, at the tile shape the
+// last math init recorded.
+inline std::uint32_t mask_tile_offset() { return trisc::get_dest_tile_size_sfp_rows(); }
+
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_mask() {
-    const int mask_val_idx = 32;
+    const std::uint32_t mask_val_idx = mask_tile_offset();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat mask = dst_reg[mask_val_idx];
@@ -31,7 +36,7 @@ inline void calculate_mask() {
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_int_mask() {
-    const int mask_idx = 32;
+    const std::uint32_t mask_idx = mask_tile_offset();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vInt mask = dst_reg[mask_idx];
@@ -45,7 +50,7 @@ inline void calculate_int_mask() {
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_mask_posinf() {
-    const int mask_val_idx = 32;
+    const std::uint32_t mask_val_idx = mask_tile_offset();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat mask = dst_reg[mask_val_idx];

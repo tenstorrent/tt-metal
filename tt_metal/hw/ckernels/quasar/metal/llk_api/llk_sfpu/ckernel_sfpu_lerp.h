@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_defs.h"
 #include "sfpi.h"
@@ -47,8 +48,8 @@ inline void calculate_lerp(
 
     static_assert(ITERATIONS % 2 == 0, "two rows per iteration");
 
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en;
     const uint off_in0 = dst_index_in0 * dst_tile_size_sfpi;
     const uint off_in1 = dst_index_in1 * dst_tile_size_sfpi;
