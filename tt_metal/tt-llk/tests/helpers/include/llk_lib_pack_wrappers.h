@@ -116,7 +116,8 @@ template <
     bool diagonal                = false,
     bool narrow_row              = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
-    bool dense /*maybe_unused*/  = false>
+    bool dense /*maybe_unused*/  = false,
+    bool unpack_to_dest /*maybe_unused*/ = false>
 inline void _llk_pack_untilize_init_wrapper_(
     [[maybe_unused]] const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -134,7 +135,8 @@ template <
     std::uint32_t row_num_datums     = TILE_C_DIM,
     std::uint32_t tile_dst_ct_offset = 0,
     bool dense /*maybe_unused*/      = false,
-    bool is_fp32_dest_acc_en         = false>
+    bool is_fp32_dest_acc_en         = false,
+    bool unpack_to_dest /*maybe_unused*/ = false>
 inline void _llk_pack_untilize_wrapper_(
     const std::uint32_t address,
     const std::uint32_t pack_dst_format,
@@ -146,6 +148,7 @@ inline void _llk_pack_untilize_wrapper_(
         address, pack_dst_format, face_r_dim, tile_dst_rt_offset);
 }
 
+template <bool unpack_to_dest /*maybe_unused*/ = false>
 inline void _llk_pack_untilize_uninit_wrapper_(
     [[maybe_unused]] const std::uint32_t pack_src_format, [[maybe_unused]] const std::uint32_t face_r_dim = FACE_R_DIM)
 {
@@ -242,7 +245,8 @@ template <
     bool diagonal                = false,
     bool narrow_row              = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
-    bool dense                   = false>
+    bool dense                   = false,
+    bool unpack_to_dest          = false>
 inline void _llk_pack_untilize_init_wrapper_(
     const std::uint32_t pack_src_format,
     [[maybe_unused]] const std::uint32_t pack_dst_format,
@@ -250,7 +254,7 @@ inline void _llk_pack_untilize_init_wrapper_(
     const std::uint32_t num_faces  = 4)
 {
     static_assert(!diagonal, "Blackhole pack untilize does not support diagonal mode");
-    _llk_pack_untilize_init_<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, dense>(pack_src_format, pack_dst_format, face_r_dim, num_faces);
+    _llk_pack_untilize_init_<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, dense, unpack_to_dest>(pack_src_format, pack_dst_format, face_r_dim, num_faces);
 }
 
 template <
@@ -261,7 +265,8 @@ template <
     std::uint32_t row_num_datums /*maybe_unused*/ = TILE_C_DIM,
     std::uint32_t tile_dst_ct_offset              = 0,
     bool dense                                    = false,
-    bool is_fp32_dest_acc_en /*maybe_unused*/     = false>
+    bool is_fp32_dest_acc_en /*maybe_unused*/     = false,
+    bool unpack_to_dest                           = false>
 inline void _llk_pack_untilize_wrapper_(
     const std::uint32_t address,
     [[maybe_unused]] const std::uint32_t pack_dst_format,
@@ -270,12 +275,13 @@ inline void _llk_pack_untilize_wrapper_(
     const std::uint32_t tile_dst_rt_offset          = 0)
 {
     static_assert(!diagonal, "Blackhole pack untilize does not support diagonal mode");
-    _llk_pack_untilize_<block_ct_dim, full_ct_dim, narrow_row, tile_dst_ct_offset, dense>(address, num_faces, tile_dst_rt_offset);
+    _llk_pack_untilize_<block_ct_dim, full_ct_dim, narrow_row, tile_dst_ct_offset, dense, unpack_to_dest>(address, num_faces, tile_dst_rt_offset);
 }
 
+template <bool unpack_to_dest = false>
 inline void _llk_pack_untilize_uninit_wrapper_(const std::uint32_t pack_src_format, [[maybe_unused]] const std::uint32_t face_r_dim = FACE_R_DIM)
 {
-    _llk_pack_untilize_uninit_(pack_src_format);
+    _llk_pack_untilize_uninit_<unpack_to_dest>(pack_src_format);
 }
 
 #else
