@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "jit_build/jit_build_utils.hpp"
@@ -130,6 +132,91 @@ exit 2
     EXPECT_NE(read(root_ / "before"), read(root_ / "after"));
     EXPECT_TRUE(std::filesystem::exists(read(root_ / "before") + ".gch"));
     EXPECT_TRUE(std::filesystem::exists(read(root_ / "after") + ".gch"));
+}
+
+using PchChecksumDeathTest = CompilerVersionTest;
+
+// ccache with pch_external_checksum keys PCH users on <gch>.sum. It must not change when the
+// same PCH is rebuilt into different bytes, and must change when a header in the PCH does.
+TEST_F(PchChecksumDeathTest, SumIsStableAcrossRebuildsAndTracksHeaders) {
+    const auto umbrella = root_ / "pch.h";
+    write(umbrella, "#include <array>\n");
+    const auto toolchain_header = root_ / "array";
+    write(toolchain_header, "// version one\n");
+    // Like GCC, this compiler never writes the same artifact twice. Its depfile lists the
+    // header it compiles and a toolchain header.
+    script(
+        compiler_,
+        R"(if [ "$1" = --version ]; then
+    echo "SFPI version one"
+    exit 0
+fi
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -MF) shift; depfile="$1" ;;
+        -o) shift; out="$1" ;;
+        *.h) header="$1" ;;
+    esac
+    shift
+done
+echo "artifact $$" > "$out"
+printf '%s: %s %s\n' "$out" "$header" ")" +
+            toolchain_header.string() + R"(" > "$depfile"
+)");
+    const auto pch_root = root_ / "pch";
+    // Each death-test child has a fresh in-process PCH map, like a new JIT process.
+    const auto build_in_child = [&](const std::string& result) {
+        const auto path = ensure_pch(compiler_.string(), "O2", "", umbrella, pch_root);
+        if (path.empty()) {
+            std::_Exit(1);
+        }
+        write(root_ / (result + ".gch"), read(path + ".gch"));
+        write(root_ / (result + ".sum"), read(path + ".gch.sum"));
+        write(root_ / (result + ".path"), path);
+        std::_Exit(0);
+    };
+    ASSERT_EXIT(build_in_child("first"), ::testing::ExitedWithCode(0), "");
+    std::filesystem::remove_all(pch_root);  // a fresh cache rebuilds the PCH
+    ASSERT_EXIT(build_in_child("rebuilt"), ::testing::ExitedWithCode(0), "");
+    ASSERT_NE(read(root_ / "first.gch"), read(root_ / "rebuilt.gch"));
+    EXPECT_FALSE(read(root_ / "first.sum").empty());
+    EXPECT_EQ(read(root_ / "first.sum"), read(root_ / "rebuilt.sum"));
+
+    // Another process rebuilding the .gch must not replace a .sum that already holds the
+    // same checksum: ccache won't store a compile whose .sum changes while it runs.
+    const auto sum_path = read(root_ / "rebuilt.path") + ".gch.sum";
+    const auto inode = [](const std::string& path) {
+        struct stat st{};
+        return stat(path.c_str(), &st) == 0 ? st.st_ino : 0;
+    };
+    const auto sum_inode = inode(sum_path);
+    std::filesystem::remove(read(root_ / "rebuilt.path") + ".gch");
+    ASSERT_EXIT(build_in_child("again"), ::testing::ExitedWithCode(0), "");
+    EXPECT_NE(sum_inode, 0u);
+    EXPECT_EQ(inode(sum_path), sum_inode);
+
+    // A changed toolchain header keeps the PCH key but changes the .sum.
+    write(toolchain_header, "// version two\n");
+    std::filesystem::remove(read(root_ / "rebuilt.path") + ".gch");
+    ASSERT_EXIT(build_in_child("new_header"), ::testing::ExitedWithCode(0), "");
+    EXPECT_EQ(read(root_ / "first.path"), read(root_ / "new_header.path"));
+    EXPECT_FALSE(read(root_ / "new_header.sum").empty());
+    EXPECT_NE(read(root_ / "first.sum"), read(root_ / "new_header.sum"));
+
+    // Only the staged header, the .gch, the .sum and the build log are left.
+    const auto pch_dir = std::filesystem::path(read(root_ / "first.path")).parent_path();
+    std::vector<std::string> files;
+    for (const auto& entry : std::filesystem::directory_iterator(pch_dir)) {
+        files.push_back(entry.path().filename().string());
+    }
+    std::sort(files.begin(), files.end());
+    EXPECT_EQ(files, (std::vector<std::string>{"build.log", "pch.h", "pch.h.gch", "pch.h.gch.sum"}));
+
+    // If the checksum can't be computed, no .sum is left: an old one would stand for the new .gch.
+    std::filesystem::remove(toolchain_header);
+    std::filesystem::remove(read(root_ / "first.path") + ".gch");
+    ASSERT_EXIT(build_in_child("unreadable"), ::testing::ExitedWithCode(0), "");
+    EXPECT_FALSE(std::filesystem::exists(sum_path));
 }
 
 }  // namespace
