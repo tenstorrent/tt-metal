@@ -279,9 +279,6 @@ class Flux2VaeEncoder(Module):
         if self._ctx.ccl_manager is not None and self._ctx.tp_axis is not None:
             x = self._ctx.ccl_manager.all_gather(x, dim=-1, mesh_axis=self._ctx.tp_axis, use_hyperparams=True)
 
-        # The latents stay split over the H and W axes for the host to assemble
-        # (see output_concat_dims), which on a single host saves gathering them
-        # on the device, at a program per image size.
         return self.conv_out.forward(x)
 
     def output_concat_dims(self) -> list[int | None]:
