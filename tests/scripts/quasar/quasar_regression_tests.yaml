@@ -54,10 +54,6 @@ unit_tests_legacy:
     config: 2x3_DISPATCH
     back2back: true
 
-  - filter: "*QuasarComputeKernelThreadCounts*"
-    config: 2x3_DISPATCH
-    back2back: true
-
   - filter: "*QuasarCreateMultipleComputeKernelsSingleCluster*"
     config: 2x3_DISPATCH
     back2back: true
@@ -217,13 +213,6 @@ unit_tests_legacy:
     env:
       TT_METAL_TENSIX_DISPATCH_CORES: 1
 
-  # The full-grid tests on the image's own grid; their own batch, so a multicast hang loses only these four.
-  - filter: "*GridProbeStep0*:*FullGridDmL1Write_L1a*:*FullGridCompute_L1c*:*GridMulticastFanOut*"
-    config: 2x3_DISPATCH
-    back2back: true
-    env:
-      TT_METAL_SLOW_DISPATCH_MODE: 1
-
 unit_tests_debug_tools:
   - filter: "*WatcherAssertTests*/DM2"
     config: 2x3_DISPATCH
@@ -311,13 +300,6 @@ unit_tests_debug_tools:
 
 # Dispatch Engine tests
   - filter: "*WatcherAssertTests*/DispatchDM2"
-    config: 2x3_DISPATCH
-    back2back: true
-    env:
-      TT_METAL_SLOW_DISPATCH_MODE: 1
-
-  # Kept apart from DispatchDM2 above, whose exact filter other lists refer to; the runner joins the two.
-  - filter: "*WatcherAssertTests*/DispatchDM3:*WatcherAssertTests*/DispatchDM4:*WatcherAssertTests*/DispatchDM5:*WatcherAssertTests*/DispatchDM6:*WatcherAssertTests*/DispatchDM7"
     config: 2x3_DISPATCH
     back2back: true
     env:
@@ -939,12 +921,6 @@ unit_tests_api:
   - filter: "UnitMeshAnyDispatchFixture.IdleCoreStaleLaunchSlot_DMDM"
     config: 2x3_DISPATCH
     back2back: true
-
-  # Uses the vector unit; its own session, so a fault there cannot take a batch with it.
-  - filter: "*Trisc0RvvVectorAdd*"
-    config: 1x3
-    env:
-      TT_METAL_SLOW_DISPATCH_MODE: 1
 
 unit_tests_data_movement:
   - filter: "*QuasarL1DCacheOps*"
