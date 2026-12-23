@@ -1609,7 +1609,9 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
             tt::tt_metal::ComputeConfigDescriptor{
                 .math_fidelity = moe_compute_env_fidelity(args.math_fidelity),
                 .fp32_dest_acc_en = moe_compute_env_flag("MOE_COMPUTE_FP32_ACC", args.fp32_dest_acc_en),
-                .dst_full_sync_en = false,
+                // MOE_COMPUTE_FULLSYNC=1 (experiment, default off): full-sync dest (8 fp32 tiles), the room the
+                // two-row-tile pass needs
+                .dst_full_sync_en = moe_compute_env_flag("MOE_COMPUTE_FULLSYNC", false),
                 .bfp8_pack_precise = false,
                 .math_approx_mode = moe_compute_env_flag("MOE_COMPUTE_APPROX", true),
             },
