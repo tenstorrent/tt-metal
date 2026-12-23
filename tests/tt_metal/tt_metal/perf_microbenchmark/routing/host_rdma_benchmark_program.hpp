@@ -19,16 +19,23 @@ inline constexpr uint32_t kPosterDitherCycles = 256;
 
 enum class Poster { Host, Tensix };
 enum class Source { L1, Dram };
+// How a device poster's writes count completions: none, once per batch (the batch's writes to one counter add their
+// count with the last of them, as the host client does), or once per write.
+enum class Completion { None, Batch, Request };
 
 struct InjectionCase {
     Poster poster = Poster::Tensix;
     Source source = Source::L1;
+    // Device posters; the host client always counts once per run (Batch).
+    Completion completion = Completion::Request;
     uint32_t request_bytes = 4352;
     uint32_t batch_size = 8;
     uint32_t outstanding = 64;
     uint8_t depth = 16;
     uint32_t warmup_per_sink = 0;
     std::vector<uint32_t> writes_per_sink;
+    // Channels open beside the busy ones and never given a request.
+    uint32_t idle_channels = 0;
     std::vector<uint32_t> credit_rtt_per_sink;
     // Nonzero: each sink holds every credit for a pseudo-random time around its RTT (see FabricDrainer::add_kernel).
     uint32_t credit_dither_cycles = 0;
@@ -45,8 +52,9 @@ struct InjectionResult {
     uint32_t noc = 0;
     uint32_t slot_bytes = 0;
     uint32_t clock_mhz = 0;
-    // The service's staging buffer, which bounds the packets it can have in flight.
-    uint32_t staging_bytes = 0;
+    // The service's staging slots, which bound the packets it can have in flight, and their size.
+    uint32_t staging_slots = 0;
+    uint32_t staging_stride = 0;
     // NUMA node the host thread was pinned to (the chip's), or -1 if pinning failed.
     int host_numa_node = -1;
     struct SinkInterval {

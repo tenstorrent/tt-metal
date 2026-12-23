@@ -47,9 +47,6 @@ struct HostRdmaChipService {
     std::vector<std::pair<uint32_t, uint32_t>> dram_cores;
     // The service channels whose routers forward toward each destination fabric node, keyed "<mesh>:<chip>".
     std::map<std::string, std::vector<uint32_t>> entries;
-    // The service's domain table: the entry of each domain it writes into, keyed by domain. Only the chip's own
-    // domain, reached through `entries`; HostRdmaServices adds no route into another domain.
-    std::map<uint32_t, uint32_t> domains;
     // The source domains this chip counts completions for, and the slot of each: only its own, in own_domain_slot.
     std::map<uint32_t, uint32_t> sources;
 

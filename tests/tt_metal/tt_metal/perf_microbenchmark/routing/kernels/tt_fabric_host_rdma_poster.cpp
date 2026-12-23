@@ -28,6 +28,13 @@ void kernel_main() {
     const uint32_t pause_after = get_arg_val<uint32_t>(8);
     const uint32_t pause_cycles = get_arg_val<uint32_t>(9);
     [[maybe_unused]] uint32_t lcg = dither_cycles != 0 ? get_arg_val<uint32_t>(10) : 0;
+    // The channel's posted count is one byte of a word that other posters write too. noc_inline_dw_write would write
+    // the whole word (Blackhole ignores its byte enables for L1), so the byte goes out of L1, from the same offset in a
+    // 16-byte block. The barrier before each count leaves the previous one's source free.
+    const uint32_t posted_l1 = get_arg_val<uint32_t>(11);
+    const auto posted_addr = get_noc_addr(get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), posted_l1);
+    const uint32_t posted_src = control + 2 * abi::NOC_ALIGNMENT + posted_l1 % abi::NOC_ALIGNMENT;
+    static_assert(3 * abi::NOC_ALIGNMENT <= abi::LAYOUT_ALIGNMENT);
     const auto consumed_addr = service + offsetof(abi::Channel, consumed);
     // NoC reads preserve the source offset inside a 16-byte block.
     const uint32_t scratch = control + abi::NOC_ALIGNMENT + (consumed_addr % abi::NOC_ALIGNMENT);
@@ -67,7 +74,8 @@ void kernel_main() {
             service + offsetof(abi::Channel, queue) + (posted % abi::QUEUE_DEPTH) * sizeof(abi::Request),
             batch * sizeof(abi::Request));
         noc_async_write_barrier();
-        noc_inline_dw_write(service + offsetof(abi::Channel, produced), posted + batch);
+        *reinterpret_cast<volatile tt_l1_ptr uint8_t*>(posted_src) = static_cast<uint8_t>(posted + batch);
+        noc_async_write(posted_src, posted_addr, sizeof(uint8_t));
     }
     noc_async_full_barrier();
 }

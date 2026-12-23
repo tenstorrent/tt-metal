@@ -68,9 +68,6 @@ ServiceInfo service_info(const HostRdmaChipService& chip) {
             static_cast<uint32_t>(std::stoul(name.substr(colon + 1))));
         info.channels_toward[node] = entries;
     }
-    for (const auto& [domain, entry] : chip.domains) {
-        info.domains[domain] = entry;
-    }
     for (const auto& [domain, slot] : chip.sources) {
         info.sources[domain] = slot;
     }
@@ -178,8 +175,6 @@ TEST_F(HostRdmaServicesFixture, PublishesEveryChip) {
         const std::string self = fmt::format("{}:{}", chip.mesh_id, chip.chip_id);
         EXPECT_EQ(chip.domain, kDomain);
         EXPECT_TRUE(chip.service_on_dram);
-        // Only the chip's own domain, at the table's first entry.
-        EXPECT_EQ(chip.domains, (std::map<uint32_t, uint32_t>{{kDomain, 0}})) << self;
         EXPECT_EQ(chip.sources, (std::map<uint32_t, uint32_t>{{kDomain, OWN_DOMAIN_SLOT}})) << self;
         // A channel toward every other chip, none toward itself.
         EXPECT_FALSE(chip.entries.contains(self));

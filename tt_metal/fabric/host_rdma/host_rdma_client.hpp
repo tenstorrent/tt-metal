@@ -46,7 +46,8 @@ struct WriteRequest {
     // Unset: the service's own domain.
     std::optional<DomainId> dst_domain;
     // Once every packet has landed, the write adds one to this flow's completion counter for the service's domain on
-    // the destination chip. The flow also keeps the write on one router.
+    // the destination chip. Consecutive writes posted together to one chip, domain and flow add their count at once,
+    // when the last of them lands. The flow also keeps the write on one router.
     uint32_t flow = 0;
 };
 
@@ -81,8 +82,9 @@ struct ServiceInfo {
     // The chip's DRAM cores, in the virtual coordinates requests use.
     std::vector<tt_metal::CoreCoord> dram_cores;
 
-    // Destination domain -> its entry in the service's domain table.
-    std::unordered_map<DomainId, uint32_t> domains;
+    // The other domains the service writes into, and where each counts those writes. Its own domain counts them at the
+    // same core and address on every chip, completions(), in OWN_DOMAIN_SLOT.
+    std::unordered_map<DomainId, DomainCompletions> domains;
     // Source domain -> its slot in this chip's completion counters.
     std::unordered_map<DomainId, uint32_t> sources;
 
@@ -94,6 +96,8 @@ struct ServiceInfo {
 class ServiceL1 {
 public:
     virtual ~ServiceL1() = default;
+    // Must touch no byte but the ones it is given: other processes write the bytes next to a channel's posted count.
+    // (On Blackhole the driver stores a single byte as such; on Wormhole it reads, changes and writes back the word.)
     virtual void write(uint32_t addr, const void* src, size_t bytes) = 0;
     virtual void read(uint32_t addr, void* dst, size_t bytes) const = 0;
     // Orders every earlier write before every later one.
@@ -126,12 +130,17 @@ public:
 
     // Posts requests in order until one finds its channel's queue full, without waiting; returns how many were
     // posted. A request's flow picks among the channels toward its destination, so a caller can keep one transfer on
-    // one router.
+    // one router. Runs of writes to one counter (see WriteRequest::flow) are counted within what this call posts, so
+    // every posted write counts even when the call stops part way.
     size_t try_write_batch(std::span<const WriteRequest> requests);
-    // Waits for room. Returns once posted, not once the data has landed (see WriteRequest::flow).
+    // Waits for room. Returns once posted, not once the data has landed (see WriteRequest::flow). Runs are counted over
+    // the whole batch: if this throws part way because the service took no request for 10 s, the writes it
+    // posted from a run whose last write it did not post never count. A caller that must account for every write it
+    // posted uses try_write_batch.
     void write_batch(std::span<const WriteRequest> requests);
     // Whether the service has taken every posted request.
     bool drained();
+    // Throws once the service has taken no request for 10 s.
     void drain();
 
     // How many writes from `source` on `flow` have landed on this chip.
@@ -140,7 +149,7 @@ public:
     const ServiceInfo& info() const { return info_; }
     // The owner registers what it opened or added after the client was made.
     void add_channel(FabricNodeId dst, uint32_t entry);
-    void add_domain(DomainId domain, uint32_t entry) { info_.domains[domain] = entry; }
+    void add_domain(DomainId domain, const DomainCompletions& completions) { info_.domains[domain] = completions; }
     void remove_domain(DomainId domain) { info_.domains.erase(domain); }
     void add_source(DomainId source, uint32_t slot) { info_.sources[source] = slot; }
     void remove_source(DomainId source) { info_.sources.erase(source); }
@@ -152,11 +161,16 @@ private:
     };
     Channel& channel(uint32_t entry);
     bool is_dram_core(const tt_metal::CoreCoord& core) const;
-    uint32_t domain_entry(const WriteRequest& request) const;
+    DomainCompletions domain_completions(const WriteRequest& request) const;
     uint32_t channel_entry(const WriteRequest& request) const;
     uint32_t channel_addr(uint32_t entry) const;
+    uint32_t posted_addr(uint32_t entry) const;
     uint32_t read_consumed(uint32_t entry, Channel& ch) const;
     service_abi::Request encode(const WriteRequest& request) const;
+    std::vector<service_abi::Request> encode_all(std::span<const WriteRequest> requests) const;
+    // Posts `encoded` (one per request) in order until a queue is full; returns how many were posted.
+    // count_per_chunk: count completion runs within each posted chunk, not over all of `encoded`.
+    size_t post(std::span<const WriteRequest> requests, std::span<service_abi::Request> encoded, bool count_per_chunk);
 
     std::unique_ptr<ServiceL1> l1_;
     ServiceInfo info_;
