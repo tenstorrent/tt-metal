@@ -45,9 +45,31 @@ from ...utils.tensor import bf16_tensor
 from ...utils.torch_threads import cap_torch_threads_to_half_the_cpus
 from ...utils.tracing import StateTensor
 from ...utils.video import Audio
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 
 LTX_UPSAMPLER_HF_REF = "Lightricks/LTX-2.3:ltx-2.3-spatial-upscaler-x2-1.1.safetensors"
+
+# LTX's pipeline config per chip type and mesh shape, every key on every row.
+_PRESETS_BH: dict[tuple[int, ...], dict] = {
+    # No full-pipeline run on this shape; the Gemma encoder test uses it.
+    (1, 1): dict(sp_axis=1, tp_axis=0, num_links=2, dynamic_load=True, topology=ttnn.Topology.Linear, is_fsdp=False),
+    # No full-pipeline run on this shape; the Gemma encoder test uses it.
+    (1, 8): dict(sp_axis=1, tp_axis=0, num_links=2, dynamic_load=True, topology=ttnn.Topology.Linear, is_fsdp=False),
+    (2, 2): dict(sp_axis=0, tp_axis=1, num_links=2, dynamic_load=False, topology=ttnn.Topology.Linear, is_fsdp=True),
+    (2, 4): dict(sp_axis=1, tp_axis=0, num_links=2, dynamic_load=True, topology=ttnn.Topology.Linear, is_fsdp=False),
+    (4, 8): dict(sp_axis=1, tp_axis=0, num_links=2, dynamic_load=False, topology=ttnn.Topology.Ring, is_fsdp=False),
+    (4, 32): dict(sp_axis=1, tp_axis=0, num_links=2, dynamic_load=False, topology=ttnn.Topology.Ring, is_fsdp=False),
+}
+_PRESETS_WH: dict[tuple[int, ...], dict] = {
+    # No full-pipeline run on this shape; the Gemma encoder test uses it.
+    (1, 1): dict(sp_axis=0, tp_axis=1, num_links=2, dynamic_load=False, topology=ttnn.Topology.Linear, is_fsdp=False),
+    (1, 8): dict(sp_axis=1, tp_axis=0, num_links=1, dynamic_load=False, topology=ttnn.Topology.Linear, is_fsdp=False),
+    (2, 2): dict(sp_axis=0, tp_axis=1, num_links=2, dynamic_load=False, topology=ttnn.Topology.Linear, is_fsdp=True),
+    (2, 4): dict(sp_axis=0, tp_axis=1, num_links=2, dynamic_load=False, topology=ttnn.Topology.Linear, is_fsdp=False),
+    (4, 8): dict(sp_axis=1, tp_axis=0, num_links=4, dynamic_load=False, topology=ttnn.Topology.Ring, is_fsdp=False),
+    (4, 32): dict(sp_axis=1, tp_axis=0, num_links=2, dynamic_load=False, topology=ttnn.Topology.Ring, is_fsdp=False),
+}
+
 
 # Default DiT-linear quant preset. Empty selects the bf16 baseline (the default); set
 # LTX_QUANT=all_bf8_lofi to opt into the shipped bf8 1080p tier (its perf/VBench floors are calibrated
@@ -210,6 +232,19 @@ class LTXPipeline(PipelineAPIMixin):
     # be the last one taken, or a later capture reclaims its activation region. See
     # ``GemmaTokenizerEncoderPair.defer_trace_capture``.
     DEFERS_ENCODE_TRACE: bool = False
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        presets = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
+        return {**presets.get(tuple(mesh_shape), presets[(2, 4)]), **overrides}
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        # The presets run Ring on the Galaxy shapes and Linear elsewhere.
+        topology = ttnn.Topology.Ring if tuple(mesh_shape) in ((4, 8), (4, 32)) else ttnn.Topology.Linear
+        # L1_SMALL for the audio vocoder's conv taps (UntilizeWithHalo), which OOM at 0 B.
+        params = {"l1_small_size": 32768, **fabric_params(mesh_shape, topology)}
+        return with_device_overrides(params, overrides)
 
     def __init__(
         self,
@@ -403,6 +438,7 @@ class LTXPipeline(PipelineAPIMixin):
         dynamic_load: bool | None = None,
         topology: ttnn.Topology | None = None,
         is_fsdp: bool | None = None,
+        pipeline_config: dict | None = None,
         mode: str = "av",
         pipeline_class: type["LTXPipeline"] | None = None,
         run_warmup: bool = False,
@@ -417,60 +453,18 @@ class LTXPipeline(PipelineAPIMixin):
 
         ``checkpoint_name`` / ``gemma_path`` accept local paths or HuggingFace
         repo strings (auto-downloaded on first use). Subclass-specific kwargs
-        (e.g. ``distilled_lora_path``) flow through ``extra_pipeline_kwargs``.
+        (e.g. ``distilled_lora_path``) flow through ``extra_pipeline_kwargs``. ``pipeline_config`` is
+        ``get_pipeline_config(mesh_shape)`` unless given; the layout keywords, where set, override it.
         """
         mesh_shape = tuple(mesh_device.shape)
-        device_configs: dict[tuple[int, int], dict] = {}
-        if ttnn.device.is_blackhole():
-            device_configs[(2, 4)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 2,
-                "dynamic_load": True,
-                "topology": ttnn.Topology.Linear,
-                "is_fsdp": False,
-            }
-            device_configs[(4, 8)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 2,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Ring,
-                "is_fsdp": False,
-            }
-            defaults = device_configs.get(mesh_shape, device_configs[(2, 4)])
-        else:
-            device_configs[(1, 8)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 1,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Linear,
-                "is_fsdp": False,
-            }
-            device_configs[(2, 4)] = {
-                "sp_axis": 0,
-                "tp_axis": 1,
-                "num_links": 2,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Linear,
-                "is_fsdp": False,
-            }
-            device_configs[(4, 8)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 4,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Ring,
-                "is_fsdp": False,
-            }
-            defaults = device_configs.get(mesh_shape, device_configs[(2, 4)])
-        sp_axis = sp_axis if sp_axis is not None else defaults["sp_axis"]
-        tp_axis = tp_axis if tp_axis is not None else defaults["tp_axis"]
-        num_links = num_links if num_links is not None else defaults["num_links"]
-        dynamic_load = dynamic_load if dynamic_load is not None else defaults["dynamic_load"]
-        topology = topology if topology is not None else defaults["topology"]
-        is_fsdp = is_fsdp if is_fsdp is not None else defaults["is_fsdp"]
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_shape)
+        sp_axis = sp_axis if sp_axis is not None else pipeline_config["sp_axis"]
+        tp_axis = tp_axis if tp_axis is not None else pipeline_config["tp_axis"]
+        num_links = num_links if num_links is not None else pipeline_config["num_links"]
+        dynamic_load = dynamic_load if dynamic_load is not None else pipeline_config["dynamic_load"]
+        topology = topology if topology is not None else pipeline_config["topology"]
+        is_fsdp = is_fsdp if is_fsdp is not None else pipeline_config["is_fsdp"]
 
         parallel_config = DiTParallelConfig(
             cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),

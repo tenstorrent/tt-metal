@@ -34,7 +34,7 @@ from models.tt_dit.models.audio_vae.audio_decoder_ltx import LTXAudioDecoderAdap
 from models.tt_dit.models.audio_vae.bwe_ltx import MelSTFT, VocoderWithBWE
 from models.tt_dit.models.audio_vae.mel_decoder_ltx import AudioUpsample, MelDecoder, ResnetBlock
 from models.tt_dit.models.audio_vae.vocoder_ltx import AMPBlock1, Vocoder
-from models.tt_dit.parallel.config import AudioTCParallelConfig, DiTParallelConfig, ParallelFactor
+from models.tt_dit.parallel.config import AudioTCParallelConfig, ParallelFactor
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.ltx.pipeline_ltx import LTXPipeline
 from models.tt_dit.utils.check import assert_quality
@@ -83,28 +83,9 @@ def _resolve_checkpoint(candidates: list[str], expected_filenames: tuple[str, ..
     return None
 
 
-def _build_pipeline(
-    mesh_device: ttnn.MeshDevice,
-    *,
-    sp_axis: int,
-    tp_axis: int,
-    checkpoint: str,
-    num_links: int,
-    topology: ttnn.Topology,
-) -> tuple[LTXPipeline, DiTParallelConfig]:
-    mesh_shape = tuple(mesh_device.shape)
-    parallel_config = DiTParallelConfig(
-        cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),
-        sequence_parallel=ParallelFactor(factor=mesh_shape[sp_axis], mesh_axis=sp_axis),
-        tensor_parallel=ParallelFactor(factor=mesh_shape[tp_axis], mesh_axis=tp_axis),
-    )
-    ccl_manager = CCLManager(mesh_device, num_links=num_links, topology=topology)
-    pipeline = LTXPipeline(
-        mesh_device=mesh_device,
-        parallel_config=parallel_config,
-        ccl_manager=ccl_manager,
-        checkpoint_name=None,
-    )
+def _build_pipeline(mesh_device: ttnn.MeshDevice, pipeline_config: dict, checkpoint: str) -> LTXPipeline:
+    """The pipeline with only its audio decoder: no DiT, VAE or text encoder weights are loaded."""
+    pipeline = LTXPipeline.create_pipeline(mesh_device=mesh_device, pipeline_config=pipeline_config)
     pipeline.checkpoint_name = checkpoint
     pipeline._audio_adapter = LTXAudioDecoderAdapter(
         pipeline.checkpoint_name,
@@ -115,7 +96,7 @@ def _build_pipeline(
     )
     pipeline.residency.register(pipeline.tt_mel_decoder, pipeline._audio_adapter.mel_decoder_spec)
     pipeline.residency.register(pipeline.tt_vocoder_with_bwe, pipeline._audio_adapter.vocoder_spec)
-    return pipeline, parallel_config
+    return pipeline
 
 
 def _psnr(ref: torch.Tensor, test: torch.Tensor) -> float:
@@ -134,29 +115,14 @@ def _psnr(ref: torch.Tensor, test: torch.Tensor) -> float:
 # Tests
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
-    (
-        "mesh_device",
-        "mesh_shape",
-        "sp_axis",
-        "tp_axis",
-        "num_links",
-        "dynamic_load",
-        "device_params",
-        "topology",
-        "is_fsdp",
-    ),
+    ("mesh_device", "mesh_shape", "device_params", "pipeline_config"),
     LTX_AUDIO_MESH_PARAMS_FULL,
     indirect=["mesh_device", "device_params"],
 )
 def test_audio_decode_perf(
     mesh_device: ttnn.MeshDevice,
     mesh_shape: tuple[int, int],
-    sp_axis: int,
-    tp_axis: int,
-    num_links: int,
-    dynamic_load: bool,
-    topology: ttnn.Topology,
-    is_fsdp: bool,
+    pipeline_config: dict,
 ):
     ckpt = _resolve_checkpoint(
         [f"{_LOCAL_CHECKPOINT_DIR}/{_DEV_CHECKPOINT}"],
@@ -165,20 +131,12 @@ def test_audio_decode_perf(
     if ckpt is None:
         skip_without_checkpoint("checkpoint not found (set LTX_CHECKPOINT)")
 
-    skip_if_unsupported_num_links(mesh_device, num_links)
-    _ = (dynamic_load, is_fsdp)  # parity with fast_av config schema
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
     parent_mesh = mesh_device
     mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
 
     torch.manual_seed(0)
-    pipeline, parallel_config = _build_pipeline(
-        mesh_device,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        checkpoint=ckpt,
-        num_links=num_links,
-        topology=topology,
-    )
+    pipeline = _build_pipeline(mesh_device, pipeline_config, ckpt)
     mesh_shape = tuple(mesh_device.shape)
 
     audio_latent = torch.randn(1, 256, 128, dtype=torch.float32)
@@ -197,36 +155,21 @@ def test_audio_decode_perf(
         assert out is not None
 
     logger.info(
-        f"Audio decode perf (mesh {mesh_shape}, T-shard={parallel_config.sequence_parallel.factor}): "
+        f"Audio decode perf (mesh {mesh_shape}, T-shard={pipeline.parallel_config.sequence_parallel.factor}): "
         f"cold={t_cold:.2f}s warm_min={min(warm_times):.2f}s warm_mean={sum(warm_times)/len(warm_times):.2f}s "
         f"wave={tuple(dev_audio.waveform.shape)} sr={dev_audio.sampling_rate}"
     )
 
 
 @pytest.mark.parametrize(
-    (
-        "mesh_device",
-        "mesh_shape",
-        "sp_axis",
-        "tp_axis",
-        "num_links",
-        "dynamic_load",
-        "device_params",
-        "topology",
-        "is_fsdp",
-    ),
+    ("mesh_device", "mesh_shape", "device_params", "pipeline_config"),
     LTX_AUDIO_MESH_PARAMS_FULL,
     indirect=["mesh_device", "device_params"],
 )
 def test_audio_decode_e2e_psnr(
     mesh_device: ttnn.MeshDevice,
     mesh_shape: tuple[int, int],
-    sp_axis: int,
-    tp_axis: int,
-    num_links: int,
-    dynamic_load: bool,
-    topology: ttnn.Topology,
-    is_fsdp: bool,
+    pipeline_config: dict,
 ):
     ckpt = _resolve_checkpoint(
         [f"{_LOCAL_CHECKPOINT_DIR}/{_DISTILLED_CHECKPOINT}"],
@@ -235,21 +178,13 @@ def test_audio_decode_e2e_psnr(
     if ckpt is None:
         skip_without_checkpoint("distilled checkpoint not found (set LTX_CHECKPOINT)")
 
-    skip_if_unsupported_num_links(mesh_device, num_links)
-    _ = (dynamic_load, is_fsdp)  # parity with fast_av config schema
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
     parent_mesh = mesh_device
     mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
 
     torch.manual_seed(0)
     mesh_shape = tuple(mesh_device.shape)
-    pipeline, _ = _build_pipeline(
-        mesh_device,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        checkpoint=ckpt,
-        num_links=num_links,
-        topology=topology,
-    )
+    pipeline = _build_pipeline(mesh_device, pipeline_config, ckpt)
 
     audio_latent = torch.randn(1, 256, 128, dtype=torch.float32)
     num_frames, fps = 145, 24.0
@@ -709,34 +644,18 @@ def _build_tt_stage_c(
 # Component stage tests
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
-    (
-        "mesh_device",
-        "mesh_shape",
-        "sp_axis",
-        "tp_axis",
-        "num_links",
-        "dynamic_load",
-        "device_params",
-        "topology",
-        "is_fsdp",
-    ),
+    ("mesh_device", "mesh_shape", "device_params", "pipeline_config"),
     LTX_AUDIO_MESH_PARAMS_FULL,
     indirect=["mesh_device", "device_params"],
 )
 def test_stage_a_audio_decoder(
     mesh_device: ttnn.MeshDevice,
     mesh_shape: tuple[int, int],
-    sp_axis: int,
-    tp_axis: int,
-    num_links: int,
-    dynamic_load: bool,
-    topology: ttnn.Topology,
-    is_fsdp: bool,
+    pipeline_config: dict,
 ):
     AutoencoderKLLTX2Audio, _, _ = _require_diffusers()
 
-    skip_if_unsupported_num_links(mesh_device, num_links)
-    _ = (sp_axis, tp_axis, num_links, dynamic_load, topology, is_fsdp)  # parity with fast_av config schema
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
     parent_mesh = mesh_device
     mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
 
@@ -777,36 +696,24 @@ def test_stage_a_audio_decoder(
 
 
 @pytest.mark.parametrize(
-    (
-        "mesh_device",
-        "mesh_shape",
-        "sp_axis",
-        "tp_axis",
-        "num_links",
-        "dynamic_load",
-        "device_params",
-        "topology",
-        "is_fsdp",
-    ),
+    ("mesh_device", "mesh_shape", "device_params", "pipeline_config"),
     LTX_AUDIO_MESH_PARAMS_FULL,
     indirect=["mesh_device", "device_params"],
 )
 def test_stage_b_vocoder(
     mesh_device: ttnn.MeshDevice,
     mesh_shape: tuple[int, int],
-    sp_axis: int,
-    tp_axis: int,
-    num_links: int,
-    dynamic_load: bool,
-    topology: ttnn.Topology,
-    is_fsdp: bool,
+    pipeline_config: dict,
 ):
-    skip_if_unsupported_num_links(mesh_device, num_links)
-    _ = (sp_axis, tp_axis, dynamic_load, is_fsdp)  # parity with fast_av config schema
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
     parent_mesh = mesh_device
     mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
     pc = _audio_parallel_config(mesh_shape)
-    ccl = CCLManager(mesh_device, num_links=num_links, topology=ttnn.Topology.Linear) if pc is not None else None
+    ccl = (
+        CCLManager(mesh_device, num_links=pipeline_config["num_links"], topology=ttnn.Topology.Linear)
+        if pc is not None
+        else None
+    )
 
     torch_voc = _build_torch_stage_b(seed=42)
     tt_voc = _build_tt_stage_b(mesh_device, parallel_config=pc, ccl_manager=ccl)
@@ -829,36 +736,24 @@ def test_stage_b_vocoder(
 
 
 @pytest.mark.parametrize(
-    (
-        "mesh_device",
-        "mesh_shape",
-        "sp_axis",
-        "tp_axis",
-        "num_links",
-        "dynamic_load",
-        "device_params",
-        "topology",
-        "is_fsdp",
-    ),
+    ("mesh_device", "mesh_shape", "device_params", "pipeline_config"),
     LTX_AUDIO_MESH_PARAMS_FULL,
     indirect=["mesh_device", "device_params"],
 )
 def test_stage_c_vocoder_with_bwe(
     mesh_device: ttnn.MeshDevice,
     mesh_shape: tuple[int, int],
-    sp_axis: int,
-    tp_axis: int,
-    num_links: int,
-    dynamic_load: bool,
-    topology: ttnn.Topology,
-    is_fsdp: bool,
+    pipeline_config: dict,
 ):
-    skip_if_unsupported_num_links(mesh_device, num_links)
-    _ = (sp_axis, tp_axis, dynamic_load, is_fsdp)  # parity with fast_av config schema
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
     parent_mesh = mesh_device
     mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
     pc = _audio_parallel_config(mesh_shape)
-    ccl = CCLManager(mesh_device, num_links=num_links, topology=ttnn.Topology.Linear) if pc is not None else None
+    ccl = (
+        CCLManager(mesh_device, num_links=pipeline_config["num_links"], topology=ttnn.Topology.Linear)
+        if pc is not None
+        else None
+    )
 
     torch_full = _build_torch_stage_c(seed=42)
     tt_full = _build_tt_stage_c(mesh_device, parallel_config=pc, ccl_manager=ccl)
@@ -1088,14 +983,7 @@ def test_audio_decode_profile(mesh_device, device_params):
 
     torch.manual_seed(0)
     # traced=False (LTXPipeline default): decode_audio runs eager, one program per op.
-    pipeline, _ = _build_pipeline(
-        mesh_device,
-        sp_axis=1,
-        tp_axis=0,
-        checkpoint=ckpt,
-        num_links=2,
-        topology=ttnn.Topology.Ring,
-    )
+    pipeline = _build_pipeline(mesh_device, LTXPipeline.get_pipeline_config((4, 8), num_links=2), ckpt)
     assert not pipeline._traced, "profile expects the eager decode path (per-op programs)"
 
     audio_latent = torch.randn(1, 256, 128, dtype=torch.float32)
