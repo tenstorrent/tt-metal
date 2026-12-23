@@ -17926,6 +17926,87 @@ failures. The probe is not in the offline harness (it needs a live device), so t
 moved. -Werror sandbox build OK. Device (TTOP p04t03): test_io_die_columns passes on each of the 4 dies
 (`--device-id 0..3`); test_automatmul_io 631 pass / 1 skip plain and under FABRIC_BIT=1. No kernel changed, so no race.
 
+### 2.117 The Galaxy's 1D ring of 4 forwards per K block where that prices cheaper: l70_ff2 S 1024 under tt_fused (GCL16, 2026-12-23)
+
+Branch `tcheda/automatmul-gcl16` (from head 21ae5595c04). [M] = measured, [D] = from source. Galaxy runs at the 75 W TDP
+(glxtdp), FABRIC_1D_RING, the release bench's drop-in call (gcl11v2_bench.py: tt-metal's signature, a replicated ttnn
+weight), one fresh process per arm and round.
+
+**The over [M].** REL5 307307 (a08u14, tree 18c0ed1dfd4): ring l70_ff2 (Llama-70B FF2 on the axis-1 rings of 4, K 3584,
+N 2048 per die, bf4 weight, LoFi) S 1024, x bf16: ours 153.27 / 153.80 us (1.215 GHz, 187 k cycles) vs tt_fused 150.42 /
+151.21 (1.159 GHz, 175 k cycles), 1.019 / 1.017; the pre-item-91 forms the same (so not item 91's). Our pick: fused,
+transposed 8 x 8, kbw 4, priced 154.88 (gather 105.5, stall 82.2, amm_grid 72.7).
+
+**Where tt_fused saves the cycles [M].** Zone stamps of one eager call (307481, a07u20; p_zone16.py, the bench's call,
+cycles):
+
+| | call span per chip (median / max) | in0 senders' gate waits (median / max) | gather workers |
+|---|---|---|---|
+| head (per chunk) | 198.7 k / 264.1 k | 100.4 k / 167.4 k | longest send 154.2 k, then a 31 k tail |
+| tt_fused | 162.0 k / 164.2 k | (no stamps) | - |
+| new (per K block) | 160.2 k / 241.0 k | 49.9 k / 136.6 k | longest send 186.9 k, no tail |
+
+At S 1024 the gather has 32 packets per link per K block (1024 rows, kbw 4, 2-tile packets, 2 links), under §2.17's
+SEGK_MIN_PKTS (48), so it forwards per chunk: each worker sends its whole own slice, then its half of the forwarded
+slice. The full interleave's K order [own | s1 b0, s2 b0, s3 b0, s1 b1, ...] needs slice 3's first K block third, which
+lands only after the whole own slice: the in0 senders wait half the call at that gate. tt_fused's matmul consumes the
+slices in arrival order with per-packet forwarding, so it never waits for a forwarded slice behind an own one. This is
+GCL11-2's mechanism (§2.100 GCL12), there measured and fixed on the 2D torus only; the 1D ring kept the 48-packet rule.
+tt's own gather is also faster per packet (its standalone all_gather 82.6 us at S 1024 against our gather's 105.5 / 123
+priced; §4 GCL16-1), but that is not what the head loses here: the head's matmul waits for data that has already
+reached the die's neighbour.
+
+**Fix [D].** price_ag prices the forwarding granularity (per chunk / per K block, GCL12's FWD_BUBBLE_US 0.9 per forwarded
+segment start, its visibility rule) on a Galaxy's 1D ring of 4 too (ring->galaxy, !f2d, ring4, bfc: FABRIC_1D_RING's
+bubble flow control), as on 2D torus rings. The kernels are X2's own per-K-block path (the one every S >= 48-packet call
+already runs, and GCL12's torus programs without the 2D header); AgPlan carries segk into the gather Spec as before. QB2's 1D ring
+keeps the 48-packet rule (folded wrap links, no bubble flow control; §2.17 measured a ~2 us per-K-block bubble there):
+QB2 programs and prices are unchanged by construction. Debug hook CCL_SEG1D=0: the head's rule (A / B). The AG price dict
+(_ccl.ag_prices) now carries "segk" (0 per K block, -1 the packet-count rule).
+
+**Offline (land.sh, head 21ae5595c04 vs 05a47859f43).** 332 / 498 picks 0 changed, determinism 0, accuracy 551
+identical, krn 830 off / on diff 0 (0 exposed), kspl / kspl2 / natw clean, lint ok, f2g / tor 0 structural and price
+differences, ccl off / on / vi2 0 structural differences (doors, GRD, fence, rvl, VCMAP clean; the 11 known RS
+BUILD_FAILs), PLANMS sequential max 69 ms, threads=1 identical; device-JIT gate 4658 classes compiled, 0 device failures.
+The harness change (krn_audit_tern / _tern2 / _hall): a galaxy=1 cn=4 cring=1 case is now built as the op builds a
+Galaxy ring of 4 (ring.galaxy, bfc; cbfc=0 off); before, these cases were priced as QB2's ring. Moves (c_int2, fabric
+on): only the Galaxy ring-of-4 AG cases: l70_ff2 / ff2 x bf16 S 512 (83.8 -> 67.4) and S 1024 (split 158.4 -> fused
+126.3), x bf8 S 1024 (119.8 -> 100.8; tr 0 -> 1) and S 2048 (split 231.8 -> fused 193.6), cov_gcl_ag_r4_m128 (51.4 ->
+43.7, matmul-bound). Bench-shaped cases (c_g16r4.txt) also move g2r4 S 512-2048, q_gdn_out_a1 S 128-512, flux_o S
+128-512 and wan_o S 128-1024 at small S; the rest of the 60 are unchanged.
+
+**Device (Galaxy 307481, a07u20, 75 W, tree 05a47859f43 (flux_o / wan_o: 307562, a08u14); new / hd = CCL_SEG1D=0 = the head's programs / tt_fused, one
+process per arm and round, rounds rotated; us, halves):**
+
+| cell | new | hd | tt_fused | new / tt | new / hd | hd / tt |
+|---|---|---|---|---|---|---|
+| l70_ff2 bf16 S 1024 (x6) | 131.10 / 131.33 | 152.61 / 152.62 | 150.10 / 150.03 | **0.873 / 0.875** | 0.859 / 0.861 | 1.017 / 1.017 |
+| l70_ff2 bf16 S 512 (x4) | 79.92 / 79.93 | 83.03 / 83.08 | 86.03 / 85.94 | 0.929 / 0.930 | 0.963 / 0.962 | 0.965 / 0.967 |
+| l70_ff2 bf8 S 1024 (x4) | 115.03 / 115.13 | 120.13 / 120.14 | 133.37 / 133.50 | 0.863 / 0.862 | 0.958 / 0.958 | 0.901 / 0.900 |
+| l70_ff2 bf8 S 2048 (x4) | 200.14 / 200.18 | 230.82 / 231.00 | 252.82 / 252.14 | 0.792 / 0.794 | 0.867 / 0.867 | 0.913 / 0.916 |
+| g2r4 bf16 S 1024 (x3) | 105.37 / 105.36 | 116.34 / 116.37 | 114.85 / 114.79 | 0.918 / 0.918 | 0.906 / 0.905 | 1.013 / 1.014 |
+| q_gdn_out_a1 bf8 S 512 (x3) | 70.68 / 70.68 | 77.24 / 77.26 | 83.69 / 83.74 | 0.845 / 0.844 | 0.915 / 0.915 | 0.923 / 0.923 |
+| flux_o bf16 S 256 (x3, 307562) | 33.36 / 33.35 | 33.73 / 33.73 | 49.09 / 49.05 | 0.680 / 0.680 | 0.989 / 0.989 | 0.687 / 0.688 |
+| wan_o bf16 S 512 (x3, 307562) | 106.70 / 106.87 | 120.12 / 120.31 | 176.88 / 177.47 | 0.603 / 0.602 | 0.888 / 0.888 | 0.679 / 0.678 |
+
+Clocks: l70_ff2 bf16 S 1024 new 1.197 GHz (157 k cycles), hd 1.252 (191 k), tt 1.188 (178 k): per K block the call is
+denser and the 75 W contour drops the clock ~4 %, but the cycles drop 18 %. g2r4 bf16 S 1024 (not a release cell) was
+over tt on the head too (1.013) and is now 0.918. The price: l70_ff2 bf16 S 1024 per K block 126.3 vs 131.2 measured;
+S 512 68.0 vs 79.9 (GCL12-2's low constant at S 512, here too; the pick is right).
+
+Replication on the over's own host (Galaxy 307562, a08u14, 75 W, the tree staged as the runner's): l70_ff2 bf16 S 1024
+x6: new 131.88 / 131.93, hd 154.12 / 154.11, tt_fused 151.07 / 151.51: new / tt **0.873 / 0.871**, hd / tt 1.020 / 1.017
+(307307's 1.019 / 1.017), new / hd 0.856 / 0.856; clocks 1.180 / 1.222 / 1.164 GHz, cycles new / tt 0.883.
+
+**Races and tests [M].** 307562 (a08u14): 100 k consumer races on the ring (FABRIC_1D_RING, both axes: axis 1 the rings
+of 4 under the new rule, axis 0 the rings of 8), consumers on NoC0 and NoC1, comparator check first: REL5's 23 ring
+cases plus ff2_512 / ff2_1k / ff2_8_1k / ff2_8_2k / g2r4_1k / qgo_256 / wan_256 (each priced per K block on axis 1
+offline): 60 records, 6 M producer calls, 0 bad words, PCC >= 0.999964, comparator checks >= 1. Tests (Galaxy):
+ccl_io 402 pass / 4 skip, glxmesh 154, ccl_addcmul 334 / 26 skip, ccl_bias 376 / 32 skip, ccl_chunks 140. One
+Ethernet-core open timeout (device 0, core 29-25) before a GR process: served reset, rerun clean (REL5's infra
+pattern). QB2 307563 (p01t01, HOST_FMAX 900 + pin 900): ccl 49, ccl_io 94 / 30 skip, ccl_addcmul 84 / 6 skip, ccl_bias
+96 / 6 skip, ccl_chunks 35, epi 118, mesh_reopen 1, all pass (QB2 programs are unchanged by construction).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -20418,6 +20499,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   swapped (XNOC); the 100 k race of the mixed placement on QB2 is held with every 4-die collective race (QB2 power-offs
   under 4-die fused-collective load, 2026-12-21) and is due when the hold lifts. Done: PWR2's GCL14 J3 (TTOP t20261221T164908_PWR2, p04t01) ran the 7 race
   cases on 48e2014a54a (mixed form included), 100 k producer calls on both consumer NoCs: 0 bad words.
+- **GCL16-1: the Galaxy ring-of-4 gather is slower per packet than tt-metal's (§2.117).** tt's standalone all_gather of
+  l70_ff2's x at S 1024 runs 82.6 us (2 links, 1.35 GHz, REL5 305893), our fused gather 105.5 us per chunk / ~123 us per K
+  block priced (one store-and-forward worker per link and direction; the per-packet loop binds, ~4x the wire time).
+  After §2.117 the ring-of-4 cells are 0.60-0.93 of tt_fused, so it is not release-blocking; more gather workers per
+  link would be a new kernel path (worker split of a link's packets) and a placement price. The per-K-block price is
+  also low at S 512 (68.0 vs 79.9 us: GCL12-2's constant), on the 1D ring as on the torus.
 - **GCL15-1: the in0 / gather NoC1 interaction is not priced (§2.114).** The rule drops untransposed candidates whose
   in0 senders bind; the size of the interaction depends on the die (p04t04 at 850: 15 % at flux_o S 8192; p01t01 at
   1000: 3.5 %). A priced form (the in0 senders' NoC1 bytes on the grid-row links the routers' door writes cross, per row
