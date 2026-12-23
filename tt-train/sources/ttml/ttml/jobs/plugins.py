@@ -6,10 +6,11 @@
 
 A plug-in is a module that registers components when it is imported, or a function that registers them when called:
 
-- how a model is provided: ``ttml.jobs.register_model_provider`` (``training_config.sft_config.model.provider``);
-- a dataset: ``ttml.jobs.register_dataset_provider`` (``training_config.sft_config.data.provider``);
-- an SFT loss: ``ttml.jobs.sft.register_loss`` (``training_config.sft_config.loss.type``);
-- an optimizer: ``ttml.optimizers.register_optimizer`` (``training_config.optimizer.type``).
+- a training strategy (including fused/specialized trainers): ``ttml.jobs.register_strategy``;
+- how a model is provided: ``ttml.jobs.register_model_provider``;
+- a dataset: ``ttml.jobs.register_dataset_provider``;
+- a loss: ``ttml.jobs.register_loss``;
+- an optimizer: ``ttml.optimizers.register_optimizer``.
 
 ``load_plugins`` loads them from three places, each plug-in once per process:
 
@@ -141,16 +142,18 @@ def loaded_plugins() -> dict[str, str]:
 
 
 def registered_components() -> dict[str, list[str]]:
-    """What a config can name now, by the field that names it: for a service's log, say."""
+    """What a config can name now, by component kind: for a service's log, say."""
     import ttml
 
     from . import sft
     from .data import dataset_provider_names
     from .model import model_provider_names
+    from .strategy import strategy_names
 
     return {
-        "training_config.sft_config.model.provider": model_provider_names(),
-        "training_config.sft_config.data.provider": dataset_provider_names(),
-        "training_config.sft_config.loss.type": sft.loss_names(),
-        "training_config.optimizer.type": list(ttml.optimizers.registered_optimizer_types()),
+        "strategies": strategy_names(),
+        "model_providers": model_provider_names(),
+        "dataset_providers": dataset_provider_names(),
+        "losses": sft.loss_names(),
+        "optimizers": list(ttml.optimizers.registered_optimizer_types()),
     }

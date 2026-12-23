@@ -2,20 +2,17 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""``TrainingJob``: one config in, one training run out, on the existing trainers.
+"""``TrainingJob``: one config in, one training run out, orchestrated through a registered :class:`JobStrategy`.
 
-``TrainingJob`` holds no training loop: SFT runs ``ttml.trainers.SFTTrainer``. It puts the run's components together
-and owns what is around the loop:
+``TrainingJob`` holds no training loop and imports no strategy directly. Each training method (built-in SFT, future
+GRPO, or a fused specialized trainer) implements :class:`~ttml.jobs.strategy.JobStrategy` and plugs in via
+:func:`~ttml.jobs.strategy.register_strategy`:
 
-- ``setup(config)`` loads the plug-ins, reads the config (``ttml.jobs.config``), then has every component check
-  itself with no device open: the mesh, the batch split over data-parallel devices, the optimizer, the loss, the
-  provider registries, the model (its provider finds and checks it), the data, the run's length, and the state it
-  resumes from. Only then does it open the device and build the model, the trainer and its data, and load that state.
-  Any failure goes to ``on_setup_error`` and is re-raised.
-- ``train()`` runs the trainer, which also validates before the first step and validates and saves the last
-  (``sft_config``'s ``eval_on_start``, ``eval_on_end`` and ``checkpoint.save_last``). Any exception, a callback's
-  included, goes to ``on_train_error`` and is re-raised; the trainer's ``on_train_end`` fires only when its run
-  finished.
+- ``setup(config)`` loads plug-ins, reads the config (``ttml.jobs.config``), delegates all pre-device validation and
+  preparation to ``strategy.prepare(...)``, then opens the device mesh, seeds RNGs, builds the model and trainer, and
+  loads any resume state. Any failure goes to ``on_setup_error`` and is re-raised.
+- ``train()`` runs the trainer once per ``setup``. Any exception goes to ``on_train_error`` and is re-raised; the
+  trainer's ``on_train_end`` fires only when its run finishes.
 - ``cleanup()`` frees the run and closes the device; it can run twice, and after any failure. The callbacks stay, so
   one ``TrainingJob`` runs one config after another, as a service does.
 """
@@ -30,26 +27,23 @@ import ttml
 from ttml.common.utils import set_seed
 from ttml.trainers import TrainerCallback
 
-from . import sft
 from .callbacks import JobCallback
-from .checkpoint import Checkpoints
-from .config import check_optimizer, read_config, run_length
-from .data import DatasetProvider, build_dataset_provider, check_dataset_provider, load_examples
-from .device import close_mesh, plan_mesh
-from .model import build_model_provider, check_model_provider
+from .config import read_config
+from .data import DatasetProvider
+from .device import close_mesh
 from .plugins import load_plugins
+from .strategy import get_strategy
 
 logger = logging.getLogger(__name__)
 
 
 class TrainingJob:
-    """Runs configs (the YAML train.py reads, with a strategy block: ``ttml.jobs.config``), one at a time, on the
-    existing trainers.
+    """Runs configs (the YAML train.py reads, with a registered strategy block), one at a time, on the strategy's
+    trainer.
 
     Args:
         callbacks: Trainer callbacks for every run; ``JobCallback``s also get the two error hooks.
-        dataset: A ``DatasetProvider`` to use instead of the one ``sft_config.data.provider`` names (tests, a service
-            with its own data).
+        dataset: A ``DatasetProvider`` to use instead of the one the config names (tests, a service with its own data).
     """
 
     def __init__(self, callbacks: Sequence[TrainerCallback] = (), dataset: Optional[DatasetProvider] = None) -> None:
@@ -58,7 +52,7 @@ class TrainingJob:
         self._reset()
 
     def _reset(self) -> None:
-        self.config: Optional[sft.SFTSettings] = None
+        self.config: Any = None
         self.trainer: Any = None
         self.built: Any = None  # the BuiltModel
         self.tokenizer: Any = None
@@ -82,15 +76,14 @@ class TrainingJob:
 
     # ── setup ──
 
-    def setup(self, config: sft.SFTSettings | Mapping[str, Any]) -> None:
-        """Check *config*, then open the device and build the run. A config is the mapping a YAML file holds (or a
-        request's); it is read here, after the plug-ins load. Any failure goes to ``on_setup_error`` and is
-        re-raised."""
+    def setup(self, config: Any) -> None:
+        """Check *config*, then open the device and build the run. A config is a YAML mapping or an already-parsed
+        strategy settings object. Any failure goes to ``on_setup_error`` and is re-raised."""
         try:
             if self.config is not None:
                 self.cleanup()
             load_plugins()
-            if not isinstance(config, sft.SFTSettings):
+            if isinstance(config, Mapping):
                 config = read_config(config)
             self.config = config
             self._build(config)
@@ -98,52 +91,23 @@ class TrainingJob:
             self._fire("on_setup_error", self, exception)
             raise
 
-    def _build(self, config: sft.SFTSettings) -> None:
-        # Pure in-memory checks first so config typos fail before downloading checkpoints or loading data.
-        mesh = plan_mesh(config.device)
-        mesh.check_batch(config.data.batch_size, "training_config.batch_size")
-        check_optimizer(config.optimizer)
-        sft.check(config)
-        check_model_provider(config.model.provider)
-        if self._dataset is None:
-            check_dataset_provider(config.data.provider)
-
-        # Resolve model, checkpoints, and data (still with no device open).
-        model = build_model_provider(config.model, mesh)
-        self.tokenizer = model.tokenizer
-        checkpoints = Checkpoints(config, model) if config.checkpoint is not None else None
-        dataset = (
-            self._dataset
-            if self._dataset is not None
-            else build_dataset_provider(config.data, model.tokenizer, config.model.max_sequence_length)
-        )
-        examples = load_examples(dataset, config.data)
-        if examples.validation:
-            mesh.check_batch(
-                config.data.validation_batch_size,
-                "training_config.validation_batch_size (by default half of training_config.batch_size)",
-            )
-        elif config.run.eval_interval:
-            logger.warning(
-                "training_config.eval_every is %d, but the data has no validation examples: the run won't validate",
-                config.run.eval_interval,
-            )
-        self.total_steps = run_length(config.run, examples.batches_per_epoch)
-        resume = checkpoints.find_resume(self.total_steps) if checkpoints is not None else None
+    def _build(self, config: Any) -> None:
+        strategy = get_strategy(config.strategy)
+        prepared = strategy.prepare(config, dataset=self._dataset)
+        self.tokenizer = getattr(prepared.model_provider, "tokenizer", None)
+        self.total_steps = prepared.total_steps
 
         # The device, then the run.
-        mesh.open()
+        prepared.mesh.open()
         self._mesh_open = True
-        set_seed(config.run.seed)
-        self.built = model.build()
-        if checkpoints is not None:
-            checkpoints.built = self.built
-        trainer = sft.build_trainer(
-            config, self.built, examples, mesh, model.tokenizer, self.total_steps, self.callbacks, checkpoints
-        )
-        if resume is not None:
-            trainer.load_checkpoint(resume)
-            logger.info("resumed from %s at step %d", resume, trainer.step)
+        set_seed(prepared.seed)
+        self.built = prepared.model_provider.build()
+        if prepared.checkpoints is not None:
+            prepared.checkpoints.built = self.built
+        trainer = strategy.build_trainer(prepared, self.built, self.callbacks)
+        if prepared.resume_path is not None:
+            trainer.load_checkpoint(prepared.resume_path)
+            logger.info("resumed from %s at step %d", prepared.resume_path, trainer.step)
         self.trainer = trainer
 
     # ── train ──

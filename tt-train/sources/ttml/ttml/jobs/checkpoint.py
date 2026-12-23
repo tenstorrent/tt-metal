@@ -5,15 +5,14 @@
 """A run's checkpoints: their settings, the three formats, rotation, and resuming from one.
 
 Checkpoints go to ``<training_config.checkpoint_dir>/ckpt-step-<N>``, every ``training_config.model_save_interval``
-steps, in the format ``training_config.sft_config.checkpoint.format`` names: a PEFT adapter (``peft``, a LoRA run), a
-HuggingFace model directory (``hf``, a full fine-tune) or the dcp state alone (``tt``). Each also holds a
-``trainer_state.json``: the step, its epoch, its train loss and validation loss (None when the step wasn't
-validated), and the base model.
+steps, in the format ``checkpoint.format`` names: a PEFT adapter (``peft``, a LoRA run), a HuggingFace model directory
+(``hf``, a full fine-tune) or the dcp state alone (``tt``). Each also holds a ``trainer_state.json``: the step, its
+epoch, its train loss and validation loss (None when the step wasn't validated), and the base model (when applicable).
 
 A checkpoint with the dcp state (``state/``: every ``tt`` one, and a ``peft`` or ``hf`` one with ``resume_state``) is
-one a run resumes from. Its header records what the run that saved it must share with a run that resumes it
-(``resume_identity``): a run resumes from the newest such checkpoint in its ``checkpoint_dir`` only when that record
-matches its config, which it checks from the header alone, before a device opens.
+one a run resumes from. Its header records the strategy's ``resume_identity``: a run resumes from the newest such
+checkpoint in its ``checkpoint_dir`` only when that record matches its config, checked from the header alone before a
+device opens.
 """
 
 from __future__ import annotations
@@ -35,8 +34,7 @@ from ttml.trainers import DcpCheckpointing, TrainerCallback
 from ttml.trainers.utils import tt_metal_version
 
 if TYPE_CHECKING:
-    from .model import BuiltModel, ModelProvider
-    from .sft import SFTSettings
+    from .model import BuiltModel, LoraSettings, ModelProvider
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +61,7 @@ class CheckpointSettings:
 
     ``every`` saves each that many steps; ``save_last`` saves the last step too. With ``resume_state`` a ``peft`` or
     ``hf`` checkpoint also holds the dcp state; a ``tt`` checkpoint is that state. Either way, a run started on an
-    ``output_dir`` that holds one resumes from the newest. ``keep_last`` deletes all but the newest that many.
-
-    ``sft_config.checkpoint`` sets them, but for where and how often: ``training_config.checkpoint_dir`` and
-    ``model_save_interval``."""
+    ``output_dir`` that holds one resumes from the newest. ``keep_last`` deletes all but the newest that many."""
 
     output_dir: str
     format: str  # "peft", "hf" or "tt"
@@ -83,7 +78,7 @@ class CheckpointSettings:
         return self.format == "tt" or self.resume_state
 
 
-def _optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
+def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
     """Canonical structural optimizer fields that govern which state tensors exist on disk."""
     identity: dict[str, Any] = {"type": optimizer.get("type")}
     for flag in ("amsgrad", "kahan_summation"):
@@ -98,14 +93,14 @@ def _optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
         if optimizer.get("adamw_modules") is not None:
             identity["adamw_modules"] = optimizer["adamw_modules"]
         if isinstance(optimizer.get("adamw"), Mapping):
-            nested = _optimizer_identity({"type": "AdamW", **optimizer["adamw"]})
+            nested = optimizer_identity({"type": "AdamW", **optimizer["adamw"]})
             nested.pop("type", None)
             if nested:
                 identity["adamw"] = nested
     return identity
 
 
-def _precision_identity(precision: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+def precision_identity(precision: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
     if not precision:
         return None
     from ttml.common.utils import _precision_block_as_yaml
@@ -114,29 +109,11 @@ def _precision_identity(precision: Optional[Mapping[str, Any]]) -> Optional[dict
     return normalized or None
 
 
-def resume_identity(config: "SFTSettings") -> dict:
-    """What a run that resumes a saved state must share with the run that saved it, by where its config sets it: the
-    model, its implementation and its adapters (what the saved weights belong to), precision and the optimizer's
-    structural settings (type, param_groups membership, amsgrad, kahan_summation, SGD momentum presence), and the
-    data and its order (what the saved position counts). The rest may change: the run length, the validation and
-    checkpoint cadence, the LR schedule, mutable optimizer hyperparameters (lr, weight_decay, betas, ...), the loss,
-    accumulation, clipping, the runner and the mesh."""
-    model, data = config.model, config.data
-    return {
-        "training_config": {
-            "model_source": model.name,
-            "seed": config.run.seed,
-            "batch_size": data.batch_size,
-            "optimizer": _optimizer_identity(config.optimizer),
-            "precision": _precision_identity(config.precision),
-            "sft_config": {
-                "model": {"provider": model.provider, "revision": model.revision, "options": dict(model.options)},
-                "lora": model.lora.model_dump() if model.lora is not None else None,
-                "data": {"provider": data.provider, "options": dict(data.options), "shuffle": data.shuffle},
-            },
-        },
-        "transformer_config": {"model_type": model.model_type, "max_sequence_length": model.max_sequence_length},
-    }
+def resume_identity(config: Any) -> dict[str, Any]:
+    """The resume identity dict for *config*, delegated to its registered :class:`~ttml.jobs.strategy.JobStrategy`."""
+    from .strategy import get_strategy
+
+    return get_strategy(config.strategy).resume_identity(config)
 
 
 def _differences(saved: Any, now: Any, field: str = "") -> list[str]:
@@ -237,27 +214,44 @@ class _RunLosses(TrainerCallback):
 
 
 class Checkpoints:
-    """A run's checkpoints: the trainer's ``checkpoint_saver`` (``save``) and ``checkpoint_loader`` (``load``), and
-    the state to resume from (``find_resume``). Made with no device open: it refuses a format the model can't be
-    saved in. ``built`` is set once the model is."""
+    """Strategy-agnostic checkpoint manager: the trainer's ``checkpoint_saver`` (``save``) and ``checkpoint_loader``
+    (``load``), and the state to resume from (``find_resume``). Made with no device open: it refuses a format the
+    model can't be saved in. ``built`` is set once the model is."""
 
-    def __init__(self, config: "SFTSettings", model: "ModelProvider") -> None:
-        self.config = config
-        self.settings: CheckpointSettings = config.checkpoint
-        self.output_dir = Path(self.settings.output_dir)
+    def __init__(
+        self,
+        settings: CheckpointSettings,
+        identity: Mapping[str, Any],
+        model: "ModelProvider",
+        *,
+        lora: Optional["LoraSettings"] = None,
+        revision: Optional[str] = None,
+        provider_name: Optional[str] = None,
+    ) -> None:
+        self.settings = settings
+        self.output_dir = Path(settings.output_dir)
         # As the header stores it: JSON.
-        self.identity = json.loads(json.dumps(resume_identity(config), default=str))
-        raw_base = self.settings.base_model_name_or_path
-        self.base_model = raw_base if raw_base is not None else model.base_model
-        validate_non_empty_str(self.base_model, name="training_config.sft_config.checkpoint.base_model_name_or_path")
+        self.identity = json.loads(json.dumps(dict(identity), default=str))
+        self.lora = lora
+        self.revision = revision
+        fmt = settings.format
+        if fmt in ("peft", "hf") and not getattr(model, "exports_hf", False):
+            who = provider_name or type(model).__name__
+            raise ValueError(
+                f"checkpoint.format {fmt!r} writes the model's HuggingFace form, which the {who!r} model provider "
+                "doesn't give: save 'tt' checkpoints"
+            )
+        raw_base = settings.base_model_name_or_path
+        if raw_base is not None:
+            validate_non_empty_str(raw_base, name="checkpoint.base_model_name_or_path")
+            self.base_model: Optional[str] = raw_base
+        else:
+            model_base = getattr(model, "base_model", None)
+            self.base_model = model_base if model_base is not None else provider_name
+        if fmt in ("peft", "hf"):
+            validate_non_empty_str(self.base_model, name="checkpoint.base_model_name_or_path")
         self.built: Optional["BuiltModel"] = None
         self.losses = _RunLosses()
-        fmt = self.settings.format
-        if fmt in ("peft", "hf") and not getattr(model, "exports_hf", False):
-            raise ValueError(
-                f"training_config.sft_config.checkpoint.format {fmt!r} writes the model's HuggingFace form, which the "
-                f"{config.model.provider!r} model provider doesn't give: save 'tt' checkpoints"
-            )
 
     def checkpoints(self) -> list[tuple[int, Path]]:
         """The run's checkpoint directories (excluding symlinks), oldest first."""
@@ -285,7 +279,7 @@ class Checkpoints:
                 return str(path)
         return None
 
-    def find_resume(self, total_steps: int) -> Optional[str]:
+    def find_resume(self, total_steps: Optional[int] = None) -> Optional[str]:
         """The checkpoint to resume from, checked against the config from its header: the newest with a complete
         state, or None when there is none or the run saves no state. Raises ``ValueError`` for a state another model,
         optimizer or data saved; warns about one at or past the run's last step."""
@@ -304,7 +298,7 @@ class Checkpoints:
         raw_step = header.get("step")
         if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 0:
             raise ValueError(f"{latest} checkpoint header has invalid 'step': {raw_step!r}")
-        if raw_step >= total_steps:
+        if total_steps is not None and raw_step >= total_steps:
             logger.warning(
                 "%s is at step %d, and the run ends at step %d: it has nothing left to train",
                 latest,
@@ -328,15 +322,14 @@ class Checkpoints:
         step = int(trainer.step)
         directory = self.output_dir / f"{STEP_PREFIX}{step}"
         if settings.format == "peft":
-            lora = self.config.model.lora
             export_peft(
                 built.model,
                 built.hf_spec,
                 directory,
                 base_model_name_or_path=self.base_model,
-                revision=self.config.model.revision,
-                use_rslora=lora.use_rslora,
-                lora_dropout=lora.dropout,
+                revision=self.revision,
+                use_rslora=self.lora.use_rslora,
+                lora_dropout=self.lora.dropout,
             )
         elif settings.format == "hf":
             hf.export(built.base, directory, hf_source_dir=built.hf_source_dir, spec=built.hf_spec)
