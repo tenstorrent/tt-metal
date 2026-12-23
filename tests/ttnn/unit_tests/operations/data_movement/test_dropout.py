@@ -326,3 +326,39 @@ def test_dropout_probability_one_drops_everything(device):
         ttnn.experimental.dropout(tensor, probability=1.0, scale=1.0, seed=17846, use_per_device_seed=False)
     )
     assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize(
+    "strategy, input_grid, output_grid",
+    [
+        ("HEIGHT", (1, 4), (1, 4)),
+        ("HEIGHT", (1, 4), (2, 1)),
+        ("WIDTH", (4, 1), (4, 1)),
+        ("WIDTH", (2, 1), (4, 1)),
+        ("BLOCK", (2, 2), (2, 2)),
+        ("BLOCK", (4, 2), (2, 4)),
+    ],
+)
+def test_dropout_mask_is_the_same_for_any_sharding(device, strategy, input_grid, output_grid):
+    """The kernels key and address tiles by page id, the tile's index in the whole tensor, so neither the input's nor
+    the output's shard spec changes which elements drop."""
+    shape = [1, 1, 128, 128]
+
+    def sharded(grid):
+        return ttnn.create_sharded_memory_config(
+            shape, ttnn.CoreGrid(x=grid[0], y=grid[1]), getattr(ttnn.ShardStrategy, strategy)
+        )
+
+    def run(in_config, out_config):
+        tensor = ttnn.from_torch(
+            torch.ones(shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_config
+        )
+        out = ttnn.experimental.dropout(
+            tensor, probability=0.5, scale=2.0, seed=1234, use_per_device_seed=False, memory_config=out_config
+        )
+        assert out.memory_config() == out_config
+        return ttnn.to_torch(out)
+
+    interleaved = run(ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)
+    assert 0 < (interleaved == 0).sum() < interleaved.numel()
+    assert torch.equal(interleaved, run(sharded(input_grid), sharded(output_grid)))
