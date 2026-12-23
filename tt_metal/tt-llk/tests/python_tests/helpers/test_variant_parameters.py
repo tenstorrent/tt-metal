@@ -823,6 +823,28 @@ class SFPU_OP_TYPES(TemplateParameter):
 
 
 @dataclass
+class SFPU_UNARY_SIGN_MAGNITUDE(TemplateParameter):
+    """Quasar unary harness, with SFPU_OP_TYPES: the Int32 op types run on a sign-magnitude Dest (SM32), and
+    the comparisons with zero or a scalar run through their Int32 op types. ``zero_comp_casts`` picks, of the
+    two op types that compare a sign-magnitude Int32 with zero, the one that casts to two's complement first
+    (op::CompIntZero) over the one that reads the sign-magnitude word (op::ZeroComp).
+
+    Macros because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_OP_TYPES.
+    """
+
+    unary_sign_magnitude: bool = False
+    zero_comp_casts: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.unary_sign_magnitude:
+            return ""
+        lines = ["#define SFPU_UNARY_SIGN_MAGNITUDE 1"]
+        if self.zero_comp_casts:
+            lines.append("#define SFPU_UNARY_ZERO_COMP_CASTS 1")
+        return "\n".join(lines)
+
+
+@dataclass
 class SFPU_TEST_ITERATIONS(TemplateParameter):
     """Quasar unary harness: SFPU iterations per face (llk_defs ``SFPU_ITERATIONS`` when omitted).
 
@@ -2460,7 +2482,9 @@ class MAX_POOL_CHUNK(RuntimeParameter):
 
 @dataclass
 class SIGN_MAGNITUDE_FORMAT(TemplateParameter):
-    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM."""
+    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM,
+    and with SFPU_OP_TYPES (Quasar) also by bitwise, DIV_INT32, DIV_INT32_FLOOR, FMOD_INT32 and REMAINDER_INT32.
+    """
 
     sign_magnitude: bool = False
 
