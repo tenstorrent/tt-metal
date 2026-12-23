@@ -53,14 +53,39 @@ def covers(t, dim, axis, md):
     return g is not None and g[1] * g[2] <= int(os.environ.get("DSV41_RFL_AGPUSH_MAXB", "8192"))
 
 
-def _instance(md, key, nr, pb, rp):
+_SEMS = (
+    {}
+)  # id(mesh) -> [(8 flag GlobalSemaphores, counter GlobalSemaphore)] per instance slot, shared by every gather shape
+_SLOT = {}  # id(mesh) -> calls so far (the slot of a call is calls % N over ALL shapes)
+
+
+def prealloc(md):
+    """create the shared semaphore sets (the only persistent L1 of the push-gather: N slots x 9 global semaphores on the worker grid)
+    at model build, before any eager pass or transient buffer (lazily created first-call L1 left pockets that broke the B=8 boot)
+    """
+    if id(md) in _SEMS:
+        return
+    grid = md.compute_with_storage_grid_size()
+    allc = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
     n = int(os.environ.get("DSV41_RFL_AGPUSH_N", "2"))
-    ent = _POOL.setdefault((id(md),) + key, {"p": [], "i": 0})
-    if not ent["p"]:
-        ent["p"] = [IP.Push(md, nr, pb, rp, links=2) for _ in range(n)]
-    p = ent["p"][ent["i"] % len(ent["p"])]
-    ent["i"] += 1
-    return p
+    _SEMS[id(md)] = [
+        ([ttnn.create_global_semaphore(md, allc, 0) for _ in range(IP.NC)], ttnn.create_global_semaphore(md, allc, 0))
+        for _ in range(n)
+    ]
+
+
+def _instance(md, key, nr, pb, rp):
+    """the Push of this call: slot = (calls so far over all shapes) % N; one landing tensor (DRAM) per (shape, slot), the slot's shared
+    semaphores. A slot is reused only every N-th gather of any shape, after every chip of the row has passed the next call's wait.
+    """
+    prealloc(md)
+    sems = _SEMS[id(md)]
+    slot = _SLOT.get(id(md), 0) % len(sems)
+    _SLOT[id(md)] = _SLOT.get(id(md), 0) + 1
+    ent = _POOL.setdefault((id(md),) + key, {})
+    if slot not in ent:
+        ent[slot] = IP.Push(md, nr, pb, rp, links=2, sems=sems[slot])
+    return ent[slot]
 
 
 def gather(t):
@@ -76,7 +101,9 @@ def gather(t):
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, 8 * w]), t.dtype, t.layout, md, ttnn.DRAM_MEMORY_CONFIG)
     n_out = tr * 8 * n if mode == 0 else R
     grid = md.compute_with_storage_grid_size()
-    W = max(1, min(n_out, int(os.environ.get("DSV41_RFL_AGPUSH_W", "16")), int(grid.x) * (int(grid.y) - 1)))
+    # the SAME W cores in every call of every shape: each keeps its launch counter in the slot's shared counter semaphore (a core with no
+    # page still waits and counts)
+    W = max(1, min(int(os.environ.get("DSV41_RFL_AGPUSH_W", "16")), int(grid.x) * (int(grid.y) - 1)))
     per, extra = n_out // W, n_out % W
     cores = [(i % int(grid.x), i // int(grid.x)) for i in range(W)]
     fx, fy = push._phys(*push.fcore)

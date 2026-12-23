@@ -29,7 +29,7 @@ def _cores(lst):
 class Push:
     """push-gather of ``nr`` pages of ``pb`` bytes per source column over the 8-chip ring axis (see module doc); ``rp`` pages per fabric packet (rp * pb <= 4352)"""
 
-    def __init__(self, md, nr, pb, rp, links=2, lanes=None):
+    def __init__(self, md, nr, pb, rp, links=2, lanes=None, sems=None):
         assert tuple(md.shape)[1] == RING and rp * pb <= 4352
         self.md, self.nr, self.pb, self.links = md, nr, pb, links
         self.lanes = lanes or int(os.environ.get("DSV41_IDX_CS_LANES", str(links)))
@@ -42,8 +42,11 @@ class Push:
         self.fcore = (grid.x - 1, grid.y - 1)
         assert self.lanes * 2 <= grid.x - 1
         all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
-        self.flags = [ttnn.create_global_semaphore(md, all_cores, 0) for _ in range(NC)]
-        self.cnt = ttnn.create_global_semaphore(md, all_cores, 0)  # per split core launch counter (local use only)
+        if sems is not None:  # (tt/ag_push.py: one flag set + counter per instance slot, shared by every gather shape)
+            self.flags, self.cnt = sems
+        else:
+            self.flags = [ttnn.create_global_semaphore(md, all_cores, 0) for _ in range(NC)]
+            self.cnt = ttnn.create_global_semaphore(md, all_cores, 0)  # per split core launch counter (local use only)
         self.flag_addrs = [ttnn.get_global_semaphore_address(g) for g in self.flags]
         self.cnt_addr = ttnn.get_global_semaphore_address(self.cnt)
         # landing tensor [NC * 4S pages of 2304 B]: page c*4S + p holds source column c's q rows 2p, 2p+1 (row r = h*S + s)

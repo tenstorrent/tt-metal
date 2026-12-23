@@ -164,6 +164,11 @@ class Model:
             None  # batch independent state that ``reconfigure`` carries over (filled at the end of every build)
         )
         self._build(args, max_ctx, num_pages, kv_dtype)
+        if os.environ.get("DSV41_RFL_AGPUSH", "0") == "1":
+            # (the push-gather's shared semaphores right after the persistent decode buffers, before any eager pass: rf-dram 12-23)
+            from models.demos.blackhole.deepseek_v41_flash.tt import ag_push as _AGP
+
+            _AGP.prealloc(self.md)
 
     def _build(self, args, max_ctx, num_pages, kv_dtype):
         """Everything of the model: the batch independent weights (attention / shared / mHC / norms, routed experts, embedding, head, Engram device
