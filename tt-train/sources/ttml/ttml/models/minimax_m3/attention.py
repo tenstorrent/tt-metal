@@ -177,19 +177,14 @@ class MiniMaxM3Attention(Qwen3Attention):
                 mark_partial(copied, "tp")
 
     def _projections(self, config, q_out: int, kv_out: int):
-        bias, init, zeros = config.attention_bias, ttml.init.normal(0.0, 0.02), ttml.init.zeros()
         # q_proj's rows and o_proj's columns are one segment per KV head, named for the KV head whose query heads it
         # holds. Both configs declare them: their canonical order is HF's, so a checkpoint of either loads into the other.
         rows_per_kv_head = q_out // config.num_key_value_heads
         per_kv_head = tuple((f"kv_head{i}", rows_per_kv_head) for i in range(config.num_key_value_heads))
         if not config.tp_strategy.tensor_parallel:
-            # Qwen3Attention's three layers, in its order, with q_proj's segments declared.
-            q_proj = LinearLayer(
-                self.hidden_size, q_out, bias, weight_init=init, bias_init=zeros, fused_segments=per_kv_head
-            )
-            kv_proj = LinearLayer(self.hidden_size, 2 * kv_out, bias, weight_init=init, bias_init=zeros)
-            o_proj = LinearLayer(q_out, self.hidden_size, bias, weight_init=init, bias_init=zeros)
+            q_proj, kv_proj, o_proj = super()._projections(config, q_out, kv_out, q_segments=per_kv_head)
         else:
+            bias, init, zeros = config.attention_bias, ttml.init.normal(0.0, 0.02), ttml.init.zeros()
             # Each device's rows of q_proj (and columns of o_proj) hold a piece of every KV head's query heads.
             # forward() runs the input through replicate_for_tp once for q_proj and kv_proj, so one all-reduce sums
             # the input gradients of both; a broadcast per projection would cost one more.
