@@ -150,10 +150,6 @@ FORCE_INLINE AcceptOutcome accept_copy_turn(
             return ACCEPT_STALL_PIPE;
         }
         const uint32_t remaining = carve.cmd.size - carve.off;
-        // Don't fragment a <= CHUNK_SIZE command across a turn boundary: yield the turn and emit it whole.
-        if (shared && turn > 0 && remaining <= abi::CHUNK_SIZE && remaining > abi::CHUNK_SIZE - turn) {
-            return ACCEPT_TURN_END;
-        }
         const uint32_t limit = shared ? (abi::CHUNK_SIZE - turn) & ~(DRAM_ALIGNMENT - 1) : abi::CHUNK_SIZE;
         if (limit == 0) {
             return ACCEPT_TURN_END;
