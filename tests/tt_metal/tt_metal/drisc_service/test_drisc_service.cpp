@@ -1829,7 +1829,7 @@ TEST_F(DriscService, StreamAckZeroedOnLaunchAndJoin) {
     }
 }
 
-// A seat attached with a device control page refuses host issues: the device owns its queue and doorbell.
+// A seat attached with a device control page refuses host issues and drains: the device owns its queue and doorbell.
 TEST_F(DriscService, DevicePageSeatRefusesHostIssue) {
     const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
     constexpr uint64_t page_addr = MEM_L1_SIZE / 2;
@@ -1848,7 +1848,9 @@ TEST_F(DriscService, DevicePageSeatRefusesHostIssue) {
         EXPECT_ANY_THROW(std::ignore = seat.issue(copy)) << "noc=" << noc;
         EXPECT_ANY_THROW(std::ignore = seat.issue_batch(std::span<const Copy>(&copy, 1))) << "noc=" << noc;
         EXPECT_EQ(seat.in_flight(), 0u) << "noc=" << noc;
+        EXPECT_ANY_THROW(seat.drain(drain_timeout)) << "noc=" << noc;
     }
+    EXPECT_ANY_THROW(client.drain(drain_timeout));
 }
 
 // Every layout reaches 1 and 8 receivers intact, through rings that hold a few blocks and wrap many times. The ring is
