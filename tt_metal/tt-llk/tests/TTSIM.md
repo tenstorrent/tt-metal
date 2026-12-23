@@ -152,7 +152,6 @@ one, add its row here. A row can go once ttsim closes that gap.
 | No Quasar cluster control scratch registers 28 to 31 | `boot.h` `host_signal`, `device.py` `host_signal_address()` | Quasar completion stays in the L1 mailboxes only. |
 | No Quasar perf counter registers or Wormhole/Blackhole counted zones register (STREAM\_SCRATCH\_1) | `test_config.py` `counted_zones_address()` | `--enable-perf-counters` does not work: ttsim stops at the first counter access. The host skips `configure_quasar_counters`, writes no counted zones word, and skips the counter readout in `_read_counters_of_launch`. |
 | No Quasar debug feature disable register | `counters.h` `clear_debug_features()` | The clear is skipped. |
-| Blackhole `PACK_GLOBAL_CFG_CTL`: any access aborts | `tt_llk_blackhole/common/inc/cpack_common.h` (production LLK), `tt_metal/llrt/hal/tt-1xx/blackhole/bh_hal.cpp` (tt-metal JIT builds) | The fast tile end drain write for L1 accumulate is skipped. |
 | BRISC resets the TRISCs as soon as their L1 mailboxes read complete | `trisc.cpp` `_start` | Coverage builds write the mailbox after `gcov_dump`. |
 | No simulation server (ttsim runs in process) | `llk_pytest_plugin.py` | ttsim is initialized when the plugin is imported, and `--reset-simulator-per-test` is rejected. |
 
