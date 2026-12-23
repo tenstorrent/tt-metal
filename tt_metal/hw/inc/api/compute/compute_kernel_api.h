@@ -1078,17 +1078,20 @@ ALWI void dbg_read_dest_acc_row(int row_addr, uint32_t* rd_data) {
  */
 // clang-format on
 ALWI void unary_max_int32_tile(uint32_t idst, uint32_t param0) {
-#if defined(ARCH_BLACKHOLE)
-    // One kernel call for the whole tile: see unary_max_min_swap_rows in ckernel_sfpu_unary_max_min.h.
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_unary_max_min_int32,
-        (true /* IS_MAX */, false /* IS_UINT */, APPROX, 32 /* ITERATIONS */),
-        idst,
-        VectorMode::RC_custom,
-        param0));
-#else
+    // Where the architecture's kernel supports it (ckernel::sfpu::unary_max_min_whole_tile), one kernel call covers
+    // the whole tile: the Dest step of each row's SFPLOADMACRO carries across the faces, and the SFPNOPs behind the
+    // last row are issued once per tile.
+    MATH(if constexpr (ckernel::sfpu::unary_max_min_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_unary_max_min_int32,
+            (true /* IS_MAX */, false /* IS_UINT */, APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom,
+            param0);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -1097,7 +1100,6 @@ ALWI void unary_max_int32_tile(uint32_t idst, uint32_t param0) {
         idst,
         VectorMode::RC,
         param0));
-#endif
 }
 
 /**
@@ -1136,17 +1138,18 @@ ALWI void unary_max_uint32_tile_init() {
  */
 // clang-format on
 ALWI void unary_max_uint32_tile(uint32_t idst, uint32_t param0) {
-#if defined(ARCH_BLACKHOLE)
-    // One kernel call for the whole tile: see unary_max_min_swap_rows in ckernel_sfpu_unary_max_min.h.
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_unary_max_min_int32,
-        (true /* IS_MAX */, true /* IS_UINT */, APPROX, 32 /* ITERATIONS */),
-        idst,
-        VectorMode::RC_custom,
-        param0));
-#else
+    // One kernel call for the whole tile where the kernel supports it, as in unary_max_int32_tile.
+    MATH(if constexpr (ckernel::sfpu::unary_max_min_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_unary_max_min_int32,
+            (true /* IS_MAX */, true /* IS_UINT */, APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom,
+            param0);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -1155,7 +1158,6 @@ ALWI void unary_max_uint32_tile(uint32_t idst, uint32_t param0) {
         idst,
         VectorMode::RC,
         param0));
-#endif
 }
 
 /**
@@ -1183,17 +1185,18 @@ ALWI void unary_max_uint32_tile_init() {
  */
 // clang-format on
 ALWI void unary_max_tile(uint32_t idst, uint32_t param0) {
-#if defined(ARCH_BLACKHOLE)
-    // One kernel call for the whole tile: see unary_max_min_swap_rows in ckernel_sfpu_unary_max_min.h.
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_unary_max_min,
-        (true /* IS_MAX */, APPROX, 32 /* ITERATIONS */),
-        idst,
-        VectorMode::RC_custom,
-        param0));
-#else
+    // One kernel call for the whole tile where the kernel supports it, as in unary_max_int32_tile.
+    MATH(if constexpr (ckernel::sfpu::unary_max_min_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_unary_max_min,
+            (true /* IS_MAX */, APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom,
+            param0);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -1202,7 +1205,6 @@ ALWI void unary_max_tile(uint32_t idst, uint32_t param0) {
         idst,
         VectorMode::RC,
         param0));
-#endif
 }
 
 /**
@@ -1252,17 +1254,18 @@ ALWI void alt_complex_rotate90_tile_init() { MATH(SFPU_UNARY_INIT(alt_complex_ro
  */
 // clang-format on
 ALWI void unary_min_int32_tile(uint32_t idst, uint32_t param0) {
-#if defined(ARCH_BLACKHOLE)
-    // One kernel call for the whole tile: see unary_max_min_swap_rows in ckernel_sfpu_unary_max_min.h.
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_unary_max_min_int32,
-        (false /* IS_MAX */, false /* IS_UINT */, APPROX, 32 /* ITERATIONS */),
-        idst,
-        VectorMode::RC_custom,
-        param0));
-#else
+    // One kernel call for the whole tile where the kernel supports it, as in unary_max_int32_tile.
+    MATH(if constexpr (ckernel::sfpu::unary_max_min_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_unary_max_min_int32,
+            (false /* IS_MAX */, false /* IS_UINT */, APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom,
+            param0);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -1271,7 +1274,6 @@ ALWI void unary_min_int32_tile(uint32_t idst, uint32_t param0) {
         idst,
         VectorMode::RC,
         param0));
-#endif
 }
 
 /**
@@ -1311,17 +1313,18 @@ ALWI void unary_min_uint32_tile_init() {
  */
 // clang-format on
 ALWI void unary_min_uint32_tile(uint32_t idst, uint32_t param0) {
-#if defined(ARCH_BLACKHOLE)
-    // One kernel call for the whole tile: see unary_max_min_swap_rows in ckernel_sfpu_unary_max_min.h.
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_unary_max_min_int32,
-        (false /* IS_MAX */, true /* IS_UINT */, APPROX, 32 /* ITERATIONS */),
-        idst,
-        VectorMode::RC_custom,
-        param0));
-#else
+    // One kernel call for the whole tile where the kernel supports it, as in unary_max_int32_tile.
+    MATH(if constexpr (ckernel::sfpu::unary_max_min_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_unary_max_min_int32,
+            (false /* IS_MAX */, true /* IS_UINT */, APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom,
+            param0);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -1330,7 +1333,6 @@ ALWI void unary_min_uint32_tile(uint32_t idst, uint32_t param0) {
         idst,
         VectorMode::RC,
         param0));
-#endif
 }
 
 /**
@@ -1359,17 +1361,18 @@ ALWI void unary_min_uint32_tile_init() {
  */
 // clang-format on
 ALWI void unary_min_tile(uint32_t idst, uint32_t param0) {
-#if defined(ARCH_BLACKHOLE)
-    // One kernel call for the whole tile: see unary_max_min_swap_rows in ckernel_sfpu_unary_max_min.h.
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_unary_max_min,
-        (false /* IS_MAX */, APPROX, 32 /* ITERATIONS */),
-        idst,
-        VectorMode::RC_custom,
-        param0));
-#else
+    // One kernel call for the whole tile where the kernel supports it, as in unary_max_int32_tile.
+    MATH(if constexpr (ckernel::sfpu::unary_max_min_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_unary_max_min,
+            (false /* IS_MAX */, APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom,
+            param0);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -1378,7 +1381,6 @@ ALWI void unary_min_tile(uint32_t idst, uint32_t param0) {
         idst,
         VectorMode::RC,
         param0));
-#endif
 }
 
 /**

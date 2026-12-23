@@ -11,6 +11,11 @@
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
+
+// calculate_unary_max_min and calculate_unary_max_min_int32 can cover a whole tile in one call (ITERATIONS = 32). The
+// compute API (unary_max*_tile, unary_min*_tile) reads this trait to pick that call over one call per face.
+inline constexpr bool unary_max_min_whole_tile = true;
+
 sfpi_inline void load_value_param_float(uint value) { sfpi::vConstIntPrgm0 = value; }
 
 template <bool IS_MAX_OP>
@@ -33,9 +38,10 @@ sfpi_inline void calculate_unary_max_min_float_body() {
 // one SFPNOP per row. The SFPNOP is required: the simple sub-unit is busy with the SFPSWAP for two cycles, so the
 // next row's SFPSWAP cannot start in the cycle after it. Rows alternate between LREG0 and LREG1.
 //
-// Two rows per pass, so that every word is a compile-time constant and the loop unrolls for any ITERATIONS. A call
-// with ITERATIONS = 32 walks a whole tile: ADDR_MOD_6 on the SFPLOADMACRO steps Dest by one row per word, which
-// carries across the face boundaries.
+// Two rows per pass, so that every word is a compile-time constant and the loop unrolls for any ITERATIONS.
+// ITERATIONS counts SFPU rows (8 per face, 32 per tile). ADDR_MOD_6 on the SFPLOADMACRO is dest += 2: every word
+// steps Dest by one SFPU row, which is two Dest rows, and the step carries across the face boundaries. A call with
+// ITERATIONS = 32 therefore walks a whole tile (32 x 2 = 64 Dest rows, four faces).
 template <InstrModLoadStore MOD0, int ITERATIONS>
 sfpi_inline void unary_max_min_swap_rows() {
     constexpr int offset = 0;
