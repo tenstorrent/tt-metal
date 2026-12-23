@@ -278,6 +278,11 @@ def experimental_get_memory_usage_by_owner(device):
     buffer's per-bank size up to the DRAM alignment). Buffers from the global allocator, the active sub-device manager's
     allocators and each chip's own allocator (per-core L1 buffers) are included. A buffer on a multi-chip mesh counts
     once, with its size on one chip.
+
+    Only buffers count: persistent L1, which :func:`experimental_get_l1_occupied_ranges` includes, and circular buffers
+    do not. A mesh and its submeshes share the chips' allocators but not the mesh's own, so on a submesh, or on a mesh
+    with submeshes, the other meshes' per-core buffers on the same chips are included and their lockstep buffers are
+    not.
     """
     return ttnn._ttnn.device.get_memory_usage_by_owner(device)
 

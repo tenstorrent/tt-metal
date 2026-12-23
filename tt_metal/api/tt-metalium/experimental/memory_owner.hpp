@@ -40,7 +40,7 @@ struct MemoryUsageByOwner {
     std::string owner;  // empty: allocated while no owner was set
     BufferType buffer_type{};
     std::size_t num_buffers = 0;
-    // Sum of the buffers' sizes over all banks.
+    // Sum of the buffers' sizes over all banks. A mesh buffer counts with its size on one chip.
     std::uint64_t total_bytes = 0;
     // An upper bound on the owner's largest footprint in any one bank: per core for L1, per channel for DRAM. It
     // counts what the allocator reserves, each buffer's per-bank size rounded up to the DRAM alignment, so a small L1
@@ -49,12 +49,17 @@ struct MemoryUsageByOwner {
     // Each allocator's busiest bank is found separately. Sub-device allocators cover disjoint cores and chips are
     // separate, so the busiest sub-device allocator and the busiest chip allocator count, and are added to the global
     // allocator's busiest bank. When those are different banks, the sum is more than any one bank holds.
+    // Only buffers count, not persistent L1 (which experimental_get_l1_occupied_ranges includes) or circular buffers.
     std::uint64_t bytes_per_bank = 0;
 };
 
 // Live buffers of the mesh device's allocators (the global allocator, those of the active sub-device manager, and each
 // local chip's own allocator, which holds per-core L1 buffers), one entry per owner and buffer type, sorted by owner
 // then buffer type. A per-core mesh buffer has one buffer per chip; it counts once, like a lockstep mesh buffer.
+//
+// A mesh and its submeshes share the chips' allocators, but each has its own global and sub-device allocators. So on
+// a submesh, or on a mesh with submeshes, this includes the per-core buffers that the other meshes allocated on the
+// same chips, but not their lockstep buffers.
 std::vector<MemoryUsageByOwner> get_memory_usage_by_owner(const distributed::MeshDevice& mesh_device);
 
 }  // namespace tt::tt_metal::experimental
