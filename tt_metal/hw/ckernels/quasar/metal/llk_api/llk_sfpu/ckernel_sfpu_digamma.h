@@ -25,8 +25,8 @@ namespace ckernel::sfpu {
 #ifdef INP_FLOAT32
 constexpr uint32_t DIGAMMA_NUM_DEGREE = 10;
 constexpr uint32_t DIGAMMA_DEN_DEGREE = 9;
-// Layout: num coeffs a0..a10 (ascending degree), then den coeffs b0..b9. a0, a1, b0 also sit in
-// vConstFloatPrgm0-2 (digamma_init), so a pass loads none of them.
+// Layout: num coeffs a0..a10 (ascending degree), then den coeffs b0..b9. a0, a1, b0, a10 also sit in
+// vConstFloatPrgm0-3 (digamma_init), so a pass loads none of them.
 constexpr std::array<float, 21> DIGAMMA_LUT = {
     {-4.2596286535e-01f, -1.2459139824e+00f, -7.0374596119e-01f, 3.5418295860e-01f, 3.9686101675e-01f,
      1.0760356486e-01f,  1.1159370653e-02f,  4.5299832709e-04f,  6.4513715188e-06f, 2.3348954770e-08f,
@@ -36,7 +36,7 @@ constexpr std::array<float, 21> DIGAMMA_LUT = {
 constexpr float DIGAMMA_ASYMPTOTIC_LO = 5.1005000000e+01f;
 
 // ln(a) for finite a > 1: calculate_log_body's fp32 polynomial without its special cases, its program constants as
-// literals (vConstFloatPrgm0-2 hold rational coefficients here).
+// literals (vConstFloatPrgm0-3 hold rational coefficients here).
 sfpi_inline sfpi::vFloat digamma_log_fp32(sfpi::vFloat a) {
     sfpi::vFloat three_quarters = 0.75f;
     sfpi::vInt e = sfpi::as<sfpi::vInt>(a) - sfpi::as<sfpi::vInt>(three_quarters);
@@ -86,9 +86,8 @@ inline void calculate_digamma() {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
         // Rational fit on [0.01, 51.005); the last steps add a1, a0, b0 from the program constants.
-        sfpi::vFloat numer = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE];
+        sfpi::vFloat numer = sfpi::vConstFloatPrgm3 * x + DIGAMMA_LUT[DIGAMMA_NUM_DEGREE - 1];  // Prgm3 = a10
         sfpi::vFloat denom = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 1 + DIGAMMA_DEN_DEGREE];
-        numer = numer * x + DIGAMMA_LUT[DIGAMMA_NUM_DEGREE - 1];
 #pragma GCC unroll 8
         for (int i = DIGAMMA_DEN_DEGREE - 1; i >= 2; i--) {
             numer = numer * x + DIGAMMA_LUT[i];
@@ -184,6 +183,7 @@ void digamma_init() {
     sfpi::vConstFloatPrgm0 = DIGAMMA_LUT[0];
     sfpi::vConstFloatPrgm1 = DIGAMMA_LUT[1];
     sfpi::vConstFloatPrgm2 = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 1];
+    sfpi::vConstFloatPrgm3 = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE];
 #else
     sfpi::vConstFloatPrgm0 = DIGAMMA_A1;
     sfpi::vConstFloatPrgm1 = DIGAMMA_A2;
