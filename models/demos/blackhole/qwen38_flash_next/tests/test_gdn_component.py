@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.model import qwen4_exp_transformers, requires_transformers
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.gdn import Qwen38GDN, Qwen38GDNWeights
 
 
@@ -13,6 +14,7 @@ def weights(release_checkpoint):
     return Qwen38GDNWeights.from_checkpoint(release_checkpoint, layer_idx=0)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_exact_checkpoint_gdn_tp4_shards_reassemble_without_replication(weights):
     assert weights.dimensions.q_heads == 16
     assert weights.dimensions.value_heads == 48

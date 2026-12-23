@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.model import qwen4_exp_transformers, requires_transformers
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.gr import Qwen38GatedResidual, Qwen38GatedResidualWeights
 
 
@@ -15,6 +16,7 @@ def component(release_checkpoint, release_placement):
     )
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_exact_gr_tp4_shards_reassemble_without_replication(component):
     weights = component.weights
     shards = [weights.device_shard(device) for device in range(4)]

@@ -59,6 +59,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense, slab_working_set_bytes
 
 TP_SIZE = 4
+
 # The slab scores and selects its blocks in row blocks of this many query rows: the score all-reduce's [4, rows,
 # blocks] transient stays at 32 MB per block at 32k (256 MB at 256k) instead of four times that.
 SLAB_SCORE_BLOCK_ROWS = 512
@@ -1101,9 +1102,9 @@ def qsa_chunk_constant_rows(allocated_compressed_blocks: int, rows: int = CHUNK_
     }
 
 
-# The slab keeps at most this many bytes of hoisted QSA block masks (rows / 512 masks of [512, blocks] BF16); past it,
-# or when the free DRAM after the build would not hold the masks plus the slab's working set, the slab derives the
-# masks per layer instead.
+# The slab keeps at most this many bytes of hoisted QSA block masks (rows / 512 masks of [512, blocks] BF16: 32 MiB at
+# a 32k context, 256 MiB at 256k); past it, or when the free DRAM after the build would not hold the masks plus the
+# slab's working set, the slab derives the masks per layer instead. 256 MiB at TP=8, main's 64 MiB at TP=4.
 HOISTED_MASK_BYTES_MAX = 64 << 20
 
 
@@ -1795,6 +1796,9 @@ class Qwen38TTNNQSALaneConstants:
     UINT32 TILE ``arange32_tile``; BF16 TILE ``lane_indicator``; UINT32 ROW_MAJOR ``kv_offsets_row``,
     ``block_offsets_lanes``, ``arange_slots_lanes``; ``compressed_rows_memory_config`` height-shards the
     ``[1,B,1,128]`` compressed rows one user per core; ``indexer_form`` picks the wide or the per-lane indexer.
+    PAGED (``paging`` / ``page_table`` / ``page_size``, the plain lane body only): the three offset constants carry
+    ZERO lane offsets (lane-local ids) and ``page_table`` (INT32 ROW_MAJOR ``[1,1,32,max_blocks]``, host-written in
+    place, fixed address) is the one page table every QSA layer's selection row and KV write read.
     """
 
     lanes: int
@@ -1806,6 +1810,10 @@ class Qwen38TTNNQSALaneConstants:
     block_offsets_lanes: Any
     arange_slots_lanes: Any
     compressed_rows_memory_config: Any
+    paging: Qwen38LanePaging | None = None
+    page_table: Any = None
+    # False on a bucket view: ``page_table`` is the parent's (shared), so :meth:`deallocate` leaves it.
+    owns_page_table: bool = True
 
     @classmethod
     def build(
@@ -2537,7 +2545,10 @@ class Qwen38TTNNQSALaneVerifyConstants:
     """Replicated constants of the lane verify for one ``(lanes, rows, allocated_context)`` (see
     :func:`qsa_lane_verify_constant_rows`); ``lanes_of_rows`` is the host tuple the wide indexer's row windows take.
     UINT32 ROW_MAJOR rows and templates; BF16 TILE selects; ``block_offsets_lanes`` is named as the plain lanes'
-    template so :meth:`Qwen38TTNNQSA._materialize_rows_lanes` reads it unchanged (per row here, per lane there)."""
+    template so :meth:`Qwen38TTNNQSA._materialize_rows_lanes` reads it unchanged (per row here, per lane there).
+    PAGED (``paged``, built with ``paging``): the lane offsets are zero (lane-local ids) and ``row_page_table`` (INT32
+    ROW_MAJOR ``[1,1,32,max_blocks]``, host-written in place by :meth:`write_row_page_table`, fixed address) holds
+    lane ``r // R``'s block ids in row r (:func:`verify_row_page_table_host`)."""
 
     lanes: int
     rows: int
@@ -2556,6 +2567,11 @@ class Qwen38TTNNQSALaneVerifyConstants:
     pick_pooled: Any
     pick_users: tuple[Any, Any]
     select_compute_config: Any
+    # Lanes of the flat KV cache the rows address (0 = ``lanes``): the scratch rows start at ``storage_lanes * C``.
+    storage_lanes: int = 0
+    paged: bool = False
+    page_size: int = 0
+    row_page_table: Any = None
 
     @classmethod
     def build(
@@ -3050,6 +3066,9 @@ class Qwen38TTNNQSA:
     _main_tail_fused = None
     _post_attention_fused = None
     _widen_partial_fused = None
+    _trim_score_pages = None  # the decode's slice + reshape before the score gather as one program
+    _trim_reduce = None  # widen + output reduce + typecast as one program
+    _trim_post_attention = None  # the 48-core post-attention program on the one-row decode
     _selection_row_fused = None
     _score_merge_fused = None
     _post_attention_rows = None  # qsa_rows program 5: the tile's post-attention glue as one 48-core program

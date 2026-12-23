@@ -52,6 +52,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     source_segment,
     u32_scalar,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import embedding as embedding_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import final_mixer as final_mixer_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
@@ -299,6 +300,7 @@ def test_accept_rows_is_exact_for_every_pattern_and_large_ids(verify_fake, draft
             assert int(first_draft.torch_shards()[0].item()) == reference["first_draft_gather"]
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_select_residual_row_is_exact_for_every_accept(verify_fake) -> None:
     constants = mtp_v2.Qwen38TTNNAcceptConstants.build("mesh", FakeContract(), drafts=4)
     torch.manual_seed(71)
@@ -367,6 +369,7 @@ def test_greedy_candidates_by_gather_are_the_grid_reduce_candidates_bitwise(veri
         )
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("rows", (32, 5, 1))
 def test_resolve_greedy_rows_on_device_matches_the_per_row_owner_rule_with_ties(
     expect_error, verify_fake, rows: int
@@ -405,6 +408,7 @@ def test_resolve_greedy_rows_on_device_matches_the_per_row_owner_rule_with_ties(
         )
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("flat_views", (False, True))
 def test_final_mixer_rows_are_bitwise_the_one_row_mixer_per_row(verify_fake, flat_views: bool) -> None:
     mixer = object.__new__(final_mixer_module.Qwen38TTNNFinalMixer)

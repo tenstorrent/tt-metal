@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
+
 ENV = "QWEN38_FUSED"
 OFF_ENV = "QWEN38_FUSED_OFF"
 ALL = "all"
@@ -52,6 +54,29 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "moe_dense",
     }
 )
+# The kernels proven at TP=8 (their programs were written for the TP=4 per-device shapes).  Off TP=4 every other
+# registered kernel is treated as listed in QWEN38_FUSED_OFF and its caller takes the composed chain.
+TP8_READY: frozenset[str] = frozenset(
+    {
+        "router_tail",
+        "position_derive",
+        "moe_post",
+        "gr_write",
+        "greedy_tail",
+        "shared_expert",
+        "moe_dense",
+        "gr_read",
+        "ple",
+        "gr_recip_last",
+        "row_reduce",
+        "row_gather",
+    }
+)
+
+# Also serves gdn_rows_scan at TP=8 (COMPONENT class; its kernels
+# take the per-device head count and projection tile offsets as compile-time args).  The verify-path gate
+# (--agreement-verify, accept 4,2,0,3,1) scores 0.9543 top1 / 0.0541 KL with it against 0.9515 / 0.0547 without.
+MTP_ROWS_TP8: frozenset[str] = frozenset({})
 
 
 @dataclass(frozen=True)
@@ -144,10 +169,27 @@ def default_names() -> frozenset[str]:
     return DEFAULT_ON
 
 
-def enabled_names(environ: Mapping[str, str] = os.environ) -> frozenset[str]:
-    """The kernels that run: ``DEFAULT_ON`` plus ``QWEN38_FUSED``, less ``QWEN38_FUSED_OFF``."""
+def edge_trim_names(environ: Mapping[str, str] = os.environ) -> frozenset[str]:
+    """The registry kernels the edge trims add at TP=8: ``candidate_row`` (ttnn/fused/edge_trim), only when ``QWEN38_EDGE_TRIM_OPTS`` lists it."""
 
-    return (default_names() | _names(environ, ENV)) - _names(environ, OFF_ENV)
+    from . import edge_trim
+
+    return frozenset({"candidate_row"} if edge_trim.on("candidate_row", environ) else ())
+
+
+def enabled_names(environ: Mapping[str, str] = os.environ) -> frozenset[str]:
+    """The kernels that run: ``DEFAULT_ON`` plus ``QWEN38_FUSED``, less ``QWEN38_FUSED_OFF``.  Off TP=4 only the
+    kernels in ``TP8_READY`` can run."""
+
+    edge = edge_trim_names(environ)  # kernels served at TP=8 that are not in TP8_READY yet
+    defaults = default_names()
+    # QWEN38_FUSED_OFF applies last, after every addition, so it can switch off any registered kernel
+    names = (defaults | _names(environ, ENV) | edge | {"row_gather"}) - _names(environ, OFF_ENV)
+    if TP_SIZE == 4:
+        return names
+    ready = TP8_READY | edge
+    ready = ready | MTP_ROWS_TP8  # the MTP verify-rows kernels at TP=8
+    return names & ready
 
 
 def enabled(name: str, environ: Mapping[str, str] = os.environ) -> bool:

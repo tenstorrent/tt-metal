@@ -1,8 +1,8 @@
+"""The lanes server (``--lanes B``) without a device: the flag's start-up admission, the lanes DRAM admission, the
+lanes session's host-side override and source pins."""
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The lanes server (``--lanes B``) without a device: the flag's start-up admission, the lanes DRAM admission, the
-lanes session's host-side override and source pins."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_server as
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_lane_scheduler as scheduler_module
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_lanes_session as lanes_module
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gr as gr_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_lanes, mtp_v2
@@ -107,6 +108,7 @@ LANES_ADMISSION_PINS = {
 }
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("point", sorted(LANES_ADMISSION_PINS))
 def test_lanes_admission_terms_are_pinned_per_point(point) -> None:
     lanes, drafts, context = point
@@ -126,6 +128,7 @@ def test_lanes_admission_terms_are_pinned_per_point(point) -> None:
     assert record["lanes_growth_remainders_bytes_per_bank"]["fold_prefix_states"] == 0 and not record["gdn_rows_scan"]
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_lanes_admission_estimate_covers_the_measured_state_and_decides_on_the_live_reading(expect_error) -> None:
     record = session_module.lanes_capacity_admission(32768, lanes=4, drafts=4)
     # the states term covers the measured 4 x 4 verify state with room for the pagers and the draft state, and stays
@@ -164,6 +167,7 @@ def test_lanes_admission_estimate_covers_the_measured_state_and_decides_on_the_l
         )
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_lanes_admission_terms_cover_the_measured_128k_readings() -> None:
     """The modeled terms cover the measured 4 x 4 readings at 131,072: states within +5 %, pagers within +1 %."""
 
@@ -203,6 +207,7 @@ def test_lanes_admission_terms_cover_the_measured_128k_readings() -> None:
     assert not six["fits"] and six["decided_by"]["shortfalls"] == ["free_bytes_below_estimate"]
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_lanes_admission_adds_the_fold_prefix_states_when_the_fold_serves_the_lanes() -> None:
     """The fold's lanes form keeps B x R prefix states per GDN layer (the B = 1 rule at the lanes' row count)."""
 
@@ -223,6 +228,7 @@ def test_lanes_admission_adds_the_fold_prefix_states_when_the_fold_serves_the_la
     assert "gdn_rows_scan" in on["decided_by"]["required_side"]
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_lanes_admission_grows_with_lanes_and_context() -> None:
     at = lambda lanes, context: (  # noqa: E731
         session_module.lanes_capacity_admission(context, lanes=lanes, drafts=4)["required_free_bytes_per_bank"]

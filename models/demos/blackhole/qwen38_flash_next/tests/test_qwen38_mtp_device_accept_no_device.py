@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.sampling import sampling_parameters
@@ -21,6 +22,7 @@ from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_server as
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_mtp_device_accept as da
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as step
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import device_sampler as ds
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
@@ -153,6 +155,7 @@ def test_pass_record_device_fields_default_to_none() -> None:
     assert record.arithmetic == mtp_v2.DEVICE_ACCEPT_ARITHMETIC and len(record.statistics) == 16
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_gate_rederives_a_recorded_pass_and_the_counters_read_the_statistics_row(expect_error):
     policy = ds.Qwen38DeviceSamplerPolicy(temperature=1.0, top_k=20, top_p=0.95, min_p=0.0)
     table = ds.weight_table(policy.temperature)

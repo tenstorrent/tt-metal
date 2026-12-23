@@ -8,7 +8,8 @@ sorted) -> sum -> div -> typecast(bf16) -> to_layout(ROW_MAJOR) x2 -> typecast(u
 ``rows`` 1..32, one tile. The compute kernel issues each replaced op's instruction sequence on CBs of that op's data
 format and unpack mode, so the values and the top-k tie order are the chain's (BITWISE). The top-k LLK sorts a tile's
 32 token columns in four independent passes of eight tokens (``kernels/topk_lanes.h``); there is one core per pass
-that holds a live token, and each core runs only its pass of every sort and writes only its tokens.
+that holds a live token, and each core runs only its pass of every sort and writes only its tokens. Each core's sort
+is the 1-row form's comparator tree (``router_tail_sc``): four folds of the row's tiles, then their merge.
 """
 
 from __future__ import annotations
@@ -110,6 +111,10 @@ def router_tail_prepare(mesh):
     return _INDEX_TEMPLATES[key]
 
 
+PAR_FOLDS = 4
+PAR_CBS = (("cb_mk", 18, ttnn.float32), ("cb_mi", 19, ttnn.uint32))  # scratch pages of the fold results
+
+
 def lanes_plan(rows: int, pass_tokens=None) -> list[tuple[int, int]]:
     """``(pass_mask, token_mask)`` per core for ``rows`` live tokens: one core per sort pass holding a live token."""
 
@@ -166,6 +171,10 @@ def program_parts(
         )
         for name, index, dtype, pages in CBS
     ]
+    # the lane form's sort is the 1-row form's fold / merge comparator tree: the fold results' scratch pages, one per
+    # fold (keys fp32, indices uint32 like cb_index)
+    cbs += [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], PAR_FOLDS, grid) for _n, index, dtype in PAR_CBS]
+    named += [(name, index) for name, index, _dtype in PAR_CBS]
 
     def per_core(args_of):
         return [
@@ -179,6 +188,7 @@ def program_parts(
     modes = [ttnn.UnpackToDestMode.Default] * 64  # one per circular buffer of the runtime (64)
     for name in UNPACK_TO_DEST_FP32:
         modes[CB_INDEX[name]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    modes[PAR_CBS[0][1]] = ttnn.UnpackToDestMode.UnpackToDestFp32  # the keys' reload copy is exact fp32
     compute_config.unpack_to_dest_mode = modes
 
     def kernel(source, compile_time_args, runtime_args, config):
@@ -205,6 +215,7 @@ def program_parts(
         ttnn.WriterConfigDescriptor(),
     )
     compute = kernel(KERNELS["compute"], [], per_core(lambda _t, _r, p, m: [p, m]), compute_config)
+    compute.defines = [("FRT_PAR", "1")]  # the lane form's sort is the 1-row form's fold / merge comparator tree
     del sem_base  # no program-local semaphores in this form
     return [reader, writer, compute], cbs, []
 

@@ -5,20 +5,16 @@
 
 from __future__ import annotations
 
-import itertools
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
 import models.demos.blackhole.qwen38_flash_next.ttnn.moe as moe_module
+from models.demos.blackhole.qwen38_flash_next.tests.helpers.moe_fakes import _bare_moe, _FakeTensor
 from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
-    HIDDEN_SIZE,
     MOE_STAGE_FENCES,
     ROUTED_EXPERTS,
-    TOP_K,
-    Qwen38TTNNMoE,
-    Qwen38TTNNMoERowContract,
     Qwen38TTNNMoESyncPolicy,
     Qwen38TTNNRouting,
     Qwen38TTNNSharedPartial,
@@ -43,35 +39,6 @@ COMBINE_PHASES = (
 )
 GATHER_PHASES = ("before-hidden-all-gather", "after-hidden-all-gather")
 NEVER_RELEASED = {"hidden_sharded", "packed_w0_w1", "packed_w2", "expert_mapping", "local_combine_output"}
-
-
-class _FakeTensor:
-    _ids = itertools.count(1)
-
-    def __init__(self, name: str, shape):
-        self.name = name
-        self.shape = tuple(shape)
-        self.tensor_id = next(self._ids)
-
-
-def _bare_moe() -> Qwen38TTNNMoE:
-    instance = object.__new__(Qwen38TTNNMoE)
-    instance.row_contract = Qwen38TTNNMoERowContract(1)
-    instance.rows = 1
-    instance.synchronization_policy = Qwen38TTNNMoESyncPolicy.CORRECTNESS_FENCED
-    instance.mesh_device = object()
-    instance.mesh_contract = mock.Mock()
-    instance.tt_ccl = SimpleNamespace(get_num_links=lambda axis: 2)
-    instance.weights = object()
-    instance.compute_config = object()
-    instance.routing_l1_memory_config = object()
-    instance.expert_mapping = _FakeTensor("expert_mapping", (4, ROUTED_EXPERTS))
-    instance.local_combine_output = _FakeTensor("local_combine_output", (TOP_K, 1, HIDDEN_SIZE))
-    instance._owned_buffers_released = False
-    instance._poisoned_error = None
-    instance._poisoned_device_owners = []
-    instance.collective_topology = object()
-    return instance
 
 
 @pytest.fixture
@@ -253,13 +220,18 @@ def test_forward_phase_observer_brackets_exact_moe_mechanics_without_tensors(moe
     ]
 
 
-def test_forward_with_the_dense_composite_brackets_one_program_and_releases_its_rows(moe) -> None:
+@pytest.mark.parametrize("fuse_on", (False, True))
+def test_forward_with_the_dense_composite_brackets_one_program_and_releases_its_rows(moe, fuse_on) -> None:
     """With moe_dense_fused on, forward takes _dense_composite instead of _route and _shared_partial, hands its rows
     to the fused local sum and releases them before the combine collective; the shared-partial pair brackets the top-k
-    pair and the six fences stay six."""
+    pair and the six fences stay six.  ``moe_fuse_on`` (the routed experts as kernel groups of the composite) is
+    handed to both: the composite gets the expert tensors (None when off), the local sum ``experts_done``."""
 
     module, tensors, events = moe.module, moe.tensors, moe.events
     module.moe_dense_fused = True
+    module.moe_fuse_on = fuse_on
+    module._experts_exclude = (3, 1)
+    module.local_combine_output = _FakeTensor("local_combine_output", (1,))
     module.moe_post_fused = True  # the fused local sum owns the expert-owner rows too
     module.expert_owner = _FakeTensor("expert_owner", (1, ROUTED_EXPERTS))
     shared = Qwen38TTNNSharedPartial(tensors["shared_partial"], _FakeTensor("sigmoid", (1, 1, 32, 32)))
@@ -273,13 +245,24 @@ def test_forward_with_the_dense_composite_brackets_one_program_and_releases_its_
         "after-shared-partial",
     )
 
-    def composite(full, observe):
+    def composite(full, observe, experts=None):
+        if fuse_on:
+            assert experts == dict(
+                w0_w1=tensors["packed_w0_w1"],
+                w2=tensors["packed_w2"],
+                owner=module.expert_owner,
+                out=module.local_combine_output,
+                exclude=[1, 3],
+            )
+        else:
+            assert experts is None
         for phase in composite_phases:
             observe(phase)
         events.append(("composite", full.name))
         return moe.routing, shared, sparse_rows
 
-    def local_sum(full, route_result, w01, w2, shared_arg, *, phase_observer, sparse_rows=None):
+    def local_sum(full, route_result, w01, w2, shared_arg, *, phase_observer, sparse_rows=None, experts_done=False):
+        assert experts_done is fuse_on
         for phase in ROUTED_PHASES:
             phase_observer(phase)
         events.append(("local-sum", full.name, route_result is moe.routing, shared_arg is shared, sparse_rows.name))

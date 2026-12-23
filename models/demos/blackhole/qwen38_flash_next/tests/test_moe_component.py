@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.model import qwen4_exp_transformers, requires_transformers
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.moe import (
     Qwen38MoE,
     Qwen38MoEWeights,
@@ -31,6 +32,7 @@ class _LazyExpertAxis:
         return getattr(expert, self.projection)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_exact_moe_tp4_weight_placement_has_no_routed_replication(weights):
     assert weights.expert_ranges == ((0, 128), (128, 256), (256, 384), (384, 512))
     assert weights.bf4_routed_payload_bytes_per_device == 353_894_400

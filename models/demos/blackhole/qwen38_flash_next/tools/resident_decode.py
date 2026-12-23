@@ -53,7 +53,7 @@ GDN_TRACE_FORBIDDEN_BODY_CALLS = (
 REPLAY_LOOP_HOST_IO_CALLS = ("copy_host_to_device_tensor", "from_device", "from_torch", "to_torch")
 
 
-# One token per TP4 vocabulary owner: the warm pass checks the device-token
+# One token per vocabulary owner (one per device): the warm pass checks the device-token
 # embedding against the host-token path on every coordinate's real and
 # sentinel rows.
 SEQUENTIAL_TRACE_WARM_EMBEDDING_TOKEN_IDS = tuple(WARM_TOKEN_ID + shard * LOCAL_VOCAB_SIZE for shard in range(TP_SIZE))
@@ -220,12 +220,6 @@ def host_token_row(value: float) -> torch.Tensor:
     return row
 
 
-def token_row_value(token_row: Any) -> int:
-    """The id in one device's replica of a token row: the whole per-token host readback (blocking)."""
-
-    return token_row_host_value(ttnn.to_torch(ttnn.get_device_tensors(token_row)[0]))
-
-
 def token_row_host_value(host: torch.Tensor) -> int:
     """The id in a token row already on the host (the evented read's tensor after its event completed)."""
 
@@ -237,6 +231,12 @@ def token_row_host_value(host: torch.Tensor) -> int:
     if not math.isfinite(value) or value != int(value):
         raise ResidentDecodeError(f"token row holds the non-integral value {value}")
     return int(value)
+
+
+def token_row_value(token_row: Any) -> int:
+    """The id in one device's replica of a token row: the whole per-token host readback (blocking)."""
+
+    return token_row_host_value(ttnn.to_torch(ttnn.get_device_tensors(token_row)[0]))
 
 
 def require_token_row_holds(token_row: Any, expected: torch.Tensor, *, label: str) -> None:
