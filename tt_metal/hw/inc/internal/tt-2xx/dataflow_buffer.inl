@@ -199,7 +199,8 @@ inline void dfb_dm_implicit_wait(const LocalDFBInterface& intf, uint8_t slot, ui
         while (static_cast<uint32_t>(static_cast<uint16_t>(mine - overlay::fast_llk_intf_read_acked(tid, cid))) + need >
                capacity);
     } else {
-        while (static_cast<uint16_t>(overlay::fast_llk_intf_read_posted(tid, cid) - mine) < need);
+        while (static_cast<uint16_t>(overlay::fast_llk_intf_read_posted(tid, cid) - mine) < need) {
+        }
     }
 }
 
@@ -420,7 +421,8 @@ inline void DataflowBuffer<Pap, Cap>::reserve_back_impl(uint16_t num_entries) {
     } else {
         uint8_t tensix_id = dfb::get_tensix_id(packed_tc);
         ASSERT(overlay::fast_llk_intf_get_capacity(tensix_id, tc_id) >= num_entries);
-        while (overlay::fast_llk_intf_get_free_space(tensix_id, tc_id) < num_entries);
+        while (overlay::fast_llk_intf_get_free_space(tensix_id, tc_id) < num_entries) {
+        }
     }
 #endif
     WAYPOINT("RBD");
@@ -495,7 +497,8 @@ inline void DataflowBuffer<Pap, Cap>::wait_front_impl(uint16_t num_entries) {
     } else {
         uint8_t tensix_id = dfb::get_tensix_id(packed_tc);
         ASSERT(overlay::fast_llk_intf_get_capacity(tensix_id, tc_id) >= num_entries);
-        while (overlay::fast_llk_intf_get_occupancy(tensix_id, tc_id) < num_entries);
+        while (overlay::fast_llk_intf_get_occupancy(tensix_id, tc_id) < num_entries) {
+        }
     }
 #endif
     WAYPOINT("WFD");
@@ -951,7 +954,8 @@ Noc::async_read(
     const uint32_t share = dst.get_producer_share();
     auto issue = [&](uint32_t txn_id, uint32_t l1_addr, uint32_t bytes, uint32_t page_offset, uint32_t byte_offset) {
         noc_async_read_set_trid(txn_id, noc_id_);
-        while (noc_available_transactions(noc_id_, txn_id) < ((NOC_MAX_TRANSACTION_ID_COUNT + 1) / 2));
+        while (noc_available_transactions(noc_id_, txn_id) < ((NOC_MAX_TRANSACTION_ID_COUNT + 1) / 2)) {
+        }
         auto args = src_args;
         if constexpr (dfb::noc_args_have_page_id_v<decltype(args)>) {
             args.page_id += page_offset;

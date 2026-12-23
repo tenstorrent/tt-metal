@@ -65,7 +65,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 set_up_zero_dest_dvalid_handshake_for_unpack();
             }
         }
-        else
+        else if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
         {
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
         }
@@ -186,19 +186,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && !unpack_to_dest)
+        {
+            _llk_math_pack_sync_init_<dest_sync>();
+        }
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
     }
     {
         START_PERF_MEASURE("INIT")
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
+            // Unpack-to-dest broadcast has no production form (llk_unpack_A_api.h rejects it), and its unpack
+            // writes DEST tile 0 without the borrowed section base, so it keeps the dest-dvalid hand-over.
             if constexpr (unpack_to_dest)
             {
                 set_up_unpack_to_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
-            }
-            else
-            {
-                set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
             }
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE && unpack_to_dest)
@@ -271,11 +273,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
+                    if constexpr (!unpack_to_dest)
+                    {
+                        _llk_math_wait_for_dest_available_();
+                    }
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
                         _llk_math_eltwise_unary_broadcast_(tile);
                     }
-                    _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+                    if constexpr (unpack_to_dest)
+                    {
+                        _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+                    }
+                    else
+                    {
+                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }
@@ -310,6 +323,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && !unpack_to_dest)
+        {
+            _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        }
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
         _llk_pack_init_(bfd_pack, tensor_shape, 1 /*num_tiles*/);
@@ -327,10 +344,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             if constexpr (unpack_to_dest)
             {
                 set_up_unpack_to_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
-            }
-            else
-            {
-                set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
             }
         }
 
@@ -364,12 +377,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
+                    if constexpr (!unpack_to_dest)
+                    {
+                        _llk_packer_wait_for_math_done_();
+                    }
                     for (std::uint32_t tile = 0; tile < output_tiles_in_block; tile++)
                     {
                         const std::uint32_t res_tile_idx = (block * output_tiles_in_block) + tile;
                         _llk_pack_(tile, res_tile_idx, tensor_shape);
                     }
-                    _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    if constexpr (unpack_to_dest)
+                    {
+                        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
+                    else
+                    {
+                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }
