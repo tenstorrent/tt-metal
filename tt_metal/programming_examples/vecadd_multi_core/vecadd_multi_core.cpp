@@ -6,6 +6,7 @@
 // contributed folder it illustarted using multiple cores to perform vector
 // addition the program will use 4 cores to perform the vector addition
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -133,6 +134,15 @@ int main(int argc, char** argv) {
         b_data[i] = bfloat16(dist(rng));
     }
 
+    // The device works on 32x32 tiles, each stored as four 16x16 faces. Treat each input as a row-major matrix that is
+    // one tile wide and n_tiles tiles high, so tile i holds elements [i * tile_size, (i + 1) * tile_size) and the
+    // per-core printout below shows each core's own tiles. Convert both inputs to the tiled layout before the upload;
+    // a_data and b_data stay row-major for the check below.
+    const uint32_t n_rows = n_tiles * tt::constants::TILE_HEIGHT;
+    const uint32_t n_cols = tt::constants::TILE_WIDTH;
+    std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
+    std::vector<bfloat16> b_tiled = tilize_nfaces(b_data, n_rows, n_cols);
+
     auto core_grid = mesh_device->compute_with_storage_grid_size();
     uint32_t num_cores_x = core_grid.x;
     uint32_t num_cores_y = core_grid.y;
@@ -241,8 +251,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    EnqueueWriteMeshBuffer(cq, a, a_data, false);
-    EnqueueWriteMeshBuffer(cq, b, b_data, false);
+    EnqueueWriteMeshBuffer(cq, a, a_tiled, false);
+    EnqueueWriteMeshBuffer(cq, b, b_tiled, false);
     // Enqueue the program
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, false);
@@ -252,6 +262,8 @@ int main(int argc, char** argv) {
     // Read the output buffer.
     std::vector<bfloat16> c_data;
     distributed::EnqueueReadMeshBuffer(cq, c_data, c, true);
+    // The result comes back in the tiled layout. Convert it back to row-major to compare it with a_data and b_data.
+    c_data = untilize_nfaces(c_data, n_rows, n_cols);
 
     // Print partial results so we can see the output is correct (plus or minus
     // some error due to BFP16 precision)
