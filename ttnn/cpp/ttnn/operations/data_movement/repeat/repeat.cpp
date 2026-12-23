@@ -456,10 +456,6 @@ ttnn::Tensor finalize_into_preallocated(
     if (result.buffer() == dst.buffer()) {
         return result;
     }
-    // Nothing to copy into an empty output, and ttnn::copy would launch a program for it.
-    if (dst.logical_volume() == 0) {
-        return dst;
-    }
     return ttnn::copy(result, dst);
 }
 
@@ -529,23 +525,6 @@ ttnn::Tensor repeat_native(
                 all_ones_mc = synthesize_sharded_mem_config(working_tensor, all_ones_mc, orientation_hint)
                                   .value_or(MemoryConfig(TensorMemoryLayout::INTERLEAVED, all_ones_mc.buffer_type()));
             }
-        }
-        // to_memory_config can launch a copy program even for an empty tensor. The repeat prim skips the launch and
-        // still places the output as for any device operation.
-        if (working_tensor.logical_volume() == 0) {
-            auto empty_out =
-                working_tensor.layout() == ttnn::TILE_LAYOUT
-                    ? ttnn::prim::repeat_tile(
-                          working_tensor,
-                          /*num_repeats=*/1,
-                          /*repeat_dim=*/working_tensor.logical_shape().rank() - 1,
-                          all_ones_mc,
-                          /*tile_higher_pages=*/0,
-                          /*tile_rep_dim_pages=*/0,
-                          /*tile_lower_pages=*/0,
-                          tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(working_tensor.dtype())))
-                    : ttnn::prim::repeat(working_tensor, 1, /*m_is_last_dim=*/true, all_ones_mc);
-            return finalize_into_preallocated(empty_out, optional_output_tensor);
         }
         return finalize_into_preallocated(ttnn::to_memory_config(working_tensor, all_ones_mc), optional_output_tensor);
     }
