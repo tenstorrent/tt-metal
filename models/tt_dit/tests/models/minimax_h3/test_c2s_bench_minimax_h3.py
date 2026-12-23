@@ -40,8 +40,9 @@ report.
 `defaults["pipeline"]` picks the pipeline of the process (one per process): `class` base | turbo | hyperflow |
 fast | flash | pdd, `task` (t2va serves t2va and fl2va jobs, ref2va the references jobs; left out it follows the
 jobs, and a file mixing the two families is refused), `lora_path` and `lora_strength` for the adapter classes,
-`vsa_sparsity` for fast (0 = dense), `flash_path` (flash: the hub snapshot holding `fl2va_bf16` / `ref2va_bf16`),
-`pdd_export_dir` (pdd, ref2va only), `env` (variables set before the build, e.g. MINIMAX_H3_DIT_FSDP), and the
+`vsa_sparsity` for fast (0 = dense), `flash_path` (flash: the snapshot directory holding `fl2va_bf16` /
+`ref2va_bf16`; left out, MINIMAX_H3_FLASH_PATH), `pdd_export_dir` (pdd, ref2va only; required), `env` (variables
+set before the build, e.g. MINIMAX_H3_DIT_FSDP), and the
 `create_pipeline` kwargs `sol_config`, `bucket_ladder`, `dynamic_length`, `trace_denoise`, `bucket_denoise`,
 `max_sequence_length`, `dit_fsdp`, `coresident`, `warmup` (`_pipeline_spec`). flash runs every mode through
 `MiniMaxH3C2SFlashPipeline`, pdd through `MiniMaxH3C2SPDDPipeline` (references only; the export's forwards + 1

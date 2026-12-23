@@ -816,7 +816,7 @@ def test_command_line_json_and_options(capsys, expect_error):
 
 # ------------------------------------------------- 7. Fixed grids of the distilled students, and plans without re-timing
 
-# H3's own fitted spatial law (notes of the C2S work on d01u14) and the clean setting's delta.
+# H3's own fitted spatial law (fitted in the C2S work, measured on one Blackhole Galaxy) and the clean setting's delta.
 H3_SPATIAL = PowerLaw(40.81406110037094, 1.9691963311140177)
 # The HyperFlow 8-step adapter's header grid and the FastH3 4-step ladder (raw, before the video shift of 12).
 HYPERFLOW_RAW_GRID = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)

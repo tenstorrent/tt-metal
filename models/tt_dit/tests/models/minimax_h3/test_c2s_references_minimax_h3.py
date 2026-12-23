@@ -433,8 +433,11 @@ def test_c2s_module_source_claims_references():
     ref_job = {"name": "r", "mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "ref_pool": "stage",
                "assets_dir": "/a", "references": [{"image": "x.jpg"}, {"video": "v.mp4"}, {"audio": "s.wav"}]}  # fmt: skip
     assert jobs.pipeline_spec({"pipeline": {"class": "base"}}, [ref_job]).task == "ref2va"
-    assert jobs.pipeline_spec({"pipeline": {"class": "flash"}}, [ref_job]).task == "ref2va"
-    assert jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**ref_job, "vsa_coarse": True}]).task == "ref2va"
+    flash = {"class": "flash", "flash_path": "/weights/hyperflow-h3-flash"}  # fabricated: the loader checks no path
+    pdd = {"class": "pdd", "pdd_export_dir": "/weights/pdd-export"}
+    assert jobs.pipeline_spec({"pipeline": flash}, [ref_job]).task == "ref2va"
+    assert jobs.pipeline_spec({"pipeline": pdd}, [{**ref_job, "vsa_coarse": True}]).task == "ref2va"
+    raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, [ref_job]), match="pdd_export_dir")  # no default path
     raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, [ref_job]), match="takes no references")
     raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, [ref_job]), match="takes no references")
 

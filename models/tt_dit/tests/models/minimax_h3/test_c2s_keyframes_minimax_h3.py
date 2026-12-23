@@ -251,9 +251,13 @@ def test_c2s_module_source_claims():
     spec.loader.exec_module(jobs)
     assert "flash" in jobs.C2S_CLASSES and "pdd" in jobs.C2S_CLASSES and jobs.C2S_TASKS == ("t2va", "fl2va", "ref2va")
     c2s_job = [{"name": "c", "mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002}]
-    assert jobs.pipeline_spec({"pipeline": {"class": "flash"}}, c2s_job).class_name == "flash"
-    assert jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**c2s_job[0], "assets_dir": "/a", "references": [{"image": "x.jpg"}]}]).task == "ref2va"
-    raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, c2s_job), match="not 'ref2va' jobs")
+    flash = {"class": "flash", "flash_path": "/weights/hyperflow-h3-flash"}  # fabricated: the loader checks no path
+    pdd = {"class": "pdd", "pdd_export_dir": "/weights/pdd-export"}
+    assert jobs.pipeline_spec({"pipeline": flash}, c2s_job).class_name == "flash"
+    ref_job = [{**c2s_job[0], "assets_dir": "/a", "references": [{"image": "x.jpg"}]}]
+    assert jobs.pipeline_spec({"pipeline": pdd}, ref_job).task == "ref2va"
+    raises(lambda: jobs.pipeline_spec({"pipeline": pdd}, c2s_job), match="not 'ref2va' jobs")
+    raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, ref_job), match="pdd_export_dir")  # no default path
 
 
 # ------------------------------------------------------------------------------------------- torch: layouts and rows

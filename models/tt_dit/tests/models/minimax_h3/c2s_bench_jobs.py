@@ -22,10 +22,11 @@ Conditioning keys of a job (all names are plain file names, resolved against `as
                   false). Both are request keys of every mode but off.
 
 Pipeline block keys (besides the ones the harness documents): "task" (t2va | ref2va; left out, it follows the
-jobs: any references job makes it ref2va), "flash_path" (flash; the hub snapshot holding the task's partition),
-"pdd_export_dir" (pdd), "env" (environment variables set before the build, e.g. MINIMAX_H3_DIT_FSDP),
-"allow_cache_miss" (build even when the converted-weight cache has no entry for the key: a miss converts tens of
-GB into the shared cache folder; and the only way to run a flash_path other than the hub snapshot).
+jobs: any references job makes it ref2va), "flash_path" (flash; the snapshot directory holding the task's
+partition; left out, the class's MINIMAX_H3_FLASH_PATH is taken, and without either the file is refused),
+"pdd_export_dir" (pdd; required: the export directory holding transformer_ref/ and its contract), "env"
+(environment variables set before the build, e.g. MINIMAX_H3_DIT_FSDP), "allow_cache_miss" (build even when the
+converted-weight cache has no entry for the key: a miss converts tens of GB into the shared cache folder).
 """
 
 from __future__ import annotations
@@ -123,14 +124,13 @@ PIPELINE_BLOCK_KEYS = (
 ) + PIPELINE_PLAIN_KEYS
 
 # The Flash checkpoint's partition per task (`pipeline_minimax_h3_flash.FLASH_SUBFOLDERS`; the harness checks they
-# agree) and the only flash_path whose converted caches exist on the SJC3 shared cache (both partitions, see the
-# scout note of 2026-12-21): any other path keys differently and converts ~40 GB on first use.
+# agree) and the variable the Flash class reads for its snapshot directory when no `flash_path` is given
+# (`pipeline_minimax_h3_flash.FLASH_PATH_ENV`). The converted-cache key is derived from the partition at the given
+# path (`flash_partition_digest`), so a snapshot other than the one already converted keys a new entry and
+# converts ~40 GB on first use; only `allow_cache_miss` permits that (the harness checks before it builds).
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
-FLASH_SNAPSHOT_DIR = (
-    "/data/DC-deploy/vision-models/hf_data/MiniMax-H3-diffusers/hub/models--VideoRebirthAI--hyperflow-h3-flash/"
-    "snapshots/6834923e1a9ca4d15a2349a622b6677bea1404cb"
-)
-PDD_EXPORT_DIR = "/data/DC-deploy/vision-models/hf_data/FastVideo-FastH3-Omni-8-Step-V1"
+FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
+# The PDD class takes its export directory as a kwarg only (`pipeline_minimax_h3_pdd`: no environment variable).
 PDD_CONTRACT_FILE = "fastvideo_inference.json"
 PDD_TRANSFORMER = "transformer_ref"
 # `pipeline_minimax_h3_fast.FASTH3_VSA_SPARSITY`: the Fast class builds with VSA unless the env says 0.
@@ -395,7 +395,9 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
     - `fast` takes no keyframes (the class refuses them); `pdd` is ref2va only (`MiniMaxH3C2SPDDPipeline`); `flash`
       runs every mode (`MiniMaxH3C2SFlashPipeline`); references in a C2S mode run on `C2S_REFERENCE_CLASSES` only
       (the mixin refuses them on the Fast and Turbo classes);
-    - a `flash_path` other than `FLASH_SNAPSHOT_DIR` needs `allow_cache_miss` (it keys a different cache entry)."""
+    - `flash` needs `flash_path` (or MINIMAX_H3_FLASH_PATH, from the block's `env` or the process environment) and
+      `pdd` needs `pdd_export_dir`: the converted-cache key is derived from the files there, so neither has a
+      default; a missing one is refused here, before anything is built."""
     block = defaults.get("pipeline") or {}
     if not isinstance(block, dict):
         raise ValueError("defaults['pipeline'] must be an object")
@@ -498,16 +500,19 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
             spec.kwargs[key] = value
         else:  # pragma: no cover - every key is listed above
             raise ValueError(f"defaults['pipeline'] key {key!r} is not one this harness passes")
-    if name == "flash":
-        spec.kwargs.setdefault("flash_path", FLASH_SNAPSHOT_DIR)
-        if spec.kwargs["flash_path"] != FLASH_SNAPSHOT_DIR and not spec.allow_cache_miss:
+    if name == "flash" and "flash_path" not in spec.kwargs:
+        env_path = spec.env.get(FLASH_PATH_ENV) or os.environ.get(FLASH_PATH_ENV)
+        if not env_path:
             raise ValueError(
-                f"flash_path {spec.kwargs['flash_path']!r} is not the hub snapshot {FLASH_SNAPSHOT_DIR!r}: it keys a "
-                "converted cache entry that does not exist (a first use converts the partition into the shared cache); "
-                "set allow_cache_miss to run it anyway"
+                "the 'flash' class needs defaults['pipeline']['flash_path'] (the snapshot directory holding "
+                f"{' and '.join(FLASH_SUBFOLDERS.values())}) or {FLASH_PATH_ENV}"
             )
-    if name == "pdd":
-        spec.kwargs.setdefault("pdd_export_dir", PDD_EXPORT_DIR)
+        spec.kwargs["flash_path"] = env_path
+    if name == "pdd" and "pdd_export_dir" not in spec.kwargs:
+        raise ValueError(
+            "the 'pdd' class needs defaults['pipeline']['pdd_export_dir'] (the export directory holding "
+            f"{PDD_TRANSFORMER}/ and {PDD_CONTRACT_FILE})"
+        )
     if name in ADAPTER_CLASSES and "lora_path" not in spec.kwargs:
         env_path = os.environ.get("MINIMAX_H3_LORA_PATH")
         if not env_path:
@@ -706,10 +711,9 @@ __all__ = [
     "CACHE_DIR_ENV",
     "DIT_FSDP_ENV",
     "DYNAMIC_LENGTH_ENV",
-    "FLASH_SNAPSHOT_DIR",
+    "FLASH_PATH_ENV",
     "FLASH_SUBFOLDERS",
     "JOB_KEYS",
-    "PDD_EXPORT_DIR",
     "PIPELINE_BLOCK_KEYS",
     "PIPELINE_CLASSES",
     "PIPELINE_PLAIN_KEYS",

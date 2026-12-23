@@ -91,6 +91,11 @@ COMMON = {
     "clip": True,
 }
 HF_ADAPTER = "/adapters/minimax_h3_hyperflow_8step_v1.0.safetensors"
+# Fabricated Flash snapshot and PDD export locations: the loader checks neither (the cache check reads them later).
+FLASH_SNAPSHOT = "/weights/hub/models--VideoRebirthAI--hyperflow-h3-flash/snapshots/0123456789abcdef0123456789abcdef01234567"
+PDD_EXPORT = "/weights/FastVideo-FastH3-Omni-8-Step-V1"
+FLASH = {"class": "flash", "flash_path": FLASH_SNAPSHOT}
+PDD = {"class": "pdd", "pdd_export_dir": PDD_EXPORT}
 CLEAN = {
     "mode": "c2s",
     "spatial": {"A": 40.81406110037094, "beta": 1.9691963311140177},
@@ -323,25 +328,29 @@ def test_pipeline_block_rules():
     assert J.pipeline_spec({}).task_source == "default"
     assert J.pipeline_spec({"pipeline": {"class": "base"}}, ref).task == "ref2va"
     assert J.pipeline_spec({"pipeline": {"class": "base", "task": "ref2va"}}, ref).task_source == "pipeline block"
-    assert J.pipeline_spec({"pipeline": {"class": "pdd"}}).task == "ref2va"
+    assert J.pipeline_spec({"pipeline": PDD}).task == "ref2va"
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "task": "t2va"}}, ref), match="not 't2va' jobs")
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "task": "ref2va"}}, kf), match="not 'ref2va' jobs")
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "task": "fl2va"}}), match="must be one of")
     raises(lambda: J.pipeline_spec({}, kf + ref), match="one pipeline serves one task")
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "pdd", "task": "t2va"}}), match="ref2va student")
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "pdd"}}, kf), match="not 'ref2va' jobs")
-    assert J.pipeline_spec({"pipeline": {"class": "pdd"}}, ref).task_source == "class"
+    raises(lambda: J.pipeline_spec({"pipeline": {**PDD, "task": "t2va"}}), match="ref2va student")
+    raises(lambda: J.pipeline_spec({"pipeline": PDD}, kf), match="not 'ref2va' jobs")
+    assert J.pipeline_spec({"pipeline": PDD}, ref).task_source == "class"
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, kf), match="no keyframes")
     # Flash and PDD have C2S classes in the pipeline code (mode c2s loads; PDD with references only).
-    assert J.pipeline_spec({"pipeline": {"class": "flash"}}, c2s).class_name == "flash"
-    assert J.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**ref[0], **c2s[0]}]).task == "ref2va"
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "pdd"}}, c2s), match="not 'ref2va' jobs")
+    assert J.pipeline_spec({"pipeline": FLASH}, c2s).class_name == "flash"
+    assert J.pipeline_spec({"pipeline": PDD}, [{**ref[0], **c2s[0]}]).task == "ref2va"
+    raises(lambda: J.pipeline_spec({"pipeline": PDD}, c2s), match="not 'ref2va' jobs")
     assert J.pipeline_spec({"pipeline": {"class": "base"}}, c2s).task == "t2va"
     # References in a C2S mode: the classes with references load (with the ref_pool switch), Fast and Turbo refuse.
     c2s_ref = [{**ref[0], **c2s[0], "ref_pool": "none"}]
+    needs = {
+        "hyperflow": {"lora_path": HF_ADAPTER},
+        "flash": {"flash_path": FLASH_SNAPSHOT},
+        "pdd": {"pdd_export_dir": PDD_EXPORT},
+    }
     for name in ("base", "hyperflow", "flash", "pdd"):
-        block = {"class": name, **({"lora_path": HF_ADAPTER} if name == "hyperflow" else {})}
-        assert J.pipeline_spec({"pipeline": block}, c2s_ref).task == "ref2va"
+        assert J.pipeline_spec({"pipeline": {"class": name, **needs.get(name, {})}}, c2s_ref).task == "ref2va"
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, c2s_ref), match="takes no references")
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, c2s_ref), match="takes no references")
     assert J.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, ref).task == "ref2va"  # mode off: fine
@@ -355,16 +364,30 @@ def test_pipeline_block_rules():
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "env": "x"}}), match="env")
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "allow_cache_miss": 1}}), match="allow_cache_miss")
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "sol_config": 1}}), match="sol_config")
-    # Flash: the hub snapshot by default; another path only with allow_cache_miss.
-    flash = J.pipeline_spec({"pipeline": {"class": "flash"}}, kf)
-    assert flash.flash_path == J.FLASH_SNAPSHOT_DIR and flash.task == "t2va"
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "flash", "flash_path": "/other"}}), match="allow_cache_miss")
+    # Flash: flash_path from the block, else MINIMAX_H3_FLASH_PATH (the block's env, then the process environment);
+    # without either the file is refused. No path has a default and none is checked here (the cache check reads it).
+    flash = J.pipeline_spec({"pipeline": FLASH}, kf)
+    assert flash.flash_path == FLASH_SNAPSHOT and flash.task == "t2va" and flash.allow_cache_miss is False
     other = J.pipeline_spec({"pipeline": {"class": "flash", "flash_path": "/other", "allow_cache_miss": True}})
     assert other.flash_path == "/other" and other.allow_cache_miss is True
-    # PDD: the export by default, env values become strings, the plain keys pass through.
-    pdd = J.pipeline_spec({"pipeline": {"class": "pdd", "env": {"MINIMAX_H3_DIT_FSDP": 0}, "coresident": False, "warmup": False}}, ref)
-    assert pdd.pdd_export_dir == J.PDD_EXPORT_DIR and pdd.env == {"MINIMAX_H3_DIT_FSDP": "0"}
-    assert pdd.kwargs == {"pdd_export_dir": J.PDD_EXPORT_DIR, "coresident": False, "warmup": False}
+    saved = os.environ.pop(J.FLASH_PATH_ENV, None)
+    try:
+        raises(lambda: J.pipeline_spec({"pipeline": {"class": "flash"}}, kf), match="flash_path")
+        from_block = J.pipeline_spec({"pipeline": {"class": "flash", "env": {J.FLASH_PATH_ENV: "/from/block"}}}, kf)
+        assert from_block.flash_path == "/from/block" and from_block.env == {J.FLASH_PATH_ENV: "/from/block"}
+        os.environ[J.FLASH_PATH_ENV] = "/from/environment"
+        assert J.pipeline_spec({"pipeline": {"class": "flash"}}, kf).flash_path == "/from/environment"
+        assert J.pipeline_spec({"pipeline": FLASH}, kf).flash_path == FLASH_SNAPSHOT  # the block's own key wins
+    finally:
+        os.environ.pop(J.FLASH_PATH_ENV, None)
+        if saved is not None:
+            os.environ[J.FLASH_PATH_ENV] = saved
+    # PDD: pdd_export_dir is required (the class reads no variable for it); env values become strings, the plain
+    # keys pass through.
+    raises(lambda: J.pipeline_spec({"pipeline": {"class": "pdd"}}, ref), match="pdd_export_dir")
+    pdd = J.pipeline_spec({"pipeline": {**PDD, "env": {"MINIMAX_H3_DIT_FSDP": 0}, "coresident": False, "warmup": False}}, ref)
+    assert pdd.pdd_export_dir == PDD_EXPORT and pdd.env == {"MINIMAX_H3_DIT_FSDP": "0"}
+    assert pdd.kwargs == {"pdd_export_dir": PDD_EXPORT, "coresident": False, "warmup": False}
     fast = J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors", "vsa_sparsity": 0}}, t2va)
     assert fast.env == {J.VSA_SPARSITY_ENV: "0.0"} and fast.lora_strength == 1.0
     hf = J.pipeline_spec({"pipeline": {"class": "hyperflow", "lora_path": "/a.safetensors", "lora_strength": "1", "dit_fsdp": True}})
@@ -395,7 +418,7 @@ def test_dynamic_length_and_fsdp_rules():
 
 # ------------------------------------------------------------------------------------------- the converted-cache key
 
-# Entries present on the SJC3 shared cache on 2026-12-21 (scout note), with the digests the classes derived.
+# Digest prefixes of the converted-cache entries seen on one Blackhole Galaxy on 2026-12-21 (what the classes derived).
 HF_DIGEST, TURBO_DIGEST, FAST_DIGEST = "9297f4505bfd" + "0" * 52, "c3d4a2cf618e" + "0" * 52, "42dc502a2078" + "0" * 52
 FLASH_T2VA_DIGEST, FLASH_REF_DIGEST, PDD_DIGEST = "f77e8d8073f9" + "0" * 52, "72ed15ebbbe4" + "0" * 52, "513b21834aa5" + "0" * 52
 
@@ -416,12 +439,12 @@ def test_cache_key_strings():
     assert key(fast, dit_fsdp=False, vsa=True, lora_digest=FAST_DIGEST) == "transformer_resident_adaln_adapter_model_42dc502a2078_x1.0_vsa"
     assert key(fast, dit_fsdp=False, vsa=False, lora_digest=FAST_DIGEST) == "transformer_resident_adaln_adapter_model_42dc502a2078_x1.0"
     assert key(P("fast", "t2va", kwargs={"lora_path": "/a.safetensors", "lora_strength": 0.5}), dit_fsdp=False, lora_digest=FAST_DIGEST).endswith("_x0.5")
-    flash = P("flash", "t2va", kwargs={"flash_path": J.FLASH_SNAPSHOT_DIR})
+    flash = P("flash", "t2va", kwargs={"flash_path": FLASH_SNAPSHOT})
     assert key(flash, dit_fsdp=False, flash_digest=FLASH_T2VA_DIGEST) == "transformer_resident_adaln_flash_fl2va_bf16_f77e8d8073f9"
-    flash_ref = P("flash", "ref2va", kwargs={"flash_path": J.FLASH_SNAPSHOT_DIR})
+    flash_ref = P("flash", "ref2va", kwargs={"flash_path": FLASH_SNAPSHOT})
     assert key(flash_ref, dit_fsdp=False, flash_digest=FLASH_REF_DIGEST) == "transformer_ref_resident_adaln_flash_ref2va_bf16_72ed15ebbbe4"
     assert key(flash_ref, dit_fsdp=True, flash_digest=FLASH_REF_DIGEST) == "transformer_ref_resident_adaln_fsdp_flash_ref2va_bf16_72ed15ebbbe4"
-    pdd = P("pdd", "ref2va", kwargs={"pdd_export_dir": J.PDD_EXPORT_DIR})
+    pdd = P("pdd", "ref2va", kwargs={"pdd_export_dir": PDD_EXPORT})
     assert key(pdd, dit_fsdp=True, vsa=True, pdd_digest=PDD_DIGEST) == "transformer_ref_resident_adaln_fsdp_pdd_513b21834aa5_vsa"
     raises(lambda: key(hf, dit_fsdp=False), match="digest")
     raises(lambda: key(flash, dit_fsdp=False), match="digest")
