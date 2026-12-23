@@ -1101,6 +1101,16 @@ inline void calculate_acosh() {
 
 namespace ckernel::sfpu {
 
+// Small region of asinh (|x| < 0.75): asinh(|x|) = |x| * P(x^2), a degree-6 (in x^2) minimax fit (<=1 ulp on
+// [0, 0.75]). Coefficients of P by power of x^2; both bodies below evaluate P by Horner from ASINH_POLY_C6 down.
+inline constexpr float ASINH_POLY_C6 = 4.375355784e-03f;
+inline constexpr float ASINH_POLY_C5 = -1.484858524e-02f;
+inline constexpr float ASINH_POLY_C4 = 2.785361186e-02f;
+inline constexpr float ASINH_POLY_C3 = -4.417778924e-02f;
+inline constexpr float ASINH_POLY_C2 = 7.495806366e-02f;
+inline constexpr float ASINH_POLY_C1 = -1.666652262e-01f;
+inline constexpr float ASINH_POLY_C0 = 1.000000000e+00f;
+
 // asinh for 32-bit DEST, one row per iteration. Same regions and the same operations on the same operands as the
 // generic loop of calculate_asinh below; what differs is the order in which they are issued.
 //
@@ -1125,32 +1135,32 @@ inline void _calculate_asinh_fp32_() {
         sfpi::vFloat half_x = sfpi::addexp(x, -1);
         sfpi::vInt i = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x) >> 1);
         sfpi::vFloat y = sfpi::as<sfpi::vFloat>(0x5f1110a0 - i);
-        sfpi::vFloat p = 4.375355784e-03f;
+        sfpi::vFloat p = ASINH_POLY_C6;
 
         sfpi::vFloat t = half_x * y;
         t = 1.5f - t * y;
-        sfpi::vFloat c = -1.484858524e-02f;
+        sfpi::vFloat c = ASINH_POLY_C5;
         y = y * t;
         p = p * s + c;
 
         t = half_x * y;
         t = 1.5f - t * y;
-        c = 2.785361186e-02f;
+        c = ASINH_POLY_C4;
         y = y * t;
         p = p * s + c;
 
         t = half_x * y;
         t = 1.5f - t * y;
-        c = -4.417778924e-02f;
+        c = ASINH_POLY_C3;
         y = y * t;
         p = p * s + c;
 
         sfpi::vFloat root = x * y;
-        c = 7.495806366e-02f;
+        c = ASINH_POLY_C2;
         t = x - root * root;
         p = p * s + c;
         t = 0.5f * t;
-        c = -1.666652262e-01f;
+        c = ASINH_POLY_C1;
         root = root + t * y;
         p = p * s + c;
 
@@ -1160,7 +1170,7 @@ inline void _calculate_asinh_fp32_() {
         inp = sfpi::dst_reg[0];
         sfpi::vFloat r = sfpi::approx_recip(den);
         sfpi::vFloat e = -den * r + 1.0f;
-        p = p * s + 1.0f;
+        p = p * s + ASINH_POLY_C0;
         r = r * e + r;
         sfpi::vFloat a = sfpi::abs(inp);
         e = -den * r + 1.0f;
@@ -1171,7 +1181,7 @@ inline void _calculate_asinh_fp32_() {
         v_if(a < LOG1P_LARGE) { arg = a + s * r; }
         v_endif;
 
-        sfpi::vFloat res = calculate_log1p_fp32<true>(arg);
+        sfpi::vFloat res = calculate_log1p_fp32<true /*is_fp32_dest_acc_en*/>(arg);
 
         inp = sfpi::dst_reg[0];
         a = sfpi::abs(inp);
@@ -1249,13 +1259,13 @@ inline void calculate_asinh() {
         // minimax fit (<=1 ulp on [0, 0.75]). No sqrt/reciprocal/log1p here.
         v_if(a < 0.75f) {
             sfpi::vFloat s = inp * inp;
-            sfpi::vFloat p = 4.375355784e-03f;
-            p = p * s + -1.484858524e-02f;
-            p = p * s + 2.785361186e-02f;
-            p = p * s + -4.417778924e-02f;
-            p = p * s + 7.495806366e-02f;
-            p = p * s + -1.666652262e-01f;
-            p = p * s + 1.000000000e+00f;
+            sfpi::vFloat p = ASINH_POLY_C6;
+            p = p * s + ASINH_POLY_C5;
+            p = p * s + ASINH_POLY_C4;
+            p = p * s + ASINH_POLY_C3;
+            p = p * s + ASINH_POLY_C2;
+            p = p * s + ASINH_POLY_C1;
+            p = p * s + ASINH_POLY_C0;
             res = a * p;
         }
         v_endif;
