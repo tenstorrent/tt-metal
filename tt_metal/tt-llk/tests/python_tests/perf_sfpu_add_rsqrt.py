@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.llk_params import ApproximationMode, DestAccumulation
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
@@ -16,7 +16,7 @@ from test_sfpu_add_rsqrt import (
     test_sfpu_add_rsqrt_input_scale as _test_sfpu_add_rsqrt_input_scale,
 )
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 
 @pytest.mark.perf

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-add_rsqrt SFPU functor test (Blackhole only).
+add_rsqrt SFPU functor test.
 
 Covers the single entry point of
 hw/ckernels/blackhole/metal/llk_api/experimental/llk_sfpu/ckernel_sfpu_add_rsqrt.h,
@@ -38,7 +38,7 @@ neither is a value passed_test can meaningfully bound.
 
 
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.constraints import skip_if_32bit_input_without_dest_acc
 from helpers.format_config import DataFormat
 from helpers.golden_generators import round_to_dest_width
@@ -65,7 +65,7 @@ from helpers.test_variant_parameters import (
 )
 from helpers.utils import passed_test
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 ELEMENTS_PER_TILE = 1024
 

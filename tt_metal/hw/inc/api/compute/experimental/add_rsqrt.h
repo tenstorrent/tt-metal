@@ -6,15 +6,14 @@
 
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
-// Blackhole and Quasar: the add_rsqrt SFPU functor lives in their llk_api trees (not Wormhole's).
-#if defined(TRISC_MATH) && (defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR))
+#if defined(TRISC_MATH) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE) || defined(ARCH_QUASAR))
 #include "experimental/llk_sfpu/ckernel_sfpu_add_rsqrt.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 
 namespace ckernel {
 
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE) || defined(ARCH_QUASAR)
 
 /**
  * Initialize for add + rsqrt operation: result = rsqrt(x + addend)
@@ -53,6 +52,6 @@ ALWI void add_rsqrt_tile(uint32_t idst, uint32_t addend) {
         addend));
 }
 
-#endif  // ARCH_BLACKHOLE || ARCH_QUASAR
+#endif  // ARCH_BLACKHOLE || ARCH_WORMHOLE || ARCH_QUASAR
 
 }  // namespace ckernel
