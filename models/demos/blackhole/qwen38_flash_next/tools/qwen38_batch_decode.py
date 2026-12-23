@@ -1,6 +1,35 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+"""P1b driver: batched greedy decode of the PLAIN lane body, one token per lane, on the 1x4 Blackhole mesh.
+
+``Qwen38PlainLaneDecoder`` sits beside an open vLLM adapter (``Qwen38ForCausalLM``, one resident slot).  It allocates a
+B-lane state on the adapter's model, builds the lane pagers and the one-slot host pool and warms every program
+eagerly (``prepare``, the chain's warm hook: the lane tensors must exist before the chain captures its traces), then
+captures the ONE residue-free lane body (``capture`` after the chain opened) and checks the trace allocation tracker.
+A prompt is prefilled on the adapter's B=1 chain and moved into a lane (``admit``): paged lanes by the device-direct
+``Qwen38TTNNLaneImporter`` (no host round trip, no lane reset: the writes cover every buffer the reset would zero, its GDN
+ring slots rotated into the canonical fixed-phase order by the choice of source slot), the others through the host pager: evicted into the host slot, rotated, the lane reset and re-admitted;
+``step`` replays the one lane trace and returns one new greedy token per lane.
+
+Decode-width buckets (W3; ``buckets=(R1, ..., 32)``, 32 paged lanes only): besides the full 32-lane trace the decoder
+captures one lane trace (and its sampling traces) per smaller width R over a bucket view of the lane state
+(``model.allocate_bucket_lane_state``).  Each step replays the smallest bucket holding every live lane; the invariant
+is that every live lane is below R (idle lanes inside the bucket run the warm token on the scratch page as today), and
+a step returns -1 for the lanes R and up.  Without ``buckets`` there is one bucket, the full one: today's behavior.
+
+Residue-free: the lanes sit at any positions (the GDN lane state keeps a per-lane conv shift register, see
+``Qwen38TTNNGDNState.fixed_phase``).  No MTP.  ``Qwen38ContinuousBatch`` (host-only, below) is the continuous-batching policy over this decoder (P1d).
+
+Paged KV (P1c-B, ``paging=Qwen38LanePaging(...)``): the lanes' QSA KV is one page pool per layer plus one page table
+(``model.write_lane_page_table``).  ``Qwen38PageAllocator`` hands a lane ``ceil((P + decode_steps + 1) / page_size)``
+pages from a seeded-shuffled free list over pages ``1 .. num_pages - 1`` (page 0 is the scratch, never handed out), so
+the pages are non-contiguous and interleaved across lanes.  Admission writes the table, scatters the B=1 prefill's KV
+into the lane's pages (``model.admit_lane_kv_paged``) and moves the other families through the host pager (the pager
+layouts exclude the KV family).
+"""
+
+from __future__ import annotations
 
 import os
 import random

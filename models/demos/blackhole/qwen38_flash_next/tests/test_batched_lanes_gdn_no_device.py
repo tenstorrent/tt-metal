@@ -351,7 +351,6 @@ def _self_walk(function, receiver: str = "self") -> list[str]:
     return [call.removeprefix(f"{receiver}.") for call in calls if call.startswith(f"{receiver}.")]
 
 
-@pytest.mark.skip(reason="needs batching and prefill lanes (qwen38fn-4)")
 def test_gdn_lanes_body_is_the_one_row_walk_with_the_lanes_suffix_and_the_one_row_body_is_untouched() -> None:
     cls = gdn_module.Qwen38TTNNGDN
     one_row = [name for name in _self_walk(cls.forward_decode) if name.startswith("_")]
@@ -435,7 +434,6 @@ def test_gdn_lanes_body_is_the_one_row_walk_with_the_lanes_suffix_and_the_one_ro
         assert "ttnn.copy" in calls or "_copy_inplace" in calls, function
 
 
-@pytest.mark.skip(reason="needs batching and prefill lanes (qwen38fn-4)")
 def test_gdn_fused_lanes_body_is_the_one_row_fused_walk_on_b_rows_and_binds_under_the_switch() -> None:
     """The fused lane body is ``forward_decode``'s walk around the ``gdn_step`` program at rows = B, in the composed
     lanes body's ring order; it is bound at construction only when the kernel is on."""

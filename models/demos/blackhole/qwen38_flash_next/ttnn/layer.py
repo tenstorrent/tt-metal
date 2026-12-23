@@ -1680,6 +1680,8 @@ class Qwen38TTNNDecoderLayer:
 
     def release_lane_state(self, state: Qwen38TTNNDecoderLayerLaneState) -> None:
         self._validate_lane_state(state)
+        if state.attention.is_view:
+            raise ValueError("the lane state is a bucket view; use release_bucket_lane_state")
         actions = [
             ("lane MoE buffers", state.moe.release_owned_buffers),
             ("lane attention state", lambda: self._release_lane_attention_state(state.attention)),

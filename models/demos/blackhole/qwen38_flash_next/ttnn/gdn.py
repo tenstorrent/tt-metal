@@ -810,10 +810,13 @@ class Qwen38TTNNGDNState:
         return snapshot
 
     def reset_lane_inplace(self, lane: int) -> None:
-        """Zero lane ``lane`` of the recurrent state and every ring slot by a keep-mask multiply, other lanes and
-        addresses unchanged. Eager host uploads: a lifecycle op between steps, never traced. The ring phase is shared,
-        so the caller admits the lane at a step of its position's residue."""
+        """Zero lane ``lane`` of the recurrent state and of every ring slot, every other lane unchanged, no address
+        change: a keep-mask select (keep 1.0 everywhere but 0.0 at ``lane``; where(keep, x, 0.0) is x or the zero
+        source's +0.0) landed by an in-place copy.  Eager host uploads: a lifecycle op between steps, never traced.
+        The ring phase is shared, so the lane joins the resident residue class (the caller admits it at a step of
+        its position's residue)."""
 
+        self._refuse_view("reset_lane_inplace")
         self.validate()
         lane = _exact_lane(lane, self.batch_size)
         keep = torch.ones(self.batch_size, dtype=torch.float32)
@@ -834,11 +837,12 @@ class Qwen38TTNNGDNState:
         recurrent_keep = upload(keep.reshape(self.batch_size, 1, 1, 1), ttnn.float32)
         conv_keep = upload(keep.reshape(1, 1, self.batch_size, 1).to(torch.bfloat16), ttnn.bfloat16)
         try:
-            kept = ttnn.multiply(self.recurrent, recurrent_keep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            # A select (not slot * keep) keeps NaN/Inf in the admitted lane's old rows out of its new state; bit-identical for finite values.
+            kept = ttnn.where(recurrent_keep, self.recurrent, 0.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             _copy_inplace(kept, self.recurrent, label=f"GDN lane {lane} recurrent reset")
             _deallocate(kept)
             for index, slot in enumerate(self.conv):
-                kept = ttnn.multiply(slot, conv_keep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                kept = ttnn.where(conv_keep, slot, 0.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                 _copy_inplace(kept, slot, label=f"GDN lane {lane} conv[{index}] reset")
                 _deallocate(kept)
         finally:
@@ -2298,9 +2302,8 @@ class Qwen38TTNNGDN:
     def _all_gather_hidden_lanes(self, hidden_lanes, lanes: int):
         _require_shape(hidden_lanes, (1, 1, lanes, HIDDEN_SIZE_PER_DEVICE), label="GDN lanes input")
         self.mesh_contract.validate_tensor(hidden_lanes, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        full_hidden = ttnn.all_gather(
+        full_hidden = fused.resolve_admitted("row_gather")(
             hidden_lanes,
-            dim=3,
             cluster_axis=TP_AXIS,
             memory_config=self.in_proj_act_memory_config,
         )
@@ -2408,6 +2411,8 @@ class Qwen38TTNNGDN:
         """``_recurrent_decode`` with (lane, head) as the batch: the same FP32 step per (u, h) tile into
         ``state.recurrent[u]``; the matmuls keep the 1-row program config (one output tile per core)."""
 
+        if state.is_view:
+            raise ValueError("the composed GDN lane step does not take a bucket view")
         l1 = ttnn.L1_MEMORY_CONFIG
         q_normed = ttnn.rms_norm(q, epsilon=QK_L2_NORM_EPS / HEAD_DIM)
         q_unit = ttnn.multiply(q_normed, HEAD_DIM**-0.5, memory_config=l1)
@@ -2512,12 +2517,10 @@ class Qwen38TTNNGDN:
         self.mesh_contract.mark_local_partial(
             partial_ws, replicated_reference=full_hidden, expected_shape=(1, 1, lanes, HIDDEN_SIZE)
         )
-        output = ttnn.reduce_scatter(
+        output = fused.row_reduce.row_reduce_or_reduce_scatter(
             partial_ws,
-            dim=3,
             cluster_axis=TP_AXIS,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
         )
         _deallocate(partial_ws)
         self.mesh_contract.mark_collective_shard(
@@ -2534,11 +2537,14 @@ class Qwen38TTNNGDN:
         place; the ring phase advances once for every lane.  Returns the ``[1,1,B,640]`` hidden-sharded rows."""
 
         lanes = self._validate_lane_state(state)
+        if state.is_view:
+            raise ValueError("the composed GDN lane step does not take a bucket view")
         full_hidden = self._all_gather_hidden_lanes(hidden_lanes, lanes)
         window = state.conv_window()
         z, a, b = self._project_lanes(full_hidden, window[-1], lanes)
         state.advance_conv_window()
         conv = self._causal_conv_lanes(window, lanes)
+        state.shift_conv_window()
         q, k, v, beta, log_decay, beta_producers = self._make_recurrent_inputs_lanes(conv, a, b, lanes)
         recurrent_output = self._recurrent_decode_lanes(q, k, v, beta, log_decay, beta_producers, state, lanes)
         output = self._gate_and_project_lanes(recurrent_output, z, full_hidden, lanes)
@@ -2555,6 +2561,7 @@ class Qwen38TTNNGDN:
         projected = self._project_lanes_unsplit(full_hidden, lanes)
         gated = fused.gdn_step.gdn_step(self, projected, window, state)
         state.advance_conv_window()
+        state.shift_conv_window()
         output = self._out_project_lanes(gated, full_hidden, lanes)
         return Qwen38TTNNGDNResult(output, state)
 
@@ -3565,7 +3572,12 @@ class Qwen38TTNNGDN:
             heads_tensor = ttnn.reshape(expanded, (lanes, CHUNK_SIZE, VALUE_HEADS_PER_DEVICE, HEAD_DIM), pad_value=0.0)
             _retag_head_shard_after_reshape(heads_tensor, reference=expanded, shard_dim=2)
             _deallocate(expanded)
-            normed = ttnn.rms_norm(heads_tensor, epsilon=QK_L2_NORM_EPS / HEAD_DIM)
+            # The lanes' q/k l2-norm runs the single stream's norm config so a lane is bitwise the single stream.
+            normed = ttnn.rms_norm(
+                heads_tensor,
+                epsilon=QK_L2_NORM_EPS / HEAD_DIM,
+                compute_kernel_config=self.norm_compute_config,
+            )
             _deallocate(heads_tensor)
             unit = ttnn.multiply(normed, HEAD_DIM**-0.5, memory_config=l1)
             landed = ttnn.multiply(unit, lane_constants.row_mask_bf16, output_tensor=target)

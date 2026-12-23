@@ -444,7 +444,6 @@ def _ttnn_op_walk(name: str) -> list[str]:
     return [op for op in ops if op not in ("deallocate", "Shape")]
 
 
-@pytest.mark.skip(reason="needs batching and prefill lanes (qwen38fn-4)")
 def test_lane_body_is_the_decode_walk_on_the_lane_layout_and_the_other_bodies_are_untouched() -> None:
     for name in LANE_BODY:
         source = inspect.getsource(getattr(Qwen38TTNNQSA, name))
