@@ -633,10 +633,12 @@ def _count_moe_picks(monkeypatch):
         block = self._block(chunk * forward_chunks, forward_chunks)
         assert block.splits == 1, f"layer {self.layer_idx}: the MoE block ran as {block.splits} splits"
         active = kwargs["active_chunks"]
-        if active == forward_chunks == 4:
-            assert block.last_head.row_blocks == 2, "full K3.1 prefill should group two chunks per iteration"
-        elif active < forward_chunks:
-            assert block.last_head.row_blocks == forward_chunks
+        head = block.last_head
+        assert head.active_blocks * forward_chunks == active * head.row_blocks
+        if forward_chunks == 4:
+            # Two and four live chunks use pairs. Odd prefixes need single-chunk blocks.
+            group = 2 if active % 2 == 0 else 1
+            assert (head.row_blocks, head.active_blocks) == (forward_chunks // group, active // group)
         epc = self.dims.num_experts // chips
         # Device i holds the block's chip order[i] (the identity with SP on axis 0), experts
         # [order[i] * epc, (order[i] + 1) * epc).
@@ -660,8 +662,9 @@ def _assert_partial_moe_matches_full(model, caches, mesh_device, streams, monkey
     call = MoEBlock.__call__
 
     def run_all_blocks(self, x, weights, **kwargs):
-        # An explicit bound keeps the one-chunk layout, so only the loop limit changes.
-        kwargs["active_chunks"] = capacity
+        # Keep the shorter launch's grouping so only the loop limit changes.
+        kwargs["live_chunks"] = capacity
+        kwargs["allow_grouping"] = capacity == 4 and active == 2
         return call(self, x, weights, **kwargs)
 
     for active in reversed(range(1, capacity)):
@@ -1012,6 +1015,7 @@ def test_k31_real_moe_packed_eager_warmup(mesh_device, device_params, forward_ch
             assert picks == [(len(sizes), sum(sizes) * KimiK31Config.NUM_EXPERTS_PER_TOKEN)]
         ttnn.synchronize_device(mesh_device)
         assert mesh_device.num_program_cache_entries() == programs, "an eager request compiled a program"
+        monkeypatch.undo()  # The full-loop control deliberately overrides the live block count.
         _assert_partial_moe_matches_full(rt.model, caches, mesh_device, streams, monkeypatch)
     finally:
         _release_runtimes([(rt, caches)])
