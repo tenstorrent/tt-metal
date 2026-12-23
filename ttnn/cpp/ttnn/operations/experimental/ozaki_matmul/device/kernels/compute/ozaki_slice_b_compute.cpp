@@ -14,7 +14,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_api.h"
-#include "../ozaki_sfpu_helpers.hpp"
+#include "api/compute/experimental/ozaki.h"
 
 void kernel_main() {
     constexpr uint32_t num_slices = get_compile_time_arg_val(0);
@@ -43,14 +43,14 @@ void kernel_main() {
 #else
         copy_tile(cb_weight_in, 0, 0);
 #endif
-        OZ_COLMAX_BCAST_DST0();
-        OZ_POW2_SCALE_DST0();
+        ozaki_colmax_abs_bcast_dst0();
+        ozaki_pow2_col_scale_from_dst0();
 #if TRANSPOSE_B
         transpose_tile(cb_weight_in, 0, 0);
 #else
         copy_tile(cb_weight_in, 0, 0);
 #endif
-        OZ_SLICE_B_POW2(num_slices, bits_per_slice);
+        ozaki_slice_b_pow2_tile<num_slices, bits_per_slice>();
         tile_regs_commit();
 
         cb_pop_front(cb_weight_in, 1);

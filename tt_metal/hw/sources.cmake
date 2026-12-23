@@ -168,6 +168,7 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/experimental/layernorm.h
     inc/api/compute/experimental/matmul_custom.h
     inc/api/compute/experimental/mul_reduce_scalar.h
+    inc/api/compute/experimental/ozaki.h
     inc/api/compute/experimental/pack_block.h
     inc/api/compute/experimental/pack_rows_to_addr.h
     inc/api/compute/experimental/reg_api.h

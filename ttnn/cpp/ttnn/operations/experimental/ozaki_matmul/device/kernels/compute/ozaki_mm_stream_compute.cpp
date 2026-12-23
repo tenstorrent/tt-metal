@@ -40,17 +40,16 @@
 #include "api/compute/matmul.h"
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_api.h"
-#include "../ozaki_sfpu_helpers.hpp"
+#include "api/compute/experimental/ozaki.h"
 
 namespace {
 
 constexpr uint32_t kDestHalfTiles = 4u;         // Half of the 8 FP32 DEST registers (DEST[0..3] vs DEST[4..7])
-constexpr int kDestHalfStride = 4;              // Tile stride passed to OZ_BINOP_D between the two DEST halves
+constexpr int kDestHalfStride = 4;              // Tile stride passed to ozaki_binop_tile between the two DEST halves
 constexpr uint32_t kPingPongTilesPerHalf = 2u;  // 2 residual + 2 prev-slice tiles occupy one 4-tile DEST half
 constexpr uint32_t kPingPongMinTiles = 3u;      // Need >= 3 tiles to occupy both DEST halves
 constexpr uint32_t kNumDestHalves = 2u;
-constexpr uint32_t kWeightSliceNonFinalDestBase = 3u;  // OZ_SLICE_B_POW2 stores non-final slices in DEST[3 + slice]
-constexpr uint32_t kSfpConfigResetReg = 0xFu;
+constexpr uint32_t kWeightSliceNonFinalDestBase = 3u;  // ozaki_slice_b_pow2_tile stores non-final slices in DEST[3 + slice]
 
 static inline uint32_t min_u32(uint32_t lhs, uint32_t rhs) {
     if (lhs < rhs) {
@@ -75,15 +74,13 @@ static inline void split_range(uint32_t total, uint32_t parts, uint32_t idx, uin
 // Slices one FP32 row-segment of A (`k_tiles_in_block` tiles in `cb_input_a`) into `NUM_SLICES_A`
 // `bfp8_b` slices inside `cb_a_slices`. Ping-pongs across the two 4-tile DEST halves
 // (Half 0: DEST[0..1] resid + DEST[2..3] prev; Half 1: DEST[4..5] resid + DEST[6..7] prev) using
-// `semaphore::UNPACK_MATH_DONE` (max = 2) so TRISC_PACK overlaps 100% with TRISC_UNPACK + TRISC_MATH.
+// the Ozaki slice pipeline semaphores so TRISC_PACK overlaps 100% with TRISC_UNPACK + TRISC_MATH.
 template <uint32_t NUM_SLICES_A>
 static inline void slice_input_row_to_bfp8(
     uint32_t cb_input_a,
     uint32_t cb_a_slices,
     uint32_t cb_quantized_slice_tmp,
     uint32_t k_tiles_in_block) {
-    constexpr uint32_t math_to_pack_semaphore = semaphore::UNPACK_MATH_DONE;
-    constexpr uint32_t pack_to_unpack_semaphore = semaphore::PACK_DONE;
     pack_reconfig_data_format(cb_a_slices);
 
     uint32_t k_group_start = 0;
@@ -97,7 +94,7 @@ static inline void slice_input_row_to_bfp8(
             for (uint32_t slice_idx = 0; slice_idx < NUM_SLICES_A; ++slice_idx) {
                 if (slice_idx == 0) {
                     if (k_group_start > 0) {
-                        MATH((TTI_STALLWAIT(p_stall::STALL_MATH | p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+                        ozaki_math_wait_sfpu_cfg();
                     }
                     reconfig_data_format_srca(cb_input_a);
 #if TRANSPOSE_A
@@ -119,10 +116,7 @@ static inline void slice_input_row_to_bfp8(
                     const uint32_t k_tile_base = k_group_start + dest_half_idx * kPingPongTilesPerHalf;
 
                     if (slice_idx == 0) {
-                        MATH((TTI_SEMWAIT(
-                            p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
-                            semaphore::t6_sem(math_to_pack_semaphore),
-                            p_stall::STALL_ON_MAX)));
+                        ozaki_slice_pipe_math_wait();
 #if TRANSPOSE_A
                         for (uint32_t tile_offset = 0; tile_offset < half_tile_count; ++tile_offset) {
                             transpose_tile(cb_input_a, k_tile_base + tile_offset, dest_half_base + tile_offset);
@@ -132,17 +126,10 @@ static inline void slice_input_row_to_bfp8(
                             copy_tile(cb_input_a, k_tile_base + tile_offset, dest_half_base + tile_offset);
                         }
 #endif
-                        MATH((t6_semaphore_post<p_stall::MATH>(math_to_pack_semaphore)));
+                        ozaki_slice_pipe_math_post<false>();
                     } else {
-                        UNPACK((TTI_SEMWAIT(
-                            p_stall::STALL_UNPACK | p_stall::STALL_SYNC,
-                            semaphore::t6_sem(pack_to_unpack_semaphore),
-                            p_stall::STALL_ON_ZERO)));
-                        UNPACK((t6_semaphore_get<p_stall::NONE>(pack_to_unpack_semaphore)));
-                        MATH((TTI_SEMWAIT(
-                            p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
-                            semaphore::t6_sem(math_to_pack_semaphore),
-                            p_stall::STALL_ON_MAX)));
+                        ozaki_slice_pipe_unpack_acquire();
+                        ozaki_slice_pipe_math_wait();
                         const uint32_t prev_slice_tile_base = (slice_idx - 1u) * k_tiles_in_block + k_tile_base;
                         for (uint32_t tile_offset = 0; tile_offset < half_tile_count; ++tile_offset) {
                             copy_tile(
@@ -151,29 +138,26 @@ static inline void slice_input_row_to_bfp8(
                                 dest_half_base + kPingPongTilesPerHalf + tile_offset);
                         }
                         if (k_group_start == 0 && slice_idx == 1 && dest_half_idx == 0) {
-                            OZ_CFG_SUB();
-                            OZ_LOAD_BINOP_REPLAY(2, false);
+                            ozaki_binop_cfg(OzakiBinop::SUB);
+                            ozaki_binop_load_replay<2, false>();
                         }
                         for (uint32_t tile_offset = 0; tile_offset < half_tile_count; ++tile_offset) {
                             // DEST[dest_half_base + tile_offset] -= DEST[dest_half_base + 2 + tile_offset]
-                            OZ_BINOP_D_FAST(dest_half_base + tile_offset);
+                            ozaki_binop_tile_fast(dest_half_base + tile_offset);
                         }
-                        MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-                        MATH((t6_semaphore_post<p_stall::MATH | p_stall::WAIT_SFPU>(math_to_pack_semaphore)));
+                        ozaki_math_wait_sfpu();
+                        ozaki_slice_pipe_math_post<true>();
                     }
 
-                    PACK((TTI_SEMWAIT(
-                        p_stall::STALL_TDMA | p_stall::STALL_THCON | p_stall::STALL_SYNC,
-                        semaphore::t6_sem(math_to_pack_semaphore),
-                        p_stall::STALL_ON_ZERO)));
+                    ozaki_slice_pipe_pack_wait();
                     const uint32_t cur_slice_tile_base = slice_idx * k_tiles_in_block + k_tile_base;
                     for (uint32_t tile_offset = 0; tile_offset < half_tile_count; ++tile_offset) {
                         pack_tile<true>(dest_half_base + tile_offset, cb_a_slices, cur_slice_tile_base + tile_offset);
                     }
                     if (slice_idx + 1 < NUM_SLICES_A) {
-                        PACK((t6_semaphore_post<p_stall::PACK>(pack_to_unpack_semaphore)));
+                        ozaki_slice_pipe_pack_signal_unpack();
                     }
-                    PACK((t6_semaphore_get<p_stall::PACK>(math_to_pack_semaphore)));
+                    ozaki_slice_pipe_pack_release();
                 }
             }
         }
@@ -207,15 +191,15 @@ static inline void slice_input_row_to_bfp8(
                 if (slice_idx == 1) {
                     reconfig_data_format_srca(cb_a_slices);
                     copy_init(cb_a_slices);
-                    OZ_CFG_SUB();
-                    OZ_LOAD_BINOP_REPLAY(2, false);
+                    ozaki_binop_cfg(OzakiBinop::SUB);
+                    ozaki_binop_load_replay<2, false>();
                 }
                 const uint32_t prev_slice_tile_base = (slice_idx - 1u) * k_tiles_in_block + k_group_start;
                 for (uint32_t tile_offset = 0; tile_offset < tail_tile_count; ++tile_offset) {
                     copy_tile(cb_a_slices, prev_slice_tile_base + tile_offset, kPingPongTilesPerHalf + tile_offset);
                 }
                 for (uint32_t tile_offset = 0; tile_offset < tail_tile_count; ++tile_offset) {
-                    OZ_BINOP_D_FAST(tile_offset);
+                    ozaki_binop_tile_fast(tile_offset);
                 }
             }
             tile_regs_commit();
@@ -231,7 +215,7 @@ static inline void slice_input_row_to_bfp8(
                 pack_tile<true>(tile_offset, cb_a_slices, cur_slice_tile_base + tile_offset);
             }
             if (slice_idx + 1 < NUM_SLICES_A) {
-                PACK((_llk_pack_dest_section_done_<DstSync::SyncFull, true, false>()));
+                ozaki_tile_regs_release_preserve_dest();
                 cb_push_back(cb_quantized_slice_tmp, 1);
             } else {
                 tile_regs_release();
@@ -255,7 +239,7 @@ static inline void slice_weight_block_inline(
     cb_wait_front(cb_weight_raw, raw_slot_tiles);
     cb_reserve_back(cb_weight_slices, weight_slot_tiles);
 
-    MATH((TTI_SFPCONFIG(0, kSfpConfigResetReg, 1)));
+    ozaki_sfpu_init();
     reconfig_data_format_srca(cb_weight_raw);
 #if TRANSPOSE_B
     transpose_init(cb_weight_raw);
@@ -273,14 +257,14 @@ static inline void slice_weight_block_inline(
 #else
             copy_tile(cb_weight_raw, raw_weight_tile_idx, 0);
 #endif
-            OZ_COLMAX_BCAST_DST0();
-            OZ_POW2_SCALE_DST0();
+            ozaki_colmax_abs_bcast_dst0();
+            ozaki_pow2_col_scale_from_dst0();
 #if TRANSPOSE_B
             transpose_tile(cb_weight_raw, raw_weight_tile_idx, 0);
 #else
             copy_tile(cb_weight_raw, raw_weight_tile_idx, 0);
 #endif
-            OZ_SLICE_B_POW2(NUM_SLICES_B, BITS_B);
+            ozaki_slice_b_pow2_tile<NUM_SLICES_B, BITS_B>();
             tile_regs_commit();
 
             tile_regs_wait();
@@ -406,12 +390,9 @@ void kernel_main() {
     const uint32_t k_split_end = k_split_start + k_split_len;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a_slices, cb_weight_slices, cb_output);
-    MATH((TTI_SFPCONFIG(0, kSfpConfigResetReg, 1)));
-    // Double-buffered Phase-1 A-slicing semaphores:
-    //   UNPACK_MATH_DONE (max = 2): MATH <-> PACK handoff across the two 4-tile DEST halves.
-    //   PACK_DONE (max = 15): hardware PACK -> UNPACK L1 completion signal.
-    MATH((t6_semaphore_init(semaphore::UNPACK_MATH_DONE, 0, 2)));
-    MATH((t6_semaphore_init(semaphore::PACK_DONE, 0, 15)));
+    ozaki_sfpu_init();
+    // Double-buffered Phase-1 A-slicing semaphores (MATH <-> PACK and PACK -> UNPACK).
+    ozaki_slice_pipe_init<true>();
 
     const uint32_t blocks_per_batch = m_blocks * n_blocks;
     for (uint32_t block_idx = block_start; block_idx < block_start + num_blocks; ++block_idx) {
@@ -612,14 +593,14 @@ void kernel_main() {
                 for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
                     copy_tile(cb_bias, col_chunk_start + col_offset, kDestHalfTiles + col_offset);
                 }
-                OZ_CFG_ADD();
+                ozaki_binop_cfg(OzakiBinop::ADD);
                 for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
-                    OZ_BINOP_D(col_offset, kDestHalfStride, false);
+                    ozaki_binop_tile<kDestHalfStride, false>(col_offset);
                 }
 #endif
 #if HAS_GELU
                 for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
-                    OZ_GELU3_TILE(col_offset);
+                    ozaki_gelu3_tile(col_offset);
                 }
 #endif
 #if HAS_RESID
@@ -629,10 +610,10 @@ void kernel_main() {
                     copy_tile(cb_residual, col_chunk_start + col_offset, kDestHalfTiles + col_offset);
                 }
 #if !HAS_BIAS || HAS_GELU
-                OZ_CFG_ADD();
+                ozaki_binop_cfg(OzakiBinop::ADD);
 #endif
                 for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
-                    OZ_BINOP_D(col_offset, kDestHalfStride, false);
+                    ozaki_binop_tile<kDestHalfStride, false>(col_offset);
                 }
 #endif
                 tile_regs_commit();
@@ -702,14 +683,14 @@ void kernel_main() {
             for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
                 copy_tile(cb_bias, col_offset, kDestHalfTiles + col_offset);
             }
-            OZ_CFG_ADD();
+            ozaki_binop_cfg(OzakiBinop::ADD);
             for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
-                OZ_BINOP_D(col_offset, kDestHalfStride, false);
+                ozaki_binop_tile<kDestHalfStride, false>(col_offset);
             }
 #endif
 #if HAS_GELU
             for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
-                OZ_GELU3_TILE(col_offset);
+                ozaki_gelu3_tile(col_offset);
             }
 #endif
 #if HAS_RESID
@@ -719,10 +700,10 @@ void kernel_main() {
                 copy_tile(cb_residual, col_offset, kDestHalfTiles + col_offset);
             }
 #if !HAS_BIAS || HAS_GELU
-            OZ_CFG_ADD();
+            ozaki_binop_cfg(OzakiBinop::ADD);
 #endif
             for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
-                OZ_BINOP_D(col_offset, kDestHalfStride, false);
+                ozaki_binop_tile<kDestHalfStride, false>(col_offset);
             }
 #endif
             tile_regs_commit();

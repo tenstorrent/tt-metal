@@ -43,7 +43,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_api.h"
-#include "../ozaki_sfpu_helpers.hpp"
+#include "api/compute/experimental/ozaki.h"
 
 void kernel_main() {
     // Per-core workload assigned by the host program factory (in 32x32 tiles).
@@ -119,24 +119,17 @@ void kernel_main() {
     // SrcOrder::Reverse maps (cb_a_slices_all -> SrcB, cb_weight_slices -> SrcA) as expected by matmul_block_k.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a_slices_all, cb_weight_slices, cb_output);
     // Reset SFPU configuration register so custom SFPLOADMACRO templates start from a clean state.
-    MATH((TTI_SFPCONFIG(0, 0xF, 1)));
+    ozaki_sfpu_init();
     // Double-buffered Phase-1 A-slicing semaphores (used in both USE_KSPLIT=0 and USE_KSPLIT=1 since
     // `cb_a_slice_out` is always single-buffered with rd_ptr == wr_ptr):
-    //   `a_slice_pipe_sem` (max = 2): MATH <-> PACK handoff across the two 4-tile DEST halves.
-    //   `a_slice_unpack_sem` (max = 15, !USE_LINOVL): hardware PACK -> UNPACK L1 completion signal.
-    constexpr uint32_t a_slice_pipe_sem = semaphore::UNPACK_MATH_DONE;
-    MATH((t6_semaphore_init(a_slice_pipe_sem, 0, 2)));
-#if !USE_LINOVL
-    constexpr uint32_t a_slice_unpack_sem = semaphore::PACK_DONE;
-    MATH((t6_semaphore_init(a_slice_unpack_sem, 0, 15)));
-#endif
-
+    //   - MATH <-> PACK handoff across the two 4-tile DEST halves.
+    //   - (!USE_LINOVL) hardware PACK -> UNPACK L1 completion signal.
 #if USE_LINOVL
-    // Semaphore coordinating handoff between TRISC_MATH (matmul + bias) and TRISC_PACK (SFPU GELU + pack).
-    // Value 0 = MATH owns the next DEST half; value 1 = PACK owns a completed DEST half to run GELU & pack.
-    constexpr uint32_t pack_gelu_sem = semaphore::PACK_DONE;
-    MATH((t6_semaphore_init(pack_gelu_sem, 0, 1)));
-    PACK((ozaki_sfpu::t2_begin()));
+    ozaki_slice_pipe_init<false>();
+    // Semaphore and pack-thread SFPU setup coordinating TRISC_MATH (matmul + bias) and TRISC_PACK (GELU + pack).
+    ozaki_pack_gelu_pipe_init();
+#else
+    ozaki_slice_pipe_init<true>();
 #endif
 
     // Wait once for the reader kernel to finish loading all required weight slices into L1.
@@ -220,7 +213,7 @@ void kernel_main() {
                     for (uint32_t slice_idx = 0; slice_idx < num_slices_a; ++slice_idx) {
                         if (slice_idx == 0) {
                             if (flat_start > 0) {
-                                MATH((TTI_STALLWAIT(p_stall::STALL_MATH | p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+                                ozaki_math_wait_sfpu_cfg();
                             }
                             reconfig_data_format_srca(cb_input_a);
                             copy_init(cb_input_a);
@@ -235,28 +228,18 @@ void kernel_main() {
                             const uint32_t tile_base = flat_start + half * 2u;
 
                             if (slice_idx == 0) {
-                                MATH((TTI_SEMWAIT(
-                                    p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
-                                    semaphore::t6_sem(a_slice_pipe_sem),
-                                    p_stall::STALL_ON_MAX)));
+                                ozaki_slice_pipe_math_wait();
                                 for (uint32_t t = 0; t < cnt; ++t) {
                                     copy_tile(cb_input_a, tile_base + t, dest_base + t);
                                 }
-                                MATH((t6_semaphore_post<p_stall::MATH>(a_slice_pipe_sem)));
+                                ozaki_slice_pipe_math_post<false>();
                             } else {
 #if USE_LINOVL
                                 cb_wait_front(cb_quantized_slice_tmp, 1);
 #else
-                                UNPACK((TTI_SEMWAIT(
-                                    p_stall::STALL_UNPACK | p_stall::STALL_SYNC,
-                                    semaphore::t6_sem(a_slice_unpack_sem),
-                                    p_stall::STALL_ON_ZERO)));
-                                UNPACK((t6_semaphore_get<p_stall::NONE>(a_slice_unpack_sem)));
+                                ozaki_slice_pipe_unpack_acquire();
 #endif
-                                MATH((TTI_SEMWAIT(
-                                    p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
-                                    semaphore::t6_sem(a_slice_pipe_sem),
-                                    p_stall::STALL_ON_MAX)));
+                                ozaki_slice_pipe_math_wait();
                                 const uint32_t prev_base =
                                     (slice_idx - 1u) * kSliceStrideLocal + slice_tile_offset + tile_base;
                                 for (uint32_t t = 0; t < cnt; ++t) {
@@ -266,22 +249,19 @@ void kernel_main() {
                                 cb_pop_front(cb_quantized_slice_tmp, 1);
 #endif
                                 if (!sub_cfg_loaded) {
-                                    OZ_CFG_SUB();
-                                    OZ_LOAD_BINOP_REPLAY(2, false);
+                                    ozaki_binop_cfg(OzakiBinop::SUB);
+                                    ozaki_binop_load_replay<2, false>();
                                     sub_cfg_loaded = true;
                                 }
                                 for (uint32_t t = 0; t < cnt; ++t) {
                                     // DEST[dest_base + t] -= DEST[dest_base + 2 + t]
-                                    OZ_BINOP_D_FAST(dest_base + t);
+                                    ozaki_binop_tile_fast(dest_base + t);
                                 }
-                                MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-                                MATH((t6_semaphore_post<p_stall::MATH | p_stall::WAIT_SFPU>(a_slice_pipe_sem)));
+                                ozaki_math_wait_sfpu();
+                                ozaki_slice_pipe_math_post<true>();
                             }
 
-                            PACK((TTI_SEMWAIT(
-                                p_stall::STALL_TDMA | p_stall::STALL_THCON | p_stall::STALL_SYNC,
-                                semaphore::t6_sem(a_slice_pipe_sem),
-                                p_stall::STALL_ON_ZERO)));
+                            ozaki_slice_pipe_pack_wait();
                             const uint32_t cur_base =
                                 slice_idx * kSliceStrideLocal + slice_tile_offset + tile_base;
                             for (uint32_t t = 0; t < cnt; ++t) {
@@ -292,10 +272,10 @@ void kernel_main() {
                                 cb_reserve_back(cb_quantized_slice_tmp, 1);
                                 cb_push_back(cb_quantized_slice_tmp, 1);
 #else
-                                PACK((t6_semaphore_post<p_stall::PACK>(a_slice_unpack_sem)));
+                                ozaki_slice_pipe_pack_signal_unpack();
 #endif
                             }
-                            PACK((t6_semaphore_get<p_stall::PACK>(a_slice_pipe_sem)));
+                            ozaki_slice_pipe_pack_release();
                         }
                     }
                 }
@@ -322,8 +302,8 @@ void kernel_main() {
                             reconfig_data_format_srca(cb_a_slice_out);
                             copy_init(cb_a_slice_out);
                             if (!sub_cfg_loaded) {
-                                OZ_CFG_SUB();
-                                OZ_LOAD_BINOP_REPLAY(2, false);
+                                ozaki_binop_cfg(OzakiBinop::SUB);
+                                ozaki_binop_load_replay<2, false>();
                                 sub_cfg_loaded = true;
                             }
                         }
@@ -333,7 +313,7 @@ void kernel_main() {
                             copy_tile(cb_a_slice_out, prev_base + t, 2u + t);
                         }
                         for (uint32_t t = 0; t < group_size; ++t) {
-                            OZ_BINOP_D_FAST(t);
+                            ozaki_binop_tile_fast(t);
                         }
                     }
                     tile_regs_commit();
@@ -350,7 +330,7 @@ void kernel_main() {
                         pack_tile<true>(t, cb_a_slice_out, cur_base + t);
                     }
                     if (slice_idx + 1 < num_slices_a) {
-                        PACK((_llk_pack_dest_section_done_<DstSync::SyncFull, true, false>()));
+                        ozaki_tile_regs_release_preserve_dest();
                         cb_push_back(cb_quantized_slice_tmp, 1);
                     } else {
                         tile_regs_release();
@@ -412,10 +392,7 @@ void kernel_main() {
 
                 // Wait until TRISC_PACK has finished GELU + packing the previous chunk on the opposite DEST half.
                 // Only after this point is it safe to use the SFPU or touch the opposite half for bias scratch.
-                MATH((TTI_SEMWAIT(
-                    p_stall::STALL_SYNC | p_stall::STALL_SFPU | p_stall::STALL_MATH,
-                    semaphore::t6_sem(pack_gelu_sem),
-                    p_stall::STALL_ON_MAX)));
+                ozaki_pack_gelu_pipe_math_wait();
 #if HAS_BIAS
                 // Load bias into the now-free opposite DEST half and add into `accum_dest_base`.
                 const uint32_t scratch_dest_base = 4u - accum_dest_base;
@@ -424,20 +401,20 @@ void kernel_main() {
                 for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
                     copy_tile(cb_bias, col_tile_start + col_offset, scratch_dest_base + col_offset);
                 }
-                OZ_CFG_ADD();
+                ozaki_binop_cfg(OzakiBinop::ADD);
                 if (dest_half == 0) {
-                    OZ_LOAD_BINOP_REPLAY(4, false);
+                    ozaki_binop_load_replay<4, false>();
                 } else {
-                    OZ_LOAD_BINOP_REPLAY(4, true);
+                    ozaki_binop_load_replay<4, true>();
                 }
                 for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
-                    OZ_BINOP_D_FAST(col_offset);
+                    ozaki_binop_tile_fast(col_offset);
                 }
 #endif
                 // Ensure SFPU bias add is complete, zero the opposite DEST half for the next chunk's
                 // matmul accumulation, re-init matmul for the next chunk width, then hand off to PACK.
-                MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-                MATH((TT_ZEROACC(p_zeroacc::CLR_HALF, 1, 0, ADDR_MOD_1, 1u - dest_half)));
+                ozaki_math_wait_sfpu();
+                ozaki_clear_dest_half(1u - dest_half);
                 {
                     const uint32_t remaining_cols = num_col_tiles - col_tile_start - chunk_cols;
                     const uint32_t next_chunk_cols =
@@ -447,26 +424,23 @@ void kernel_main() {
                     reconfig_data_format<SrcOrder::Reverse>(cb_a_slices_all, cb_weight_slices);
                     matmul_block_init<true>(cb_a_slices_all, cb_weight_slices, 0, next_chunk_cols, 1, k_tiles_total);
                 }
-                MATH((t6_semaphore_post<p_stall::MATH | p_stall::WAIT_SFPU>(pack_gelu_sem)));
+                ozaki_pack_gelu_pipe_math_post();
 
                 // Pack thread: wait for MATH to finish this chunk, run exact-FP32 GELU in-place on
                 // DEST[accum_dest_base .. +chunk_cols-1], pack results to `cb_output`, and signal MATH.
-                PACK((TTI_SEMWAIT(
-                    p_stall::STALL_SFPU | p_stall::STALL_SYNC,
-                    semaphore::t6_sem(pack_gelu_sem),
-                    p_stall::STALL_ON_ZERO)));
+                ozaki_pack_gelu_pipe_pack_wait();
                 for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
-                    PACK((ozaki_sfpu::t2_gelu_tile(accum_dest_base + col_offset)));
+                    ozaki_pack_gelu_tile(accum_dest_base + col_offset);
                 }
-                PACK((TTI_STALLWAIT(p_stall::STALL_TDMA, p_stall::WAIT_SFPU)));
+                ozaki_pack_wait_sfpu();
                 for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
                     pack_tile<true>(
                         accum_dest_base + col_offset, cb_output, m_off * max_col_tiles + col_tile_start + col_offset);
                 }
-                PACK((t6_semaphore_get<p_stall::PACK>(pack_gelu_sem)));
+                ozaki_pack_gelu_pipe_pack_release();
             }
         }
-        PACK((ozaki_sfpu::t2_end()));
+        ozaki_pack_gelu_end();
         tile_regs_commit();
         tile_regs_wait();
         tile_regs_release();
@@ -513,15 +487,15 @@ void kernel_main() {
                     for (uint32_t r = 0; r < m_sub; ++r) {
                         copy_tile(cb_bias, col_tile_start, 4 + r);
                     }
-                    OZ_CFG_ADD();
-                    OZ_LOAD_BINOP_REPLAY(4, false);
+                    ozaki_binop_cfg(OzakiBinop::ADD);
+                    ozaki_binop_load_replay<4, false>();
                     for (uint32_t r = 0; r < m_sub; ++r) {
-                        OZ_BINOP_D_FAST(r);
+                        ozaki_binop_tile_fast(r);
                     }
 #endif
 #if HAS_GELU
                     for (uint32_t r = 0; r < m_sub; ++r) {
-                        OZ_GELU3_TILE(r);
+                        ozaki_gelu3_tile(r);
                     }
 #endif
 #if HAS_RESID
@@ -533,11 +507,11 @@ void kernel_main() {
                         copy_tile(cb_residual, (m_start + r) * max_col_tiles + col_tile_start, 4 + r);
                     }
 #if !HAS_BIAS || HAS_GELU
-                    OZ_CFG_ADD();
-                    OZ_LOAD_BINOP_REPLAY(4, false);
+                    ozaki_binop_cfg(OzakiBinop::ADD);
+                    ozaki_binop_load_replay<4, false>();
 #endif
                     for (uint32_t r = 0; r < m_sub; ++r) {
-                        OZ_BINOP_D_FAST(r);
+                        ozaki_binop_tile_fast(r);
                     }
 #endif
                     tile_regs_commit();
@@ -557,7 +531,7 @@ void kernel_main() {
                     reconfig_data_format<SrcOrder::Reverse>(cb_a_slices_all, cb_weight_slices);
                     matmul_block_init<true>(cb_a_slices_all, cb_weight_slices, 0, chunk_cols, 1, k_tiles_total);
                     if (cache_bias_in_dest && m_off > 0u) {
-                        MATH((TT_ZEROACC(p_zeroacc::CLR_HALF, 1, 0, ADDR_MOD_1, 0)));
+                        ozaki_clear_dest_half(0);
                     }
                     for (uint32_t pair_idx = 0; pair_idx < num_slice_pairs; ++pair_idx) {
                         const uint32_t a_tile_offset =
@@ -585,18 +559,18 @@ void kernel_main() {
                             copy_tile(cb_bias, col_tile_start + col_offset, 4 + col_offset);
                         }
                         if (HAS_GELU || (col_tile_start == 0u && m_off == 0u)) {
-                            OZ_CFG_ADD();
-                            OZ_LOAD_BINOP_REPLAY(4, false);
+                            ozaki_binop_cfg(OzakiBinop::ADD);
+                            ozaki_binop_load_replay<4, false>();
                         }
                     }
                     for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
                         // DEST[col_offset] += DEST[col_offset + 4]
-                        OZ_BINOP_D_FAST(col_offset);
+                        ozaki_binop_tile_fast(col_offset);
                     }
 #endif
 #if HAS_GELU
                     for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
-                        OZ_GELU3_TILE(col_offset);
+                        ozaki_gelu3_tile(col_offset);
                     }
 #endif
 #if HAS_RESID
@@ -609,12 +583,12 @@ void kernel_main() {
                     }
 #if !HAS_BIAS || HAS_GELU
                     // Re-configure SFPU ADD macro if it was not already set by bias (or was overwritten by GELU).
-                    OZ_CFG_ADD();
-                    OZ_LOAD_BINOP_REPLAY(4, false);
+                    ozaki_binop_cfg(OzakiBinop::ADD);
+                    ozaki_binop_load_replay<4, false>();
 #endif
                     for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
                         // DEST[col_offset] += DEST[col_offset + 4]
-                        OZ_BINOP_D_FAST(col_offset);
+                        ozaki_binop_tile_fast(col_offset);
                     }
 #endif
                     tile_regs_commit();
@@ -623,7 +597,7 @@ void kernel_main() {
                         pack_tile<true>(col_offset, cb_output, m_off * max_col_tiles + col_tile_start + col_offset);
                     }
                     if (cache_bias_in_dest && (m_off + 1u < cur_m)) {
-                        PACK((_llk_pack_dest_section_done_<DstSync::SyncFull, true, false>()));
+                        ozaki_tile_regs_release_preserve_dest();
                     } else {
                         tile_regs_release();
                     }
