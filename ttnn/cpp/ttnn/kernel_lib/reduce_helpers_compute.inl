@@ -954,6 +954,15 @@ ALWI void reduce(
         static_assert(
             within_tile == ReduceWithinTile::Skip || dfb_has_32x32_tiles<input_dfb_id>(),
             "ReduceWithinTile::Collapse needs 32x32 tiles: sfpu_reduce assumes four 16x16 faces");
+#ifndef ARCH_QUASAR
+        constexpr bool is_5bit_exponent = ckernel::IS_A_FORMAT(static_cast<uint32_t>(reduce_format));
+#else
+        constexpr bool is_5bit_exponent = reduce_format == DataFormat::Float16;
+#endif
+        static_assert(
+            within_tile == ReduceWithinTile::Skip || DST_ACCUM_MODE || !is_5bit_exponent,
+            "ReduceWithinTile::Collapse reads 16-bit DEST as Float16_b, so 5-bit exponent input needs "
+            "fp32_dest_acc_en");
         // One row/column mask cannot express a 2-D partial corner, so REDUCE_SCALAR rejects partial.
         if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
             ASSERT(!has_partial);

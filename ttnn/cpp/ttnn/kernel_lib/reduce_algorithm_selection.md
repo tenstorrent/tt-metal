@@ -135,7 +135,8 @@ Compile-time or debug-assert errors cover these:
 
 - SUM and AVG only; float formats only (no Int32/UInt32), and Float32 only with `ReduceFp32Mode::Fast` and an input
   CB that is not `UnpackToDestFp32`.
-- `ReduceWithinTile::Collapse`: 32x32 tiles only.
+- `ReduceWithinTile::Collapse`: 32x32 tiles only, and 5-bit exponent input (such as Float16) needs
+  `fp32_dest_acc_en`.
 - `Accumulate`: the accumulator `dst_index` must be 0.
 - `REDUCE_SCALAR`: no partial edge, contiguous rows.
 - `ReduceWithinTile::Skip`: no partial edge.
