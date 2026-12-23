@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 import diffusers
 import numpy as np
@@ -29,14 +29,12 @@ from ...utils import cache
 from ...utils.padding import PaddingConfig
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch, to_torch
 from ...utils.tracing import StateTensor, Tracer
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 from .prompt_encoder import PromptEncoder
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-
-_T = TypeVar("_T")
 
 # The image sizes (width, height) a pipeline supports by default: the square sizes the inference
 # server offers. Other aspect ratios would need padding the latents to whole tiles per device.
@@ -45,56 +43,83 @@ _DEFAULT_RESOLUTIONS = ((1024, 1024), (2048, 2048))
 # The parallel layout per mesh shape: the DiT's SP and TP axes, the text encoder's TP axis, the VAE's
 # channel (TP) and row (H) axes, and the CCL links and topology.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
-    (1, 8): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "encoder_tp_axis": 1,
-        "vae_tp_axis": 1,
-        "vae_h_axis": 0,
-        "num_links": 1,
-        "topology": ttnn.Topology.Linear,
-    },
+    (2, 2): dict(
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
+        vae_h_axis=0,
+        num_links=2,
+        topology=ttnn.Topology.Linear,
+    ),
+    (1, 8): dict(
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
+        vae_h_axis=0,
+        num_links=1,
+        topology=ttnn.Topology.Linear,
+    ),
     # SP4/TP2 denoised Klein 1% faster than SP2/TP4 at 1024². TP2 + H4 decoded faster than H2xW4 or H4xW2
     # without TP (0.47 s against 0.78 and 0.56).
-    (2, 4): {
-        "sp_axis": 1,
-        "tp_axis": 0,
-        "encoder_tp_axis": 1,
-        "vae_tp_axis": 0,
-        "vae_h_axis": 1,
-        "num_links": 1,
-        "topology": ttnn.Topology.Linear,
-    },
+    (2, 4): dict(
+        sp_axis=1,
+        tp_axis=0,
+        encoder_tp_axis=1,
+        vae_tp_axis=0,
+        vae_h_axis=1,
+        num_links=1,
+        topology=ttnn.Topology.Linear,
+    ),
+    (4, 8): dict(
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=0,
+        vae_h_axis=1,
+        num_links=2,
+        topology=ttnn.Topology.Linear,
+    ),
 }
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
-    (2, 2): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "encoder_tp_axis": 1,
-        "vae_tp_axis": 1,
-        "vae_h_axis": 0,
-        "num_links": 2,
-        "topology": ttnn.Topology.Linear,
-    },
-    (2, 4): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "encoder_tp_axis": 1,
-        "vae_tp_axis": 1,
-        "vae_h_axis": 0,
-        "num_links": 2,
-        "topology": ttnn.Topology.Linear,
-    },
-    (4, 8): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "encoder_tp_axis": 1,
-        "vae_tp_axis": 0,
-        "vae_h_axis": 1,
-        "num_links": 2,
-        "topology": ttnn.Topology.Linear,
-    },
+    (2, 2): dict(
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
+        vae_h_axis=0,
+        num_links=2,
+        topology=ttnn.Topology.Linear,
+    ),
+    (1, 8): dict(
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
+        vae_h_axis=0,
+        num_links=1,
+        topology=ttnn.Topology.Linear,
+    ),
+    (2, 4): dict(
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
+        vae_h_axis=0,
+        num_links=2,
+        topology=ttnn.Topology.Linear,
+    ),
+    (4, 8): dict(
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=0,
+        vae_h_axis=1,
+        num_links=2,
+        topology=ttnn.Topology.Linear,
+    ),
 }
 
 
@@ -126,6 +151,22 @@ class _DenoiseState:
 
 
 class Flux2Pipeline(PipelineAPIMixin):
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        presets = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
+        if tuple(mesh_shape) not in presets:
+            raise ValueError(f"{cls.__name__} has no preset for a {tuple(mesh_shape)} mesh")
+        return {**presets[tuple(mesh_shape)], **overrides}
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        # Every preset runs Linear.
+        params = {
+            "l1_small_size": 65536,  # the VAE's conv2d needs L1_SMALL buffers
+            **fabric_params(mesh_shape, ttnn.Topology.Linear),
+        }
+        return with_device_overrides(params, overrides)
+
     def __init__(
         self,
         *,
@@ -396,14 +437,7 @@ class Flux2Pipeline(PipelineAPIMixin):
     def create_pipeline(
         *,
         mesh_device: ttnn.MeshDevice,
-        sp_axis: int | None = None,
-        tp_axis: int | None = None,
-        encoder_tp_axis: int | None = None,
-        vae_tp_axis: int | None = None,
-        vae_h_axis: int | None = None,
-        vae_w_axis: int | None = None,
-        num_links: int | None = None,
-        topology: ttnn.Topology | None = None,
+        pipeline_config: dict | None = None,
         width: int = 1024,
         height: int = 1024,
         resolutions: Sequence[tuple[int, int]] = _DEFAULT_RESOLUTIONS,
@@ -414,33 +448,18 @@ class Flux2Pipeline(PipelineAPIMixin):
         vae_use_conv3d: bool = False,
         shard_prompt: bool = True,
     ) -> Flux2Pipeline:
-        """Build a pipeline; the parallel layout arguments left as ``None`` come from the mesh's preset.
+        """Build a pipeline with the layout of ``pipeline_config`` (`get_pipeline_config`), by default the mesh's.
 
-        The VAE axes come from the preset only when none of them is given. The presets do not set
-        ``is_fsdp`` or ``dynamic_load``: FLUX.2-dev needs both on 2x2, Klein neither.
+        The presets do not set ``is_fsdp`` or ``dynamic_load``: FLUX.2-dev needs both on 2x2, Klein neither.
 
         With ``dynamic_load``, loading a component releases the traces that depend on the weights it
         evicts, and the next traced call captures them again, so serving should run without it.
         """
-        mesh_shape = tuple(mesh_device.shape)
-        preset = (_PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH).get(mesh_shape)
-
-        def from_preset(name: str, value: _T | None) -> _T:
-            if value is not None:
-                return value
-            if preset is None:
-                msg = f"{name} is required: there is no FLUX.2 preset for mesh shape {mesh_shape}"
-                raise ValueError(msg)
-            return preset[name]
-
-        sp_axis = from_preset("sp_axis", sp_axis)
-        tp_axis = from_preset("tp_axis", tp_axis)
-        encoder_tp_axis = from_preset("encoder_tp_axis", encoder_tp_axis)
-        num_links = from_preset("num_links", num_links)
-        topology = from_preset("topology", topology)
-        if vae_tp_axis is None and vae_h_axis is None and vae_w_axis is None:
-            vae_tp_axis = from_preset("vae_tp_axis", vae_tp_axis)
-            vae_h_axis = from_preset("vae_h_axis", vae_h_axis)
+        if pipeline_config is None:
+            pipeline_config = Flux2Pipeline.get_pipeline_config(mesh_device.shape)
+        sp_axis = pipeline_config["sp_axis"]
+        tp_axis = pipeline_config["tp_axis"]
+        encoder_tp_axis = pipeline_config["encoder_tp_axis"]
 
         dit_parallel_config = DiTGParallelConfigNoCFG(
             tensor_parallel=ParallelFactor(factor=int(mesh_device.shape[tp_axis]), mesh_axis=tp_axis),
@@ -450,7 +469,10 @@ class Flux2Pipeline(PipelineAPIMixin):
             tensor_parallel=ParallelFactor(factor=int(mesh_device.shape[encoder_tp_axis]), mesh_axis=encoder_tp_axis)
         )
         vae_parallel = Flux2VaeParallelConfig.from_axes(
-            mesh_device, tp_axis=vae_tp_axis, h_axis=vae_h_axis, w_axis=vae_w_axis
+            mesh_device,
+            tp_axis=pipeline_config["vae_tp_axis"],
+            h_axis=pipeline_config["vae_h_axis"],
+            w_axis=pipeline_config.get("vae_w_axis"),
         )
 
         return Flux2Pipeline(
@@ -459,8 +481,8 @@ class Flux2Pipeline(PipelineAPIMixin):
             parallel_config=dit_parallel_config,
             encoder_parallel_config=encoder_parallel_config,
             vae_parallel=vae_parallel,
-            topology=topology,
-            num_links=num_links,
+            topology=pipeline_config["topology"],
+            num_links=pipeline_config["num_links"],
             width=width,
             height=height,
             resolutions=resolutions,

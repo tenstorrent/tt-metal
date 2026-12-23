@@ -44,14 +44,21 @@ The initial noise is drawn as diffusers draws it, so the same seed gives the sam
 
 ## Parallelism
 
-`Flux2Pipeline.create_pipeline` takes the parallel layout from a preset per mesh shape, for any
-argument left as `None`:
+`Flux2Pipeline.create_pipeline` takes the parallel layout as `pipeline_config=`, by default
+`Flux2Pipeline.get_pipeline_config(mesh_shape)`: the mesh shape's entry in the chip type's table (a shape it has no
+entry for raises). A different layout is
+`pipeline_config=Flux2Pipeline.get_pipeline_config(mesh_shape, sp_axis=..., ...)`, and
+`Flux2Pipeline.get_device_params(mesh_shape)` opens the mesh with the Linear fabric; a layout that needs other device
+settings passes them as overrides, e.g. `fabric_config=ttnn.FabricConfig.FABRIC_1D_RING` for Ring:
 
 | Mesh                | Transformer | VAE       |
 | ------------------- | ----------- | --------- |
+| WH 2x2              | SP 2, TP 2  | TP 2, H 2 |
 | WH 1x8              | SP 1, TP 8  | TP 8      |
 | WH 2x4 (T3K)        | SP 4, TP 2  | TP 2, H 4 |
+| WH 4x8 (Galaxy)     | SP 4, TP 8  | TP 4, H 8 |
 | BH 2x2 (QuietBox 2) | SP 2, TP 2  | TP 2, H 2 |
+| BH 1x8              | SP 1, TP 8  | TP 8      |
 | BH 2x4 (LoudBox)    | SP 2, TP 4  | TP 4, H 2 |
 | BH 4x8 (Galaxy)     | SP 4, TP 8  | TP 4, H 8 |
 
@@ -63,7 +70,7 @@ depend on it, so they are captured again on the next traced call.
 
 The device's `trace_region_size` must hold all traces at once: for Klein's default resolutions, four
 denoising traces and the VAE traces. They take 42.2 MB on a BH QuietBox 2 and fit in 31 MB on a T3K.
-The Klein tests reserve 50 MB (`line_params_flux2_klein`), which is enough on a BH Galaxy.
+The Klein tests reserve 50 MB (the rows of `test_pipeline_sizes_and_editing`), which is enough on a BH Galaxy.
 
 ## Tests
 
