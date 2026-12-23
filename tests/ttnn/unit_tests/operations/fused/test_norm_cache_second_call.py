@@ -24,6 +24,7 @@ import torch.nn.functional as F
 
 import ttnn
 from tests.ttnn.unit_tests.operations.test_utils import check_second_call_through_cache
+from tests.ttnn.unit_tests.operations.fused.group_norm_test_utils import gn_mask_dtype
 
 EPS = 1e-5
 
@@ -112,9 +113,7 @@ def test_group_norm_height_sharded_second_call(device, isolate_program_cache):
         )
         tt_input = ttnn.to_memory_config(tt_input, sharded_mem_config)
 
-        tt_mask = ttnn.to_device(
-            ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B), device
-        )
+        tt_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, gn_mask_dtype()), device)
         tt_gamma, tt_beta = (
             ttnn.from_torch(
                 ttnn.create_group_norm_weight_bias_rm(torch_tensor, C, grid_size.y),

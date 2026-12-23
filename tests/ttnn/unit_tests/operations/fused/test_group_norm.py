@@ -19,6 +19,7 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, is_wormhole_b0
 from tests.ttnn.unit_tests.base_functionality.test_bh_20_cores_sharding import skip_if_not_blackhole_20_cores
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
+from tests.ttnn.unit_tests.operations.fused.group_norm_test_utils import gn_mask_dtype, skip_if_grid_too_small
 
 statistics_backend_values, statistics_backend_ids = (True, False), ("two_pass", "tile_reduction")
 
@@ -300,6 +301,7 @@ def test_group_norm_with_height_sharded(device, N, C, H, W, num_groups, use_welf
     torch.manual_seed(0)
 
     grid_size = ttnn.CoreGrid(y=1, x=8)
+    skip_if_grid_too_small(device, grid_size)
 
     torch_input_tensor = torch.rand((N, C, H, W), dtype=torch.bfloat16)
     torch_weight = torch.rand((C,), dtype=torch.bfloat16)
@@ -319,7 +321,7 @@ def test_group_norm_with_height_sharded(device, N, C, H, W, num_groups, use_welf
     )
 
     # input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     gamma = ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.y)
@@ -394,6 +396,7 @@ def test_group_norm_with_height_sharded_optional_weight_bias(device, N, C, H, W,
     torch.manual_seed(0)
 
     grid_size = ttnn.CoreGrid(y=1, x=8)
+    skip_if_grid_too_small(device, grid_size)
 
     torch_input_tensor = torch.rand((N, C, H, W), dtype=torch.bfloat16)
     torch_weight = torch.rand((C,), dtype=torch.bfloat16) if has_weight else None
@@ -413,7 +416,7 @@ def test_group_norm_with_height_sharded_optional_weight_bias(device, N, C, H, W,
     )
 
     # input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     gamma_t, beta_t = None, None
@@ -502,7 +505,7 @@ def test_group_norm_height_sharded_non_tile_aligned(device, N, C, H, W, num_grou
     )
     input_tensor = ttnn.tilize_with_zero_padding(input_tensor, use_multicore=True)
 
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     gamma = ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.y)
@@ -598,7 +601,7 @@ def test_group_norm_block_sharded_non_tile_aligned(
     )
     input_tensor = ttnn.tilize_with_zero_padding(input_tensor, use_multicore=True)
 
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     gamma = ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.y)
@@ -664,6 +667,7 @@ def test_group_norm_with_block_sharded_v2_8x4_grid(device, N, C, H, W, num_group
     torch.manual_seed(0)
 
     grid_size = ttnn.CoreGrid(y=4, x=8)
+    skip_if_grid_too_small(device, grid_size)
 
     # torch input tensor
     torch_input_tensor = torch.rand((N, C, H, W), dtype=torch.bfloat16)
@@ -685,7 +689,7 @@ def test_group_norm_with_block_sharded_v2_8x4_grid(device, N, C, H, W, num_group
     )
 
     # input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     # gamma/beta
@@ -811,7 +815,7 @@ def test_group_norm_with_offset_shard_grid(device, shape, core_grid, grid_offset
         memory_config=ttnn.L1_MEMORY_CONFIG,
     )
 
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, channel_cores, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, channel_cores, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     gamma = ttnn.create_group_norm_weight_bias_rm(torch_weight, C, channel_cores)
@@ -880,6 +884,7 @@ def test_group_norm_with_block_sharded_v2_8x8_grid(device, N, C, H, W, num_group
         pytest.skip()
 
     grid_size = ttnn.CoreGrid(y=8, x=8)
+    skip_if_grid_too_small(device, grid_size)
 
     # torch input tensor
     torch_input_tensor = torch.rand((N, C, H, W), dtype=torch.bfloat16)
@@ -901,7 +906,7 @@ def test_group_norm_with_block_sharded_v2_8x8_grid(device, N, C, H, W, num_group
     )
 
     # input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     # gamma/beta
@@ -983,6 +988,7 @@ def test_group_norm_with_block_sharded_v2_8x8_grid_tile_layout(
         pytest.skip()
 
     grid_size = ttnn.CoreGrid(y=8, x=8)
+    skip_if_grid_too_small(device, grid_size)
 
     # torch input tensor
     torch_input_tensor = torch.rand((N, C, H, W), dtype=torch.bfloat16)
@@ -1004,7 +1010,7 @@ def test_group_norm_with_block_sharded_v2_8x8_grid_tile_layout(
     )
 
     # input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     # gamma/beta
@@ -1196,7 +1202,7 @@ def test_sdxl_base_group_norm_bh(device, input_shape, specify_grid, perf_test_mo
     )
 
     # Generate input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, core_grid.x, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, core_grid.x, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     # Execute ttnn group_norm
@@ -1455,6 +1461,7 @@ def test_group_norm_no_input_mask(device, N, C, H, W, num_groups, use_welford, s
     torch.manual_seed(0)
     input_shape = (N, C, H, W)
     grid_size = ttnn.CoreGrid(y=4, x=4)
+    skip_if_grid_too_small(device, grid_size)
 
     # Execute torch group_norm
     torch_input_tensor = torch.rand(input_shape, dtype=torch.float32)
@@ -1667,8 +1674,8 @@ def test_group_norm_negative_mask_short_shard(device, grid_y, grid_x, rows_per_c
         device=device,
         memory_config=sharded_mem_config,
     )
-    input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, G, 1, ttnn.bfloat8_b), device)
-    negative_mask = ttnn.to_device(ttnn.create_group_norm_input_negative_mask(C, G, 1, ttnn.bfloat8_b), device)
+    input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, G, 1, gn_mask_dtype()), device)
+    negative_mask = ttnn.to_device(ttnn.create_group_norm_input_negative_mask(C, G, 1, gn_mask_dtype()), device)
     compute_config = ttnn.init_device_compute_kernel_config(
         device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=fp32_dest_acc_en
     )
@@ -2422,6 +2429,7 @@ def test_group_norm_sharded_all_config(
     # Cover the two-pass and tile-reduction paths across the fp32/bf16 input x fp32/bf16 gamma-beta
     # matrix. Sharded GroupNorm supports ROW_MAJOR and TILE layouts on both paths.
     grid = ttnn.CoreGrid(y=grid_y, x=grid_x)
+    skip_if_grid_too_small(device, grid)
     torch.manual_seed(0)
     x = torch.rand((N, C, H, W), dtype=torch.float32)
     w = torch.rand((C,), dtype=torch.float32)
@@ -2439,7 +2447,7 @@ def test_group_norm_sharded_all_config(
     xt = x.permute(0, 2, 3, 1).view(N, 1, W * H, C)
     xt = ttnn.from_torch(xt, dtype=in_dtype, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, grid.y, ttnn.DataType.BFLOAT8_B), device)
+    mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, grid.y, gn_mask_dtype()), device)
     gamma = ttnn.create_group_norm_weight_bias_rm(w, C, grid.y)
     beta = ttnn.create_group_norm_weight_bias_rm(b, C, grid.y)
     gt = ttnn.from_torch(
@@ -2564,7 +2572,7 @@ def test_group_norm_sharded_dirty_padding(device, grid_y, grid_x, padding_value,
                 C,
                 G,
                 grid_size.y,
-                ttnn.DataType.BFLOAT8_B,
+                gn_mask_dtype(),
                 rows_in_last_tile=(HW % 32) if mask_mode == "doubled" else 0,
             ),
             device,
@@ -2654,7 +2662,7 @@ def test_group_norm_sharded_dirty_padding_tile_aligned_groups(
                 C,
                 G,
                 grid_size.y,
-                ttnn.DataType.BFLOAT8_B,
+                gn_mask_dtype(),
                 rows_in_last_tile=(HW % 32) if mask_mode == "doubled" else 0,
             ),
             device,
