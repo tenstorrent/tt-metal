@@ -96,3 +96,16 @@ def test_binary_nd_sharded_on_second_sub_device(device, inputs_nd_sharded, expli
     finally:
         device.clear_loaded_sub_device_manager()
         device.remove_sub_device_manager(manager)
+
+
+def test_binary_scalar_nd_sharded_input_with_specless_memory_config(device):
+    """The output's config names a layout but no shard spec, and an ND-sharded input has no 2D spec to inherit."""
+    # Integers that bfloat16 holds exactly, different in every tile, so a misplaced shard shows.
+    torch_a = (torch.arange(128 * 32).reshape(SHAPE) % 251).bfloat16()
+    a = to_device(device, torch_a, nd_shard_config())
+    assert a.memory_config().shard_spec is None
+
+    out = ttnn.add(a, 4.0, memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG)
+
+    assert out.memory_config().shard_spec is not None
+    assert torch.equal(ttnn.to_torch(out), torch_a + 4.0)
