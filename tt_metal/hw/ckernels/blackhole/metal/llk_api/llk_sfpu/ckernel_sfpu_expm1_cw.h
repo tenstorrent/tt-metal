@@ -41,15 +41,19 @@ constexpr float CW_EXPM1_H_TOP0 = 8.3751315251e-03f;
 // A 32-bit literal as two separate SFPLOADI instructions. sfpi emits the same two instructions for a literal, but
 // always next to each other; split, each one can sit between a multiply-add and the instruction that reads its
 // result, where the reader would otherwise wait one cycle.
-// Low half: LReg = {0, bits[15:0]}, writes the whole register.
-template <typename V>
-sfpi_inline V expm1_cw_literal_low(std::uint32_t bits) {
-    return __builtin_rvtt_sfploadi(ckernel::instrn_buffer, bits & 0xFFFFu, 0, 0, sfpi::SFPLOADI_MOD0_USHORT);
+// BITS is a template parameter so that it is a compile-time constant: given a run-time value the builtin does not
+// fail, it builds the instruction at run time. Its `insn` and `id` arguments serve that case only and are 0 here.
+// Low half: LReg = {0, BITS[15:0]}, writes the whole register.
+template <std::uint32_t BITS, typename V>
+sfpi_inline V expm1_cw_literal_low() {
+    return __builtin_rvtt_sfploadi(
+        ckernel::instrn_buffer, BITS & 0xFFFFu, 0 /* insn */, 0 /* id */, sfpi::SFPLOADI_MOD0_USHORT);
 }
-// High half: LReg[31:16] = bits[31:16], LReg[15:0] kept. `low` is what expm1_cw_literal_low returned for the same bits.
-template <typename V>
-sfpi_inline V expm1_cw_literal_high(V low, std::uint32_t bits) {
-    return __builtin_rvtt_sfploadi_lv(ckernel::instrn_buffer, low.get(), bits >> 16, 0, 0, sfpi::SFPLOADI_MOD0_UPPER);
+// High half: LReg[31:16] = BITS[31:16], LReg[15:0] kept. `low` is what expm1_cw_literal_low returned for the same BITS.
+template <std::uint32_t BITS, typename V>
+sfpi_inline V expm1_cw_literal_high(V low) {
+    return __builtin_rvtt_sfploadi_lv(
+        ckernel::instrn_buffer, low.get(), BITS >> 16, 0 /* insn */, 0 /* id */, sfpi::SFPLOADI_MOD0_UPPER);
 }
 
 /**
@@ -91,6 +95,9 @@ sfpi_inline sfpi::vFloat expm1_cw_clamped(
     //   tmp = x * inv_ln2 + c231;  k_f = tmp - c231;  r = k_f * neg_ln2_hi + x;  r = r + k_f * neg_ln2_lo;
     //   h = r * PolynomialEvaluator::eval(r, 1.0f, ..., h_top1, h_top0);
     //   two_k = setexp(1.0f, as<vInt>(tmp) - kC231Bias);  return (two_k - 1.0f) + two_k * h;
+    // The Wormhole copy of this helper (wormhole_b0/.../ckernel_sfpu_expm1_cw.h) keeps that straightforward form on
+    // purpose: this order is tuned and measured on Blackhole only. Constants, coefficients and float steps are the
+    // same in both files, so a change to the numerics has to be made in both.
 
     // Clamp to prevent exponent underflow (k < -127 wraps setexp)
     x = sfpi::max(x, -87.0f);
@@ -100,9 +107,9 @@ sfpi_inline sfpi::vFloat expm1_cw_clamped(
     sfpi::vFloat tmp = x * inv_ln2 + c231;
     // 0x4B3FFF81 = 0x4B400000 - 127: fuses k_int ISUB + bias IADD into a single ISUB
     constexpr std::uint32_t kC231Bias = 0x4B3FFF81;
-    sfpi::vInt k_bits = expm1_cw_literal_low<sfpi::vInt>(kC231Bias);
+    sfpi::vInt k_bits = expm1_cw_literal_low<kC231Bias, sfpi::vInt>();
     sfpi::vFloat k_f = tmp - c231;
-    k_bits = expm1_cw_literal_high(k_bits, kC231Bias);
+    k_bits = expm1_cw_literal_high<kC231Bias>(k_bits);
     sfpi::vFloat r = k_f * neg_ln2_hi + x;
     k_bits = sfpi::as<sfpi::vInt>(tmp) - k_bits;
     r = r + k_f * neg_ln2_lo;
@@ -115,9 +122,9 @@ sfpi_inline sfpi::vFloat expm1_cw_clamped(
     constexpr float h_first = 1.6666433215e-01f;
 #endif
     constexpr std::uint32_t h_first_bits = __builtin_bit_cast(std::uint32_t, h_first);
-    sfpi::vFloat h_coeff = expm1_cw_literal_low<sfpi::vFloat>(h_first_bits);
+    sfpi::vFloat h_coeff = expm1_cw_literal_low<h_first_bits, sfpi::vFloat>();
     sfpi::vFloat h = h_top1 + r * h_top0;
-    h_coeff = expm1_cw_literal_high(h_coeff, h_first_bits);
+    h_coeff = expm1_cw_literal_high<h_first_bits>(h_coeff);
     h = h_coeff + r * h;
 #ifdef INP_FLOAT32
     h = 1.6666504741e-01f + r * h;
