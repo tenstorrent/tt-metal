@@ -580,16 +580,14 @@ inline void _sfpu_exp_fp32_load_imm32_() {
 // The steps of _sfpu_exp_fp32_accurate_<false> for one vector, as _sfpu_exp_fp32_accurate_tti_ issues them. The
 // vector lives in three LREGs: F holds the input, then the reduced argument f, then r; I holds a / ln2, then its
 // rounded value as an integer; R holds that value as a float, then the Horner accumulator, then y. Each function
-// issues one instruction (tail: nine), with the same operand roles as the sfpi form.
-template <std::uint32_t F, std::uint32_t I, std::uint32_t R>
+// issues one instruction (tail: nine), with the same operand roles as the sfpi form. DEST_OFFSET is where the
+// vector is loaded from, relative to the DEST counter at the start of its group of vectors.
+template <std::uint32_t F, std::uint32_t I, std::uint32_t R, std::uint32_t DEST_OFFSET>
 struct ExpFp32Vector {
     // LREG that both vectors share: the next Horner coefficient, then e in the tail; the fp32 scale before that.
     static constexpr std::uint32_t SHARED = p_sfpu::LREG6;
 
-    template <std::uint32_t DEST_OFFSET>
-    static inline void load() {
-        TTI_SFPLOAD(F, InstrModLoadStore::DEFAULT, ADDR_MOD_7, DEST_OFFSET);
-    }
+    static inline void load() { TTI_SFPLOAD(F, InstrModLoadStore::DEFAULT, ADDR_MOD_7, DEST_OFFSET); }
     // a *= scale, the fp32 scale held in SHARED
     static inline void scale_fp32() { TTI_SFPMUL(F, SHARED, p_sfpu::LCONST_0, F, 0); }
     // a *= scale, the bf16 scale as the SFPMULI immediate (TT_: it may be a runtime value)
@@ -653,10 +651,10 @@ struct ExpFp32Vector {
  * into LREG6 in turn, each right before the pair of Horner steps that reads it, and the tails then use LREG6 for
  * the biased exponent.
  *
- * A pair is 54 instructions (56 with SCALE_EN). Blackhole splits each thread's 32-entry replay buffer: slots
- * [0, ckernel::math::replay_buf_offset) belong to the SFPU and the rest hold the FPU ops' recorded sequences
- * (matmul records its MVMUL sequence there once per matmul_init and replays it on every matmul_tiles). So only the
- * first 16 instructions of a pair are recorded and replayed; the rest are issued inline per pair.
+ * A pair is 54 instructions (56 with a bf16 scale, 58 with an fp32 scale). Blackhole splits each thread's 32-entry
+ * replay buffer: slots [0, ckernel::math::replay_buf_offset) belong to the SFPU and the rest hold the FPU ops' recorded
+ * sequences (matmul records its MVMUL sequence there once per matmul_init and replays it on every matmul_tiles). So
+ * only the first 16 instructions of a pair are recorded and replayed; the rest are issued inline per pair.
  *
  * A bf16 scale (SCALE_FP32 false) is the immediate of an SFPMULI recorded into the head. An fp32 scale (SCALE_FP32)
  * does not fit an immediate, so it is loaded into LREG6 (two SFPLOADIs) before each pair: LREG6 is free between the
@@ -676,8 +674,8 @@ struct ExpFp32Vector {
  */
 template <bool SCALE_EN, int ITERATIONS, bool SCALE_FP32 = false>
 inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_factor) {
-    using A = ExpFp32Vector<p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG2>;
-    using B = ExpFp32Vector<p_sfpu::LREG3, p_sfpu::LREG4, p_sfpu::LREG5>;
+    using A = ExpFp32Vector<p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG2, 0 /*DEST_OFFSET*/>;
+    using B = ExpFp32Vector<p_sfpu::LREG3, p_sfpu::LREG4, p_sfpu::LREG5, 2 /*DEST_OFFSET*/>;
     constexpr std::uint32_t SHARED = A::SHARED;
     constexpr std::uint32_t C4 = p_sfpu::LREG7;
 
@@ -691,67 +689,55 @@ inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_fact
     };
     auto load_p1 = [] { _sfpu_exp_fp32_load_imm32_<SHARED, Converter::as_uint(EXP_FP32_P1)>(); };
 
-    // Instructions the head emits; MUST match the lambda exactly (load_replay_buf does not check the count, and a
-    // mismatch misaligns every replay). Per vector: SFPLOAD, [SFPMUL or SFPMULI scale], SFPMUL, SFP_STOCH_RND,
+    // Instructions the head emits for a pair; MUST match the lambda exactly (load_replay_buf does not check the count,
+    // and a mismatch misaligns every replay). Per vector: SFPLOAD, [SFPMUL or SFPMULI scale], SFPMUL, SFP_STOCH_RND,
     // SFPCAST, 2 SFPMAD (f), SFPLOADI r0 = 7 + SCALE_EN; without a scale the two SFPLOADIs of P1 fill the window.
-    constexpr std::uint32_t HEAD_LEN = 16;
+    constexpr std::uint32_t HEAD_VECTOR_LEN = 7 + (SCALE_EN ? 1 : 0);
+    constexpr std::uint32_t HEAD_P1_LEN = SCALE_EN ? 0 : 2;
+    constexpr std::uint32_t HEAD_LEN = 2 * HEAD_VECTOR_LEN + HEAD_P1_LEN;
+    static_assert(HEAD_LEN == 16, "with and without a scale a pair's head is 16 instructions: replay slots [0, 16)");
     static_assert(HEAD_LEN <= ckernel::math::replay_buf_offset, "the head must stay inside the SFPU's replay slots");
 
-    // Both vectors from the two DEST loads to r0. A result that an SFPMUL or SFPMAD writes for one vector is read
-    // two instructions later, behind the same step of the other vector.
-    auto head = [exp_base_scale_factor, load_p1] {
-        A::template load<0>();
-        B::template load<2>();
+    // head and rest take the vectors to compute as arguments, (A, B) for a pair and (A) for the last vector of an odd
+    // ITERATIONS, and issue every step for each of them in turn.
+    //
+    // The vectors from their DEST loads to r0. With two vectors, a result that an SFPMUL or SFPMAD writes for one
+    // vector is read two instructions later, behind the same step of the other vector.
+    auto head = [exp_base_scale_factor, load_p1](auto... v) {
+        (v.load(), ...);
         if constexpr (SCALE_EN && SCALE_FP32) {
-            A::scale_fp32();
-            B::scale_fp32();
+            (v.scale_fp32(), ...);
         } else if constexpr (SCALE_EN) {
-            A::scale_bf16(exp_base_scale_factor);
-            B::scale_bf16(exp_base_scale_factor);
+            (v.scale_bf16(exp_base_scale_factor), ...);
         }
-        A::mul_log2e();
-        B::mul_log2e();
-        A::round();
-        B::round();
-        A::to_float();
-        B::to_float();
-        A::reduce_hi();
-        B::reduce_hi();
-        A::reduce_lo();
-        B::reduce_lo();
-        A::load_r0();
-        B::load_r0();
+        (v.mul_log2e(), ...);
+        (v.round(), ...);
+        (v.to_float(), ...);
+        (v.reduce_hi(), ...);
+        (v.reduce_lo(), ...);
+        (v.load_r0(), ...);
         if constexpr (!SCALE_EN) {
             load_p1();
         }
     };
     // r = (((r0 f + p1) f + c2) f + c3) f + c4; i in the chain's shadow; y = r f + 1; r = y f + 1; y *= inf; then
-    // the two tails.
-    auto rest = [load_p1] {
+    // the tails, one vector after the other.
+    auto rest = [load_p1](auto... v) {
         if constexpr (SCALE_EN) {
             load_p1();
         }
-        A::template horner<SHARED>();
-        B::template horner<SHARED>();
+        (v.template horner<SHARED>(), ...);
         _sfpu_exp_fp32_load_imm32_<SHARED, Converter::as_uint(EXP_FP32_C2)>();
-        A::template horner<SHARED>();
-        B::template horner<SHARED>();
+        (v.template horner<SHARED>(), ...);
         _sfpu_exp_fp32_load_imm32_<SHARED, Converter::as_uint(EXP_FP32_C3)>();
-        A::template horner<SHARED>();
-        B::template horner<SHARED>();
-        A::template horner<C4>();
-        B::template horner<C4>();
-        A::to_int();
-        B::to_int();
-        A::template horner<p_sfpu::LCONST_1>();
-        B::template horner<p_sfpu::LCONST_1>();
-        A::last_step();
-        B::last_step();
-        A::y_times_inf();
-        B::y_times_inf();
+        (v.template horner<SHARED>(), ...);
+        (v.template horner<C4>(), ...);
+        (v.to_int(), ...);
+        (v.template horner<p_sfpu::LCONST_1>(), ...);
+        (v.last_step(), ...);
+        (v.y_times_inf(), ...);
         // The first tail's store steps DEST, so the second vector is at offset 0 by then.
-        A::tail();
-        B::tail();
+        (v.tail(), ...);
     };
 
     constexpr int PAIRS = ITERATIONS / 2;
@@ -759,42 +745,22 @@ inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_fact
         // The first pair records the head while executing it; load_replay_buf brackets the record with
         // disable_gathering()/enable_gathering() when ENABLE_GATHERING is defined.
         load_scale();
-        load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, head);
-        rest();
-#pragma GCC unroll 4
+        load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, head, A{}, B{});
+        rest(A{}, B{});
+        // unroll 3 divides the trip counts of the two calls in use (3 trips for 8 vectors, 15 for 32), so no remainder
+        // copies are emitted; every trip starts with the replay of the head.
+#pragma GCC unroll 3
         for (int p = 1; p < PAIRS; p++) {
             load_scale();
             TTI_REPLAY(0, HEAD_LEN, 0, 0);
-            rest();
+            rest(A{}, B{});
         }
     }
     if constexpr (ITERATIONS % 2 != 0) {
         // The last vector alone: the same steps, each SFPMAD behind the one it reads.
         load_scale();
-        A::template load<0>();
-        if constexpr (SCALE_EN && SCALE_FP32) {
-            A::scale_fp32();
-        } else if constexpr (SCALE_EN) {
-            A::scale_bf16(exp_base_scale_factor);
-        }
-        A::mul_log2e();
-        A::round();
-        A::to_float();
-        A::reduce_hi();
-        A::reduce_lo();
-        A::load_r0();
-        load_p1();
-        A::template horner<SHARED>();
-        _sfpu_exp_fp32_load_imm32_<SHARED, Converter::as_uint(EXP_FP32_C2)>();
-        A::template horner<SHARED>();
-        _sfpu_exp_fp32_load_imm32_<SHARED, Converter::as_uint(EXP_FP32_C3)>();
-        A::template horner<SHARED>();
-        A::template horner<C4>();
-        A::to_int();
-        A::template horner<p_sfpu::LCONST_1>();
-        A::last_step();
-        A::y_times_inf();
-        A::tail();
+        head(A{});
+        rest(A{});
     }
 }
 
