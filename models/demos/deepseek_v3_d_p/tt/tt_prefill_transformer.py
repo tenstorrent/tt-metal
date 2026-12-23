@@ -22,7 +22,6 @@ from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -49,7 +48,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
-from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TopologyArg, TtPrefillBlock
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TopologyArg, TtPrefillBlock, supports_fused_norm
 from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, MlaKvCacheFormat
@@ -213,7 +212,6 @@ class TtPrefillTransformer(LightweightModule):
         moe_impl: Optional[str] = None,
         lm_head_is_column_parallel: bool = True,
         mtp_predictor=None,
-        use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
         kv_cache_seq_len: Optional[int] = None,
     ):
@@ -336,7 +334,6 @@ class TtPrefillTransformer(LightweightModule):
                 moe_impl=moe_impl,
                 first_layer_idx=first_layer_idx,
                 ssmax_terms_cache=self._ssmax_terms_cache,
-                use_fused_rmsnorm=use_fused_rmsnorm,
                 forward_chunks=forward_chunks,
                 mla_cls=self._layer_mla_cls(layer_idx),
             )
@@ -354,11 +351,7 @@ class TtPrefillTransformer(LightweightModule):
                 topology=tp_topology,
                 weight_cache_path=weight_cache_path,
                 cache_name_prefix="norm",
-                use_fused=(
-                    use_fused_rmsnorm
-                    if use_fused_rmsnorm is not None
-                    else getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False) and is_blackhole() and is_chunked
-                ),
+                use_fused=supports_fused_norm(model_cfg, mesh_device, tp_axis),
             )
             if build_tail
             else None

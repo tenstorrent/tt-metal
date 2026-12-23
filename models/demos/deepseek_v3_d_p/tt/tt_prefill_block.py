@@ -13,6 +13,9 @@ from transformers.configuration_utils import PretrainedConfig
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tt.kv_ack import zero_pad_and_ack
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
@@ -61,6 +64,15 @@ def get_block_timings() -> dict[int, dict[str, list[float]]]:
 # FABRIC_2D_TORUS_Y, where only the SP axis is wrapped into a ring.
 PerAxisTopology = Tuple[ttnn.Topology, ttnn.Topology]
 TopologyArg = Union[ttnn.Topology, PerAxisTopology]
+
+
+def supports_fused_norm(model_cfg: type, mesh_device: ttnn.MeshDevice, tp_axis: int) -> bool:
+    """The shared block also serves DeepSeek variants validated with the separate gather."""
+    return (
+        mesh_device.shape[tp_axis] > 1
+        and mesh_device.arch() == ttnn.Arch.BLACKHOLE
+        and issubclass(model_cfg, (GLM53Config, KimiK3Config, MistralLarge4Config))
+    )
 
 
 class TtPrefillBlock(LightweightModule):
@@ -207,7 +219,6 @@ class TtPrefillBlock(LightweightModule):
         shared_expert_activations_dtype=ttnn.bfloat16,
         shared_expert_weights_dtype=ttnn.bfloat8_b,
         kv_only: bool = False,
-        use_fused_rmsnorm: Optional[bool] = None,
     ):
         """
         Build TTNN cache for this block (norms + MLA + FFN/MoE) without device copy.
@@ -237,8 +248,6 @@ class TtPrefillBlock(LightweightModule):
         )
 
         # Build MLA cache
-        if use_fused_rmsnorm is None:
-            use_fused_rmsnorm = getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False) and is_blackhole()
         ttMLA.build_ttnn_cache(
             state_dict=state_dict.get("mla_weights", {}),
             cache_path=cache_path,
@@ -249,7 +258,6 @@ class TtPrefillBlock(LightweightModule):
             sp_axis=sp_axis,
             tp_axis=tp_axis,
             kv_only=kv_only,
-            use_fused_rmsnorm=use_fused_rmsnorm,
         )
 
         if kv_only:
@@ -351,7 +359,6 @@ class TtPrefillBlock(LightweightModule):
         overlap_shared_expert_with_dispatch: bool = True,
         first_layer_idx: Optional[int] = None,
         ssmax_terms_cache: Optional[dict] = None,
-        use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
         moe_impl: Optional[str] = None,
         mla_cls: Optional[type] = None,
@@ -396,12 +403,8 @@ class TtPrefillBlock(LightweightModule):
             f"({'MoE' if self.is_moe else 'dense'}, kv_only={kv_only})"
         )
 
-        # A caller can enable fusion for any model or override its default.
-        # Eager execution and trace capture use the same operator; the op validates shapes.
-        if use_fused_rmsnorm is None:
-            use_fused_rmsnorm = getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False) and is_blackhole() and is_chunked
-
         # --- Attention norm ---
+        fused_norm = supports_fused_norm(model_cfg, mesh_device, tp_axis)
         use_glm53_l1_attn_norm = (
             is_blackhole()
             and is_chunked
@@ -420,7 +423,7 @@ class TtPrefillBlock(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.attn_norm",
-            use_fused=use_fused_rmsnorm,
+            use_fused=fused_norm,
             output_memcfg=ttnn.L1_MEMORY_CONFIG if use_glm53_l1_attn_norm else None,
         )
 
@@ -455,7 +458,6 @@ class TtPrefillBlock(LightweightModule):
             first_layer_idx=first_layer_idx,
             ssmax_terms_cache=ssmax_terms_cache,
             tp_shard_kv=tp_shard_kv,
-            use_fused_rmsnorm=use_fused_rmsnorm,
         )
 
         if kv_only:
@@ -473,7 +475,7 @@ class TtPrefillBlock(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.ffn_norm",
-            use_fused=use_fused_rmsnorm,
+            use_fused=fused_norm,
             # The 2D split is tuned for 640 rows per device; a packed forward's FFN half has more.
         )
 
