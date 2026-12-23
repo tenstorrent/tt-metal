@@ -113,3 +113,139 @@ def check_output_finite(rank: int, kv: MlaKvCache, mesh_device, **kwargs) -> Non
             if total
             else "output check read no rows: no chunk was served"
         )
+
+
+def observe_glm54_token(model) -> None:
+    """Retain the selected argmax in a stable output buffer across capture and replay."""
+
+    def capture(ids):
+        if model.observed_token is None:
+            model.observed_token = ttnn.empty_like(ids)
+        ttnn.copy(ids, model.observed_token)
+
+    model.observed_token = None
+    model.mtp_token_sink = capture
+
+
+def _striped_interval(storage, mesh, plane: int, start: int, end: int, chunk: int, sp_axis: int) -> torch.Tensor:
+    """Read only the complete chunks covering [start,end), in natural order, on this rank."""
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
+
+    stripes = mesh.shape[0] * mesh.shape[1]
+    if not 0 <= start < end <= storage.shape[2] * stripes or chunk % stripes:
+        raise ValueError(f"bad physical cache range [{start},{end})")
+    rows = chunk // stripes
+    blocks = []
+    for i in range(start // chunk, (end - 1) // chunk + 1):
+        sliced = ttnn.slice(storage, [plane, 0, i * rows, 0], [plane + 1, 1, (i + 1) * rows, storage.shape[-1]])
+        try:
+            host = striped_cache_to_host(sliced, mesh, sp_axis)[0]
+            blocks.append(host[max(start - i * chunk, 0) : min(end - i * chunk, chunk)])
+        finally:
+            ttnn.deallocate(sliced)
+    return blocks[0] if len(blocks) == 1 else torch.cat(blocks)
+
+
+def read_glm54_cache(
+    kv_caches, mesh, config, *, slot: int, slots: int, chunk: int, sp_axis: int, name: str, start: int, end: int
+) -> torch.Tensor:
+    """Read the K=1 physical history. Ring rows are the canonical second copy."""
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import rotate_index_keys
+    from models.demos.deepseek_v3_d_p.tt.mla.two_bank import RING_PERIOD_CHUNKS, ring_rows
+
+    label, kind = name.split(".")
+    trunk = config.num_hidden_layers
+    layer = trunk if label == "mtp" else int(label.removeprefix("L"))
+    kv = kv_caches.kvpe
+    index = kv_caches.index
+    n_kv = trunk + 1
+    n_index = config.indexer_types[:trunk].count("full") + 1
+    if (
+        not 0 <= slot < slots
+        or kv.storage.shape[0] != slots * n_kv
+        or index is None
+        or index.shape[0] != slots * n_index
+    ):
+        raise ValueError("GLM-5.4 slot or physical layer count mismatch")
+    if kv.format != MlaKvCacheFormat.SCALED_FP8 or index.dtype != ttnn.bfloat8_b:
+        raise ValueError("expected scaled FP8 KVPE and BFP8_B index storage")
+    if kind == "index":
+        plane = slot * n_index + config.indexer_types[:layer].count("full")
+        raw = _striped_interval(index, mesh, plane, start, end, chunk, sp_axis)
+        return rotate_index_keys(config, raw.float()).double()
+    plane = slot * n_kv + layer
+
+    def rows(lo, hi):
+        raw = _striped_interval(kv.storage, mesh, plane, lo, hi, chunk, sp_axis)
+        return kv.unpack_host(raw).double()
+
+    if kind == "kv":
+        return rows(start, end)
+    if kind != "window" or not config.loop_first_layer <= layer <= config.loop_last_layer:
+        raise ValueError(f"unexpected field {name}")
+    period = RING_PERIOD_CHUNKS * chunk
+    base = kv.storage.shape[2] * mesh.shape[0] * mesh.shape[1] - ring_rows(chunk) + period
+    count = min(end - start, period - start % period)
+    first = rows(base + start % period, base + start % period + count)
+    return first if start + count == end else torch.cat((first, rows(base, base + end - start - count)))
+
+
+def check_glm54(rank, runtime, kv_caches, mesh, config, extents: dict, sp_axis: int) -> None:
+    """Post-retirement SC1 check. No migration table or device-derived input to the golden."""
+    import json
+    from functools import partial
+    from pathlib import Path
+
+    from models.demos.common.prefill.long_context_accuracy import fp64_golden as registry
+    from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.golden import open_reference
+    from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.score import score
+    from models.demos.deepseek_v3_d_p.tt.mla.utils import global_to_local_token_id, rotated_row_of_position
+
+    cfg = runtime.config
+    golden_id = os.environ["PREFILL_GLM54_GOLDEN_ID"]
+    ids = registry.open_golden(golden_id).token_ids()
+    if (
+        rank != 0
+        or config.model_type != "glm_loop_text"
+        or tuple(mesh.shape) != (8, 4)
+        or (cfg.mtp_levels, cfg.mtp_ack_levels, cfg.chunk_size) != (1, 4, 5120)
+        or extents != {0: len(ids)}
+        or runtime.model.num_layer_passes != 106
+    ):
+        raise ValueError(f"invalid release verdict context rank={rank} extents={extents}")
+    source = json.loads((Path(cfg.weight_cache_path) / "source.json").read_text())
+    ref = open_reference(golden_id, config, source, ids)
+    model = runtime.model
+    if model.observed_token is None:
+        raise RuntimeError("missing final MTP argmax")
+    last = len(ids) - 1
+    row = rotated_row_of_position(
+        last // cfg.chunk_size * cfg.chunk_size, model.sp_factor, cfg.chunk_size // model.sp_factor, last
+    )
+    chip, local = global_to_local_token_id(row, model.sp_factor, cfg.chunk_size, is_balanced=model.is_balanced)
+    devices = ttnn.get_device_tensors(model.observed_token)
+    tokens = [
+        ttnn.to_torch(devices[chip * model.tp_factor + t if sp_axis == 0 else t * model.sp_factor + chip]).flatten()
+        for t in range(model.tp_factor)
+    ]
+    token = int(tokens[0][local % ttnn.TILE_SIZE if tokens[0].numel() > 1 else 0])
+    if not all(torch.equal(tokens[0], t) for t in tokens):
+        raise RuntimeError("TP replicas disagree on the MTP argmax")
+    read = partial(
+        read_glm54_cache,
+        kv_caches,
+        mesh,
+        config,
+        slot=0,
+        slots=cfg.cache_num_users,
+        chunk=cfg.chunk_size,
+        sp_axis=sp_axis,
+    )
+    report = score(ref, config, lambda name, start, end: read(name=name, start=start, end=end), token)
+    report.update(rank=rank, slot=0, identity=ref.identity, trace=cfg.use_trace)
+    directory = Path(os.environ["PREFILL_GLM54_REPORT_DIR"])
+    directory.mkdir(parents=True, exist_ok=True)
+    registry.publish(lambda path: path.write_text(json.dumps(report, indent=1)), directory / "rank0.json")
+    if report["failures"]:
+        raise RuntimeError(f"GLM-5.4 cache accuracy: {report['failures'][:8]}")
+    print(f"[pp rank 0] GLM54_GOLDEN_OK {golden_id} rows={ref.rows} token={token}", flush=True)

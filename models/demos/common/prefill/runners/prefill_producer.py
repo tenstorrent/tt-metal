@@ -2179,6 +2179,14 @@ def main() -> None:
     layer_bound = _completion_layer_bound(chunk_layers)
     slot_traces, slot_lengths, pools_by_trace = _resolve_slot_prompts(cfg)
     cfg.slot_lengths = slot_lengths
+    if golden_id := os.environ.get("PREFILL_GLM54_GOLDEN_ID"):
+        from models.demos.common.prefill.long_context_accuracy import fp64_golden as registry
+
+        ref = registry.open_golden(golden_id)
+        digest = registry.token_ids_sha256(pools_by_trace[slot_traces[0]][: ref.rows])
+        if digest != ref.manifest["token_ids_sha256"] or slot_lengths != {0: ref.rows}:
+            raise ValueError("actual prompt differs from GLM-5.4 golden")
+        logger.info(f"[producer] GLM54_PROMPT {digest}")
 
     retire_clock = _ChunkRetireClock()
 

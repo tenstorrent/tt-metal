@@ -1114,6 +1114,8 @@ class TtPrefillTransformer(LightweightModule):
         ids = ttnn.argmax(rm_logits, dim=-1, keepdim=False)
         ttnn.deallocate(rm_logits)
         emb = self.mtp_embed_ids(ids)
+        if getattr(self, "mtp_token_sink", None) is not None:
+            self.mtp_token_sink(ids)
         ttnn.deallocate(ids)
         if self.sp_factor == 1:
             return emb
@@ -1150,6 +1152,8 @@ class TtPrefillTransformer(LightweightModule):
             ids = ttnn.argmax(row, dim=-1, keepdim=False)
             ttnn.deallocate(row)
         tile_ids = ttnn.repeat(ids, ttnn.Shape([1] * (len(ids.shape) - 1) + [ttnn.TILE_SIZE]))
+        if getattr(self, "mtp_token_sink", None) is not None:
+            self.mtp_token_sink(ids)
         ttnn.deallocate(ids)
         emb = self.mtp_embed_ids(tile_ids)
         ttnn.deallocate(tile_ids)

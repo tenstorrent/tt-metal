@@ -1419,6 +1419,26 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     runner["PREFILL_LAYER_COMPLETION_RING"], f"/tt_prefill_layer_completion_ring_{service_id}"
                 )
 
+    def test_glm54_short_reference_requires_an_actual_verdict(self):
+        result, records = self.run_harness(
+            "glm54",
+            config="sc1",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={
+                "TEST_READY_RANKS": "1",
+                "TEST_DISCOVERY_RANKS": "1",
+                "PREFILL_GLM54_GOLDEN_ID": "absent",
+                "GLM54_HF_MODEL": "/release",
+                "PREFILL_GLM54_ROWS": "5121",
+            },
+        )
+        self.assertNotEqual(result.returncode, 0)
+        runner = self.one_record(records, "runner")["env"]
+        producer = self.one_record(records, "producer")["env"]
+        self.assertEqual(runner["PREFILL_GLM54_GOLDEN_ID"], "absent")
+        self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "2")
+        self.assertEqual(producer["PREFILL_PRODUCER_SLOT_LENGTHS"], "5121")
+
     def test_glm54_keeps_default_shm_names_outside_ci_and_takes_a_callers(self):
         result, records = self.run_harness("glm54")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1758,3 +1778,24 @@ class PerfGateTableTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Glm54RetirementTests(unittest.TestCase):
+    def test_release_requires_each_ack_for_each_real_chunk(self):
+        from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.gate import check_retirements
+
+        spans = ",".join(f"{i}-{i+1}@2.3" for i in range(110))
+        first = f"CHUNK_RETIRE slot=0 start=0 end=5120 first=0 retire=1 warmup=0 acks=110 layers={spans}\n"
+        second = first.replace("start=0 end=5120", "start=5120 end=5121")
+        check_retirements(first.replace("warmup=0", "warmup=1") + first + second, 5121)
+        for bad in (
+            "",
+            first,
+            first + first,
+            second + first,
+            first + second.replace("slot=0", "slot=1"),
+            first + second.replace("109-110", "108-109"),
+            first + second.replace("acks=110", "acks=109"),
+        ):
+            with self.assertRaises(ValueError):
+                check_retirements(bad, 5121)

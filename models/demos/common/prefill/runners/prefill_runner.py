@@ -1872,6 +1872,8 @@ def main() -> None:
             # rank's construction before another rank's first op that writes into it; a late rank's reset would erase
             # what an early one already sent.
             ttnn.distributed_context_barrier()
+            if os.environ.get("PREFILL_GLM54_GOLDEN_ID"):
+                output_check.observe_glm54_token(runtime.model)
             runtime.compile(kv_caches)
 
         _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
@@ -2293,6 +2295,8 @@ def _serve_request(
             recv_dflash_partial=dflash_separate and not is_first_rank,
             hang_detector=hang_detector,
         )
+        if os.environ.get("PREFILL_GLM54_GOLDEN_ID"):
+            output_check.check_glm54(rank, runtime, kv_caches, mesh_device, hf_config, extents, SP_AXIS)
         if output_check.enabled() and runtime.config.is_last_rank:
             kv = kv_caches.kvpe
             num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users

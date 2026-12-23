@@ -123,3 +123,16 @@ def test_shortened_final_rank_keeps_global_ids():
 def test_a_looped_layout_acks_every_position(expect_error):
     with expect_error(AssertionError, "a looped model acks every pass position"):
         layer_completion_layout(SPLIT, 0, kv_slot_layer_ids=[0, 1], pass_schedule=SCHEDULE)
+
+
+@pytest.mark.parametrize("passes,extra,count", [(106, 0, 106), (106, 1, 107), (106, 4, 110), (105, 4, 109)])
+def test_glm54_sc1_completion_ids(passes, extra, count):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
+
+    layout = layer_completion_layout(
+        [(0, passes)], 0, extra_layers=extra, pass_schedule=pass_schedule(glm_5_4_hf_config())
+    )
+    ids = layout.rank_layer_ids or list(range(count))
+    assert layout.rank_record_count == layout.completions_per_chunk == count
+    assert ids == list(range(passes)) + list(range(106, 106 + extra))
