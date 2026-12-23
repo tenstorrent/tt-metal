@@ -4,11 +4,11 @@
 
 from typing import Callable, Sequence
 import math
-import operator
 
 import ttnn
 import ttml
 
+from ttml.common.utils import NON_SEQ_ITERABLES, validate_int_arg, validate_names, validate_positive_int
 from ttml.parallel import SEQUENCE_DIM, mark_partial
 
 from .module_base import AbstractModuleBase
@@ -28,20 +28,13 @@ def _input_layout_error(layer: str, x, expected: str, cluster_axis: int) -> Valu
     )
 
 
-def _exact_int(value) -> int:
-    """``value`` as an int: an int or a numpy integer, never a bool."""
-    if isinstance(value, bool):
-        raise TypeError(value)
-    return operator.index(value)
-
-
 def named_segments(fused_segments) -> tuple[tuple[str, int], ...]:
     """``fused_segments`` checked, as ``((name, size), ...)`` in row order: at least one segment, the names distinct
     non-empty strings, the sizes positive ints. A ``ValueError`` otherwise. Whether they fit a weight is checked where
     its shape is known, by ``ttml.distributed_checkpointing``."""
     what = f"fused_segments {fused_segments!r}"
     try:
-        if isinstance(fused_segments, (str, bytes)):
+        if isinstance(fused_segments, NON_SEQ_ITERABLES):
             raise TypeError(fused_segments)
         pairs = [tuple(segment) for segment in fused_segments]
     except TypeError:
@@ -50,17 +43,13 @@ def named_segments(fused_segments) -> tuple[tuple[str, int], ...]:
         raise ValueError(
             f"{what} must name every segment: ((name, size), ...), e.g. (('q', 4096), ('k', 1024), ('v', 1024))"
         )
-    names = [name for name, _ in pairs]
-    if not all(isinstance(name, str) and name for name in names):
-        raise ValueError(f"{what}: segment names {names} must be non-empty strings")
-    if len(set(names)) != len(names):
-        raise ValueError(f"{what}: segment names {names} repeat a name")
     try:
-        sizes = [_exact_int(size) for _, size in pairs]
-    except TypeError:
-        raise ValueError(f"{what}: every segment's size must be an int") from None
-    if any(size <= 0 for size in sizes):
-        raise ValueError(f"{what}: sizes {sizes} must be positive")
+        names = validate_names(
+            [name for name, _ in pairs], source="segment names", item_desc="names", reject_duplicates=True
+        )
+        sizes = tuple(validate_positive_int(size, what=f"the size of segment {name!r}") for name, size in pairs)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"{what}: {err}") from None
     return tuple(zip(names, sizes))
 
 
@@ -70,7 +59,7 @@ def read_fused_declaration(declared) -> tuple[int, tuple[tuple[str, int], ...]]:
     export."""
     try:
         dim, segments = declared
-        dim = _exact_int(dim)
+        dim = validate_int_arg(dim, "the dim")
     except (TypeError, ValueError):
         raise ValueError(f"fused declaration {declared!r} is not (dim, ((name, size), ...)) with an int dim") from None
     return dim, named_segments(segments)

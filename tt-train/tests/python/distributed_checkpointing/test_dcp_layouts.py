@@ -206,11 +206,12 @@ def test_a_fused_declaration_names_every_segment(expect_error):
         ((2, (32, 16, 16)), r"model/w: fused_segments \(32, 16, 16\) must name every segment: \(\(name, size\), "),
         ((2, ()), "must name every segment"),
         ((2, (("q", 32, 16),)), "must name every segment"),
-        ((2, (("q", 32), ("q", 32))), r"model/w: fused_segments .*: segment names \['q', 'q'\] repeat a name"),
+        ((2, (("q", 32), ("q", 32))), r"model/w: fused_segments .*: segment names contains duplicate name 'q'"),
         ((2, (("", 32), ("k", 32))), "must be non-empty strings"),
-        ((2, ((0, 32), ("k", 32))), "must be non-empty strings"),
-        ((2, (("q", 0), ("k", 32))), r"sizes \[0, 32\] must be positive"),
-        ((2, (("q", 32.0), ("k", 32))), "every segment's size must be an int"),
+        ((2, ((0, 32), ("k", 32))), "segment names elements must be str, not int"),
+        ((2, (("q", 0), ("k", 32))), "the size of segment 'q' must be positive, got 0"),
+        ((2, (("q", 32.0), ("k", 32))), "the size of segment 'q' must be int, got float"),
+        ((2, (("q", np.True_), ("k", 32))), "the size of segment 'q' must be int, not bool"),
         ((2.0, (("q", 32), ("k", 32))), r"is not \(dim, \(\(name, size\), \.\.\.\)\) with an int dim"),
         (2, r"model/w: fused declaration 2 is not \(dim, "),
     ):
@@ -237,5 +238,5 @@ def test_fused_segments_round_trip_through_json(expect_error):
     ):
         with expect_error(LayoutError, "malformed fused segments"):
             fused_from_json(bad)
-    with expect_error(LayoutError, "repeat a name"):
+    with expect_error(LayoutError, "duplicate name 'up'"):
         fused_from_json({"dim": 2, "names": ["up", "up"], "sizes": [64, 64]})
