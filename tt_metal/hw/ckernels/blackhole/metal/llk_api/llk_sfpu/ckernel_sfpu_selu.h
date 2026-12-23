@@ -22,6 +22,10 @@ inline void selu_init() {
     expm1_cw_init_prgm_consts();
 }
 
+// calculate_selu can cover a whole tile in one call (ITERATIONS = 32), which loads its loop-invariant constants once
+// per tile. The compute API (selu_tile) reads this trait to pick that call over one call per face.
+inline constexpr bool selu_whole_tile = true;
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_selu(uint32_t scale, uint32_t alpha) {
     const sfpi::vFloat scale_val = Converter::as_float(scale);
@@ -30,7 +34,7 @@ inline void calculate_selu(uint32_t scale, uint32_t alpha) {
     // Cody-Waite constants come from Prgm0/1/2, see the init above; sfpi (through 7.89.0) never hoists a literal out
     // of a loop by itself). The loop keeps no copy of x across the helper (see below), which leaves the LReg
     // for the second one.
-    sfpi::vFloat h_top1 = CW_EXPM1_H_TOP1, h_top0 = CW_EXPM1_H_TOP0;
+    const sfpi::vFloat h_top1 = CW_EXPM1_H_TOP1, h_top0 = CW_EXPM1_H_TOP0;
 // unroll 2: with expm1_cw_clamped inlined the loop body is large enough that
 // partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)
 #pragma GCC unroll 2
