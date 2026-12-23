@@ -116,14 +116,16 @@ inline constexpr uint8_t STREAM_OPT_NOC0 = 1u << 0;  // Route CMD_STREAM writes 
 // until the client detaches; other slots keep running. DRAM addresses, strides and rotations are not checked.
 enum StreamRefusal : uint32_t {
     STREAM_ACCEPTED = 0,
-    STREAM_REFUSED_FLAGS = 1,        // pipe_flags is 0
-    STREAM_REFUSED_RECEIVERS = 2,    // the pipe has no receiver, or more than STREAM_MAX_RECV
-    STREAM_REFUSED_BLOCK_BYTES = 3,  // block_bytes is 0, not a multiple of LOCAL_SIZE_ALIGN, or larger than the ring
+    STREAM_REFUSED_FLAGS = 1,      // pipe_flags is 0
+    STREAM_REFUSED_RECEIVERS = 2,  // the pipe has no receiver, or more than STREAM_MAX_RECV
+    // block_bytes is 0, not a multiple of LOCAL_SIZE_ALIGN, larger than the ring, or above STREAM_MAX_BLOCK_BYTES
+    STREAM_REFUSED_BLOCK_BYTES = 3,
     STREAM_REFUSED_BLOCK_COUNT = 4,  // total_blocks is above STREAM_MAX_BLOCKS
     STREAM_REFUSED_ROW_BYTES = 5,    // KRowMajor: row bytes are 0, unaligned, or do not divide block_bytes
 };
 inline constexpr uint32_t STREAM_REFUSED_SLOT_SHIFT = 8;
 inline constexpr uint32_t STREAM_MAX_BLOCKS = 0xFFFF;
+inline constexpr uint32_t STREAM_MAX_BLOCK_BYTES = 1024 * 1024;
 
 struct StreamDesc {
     uint64_t dram_src_base;                 // bank-local GDDR base offset
