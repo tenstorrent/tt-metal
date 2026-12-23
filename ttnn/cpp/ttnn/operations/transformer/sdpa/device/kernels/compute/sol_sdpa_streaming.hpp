@@ -528,11 +528,11 @@ static __attribute__((noinline, noclone)) void sol_pack_units(
         for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
             const uint32_t idx = off[g] + r * W[g] + unit_c0[u];
             if (blocked) {
-                pack_tile<true>(dst, cb, idx);
+                sdpa_pack_tile_ooo(dst, cb, idx);
                 dst += cw;
             } else {
                 for (uint32_t c = 0; c < cw; ++c) {
-                    pack_tile<true>(dst++, cb, idx + c);
+                    sdpa_pack_tile_ooo(dst++, cb, idx + c);
                 }
             }
         }
@@ -636,7 +636,7 @@ static __attribute__((noinline, noclone)) void sol_pv_member(
                 pack_tile<true>(r * pv_w, cb_prev_out, idx);
             } else {
                 for (uint32_t c = 0; c < pv_w; ++c) {
-                    pack_tile<true>(r * pv_w + c, cb_prev_out, idx + c);
+                    sdpa_pack_tile_ooo(r * pv_w + c, cb_prev_out, idx + c);
                 }
             }
         }
@@ -1121,7 +1121,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         const uint32_t t_s2 = sol_cprof_clk();
 #endif
         CircularBuffer(cb_max_scratch).reserve_back(kGroupStatsCap);
-        uint32_t s2_pk_w = 0u;
+        configure_single_tile_pack(cb_max_scratch);
         uint32_t last_w = 0;
         for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
             const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
@@ -1161,24 +1161,10 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             }
             tile_regs_commit();
             tile_regs_wait();
-            const uint32_t n_tiles = n_g * Sq_chunk_t;
-            const uint32_t dst_base_idx = g0 * Sq_chunk_t;
-            for (uint32_t off_t = 0; off_t < n_tiles;) {
-                const uint32_t chunk = (n_tiles - off_t) > 8u ? 8u : (n_tiles - off_t);
-                const bool blocked = should_use_blocked_pack_width(chunk);
-                const uint32_t want = blocked ? chunk : 1u;
-                if (want != s2_pk_w) {
-                    configure_pack_width(cb_max_scratch, want);
-                    s2_pk_w = want;
+            for (uint32_t gg = 0; gg < n_g; ++gg) {
+                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                    sdpa_pack_tile_ooo(gg * Sq_chunk_t + r, cb_max_scratch, (g0 + gg) * Sq_chunk_t + r);
                 }
-                if (blocked) {
-                    pack_tile<true>(off_t, cb_max_scratch, dst_base_idx + off_t);
-                } else {
-                    for (uint32_t j = 0; j < chunk; ++j) {
-                        pack_tile<true>(off_t + j, cb_max_scratch, dst_base_idx + off_t + j);
-                    }
-                }
-                off_t += chunk;
             }
             tile_regs_release();
         }
@@ -1818,7 +1804,7 @@ void sol_process_pooled_chunk(
         UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
         sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_q_avg_row>();
         sol_mm_init_fid<MathFidelity::HiFi2>(cb_q_avg_row, cb_qkt_im, false, active_t, 1, Sq_chunk_t);
-        const bool proxy_blocked = configure_row_pack_width(cb_proxy_scores, active_t);
+        configure_single_tile_pack(cb_proxy_scores);
 
         for (uint32_t lg = 0; lg < n_pg; ++lg) {
             const uint32_t g = pg0 + lg;
@@ -1832,12 +1818,8 @@ void sol_process_pooled_chunk(
             }
             tile_regs_commit();
             tile_regs_wait();
-            if (proxy_blocked) {
-                pack_tile<true>(0, cb_proxy_scores, 0);
-            } else {
-                for (uint32_t t = 0; t < active_t; ++t) {
-                    pack_tile<true>(t, cb_proxy_scores, t);
-                }
+            for (uint32_t t = 0; t < active_t; ++t) {
+                sdpa_pack_tile_ooo(t, cb_proxy_scores, t);
             }
             tile_regs_release();
             CircularBuffer(cb_proxy_scores).push_back(C_t);
@@ -1857,7 +1839,7 @@ void sol_process_pooled_chunk(
         }
 
         if (sub_has_approx_mask != 0u) {
-            const bool bias_blocked = configure_row_pack_width(cb_qkt_im, active_t);
+            configure_single_tile_pack(cb_qkt_im);
             unary_bcast_init<BroadcastType::ROW>(cb_pooled_bias);
             PACK((llk_pack_reconfig_l1_acc(1)));
             uint8_t ap_slots[proxy_group_slots];
@@ -1881,12 +1863,8 @@ void sol_process_pooled_chunk(
                 tile_regs_wait();
                 for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
                     const uint32_t out_base = (lg * Sq_chunk_t + r) * active_t;
-                    if (bias_blocked) {
-                        pack_tile<true>(0, cb_qkt_im, out_base);
-                    } else {
-                        for (uint32_t j = 0; j < active_t; ++j) {
-                            pack_tile<true>(j, cb_qkt_im, out_base + j);
-                        }
+                    for (uint32_t j = 0; j < active_t; ++j) {
+                        sdpa_pack_tile_ooo(j, cb_qkt_im, out_base + j);
                     }
                 }
                 tile_regs_release();
