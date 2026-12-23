@@ -40,7 +40,7 @@ namespace umd {
 class ClusterDescriptor;
 class TTDevice;
 struct CoreCoord;
-}
+}  // namespace umd
 
 namespace llrt {
 class RunTimeOptions;
@@ -197,7 +197,7 @@ public:
     // Whether a protected ring family covers this node along the given dimension. Ring state is only
     // derived for meshes with express links, so check express_routing_enabled before relying on this.
     // Per-node by design: answers false for a leaf. Never wire this into
-    // need_deadlock_avoidance_support -- that flag also gates first-level ACK and the credit path, so
+    // FabricContext::axis_has_protected_ring -- that flag also gates first-level ACK and the credit path, so
     // a per-node answer would elide the guard on leaf chips. The per-mesh axis query below is the one
     // that feeds it.
     bool has_protected_ring(FabricNodeId fabric_node_id, RoutingDimension dimension) const;
@@ -403,6 +403,7 @@ public:
         MeshId src_mesh_id, MeshId dst_mesh_id) const;
 
     // Getters
+    const tt_metal::FabricSettings& get_fabric_settings() const { return config_; }
     FabricConfig get_fabric_config() const { return config_.fabric_config; }
     FabricReliabilityMode get_fabric_reliability_mode() const { return config_.reliability_mode; }
     FabricTensixConfig get_fabric_tensix_config() const { return config_.fabric_tensix_config; }

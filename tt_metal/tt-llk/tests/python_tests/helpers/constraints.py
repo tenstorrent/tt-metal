@@ -25,8 +25,9 @@ def get_valid_dest_accumulation_modes(formats):
 
     Constraints (all architectures):
     - Dest accumulation must be ENABLED for the following format combination:
-        - Input format is 32-bit
-        Reason: HW limitation, Unpacker cannot unpack 32-bit formats into SrcA and SrcB registers
+        - Input format is a 32-bit integer format (Int32, UInt32)
+        Reason: HW limitation, Unpacker cannot unpack 32-bit integer formats into SrcA and SrcB registers.
+        Float32 is not in this list: the unpacker converts it to TF32, Float16_b or Float16 on the way in.
 
     Constraints (Wormhole/Blackhole only):
     - Dest accumulation must be ENABLED for the following format combinations:
@@ -47,7 +48,7 @@ def get_valid_dest_accumulation_modes(formats):
     chip_arch = get_chip_architecture()
     in_fmt, out_fmt = formats.input, formats.output
 
-    if in_fmt.is_32_bit():
+    if in_fmt in (DataFormat.Int32, DataFormat.UInt32):
         return [DestAccumulation.Yes]
 
     if chip_arch == ChipArchitecture.QUASAR:
@@ -74,6 +75,14 @@ def get_valid_dest_accumulation_modes(formats):
             return [DestAccumulation.Yes]
 
     return [DestAccumulation.No, DestAccumulation.Yes]
+
+
+def get_valid_dest_accumulation_modes_unpack_to_dest(formats):
+    """:func:`get_valid_dest_accumulation_modes` for a test that unpacks a 32-bit input
+    straight to Dest: that path needs a 32-bit Dest, so dest_acc=Yes."""
+    if formats.input_format.is_32_bit():
+        return [DestAccumulation.Yes]
+    return get_valid_dest_accumulation_modes(formats)
 
 
 def distinct_dest_accumulation_modes(formats, modes):
@@ -142,14 +151,13 @@ def get_valid_math_fidelities(format, operation=None, PERF_RUN: bool = False):
 
     else:
         # Wormhole/Blackhole: the SrcA layout is narrower than Quasar's, so the caps differ.
-        # Integer and block-float inputs are already exact at LoFi, Float16_b reaches full
-        # precision at HiFi2, and Float32 needs the high phases (HiFi3/HiFi4).
+        # Integer and block-float inputs are already exact at LoFi and Float16_b reaches full
+        # precision at HiFi2. Float32 needs all four phases for full precision, but a compute
+        # config may pick fewer to trade precision for speed, so it sweeps all four, as Quasar does.
         if format.input == DataFormat.Int8 or format.input.is_block_float():
             return [MathFidelity.LoFi]
         if format.input == DataFormat.Float16_b:
             return [MathFidelity.LoFi, MathFidelity.HiFi2]
-        if format.input == DataFormat.Float32:
-            return [MathFidelity.HiFi3, MathFidelity.HiFi4]
 
     # HiFi2 will multiply BFP8 and BFP8_b in full precision, skip HiFi3 and HiFi4
     if PERF_RUN and format.input in [DataFormat.Bfp8_b, DataFormat.Bfp8]:

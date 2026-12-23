@@ -20,7 +20,7 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<cache_args.next_compile_time_args_offset()>();
     constexpr uint32_t meta_args_offset = out_args.next_compile_time_args_offset();
 
-    const uint32_t linear_coord = kv_cache_dataflow::linear_coord_from_chip_table();
+    const uint32_t linear_coord = get_common_arg_val<uint32_t>(0);
     const uint32_t linear_factor = get_common_arg_val<uint32_t>(1);
     const uint32_t chunk_local = get_common_arg_val<uint32_t>(2);
     const uint32_t first_layer = get_common_arg_val<uint32_t>(3);

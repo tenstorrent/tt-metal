@@ -68,9 +68,9 @@ ProgramDescriptor build_chip_program(
     const uint32_t num_dataflow_buffers =
         tt::tt_metal::experimental::get_device_properties(*tensor_args.input.device()).num_dataflow_buffers();
     TT_FATAL(
-        cb::ROPE_STAGE < num_dataflow_buffers,
+        cb::LAST < num_dataflow_buffers,
         "all_to_all_matmul: circular-buffer id {} exceeds the {} circular buffers of this architecture",
-        cb::ROPE_STAGE,
+        cb::LAST,
         num_dataflow_buffers);
 
     const Tensor& input = tensor_args.input;
@@ -86,8 +86,14 @@ ProgramDescriptor build_chip_program(
         attrs.core_grid);
     const PlanInputs inputs = plan_inputs_of(attrs, topology, input, weight);
     const Plan& plan = solve_plan(topology, inputs);
-    const MeshSemaphoreAddrs res = forward_semaphore_addrs(attrs.semaphore_addresses, plan);
     const ChipPlan& chip = plan.chips.at(coord);
+    TT_FATAL(
+        topology.G <= kMaxReadyPositions,
+        "all_to_all_matmul: {} chips along cluster_axis exceed the ready_semaphore's {} fields",
+        topology.G,
+        kMaxReadyPositions);
+    // cb_sync slots: the arrival counters [0, slots_per_core_max), then the rope counter
+    const uint32_t rope_slot = plan.slots_per_core_max;
     // The landing ring: one block's slots of a core. Row blocks wait for the whole ring to be consumed before
     // signalling "slots freed" (else the ports refill slots compute still reads) and pad each block to the ring's end
     // (so the next block starts at the landing base, where the senders write).
@@ -112,13 +118,23 @@ ProgramDescriptor build_chip_program(
     // the slot offset. It exists only while the program runs; the senders write into it only after the destination
     // chip's ready, which that chip sends from inside this program. It spans the port cores too (they read the base
     // from it; a port core that does not compute never touches the space).
-    desc.cbs.push_back(plain_cb(
-        cb::A_LANDED,
-        landing_tiles * in_tile,
-        plan.active_cores.merge(plan.all_port_cores),
-        input.dtype(),
-        in_tile,
-        in_tile_shape));
+    const CoreRangeSet exchange_cores = plan.active_cores.merge(plan.all_port_cores);
+    desc.cbs.push_back(
+        plain_cb(cb::A_LANDED, landing_tiles * in_tile, exchange_cores, input.dtype(), in_tile, in_tile_shape));
+    // cb_sync, right after it on the same cores, so it too sits at one address on every core of every chip: this call's
+    // arrival counters (a remote port bumps a slot's at its own cb_sync base plus the slot offset) and rope counter.
+    // Each owner zeroes its slots at the start of the call, before its chip sends a ready (ZEROED_SEM).
+    {
+        const uint32_t sync_bytes = (rope_slot + 1) * kSyncSlotBytes;
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = sync_bytes,
+            .core_ranges = exchange_cores,
+            .format_descriptors = {CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb::SYNC),
+                .data_format = datatype_to_dataformat_converter(DataType::UINT32),
+                .page_size = sync_bytes}},
+        });
+    }
     desc.cbs.push_back(plain_cb(
         cb::WEIGHT,
         plan.weight_depth * plan.Kt * plan.block_n * w_tile,
@@ -186,13 +202,14 @@ ProgramDescriptor build_chip_program(
         ct[reader_ct::ROW_BLOCKS] = plan.row_blocks;
         ct[reader_ct::MQ_T_FULL] = plan.Mq_t_full;
         ct[reader_ct::CAP_TILES] = landing_tiles;
+        ct[reader_ct::CB_SYNC] = cb::SYNC;
     }
     TensorAccessorArgs(input.mesh_tensor()).append_to(reader.compile_time_args);
     TensorAccessorArgs(weight.mesh_tensor()).append_to(reader.compile_time_args);
     TensorAccessorArgs(qstem ? *rope_buffer : *input.buffer()).append_to(reader.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
-        common.reserve(reader_common::ARRIVAL_BASE + plan.slots_per_core_max);
+        common.reserve(reader_common::COUNT);
         common.push_back(input.mesh_tensor());   // IN_ADDR
         common.push_back(weight.mesh_tensor());  // W_ADDR
         common.push_back(chip.q);            // MY_Q
@@ -201,11 +218,11 @@ ProgramDescriptor build_chip_program(
         } else {
             common.push_back(0u);
         }
-        for (uint32_t s = 0; s < plan.slots_per_core_max; ++s) {
-            common.push_back(res.arrival_addrs[s]);  // ARRIVAL_BASE + s
-        }
         reader.emplace_common_runtime_args(common);
     }
+    TT_FATAL(
+        reader.common_runtime_args.size() == reader_common::COUNT,
+        "all_to_all_matmul: reader common args out of sync with all_to_all_matmul_args.hpp");
     reader.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = kComputeReaderNoc};
 
     // ---- compute ----
@@ -261,13 +278,25 @@ ProgramDescriptor build_chip_program(
 
     // per-core args of the compute cores
     const size_t n_active = chip.cores.size();
-    // Row blocks: only cores with a slot written by another core (a remote head, a helper or M-split piece) signal
-    // "slots freed" per block. A core with only local heads (or none) is not held back by the exchange and would run
-    // ahead through the blocks, so its signals would let a sender start the next block while others still compute.
+    // Only cores with a slot written by another core (a remote head, a helper or M-split piece) zero their arrival
+    // counters and signal ZEROED_SEM, and with row blocks "slots freed" (FREED_SEM) per block. A core with only local
+    // heads (or none) is not held back by the exchange and would run ahead through the blocks, so its signals would let
+    // a sender start the next block while others still compute.
     auto receives = [](const CoreWork& cw) {
         return std::any_of(cw.slots.begin(), cw.slots.end(), [](const SlotWork& sw) { return sw.wait; });
     };
     const auto n_signal = static_cast<uint32_t>(std::count_if(chip.cores.begin(), chip.cores.end(), receives));
+    // The connected ports of this chip (virtual): every one awaits ZEROED_SEM before its first ready.
+    std::vector<uint32_t> conn_port_xy;
+    for (const PortWork& pw : chip.ports) {
+        if (pw.has_conn) {
+            const CoreCoord pv = virt(pw.core);
+            conn_port_xy.push_back(pv.x);
+            conn_port_xy.push_back(pv.y);
+        }
+    }
+    // ports[0] holds the chip's rope counter (q-stem, when rope groups land here) and signals ZEROED_SEM too
+    const uint32_t rope_signal = (qstem && chip.rope_expected > 0) ? 1u : 0u;
     reader.runtime_args.reserve(n_active);
     compute.runtime_args.reserve(n_active);
     writer.runtime_args.reserve(n_active);
@@ -293,25 +322,19 @@ ProgramDescriptor build_chip_program(
                 rd[r0 + reader_slot::FWD_X] = hv.x;
                 rd[r0 + reader_slot::FWD_Y] = hv.y;
                 rd[r0 + reader_slot::FWD_SLOT_OFFSET] = sw.helper_slot * plan.slot_bytes;
-                rd[r0 + reader_slot::FWD_ARRIVAL_ADDR] = res.arrival_addrs.at(sw.helper_slot);
+                rd[r0 + reader_slot::FWD_ARRIVAL_OFFSET] = sw.helper_slot * kSyncSlotBytes;
             }
             cp[compute_rt::NBW_BASE + s] = nbw;
             const uint32_t w0 = writer_rt::SLOTS_BASE + (s * writer_slot::COUNT);
             wr[w0 + writer_slot::HEAD] = sw.h;
             wr[w0 + writer_slot::NBW] = nbw;
         }
-        if (plan.row_blocks > 1) {
-            rd.push_back(res.freed_addr);
-            std::vector<uint32_t> xy;
-            for (const PortWork& pw : chip.ports) {
-                if (pw.has_conn && receives(cw)) {
-                    const CoreCoord pv = virt(pw.core);
-                    xy.push_back(pv.x);
-                    xy.push_back(pv.y);
-                }
-            }
-            rd.push_back(static_cast<uint32_t>(xy.size() / 2));
-            rd.insert(rd.end(), xy.begin(), xy.end());
+        if (receives(cw)) {
+            TT_FATAL(!conn_port_xy.empty(), "all_to_all_matmul: a core receives rows on a chip without a connected port");
+            rd.push_back(static_cast<uint32_t>(conn_port_xy.size() / 2));  // N_PORTS
+            rd.insert(rd.end(), conn_port_xy.begin(), conn_port_xy.end());
+        } else {
+            rd.push_back(0u);
         }
         reader.runtime_args.emplace_back(cw.core, std::move(rd));
         compute.runtime_args.emplace_back(cw.core, std::move(cp));
@@ -376,17 +399,19 @@ ProgramDescriptor build_chip_program(
         ct[port_sender_ct::ROW_BLOCKS] = plan.row_blocks;
         ct[port_sender_ct::MQ_T_FULL] = plan.Mq_t_full;
         ct[port_sender_ct::CB_A_LANDED] = cb::A_LANDED;
+        ct[port_sender_ct::CB_SYNC] = cb::SYNC;
+        ct[port_sender_ct::ROPE_SLOT] = rope_slot;
     }
     TensorAccessorArgs(qstem ? *rope_buffer : *output.buffer()).append_to(port_sender.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
         if (qstem) {
-            common.push_back(rope_buffer);    // ROPE_ADDR
-            common.push_back(res.rope_addr);  // ROPE_SEM_ADDR
+            common.push_back(rope_buffer);  // ROPE_ADDR
         } else {
             common.push_back(0u);
-            common.push_back(0u);
         }
+        common.push_back(attrs.ready_semaphore_address);  // READY_ADDR
+        common.push_back(chip.q);                         // MY_Q
         port_sender.emplace_common_runtime_args(common);
     }
     port_sender.config =
@@ -396,6 +421,13 @@ ProgramDescriptor build_chip_program(
         "all_to_all_matmul: port sender common args out of sync with all_to_all_matmul_args.hpp");
 
     const auto src_node = mesh_device->get_fabric_node_id(coord);
+    // Program semaphores of the port cores (sem::ZEROED, sem::FREED), before the fabric connections take theirs.
+    desc.semaphores.push_back(SemaphoreDescriptor{
+        .id = sem::ZEROED, .core_type = tt::CoreType::WORKER, .core_ranges = plan.all_port_cores, .initial_value = 0});
+    if (plan.row_blocks > 1) {
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = sem::FREED, .core_type = tt::CoreType::WORKER, .core_ranges = plan.all_port_cores, .initial_value = 0});
+    }
     // Fabric connections are appended to the descriptor (they may add semaphores to it): collect the args first.
     std::vector<std::pair<CoreCoord, std::vector<uint32_t>>> sender_args;
     sender_args.reserve(chip.ports.size());
@@ -423,8 +455,8 @@ ProgramDescriptor build_chip_program(
             std::array<uint32_t, port_sender_dest::COUNT> rec{};
             rec[port_sender_dest::CHIP_ID] = static_cast<uint32_t>(node.chip_id);
             rec[port_sender_dest::MESH_ID] = static_cast<uint32_t>(*node.mesh_id);
-            rec[port_sender_dest::READY_ADDR] =
-                dest.ready_index.has_value() ? res.ready_addrs.at(*dest.ready_index) : 0u;
+            // the field the destination's ready lands in: its ring position
+            rec[port_sender_dest::READY] = dest.ready_index.has_value() ? 1u + topology.chips.at(dest.coord).p : 0u;
             const CoreCoord rope_core = virt(topology.chips.at(dest.coord).ports[0]);
             rec[port_sender_dest::ROPE_X] = rope_core.x;
             rec[port_sender_dest::ROPE_Y] = rope_core.y;
@@ -451,7 +483,6 @@ ProgramDescriptor build_chip_program(
             rec[port_sender_ready::DEST_INDEX] = ready.dest_index;
             rec[port_sender_ready::X] = rc.x;
             rec[port_sender_ready::Y] = rc.y;
-            rec[port_sender_ready::ADDR] = res.ready_addrs.at(ready.ready_index);
             args.insert(args.end(), rec.begin(), rec.end());
         }
         args.push_back(static_cast<uint32_t>(pw.subs.size()));
@@ -463,7 +494,7 @@ ProgramDescriptor build_chip_program(
             rec[port_sender_sub::X] = cv.x;
             rec[port_sender_sub::Y] = cv.y;
             rec[port_sender_sub::SLOT_OFFSET] = sub.slot * plan.slot_bytes;
-            rec[port_sender_sub::ARRIVAL_ADDR] = res.arrival_addrs.at(sub.slot);
+            rec[port_sender_sub::ARRIVAL_OFFSET] = sub.slot * kSyncSlotBytes;
             args.insert(args.end(), rec.begin(), rec.end());
         }
         args.push_back(static_cast<uint32_t>(pw.rope_entries.size()));  // N_ROPE
@@ -471,9 +502,14 @@ ProgramDescriptor build_chip_program(
             TT_FATAL(pw.rope_heads[e] <= port_sender_rope::HEAD_MASK, "all_to_all_matmul: head index exceeds 16 bits");
             args.push_back(pw.rope_heads[e] | (pw.rope_dest_index[e] << port_sender_rope::DEST_SHIFT));
         }
+        const bool rope_holder = args[port_sender_rt::ROPE_WAIT] != 0;
+        args.push_back(rope_holder ? static_cast<uint32_t>(conn_port_xy.size() / 2) : 0u);  // N_ZERO_SIGNAL
+        if (rope_holder) {
+            args.insert(args.end(), conn_port_xy.begin(), conn_port_xy.end());
+        }
         if (pw.has_conn) {
-            args.push_back(res.freed_addr);  // FREED_ADDR (0: one block)
-            args.push_back(n_signal);        // compute cores that signal it (those receiving from other cores)
+            args.push_back(n_signal + rope_signal);  // ZEROED_WAIT
+            args.push_back(n_signal);                // N_FREED: compute cores that signal FREED_SEM per block
             const auto dst_node = mesh_device->get_fabric_node_id(pw.peer);
             tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
                 *mesh_device, src_node, dst_node, pw.link, desc, pw.core, args, tt::CoreType::WORKER);
@@ -518,9 +554,9 @@ std::optional<std::vector<uint32_t>> AllToAllMatmulProgramFactory::idle_runtime_
             return args;
         }
         case kernel_index::PORT_SENDER: {
-            // HAS_CONN = 0 returns before anything else (ROPE_WAIT = 0); the zero ready, sub and rope counts keep the
-            // layout whole.
-            std::vector<uint32_t> args(port_sender_rt::DESTS_BASE + 3, 0u);
+            // HAS_CONN = 0 returns before anything else (ROPE_WAIT = 0); the zero ready, sub, rope and zero-signal counts
+            // keep the layout whole.
+            std::vector<uint32_t> args(port_sender_rt::DESTS_BASE + 4, 0u);
             return args;
         }
         default: return std::nullopt;  // the compute cores are the same on every chip
