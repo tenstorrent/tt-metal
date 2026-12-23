@@ -80,6 +80,10 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                 f"inner_dim and output_tiles_in_block must be positive, got "
                 f"{inner_dim} and {output_tiles_in_block}"
             )
+        # The chain reads one operand's tiles in DEST_TO_SRCB, so it would run
+        # on one and drop a third.
+        if len(operand_tiles) != 2:
+            raise ValueError(f"reuse-dest takes two operands, got {len(operand_tiles)}")
         if len(set(operand_tiles)) > 1:
             raise ValueError(f"operands differ in size: {list(operand_tiles)} tiles")
         tile_count_in = operand_tiles[0]

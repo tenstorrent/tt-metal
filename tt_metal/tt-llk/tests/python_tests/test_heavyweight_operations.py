@@ -267,6 +267,30 @@ def test_reuse_dest_operands_must_match_in_size():
         _reuse_dest([1] * 4, [1] * 2, layout=ReuseDestLayout(inner_dim=2))
 
 
+@pytest.mark.parametrize(
+    "reuse_dest_type, operands",
+    [
+        (EltwiseBinaryReuseDestType.DEST_TO_SRCA, 3),
+        # Its chain reads only operand 0, so one operand would run.
+        (EltwiseBinaryReuseDestType.DEST_TO_SRCB, 1),
+    ],
+    ids=["three_operands", "dest_to_srcB_one_operand"],
+)
+def test_reuse_dest_takes_exactly_two_operands(reuse_dest_type, operands):
+    golden = EltwiseBinaryReuseDestGolden(
+        MathOperation.Elwadd, MathFidelity.LoFi, reuse_dest_type, arch=QUASAR
+    )
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="takes two operands"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(
+            [torch.ones(TILE)] * operands,
+            DataFormat.Float16_b,
+            DataFormat.Float16_b,
+            layout=ReuseDestLayout(inner_dim=1),
+        )
+
+
 def test_a_complete_reuse_dest_block_folds_every_tile():
     """inner_dim=3, output_tiles_in_block=2: output j folds inputs j, j+2, j+4.
 
@@ -895,6 +919,18 @@ def test_a_second_operand_a_chain_never_reads_is_refused():
         DataCopyGolden(arch=QUASAR).run(
             [torch.ones(TILE), torch.ones(TILE)],
             DataFormat.Float16_b,
+            DataFormat.Float16_b,
+        )
+
+
+def test_fewer_formats_than_operands_is_refused():
+    """zip would stop at the one format and copy only the first operand."""
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="2 operands need 2 input formats, got 1"
+    ):  # allow-pytest.raises: host-only test
+        DataCopyGolden(arch=QUASAR).run(
+            [torch.ones(TILE), torch.ones(TILE)],
+            [DataFormat.Float16_b],
             DataFormat.Float16_b,
         )
 

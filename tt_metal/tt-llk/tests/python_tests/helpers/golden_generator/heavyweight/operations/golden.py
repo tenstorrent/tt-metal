@@ -448,7 +448,14 @@ class Golden:
         """One format per operand, broadcasting a single format to all."""
         if isinstance(in_formats, DataFormat):
             return [in_formats] * operands
-        return list(in_formats)
+        formats = list(in_formats)
+        # zip would stop at the shorter list and quietly drop operands.
+        if len(formats) != operands:
+            raise ValueError(
+                f"{operands} operands need {operands} input formats, got "
+                f"{len(formats)}: {[str(f) for f in formats]}"
+            )
+        return formats
 
     def _make_config(
         self,
@@ -519,8 +526,7 @@ class Golden:
         """Each operand's dense L1 image, for both :meth:`run` and ``StimuliConfig``."""
         if isinstance(stimuli, torch.Tensor):
             stimuli = [stimuli]
-        if isinstance(in_formats, DataFormat):
-            in_formats = [in_formats] * len(stimuli)
+        in_formats = self._expand_formats(in_formats, len(stimuli))
         geometry = Geometry(num_faces=num_faces, face_r_dim=face_r_dim)
         return [
             bytes(self.blocks.pack_to_l1(tensor, fmt, geometry=geometry))
