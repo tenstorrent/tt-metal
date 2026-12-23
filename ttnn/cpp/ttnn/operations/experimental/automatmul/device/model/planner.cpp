@@ -10,9 +10,13 @@
 
 #pragma STDC FP_CONTRACT OFF
 
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <exception>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <regex>
 #include <stdexcept>
 
@@ -23,6 +27,8 @@
 #include "../amm_hw.hpp"
 #include "../amm_lock_scheme.hpp"
 #include "call_path.hpp"
+#include "clock.hpp"
+#include "plan_pool.hpp"
 #include "../bands/bands_geometry.hpp"
 #include "../rows/rows_program.hpp"
 #include "cost_bands.hpp"
@@ -31,6 +37,9 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 constexpr double INF = std::numeric_limits<double>::infinity();
+
+using plan_pool::plan_threads;
+
 // R2D (DESIGN 2.49): an in-place interleaved weight's natural-order read planned beside its strips for an L1-sharded
 // output. R2D3 (DESIGN 2.62): on by default (no pick of the 830 runs moves: the strips' price has no output-link term,
 // so the il read wins only with 2D_OWL1); debug hook 2D_NATW ("0": off, A / B only). Read once per debug::set
@@ -349,8 +358,11 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         // NAT8 (DESIGN §2.73): a [32, 16] output tile's epilogue covers Dst faces 0-1 (act_half's 16-row form; the
         // program's act_defines, mm2d_program.cpp); N counted in the weight's tiles (w_.Nt of 32 x tw)
         const uint32_t ahalf = w_.tw == 32 ? 0 : hw::act_half_t16(epi_.act);
-        auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
-                              {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cyc_arg(epi_.act, ahalf), 1, kw);
+        std::optional<std::pair<double, std::vector<cost2d::Chunk>>> r, rn;
+        auto strips = [&] {
+            r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
+                             {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cyc_arg(epi_.act, ahalf), 1, kw);
+        };
         // R2D (DESIGN 2.49; default on since R2D3, 2.60; 2D_NATW=0: off): an in-place interleaved weight (out_perm)
         // with an L1-sharded output is also planned read in natural column order (the il read: one request per tile
         // over the 8 banks, no permutation, so a writer's columns are consecutive output columns on one or two shard
@@ -362,15 +374,25 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             cost2d::CandKw kn = kw;
             kn.il = true;
             kn.out_perm = 0;
-            auto rn = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid,
-                                   cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg}, {w_.gx, w_.gy}, budget, w_.tb,
-                                   bound, hw::act_cyc_arg(epi_.act), 1, kn);
+            // PLAN2 (DESIGN.md 2.117): the two searches take the same bound and nothing from each other: both on the
+            // planner's threads, then the same choice
+            plan_pool::par_for(2, [&](size_t i) {
+                if (i == 0) {
+                    strips();
+                } else {
+                    rn = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid,
+                                      cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg}, {w_.gx, w_.gy}, budget,
+                                      w_.tb, bound, hw::act_cyc_arg(epi_.act), 1, kn);
+                }
+            });
             if (rn && (natw_forced() || !r || rn->first < r->first * (1.0 - TIE))) {
                 for (auto& ch : rn->second) {
                     ch.cfg.natw = true;
                 }
                 r = std::move(rn);
             }
+        } else {
+            strips();
         }
         std::optional<PlanC> p;
         if (r) {
@@ -718,6 +740,13 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     bool others = others0 || (tiles_only && fnone);  // NAT: 1D / 2D at any M for a weight read tile by tile
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> order;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::tuple<double, Detail, BandsVariant, bands::Shape5>> st;
+    // PLAN2 (DESIGN.md 2.117): the estimates computed ahead on the planner's threads (plan_pool::Ahead; BANDS_XP=0's
+    // walk prices plan_others inside it: the calling thread only). estimate_plan is a function of (w, epi, the job's
+    // plan); the plan's rate memo (PlanRates, built by lower_bound here) is shared under its own lock (cost_bands.cpp
+    // RuleMemo), its credit entry is read only
+    plan_pool::Ahead<std::pair<double, Detail>> spec(
+        jobs.size(), [&](size_t i) { return estimate_plan(w_, epi_, jobs[i].pl); }, [&](size_t i) { return jobs[i].lb; },
+        [](const std::pair<double, Detail>& r) { return r.first; }, best, 1 + TIE, scoped ? plan_threads() : 1);
     for (size_t i = 0; i < jobs.size(); ++i) {
         auto& j = jobs[i];
         if (i == 1 && others && !scoped) {
@@ -731,7 +760,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         if (j.lb >= best * (1 + TIE)) {
             break;
         }
-        auto [t, det] = estimate_plan(w_, epi_, j.pl);
+        auto [t, det] = spec.take(i);
         // PRV-1 (DESIGN §2.42): the walk's stop is exact only if no bound exceeds its estimate (debug builds)
         TT_ASSERT(j.lb <= t * (1 + 1e-9), "BANDS lower_bound {} above its estimate {}", j.lb, t);
         const auto key = std::make_tuple(j.P, j.cs, j.ks);
@@ -747,6 +776,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         }
         best = std::min(best, t);
     }
+    spec.finish();
     walk_scope.reset();
     const size_t nb0 = cands.size();  // (BANDS_XP=0: plan_others' candidates may come first)
     for (const auto& key : order) {

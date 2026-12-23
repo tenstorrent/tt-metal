@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <deque>
 #include <cstdlib>
 #include <functional>
@@ -61,6 +62,7 @@
 #include "cost_bands.hpp"
 #include "plan_bands.hpp"  // py_round
 #include "il_req.hpp"  // IBW: the request-level il read (the refinement of 1D il candidates)
+#include "plan_pool.hpp"  // PLAN2
 
 namespace ttnn::experimental::prim::automatmul::cost1d {
 
@@ -175,28 +177,79 @@ std::vector<int> phys_cols(const Geo& g) {
     return cost::phys_columns(g.east, g.gx, co);
 }
 
-// a small pure-function memo (the Python's lru_caches), per thread. PLAN1 (planning time): looked up by a tuple of
-// references (std::forward_as_tuple; the same element comparisons as K's), so a hit copies no Geo / Segs vectors; K is
-// built only on a miss
+// a small pure-function memo (the Python's lru_caches). PLAN1 (planning time): looked up by a tuple of references
+// (std::forward_as_tuple; the same element comparisons as K's), so a hit copies no Geo / Segs vectors; K is built only
+// on a miss. PLAN2 (DESIGN.md 2.117): process-wide (each use is a function of its key only), shared by the planner's
+// threads, each value computed once: the first thread to miss a key computes it outside the lock, the others wait for
+// it (a failed computation is not kept: its exception goes to the threads waiting on it, the next miss computes again)
 template <typename K, typename V>
 class Memo {
 public:
+    explicit Memo(size_t cap = 8192) : cap_(cap) {}  // cap 0: never cleared (callers may keep references)
     template <typename Q, typename F>
     std::shared_ptr<const V> get(const Q& q, F&& f) {
-        auto it = m_.find(q);
-        if (it != m_.end()) {
-            return it->second;
+        std::shared_ptr<Slot> sl;
+        bool own = false;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            auto it = m_.find(q);
+            if (it != m_.end()) {
+                sl = it->second;
+            } else {
+                if (cap_ && m_.size() >= cap_) {
+                    m_.clear();
+                }
+                sl = std::make_shared<Slot>();
+                m_.emplace(K(q), sl);
+                own = true;
+            }
         }
-        auto v = std::make_shared<const V>(f());
-        if (m_.size() >= 8192) {
-            m_.clear();
+        if (own) {
+            try {
+                auto v = std::make_shared<const V>(f());
+                {
+                    std::lock_guard<std::mutex> g(sl->mu);
+                    sl->v = v;
+                    sl->done = true;
+                }
+                sl->cv.notify_all();
+                return v;
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> g(mu_);
+                    auto it = m_.find(q);
+                    if (it != m_.end() && it->second == sl) {
+                        m_.erase(it);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> g(sl->mu);
+                    sl->err = std::current_exception();
+                    sl->done = true;
+                }
+                sl->cv.notify_all();
+                throw;
+            }
         }
-        m_.emplace(K(q), v);
-        return v;
+        std::unique_lock<std::mutex> l(sl->mu);
+        sl->cv.wait(l, [&] { return sl->done; });
+        if (sl->err) {
+            std::rethrow_exception(sl->err);
+        }
+        return sl->v;
     }
 
 private:
-    std::map<K, std::shared_ptr<const V>, std::less<>> m_;
+    struct Slot {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        std::shared_ptr<const V> v;
+        std::exception_ptr err;
+    };
+    size_t cap_;
+    std::mutex mu_;
+    std::map<K, std::shared_ptr<Slot>, std::less<>> m_;
 };
 
 using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int>;
@@ -379,7 +432,7 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
 
 std::shared_ptr<const std::optional<Layout>> layout_ptr(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
-    thread_local Memo<LayKey, std::optional<Layout>> memo;
+    static Memo<LayKey, std::optional<Layout>> memo;
     const int oyr = sdoy_enabled() ? geo.oy : 0;  // HANG1-1
     return memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner, oyr),
                     [&] { return layout_impl(geo, Nt, pcn, w_tb, segs, place, corner, oyr); });
@@ -978,7 +1031,7 @@ double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
     // the NoC0 links for NoC1's (Y then X from the bank's NoC1 door)
     const bool xn1 = !cfg.l1b && il_noc1_enabled() && (!cfg.trb || cfg.trb8 != 0);
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, bool, bool, bool>;
-    thread_local Memo<K, double> memo;
+    static Memo<K, double> memo;
     return *memo.get(std::forward_as_tuple(*cfg.geo, Nt, int64_t(cfg.pcn), w_tb, cfg.corner, bool(cfg.l1b), xn1), [&] {
         const Geo& g = *cfg.geo;
         const int64_t pcn = cfg.pcn, n = cdiv(Nt, pcn);
@@ -1133,7 +1186,7 @@ std::tuple<double, double, int64_t> in1_block_us(
 double door_fluid(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
                   double chb, double ra, double act_row) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, double, double, double>;
-    thread_local Memo<K, double> memo;
+    static Memo<K, double> memo;
     return *memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner, chb, ra, act_row), [&] {
         const Layout& lay = need_layout(layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner));
         std::vector<noc::Route> paths;
@@ -1189,7 +1242,7 @@ std::pair<int64_t, int64_t> write_link_pages(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner, int64_t Mt,
     int noc_) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int64_t, int>;
-    thread_local Memo<K, std::pair<int64_t, int64_t>> memo;
+    static Memo<K, std::pair<int64_t, int64_t>> memo;
     return *memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner, Mt, noc_), [&] {
         const Layout& lay = need_layout(layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner));
         const auto& EP = noc_ == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
@@ -1281,7 +1334,7 @@ std::pair<double, double> out_writer(int64_t Mt, int64_t Nt, double st, double o
 double readahead_steal(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
                        bool corner) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool>;
-    thread_local Memo<K, double> memo;
+    static Memo<K, double> memo;
     return *memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner), [&] {
         const auto lp = layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner);
         if (!lp->has_value()) {
@@ -1367,7 +1420,7 @@ uint32_t strip_vcmap() {
 double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
                      int64_t ibw) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int64_t>;
-    thread_local Memo<K, double> memo;
+    static Memo<K, double> memo;
     return *memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner, ibw), [&] {
         const auto lp = layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner);
         if (!lp->has_value()) {
@@ -1450,6 +1503,29 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
     }
     // AMM_1D_PCN: a process environment switch (not a _debug.py hook): only this slice width (forced-config A / B runs)
     const char* pcn_only = std::getenv("AMM_1D_PCN");  // debug hook: only this slice width
+    {  // PLAN2 (DESIGN.md 2.117): the slice layouts the loop below reads, filled ahead on the planner's threads (the memo
+       // is process-wide; a layout is a function of its key; a failed one is not kept and fails again below)
+        std::vector<std::tuple<int64_t, Place, bool>> keys;
+        const std::vector<Place> places = kw.w_interleaved ? std::vector<Place>{Place::Blind} : kw.places;
+        for (const int64_t pcn : pcns) {
+            const int64_t n = cdiv(Nt, pcn);
+            if (n < 2 || n > ncores || (pcn_only && *pcn_only && std::stoll(pcn_only) != pcn) ||
+                (kw.pcn_only && int64_t(*kw.pcn_only) != pcn) || (!kw.w_interleaved && pcn * w_tb > noc::PKT_MAX)) {
+                continue;
+            }
+            for (const bool corner : kw.corners) {
+                for (const Place place : places) {
+                    keys.emplace_back(pcn, place, corner);
+                }
+            }
+        }
+        plan_pool::par_for(keys.size(), [&](size_t i) {
+            try {
+                (void)layout_ptr(kw.geo, Nt, std::get<0>(keys[i]), w_tb, segs, std::get<1>(keys[i]), std::get<2>(keys[i]));
+            } catch (const std::exception&) {
+            }
+        });
+    }
     for (const int64_t pcn : pcns) {
         const int64_t n = cdiv(Nt, pcn);
         if (n < 2 || n > ncores) {
@@ -1832,14 +1908,11 @@ struct IlLoad {
 
 const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1, const IlMap& m) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, std::pair<int64_t, int64_t>, int>;
-    thread_local std::map<K, IlLoad> memo;
+    static Memo<K, IlLoad> memo(0);  // PLAN2: process-wide, never cleared (callers keep the reference)
     // FAB: the cross tiles' split (rd1_il_split / rd1_il_half / RD1_ILX) is part of the load
     const int sp = (rd1_il_split() ? 1 : 0) | (rd1_il_half() ? 2 : 0) | (debug::get_or("RD1_ILX", "1") != "0" ? 4 : 0);
     const K key{geo, Nt, pcn, w_tb, Kt, noc1, m.key(), sp};
-    const auto it = memo.find(key);
-    if (it != memo.end()) {
-        return it->second;
-    }
+    return *memo.get(key, [&]() -> IlLoad {
     std::optional<std::pair<int, int>> pr;
     for (int bw = 0; bw < 4 && noc1 && !pr; ++bw) {
         for (int be = 4; be < 8; ++be) {
@@ -1920,7 +1993,8 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
         L.link = std::max(L.link, *std::max_element(lk[size_t(n)].begin(), lk[size_t(n)].end()));
         L.link_fl = std::max(L.link_fl, *std::max_element(lkf[size_t(n)].begin(), lkf[size_t(n)].end()));
     }
-    return memo.emplace(key, L).first->second;
+    return L;
+    });
 }
 
 // DBK (DESIGN.md 2.33 round 19): the barrier tail of the il read's blocks (default; debug hook 1D_ILTAIL=0: without
@@ -1985,17 +2059,22 @@ IlStream il_rr_merge(const std::array<const IlStream*, 3>& in) {
     return o;
 }
 
+// PLAN2 (DESIGN.md 2.117): a layout's il readers, process-wide (one per layout, every ibw)
+std::shared_ptr<const IlReaders> il_readers_memo(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb) {
+    using KR = std::tuple<Geo, int64_t, int64_t, int64_t>;
+    static Memo<KR, IlReaders> memo;
+    return memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb), [&] { return il_readers(geo, Nt, pcn, w_tb); });
+}
+
 // the laggards' share of a block at the busiest door (the most requests per block, NoC0 and NoC1; ties: the largest
 // share): 1 - the median over its NoC0 readers of (last position + 1) / the door's NoC0 requests, every reader's
 // requests of block 0 issued at once and merged along the NoC0 routes (X then Y) into the door
 double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1, int64_t ibw,
                     const IlMap& m) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, int64_t, std::pair<int64_t, int64_t>>;
-    thread_local std::map<K, double> memo;
+    static Memo<K, double> memo;  // PLAN2: process-wide
     const K key{geo, Nt, pcn, w_tb, Kt, noc1, ibw, m.key()};
-    if (const auto it = memo.find(key); it != memo.end()) {
-        return it->second;
-    }
+    return *memo.get(key, [&]() -> double {
     std::optional<std::pair<int, int>> pr;
     for (int bw = 0; bw < 4 && noc1 && !pr; ++bw) {
         for (int be = 4; be < 8; ++be) {
@@ -2005,13 +2084,8 @@ double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
             }
         }
     }
-    using KR = std::tuple<Geo, int64_t, int64_t, int64_t>;
-    thread_local std::map<KR, IlReaders> rmemo;  // the layout's readers (one per layout, every ibw)
-    auto rit = rmemo.find(KR{geo, Nt, pcn, w_tb});
-    if (rit == rmemo.end()) {
-        rit = rmemo.emplace(KR{geo, Nt, pcn, w_tb}, il_readers(geo, Nt, pcn, w_tb)).first;
-    }
-    const IlReaders& R = rit->second;
+    const auto Rp = il_readers_memo(geo, Nt, pcn, w_tb);  // the layout's readers (one per layout, every ibw)
+    const IlReaders& R = *Rp;
     const size_t nr = R.rd.size();
     std::vector<std::array<int64_t, 8>> d0(nr);  // block 0's NoC0 requests per reader and door
     std::array<int64_t, 8> tot{};
@@ -2083,7 +2157,8 @@ double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
         const double med = m % 2 ? fr[m / 2] : 0.5 * (fr[m / 2 - 1] + fr[m / 2]);
         best = std::max(best, 1.0 - med);
     }
-    return memo.emplace(key, best).first->second;
+    return best;
+    });
 }
 
 // BLK-1b (DESIGN.md 2.46): the [N, K] weight's read (trb) priced with share starvation (il_starve) in place of DBK-1's
@@ -2111,11 +2186,9 @@ constexpr int IL_COL_DOORS = 4;
 int64_t il_fifo_cap(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1, int64_t ibw,
                     const IlMap& m) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, int64_t, std::pair<int64_t, int64_t>>;
-    thread_local std::map<K, int64_t> memo;
+    static Memo<K, int64_t> memo;  // PLAN2: process-wide
     const K key{geo, Nt, pcn, w_tb, Kt, noc1, ibw, m.key()};
-    if (const auto it = memo.find(key); it != memo.end()) {
-        return it->second;
-    }
+    return *memo.get(key, [&]() -> int64_t {
     std::optional<std::pair<int, int>> pr;
     for (int bw = 0; bw < 4 && noc1 && !pr; ++bw) {
         for (int be = 4; be < 8; ++be) {
@@ -2125,7 +2198,8 @@ int64_t il_fifo_cap(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
             }
         }
     }
-    const IlReaders R = il_readers(geo, Nt, pcn, w_tb);
+    const auto Rp = il_readers_memo(geo, Nt, pcn, w_tb);
+    const IlReaders& R = *Rp;
     const size_t nr = R.rd.size();
     std::vector<std::array<int64_t, 8>> d0(nr);  // block 0's NoC0 requests per reader and door
     std::array<int64_t, 8> tot{};
@@ -2166,7 +2240,8 @@ int64_t il_fifo_cap(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
     if (cap < 0) {
         cap = int64_t(noc::DOOR_RD) * IL_COL_DOORS;
     }
-    return memo.emplace(key, cap).first->second;
+    return cap;
+    });
 }
 
 // BLK-1b: the il read of an [N, K] weight with share starvation, per block in max-plus (cycles from the first issue).
@@ -4304,9 +4379,25 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
     const Segs& segs = *kw.segs;
     std::vector<std::pair<double, Cfg>> cands;
     for (auto& c : candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, kw)) {
-        const double lb = lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, segs);
-        cands.emplace_back(lb, std::move(c));
+        cands.emplace_back(0.0, std::move(c));
     }
+    // PLAN2 (DESIGN.md 2.117): each candidate's bound (a function of the candidate) on the planner's threads
+    // (in an order that interleaves the slice layouts, so the threads fill different layouts' memos at once)
+    std::vector<size_t> perm(cands.size());
+    {
+        std::map<std::tuple<int64_t, int, bool>, size_t> rank;
+        std::vector<size_t> r(cands.size());
+        for (size_t i = 0; i < cands.size(); ++i) {
+            const auto& c = cands[i].second;
+            r[i] = rank[{c.pcn, int(c.place), c.corner}]++;
+            perm[i] = i;
+        }
+        std::stable_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) { return r[a] < r[b]; });
+    }
+    plan_pool::par_for(cands.size(), [&](size_t k) {
+        const size_t i = perm[k];
+        cands[i].first = lower_bound(Mt, Kt, Nt, fid, cands[i].second, io, w_tb, dtype, segs);
+    });
     // branch and bound (DESIGN §2.0 "Search"): candidates in lower_bound order, priced until the next bound passes the
     // best x (1 + TIE); lb_above skips one whose bound at its own activity's clock already passes it (P8, §2.39)
     std::stable_sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -4343,18 +4434,9 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
             is_il[i] = 1;
         }
     }
-    for (size_t i = 0; i < cands.size(); ++i) {
-        if (is_il[i]) {
-            continue;
-        }
-        const auto& [lb, c] = cands[i];
-        if (lb >= (best ? best->t * tie : lim)) {
-            break;
-        }
-        if (lb_above(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, best ? best->t * tie : lim)) {
-            continue;  // P8: priced above the threshold at any clock it can run at
-        }
-        auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
+    // a candidate's price: its estimate (and the harvest margin's variants, below), a function of the candidate
+    auto price = [&](const Cfg& c) {
+        auto r = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
         // FIT2 (DESIGN.md 2.48 piece 9): the harvest margin where its loss was measured: a sub-device candidate reading
         // prepared strips in a placement other than Near (289930: sub86o prep blind 31 % slower on the 7-west die, 3 %
         // faster on 6-west; Near the same on both). Its price on HRV2's column model (6 west columns) and on its 5- and
@@ -4366,13 +4448,41 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
                 Cfg cv = c;
                 cv.geo->place_x = cv.geo->phys_x;  // placed on the model, routed on the variant
                 cv.geo->phys_x = px;
-                t = std::max(t, estimate(Mt, Kt, Nt, dtype, fid, cv, io, w_tb, segs, 0.0, act_cyc).first);
+                r.first = std::max(r.first, estimate(Mt, Kt, Nt, dtype, fid, cv, io, w_tb, segs, 0.0, act_cyc).first);
             }
         }
+        return r;
+    };
+    // PLAN2 (DESIGN.md 2.117): the prices computed ahead on the planner's threads (plan_pool::Ahead), the walk below as
+    // before
+    std::vector<size_t> ord;  // the candidates the walk prices (the il ones go to il_req_refine), in bound order
+    std::vector<size_t> pos(cands.size(), 0);
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (!is_il[i]) {
+            pos[i] = ord.size();
+            ord.push_back(i);
+        }
+    }
+    plan_pool::Ahead<std::pair<double, Terms>> ahead(
+        ord.size(), [&](size_t k) { return price(cands[ord[k]].second); }, [&](size_t k) { return cands[ord[k]].first; },
+        [](const std::pair<double, Terms>& r) { return r.first; }, lim, tie);
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (is_il[i]) {
+            continue;
+        }
+        const auto& [lb, c] = cands[i];
+        if (lb >= (best ? best->t * tie : lim)) {
+            break;
+        }
+        if (lb_above(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, best ? best->t * tie : lim)) {
+            continue;  // P8: priced above the threshold at any clock it can run at
+        }
+        auto [t, tm] = ahead.take(pos[i]);
         if (!best || t < best->t / tie || (t <= best->t * tie && prefer(c, best->cfg))) {
             best = Choice{t, c, tm};
         }
     }
+    ahead.finish();
     if (!ils.empty()) {
         for (const auto& p :
              il_req_refine(Mt, Kt, Nt, dtype, fid, io, w_tb, segs, act_cyc, ils, best ? best->t : INF, lim, tie)) {

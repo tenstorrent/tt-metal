@@ -140,6 +140,7 @@ struct McRes {
 };
 
 struct PlanRates;  // P8: channel_rates' clock-free parts, cached on the plan (cost_bands.cpp)
+struct FwdPre;     // PLAN2: the forward rounds' routes and their crossings, clock-free, cached on the plan (cost_bands_sim.cpp)
 // One built BANDS variant (_cost_bands.build's dict) plus the state the clock iterations carry (pl["_ub"], _mc_res).
 struct Plan {
     bands::Shape5 sh;
@@ -176,6 +177,7 @@ struct Plan {
     std::optional<std::map<Core, double>> l1pg;
     std::optional<double> owl1_mx;
     mutable std::shared_ptr<PlanRates> rates;
+    mutable std::shared_ptr<const FwdPre> fwd_pre;  // PLAN2
 };
 
 // the traced period of the same launch with nothing to run (us), the replay share excluded (BSM launch_floor)

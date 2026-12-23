@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <atomic>
 #include <cmath>
@@ -1269,6 +1270,9 @@ std::array<double, 8> credit_extra(
 struct RuleMemo {
     noc::RulePrep prep;  // the rule R walk's structure over the weight responses' routes
     std::map<double, std::vector<double>> by_cap;  // the cap rounded to 1/256 B/clk -> rates
+    // PLAN2 (DESIGN.md 2.117): the planner's threads share a plan's memo (the BANDS walk's estimates run on any of
+    // them): by_cap is read and filled under mu (entries are never dropped, so a found entry stays valid)
+    std::mutex mu;
 };
 struct PlanRates {
     std::shared_ptr<RuleMemo> rule;
@@ -1348,15 +1352,24 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
         // _portfair_cached: every channel pseudo-link at the cap rounded to 1/256 B/clk (Python round: ties to even),
         // LINK_B elsewhere; PSF step 3: the weight responses' rates by the measured merge rule R (noc::rule_r)
         const double q = std::nearbyint(chb * 256) / 256;
-        auto it = pr.rule->by_cap.find(q);
-        if (it == pr.rule->by_cap.end()) {
+        const std::vector<double>* rrp = nullptr;
+        {
+            std::lock_guard<std::mutex> g(pr.rule->mu);
+            auto it = pr.rule->by_cap.find(q);
+            if (it != pr.rule->by_cap.end()) {
+                rrp = &it->second;
+            }
+        }
+        if (rrp == nullptr) {
             noc::Caps c;
             for (const auto& r : pl.readers) {
                 c.special[noc::Link::ch(int(r.bank))] = q;
             }
-            it = pr.rule->by_cap.emplace(q, noc::rule_run(pr.rule->prep, c)).first;
+            auto v = noc::rule_run(pr.rule->prep, c);  // (a function of (prep, cap): any thread's value is the same)
+            std::lock_guard<std::mutex> g(pr.rule->mu);
+            rrp = &pr.rule->by_cap.emplace(q, std::move(v)).first->second;
         }
-        const auto& rr = it->second;
+        const auto& rr = *rrp;
         for (size_t i = 0; i < pl.readers.size(); ++i) {
             mm[pl.readers[i].bank] += rr[i] * fk_ / 1e3;
         }

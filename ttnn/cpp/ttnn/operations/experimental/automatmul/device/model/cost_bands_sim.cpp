@@ -357,6 +357,16 @@ double cred_ret_cyc(const Geometry& die, int noc, const AGroup& g) {
     return noc::C_ATOM_ISS + noc::lat_oneway(h);
 }
 
+// PLAN2 (DESIGN.md 2.117): the forward rounds' routes (reader core -> its NoC0 links to its partners, partner count), in
+// pl.readers order, and per route and link (set order) the other routes holding that link (routes order): clock-free,
+// built once per plan (the closed form's link loads looked every link up in every route, per round and clock iteration)
+}  // namespace
+struct FwdPre {
+    std::vector<std::pair<Core, std::pair<std::set<std::pair<XY, XY>>, uint32_t>>> froutes;
+    std::vector<std::vector<std::vector<uint32_t>>> cross;
+};
+namespace {
+
 struct RState {
     const Reader* r = nullptr;
     double rate = 0;
@@ -1078,13 +1088,10 @@ struct Sim {
     // BSM (G4): a forward round's partners have their chunk once its bytes have crossed its busiest NoC0 link at that
     // link's share among the forward rounds of every reader that cross it at the same time (the readers' rounds of
     // the previous clock iteration; the first iteration prices the forward alone)
-    std::vector<std::pair<Core, std::pair<std::set<std::pair<XY, XY>>, uint32_t>>> froutes;  // pl.readers order
-    std::map<Core, std::vector<std::pair<uint32_t, std::pair<double, double>>>> fwd_now;
-    // -> the round's time on its busiest NoC0 link in cycles: its own bytes (npart copies) + the bytes of the other
-    // readers' rounds crossing that link, each pro rata to its overlap in time with this round (fluid sharing at 64
-    // B/clk)
-    double fwd_overlap_cyc(const Reader& r, uint32_t j, double t0, double nbytes) {
-        if (froutes.empty()) {
+    // PLAN2: the plan's FwdPre (built on first use)
+    const FwdPre& fwd_pre() {
+        if (!pl.fwd_pre) {
+            auto fp = std::make_shared<FwdPre>();
             for (const auto& r2 : pl.readers) {
                 if (!r2.partners.empty()) {
                     const XY src = die.ph(r2.core);
@@ -1094,10 +1101,32 @@ struct Sim {
                             ls.insert(l);
                         }
                     }
-                    froutes.emplace_back(r2.core, std::make_pair(std::move(ls), uint32_t(r2.partners.size())));
+                    fp->froutes.emplace_back(r2.core, std::make_pair(std::move(ls), uint32_t(r2.partners.size())));
                 }
             }
+            const auto& fr = fp->froutes;
+            fp->cross.resize(fr.size());
+            for (size_t i = 0; i < fr.size(); ++i) {
+                for (const auto& l : fr[i].second.first) {
+                    std::vector<uint32_t> ks;
+                    for (size_t k = 0; k < fr.size(); ++k) {
+                        if (fr[k].first != fr[i].first && fr[k].second.first.count(l)) {
+                            ks.push_back(uint32_t(k));
+                        }
+                    }
+                    fp->cross[i].push_back(std::move(ks));
+                }
+            }
+            pl.fwd_pre = std::move(fp);
         }
+        return *pl.fwd_pre;
+    }
+    std::map<Core, std::vector<std::pair<uint32_t, std::pair<double, double>>>> fwd_now;
+    // -> the round's time on its busiest NoC0 link in cycles: its own bytes (npart copies) + the bytes of the other
+    // readers' rounds crossing that link, each pro rata to its overlap in time with this round (fluid sharing at 64
+    // B/clk)
+    double fwd_overlap_cyc(const Reader& r, uint32_t j, double t0, double nbytes) {
+        const auto& froutes = fwd_pre().froutes;
         const Core me = r.core;
         const std::set<std::pair<XY, XY>>* mine = nullptr;
         uint32_t npart = 1;
@@ -1430,20 +1459,8 @@ void Sim::closed() {
     // taken where the closed form puts them (round j of reader o on [fs_j, fs_j + w_j]); the round lengths w are
     // the fixed point of these equations (two rounds of substitution from the rounds alone)
     if (std::any_of(wch.begin(), wch.end(), [](const WCh& c) { return c.fwd; })) {
-        if (froutes.empty()) {
-            for (const auto& r2 : pl.readers) {
-                if (!r2.partners.empty()) {
-                    const XY src = die.ph(r2.core);
-                    std::set<std::pair<XY, XY>> ls;
-                    for (const auto& p : r2.partners) {
-                        for (const auto& l : Geometry::path0(src, die.ph(p))) {
-                            ls.insert(l);
-                        }
-                    }
-                    froutes.emplace_back(r2.core, std::make_pair(std::move(ls), uint32_t(r2.partners.size())));
-                }
-            }
-        }
+        const FwdPre& fpre = fwd_pre();
+        const auto& froutes = fpre.froutes;
         const double epr = C::EP_B_PER_CLK * fk;  // B per us
         auto cls_of = [&](const Core& cc) -> std::optional<size_t> {
             const Core rp = rep_of.count(cc) ? rep_of.at(cc) : cc;
@@ -1467,6 +1484,12 @@ void Sim::closed() {
                 }
             }
         }
+        // PLAN2: each route's class (cls_of), once per pass; the routes crossing a link come from the plan's FwdPre in
+        // routes order (the same terms in the same order as testing every route for the link)
+        std::vector<std::optional<size_t>> so_of(froutes.size());
+        for (size_t k = 0; k < froutes.size(); ++k) {
+            so_of[k] = cls_of(froutes[k].first);
+        }
         // two rounds of substitution toward the fixed point (DESIGN §2.38: the iteration count is a choice; the fixed
         // point sits below the simulation's iterated overlap on P3 resident plans, -6 %)
         for (int it = 0; it < 2; ++it) {
@@ -1477,10 +1500,10 @@ void Sim::closed() {
                     continue;
                 }
                 const Core me = rstate[si].r->core;
-                const std::set<std::pair<XY, XY>>* mine = nullptr;
-                for (const auto& [cc, v] : froutes) {
-                    if (cc == me) {
-                        mine = &v.first;
+                const std::vector<std::vector<uint32_t>>* mine = nullptr;
+                for (size_t k = 0; k < froutes.size(); ++k) {
+                    if (froutes[k].first == me) {
+                        mine = &fpre.cross[k];
                     }
                 }
                 for (uint32_t j = 0; j < c.J; ++j) {
@@ -1488,13 +1511,10 @@ void Sim::closed() {
                     const double t0 = c.fs[j], t1 = t0 + std::max(B / epr, wl[si][j]);
                     double worst = B;
                     if (mine != nullptr) {
-                        for (const auto& l : *mine) {
+                        for (const auto& ks : *mine) {
                             double load = B;
-                            for (const auto& [cc, v] : froutes) {
-                                if (cc == me || !v.first.count(l)) {
-                                    continue;
-                                }
-                                const auto so = cls_of(cc);
+                            for (const uint32_t k : ks) {
+                                const auto& so = so_of[k];
                                 if (!so) {
                                     continue;
                                 }
@@ -1712,14 +1732,18 @@ void Sim::closed() {
     }
     // a member's compute end at window wl: the latest over its arrivals X_j (activation, weight) of X_j plus the
     // compute from window j to wl (taken at the lines' ends and break points), and its slot loop
+    // PLAN2 (DESIGN.md 2.117): members by index (members order), candidate windows as a sorted vector, the memos as
+    // vectors, A / ce_at as member functions of a local context (no std::function, no per-call containers): the same
+    // terms in the same order as before
     struct MInfo {
         size_t si;
         int gi;
         bool is_rd;
         double cb, cp;
-        std::set<uint32_t> cand;
+        std::vector<uint32_t> cand;  // ascending, distinct (the std::set it replaces)
     };
-    std::map<Core, MInfo> mi;
+    std::vector<MInfo> mi;
+    mi.reserve(members.size());
     for (const auto& m : members) {
         const size_t si = reader_of.at(m);
         const uint32_t wd = pl.member_w.at(m);
@@ -1728,146 +1752,163 @@ void Sim::closed() {
         // the arrivals are steps (a chunk's blocks together; a forward round's blocks together): every step's first
         // window, and its last
         for (uint32_t b0 = 0; b0 < NB; b0 += Ga) {
-            x.cand.insert(b0 / step);
-            x.cand.insert((std::min(NB, b0 + Ga) - 1) / step);
+            x.cand.push_back(b0 / step);
+            x.cand.push_back((std::min(NB, b0 + Ga) - 1) / step);
         }
         if (c.fwd) {
             for (uint32_t b0 = 0; b0 < NB; b0 += c.Gw) {
-                x.cand.insert(b0 / step);
-                x.cand.insert((std::min(NB, b0 + c.Gw) - 1) / step);
+                x.cand.push_back(b0 / step);
+                x.cand.push_back((std::min(NB, b0 + c.Gw) - 1) / step);
             }
         }
         for (uint32_t b : c.brk) {
-            x.cand.insert(std::min(nw - 1, b / step));
+            x.cand.push_back(std::min(nw - 1, b / step));
             if (b / step + 1 < nw) {
-                x.cand.insert(b / step + 1);
+                x.cand.push_back(b / step + 1);
             }
         }
-        mi.emplace(m, std::move(x));
+        std::sort(x.cand.begin(), x.cand.end());
+        x.cand.erase(std::unique(x.cand.begin(), x.cand.end()), x.cand.end());
+        mi.push_back(std::move(x));
     }
     // ring: chunk ci (>= ring_c) also arrives after the group's compute of chunk ci - ring_c, its credit or its
     // senders' read-ahead, and its multicast (delta)
     std::vector<double> delta(groups.size(), 0.0);
-    std::vector<std::vector<Core>> gmem(groups.size());
-    for (const auto& m : members) {
-        gmem[size_t(member_grp.at(m))].push_back(m);
+    std::vector<std::vector<size_t>> gmem(groups.size());  // (member indices)
+    for (size_t k = 0; k < members.size(); ++k) {
+        gmem[size_t(mi[k].gi)].push_back(k);
     }
-    int pass = 0;
-    std::function<double(const Core&, uint32_t)> ce_at;
-    // A(gi, ci): chunk ci's arrival in group gi; at pass 1 also MC_STARVE and the ring term (chunk k >= ring_c after
-    // the group's pass-0 compute of chunk k - ring_c + delta, later chunks at lam)
-    std::function<double(int, uint32_t)> A;
-    // P8: A at pass 1 memoised (it reads only a_at, the ring deltas and pass 0's compute ends, all fixed by then; the
-    // MC_STARVE and ring terms called it again for every candidate window of every member)
-    std::map<std::pair<int, uint32_t>, double> a1_memo;
-    A = [&](int gi, uint32_t ci) -> double {
-        if (pass == 1) {
-            auto it = a1_memo.find({gi, ci});
-            if (it != a1_memo.end()) {
-                return it->second;
+    struct Ctx {
+        Sim& s;
+        const std::vector<MInfo>& mi;
+        const std::vector<double>& delta;
+        const std::vector<std::vector<size_t>>& gmem;
+        uint32_t step, nw;
+        int pass = 0;
+        // P8: A at pass 1 memoised (it reads only a_at, the ring deltas and pass 0's compute ends, all fixed by then;
+        // the MC_STARVE and ring terms called it again for every candidate window of every member)
+        std::vector<double> a1;
+        std::vector<char> a1_has;
+        // pass 0 values per member (the ring's second pass reads them): (window, compute end)
+        std::vector<std::vector<std::pair<uint32_t, double>>> ce0m;
+        // A(gi, ci): chunk ci's arrival in group gi; at pass 1 also MC_STARVE and the ring term (chunk k >= ring_c
+        // after the group's pass-0 compute of chunk k - ring_c + delta, later chunks at lam)
+        double A(int gi, uint32_t ci) {
+            const size_t ai = size_t(gi) * s.nchunk + ci;
+            if (pass == 1 && a1_has[ai]) {
+                return a1[ai];
             }
-        }
-        const bool p1 = pass == 1;
-        double a = a_at(gi, ci);
-        if (pass == 1) {  // MC_STARVE: the multicast waits for its starving groups' chunk ci + ahead
-            const uint32_t ahead = ring_c.has_value() ? *ring_c : nchunk;
-            const auto& g = *groups[size_t(gi)].g;
-            for (int ri = 0; ri < int(g.rects.size()); ++ri) {
-                auto hi = mset.hp.find({gi, ri});
-                if (hi == mset.hp.end()) {
-                    continue;
-                }
-                for (int hg : hi->second) {
-                    if (hg != gi) {
-                        a = std::max(a, A(hg, std::min<uint32_t>(ci + ahead, nchunk - 1)) + ach[size_t(gi)].mc_full +
-                                            noc::at_clock_us(C::L_NOC_US, 0.0, f));
+            const bool p1 = pass == 1;
+            double a = s.a_at(gi, ci);
+            if (pass == 1) {  // MC_STARVE: the multicast waits for its starving groups' chunk ci + ahead
+                const uint32_t ahead = s.ring_c.has_value() ? *s.ring_c : s.nchunk;
+                const auto& g = *s.groups[size_t(gi)].g;
+                for (int ri = 0; ri < int(g.rects.size()); ++ri) {
+                    auto hi = s.mset.hp.find({gi, ri});
+                    if (hi == s.mset.hp.end()) {
+                        continue;
+                    }
+                    for (int hg : hi->second) {
+                        if (hg != gi) {
+                            a = std::max(a, A(hg, std::min<uint32_t>(ci + ahead, s.nchunk - 1)) +
+                                                s.ach[size_t(gi)].mc_full + noc::at_clock_us(C::L_NOC_US, 0.0, s.f));
+                        }
                     }
                 }
             }
+            if (pass == 1 && s.ring_c.has_value() && ci >= *s.ring_c) {
+                // chunk k (>= ring_c) after the compute of chunk k - ring_c; the chunks after k follow at the line's
+                // period (the senders' issue / landing / multicast loop): the latest over the last ring_c chunks
+                pass = 0;  // (the ring term: the first pass's compute)
+                const uint32_t rc = *s.ring_c;
+                const uint32_t k0 = std::max<uint32_t>(rc, ci >= rc ? ci - std::min(ci - rc, rc) : ci);
+                for (uint32_t k = k0; k <= ci; ++k) {
+                    const uint32_t lb = std::min(s.NB, (k - rc + 1) * s.Ga) - 1;
+                    for (const size_t m : gmem[size_t(gi)]) {
+                        a = std::max(a, ce(m, lb / step) + delta[size_t(gi)] + double(ci - k) * s.ach[size_t(gi)].lam);
+                    }
+                }
+                pass = 1;
+            }
+            if (p1) {
+                a1[ai] = a;
+                a1_has[ai] = 1;
+            }
+            return a;
         }
-        if (pass == 1 && ring_c.has_value() && ci >= *ring_c) {
-            // chunk k (>= ring_c) after the compute of chunk k - ring_c; the chunks after k follow at the line's
-            // period (the senders' issue / landing / multicast loop): the latest over the last ring_c chunks
-            pass = 0;  // (the ring term: the first pass's compute)
-            const uint32_t k0 = std::max<uint32_t>(*ring_c, ci >= *ring_c ? ci - std::min(ci - *ring_c, *ring_c) : ci);
-            for (uint32_t k = k0; k <= ci; ++k) {
-                const uint32_t lb = std::min(NB, (k - *ring_c + 1) * Ga) - 1;
-                for (const auto& m : gmem[size_t(gi)]) {
-                    a = std::max(a, ce_at(m, lb / step) + delta[size_t(gi)] + double(ci - k) * ach[size_t(gi)].lam);
+        // compute end of member mk at window wl = max_j (X_j + compute of windows j..wl), X_j = the later of the
+        // activation chunk and the weight block (stream line, or the forward round: fe for the reader, pav for a
+        // partner); with slots < NB also the slot loop: ce0 + wl x (L + a window's compute) / (slots / step)
+        double ce(size_t mk, uint32_t wl) {
+            if (pass == 0) {
+                for (const auto& [k, v] : ce0m[mk]) {
+                    if (k == wl) {
+                        return v;
+                    }
                 }
             }
-            pass = 1;
+            const MInfo& x = mi[mk];
+            const WCh& c = s.wch[x.si];
+            const uint32_t NB = s.NB, Ga = s.Ga;
+            auto W = [&](uint32_t b) {
+                if (!c.fwd) {
+                    return s.w_done(x.si, b);
+                }
+                const uint32_t j = b / c.Gw;
+                return x.is_rd ? c.fe[j] : c.pav[j];
+            };
+            double ce_ = 0.0, ce0 = 0.0;
+            auto at = [&](uint32_t j) {
+                const uint32_t b1 = std::min(NB, (j + 1) * step);
+                return std::max(pass == 1 ? 0.0 : s.a_at(x.gi, (b1 - 1) / Ga), W(b1 - 1));
+            };
+            auto upto = [&](uint32_t j) {  // compute from window j through window wl
+                const uint32_t b1 = std::min(NB, (wl + 1) * step);
+                return double(b1 - j * step) * x.cb + double(wl + 1 - j) * x.cp;
+            };
+            auto visit = [&](uint32_t j) {
+                const uint32_t b1 = std::min(NB, (j + 1) * step);
+                double X = at(j);
+                if (pass == 1) {
+                    X = std::max(X, A(x.gi, (b1 - 1) / Ga));
+                }
+                ce_ = std::max(ce_, X + upto(j));
+                if (j == 0) {
+                    ce0 = X + double(b1) * x.cb + x.cp;
+                }
+            };
+            // the candidate windows up to wl, then wl, then (the arrivals are steps: a forward round's blocks
+            // together, a chunk's blocks together) the latest of X_j + the compute after it lies at a step's first
+            // window: the round's and the chunk's holding wl
+            for (uint32_t j : x.cand) {
+                if (j > wl) {
+                    break;
+                }
+                visit(j);
+            }
+            visit(wl);
+            {
+                const uint32_t bl = std::min(NB, (wl + 1) * step) - 1;
+                visit(((bl / Ga) * Ga) / step);
+                if (c.fwd) {
+                    visit(((bl / c.Gw) * c.Gw) / step);
+                }
+            }
+            if (c.slots < NB && wl > 0) {  // the slots: block b's read waits for block b - slots' compute
+                const double per = double(std::max<uint32_t>(1, c.slots / step));
+                const double lam_s = (c.L + double(step) * x.cb + x.cp) / per;
+                ce_ = std::max(ce_, ce0 + double(wl) * lam_s);
+            }
+            if (pass == 0) {
+                ce0m[mk].emplace_back(wl, ce_);
+            }
+            return ce_;
         }
-        if (p1) {
-            a1_memo[{gi, ci}] = a;
-        }
-        return a;
     };
-    std::map<std::pair<Core, uint32_t>, double> ce_memo;  // pass 0 values (the ring's second pass reads them)
-    // compute end of member m at window wl = max_j (X_j + compute of windows j..wl), X_j = the later of the activation
-    // chunk and the weight block (stream line, or the forward round: fe for the reader, pav for a partner); with slots
-    // < NB also the slot loop: ce0 + wl x (L + a window's compute) / (slots / step)
-    ce_at = [&](const Core& m, uint32_t wl) -> double {
-        if (pass == 0) {
-            auto it = ce_memo.find({m, wl});
-            if (it != ce_memo.end()) {
-                return it->second;
-            }
-        }
-        const MInfo& x = mi.at(m);
-        const WCh& c = wch[x.si];
-        auto W = [&](uint32_t b) {
-            if (!c.fwd) {
-                return w_done(x.si, b);
-            }
-            const uint32_t j = b / c.Gw;
-            return x.is_rd ? c.fe[j] : c.pav[j];
-        };
-        double ce = 0.0, ce0 = 0.0;
-        auto at = [&](uint32_t j) {
-            const uint32_t b1 = std::min(NB, (j + 1) * step);
-            return std::max(pass == 1 ? 0.0 : a_at(x.gi, (b1 - 1) / Ga), W(b1 - 1));
-        };
-        auto upto = [&](uint32_t j) {  // compute from window j through window wl
-            const uint32_t b1 = std::min(NB, (wl + 1) * step);
-            return double(b1 - j * step) * x.cb + double(wl + 1 - j) * x.cp;
-        };
-        std::vector<uint32_t> js;
-        for (uint32_t j : x.cand) {
-            if (j <= wl) {
-                js.push_back(j);
-            }
-        }
-        js.push_back(wl);
-        {  // the arrivals are steps (a forward round's blocks together, a chunk's blocks together): the latest of
-           // X_j + the compute after it lies at a step's first window: the round's and the chunk's holding wl
-            const uint32_t bl = std::min(NB, (wl + 1) * step) - 1;
-            js.push_back(((bl / Ga) * Ga) / step);
-            if (c.fwd) {
-                js.push_back(((bl / c.Gw) * c.Gw) / step);
-            }
-        }
-        for (uint32_t j : js) {
-            const uint32_t b1 = std::min(NB, (j + 1) * step);
-            double X = at(j);
-            if (pass == 1) {
-                X = std::max(X, A(x.gi, (b1 - 1) / Ga));
-            }
-            ce = std::max(ce, X + upto(j));
-            if (j == 0) {
-                ce0 = X + double(b1) * x.cb + x.cp;
-            }
-        }
-        if (c.slots < NB && wl > 0) {  // the slots: block b's read waits for block b - slots' compute
-            const double per = double(std::max<uint32_t>(1, c.slots / step));
-            const double lam_s = (c.L + double(step) * x.cb + x.cp) / per;
-            ce = std::max(ce, ce0 + double(wl) * lam_s);
-        }
-        if (pass == 0) {
-            ce_memo[{m, wl}] = ce;
-        }
-        return ce;
-    };
+    Ctx cx{*this, mi, delta, gmem, step, nw};
+    cx.a1.assign(groups.size() * size_t(nchunk), 0.0);
+    cx.a1_has.assign(groups.size() * size_t(nchunk), 0);
+    cx.ce0m.resize(members.size());
     // the ring loop when the activation paces it (compute right after each chunk): its period on the line
     // Ring paced by the activation: delta = max(credit path, the senders' read-ahead landing + C_RING_POST) + the
     // multicast + L_NOC_US; the ring of ring_c chunks turns once per (a chunk's blocks of member compute + delta), so
@@ -1904,8 +1945,8 @@ void Sim::closed() {
             }
             delta[size_t(gi)] = std::max(cred, land) + ach[size_t(gi)].mc_full + noc::at_clock_us(C::L_NOC_US, 0.0, f);
             double cbm = 0.0;
-            for (const auto& m : gmem[size_t(gi)]) {
-                cbm = std::max(cbm, mi.at(m).cb + mi.at(m).cp / double(step));
+            for (const size_t m : gmem[size_t(gi)]) {
+                cbm = std::max(cbm, mi[m].cb + mi[m].cp / double(step));
             }
             ACh& a = ach[size_t(gi)];
             const double lr = (double(nj) * cbm + delta[size_t(gi)]) / double(*ring_c);
@@ -1913,15 +1954,16 @@ void Sim::closed() {
             a.lam_last = std::max(a.lam_last, lr);
         }
     }
-    for (const auto& m : members) {
-        ce_at(m, nw - 1);
+    for (size_t k = 0; k < members.size(); ++k) {
+        cx.ce(k, nw - 1);
     }
     if (ring_c.has_value()) {
-        pass = 1;
+        cx.pass = 1;
     }
-    for (const auto& m : members) {
+    for (size_t k = 0; k < members.size(); ++k) {
+        const Core& m = members[k];
         const uint32_t wd = pl.member_w.at(m);
-        comp_end[m] = ce_at(m, nw - 1);
+        comp_end[m] = cx.ce(k, nw - 1);
         // busy cycles for the TDP activity: every block's compute and every window's pack, times the class's member
         // count
         const double cyc = double(NB) * blk_c.at(wd) + double(nw) * pack_c.at(wd);
@@ -1935,9 +1977,9 @@ void Sim::closed() {
         }
     }
     for (int gi = 0; gi < int(groups.size()); ++gi) {
-        groups[size_t(gi)].chunk_arr[nchunk - 1] = A(gi, nchunk - 1);
+        groups[size_t(gi)].chunk_arr[nchunk - 1] = cx.A(gi, nchunk - 1);
     }
-    pass = 0;
+    cx.pass = 0;
     for (size_t si = 0; si < rstate.size(); ++si) {
         const WCh& c = wch[si];
         // hand-over to the tails: each class's last weight block (a forwarder's ends with its last forward's start)

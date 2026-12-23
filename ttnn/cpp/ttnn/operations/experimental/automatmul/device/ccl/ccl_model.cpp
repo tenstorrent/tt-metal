@@ -22,6 +22,7 @@
 #include "../amm_lock_scheme.hpp"  // FabricScope
 #include "../model/plan_bands.hpp"  // py_round
 #include "../model/clock.hpp"
+#include "../model/plan_pool.hpp"  // PLAN2
 
 namespace ttnn::experimental::prim::automatmul::ccl {
 
@@ -595,17 +596,11 @@ std::vector<std::optional<Plan2D>> plan_2d_multi(
     if (const char* e = std::getenv("AMM_PLAN_THREADS"); e != nullptr && *e) {
         nth = unsigned(std::clamp(std::atoi(e), 1, 16));
     }
-    std::vector<std::thread> th;
-    for (size_t k = 1; k < std::min<size_t>(nth, jobs.size() + (alongside ? 1 : 0)); ++k) {
-        th.emplace_back(work);
-    }
-    if (alongside) {
-        alongside();  // the caller's own work (price_ag: the split path's plan), on the calling thread
-    }
-    work();
-    for (auto& x : th) {
-        x.join();
-    }
+    // PLAN2 (DESIGN.md 2.117): the workers are the planner's pool (plan_pool.hpp: kept between calls, so their
+    // thread-local memos stay warm), not threads started per call; the same count and the same jobs
+    const size_t m = std::min<size_t>(nth, jobs.size() + (alongside ? 1 : 0));
+    // (alongside: the caller's own work (price_ag: the split path's plan), on the calling thread)
+    plan_pool::par_tasks(unsigned(m > 0 ? m - 1 : 0), work, alongside);
     std::vector<std::optional<Plan2D>> out(as.size());
     for (size_t i = 0; i < as.size(); ++i) {
         // GCL13: an alias takes its source's jobs whose ibw it lists, in the same order and by the same rule
