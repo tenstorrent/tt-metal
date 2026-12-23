@@ -328,17 +328,17 @@ TEST(QuasarAttImageTtsim8x4, MaskEntriesAreTheQsr1ImagesExceptThatDramTranslates
 }
 
 // Worker rows 128..159 and full-tile rows 256..315 are the image's rows with its (2,2) frame offset taken off;
-// DRAM rows 96..97 are ttsim's two tiles.
+// DRAM rows 96..127 are the 4 Mimirs' lanes: A at 96..99, B at 112..115.
 TEST(QuasarAttImageTtsim8x4, EndpointRowsAreTheQsr1ImagesInTheDescriptorsFrame) {
     const noc_att::Program& program = quasar_ttsim_8x4_att_program::PROGRAM_IMAGE;
     ASSERT_EQ(program.endpoint_run_count, 3u);
     const std::map<std::uint32_t, std::uint32_t> rows = programmed_rows(program);
-    ASSERT_EQ(rows.size(), 2u + 32u + 60u);
+    ASSERT_EQ(rows.size(), 32u + 32u + 60u);
     std::uint32_t worker_rows = 0;
     std::uint32_t tile_rows = 0;
     for (const auto& [row, word] : rows) {
         SCOPED_TRACE(row);
-        if (row == 96 || row == 97) {
+        if (row >= 96 && row < 128) {
             EXPECT_EQ(word, quasar_ttsim_8x4_att_config::ATT_DRAM_ENDPOINT_WORDS[row - 96]);
             continue;
         }
@@ -364,8 +364,10 @@ TEST(QuasarAttImageTtsim8x4, EndpointRowsAreTheQsr1ImagesInTheDescriptorsFrame) 
     EXPECT_EQ(rows.at(159), (5u << 6) | 9u);        // worker 9-5
     EXPECT_EQ(rows.at(256 + 57), (1u << 6) | 10u);  // dispatch 10-1
     EXPECT_EQ(rows.at(256 + 58), (6u << 6) | 1u);   // dispatch 1-6
-    EXPECT_EQ(rows.at(96), (7u << 6) | 9u);         // dram 9-7
-    EXPECT_EQ(rows.at(97), (0u << 6) | 7u);         // dram 7-0
+    EXPECT_EQ(rows.at(96), (7u << 6) | 4u);         // dram 0 lane A 4-7
+    EXPECT_EQ(rows.at(99), (0u << 6) | 3u);         // dram 3 lane A 3-0
+    EXPECT_EQ(rows.at(112), (7u << 6) | 5u);        // dram 0 lane B 5-7
+    EXPECT_EQ(rows.at(115), (0u << 6) | 2u);        // dram 3 lane B 2-0
 }
 
 }  // namespace

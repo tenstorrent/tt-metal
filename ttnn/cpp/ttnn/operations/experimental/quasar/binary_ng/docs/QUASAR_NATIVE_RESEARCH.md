@@ -43,7 +43,7 @@ single-threaded CB→DFB mirror that also runs on WH/BH.
 | Tensix engines ("Neo") | 4, each with 4 TRISCs | `program_spec.cpp:50` |
 | L1 SRAM | 4 MB **shared by all 12 engines** | `soc_descriptors/quasar_32_arch.yaml` (`worker_l1_size: 4194304`), `quasar/dev_mem_map.h:33` |
 | Cluster grid | 8×4 = 32 clusters | `quasar_32_arch.yaml` `functional_workers` (rows 2-5 × cols 2-9) |
-| DRAM views in that descriptor | 2 × 1 GB | `quasar_32_arch.yaml` |
+| DRAM views in that descriptor | 4 × 1 GB | `quasar_32_arch.yaml` |
 
 Validation rules (all `TT_FATAL`, `program_spec.cpp`):
 - DM kernel `num_threads ≤ 6`; summed over **all** DM kernels in a `WorkUnitSpec` (`:780`, `:1752`).
@@ -915,7 +915,7 @@ substitute. At `4,4,2`, T=160 (5120 tiles, bf16, `3 × 5120 × 2048 = 31.46 MB` 
 | quantity | value | peak | ratio |
 |---|---:|---:|---:|
 | per-cluster NoC demand | 120.5 B/cyc | **256 B/cyc** — one NoC port, `NOC_PAYLOAD_WIDTH 2048`/8 (`tt-2xx/quasar/noc/noc_parameters.h:390`) | **47%** |
-| device-wide DRAM demand | 3857 B/cyc | 2 channels in `quasar_32_arch.yaml` ⇒ **1929 B/cyc per channel** | **implausible** |
+| device-wide DRAM demand | 3857 B/cyc | 2 channels in craq-sim's descriptor ⇒ **1929 B/cyc per channel** | **implausible** |
 
 Two readings. The NoC itself is **not** the roof at this operating point — Quasar's word is 256 B
 against Blackhole's 64 and Wormhole's 32, so one port covers our rate twice over. But the DRAM demand
@@ -1247,12 +1247,12 @@ floor of ~51 cyc/tile"**. Both are artifacts and are withdrawn:
   amortisation and nothing else. §5.0.6 states this identity directly.
 
 What §5.0.4 actually established stands, and is a plausibility flag rather than a ceiling: a device-wide
-demand of ~3857 B/cyc attributed to the descriptor's 2 DRAM views implies **1929 B/cyc per channel, about
+demand of ~3857 B/cyc attributed to craq-sim's 2 DRAM views implies **1929 B/cyc per channel, about
 1.9 TB/s at 1 GHz — implausible for real hardware.** So these operating points are very likely
 unreachable on silicon for a DRAM-interleaved shape. **By how much is unknown**, and it stays unknown
 until a denominator exists: `noc_estimator` has no Quasar arch, so the path is running
 `tests/tt_metal/tt_metal/data_movement/` on Quasar hardware (§5.0.4, "where a real denominator comes
-from"). The descriptor supplies **capacity only — 2 × 1 GB DRAM views — never bandwidth.**
+from"). craq-sim's descriptor supplies **capacity only — 2 × 1 GB DRAM views — never bandwidth.**
 
 **Compute does not change in character.** 8 math instructions per output tile, spread over `C` engines:
 
@@ -1489,12 +1489,12 @@ does not, so a per-cluster figure and a device-wide one are never directly compa
 `3 × 2048 = 6144 B` per output tile, so `n` active clusters at `m` cyc/tile demand `n × 6144/m` B/cyc
 from one pool.
 
-**But the ranking cannot be completed, because there is no DRAM denominator.** `quasar_32_arch.yaml`
+**But the ranking cannot be completed, because there is no DRAM denominator.** craq-sim's descriptor
 gives 2 × 1 GB DRAM **views** — capacity, not bandwidth — and `noc_estimator`'s `Architecture` enum has
 no Quasar (§5.0.4). Any "% of DRAM" figure here would be invented. What can be said:
 
 - **Demand is implausibly high.** ~3857 B/cyc device-wide at `4,4,2` T=160 implies ~1929 B/cyc per
-  channel across the descriptor's two views, roughly 1.9 TB/s each. Real channels are far below that, so
+  channel across craq-sim's two views, roughly 1.9 TB/s each. Real channels are far below that, so
   **these operating points are very likely unreachable on silicon for DRAM-interleaved shapes.**
 - **The magnitude is unknown.** Nothing in this branch's measurements bounds it.
 
@@ -1582,7 +1582,8 @@ the frontier config is transport-bound and the 4.00x is not deliverable on a DRA
 | **QSR1.A1 (GDL-A01)** | 8 × 128 = **1.0 TB/s** (target) | 875 GB/s | the production part |
 | QSR3.A2 | 12 × 128 = 1.5 TB/s | 1.3 TB/s (target) | |
 
-So the descriptor's 2 DRAM views are not arbitrary — they model the **bring-up board**, not production.
+So craq-sim's 2 DRAM views are not arbitrary — they model the **bring-up board**, not production.
+`quasar_32_arch.yaml` lists QSR1.A1's 4 Mimirs with 2 links each.
 Clocks come from the *Quasar HAS* Table 9 (preliminary): NoC **0.76 / 1.33 / 1.55 GHz** at 0.55/0.75/0.95 V.
 
 **Evaluated at the nominal point** — 1.33 GHz, 1.0 TB/s, `η = 0.75` (the O2O study's "max effective is

@@ -30,7 +30,7 @@ inline constexpr noc_att::MaskEntry MASKS[] = {
     {.slot = 14, .window = config::TILE_WINDOW, .bar = 0},
 };
 
-// Rows 96..97 for the DRAM window, 128..159 for the worker window and 256..315
+// Rows 96..127 for the DRAM window, 128..159 for the worker window and 256..315
 // for the full-tile window, from the configuration's tables. Row 256 is then
 // set to the issuing tile, for the local window, by noc_att::program_for_test().
 inline constexpr noc_att::EndpointRun ENDPOINT_RUNS[] = {

@@ -487,15 +487,17 @@ TEST(QuasarAttTtsim8x4Config, TilesAreTheSocDescriptors) {
     }
     EXPECT_EQ(engine_rows, engines.size());
 
-    // dram: channel c is DRAM selector c, and its row is the channel's tile.
+    // dram: channel c is DRAM selector c; its subchannel s (lane) is the row at selector c + 16 * s.
     const std::vector<std::vector<tt_xy_pair>>& dram = descriptor.get_dram_cores();
     ASSERT_EQ(map.dram_selectors.size(), dram.size());
-    ASSERT_EQ(map.dram_endpoint_words.size(), dram.size());
+    ASSERT_EQ(map.dram_endpoint_words.size(), 32u);
     for (std::uint32_t channel = 0; channel < dram.size(); ++channel) {
-        ASSERT_EQ(dram[channel].size(), 1u) << "channel " << channel;
+        ASSERT_EQ(dram[channel].size(), 2u) << "channel " << channel;
         EXPECT_EQ(map.dram_selectors[channel], channel);
-        EXPECT_EQ(map.dram_endpoint_words[channel], descriptor_endpoint_word(dram[channel][0]))
-            << "channel " << channel;
+        for (std::uint32_t lane = 0; lane < dram[channel].size(); ++lane) {
+            EXPECT_EQ(map.dram_endpoint_words[channel + 16 * lane], descriptor_endpoint_word(dram[channel][lane]))
+                << "channel " << channel << " lane " << lane;
+        }
     }
 }
 
@@ -535,10 +537,11 @@ TEST(QuasarAttTtsim8x4Config, OperandsAreQsr1sAndTilesResolveInTheDescriptorsFra
     EXPECT_EQ(*Address::dispatch(9, 2, 0x20).encode<quasar_ttsim_8x4_att_config::MAP>(), worker | (7ull << 24) | 0x20);
     EXPECT_FALSE(Address::dispatch(2, 2, 0x20).encode<quasar_ttsim_8x4_att_config::MAP>().has_value());
     EXPECT_EQ(*Address::local(0x523c0).encode<quasar_ttsim_8x4_att_config::MAP>(), tile | 0x523c0);
-    // DRAM channels 0 and 1 are at grendel_qsr1's operands too; channels 2 and 3 do not exist here.
+    // DRAM channels 0..3 are at grendel_qsr1's operands too; there is no channel 4.
     EXPECT_EQ(*Address::dram(0, 0x16fe880).encode<quasar_ttsim_8x4_att_config::MAP>(), dram | 0x16fe880);
     EXPECT_EQ(*Address::dram(1, 0x100).encode<quasar_ttsim_8x4_att_config::MAP>(), dram | (1ull << 33) | 0x100);
-    EXPECT_FALSE(Address::dram(2, 0).encode<quasar_ttsim_8x4_att_config::MAP>().has_value());
+    EXPECT_EQ(*Address::dram(3, 0x100).encode<quasar_ttsim_8x4_att_config::MAP>(), dram | (3ull << 33) | 0x100);
+    EXPECT_FALSE(Address::dram(4, 0).encode<quasar_ttsim_8x4_att_config::MAP>().has_value());
     // Out of the map: a tile outside the worker grid, a transfer past a worker's 16 MiB.
     EXPECT_FALSE(Address::worker(1, 2, 0).encode<quasar_ttsim_8x4_att_config::MAP>().has_value());
     EXPECT_FALSE(Address::worker(10, 5, 0).encode<quasar_ttsim_8x4_att_config::MAP>().has_value());
@@ -555,10 +558,12 @@ TEST(QuasarAttTtsim8x4Config, OperandsAreQsr1sAndTilesResolveInTheDescriptorsFra
     EXPECT_EQ(noc_att::resolve_current(map, 9, 5).window, WindowClass::Worker);
     EXPECT_EQ(noc_att::resolve_current(map, 10, 6).selector, 56u);
     EXPECT_EQ(noc_att::resolve_current(map, 10, 6).window, WindowClass::FullTile);
-    EXPECT_EQ(noc_att::resolve_current(map, 9, 7).selector, 0u);
-    EXPECT_EQ(noc_att::resolve_current(map, 9, 7).window, WindowClass::Dram);
-    EXPECT_EQ(noc_att::resolve_current(map, 7, 0).selector, 1u);
-    EXPECT_EQ(noc_att::resolve_current(map, 7, 0).window, WindowClass::Dram);
+    EXPECT_EQ(noc_att::resolve_current(map, 4, 7).selector, 0u);
+    EXPECT_EQ(noc_att::resolve_current(map, 4, 7).window, WindowClass::Dram);
+    EXPECT_EQ(noc_att::resolve_current(map, 8, 7).selector, 1u);
+    EXPECT_EQ(noc_att::resolve_current(map, 8, 7).window, WindowClass::Dram);
+    EXPECT_EQ(noc_att::resolve_current(map, 2, 0).selector, 19u);
+    EXPECT_EQ(noc_att::resolve_current(map, 2, 0).window, WindowClass::Dram);
     EXPECT_FALSE(noc_att::resolve_current(map, 0, 0).valid);
 }
 
