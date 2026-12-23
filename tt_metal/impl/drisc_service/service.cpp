@@ -31,12 +31,10 @@
 #include <tt-umd-workload/cluster.hpp>
 
 #include "impl/buffers/dram_sender_topology.hpp"
-#include "impl/context/metal_context.hpp"
 #include "impl/drisc_service/kernel/l1_layout.hpp"
 #include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
-#include "llrt/tt_cluster.hpp"
 #include "llrt/tt_elffile.hpp"
 
 namespace tt::tt_metal::internal::drisc_service {
@@ -747,8 +745,6 @@ DeviceSeat SeatClientImpl::device_seat() const {
         .stream_desc_addr = l1::stream_desc_addr(slot_, 0),
     };
 }
-
-tt::umd::Cluster& metal_umd_cluster() { return *tt::tt_metal::MetalContext::instance().get_cluster().get_driver(); }
 
 Client::Client(
     tt::umd::Cluster& cluster,

@@ -127,8 +127,6 @@ struct DeviceSeat {
     uint32_t stream_desc_addr = 0;
 };
 
-tt::umd::Cluster& metal_umd_cluster();
-
 // One client's attachment to the service on one seat, made by a Client. Attaching launches the kernel when none runs;
 // destruction detaches. If the process dies first, the KMD detaches on its behalf and the OS drops its seat lock. Not
 // copyable or movable. One submitting thread per instance; other threads may call only done_count(), heartbeat(),
