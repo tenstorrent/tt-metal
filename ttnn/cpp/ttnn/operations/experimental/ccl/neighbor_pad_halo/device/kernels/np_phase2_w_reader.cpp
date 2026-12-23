@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Phase 2 W fabric reader for the fused neighbor_pad + conv3d op
+// Phase 2 W fabric reader for neighbor_pad_halo
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/buffer_types.hpp"
@@ -22,16 +22,10 @@ constexpr uint32_t ct_after_dst = dst_args.next_compile_time_args_offset();
 // Input tensor TensorAccessorArgs follow the halo buffer args
 constexpr auto src_args = TensorAccessorArgs<ct_after_dst>();
 constexpr uint32_t ct_after_src = src_args.next_compile_time_args_offset();
-// Granularity (in T-input frames) for per-batch progress-sem signals
-constexpr uint32_t progress_t_batch_size = get_compile_time_arg_val(ct_after_src);
-
-// Global two-pass gate, set per-shape by the program factory (lockstep with np_writer via the same factory value)
-constexpr bool W_TWO_PASS = get_compile_time_arg_val(ct_after_src + 1);
-
 // W-send bank-major coalesce factor (0 = per-stick)
-constexpr uint32_t W_COALESCE = get_compile_time_arg_val(ct_after_src + 2);
+constexpr uint32_t W_COALESCE = get_compile_time_arg_val(ct_after_src);
 // Uniform-mux mode: all W devices
-constexpr uint32_t W_MUX_MODE = get_compile_time_arg_val(ct_after_src + 3);
+constexpr uint32_t W_MUX_MODE = get_compile_time_arg_val(ct_after_src + 1);
 constexpr uint32_t NP_NUM_DRAM_BANKS = NP_DRAM_BANKS;
 
 void kernel_main() {
@@ -39,8 +33,6 @@ void kernel_main() {
     const address_t output_tensor_address = get_common_arg_val<address_t>(0);
     const uint32_t barrier_sem_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t w_neighbor_sem_addr = get_common_arg_val<uint32_t>(2);
-    // [3] num_reader_cores: number of conv3d reader cores to signal
-    const uint32_t num_reader_cores = get_common_arg_val<uint32_t>(3);
 
     // Per-core runtime args
     uint32_t arg_idx = 0;
@@ -48,8 +40,6 @@ void kernel_main() {
     const uint32_t outer_dim_start = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t padding = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t barrier_count = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t output_row_width = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t pad2_left = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t num_interior_sticks = get_arg_val<uint32_t>(arg_idx++);
     const bool is_first_chip = get_arg_val<uint32_t>(arg_idx++);
     const bool is_last_chip = get_arg_val<uint32_t>(arg_idx++);
@@ -66,59 +56,26 @@ void kernel_main() {
     auto in_page = [&](uint32_t t, uint32_t h_in, uint32_t w_col) -> uint32_t {
         return t * (input_H_dev + 2 * input_pad_h) * in_Wp + (h_in + input_pad_h) * in_Wp + (w_col + input_pad_w);
     };
-    // Per-batch region progress sem for this (W-direction, link)
-    const uint32_t w_region_sem_addr = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t h_total = input_H_dev + 2 * padding_h;
-
-    // Per-batch corner H-gate: each corner W-stick read waits only the H-batch it needs (no upfront H->W barrier)
-    uint32_t htop_sem[4] = {0, 0, 0, 0};
-    uint32_t hbot_sem[4] = {0, 0, 0, 0};
-    uint32_t h_batches_per_link = 0, num_h_links = 0, h_total_batches = 0;
-    if constexpr (progress_t_batch_size > 0) {
-        const uint32_t h_base = 4 + 2 * num_reader_cores;
-        for (uint32_t l = 0; l < 4; l++) {
-            htop_sem[l] = get_common_arg_val<uint32_t>(h_base + l);
-            hbot_sem[l] = get_common_arg_val<uint32_t>(h_base + 4 + l);
-        }
-        h_batches_per_link = get_common_arg_val<uint32_t>(h_base + 8);
-        num_h_links = get_common_arg_val<uint32_t>(h_base + 9);
-        h_total_batches = get_common_arg_val<uint32_t>(h_base + 10);
-    }
 
     const auto input_accessor = TensorAccessor(src_args, input_tensor_address, stick_size);
     const auto dst_accessor = TensorAccessor(dst_args, output_tensor_address, stick_size);
 
-    // output_row_width and pad2_left are unused in the fabric-only path
-    (void)output_row_width;
-    (void)pad2_left;
-
-    if constexpr (progress_t_batch_size > 0) {
-        (void)barrier_sem_addr;
-        (void)barrier_count;
-    }
-
     volatile tt_l1_ptr uint32_t* w_neighbor_sem_ptr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_neighbor_sem_addr);
 
-    // outer_dim runs over T_in * h_total; one progress-sem batch = progress_t_batch_size * h_total sticks.
-    const uint32_t sticks_per_batch = progress_t_batch_size * h_total;
-    // Frames in this core's slice (link-local; the partial last batch lives here when T % N != 0).
+    // Frames in this core's slice
     const uint32_t slice_frames = (h_total > 0) ? (outer_dim_size / h_total) : 0;
     // Interior-first layout: rows [0, interior_rows) are H-independent (read from INPUT)
     const uint32_t interior_rows = slice_frames * input_H_dev;
-    const uint32_t corner_rows_per_batch = progress_t_batch_size * 2 * padding_h;
 
-    // H->W ordering (progress==0, halo-only, no conv): Fast path
     const bool w_coalesce_active = (W_COALESCE > 0) && (W_MUX_MODE || (!is_first_chip && !is_last_chip));
     // Send-side neighbor for THIS direction (writer sends only when it exists)
     const bool has_send_neighbor = !is_last_chip;
-    const bool interior_first_p0 = (progress_t_batch_size == 0) && (barrier_count > 0) &&
-                                   (outer_dim_size == slice_frames * h_total) && !w_coalesce_active;
-    if constexpr (progress_t_batch_size == 0) {
-        if (!interior_first_p0 && barrier_count > 0) {
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), barrier_count);
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 0);
-        }
+    const bool interior_first = (barrier_count > 0) && (outer_dim_size == slice_frames * h_total) && !w_coalesce_active;
+    if (!interior_first && barrier_count > 0) {
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), barrier_count);
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 0);
     }
 
     // Coalesced bank-major gather (middle device): read the W-edge stick for rows in dst-bank order
@@ -174,13 +131,7 @@ void kernel_main() {
         // outer_dim maps to (t, h_padded)
         uint32_t t_idx;
         uint32_t h_padded;
-        bool use_reorder;
-        if constexpr (progress_t_batch_size > 0) {
-            use_reorder = W_TWO_PASS;
-        } else {
-            use_reorder = interior_first_p0;
-        }
-        if (use_reorder) {
+        if (interior_first) {
             // Interior rows first (H-independent), corners last. W does interior work while H produces.
             uint32_t frame_in_slice;
             np_reorder_batch(outer_dim, slice_frames, input_H_dev, padding_h, frame_in_slice, h_padded);
@@ -192,35 +143,10 @@ void kernel_main() {
         }
         const bool h_interior = (h_padded >= padding_h && h_padded < padding_h + input_H_dev);
 
-        // progress==0 fast path: take the H->W barrier ONCE at the first corner row (all interior done).
-        if constexpr (progress_t_batch_size == 0) {
-            if (interior_first_p0 && outer_dim == interior_rows) {
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), barrier_count);
-                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 0);
-            }
-        }
-
-        // A non-interior row is a corner stick built from H-halo
-        if constexpr (progress_t_batch_size > 0) {
-            if (!h_interior && h_batches_per_link > 0) {
-                uint32_t need = t_idx / progress_t_batch_size + 1;
-                if (need > h_total_batches) {
-                    need = h_total_batches;
-                }
-                uint32_t hlink = (need - 1) / h_batches_per_link;
-                if (hlink >= num_h_links) {
-                    hlink = num_h_links - 1;
-                }
-                const uint32_t* hsem = (h_padded < padding_h) ? htop_sem : hbot_sem;
-                for (uint32_t l = 0; l <= hlink; l++) {
-                    if (hsem[l] == 0) {
-                        continue;
-                    }
-                    const uint32_t end_b = (l + 1) * h_batches_per_link;
-                    const uint32_t thr = (need < end_b ? need : end_b) - l * h_batches_per_link;
-                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hsem[l]), thr);
-                }
-            }
+        // Take the H->W barrier ONCE at the first corner row (all interior done).
+        if (interior_first && outer_dim == interior_rows) {
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), barrier_count);
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 0);
         }
 
         if (is_first_chip) {
@@ -284,67 +210,11 @@ void kernel_main() {
                 cb_push_back(cb_output_id, 1);
             }
         }
-
-        // Per-batch conv-signalling — fused (progress>0) path
-        if constexpr (progress_t_batch_size > 0) {
-            bool do_signal;
-            if constexpr (W_TWO_PASS) {
-                do_signal = (outer_dim >= interior_rows) && (corner_rows_per_batch > 0) &&
-                            ((outer_dim + 1 - interior_rows) % corner_rows_per_batch == 0);
-            } else {
-                do_signal = ((outer_dim + 1) % sticks_per_batch == 0);
-            }
-            if (!is_first_chip && do_signal) {
-                noc_semaphore_wait_min(w_neighbor_sem_ptr, outer_dim + 1);
-                noc_async_write_barrier();
-                for (uint32_t i = 0; i < num_reader_cores; i++) {
-                    const uint32_t rx = get_common_arg_val<uint32_t>(4 + i * 2);
-                    const uint32_t ry = get_common_arg_val<uint32_t>(4 + i * 2 + 1);
-                    noc_semaphore_inc(get_noc_addr(rx, ry, w_region_sem_addr), 1);
-                }
-                noc_async_atomic_barrier();
-            }
-        }
     }
 
-    if constexpr (progress_t_batch_size > 0) {
-        // Fused path: tail conv-signal for the partial last batch (receiver side only).
-        bool tail_signal;
-        if constexpr (W_TWO_PASS) {
-            tail_signal =
-                (corner_rows_per_batch > 0) && ((outer_dim_size - interior_rows) % corner_rows_per_batch != 0);
-        } else {
-            tail_signal = (outer_dim_size % sticks_per_batch != 0);
-        }
-        if (!is_first_chip && tail_signal) {
-            noc_semaphore_wait_min(w_neighbor_sem_ptr, outer_dim_size);
-            noc_async_write_barrier();
-            for (uint32_t i = 0; i < num_reader_cores; i++) {
-                const uint32_t rx = get_common_arg_val<uint32_t>(4 + i * 2);
-                const uint32_t ry = get_common_arg_val<uint32_t>(4 + i * 2 + 1);
-                noc_semaphore_inc(get_noc_addr(rx, ry, w_region_sem_addr), 1);
-            }
-            noc_async_atomic_barrier();
-        }
-    } else {
-        // Halo-only op: no conv consumer
-        if (!is_first_chip) {
-            noc_semaphore_wait_min(w_neighbor_sem_ptr, outer_dim_size);
-        }
-    }
-    // Single end-of-kernel reset; sem was monotonically increasing across the loop.
+    // Wait for all incoming W-halo rows to land before the op returns.
     if (!is_first_chip) {
+        noc_semaphore_wait_min(w_neighbor_sem_ptr, outer_dim_size);
         noc_semaphore_set(w_neighbor_sem_ptr, 0);
-    }
-    // Trace-safe self-reset of the H-region sems this core consumed in the corner gate above: the H producer
-    if constexpr (progress_t_batch_size > 0) {
-        for (uint32_t l = 0; l < num_h_links && l < 4; l++) {
-            if (htop_sem[l] != 0) {
-                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(htop_sem[l]), 0);
-            }
-            if (hbot_sem[l] != 0) {
-                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hbot_sem[l]), 0);
-            }
-        }
     }
 }

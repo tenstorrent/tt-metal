@@ -50,19 +50,14 @@ constexpr uint32_t recv_cb_id = get_compile_time_arg_val(ct_after_dst + 1);
 constexpr bool handle_incoming_writes = get_compile_time_arg_val(ct_after_dst + 2);
 constexpr bool is_w_fabric_writer = get_compile_time_arg_val(ct_after_dst + 3);
 constexpr uint32_t ring_size = get_compile_time_arg_val(ct_after_dst + 4);
-// Per-batch progress-sem signalling granularity (in T-input frames).
-constexpr uint32_t progress_t_batch_size = get_compile_time_arg_val(ct_after_dst + 5);
 // CB the fabric-send loop drains. H writer: dedicated batched send ring (c_in2). W writer: c_in0.
-constexpr uint32_t send_cb_id = get_compile_time_arg_val(ct_after_dst + 6);
-
-// Global two-pass gate, set per-shape by the program factory
-constexpr bool W_TWO_PASS = get_compile_time_arg_val(ct_after_dst + 7);
+constexpr uint32_t send_cb_id = get_compile_time_arg_val(ct_after_dst + 5);
 
 // H-writer corner-first send (H-writer path only): raise the recv sem after the corner sticks
-constexpr bool H_CORNER_FIRST = get_compile_time_arg_val(ct_after_dst + 8);
+constexpr bool H_CORNER_FIRST = get_compile_time_arg_val(ct_after_dst + 6);
 
 // W-send bank-major coalesce factor (0 = per-stick)
-constexpr uint32_t W_COALESCE = get_compile_time_arg_val(ct_after_dst + 9);
+constexpr uint32_t W_COALESCE = get_compile_time_arg_val(ct_after_dst + 7);
 constexpr uint32_t NP_NUM_DRAM_BANKS = NP_DRAM_BANKS;
 
 void kernel_main() {
@@ -70,9 +65,6 @@ void kernel_main() {
     const address_t output_tensor_address = get_common_arg_val<address_t>(1);
     const size_t neighbor_sem = get_common_arg_val<uint32_t>(2);
     const size_t barrier_sem = get_common_arg_val<uint32_t>(3);
-    // Number of conv3d reader cores to signal and their NOC (x,y) coordinates
-    const uint32_t num_reader_cores = get_common_arg_val<uint32_t>(4);
-    // Reader core NOC coords start at CRTA index 5: x0=5, y0=6, x1=7, y1=8, ...
 
     // Per-core runtime args
     uint32_t arg_idx = 0;
@@ -110,13 +102,6 @@ void kernel_main() {
 
     size_t arg_for_fab = arg_idx;
     auto fabric_connection = FabricConnectionManager::build_from_args(arg_for_fab);
-
-    const uint32_t outer_dim_offset_start_t = get_arg_val<uint32_t>(static_cast<uint32_t>(arg_for_fab));
-    // This (direction,link)'s H-region sem (H-top/H-bot), signalled per-batch from handle_incoming_writes
-    uint32_t h_region_sem_addr = 0;
-    if constexpr (progress_t_batch_size > 0) {
-        h_region_sem_addr = get_arg_val<uint32_t>(static_cast<uint32_t>(arg_for_fab) + 1);
-    }
 
     const auto dst_accessor = TensorAccessor(dst_ct_args, output_tensor_address, stick_size);
 
@@ -274,15 +259,15 @@ void kernel_main() {
 
     // W-path interior-first reorder dims
     uint32_t w_input_H = 0, w_pad_h = 0, w_h_total = 1, w_row_stride = 0, w_slice_frames = 0;
-    bool w_interior_first_p0 = false;
+    bool w_interior_first = false;
     if constexpr (is_w_fabric_writer) {
         w_input_H = get_common_arg_val<uint32_t>(4);
         w_pad_h = get_common_arg_val<uint32_t>(5);
         w_h_total = w_input_H + 2 * w_pad_h;
         w_row_stride = num_sticks_per_halo_dim * output_halo_dim_size;
         w_slice_frames = (w_h_total > 0) ? (outer_dim_size / w_h_total) : 0;
-        // Lockstep with np_phase2_w_reader: progress==0 reorders interior-first when frames align.
-        w_interior_first_p0 = (progress_t_batch_size == 0) && (outer_dim_size == w_slice_frames * w_h_total);
+        // Lockstep with np_phase2_w_reader: interior rows first when frames align.
+        w_interior_first = outer_dim_size == w_slice_frames * w_h_total;
     }
 
     // Coalesced W-send (middle device): ship g (<= W_COALESCE) same-dst-bank sticks as one g*page fabric write
@@ -336,13 +321,7 @@ void kernel_main() {
     for (uint32_t outer_dim = 0; outer_dim < outer_dim_size; outer_dim++) {
         // Interior-first reorder: ALL interior rows then ALL corners (lockstep with the W reader).
         uint32_t eff_offset = outer_dim_offset;
-        bool w_use_reorder = false;
-        if constexpr (is_w_fabric_writer && progress_t_batch_size > 0) {
-            w_use_reorder = W_TWO_PASS;
-        } else if constexpr (is_w_fabric_writer) {
-            w_use_reorder = w_interior_first_p0;
-        }
-        if (w_use_reorder) {
+        if (w_interior_first) {
             uint32_t frame_in_slice, hp;
             np_reorder_batch(outer_dim, w_slice_frames, w_input_H, w_pad_h, frame_in_slice, hp);
             const uint32_t reordered = frame_in_slice * w_h_total + hp;
@@ -593,47 +572,12 @@ void kernel_main() {
                     }
                 }
                 inc_offset += num_sticks_per_halo_dim * output_halo_dim_size;
-
-                if constexpr (progress_t_batch_size > 0) {
-                    if ((outer_dim_offset_start_t + outer_dim + 1) % progress_t_batch_size == 0) {
-                        noc_async_write_barrier();
-                        for (uint32_t i = 0; i < num_reader_cores; i++) {
-                            const uint32_t rx = get_common_arg_val<uint32_t>(5 + i * 2);
-                            const uint32_t ry = get_common_arg_val<uint32_t>(5 + i * 2 + 1);
-                            noc_semaphore_inc(get_noc_addr(rx, ry, h_region_sem_addr), 1);
-                        }
-                        for (uint32_t st = 0; st < num_phase2_signal_targets; st++) {
-                            noc_semaphore_inc(get_noc_addr(signal_noc_x[st], signal_noc_y[st], h_region_sem_addr), 1);
-                        }
-                        noc_async_atomic_barrier();
-                    }
-                }
             }
         }
     }
 
     // Ensure all DRAM writes from main loop are complete.
     noc_async_write_barrier();
-
-    // Partial-last-batch tail: the partial last batch never hit a (od+1)%pb boundary in the loop above
-    if constexpr (handle_incoming_writes) {
-        if (!is_first_chip) {
-            if constexpr (progress_t_batch_size > 0) {
-                if ((outer_dim_offset_start_t + outer_dim_size) % progress_t_batch_size != 0) {
-                    noc_async_write_barrier();
-                    for (uint32_t i = 0; i < num_reader_cores; i++) {
-                        const uint32_t rx = get_common_arg_val<uint32_t>(5 + i * 2);
-                        const uint32_t ry = get_common_arg_val<uint32_t>(5 + i * 2 + 1);
-                        noc_semaphore_inc(get_noc_addr(rx, ry, h_region_sem_addr), 1);
-                    }
-                    for (uint32_t st = 0; st < num_phase2_signal_targets; st++) {
-                        noc_semaphore_inc(get_noc_addr(signal_noc_x[st], signal_noc_y[st], h_region_sem_addr), 1);
-                    }
-                    noc_async_atomic_barrier();
-                }
-            }
-        }
-    }
 
     // Close fabric connection.
     if (fabric_opened) {
