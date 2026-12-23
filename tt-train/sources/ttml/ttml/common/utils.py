@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import operator
 import os
 import random
@@ -338,6 +339,27 @@ def validate_int_arg(value, name: str) -> int:
         return operator.index(value)
     except TypeError:
         raise TypeError(f"{name} must be int, got {type(value).__name__}") from None
+
+
+def validate_positive_int(value: Any, *, what: str) -> int:
+    """Validate that *value* is a positive integer (rejecting ``bool``, ``np.bool_``, and ``float``)."""
+    num = validate_int_arg(value, what)
+    if num <= 0:
+        raise ValueError(f"{what} must be positive, got {num}")
+    return num
+
+
+def is_positive_finite(value: object) -> bool:
+    """Return True iff *value* is a finite positive real scalar (excluding ``bool`` / ``np.bool_``)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating, ml_dtypes.bfloat16)
+    ):
+        return False
+    try:
+        fval = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(fval) and fval > 0
 
 
 def validate_rope_shape(
