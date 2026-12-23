@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import operator
 import os
 import random
@@ -338,6 +339,51 @@ def validate_int_arg(value, name: str) -> int:
         return operator.index(value)
     except TypeError:
         raise TypeError(f"{name} must be int, got {type(value).__name__}") from None
+
+
+def validate_positive_int(value: Any, *, what: str) -> int:
+    """Validate that *value* is a positive integer (rejecting ``bool``, ``np.bool_``, and ``float``)."""
+    num = validate_int_arg(value, what)
+    if num <= 0:
+        raise ValueError(f"{what} must be positive, got {num}")
+    return num
+
+
+def is_positive_finite(value: object) -> bool:
+    """Return True iff *value* is a finite positive real scalar (excluding ``bool`` / ``np.bool_``)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating, ml_dtypes.bfloat16)
+    ):
+        return False
+    try:
+        fval = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(fval) and fval > 0
+
+
+def validate_finite_float(value: Any, *, name: str) -> float:
+    """Validate that *value* is a finite real scalar (rejecting ``bool`` / ``np.bool_``) and return Python ``float``."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating, ml_dtypes.bfloat16)
+    ):
+        raise TypeError(f"{name} must be a finite real number, got {type(value).__name__}")
+    try:
+        result = float(value)
+    except OverflowError:
+        raise ValueError(f"{name} must be finite, got {value!r}") from None
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return result
+
+
+def validate_non_empty_str(value: Any, *, name: str) -> str:
+    """Validate that *value* is a non-empty, non-whitespace ``str``."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a str, got {type(value).__name__}")
+    if not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
 
 
 def validate_rope_shape(
