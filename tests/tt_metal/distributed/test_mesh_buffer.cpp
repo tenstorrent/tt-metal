@@ -348,10 +348,10 @@ TEST_F(MeshBufferViewBoundsTest, RespectsAllocatorRegions) {
         end - alignment);
 }
 
-// Different per-core addresses must survive transfers and view destruction without touching neighbors.
 TEST_F(MeshBufferViewTest, ReadShardedBufferLargerThanCompletionQueue) {
-    // 8192 reads of 4 KiB. With DRAM-backed command queues (TT_METAL_DRAM_BACKED_CQ=1) that is more reads than fetch
-    // queue entries and more data than the completion queue holds.
+    // 8192 shards of 4 KiB, read back with one read per core: 32 MiB in total. With DRAM-backed command queues
+    // (TT_METAL_DRAM_BACKED_CQ=1) that overflows the completion queue while the host is still enqueuing, and on grids
+    // with more than 64 cores there are also more reads than fetch queue entries.
     constexpr uint32_t num_shards = 8192;
     constexpr uint32_t pages_per_shard = 2;
     constexpr uint32_t page_size = 2048;
@@ -378,6 +378,7 @@ TEST_F(MeshBufferViewTest, ReadShardedBufferLargerThanCompletionQueue) {
     EXPECT_EQ(dst, src);
 }
 
+// Different per-core addresses must survive transfers and view destruction without touching neighbors.
 TEST_F(MeshBufferViewTest, DistinctCoreAddressesPreserveBacking) {
     using namespace tt::tt_metal::experimental::per_core_allocation;
     DeviceLocalShardedBufferTestConfig config{
