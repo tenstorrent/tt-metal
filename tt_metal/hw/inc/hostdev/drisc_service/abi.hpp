@@ -25,6 +25,9 @@ inline constexpr uint32_t ABI_VERSION = 14;
 //   [1] NoC1-endpoint tile (worker_endpoint[1])
 //   [2] NoC0-endpoint tile (worker_endpoint[0], ordinary traffic)
 inline constexpr uint32_t MPFE_NUM_PORTS = 3;
+// Port numbers, as the MC registers count them; port 0 is not a DRISC tile's and marks an unmanaged entry.
+inline constexpr uint32_t MPFE_FIRST_PORT = 1;
+inline constexpr uint32_t MPFE_LAST_PORT = MPFE_FIRST_PORT + MPFE_NUM_PORTS - 1;
 inline constexpr uint32_t MPFE_MAX_WEIGHT = 7;
 inline constexpr uint32_t MPFE_MAX_RETRIES = 3;
 

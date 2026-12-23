@@ -43,24 +43,29 @@ FORCE_INLINE volatile uint32_t* noc_cmd_buf_base(uint32_t niu, uint32_t buf) {
         (buf << NOC_CMD_BUF_OFFSET_BIT) + (niu << NOC_INSTANCE_OFFSET_BIT) + NOC_REGS_START_ADDR);
 }
 
+// Word index of a NIU register from noc_cmd_buf_base().
+FORCE_INLINE constexpr uint32_t cmd_buf_reg(uint32_t reg_addr) {
+    return (reg_addr - NOC_REGS_START_ADDR) / sizeof(uint32_t);
+}
+
 // Initializes posted writer (write_reg_cmd_buf) and 32-bit atomic SENT increment writer (write_at_cmd_buf) on `niu`.
 __attribute__((noinline)) __attribute__((noinline, optimize("Os"))) inline void noc_init_stream_niu(uint32_t niu) {
     // Posted unicast writer on write_reg_cmd_buf for CMD_STREAM Tensix L1 payloads (same VC as write_at_cmd_buf).
     volatile uint32_t* const wr_cb = noc_cmd_buf_base(niu, write_reg_cmd_buf);
-    while (wr_cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
+    while (wr_cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
     noc_write_init_state<write_reg_cmd_buf, CQ_NOC_mkP>(niu, NOC_UNICAST_WRITE_VC);
-    wr_cb[(NOC_RET_ADDR_MID - NOC_REGS_START_ADDR) >> 2] = 0;
+    wr_cb[cmd_buf_reg(NOC_RET_ADDR_MID)] = 0;
     last_pwrite_len[niu] = 0;
 
     // Dedicated 32-bit atomic increment writer on write_at_cmd_buf (no L1 store/readback/fence needed!).
     volatile uint32_t* const at_cb = noc_cmd_buf_base(niu, write_at_cmd_buf);
-    while (at_cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
-    at_cb[(NOC_CTRL - NOC_REGS_START_ADDR) >> 2] =
+    while (at_cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
+    at_cb[cmd_buf_reg(NOC_CTRL)] =
         NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(NOC_UNICAST_WRITE_VC) | NOC_CMD_RESP_MARKED | NOC_CMD_AT;
-    at_cb[(NOC_TARG_ADDR_MID - NOC_REGS_START_ADDR) >> 2] = 0;
-    at_cb[(NOC_RET_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = l1::stream_sent_scratch_addr();
-    at_cb[(NOC_RET_ADDR_MID - NOC_REGS_START_ADDR) >> 2] = 0;
-    at_cb[(NOC_PACKET_TAG - NOC_REGS_START_ADDR) >> 2] = 0;
+    at_cb[cmd_buf_reg(NOC_TARG_ADDR_MID)] = 0;
+    at_cb[cmd_buf_reg(NOC_RET_ADDR_LO)] = l1::stream_sent_scratch_addr();
+    at_cb[cmd_buf_reg(NOC_RET_ADDR_MID)] = 0;
+    at_cb[cmd_buf_reg(NOC_PACKET_TAG)] = 0;
     last_sent_addr[niu] = ~0u;
     last_sent_delta[niu] = 0u;
 }
@@ -108,19 +113,19 @@ __attribute__((noinline, optimize("Os"))) inline void noc_boot(uint8_t noc2axi_n
 template <uint32_t NIU>
 FORCE_INLINE void noc_inc_sent_credit_niu(uint16_t dst_noc_xy, uint32_t dst_l1_addr, uint32_t delta) {
     volatile uint32_t* const cb = noc_cmd_buf_base(NIU, write_at_cmd_buf);
-    while (cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
+    while (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
     if (dst_l1_addr != last_sent_addr[NIU]) {
-        cb[(NOC_TARG_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = dst_l1_addr;
-        cb[(NOC_AT_LEN_BE - NOC_REGS_START_ADDR) >> 2] = NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) |
-                                                         NOC_AT_IND_32((dst_l1_addr >> 2) & 0x3) | NOC_AT_IND_32_SRC(0);
+        cb[cmd_buf_reg(NOC_TARG_ADDR_LO)] = dst_l1_addr;
+        cb[cmd_buf_reg(NOC_AT_LEN_BE)] = NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) |
+                                         NOC_AT_IND_32((dst_l1_addr >> 2) & 0x3) | NOC_AT_IND_32_SRC(0);
         last_sent_addr[NIU] = dst_l1_addr;
     }
     if (delta != last_sent_delta[NIU]) {
-        cb[(NOC_AT_DATA - NOC_REGS_START_ADDR) >> 2] = delta;
+        cb[cmd_buf_reg(NOC_AT_DATA)] = delta;
         last_sent_delta[NIU] = delta;
     }
-    cb[(NOC_TARG_ADDR_COORDINATE - NOC_REGS_START_ADDR) >> 2] = dst_noc_xy;
-    cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] = NOC_CTRL_SEND_REQ;
+    cb[cmd_buf_reg(NOC_TARG_ADDR_COORDINATE)] = dst_noc_xy;
+    cb[cmd_buf_reg(NOC_CMD_CTRL)] = NOC_CTRL_SEND_REQ;
     ++noc_nonposted_atomics_acked[NIU];
 }
 
@@ -131,20 +136,19 @@ __attribute__((noinline)) inline void noc_inc_sent_credit(
         noc_inc_sent_credit_niu<0>(dst_noc_xy, dst_l1_addr, delta);
     } else {
         volatile uint32_t* const cb = noc_cmd_buf_base(niu, write_at_cmd_buf);
-        while (cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
+        while (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
         if (dst_l1_addr != last_sent_addr[niu]) {
-            cb[(NOC_TARG_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = dst_l1_addr;
-            cb[(NOC_AT_LEN_BE - NOC_REGS_START_ADDR) >> 2] = NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) |
-                                                             NOC_AT_IND_32((dst_l1_addr >> 2) & 0x3) |
-                                                             NOC_AT_IND_32_SRC(0);
+            cb[cmd_buf_reg(NOC_TARG_ADDR_LO)] = dst_l1_addr;
+            cb[cmd_buf_reg(NOC_AT_LEN_BE)] = NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) |
+                                             NOC_AT_IND_32((dst_l1_addr >> 2) & 0x3) | NOC_AT_IND_32_SRC(0);
             last_sent_addr[niu] = dst_l1_addr;
         }
         if (delta != last_sent_delta[niu]) {
-            cb[(NOC_AT_DATA - NOC_REGS_START_ADDR) >> 2] = delta;
+            cb[cmd_buf_reg(NOC_AT_DATA)] = delta;
             last_sent_delta[niu] = delta;
         }
-        cb[(NOC_TARG_ADDR_COORDINATE - NOC_REGS_START_ADDR) >> 2] = dst_noc_xy;
-        cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] = NOC_CTRL_SEND_REQ;
+        cb[cmd_buf_reg(NOC_TARG_ADDR_COORDINATE)] = dst_noc_xy;
+        cb[cmd_buf_reg(NOC_CMD_CTRL)] = NOC_CTRL_SEND_REQ;
         ++noc_nonposted_atomics_acked[niu];
     }
 }
@@ -198,18 +202,18 @@ inline uint32_t noc_try_write_packet_with_trid(
 template <uint32_t NIU>
 FORCE_INLINE uint32_t noc_try_posted_write_packet_niu(uint32_t src_l1, abi::NocEndpoint dst, uint32_t len_bytes) {
     volatile uint32_t* const cb = noc_cmd_buf_base(NIU, write_reg_cmd_buf);
-    if (cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY) {
+    if (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY) {
         return 0;
     }
     const uint32_t n = len_bytes > NOC_MAX_BURST_SIZE ? uint32_t(NOC_MAX_BURST_SIZE) : len_bytes;
-    cb[(NOC_TARG_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = src_l1;
-    cb[(NOC_RET_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = static_cast<uint32_t>(dst.local_addr);
+    cb[cmd_buf_reg(NOC_TARG_ADDR_LO)] = src_l1;
+    cb[cmd_buf_reg(NOC_RET_ADDR_LO)] = static_cast<uint32_t>(dst.local_addr);
     if (n != last_pwrite_len[NIU]) {
-        cb[(NOC_AT_LEN_BE - NOC_REGS_START_ADDR) >> 2] = n;
+        cb[cmd_buf_reg(NOC_AT_LEN_BE)] = n;
         last_pwrite_len[NIU] = n;
     }
-    cb[(NOC_RET_ADDR_COORDINATE - NOC_REGS_START_ADDR) >> 2] = dst.noc_xy_addr;
-    cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] = NOC_CTRL_SEND_REQ;
+    cb[cmd_buf_reg(NOC_RET_ADDR_COORDINATE)] = dst.noc_xy_addr;
+    cb[cmd_buf_reg(NOC_CMD_CTRL)] = NOC_CTRL_SEND_REQ;
     ++noc_posted_writes_num_issued[NIU];
     return n;
 }
@@ -221,29 +225,30 @@ __attribute__((noinline)) inline uint32_t noc_try_posted_write_packet(
         return noc_try_posted_write_packet_niu<0>(src_l1, dst, len_bytes);
     } else {
         volatile uint32_t* const cb = noc_cmd_buf_base(niu, write_reg_cmd_buf);
-        if (cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY) {
+        if (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY) {
             return 0;
         }
         const uint32_t n = len_bytes > NOC_MAX_BURST_SIZE ? uint32_t(NOC_MAX_BURST_SIZE) : len_bytes;
-        cb[(NOC_TARG_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = src_l1;
-        cb[(NOC_RET_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = static_cast<uint32_t>(dst.local_addr);
+        cb[cmd_buf_reg(NOC_TARG_ADDR_LO)] = src_l1;
+        cb[cmd_buf_reg(NOC_RET_ADDR_LO)] = static_cast<uint32_t>(dst.local_addr);
         if (n != last_pwrite_len[niu]) {
-            cb[(NOC_AT_LEN_BE - NOC_REGS_START_ADDR) >> 2] = n;
+            cb[cmd_buf_reg(NOC_AT_LEN_BE)] = n;
             last_pwrite_len[niu] = n;
         }
-        cb[(NOC_RET_ADDR_COORDINATE - NOC_REGS_START_ADDR) >> 2] = dst.noc_xy_addr;
-        cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] = NOC_CTRL_SEND_REQ;
+        cb[cmd_buf_reg(NOC_RET_ADDR_COORDINATE)] = dst.noc_xy_addr;
+        cb[cmd_buf_reg(NOC_CMD_CTRL)] = NOC_CTRL_SEND_REQ;
         ++noc_posted_writes_num_issued[niu];
         return n;
     }
 }
 
 // GDDR DMA: reads go on one TX stream and writes on the other, and a stream completes its requests in issue order.
-// Reads poll the engine's ready flag: its read command queue holds 4 and silently drops an issue past that. Writes
-// skip the poll, so callers keep fewer than experimental::kMaxOutstandingWrites writes in flight. Lengths must be
-// multiples of 16.
+// Reads poll the engine's ready flag: its read command queue holds dma_read_queue_depth and silently drops an issue
+// past that. Writes skip the poll, so callers keep fewer than experimental::kMaxOutstandingWrites writes in flight.
+// Lengths must be multiples of 16.
 constexpr uint8_t dma_read_stream = 0;
 constexpr uint8_t dma_write_stream = 1;
+constexpr uint32_t dma_read_queue_depth = 4;
 
 // The engine's attributes and in-flight requests survive a kernel relaunch.
 inline void dma_boot() {

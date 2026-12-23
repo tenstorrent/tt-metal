@@ -49,11 +49,12 @@ inline constexpr uint32_t stream_max_txn_bytes = 48 * 1024;
 inline constexpr uint32_t stream_dram_alignment = 64;
 // NoCs of a chip; each bank has one seat on each.
 inline constexpr uint32_t num_nocs = 2;
-// GDDR6 MC MPFE ports per DRAM bank, one per tile: [0] free tile, [1] NoC1-endpoint tile, [2] NoC0-endpoint tile.
+// GDDR6 MC MPFE ports per DRAM bank, one per tile, indexed by MpfePort.
 inline constexpr uint32_t num_mpfe_ports = 3;
+enum MpfePort : uint32_t { mpfe_free_tile = 0, mpfe_noc1_endpoint_tile = 1, mpfe_noc0_endpoint_tile = 2 };
 // Highest GDDR6 MC MPFE round-robin weight a client may request; 0 is the hardware default.
 inline constexpr uint32_t max_mpfe_weight = 7;
-// Per-tile GDDR6 MC MPFE round-robin weight, in the tile order above (main's tensor prefetcher order: free_sender,
+// Per-tile GDDR6 MC MPFE round-robin weight, in MpfePort order (main's tensor prefetcher order: free_sender,
 // noc1_sender, ordinary).
 using MpfeWeights = std::array<uint32_t, num_mpfe_ports>;
 
