@@ -9,7 +9,7 @@ Flash's tower projecting to 6144 without the SwiGLU clamp.
 Reference: ``Glm5NextVisionModel`` built from the checkpoint config, run in fp32 on the CPU over the
 ``Glm5NextImageProcessor`` output of four deterministic synthetic 448x448 images; ``get_image_features``
 is ``visual(pixel_values, grid_thw).pooler_output`` split by ``grid.prod(-1) // merge**2`` (= 256 tokens
-per image), reproduced here without instantiating the 320 B language model.
+per image), reproduced here without instantiating the language model.
 
 Images and bars. The tower is chaotic on smooth images: for the plain RGB gradient the fp32 HF model
 itself moves to PCC 0.96 under 1e-3 pixel noise and HF run in bf16 scores 0.86 against HF fp32, so no
@@ -51,7 +51,8 @@ from models.demos.glm53_flash.tt.vision import (
 
 PCC_BAR = 0.995
 # bfp8_b weights are an option, not the default: measured 0.9944 / 0.9968 / 0.9962 on the three textured
-# images (bf16 weights: 0.9968 / 0.9982 / 0.9975), i.e. they miss the 0.995 bar on the noise image.
+# images (bf16 weights: 0.9968 / 0.9982 / 0.9975) with Flash's checkpoint, 0.9948 / 0.9977 / 0.9970 (bf16:
+# 0.9961 / 0.9985 / 0.9981) with GLM-5.4's, i.e. they miss the 0.995 bar on the noise image.
 BFP8_BAR = 0.99
 CHAOTIC_MARGIN = 0.03  # gradient image: TT vs fp32 >= (HF-bf16 vs fp32) - margin
 IMAGE_NAMES = ("noise", "textured_shapes", "stripes", "gradient")
@@ -112,7 +113,7 @@ def hf_vision_config(snapshot: Path):
     from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
 
     v = json.loads((snapshot / "config.json").read_text())["vision_config"]
-    v.pop("model_type")
+    v.pop("model_type", None)
     return Glm5NextVisionConfig(**{"swiglu_limit": float("inf"), **v})
 
 
