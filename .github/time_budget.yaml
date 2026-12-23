@@ -356,7 +356,7 @@ llk:
     bh_p150b_civ2: 21600
   merge_gate:
     wh_n150_civ2: 300
-    bh_p150b_civ2_viommu: 145  # +15: LLK FD blackhole re-sharded 2 -> 3 (slow-runner timeouts at the 15 min ceiling); +30: 3 -> 5 (HAL cold compile)
+    bh_p150b_civ2_viommu: 150  # +15: LLK FD blackhole re-sharded 2 -> 3 (slow-runner timeouts at the 15 min ceiling); +30: 3 -> 5 (HAL cold compile); +5: LLK SD blackhole (Quasar slice) 10 -> 15 min
   weekly:
     sim_wh_n150_xl: 75
     sim_bh_p150_xl: 240
