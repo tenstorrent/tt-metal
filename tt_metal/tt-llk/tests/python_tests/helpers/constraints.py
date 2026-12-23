@@ -25,8 +25,9 @@ def get_valid_dest_accumulation_modes(formats):
 
     Constraints (all architectures):
     - Dest accumulation must be ENABLED for the following format combination:
-        - Input format is 32-bit
-        Reason: HW limitation, Unpacker cannot unpack 32-bit formats into SrcA and SrcB registers
+        - Input format is a 32-bit integer format (Int32, UInt32)
+        Reason: HW limitation, Unpacker cannot unpack 32-bit integer formats into SrcA and SrcB registers.
+        Float32 is not in this list: the unpacker converts it to TF32, Float16_b or Float16 on the way in.
 
     Constraints (Wormhole/Blackhole only):
     - Dest accumulation must be ENABLED for the following format combinations:
@@ -47,7 +48,7 @@ def get_valid_dest_accumulation_modes(formats):
     chip_arch = get_chip_architecture()
     in_fmt, out_fmt = formats.input, formats.output
 
-    if in_fmt.is_32_bit():
+    if in_fmt in (DataFormat.Int32, DataFormat.UInt32):
         return [DestAccumulation.Yes]
 
     if chip_arch == ChipArchitecture.QUASAR:
@@ -74,6 +75,14 @@ def get_valid_dest_accumulation_modes(formats):
             return [DestAccumulation.Yes]
 
     return [DestAccumulation.No, DestAccumulation.Yes]
+
+
+def get_valid_dest_accumulation_modes_unpack_to_dest(formats):
+    """:func:`get_valid_dest_accumulation_modes` for a test that unpacks a 32-bit input
+    straight to Dest: that path needs a 32-bit Dest, so dest_acc=Yes."""
+    if formats.input_format.is_32_bit():
+        return [DestAccumulation.Yes]
+    return get_valid_dest_accumulation_modes(formats)
 
 
 def distinct_dest_accumulation_modes(formats, modes):

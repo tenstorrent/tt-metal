@@ -118,7 +118,10 @@ void compute_schedule() {
         const uint32_t region_first_slot = schedule_page::load_word_ring_region(entry_load_word) * blocks_per_expert;
         const uint32_t base_block = (reads_per_load ? load : entry) * blocks_per_expert;
         const uint32_t first_slot = reads_per_load ? region_first_slot : (base_block % ring_blocks);
-        cb_wait_front(h_cb, h_tiles);
+        constexpr bool stream_h = get_named_compile_time_arg_val("stream_h_halves");
+        if constexpr (!stream_h) {
+            cb_wait_front(h_cb, h_tiles);
+        }
         if constexpr (!row_major_y) {
             cb_reserve_back(out_cb, row_tiles * columns);
         }
@@ -162,7 +165,7 @@ void compute_schedule() {
                 tile_regs_acquire();
                 const bool all_landed = (blocks_landed >= base_block + blocks_per_expert);
                 const bool freeing = frees_weights && last_pass && last_row_batch;
-                if (all_landed && !freeing) {
+                if (all_landed && !freeing && (!stream_h || row != 0)) {
                     // All weight blocks for this load have landed: coalesce into 1 (or 2 across ring wrap) K-run calls.
                     const uint32_t first_span_blocks =
                         first_slot + blocks_per_expert <= ring_blocks ? blocks_per_expert : (ring_blocks - first_slot);
@@ -181,6 +184,19 @@ void compute_schedule() {
                         }
                         if (slot + run > ring_blocks) {
                             run = ring_blocks - slot;
+                        }
+                        // First traversal may start on half of h. Stop K runs at the midpoint
+                        // until the second half is present. All later passes reuse the same h.
+                        if constexpr (stream_h) {
+                            static_assert(!stream_h || blocks_per_expert % 2 == 0);
+                            constexpr uint32_t half = stream_h ? blocks_per_expert / 2 : 1;
+                            if (row == 0 && first_column == 0) {
+                                if (block % half == 0) {
+                                    cb_wait_front(h_cb, (block + half) * k_tiles_per_block * row_tiles);
+                                }
+                                const uint32_t left = half - block % half;
+                                run = run > left ? left : run;
+                            }
                         }
                         wait_weight_block(base_block + block + run - 1u);
                         run_matmul_k(block, slot, run);
