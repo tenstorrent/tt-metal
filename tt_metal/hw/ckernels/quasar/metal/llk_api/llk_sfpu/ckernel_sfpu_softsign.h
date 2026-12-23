@@ -31,12 +31,12 @@ sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFl
             t0 = in0 * y0_1 - sfpi::vConstFloatPrgm0;
             y0 = y0_1 * -t0 - 0.0f;
         }
-        v_endif;
+        v_endif
         v_if(t1 < 0) {
             t1 = in1 * y1_1 - sfpi::vConstFloatPrgm0;
             y1 = y1_1 * -t1 - 0.0f;
         }
-        v_endif;
+        v_endif
     }
     out0 = y0;
     out1 = y1;
