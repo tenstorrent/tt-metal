@@ -14,6 +14,9 @@
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/reduction/generic/generic_reductions.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/global_semaphore.hpp"
+#include <tt-metalium/execution/distributed.hpp>
 
 namespace ttnn::operations::ccl {
 
@@ -31,8 +34,8 @@ inline std::vector<MeshCoordinate> find_send_recv(
     bool is_root_device,
     bool is_root2_device,
     const MeshCoordinate& device_coordinate,
-    std::optional<MeshCoordinate>& forward_coord,
-    std::optional<MeshCoordinate>& backward_coord) {
+    const std::optional<MeshCoordinate>& forward_coord,
+    const std::optional<MeshCoordinate>& backward_coord) {
     std::vector<MeshCoordinate> transfer_coords;
     MeshCoordinate send_coord = device_coordinate;
     MeshCoordinate receive_coord = device_coordinate;
@@ -105,9 +108,16 @@ inline void fabric_mux_rt_args(
     const uint32_t worker_id,
     const CoreCoord& worker_logical_core,
     const tt::tt_fabric::FabricMuxConfig& mux_kernel_config,
-    tt::tt_metal::Program& program,
+    tt::tt_metal::ProgramDescriptor& desc,
     CoreCoord termination_master_virtual_core,
-    std::vector<uint32_t>& worker_rt_args) {
+    tt::tt_metal::KernelDescriptor::RTArgList& worker_rt_args) {
+    auto create_semaphore = [&]() {
+        const auto id = desc.find_available_semaphore_id(worker_logical_core, tt::CoreType::WORKER);
+        TT_FATAL(id.has_value(), "ReduceToRoot: no semaphore id left on core {}", worker_logical_core);
+        desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
+            .id = *id, .core_ranges = CoreRangeSet(CoreRange(worker_logical_core)), .initial_value = 0});
+        return *id;
+    };
     worker_rt_args.push_back(is_termination_master);  // is_termination_master
     worker_rt_args.push_back(mux_virtual_core.x);     // fabric_mux_x
     worker_rt_args.push_back(mux_virtual_core.y);     // fabric_mux_y
@@ -123,25 +133,25 @@ inline void fabric_mux_rt_args(
         mux_kernel_config.get_buffer_index_address(channel_type, worker_id));  // fabric_mux_buffer_index_address
     worker_rt_args.push_back(
         mux_kernel_config.get_channel_credits_stream_id(channel_type, worker_id));  // fabric_mux_channel_id
-    worker_rt_args.push_back(CreateSemaphore(program, {worker_logical_core}, 0));   // termination_sync_address
-    worker_rt_args.push_back(CreateSemaphore(program, {worker_logical_core}, 0));   // local_fabric_mux_status_address
-    worker_rt_args.push_back(CreateSemaphore(program, {worker_logical_core}, 0));   // local_flow_control_address
-    worker_rt_args.push_back(CreateSemaphore(program, {worker_logical_core}, 0));   // local_teardown_address
-    worker_rt_args.push_back(CreateSemaphore(program, {worker_logical_core}, 0));   // local_buffer_index_address
+    worker_rt_args.push_back(create_semaphore());                                   // termination_sync_address
+    worker_rt_args.push_back(create_semaphore());                                   // local_fabric_mux_status_address
+    worker_rt_args.push_back(create_semaphore());                                   // local_flow_control_address
+    worker_rt_args.push_back(create_semaphore());                                   // local_teardown_address
+    worker_rt_args.push_back(create_semaphore());                                   // local_buffer_index_address
     worker_rt_args.push_back(termination_master_virtual_core.x);                    // termination_master_noc_x
     worker_rt_args.push_back(termination_master_virtual_core.y);                    // termination_master_noc_y
 }
 
-ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_variables_t> reduce_to_root_program_factory(
+tt::tt_metal::ProgramDescriptor build_program_descriptor(
     const ReduceToRootOp::tensor_args_t& tensor_args,
     const ReduceToRootOp::operation_attributes_t& operation_attributes,
-    const MeshCoordinate& root_coord,
-    const float scale_fp32,
     const MeshCoordinate& device_coordinate,
-    std::optional<ttnn::MeshCoordinate>& forward_coord,
-    std::optional<ttnn::MeshCoordinate>& backward_coord,
-    ReduceToRootOp::tensor_return_value_t& output_tensors,
-    std::vector<tt::tt_metal::GlobalSemaphore>& semaphores) {
+    const std::optional<ttnn::MeshCoordinate>& forward_coord,
+    const std::optional<ttnn::MeshCoordinate>& backward_coord,
+    const ReduceToRootOp::tensor_return_value_t& output_tensors,
+    const std::vector<tt::tt_metal::GlobalSemaphore>& semaphores) {
+    const MeshCoordinate& root_coord = operation_attributes.root_coord;
+    const float scale_fp32 = operation_attributes.scale_fp32;
     auto* mesh_device = tensor_args.input_tensor_l.device();
     const auto& input_tensor_l = tensor_args.input_tensor_l;
     const auto& input_tensor_s = tensor_args.input_tensor_s;
@@ -159,7 +169,6 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
 
     // check which device is this one based on coordinates
     auto* device = input_tensor_l.device();
-    auto mesh_shape = mesh_device->shape();
     bool is_root_device = false;
     bool is_root2_device = false;
     bool is_sender_device = false;
@@ -179,9 +188,16 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
         is_sender_device = true;
         is_leftmost = true;
     }
+    TT_FATAL(
+        is_root_device || is_root2_device || is_sender_device,
+        "ReduceToRoot runs on a line of 4 devices with the root second, but device {} has no role for root {}",
+        device_coordinate,
+        root_coord);
 
-    auto semaphore_round1 = semaphores[0];
-    auto semaphore_round2 = semaphores[1];
+    const auto semaphore_round1_addr = static_cast<uint32_t>(
+        semaphores[0].address());  // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor)
+    const auto semaphore_round2_addr = static_cast<uint32_t>(
+        semaphores[1].address());  // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor)
 
     // Extract shard grid from input tensor
     TT_FATAL(input_tensor_l.is_sharded(), "Input tensor must be sharded");
@@ -208,7 +224,7 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
 
     uint32_t packet_size_bytes = input_num_tiles * input_page_size_bytes;
 
-    tt::tt_metal::Program program = tt::tt_metal::CreateProgram(*mesh_device);
+    tt::tt_metal::ProgramDescriptor desc;
 
     // sdpa compute values
     const auto tile_width = input_tensor_l.tensor_spec().tile().get_width();
@@ -234,54 +250,44 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
     const uint32_t aligned_input_page_size_bytes = tt::round_up(input_page_size_bytes, l1_alignment);
     tt::DataFormat input_dataformat = tt::tt_metal::datatype_to_dataformat_converter(input_tensor_l.dtype());
 
+    auto add_cb = [&](uint32_t cb_id, uint32_t num_pages, uint32_t page_size, tt::DataFormat data_format) {
+        desc.cbs.push_back(tt::tt_metal::CBDescriptor{
+            .total_size = num_pages * page_size,
+            .core_ranges = all_cores,
+            .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_id),
+                .data_format = data_format,
+                .page_size = page_size,
+                .tile = tt::tt_metal::TileDescriptor(stats_tile)}}});
+    };
+    auto add_tiles_cb = [&](uint32_t cb_id, uint32_t num_tiles) {
+        add_cb(cb_id, num_tiles, aligned_input_page_size_bytes, input_dataformat);
+    };
+
     constexpr auto compute_cb_l = tt::CBIndex::c_0;
-    tt::tt_metal::CircularBufferConfig cb_compute_l_config =
-        tt::tt_metal::CircularBufferConfig(
-            1 * input_num_tiles * aligned_input_page_size_bytes, {{compute_cb_l, input_dataformat}})
-            .set_page_size(compute_cb_l, aligned_input_page_size_bytes)
-            .set_tile_dims(compute_cb_l, stats_tile);
-
     constexpr auto compute_cb_s = tt::CBIndex::c_1;
-    tt::tt_metal::CircularBufferConfig cb_compute_s_config =
-        tt::tt_metal::CircularBufferConfig(1 * aligned_input_page_size_bytes, {{compute_cb_s, input_dataformat}})
-            .set_page_size(compute_cb_s, aligned_input_page_size_bytes)
-            .set_tile_dims(compute_cb_s, stats_tile);
-
     constexpr auto compute_cb_m = tt::CBIndex::c_2;
-    tt::tt_metal::CircularBufferConfig cb_compute_m_config =
-        tt::tt_metal::CircularBufferConfig(1 * aligned_input_page_size_bytes, {{compute_cb_m, input_dataformat}})
-            .set_page_size(compute_cb_m, aligned_input_page_size_bytes)
-            .set_tile_dims(compute_cb_m, stats_tile);
-
     constexpr auto compute_cb_2_l = tt::CBIndex::c_3;
-    tt::tt_metal::CircularBufferConfig cb_compute_2_l_config =
-        tt::tt_metal::CircularBufferConfig(
-            1 * input_num_tiles * aligned_input_page_size_bytes, {{compute_cb_2_l, input_dataformat}})
-            .set_page_size(compute_cb_2_l, aligned_input_page_size_bytes)
-            .set_tile_dims(compute_cb_2_l, stats_tile);
-
     constexpr auto compute_cb_2_s = tt::CBIndex::c_4;
-    tt::tt_metal::CircularBufferConfig cb_compute_2_s_config =
-        tt::tt_metal::CircularBufferConfig(1 * aligned_input_page_size_bytes, {{compute_cb_2_s, input_dataformat}})
-            .set_page_size(compute_cb_2_s, aligned_input_page_size_bytes)
-            .set_tile_dims(compute_cb_2_s, stats_tile);
-
     constexpr auto compute_cb_2_m = tt::CBIndex::c_5;
-    tt::tt_metal::CircularBufferConfig cb_compute_2_m_config =
-        tt::tt_metal::CircularBufferConfig(1 * aligned_input_page_size_bytes, {{compute_cb_2_m, input_dataformat}})
-            .set_page_size(compute_cb_2_m, aligned_input_page_size_bytes)
-            .set_tile_dims(compute_cb_2_m, stats_tile);
-
     constexpr auto packet_header_cb_id = tt::CBIndex::c_6;
-    constexpr auto buffering_factor = 2;
-    constexpr auto num_packet_headers_storable = 2;
-    const auto packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
-    tt::tt_metal::CircularBufferConfig cb_header_config =
-        tt::tt_metal::CircularBufferConfig(
-            num_packet_headers_storable * packet_header_size_bytes * buffering_factor,
-            {{packet_header_cb_id, tt::DataFormat::RawUInt32}})
-            .set_page_size(packet_header_cb_id, packet_header_size_bytes)
-            .set_tile_dims(packet_header_cb_id, stats_tile);
+    constexpr auto packet_cb_id = tt::CBIndex::c_7;
+    constexpr auto intermediate_cb_l = tt::CBIndex::c_8;
+    constexpr auto intermediate_cb_s = tt::CBIndex::c_9;
+    constexpr auto intermediate_cb_m = tt::CBIndex::c_10;
+    constexpr auto compute_out_cb_l = tt::CBIndex::c_11;
+    constexpr auto compute_out_cb_s = tt::CBIndex::c_12;
+    constexpr auto compute_out_cb_m = tt::CBIndex::c_13;
+    constexpr auto cb_exp_max_diff_2 = tt::CBIndex::c_14;
+    constexpr auto cb_exp_max_diff = tt::CBIndex::c_15;
+    constexpr auto cb_m_temp = tt::CBIndex::c_16;
+    constexpr auto packet_header_cb_id_2 = tt::CBIndex::c_17;
+    constexpr auto packet_cb_id_2 = tt::CBIndex::c_18;
+    constexpr auto cb_s_temp = tt::CBIndex::c_19;
+    constexpr auto cb_s1_temp = tt::CBIndex::c_20;
+    constexpr auto cb_s2_temp = tt::CBIndex::c_21;
+    constexpr auto cb_l1_temp = tt::CBIndex::c_22;
+    constexpr auto cb_l2_temp = tt::CBIndex::c_23;
 
     // The writers append the s and m pages after the l payload, so a packet is 2 aligned pages larger than the payload.
     const uint32_t total_pkt_size = packet_size_bytes + (2 * aligned_input_page_size_bytes);
@@ -297,179 +303,51 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
         aligned_input_page_size_bytes,
         fabric_max_payload_size_bytes);
 
-    constexpr auto packet_cb_id = tt::CBIndex::c_7;
-    tt::tt_metal::CircularBufferConfig cb_packet_config =
-        tt::tt_metal::CircularBufferConfig(2 * total_pkt_size, {{packet_cb_id, input_dataformat}})
-            .set_page_size(packet_cb_id, total_pkt_size)
-            .set_tile_dims(packet_cb_id, stats_tile);
-
-    // intermediate buffers for compute
-    constexpr auto intermediate_cb_l = tt::CBIndex::c_8;
-    const uint32_t intermediate_cb_l_size_bytes = input_num_tiles * aligned_input_page_size_bytes;
-    tt::tt_metal::CircularBufferConfig cb_intermediate_l_config =
-        tt::tt_metal::CircularBufferConfig(intermediate_cb_l_size_bytes, {{intermediate_cb_l, input_dataformat}})
-            .set_page_size(intermediate_cb_l, aligned_input_page_size_bytes)
-            .set_tile_dims(intermediate_cb_l, stats_tile);
-
-    constexpr auto intermediate_cb_s = tt::CBIndex::c_9;
-    const uint32_t intermediate_cb_s_size_bytes = 1 * aligned_input_page_size_bytes;
-    tt::tt_metal::CircularBufferConfig cb_intermediate_s_config =
-        tt::tt_metal::CircularBufferConfig(intermediate_cb_s_size_bytes, {{intermediate_cb_s, input_dataformat}})
-            .set_page_size(intermediate_cb_s, aligned_input_page_size_bytes)
-            .set_tile_dims(intermediate_cb_s, stats_tile);
-
-    constexpr auto intermediate_cb_m = tt::CBIndex::c_10;
-    const uint32_t intermediate_cb_m_size_bytes = 1 * aligned_input_page_size_bytes;
-    tt::tt_metal::CircularBufferConfig cb_intermediate_m_config =
-        tt::tt_metal::CircularBufferConfig(intermediate_cb_m_size_bytes, {{intermediate_cb_m, input_dataformat}})
-            .set_page_size(intermediate_cb_m, aligned_input_page_size_bytes)
-            .set_tile_dims(intermediate_cb_m, stats_tile);
-
-    constexpr auto compute_out_cb_l = tt::CBIndex::c_11;
-    tt::tt_metal::CircularBufferConfig cb_compute_out_l_config =
-        tt::tt_metal::CircularBufferConfig(
-            input_num_tiles * aligned_input_page_size_bytes, {{compute_out_cb_l, input_dataformat}})
-            .set_page_size(compute_out_cb_l, aligned_input_page_size_bytes)
-            .set_tile_dims(compute_out_cb_l, stats_tile);
-
-    constexpr auto compute_out_cb_s = tt::CBIndex::c_12;
-    tt::tt_metal::CircularBufferConfig cb_compute_out_s_config =
-        tt::tt_metal::CircularBufferConfig(1 * aligned_input_page_size_bytes, {{compute_out_cb_s, input_dataformat}})
-            .set_page_size(compute_out_cb_s, aligned_input_page_size_bytes)
-            .set_tile_dims(compute_out_cb_s, stats_tile);
-
-    constexpr auto compute_out_cb_m = tt::CBIndex::c_13;
-    tt::tt_metal::CircularBufferConfig cb_compute_out_m_config =
-        tt::tt_metal::CircularBufferConfig(1 * aligned_input_page_size_bytes, {{compute_out_cb_m, input_dataformat}})
-            .set_page_size(compute_out_cb_m, aligned_input_page_size_bytes)
-            .set_tile_dims(compute_out_cb_m, stats_tile);
-
-    constexpr auto cb_exp_max_diff_2 = tt::CBIndex::c_14;
-    constexpr auto cb_exp_num_pages = 1;
-    tt::tt_metal::CircularBufferConfig cb_exp_max_diff_2_config =
-        tt::tt_metal::CircularBufferConfig(
-            cb_exp_num_pages * aligned_input_page_size_bytes, {{cb_exp_max_diff_2, input_dataformat}})
-            .set_page_size(cb_exp_max_diff_2, aligned_input_page_size_bytes)
-            .set_tile_dims(cb_exp_max_diff_2, stats_tile);
-
-    constexpr auto cb_exp_max_diff = tt::CBIndex::c_15;
-    tt::tt_metal::CircularBufferConfig cb_exp_max_diff_config =
-        tt::tt_metal::CircularBufferConfig(
-            cb_exp_num_pages * aligned_input_page_size_bytes, {{cb_exp_max_diff, input_dataformat}})
-            .set_page_size(cb_exp_max_diff, aligned_input_page_size_bytes)
-            .set_tile_dims(cb_exp_max_diff, stats_tile);
-
-    constexpr auto cb_m_temp = tt::CBIndex::c_16;
-    tt::tt_metal::CircularBufferConfig cb_m_temp_config =
-        tt::tt_metal::CircularBufferConfig(
-            cb_exp_num_pages * aligned_input_page_size_bytes, {{cb_m_temp, input_dataformat}})
-            .set_page_size(cb_m_temp, aligned_input_page_size_bytes)
-            .set_tile_dims(cb_m_temp, stats_tile);
-
-    constexpr auto packet_header_cb_id_2 = tt::CBIndex::c_17;
-    tt::tt_metal::CircularBufferConfig cb_header_config_2 =
-        tt::tt_metal::CircularBufferConfig(
-            num_packet_headers_storable * packet_header_size_bytes * buffering_factor,
-            {{packet_header_cb_id_2, tt::DataFormat::RawUInt32}})
-            .set_page_size(packet_header_cb_id_2, packet_header_size_bytes)
-            .set_tile_dims(packet_header_cb_id_2, stats_tile);
-
-    constexpr auto packet_cb_id_2 = tt::CBIndex::c_18;
-    tt::tt_metal::CircularBufferConfig cb_packet_config_2 =
-        tt::tt_metal::CircularBufferConfig(total_pkt_size, {{packet_cb_id_2, input_dataformat}})
-            .set_page_size(packet_cb_id_2, total_pkt_size)
-            .set_tile_dims(packet_cb_id_2, stats_tile);
-
-    constexpr auto cb_s_temp = tt::CBIndex::c_19;
-    tt::tt_metal::CircularBufferConfig cb_s_temp_config =
-        tt::tt_metal::CircularBufferConfig(
-            cb_exp_num_pages * aligned_input_page_size_bytes, {{cb_s_temp, input_dataformat}})
-            .set_page_size(cb_s_temp, aligned_input_page_size_bytes)
-            .set_tile_dims(cb_s_temp, stats_tile);
-
-    constexpr auto cb_s1_temp = tt::CBIndex::c_20;
-    tt::tt_metal::CircularBufferConfig cb_s1_temp_config =
-        tt::tt_metal::CircularBufferConfig(
-            cb_exp_num_pages * aligned_input_page_size_bytes, {{cb_s1_temp, input_dataformat}})
-            .set_page_size(cb_s1_temp, aligned_input_page_size_bytes)
-            .set_tile_dims(cb_s1_temp, stats_tile);
-
-    constexpr auto cb_s2_temp = tt::CBIndex::c_21;
-    tt::tt_metal::CircularBufferConfig cb_s2_temp_config =
-        tt::tt_metal::CircularBufferConfig(
-            cb_exp_num_pages * aligned_input_page_size_bytes, {{cb_s2_temp, input_dataformat}})
-            .set_page_size(cb_s2_temp, aligned_input_page_size_bytes)
-            .set_tile_dims(cb_s2_temp, stats_tile);
-
-    constexpr auto cb_l1_temp = tt::CBIndex::c_22;
-    tt::tt_metal::CircularBufferConfig cb_l1_temp_config =
-        tt::tt_metal::CircularBufferConfig(
-            1 * input_num_tiles * aligned_input_page_size_bytes, {{cb_l1_temp, input_dataformat}})
-            .set_page_size(cb_l1_temp, aligned_input_page_size_bytes)
-            .set_tile_dims(cb_l1_temp, stats_tile);
-
-    constexpr auto cb_l2_temp = tt::CBIndex::c_23;
-    tt::tt_metal::CircularBufferConfig cb_l2_temp_config =
-        tt::tt_metal::CircularBufferConfig(
-            1 * input_num_tiles * aligned_input_page_size_bytes, {{cb_l2_temp, input_dataformat}})
-            .set_page_size(cb_l2_temp, aligned_input_page_size_bytes)
-            .set_tile_dims(cb_l2_temp, stats_tile);
-
-    // create cbs only on needed devices
-    if (is_sender_device) {
-        CreateCircularBuffer(program, all_cores, cb_header_config);
-        CreateCircularBuffer(program, all_cores, cb_packet_config);
-
-    } else if (is_root_device) {
-        CreateCircularBuffer(program, all_cores, cb_compute_l_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_m_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_s_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_2_l_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_2_m_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_2_s_config);
-        CreateCircularBuffer(program, all_cores, cb_header_config);
-        CreateCircularBuffer(program, all_cores, cb_packet_config);
-        CreateCircularBuffer(program, all_cores, cb_intermediate_l_config);
-        CreateCircularBuffer(program, all_cores, cb_intermediate_s_config);
-        CreateCircularBuffer(program, all_cores, cb_intermediate_m_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_out_l_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_out_s_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_out_m_config);
-        CreateCircularBuffer(program, all_cores, cb_exp_max_diff_2_config);
-        CreateCircularBuffer(program, all_cores, cb_exp_max_diff_config);
-        CreateCircularBuffer(program, all_cores, cb_m_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_s_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_s1_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_s2_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_l1_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_l2_temp_config);
-
-    } else if (is_root2_device) {
-        CreateCircularBuffer(program, all_cores, cb_compute_l_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_m_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_s_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_2_l_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_2_m_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_2_s_config);
-        CreateCircularBuffer(program, all_cores, cb_header_config);
-        CreateCircularBuffer(program, all_cores, cb_packet_config);
-        CreateCircularBuffer(program, all_cores, cb_header_config_2);
-        CreateCircularBuffer(program, all_cores, cb_packet_config_2);
-        CreateCircularBuffer(program, all_cores, cb_compute_out_l_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_out_s_config);
-        CreateCircularBuffer(program, all_cores, cb_compute_out_m_config);
-        CreateCircularBuffer(program, all_cores, cb_exp_max_diff_2_config);
-        CreateCircularBuffer(program, all_cores, cb_exp_max_diff_config);
-        CreateCircularBuffer(program, all_cores, cb_m_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_s_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_s1_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_s2_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_l1_temp_config);
-        CreateCircularBuffer(program, all_cores, cb_l2_temp_config);
+    constexpr uint32_t num_packet_headers = 4;
+    const uint32_t packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
+    add_cb(packet_header_cb_id, num_packet_headers, packet_header_size_bytes, tt::DataFormat::RawUInt32);
+    add_cb(packet_cb_id, 2, total_pkt_size, input_dataformat);
+    if (is_root2_device) {
+        add_cb(packet_header_cb_id_2, num_packet_headers, packet_header_size_bytes, tt::DataFormat::RawUInt32);
+        add_cb(packet_cb_id_2, 1, total_pkt_size, input_dataformat);
+    }
+    if (is_root_device) {
+        add_tiles_cb(intermediate_cb_l, input_num_tiles);
+        add_tiles_cb(intermediate_cb_s, 1);
+        add_tiles_cb(intermediate_cb_m, 1);
+    }
+    if (!is_sender_device) {
+        for (const uint32_t cb_id : {compute_cb_l, compute_cb_2_l, compute_out_cb_l, cb_l1_temp, cb_l2_temp}) {
+            add_tiles_cb(cb_id, input_num_tiles);
+        }
+        for (const uint32_t cb_id :
+             {compute_cb_s,
+              compute_cb_m,
+              compute_cb_2_s,
+              compute_cb_2_m,
+              compute_out_cb_s,
+              compute_out_cb_m,
+              cb_exp_max_diff_2,
+              cb_exp_max_diff,
+              cb_m_temp,
+              cb_s_temp,
+              cb_s1_temp,
+              cb_s2_temp}) {
+            add_tiles_cb(cb_id, 1);
+        }
     }
 
-    tt::tt_metal::KernelHandle reader_kernel = 0;
-    tt::tt_metal::KernelHandle writer_kernel = 0;
+    tt::tt_metal::KernelDescriptor reader_kernel;
+    tt::tt_metal::KernelDescriptor writer_kernel;
+    auto set_kernel = [&](tt::tt_metal::KernelDescriptor& kernel,
+                          const char* file,
+                          std::vector<uint32_t>& compile_time_args,
+                          tt::tt_metal::KernelDescriptor::ConfigDescriptor config) {
+        kernel.kernel_source = std::string("ttnn/cpp/ttnn/operations/ccl/reduce_to_root/device/kernels/") + file;
+        kernel.core_ranges = all_cores;
+        kernel.compile_time_args = compile_time_args;
+        kernel.config = std::move(config);
+    };
     std::vector<uint32_t> reader_ct_args;
     std::vector<uint32_t> writer_ct_args;
     std::vector<uint32_t> compute_ct_args;
@@ -496,25 +374,19 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
     // L1 there; its addresses are offsets until the mux publishes the map's base.
     tt::tt_fabric::FabricMuxConfig mux_kernel_config = tt::tt_fabric::FabricMuxConfig(
         *mesh_device, num_workers_per_direction, 0, 2, 0, buffer_size_bytes_full_size_channel, /*base_l1_address=*/0);
-    mux_kernel_config.place_in_program_local_l1(program, mux_core_range_set);
+    mux_kernel_config.place_in_program_local_l1(desc, mux_core_range_set);
 
-    auto mux_kernel_id = tt::tt_metal::CreateKernel(
-        program,
-        "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp",
-        mux_core_range_set,
-        tt::tt_metal::DataMovementConfig{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt::tt_metal::NOC::RISCV_0_default,
-            .compile_args = mux_kernel_config.get_fabric_mux_compile_time_args(),
-            .opt_level = tt::tt_metal::KernelBuildOptLevel::O3});
+    tt::tt_metal::KernelDescriptor mux_kernel;
+    mux_kernel.kernel_source = "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp";
+    mux_kernel.core_ranges = mux_core_range_set;
+    mux_kernel.compile_time_args = mux_kernel_config.get_fabric_mux_compile_time_args();
+    mux_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
+    mux_kernel.config = tt::tt_metal::DataMovementConfigDescriptor{
+        .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::RISCV_0_default};
 
     if (is_sender_device) {
         reader_ct_args = {input_num_tiles, input_page_size_bytes, packet_cb_id};
-        reader_kernel = tt::tt_metal::CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/ccl/reduce_to_root/device/kernels/sender_reader_kernel.cpp",
-            all_cores,
-            tt::tt_metal::ReaderDataMovementConfig(reader_ct_args));
+        set_kernel(reader_kernel, "sender_reader_kernel.cpp", reader_ct_args, tt::tt_metal::ReaderConfigDescriptor{});
 
         writer_ct_args = {
             0,
@@ -532,11 +404,7 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
             mux_kernel_config,
             writer_ct_args);
 
-        writer_kernel = tt::tt_metal::CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/ccl/reduce_to_root/device/kernels/sender_writer_kernel.cpp",
-            all_cores,
-            tt::tt_metal::WriterDataMovementConfig(writer_ct_args));
+        set_kernel(writer_kernel, "sender_writer_kernel.cpp", writer_ct_args, tt::tt_metal::WriterConfigDescriptor{});
     }
 
     else if (is_root_device) {
@@ -562,18 +430,12 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
             mux_kernel_config,
             reader_ct_args);
 
-        reader_kernel = tt::tt_metal::CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/ccl/reduce_to_root/device/kernels/root_receive_reader_kernel.cpp",
-            all_cores,
-            tt::tt_metal::ReaderDataMovementConfig(reader_ct_args));
+        set_kernel(
+            reader_kernel, "root_receive_reader_kernel.cpp", reader_ct_args, tt::tt_metal::ReaderConfigDescriptor{});
 
         writer_ct_args = {compute_out_cb_l, compute_out_cb_s, compute_out_cb_m, input_num_tiles, input_page_size_bytes};
-        writer_kernel = tt::tt_metal::CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/ccl/reduce_to_root/device/kernels/root_receive_writer_kernel.cpp",
-            all_cores,
-            tt::tt_metal::WriterDataMovementConfig(writer_ct_args));
+        set_kernel(
+            writer_kernel, "root_receive_writer_kernel.cpp", writer_ct_args, tt::tt_metal::WriterConfigDescriptor{});
     } else if (is_root2_device) {
         reader_ct_args = {
             0,
@@ -597,11 +459,8 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
             mux_kernel_config,
             reader_ct_args);
 
-        reader_kernel = tt::tt_metal::CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/ccl/reduce_to_root/device/kernels/root2_receive_reader_kernel.cpp",
-            all_cores,
-            tt::tt_metal::ReaderDataMovementConfig(reader_ct_args));
+        set_kernel(
+            reader_kernel, "root2_receive_reader_kernel.cpp", reader_ct_args, tt::tt_metal::ReaderConfigDescriptor{});
 
         writer_ct_args = {
             0,
@@ -622,13 +481,10 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
             mux_kernel_config,
             writer_ct_args);
 
-        writer_kernel = tt::tt_metal::CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/ccl/reduce_to_root/device/kernels/root2_writer_kernel.cpp",
-            all_cores,
-            tt::tt_metal::WriterDataMovementConfig(writer_ct_args));
+        set_kernel(writer_kernel, "root2_writer_kernel.cpp", writer_ct_args, tt::tt_metal::WriterConfigDescriptor{});
     }
 
+    tt::tt_metal::KernelDescriptor compute_kernel;
     if (!is_sender_device) {
         // scale = 1/sqrt(head_size)
         // Encode scale as float-to-uint32 using union for proper bit representation
@@ -651,23 +507,18 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                            compute_out_cb_s, cb_m_temp,         cb_s_temp,         cb_s1_temp,       cb_s2_temp,
                            cb_l1_temp,       cb_l2_temp,        scale_val,         Sq_chunk_t,       vDHt,
                            loop_size,        intermediate_cb_l, intermediate_cb_s, intermediate_cb_m};
-        tt::tt_metal::CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/ccl/reduce_to_root/device/kernels/compute_kernel.cpp",
-            all_cores,
-            tt::tt_metal::ComputeConfig{
-                .math_fidelity = math_fidelity,
-                .fp32_dest_acc_en = true,
-                .math_approx_mode = math_approx_mode,
-                .compile_args = compute_ct_args,
-            });
+        set_kernel(
+            compute_kernel,
+            "compute_kernel.cpp",
+            compute_ct_args,
+            tt::tt_metal::ComputeConfigDescriptor{
+                .math_fidelity = math_fidelity, .fp32_dest_acc_en = true, .math_approx_mode = math_approx_mode});
+        compute_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
     }
     // set runtime args
 
     // Split cores into links - divide all cores evenly between links
     constexpr auto num_links = 2;
-    std::vector<CoreCoord> cores;
-    cores.reserve(num_shard_cores);
     std::vector<CoreRangeSet> cores_per_link;
 
     // Split cores evenly: first half to link 1, second half to link 2
@@ -712,35 +563,32 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                 const auto src_node_id = mesh_device->get_fabric_node_id(send_coord);
                 const auto dst_node_id = mesh_device->get_fabric_node_id(receive_coord);
                 mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                    *mesh_device, src_node_id, dst_node_id, link_idx, program, {mux_logical_core});
-                tt::tt_metal::SetRuntimeArgs(program, mux_kernel_id, {mux_logical_core}, mux_rt_args);
+                    *mesh_device, src_node_id, dst_node_id, link_idx, desc, {mux_logical_core});
+                mux_kernel.runtime_args.emplace_back(mux_logical_core, std::move(mux_rt_args));
             }
         }
 
         uint32_t worker_id = 0;
         for (auto c : corerange_to_cores(cores_per_link[link_idx], std::nullopt)) {
-            std::vector<uint32_t> reader_runtime_args;
-            std::vector<uint32_t> writer_runtime_args;
+            tt::tt_metal::KernelDescriptor::RTArgList reader_runtime_args;
+            tt::tt_metal::KernelDescriptor::RTArgList writer_runtime_args;
 
             auto data_core_coord = device->worker_core_from_logical_core(c);
             auto core_noc_x = data_core_coord.x;
             auto core_noc_y = data_core_coord.y;
 
             if (is_sender_device) {
-                reader_runtime_args = {
-                    input_tensor_l.mesh_buffer().address(),
-                    input_tensor_s.mesh_buffer().address(),
-                    input_tensor_m.mesh_buffer().address(),
-                    core_noc_x,
-                    core_noc_y};
-                tt::tt_metal::SetRuntimeArgs(program, reader_kernel, c, reader_runtime_args);
+                reader_runtime_args.push_back(input_tensor_l.mesh_tensor());
+                reader_runtime_args.push_back(input_tensor_s.mesh_tensor());
+                reader_runtime_args.push_back(input_tensor_m.mesh_tensor());
+                reader_runtime_args.push_back(core_noc_x);
+                reader_runtime_args.push_back(core_noc_y);
+                reader_kernel.emplace_runtime_args(c, reader_runtime_args);
 
-                writer_runtime_args = {
-                    intermediate_tensor.mesh_buffer().address(),
-                    semaphore_round1.address(),
-                    core_noc_x,
-                    core_noc_y,
-                };
+                writer_runtime_args.push_back(intermediate_tensor.mesh_tensor());
+                writer_runtime_args.push_back(semaphore_round1_addr);
+                writer_runtime_args.push_back(core_noc_x);
+                writer_runtime_args.push_back(core_noc_y);
                 CoreCoord mux_virtual_core = mesh_device->worker_core_from_logical_core(all_mux_cores[start_idx]);
                 fabric_mux_rt_args(
                     c == termination_master,
@@ -749,25 +597,27 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                     worker_id,
                     c,
                     mux_kernel_config,
-                    program,
+                    desc,
                     mesh_device->worker_core_from_logical_core(termination_master),
                     writer_runtime_args);
-                tt::tt_metal::SetRuntimeArgs(program, writer_kernel, c, writer_runtime_args);
+                writer_kernel.emplace_runtime_args(c, writer_runtime_args);
 
             } else if (is_root_device) {
                 CoreCoord mux_virtual_core_fwd = mesh_device->worker_core_from_logical_core(all_mux_cores[start_idx]);
                 CoreCoord mux_virtual_core_bwd =
                     mesh_device->worker_core_from_logical_core(all_mux_cores[start_idx + 1]);
-                reader_runtime_args = {
-                    0,  // fabric_2_idx,
-                    input_tensor_l.mesh_buffer().address(),
-                    input_tensor_s.mesh_buffer().address(),
-                    input_tensor_m.mesh_buffer().address(),
-                    intermediate_tensor.mesh_buffer().address(),
-                    semaphore_round1.address(),
-                    semaphore_round2.address(),
-                    core_noc_x,
-                    core_noc_y};
+                // The args before those of the first mux, and the number of args per mux
+                constexpr uint32_t num_leading_args = 9;
+                constexpr uint32_t num_mux_args = 16;
+                reader_runtime_args.push_back(num_leading_args + num_mux_args);  // index of the second mux's args
+                reader_runtime_args.push_back(input_tensor_l.mesh_tensor());
+                reader_runtime_args.push_back(input_tensor_s.mesh_tensor());
+                reader_runtime_args.push_back(input_tensor_m.mesh_tensor());
+                reader_runtime_args.push_back(intermediate_tensor.mesh_tensor());
+                reader_runtime_args.push_back(semaphore_round1_addr);
+                reader_runtime_args.push_back(semaphore_round2_addr);
+                reader_runtime_args.push_back(core_noc_x);
+                reader_runtime_args.push_back(core_noc_y);
 
                 // first receiving from device on the left
                 fabric_mux_rt_args(
@@ -777,11 +627,9 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                     worker_id,
                     c,
                     mux_kernel_config,
-                    program,
+                    desc,
                     mesh_device->worker_core_from_logical_core(termination_master),
                     reader_runtime_args);
-
-                reader_runtime_args[0] = reader_runtime_args.size();
 
                 // then receiving from device on the right
                 fabric_mux_rt_args(
@@ -791,30 +639,28 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                     worker_id,
                     c,
                     mux_kernel_config,
-                    program,
+                    desc,
                     mesh_device->worker_core_from_logical_core(termination_master),
                     reader_runtime_args);
 
-                tt::tt_metal::SetRuntimeArgs(program, reader_kernel, c, reader_runtime_args);
-                writer_runtime_args = {
-                    output_tensor_l.mesh_buffer().address(),
-                    output_tensor_s.mesh_buffer().address(),
-                    output_tensor_m.mesh_buffer().address(),
-                    core_noc_x,
-                    core_noc_y};
-                tt::tt_metal::SetRuntimeArgs(program, writer_kernel, c, writer_runtime_args);
+                reader_kernel.emplace_runtime_args(c, reader_runtime_args);
+                writer_runtime_args.push_back(output_tensor_l.mesh_tensor());
+                writer_runtime_args.push_back(output_tensor_s.mesh_tensor());
+                writer_runtime_args.push_back(output_tensor_m.mesh_tensor());
+                writer_runtime_args.push_back(core_noc_x);
+                writer_runtime_args.push_back(core_noc_y);
+                writer_kernel.emplace_runtime_args(c, writer_runtime_args);
             } else if (is_root2_device) {
                 CoreCoord mux_virtual_core_fwd = mesh_device->worker_core_from_logical_core(all_mux_cores[start_idx]);
                 CoreCoord mux_virtual_core_bwd =
                     mesh_device->worker_core_from_logical_core(all_mux_cores[start_idx + 1]);
-                reader_runtime_args = {
-                    input_tensor_l.mesh_buffer().address(),
-                    input_tensor_s.mesh_buffer().address(),
-                    input_tensor_m.mesh_buffer().address(),
-                    intermediate_tensor.mesh_buffer().address(),
-                    semaphore_round1.address(),
-                    core_noc_x,
-                    core_noc_y};
+                reader_runtime_args.push_back(input_tensor_l.mesh_tensor());
+                reader_runtime_args.push_back(input_tensor_s.mesh_tensor());
+                reader_runtime_args.push_back(input_tensor_m.mesh_tensor());
+                reader_runtime_args.push_back(intermediate_tensor.mesh_tensor());
+                reader_runtime_args.push_back(semaphore_round1_addr);
+                reader_runtime_args.push_back(core_noc_x);
+                reader_runtime_args.push_back(core_noc_y);
 
                 fabric_mux_rt_args(
                     c == termination_master,
@@ -823,13 +669,15 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                     worker_id,
                     c,
                     mux_kernel_config,
-                    program,
+                    desc,
                     mesh_device->worker_core_from_logical_core(termination_master),
                     reader_runtime_args);
 
-                tt::tt_metal::SetRuntimeArgs(program, reader_kernel, c, reader_runtime_args);
-                writer_runtime_args = {
-                    intermediate_tensor.mesh_buffer().address(), semaphore_round2.address(), core_noc_x, core_noc_y};
+                reader_kernel.emplace_runtime_args(c, reader_runtime_args);
+                writer_runtime_args.push_back(intermediate_tensor.mesh_tensor());
+                writer_runtime_args.push_back(semaphore_round2_addr);
+                writer_runtime_args.push_back(core_noc_x);
+                writer_runtime_args.push_back(core_noc_y);
                 fabric_mux_rt_args(
                     c == termination_master,
                     tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL,
@@ -837,120 +685,58 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                     worker_id,
                     c,
                     mux_kernel_config,
-                    program,
+                    desc,
                     mesh_device->worker_core_from_logical_core(termination_master),
                     writer_runtime_args);
 
-                tt::tt_metal::SetRuntimeArgs(program, writer_kernel, c, writer_runtime_args);
+                writer_kernel.emplace_runtime_args(c, writer_runtime_args);
             }
-            cores.push_back(c);
             worker_id++;
         }
     }
 
-    return {
-        std::move(program),
-        ReduceToRootOp::ReduceToRoot::shared_variables_t{
-            .send_unary_reader_kernel_id = is_sender_device ? reader_kernel : 0,
-            .send_unary_writer_kernel_id = is_sender_device ? writer_kernel : 0,
-            .cores = std::move(cores),
-            .root1_reader_kernel_id = is_root_device ? reader_kernel : 0,
-            .root1_writer_kernel_id = is_root_device ? writer_kernel : 0,
-            .root2_reader_kernel_id = is_root2_device ? reader_kernel : 0,
-            .root2_writer_kernel_id = is_root2_device ? writer_kernel : 0,
-            .semaphores = semaphores}};
+    desc.kernels.push_back(std::move(reader_kernel));
+    desc.kernels.push_back(std::move(writer_kernel));
+    desc.kernels.push_back(std::move(mux_kernel));
+    if (!is_sender_device) {
+        desc.kernels.push_back(std::move(compute_kernel));
+    }
+    return desc;
 }
 
-void ReduceToRootOp::ReduceToRoot::override_runtime_arguments(
-    cached_mesh_workload_t& cached_workload,
-    const operation_attributes_t& /*operation_attributes*/,
+tt::tt_metal::WorkloadDescriptor ReduceToRootOp::ReduceToRoot::create_workload_descriptor(
+    const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    for (auto& [range, program] : cached_workload.workload.get_programs()) {
-        const auto& shared_variables = cached_workload.shared_variables.at(range);
+    tensor_return_value_t& tensor_return_value,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    auto* mesh_device = tensor_args.input_tensor_l.device();
+    const auto sub_device_id = mesh_device->get_sub_device_ids().at(0);
+    const auto available_cores =
+        mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sub_device_id);
 
-        // Get the input tensors
-        const auto& input_tensor_l = tensor_args.input_tensor_l;
-        const auto& input_tensor_s = tensor_args.input_tensor_s;
-        const auto& input_tensor_m = tensor_args.input_tensor_m;
-
-        // Get output tensors
-        const auto& output_tensors_l = tensor_return_value[1];
-        const auto& intermediate_tensors_l = tensor_return_value[0];
-
-        // Determine device type based on which kernels are present
-        bool is_sender_device = shared_variables.send_unary_reader_kernel_id != 0;
-        bool is_root_device = shared_variables.root1_reader_kernel_id != 0;
-        bool is_root2_device = shared_variables.root2_reader_kernel_id != 0;
-
-        // Update sender device runtime args
-        if (is_sender_device) {
-            auto& reader_runtime_args_by_core =
-                tt::tt_metal::GetRuntimeArgs(program, shared_variables.send_unary_reader_kernel_id);
-            auto& writer_runtime_args_by_core =
-                tt::tt_metal::GetRuntimeArgs(program, shared_variables.send_unary_writer_kernel_id);
-
-            for (const auto& core : shared_variables.cores) {
-                // Update reader runtime args - input tensor addresses
-                auto& reader_runtime_args = reader_runtime_args_by_core[core.x][core.y];
-                reader_runtime_args[0] = input_tensor_l.mesh_buffer().address();
-                reader_runtime_args[1] = input_tensor_s.mesh_buffer().address();
-                reader_runtime_args[2] = input_tensor_m.mesh_buffer().address();
-
-                // Update writer runtime args - intermediate tensor address and semaphore
-                auto& writer_runtime_args = writer_runtime_args_by_core[core.x][core.y];
-                writer_runtime_args[0] = intermediate_tensors_l[0].mesh_buffer().address();
-                writer_runtime_args[1] = shared_variables.semaphores[0].address();
-            }
-        }
-
-        // Update root device runtime args
-        if (is_root_device) {
-            auto& reader_runtime_args_by_core =
-                tt::tt_metal::GetRuntimeArgs(program, shared_variables.root1_reader_kernel_id);
-            auto& writer_runtime_args_by_core =
-                tt::tt_metal::GetRuntimeArgs(program, shared_variables.root1_writer_kernel_id);
-
-            for (const auto& core : shared_variables.cores) {
-                // Update reader runtime args
-                auto& reader_runtime_args = reader_runtime_args_by_core[core.x][core.y];
-                reader_runtime_args[1] = input_tensor_l.mesh_buffer().address();
-                reader_runtime_args[2] = input_tensor_s.mesh_buffer().address();
-                reader_runtime_args[3] = input_tensor_m.mesh_buffer().address();
-                reader_runtime_args[4] = intermediate_tensors_l[0].mesh_buffer().address();
-                reader_runtime_args[5] = shared_variables.semaphores[0].address();
-                reader_runtime_args[6] = shared_variables.semaphores[1].address();
-
-                // Update writer runtime args - output tensor addresses
-                auto& writer_runtime_args = writer_runtime_args_by_core[core.x][core.y];
-                writer_runtime_args[0] = output_tensors_l[0].mesh_buffer().address();
-                writer_runtime_args[1] = output_tensors_l[1].mesh_buffer().address();
-                writer_runtime_args[2] = output_tensors_l[2].mesh_buffer().address();
-            }
-        }
-
-        // Update root2 device runtime args
-        if (is_root2_device) {
-            auto& reader_runtime_args_by_core =
-                tt::tt_metal::GetRuntimeArgs(program, shared_variables.root2_reader_kernel_id);
-            auto& writer_runtime_args_by_core =
-                tt::tt_metal::GetRuntimeArgs(program, shared_variables.root2_writer_kernel_id);
-
-            for (const auto& core : shared_variables.cores) {
-                // Update reader runtime args
-                auto& reader_runtime_args = reader_runtime_args_by_core[core.x][core.y];
-                reader_runtime_args[0] = input_tensor_l.mesh_buffer().address();
-                reader_runtime_args[1] = input_tensor_s.mesh_buffer().address();
-                reader_runtime_args[2] = input_tensor_m.mesh_buffer().address();
-                reader_runtime_args[3] = intermediate_tensors_l[0].mesh_buffer().address();
-                reader_runtime_args[4] = shared_variables.semaphores[0].address();
-
-                // Update writer runtime args - intermediate and output tensor addresses
-                auto& writer_runtime_args = writer_runtime_args_by_core[core.x][core.y];
-                writer_runtime_args[0] = intermediate_tensors_l[0].mesh_buffer().address();
-                writer_runtime_args[1] = shared_variables.semaphores[1].address();
-            }
-        }
+    tt::tt_metal::WorkloadDescriptor workload;
+    // One semaphore per round
+    for (uint32_t round = 0; round < 2; ++round) {
+        workload.semaphores.push_back(ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0));
     }
-};
+    tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
+
+    for (const auto& coord : tensor_coords.coords()) {
+        auto neighbor = [&](int offset) {
+            return ttnn::ccl::get_physical_neighbor_from_physical_coord(
+                tensor_args.input_tensor_l, coord, offset, tt::tt_fabric::Topology::Linear, std::nullopt);
+        };
+        workload.programs.push_back(
+            {.range = ttnn::MeshCoordinateRange(coord),
+             .descriptor = build_program_descriptor(
+                 tensor_args,
+                 operation_attributes,
+                 coord,
+                 neighbor(1),
+                 neighbor(-1),
+                 tensor_return_value,
+                 workload.semaphores)});
+    }
+    return workload;
+}
 }  // namespace ttnn::operations::ccl

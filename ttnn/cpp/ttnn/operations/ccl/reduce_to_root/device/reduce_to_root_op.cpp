@@ -18,8 +18,6 @@
 using namespace tt::tt_metal;
 namespace ttnn::operations::ccl {
 
-using cached_workload_t = device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_variables_t>;
-
 void ReduceToRootOp::validate(const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input_l = tensor_args.input_tensor_l;
 
@@ -167,72 +165,6 @@ ReduceToRootOp::tensor_return_value_t ReduceToRootOp::create_output_tensors(
     final_output_tensors = {final_output_tensor_l, final_output_tensor_s, final_output_tensor_m};
 
     return {intermediate_output_tensors, final_output_tensors};
-}
-
-ReduceToRootOp::ReduceToRoot::cached_mesh_workload_t ReduceToRootOp::ReduceToRoot::create_mesh_workload(
-    const operation_attributes_t& operation_attributes,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    tt::tt_metal::distributed::MeshWorkload workload;
-    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
-
-    auto* mesh_device = tensor_args.input_tensor_l.device();
-    auto sd_id = mesh_device->get_sub_device_ids().at(0);
-    auto available_cores = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
-    std::vector<tt::tt_metal::GlobalSemaphore> semaphores;
-    semaphores.reserve(2);
-    // 2 semaphores: one for each round
-    for (size_t i = 0; i < 2; ++i) {
-        semaphores.push_back(ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0));
-    }
-    log_debug(tt::LogOp, "Semaphores allocated and waiting for all devices to be ready in reduce_to_root op");
-    tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
-    log_debug(tt::LogOp, "Synchronize devices in reduce_to_root op done");
-
-    const auto& coords = tensor_coords.coords();
-    auto topology = tt::tt_fabric::Topology::Linear;
-    for (const auto& coord : coords) {
-        std::optional<MeshCoordinate> forward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
-            tensor_args.input_tensor_l, coord, 1, topology, std::nullopt);
-
-        std::optional<MeshCoordinate> backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
-            tensor_args.input_tensor_l, coord, -1, topology, std::nullopt);
-
-        if (coord == operation_attributes.root_coord) {
-            if (forward_coord.has_value() == 0 || backward_coord.has_value() == 0) {
-                TT_FATAL(false, "Root device must have both forward and backward neighbors in reduce_to_root op");
-            }
-        }
-        auto cached_workload = create_at(
-            operation_attributes, coord, forward_coord, backward_coord, tensor_args, tensor_return_value, semaphores);
-        workload.add_program(ttnn::MeshCoordinateRange(coord), std::move(cached_workload.program));
-        shared_variables.emplace(coord, std::move(cached_workload.shared_variables));
-    }
-    return cached_mesh_workload_t(std::move(workload), std::move(shared_variables));
-}
-
-cached_workload_t ReduceToRootOp::ReduceToRoot::create_at(
-    const operation_attributes_t& operation_attributes,
-    const ttnn::MeshCoordinate& mesh_coordinate,
-    std::optional<MeshCoordinate>& forward_coord,
-    std::optional<MeshCoordinate>& backward_coord,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value,
-    std::vector<tt::tt_metal::GlobalSemaphore>& semaphores) {
-    const auto& root_coordinate = operation_attributes.root_coord;
-    const float scale_fp32 = operation_attributes.scale_fp32;
-
-    return reduce_to_root_program_factory(
-        tensor_args,
-        operation_attributes,
-        root_coordinate,
-        scale_fp32,
-        mesh_coordinate,
-        forward_coord,
-        backward_coord,
-        tensor_return_value,
-        semaphores);
 }
 
 }  // namespace ttnn::operations::ccl
