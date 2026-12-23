@@ -53,10 +53,11 @@ class TransformerBlock(Module):
         row_capacity: int | None = None,
         row_independent_matmul_config: bool = False,
     ) -> None:
-        """`row_capacity` applies to the spatial stream only: the prompt stream
-        has a fixed length. `row_independent_matmul_config` gives the spatial
-        stream's matmuls one config for every row count (see
-        `get_matmul_config`)."""
+        """`row_capacity` is the largest per-device row count of the spatial
+        stream, plus the prompt's shard with a sharded prompt (see `Attention`).
+        The prompt stream has a fixed length and does not need one.
+        `row_independent_matmul_config` gives the spatial stream's matmuls one
+        config for every row count (see `get_matmul_config`)."""
         super().__init__()
 
         if modulation_dim is None:

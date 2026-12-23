@@ -252,8 +252,8 @@ class Flux2Transformer(Module):
         row_independent_matmul_config: bool = False,
     ) -> None:
         """`row_capacity` is the largest per-device row count of the single
-        blocks' input (spatial, reference and prompt tokens); None keeps one
-        program per row count.
+        blocks' input (spatial, reference and prompt tokens), which no other
+        stream exceeds; None keeps one program per row count.
 
         `row_independent_matmul_config` gives every matmul whose row count
         follows the image size one config for all row counts, so a new image
