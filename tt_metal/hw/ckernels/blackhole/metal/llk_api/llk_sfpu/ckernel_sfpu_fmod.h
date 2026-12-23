@@ -90,6 +90,7 @@ sfpi_inline void _fmod_row_(sfpi::vFloat& v, const sfpi::vFloat& s, const sfpi::
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_fmod() {
+    static_assert(ITERATIONS >= 1, "calculate_fmod() handles the first row and the last store outside the loop");
     // SFPU microcode
     sfpi::vFloat s = sfpi::abs(sfpi::vConstFloatPrgm0);
     sfpi::vFloat recip_val = sfpi::abs(sfpi::vConstFloatPrgm1);
