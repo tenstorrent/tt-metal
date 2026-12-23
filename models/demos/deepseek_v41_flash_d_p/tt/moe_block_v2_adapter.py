@@ -185,6 +185,12 @@ class _ForkMoEBlock:
             return MoEBlock(*args, **kwargs)
 
 
+def _rc_chunk_ok(chunk) -> bool:
+    """DSV41_RFP_P_RC_CHUNKS="5120,..": only these P chunk sizes route to the replicas (unset: every chunk)"""
+    rc_chunks = os.environ.get("DSV41_RFP_P_RC_CHUNKS", "")
+    return not rc_chunks or str(int(chunk)) in rc_chunks.split(",")
+
+
 class TtMoEBlockV2Layer:
     """One layer's MoE on the shared MoE block: __call__(ffn_norm x) -> the MoE output."""
 
@@ -217,12 +223,10 @@ class TtMoEBlockV2Layer:
         self.rc, self.rc_rep = 0, None
         # (DSV41_RFP_P_RC_CHUNKS="5120,..": only these P chunk sizes route to the replicas - each (chunk, R) pair is its own block
         # and its persistent words take an L1_SMALL slab: at B=16 (R on 18 layers) the 1024 lane's R=1 block does not fit)
-        rc_chunks = os.environ.get("DSV41_RFP_P_RC_CHUNKS", "")
-        rc_chunk_ok = not rc_chunks or str(int(chunk)) in rc_chunks.split(",")
         if (
             shared is not None
             and os.environ.get("DSV41_RFP_P_RC") == "1"
-            and rc_chunk_ok
+            and _rc_chunk_ok(chunk)
             and int(shared.get("rc", 0) or 0) > 0
         ):
             self.rc, self.rc_rep = int(shared["rc"]), shared["rc_rep"]
@@ -511,6 +515,9 @@ class TtMoEBlockV2Layer:
         out = copy.copy(self)
         out.chunk = int(chunk)
         out.head_w = None
+        if out.rc and not _rc_chunk_ok(chunk):  # (DSV41_RFP_P_RC_CHUNKS: this chunk routes home only)
+            out.rc, out.rc_rep = 0, None
+            out.slots = out.epc
         out._can_feed = None
         blk = out.block()
         # pone M1: the prepared head (router + shared expert) is shared when both blocks plan the head's weights in the
