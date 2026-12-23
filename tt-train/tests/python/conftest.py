@@ -365,10 +365,7 @@ def gradient_reduce_default():
 
 @pytest.fixture(autouse=True)
 def _reset_graph_after_device_test(request):
-    """Clear the autograd graph after every ``requires_device`` test so device tensors do not leak across tests."""
+    """Clear host autograd graph state after every ``requires_device`` test so tensors do not leak across tests."""
     yield
     if request.node.get_closest_marker("requires_device") is not None:
-        try:
-            ttml.autograd.AutoContext.get_instance().reset_graph()
-        except Exception:  # noqa: BLE001 -- no device open after cleanup()
-            pass
+        ttml.autograd.AutoContext.get_instance().reset_graph()

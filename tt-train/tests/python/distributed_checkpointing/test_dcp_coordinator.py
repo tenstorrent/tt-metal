@@ -1324,9 +1324,11 @@ def test_validate_header_fails_collectively_before_any_device_work(tmp_path, mon
         assert "validate_header must be callable or None" in str(err), (rank, str(err))
     assert resharded == [] and shards == {}
 
-    # A bytes path on one rank also fails collectively inside checking the arguments instead of crashing crc31.
+    # A bytes path on one rank also fails collectively inside checking the arguments instead of crashing crc31
+    # (in both load() and save()).
     this = threading.local()
     monkeypatch.setattr(_load, "current_group", lambda ranks=None: this.group)
+    monkeypatch.setattr(_save, "current_group", lambda ranks=None: this.group)
 
     def _load_bytes_on_rank_1(group, _fake):
         this.group = group
@@ -1338,6 +1340,22 @@ def test_validate_header_fails_collectively_before_any_device_work(tmp_path, mon
         assert type(err) is CheckpointError, (rank, type(err))
         assert "checking the arguments failed on rank(s) [1] of 4" in str(err), (rank, str(err))
         assert "ckpt_dir must be str or os.PathLike[str]" in str(err), (rank, str(err))
+
+    save_resharded: list[int] = []
+    monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda _m: save_resharded.append(1) or [])
+    save_path = str(tmp_path / "save_bytes_check")
+
+    def _save_bytes_on_rank_2(group, _fake):
+        this.group = group
+        return _save.save(save_path.encode() if group.rank == 2 else save_path, model=object())
+
+    _, save_errors = _run_ranks(4, _save_bytes_on_rank_2)
+    assert set(save_errors) == {0, 1, 2, 3}, save_errors
+    for rank, err in save_errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "checking the arguments failed on rank(s) [2] of 4" in str(err), (rank, str(err))
+        assert "ckpt_dir must be str or os.PathLike[str]" in str(err), (rank, str(err))
+    assert save_resharded == []
 
     # Re-bind load_body's current_group for the deep-copy isolation check.
     _, path2, _, _, _, load_body2 = _four_rank_load(tmp_path / "copy_check", monkeypatch)

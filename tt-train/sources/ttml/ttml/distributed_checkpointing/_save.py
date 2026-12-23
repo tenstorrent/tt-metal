@@ -277,7 +277,7 @@ def require_shared_staging(ckpt_dir: str, staging: str, rank: int) -> None:
 
 
 def save(
-    ckpt_dir: str,
+    ckpt_dir: str | os.PathLike[str],
     *,
     model=None,
     optimizer=None,
@@ -338,7 +338,10 @@ def save(
         check_threads(threads)
         if int(max_inflight_bytes) <= 0:
             raise ValueError(f"max_inflight_bytes must be positive, got {max_inflight_bytes}")
-        target = os.path.abspath(ckpt_dir)
+        resolved = os.fspath(ckpt_dir)
+        if not isinstance(resolved, str):
+            raise TypeError(f"ckpt_dir must be str or os.PathLike[str], got {type(resolved).__name__}")
+        target = os.path.abspath(resolved)
         user_header = check_json("header", header or {})
         train_state = capture_train_state(scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
         # Read off the open mesh, no device work: checked across the ranks once the phase has passed.

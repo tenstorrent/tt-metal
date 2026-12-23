@@ -445,7 +445,7 @@ def _read_and_place(
 
 
 def load(
-    ckpt_dir: str,
+    ckpt_dir: str | os.PathLike[str],
     *,
     model=None,
     optimizer=None,
