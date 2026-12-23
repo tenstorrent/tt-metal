@@ -124,8 +124,10 @@ def _assert_two_time_temb_matches_host(pipeline, mesh_device) -> None:
 # pytest.ini caps a test at 300 s; a cold pass pays weight conversion and JIT well past that.
 @pytest.mark.timeout(10800)
 @pytest.mark.parametrize("duration_s", DURATIONS_S, ids=[f"{d}s" for d in DURATIONS_S])
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_turbo_end_to_end(mesh_device, pipeline_config, reset_seeds, duration_s):
     if TASK not in TASKS:
         raise ValueError(f"MINIMAX_H3_TURBO_TASK must be one of {TASKS}, got {TASK!r}")
     lora_path = os.environ.get("MINIMAX_H3_TURBO_LORA_PATH")
@@ -149,14 +151,18 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
     sol_config = MiniMaxH3SolConfig.from_env()
     if sol_config is not None:
         # Sol-Attn's pre-pass bakes the request length into host constants: eager bucketed path only.
-        ladder.update(dynamic_length=False, trace_denoise=False)
+        ladder.update(dynamic_length=False)
     if os.environ.get("MINIMAX_H3_TURBO_BUCKET_LADDER"):
         ladder["bucket_ladder"] = tuple(int(r) for r in os.environ["MINIMAX_H3_TURBO_BUCKET_LADDER"].split(","))
 
     pipeline = PIPELINE.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config={
+            **pipeline_config,
+            "task": "ref2va" if is_ref2va else "t2va",
+            **({"trace_denoise": False} if sol_config is not None else {}),
+        },
         weights_dir=weights,
-        task="ref2va" if is_ref2va else "t2va",
         # ref2va: mesh preset's residency (FSDP on WH 4x8).
         dit_fsdp=None if is_ref2va else False,
         vae_output_type="yuv420",

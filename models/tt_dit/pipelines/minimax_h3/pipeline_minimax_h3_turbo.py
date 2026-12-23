@@ -86,7 +86,7 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         lora_strength: float = 1.0,
         **kwargs,
     ) -> None:
-        default_video_shift, default_audio_shift = self._default_shifts(kwargs.get("task", "t2va"))
+        default_video_shift, default_audio_shift = self._default_shifts(kwargs["pipeline_config"].get("task", "t2va"))
         settings = resolve_adapter_settings(
             lora_path=lora_path,
             lora_strength=lora_strength,
@@ -139,7 +139,8 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
 
         Everything else is `MiniMaxH3Pipeline.create_pipeline`'s.
         """
-        default_video_shift, default_audio_shift = cls._default_shifts(kwargs.get("task", "t2va"))
+        task = kwargs.get("task") or (kwargs.get("pipeline_config") or {}).get("task", "t2va")
+        default_video_shift, default_audio_shift = cls._default_shifts(task)
         settings = resolve_adapter_settings(
             lora_path=lora_path,
             lora_strength=lora_strength,

@@ -91,8 +91,10 @@ def _references(assets: Path, case: dict) -> list[MiniMaxH3Reference]:
 
 
 @pytest.mark.timeout(10800)
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
-def test_pdd_bench_samples(mesh_device, reset_seeds, monkeypatch):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_pdd_bench_samples(mesh_device, pipeline_config, reset_seeds, monkeypatch):
     export_env = os.environ.get("MINIMAX_H3_PDD_EXPORT")
     assets_env = os.environ.get("H3BENCH_ASSETS")
     if not export_env or not assets_env:
@@ -112,8 +114,8 @@ def test_pdd_bench_samples(mesh_device, reset_seeds, monkeypatch):
         coresident=False,
         vae_output_type="float",
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
-        task="ref2va",
         pdd_export_dir=export,
     )
     steps = pipeline.pdd.num_forwards + 1

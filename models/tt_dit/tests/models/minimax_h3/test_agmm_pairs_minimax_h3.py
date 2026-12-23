@@ -15,14 +15,14 @@ from ....parallel.config import DiTParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
 from ....utils.check import assert_quality
 from ....utils.tensor import bf16_tensor_2dshard
-from .common import MESH_4X8_RING
+from .common import MESH_4X8_OPS
 
 TP_AXIS, SP_AXIS = 0, 1  # the Galaxy preset's axes
 K, N = 3072, 3072
 ROW_CAPACITY = 1024  # per-device rows the pair is sized at
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_RING], indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_OPS], indirect=["mesh_device", "device_params"])
 def test_persistent_agmm_pair_at_row_capacity(mesh_device, reset_seeds):
     tp, sp = mesh_device.shape[TP_AXIS], mesh_device.shape[SP_AXIS]
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=2, topology=ttnn.Topology.Ring)

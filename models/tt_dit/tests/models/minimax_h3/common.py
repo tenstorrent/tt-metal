@@ -18,10 +18,14 @@ from models.common.utility_functions import is_blackhole
 
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS
 from ....pipelines.minimax_h3.packing_ref2va import MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS, MiniMaxH3Reference
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_weights_dir
 from ....utils.tensor import from_torch
 from ....utils.test import (
+    REQ_EXACT,
     line_params_8k_req_exact_devices,
+    line_params_req_exact_devices,
+    preset_row,
     ring_params_4k_req_exact_devices,
     ring_params_8k_req_exact_devices,
     ring_params_req_exact_devices,
@@ -182,14 +186,52 @@ _ring_4k = {**ring_params_4k_req_exact_devices, "l1_small_size": _L1_SMALL_WH}
 _BH_ONLY = pytest.mark.skipif(not is_blackhole(), reason="Blackhole-only mesh configuration")
 _WH_ONLY = pytest.mark.skipif(is_blackhole(), reason="Wormhole-only mesh configuration")
 
-MESH_4X8_RING = pytest.param((4, 8), _ring_8k, id="4x8", marks=_BH_ONLY)
-MESH_4X8_LINE = pytest.param((4, 8), _line_8k, id="4x8_line", marks=[_BH_ONLY, _LINE_OPT_IN])
-MESH_4X32_RING = pytest.param((4, 32), _ring_8k, id="4x32", marks=_BH_ONLY)
-MESH_4X32_RING_TRACED = pytest.param((4, 32), _ring_8k_trace, id="4x32_TRACED", marks=_BH_ONLY)
-# Links and residency come from the pipeline's `_PRESETS_WH`, so the row carries only device params.
-MESH_4X8_RING_WH = pytest.param((4, 8), _ring_4k, id="4x8_WH", marks=_WH_ONLY)
+# Component tests that open the mesh without a pipeline config.
+MESH_4X8_OPS = pytest.param((4, 8), _ring_8k, id="4x8", marks=_BH_ONLY)
+
+MESH_4X8_RING = preset_row(MiniMaxH3Pipeline, (4, 8), device=REQ_EXACT, id="4x8", marks=[_BH_ONLY])
+MESH_4X8_LINE = preset_row(
+    MiniMaxH3Pipeline,
+    (4, 8),
+    device=line_params_req_exact_devices,
+    config={"topology": ttnn.Topology.Linear},
+    id="4x8_line",
+    marks=[_BH_ONLY, _LINE_OPT_IN],
+)
+MESH_4X32_RING = preset_row(
+    MiniMaxH3Pipeline,
+    (4, 32),
+    device={**REQ_EXACT, "trace_region_size": None},
+    config={"trace_denoise": False},
+    id="4x32",
+    marks=[_BH_ONLY],
+)
+MESH_4X32_RING_TRACED = preset_row(MiniMaxH3Pipeline, (4, 32), device=REQ_EXACT, id="4x32_TRACED", marks=[_BH_ONLY])
+MESH_4X8_RING_WH = preset_row(MiniMaxH3Pipeline, (4, 8), device=REQ_EXACT, id="4x8_WH", marks=[_WH_ONLY])
 
 GALAXY_MESHES = [MESH_4X8_RING, MESH_4X8_LINE, MESH_4X32_RING_TRACED, MESH_4X8_RING_WH]
+
+# ref2va's taps=3 video VAE encoder clashes with an L1 small pool larger than 16 KB.
+REF2VA_DEVICE = {**REQ_EXACT, "l1_small_size": 16384}
+
+# The same rows for ref2va.
+REF2VA_GALAXY_MESHES = [
+    preset_row(MiniMaxH3Pipeline, (4, 8), device=REF2VA_DEVICE, config={"task": "ref2va"}, id="4x8", marks=[_BH_ONLY]),
+    preset_row(
+        MiniMaxH3Pipeline,
+        (4, 8),
+        device={**REF2VA_DEVICE, **line_params_req_exact_devices},
+        config={"task": "ref2va", "topology": ttnn.Topology.Linear},
+        id="4x8_line",
+        marks=[_BH_ONLY, _LINE_OPT_IN],
+    ),
+    preset_row(
+        MiniMaxH3Pipeline, (4, 32), device=REF2VA_DEVICE, config={"task": "ref2va"}, id="4x32_TRACED", marks=[_BH_ONLY]
+    ),
+    preset_row(
+        MiniMaxH3Pipeline, (4, 8), device=REF2VA_DEVICE, config={"task": "ref2va"}, id="4x8_WH", marks=[_WH_ONLY]
+    ),
+]
 
 
 def fabric_topology(mesh_device) -> ttnn.Topology:

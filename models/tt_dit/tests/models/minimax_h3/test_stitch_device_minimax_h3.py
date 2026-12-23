@@ -397,8 +397,10 @@ def test_temporal_crossfade_survives_the_yuv_conversion():
 
 
 @pytest.mark.parametrize("width", [1152, 1120], ids=["w1152", "w1120"])
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_replicated_readback_matches_gather_path(mesh_device, width):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_replicated_readback_matches_gather_path(mesh_device, pipeline_config, width):
     """`replicated_to_host_yuv` must produce the same bytes as partitioning the canvas and
     reading it back through `fast_device_to_host_yuv`'s gather path. Both end in the same
     `rgb_to_yuv` and planar assembly, so any difference is a layout bug and must be zero.

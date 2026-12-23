@@ -394,7 +394,8 @@ log records the choice (`dit_fsdp: on (dynamic ref2va)`).
 
 **On the quad.** The 4x32 preset stays bucketed and traced by default; dynamic length is opt-in there, with
 `MINIMAX_H3_DYNAMIC_LENGTH=1` or `create_pipeline(..., dynamic_length=True)`. The opt-in runs the denoise eagerly
-(an explicit `trace_denoise=True` beside it raises).
+and drops the preset's trace. `MINIMAX_H3_TRACE_DENOISE=0|1` sets the preset's `trace_denoise`; `get_pipeline_config`
+reads it, and so does `get_device_params`, so the mesh's trace region and the pipeline agree.
 
 **Prompt encoder.** On the Blackhole 4x8 (ring or line) and 4x32 the text encoder takes its row count at run time
 too (`encoder_dynamic_length`, on with `dynamic_length` there; off for ref2va and Wormhole).
@@ -406,12 +407,12 @@ encodes each keyframe layout once, plus those lengths and the longest prompt.
 
 **Backup.** The 4x8 ladder path is kept behind a flag for a few weeks and then removed. It is selected by
 `create_pipeline(..., dynamic_length=False)`, by `MINIMAX_H3_DYNAMIC_LENGTH=0` in the environment, or by
-pinning any of its own kwargs (`trace_denoise=True`, `bucket_denoise=True`, `bucket_ladder=`), which the
-preset's dynamic default yields to. Precedence for `dynamic_length` is kwarg > env > preset: an explicit
-kwarg cannot be flipped by the shell, so a test that pins a path stays pinned (the audio T-shard factor
+pinning `trace_denoise=True` in the pipeline config or either of its own kwargs (`bucket_denoise=True`,
+`bucket_ladder=`), which the preset's dynamic default yields to. Precedence for `dynamic_length` is
+kwarg > env > preset: an explicit kwarg cannot be flipped by the shell, so a test that pins a path stays pinned (the audio T-shard factor
 follows the same order; `MINIMAX_H3_DIT_FSDP` is the odd one out). The env takes `0` or `1` and nothing
 else; on the quad `=1` takes the preset off its trace (see *On the quad*), and `dynamic_length=True` beside an
-explicit `trace_denoise=True` or `bucket_denoise=True` raises. A `bucket_ladder=` beside a dynamic request is
+pinned `trace_denoise=True` or `bucket_denoise=True` raises. A `bucket_ladder=` beside a dynamic request is
 allowed: it only supplies the default `max_sequence_length` and the ref2va warm-up's full-duration point.
 The construction log says which path was taken (`denoise path: dynamic length` / `bucketed`).
 

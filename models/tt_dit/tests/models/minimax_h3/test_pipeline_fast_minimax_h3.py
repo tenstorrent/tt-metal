@@ -92,8 +92,10 @@ def assert_warm_at_another_length(pipeline, prompt: str, request: dict, num_fram
 @pytest.mark.timeout(10800)
 @DENOISE_PATHS
 @pytest.mark.parametrize("duration_s", DURATIONS_S, ids=[f"{d}s" for d in DURATIONS_S])
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_fast_end_to_end(mesh_device, reset_seeds, duration_s, dynamic_length):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_fast_end_to_end(mesh_device, pipeline_config, reset_seeds, duration_s, dynamic_length):
     pretest_user_repl()
     lora_path = os.environ.get("MINIMAX_H3_FAST_LORA_PATH")
     if not lora_path:
@@ -105,6 +107,7 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s, dynamic_length):
 
     pipeline = MiniMaxH3FastPipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights,
         dit_fsdp=False,
         vae_output_type="yuv420",
@@ -188,8 +191,10 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s, dynamic_length):
 @DENOISE_PATHS
 @pytest.mark.parametrize("ref_set", REF2VA_REFERENCE_SETS, ids=REF2VA_REFERENCE_SETS)
 @pytest.mark.parametrize("duration_s", DURATIONS_S, ids=[f"{d}s" for d in DURATIONS_S])
-@pytest.mark.parametrize(("mesh_device", "device_params"), REF2VA_MESHES, indirect=["mesh_device", "device_params"])
-def test_fast_omni_end_to_end(mesh_device, reset_seeds, duration_s, ref_set, dynamic_length):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), REF2VA_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_fast_omni_end_to_end(mesh_device, pipeline_config, reset_seeds, duration_s, ref_set, dynamic_length):
     """FastH3-Omni (the OmniRef PDD export) ref2va under the export's trained VSA, then the ref2va REPL."""
     pretest_user_repl()
     export = _export_dir()
@@ -200,8 +205,8 @@ def test_fast_omni_end_to_end(mesh_device, reset_seeds, duration_s, ref_set, dyn
 
     pipeline = MiniMaxH3PDDPipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
-        task="ref2va",
         dit_fsdp=True,
         vae_output_type="yuv420",
         pdd_export_dir=export,

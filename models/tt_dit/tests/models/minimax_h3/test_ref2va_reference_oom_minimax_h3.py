@@ -21,7 +21,7 @@ import ttnn
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.references import prepare_references
-from .common import MESH_4X8_RING
+from .common import MESH_4X8_OPS
 from .common_av import weights_dir
 
 PROMPT = "Family theme park not too far from the road, with a nice picnic area and families having a good time."
@@ -38,7 +38,7 @@ CASES = [
 
 MESHES = [
     pytest.param(shape, {**params, "l1_small_size": 16384}, id=param.id, marks=param.marks)
-    for param in [MESH_4X8_RING]
+    for param in [MESH_4X8_OPS]
     for shape, params in [param.values]
 ]
 
@@ -77,8 +77,8 @@ def _references(num_images: int, num_videos: int, num_audios: int, sample_rate: 
 def test_ref2va_reference_encode(mesh_device, num_images, num_videos, num_audios, reset_seeds):
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=MiniMaxH3Pipeline.get_pipeline_config(tuple(mesh_device.shape), topology=ttnn.Topology.Linear),
         weights_dir=weights_dir("text_encoder"),
-        topology=ttnn.Topology.Linear,
         warmup=False,
     )
 

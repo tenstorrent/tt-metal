@@ -44,8 +44,10 @@ HEAD_DIM = REAL_BLOCK_CONFIG["attention_head_dim"]
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_h3_ring_sdpa_bench(mesh_device):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_h3_ring_sdpa_bench(mesh_device, pipeline_config):
     rows = int(os.environ.get("H3_SDPA_ROWS", 13664))
     repeats = int(os.environ.get("H3_SDPA_REPEATS", 5))
     check = os.environ.get("H3_SDPA_CHECK", "1" if rows <= 2048 else "0") == "1"
