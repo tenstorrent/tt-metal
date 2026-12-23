@@ -322,6 +322,7 @@ def call_begin(gen):
         why=_why(gen),
         ev_on=ev_on,
         keys=[],
+        rb=_store_rb(gen),
     )
     ev("call0")
 
@@ -365,7 +366,8 @@ def call_end(gen, info=None):
     if rec_et:
         rec["engram"] = rec_et
     rb1 = _store_rb(gen)
-    rb = {k: round(v - c["rb"].get(k, 0), 3) for k, v in rb1.items() if v != c["rb"].get(k, 0)}
+    rb0 = c.get("rb") or {}
+    rb = {k: round(v - rb0.get(k, 0), 3) for k, v in rb1.items() if v != rb0.get(k, 0)}
     if rb:
         rec["rb"] = rb
     if info:
