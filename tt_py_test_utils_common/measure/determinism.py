@@ -6,7 +6,10 @@ run's outputs stay on device as the reference, later runs fold max(ne(reference,
 marker is read back once at the end. Nothing syncs inside the loops, so a fast chip can get ahead of a slow one, which
 is what exposes a race. ttnn.ne compares values: a NaN fails, -0 equals +0."""
 
+import contextlib
+
 import torch
+from loguru import logger
 
 import ttnn
 from tt_py_test_utils_common.measure.timing import free
@@ -16,8 +19,13 @@ RUNS = 10
 
 
 def tensors(output):
-    """The device tensors of a step's output (a tensor or a sequence of them), in order."""
-    return [output] if isinstance(output, ttnn.Tensor) else [t for item in output for t in tensors(item)]
+    """The device tensors of a step's output (a tensor or a list / tuple of them, nested), in order. Anything else is an
+    error rather than skipped: a skipped tensor would be neither compared nor freed."""
+    if isinstance(output, ttnn.Tensor):
+        return [output]
+    if isinstance(output, (list, tuple)):
+        return [t for item in output for t in tensors(item)]
+    raise TypeError(f"a step's output must be a tensor or a list / tuple of them, not {type(output).__name__}")
 
 
 def deterministic_input(*shape, seed=0, scale=1.0, offset=0.0, dtype=torch.bfloat16):
@@ -89,17 +97,42 @@ def mismatch_report(names, references, outputs):
     return "\n".join(lines) or "the marker was set but the last outputs match their references"
 
 
-def check_determinism(mesh_device, step, traced, runs=RUNS):
+def _start_localizer(make_localizer):
+    """The localizer make_localizer() returns, or None when it cannot start (a bad ND_LOCALIZE_* setting): diagnostics
+    must not cost the soak its verdict."""
+    try:
+        return make_localizer()
+    except Exception as e:
+        logger.warning(f"ND localize not started: {e!r}")
+        return None
+
+
+def check_determinism(mesh_device, step, traced, runs=RUNS, make_localizer=None):
     """`runs` eager calls back to back (a soak raises it; the marker folds as it goes, so memory does not grow), RUNS
     replays of `traced()` (a fresh TracedStep over the same step) each copied into a buffer allocated before the
     capture, and the first replay against the first eager run, all compared on device. Returns failure text, or
-    None."""
+    None.
+
+    make_localizer: None, or a callable that returns a Localizer
+    (models/demos/deepseek_v3_d_p/tests/measure/nd_localize.py; passed in, so this shared module imports no model). With
+    one, also observe the matmul-family ops of the eager runs and add, per chip that went wrong, the first op whose
+    output differed and its cores to the failure text. By default (ND_LOCALIZE_MODE=hash) it hashes each such op's
+    tensors tile by tile right after the op, about 2.5% of an MLA forward, and compares the hashes with run 0's after
+    each run; ND_LOCALIZE_MODE=compare keeps the tensors themselves for an element-level compare."""
     if runs < 2:
         raise ValueError(f"runs must be at least 2 (the first is the reference), got {runs}")
-    reference, last, copies, markers = tensors(step()), None, [], {}
+    localizer = _start_localizer(make_localizer) if make_localizer else None
+    observe = localizer.run if localizer else contextlib.nullcontext
+
+    def eager():
+        with observe():
+            return tensors(step())
+
+    reference, last, copies, markers = None, None, [], {}
     try:
+        reference = eager()
         for _ in range(1, runs):
-            out = tensors(step())
+            out = eager()
             markers["eager runs"] = fold_mismatches(markers.get("eager runs"), reference, out)
             free(last)  # safe: later work reusing it runs after the queued compare (one CQ)
             last = out
@@ -114,6 +147,15 @@ def check_determinism(mesh_device, step, traced, runs=RUNS):
             markers["replays"] = fold_mismatches(markers.get("replays"), copies[0], copy)
         markers["traced vs eager"] = fold_mismatches(None, reference, copies[0])
         failed = {name: chips for name, marker in markers.items() if (chips := marker_chips(marker))}
+        located = []
+        if localizer is not None:
+            try:  # diagnostics: never replace the verdict
+                # name ops only for chips whose eager runs the soak itself found differing
+                located = localizer.report(chips=set(failed.get("eager runs", [])))
+            except Exception as e:
+                located = [f"ND localize failed: {e!r}"]
+            for line in located:
+                logger.warning(line)
         if not failed:
             return None
         try:  # a diagnostics error must not replace the failure itself
@@ -124,9 +166,18 @@ def check_determinism(mesh_device, step, traced, runs=RUNS):
             )
         except Exception as e:
             detail = f"(diagnostics failed: {e})"
-        return "; ".join(
-            f"{name} differ on chips {chips}{device_ids(mesh_device, chips)}" for name, chips in failed.items()
-        ) + (f"\n{detail}")
+        return (
+            "; ".join(
+                f"{name} differ on chips {chips}{device_ids(mesh_device, chips)}" for name, chips in failed.items()
+            )
+            + f"\n{detail}"
+            + "".join(f"\n{line}" for line in located)
+        )
     finally:
         drain(mesh_device)
+        if localizer is not None:
+            try:  # diagnostics: a failed cleanup must not replace the verdict or skip the frees below
+                localizer.close()
+            except Exception as e:
+                logger.warning(f"ND localize close failed: {e!r}")
         free([reference, last, copies, list(markers.values())])

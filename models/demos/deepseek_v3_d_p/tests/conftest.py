@@ -115,6 +115,14 @@ def pytest_addoption(parser):
             help="Eager forwards per chunk in test_mla_chunked_prefill's with_determinism rows, the first being the "
             "reference (default tt_py_test_utils_common/measure/determinism.py RUNS). A soak raises it; trace replays stay at RUNS.",
         )
+        parser.addoption(
+            "--mla-nd-localize",
+            action="store_true",
+            default=False,
+            help="In test_mla_chunked_prefill's with_determinism rows, also observe the matmul-family ops of the eager "
+            "runs and report, per chip that went wrong, the first op whose output differed and the cores that wrote "
+            "it (tests/measure/nd_localize.py; ND_LOCALIZE_MODE=hash, the default, or compare).",
+        )
     except ValueError:
         pass
 
