@@ -40,6 +40,15 @@ def test_only_glm54_takes_media():
     assert not GLM53Adapter.supports_media
 
 
+@pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL"])
+def test_released_checkpoint_refuses_media(monkeypatch, tmp_path, expect_error, env):
+    (tmp_path / "config.json").write_text('{"model_type": "glm_loop"}')
+    monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
+    monkeypatch.setenv(env, str(tmp_path))
+    with expect_error(ValueError, "released checkpoint takes no media"):
+        GLM54Adapter()._new_runtime(mesh_device=None, hf_config=None, params=_params(), runtime_config=None)
+
+
 @pytest.mark.parametrize("params", [_params(media_max_refs=0), _params(is_first_rank=False)])
 def test_no_reader_without_media_or_off_the_first_rank(monkeypatch, params):
     monkeypatch.setenv("PREFILL_MEDIA_STORE_MASTER", "master:50051")  # never read: no reader is opened
@@ -65,13 +74,21 @@ def test_reader_is_mooncake_then_the_stub_then_refused(monkeypatch, expect_error
         glm_5_4._open_media_reader(SimpleNamespace(hidden_size=64), _params())
 
 
-def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(monkeypatch, expect_error):
+@pytest.mark.parametrize("release, max_refs", [(False, 4), (True, 0)])
+def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(
+    monkeypatch, tmp_path, expect_error, release, max_refs
+):
+    monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
+    if release:
+        monkeypatch.setenv("GLM54_HF_MODEL", str(tmp_path))
     reader, built = Mock(), Mock()
     monkeypatch.setattr(glm_5_4, "_open_media_reader", lambda hf_config, params: reader)
     monkeypatch.setattr(glm54_runtime, "TtGlm54Runtime", built)
     monkeypatch.setattr(glm54_runtime.TtGlm54RuntimeConfig, "extend", classmethod(lambda cls, base, **kw: base))
     monkeypatch.setattr(GLM54Adapter, "loop_gate_weights", lambda self, hf_config: [])
-    kw = dict(mesh_device=None, hf_config=None, params=SimpleNamespace(loop_passes=None), runtime_config=None)
+    params = _params(loop_passes=None, media_max_refs=max_refs)
+    kw = dict(mesh_device=None, hf_config=None, params=params, runtime_config=None)
     GLM54Adapter()._new_runtime(**kw)
     assert built.call_args.kwargs["media_embedding_reader"] is reader
     reader.close.assert_not_called()

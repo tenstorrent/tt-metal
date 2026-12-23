@@ -12,7 +12,8 @@
 * Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
 * Media (``supports_media``): the first rank splices image rows from the media embedding store over the token
   embeddings (``TtGlm54Transformer.forward``), eager and without MTP. The rows are GLM-5.3-Flash's vision tower at 6144
-  on synthetic weights (``glm53_flash/multimodal``), and the image token is Flash's, until GLM-5.4's are published.
+  on synthetic weights (``glm53_flash/multimodal``), and the image token is Flash's, so the released checkpoint takes
+  no media until GLM-5.4's own vision tower is wired in.
 * Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
   is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
 """
@@ -157,6 +158,8 @@ class GLM54Adapter(GLM53Adapter):
 
     def _new_runtime(self, *, mesh_device, hf_config, params, runtime_config):
         """TtGlm54Runtime over GLM-5.3's runtime config plus the stage's loop passes and the damp gates."""
+        if self._release_path and params.media_max_refs:
+            raise ValueError("GLM-5.4's released checkpoint takes no media until its own vision tower is wired in")
         from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 
         config = TtGlm54RuntimeConfig.extend(
