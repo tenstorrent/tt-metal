@@ -20,16 +20,16 @@ struct alignas(64) Transaction {
     uint32_t scatter_blk_bytes;    // per-receiver slice size in bytes when stream_fan > 1
     uint16_t scatter_xy[4];        // receiver NoC XY coords for scatter group (decoupled from StreamState)
     uint8_t client_slot;
-    uint8_t stream_recv;           // 0xFF = non-stream; 0..7 = CMD_STREAM first receiver index (posted write + SENT)
-    uint8_t stream_fan;            // 0/1 = single-receiver; 2..4 = contiguous scatter across stream_fan receivers
-    uint8_t scatter_idx;           // next receiver [0..stream_fan) to write if NIU cmd buf stalled mid-scatter
-    uint8_t stream_noc;            // NIU index (0 or 1) for CMD_STREAM posted writes & SENT atomics
+    uint8_t stream_recv;  // 0xFF = non-stream; 0..7 = CMD_STREAM first receiver index (posted write + SENT)
+    uint8_t stream_fan;   // 0/1 = single-receiver; 2..4 = contiguous scatter across stream_fan receivers
+    uint8_t scatter_idx;  // next receiver [0..stream_fan) to write if NIU cmd buf stalled mid-scatter
+    uint8_t stream_noc;   // NIU index (0 or 1) for CMD_STREAM posted writes & SENT atomics
     bool last_of_cmd;
-    bool dma_read_pending;         // a DMA read leg that has not landed
-    bool noc_read_pending;         // a NoC read leg that has not landed
-    bool dma_write;                // GDDR DMA write leg, addressed as a bank offset; else a TRID-tagged NOC write
-    uint8_t krow_rows;             // 0 = not KRowMajor scatter; 1..255 = KRowMajor multi-receiver row count
-    uint8_t krow_row_idx;          // next row [0..krow_rows) if NIU cmd buf stalled mid-KRowMajor scatter
+    bool dma_read_pending;  // a DMA read leg that has not landed
+    bool noc_read_pending;  // a NoC read leg that has not landed
+    bool dma_write;         // GDDR DMA write leg, addressed as a bank offset; else a TRID-tagged NOC write
+    uint8_t krow_rows;      // 0 = not KRowMajor scatter; 1..255 = KRowMajor multi-receiver row count
+    uint8_t krow_row_idx;   // next row [0..krow_rows) if NIU cmd buf stalled mid-KRowMajor scatter
 };
 static_assert(sizeof(Transaction) == 64, "Transaction must be power-of-two sized for shift indexing");
 

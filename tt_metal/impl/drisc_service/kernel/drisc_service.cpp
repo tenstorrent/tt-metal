@@ -103,7 +103,6 @@ enum AcceptOutcome : uint8_t {
     ACCEPT_CMD_DONE = 3,      // command finished (carve.state == CARVE_IDLE)
 };
 
-
 struct alignas(256) StreamState {
     abi::StreamDesc desc;
     uint32_t ack_base;
@@ -431,7 +430,8 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
                         (raw_cap == 0u) ? compute_auto_dma_cap(st.pipe.dram_pos[7], false) : st.dma_read_cap;
                     st.pipe.blocks_done[2] = sole_cap;
                     st.pipe.blocks_done[5] = shared_cap;
-                    // Start active plan on sole (48 KB); accept_pipe_krow switches to shared at cur_row==0&&cur_recv==0.
+                    // Start active plan on sole (48 KB); accept_pipe_krow switches to shared at
+                    // cur_row==0&&cur_recv==0.
                     st.pipe.cur_blk[0] = static_cast<uint16_t>(rows_per_block);
                     st.pipe.cur_blk[1] = st.pipe.blocks_done[0];
                     st.pipe.cur_blk[2] = st.pipe.blocks_done[1];
@@ -694,7 +694,6 @@ FORCE_INLINE void start_transaction(
     }
 }
 
-
 FORCE_INLINE bool issue_krow_scatter_write(
     uint32_t trid, Transaction& t, TransactionRing& txn_ring, bool wait_posted_depart);
 
@@ -757,9 +756,9 @@ FORCE_INLINE bool issue_krow_scatter_write(
         volatile uint32_t* const at_cb = noc_cmd_buf_base(s_noc, write_at_cmd_buf);
         uint32_t sent_addr = t.stream_sent_l1_addr;
         while (at_cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
-        at_cb[(NOC_AT_LEN_BE - NOC_REGS_START_ADDR) >> 2] =
-            NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) | NOC_AT_IND_32((sent_addr >> 2) & 0x3) |
-            NOC_AT_IND_32_SRC(0);
+        at_cb[(NOC_AT_LEN_BE - NOC_REGS_START_ADDR) >> 2] = NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) |
+                                                            NOC_AT_IND_32((sent_addr >> 2) & 0x3) |
+                                                            NOC_AT_IND_32_SRC(0);
         if (t.stream_blocks != last_sent_delta[s_noc]) {
             at_cb[(NOC_AT_DATA - NOC_REGS_START_ADDR) >> 2] = t.stream_blocks;
             last_sent_delta[s_noc] = t.stream_blocks;
@@ -804,8 +803,7 @@ __attribute__((noinline, optimize("Os"))) static void krow_switch_plan(StreamSta
     st.pipe.cur_blk[7] = static_cast<uint16_t>(want_plan);
 }
 
-__attribute__((noinline, optimize("Os"))) static void finish_pipe_krow(
-    StreamState& st, Client& client, uint32_t wr) {
+__attribute__((noinline, optimize("Os"))) static void finish_pipe_krow(StreamState& st, Client& client, uint32_t wr) {
     const uint32_t nrecv = st.desc.num_receivers;
     const uint32_t sent_delta = st.pipe.dram_pos[5];
     for (uint32_t r = 0u; r < nrecv; ++r) {
@@ -830,7 +828,6 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
     DmaInFlight& dma) {
     Client& client = clients[slot];
     StreamState& st = streams[slot];
-
 
     while (!txn_ring.full()) {
         const uint32_t cur_blk = st.pipe.cur_blk[3];
@@ -859,10 +856,9 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
         const uint32_t rem_recv = nrecv - cur_recv;
         const uint32_t count = (rem_recv < rpc_recv) ? rem_recv : rpc_recv;
         const uint32_t rbytes = st.pipe.krow_row_bytes;
-        const uint32_t bytes =
-            __builtin_expect(cur_rows == rpc_rows && count == rpc_recv, 1)
-                ? st.pipe.dram_pos[1]
-                : ((cur_rows == 1u) ? (count * rbytes) : (cur_rows * st.desc.dram_recv_stride));
+        const uint32_t bytes = __builtin_expect(cur_rows == rpc_rows && count == rpc_recv, 1)
+                                   ? st.pipe.dram_pos[1]
+                                   : ((cur_rows == 1u) ? (count * rbytes) : (cur_rows * st.desc.dram_recv_stride));
 
         if (shared && turn > 0u && bytes > abi::CHUNK_SIZE - turn) {
             return ACCEPT_TURN_END;
@@ -923,13 +919,15 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
         t.stream_blocks = rows_end ? need_u : 0u;
         t.stream_sent_l1_addr = st.pipe.remote_sent_base + (cur_recv << 4);
         t.scatter_blk_bytes = rbytes;
-        static_assert(offsetof(Transaction, client_slot) == 52u && offsetof(Transaction, stream_recv) == 53u &&
-                      offsetof(Transaction, stream_fan) == 54u && offsetof(Transaction, scatter_idx) == 55u &&
-                      offsetof(Transaction, stream_noc) == 56u && offsetof(Transaction, last_of_cmd) == 57u &&
-                      offsetof(Transaction, dma_read_pending) == 58u &&
-                      offsetof(Transaction, noc_read_pending) == 59u && offsetof(Transaction, dma_write) == 60u &&
-                      offsetof(Transaction, krow_rows) == 61u && offsetof(Transaction, krow_row_idx) == 62u);
-        // Bytes 52..63 as three words: scatter_idx, noc_read_pending, dma_write, krow_row_idx = 0; dma_read_pending = 1.
+        static_assert(
+            offsetof(Transaction, client_slot) == 52u && offsetof(Transaction, stream_recv) == 53u &&
+            offsetof(Transaction, stream_fan) == 54u && offsetof(Transaction, scatter_idx) == 55u &&
+            offsetof(Transaction, stream_noc) == 56u && offsetof(Transaction, last_of_cmd) == 57u &&
+            offsetof(Transaction, dma_read_pending) == 58u && offsetof(Transaction, noc_read_pending) == 59u &&
+            offsetof(Transaction, dma_write) == 60u && offsetof(Transaction, krow_rows) == 61u &&
+            offsetof(Transaction, krow_row_idx) == 62u);
+        // Bytes 52..63 as three words: scatter_idx, noc_read_pending, dma_write, krow_row_idx = 0; dma_read_pending
+        // = 1.
         uint32_t flags[3];
         flags[0] = slot | (cur_recv << 8) | (count << 16);
         flags[1] = ((noc_index != 0) ? st.stream_noc : 0u) | (static_cast<uint32_t>(last) << 8) | (1u << 16);
@@ -954,7 +952,6 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
         ++dma.reads;
         ++client.inflight;
 
-
         turn += bytes;
         if (__builtin_expect(last, 0)) {
             finish_pipe_krow(st, client, next_wr);
@@ -972,8 +969,8 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
 
 // Cold PrefetcherPipe control states (WAIT_SIG / DRAIN / RESIZE) kept out-of-line at -Os so accept_pipe_stream
 // stays compact and register-lean on the hot data path.
-__attribute__((noinline, optimize("Os"))) AcceptOutcome accept_pipe_control(
-    uint32_t slot, uint32_t& done_changed, bool& continue_run) {
+__attribute__((noinline, optimize("Os"))) AcceptOutcome
+accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
     Client& client = clients[slot];
     CarveCursor& carve = client.carve;
     StreamState& st = streams[slot];
@@ -1248,8 +1245,7 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
                 uint32_t next_cb = st.pipe.cur_blk[r] + run;
                 if (next_cb >= total) {
                     next_cb = 0u;
-                    st.pipe.dram_pos[r] =
-                        static_cast<uint32_t>(st.desc.dram_src_base) + r * st.desc.dram_recv_stride;
+                    st.pipe.dram_pos[r] = static_cast<uint32_t>(st.desc.dram_src_base) + r * st.desc.dram_recv_stride;
                 }
                 st.pipe.cur_blk[r] = static_cast<uint16_t>(next_cb);
             }
@@ -1481,7 +1477,8 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
 
 // Helper for NOC1 single-receiver CMD_STREAM writes on drisc_service_noc1.elf (kept out-of-line so main()'s
 // NIU0 stream path stays identical in register pressure and codegen to drisc_service_noc0.elf).
-__attribute__((noinline, optimize("Os"))) static bool issue_stream_write_noc1(Transaction& t, TransactionRing& txn_ring) {
+__attribute__((noinline, optimize("Os"))) static bool issue_stream_write_noc1(
+    Transaction& t, TransactionRing& txn_ring) {
     if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
         if (noc_try_posted_write_packet_niu<1>(t.l1_addr, t.dst, t.payload_bytes) == 0) {
             return false;
@@ -1720,8 +1717,7 @@ __attribute__((noinline, optimize("Os"))) void recompute_mpfe_weights() {
     const Client* owner = nullptr;
     for (uint32_t s = 0; s < abi::MAX_CLIENTS; ++s) {
         const Client& client = clients[s];
-        if (client.state != SLOT_IDLE &&
-            (client.mpfe_weight[0] | client.mpfe_weight[1] | client.mpfe_weight[2]) != 0 &&
+        if (client.state != SLOT_IDLE && (client.mpfe_weight[0] | client.mpfe_weight[1] | client.mpfe_weight[2]) != 0 &&
             (owner == nullptr || static_cast<int32_t>(client.attach_seq - owner->attach_seq) < 0)) {
             owner = &client;
         }
