@@ -74,6 +74,13 @@ sfpi_inline sfpi::vFloat _situ_glu_sigmoid_(sfpi::vFloat x) {
 // The arithmetic of each half is that of _sfpu_softcap_ (same operations, same operands, same order), so the
 // results are bit-identical. Keep the two in step.
 //
+// This is a third hand-written copy of the tanh Horner chain, next to _sfpu_tanh_polynomial_ and
+// _sfpu_tanh_polynomial_x2_ in ckernel_sfpu_tanh.h. The paired helper there is not reused because it takes c1 as
+// an sfpi::vFloat argument, which stays live through its whole body: with the raw gate also live that is a ninth
+// LReg, and the kernel does not compile ("too few lregs to hold live values"). Here c1 is loaded after c2 is dead.
+// TANH_POLY_C1..C3 are shared by name, but a change to the shape of the chain (its degree, or which coefficients
+// tanh_init programs into vConstFloatPrgm0/1/2) has to be made here by hand.
+//
 // Six LRegs hold the two halves (x * inv_beta, its magnitude, the Horner accumulator), one holds the raw gate
 // for the sigmoid and the last one takes c3, c2 and c1 in turn (and inv_beta / beta when they are not
 // immediates), each loaded once per row.
