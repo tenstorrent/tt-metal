@@ -20,6 +20,7 @@ from ttml.common.utils import NON_SEQ_ITERABLES
 from ._registry import Registry
 
 Example = dict  # {"input_ids": [...], "labels": [...]}
+DATA_OPTIONS = "training_config.sft_config.data.options"
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,12 @@ def dataset_provider_names() -> list[str]:
 def check_dataset_provider(name: str) -> None:
     """Refuse an unregistered dataset provider name before downloading models or opening a device."""
     _DATASET_PROVIDERS.get(name)
+
+
+def check_dataset_options(settings: DataSettings, where: str = DATA_OPTIONS) -> None:
+    """Before anything is downloaded: verify ``settings.provider`` is registered and check ``settings.options``
+    against its ``Options`` Pydantic schema when declared."""
+    _DATASET_PROVIDERS.validate_options(settings.provider, settings.options, where)
 
 
 def build_dataset_provider(settings: DataSettings, tokenizer: Any, max_sequence_length: int) -> DatasetProvider:

@@ -65,6 +65,9 @@ class MeshPlan:
         ids = self.device_config.device_ids
         ttml.open_device_mesh(self.mesh, tuple(ids) if ids else None)
 
+    def close(self) -> None:
+        close_mesh()
+
 
 def plan_mesh(device_config: Any) -> MeshPlan:
     """The mesh *device_config* (a ``DeviceConfig``) describes, not open yet."""

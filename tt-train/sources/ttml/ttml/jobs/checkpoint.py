@@ -113,7 +113,7 @@ def resume_identity(config: Any) -> dict[str, Any]:
     """The resume identity dict for *config*, delegated to its registered :class:`~ttml.jobs.strategies.JobStrategy`."""
     from .strategies import get_strategy
 
-    return get_strategy(config.strategy).resume_identity(config)
+    return get_strategy(getattr(config, "strategy", None)).resume_identity(config)
 
 
 def _differences(saved: Any, now: Any, field: str = "") -> list[str]:
@@ -205,12 +205,25 @@ class _RunLosses(TrainerCallback):
         self.eval_loss: Optional[float] = None
         self.eval_step: Optional[int] = None
 
+    @staticmethod
+    def _extract_loss(payload: Any, *keys: str) -> Optional[float]:
+        if isinstance(payload, Mapping):
+            for key in keys:
+                if key in payload and payload[key] is not None:
+                    return float(payload[key])
+            return None
+        return float(payload) if payload is not None else None
+
     def on_step_end(self, trainer, step, *args, **kwargs):
         if args:
-            self.train_loss = float(args[0])
+            value = self._extract_loss(args[0], "train_loss", "loss")
+            if value is not None:
+                self.train_loss = value
 
     def on_eval_end(self, trainer, step, eval_loss):
-        self.eval_loss, self.eval_step = float(eval_loss), int(step)
+        value = self._extract_loss(eval_loss, "val_loss", "eval_loss", "loss")
+        if value is not None:
+            self.eval_loss, self.eval_step = value, int(step)
 
 
 class Checkpoints:
@@ -235,6 +248,8 @@ class Checkpoints:
         self.lora = lora
         self.revision = revision
         fmt = settings.format
+        if fmt == "peft" and lora is None:
+            raise ValueError("checkpoint.format 'peft' writes a LoRA adapter, so Checkpoints needs lora settings")
         if fmt in ("peft", "hf") and not getattr(model, "exports_hf", False):
             who = provider_name or type(model).__name__
             raise ValueError(
@@ -247,8 +262,13 @@ class Checkpoints:
             self.base_model: Optional[str] = raw_base
         else:
             model_base = getattr(model, "base_model", None)
-            self.base_model = model_base if model_base is not None else provider_name
+            self.base_model = model_base if (model_base is not None or fmt == "peft") else provider_name
         if fmt in ("peft", "hf"):
+            if self.base_model is None:
+                raise ValueError(
+                    f"checkpoint.format {fmt!r} needs checkpoint.base_model_name_or_path "
+                    "(or a model provider with base_model)"
+                )
             validate_non_empty_str(self.base_model, name="checkpoint.base_model_name_or_path")
         self.built: Optional["BuiltModel"] = None
         self.losses = _RunLosses()
@@ -319,6 +339,8 @@ class Checkpoints:
         from ttml.formats.peft import export_peft
 
         settings, built = self.settings, self.built
+        if settings.format in ("peft", "hf") and built is None:
+            raise RuntimeError(f"Checkpoints.built must be set before saving {settings.format!r} checkpoints")
         step = int(trainer.step)
         directory = self.output_dir / f"{STEP_PREFIX}{step}"
         if settings.format == "peft":
@@ -340,7 +362,7 @@ class Checkpoints:
         losses = self.losses
         state = {
             "step": step,
-            "epoch": trainer.epoch,
+            "epoch": getattr(trainer, "epoch", None),
             "train_loss": _finite_or_none(losses.train_loss),
             "val_loss": _finite_or_none(losses.eval_loss) if losses.eval_step == step else None,
             "format": settings.format,

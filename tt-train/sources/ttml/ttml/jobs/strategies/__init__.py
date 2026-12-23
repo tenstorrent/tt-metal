@@ -4,15 +4,19 @@
 
 """Strategy contract for ``TrainingJob``: how a training method (SFT, GRPO, or a fused specialized trainer) plugs in.
 
-``TrainingJob`` owns only the run lifecycle (plug-ins, device open/close, seeding, resume, ``train()``, error hooks,
-cleanup). Everything specific to a training method lives behind a :class:`JobStrategy`:
+``TrainingJob`` owns only the run lifecycle (plug-ins, optional device mesh open/close, seeding, optional model build,
+resume, ``train()``, error hooks, cleanup). Everything specific to a training method lives behind a
+:class:`JobStrategy`:
 
-- ``read_config(yaml_config)`` parses and validates the config with no device open;
+- ``read_config(yaml_config)`` parses and validates the config with no device open, returning a settings object whose
+  ``.strategy == self.name``;
+- ``config_schema`` (optional class attribute) exposes a Pydantic :class:`~pydantic.BaseModel` describing the
+  strategy's dynamic parameters for schema inspection;
 - ``resume_identity(config)`` returns the JSON-serializable dict recorded in DCP checkpoint headers;
-- ``prepare(config, dataset=...)`` runs all pre-device checks (mesh, providers, data, run length, resume header) and
-  returns a :class:`PreparedRun`;
-- ``build_trainer(prepared, built, callbacks)`` builds the trainer on the open device (a composable trainer such as
-  ``SFTTrainer``, or a specialized/fused trainer owning its own forward+loss step).
+- ``prepare(config, dataset=...)`` runs all pre-device checks and returns a :class:`PreparedRun` (both ``mesh`` and
+  ``model_provider`` are optional so fused trainers or custom-mesh strategies need no fake shims);
+- ``build_trainer(prepared, built, callbacks)`` builds the trainer on the open device;
+- ``cleanup(trainer)`` (optional method) tears down strategy-owned resources during ``TrainingJob.cleanup()``.
 """
 
 from __future__ import annotations
@@ -22,6 +26,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol, Sequence
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+
     from ..checkpoint import Checkpoints
     from ..device import MeshPlan
     from ..model import BuiltModel
@@ -33,9 +39,9 @@ class PreparedRun:
 
     strategy: "JobStrategy"
     config: Any
-    mesh: "MeshPlan"
-    model_provider: Any
-    seed: int
+    seed: int = 0
+    mesh: Optional["MeshPlan"] = None
+    model_provider: Any = None
     total_steps: Optional[int] = None
     checkpoints: Optional["Checkpoints"] = None
     resume_path: Optional[str] = None
@@ -47,8 +53,10 @@ class JobStrategy(Protocol):
 
     name: str
     config_key: str  # block under training_config that selects this strategy (e.g. "sft_config")
+    config_schema: Optional[type["BaseModel"]]  # optional Pydantic schema for dynamic parameters
 
     def read_config(self, yaml_config: Mapping[str, Any]) -> Any:
+        """Parse and validate *yaml_config*; returned settings object must carry ``.strategy == self.name``."""
         ...
 
     def resume_identity(self, config: Any) -> dict[str, Any]:
@@ -57,7 +65,7 @@ class JobStrategy(Protocol):
     def prepare(self, config: Any, *, dataset: Any = None) -> PreparedRun:
         ...
 
-    def build_trainer(self, prepared: PreparedRun, built: "BuiltModel", callbacks: Sequence[Any]) -> Any:
+    def build_trainer(self, prepared: PreparedRun, built: Optional["BuiltModel"], callbacks: Sequence[Any]) -> Any:
         ...
 
 
@@ -98,12 +106,11 @@ def strategy_config_keys() -> list[str]:
         return sorted(_BY_CONFIG_KEY)
 
 
-def get_strategy(name: str) -> JobStrategy:
+def get_strategy(name: Any) -> JobStrategy:
     with _LOCK:
-        try:
+        if isinstance(name, str) and name in _STRATEGIES:
             return _STRATEGIES[name]
-        except KeyError:
-            registered = sorted(_STRATEGIES)
+        registered = sorted(_STRATEGIES)
     raise ValueError(f"no strategy named {name!r}; registered: {registered} (see ttml.jobs.plugins)")
 
 
