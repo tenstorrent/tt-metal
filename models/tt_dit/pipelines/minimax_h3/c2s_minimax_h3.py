@@ -256,8 +256,6 @@ class C2SKeyframeAnchors:
             "rows_per_stage": [
                 None if grid is None else [[int(grid[0]), int(grid[1])], self.num_rows(grid)] for grid in stage_grids
             ],
-            "source": "dct_resize_latents of the full-grid rows per stage (a copy at the full grid), "
-            "re-taken from them at every stage",
         }
 
 
@@ -460,12 +458,6 @@ class C2SReferenceBlocks:
                 ]
                 for grid in stage_grids
             ],
-            "source": (
-                "condition_block_rows (dct_resize_latents) of the plain request's augmented reference rows per stage, "
-                "re-taken from them at every stage; a copy at the full grid"
-                if self.pool == "stage"
-                else "the plain request's reference rows at every stage (no pooling)"
-            ),
         }
 
 

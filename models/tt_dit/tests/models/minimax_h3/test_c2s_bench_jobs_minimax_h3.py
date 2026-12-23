@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 try:
@@ -30,45 +30,34 @@ except ImportError:  # the plain-script run on a machine without pytest
     pytest = None
 
 HERE = Path(__file__).resolve().parent
-
-
-def _load_jobs_module():
-    try:
-        from . import c2s_bench_jobs  # under pytest in the tree
-
-        return c2s_bench_jobs
-    except ImportError:
-        spec = importlib.util.spec_from_file_location("c2s_bench_jobs", HERE / "c2s_bench_jobs.py")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module  # dataclasses look the module up by name
-        spec.loader.exec_module(module)
-        return module
-
-
-J = _load_jobs_module()
-
-
-class _Skip(Exception):
-    pass
-
-
 _AS_SCRIPT = False  # set by the plain-script runner below; then no pytest and no ttnn are touched
+
+
+def _local_module(name: str):
+    """A module of this folder: by its relative import under pytest in the tree, else by path (a plain-script run)."""
+    if __package__:
+        try:
+            return importlib.import_module(f".{name}", __package__)
+        except ImportError:
+            pass
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module  # dataclasses look the module up by name
+        spec.loader.exec_module(module)
+    return module
+
+
+J = _local_module("c2s_bench_jobs")
+S = _local_module("c2s_cpu_test_support")
+_Skip, raises = S.Skip, S.raises
 
 
 def skip(reason: str):
     if pytest is not None and not _AS_SCRIPT:
         pytest.skip(reason)
     raise _Skip(reason)
-
-
-def raises(fn, kind=ValueError, match: str | None = None) -> bool:
-    try:
-        fn()
-    except kind as error:
-        if match is not None and match not in str(error):
-            raise AssertionError(f"expected {match!r} in the error, got: {error}") from None
-        return True
-    raise AssertionError(f"expected {kind.__name__}")
 
 
 # The job keys before the conditioning inputs were added (older job files use only these).
@@ -134,11 +123,8 @@ def test_job_keys_hold_the_old_set_and_the_conditioning_keys():
         "vsa_coarse",
     }
     assert J.PIPELINE_CLASSES == ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
-    assert set(J.C2S_CLASSES) == {"base", "turbo", "hyperflow", "fast", "flash", "pdd"}
-    assert J.C2S_TASKS == ("t2va", "fl2va", "ref2va")
-    assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"} and set(
-        J.C2S_REFERENCE_CLASSES
-    ) <= set(J.C2S_CLASSES)
+    assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"}
+    assert set(J.C2S_REFERENCE_CLASSES) <= set(J.PIPELINE_CLASSES)
     assert set(J.PIPELINE_PLAIN_KEYS) <= set(J.PIPELINE_BLOCK_KEYS)
 
 
@@ -750,9 +736,9 @@ def test_harness_pipeline_build_converts_the_block():
     spec, cls, kwargs, env = harness._pipeline_build(defaults, [{"name": "t", "mode": "off"}])
     assert cls is harness._PIPELINE_CLASSES["hyperflow"] and spec.task == "t2va"
     assert kwargs["sol_config"] == MiniMaxH3SolConfig(tau=1.25) and kwargs["bucket_ladder"] == (37888, 120320)
-    assert harness._pipeline_spec(defaults)[1]["dynamic_length"] is False and env == {}
-    assert harness._pipeline_kwargs({"pipeline": {"class": "base"}}) == {}
-    assert harness._pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a", "vsa_sparsity": 0}})[2] == {
+    assert kwargs["dynamic_length"] is False and env == {}
+    assert harness._pipeline_build({"pipeline": {"class": "base"}})[2] == {}
+    assert harness._pipeline_build({"pipeline": {"class": "fast", "lora_path": "/a", "vsa_sparsity": 0}})[3] == {
         "MINIMAX_H3_VSA_SPARSITY": "0.0"
     }
 
@@ -781,20 +767,4 @@ def test_harness_classes_and_default_steps():
 
 
 if __name__ == "__main__":
-    _AS_SCRIPT = True
-    failed = 0
-    for name, function in sorted(globals().items()):
-        if not name.startswith("test_") or not callable(function):
-            continue
-        with tempfile.TemporaryDirectory() as folder:
-            try:
-                function(Path(folder)) if "tmp_path" in function.__code__.co_varnames[
-                    : function.__code__.co_argcount
-                ] else function()
-                print(f"PASS  {name}")
-            except _Skip as reason:
-                print(f"SKIP  {name}  ({reason})")
-            except Exception as error:  # noqa: BLE001 - report every failure
-                failed += 1
-                print(f"FAIL  {name}  {type(error).__name__}: {error}")
-    sys.exit(1 if failed else 0)
+    sys.exit(S.run_as_script(globals()))

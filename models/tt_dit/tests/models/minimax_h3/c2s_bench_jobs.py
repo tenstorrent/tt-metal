@@ -78,8 +78,6 @@ JOB_KEYS = frozenset(
 PIPELINE_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
 ADAPTER_CLASSES = ("turbo", "hyperflow", "fast")
 # References in a C2S mode run on the classes whose student serves ref2va (the mixin's `c2s_references`).
-C2S_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
-C2S_TASKS = ("t2va", "fl2va", "ref2va")
 C2S_REFERENCE_CLASSES = ("base", "hyperflow", "flash", "pdd")
 TASKS = ("t2va", "ref2va")
 # `create_pipeline` kwargs the pipeline block passes through unchanged.
@@ -416,10 +414,6 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
             keyframed = [n for n, t in job_tasks.items() if t == "fl2va"]
             if keyframed:
                 raise ValueError(f"the fast class takes no keyframes (FastH3 is t2va only): jobs {keyframed}")
-        if name not in C2S_CLASSES:
-            modes = [job.get("name") for job in jobs if job.get("mode", "off") != "off"]
-            if modes:
-                raise ValueError(f"the {name!r} class runs mode off only (no C2S class for it yet): jobs {modes}")
         if name not in C2S_REFERENCE_CLASSES:
             with_references = [
                 job.get("name")
@@ -680,9 +674,7 @@ def cache_check(
 
 __all__ = [
     "ADAPTER_CLASSES",
-    "C2S_CLASSES",
     "C2S_REFERENCE_CLASSES",
-    "C2S_TASKS",
     "CACHE_DICT_FILE",
     "CACHE_DIR_ENV",
     "DIT_FSDP_ENV",

@@ -156,7 +156,7 @@ _JOB_KEYS = {
     "vsa_coarse",
 }
 assert _JOB_KEYS == set(c2s_bench_jobs.JOB_KEYS), "the harness and c2s_bench_jobs disagree on the job keys"
-# `create_pipeline` kwargs a jobs file may set in its defaults["pipeline"] (besides the keys `_pipeline_spec` handles).
+# `create_pipeline` kwargs a jobs file may set in its defaults["pipeline"] (besides the keys `_pipeline_build` handles).
 _PIPELINE_PLAIN_KEYS = (
     "dynamic_length",
     "trace_denoise",
@@ -247,16 +247,6 @@ def _pipeline_build(defaults: dict, jobs: list[dict] | None = None) -> tuple[Pip
         else:
             kwargs[key] = value
     return spec, _PIPELINE_CLASSES[spec.class_name], kwargs, dict(spec.env)
-
-
-def _pipeline_spec(defaults: dict) -> tuple[type, dict, dict]:
-    """`(pipeline class, create_pipeline kwargs, environment)` from defaults["pipeline"] alone (`_pipeline_build`)."""
-    return _pipeline_build(defaults)[1:]
-
-
-def _pipeline_kwargs(defaults: dict) -> dict:
-    """The `create_pipeline` kwargs of `_pipeline_spec` (kept for the Sol-Attn tooling that reads only those)."""
-    return _pipeline_spec(defaults)[1]
 
 
 def _conditioning_inputs(spec: ConditioningSpec) -> dict:
@@ -549,8 +539,6 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
         inputs = _conditioning_inputs(conditioning)
         row["conditioning"]["loaded"] = _media_record(inputs)
         row["conditioning"]["decode_s"] = round(time.perf_counter() - t_media, 3)
-        # Height and width name the canvas and no aspect_ratio goes with a keyframe (the pipeline's rule).
-        row["conditioning"]["aspect_ratio_arg"] = None
         gen.update(inputs)
 
     warm = job.get("warm", False)

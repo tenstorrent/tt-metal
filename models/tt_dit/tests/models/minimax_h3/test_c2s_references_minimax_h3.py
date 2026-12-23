@@ -37,14 +37,31 @@ except ImportError:  # the Mac: the standard-library group only
     torch = None
 
 HERE = Path(__file__).resolve().parent
-TREE_ROOT = Path(os.environ.get("C2S_TREE_ROOT") or HERE.parents[4])
-PIPELINES = TREE_ROOT / "models" / "tt_dit" / "pipelines" / "minimax_h3"
-_STANDIN = "c2s_references_unit_pkg"
 _AS_SCRIPT = False  # set by the plain-script runner below
 
 
-class _Skip(Exception):
-    pass
+def _local_module(name: str):
+    """A module of this folder: by its relative import under pytest in the tree, else by path (a plain-script run)."""
+    if __package__:
+        try:
+            return importlib.import_module(f".{name}", __package__)
+        except ImportError:
+            pass
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+S = _local_module("c2s_cpu_test_support")
+_Skip, raises, _load, _source, _module_constants = S.Skip, S.raises, S.load_module, S.source, S.module_constants
+TREE_ROOT, shifted, clean_config = S.TREE_ROOT, S.shifted, S.clean_config
+SPATIAL, TOKEN_GRIDS, FULL_LATENT, LATENT_GRIDS = S.SPATIAL, S.TOKEN_GRIDS, S.FULL_LATENT, S.LATENT_GRIDS
+CHANNELS, PATCH, VIDEO_SHIFT, AUDIO_SHIFT = S.CHANNELS, S.PATCH, S.VIDEO_SHIFT, S.AUDIO_SHIFT
+FLASH_RAW_GRID, HYPERFLOW_RAW_GRID = S.FLASH_RAW_GRID, S.HYPERFLOW_RAW_GRID
 
 
 def skip(reason: str):
@@ -53,73 +70,24 @@ def skip(reason: str):
     raise _Skip(reason)
 
 
-def raises(fn, kind=ValueError, match: str | None = None) -> bool:
-    try:
-        fn()
-    except kind as error:
-        if match is not None and match not in str(error):
-            raise AssertionError(f"expected {match!r} in the error, got: {error}") from None
-        return True
-    raise AssertionError(f"expected {kind.__name__}")
-
-
-def _load(name: str):
-    """A module of `models/tt_dit/pipelines/minimax_h3` by its relative import under pytest in the tree, else
-    through a stand-in package pointing at that folder (its relative imports of its neighbours still work)."""
-    if __package__:
-        try:
-            return importlib.import_module(f"{__package__.rsplit('.', 3)[0]}.pipelines.minimax_h3.{name}")
-        except ImportError:
-            pass
-    if _STANDIN not in sys.modules:
-        package = types.ModuleType(_STANDIN)
-        package.__path__ = [str(PIPELINES)]
-        sys.modules[_STANDIN] = package
-    return importlib.import_module(f"{_STANDIN}.{name}")
-
-
-def _source(name: str) -> str:
-    return (PIPELINES / f"{name}.py").read_text(encoding="utf-8")
-
-
 def _need_torch():
     if torch is None:
         skip("torch is not installed here (the torch group runs on the host's venv)")
 
 
 def _need_ttnn():
-    """The ttnn group runs under pytest in the tree only: a plain-script run, or `C2S_NO_TTNN=1` (a staged copy on
-    a device host beside a running job), never imports ttnn."""
+    """The ttnn group runs under pytest in the tree only (never in a plain-script run or with C2S_NO_TTNN=1)."""
     if _AS_SCRIPT or os.environ.get("C2S_NO_TTNN"):
         skip("the ttnn group runs under pytest in the tree (C2S_NO_TTNN or a plain-script run: ttnn is not imported)")
     pytest.importorskip("ttnn")
 
 
-def _jobs_module():
-    spec = importlib.util.spec_from_file_location("c2s_bench_jobs_for_references", HERE / "c2s_bench_jobs.py")
-    jobs = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = jobs
-    spec.loader.exec_module(jobs)
-    return jobs
-
-
 # --------------------------------------------------------------------------------------------- served sizes
 
-SPATIAL = (40.81406110037094, 1.9691963311140177)
-TEMPORAL = (2.684677, 1.017587)
-WINDOW_FLOOR = (17, 12, 21)
-TOKEN_GRIDS = ((12, 21), (16, 28), (20, 35), (24, 42))
-FULL_LATENT = (48, 84)  # 1344x768 / 16
-LATENT_GRIDS = tuple((h * 2, w * 2) for h, w in TOKEN_GRIDS)
-CHANNELS = 24  # vae_minimax_h3.py: latent_channels 24 (shape only here)
-PATCH = (1, 2, 2)
 AUDIO_CHANNELS = 3  # the stand-in's audio latent width (shape only)
 # Duration -> (frames, latent frames, audio latents): 124 / 243 / 362 frames = 17n + 5 -> 5n + 2 latent frames;
 # audio = round(frames / 24 * 40).
 DURATIONS = {5: (124, 37, 207), 10: (243, 72, 405), 15: (362, 107, 603)}
-VIDEO_SHIFT, AUDIO_SHIFT = 12.0, 3.0
-FLASH_RAW_GRID = (1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0.0)
-HYPERFLOW_RAW_GRID = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)
 # The PDD-8 export's grid (`pdd_minimax_h3`): 32 heads, 8 forwards, uniform blocks.
 PDD_STEPS, PDD_STEP_INDICES, PDD_MAX_T = 32, (0, 4, 8, 12, 16, 20, 24, 28, 32), 0.999
 
@@ -152,34 +120,12 @@ COARSE_TOTALS = {  # (b) pooled / (a) at the references' own grid, at 12x21 toke
 }
 
 
-def shifted(raw, shift: float) -> list[float]:
-    """`scheduler.shift_sigmas` in plain Python: `s * u / (1 + (s - 1) * u)`."""
-    return [shift * u / (1.0 + (shift - 1.0) * u) for u in raw]
-
-
 def pdd_node_sigmas(shift: float, step_indices=PDD_STEP_INDICES, pdd_steps: int = PDD_STEPS, max_t: float = PDD_MAX_T):
     """`MiniMaxH3PDDContract.node_sigmas` in plain Python: the fine grid linspace(max_t, 0, pdd_steps + 1) at the
     block boundaries through the rational shift `s u M / (u (s - 1) + M)` (M = max_t a fixed point)."""
     fine = [max_t * (1.0 - i / pdd_steps) for i in range(pdd_steps + 1)]
     nodes = [fine[i] for i in step_indices]
     return [shift * u * max_t / (u * (shift - 1.0) + max_t) if shift != 1.0 else u for u in nodes]
-
-
-def clean_config(schedule, eta=0.7, retime: bool = True):
-    return schedule.C2SConfig(
-        spatial=schedule.PowerLaw(*SPATIAL),
-        delta=0.002,
-        eta=eta,
-        temporal=schedule.PowerLaw(*TEMPORAL),
-        grids=TOKEN_GRIDS,
-        window_floor=WINDOW_FLOOR,
-        retime=retime,
-    )
-
-
-def align_num_frames(frames: int) -> int:
-    chunks = max(0, math.ceil((frames - 5) / 17))
-    return chunks * 17 + 5
 
 
 def trim_num_frames(frames: int) -> int:
@@ -250,20 +196,6 @@ def row_counts(row: str, seconds: int, latent_grid, pool: str) -> dict:
         "target_video": target_video,
         "total": total,
     }
-
-
-def _module_constants(name: str, wanted: tuple[str, ...]) -> dict:
-    """Module-level constants of a pipeline file read with `ast` (the file itself imports ttnn)."""
-    found = {}
-    for node in ast.parse(_source(name)).body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            if node.targets[0].id in wanted:
-                found[node.targets[0].id] = ast.literal_eval(node.value)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted:
-            found[node.target.id] = ast.literal_eval(node.value)
-    missing = set(wanted) - set(found)
-    assert not missing, f"{name}.py: {sorted(missing)} not found as literal module constants"
-    return found
 
 
 def _class_attribute(tree: ast.Module, class_name: str, attribute: str):
@@ -437,10 +369,9 @@ def test_c2s_module_source_claims_references():
     assert 'C2S_REF_POOLS = ("stage", "none")' in helper
     sparse = _source("c2s_sparse_minimax_h3")
     assert "packed_prefix_rows(" in sparse and "no condition audio rows" not in sparse
-    # The bench job module (plain Python): ref2va is a C2S task, the reference classes, the keys.
-    jobs = _jobs_module()
-    assert jobs.C2S_TASKS == ("t2va", "fl2va", "ref2va")
-    assert set(jobs.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"} and "pdd" in jobs.C2S_CLASSES
+    # The bench job module (plain Python): the reference classes, the keys.
+    jobs = _local_module("c2s_bench_jobs")
+    assert set(jobs.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"}
     assert {"ref_pool", "vsa_coarse"} <= set(jobs.JOB_KEYS)
     ref_job = {"name": "r", "mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "ref_pool": "stage",
                "assets_dir": "/a", "references": [{"image": "x.jpg"}, {"video": "v.mp4"}, {"audio": "s.wav"}]}  # fmt: skip
@@ -919,17 +850,7 @@ class _StandIn:
         self.prompt_references.append(list(references))
         return "embeds", self.text_tags(references)
 
-    @staticmethod
-    def euler(video_rows, audio_rows, video_sigmas, audio_sigmas, after_step=None):
-        steps = int(video_sigmas.numel()) - 1
-        for i in range(steps):
-            velocity = torch.tanh(0.7 * video_rows + 0.3 * video_sigmas[i]) + 0.05 * audio_rows.mean()
-            audio_velocity = 0.5 * audio_rows - 0.2 * audio_sigmas[i] + 0.01 * video_rows.mean()
-            video_rows = video_rows + (video_sigmas[i + 1] - video_sigmas[i]) * velocity
-            audio_rows = audio_rows + (audio_sigmas[i + 1] - audio_sigmas[i]) * audio_velocity
-            if after_step is not None:
-                after_step(i, steps, float(video_sigmas[i + 1]))
-        return video_rows, audio_rows
+    euler = staticmethod(S.euler)
 
     def fake_denoise(
         self,
@@ -1506,18 +1427,4 @@ def test_first_stage_rows_follow_the_grid_the_base_call_built():
 # ------------------------------------------------------------------------------------------------ plain-script run
 
 if __name__ == "__main__":
-    _AS_SCRIPT = True
-    failed = 0
-    for name, function in sorted(globals().items()):
-        if not name.startswith("test_") or not callable(function):
-            continue
-        try:
-            function()
-            print(f"PASS  {name}")
-        except _Skip as reason:
-            print(f"SKIP  {name}  ({reason})")
-        except Exception as error:  # noqa: BLE001 - report every failure
-            failed += 1
-            print(f"FAIL  {name}  {type(error).__name__}: {error}")
-    print(f"tree root {TREE_ROOT}; torch {'yes' if torch is not None else 'no'}; failed {failed}")
-    sys.exit(1 if failed else 0)
+    sys.exit(S.run_as_script(globals()))
