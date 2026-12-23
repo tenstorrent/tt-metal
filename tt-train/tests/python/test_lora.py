@@ -1119,6 +1119,30 @@ def test_unwrapped_qwen3_mlp_keeps_fused_swiglu_and_leaf_fsdp_falls_back(monkeyp
 
 
 @pytest.mark.requires_device
+def test_lora_linear_blocks_must_be_the_declared_segments(expect_error):
+    """On a ``LinearLayer`` that declares fused segments, ``LoraBlocks`` must be those segments, as on a
+    column-parallel layer: other rows would give each projection's adapter another projection's rows."""
+    segments = (("q", 32), ("k", 16), ("v", 16))
+    config = LoraConfig(rank=4, alpha=8.0)
+    LoraLinear(
+        LinearLayer(64, 64, has_bias=False, fused_segments=segments),
+        config,
+        LoraBlocks((32, 16, 16), (True, False, True)),
+    )
+    for rows in ((16, 32, 16), (32, 32)):
+        with expect_error(
+            ValueError, r"need the layer to declare the same fused_segments \(it declares \(32, 16, 16\)\)"
+        ):
+            LoraLinear(
+                LinearLayer(64, 64, has_bias=False, fused_segments=segments),
+                config,
+                LoraBlocks(rows, (True,) * len(rows)),
+            )
+    # A layer that declares no segments takes the blocks as given.
+    LoraLinear(LinearLayer(64, 64, has_bias=False), config, LoraBlocks((16, 32, 16), (True, False, True)))
+
+
+@pytest.mark.requires_device
 def test_overlapping_target_blocks_patterns_are_refused(expect_error):
     class _TwoLinears(AbstractModuleBase):
         def __init__(self):
