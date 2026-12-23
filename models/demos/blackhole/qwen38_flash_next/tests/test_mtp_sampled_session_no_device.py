@@ -91,8 +91,8 @@ class FakeMTPChain(SamplingFakeChain):
     def write_mtp_next_token(self, next_token_id: int | None) -> None:
         self.mtp.step_written = True
 
-    def execute_tail(self, residue: int) -> None:
-        super().execute_tail(residue)
+    def execute_tail(self, residue: int, sampled: bool = False) -> None:
+        super().execute_tail(residue, sampled)
         self.mtp.step_written = False
 
     def position(self) -> int:

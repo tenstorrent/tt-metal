@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from models.demos.blackhole.qwen38_flash_next.tests.helpers.mtp_v2_fakes import install_fake_ple_stage
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     BF16,
     DRAFT_VOCAB,
@@ -216,7 +217,6 @@ def _build(fake, monkeypatch, world: DraftWorld, *, drafts: int, position: int, 
     return model, verify, state
 
 
-@pytest.mark.skip(reason="needs QSA attention and model/layer/demo wiring (qwen38fn-3)")
 @pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("drafts", (3, 4, 5))
 @pytest.mark.parametrize("position,accepted", ((5, 0), (29, 2), (31, 1), (32, 3), (60, 0), (100, 2)))
@@ -388,6 +388,7 @@ class _FakeDevice:
 class _RecordingPLE:
     def __init__(self) -> None:
         self.calls: list[tuple[tuple[int, ...], object]] = []
+        self.resident_lookup = SimpleNamespace(prove_touched=lambda when: None, defer_proofs=False)
 
     def host_rows(self, tokens, context):
         tokens = tuple(int(t) for t in tokens)
@@ -427,6 +428,7 @@ def _chain(fake, monkeypatch, pattern, *, k: int, split: bool, eos=(), enqueue=F
 
     monkeypatch.setattr(mtp_v2, "_validate_verify_state", lambda model_, verify_: None)
     monkeypatch.setattr(mtp_v2, "_validate_draft_state", lambda model_, verify_, draft_: None)
+    install_fake_ple_stage(monkeypatch, fake)  # the fake tensors have no host_buffer for the persistent PLE stage
     target, drafter = _oracles(pattern, k)
     ple = _RecordingPLE()
     ple_state = SimpleNamespace(rows=k + 1, token_context=None, validate=lambda: None)
@@ -790,15 +792,20 @@ def test_draft_and_commit_bodies_create_no_host_tensors_and_move_ids_by_copy() -
     for called in ordered_calls(functions["forward_draft_history"]):
         assert not called.startswith(HOST_TENSOR_CALLS), called
     assert "if derive_history: forward_draft_history(model, verify, draft)" in draft
-    assert "qsa.commit_verify(draft.qsa_state, draft.advance_selectors)" in draft
-    assert order["forward_draft_history"] < order["_lane"] < order["_token_row_from_lane"] < order["_pad_rows"]
-    # One real row per draft step: the 1-row embedding, mixers, LM head and resolve around the 32-row MTP layer.
+    # The rows run on the draft's private generic state, handed off once at row 0 from the draft history and the cache
+    # block; no ``commit_verify`` between rows (the advance is the ring's, inside the 1-row body).
+    assert "qsa.handoff_draft_state_device(" in draft and "draft.ring_select_stack" in draft
+    assert ".commit_verify(" not in draft
+    assert order["forward_draft_history"] < order["_lane"] < order["_row_position_inputs"]
+    assert order["_row_position_inputs"] < order["qsa.handoff_draft_state_device"] < order["_token_row_from_lane"]
+    # One real row per draft step: the 1-row embedding, mixers, the MTP layer's 1-row decode body (no 32-row pad and
+    # no row slice any more), LM head and resolve.
+    assert "_pad_rows" not in order and "ttnn.slice" not in order
     assert (
-        order["model.model_io.embedding.embed_device_token"]
+        order["_token_row_from_lane"]
+        < order["model.model_io.embedding.embed_device_token"]
         < order["alignment.input_mixer"]
-        < order["_pad_rows"]
-        < order["_forward_layer_verify"]
-        < order["ttnn.slice"]
+        < order["alignment.layer.forward_decode_generic"]
         < order["alignment.final_mixer"]
         < order["lm_head"]
         < order["lm_head.greedy_candidates"]
@@ -809,7 +816,7 @@ def test_draft_and_commit_bodies_create_no_host_tensors_and_move_ids_by_copy() -
     )
     for rows_form in ("embed_device_token_rows", "input_mixer.rows", "final_mixer.rows", "_resolve_rows"):
         assert rows_form not in draft, rows_form
-    assert "residual_row is not alignment.residual" in draft and "_deallocate(residual)" in draft
+    assert "residual_row is not alignment.residual" in draft and "_deallocate(residual_row)" in draft
     assert draft.count("_land(") == 3 and "ttnn.to_layout(token_lanes, ttnn.TILE_LAYOUT" in draft
     # The pass row is the verify readback row followed by the token lanes, landed in the draft state's buffer.
     assert "ttnn.concat([verify_output.readback, token_lanes], dim=3" in draft

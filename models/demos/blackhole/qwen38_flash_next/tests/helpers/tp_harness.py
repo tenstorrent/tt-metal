@@ -6,10 +6,13 @@ the ``tt/`` torch references beside them, and the transfers between the two.  Th
 (``test_*_component.py``) prove those references against the pinned Transformers modules on the CPU; the ``*_tp``
 tests are the same layers on the mesh.
 
-Env: MODEL_WEIGHTS_DIR (or QWEN38_CHECKPOINT, or HF_MODEL resolved through the local Hugging Face cache) names the
-checkpoint.  QWEN38_CACHE_ROOT is needed only for the routed experts: the BF4 cache under ``<root>/caches/bf4-experts``.
-GDN and QSA weights are converted into ``<root>/caches/<label>/components`` (label QWEN38_CACHE_LABEL, default
-``c32768-tests``) when the root is set and into the test's temporary directory otherwise.
+The mesh is TP_SIZE wide (``tp.TP_SIZE``, from MESH_DEVICE).
+
+Env: MODEL_WEIGHTS_DIR or QWEN38_CHECKPOINT, else HF_MODEL (a checkpoint directory, or a repo id in the local Hugging
+Face cache, ``checkpoint_directory()``), names the checkpoint.  QWEN38_CACHE_ROOT or TT_CACHE_PATH is needed only for
+the routed experts: the BF4 cache under ``<root>/caches/bf4-experts``.  GDN and QSA weights are converted into
+``<root>/caches/<label>/components`` (label QWEN38_CACHE_LABEL, default ``c<capacity>-vllm``, the demo's namespace)
+when the root is set and into the test's temporary directory otherwise.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
+from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint, checkpoint_directory
 from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
 from models.demos.blackhole.qwen38_flash_next.tools.live_decode_construction import prepare_live_decode
 from models.demos.blackhole.qwen38_flash_next.tools.runtime_admission import git_identity, sha256_of
@@ -41,11 +44,25 @@ RESIDUAL_BRANCHES = 4
 DEVICE_PARAMS = {
     "l1_small_size": 24576,
     "num_command_queues": 2,
-    "fabric_config": FABRIC_CONFIG["config"],
+    "fabric_config": FABRIC_CONFIG[
+        "config"
+    ],  # the ring fabric is applied by the ``device_params`` fixture (conftest.py)
     "reliability_mode": FABRIC_CONFIG["reliability_mode"],
     "fabric_tensix_config": FABRIC_CONFIG["fabric_tensix_config"],
     "trace_region_size": 0,
 }
+
+
+def checkpoint_root() -> Path:
+    """The checkpoint of the device tests: ``MODEL_WEIGHTS_DIR`` or ``QWEN38_CHECKPOINT``, else ``HF_MODEL``'s."""
+
+    for name in ("MODEL_WEIGHTS_DIR", "QWEN38_CHECKPOINT"):
+        if os.environ.get(name):
+            return Path(os.environ[name])
+    try:
+        return checkpoint_directory()
+    except FileNotFoundError as error:
+        pytest.fail(str(error))
 
 
 def pcc(actual: torch.Tensor, expected: torch.Tensor) -> float:

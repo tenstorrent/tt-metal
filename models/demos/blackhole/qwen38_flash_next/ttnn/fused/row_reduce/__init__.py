@@ -33,6 +33,7 @@ NAME = "row_reduce"
 PHASE = "rowreduce"
 COMPUTE_KERNEL = fp.kernel_source(NAME, "compute.cpp")
 CB_IN, PACK_CB, CB_FS, CB_BS, CB_F, CB_B, CB_G, CB_OUT = range(8)
+LINKS = 1
 # QWEN38_ROW_REDUCE_LINKS (default "2"; "1" = one transport core / one link per direction): "2" sends the packets of the v2
 # programs over min(2, the line's link count) links, the packed bytes cut in two halves, one per transport core
 # (kernels/transport2l.cpp, transport3l.cpp); the landing slots, the sum order and the rounding are unchanged

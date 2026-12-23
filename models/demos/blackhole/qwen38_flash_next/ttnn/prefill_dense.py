@@ -53,15 +53,17 @@ DRAM_MARGIN_BYTES = 512 << 20
 SLAB_BAND_FREE_AFTER_BUILD_BYTES = 2_010_176_000
 SLAB_BAND_CONTEXT_STATE_BYTES = 436_797_440
 SLAB_WORKING_SET_BYTES = SLAB_BAND_FREE_AFTER_BUILD_BYTES - SLAB_BAND_CONTEXT_STATE_BYTES - DRAM_MARGIN_BYTES
+MEASURED_SLAB_ROWS = 2048
 
 
 def slab_working_set_bytes(rows: int) -> int:
-    """The working-set term for a slab of ``rows``: the measured 2048-row band for every slab, 2048 rows being the
-    largest (its constant parts, the traces and the fragmentation, are not separable from the rows-linear ones)."""
+    """The working-set term for a slab of ``rows``: the measured 2048-row band scaled linearly in the rows above 2048
+    (its constant parts, the traces and the fragmentation, are not separable from the rows-linear ones), the 2048-row
+    band for every smaller slab."""
 
     if not is_slab_rows(rows):
         raise ValueError(f"a prefill slab takes {SLAB_ROWS_RULE}, got {rows!r}")
-    return SLAB_WORKING_SET_BYTES
+    return SLAB_WORKING_SET_BYTES * max(rows, MEASURED_SLAB_ROWS) // MEASURED_SLAB_ROWS
 
 
 # The fused siblings of the slab path, local [K, N] per device (the shapes the modules' decode weights have).
@@ -384,10 +386,13 @@ def _host_blocks(module: str, checkpoint, placement, *, layer_index: int) -> dic
         return {"kv": kv.reshape(1, 1, HIDDEN, MESH_SHAPE[1] * 2 * QSA_HEAD_DIM)}
     if module == "moe":
         from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoEWeights
+        from models.demos.blackhole.qwen38_flash_next.ttnn import moe
 
         source = Qwen38MoEWeights(checkpoint, placement, layer_index=layer_index)
-        gate = source.shared_gate_proj.transpose(0, 1)
-        up = source.shared_up_proj.transpose(0, 1)
+        # The shared expert's intermediate is zero-padded to SHARED_PADDED_INTERMEDIATE (identity at TP=4), so every
+        # device holds MOE_LOCAL_INTERMEDIATE columns at any TP.
+        gate = moe.pad_shared_intermediate(source.shared_gate_proj.transpose(0, 1), 1)
+        up = moe.pad_shared_intermediate(source.shared_up_proj.transpose(0, 1), 1)
         local = MOE_LOCAL_INTERMEDIATE
         gate_up = torch.cat(
             [

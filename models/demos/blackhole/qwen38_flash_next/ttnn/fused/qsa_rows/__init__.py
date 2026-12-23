@@ -9,6 +9,7 @@ verify tile; every program masks or ignores them exactly as its chain does.
 
 from __future__ import annotations
 
+from loguru import logger
 
 import ttnn
 
@@ -21,7 +22,7 @@ PAGE = qsa_block.SCORE_CHUNK  # the all-gather page: 1024 bf16 block scores
 DEVICES = qsa_block.DEVICES
 
 
-def _score_rows_shape(score_rows, mask):
+def _score_rows_shape(score_rows, mask, allow_fewer=False):
     shape, mshape = tuple(score_rows.shape), tuple(mask.shape)
     if (
         len(shape) != 4
@@ -34,7 +35,14 @@ def _score_rows_shape(score_rows, mask):
         raise ValueError(
             f"score rows must be ROW_MAJOR bf16 [1, 1, 1..32, k * {PAGE}], got {score_rows.layout} {shape}"
         )
-    if mshape != shape or mask.dtype != ttnn.bfloat16 or mask.layout != ttnn.ROW_MAJOR_LAYOUT:
+    if (
+        (
+            mshape != shape
+            and not (allow_fewer and mshape[:2] == shape[:2] and mshape[3] == shape[3] and mshape[2] >= shape[2])
+        )
+        or mask.dtype != ttnn.bfloat16
+        or mask.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
         raise ValueError(
             f"the block mask must be ROW_MAJOR bf16 of the rows' shape {shape}, got {mask.layout} {mshape}"
         )
@@ -47,22 +55,58 @@ def score_blocks_rows(score_rows, mask, *, cluster_axis: int):
     The rows are all-gathered as 1024-column pages and merged by ``qsa_block.score_merge``; ``mask`` has the same
     shape and masks the rows past R as the chain does."""
 
-    rows, blocks = _score_rows_shape(score_rows, mask)
+    rows, blocks = _score_rows_shape(score_rows, mask, allow_fewer=True)
     pages = blocks // PAGE
     # row r's chunk c at page r * pages + c; the gather stacks the devices' page runs, device-major
     paged = ttnn.reshape(score_rows, (1, 1, rows * pages, PAGE))
-    gathered = ttnn.all_gather(paged, dim=2, cluster_axis=cluster_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    # score_rows may carry only the first `rows` of the mask's rows: the merge then writes
+    # the mask's rows, rows past the gathered ones being row 0's merge plus their own mask row
+    out_rows = int(mask.shape[2])
+    return _gather_and_merge(paged, rows, pages, mask, cluster_axis, out_rows=out_rows if out_rows != rows else None)
+
+
+def _gather_and_merge(paged, rows: int, pages: int, mask, cluster_axis: int, out_rows=None):
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    gathered = ttnn.all_gather(paged, dim=2, cluster_axis=cluster_axis, memory_config=dram)
     ttnn.deallocate(paged)
     if tuple(gathered.shape) != (1, 1, DEVICES * rows * pages, PAGE):
         raise RuntimeError(
             f"gathered score pages have shape {tuple(gathered.shape)}, expected [1, 1, {DEVICES * rows * pages}, {PAGE}]"
         )
-    masked = qsa_block.score_merge(gathered, mask)
+    masked = qsa_block.score_merge(gathered, mask, out_rows=out_rows)
     ttnn.deallocate(gathered)
     return masked
 
 
 # --- the indexer's rows as the gather's pages: the chain's slice + reshape (no fused repaging program) -----------------
+
+
+_ADMISSION_SEEN: set = set()
+
+
+def _note_admission(name: str, admitted: bool, detail) -> bool:
+    """Log once per program, verdict and shape whether the verify tile took the fused program or the chain (an enabled
+    program that is never admitted shows no gain and no error); returns ``admitted``."""
+
+    key = (name, admitted, detail)
+    if key not in _ADMISSION_SEEN:
+        _ADMISSION_SEEN.add(key)
+        logger.info("qsa_rows: {} {} for {}", name, "ADMITTED" if admitted else "NOT admitted", detail)
+    return admitted
+
+
+def score_pages_composed(local_scores, blocks: int, live_rows=None):
+    """The chain: ``ttnn.slice`` to the resident blocks (of the first ``live_rows`` rows when given), then the row-major
+    reshape into the gather's pages ``[1, 1, rows * blocks // 1024, 1024]`` (row r's chunk c at page ``r * chunks + c``).
+    """
+
+    rows = int(local_scores.shape[2]) if live_rows is None else live_rows
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    sliced = ttnn.slice(local_scores, (0, 0, 0, 0), (1, 1, rows, blocks), memory_config=dram)
+    paged = ttnn.reshape(sliced, (1, 1, rows * (blocks // PAGE), PAGE))
+    if paged.buffer_address() != sliced.buffer_address():
+        ttnn.deallocate(sliced)
+    return paged
 
 
 def score_blocks_rows_composed(score_rows, mask, *, cluster_axis: int, topology=None):
@@ -77,18 +121,37 @@ def score_blocks_rows_composed(score_rows, mask, *, cluster_axis: int, topology=
     return masked
 
 
-def selection_rows(block_ids, sentinel_pad, block_offsets_rows, row_keep_bits, row_fill):
-    """Program 3: the verify tile's sparse-attention token-id rows [1, 1, 32, 2080] uint32 from the top-k block ids.
-
-    The decode ``qsa_selection_row`` program on the 32 rows, with a one-row ``sentinel_pad`` and per-row
-    ``block_offsets_rows`` [1, 1, 32, 2048]."""
+def selection_rows(
+    block_ids,
+    sentinel_pad,
+    block_offsets_rows,
+    row_keep_bits,
+    row_fill,
+    live_rows=None,
+    page_table=None,
+    page_size=0,
+):
+    """Program 3: the verify tile's sparse-attention rows of token ids [1, 1, 32, 2080] uint32 from the top-k block ids
+    [1, 1, 32, 512] and the pass's keep / fill rows -- the decode ``qsa_selection_row`` program on the 32 rows (its
+    per-row integer chain: shift, repeat, offset add, sentinel concat, keep and, fill or, exact), with the module's
+    one-row ``sentinel_pad`` and the chunk constants' per-row ``block_offsets_rows`` [1, 1, 32, 2048].  With
+    ``page_table`` / ``page_size`` the ids are mapped to pool rows through the table's row r for output row r."""
 
     shape = tuple(block_ids.shape)
     if shape != (1, 1, fp.TILE, qsa_block.BLOCK_IDS):
         raise ValueError(
             f"the verify selection takes the 32-row block ids [1, 1, 32, {qsa_block.BLOCK_IDS}], got {shape}"
         )
-    return qsa_block.selection_row(block_ids, sentinel_pad, block_offsets_rows, row_keep_bits, row_fill)
+    return qsa_block.selection_row(
+        block_ids,
+        sentinel_pad,
+        block_offsets_rows,
+        row_keep_bits,
+        row_fill,
+        page_table=page_table,
+        page_size=page_size,
+        live_rows=live_rows,
+    )
 
 
 def selection_rows_composed(block_ids, sentinel_pad_rows, block_offsets_rows, row_keep_bits, row_fill):
@@ -139,25 +202,31 @@ from .post_attention_rows import (  # noqa: E402
 
 
 def post_attention_rows_admits(attention, qg_ws, qg_first: int = 0) -> bool:
-    """Program 5's input contract: the qg projection as one row tile ``[1, 1, 1..32, 3072]`` and sparse_sdpa's
-    ROW_MAJOR ``[1, 32, rows, 256]``; any other form keeps the op chain."""
+    """Program 5's input contract as a predicate: the qg projection as one row tile ``[1, 1, 1..32, QG_WIDTH]`` (the verify
+    tile; the one-row draft) and sparse_sdpa's ROW_MAJOR ``[1, 32, rows, 256]``; the chunk body's six-branch gate
+    ``[1, LOCAL_HEADS, rows, 256]``, the 128-row chunk and the slab keep the chain."""
 
+    detail = (tuple(attention.shape), tuple(qg_ws.shape), qg_first)
     if not (fp.is_row_tile(qg_ws) and fp.is_tile_width(qg_ws) and qg_ws.layout == ttnn.TILE_LAYOUT):
-        return False  # the linear's tile shard, one row tile wide enough for the qg window
+        return _note_admission(
+            PA_NAME, False, detail
+        )  # the linear's tile shard, one row tile wide enough for the qg window
     rows = int(qg_ws.shape[-2])
-    return (
+    return _note_admission(
+        PA_NAME,
         tuple(attention.shape) == (1, qsa_block.SPARSE_HEADS, rows, qsa_block.HEAD_DIM)
         and attention.dtype == ttnn.bfloat16
         and attention.layout == ttnn.ROW_MAJOR_LAYOUT
-        and qg_first + qsa_block.QG_WIDTH // fp.TILE <= fp.tile_width_of(qg_ws) // fp.TILE
+        and qg_first + qsa_block.QG_WIDTH // fp.TILE <= fp.tile_width_of(qg_ws) // fp.TILE,
+        detail,
     )
 
 
 def post_attention_rows(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
-    """sigmoid(gate) x attention for the six local heads -> the head-major ``[1, 1, rows, 1536]`` bf16 TILE row.
-
-    ``attention`` is sparse_sdpa's ROW_MAJOR ``[1, 32, rows, 256]``; the gates are the second 256 columns of each head's
-    512 in ``qg_ws`` from tile ``qg_first``. One core per (head, tile column)."""
+    """sigmoid(gate) x attention for the local heads over the tile's rows -> the head-major ``[1, 1, rows, OUT_WIDTH]``
+    bf16 TILE row in ``memory_config`` (the out-projection's activation shard).  ``attention`` is sparse_sdpa's
+    ROW_MAJOR ``[1, 32, rows, 256]``; the gates are the second 256 columns of each head's 512 in ``qg_ws`` from tile
+    ``qg_first``.  One core per (head, tile column)."""
 
     rows = _pa_inputs(attention, qg_ws, qg_first)
     mesh = qg_ws.device()
@@ -194,7 +263,7 @@ def post_attention_rows(attention, qg_ws, *, memory_config=None, qg_first: int =
             for w in work
         ],
     )
-    # the output is head-sharded on dim 3
+    # the local heads' attention rows and gate tiles in, the head-major row out (head-sharded on dim 3)
     meta = fp.program_meta(
         NAME,
         "post_attention_rows",
@@ -209,7 +278,7 @@ register(
         replaces=(
             "the QSA verify tile's post-attention glue (12 programs per attention layer: the gate's copy, slices and "
             "concat; the local heads' slice, tilize, sigmoid, multiply, slices, concat and the move into the "
-            "out-projection shard) as one 48-core program, one core per (head, tile column)"
+            "out-projection shard) as one program, one core per (head, tile column)"
         ),
         tolerance=BITWISE,
         fused=post_attention_rows,

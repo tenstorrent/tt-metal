@@ -77,10 +77,14 @@ CHUNK_ROW_COUNTS = (CHUNK_ROWS, LONG_CHUNK_ROWS)
 SLAB_ROW_STEP = LONG_CHUNK_ROWS
 MIN_SLAB_ROWS = 2 * LONG_CHUNK_ROWS
 MAX_SLAB_ROWS = 16 * LONG_CHUNK_ROWS
+DEFAULT_SLAB_ROWS = 16 * LONG_CHUNK_ROWS  # the vLLM adapter's default slab
 SLAB_ROWS_RULE = (
     f"a multiple of {SLAB_ROW_STEP} in {MIN_SLAB_ROWS}..{MAX_SLAB_ROWS} (the MoE serves the multiples of 512; "
     f"{MAX_SLAB_ROWS} rows is the largest slab measured to serve)"
 )
+# The fewest real rows of a padded 128-row chunk or slab: the PLE history is the nine normalized rows before the first pad
+# row (the GDN conv history needs three), so a pass with fewer real rows is a 32-row chunk's.
+PADDED_PASS_MIN_ROWS = 9
 
 
 def is_slab_rows(rows) -> bool:
@@ -765,11 +769,18 @@ class Qwen38TTNNDevicePositionRow:
 
     @classmethod
     def allocate(
-        cls, mesh_device, mesh_contract: Qwen38MeshContract, positions, *, lanes: int, shifts=None
+        cls,
+        mesh_device,
+        mesh_contract: Qwen38MeshContract,
+        positions,
+        *,
+        lanes: int,
+        shifts=None,
+        residue_free: bool = False,
     ) -> Qwen38TTNNDevicePositionRow:
         mesh_contract.validate_mesh(mesh_device)
         lanes = require_lane_count(lanes, label="position row lanes")
-        values = cls._lane_positions(positions, lanes=lanes)
+        values = cls._lane_positions(positions, lanes=lanes, residue_free=residue_free)
         shift_values = cls._lane_shifts(shifts, values, lanes=lanes)
         uploaded: list[Any] = []
         try:
@@ -797,7 +808,17 @@ class Qwen38TTNNDevicePositionRow:
             for tensor in uploaded:
                 ttnn.deallocate(tensor)
             raise
-        return cls(uploaded[0], uploaded[1], lanes, values, mesh_device, mesh_contract, uploaded[2], shift_values)
+        return cls(
+            uploaded[0],
+            uploaded[1],
+            lanes,
+            values,
+            mesh_device,
+            mesh_contract,
+            uploaded[2],
+            shift_values,
+            residue_free,
+        )
 
     @property
     def residue(self) -> int:

@@ -324,13 +324,16 @@ def test_chain_extension_runs_the_greedy_epilogue_unchanged_before_the_row_and_t
     assert "ttnn.deallocate(gathered)" in inspect.getsource(step.Qwen38SamplingChainExtension._gather)
     capture = inspect.getsource(step.Qwen38SamplingChainExtension.capture_epilogue)
     warm = inspect.getsource(step.Qwen38SamplingChainExtension.warm)
-    assert "self._epilogue(trace_output.logits, token_row_io)" in capture
+    # the capture runs the same epilogue on the trace's logits (the greedy-only set asks for the greedy form of it)
+    assert "self._epilogue(trace_output.logits, token_row_io, greedy_only=greedy_only)" in " ".join(
+        capture.split()
+    ).replace("( ", "(").replace(" )", ")")
     assert "self._epilogue(logits, token_row_io)" in warm and "self._gather(logits)" in warm  # the capture's epilogue
     assert "ids_equal_up_to_boundary_ties" in warm and "raise RuntimeError" in warm
     loop = inspect.getsource(step.generate_sampled_on_device)
     assert "sampler.write_uniform(request.next_uniform())" in loop and loop.index(
-        "chain.execute_head(residue)"
-    ) < loop.index("sampler.write_uniform") < loop.index("chain.execute_tail(residue)")
+        "chain.execute_head(residue, sampled=sampled)"  # HEAD and TAIL of one step run the same trace set
+    ) < loop.index("sampler.write_uniform") < loop.index("chain.execute_tail(residue, sampled=sampled)")
     assert (
         "read_candidate_row"
         not in loop.split("def reference_token")[1].split("produced = 0")[1].split("verify_each_step")[0]
@@ -367,7 +370,7 @@ class FakeDeviceChain(SamplingFakeChain):
         self.sampler = None  # the sampling's constants
         self.row_history: list[torch.Tensor] = []  # the candidate row TAIL(t) computed, for the host replay
 
-    def execute_tail(self, residue: int) -> None:
+    def execute_tail(self, residue: int, sampled: bool = False) -> None:
         self.log.append(f"tail:{residue}")
         self.tails += 1
         logits = self.logits()
@@ -556,7 +559,7 @@ class FakeFusedChain(FakeDeviceChain):
     def logits(self) -> torch.Tensor:
         return _ramp_logits()
 
-    def execute_tail(self, residue: int) -> None:
+    def execute_tail(self, residue: int, sampled: bool = False) -> None:
         self.log.append(f"tail:{residue}")
         self.tails += 1
         host_row = Qwen38CandidateRow.emulate(self.logits()).to_host_row()

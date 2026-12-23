@@ -619,6 +619,14 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
         ),
         bitwise_and=lambda lhs, rhs, **kwargs: made(lhs.shape, "kept", lhs, rhs),
         bitwise_or=lambda lhs, rhs, **kwargs: made(lhs.shape, "sparse_indices", lhs, rhs),
+        # The TP >= 8 slab scores: reduce-scatter the masked rows (dim 2 / TP), top-k them, all-gather the ids back.
+        TILE_LAYOUT="tile",
+        reduce_scatter=lambda tensor, dim, **kwargs: made(
+            (*tensor.shape[:dim], tensor.shape[dim] // qsa_module.TP_SIZE, *tensor.shape[dim + 1 :]), "summed", tensor
+        ),
+        all_gather=lambda tensor, dim, **kwargs: made(
+            (*tensor.shape[:dim], tensor.shape[dim] * qsa_module.TP_SIZE, *tensor.shape[dim + 1 :]), "gathered", tensor
+        ),
         deallocate=freed.append,
         experimental=SimpleNamespace(
             indexer_score_dsa=lambda query, cache, gate, **kwargs: made(
@@ -642,6 +650,8 @@ def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, ro
         indexer_chunk_start=0,
         indexer_compute_config="compute",
         collective_topology="linear",
+        _paged_indexer_kwargs=lambda state: {},  # the flat index cache: no page-table keywords
+        _paged_selection_rows=lambda sparse_indices, state: sparse_indices,  # flat: the rows as they are
         mesh_contract=SimpleNamespace(
             mark_local_partial=lambda tensor, **kwargs: fake.live(tensor),
             validate_tensor=lambda tensor, **kwargs: fake.live(tensor),
@@ -713,6 +723,7 @@ def test_driver_runs_slabs_then_long_then_short_chunks(prefill_fakes, start: int
         forced_step=prefill_fakes.forced_step,
         long_chunk_state=STATES[128],
         slab_state=STATES[SLAB],
+        plan="legacy",  # main's pass order (slabs, 128-row chunks, 32-row chunks); the cost plan is pinned below
     )
     result = prefill.run(tokens, start_position=start, ple_context=None)
     aligned = driver_module.alignment_steps(start, count)
@@ -759,6 +770,7 @@ def test_driver_prepares_the_next_slab_while_the_current_one_replays(prefill_fak
         long_chunk_trace_id=traces["long"],
         slab_state=STATES[SLAB],
         slab_trace_id=traces["slab"],
+        plan="legacy",
     )
     result = prefill.run(tokens, start_position=0, ple_context=None)
 

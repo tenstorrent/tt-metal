@@ -308,7 +308,6 @@ def test_model_lane_layout_glue_collects_every_family_and_leaves_the_position_ro
         assert "lanes_module" not in body and "Qwen38LaneLayout" not in body, name
 
 
-@pytest.mark.skip(reason="needs QSA attention and model/layer/demo wiring (qwen38fn-3)")
 @pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_lane_shapes_match_the_component_states():
     shapes = lanes_module._lane_shapes(8, 4096)

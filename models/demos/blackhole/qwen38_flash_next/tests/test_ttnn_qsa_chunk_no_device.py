@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
 """Prefill chunks (32 and 128 rows) of the QSA layer: the chunk inputs, constants and RoPE rows, without a device.
 
 The chunk inputs are the 1-row position-generic derivation on same-shape templates: the torch emulation of
@@ -5,9 +8,6 @@ row j must equal the 1-row emulation at P + j field for field, the 128-row emula
 The two bf16 select tiles (block-mean pooling and the per-block row pick) are checked under the device's matmul
 arithmetic model.
 """
-# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
-# SPDX-License-Identifier: Apache-2.0
-
 
 from __future__ import annotations
 
@@ -194,6 +194,8 @@ def test_chunk_constants_and_inputs_declare_the_device_fields() -> None:
         "page_offsets",
         # The slab's hoist decision for its block masks (None for the chunk forms).
         "hoist_masks",
+        # The slab's padded-pass row mask (1 real row, 0 pad row); None for the chunk forms.
+        "pad_rows_col",
     )
     # compressed_tile_i32: the 128-row chunk's / the slab's page table (None for the 32-row forms);
     # complete_blocks_col: the slab's mask column (None for the chunk forms); block_masks: the slab's hoisted

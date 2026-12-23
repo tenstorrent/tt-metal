@@ -97,11 +97,11 @@ class SamplingFakeChain:
         self.log.append(f"write:{token_id}")
         self.row = token_id
 
-    def execute_head(self, residue: int) -> None:
+    def execute_head(self, residue: int, sampled: bool = False) -> None:
         self.log.append(f"head:{residue}")
         self.inputs.append(self.row)
 
-    def execute_tail(self, residue: int) -> None:
+    def execute_tail(self, residue: int, sampled: bool = False) -> None:
         self.log.append(f"tail:{residue}")
         self.tails += 1
         self.row = int(torch.argmax(self.logits().to(torch.float32)))
@@ -141,7 +141,7 @@ class SamplingFakeExtension:
         self.chain.log.append("read_row")
         return Qwen38CandidateRow.emulate(self.chain.logits())
 
-    def read_full_logits(self, residue: int) -> torch.Tensor:
+    def read_full_logits(self, residue: int, *, sampled: bool = False) -> torch.Tensor:
         self.full_reads += 1
         self.chain.log.append(f"full_gather:{residue}")
         return self.chain.logits().to(torch.float32)
