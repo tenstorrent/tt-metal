@@ -75,6 +75,7 @@ class TtKimiK3Transformer(LightweightModule):
         routed_expert_weights_dtype=None,
         mtp_levels: int = 0,  # TtKimiK3Runtime rejects nonzero before this runs
         hf_config=None,  # (the runtime passes it; this check does not depend on the per-layer schedules)
+        moe_impl: str | None = None,  # (the runtime passes it; the layer markers cover either MoE)
     ) -> bool:
         """Whether this rank's whole slice is on disk, in the signature the runtime calls.
 

@@ -14,6 +14,8 @@ why the check is worth a test even though the fix is one argument. The gate is r
 so every non-gated model's existing cache stays valid: only K3 sets `USE_OUTPUT_GATE`.
 """
 
+import inspect
+
 import pytest
 
 import ttnn
@@ -32,6 +34,7 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import (
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 
 @pytest.mark.parametrize(
@@ -146,6 +149,13 @@ def test_runtime_preflight_rejects_a_legacy_kda_cache(tmp_path):
     for path in tmp_path.glob(f"layer_{_KDA_LAYER + 1}.kda.output_projection.*"):
         path.unlink()
     assert not TtKimiK3Transformer.check_cache_complete(tmp_path, num_layers=2, model_cfg=KimiK3Config)
+
+
+def test_preflight_takes_every_argument_the_runtime_passes():
+    """TtPrefillRuntime._build_model calls MODEL_CLS.check_cache_complete with one argument list for every model."""
+    shared = inspect.signature(TtPrefillTransformer.check_cache_complete).parameters
+    own = inspect.signature(TtKimiK3Transformer.check_cache_complete).parameters
+    assert not set(shared) - set(own)
 
 
 def test_stale_layer_loads_only_its_kda_weights(monkeypatch, tmp_path):
