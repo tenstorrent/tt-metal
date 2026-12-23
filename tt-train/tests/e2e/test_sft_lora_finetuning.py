@@ -51,7 +51,8 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
 
     from ttml.jobs.__main__ import main
     from ttml.jobs.model import resolve_hf_dir
-    from ttml.models import HfLora, from_hf
+    from ttml.models import from_hf
+    from ttml.modules import LoraConfig
     from ttml.formats.peft import load_peft
 
     assert main([str(RECIPE), "--output-dir", str(tmp_path)]) == 0
@@ -73,7 +74,12 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
         built = from_hf(
             model_dir,
             max_sequence_length=SEQ,
-            lora=HfLora(tuple(lora["target_modules"]), lora["r"], lora["alpha"], lora.get("dropout", 0.0)),
+            lora=LoraConfig(
+                rank=lora["r"],
+                alpha=lora["alpha"],
+                target_modules=list(lora["target_modules"]),
+                lora_dropout=lora.get("dropout", 0.0),
+            ),
         )
         built.model.eval()
         base = _ttml_logits(built.model, ids)  # lora_B starts at zero

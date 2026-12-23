@@ -322,8 +322,8 @@ Optional keyword arguments:
 
 - `mapper`: a mesh mapper (`ttml.mesh().axis_mapper("dp", tdim=0)`) that splits the batch over the data-parallel devices.
 - `batch_size`: pads a short batch (the last one of a validation set kept whole) with fully masked rows.
-- `pad_to`: pads every batch to this sequence length, at most `max_seq_len`. Device attention takes whole 32-token
-  tiles, and one shape compiles its programs once.
+- `pad_to_max_seq_len`: when `True`, pads every batch to `max_seq_len` instead of its longest example. Device
+  attention takes whole 32-token tiles, and one shape compiles its programs once.
 
 ---
 
@@ -371,7 +371,7 @@ from ttml.datasets import InMemoryDataloader, sft_collate_fn
 
 ttml.open_device_mesh(ttml.Mesh((num_devices, 1), ("dp", "tp")))
 mapper = ttml.mesh().axis_mapper("dp", tdim=0)
-collate = partial(sft_collate_fn, max_seq_len=1024, pad_token_id=pad_id, mapper=mapper, pad_to=1024)
+collate = partial(sft_collate_fn, max_seq_len=1024, pad_token_id=pad_id, mapper=mapper, pad_to_max_seq_len=True)
 loader = InMemoryDataloader(examples, collate, batch_size=global_batch_size, shuffle=True)
 SFTTrainer(model, loader, None, config).train()
 ```

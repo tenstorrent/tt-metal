@@ -61,7 +61,7 @@ training_config:
       resume_state: false           # also save the dcp state a run resumes from (a tt checkpoint is that state)
       keep_last: null               # keep the newest N
 transformer_config:
-  model_type: null                  # the registered implementation that builds it; null: the checkpoint's own
+  model_type: null                  # built-in architecture override (llama, qwen3); null: config.json's own
   runner_type: default              # memory_efficient: gradient checkpointing (recompute each block in backward)
   max_sequence_length: 64           # every batch is padded to it; a multiple of 32
 device_config:
@@ -76,8 +76,7 @@ are refused before a device opens.
 
 | Component | Config | Built in | Adds one |
 |---|---|---|---|
-| The model | `sft_config.model.provider` + `options` | `hf` | `ttml.jobs.register_model_provider(name, factory)` |
-| A HuggingFace model type | `config.json`'s `model_type`, or `transformer_config.model_type` | Llama, Qwen3 | `ttml.models.register_hf_model(model_type, HfArchitecture(...))` |
+| The model | `sft_config.model.provider` + `options` | `hf` (Llama, Qwen3) | `ttml.jobs.register_model_provider(name, factory)` |
 | The data | `sft_config.data.provider` + `options` | `sst2`, `alpaca`, `custom` | `ttml.jobs.register_dataset_provider(name, factory)` |
 | The loss | `sft_config.loss.type` + `options` | none: `SFTTrainer`'s own | `ttml.jobs.sft.register_loss(name, factory)` |
 | The optimizer | `training_config.optimizer.type` + its keys | ttml's (`AdamW`, `SGD`, ...) | `ttml.optimizers.register_optimizer(type, creator)` |
@@ -98,18 +97,16 @@ A model provider makes the model in two steps, so a bad request fails before a d
 
 `hf` reads a local directory or downloads a hub id, and checks it with `ttml.models.check_hf`: the model type, the
 config, every tensor with its shape and a float dtype, the LoRA targets, and how tensor parallel splits the model over
-the configured mesh. It builds with `ttml.models.from_hf`, which loads every base weight from the checkpoint (one left
-at its initial value is refused). LoRA targets are HF projection names. A fused ttml layer (Llama's `qkv_linear`,
-`w_gate_up`; Qwen3's `kv_proj`) gets an adapter per projection, as PEFT has them, on one device and under tensor
-parallel, so any of its projections can be targeted alone. `transformer_config.model_type` builds the checkpoint with
-another registered implementation than its own `model_type` (a bring-up's faster Llama, say), and `runner_type` goes
-to the model's config. DeepSeek has no HuggingFace loader yet: train it from a dcp checkpoint.
+the configured mesh. It builds with `ttml.models.from_hf`, which loads every base weight from the checkpoint through
+`ttml.formats.hf.load`. LoRA targets are HF projection names. A fused ttml layer (Llama's `qkv_linear`, `w_gate_up`;
+Qwen3's `kv_proj`) gets an adapter per projection, as PEFT has them, on one device and under tensor parallel, so any of
+its projections can be targeted alone. `transformer_config.model_type` overrides `config.json`'s `model_type` when
+loading a compatible checkpoint (e.g. a Mistral-compatible Llama), and `runner_type` goes to the model's config.
+DeepSeek has no HuggingFace loader yet: train it from a dcp checkpoint.
 
-A model type `from_hf` doesn't build registers an `HfArchitecture`: the config from `config.json`, the model class
-(which defines `@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec`, or an explicit `spec=`
-callable), the tensor-parallel check (none: no tensor parallel), and optionally its own loader (by default
-`ttml.formats.hf.load` over the spec). See
-[Bringing up a model](#bringing-up-a-model).
+A model type `from_hf` doesn't build yet plugs in via `ttml.jobs.register_model_provider`, calling
+`ttml.formats.hf.check` and `ttml.formats.hf.load` over the model's `@classmethod def hf_spec(cls, config,
+parameter_names=None) -> HfSpec`. See [Bringing up a model](#bringing-up-a-model).
 
 ### The data
 
@@ -171,9 +168,6 @@ from dataclasses import replace
 from ttml.jobs import InMemoryProvider, register_dataset_provider, register_model_provider
 from ttml.jobs.model import HfModelProvider
 from ttml.jobs.sft import register_loss
-from ttml.models import HfArchitecture, register_hf_model
-
-register_hf_model("my_model", HfArchitecture(config=..., model=MyModel, layout=my_layout))
 
 
 class Store(HfModelProvider):
@@ -212,13 +206,13 @@ A HuggingFace model of a type ttml doesn't build yet:
 1. Write the ttml model and define `@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec` using
    declarative `ttml.formats.WeightRule` and `TensorTransform` descriptors. `Llama.hf_spec` and `Qwen3.hf_spec` are
    examples.
-2. Register it: `ttml.models.register_hf_model("<model_type>", HfArchitecture(...))`, from a plug-in. A second
-   implementation of an architecture ttml has registers under its own name; `transformer_config.model_type` picks it.
-3. `ttml.models.check_hf(directory, max_sequence_length=...)` checks it with no device: every tensor is there, with
-   the shape the config implies.
-4. `ttml.models.from_hf(directory, ...)` builds and loads it; compare its logits with `transformers`'.
-5. Fine-tune it: `python -m ttml.jobs recipe.yaml --plugin <your plug-in>`. The checks, the checkpoints (PEFT
-   adapters and HF models from the same spec), resume and the training server come with it.
+2. Check the checkpoint on the host with `ttml.formats.hf.check(directory, MyModel.hf_spec(cfg))` (or
+   `ttml.models.check_hf` for built-in architectures): every tensor is there, with the shape the config implies.
+3. Load it with `ttml.formats.hf.load(model, directory)` (or `ttml.models.from_hf` for built-in architectures) and
+   compare its logits with `transformers`'.
+4. Register a model provider via `ttml.jobs.register_model_provider("<name>", ...)` from a plug-in, then fine-tune it:
+   `python -m ttml.jobs recipe.yaml --plugin <your plug-in>`. The checks, the checkpoints (PEFT adapters and HF models
+   from the same spec), resume and the training server come with it.
 
 ## The run
 
@@ -302,10 +296,9 @@ raises in any hook stops the run; `on_train_error` gets the exception, and `on_t
 
 The pieces the `hf` provider and the checkpoints use work on their own:
 
-- `ttml.models.from_hf(path, max_sequence_length=..., lora=ttml.models.HfLora(...), model_type=None)`: a model, its
-  LoRA, and its `hf_spec`; `model_type` picks a registered implementation other than the checkpoint's own. Every base weight comes from the checkpoint: a load that would leave one at its initial value is refused.
-- `ttml.models.register_hf_model(model_type, HfArchitecture(...))`, `hf_model_types()`, `hf_architecture(model_type)`:
-  the model types `from_hf` builds.
+- `ttml.models.check_hf(path, max_sequence_length=..., lora=LoraConfig(target_modules=[...]), model_type=None)` and
+  `ttml.models.from_hf(spec)` (or `from_hf(path, max_sequence_length=...)`): builds a built-in model (`llama`,
+  `qwen3`), its LoRA, and its `hf_spec`, loading every base weight through `ttml.formats.hf.load`.
 - `ttml.formats.hf.export(model, out_dir)`: any DP/FSDP/TP model as a HuggingFace directory.
 - `ttml.formats.peft.export_peft(model, hf_spec, out_dir, base_model_name_or_path=...)` and `load_peft(...)`: PEFT
   adapters.
