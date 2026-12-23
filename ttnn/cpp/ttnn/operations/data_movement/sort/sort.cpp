@@ -8,6 +8,7 @@
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
@@ -318,6 +319,38 @@ std::vector<Tensor> sort(
         rank == 0 ? 1 : original_lshape[dim < 0 ? static_cast<int32_t>(rank) + dim : static_cast<int32_t>(dim)];
     operations::data_movement::CMAKE_UNIQUE_NAMESPACE::validate_preallocated_output_tensors(
         optional_output_tensors, original_lshape, input_tensor.dtype(), sort_dim_size);
+
+    // Whole padding tiles past the logical shape would be sorted as data. An output that has some takes a copy: the
+    // device op writes its pages in the order of the default tile grid.
+    const auto needs_copy = [&](const Tensor& output) {
+        return output.layout() == input_tensor.layout() &&
+               operations::data_movement::has_non_default_tile_padding(output);
+    };
+    const bool copy_outputs =
+        optional_output_tensors.has_value() &&
+        (needs_copy(std::get<0>(*optional_output_tensors)) || needs_copy(std::get<1>(*optional_output_tensors)));
+    if (copy_outputs) {
+        auto& [values, indices] = *optional_output_tensors;
+        const auto results = sort(
+            operations::data_movement::with_default_tile_padding(input_tensor),
+            dim,
+            descending,
+            stable,
+            memory_config,
+            std::nullopt);
+        reduction_common::copy_into_output(results[0], values, "ttnn.sort");
+        reduction_common::copy_into_output(results[1], indices, "ttnn.sort");
+        return {values, indices};
+    }
+    if (operations::data_movement::has_non_default_tile_padding(input_tensor)) {
+        return sort(
+            operations::data_movement::with_default_tile_padding(input_tensor),
+            dim,
+            descending,
+            stable,
+            memory_config,
+            optional_output_tensors);
+    }
 
     // Check for early exit for scalar tensors
     if ((original_lshape == ttnn::Shape{}) || (original_lshape == ttnn::Shape{1})) {

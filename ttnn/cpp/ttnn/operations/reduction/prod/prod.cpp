@@ -69,6 +69,10 @@ Tensor prod_impl(
     const bool keepdim,
     const std::optional<MemoryConfig>& memory_config) {
     ttnn::prim::validate_reduce_op_default_tile(input_a, "ttnn.prod", "the input");
+    // Whole padding tiles past the logical shape would be multiplied in as data.
+    if (data_movement::has_non_default_tile_padding(input_a)) {
+        return prod_impl(data_movement::with_default_tile_padding(input_a), dim, keepdim, memory_config);
+    }
     auto output_mem_config = memory_config.value_or(input_a.memory_config());
     const Tensor input_a_padded =
         input_a.layout() == Layout::TILE ? ttnn::fill_implicit_tile_padding(input_a, 1.0f) : input_a;
@@ -219,6 +223,11 @@ Tensor prod_nc_impl(
     ttnn::prim::validate_reduce_op_default_tile(input, "ttnn.prod", "the input");
     if (!dims.empty()) {
         ttnn::prim::validate_reduce_op_default_tile(output, "ttnn.prod", "the output");
+    }
+    // As in prod_impl. An output shaped like the padded input keeps it: the N/C product then covers every padded tile.
+    if (data_movement::has_non_default_tile_padding(input) &&
+        (dims.empty() || !reduction_common::spans_padded_hw(output, input))) {
+        return prod_nc_impl(data_movement::with_default_tile_padding(input), output, dims, memory_config);
     }
     auto mem_cfg = memory_config.value_or(input.memory_config());
     const Tensor input_padded = input.layout() == Layout::TILE ? ttnn::fill_implicit_tile_padding(input, 1.0f) : input;

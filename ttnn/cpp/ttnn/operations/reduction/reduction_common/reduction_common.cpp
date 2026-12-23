@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "reduction_common.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
+#include "ttnn/operations/data_movement/copy/copy.hpp"
 
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
@@ -81,6 +83,33 @@ ttsl::SmallVector<int> generate_reduce_dim(
             dim[i]);
     }
     return dim;
+}
+
+bool spans_padded_hw(const ttnn::Tensor& output, const ttnn::Tensor& input) {
+    const auto& padded = input.padded_shape();
+    const auto& logical = input.logical_shape();
+    const auto& output_padded = output.padded_shape();
+    if (logical.rank() < 2 || output_padded.rank() < 2) {
+        return false;
+    }
+    const auto& tile = input.tensor_spec().tile();
+    const bool has_padding_tiles =
+        padded[-1] - logical[-1] >= tile.get_width() || padded[-2] - logical[-2] >= tile.get_height();
+    return has_padding_tiles && output_padded[-1] == padded[-1] && output_padded[-2] == padded[-2];
+}
+
+void copy_into_output(const ttnn::Tensor& result, const ttnn::Tensor& output, std::string_view op_name) {
+    TT_FATAL(
+        result.logical_shape() == output.logical_shape(),
+        "{}: preallocated output shape {} does not match the result shape {}",
+        op_name,
+        output.logical_shape(),
+        result.logical_shape());
+    if (result.dtype() == output.dtype()) {
+        ttnn::copy(result, output);
+    } else {
+        ttnn::typecast(result, output.dtype(), output.memory_config(), output);
+    }
 }
 
 }  // namespace reduction_common

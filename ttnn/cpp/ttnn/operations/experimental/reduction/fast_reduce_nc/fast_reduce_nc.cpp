@@ -8,6 +8,8 @@
 #include "ttnn/operations/experimental/reduction/fast_reduce_nc/fast_reduce_nc.hpp"
 #include "ttnn/operations/experimental/reduction/fast_reduce_nc/device/fast_reduce_nc_device_operation.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/reduction/reduction_common/reduction_common.hpp"
 
 namespace ttnn::experimental::reduction {
 
@@ -28,6 +30,23 @@ ttnn::Tensor fast_reduce_nc(
         input.storage_type());
 
     TT_FATAL(!dims.empty(), "fast_reduce_nc dims should not be empty");
+
+    // Whole padding tiles past the logical shape would be reduced as data and kept in the result's shape. An output
+    // shaped like the padded input keeps it: the reduction then covers every padded tile.
+    if (operations::data_movement::has_non_default_tile_padding(input) &&
+        !(output.has_value() && reduction_common::spans_padded_hw(*output, input))) {
+        return fast_reduce_nc(
+            operations::data_movement::with_default_tile_padding(input, sub_core_grids),
+            dims,
+            output,
+            memory_config,
+            compute_kernel_config,
+            sub_core_grids,
+            output_dtype,
+            fp32_intermediate_stages,
+            fast_and_approximate_mode,
+            post_mul_scaler);
+    }
 
     const auto arch = input.device()->arch();
     const auto kernel_config_val = init_device_compute_kernel_config(

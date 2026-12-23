@@ -9,6 +9,7 @@
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include "tt_stl/assert.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -454,6 +455,42 @@ std::vector<Tensor> topk(
             std::get<0>(*preallocated_output_tensors), "ttnn.topk", "the output values");
         ttnn::prim::validate_reduce_op_default_tile(
             std::get<1>(*preallocated_output_tensors), "ttnn.topk", "the output indices");
+    }
+
+    // Whole padding tiles past the logical shape would be searched as data. An output that has some takes a copy: the
+    // device op writes its pages in the order of the default tile grid.
+    namespace dm = operations::data_movement;
+    const bool copy_outputs = preallocated_output_tensors.has_value() &&
+                              (dm::has_non_default_tile_padding(std::get<0>(*preallocated_output_tensors)) ||
+                               dm::has_non_default_tile_padding(std::get<1>(*preallocated_output_tensors)));
+    if (copy_outputs || dm::has_non_default_tile_padding(input_tensor) ||
+        (indices_tensor.has_value() && dm::has_non_default_tile_padding(*indices_tensor))) {
+        auto results = topk(
+            dm::with_default_tile_padding(input_tensor, sub_core_grids),
+            k,
+            dim,
+            largest,
+            sorted,
+            memory_config,
+            sub_core_grids,
+            indices_tensor.has_value()
+                ? std::optional<Tensor>(dm::with_default_tile_padding(*indices_tensor, sub_core_grids))
+                : std::nullopt,
+            copy_outputs ? std::nullopt : preallocated_output_tensors,
+            stable,
+            prefetcher_signal_id);
+        if (!copy_outputs) {
+            return results;
+        }
+        auto& [values, indices] = *preallocated_output_tensors;
+        TT_FATAL(
+            values.dtype() == input_tensor.dtype(),
+            "Preallocated output tensor dtype must match input tensor dtype. Got output: {}, input: {}",
+            values.dtype(),
+            input_tensor.dtype());
+        reduction_common::copy_into_output(results[0], values, "ttnn.topk");
+        reduction_common::copy_into_output(results[1], indices, "ttnn.topk");
+        return {values, indices};
     }
 
     // Analyze input tensor properties to determine required transformations

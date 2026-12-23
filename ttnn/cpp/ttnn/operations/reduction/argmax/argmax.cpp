@@ -8,6 +8,7 @@
 #include "ttnn/operations/reduction/argmax/argmax.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/core/to_layout/to_layout_op.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -194,6 +195,18 @@ Tensor argmax(
     TT_FATAL(
         !optional_output_tensor.has_value() || is_device_tensor(optional_output_tensor.value()),
         "Preallocated output tensor must be on device");
+
+    // Whole padding tiles past the logical shape would be searched as data.
+    if (operations::data_movement::has_non_default_tile_padding(input_tensor)) {
+        return argmax(
+            operations::data_movement::with_default_tile_padding(input_tensor, sub_core_grids),
+            dim,
+            keepdim,
+            sub_core_grids,
+            memory_config,
+            std::move(optional_output_tensor),
+            enable_secondary_dm);
+    }
 
     const auto& input_shape = input_tensor.logical_shape();
     const auto rank = input_shape.size();

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -108,5 +109,13 @@ ttnn::Tensor zero_volume_reduce(
         *input_tensor.device(),
         memory_config);
 }
+
+// Whether `output` of an N/C reduction is shaped like the whole padding tiles of `input` in H or W, so the reduction has
+// to run over the padded tiles rather than on the default tile grid of the logical shape.
+bool spans_padded_hw(const ttnn::Tensor& output, const ttnn::Tensor& input);
+
+// Copies `result` into `output`, converting to its dtype. Unlike a device op that writes its pages in order, this keeps
+// every value in place when `output` has whole padding tiles past its logical shape.
+void copy_into_output(const ttnn::Tensor& result, const ttnn::Tensor& output, std::string_view op_name);
 
 }  // namespace reduction_common
