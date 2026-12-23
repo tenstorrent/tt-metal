@@ -747,6 +747,17 @@ class DS41PrefillRuntime:
             if ph_flags.on("DSV41_PH_KEYS_BASE_ONLY"):
                 self.ptrace_why["ph base only"] = self.ptrace_why.get("ph base only", 0) + 1
                 return False
+        if (
+            not self.ptrace_capture
+            and key in getattr(self, "ph_one_keys", ())
+            and os.environ.get("DSV41_PH_LIVE_DIR") is not None
+        ):
+            # (lane rf-phost DSV41_PH_ONE_KEYS' one-boot A/B: DSV41_PH_ONE_KEYS_OFF=1 runs the keys those items captured eager)
+            from models.demos.blackhole.deepseek_v41_flash.tt import ph_flags
+
+            if ph_flags.on("DSV41_PH_ONE_KEYS_OFF"):
+                self.ptrace_why["ph one keys off"] = self.ptrace_why.get("ph one keys off", 0) + 1
+                return False
         book = self._ptrace_books.get(key)
         if book is not None and not book.ok:  # (trace B: its host bookkeeping cannot be recomputed at another end)
             self.ptrace_why["host book not replayable"] = self.ptrace_why.get("host book not replayable", 0) + 1

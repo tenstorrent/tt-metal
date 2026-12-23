@@ -14,6 +14,7 @@ _NAMES = (
     "DSV41_PH_LOGHASH",
     "DSV41_RFP2_APC_HALO",
     "DSV41_PH_KEYS_BASE_ONLY",
+    "DSV41_PH_ONE_KEYS_OFF",
 )
 _CUR = {}
 
