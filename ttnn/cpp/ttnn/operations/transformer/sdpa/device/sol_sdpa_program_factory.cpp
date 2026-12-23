@@ -313,9 +313,11 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.kt_in = tile_cb(2u * kv_slot_tiles, k_tile_size, k_df);
         l.v_in = tile_cb(2u * kv_slot_tiles, v_tile_size, v_df);
         l.qkt_im = tile_cb(qk_cap, bf16_tile_size, bf16_df);
-        // Keep prev_out and sum_in in FP32 so long-sequence (5s/10s/15s) L1-acc stays well below RMSE<=0.01
-        // (while dynamic Step 1+3 sub-grouping fits 16 resident slots -> 1 pass at 5s, 2 passes at 15s).
-        l.prev_out = tile_cb(out_cap, state_tile_size, state_df);
+        // Keep prev_out in FP32 when fp32_dest_acc_en is enabled (lossless bf16/HiFi2 long-seq L1-acc, RMSE~0.005-0.007)
+        // and compact to BF16 when fp32_dest_acc_en is off (bf8/LoFi: unlocks 1-pass at 10s and 3-pass at sc_32768).
+        const tt::DataFormat prev_out_df = fp32_dest_acc_en ? state_df : bf16_df;
+        const uint32_t prev_out_tile_size = fp32_dest_acc_en ? state_tile_size : bf16_tile_size;
+        l.prev_out = tile_cb(out_cap, prev_out_tile_size, prev_out_df);
         l.sum_in = tile_cb(stats_cap, state_tile_size, state_df);
         l.max_in = tile_cb(stats_cap, bf16_tile_size, bf16_df);
         l.max_scratch = tile_cb(group_stats_cap, bf16_tile_size, bf16_df);
