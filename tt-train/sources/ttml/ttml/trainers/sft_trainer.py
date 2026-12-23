@@ -126,7 +126,7 @@ class SFTTrainer:
         compute_loss_func: Optional[Callable] = None,
         loss_composer: Any = None,
         attention_mask: Any = None,
-        checkpoint_saver: Optional[Callable[["SFTTrainer", str], Any]] = None,
+        checkpoint_saver: Optional[Callable[["SFTTrainer", str], Optional[str | os.PathLike[str]]]] = None,
         checkpoint_loader: Optional[Callable[["SFTTrainer", str], int]] = None,
         *,
         lr_lambda: Optional[Callable[[int], float]] = None,
@@ -449,11 +449,7 @@ class SFTTrainer:
 
         if self._checkpoint_saver is not None:
             written = self._checkpoint_saver(self, path)
-            if isinstance(written, (str, os.PathLike)):
-                resolved = os.fspath(written)
-                if isinstance(resolved, str):
-                    return resolved
-            return path
+            return path if written is None else os.fspath(written)
 
         state = {}
         for name, param in self.model.parameters().items():

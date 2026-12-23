@@ -4,15 +4,16 @@
 
 """``ttml.trainers.DcpCheckpointing``: SFTTrainer runs saved and resumed with ``ttml.distributed_checkpointing``.
 
-The device-free tests pin configuration validation, coordinator-only rotation (including split distributed launches),
-pre-load header validation, and ``SFTTrainer._save_checkpoint`` return/default behavior. The device tests verify that
-a run interrupted after a save and resumed into a freshly built model ends where the uninterrupted run ends, bit for
-bit, and that a run saved with tensor parallel over two devices resumes on one, its state resharded.
+The device-free tests pin configuration validation, stateless-loader warnings, collective pre-load header validation
+(step + caller identity), ``latest()`` lookup, and ``SFTTrainer._save_checkpoint`` return/default behavior. The device
+tests verify that a run interrupted after a save and resumed into a freshly built model ends where the uninterrupted
+run ends, bit for bit (with warmup, gradient accumulation, dropout RNG, and epoch-boundary wrapping), and that a run
+saved with tensor parallel over two devices resumes on one, its state resharded.
 """
 
 from __future__ import annotations
 
-import os
+import logging
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,15 +23,14 @@ import pytest
 
 import ttml
 import ttml.distributed_checkpointing as dcp
-import ttnn
+from ttml.common.utils import tt_metal_version
 from ttml.datasets import InMemoryDataloader, causal_lm_collate_fn
 from ttml.distributed_checkpointing import _index, _load
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.modules import LoraConfig, LoraModel
 from ttml.parallel import TPStrategy
 from ttml.trainers import DcpCheckpointing, SFTConfig, SFTTrainer, TrainerCallback
-from ttml.trainers.utils import tt_metal_version
-from ttml.trainers.utils.dcp_checkpointing import _stateful
+from ttml.trainers.dcp_checkpointing import _stateful
 
 VOCAB = 64
 SEQ = 32
@@ -46,19 +46,12 @@ class _RecordSaves(TrainerCallback):
         self._out.append(path)
 
 
-@pytest.fixture(autouse=True)
-def _reset_graph_after_device_test(request):
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
-
-
 # ── Device-free unit tests ──
 
 
 def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
     raw = {"run": "a", "nested": {"k": 1}}
-    io = DcpCheckpointing(header=raw, trainable_only=True, keep_last=2)
+    io = DcpCheckpointing(header=raw, trainable_only=True)
     raw["run"] = "mutated"
     raw["nested"]["k"] = 999
     assert io.header == {"run": "a", "nested": {"k": 1}}
@@ -67,76 +60,35 @@ def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
         DcpCheckpointing(header=["bad"])  # type: ignore[arg-type]
     with expect_error(TypeError, "bool"):
         DcpCheckpointing(trainable_only=1)  # type: ignore[arg-type]
-    with expect_error(TypeError, "positive int"):
-        DcpCheckpointing(keep_last=True)  # type: ignore[arg-type]
-    with expect_error(TypeError, "positive int"):
-        DcpCheckpointing(keep_last=2.5)  # type: ignore[arg-type]
-    with expect_error(ValueError, "at least 1"):
-        DcpCheckpointing(keep_last=0)
-    with expect_error(ValueError, "at least 1"):
-        DcpCheckpointing(keep_last=-3)
 
 
-def test_rotate_uses_active_context_coordinator_and_skips_incomplete_or_other_prefixes(
-    tmp_path, monkeypatch, expect_error
-):
-    def _make_complete(name: str, parent: Path = tmp_path) -> Path:
-        p = parent / name
+def test_latest_skips_incomplete_and_validates_path(tmp_path, expect_error):
+    def _make_complete(name: str) -> Path:
+        p = tmp_path / name
         p.mkdir()
         (p / "index.json").write_text("{}", encoding="utf-8")
         return p
 
-    for step in (1, 2, 3, 4):
-        _make_complete(dcp.step_dir_name(step, "run"))
+    _make_complete(dcp.step_dir_name(2, "run"))
+    _make_complete(dcp.step_dir_name(4, "run"))
     _make_complete(dcp.step_dir_name(1, "other"))
     (tmp_path / dcp.step_dir_name(9, "run")).mkdir()  # incomplete (no index.json)
-    # A symlinked complete checkpoint must not count toward keep_last or get passed to rmtree.
-    ext = tmp_path / "external"
-    ext.mkdir()
-    ext_ckpt = _make_complete("ext_ckpt", parent=ext)
-    link_ckpt = tmp_path / dcp.step_dir_name(99, "run")
-    link_ckpt.symlink_to(ext_ckpt)
 
-    io = DcpCheckpointing(keep_last=2)
+    assert DcpCheckpointing.latest(tmp_path, "run") == str(tmp_path / dcp.step_dir_name(4, "run"))
+    assert DcpCheckpointing.latest(tmp_path, "other") == str(tmp_path / dcp.step_dir_name(1, "other"))
+    assert DcpCheckpointing.latest(tmp_path / "missing") is None
 
-    # Non-coordinator rank in the active distributed context must not delete anything.
-    monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
-    monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 1)
-    io._rotate(str(tmp_path), "run")
-    assert len(os.listdir(tmp_path)) == 8
-
-    # Context rank 0 rotates even in a split launch where MPI world rank is nonzero.
-    monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
-    monkeypatch.setattr(ttnn, "distributed_context_world_rank", lambda: 4)
-    io._rotate(str(tmp_path), "run")
-    remaining = sorted(os.listdir(tmp_path))
-    assert remaining == [
-        "external",
-        dcp.step_dir_name(1, "other"),
-        dcp.step_dir_name(3, "run"),
-        dcp.step_dir_name(4, "run"),
-        dcp.step_dir_name(9, "run"),
-        dcp.step_dir_name(99, "run"),
-    ]
-    assert link_ckpt.is_symlink() and ext_ckpt.is_dir()
-
-    # Preserves keep= even when higher-step checkpoints already exist (e.g. restarting a run in the same dir).
-    just_saved = _make_complete(dcp.step_dir_name(1, "run"))
-    io._rotate(str(tmp_path), "run", keep=just_saved)
-    assert just_saved.is_dir()
-
-    # latest() returns None for missing dirs, propagates NotADirectoryError for files, and rejects bytes paths.
-    assert io.latest(tmp_path / "missing") is None
-    assert io.latest(tmp_path, "other") == str(tmp_path / dcp.step_dir_name(1, "other"))
     regular_file = tmp_path / "not_a_dir.pkl"
     regular_file.write_text("hi", encoding="utf-8")
     with expect_error(NotADirectoryError, "Not a directory"):
-        io.latest(regular_file)
+        DcpCheckpointing.latest(regular_file)
     with expect_error(TypeError, "checkpoint_dir must be str or os.PathLike"):
-        io.latest(str(tmp_path).encode())  # type: ignore[arg-type]
+        DcpCheckpointing.latest(str(tmp_path).encode())  # type: ignore[arg-type]
 
 
-def test_save_saver_loader_directory_header_precedence_and_version_fallback(tmp_path, monkeypatch, expect_error):
+def test_save_saver_directory_header_precedence_stateless_warning_and_version_fallback(
+    tmp_path, monkeypatch, caplog, expect_error
+):
     import importlib.metadata
 
     calls: list[tuple[tuple, dict]] = []
@@ -149,12 +101,10 @@ def test_save_saver_loader_directory_header_precedence_and_version_fallback(tmp_
         return SimpleNamespace(path=str(p))
 
     monkeypatch.setattr(dcp, "save", _fake_save)
-    monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
 
     io = DcpCheckpointing(
         header={"step": 999, "tt_metal_version": "override", "run": "exp"},
         trainable_only=True,
-        keep_last=None,
     )
     trainer = SimpleNamespace(
         model="m",
@@ -173,35 +123,21 @@ def test_save_saver_loader_directory_header_precedence_and_version_fallback(tmp_
         with expect_error(ValueError, "trainer.step"):
             io.save(bad_trainer, tmp_path / "bad")
 
-    # Authoritative step & tt_metal_version override caller header; non-stateful dataloader becomes None.
-    out = io.save(trainer, tmp_path / "custom_dir")
-    assert out == str(tmp_path / "custom_dir")
-    assert calls[-1][1]["header"]["step"] == 2
-    assert calls[-1][1]["header"]["tt_metal_version"] != "override"
-    assert calls[-1][1]["header"]["run"] == "exp"
-    assert calls[-1][1]["dataloader"] is None
-    assert calls[-1][1]["overwrite"] is True and calls[-1][1]["trainable_only"] is True
+    # Authoritative step & tt_metal_version override caller header; stateless loader warns once and becomes None.
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        out = io.save(trainer, tmp_path / "custom_dir")
+        s2 = io.saver(trainer, str(tmp_path / "ignored.pkl"))
+    assert out == str(tmp_path / "custom_dir") and Path(s2).is_dir()
+    warnings = [r.message for r in caplog.records if "will not record dataloader position" in r.message]
+    assert len(warnings) == 1, "stateless dataloader warning should fire once per DcpCheckpointing instance"
+    assert calls[0][1]["header"]["step"] == 2
+    assert calls[0][1]["header"]["tt_metal_version"] != "override"
+    assert calls[0][1]["header"]["run"] == "exp"
+    assert calls[0][1]["dataloader"] is None
+    assert calls[0][1]["overwrite"] is True and calls[0][1]["trainable_only"] is True
 
-    # saver() ignores proposed path and keeps all checkpoints when keep_last=None.
-    s2 = io.saver(trainer, str(tmp_path / "ignored.pkl"))
-    trainer.step = 4
-    s4 = io.saver(trainer, str(tmp_path / "ignored2.pkl"))
-    assert Path(s2).is_dir() and Path(s4).is_dir()
-
-    # saver() with keep_last=1 never deletes the just-saved lower-step checkpoint when higher-step ckpts exist.
-    io_keep = DcpCheckpointing(keep_last=1)
-    trainer.step = 1
-    s1 = io_keep.saver(trainer)
-    assert Path(s1).is_dir() and Path(s4).is_dir() and not Path(s2).exists()
-
-    # save() and load() pass directory straight to dcp (no pre-fspath crash on None, preserving collective check).
-    seen_none: list[object] = []
-    monkeypatch.setattr(
-        dcp, "load", lambda d, **kw: (seen_none.append(d), dcp.LoadResult(str(d), {"step": 5}, {}, [], [], []))[1]
-    )
-    assert io.loader(trainer, Path(s1)) == 5
-    io.load(trainer, None)  # type: ignore[arg-type]
-    assert seen_none[-1] is None
+    stateful_loader = SimpleNamespace(get_state_dict=lambda: {}, set_state_dict=lambda _s: None)
+    assert _stateful([1, 2]) is None and _stateful(stateful_loader) is stateful_loader
 
     # tt_metal_version() falls back to "unknown" when ttnn metadata is unavailable.
     monkeypatch.setattr(
@@ -212,9 +148,9 @@ def test_save_saver_loader_directory_header_precedence_and_version_fallback(tmp_
     assert tt_metal_version() == "unknown"
 
 
-def test_load_validates_step_header_before_mutating_state(tmp_path, monkeypatch, expect_error):
+def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path, monkeypatch, expect_error):
     trainer = SimpleNamespace(model="m", optimizer="opt", train_dataloader=[1, 2, 3])
-    io = DcpCheckpointing(trainable_only=True)
+    io = DcpCheckpointing(header={"model": "llama-1b"}, trainable_only=True)
 
     def _write_ckpt(name: str, user_header: dict) -> Path:
         ckpt = tmp_path / name
@@ -240,61 +176,35 @@ def test_load_validates_step_header_before_mutating_state(tmp_path, monkeypatch,
 
     # Missing, non-int, and negative 'step' fail inside dcp.load()'s collective pre-load check before device work.
     with expect_error(dcp.CheckpointError, "missing required 'step'") as exc:
-        io.load(trainer, _write_ckpt("no_step", {"run": "no_step"}))
-    assert isinstance(exc.value.__cause__, ValueError)
-    assert not resharded
+        io.load(trainer, _write_ckpt("no_step", {"model": "llama-1b"}))
+    assert isinstance(exc.value.__cause__, ValueError) and not resharded
 
     with expect_error(dcp.CheckpointError, "must be an int") as exc:
-        io.load(trainer, _write_ckpt("bool_step", {"step": True}))
-    assert isinstance(exc.value.__cause__, ValueError)
-    assert not resharded
+        io.load(trainer, _write_ckpt("bool_step", {"step": True, "model": "llama-1b"}))
+    assert isinstance(exc.value.__cause__, ValueError) and not resharded
 
     with expect_error(dcp.CheckpointError, "non-negative") as exc:
-        io.load(trainer, _write_ckpt("neg_step", {"step": -1}))
-    assert isinstance(exc.value.__cause__, ValueError)
-    assert not resharded
+        io.load(trainer, _write_ckpt("neg_step", {"step": -1, "model": "llama-1b"}))
+    assert isinstance(exc.value.__cause__, ValueError) and not resharded
+
+    # Mismatched caller header identity fails collectively before any FSDP resharding or weight mutation.
+    with expect_error(dcp.CheckpointError, "does not match expected header.*model") as exc:
+        io.load(trainer, _write_ckpt("wrong_model", {"step": 7, "model": "llama-8b"}))
+    assert isinstance(exc.value.__cause__, ValueError) and not resharded
 
     # Missing/incomplete checkpoint directories still fail through dcp.load()'s collective error handling.
     with expect_error(dcp.IncompleteCheckpointError, "not a complete checkpoint"):
         io.load(trainer, tmp_path / "missing")
     assert not resharded
 
-    # Even with a plain (non-stateful) iterable dataloader, load() explicitly requests RNG restoration (rng=True),
-    # so a checkpoint missing train_state/rng fails with MissingKeyError before touching device state.
+    # Matching header + valid step proceeds past validate_header; even with a plain iterable dataloader, load()
+    # requests RNG restoration (rng=True), so a checkpoint lacking train_state/rng fails with MissingKeyError.
     with expect_error(dcp.MissingKeyError, "train_state/rng"):
-        io.load(trainer, _write_ckpt("valid_step_no_rng", {"step": 7}))
+        io.load(trainer, _write_ckpt("valid_header_no_rng", {"step": 7, "model": "llama-1b"}))
     assert not resharded
 
-    # Happy path forwards rng=True, trainable_only, _stateful(dataloader), and validate_header, returning int step.
-    loaded: list[tuple[tuple, dict]] = []
 
-    def _fake_load(*args, **kwargs):
-        loaded.append((args, kwargs))
-        kwargs["validate_header"]({"step": 7})
-        return dcp.LoadResult(str(tmp_path), {"step": 7}, {}, [], [], [])
-
-    monkeypatch.setattr(dcp, "load", _fake_load)
-    assert io.load(trainer, tmp_path) == 7
-    assert loaded[0][1]["dataloader"] is None
-    assert loaded[0][1]["rng"] is True
-    assert loaded[0][1]["trainable_only"] is True
-    assert callable(loaded[0][1]["validate_header"])
-
-    loaded.clear()
-    stateful_loader = SimpleNamespace(get_state_dict=lambda: {}, set_state_dict=lambda _s: None)
-    assert _stateful([1, 2]) is None and _stateful(stateful_loader) is stateful_loader
-    trainer_stateful = SimpleNamespace(model="m", optimizer="opt", train_dataloader=stateful_loader)
-    assert io.load(trainer_stateful, tmp_path) == 7
-    assert loaded[0][1]["dataloader"] is stateful_loader
-    assert loaded[0][1]["rng"] is True
-    assert loaded[0][1]["trainable_only"] is True
-
-
-def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monkeypatch):
-    class _BytesPath:
-        def __fspath__(self) -> bytes:
-            return b"/tmp/bytes_path"
-
+def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monkeypatch, expect_error):
     class _FakeParam:
         def __init__(self, arr: np.ndarray) -> None:
             self._arr = arr
@@ -320,7 +230,8 @@ def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monk
     assert _make_stub(lambda _t, _p: str(tmp_path / "custom"))._save_checkpoint() == str(tmp_path / "custom")
     assert _make_stub(lambda _t, _p: tmp_path / "path_obj")._save_checkpoint() == str(tmp_path / "path_obj")
     assert _make_stub(lambda _t, _p: None)._save_checkpoint() == default_path
-    assert _make_stub(lambda _t, _p: _BytesPath())._save_checkpoint() == default_path
+    with expect_error(TypeError, "expected str, bytes or os.PathLike"):
+        _make_stub(lambda _t, _p: SimpleNamespace(path="not_a_path"))._save_checkpoint()
 
     # Default saver writes a checkpoint that SFTTrainer.load_checkpoint restores.
     written = _make_stub(None)._save_checkpoint()
@@ -347,7 +258,7 @@ def _dataset(n: int = 24) -> list[dict]:
     return [{"input_ids": row[:-1].tolist(), "labels": row[1:].tolist()} for row in tokens]
 
 
-def _model(seed: int, lora: bool = False, tp_strategy: TPStrategy = TPStrategy.NONE):
+def _model(seed: int, lora: bool = False, tp_strategy: TPStrategy = TPStrategy.NONE, dropout: float = 0.0):
     ttml.manual_seed(seed)
     np.random.seed(seed)  # LoRA's A is drawn from numpy's global generator
     model = Llama(
@@ -359,6 +270,8 @@ def _model(seed: int, lora: bool = False, tp_strategy: TPStrategy = TPStrategy.N
             intermediate_size=64,
             vocab_size=VOCAB,
             max_position_embeddings=SEQ,
+            attention_dropout=dropout,
+            mlp_dropout=dropout,
             tp_strategy=tp_strategy,
         )
     )
@@ -368,10 +281,19 @@ def _model(seed: int, lora: bool = False, tp_strategy: TPStrategy = TPStrategy.N
 
 
 def _trainer(
-    model, checkpoint_dir, io: DcpCheckpointing | None, save_interval: int = 0, callbacks=None, max_steps: int = STEPS
+    model,
+    checkpoint_dir,
+    io: DcpCheckpointing | None,
+    save_interval: int = 0,
+    callbacks=None,
+    max_steps: int = STEPS,
+    *,
+    dataset_size: int = 24,
+    gradient_accumulation_steps: int = 1,
+    warmup_steps: int = 0,
 ):
     loader = InMemoryDataloader(
-        _dataset(), partial(causal_lm_collate_fn, seq_len=SEQ), batch_size=BATCH, shuffle=True, seed=1
+        _dataset(dataset_size), partial(causal_lm_collate_fn, seq_len=SEQ), batch_size=BATCH, shuffle=True, seed=1
     )
     return SFTTrainer(
         model,
@@ -379,6 +301,8 @@ def _trainer(
         None,
         SFTConfig(
             max_steps=max_steps,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            warmup_steps=warmup_steps,
             eval_interval=0,
             save_interval=save_interval,
             checkpoint_dir=str(checkpoint_dir),
@@ -401,16 +325,19 @@ def _state(model) -> dict[str, bytes]:
 @pytest.mark.requires_device
 @pytest.mark.parametrize("lora", [False, True], ids=["full", "lora"])
 def test_a_resumed_run_ends_where_the_uninterrupted_one_does(tmp_path, lora):
-    straight = _model(seed=0, lora=lora)
-    _trainer(straight, tmp_path / "unused", None).train()
+    """Bit-exact resume across warmup, gradient accumulation, dropout RNG, and epoch boundaries (3 batches/epoch,
+    GA=2 -> 4 steps consume 8 batches across 3 epochs)."""
+    run_kwargs = dict(dataset_size=3 * BATCH, gradient_accumulation_steps=2, warmup_steps=2)
+    straight = _model(seed=0, lora=lora, dropout=0.1)
+    _trainer(straight, tmp_path / "unused", None, **run_kwargs).train()
 
     io = DcpCheckpointing(header={"run": "test"}, trainable_only=lora)
-    first = _model(seed=0, lora=lora)
-    _trainer(first, tmp_path / "ckpt", io, save_interval=2, max_steps=2).train()
+    first = _model(seed=0, lora=lora, dropout=0.1)
+    _trainer(first, tmp_path / "ckpt", io, save_interval=2, max_steps=2, **run_kwargs).train()
 
     # A fresh process would rebuild the model (and, for LoRA, reload its base) before resuming.
-    resumed = _model(seed=1 if not lora else 0, lora=lora)
-    trainer = _trainer(resumed, tmp_path / "ckpt", io)
+    resumed = _model(seed=1 if not lora else 0, lora=lora, dropout=0.1)
+    trainer = _trainer(resumed, tmp_path / "ckpt", io, **run_kwargs)
     latest = io.latest(str(tmp_path / "ckpt"))
     assert latest is not None and latest.endswith("step_0000002")
     assert trainer.load_checkpoint(latest) == 2
@@ -441,17 +368,6 @@ def test_the_header_names_the_step_and_the_tt_metal_build(tmp_path):
     header = dcp.read_header(str(tmp_path / "step_0000002"))
     assert header["step"] == 2 and header["model_config"] == {"hidden_size": 64}
     assert header["tt_metal_version"] not in ("", "unknown")
-
-
-@pytest.mark.requires_device
-def test_keep_last_rotates_and_a_save_cut_short_is_skipped(tmp_path):
-    saves: list[str] = []
-    io = DcpCheckpointing(keep_last=2)
-    _trainer(_model(seed=0), tmp_path, io, save_interval=1, callbacks=[_RecordSaves(saves)]).train()
-    assert sorted(os.listdir(tmp_path)) == ["step_0000003", "step_0000004"]
-    assert saves == [str(tmp_path / dcp.step_dir_name(step)) for step in range(1, STEPS + 1)], "on_save gets the dir"
-    (tmp_path / "step_0000009").mkdir()  # a save that died before writing its index
-    assert io.latest(str(tmp_path)).endswith("step_0000004")
 
 
 @pytest.mark.requires_device

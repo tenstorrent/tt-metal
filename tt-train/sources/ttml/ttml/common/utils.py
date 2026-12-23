@@ -257,6 +257,17 @@ def get_tt_metal_runtime_root() -> str:
     )
 
 
+def tt_metal_version() -> str:
+    """Return the installed ``ttnn`` package version (``X.Y.Z.devN`` on clean builds, with ``+g<hash>`` on dirty
+    trees), or ``"unknown"`` when package metadata is unavailable."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("ttnn")
+    except PackageNotFoundError:
+        return "unknown"
+
+
 def round_up_to_tile(value: int, tile: int = 32) -> int:
     """Round up value to nearest multiple of tile size.
 
