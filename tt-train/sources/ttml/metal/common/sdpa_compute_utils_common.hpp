@@ -12,6 +12,11 @@
 #ifdef TRISC_MATH
 #ifdef ARCH_BLACKHOLE
 
+// With the original version of sdpa_exp_21f_tti, exp(0) = 1.001953125f, which is 0.2% too large.
+// When using bf16 accumulation dest register, this is not a problem because the result is rounded to 1.0f
+// With float32 accumulation dest register, as in tt-train, the value remains 1.001953125, which is 0.2% too large.
+// To solve the issue, we redefined the implementation and set the c0 coefficient to 1.0f exactly.
+//
 // SDPA's copy of the shared TTI exp, _sfpu_exp_21f_bf16_tti_ (ckernel_sfpu_exp.h), without its scale paths (the
 // scale is folded into LREG12 by sdpa_calculate_exponential_face_init). It computes 2^frac as
 // c0 + f * (c1 + f * c2), and adds two options:
