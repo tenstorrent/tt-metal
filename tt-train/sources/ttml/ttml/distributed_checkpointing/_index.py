@@ -391,11 +391,25 @@ def _scalar_from_json(value: dict) -> Any:
 _DIR_NAME = re.compile(r"^(?:(?P<prefix>.+)_)?step_(?P<step>\d+)$")
 
 
+def validate_prefix(prefix: str) -> str:
+    """Validate a checkpoint directory *prefix*: must be a ``str`` without path separators or DCP staging markers."""
+    if not isinstance(prefix, str):
+        raise TypeError(f"prefix must be str, got {type(prefix).__name__}")
+    if os.sep in prefix or (os.altsep and os.altsep in prefix):
+        raise ValueError(f"prefix must not contain path separators, got {prefix!r}")
+    if PARTIAL_MARK in prefix or REPLACED_MARK in prefix:
+        raise ValueError(
+            f"prefix must not contain reserved markers {PARTIAL_MARK!r} or {REPLACED_MARK!r}, got {prefix!r}"
+        )
+    return prefix
+
+
 def step_dir_name(step: int, prefix: str = "") -> str:
     """``step_0001000``, or ``<prefix>_step_0001000``. ``step`` must not be negative: ``parse_dir_name`` and
     ``find_latest`` would not recognize the name."""
     if int(step) < 0:
         raise ValueError(f"step_dir_name: step must not be negative, got {step}")
+    validate_prefix(prefix)
     name = f"step_{int(step):07d}"
     return f"{prefix}_{name}" if prefix else name
 

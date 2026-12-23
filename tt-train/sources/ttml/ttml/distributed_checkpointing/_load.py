@@ -456,7 +456,7 @@ def load(
     threads: int | None = None,
     trainable_only: bool = False,
     ranks: list[int] | None = None,
-    validate_header: Callable[[Mapping[str, Any]], Any] | None = None,
+    validate_header: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> LoadResult:
     """Restore ``model`` and ``optimizer`` in place from the checkpoint directory ``ckpt_dir``.
 
@@ -488,9 +488,10 @@ def load(
     Everything that can be checked without reading tensor data is checked before the first tensor is placed: keys,
     shapes, dtypes, layouts, param groups, the sizes of the data files and the stored RNG state. When
     ``validate_header`` is given, it is called with a deep copy of the checkpoint's user header dict inside the
-    pre-load check phase, before any FSDP resharding, device work or state mutation; any exception it raises fails the
-    load collectively on every rank as a ``CheckpointError`` (with the original exception as ``__cause__`` on the
-    failing rank). A failure after that (a
+    pre-load check phase, before any FSDP resharding, device work or state mutation (its return value is ignored;
+    raise an exception to reject). Any exception it raises fails the load collectively on every rank (as its
+    ``CheckpointError`` subclass when it raises an exported one, or wrapped in ``CheckpointError`` with the original
+    exception as ``__cause__`` on the failing rank). A failure after that (a
     read error, the device out of memory) leaves the model and optimizer partly restored; the ``CheckpointError`` raised
     then says, on every rank, how many tensors each rank that placed any had placed, and the model should be loaded
     again or discarded. On a mesh several ranks share, the ranks may then have placed different tensors, and such a mesh

@@ -1357,6 +1357,75 @@ def test_validate_header_fails_collectively_before_any_device_work(tmp_path, mon
         assert "ckpt_dir must be str or os.PathLike[str]" in str(err), (rank, str(err))
     assert save_resharded == []
 
+    # Reserved staging/replaced markers and unsafe target paths ("" / "." / "..") also fail collectively on save.
+    for bad_target, expected_msg in (
+        (str(tmp_path / "run.partial-1"), "reserved markers"),
+        (str(tmp_path / "run.replaced-1"), "reserved markers"),
+        ("", "must name a checkpoint directory"),
+        (".", "must name a checkpoint directory"),
+        ("..", "must name a checkpoint directory"),
+        ("/", "filesystem root"),
+    ):
+
+        def _save_bad_on_rank_1(group, _fake, bad=bad_target):
+            this.group = group
+            return _save.save(bad if group.rank == 1 else save_path, model=object())
+
+        _, bad_errors = _run_ranks(4, _save_bad_on_rank_1)
+        assert set(bad_errors) == {0, 1, 2, 3}, (bad_target, bad_errors)
+        for rank, err in bad_errors.items():
+            assert type(err) is CheckpointError, (bad_target, rank, type(err))
+            assert "checking the arguments failed on rank(s) [1] of 4" in str(err), (bad_target, rank, str(err))
+            assert expected_msg in str(err), (bad_target, rank, str(err))
+    assert save_resharded == []
+
+    # DcpCheckpointing.save() and .saver() validate trainer.step / checkpoint_prefix collectively across ranks.
+    from ttml.trainers import DcpCheckpointing
+
+    monkeypatch.setattr(_coordinator, "current_group", lambda ranks=None: this.group)
+    dcp_save_called: list[int] = []
+    monkeypatch.setattr(dcp, "save", lambda *a, **kw: dcp_save_called.append(this.group.rank))
+    io = DcpCheckpointing()
+
+    def _dcp_save_bad_step_on_rank_3(group, _fake):
+        this.group = group
+        tr = SimpleNamespace(
+            model=object(),
+            optimizer=None,
+            train_dataloader=None,
+            step=-1 if group.rank == 3 else 2,
+            config=SimpleNamespace(checkpoint_dir=str(tmp_path), checkpoint_prefix="run"),
+        )
+        return io.save(tr, save_path)
+
+    _, step_errors = _run_ranks(4, _dcp_save_bad_step_on_rank_3)
+    assert set(step_errors) == {0, 1, 2, 3}, step_errors
+    for rank, err in step_errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "preparing the checkpoint failed on rank(s) [3] of 4" in str(err), (rank, str(err))
+        assert "trainer.step must be non-negative" in str(err), (rank, str(err))
+
+    def _dcp_saver_bad_prefix_on_rank_2(group, _fake):
+        this.group = group
+        tr = SimpleNamespace(
+            model=object(),
+            optimizer=None,
+            train_dataloader=None,
+            step=2,
+            config=SimpleNamespace(
+                checkpoint_dir=str(tmp_path), checkpoint_prefix="bad.partial-1" if group.rank == 2 else "run"
+            ),
+        )
+        return io.saver(tr)
+
+    _, prefix_errors = _run_ranks(4, _dcp_saver_bad_prefix_on_rank_2)
+    assert set(prefix_errors) == {0, 1, 2, 3}, prefix_errors
+    for rank, err in prefix_errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "preparing the checkpoint failed on rank(s) [2] of 4" in str(err), (rank, str(err))
+        assert "reserved markers" in str(err), (rank, str(err))
+    assert dcp_save_called == []
+
     # Re-bind load_body's current_group for the deep-copy isolation check.
     _, path2, _, _, _, load_body2 = _four_rank_load(tmp_path / "copy_check", monkeypatch)
     header_path2 = os.path.join(path2, "header.json")

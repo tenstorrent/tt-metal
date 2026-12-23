@@ -37,6 +37,8 @@ from ._coordinator import (
 )
 from ._errors import CheckpointError, CheckpointFatalError
 from ._index import (
+    PARTIAL_MARK,
+    REPLACED_MARK,
     FileRecord,
     begin_staging,
     check_json,
@@ -341,7 +343,17 @@ def save(
         resolved = os.fspath(ckpt_dir)
         if not isinstance(resolved, str):
             raise TypeError(f"ckpt_dir must be str or os.PathLike[str], got {type(resolved).__name__}")
+        if not resolved or os.path.normpath(resolved) in ("", ".", ".."):
+            raise ValueError(f"ckpt_dir must name a checkpoint directory, not {resolved!r}")
         target = os.path.abspath(resolved)
+        if os.path.dirname(target) == target:
+            raise ValueError(f"ckpt_dir cannot be a filesystem root: {target!r}")
+        base = os.path.basename(target)
+        if PARTIAL_MARK in base or REPLACED_MARK in base:
+            raise ValueError(
+                f"checkpoint directory name {base!r} cannot contain reserved markers {PARTIAL_MARK!r} or "
+                f"{REPLACED_MARK!r}"
+            )
         user_header = check_json("header", header or {})
         train_state = capture_train_state(scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
         # Read off the open mesh, no device work: checked across the ranks once the phase has passed.
