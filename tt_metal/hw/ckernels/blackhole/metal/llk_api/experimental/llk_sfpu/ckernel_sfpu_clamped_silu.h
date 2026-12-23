@@ -53,21 +53,54 @@ inline void calculate_clamped_silu_gate(std::uint32_t limit_bits, std::uint32_t 
 // Up activation: clamp(x, -limit, limit) + 1.0
 template <bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_clamped_up(std::uint32_t limit_bits) {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat limit_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(limit_bits));
-        sfpi::vFloat neg_limit = sfpi::setsgn(limit_f, 1);
+    sfpi::vFloat limit_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(limit_bits));
+#pragma GCC unroll 4
+    for (int d = 0; d < (ITERATIONS / 2) * 2; d += 2) {
+        sfpi::vFloat x0 = sfpi::dst_reg[0];
+        sfpi::vFloat x1 = sfpi::dst_reg[1];
 
-        x = sfpi::clamp(x, neg_limit, limit_f);
+        sfpi::vFloat a0 = sfpi::abs(x0);
+        sfpi::vFloat a1 = sfpi::abs(x1);
 
-        sfpi::vFloat result = x + 1.0f;
+        v_if (a0 > limit_f) {
+            a0 = limit_f;
+        }
+        v_endif;
+
+        v_if (a1 > limit_f) {
+            a1 = limit_f;
+        }
+        v_endif;
+
+        sfpi::vFloat r0 = sfpi::copysgn(a0, x0);
+        sfpi::vFloat r1 = sfpi::copysgn(a1, x1);
+
+        r0 = r0 + 1.0f;
+        r1 = r1 + 1.0f;
 
         if constexpr (!is_fp32_dest_acc_en) {
-            result = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest));
+            r0 = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(r0, sfpi::RoundMode::Nearest));
+            r1 = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(r1, sfpi::RoundMode::Nearest));
         }
 
-        sfpi::dst_reg[0] = result;
+        sfpi::dst_reg[0] = r0;
+        sfpi::dst_reg[1] = r1;
+        sfpi::dst_reg += 2;
+    }
+
+    if constexpr (ITERATIONS % 2 != 0) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat a = sfpi::abs(x);
+        v_if (a > limit_f) {
+            a = limit_f;
+        }
+        v_endif;
+        sfpi::vFloat r = sfpi::copysgn(a, x);
+        r = r + 1.0f;
+        if constexpr (!is_fp32_dest_acc_en) {
+            r = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest));
+        }
+        sfpi::dst_reg[0] = r;
         sfpi::dst_reg++;
     }
 }
@@ -75,21 +108,50 @@ inline void calculate_clamped_up(std::uint32_t limit_bits) {
 // Clamp-only activation: clamp(x, -limit, limit).
 template <bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_clamped(std::uint32_t limit_bits) {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat limit_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(limit_bits));
-        sfpi::vFloat neg_limit = sfpi::setsgn(limit_f, 1);
+    sfpi::vFloat limit_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(limit_bits));
+#pragma GCC unroll 4
+    for (int d = 0; d < (ITERATIONS / 2) * 2; d += 2) {
+        sfpi::vFloat x0 = sfpi::dst_reg[0];
+        sfpi::vFloat x1 = sfpi::dst_reg[1];
 
-        x = sfpi::clamp(x, neg_limit, limit_f);
+        sfpi::vFloat a0 = sfpi::abs(x0);
+        sfpi::vFloat a1 = sfpi::abs(x1);
 
-        sfpi::vFloat result = x;
+        v_if (a0 > limit_f) {
+            a0 = limit_f;
+        }
+        v_endif;
+
+        v_if (a1 > limit_f) {
+            a1 = limit_f;
+        }
+        v_endif;
+
+        sfpi::vFloat r0 = sfpi::copysgn(a0, x0);
+        sfpi::vFloat r1 = sfpi::copysgn(a1, x1);
 
         if constexpr (!is_fp32_dest_acc_en) {
-            result = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest));
+            r0 = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(r0, sfpi::RoundMode::Nearest));
+            r1 = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(r1, sfpi::RoundMode::Nearest));
         }
 
-        sfpi::dst_reg[0] = result;
+        sfpi::dst_reg[0] = r0;
+        sfpi::dst_reg[1] = r1;
+        sfpi::dst_reg += 2;
+    }
+
+    if constexpr (ITERATIONS % 2 != 0) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat a = sfpi::abs(x);
+        v_if (a > limit_f) {
+            a = limit_f;
+        }
+        v_endif;
+        sfpi::vFloat r = sfpi::copysgn(a, x);
+        if constexpr (!is_fp32_dest_acc_en) {
+            r = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest));
+        }
+        sfpi::dst_reg[0] = r;
         sfpi::dst_reg++;
     }
 }
