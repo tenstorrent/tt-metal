@@ -107,12 +107,14 @@ private:
 
     // Where block j_ of this direction sits in a producer's loops.
     void load_block() {
-        const uint32_t step = j_ / kBlocksPerStep;
-        const uint32_t within = j_ % kBlocksPerStep;
-        stripe_ = mmrs::step_stripe(step, ring_index_, ring_size, dir);
-        mb_ = within / kNBlocksInDir;
-        nb_ = mmrs::nth_block_in_direction(within % kNBlocksInDir, num_dirs, dir);
-        block_ = (step * N_blocks * M_blocks) + (mb_ * N_blocks) + nb_;
+        if constexpr (kBlocksPerStep != 0) {  // a direction without blocks has none to load
+            const uint32_t step = j_ / kBlocksPerStep;
+            const uint32_t within = j_ % kBlocksPerStep;
+            stripe_ = mmrs::step_stripe(step, ring_index_, ring_size, dir);
+            mb_ = within / kNBlocksInDir;
+            nb_ = mmrs::nth_block_in_direction(within % kNBlocksInDir, num_dirs, dir);
+            block_ = (step * N_blocks * M_blocks) + (mb_ * N_blocks) + nb_;
+        }
     }
 
     // The current producer's region of the block; false if it is empty.
@@ -229,6 +231,8 @@ void kernel_main() {
     constexpr uint32_t taken_semaphore_id = get_compile_time_arg_val(16);
     // Blocks are read from the producers' output CBs (otherwise from this device's persistent buffer).
     constexpr bool stage_in_l1 = get_compile_time_arg_val(17) == 1;
+    // The buffer may be fresh memory: nobody writes into a device's buffer before it has entered the call.
+    constexpr bool start_barrier = get_compile_time_arg_val(18) == 1;
     constexpr uint32_t block_bytes = M_block_tiles * N_block_tiles * tile_size;
     // The slots are split into a filling and a sending half.
     static_assert(slot_packets >= 2 && slot_packets % 2 == 0 && slot_packets <= 32);
@@ -246,6 +250,11 @@ void kernel_main() {
     // This direction's global semaphore, at the same L1 address on every core of every device.
     const uint32_t landed_sem_addr = get_arg_val<uint32_t>(argidx++);
     const uint32_t ring_index = get_arg_val<uint32_t>(argidx++);
+    // With start_barrier: its global semaphore, and the sender on the neighbour that writes into this device's
+    // buffer over this link.
+    const uint32_t barrier_sem_addr = start_barrier ? get_arg_val<uint32_t>(argidx++) : 0;
+    const uint32_t barrier_peer_noc_x = start_barrier ? get_arg_val<uint32_t>(argidx++) : 0;
+    const uint32_t barrier_peer_noc_y = start_barrier ? get_arg_val<uint32_t>(argidx++) : 0;
     tt::tt_fabric::RoutingPlaneConnectionManager connection;
     tt::tt_fabric::common::experimental::open_connections(connection, 1, argidx);
     const uint32_t num_producers = get_arg_val<uint32_t>(argidx++);
@@ -312,6 +321,20 @@ void kernel_main() {
         router.send_current_slot_stateful_non_blocking_from_address(header_addr, bytes);
         --free_router_slots;
     };
+
+    if constexpr (start_barrier) {
+        // Tell the sender that writes into this device's buffer over this link that the device is in the call,
+        // and wait for the same word from it before writing into its device's buffer.
+        Header barrier_header = PacketHeaderPool::allocate_header(1);
+        fabric_api::fabric_unicast_noc_unicast_atomic_inc_set_state<
+            UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
+            barrier_header, 1, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0u, 1u});
+        route_header(barrier_header);
+        barrier_header->command_fields.unicast_seminc.noc_address =
+            safe_get_noc_addr(barrier_peer_noc_x, barrier_peer_noc_y, barrier_sem_addr, edm_to_local_chip_noc);
+        send_packet(reinterpret_cast<uint32_t>(barrier_header), sizeof(PACKET_HEADER_TYPE));
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem_addr), 1);
+    }
 
     using Cursor = UnitCursor<ring_size, stripe_tiles, m_piece_tiles, M_blocks, N_blocks, num_dirs, dir>;
     Cursor cursor(producers, num_producers, ring_index);
@@ -469,6 +492,11 @@ void kernel_main() {
         landed = in_flight;
     }
 
+    if constexpr (start_barrier) {
+        // Only this call's count: the neighbour may already have sent the next call's.
+        noc_async_writes_flushed();
+        noc_semaphore_inc(get_noc_addr(barrier_sem_addr), -1);
+    }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
     tt::tt_fabric::common::experimental::close_connections(connection);

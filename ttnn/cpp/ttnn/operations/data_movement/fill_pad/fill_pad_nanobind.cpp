@@ -49,6 +49,9 @@ void bind_fill_pad_op(nb::module_& mod) {
             ``BFLOAT8_B`` and ``BFLOAT4_B`` tensors need a last dimension that is a multiple of 16, or a `fill_value`
             of 0.
 
+            On Quasar, the input must be a ``BFLOAT16`` or ``FLOAT32`` tensor, and the output must be ``BFLOAT16`` or
+            ``FLOAT32``.
+
         Memory Support:
             - Interleaved: DRAM and L1
             - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1, for a tensor whose dimensions other than the last two are all 1
