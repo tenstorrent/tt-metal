@@ -197,8 +197,7 @@ __attribute__((noinline, optimize("Os"))) abi::StreamRefusal check_stream_blocks
     return abi::STREAM_ACCEPTED;
 }
 
-__attribute__((noinline, optimize("Os"))) void load_stream_desc(
-    StreamState& st, uint32_t slot, uint32_t desc_addr, uint32_t init_seq) {
+__attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st, uint32_t slot, uint32_t desc_addr) {
     const volatile abi::StreamDesc* src =
         reinterpret_cast<const volatile abi::StreamDesc*>(desc_addr != 0u ? desc_addr : l1::stream_desc_addr(slot, 0));
     st.desc.dram_src_base = src->dram_src_base;
