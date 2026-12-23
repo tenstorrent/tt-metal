@@ -32,7 +32,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.experimental.mol1.config import Mol1Config, Mol1ParallelConfig
+from models.experimental.mol1.config import Mol1Config, Mol1ParallelConfig, resolve_mol1_config
 from models.experimental.mol1.features import (
     DiffusionNoisePack,
     InferenceNoiseScheduler,
@@ -180,10 +180,11 @@ class Mol1Pipeline:
         config: Optional[Mol1Config] = None,
         parallel_config: Optional[Mol1ParallelConfig] = None,
         high_precision: Optional[bool] = None,
+        precision_mode: Optional[str] = None,
     ) -> None:
         ensure_mesh_device(mesh_device)
         self.mesh_device = mesh_device
-        self.config = config or Mol1Config()
+        self.config = resolve_mol1_config(config=config, precision_mode=precision_mode)
         if parallel_config is None:
             num_dev = int(mesh_device.get_num_devices())
             parallel_config = (
@@ -203,7 +204,7 @@ class Mol1Pipeline:
             sigma_data=cfg.sigma_data,
         )
 
-        # Trunk modules (lossless BF16 HiFi2 by default, gated by MOL1_BF16_HIFI4=1;
+        # Trunk modules (lossless BF16 HiFi3 by default, or opt-in low_precision via Mol1Config.low_precision();
         # FP32 internal geometry/residuals/single-track always stay HiFi4)
         self.input_embedder = TTInputFeatureEmbedder(
             c_atom=cfg.c_atom,
@@ -234,6 +235,7 @@ class Mol1Pipeline:
             mesh_device=mesh_device,
             dtype=cfg.trunk_dtype,
             high_precision=self.high_precision,
+            op_precision=cfg.trunk_precision,
         )
         self.msa_module = TTMSAModule(
             n_blocks=cfg.msa_n_blocks,
@@ -245,6 +247,7 @@ class Mol1Pipeline:
             mesh_device=mesh_device,
             dtype=cfg.trunk_dtype,
             high_precision=self.high_precision,
+            op_precision=cfg.trunk_precision,
         )
         self.pairformer_stack = TTPairformerStack(
             n_blocks=cfg.pairformer_n_blocks,
@@ -260,6 +263,7 @@ class Mol1Pipeline:
             dtype=cfg.trunk_dtype,
             single_dtype=cfg.trunk_single_dtype,
             high_precision=self.high_precision,
+            op_precision=cfg.trunk_precision,
         )
         self.trunk_recycling_init = TTTrunkRecyclingInit(
             c_s=cfg.c_s,
@@ -270,7 +274,9 @@ class Mol1Pipeline:
             high_precision=True,
         )
 
-        # Diffusion, Distogram, and ConfidenceHead (lossless FP32 HiFi4 for N <= 2560)
+        # Diffusion, Distogram, and ConfidenceHead (lossless FP32 HiFi4 by default; opt-in BF16/BFP8 in low_precision)
+        diff_hp = True if cfg.diffusion_dtype == ttnn.float32 else self.high_precision
+        conf_hp = True if cfg.confidence_dtype == ttnn.float32 else self.high_precision
         self.diffusion_module = TTDiffusionModule(
             sigma_data=cfg.sigma_data,
             c_atom=cfg.c_atom,
@@ -289,7 +295,9 @@ class Mol1Pipeline:
             n_keys=cfg.n_keys_local,
             mesh_device=mesh_device,
             dtype=cfg.diffusion_dtype,
-            high_precision=True,
+            high_precision=diff_hp,
+            op_precision=cfg.diffusion_precision,
+            residual_dtype=cfg.diffusion_residual_dtype,
         )
         self.distogram_head = TTDistogramHead(
             c_z=cfg.c_z,
@@ -314,7 +322,9 @@ class Mol1Pipeline:
             hidden_scale_up=cfg.hidden_scale_up,
             mesh_device=mesh_device,
             dtype=cfg.confidence_dtype,
-            high_precision=True,
+            single_dtype=cfg.confidence_single_dtype,
+            high_precision=conf_hp,
+            op_precision=cfg.confidence_precision,
         )
 
     def _named_components(self) -> list[tuple[str, Any]]:
@@ -332,13 +342,19 @@ class Mol1Pipeline:
 
     def _cache_key(self, checkpoint_path: Path) -> str:
         st = checkpoint_path.stat()
+        cfg = self.config
+        tw = cfg.trunk_precision.weight_dtype if cfg.trunk_precision is not None else None
+        dw = cfg.diffusion_precision.weight_dtype if cfg.diffusion_precision is not None else None
+        cw = cfg.confidence_precision.weight_dtype if cfg.confidence_precision is not None else None
         key_src = (
             f"{checkpoint_path.name}:{st.st_size}:{int(st.st_mtime)}:"
             f"mesh={tuple(self.mesh_device.shape)}:"
-            f"trunk={self.config.trunk_dtype}:trunk_resid={self.config.trunk_residual_dtype}:"
-            f"trunk_single={self.config.trunk_single_dtype}:"
-            f"diff={self.config.diffusion_dtype}:"
-            f"conf={self.config.confidence_dtype}:hp={self.high_precision}:fmt=v3_a1_a3_opt"
+            f"mode={cfg.precision_mode}:"
+            f"trunk={cfg.trunk_dtype}:tw={tw}:trunk_resid={cfg.trunk_residual_dtype}:"
+            f"trunk_single={cfg.trunk_single_dtype}:"
+            f"diff={cfg.diffusion_dtype}:dw={dw}:diff_resid={cfg.diffusion_residual_dtype}:"
+            f"conf={cfg.confidence_dtype}:cw={cw}:conf_single={cfg.confidence_single_dtype}:"
+            f"hp={self.high_precision}:fmt=v4_prec_modes"
         )
         return hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:16]
 
@@ -761,13 +777,13 @@ class Mol1Pipeline:
             include_pair_gather=True,
         )
         relp_tt = _to_device_tile(input_feature_dict["relp"], mesh, dtype)
-        ref_pos_tt = _to_device_tile(input_feature_dict["ref_pos"].reshape(n_atom, 3), mesh, dtype)
-        ref_charge_tt = _to_device_tile(input_feature_dict["ref_charge"].reshape(n_atom, 1), mesh, dtype)
+        ref_pos_tt = _to_device_tile(input_feature_dict["ref_pos"].reshape(n_atom, 3), mesh, ttnn.float32)
+        ref_charge_tt = _to_device_tile(input_feature_dict["ref_charge"].reshape(n_atom, 1), mesh, ttnn.float32)
         ref_mask_tt = _to_device_tile(input_feature_dict["ref_mask"].reshape(n_atom, 1), mesh, dtype)
         ref_element_tt = _to_device_tile(input_feature_dict["ref_element"].reshape(n_atom, 128), mesh, dtype)
         ref_atom_name_tt = _to_device_tile(input_feature_dict["ref_atom_name_chars"].reshape(n_atom, 256), mesh, dtype)
-        d_lm_tt = _to_device_tile(input_feature_dict["d_lm"], mesh, dtype)
-        v_lm_tt = _to_device_tile(input_feature_dict["v_lm"], mesh, dtype)
+        d_lm_tt = _to_device_tile(input_feature_dict["d_lm"], mesh, ttnn.float32)
+        v_lm_tt = _to_device_tile(input_feature_dict["v_lm"], mesh, ttnn.float32)
 
         caches = self.diffusion_module.prepare_caches(
             relp_feature=relp_tt,
@@ -841,21 +857,24 @@ class Mol1Pipeline:
                 return torch.cat([x_noisy_wave, x_noisy_wave[-1:].expand(pad_n, -1, -1)], dim=0).contiguous()
             return x_noisy_wave.contiguous()
 
+        # Outer EDM coordinates & noise-level scaling always stay FP32 even in low_precision BF16 diffusion.
+        coord_dtype = ttnn.float32
+
         def _update_step_buffers(x_in_cpu: torch.Tensor, t_hat_1: torch.Tensor) -> None:
             nonlocal x_noisy_buf, t_hat_buf, c_in_buf, c_skip_buf, c_out_buf
             c_in_cpu, c_skip_cpu, c_out_cpu = compute_sample_scales_cpu(t_hat_1, self.config.sigma_data)
             if x_noisy_buf is None:
-                x_noisy_buf = _to_device_tile(x_in_cpu, mesh, dtype, mesh_mapper=shard0)
-                t_hat_buf = _to_device_tile(t_hat_1, mesh, dtype, mesh_mapper=repl_mapper)
-                c_in_buf = _to_device_tile(c_in_cpu, mesh, dtype, mesh_mapper=repl_mapper)
-                c_skip_buf = _to_device_tile(c_skip_cpu, mesh, dtype, mesh_mapper=repl_mapper)
-                c_out_buf = _to_device_tile(c_out_cpu, mesh, dtype, mesh_mapper=repl_mapper)
+                x_noisy_buf = _to_device_tile(x_in_cpu, mesh, coord_dtype, mesh_mapper=shard0)
+                t_hat_buf = _to_device_tile(t_hat_1, mesh, coord_dtype, mesh_mapper=repl_mapper)
+                c_in_buf = _to_device_tile(c_in_cpu, mesh, coord_dtype, mesh_mapper=repl_mapper)
+                c_skip_buf = _to_device_tile(c_skip_cpu, mesh, coord_dtype, mesh_mapper=repl_mapper)
+                c_out_buf = _to_device_tile(c_out_cpu, mesh, coord_dtype, mesh_mapper=repl_mapper)
             else:
-                ttnn.copy_host_to_device_tensor(_to_host_tile(x_in_cpu, dtype, mesh_mapper=shard0), x_noisy_buf)
-                ttnn.copy_host_to_device_tensor(_to_host_tile(t_hat_1, dtype, mesh_mapper=repl_mapper), t_hat_buf)
-                ttnn.copy_host_to_device_tensor(_to_host_tile(c_in_cpu, dtype, mesh_mapper=repl_mapper), c_in_buf)
-                ttnn.copy_host_to_device_tensor(_to_host_tile(c_skip_cpu, dtype, mesh_mapper=repl_mapper), c_skip_buf)
-                ttnn.copy_host_to_device_tensor(_to_host_tile(c_out_cpu, dtype, mesh_mapper=repl_mapper), c_out_buf)
+                ttnn.copy_host_to_device_tensor(_to_host_tile(x_in_cpu, coord_dtype, mesh_mapper=shard0), x_noisy_buf)
+                ttnn.copy_host_to_device_tensor(_to_host_tile(t_hat_1, coord_dtype, mesh_mapper=repl_mapper), t_hat_buf)
+                ttnn.copy_host_to_device_tensor(_to_host_tile(c_in_cpu, coord_dtype, mesh_mapper=repl_mapper), c_in_buf)
+                ttnn.copy_host_to_device_tensor(_to_host_tile(c_skip_cpu, coord_dtype, mesh_mapper=repl_mapper), c_skip_buf)
+                ttnn.copy_host_to_device_tensor(_to_host_tile(c_out_cpu, coord_dtype, mesh_mapper=repl_mapper), c_out_buf)
 
         def _read_denoised(out_tt: ttnn.Tensor, wave_n_cur: int) -> torch.Tensor:
             if dp_size > 1 and wave_n_cur > 1:
@@ -942,7 +961,7 @@ class Mol1Pipeline:
                     else:
                         if dp_size > 1 and wave_n > 1:
                             x_in_cpu = _prepare_wave_x_cpu(x_noisy, wave_n)
-                            x_noisy_tt = _to_device_tile(x_in_cpu, mesh, dtype, mesh_mapper=shard0)
+                            x_noisy_tt = _to_device_tile(x_in_cpu, mesh, coord_dtype, mesh_mapper=shard0)
                             x_denoised_tt = self.diffusion_module(
                                 x_noisy=x_noisy_tt,
                                 t_hat_noise_level=t_hat_1,
@@ -952,7 +971,7 @@ class Mol1Pipeline:
                             ttnn.deallocate(x_noisy_tt)
                             ttnn.deallocate(x_denoised_tt)
                         else:
-                            x_noisy_tt = _to_device_tile(x_noisy, mesh, dtype)
+                            x_noisy_tt = _to_device_tile(x_noisy, mesh, coord_dtype)
                             x_denoised_tt = self.diffusion_module(
                                 x_noisy=x_noisy_tt,
                                 t_hat_noise_level=t_hat_1,
@@ -1280,6 +1299,7 @@ def create_pipeline(
     config: Optional[Mol1Config] = None,
     parallel_config: Optional[Mol1ParallelConfig] = None,
     high_precision: Optional[bool] = None,
+    precision_mode: Optional[str] = None,
     strict: bool = True,
 ) -> Mol1Pipeline:
     """Factory function to construct and optionally load a ``Mol1Pipeline``."""
@@ -1288,6 +1308,7 @@ def create_pipeline(
         config=config,
         parallel_config=parallel_config,
         high_precision=high_precision,
+        precision_mode=precision_mode,
     )
     if checkpoint_path is not None:
         pipeline.load_weights(checkpoint_path, cache_dir=cache_dir, strict=strict)

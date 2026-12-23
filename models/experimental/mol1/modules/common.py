@@ -32,6 +32,7 @@ from models.experimental.mol1.ops.attention import (
 )
 from models.experimental.mol1.ops.common import (
     TILE_SIZE,
+    Mol1OpPrecision,
     _split_fp32_to_bf16_pair,
     default_bf16_high_precision,
     get_compute_kernel_config,
@@ -77,6 +78,7 @@ class MolLinear(Module):
         fused_activation=None,
         high_precision: Optional[bool] = None,
         use_fp32_split: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -87,14 +89,22 @@ class MolLinear(Module):
         self.dtype = dtype
         self.fused_activation = fused_activation
         self.use_fp32_split = use_fp32_split
+        self.op_precision = op_precision
+        mm_fid = op_precision.math_fidelity if op_precision is not None else None
+        mm_fp32d = op_precision.mm_fp32_dest_acc if op_precision is not None else True
         self.compute_config = get_compute_kernel_config(
-            mesh_device, dtype, high_precision=high_precision
+            mesh_device, dtype, high_precision=high_precision, math_fidelity=mm_fid, fp32_dest_acc_en=mm_fp32d
+        )
+        weight_dtype = (
+            op_precision.effective_weight_dtype(dtype, in_features=self.in_features, out_features=self.out_features)
+            if op_precision is not None
+            else dtype
         )
 
         self.weight = Parameter(
             total_shape=[self.in_features, self.out_features],
             device=mesh_device,
-            dtype=dtype,
+            dtype=weight_dtype,
         )
         self.bias = (
             Parameter(
@@ -251,6 +261,7 @@ class MolAdaptiveLayerNorm(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.float32,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -280,6 +291,7 @@ class MolAdaptiveLayerNorm(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.linear_nobias_s = MolLinear(
             self.c_s,
@@ -288,6 +300,7 @@ class MolAdaptiveLayerNorm(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
     def prepare_cond(self, s: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -352,6 +365,7 @@ class MolTransition(Module):
         dtype: ttnn.DataType = ttnn.bfloat16,
         use_fused_swiglu: Optional[bool] = None,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -360,8 +374,16 @@ class MolTransition(Module):
         self.hidden_dim = self.c_in * self.n
         self.mesh_device = mesh_device
         self.dtype = dtype
+        self.op_precision = op_precision
+        mm_fid = op_precision.math_fidelity if op_precision is not None else None
+        mm_fp32d = op_precision.mm_fp32_dest_acc if op_precision is not None else True
         self.compute_config = get_compute_kernel_config(
-            mesh_device, dtype, high_precision=high_precision
+            mesh_device, dtype, high_precision=high_precision, math_fidelity=mm_fid, fp32_dest_acc_en=mm_fp32d
+        )
+        weight_dtype = (
+            op_precision.effective_weight_dtype(dtype, in_features=self.c_in, out_features=2 * self.hidden_dim)
+            if op_precision is not None
+            else dtype
         )
 
         # Fused SwiGLU requires BF16 and N_tiles even (hidden_dim % 64 == 0).
@@ -379,7 +401,7 @@ class MolTransition(Module):
             self.w_ab_swiglu = Parameter(
                 total_shape=[self.c_in, 2 * self.hidden_dim],
                 device=mesh_device,
-                dtype=dtype,
+                dtype=weight_dtype,
             )
             self.linear_no_bias_a = None
             self.linear_no_bias_b = None
@@ -392,6 +414,7 @@ class MolTransition(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
             self.linear_no_bias_b = MolLinear(
                 self.c_in,
@@ -400,6 +423,7 @@ class MolTransition(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
 
         self.linear_no_bias = MolLinear(
@@ -409,6 +433,7 @@ class MolTransition(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -441,6 +466,7 @@ class MolTransition(Module):
                 config=mm_cfg,
                 compute_kernel_config=self.compute_config,
                 fuse_swiglu=True,
+                dtype=self.dtype,
             )
             ttnn.deallocate(y)
         else:
@@ -494,6 +520,7 @@ class MolConditionedTransitionBlock(Module):
         dtype: ttnn.DataType = ttnn.float32,
         use_fused_swiglu: Optional[bool] = None,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -503,8 +530,16 @@ class MolConditionedTransitionBlock(Module):
         self.hidden_dim = self.n * self.c_a
         self.mesh_device = mesh_device
         self.dtype = dtype
+        self.op_precision = op_precision
+        mm_fid = op_precision.math_fidelity if op_precision is not None else None
+        mm_fp32d = op_precision.mm_fp32_dest_acc if op_precision is not None else True
         self.compute_config = get_compute_kernel_config(
-            mesh_device, dtype, high_precision=high_precision
+            mesh_device, dtype, high_precision=high_precision, math_fidelity=mm_fid, fp32_dest_acc_en=mm_fp32d
+        )
+        weight_dtype = (
+            op_precision.effective_weight_dtype(dtype, in_features=self.c_a, out_features=2 * self.hidden_dim)
+            if op_precision is not None
+            else dtype
         )
 
         can_fuse = (dtype != ttnn.float32) and (self.hidden_dim % (2 * TILE_SIZE) == 0)
@@ -516,12 +551,13 @@ class MolConditionedTransitionBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         if self.use_fused_swiglu:
             self.w_a12_swiglu = Parameter(
                 total_shape=[self.c_a, 2 * self.hidden_dim],
                 device=mesh_device,
-                dtype=dtype,
+                dtype=weight_dtype,
             )
             self.linear_nobias_a1 = None
             self.linear_nobias_a2 = None
@@ -534,6 +570,7 @@ class MolConditionedTransitionBlock(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
             self.linear_nobias_a2 = MolLinear(
                 self.c_a,
@@ -542,6 +579,7 @@ class MolConditionedTransitionBlock(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
 
         self.linear_nobias_b = MolLinear(
@@ -551,6 +589,7 @@ class MolConditionedTransitionBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.linear_s = MolLinear(
             self.c_s,
@@ -559,6 +598,7 @@ class MolConditionedTransitionBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -594,6 +634,7 @@ class MolConditionedTransitionBlock(Module):
                 self.w_a12_swiglu.data,
                 compute_kernel_config=self.compute_config,
                 fuse_swiglu=True,
+                dtype=self.dtype,
             )
             ttnn.deallocate(a_norm)
         else:
@@ -636,6 +677,7 @@ class MolTriangleMultiplication(Module):
         dtype: ttnn.DataType = ttnn.bfloat16,
         eps: float = 1e-5,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -646,20 +688,36 @@ class MolTriangleMultiplication(Module):
         self.dtype = dtype
         self.eps = float(eps)
         self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
+        self.op_precision = op_precision
         self.use_split4 = (dtype != ttnn.float32) and (self.c_hidden % TILE_SIZE == 0)
+        w_ab_dtype = (
+            op_precision.effective_weight_dtype(dtype, in_features=self.c_z, out_features=self.c_hidden)
+            if op_precision is not None
+            else dtype
+        )
+        w_z_dtype = (
+            op_precision.effective_weight_dtype(dtype, in_features=self.c_hidden, out_features=self.c_z)
+            if op_precision is not None
+            else dtype
+        )
+        w_g_dtype = (
+            op_precision.effective_weight_dtype(dtype, in_features=self.c_z, out_features=self.c_z)
+            if op_precision is not None
+            else dtype
+        )
 
         self.layer_norm_in = MolLayerNormModule(self.c_z, mesh_device=mesh_device, dtype=dtype, eps=eps)
         if self.use_split4:
-            self.w_ab_all = Parameter(total_shape=[self.c_z, 4 * self.c_hidden], device=mesh_device, dtype=dtype)
+            self.w_ab_all = Parameter(total_shape=[self.c_z, 4 * self.c_hidden], device=mesh_device, dtype=w_ab_dtype)
             self.w_ab_proj = None
             self.w_ab_gate = None
         else:
             self.w_ab_all = None
-            self.w_ab_proj = Parameter(total_shape=[self.c_z, 2 * self.c_hidden], device=mesh_device, dtype=dtype)
-            self.w_ab_gate = Parameter(total_shape=[self.c_z, 2 * self.c_hidden], device=mesh_device, dtype=dtype)
+            self.w_ab_proj = Parameter(total_shape=[self.c_z, 2 * self.c_hidden], device=mesh_device, dtype=w_ab_dtype)
+            self.w_ab_gate = Parameter(total_shape=[self.c_z, 2 * self.c_hidden], device=mesh_device, dtype=w_ab_dtype)
         self.layer_norm_out = MolLayerNormModule(self.c_hidden, mesh_device=mesh_device, dtype=dtype, eps=eps)
-        self.w_z = Parameter(total_shape=[self.c_hidden, self.c_z], device=mesh_device, dtype=dtype)
-        self.w_g = Parameter(total_shape=[self.c_z, self.c_z], device=mesh_device, dtype=dtype)
+        self.w_z = Parameter(total_shape=[self.c_hidden, self.c_z], device=mesh_device, dtype=w_z_dtype)
+        self.w_g = Parameter(total_shape=[self.c_z, self.c_z], device=mesh_device, dtype=w_g_dtype)
 
         self._op: Optional[TriangleMultiplicationOp] = None
         self.register_eviction_hook(self._clear_op_cache)
@@ -707,6 +765,7 @@ class MolTriangleMultiplication(Module):
                 w_z=self.w_z.data,
                 w_g=self.w_g.data,
                 high_precision=self.high_precision,
+                op_precision=self.op_precision,
             )
         return self._op
 
@@ -744,6 +803,7 @@ class MolTriangleAttention(Module):
         inf: float = 1e9,
         default_fp32_chunk_size: int = 32,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -757,13 +817,34 @@ class MolTriangleAttention(Module):
         self.inf = float(inf)
         self.default_fp32_chunk_size = int(default_fp32_chunk_size)
         self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
+        self.op_precision = op_precision
 
         hd = self.no_heads * self.c_hidden
+        w_bias_dt = (
+            op_precision.effective_weight_dtype(dtype, in_features=self.c_in, out_features=self.no_heads)
+            if op_precision is not None
+            else dtype
+        )
+        w_qkv_dt = (
+            op_precision.effective_weight_dtype(dtype, in_features=self.c_in, out_features=3 * hd)
+            if op_precision is not None
+            else dtype
+        )
+        w_g_dt = (
+            op_precision.effective_weight_dtype(dtype, in_features=self.c_in, out_features=hd)
+            if op_precision is not None
+            else dtype
+        )
+        w_o_dt = (
+            op_precision.effective_weight_dtype(dtype, in_features=hd, out_features=self.c_in)
+            if op_precision is not None
+            else dtype
+        )
         self.layer_norm = MolLayerNormModule(self.c_in, mesh_device=mesh_device, dtype=dtype, eps=eps)
-        self.w_bias = Parameter(total_shape=[self.c_in, self.no_heads], device=mesh_device, dtype=dtype)
-        self.w_qkv = Parameter(total_shape=[self.c_in, 3 * hd], device=mesh_device, dtype=dtype)
-        self.w_g = Parameter(total_shape=[self.c_in, hd], device=mesh_device, dtype=dtype)
-        self.w_o = Parameter(total_shape=[hd, self.c_in], device=mesh_device, dtype=dtype)
+        self.w_bias = Parameter(total_shape=[self.c_in, self.no_heads], device=mesh_device, dtype=w_bias_dt)
+        self.w_qkv = Parameter(total_shape=[self.c_in, 3 * hd], device=mesh_device, dtype=w_qkv_dt)
+        self.w_g = Parameter(total_shape=[self.c_in, hd], device=mesh_device, dtype=w_g_dt)
+        self.w_o = Parameter(total_shape=[hd, self.c_in], device=mesh_device, dtype=w_o_dt)
 
         self._op: Optional[TriangleAttentionOp] = None
         self.register_eviction_hook(self._clear_op_cache)
@@ -815,6 +896,7 @@ class MolTriangleAttention(Module):
                 default_fp32_chunk_size=self.default_fp32_chunk_size,
                 high_precision=self.high_precision,
                 scale_folded_in_wq=(self.dtype != ttnn.float32),
+                op_precision=self.op_precision,
             )
         return self._op
 
@@ -863,6 +945,7 @@ class MolAttentionPairBias(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -878,6 +961,7 @@ class MolAttentionPairBias(Module):
         self.mesh_device = mesh_device
         self.dtype = dtype
         self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
+        self.op_precision = op_precision
         self.scale = 1.0 / math.sqrt(self.head_dim)
 
         # Input norm(s)
@@ -888,6 +972,7 @@ class MolAttentionPairBias(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
             if self.cross_attention_mode:
                 self.layernorm_kv = MolAdaptiveLayerNorm(
@@ -896,6 +981,7 @@ class MolAttentionPairBias(Module):
                     mesh_device=mesh_device,
                     dtype=dtype,
                     high_precision=high_precision,
+                    op_precision=op_precision,
                 )
             else:
                 self.layernorm_kv = None
@@ -933,6 +1019,7 @@ class MolAttentionPairBias(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
         # Attention projections
@@ -942,10 +1029,25 @@ class MolAttentionPairBias(Module):
             self.head_dim_eff = round_up_tile(self.head_dim, TILE_SIZE)
             self._q_scale_folded = self.dtype == ttnn.float32
             hd_eff = self.n_heads * self.head_dim_eff
-            self.w_qkv = Parameter(total_shape=[self.c_a, 3 * hd_eff], device=mesh_device, dtype=dtype)
+            w_qkv_dt = (
+                op_precision.effective_weight_dtype(dtype, in_features=self.c_a, out_features=3 * hd_eff)
+                if op_precision is not None
+                else dtype
+            )
+            w_g_dt = (
+                op_precision.effective_weight_dtype(dtype, in_features=self.c_a, out_features=hd_eff)
+                if op_precision is not None
+                else dtype
+            )
+            w_o_dt = (
+                op_precision.effective_weight_dtype(dtype, in_features=hd_eff, out_features=self.c_a)
+                if op_precision is not None
+                else dtype
+            )
+            self.w_qkv = Parameter(total_shape=[self.c_a, 3 * hd_eff], device=mesh_device, dtype=w_qkv_dt)
             self.b_qkv = Parameter(total_shape=[1, 3 * hd_eff], device=mesh_device, dtype=dtype)
-            self.w_g = Parameter(total_shape=[self.c_a, hd_eff], device=mesh_device, dtype=dtype)
-            self.w_o = Parameter(total_shape=[hd_eff, self.c_a], device=mesh_device, dtype=dtype)
+            self.w_g = Parameter(total_shape=[self.c_a, hd_eff], device=mesh_device, dtype=w_g_dt)
+            self.w_o = Parameter(total_shape=[hd_eff, self.c_a], device=mesh_device, dtype=w_o_dt)
             self.linear_q = None
             self.linear_k = None
             self.linear_v = None
@@ -960,13 +1062,13 @@ class MolAttentionPairBias(Module):
             self.w_g = None
             self.w_o = None
             self.linear_q = MolLinear(
-                self.c_a, hd, bias=True, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+                self.c_a, hd, bias=True, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
             )
             self.linear_k = MolLinear(
-                self.c_a, hd, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+                self.c_a, hd, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
             )
             self.linear_v = MolLinear(
-                self.c_a, hd, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+                self.c_a, hd, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
             )
             self.linear_g = MolLinear(
                 self.c_a,
@@ -975,9 +1077,10 @@ class MolAttentionPairBias(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
             self.linear_o = MolLinear(
-                hd, self.c_a, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+                hd, self.c_a, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
             )
 
         # Output AdaLN-Zero gate
@@ -989,6 +1092,7 @@ class MolAttentionPairBias(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
         else:
             self.linear_a_last = None
@@ -1095,6 +1199,7 @@ class MolAttentionPairBias(Module):
                 b_a_last=b_a_last,
                 high_precision=self.high_precision,
                 q_already_scaled=self._q_scale_folded,
+                op_precision=self.op_precision,
             )
         return self._op
 
@@ -1322,6 +1427,7 @@ class MolAttentionPairBias(Module):
             local_mask_bias_ttnn=l_mask_tt,
             bias_is_trunk_first=True,
             precomputed_total_bias=precomputed_total_bias,
+            op_precision=self.op_precision,
         )
         ttnn.deallocate(q_h)
         ttnn.deallocate(k_h)
@@ -1410,6 +1516,7 @@ class MolOuterProductMean(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -1422,13 +1529,14 @@ class MolOuterProductMean(Module):
         self.mesh_device = mesh_device
         self.dtype = dtype
         self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
+        self.op_precision = op_precision
 
         self.layer_norm = MolLayerNormModule(self.c_m, mesh_device=mesh_device, dtype=dtype)
         self.linear_1 = MolLinear(
-            self.c_m, self.c_hidden, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_m, self.c_hidden, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
         )
         self.linear_2 = MolLinear(
-            self.c_m, self.c_hidden, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_m, self.c_hidden, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
         )
         self.linear_out = MolLinear(
             self.c_hidden * self.c_hidden,
@@ -1437,6 +1545,7 @@ class MolOuterProductMean(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self._op: Optional[OuterProductMeanOp] = None
         self.register_eviction_hook(self._clear_op)
@@ -1470,6 +1579,7 @@ class MolOuterProductMean(Module):
                 row_chunk_size=self.row_chunk_size,
                 msa_chunk_size=self.msa_chunk_size,
                 high_precision=self.high_precision,
+                op_precision=self.op_precision,
                 layer_norm=ln,
                 w1=self.linear_1.weight.data,
                 w2=self.linear_2.weight.data,
@@ -1514,6 +1624,7 @@ class MolMSAPairWeightedAveraging(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -1525,21 +1636,22 @@ class MolMSAPairWeightedAveraging(Module):
         self.mesh_device = mesh_device
         self.dtype = dtype
         self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
+        self.op_precision = op_precision
 
         hc = self.c * self.n_heads
         self.layernorm_m = MolLayerNormModule(self.c_m, mesh_device=mesh_device, dtype=dtype)
         self.linear_no_bias_mv = MolLinear(
-            self.c_m, hc, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_m, hc, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
         )
         self.layernorm_z = MolLayerNormModule(self.c_z, mesh_device=mesh_device, dtype=dtype)
         self.linear_no_bias_z = MolLinear(
-            self.c_z, self.n_heads, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_z, self.n_heads, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
         )
         self.linear_no_bias_mg = MolLinear(
-            self.c_m, hc, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_m, hc, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
         )
         self.linear_no_bias_out = MolLinear(
-            hc, self.c_m, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            hc, self.c_m, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision, op_precision=op_precision
         )
         self._op: Optional[MSAPairWeightedAveragingOp] = None
         self.register_eviction_hook(self._clear_op)
@@ -1573,6 +1685,7 @@ class MolMSAPairWeightedAveraging(Module):
                 dtype=self.dtype,
                 msa_chunk_size=self.msa_chunk_size,
                 high_precision=self.high_precision,
+                op_precision=self.op_precision,
                 layernorm_m=ln_m,
                 layernorm_z=ln_z,
                 w_mv=self.linear_no_bias_mv.weight.data,

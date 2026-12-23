@@ -175,22 +175,23 @@ def test_pipeline_7r6r_end_to_end_quietbox():
             from models.experimental.mol1.pipeline import _to_device_tile, _to_host_first_chip
 
             n_tok = int(feat_prep["residue_index"].shape[-1])
+            diff_dtype = pipeline.config.diffusion_dtype
             idx_cache = prepare_atom_index_cache(
                 feat_prep["atom_to_token_idx"],
                 n_token=n_tok,
                 c_token=pipeline.config.c_token_diffusion,
                 mesh_device=mesh,
-                dtype=ttnn.float32,
+                dtype=diff_dtype,
                 batch_dims=(1,),
                 include_pair_gather=True,
             )
             n_atom_p = int(feat_prep["ref_pos"].shape[-2])
-            relp_tt = _to_device_tile(feat_prep["relp"], mesh, ttnn.float32)
+            relp_tt = _to_device_tile(feat_prep["relp"], mesh, diff_dtype)
             rp_tt = _to_device_tile(feat_prep["ref_pos"].reshape(n_atom_p, 3), mesh, ttnn.float32)
             rc_tt = _to_device_tile(feat_prep["ref_charge"].reshape(n_atom_p, 1), mesh, ttnn.float32)
-            rm_tt = _to_device_tile(feat_prep["ref_mask"].reshape(n_atom_p, 1), mesh, ttnn.float32)
-            re_tt = _to_device_tile(feat_prep["ref_element"].reshape(n_atom_p, 128), mesh, ttnn.float32)
-            ra_tt = _to_device_tile(feat_prep["ref_atom_name_chars"].reshape(n_atom_p, 256), mesh, ttnn.float32)
+            rm_tt = _to_device_tile(feat_prep["ref_mask"].reshape(n_atom_p, 1), mesh, diff_dtype)
+            re_tt = _to_device_tile(feat_prep["ref_element"].reshape(n_atom_p, 128), mesh, diff_dtype)
+            ra_tt = _to_device_tile(feat_prep["ref_atom_name_chars"].reshape(n_atom_p, 256), mesh, diff_dtype)
             dlm_tt = _to_device_tile(feat_prep["d_lm"], mesh, ttnn.float32)
             vlm_tt = _to_device_tile(feat_prep["v_lm"], mesh, ttnn.float32)
             try:

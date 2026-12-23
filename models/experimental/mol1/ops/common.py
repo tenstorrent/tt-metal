@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 import os
 from typing import Optional
@@ -17,12 +18,64 @@ import ttnn
 TILE_SIZE = 32
 
 
+@dataclass(frozen=True)
+class Mol1OpPrecision:
+    """Optional precision overrides for non-FP32 (BF16/BFP8) Mol-1 ops & modules.
+
+    The default ``Mol1OpPrecision()`` preserves 100% lossless behavior (BF16 weights,
+    default HiFi3 math fidelity, ``fp32_dest_acc_en=True``, ``exp_approx_mode=False``).
+    """
+
+    weight_dtype: Optional[ttnn.DataType] = None
+    math_fidelity: Optional[ttnn.MathFidelity] = None
+    mm_fp32_dest_acc: bool = True
+    bmm_math_fidelity: Optional[ttnn.MathFidelity] = None
+    bmm_fp32_dest_acc: bool = True
+    bmm_act_dtype: Optional[ttnn.DataType] = None
+    sdpa_math_fidelity: Optional[ttnn.MathFidelity] = None
+    sdpa_fp32_dest_acc: bool = True
+    sdpa_exp_approx: bool = False
+    sdpa_act_dtype: Optional[ttnn.DataType] = None
+
+    def effective_weight_dtype(
+        self,
+        module_dtype: ttnn.DataType,
+        *,
+        in_features: Optional[int] = None,
+        out_features: Optional[int] = None,
+    ) -> ttnn.DataType:
+        """Return parameter dtype for linear weights (only quantizes non-FP32 heavy matrices)."""
+        if module_dtype == ttnn.float32 or self.weight_dtype is None:
+            return module_dtype
+        if self.weight_dtype == ttnn.bfloat8_b:
+            # Keep tiny/narrow projections (e.g. H=10/14 attention biases or 3D coord layers) in BF16.
+            if (in_features is not None and in_features < TILE_SIZE) or (
+                out_features is not None and out_features < TILE_SIZE
+            ):
+                return module_dtype
+        return self.weight_dtype
+
+    def is_default(self) -> bool:
+        return (
+            self.weight_dtype is None
+            and self.math_fidelity is None
+            and self.mm_fp32_dest_acc is True
+            and self.bmm_math_fidelity is None
+            and self.bmm_fp32_dest_acc is True
+            and self.bmm_act_dtype is None
+            and self.sdpa_math_fidelity is None
+            and self.sdpa_fp32_dest_acc is True
+            and self.sdpa_exp_approx is False
+            and self.sdpa_act_dtype is None
+        )
+
+
 def default_bf16_math_fidelity() -> ttnn.MathFidelity:
     """Return default ``MathFidelity`` for BF16 trunk ops.
 
     Defaults to ``MathFidelity.HiFi3`` (exact 8x8 BF16 mantissa — passes all Stage 2b/2c unit
     test accuracy bars identically to HiFi4 while saving 9-23% on compute-bound matmuls/SwiGLU/BMM).
-    Honors ``MOL1_BF16_HIFI4=1`` (forces ``HiFi4``) and ``MOL1_BF16_FIDELITY=HiFi2|HiFi3|HiFi4``.
+    Honors ``MOL1_BF16_HIFI4=1`` (forces ``HiFi4``) and ``MOL1_BF16_FIDELITY=LoFi|HiFi2|HiFi3|HiFi4``.
     FP32 ops, LayerNorm, and Softmax always remain ``HiFi4``.
     """
     if os.environ.get("MOL1_BF16_HIFI4", "0").strip().lower() in ("1", "true", "yes"):
@@ -32,6 +85,8 @@ def default_bf16_math_fidelity() -> ttnn.MathFidelity:
         return ttnn.MathFidelity.HiFi4
     if override == "hifi2":
         return ttnn.MathFidelity.HiFi2
+    if override == "lofi":
+        return ttnn.MathFidelity.LoFi
     return ttnn.MathFidelity.HiFi3
 
 
@@ -51,6 +106,9 @@ def get_compute_kernel_config(
     *,
     high_precision: Optional[bool] = None,
     packer_l1_acc: bool = True,
+    math_fidelity: Optional[ttnn.MathFidelity] = None,
+    fp32_dest_acc_en: bool = True,
+    math_approx_mode: bool = False,
 ):
     """Return standard Mol-1 compute kernel config for ``dtype``.
 
@@ -59,7 +117,15 @@ def get_compute_kernel_config(
     - FP32: HiFi4 + fp32_dest_acc_en=True + math_approx_mode=False
     """
     if dtype == ttnn.float32:
-        fidelity = ttnn.MathFidelity.HiFi4
+        return ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=packer_l1_acc,
+        )
+    if math_fidelity is not None:
+        fidelity = math_fidelity
     elif high_precision is True:
         fidelity = ttnn.MathFidelity.HiFi4
     elif high_precision is False:
@@ -69,9 +135,31 @@ def get_compute_kernel_config(
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
         math_fidelity=fidelity,
-        math_approx_mode=False,
-        fp32_dest_acc_en=True,
+        math_approx_mode=bool(math_approx_mode),
+        fp32_dest_acc_en=bool(fp32_dest_acc_en),
         packer_l1_acc=packer_l1_acc,
+    )
+
+
+def get_sdpa_compute_kernel_config(
+    device,
+    dtype: ttnn.DataType,
+    *,
+    high_precision: Optional[bool] = None,
+    op_precision: Optional[Mol1OpPrecision] = None,
+):
+    """Return compute kernel config for TTNN FlashAttention-2 SDPA."""
+    if op_precision is None or dtype == ttnn.float32:
+        return get_compute_kernel_config(device, dtype, high_precision=high_precision)
+    fid = op_precision.sdpa_math_fidelity if op_precision.sdpa_math_fidelity is not None else op_precision.math_fidelity
+    return get_compute_kernel_config(
+        device,
+        dtype,
+        high_precision=high_precision,
+        packer_l1_acc=False if not op_precision.sdpa_fp32_dest_acc else True,
+        math_fidelity=fid,
+        fp32_dest_acc_en=op_precision.sdpa_fp32_dest_acc,
+        math_approx_mode=op_precision.sdpa_exp_approx,
     )
 
 
@@ -511,6 +599,8 @@ def minimal_matmul_linear(
         )
     if compute_kernel_config is None:
         compute_kernel_config = get_compute_kernel_config(device, x.dtype)
+    if dtype is None and weight.dtype == ttnn.bfloat8_b and x.dtype != ttnn.bfloat8_b:
+        dtype = x.dtype
     if config is None and is_fp32:
         config = ttnn.MinimalMatmulConfig(
             M_block_size=4,

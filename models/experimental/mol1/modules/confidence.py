@@ -18,7 +18,7 @@ from models.experimental.mol1.modules.common import (
 )
 from models.experimental.mol1.modules.pairformer import TTPairformerStack
 from models.experimental.mol1.ops.atom_ops import gather_rows_ttnn
-from models.experimental.mol1.ops.common import TILE_SIZE, round_up_tile, safe_deallocate
+from models.experimental.mol1.ops.common import TILE_SIZE, Mol1OpPrecision, round_up_tile, safe_deallocate
 from models.experimental.mol1.ops.confidence_ops import (
     build_slot_bucket_plan,
     distance_bin_one_hot_ttnn,
@@ -89,7 +89,9 @@ class TTConfidenceHead(Module):
         *,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.float32,
+        single_dtype: Optional[ttnn.DataType] = None,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -105,22 +107,27 @@ class TTConfidenceHead(Module):
         self.num_bins = len(torch.arange(distance_bin_start, distance_bin_end, distance_bin_step))
         self.mesh_device = mesh_device
         self.dtype = dtype
+        self.single_dtype = dtype if single_dtype is None else single_dtype
+        # Keep input projections & residual stream in FP32 even when pairformer_stack runs in BF16
+        # (matches the Trunk mixed-precision residual architecture: FP32 residual + BF16 heavy 2D ops).
+        prep_dtype = ttnn.float32 if (dtype != ttnn.float32 and self.single_dtype == ttnn.float32) else dtype
+        prep_hp = True if prep_dtype == ttnn.float32 else high_precision
 
         self.linear_no_bias_s1 = MolLinear(
-            self.c_s_inputs, self.c_z, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_s_inputs, self.c_z, bias=False, mesh_device=mesh_device, dtype=prep_dtype, high_precision=prep_hp
         )
         self.linear_no_bias_s2 = MolLinear(
-            self.c_s_inputs, self.c_z, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_s_inputs, self.c_z, bias=False, mesh_device=mesh_device, dtype=prep_dtype, high_precision=prep_hp
         )
         # Distance bin boundaries always stored in FP32 TILE [1, num_bins]
         self.lower_bins = Parameter(total_shape=[1, self.num_bins], device=mesh_device, dtype=ttnn.float32)
         self.upper_bins = Parameter(total_shape=[1, self.num_bins], device=mesh_device, dtype=ttnn.float32)
 
         self.linear_no_bias_d = MolLinear(
-            self.num_bins, self.c_z, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.num_bins, self.c_z, bias=False, mesh_device=mesh_device, dtype=prep_dtype, high_precision=prep_hp
         )
         self.linear_no_bias_d_wo_onehot = MolLinear(
-            1, self.c_z, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            1, self.c_z, bias=False, mesh_device=mesh_device, dtype=prep_dtype, high_precision=prep_hp
         )
 
         self.pairformer_stack = TTPairformerStack(
@@ -132,7 +139,9 @@ class TTConfidenceHead(Module):
             hidden_scale_up=hidden_scale_up,
             mesh_device=mesh_device,
             dtype=dtype,
+            single_dtype=self.single_dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
         # Output heads always run in FP32 (matching upstream autocast disabled lines 327-354)
@@ -161,7 +170,7 @@ class TTConfidenceHead(Module):
             self._plddt_slot_names.append(pname)
             self._resolved_slot_names.append(rname)
 
-        self.input_strunk_ln = MolLayerNormModule(self.c_s, mesh_device=mesh_device, dtype=dtype)
+        self.input_strunk_ln = MolLayerNormModule(self.c_s, mesh_device=mesh_device, dtype=prep_dtype)
         self.pae_ln = MolLayerNormModule(self.c_z, mesh_device=mesh_device, dtype=ttnn.float32)
         self.pde_ln = MolLayerNormModule(self.c_z, mesh_device=mesh_device, dtype=ttnn.float32)
         self.plddt_ln = MolLayerNormModule(self.c_s, mesh_device=mesh_device, dtype=ttnn.float32)
@@ -263,8 +272,9 @@ class TTConfidenceHead(Module):
             self.upper_bins.data,
             dist_unsqueezed=dist_u,
         )  # [N, N, 39] FP32 TILE
-        if self.dtype != ttnn.float32:
-            dist_oh_in = ttnn.typecast(dist_oh, self.dtype)
+        d_dtype = self.linear_no_bias_d.dtype
+        if d_dtype != ttnn.float32:
+            dist_oh_in = ttnn.typecast(dist_oh, d_dtype)
             ttnn.deallocate(dist_oh)
             dist_oh = dist_oh_in
 
@@ -273,8 +283,8 @@ class TTConfidenceHead(Module):
         z_step1 = ttnn.add(z_base, z_d1)
         ttnn.deallocate(z_d1)
 
-        if self.dtype != ttnn.float32:
-            dist_u_in = ttnn.typecast(dist_u, self.dtype)
+        if d_dtype != ttnn.float32:
+            dist_u_in = ttnn.typecast(dist_u, d_dtype)
             ttnn.deallocate(dist_u)
             dist_u = dist_u_in
 

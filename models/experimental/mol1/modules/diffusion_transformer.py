@@ -19,7 +19,8 @@ from models.experimental.mol1.modules.common import (
     MolConditionedTransitionBlock,
     ensure_mesh_device,
 )
-from models.experimental.mol1.ops.common import TILE_SIZE, round_up_tile, safe_deallocate
+from models.experimental.mol1.modules.pairformer import _residual_add_mixed
+from models.experimental.mol1.ops.common import TILE_SIZE, Mol1OpPrecision, round_up_tile, safe_deallocate
 from models.tt_dit.layers.module import Module, ModuleList
 
 
@@ -80,6 +81,7 @@ class TTDiffusionTransformerBlock(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.float32,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -102,6 +104,7 @@ class TTDiffusionTransformerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.conditioned_transition_block = MolConditionedTransitionBlock(
             c_a=self.c_a,
@@ -110,6 +113,7 @@ class TTDiffusionTransformerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
     def prepare_block_cond(
@@ -148,11 +152,11 @@ class TTDiffusionTransformerBlock(Module):
             precomputed_cond=attn_cond,
             pair_bias_already_masked=pair_bias_already_masked,
         )
-        a_mid = ttnn.add(a, attn_delta)
+        a_mid = _residual_add_mixed(a, attn_delta)
         ttnn.deallocate(attn_delta)
 
         ff_delta = self.conditioned_transition_block(a_mid, s, precomputed_cond=ff_cond)
-        out = ttnn.add(a_mid, ff_delta)
+        out = _residual_add_mixed(a_mid, ff_delta)
         ttnn.deallocate(a_mid)
         ttnn.deallocate(ff_delta)
         return out
@@ -173,6 +177,7 @@ class TTDiffusionTransformer(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.float32,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -195,6 +200,7 @@ class TTDiffusionTransformer(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
             for _ in range(self.n_blocks)
         )
