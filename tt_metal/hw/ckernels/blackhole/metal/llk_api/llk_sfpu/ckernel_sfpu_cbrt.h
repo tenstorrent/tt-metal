@@ -28,10 +28,15 @@ namespace ckernel::sfpu {
 //    whole row;
 //  - what one iteration hands to the next is kept in fixed registers, so that every iteration
 //    is the same instruction sequence and can be replayed;
-//  - the last iteration starts a row that does not belong to this call.  That row is only read,
-//    and what is computed from it is dropped.
+//  - the last row of a call has no row to start early.  The row behind it does not belong to the
+//    call and may never have been written, and an SFPLOAD of an undefined Dest row is undefined
+//    behaviour on Blackhole (ZEROACC in the ISA documentation).  The loops therefore run
+//    ITERATIONS - 1 times, and the last row is written out after them without the statements
+//    marked "next row": a call reads and writes its own ITERATIONS rows and nothing else.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_cube_root() {
+    static_assert(ITERATIONS >= 1, "calculate_cube_root handles the first row and the last row outside the loop");
+
     sfpi::vFloat negative_third_256 = -0x1.555556p-10f;
 
     // Magic constant 0x548c2b4b / 256 + 2^23
@@ -78,7 +83,7 @@ inline void calculate_cube_root() {
         sfpi::l_reg[sfpi::LRegs::LReg5] = xy;
 
 #pragma GCC unroll 8
-        for (int row = 0; row < ITERATIONS; row++) {
+        for (int row = 0; row < ITERATIONS - 1; row++) {
             sfpi::vFloat c = xy * yy;
             sfpi::vFloat a = sfpi::dst_reg[0];  // second load of this row's input, for the sign
             sfpi::vFloat t = sfpi::vConstFloatPrgm2 * c + sfpi::vConstFloatPrgm1;
@@ -106,6 +111,22 @@ inline void calculate_cube_root() {
             sfpi::l_reg[sfpi::LRegs::LReg4] = yy;
             sfpi::l_reg[sfpi::LRegs::LReg5] = xy;
         }
+
+        // Last row: the loop body without the statements that start a next row.
+        sfpi::vFloat c = xy * yy;
+        sfpi::vFloat a = sfpi::dst_reg[0];  // second load of this row's input, for the sign
+        sfpi::vFloat t = sfpi::vConstFloatPrgm2 * c + sfpi::vConstFloatPrgm1;
+        sfpi::vFloat negative_third = sfpi::addexp(negative_third_256, 8);
+        c = c * t + sfpi::vConstFloatPrgm0;
+        y = y * c;
+        sfpi::vFloat d = y * y;
+        d = x * d;
+        c = d * y + -1.0f;
+        t = c * negative_third + 1.0f;
+        t = t * t;
+        d = sfpi::copysgn(d, a);
+        d = d * t;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = d;
     } else {
         // Per row, with a the input and x = abs(a):
         //   d = x * (y * y)
@@ -117,7 +138,7 @@ inline void calculate_cube_root() {
         sfpi::l_reg[sfpi::LRegs::LReg4] = yy;
 
 #pragma GCC unroll 8
-        for (int row = 0; row < ITERATIONS; row++) {
+        for (int row = 0; row < ITERATIONS - 1; row++) {
             sfpi::vFloat d = x * yy;
             sfpi::vFloat a = sfpi::dst_reg[0];  // second load of this row's input, for the sign
             sfpi::vFloat c = d * y;
@@ -139,6 +160,18 @@ inline void calculate_cube_root() {
             sfpi::l_reg[sfpi::LRegs::LReg3] = y;
             sfpi::l_reg[sfpi::LRegs::LReg4] = yy;
         }
+
+        // Last row: the loop body without the statements that start a next row.
+        sfpi::vFloat d = x * yy;
+        sfpi::vFloat a = sfpi::dst_reg[0];  // second load of this row's input, for the sign
+        sfpi::vFloat c = d * y;
+        d = sfpi::copysgn(d, a);
+        sfpi::vFloat t = sfpi::vConstFloatPrgm2 * c + sfpi::vConstFloatPrgm1;
+        t = c * t + sfpi::vConstFloatPrgm0;
+        t = t * t;
+        d = d * t;
+        d = sfpi::convert<sfpi::vFloat16b>(d, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = d;
     }
 }
 
