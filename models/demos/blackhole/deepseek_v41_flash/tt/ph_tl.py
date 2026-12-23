@@ -267,6 +267,16 @@ def _why(gen):
     return d
 
 
+def _store_rb(gen):
+    """the P store's rebuild call stats (PONE_STORE_REBUILD_CALL_STATS=1: rb_n_<kind> / rb_ms_<kind>), {} without them"""
+    try:
+        be = gen.pp.backend
+        st = getattr(be, "inner", be).store.stats
+        return {k: v for k, v in st.items() if str(k).startswith("rb_")}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _frozen(gen):
     try:
         be = gen.pp.backend
@@ -354,6 +364,10 @@ def call_end(gen, info=None):
     rec["why"] = {k: v - c["why"].get(k, 0) for k, v in w1.items() if v != c["why"].get(k, 0)}
     if rec_et:
         rec["engram"] = rec_et
+    rb1 = _store_rb(gen)
+    rb = {k: round(v - c["rb"].get(k, 0), 3) for k, v in rb1.items() if v != c["rb"].get(k, 0)}
+    if rb:
+        rec["rb"] = rb
     if info:
         rec.update(info)
     _out(json.dumps(rec, separators=(",", ":")))
