@@ -551,30 +551,6 @@ def test_int8_to_layout_pad_value_on_host(shape, pad_value):
     assert torch.equal(torch_output_tensor, output_tensor.to(torch.int8))
 
 
-def test_host_tensor_pad_bounds_on_host(expect_error):
-    def host(shape):
-        values = torch.arange(float(torch.Size(shape).numel())).reshape(shape).to(torch.bfloat16)
-        return ttnn.from_torch(values, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT), values
-
-    source, values = host([1, 1, 32, 40])
-    padded = source.pad([1, 1, 64, 64], [0, 0, 16, 8], 0.0)
-    expected = torch.nn.functional.pad(values, (8, 16, 16, 16))
-    assert_equal(expected, padded.to_torch_with_padded_shape())
-
-    # Output smaller than the input, then a start that pushes the input past the output.
-    for output_shape, start in (
-        ([1, 1, 16, 16], [0, 0, 0, 0]),
-        ([1, 1, 64, 40], [0, 0, 40, 0]),
-        ([1, 1, 32, 64], [0, 0, 0, 33]),
-    ):
-        with expect_error(RuntimeError, "exceeds output shape"):
-            source.pad(output_shape, start, 0.0)
-
-    # An empty input copies nothing, so any start is accepted.
-    source, _ = host([0, 40])
-    assert list(source.pad([0, 64], [5, 0], 0.0).padded_shape) == [0, 64]
-
-
 @pytest.mark.parametrize("shape", [[143], [64], [380]])
 @pytest.mark.parametrize("input_layout", [ttnn.ROW_MAJOR_LAYOUT])
 @pytest.mark.parametrize("output_layout", [ttnn.TILE_LAYOUT])

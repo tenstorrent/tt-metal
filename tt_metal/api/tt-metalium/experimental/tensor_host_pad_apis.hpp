@@ -26,8 +26,16 @@ namespace tt::tt_metal {
  * - **tensor** layout must be ROW_MAJOR.
  * - **tensor** dtype is not FP8_E4M3.
  *
+ * pre-conditions for a non-empty **tensor**, after its padded shape is promoted to rank 2 if lower:
+ * - **output_padded_shape** and **input_tensor_start** are aligned with the input shape on their trailing dims.
+ * - Leading dims of **output_padded_shape** beyond the input rank are 1. An output of lower rank has size 1 on
+ *   the dims it does not have.
+ * - Leading values of **input_tensor_start** beyond the input rank are 0. Dims it does not have start at 0.
+ * - On every dim of the input, start + input size <= output size.
+ *
  * post-conditions:
- * - Result padded shape equals **output_padded_shape**.
+ * - Result padded shape equals **output_padded_shape**, except that leading dims of size 1 may be added or
+ *   removed to suit the rank of the input.
  * - Result MemoryConfig is default-constructed (DRAM Interleaved); input memory
  *   config is not preserved.
  */
