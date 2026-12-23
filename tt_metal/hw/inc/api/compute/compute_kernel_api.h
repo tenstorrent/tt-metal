@@ -36,6 +36,9 @@
 // SFPU).
 #include "ckernel_sfpu_sigmoid.h"
 #include "ckernel_sfpu_silu.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/silu.h"
+#endif
 #include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_tanh.h"
 #include "ckernel_sfpu_signbit.h"
@@ -205,6 +208,11 @@ ALWI void silu_tile(uint32_t idst) {
 #ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_silu, (8 /*ITERATIONS*/), idst, ::ckernel::VectorMode::RC));
+#elif defined(ARCH_BLACKHOLE)
+    MATH((llk::sfpu::Silu::execute<
+          is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst)));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -219,6 +227,8 @@ ALWI void silu_tile(uint32_t idst) {
 ALWI void silu_tile_init() {
 #ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_INIT(silu));
+#elif defined(ARCH_BLACKHOLE)
+    MATH((llk::sfpu::Silu::init<APPROX>()));
 #else
     MATH(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (APPROX)));
 #endif
