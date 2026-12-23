@@ -63,6 +63,9 @@ def score(ref: Glm54Golden, config, read: Callable, token: int) -> dict:
 
 def require_report(report: dict, ref: Glm54Golden, config, trace: bool) -> None:
     """A missing rank, cache, metric, interval or threshold breach cannot count as a pass."""
+    failures = report.get("failures")
+    if isinstance(failures, list) and failures:
+        raise ValueError(f"GLM54 rank 0 accuracy failed ({len(failures)} checks), first error {failures[0]}")
     for key, expected in dict(
         rank=0,
         slot=0,

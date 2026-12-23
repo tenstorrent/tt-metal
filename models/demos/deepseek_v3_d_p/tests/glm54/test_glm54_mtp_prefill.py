@@ -122,6 +122,8 @@ def test_cache_verdict_and_faults(golden, expect_error):
     ):
         with expect_error(ValueError, ""):
             require_report(valid | bad, ref, cp.cfg, True)
+    with expect_error(ValueError, "first error doubled index"):
+        require_report(valid | {"failures": ["doubled index"]}, ref, cp.cfg, True)
     assert score(ref, cp.cfg, read, token + 1)["failures"]
     for fault in (lambda x: x * 2, lambda x: x.roll(1, 0), lambda x: x[[0] * len(x)], torch.zeros_like):
 

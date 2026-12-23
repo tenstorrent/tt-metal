@@ -2296,8 +2296,6 @@ def _serve_request(
             recv_dflash_partial=dflash_separate and not is_first_rank,
             hang_detector=hang_detector,
         )
-        if os.environ.get("PREFILL_GLM54_GOLDEN_ID"):
-            output_check.check_glm54(rank, runtime, kv_caches, mesh_device, hf_config, extents, SP_AXIS)
         if output_check.enabled() and runtime.config.is_last_rank:
             kv = kv_caches.kvpe
             num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
@@ -2312,6 +2310,8 @@ def _serve_request(
                 sp_axis=SP_AXIS,
                 tp_axis=TP_AXIS,
             )
+        if os.environ.get("PREFILL_GLM54_GOLDEN_ID"):
+            output_check.check_glm54(rank, runtime, kv_caches, mesh_device, hf_config, extents, SP_AXIS)
     finally:
         if hang_detector is not None:
             hang_detector.stop()

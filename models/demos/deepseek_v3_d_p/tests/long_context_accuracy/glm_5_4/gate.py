@@ -34,6 +34,7 @@ def main() -> None:
     args = parser.parse_args()
     log = args.log.read_text()
     check_retirements(log, args.rows)
+    print(f"GLM54 COMPLETION GATE PASS chunks={(args.rows+5119)//5120} ids=0..109")
     if args.golden_id:
         from models.demos.common.prefill.long_context_accuracy import fp64_golden as registry
         from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.golden import open_reference
@@ -51,7 +52,6 @@ def main() -> None:
             raise ValueError("expected exactly the rank-0 verdict")
         require_report(json.loads((args.report / "rank0.json").read_text()), ref, config, bool(args.trace))
         print(f"GLM54 ACCURACY GATE PASS {ref.golden_id} rows={args.rows}")
-    print(f"GLM54 COMPLETION GATE PASS chunks={(args.rows+5119)//5120} ids=0..109")
 
 
 if __name__ == "__main__":
