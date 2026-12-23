@@ -1092,16 +1092,29 @@ jobs:
               if [ "$MEMBERS_HTTP_CODE" = "200" ]; then
                 # The API returns 30 members per page by default; a team can have more.
                 TEAM_MEMBER_LOGINS=""
+                PAGE_FAILED=false
                 page=1
                 while :; do
-                  MEMBERS_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" -H "Accept: application/vnd.github.v3+json" "$MEMBERS_API?per_page=100&page=$page" 2>/dev/null)
-                  PAGE_LOGINS=$(echo "$MEMBERS_DATA" | jq -r '.[].login' 2>/dev/null)
+                  MEMBERS_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" -H "Accept: application/vnd.github.v3+json" "$MEMBERS_API?per_page=100&page=$page" 2>/dev/null || true)
+                  # A page that is not a member list (an API error body, or nothing) drops the team's partial list.
+                  if ! PAGE_LOGINS=$(echo "$MEMBERS_DATA" | jq -er 'if type == "array" then .[].login else error end' 2>/dev/null) &&
+                     [ "$(echo "$MEMBERS_DATA" | jq -r 'type' 2>/dev/null)" != "array" ]; then
+                    echo "::warning::Could not read page $page of the members of $team; treating the team as an API error"
+                    PAGE_FAILED=true
+                    break
+                  fi
                   [ -n "$PAGE_LOGINS" ] && TEAM_MEMBER_LOGINS="$TEAM_MEMBER_LOGINS$PAGE_LOGINS"$'\n'
                   [ "$(echo "$MEMBERS_DATA" | jq 'length' 2>/dev/null)" = "100" ] || break
                   page=$((page + 1))
                 done
                 TEAM_MEMBER_LOGINS=$(printf '%s' "$TEAM_MEMBER_LOGINS" | tr '\n' ',' | sed 's/,$//')
-                [ -n "$TEAM_MEMBER_LOGINS" ] && TEAM_MEMBERS="$TEAM_MEMBERS$team:$TEAM_MEMBER_LOGINS|" || TEAM_MEMBERS="$TEAM_MEMBERS$team:no-members|"
+                if [ "$PAGE_FAILED" = "true" ]; then
+                  TEAM_MEMBERS="$TEAM_MEMBERS$team:api-error|"
+                elif [ -n "$TEAM_MEMBER_LOGINS" ]; then
+                  TEAM_MEMBERS="$TEAM_MEMBERS$team:$TEAM_MEMBER_LOGINS|"
+                else
+                  TEAM_MEMBERS="$TEAM_MEMBERS$team:no-members|"
+                fi
               elif [ "$MEMBERS_HTTP_CODE" = "404" ]; then
                 TEAM_MEMBERS="$TEAM_MEMBERS$team:team-not-found|"
               elif [ "$MEMBERS_HTTP_CODE" = "403" ]; then

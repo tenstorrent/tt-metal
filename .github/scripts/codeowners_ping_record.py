@@ -145,7 +145,8 @@ def newest_bot_comment(repo: str, pr_number: str, token: str) -> dict | None:
     ours = [
         c for c in comments if BOT_MARKER in (c.get("body") or "") and (c.get("user") or {}).get("login") in BOT_LOGINS
     ]
-    return max(ours, key=lambda c: c.get("created_at") or "") if ours else None
+    # The summary step takes the last of equal timestamps (jq's stable sort_by, then reverse); max() takes the first.
+    return max(reversed(ours), key=lambda c: c.get("created_at") or "") if ours else None
 
 
 def append(entry_path: str) -> int:
