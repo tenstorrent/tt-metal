@@ -6267,7 +6267,54 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
             }
         }
     }
+    // PLAN2 (DESIGN.md 2.118): a split none of whose chunk shapes a later split reads (their pick memo and min_lb cache
+    // entries are never read again) is not tried when, with a best already set, its chunks' clocked floors (each the
+    // least clocked grid bound of its shape: no configuration of that shape prices below it) add up to the best or
+    // more: try_split would end with no best change (a chunk without a plan, or a total >= the best)
+    std::map<Key, size_t> last_use;
+    for (size_t j = 0; j < splits.size(); ++j) {
+        for (const auto& [m0, mt] : splits[j].first) {
+            for (const auto& [n0, nt] : splits[j].second) {
+                last_use[Key{mt, nt, n0}] = j;
+            }
+        }
+    }
+    auto floor_skip = [&](size_t j) {
+        if (!best) {
+            return false;
+        }
+        std::vector<Key> ks;
+        for (const auto& [m0, mt] : splits[j].first) {
+            for (const auto& [n0, nt] : splits[j].second) {
+                ks.push_back(Key{mt, nt, n0});
+                if (last_use.at(ks.back()) != j) {
+                            return false;
+                }
+            }
+        }
+        double lo = 0.0;
+        for (const auto& k : ks) {
+            ChunkState& st = state(std::get<0>(k), std::get<1>(k), std::get<2>(k));
+            st.sort_grids();
+            double m = INF;
+            for (size_t pos = 0; pos < st.grids.size(); ++pos) {  // (in gb order; a clocked bound is >= its gb)
+                const size_t g = st.at(pos);
+                if (st.grids[g].gb >= m) {
+                    break;
+                }
+                m = std::min(m, st.clocked_bound(g));
+            }
+            lo += m;
+            if (lo >= best->first) {
+                    return true;
+            }
+        }
+        return false;
+    };
     for (size_t i = 0; i < n_fewest; ++i) {
+        if (floor_skip(i)) {
+            continue;
+        }
         try_split(splits[i].first, splits[i].second);
     }
     // PLAN2 (DESIGN.md 2.118): the uneven splits' chooses computed ahead. Each split's chain is replayed on the
@@ -6389,11 +6436,17 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
         for (size_t j = 0; j < n_uneven; ++j) {
             // (this split's chain done on a worker, or left: try_split then reads its chooses or computes them)
             (void)ahead.wait_or_skip(j);
+            if (floor_skip(n_fewest + j)) {
+                continue;
+            }
             try_split(splits[n_fewest + j].first, splits[n_fewest + j].second);
         }
         ahead.finish();
     } else {
         for (size_t j = 0; j < n_uneven; ++j) {
+            if (floor_skip(n_fewest + j)) {
+                continue;
+            }
             try_split(splits[n_fewest + j].first, splits[n_fewest + j].second);
         }
     }
