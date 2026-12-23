@@ -24,6 +24,7 @@ import socket
 import statistics
 from pathlib import Path
 
+import pytest
 import torch
 import ttnn
 from loguru import logger
@@ -218,7 +219,7 @@ def test_reduce_block_device_perf(device):
     }
     fidelity_name = os.environ.get("REDBLK_FIDELITY", "HiFi4")
     fidelity = _FIDELITY[fidelity_name]
-    # reduce_tile = library default (matmul-reduce); accumulate_via_add = library opt-in AccumulateViaAdd;
+    # reduce_tile = library default (matmul-reduce); accumulate_via_add = library opt-in TileSum;
     # accumulate_via_add_inline = the hand-written standalone kernel (init hoisted out of the perf loop).
     _PERF_VARIANTS = ("reduce_tile", "accumulate_via_add", "accumulate_via_add_inline")
     variants = [v for v in _csv("REDBLK_VARIANTS", _PERF_VARIANTS) if v in _PERF_VARIANTS]
@@ -310,14 +311,14 @@ def test_reduce_block_device_perf(device):
             )
     lines += [
         "",
-        "Variants: reduce_tile = library default (ReduceAlgorithm::Auto -> ReduceTile, FPU matmul-with-ones); "
-        "acc_via_add = library with the opt-in ReduceAlgorithm::AccumulateViaAdd; inline = the same algorithm "
+        "Variants: reduce_tile = library default (ReduceAlgorithm::Native, FPU matmul-with-ones); "
+        "acc_via_add = library with the opt-in ReduceAlgorithm::TileSum; inline = the same algorithm "
         "as a hand-written standalone kernel with the one-time init hoisted OUT of the kernel_iters loop. "
         "The library no longer runs the heavy binary_op_init_common per call (that is a once-per-kernel boot "
         "init); per reduce() call acc_via_add does only a light format reconfig + SFPU-macro load, so it now "
         "matches inline to within a small fixed per-call cost. Accuracy of acc_via_add matches inline (same "
-        "algorithm). AccumulateViaAdd uses one DST register per output tile, so it reduces an arbitrary block "
-        "without the REDUCE_COL DST/chunk limit the library default chunks around.",
+        "algorithm). TileSum uses one DST register per output tile, so with a resident input "
+        "policy it needs no REDUCE_COL column groups.",
     ]
     report = "\n".join(lines) + "\n"
     logger.info("\n" + report)
@@ -600,7 +601,7 @@ def test_reduce_block_partial_perf(device):
 
 
 def test_reduce_block_streaming(device):
-    """WaitAndPopPerTile: AccumulateViaAdd STREAMS the reduce dim through DST (DST is the accumulator, only
+    """WaitAndPopPerTile: TileSum STREAMS the reduce dim through DST (DST is the accumulator, only
     2 input tiles resident at a time — no CB accumulator, no reload). Row (incl. multi-output) + scalar
     (contiguous); result must equal the bulk mean."""
     for dim, Ht, Wt, NC in [
@@ -631,7 +632,7 @@ def test_reduce_block_streaming(device):
 
 
 def test_reduce_block_reconfig_none(device):
-    """reconfig_mode=NONE on AccumulateViaAdd: after the first (INPUT_AND_OUTPUT) call, every later reduce()
+    """reconfig_mode=NONE on TileSum: after the first (INPUT_AND_OUTPUT) call, every later reduce()
     in the loop passes RECFG::NONE — the per-call binary_op_init_common + sfpu_reduce_init is SKIPPED, reusing
     the config the first call established (was silently ignored before; the path always re-inited). The output
     read is from the last iter (a NONE call), so it must (a) match the fp64 golden and (b) be byte-identical to
@@ -684,7 +685,7 @@ def _make_input_strided(device, dim, Ht, Wt, NC, row_stride, seed=13):
 
 
 def test_reduce_block_row_stride(device):
-    """AccumulateViaAdd over a WIDER resident tensor via ReduceInputMemoryLayout::with_row_stride: reduce only
+    """TileSum over a WIDER resident tensor via ReduceInputMemoryLayout::with_row_stride: reduce only
     the first Wt columns of each row_stride-wide row. The padding tiles hold GARBAGE the per-output indexing
     must skip (row pitch = row_stride, not Wt). Was silently ignored before — passing a padded layout gave the
     contiguous (wrong) result."""
@@ -700,7 +701,16 @@ def test_reduce_block_row_stride(device):
     for dim, Ht, Wt, NC, rs in cases:
         x, golden = _make_input_strided(device, dim, Ht, Wt, NC, rs)
         out = run_op(
-            x, variant="accumulate_via_add", dim=dim, Ht=Ht, Wt=Wt, NC=NC, accum="fp32", kernel_iters=2, row_stride=rs
+            x,
+            variant="accumulate_via_add",
+            dim=dim,
+            Ht=Ht,
+            Wt=Wt,
+            NC=NC,
+            accum="fp32",
+            kernel_iters=2,
+            policy="wait_upfront",
+            row_stride=rs,
         )
         got = _readout(out, dim)
         assert got.numel() == golden.numel(), f"{dim}: {got.numel()} values, expected {golden.numel()}"
@@ -710,22 +720,24 @@ def test_reduce_block_row_stride(device):
 
 
 def test_reduce_block_col_chunk_limit(device):
-    """REDUCE_COL with Wt >= 16 output columns — the headline structural claim, at the boundary it exists to
-    remove. The standard reduce_tile path holds ONE DEST register per output column, so it CHUNKS the columns
-    by DEST_AUTO_LIMIT (8 for fp32 DEST, 16 for bf16 DEST) and, fed a resident row-major block, reads the
-    wrong tiles once Wt exceeds the chunk size (probe-confirmed: reduce_tile diverges ~0.15+ at Wt>=16, while
-    AccumulateViaAdd stays ~3e-4). AccumulateViaAdd uses ONE DEST per output tile (accumulate its Ht
-    column-tiles at stride row_pitch -> finalize in place -> pack -> release), so it reduces an arbitrary-width
-    resident block one output at a time and NEVER hits the chunk limit. This drives col well past the limit
-    (incl. odd / non-power-of-2 widths) and confirms no hang + correct vs the fp64 mean.
-
-    Wt=32 forces >1 chunk in EVERY DEST mode (fp32->4, bf16->2); Wt in {17,24} shows arbitrary width; both
-    accum modes cover the fp32-DEST (limit 8) and bf16-DEST (limit 16) chunk boundaries."""
+    """TileSum REDUCE_COL over a resident row-major block wider than DEST_AUTO_LIMIT (4 fp32, 8 bf16, half sync).
+    The resident policy indexes each output's Ht tiles at stride Wt and finalizes one output at a time, so any
+    width works. Includes odd and non-power-of-2 widths."""
     _TOL = {"fp32": 0.05, "bf16": 0.10}
     for Ht, Wt, NC in [(2, 16, 1), (2, 17, 1), (3, 24, 1), (2, 32, 1), (4, 32, 1), (2, 16, 2)]:
         x, golden = _make_input(device, "col", Ht, Wt, NC)
         for accum in ("fp32", "bf16"):
-            out = run_op(x, variant="accumulate_via_add", dim="col", Ht=Ht, Wt=Wt, NC=NC, accum=accum, kernel_iters=2)
+            out = run_op(
+                x,
+                variant="accumulate_via_add",
+                dim="col",
+                Ht=Ht,
+                Wt=Wt,
+                NC=NC,
+                accum=accum,
+                kernel_iters=2,
+                policy="wait_upfront",
+            )
             assert list(out.shape) == list(output_shape("col", Ht, Wt, NC))
             got = _readout(out, "col")
             assert got.numel() == golden.numel(), f"col Wt={Wt} NC={NC}: {got.numel()} vs {golden.numel()}"
@@ -734,6 +746,15 @@ def test_reduce_block_col_chunk_limit(device):
             assert (
                 ma < _TOL[accum]
             ), f"acc_via_add col Wt={Wt} NC={NC} {accum}: max_abs {ma:.4f} (chunk-limit regression?)"
+
+
+@pytest.mark.parametrize("variant", ["reduce_tile", "accumulate_via_add", "dispatch"])
+@pytest.mark.parametrize("accum, Wt", [("fp32", 5), ("bf16", 9)])
+def test_reduce_block_col_bulk_rejects_wide(device, expect_error, variant, accum, Wt):
+    """Bulk REDUCE_COL consumes column groups, which the row-major shard cannot supply past the DEST limit."""
+    x, _ = _make_input(device, "col", 2, Wt, 1)
+    with expect_error(ValueError, "wait_upfront"):
+        run_op(x, variant=variant, dim="col", Ht=2, Wt=Wt, accum=accum, policy="bulk")
 
 
 def _make_input_sum(device, dim, Ht, Wt, NC, num_chunks, seed=13):
@@ -762,7 +783,7 @@ def _make_input_sum(device, dim, Ht, Wt, NC, num_chunks, seed=13):
 
 
 def test_reduce_block_accumulate(device):
-    """Cross-call Accumulate over AccumulateViaAdd: the reduce dim is split into `num_chunks` chunks, each
+    """Cross-call Accumulate over TileSum: the reduce dim is split into `num_chunks` chunks, each
     folding the running RAW partial-sum tile (cb_acc) into the pairwise add NATIVELY (no binary_dest_reuse)
     and finalizing (sfpu_reduce) only on the last chunk. Every chunk re-reduces the same block, so the SUM
     result must equal num_chunks * sum(block, reduce_dim). Cases cover even/odd reduce-tile counts (the parity
@@ -824,7 +845,7 @@ def _make_input_mean_bf16(device, dim, Ht, Wt, NC, seed=13):
 
 
 def test_reduce_block_accumulate_mean(device):
-    """Cross-chunk MEAN via reduce_mean — the motivating case for the interface change. Accumulate `num_chunks`
+    """Cross-chunk MEAN via SUM + caller-supplied 1/N scale_bits. Accumulate `num_chunks`
     copies of the SAME block (SUM fold), then divide by the GRAND total (num_chunks * per-block element count)
     on the last chunk. Because every chunk is the same block, sum = num_chunks*block_sum and the mean =
     block_mean, INDEPENDENT of num_chunks. The divisor MUST span all chunks: a per-chunk 1/N (the old internal
@@ -857,7 +878,7 @@ def test_reduce_block_accumulate_mean(device):
 
 
 # =============================================================================
-# CB / input-policy parity — the headline: AccumulateViaAdd reaches every ReduceInputPolicy that ReduceTile
+# CB / input-policy parity — the headline: TileSum reaches every ReduceInputPolicy that Native
 # supports.
 # =============================================================================
 # Which reduce dims each policy is exercised on in this example. stream (WaitAndPopPerTile) is contiguous-only
@@ -872,7 +893,7 @@ _POLICY_DIMS = {
 
 
 def test_reduce_block_policy_parity(device):
-    """Every ReduceInputPolicy on AccumulateViaAdd -> correct multi-tile output, and matches reduce_tile where
+    """Every ReduceInputPolicy on TileSum -> correct multi-tile output, and matches reduce_tile where
     reduce_tile is trustworthy.
 
     - bulk / stream: cross-checked against reduce_tile on ALL shapes.
@@ -925,66 +946,32 @@ def test_reduce_block_policy_parity(device):
                     )
 
 
-def test_reduce_block_avg_direct(device):
-    """reduce<AVG, ..., AccumulateViaAdd> derives 1/N from tile geometry and must be BIT-IDENTICAL to reduce_mean
-    (same sfpu_reduce -> mul_unary_tile with the same 1/N bits) and correct vs the fp64 golden. This is the AVG
-    API-parity lever (so a future Auto can route AVG to the fast path for the standalone full-block case)."""
-    for dim in DIMS:
-        for Ht, Wt, NC in _SHAPES[dim]:
-            x, golden = _make_input(device, dim, Ht, Wt, NC)
-            for accum in ("fp32", "bf16"):
-                direct = run_op(
-                    x,
-                    variant="accumulate_via_add",
-                    dim=dim,
-                    Ht=Ht,
-                    Wt=Wt,
-                    NC=NC,
-                    accum=accum,
-                    kernel_iters=2,
-                    avg_direct=True,
-                )
-                mean = run_op(  # reduce_mean (explicit caller N)
-                    x,
-                    variant="accumulate_via_add",
-                    dim=dim,
-                    Ht=Ht,
-                    Wt=Wt,
-                    NC=NC,
-                    accum=accum,
-                    kernel_iters=2,
-                )
-                lbl = f"{dim}/{accum} {Ht}x{Wt}x{NC}"
-                _check(direct, golden, dim, accum, "avg_direct " + lbl)
-                d = (_readout(direct, dim) - _readout(mean, dim)).abs().max().item()
-                logger.info(f"avg_direct {lbl:24s} vs reduce_mean d={d}")
-                assert d == 0.0, f"avg_direct != reduce_mean for {lbl}: {d} (expected bit-identical)"
-
-
 def test_reduce_block_partial_stream(device):
     """ROW partial under WaitAndPopPerTile streaming: the pure-add part streams full_cnt tiles through DST, then
-    the masked last tile folds in as the final streamed op. Includes the full_cnt==0 edge (Wt=1: the whole
-    reduce is a single masked partial tile). Result = mean over the L valid columns only (garbage excluded)."""
+    the masked last tile folds in as the final streamed op. Includes the full_cnt==0 edge (Wt=1: each
+    output is a single masked partial tile). Two rows, because streamed TileSum needs an input
+    CB of >= 2 tiles. Result = mean over the L valid columns only (garbage excluded)."""
     GARBAGE = 999.0
+    Ht = 2
     for Wt, L in [(1, 20), (2, 48), (3, 80), (4, 100)]:
         P = L - (Wt - 1) * TILE  # valid columns in the last tile
         assert 1 <= P < TILE, (Wt, L, P)
         torch.manual_seed(13)
-        data = torch.full((TILE, Wt * TILE), GARBAGE, dtype=torch.float32)
-        data[:, :L] = torch.rand(TILE, L)
+        data = torch.full((Ht * TILE, Wt * TILE), GARBAGE, dtype=torch.float32)
+        data[:, :L] = torch.rand(Ht * TILE, L)
         golden = data[:, :L].to(torch.float64).mean(dim=1)  # per-row mean over the L valid columns
         x = ttnn.from_torch(
             data.to(torch.bfloat16),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=device,
-            memory_config=create_sharded_memory_config((TILE, Wt * TILE)),
+            memory_config=create_sharded_memory_config((Ht * TILE, Wt * TILE)),
         )
         out = run_op(
             x,
             variant="accumulate_via_add",
             dim="row",
-            Ht=1,
+            Ht=Ht,
             Wt=Wt,
             NC=1,
             accum="fp32",
@@ -1148,7 +1135,7 @@ def test_reduce_block_accumulate_reload_correctness(device):
                 rel = (got - golden).abs().max().item() / scale
                 tag = f"{dim}/cnt={cnt}/{reload}/u2d={int(u2d)}"
                 logger.info(f"reload {tag:40s} rel_err={rel:.3e}")
-                if reload in ("copy_pairs", "copy_uniform", "copy_sfpu", "copy_zero") and not (rel < 0.02):
+                if reload in ("copy_pairs", "copy_sfpu") and not (rel < 0.02):
                     safe_failures.append(f"{tag}: rel {rel:.3e}")
     assert not safe_failures, "CopySeed modes must be correct for ANY accumulator (incl. U2D):\n" + "\n".join(
         safe_failures
@@ -1157,9 +1144,8 @@ def test_reduce_block_accumulate_reload_correctness(device):
 
 def test_reduce_block_accumulate_reload_perf(device):
     """Reload-mode PERF bake-off (device ns per chunked reduce). Measures FoldViaAdd / CopySeedPairs /
-    CopySeedUniform on a Default accumulator, plus CopySeedPairs on an UnpackToDestFp32 accumulator, across
-    odd/even and narrow/wide reduce counts. Answers: is FoldViaAdd meaningfully faster than the safe CopySeed
-    for a Default accumulator (worth keeping as an opt-in)? Correctness is gated elsewhere; this is ns only."""
+    CopySeedSfpuAdd on a Default accumulator, plus CopySeedPairs / CopySeedSfpuAdd on an UnpackToDestFp32
+    accumulator, across odd/even and narrow/wide reduce counts. Correctness is gated elsewhere; this is ns only."""
     trials = _int("REDBLK_TRIALS", "5")
     ki = _int("REDBLK_KERNEL_ITERS", "200")
     num_chunks = _int("REDBLK_CHUNKS", "4")
@@ -1178,12 +1164,9 @@ def test_reduce_block_accumulate_reload_perf(device):
     modes = [
         ("fold", False),
         ("copy_pairs", False),
-        ("copy_uniform", False),
         ("copy_sfpu", False),
-        ("copy_zero", False),
         ("copy_pairs", True),
         ("copy_sfpu", True),
-        ("copy_zero", True),
     ]
     inputs = {(d, h, w): _make_input_sum(device, d, h, w, 1, num_chunks)[0] for d, h, w in cases}
     runners = {}
@@ -1212,23 +1195,22 @@ def test_reduce_block_accumulate_reload_perf(device):
         f"box={socket.gethostname()}  arch={_arch_label(device)}  N={trials} (median)  kernel-iters={ki}  "
         f"num_chunks={num_chunks}  fp32 accum",
         "ns = median device-kernel ns per chunked reduce. fold = FoldViaAdd (Default only); cp = CopySeedPairs; "
-        "cu = CopySeedUniform; cs = CopySeedSfpuAdd; (U2D) suffix = UnpackToDestFp32 accumulator (lossless).",
+        "cs = CopySeedSfpuAdd; (U2D) suffix = UnpackToDestFp32 accumulator (lossless).",
         "",
-        "| dim | cnt | par | fold ns | cp (×) | cu (×) | cs (×) | cp(U2D) (×) | cs(U2D) (×) |",
-        "|---|---:|---|---:|---:|---:|---:|---:|---:|",
+        "| dim | cnt | par | fold ns | cp (×) | cs (×) | cp(U2D) (×) | cs(U2D) (×) |",
+        "|---|---:|---|---:|---:|---:|---:|---:|",
     ]
     for d, h, w in cases:
         cnt = w if d == "row" else h
         par = "odd" if cnt & 1 else "even"
         f = med(d, h, w, "fold", False)
         cp = med(d, h, w, "copy_pairs", False)
-        cu = med(d, h, w, "copy_uniform", False)
         cs = med(d, h, w, "copy_sfpu", False)
         cpu = med(d, h, w, "copy_pairs", True)
         csu = med(d, h, w, "copy_sfpu", True)
         lines.append(
-            f"| {d} | {cnt} | {par} | {f:.0f} | {cp:.0f} ({cp / f:.2f}×) | {cu:.0f} ({cu / f:.2f}×) | "
-            f"{cs:.0f} ({cs / f:.2f}×) | {cpu:.0f} ({cpu / f:.2f}×) | {csu:.0f} ({csu / f:.2f}×) |"
+            f"| {d} | {cnt} | {par} | {f:.0f} | {cp:.0f} ({cp / f:.2f}×) | {cs:.0f} ({cs / f:.2f}×) | "
+            f"{cpu:.0f} ({cpu / f:.2f}×) | {csu:.0f} ({csu / f:.2f}×) |"
         )
     report = "\n".join(lines) + "\n"
     logger.info("\n" + report)
@@ -1237,9 +1219,8 @@ def test_reduce_block_accumulate_reload_perf(device):
         logger.info(
             f"RELOAD-PERF {d:6s} cnt={cnt} {'odd ' if cnt & 1 else 'even'}  "
             f"fold={med(d, h, w, 'fold', False):.0f}  cp={med(d, h, w, 'copy_pairs', False):.0f}  "
-            f"cu={med(d, h, w, 'copy_uniform', False):.0f}  cs={med(d, h, w, 'copy_sfpu', False):.0f}  "
-            f"cz={med(d, h, w, 'copy_zero', False):.0f}  cp_U2D={med(d, h, w, 'copy_pairs', True):.0f}  "
-            f"cs_U2D={med(d, h, w, 'copy_sfpu', True):.0f}  cz_U2D={med(d, h, w, 'copy_zero', True):.0f} ns"
+            f"cs={med(d, h, w, 'copy_sfpu', False):.0f}  cp_U2D={med(d, h, w, 'copy_pairs', True):.0f}  "
+            f"cs_U2D={med(d, h, w, 'copy_sfpu', True):.0f} ns"
         )
     if report_path := os.environ.get("REDBLK_RELOAD_REPORT"):
         Path(report_path).write_text(report)
@@ -1249,7 +1230,7 @@ def test_reduce_block_within_tile_skip(device):
     """ReduceWithinTile::Skip — the cross-core combine. Every input tile is ALREADY collapsed on the reduce
     axis (only lane 0 carries data; the other 31 lanes hold GARBAGE), so the combine is a pure cross-tile sum
     and the SFPU finalize must be dropped. Two things are proven at once: the collapse really is skipped (a
-    Collapse run on the same input folds the garbage in and is wildly wrong), and reduce_mean's caller 1/N
+    Collapse run on the same input folds the garbage in and is wildly wrong), and the caller's 1/N
     still lands on the raw sum (it has to arm the SFPU itself, since Skip never touches it).
 
     ROW: lane 0 = column 0 of each tile. COL: lane 0 = row 0 of each tile."""

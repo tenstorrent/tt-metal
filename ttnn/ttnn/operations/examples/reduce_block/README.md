@@ -15,13 +15,13 @@ A single-strip reduce that collapses a `1 × W` (or `H × 1`) row of tiles into 
   - **scalar**: output `(nc)` ← all `Ht*Wt` tiles of the batch → `NC` output tiles.
 - **Isolation setup (pure compute):** input sharded in L1 on one Tensix core, no DRAM. The measured `ns` is the on-core reduce pipeline only.
 - **Why it's kernel-level:** "fold the reduce into the matmul datapath, per input tile" vs "accumulate then finalize on the SFPU, per output tile" — and which to dispatch — are kernel-author decisions.
-- **A structural bonus, not just speed:** because each output tile uses **one** DEST register (accumulate, then finalize in place), the fast path reduces an arbitrary block one DEST at a time — it never hits the DEST/chunk limit the library's `REDUCE_COL` datapath chunks around.
+- **A structural bonus, not just speed:** because each output tile uses **one** DEST register (accumulate, then finalize in place), the fast path reduces an arbitrary block one DEST at a time. In the library this holds for the resident policies (`WaitUpfrontNoPop` / `NoWaitNoPop`); under `BulkWaitBulkPop`, `REDUCE_COL` still consumes its input in column groups of at most the DEST limit (4 tiles for fp32 DEST, 8 for bf16), so this example rejects a wider `col` block with `policy="bulk"`.
 
 ## The methods being compared
 | Variant | What it does | Why it should differ |
 |---|---|---|
-| `reduce_tile` *(baseline)* | the reduce library, default datapath (`ReduceAlgorithm::Auto → ReduceTile`, FPU matmul-with-ones), AVG so the `1/N` is per dim | — |
-| `accumulate_via_add` | the reduce library with the opt-in `ReduceAlgorithm::AccumulateViaAdd` (accumulate + SFPU-finalize inside the library) | trades `N` matmul-reduce datapaths for `N` cheap adds + one SFPU finalize; pays a per-`reduce()`-call init |
+| `reduce_tile` *(baseline)* | the reduce library, default datapath (`ReduceAlgorithm::Native`, FPU matmul-with-ones), AVG so the `1/N` is per dim | — |
+| `accumulate_via_add` | the reduce library with the opt-in `ReduceAlgorithm::TileSum` (accumulate + SFPU-finalize inside the library) | trades `N` matmul-reduce datapaths for `N` cheap adds + one SFPU finalize; pays a per-`reduce()`-call init |
 | `accumulate_via_add_inline` | the same algorithm as a standalone hand-written kernel, with the one-time init **hoisted out** of the perf loop | the init-hoisted reference — shows the algorithm's steady-state cost without the per-call init `accumulate_via_add` pays |
 | `dispatch` | picks `accumulate_via_add` when the reduced tile-count per output (`row=Wt`, `col=Ht`, `scalar=Ht*Wt`) `≥` a **per-dim** threshold, else `reduce_tile` | so it is never slower than the library |
 
@@ -57,7 +57,7 @@ Single core, bf16 input, fp32 output/accumulation, HiFi4.*
 |---|---:|---:|---|
 | `row` (width) | **5.35×** | ≥4 | wins the most — `REDUCE_ROW` is the library's dearest datapath |
 | `col` (height) | **3.37×** | ≥8 | wins least — the FPU `REDUCE_COL` datapath is already cheap |
-| `scalar` (both) | **4.88×** | ≥8 | also removes the library's `REDUCE_COL` DST/chunk limit |
+| `scalar` (both) | **4.88×** | ≥8 | one DST per output |
 
 ```
   inline ÷ reduce_tile, median ns per reduce (bf16 in, fp32 acc, single BH core):
@@ -74,9 +74,9 @@ Single core, bf16 input, fp32 output/accumulation, HiFi4.*
 - **It generalizes to a full 2-D block, and the per-output loop is linear.** A multi-output block costs ≈ `out_tiles × the single-output cost` (see [`report_reduced_sweep.md`](report_reduced_sweep.md)); the reduce library's cost, by contrast, climbs with every input tile.
 - **The crossover is dim-dependent** — the one caveat for a shared helper. The fast path amortizes its finalize over the accumulate, so it only wins once there are enough reduced tiles. The FPU `REDUCE_COL` datapath is cheaper than `REDUCE_ROW`, so **row wins the most and col the least**. The `dispatch` thresholds are per-dim (row=4, col=8, scalar=8) and chosen with the library opt-in path's per-call init in mind, so `dispatch` is never slower than the library.
 - **Accuracy: equal in fp32, better in bf16.** The SFPU collapses the 32 columns in fp32 internally before one output rounding, so the fast path's bf16 error is lower (e.g. `row` 3.3e-3 vs 5.8e-3, ~0.8 ULP vs 1.6 ULP @ `2×8`). Both are near-exact in fp32.
-- **Takeaway:** for reducing a wide 2-D block, the per-output accumulate+SFPU-finalize loop is a strong fast path *and* sidesteps the `REDUCE_COL` DST/chunk limit — but it is a **dispatched fast path, not a replacement**: it loses below the (dim-dependent) crossover, wins least on col, and this microbench is compute-bound and single-core (most real reductions are data-movement-bound, where the compute delta won't show).
+- **Takeaway:** for reducing a wide 2-D block, the per-output accumulate+SFPU-finalize loop is a strong fast path (and, with a resident input, needs no `REDUCE_COL` column groups) — but it is a **dispatched fast path, not a replacement**: it loses below the (dim-dependent) crossover, wins least on col, and this microbench is compute-bound and single-core (most real reductions are data-movement-bound, where the compute delta won't show).
 
-## Beyond the bake-off — other `AccumulateViaAdd` capabilities (correctness-validated)
+## Beyond the bake-off — other `TileSum` capabilities (correctness-validated)
 The same `accumulate + SFPU-finalize` datapath handles three further cases the test bench exercises. They are
 **correctness** tests (matched against torch), not part of the perf table:
 
@@ -102,4 +102,4 @@ scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/t
 Writes [`report.md`](report.md) (the 2-D block comparison) and [`report_reduced_sweep.md`](report_reduced_sweep.md) (the crossover-vs-reduced-tiles sweep + the linearity check) when `REDBLK_REPORT` / `REDBLK_SWEEP_REPORT` point at them.
 
 ## Code
-`program_descriptor_with_inline_kernels.py` — the inline fast kernel (per-output-tile accumulate with the per-dim input-subset map + SFPU finalize), the library kernel (`algo` selects `ReduceTile` vs `AccumulateViaAdd`), and the AVG scaler dataflow kernel; `dispatch` routes between the library paths per `(dim, reduced-tile-count)`.
+`program_descriptor_with_inline_kernels.py` — the inline fast kernel (per-output-tile accumulate with the per-dim input-subset map + SFPU finalize), the library kernel (`algo` selects `Native` vs `TileSum`), and the AVG scaler dataflow kernel; `dispatch` routes between the library paths per `(dim, reduced-tile-count)`.

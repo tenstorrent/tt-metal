@@ -6,7 +6,6 @@
 // Do not include directly - include reduce_helpers_compute.hpp instead
 
 #include "api/compute/add_int_sfpu.h"
-#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/binary_max_min.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
@@ -26,6 +25,11 @@
 namespace compute_kernel_lib {
 
 namespace detail {
+
+template <ReduceDim dim, uint32_t output_dfb_id>
+ALWI void configure_reduced_output_mask() {
+    PACK((llk_pack_reduce_mask_config<dim, PackMode::Default>(output_dfb_id)));
+}
 
 // SFPU MAX fold
 // UInt32 folds do not exist on Quasar but ARCH_QUASAR guards are needed since the compiler
@@ -133,8 +137,7 @@ ALWI void sfpu_reduce_fold_init() {
     }
 }
 
-// Copy one input tile into DST and fold into the running accumulator (first tile seeds dst_idx
-// directly). Fold op is selected by pool_type: MAX -> running max, MIN -> running min, SUM -> running sum.
+// Copy one input tile into DST and fold it into the accumulator; the first tile seeds dst_idx directly.
 template <PoolType pool_type, DataFormat format>
 ALWI void sfpu_copy_and_fold(
     uint32_t input_cb_id, uint32_t tile_idx, uint32_t dst_idx, uint32_t work_dst, bool is_first_tile) {
@@ -179,10 +182,7 @@ ALWI void reduce_post_mul_tile(uint32_t dst, uint32_t scaler_bits) {
     }
 }
 
-// Does `dfb_id` unpack straight into DEST (bypassing SrcA/SrcB)? True only for a 32-bit CB tagged
-// UnpackToDestFp32, where the JIT keeps unpack_dst_format == unpack_src_format (Default downgrades to Tf32, bf16
-// is never 32-bit). FoldViaAdd reads the accumulator via SrcA/SrcB, so it is invalid for such a CB. UNPACK/MATH
-// only (PACK cannot see unpack_dst_format); mirrors tilize_helpers' has_unpack_to_dest_fp32.
+// True for a 32-bit CB tagged UnpackToDestFp32, which cannot be a SrcA/SrcB operand. UNPACK/MATH only.
 ALWI bool dfb_unpacks_to_dest(uint32_t dfb_id) {
 #if defined(UCK_CHLKC_PACK)
     (void)dfb_id;
@@ -194,43 +194,9 @@ ALWI bool dfb_unpacks_to_dest(uint32_t dfb_id) {
 #endif
 }
 
-// -----------------------------------------------------------------------------
-// AccumulateViaAdd datapath (ReduceAlgorithm::AccumulateViaAdd).
-//
-// Each output tile is produced independently: sum its reduce-dim tiles into DST[0] with pairwise
-// add_tiles(acc_to_dest) (parity resolved at the seed — copy_tile one tile when the count is odd, add
-// the first pair when even, no phantom zero tile), finalize within the tile on the SFPU (sfpu_reduce
-// SUM, which reads DST in place), and for AVG multiply by 1/N once. One DST register per output tile, so
-// an arbitrary (Ht, Wt, NC) block is handled without the REDUCE_COL DST/chunk limit.
-//
-// Restrictions (enforced by reduce()): float SUM, or standalone AVG for tile-aligned input (1/N derived from
-// tile geometry). Partial, cross-chunk, sharded, or uneven means use reduce_mean() with caller-supplied 1/N.
-// ALL FOUR ReduceInputPolicy values are supported — BulkWaitBulkPop / WaitUpfrontNoPop / NoWaitNoPop index a
-// resident block; WaitAndPopPerTile streams the reduce dim through DST. should_pop policies (Bulk / WaitAndPop)
-// pop the input and pack per output; no-pop policies (WaitUpfront / NoWait) leave the input resident and
-// bulk-reserve the outputs upfront, packing output o -> its OWN page o. The one-time SFPU-macro load
-// (sfpu_reduce_init) is hoisted OUT of the per-output loop; only the light MOP inits (add_tiles/copy) run per
-// output.
-//
-// PARTIAL (non-tile-aligned) reduce dims — ROW/COL only, signalled by partial_scaler.use_partial: the last tile
-// is folded in with a DEST-ACCUMULATING masked broadcast-mul (0/1 mask at
-// scaler_dfb_id[partial_tile_idx]; row-0 mask for ROW, col-0 for COL) via fold_partial_last(), so the padding
-// contributes 0. The bulk stays pure add_tiles (fidelity-flat, 2 tiles/op); only the one partial tile is a
-// (fidelity-affected) mul. The bcast shorthands overwrite DEST (clear_fp32_dst_acc=true), so the accumulating
-// variant is the LLK directly with acc_to_dest=1 at init and clear_fp32_dst_acc=false at the op.
-// Partial is supported for SUM/reduce_mean standalone (any should_pop / no-pop policy), under ROW streaming,
-// and folded into cross-call Accumulate (ROW/COL). Direct AVG rejects partial input. SCALAR partial is rejected
-// (a 2-D corner mask a single row/col tile can't encode).
-//
-// CROSS-CALL ACCUMULATE (AccumulateT == Accumulate, BulkWaitBulkPop) — the accumulator CB holds the RAW
-// partial-sum tile per output (NOT a reduced tile). On the first chunk (is_first) we sum this chunk's tiles
-// (+ the masked partial last, if any). On every later chunk we fold the accumulator into the SAME pairwise add
-// NATIVELY — no binary_dest_reuse — with the parity of full_cnt deciding how:
-//   even -> ONE dest reload: copy the accumulator into DST as the seed, then add the new tiles in pairs.
-//   odd  -> no reload: seed with the first pair of new tiles and make the LAST add's second operand the
-//           accumulator (the large running sum lands once, at the end — better numerics than seeding with it).
-// The within-tile finalize (sfpu_reduce [+ 1/N for AVG] + post_reduce_op) runs only when accumulate.is_last();
-// non-last chunks pack the raw partial sum back to the output CB (which the caller points at the accumulator).
+// ReduceAlgorithm::TileSum: add each output's reduce-dim tiles pairwise into one DST slot, then collapse within the
+// tile, apply AVG and post_reduce_op. With Accumulate the accumulator holds the raw sum; only the last call
+// finalizes, earlier calls pack the raw sum.
 template <
     PoolType reduce_type,
     ReduceDim reduce_dim,
@@ -241,20 +207,28 @@ template <
     ReduceDataFormatReconfigMode reconfig_mode,
     typename AccumulateT,
     typename PostReduceOp,
-    ReduceWithinTile within_tile = ReduceWithinTile::Collapse>
-ALWI void reduce_accumulate_via_add(
+    ReduceWithinTile within_tile = ReduceWithinTile::Collapse,
+    uint32_t scale_bits = REDUCE_UNIT_SCALE_BITS,
+    typename InputDFB,
+    typename ScalerDFB,
+    typename OutputDFB>
+ALWI void reduce_tile_sum(
+    InputDFB& input_dfb,
+    ScalerDFB& scaler_dfb,
+    OutputDFB& output_dfb,
     ReduceInputBlockShape shape,
     ReduceInputMemoryLayout input_memory_layout,
-    ReducePartialScaler partial_scaler,
+    bool has_partial,
     AccumulateT accumulate,
-    PostReduceOp post_reduce_op) {
+    PostReduceOp post_reduce_op,
+    uint32_t output_group,
+    uint32_t auxiliary_tile_offset) {
     const uint32_t Ht = shape.rows, Wt = shape.cols, NC = shape.batches;
-    // row_pitch = tile distance between consecutive rows of the resident block (>= Wt). row_stride > Wt lets
-    // the reduce run over the first Wt columns of a WIDER resident tensor — the padding tiles [Wt, row_pitch)
-    // are simply never indexed. 0 => contiguous (row_pitch = Wt). Honored for ROW/COL under BulkWaitBulkPop;
-    // SCALAR / streaming / cross-call accumulate require contiguous (asserted in reduce()).
+    // Tile distance between resident rows; tiles in [Wt, row_pitch) are padding and never read.
     const uint32_t row_pitch = (input_memory_layout.row_stride > 0u) ? input_memory_layout.row_stride : Wt;
-    const uint32_t in_tiles = Ht * row_pitch * NC;
+    const uint32_t batch_pitch =
+        input_memory_layout.batch_stride > 0 ? input_memory_layout.batch_stride : Ht * row_pitch;
+    const uint32_t in_tiles = batch_pitch * NC;
 
     // DST accumulation format drives the SFPU finalize (fp32 DST when fp32_dest_acc_en is on).
     constexpr DataFormat dst_fmt = DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b;
@@ -262,57 +236,35 @@ ALWI void reduce_accumulate_via_add(
     constexpr bool is_row = (reduce_dim == ReduceDim::REDUCE_ROW);
     constexpr bool is_col = (reduce_dim == ReduceDim::REDUCE_COL);
     constexpr auto MASK_BCAST = is_col ? ckernel::BroadcastType::COL : ckernel::BroadcastType::ROW;
-    // WaitAndPopPerTile STREAMS the reduce-dim tiles through DST — DST *is* the accumulator (add_tiles
-    // acc_to_dest), so an arbitrarily large reduce needs only two input tiles resident at a time; there is
-    // no CB accumulator and no reload. Streaming is contiguous per output (row/scalar); col is strided, and
-    // the partial masked last tile needs indexed access — both use BulkWaitBulkPop over a resident block.
-    constexpr bool streaming = (input_policy == ReduceInputPolicy::WaitAndPopPerTile);
+    // Streaming consumes one output at a time; bulk COL input groups columns.
+    constexpr bool grouped_col = is_col && input_policy == ReduceInputPolicy::BulkWaitBulkPop;
+    constexpr bool streaming = input_policy == ReduceInputPolicy::WaitAndPopPerTile;
+    constexpr bool streamed_input = streaming || grouped_col;
     constexpr bool has_accum = is_accumulate_v<AccumulateT>;  // cross-call CB accumulator (raw partial sum)
 
-    // CB-policy predicates (match the standard path). should_pop_p: the output is popped per output tile
-    // (Bulk / WaitAndPop) vs bulk-reserved upfront + bulk-pushed at the end (WaitUpfrontNoPop / NoWaitNoPop).
-    // helper_waits_block: the whole resident block is waited once (Bulk / WaitUpfront) — NoWaitNoPop trusts the
-    // caller to have it resident, WaitAndPop streams per pair. helper_pops_block: only BulkWaitBulkPop pops it.
-    constexpr bool should_pop_p =
-        (input_policy == ReduceInputPolicy::WaitAndPopPerTile || input_policy == ReduceInputPolicy::BulkWaitBulkPop);
+    // WaitUpfront waits for the resident block once; NoWait trusts the caller to have it resident.
+    // Bulk ROW/SCALAR waits per output, and streaming/grouped COL synchronizes inside its loop.
     constexpr bool no_wait_p = (input_policy == ReduceInputPolicy::NoWaitNoPop);
-    constexpr bool helper_waits_block = (!streaming && !no_wait_p);
-    constexpr bool helper_pops_block = (!streaming && should_pop_p);
+    constexpr bool bulk_per_output = input_policy == ReduceInputPolicy::BulkWaitBulkPop && !is_col;
+    constexpr bool helper_waits_block = (!streamed_input && !no_wait_p && !bulk_per_output);
 
     // tiles that collapse into one output, and their stride in the row-major (batch-major) input block.
     const uint32_t cnt = is_row ? Wt : (is_col ? Ht : (Ht * Wt));
     const uint32_t stride = is_col ? row_pitch : 1u;  // COL steps down a column by the row pitch
     const uint32_t n_out = is_row ? (Ht * NC) : (is_col ? (Wt * NC) : NC);
 
-    // The pairwise accumulation and within-tile finalize produce a SUM. Standalone direct AVG applies a
-    // geometry-derived 1/N below; partial/cross-chunk/sharded/uneven means use reduce_mean with caller-owned N.
-    const bool has_partial = partial_scaler.use_partial;
-    const uint32_t mask_idx = partial_scaler.partial_tile_idx;
+    // The caller's compile-time scale covers the whole reduction, never just this call's tiles.
+    // Each additive auxiliary slice contains an optional mask, then a required zero.
+    const uint32_t mask_idx = auxiliary_tile_offset;
     const uint32_t full_cnt = has_partial ? (cnt - 1u) : cnt;  // tiles summed via pure add_tiles
 
-    DataflowBuffer input_dfb(input_dfb_id), scaler_dfb(scaler_dfb_id), output_dfb(output_dfb_id);
-    DataflowBuffer accum_dfb([&]() -> uint32_t {
-        if constexpr (has_accum) {
-            return accumulate.config.cb_accumulator;
-        } else {
-            return 0;
-        }
-    }());
-
-    // Accumulate: reload the running accumulator on every chunk except the first; finalize only on the last.
-    // (do_finalize is always true when there is no cross-call accumulation.)
+    // With Accumulate, reload on every call but the first and finalize only on the last.
     bool do_finalize = true;
     if constexpr (has_accum) {
         do_finalize = accumulate.is_last();
     }
 
-    // Per-reduce()-call setup — LIGHT only. The heavy hw_configure (unpack/math/pack HW setup + pack_dest_init)
-    // is the once-per-kernel boot (compute_kernel_hw_startup, same as every reduce) and must NEVER run per
-    // reduce() call, so it is not done here. Per call we do only the light format reconfig (gated by
-    // reconfig_mode, to adapt SrcA/SrcB/packer formats when this reduce chains after a different-format op —
-    // the AccumulateViaAdd analogue of the standard path's reconfig_data_format) plus the light SFPU-macro
-    // (re)load; the per-output add_init / copy_tile_init below re-arm the MOP. This mirrors how ReduceTile
-    // relies on boot hw_configure + light reduce_init.
+    // Per-call setup is format reconfig and the SFPU macro load only; hw_configure runs once at kernel start.
     constexpr bool reconfig_in =
         (reconfig_mode == ReduceDataFormatReconfigMode::INPUT ||
          reconfig_mode == ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT);
@@ -325,87 +277,262 @@ ALWI void reduce_accumulate_via_add(
     if constexpr (reconfig_out) {
         pack_reconfig_data_format(output_dfb_id);
     }
-    // Light: (re)load the SFPU reduce macro (persists across the adds). Skipped entirely under
-    // ReduceWithinTile::Skip — there is no sfpu_reduce to arm. NOTE for post_reduce_op authors: under Skip
-    // this reduce leaves the SFPU UNTOUCHED, so a post_reduce_op must run its own <op>_tile_init (the normal
-    // contract). Under Collapse an SFPU post-op could free-ride on this init; under Skip it cannot.
-    if constexpr (within_tile == ReduceWithinTile::Collapse) {
-        sfpu_reduce_init<PoolType::SUM, dst_fmt>();
+#ifdef ARCH_QUASAR
+    // Quasar binds the output descriptor at op init, even when buffer formats match.
+    ckernel::pack_init(output_dfb_id);
+#endif
+    // Load the SFPU reduce macro only when collapsing; an SFPU post_reduce_op still runs its own init.
+    if constexpr (within_tile == ReduceWithinTile::Collapse && std::is_same_v<PostReduceOp, NoOp>) {
+        if (do_finalize) {
+            sfpu_reduce_init<PoolType::SUM, dst_fmt>();
+        }
     }
-    // Basic validity the reduce() dispatch skips on this path (its compile-time restrictions are asserted
-    // there). Capacity self-asserts in each wait_front/reserve_back, except NoWaitNoPop which does neither.
+    // reduce() asserts the compile-time restrictions; wait_front/reserve_back assert capacity.
     ASSERT(input_dfb_id != output_dfb_id && Ht > 0 && Wt > 0 && NC > 0);
+    UNPACK(ASSERT(!dfb_unpacks_to_dest(input_dfb_id)));  // add_tiles reads the input through SrcA/SrcB
+    if constexpr (input_policy == ReduceInputPolicy::WaitAndPopPerTile) {
+        UNPACK(ASSERT(get_dfb_num_pages(input_dfb_id) >= 2));
+        if constexpr (is_col) {
+            ASSERT(output_group == 1 || Wt == 1);
+        }
+    }
 #ifndef ARCH_QUASAR  // is_valid_dfb_tile_page_size is WH/BH only
     UNPACK(ASSERT(is_valid_dfb_tile_page_size(input_dfb_id, (DataFormat)unpack_src_format[input_dfb_id])));
     PACK(ASSERT(is_valid_dfb_tile_page_size(output_dfb_id, (DataFormat)pack_dst_format[output_dfb_id])));
 #endif
     if constexpr (no_wait_p) {  // no wait/reserve to self-assert capacity: caller must have the block resident
-        ASSERT(get_dfb_num_pages(input_dfb_id) >= in_tiles);
+        UNPACK(ASSERT(get_dfb_num_pages(input_dfb_id) >= in_tiles));
     }
 
-    // Scaler is consumed by the partial 0/1 mask or the CopySeedZeroPair zero tile; never popped.
-    bool wait_scaler = has_partial;
+    // The auxiliary CB is never popped here. The layout is [mask, zero] for a
+    // partial axis and [zero] otherwise.
+    // TODO: the zero is unused when every input tile has a pair partner (e.g. resident input, even count).
+    const uint32_t zero_idx = auxiliary_tile_offset + (has_partial ? 1u : 0u);
+    const uint32_t required_aux_tiles = zero_idx + 1u;
     if constexpr (has_accum) {
-        // AccumulateReloadMode contracts. acc_cb (running RAW partial sum) is maybe_unused: only ASSERTs read it.
+        // Indexed input uses the selected reload mode; streamed and grouped input always copy-seed.
         [[maybe_unused]] const uint32_t acc_cb = accumulate.config.cb_accumulator;
         ASSERT(input_dfb_id != acc_cb);
-        // FoldViaAdd reads acc_cb via SrcA/SrcB — invalid for an UnpackToDestFp32 CB (see dfb_unpacks_to_dest).
-        UNPACK(ASSERT(accumulate.reload != AccumulateReloadMode::FoldViaAdd || !dfb_unpacks_to_dest(acc_cb)));
-        // CopySeedZeroPair takes scaler_dfb for its zero tile, so it can't also carry a partial mask.
-        ASSERT(accumulate.reload != AccumulateReloadMode::CopySeedZeroPair || !has_partial);
+        ASSERT(accumulate.config.dst_index == 0);
+        if constexpr (!streamed_input) {
+            // FoldViaAdd reads acc_cb via SrcB, which an UnpackToDestFp32 CB does not allow.
+            UNPACK(ASSERT(accumulate.reload != AccumulateReloadMode::FoldViaAdd || !dfb_unpacks_to_dest(acc_cb)));
 #ifdef ARCH_QUASAR
-        ASSERT(accumulate.reload != AccumulateReloadMode::CopySeedSfpuAdd);  // needs add_binary_tile (WH/BH only)
+            ASSERT(accumulate.reload != AccumulateReloadMode::CopySeedSfpuAdd);  // needs add_binary_tile (WH/BH only)
 #endif
-        wait_scaler = wait_scaler || (accumulate.reload == AccumulateReloadMode::CopySeedZeroPair);
+        }
     }
-    if (wait_scaler) {
-        ASSERT(input_dfb_id != scaler_dfb_id && output_dfb_id != scaler_dfb_id);
-        scaler_dfb.wait_front(mask_idx + 1);  // partial: 0/1 mask (row-0/col-0); CopySeedZeroPair: zero tile
-    }
+    ASSERT(input_dfb_id != scaler_dfb_id && output_dfb_id != scaler_dfb_id);
+    scaler_dfb.wait_front(required_aux_tiles);
     if constexpr (helper_waits_block) {
         input_dfb.wait_front(in_tiles);  // Bulk / WaitUpfront: whole resident block, indexed per output
     }
-    if constexpr (!should_pop_p) {
-        output_dfb.reserve_back(n_out);  // no-pop: reserve every output page upfront (pack o -> page o below)
-    }
 
-    // Fold the masked partial LAST reduce-dim tile into DST, ACCUMULATING (acc_to_dest=1 at init,
-    // clear_fp32_dst_acc=false at the op — the bcast shorthands would overwrite). Shared by the standalone,
-    // cross-call-accumulate, and streaming paths so the partial fold lives in one place. `last_idx` is the
-    // input-CB index of that tile (absolute into the resident block, or front-relative 0 for streaming).
-    // Referenced from a runtime `if (has_partial)` in every instantiation, so it is never truly unused.
-    [[maybe_unused]] auto fold_partial_last = [&](uint32_t last_idx) {
-        MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, MASK_BCAST, MATH_FIDELITY>(
+    auto add_input_with_zero = [&](uint32_t input_idx, uint32_t dst_idx = 0) {
+        reconfig_data_format_srcb(input_dfb_id, scaler_dfb_id);
+        add_init(input_dfb_id, scaler_dfb_id, true);
+        add_tiles(input_dfb_id, scaler_dfb_id, input_idx, zero_idx, dst_idx);
+        reconfig_data_format_srcb(scaler_dfb_id, input_dfb_id);
+    };
+
+    // Fold the masked last reduce-dim tile into DST. The bcast shorthands overwrite DST, so this calls the LLK
+    // with acc_to_dest=1 and clear_fp32_dst_acc=false. LoFi would drop input mantissa bits; the 0/1 mask needs no
+    // more than HiFi2.
+    [[maybe_unused]] constexpr auto mask_fidelity = ckernel::MathFidelity::HiFi2;
+    [[maybe_unused]] auto fold_partial_last = [&](uint32_t last_idx, uint32_t dst_idx = 0) {
+        // Compressed inputs use a float mask: switch SrcB to it and restore it afterwards.
+        reconfig_data_format_srcb(input_dfb_id, scaler_dfb_id);
+        MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, MASK_BCAST, mask_fidelity>(
             input_dfb_id, scaler_dfb_id, 1)));
         UNPACK((llk_unpack_AB_init<MASK_BCAST>(input_dfb_id, scaler_dfb_id)));
         UNPACK((llk_unpack_AB<MASK_BCAST>(input_dfb_id, scaler_dfb_id, last_idx, mask_idx)));
-        MATH((llk_math_eltwise_binary<ckernel::EltwiseBinaryType::ELWMUL, MASK_BCAST, DST_ACCUM_MODE, MATH_FIDELITY>(
-            0, false)));
+        MATH((llk_math_eltwise_binary<ckernel::EltwiseBinaryType::ELWMUL, MASK_BCAST, DST_ACCUM_MODE, mask_fidelity>(
+            dst_idx, false)));
+        reconfig_data_format_srcb(scaler_dfb_id, input_dfb_id);
     };
 
+    // Indexed by DST so grouped COL can finalize every output column.
+    auto finalize_output = [&](uint32_t dst_idx) {
+        if (!do_finalize) {
+            return;
+        }
+        if constexpr (within_tile == ReduceWithinTile::Collapse) {
+            // A preceding output's callback may have replaced the SFPU replay program.
+            if constexpr (!std::is_same_v<PostReduceOp, NoOp>) {
+                sfpu_reduce_init<PoolType::SUM, dst_fmt>();
+            }
+            if constexpr (is_row) {
+                sfpu_reduce<PoolType::SUM, dst_fmt, ReduceDim::REDUCE_ROW>(dst_idx, 1, 1);
+            } else if constexpr (is_col) {
+                sfpu_reduce<PoolType::SUM, dst_fmt, ReduceDim::REDUCE_COL>(dst_idx, 1, 1);
+            } else {
+                sfpu_reduce<PoolType::SUM, dst_fmt, ReduceDim::REDUCE_ROW>(dst_idx, 1, 1);
+                sfpu_reduce<PoolType::SUM, dst_fmt, ReduceDim::REDUCE_COL>(dst_idx, 1, 1);
+            }
+        }
+        if constexpr (scale_bits != REDUCE_UNIT_SCALE_BITS) {
+            if constexpr (within_tile == ReduceWithinTile::Skip) {
+                binop_with_scalar_tile_init();
+            }
+            mul_unary_tile(dst_idx, scale_bits);
+        }
+        post_reduce_op(dst_idx);
+    };
+
+    // Finalized outputs have the same packer-zero contract as ReduceAlgorithm::Native.
+    // Intermediate cross-call sums and Skip outputs retain all their elements.
+    auto configure_output_mask = [&]() {
+        if constexpr (within_tile == ReduceWithinTile::Collapse) {
+            if (do_finalize) {
+                configure_reduced_output_mask<reduce_dim, output_dfb_id>();
+            }
+        }
+    };
+    auto clear_output_mask = [&]() {
+        if constexpr (within_tile == ReduceWithinTile::Collapse) {
+            if (do_finalize) {
+                PACK((llk_pack_reduce_mask_clear()));
+            }
+        }
+    };
+
+    configure_output_mask();
+    if constexpr (grouped_col) {
+        // A bulk contains all rows of an output-column group.
+        const uint32_t default_output_group = Wt < DEST_AUTO_LIMIT ? Wt : DEST_AUTO_LIMIT;
+        const uint32_t group = output_group > 0 ? output_group : default_output_group;
+        ASSERT(group > 0 && group <= DEST_AUTO_LIMIT);
+        // Indexed reads do not wrap the CB ring, so no group may straddle it. A short tail group shifts the next
+        // batch, so then whole batches must tile the ring.
+        UNPACK(ASSERT(get_dfb_num_pages(input_dfb_id) % (Wt % group == 0 ? Ht * group : Ht * Wt) == 0));
+
+        for (uint32_t nc = 0; nc < NC; ++nc) {
+            for (uint32_t wt = 0; wt < Wt; wt += group) {
+                const uint32_t current_outputs = group < Wt - wt ? group : Wt - wt;
+                tile_regs_acquire();
+
+                if constexpr (has_accum) {
+                    if (!accumulate.is_first()) {
+                        const uint32_t acc_cb = accumulate.config.cb_accumulator;
+                        accumulate.config.wait_front(current_outputs);
+                        reconfig_data_format_srca(input_dfb_id, acc_cb);
+                        copy_init(acc_cb);
+                        for (uint32_t out = 0; out < current_outputs; ++out) {
+                            copy_tile(acc_cb, out, out);
+                        }
+                        accumulate.config.pop_front(current_outputs);
+                        reconfig_data_format_srca(acc_cb, input_dfb_id);
+                    }
+                }
+
+                const uint32_t input_tiles = Ht * current_outputs;
+                input_dfb.wait_front(input_tiles);
+                uint32_t h = 0;
+                if (full_cnt & 1u) {
+                    for (uint32_t out = 0; out < current_outputs; ++out) {
+                        add_input_with_zero(out, out);
+                    }
+                    h = 1;
+                }
+                if (h < full_cnt) {
+                    add_init(input_dfb_id, input_dfb_id, true);
+                    for (; h < full_cnt; h += 2) {
+                        for (uint32_t out = 0; out < current_outputs; ++out) {
+                            add_tiles(
+                                input_dfb_id,
+                                input_dfb_id,
+                                h * current_outputs + out,
+                                (h + 1) * current_outputs + out,
+                                out);
+                        }
+                    }
+                }
+                if (has_partial) {
+                    for (uint32_t out = 0; out < current_outputs; ++out) {
+                        fold_partial_last(full_cnt * current_outputs + out, out);
+                    }
+                }
+                input_dfb.pop_front(input_tiles);
+
+                for (uint32_t out = 0; out < current_outputs; ++out) {
+                    finalize_output(out);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t out = 0; out < current_outputs; ++out) {
+                    output_dfb.reserve_back(1);
+                    pack_tile(out, output_dfb_id);
+                    output_dfb.push_back(1);
+                }
+                tile_regs_release();
+            }
+        }
+        clear_output_mask();
+        return;
+    }
+
+    if constexpr (bulk_per_output) {
+        UNPACK(ASSERT(get_dfb_num_pages(input_dfb_id) % cnt == 0));  // indexed reads do not wrap the CB ring
+    }
     for (uint32_t o = 0; o < n_out; ++o) {
+        if constexpr (bulk_per_output) {
+            input_dfb.wait_front(cnt);
+        }
         tile_regs_acquire();
 
         if constexpr (streaming) {
-            // Stream this output's reduce-dim tiles through DST in pairs, waiting/popping as they arrive
-            // (front-relative indices 0/1). Contiguous per output (row/scalar), so tiles arrive in reduce
-            // order; DST holds the running sum across the whole stream. acc_to_dest=true throughout: a
-            // freshly-acquired DST reads 0 on its first write, so the first add is the plain sum — no separate
-            // overwrite-seed init. Odd count: seed DST with a unary copy. The pure-add part covers full_cnt
-            // tiles; a partial (ROW only) folds the masked last tile after (== cnt when aligned).
-            uint32_t consumed = 0;
-            if (full_cnt & 1u) {
-                input_dfb.wait_front(1);
-                copy_init(input_dfb_id);
-                copy_tile(input_dfb_id, 0, 0);
-                input_dfb.pop_front(1);
-                consumed = 1;
+            // Stream the tiles in pairs from the CB front, adding a single tile wherever a pair would cross the wrap.
+            bool loaded_accumulator = false;
+            if constexpr (has_accum) {
+                if (!accumulate.is_first()) {
+                    const uint32_t acc_cb = accumulate.config.cb_accumulator;
+                    accumulate.config.wait_front(1);
+                    reconfig_data_format_srca(input_dfb_id, acc_cb);
+                    copy_init(acc_cb);
+                    copy_tile(acc_cb, 0, 0);
+                    reconfig_data_format_srca(acc_cb, input_dfb_id);
+                    loaded_accumulator = true;
+                }
             }
-            add_init(input_dfb_id, input_dfb_id, true);
-            for (; consumed < full_cnt; consumed += 2) {
-                input_dfb.wait_front(2);
-                add_tiles(input_dfb_id, input_dfb_id, 0, 1, 0);
-                input_dfb.pop_front(2);
+
+            // Only UNPACK owns the read pointer. It shares the pages until the wrap and the CB
+            // size, so every thread derives the same sequence of zero and pair adds.
+            uint32_t wrap_state = 0;
+            UNPACK({
+                const auto& cb = get_local_cb_interface(input_dfb_id);
+                const uint32_t until_wrap = (cb.fifo_limit - cb.fifo_rd_ptr) / cb.fifo_page_size;
+                wrap_state = (until_wrap << 16) | get_dfb_num_pages(input_dfb_id);
+                mailbox_write(ckernel::ThreadId::MathThreadId, wrap_state);
+                mailbox_write(ckernel::ThreadId::PackThreadId, wrap_state);
+            });
+            MATH(wrap_state = mailbox_read(ckernel::ThreadId::UnpackThreadId));
+            PACK(wrap_state = mailbox_read(ckernel::ThreadId::UnpackThreadId));
+            const uint32_t num_pages = wrap_state & 0xFFFFu;
+            uint32_t until_wrap = wrap_state >> 16;
+
+            bool pair_init = false;
+            for (uint32_t consumed = 0; consumed < full_cnt;) {
+                // A pair must not straddle the wrap: tile 1 is read at rd_ptr + page_size, unwrapped.
+                const uint32_t step = (until_wrap == 1u || consumed + 1u == full_cnt) ? 1u : 2u;
+                input_dfb.wait_front(step);
+                if (step == 1u) {
+                    add_input_with_zero(0);
+                    pair_init = false;
+                } else {
+                    if (!pair_init) {
+                        add_init(input_dfb_id, input_dfb_id, true);
+                        pair_init = true;
+                    }
+                    add_tiles(input_dfb_id, input_dfb_id, 0, 1, 0);
+                }
+                input_dfb.pop_front(step);
+                consumed += step;
+                until_wrap = until_wrap == step ? num_pages : until_wrap - step;
+            }
+            if constexpr (has_accum) {
+                if (loaded_accumulator) {
+                    accumulate.config.pop_front(1);
+                }
             }
             if (has_partial) {  // ROW partial: the LAST reduce-dim tile is now at the CB front; fold it masked
                 input_dfb.wait_front(1);
@@ -413,26 +540,24 @@ ALWI void reduce_accumulate_via_add(
                 input_dfb.pop_front(1);
             }
         } else {
-            // Indexed access into the resident block; `start` is output o's first reduce-dim tile. row_pitch
-            // is the per-row tile pitch (== Wt when contiguous), so padded rows are skipped automatically.
+            // `start` is output o's first reduce-dim tile in the resident block.
             uint32_t start;
-            if constexpr (is_row) {
-                start = o * row_pitch;
+            if constexpr (bulk_per_output) {
+                start = 0;
+            } else if constexpr (is_row) {
+                start = (o / Ht) * batch_pitch + (o % Ht) * row_pitch;
             } else if constexpr (is_col) {
-                start = (o / Wt) * (Ht * row_pitch) + (o % Wt);
+                start = (o / Wt) * batch_pitch + (o % Wt);
             } else {
-                start = o * (Ht * row_pitch);  // scalar: row_pitch == Wt (contiguous, asserted in reduce())
+                start = o * batch_pitch;  // scalar: row_pitch == Wt (contiguous, asserted in reduce())
             }
 
             if constexpr (has_accum) {
                 if (accumulate.is_first()) {
-                    // First chunk: no accumulator yet — sum this chunk's full_cnt tiles (aligned; accumulate
-                    // rejects partial). acc_to_dest=true throughout: a freshly-acquired DST reads 0 on its
-                    // first write, so the first add is the plain sum. Odd count: seed DST with a unary copy.
+                    // A fresh DST reads 0, so the first acc_to_dest add starts the sum.
                     uint32_t k = 0;
                     if (full_cnt & 1u) {
-                        copy_init(input_dfb_id);
-                        copy_tile(input_dfb_id, start, 0);
+                        add_input_with_zero(start);
                         k = 1;
                     }
                     add_init(input_dfb_id, input_dfb_id, true);
@@ -443,17 +568,11 @@ ALWI void reduce_accumulate_via_add(
                         fold_partial_last(start + full_cnt * stride);
                     }
                 } else {
-                    // Later chunk: fold output o's running accumulator (raw partial sum, front of accum CB)
-                    // with this chunk's new tiles. Strategy = accumulate.reload (see AccumulateReloadMode):
-                    // FoldViaAdd reads the accumulator via SrcB (fast, Default-acc only); the CopySeed* modes
-                    // reload it into DST via copy_tile (the only access a UnpackToDestFp32 acc_cb allows).
+                    // Fold the accumulator with this call's tiles as accumulate.reload selects.
                     const uint32_t acc_cb = accumulate.config.cb_accumulator;
-                    accum_dfb.wait_front(1);
+                    accumulate.config.wait_front(1);
                     if (accumulate.reload == AccumulateReloadMode::FoldViaAdd) {
-                        // Fold the accumulator as an add_tiles SRCB operand — no dest reload. Reads acc via
-                        // SrcB, so ONLY valid when acc_cb is UnpackToDestMode::Default. Parity of full_cnt
-                        // decides; add_init does NOT reconfig format, so reconfig SRCB around the acc-add
-                        // (acc may be fp32 while the input is bf16) and restore it after.
+                        // add_init does not reconfigure formats, so switch SrcB around the accumulator add.
                         if (full_cnt & 1u) {
                             if (full_cnt == 1u) {
                                 reconfig_data_format_srcb(input_dfb_id, acc_cb);
@@ -483,17 +602,12 @@ ALWI void reduce_accumulate_via_add(
                                 add_tiles(input_dfb_id, input_dfb_id, start + k * stride, start + (k + 1) * stride, 0);
                             }
                         }
-                    } else if (accumulate.reload == AccumulateReloadMode::CopySeedSfpuAdd) {
-                        // Sum this chunk's new tiles into DST[0] with pure pairwise add_tiles (fresh DST reads
-                        // 0 -> full fp32 accumulation, no DEST-reuse TF32 truncation), reload the accumulator
-                        // into DST[1] via copy_tile (U2D-safe, lossless), then SFPU-add DST[0] += DST[1] (the
-                        // SFPU operates on DST in fp32). The accumulator is never an FPU SrcA/B operand. WH/BH
-                        // only (add_binary_tile is not on Quasar).
+                    } else if (accumulate.reload == AccumulateReloadMode::CopySeedSfpuAdd && full_cnt > 0) {
+                        // Sum the new tiles in DST[0], copy_tile the accumulator into DST[1], add them on the SFPU.
                         {
                             uint32_t k = 0;
                             if (full_cnt & 1u) {
-                                copy_init(input_dfb_id);
-                                copy_tile(input_dfb_id, start, 0);  // DST[0] = new[0] (odd seed, fresh)
+                                add_input_with_zero(start);
                                 k = 1;
                             }
                             add_init(input_dfb_id, input_dfb_id, true);
@@ -509,70 +623,39 @@ ALWI void reduce_accumulate_via_add(
                         add_binary_tile_init();
                         add_binary_tile(0, 1, 0);  // DST[0] = DST[0] + DST[1] (fp32 SFPU add)
                         if constexpr (within_tile == ReduceWithinTile::Collapse) {
-                            sfpu_reduce_init<PoolType::SUM, dst_fmt>();  // restore the reduce macro to finalize with
+                            if (do_finalize && std::is_same_v<PostReduceOp, NoOp>) {
+                                sfpu_reduce_init<PoolType::SUM, dst_fmt>();
+                            }
                         }
 #else
                         ASSERT(false);  // CopySeedSfpuAdd needs add_binary_tile (WH/BH only)
 #endif
                     } else {
-                        // CopySeed*: reload the accumulator into DST via copy_tile — the ONLY access a
-                        // UnpackToDestFp32 acc_cb allows (the accumulator is never an FPU operand). copy_tile
-                        // uses SrcA (or unpack-direct-to-dest when tagged), so reconfig SRCA around it; SrcB is
-                        // left untouched (== input from the per-call reconfig), which the partial fold needs.
+                        // CopySeedSfpuAdd also lands here when only a partial tile remains.
                         reconfig_data_format_srca(input_dfb_id, acc_cb);
                         copy_init(acc_cb);
                         copy_tile(acc_cb, 0, 0);  // DST = accumulator
                         reconfig_data_format_srca(acc_cb, input_dfb_id);
-                        if (accumulate.reload == AccumulateReloadMode::CopySeedUniform) {
-                            // Add every new tile via a DEST-reuse add (new tile -> SrcA, running sum reused
-                            // from DST). 1 tile/op; acc stays resident in DST, never an FPU CB operand.
-                            add_reuse_dest_init<ckernel::EltwiseBinaryReuseDestType::DEST_TO_SRCB>(input_dfb_id);
-                            for (uint32_t k = 0; k < full_cnt; ++k) {
-                                add_reuse_dest_tiles<ckernel::EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
-                                    input_dfb_id, start + k * stride, 0);
-                            }
-                        } else if (accumulate.reload == AccumulateReloadMode::CopySeedZeroPair) {
-                            // Odd leftover pairs with a ZERO tile (scaler_dfb[0]) via an acc_to_dest add_tiles:
-                            // DST += input[leftover] + 0, keeping the running sum in fp32 DST (no DEST-reuse
-                            // truncation, no SFPU). Bulk in pairs. Aligned only (scaler_dfb is the zero tile).
-                            uint32_t k = 0;
-                            if (full_cnt & 1u) {
-                                add_init(input_dfb_id, scaler_dfb_id, true);
-                                add_tiles(input_dfb_id, scaler_dfb_id, start, 0, 0);  // DST += input[start] + 0
-                                k = 1;
-                            }
-                            add_init(input_dfb_id, input_dfb_id, true);
-                            for (; k < full_cnt; k += 2) {
-                                add_tiles(input_dfb_id, input_dfb_id, start + k * stride, start + (k + 1) * stride, 0);
-                            }
-                        } else {
-                            // CopySeedPairs: odd leftover first via one DEST-reuse add, then the bulk in pairs
-                            // (2 tiles/op). Ending on add_tiles(input,input) leaves SrcB=input for the fold.
-                            uint32_t k = 0;
-                            if (full_cnt & 1u) {
-                                add_reuse_dest_init<ckernel::EltwiseBinaryReuseDestType::DEST_TO_SRCB>(input_dfb_id);
-                                add_reuse_dest_tiles<ckernel::EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
-                                    input_dfb_id, start, 0);
-                                k = 1;
-                            }
-                            add_init(input_dfb_id, input_dfb_id, true);
-                            for (; k < full_cnt; k += 2) {
-                                add_tiles(input_dfb_id, input_dfb_id, start + k * stride, start + (k + 1) * stride, 0);
-                            }
+                        uint32_t k = 0;
+                        if (full_cnt & 1u) {
+                            add_input_with_zero(start);
+                            k = 1;
+                        }
+                        add_init(input_dfb_id, input_dfb_id, true);
+                        for (; k < full_cnt; k += 2) {
+                            add_tiles(input_dfb_id, input_dfb_id, start + k * stride, start + (k + 1) * stride, 0);
                         }
                     }
-                    accum_dfb.pop_front(1);
+                    accumulate.config.pop_front(1);
                     if (has_partial) {  // ROW/COL partial: fold the masked last tile in after the accumulator
                         fold_partial_last(start + full_cnt * stride);
                     }
                 }
             } else {
-                // acc_to_dest=true throughout: a freshly-acquired DST reads 0 on its first write, so the first
-                // add is the plain sum — no separate overwrite-seed init. Odd count: seed DST with a unary copy.
+                // A fresh DST reads 0, so the first acc_to_dest add starts the sum.
                 uint32_t k = 0;
                 if (full_cnt & 1u) {
-                    copy_init(input_dfb_id);
-                    copy_tile(input_dfb_id, start, 0);
+                    add_input_with_zero(start);
                     k = 1;
                 }
                 add_init(input_dfb_id, input_dfb_id, true);
@@ -586,57 +669,20 @@ ALWI void reduce_accumulate_via_add(
             }
         }
 
-        // Finalize within the tile only on the last chunk (always, when there is no cross-call accumulate);
-        // non-last accumulate chunks leave the RAW partial sum in DST to write back to the accumulator CB.
-        if (do_finalize) {
-            // ReduceWithinTile::Skip — the inputs are already collapsed on the reduce axis (e.g. per-core
-            // partials that each came out of an earlier REDUCE_ROW, so they are column-0-valid). The
-            // cross-tile pairwise sum above preserves that, so the sfpu_reduce would only fold 31 garbage
-            // lanes into the one valid lane. Skipping it drops an SFPU pass per output tile; DST already
-            // holds the answer. post_reduce_op still runs below, so a caller 1/N or eps+rsqrt is unaffected.
-            if constexpr (within_tile == ReduceWithinTile::Collapse) {
-                if constexpr (is_row) {
-                    sfpu_reduce<PoolType::SUM, dst_fmt, ReduceDim::REDUCE_ROW>(0, 1, 1);
-                } else if constexpr (is_col) {
-                    sfpu_reduce<PoolType::SUM, dst_fmt, ReduceDim::REDUCE_COL>(0, 1, 1);
-                } else {
-                    sfpu_reduce<PoolType::SUM, dst_fmt, ReduceDim::REDUCE_ROW>(0, 1, 1);
-                    sfpu_reduce<PoolType::SUM, dst_fmt, ReduceDim::REDUCE_COL>(0, 1, 1);
-                }
-                // Standalone direct AVG is tile-aligned only. For ROW/COL, full_cnt == cnt because partial
-                // input is rejected below; SCALAR reduces cnt whole tiles, each containing 32 * 32 elements.
-                if constexpr (reduce_type == PoolType::AVG) {
-                    const uint32_t n_geom = (is_row || is_col) ? (full_cnt * 32u) : (cnt * 1024u);
-                    float inv_f = 1.0f / static_cast<float>(n_geom);
-                    uint32_t inv_bits = 0;
-                    __builtin_memcpy(&inv_bits, &inv_f, sizeof(inv_bits));
-                    mul_unary_tile(0, inv_bits);  // no binop_with_scalar init needed after sfpu_reduce
-                }
-            }
-            // DST now holds the reduced value (raw SUM, or the mean for direct AVG). A caller post_reduce_op
-            // (e.g. reduce_mean's caller 1/N, or recip for softmax) then sees the finalized value.
-            post_reduce_op(0);
-        }
+        finalize_output(0);
 
         tile_regs_commit();
         tile_regs_wait();
-        if constexpr (should_pop_p) {  // Bulk / WaitAndPop: reserve + pack + push per output tile
-            output_dfb.reserve_back(1);
-            pack_tile(0, output_dfb_id);
-            output_dfb.push_back(1);
-        } else {  // no-pop: bulk-reserved upfront; write output o to its OWN page o. (The standard no-pop body
-                  // packs every output to the default page 0 — correct only for a single output; the fast path
-                  // passes o explicitly so multi-output no-pop is correct.)
-            pack_tile(0, output_dfb_id, o);
-        }
+        // Reserve per tile so an in-place accumulator can replace each tile after consuming it.
+        output_dfb.reserve_back(1);
+        pack_tile(0, output_dfb_id);
+        output_dfb.push_back(1);
         tile_regs_release();
+        if constexpr (bulk_per_output) {
+            input_dfb.pop_front(cnt);
+        }
     }
-    if constexpr (!should_pop_p) {
-        output_dfb.push_back(n_out);  // no-pop: bulk-push all outputs at the end
-    }
-    if constexpr (helper_pops_block) {
-        input_dfb.pop_front(in_tiles);  // only BulkWaitBulkPop pops the resident block
-    }
+    clear_output_mask();
 }
 
 }  // namespace detail
@@ -664,10 +710,7 @@ constexpr bool no_wait(ReduceInputPolicy p) { return p == ReduceInputPolicy::NoW
 constexpr bool should_pop(ReduceInputPolicy p) {
     return p == ReduceInputPolicy::WaitAndPopPerTile || p == ReduceInputPolicy::BulkWaitBulkPop;
 }
-constexpr bool manages_cb(ReduceInputPolicy p) {
-    // Returns true if the reduce function manages CB wait/reserve/push (not preloaded)
-    return p != ReduceInputPolicy::NoWaitNoPop;
-}
+constexpr bool manages_cb(ReduceInputPolicy p) { return p != ReduceInputPolicy::NoWaitNoPop; }
 
 // =============================================================================
 // Helper Function Implementations
@@ -678,15 +721,12 @@ ALWI void reduce_init_short_with_dt(uint32_t old_dfb_id, uint32_t input_dfb_id, 
     constexpr bool swap_operands = reduce_swaps_operands<reduce_type, reduce_dim, false>();
     const uint32_t srca_dfb_id = swap_operands ? scaler_dfb_id : input_dfb_id;
 
-    // Reconfigure SRCA data format from old_dfb_id to the correct SrcA format
     UNPACK(
         (llk_unpack_reconfig_data_format_srca<DST_ACCUM_MODE, p_dim_stride_target::IGNORE>(old_dfb_id, srca_dfb_id)));
     MATH((llk_math_reconfig_data_format_srca<DST_ACCUM_MODE>(old_dfb_id, srca_dfb_id)));
 
-    // Reconfigure unpacker for reduce operation (SRCA and SRCB)
     UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id)));
 
-    // Reconfigure math for reduce operation
     MATH((llk_math_reduce_init<reduce_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>(input_dfb_id, scaler_dfb_id)));
 
     // Skip packer reconfiguration - it remains valid from initial reduce_init call
@@ -715,25 +755,15 @@ ALWI constexpr uint32_t get_dst_index(const AccumulateT& accumulate) {
 
 template <PoolType reduce_type, ReduceDim reduce_dim, typename AccumulateT, bool is_sfpu = false>
 ALWI void reload_accumulator_if_needed(
-    uint32_t input_dfb_id,
-    uint32_t scaler_dfb_id,
-    const AccumulateT& accumulate,
-    uint32_t dest_chunk_size = 1) {
+    uint32_t input_dfb_id, uint32_t scaler_dfb_id, const AccumulateT& accumulate, uint32_t dest_chunk_size = 1) {
     if constexpr (is_accumulate_v<AccumulateT>) {
-        if (!accumulate.is_first()) {  // Reload on all iterations except first
+        if (!accumulate.is_first()) {
             accumulate.config.wait_front(dest_chunk_size);
             constexpr bool swap_operands = reduce_swaps_operands<reduce_type, reduce_dim, is_sfpu>();
             const uint32_t prev_srca_cb = swap_operands ? scaler_dfb_id : input_dfb_id;
 
-            // For MAX + REDUCE_ROW, GMPOOL's running accumulator lives at row 0 of face 0
-            // (max for rows 0-15) and row 0 of face 2 (max for rows 16-31); faces 1 and 3
-            // are never read. The LLK's reduce_row_perform_transpose then rotates those
-            // row-0 accumulators into col 0 of face 0 and col 0 of face 2 for packing.
-            // A vanilla copy_tile reload would leave the running max at col 0, but the
-            // next GMPOOL iteration only reads row 0 — so it would be silently dropped.
-            // Within-face-16x16-transpose on reload puts col 0 of each face back at row 0
-            // of that face, restoring the exact layout GMPOOL expects. The SFPU path never runs
-            // GMPOOL — its running max is a plain full-tile value — so it must not transpose.
+            // GMPOOL keeps the MAX + REDUCE_ROW accumulator in row 0 of each face, but the packed result sits in
+            // column 0. Transposing within each face on reload restores that layout; the SFPU path never uses GMPOOL.
             constexpr bool reload_within_face_transpose =
                 (reduce_type == PoolType::MAX && reduce_dim == ReduceDim::REDUCE_ROW && !is_sfpu);
 
@@ -747,9 +777,7 @@ ALWI void reload_accumulator_if_needed(
             }
             accumulate.config.pop_front(dest_chunk_size);
 
-            // CRITICAL: Re-init after copy_tile corrupts SRCA config
-            // Use short version since packer config is still valid from initial init
-            // Pass accumulator DFB as old_dfb_id to reconfigure data format from accumulator to input DFB
+            // copy_tile changed the SrcA config; restore it for the input.
             if constexpr (is_sfpu) {
                 // Point SrcA back at the input for the next fold; the caller does the fold init.
                 reconfig_data_format_srca(accumulate.config.cb_accumulator, input_dfb_id);
@@ -798,7 +826,7 @@ ALWI void assert_input_dfb_size(uint32_t input_dfb_id, uint32_t tiles_per_bulk, 
     } else if constexpr (waits_bulk(input_policy)) {
         ASSERT(get_dfb_num_pages(input_dfb_id) >= tiles_per_bulk);
         ASSERT(get_dfb_num_pages(input_dfb_id) % tiles_per_bulk == 0);
-    } else {  // waits_upfront or no_wait
+    } else {
         ASSERT(get_dfb_num_pages(input_dfb_id) >= total_tiles);
     }
 }
@@ -816,13 +844,14 @@ template <
     PoolType reduce_type,
     ReduceDim reduce_dim,
     uint32_t input_dfb_id,
-    uint32_t scaler_dfb_id,
+    uint32_t auxiliary_dfb_id,
     uint32_t output_dfb_id,
     ReduceInputPolicy input_policy,
     ReduceDataFormatReconfigMode reconfig_mode,
     ReduceFp32Mode fp32_mode,
     ReduceAlgorithm algorithm,
     ReduceWithinTile within_tile,
+    uint32_t scale_bits,
     typename AccumulateT,
     typename PostReduceOp,
     typename InputDFB,
@@ -836,15 +865,27 @@ ALWI void reduce(
     ReduceInputMemoryLayout input_memory_layout,
     AccumulateT accumulate,
     PostReduceOp post_reduce_op,
-    ReducePartialScaler partial_scaler) {
-    // Int32, UInt32 and Accurate fp32 route to the SFPU via is_sfpu_reduce_path<>(); others use FPU/GMPOOL.
+    bool has_partial,
+    uint32_t output_group,
+    uint32_t auxiliary_tile_offset) {
+    // Int32, UInt32, bf16 MIN and Accurate fp32 route to the SFPU via is_sfpu_reduce_path<>(); others use FPU/GMPOOL.
     constexpr DataFormat reduce_format = static_cast<DataFormat>(unpack_src_format[input_dfb_id]);
+    constexpr bool has_auxiliary = auxiliary_dfb_id != REDUCE_NO_AUXILIARY_CB;
+    // Fallback ID so unused branches compile without an auxiliary CB; assertions forbid reading through it.
+    constexpr uint32_t scaler_dfb_id = has_auxiliary ? auxiliary_dfb_id : input_dfb_id;
+    // The caller's buffers, bound by reference; reduce() never constructs a DataflowBuffer of its own.
+    ASSERT(input_dfb.get_id() == input_dfb_id);
+    ASSERT(scaler_dfb.get_id() == scaler_dfb_id);
+    ASSERT(output_dfb.get_id() == output_dfb_id);
+    if constexpr (is_accumulate_v<AccumulateT>) {
+        ASSERT(accumulate.config.accumulator != nullptr);
+    }
     // =============================================================================
     // Static Assertions (compile-time validation)
     // =============================================================================
     static_assert(
-        (reduce_type != PoolType::MAX && reduce_type != PoolType::SUM) ||
-            reduce_dim != ReduceDim::REDUCE_SCALAR || !is_int_reduce_format(reduce_format),
+        (reduce_type != PoolType::MAX && reduce_type != PoolType::SUM) || reduce_dim != ReduceDim::REDUCE_SCALAR ||
+            !is_int_reduce_format(reduce_format),
         "Int32/UInt32 MAX/SUM REDUCE_SCALAR is not supported (host decomposes an integer HW reduce into W-then-H)");
     static_assert(
         reduce_type != PoolType::AVG || !is_int_reduce_format(reduce_format),
@@ -853,6 +894,10 @@ ALWI void reduce(
         reduce_type != PoolType::MIN || is_sfpu_reduce_path<reduce_type, reduce_dim, reduce_format, fp32_mode>(),
         "MIN requires an SFPU path: Int32, UInt32, bf16, or Accurate fp32, bf16 only on Quasar, on REDUCE_ROW/COL. "
         "The FPU has no min pool at all, so every other MIN is lowered to -MAX(-x) and arrives as PoolType::MAX");
+    static_assert(
+        input_policy == ReduceInputPolicy::WaitAndPopPerTile || input_policy == ReduceInputPolicy::BulkWaitBulkPop ||
+            input_policy == ReduceInputPolicy::WaitUpfrontNoPop || input_policy == ReduceInputPolicy::NoWaitNoPop,
+        "Unsupported reduction input policy");
     static_assert(
         is_accumulation_type_v<AccumulateT>,
         "AccumulateT must be a valid accumulation type (NoAccumulation or Accumulate)");
@@ -863,10 +908,7 @@ ALWI void reduce(
         "keeps only DST(0,0), but GMPOOL needs that running max broadcast across face-0 row 4 "
         "on the reload pass, which the current copy_tile reload cannot reproduce.");
 #ifdef ARCH_QUASAR
-    // The MAX + REDUCE_ROW accumulator reload relies on a within-16x16-face transpose during
-    // copy_init (see reload_accumulator_if_needed). That transpose is rejected
-    // by copy_init on Quasar ("Transpose within face not supported on Quasar"),
-    // and there is no Quasar-compatible reload that restores the layout GMPOOL expects.
+    // The MAX + REDUCE_ROW reload needs a within-face transpose, which Quasar does not support.
     static_assert(
         !is_accumulate_v<AccumulateT> || !(reduce_type == PoolType::MAX && reduce_dim == ReduceDim::REDUCE_ROW),
         "Accumulate with PoolType::MAX + REDUCE_ROW is not supported on Quasar: the accumulator "
@@ -875,84 +917,74 @@ ALWI void reduce(
 #endif
 
     // =============================================================================
-    // Algorithm selection. Auto resolves to a concrete datapath (for now always ReduceTile; a cost
-    // heuristic will choose later). AccumulateViaAdd is a restricted, faster datapath for wide float SUM and
-    // standalone aligned AVG reduces; anything it cannot express is rejected here (compile-time where possible)
-    // and must use ReduceTile. ReduceTile (and Auto) fall through to the standard body below.
+    // Algorithm selection. ReduceAlgorithm::TileSum is a restricted, faster datapath for wide float SUM/AVG reduces;
+    // anything it cannot express is rejected here (compile-time where possible) and must use ReduceAlgorithm::Native.
     // =============================================================================
-    constexpr ReduceAlgorithm resolved_algorithm =
-        (algorithm == ReduceAlgorithm::Auto) ? ReduceAlgorithm::ReduceTile : algorithm;
-    if constexpr (resolved_algorithm == ReduceAlgorithm::AccumulateViaAdd) {
+    constexpr bool is_sfpu = is_sfpu_reduce_path<reduce_type, reduce_dim, reduce_format, fp32_mode>();
+    constexpr bool defer_acc = sfpu_defers_accumulator<reduce_type, AccumulateT, is_sfpu>;
+    static_assert(
+        has_auxiliary || (is_sfpu && algorithm == ReduceAlgorithm::Native),
+        "Native and TileSum reductions require an auxiliary CB: Native reads its scaler and TileSum its zero tile. "
+        "Only Native on an SFPU path runs without one");
+    static_assert(
+        scale_bits == REDUCE_UNIT_SCALE_BITS || algorithm == ReduceAlgorithm::TileSum || is_sfpu,
+        "ReduceAlgorithm::Native carries its scale in the scaler tile, so scale_bits must be 1.0f");
+    if constexpr (!has_auxiliary) {
+        ASSERT(!has_partial);
+    }
+    if constexpr (algorithm == ReduceAlgorithm::TileSum) {
+#ifdef ARCH_QUASAR
+        static_assert(
+            input_policy != ReduceInputPolicy::WaitAndPopPerTile,
+            "ReduceAlgorithm::TileSum + WaitAndPopPerTile reads the legacy CB read pointer, which Quasar does not "
+            "have");
+#endif
         static_assert(
             reduce_type == PoolType::SUM || reduce_type == PoolType::AVG,
-            "AccumulateViaAdd computes SUM, or standalone AVG for tile-aligned input (1/N derived from "
-            "geometry: ROW/COL = full_cnt*32, SCALAR = Ht*Wt*1024). Partial, cross-chunk, sharded, or uneven "
-            "means must use compute_kernel_lib::reduce_mean with caller-supplied N. MAX/MIN are not "
-            "expressible via additive accumulate; use ReduceTile.");
+            "ReduceAlgorithm::TileSum computes SUM or AVG. AVG is the sum times the caller's scale_bits; "
+            "MAX/MIN are not expressible via additive accumulate, so use ReduceAlgorithm::Native.");
         static_assert(
-            reduce_format != DataFormat::Int32,
-            "AccumulateViaAdd: float only (add_tiles + sfpu_reduce). Int32 must use ReduceTile.");
-        // ReduceWithinTile::Skip drops the within-tile collapse, so the geometry-derived 1/N has nothing to
-        // divide: AVG's N counts elements ALONG the collapsed axis. Sum + a caller post_reduce_op instead.
+            !is_int_reduce_format(reduce_format),
+            "ReduceAlgorithm::TileSum: float only (add_tiles + sfpu_reduce). Int32/UInt32 must use "
+            "ReduceAlgorithm::Native.");
         static_assert(
-            within_tile == ReduceWithinTile::Collapse || reduce_type == PoolType::SUM,
-            "AccumulateViaAdd + ReduceWithinTile::Skip: SUM only. AVG's 1/N is derived from tile geometry "
-            "along the axis being collapsed, which Skip does not collapse — use SUM and apply the scale in a "
-            "post_reduce_op, or compute_kernel_lib::reduce_mean (caller-supplied N; it takes within_tile).");
-        // All four ReduceInputPolicy values are supported: BulkWaitBulkPop / WaitUpfrontNoPop / NoWaitNoPop
-        // index a resident block (should_pop vs bulk-reserve output); WaitAndPopPerTile streams the reduce dim.
-        // Cross-call Accumulate (CB accumulator holding the RAW partial sum, folded into the pairwise add):
-        // SUM only (direct AVG's geometry is per call), BulkWaitBulkPop only. A cross-chunk mean uses
-        // reduce_mean with the grand-total N on the last chunk.
+            reduce_format != DataFormat::Float32 || fp32_mode != ReduceFp32Mode::Accurate,
+            "ReduceAlgorithm::TileSum sums Float32 on the FPU, which cannot honour ReduceFp32Mode::Accurate. Use "
+            "ReduceAlgorithm::Native, or ReduceFp32Mode::Fast");
         static_assert(
-            !is_accumulate_v<AccumulateT> || reduce_type == PoolType::SUM,
-            "AccumulateViaAdd + Accumulate: SUM only. For a cross-chunk mean, use reduce_mean with the "
-            "grand-total N on the last chunk.");
+            within_tile == ReduceWithinTile::Skip || dfb_has_32x32_tiles<input_dfb_id>(),
+            "ReduceWithinTile::Collapse needs 32x32 tiles: sfpu_reduce assumes four 16x16 faces");
+#ifndef ARCH_QUASAR
+        constexpr bool is_5bit_exponent = ckernel::IS_A_FORMAT(static_cast<uint32_t>(reduce_format));
+#else
+        constexpr bool is_5bit_exponent = reduce_format == DataFormat::Float16;
+#endif
         static_assert(
-            !is_accumulate_v<AccumulateT> || input_policy == ReduceInputPolicy::BulkWaitBulkPop,
-            "AccumulateViaAdd + Accumulate: BulkWaitBulkPop only (the accumulator fold indexes a resident "
-            "block).");
-        // WaitAndPopPerTile streams the reduce-dim tiles through DST (the accumulator), so it needs
-        // contiguous, tile-aligned reduce order: row/scalar only (col is strided), and no partial (the
-        // masked last tile needs indexed access). Those cases use BulkWaitBulkPop.
-        static_assert(
-            input_policy != ReduceInputPolicy::WaitAndPopPerTile || reduce_dim != ReduceDim::REDUCE_COL,
-            "AccumulateViaAdd streaming (WaitAndPopPerTile) is contiguous-only (row/scalar); REDUCE_COL is "
-            "strided — use BulkWaitBulkPop.");
-        // Streaming (WaitAndPopPerTile) + partial is supported for ROW (the masked last tile folds in as the
-        // final streamed op). COL streaming is rejected above; SCALAR partial is rejected below.
-        // Partial (non-tile-aligned) reduce dims are supported for ROW/COL under BulkWaitBulkPop (the last
-        // reduce-dim tile is folded in with a masked accumulating broadcast-mul and a 0/1 mask tile in
-        // scaler_dfb). REDUCE_SCALAR can be partial in BOTH axes at once (a single row/col mask can't express
-        // the corner), so it is rejected — use ReduceTile.
-        if constexpr (reduce_type == PoolType::AVG) {
-            ASSERT(!partial_scaler.use_partial);
-        }
+            within_tile == ReduceWithinTile::Skip || DST_ACCUM_MODE || !is_5bit_exponent,
+            "ReduceWithinTile::Collapse reads 16-bit DEST as Float16_b, so 5-bit exponent input needs "
+            "fp32_dest_acc_en");
+        // One row/column mask cannot express a 2-D partial corner, so REDUCE_SCALAR rejects partial.
         if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
-            ASSERT(!partial_scaler.use_partial);
+            ASSERT(!has_partial);
         }
-        // Skip + partial is a contradiction: use_partial requests a lane mask along an axis whose inputs are
-        // already collapsed. Reject it rather than pretend the mask did useful work.
+        // Skip inputs are already collapsed along the reduce axis, so a lane mask has nothing to mask.
         if constexpr (within_tile == ReduceWithinTile::Skip) {
-            ASSERT(!partial_scaler.use_partial);
+            ASSERT(!has_partial);
         }
-        // Cross-call Accumulate + partial is supported for ROW/COL (the masked last tile folds into each
-        // chunk's sum via fold_partial_last). SCALAR partial is rejected above (622-ish) regardless of accumulate.
-        // row_stride (a WIDER resident block, padded rows) is honored for ROW/COL indexed reduces — the
-        // per-output indexing steps by the row pitch and skips the padding tiles — under BulkWaitBulkPop,
-        // WaitUpfrontNoPop, NoWaitNoPop, AND cross-call Accumulate (the fold uses the same start/stride/pitch).
-        // SCALAR walks a 2-D block (a single linear reduce-dim stride cannot skip per-row padding) and streaming
-        // is a pure contiguous stream (no indexing) — both require a contiguous layout (row_stride 0 or == Wt).
+        // REDUCE_SCALAR and popped input cannot skip padded rows, so they require contiguous rows. Popped input
+        // cannot skip padding between batches either.
         if (input_memory_layout.row_stride != 0) {
             ASSERT(input_memory_layout.row_stride >= input_block_shape.cols);
-            if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
-                ASSERT(input_memory_layout.row_stride == input_block_shape.cols);
-            }
-            if constexpr (input_policy == ReduceInputPolicy::WaitAndPopPerTile) {
+            if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR || should_pop(input_policy)) {
                 ASSERT(input_memory_layout.row_stride == input_block_shape.cols);
             }
         }
-        detail::reduce_accumulate_via_add<
+        if constexpr (should_pop(input_policy)) {
+            ASSERT(
+                input_memory_layout.batch_stride == 0 ||
+                input_memory_layout.batch_stride == input_block_shape.rows * input_block_shape.cols);
+        }
+        detail::reduce_tile_sum<
             reduce_type,
             reduce_dim,
             input_dfb_id,
@@ -962,32 +994,79 @@ ALWI void reduce(
             reconfig_mode,
             AccumulateT,
             PostReduceOp,
-            within_tile>(input_block_shape, input_memory_layout, partial_scaler, accumulate, post_reduce_op);
+            within_tile,
+            scale_bits>(
+            input_dfb,
+            scaler_dfb,
+            output_dfb,
+            input_block_shape,
+            input_memory_layout,
+            has_partial,
+            accumulate,
+            post_reduce_op,
+            output_group,
+            auxiliary_tile_offset);
         return;
     }
 
-    // Past this point is the ReduceTile datapath, where reduce_tile (matmul-with-ones) IS the within-tile
-    // collapse — there is no separate finalize pass to elide, so Skip has no meaning here.
-    // The condition MUST be predicated on resolved_algorithm: `if constexpr` discards only the statements
-    // INSIDE its branch, so everything after the AccumulateViaAdd block (including this static_assert) is
-    // still instantiated for an AccumulateViaAdd call. Asserting `within_tile == Collapse` bare here made
-    // ReduceWithinTile::Skip fail to compile on EVERY algorithm, including the one that implements it.
+    if constexpr (is_sfpu && scale_bits != REDUCE_UNIT_SCALE_BITS) {
+        // The SFPU fold reads no scaler, so the scale multiplies each finished output before the caller's op. With
+        // Accumulate only the at_last call scales, so the accumulator never holds a scaled partial.
+        bool apply_scale = true;
+        if constexpr (is_accumulate_v<AccumulateT>) {
+            apply_scale = accumulate.is_last();
+        }
+        reduce<
+            reduce_type,
+            reduce_dim,
+            input_dfb_id,
+            auxiliary_dfb_id,
+            output_dfb_id,
+            input_policy,
+            reconfig_mode,
+            fp32_mode,
+            algorithm,
+            within_tile,
+            REDUCE_UNIT_SCALE_BITS>(
+            input_dfb,
+            scaler_dfb,
+            output_dfb,
+            input_block_shape,
+            input_memory_layout,
+            accumulate,
+            [&](uint32_t dst) {
+                if (apply_scale) {
+                    detail::reduce_post_mul_tile<reduce_format>(dst, scale_bits);
+                }
+                post_reduce_op(dst);
+            },
+            has_partial,
+            output_group,
+            auxiliary_tile_offset);
+        return;
+    }
+
+    // Code after the TileSum branch is still instantiated for TileSum calls, so the check names the algorithm.
     static_assert(
-        resolved_algorithm == ReduceAlgorithm::AccumulateViaAdd || within_tile == ReduceWithinTile::Collapse,
-        "ReduceWithinTile::Skip is AccumulateViaAdd-only: on the ReduceTile datapath the reduce_tile "
-        "matmul-with-ones performs the within-tile collapse itself, so there is nothing to skip. Select "
-        "ReduceAlgorithm::AccumulateViaAdd, or drop the Skip.");
+        algorithm == ReduceAlgorithm::TileSum || within_tile == ReduceWithinTile::Collapse,
+        "ReduceWithinTile::Skip is ReduceAlgorithm::TileSum-only: on the ReduceAlgorithm::Native datapath the "
+        "reduce_tile matmul-with-ones performs the within-tile collapse itself, so there is nothing to skip. "
+        "Select ReduceAlgorithm::TileSum, or drop the Skip.");
 
     // =============================================================================
     // Runtime Assertions (parameter validation)
     // =============================================================================
     ASSERT(input_dfb_id != output_dfb_id);
-    ASSERT(input_dfb_id != scaler_dfb_id);
-    ASSERT(output_dfb_id != scaler_dfb_id);
+    if constexpr (has_auxiliary) {
+        ASSERT(input_dfb_id != scaler_dfb_id);
+        ASSERT(output_dfb_id != scaler_dfb_id);
+    }
 #ifndef ARCH_QUASAR
     // is_valid_dfb_tile_page_size() is a debug validator only defined on WH/BH
     UNPACK(ASSERT(is_valid_dfb_tile_page_size(input_dfb_id, (DataFormat)unpack_src_format[input_dfb_id])));
-    UNPACK(ASSERT(is_valid_dfb_tile_page_size(scaler_dfb_id, (DataFormat)unpack_src_format[scaler_dfb_id])));
+    if constexpr (has_auxiliary) {
+        UNPACK(ASSERT(is_valid_dfb_tile_page_size(scaler_dfb_id, (DataFormat)unpack_src_format[scaler_dfb_id])));
+    }
     PACK(ASSERT(is_valid_dfb_tile_page_size(output_dfb_id, (DataFormat)pack_dst_format[output_dfb_id])));
 #endif
     ASSERT(input_block_shape.rows > 0);
@@ -997,25 +1076,11 @@ ALWI void reduce(
         ASSERT(input_memory_layout.row_stride >= input_block_shape.cols);
     }
 
-    // Compile-time flag: true when Accumulate type is passed, false otherwise
     constexpr bool enable_accumulation = is_accumulate_v<AccumulateT>;
-    // Extract block shape components
     const uint32_t Ht = input_block_shape.rows;
     const uint32_t Wt = input_block_shape.cols;
     const uint32_t num_batches = input_block_shape.batches;
 
-    constexpr bool is_sfpu = is_sfpu_reduce_path<reduce_type, reduce_dim, reduce_format, fp32_mode>();
-    constexpr bool defer_acc = sfpu_defers_accumulator<reduce_type, AccumulateT, is_sfpu>;
-
-    // The caller's buffers, bound by reference; reduce() never constructs a DataflowBuffer of its own.
-    ASSERT(input_dfb.get_id() == input_dfb_id);
-    ASSERT(scaler_dfb.get_id() == scaler_dfb_id);
-    ASSERT(output_dfb.get_id() == output_dfb_id);
-    if constexpr (enable_accumulation) {
-        ASSERT(accumulate.config.accumulator != nullptr);
-    }
-
-    // Apply reconfig based on mode
     constexpr bool swap_operands = reduce_swaps_operands<reduce_type, reduce_dim, is_sfpu>();
     if constexpr (reconfig_input(reconfig_mode)) {
         if constexpr (swap_operands) {
@@ -1028,57 +1093,71 @@ ALWI void reduce(
         pack_reconfig_data_format(output_dfb_id);
     }
 #ifdef ARCH_QUASAR
-    // pack_reconfig_data_format reprograms only the packer's format; pack_init points the packer at the
-    // output's L1 ring. Without it the reduced tiles land in whichever buffer the packer last targeted.
-    pack_init(output_dfb_id);
+    // Format reconfiguration alone does not bind a different Quasar output buffer.
+    ckernel::pack_init(output_dfb_id);
 #endif
-    // Initialization
     if constexpr (is_sfpu) {
-        // The datacopy path into DEST; the one compute_kernel_hw_startup in kernel_main plus the
-        // reconfig above already established the HW config, so this only re-points the unpacker
-        // (replaces the old init_sfpu + copy_tile_to_dst_init_short, which redid a full hw config).
+        // hw_startup and the reconfig above set the HW config; this only re-points the unpacker.
         copy_init(input_dfb_id);
     } else {
         reduce_init<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, output_dfb_id);
     }
-    // Partial scaler: REDUCE_SCALAR can't use it (applies the scaler twice).
-    // Other reduce dims may add a partial-fill tile at index >0; wait for both.
-    if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
-        ASSERT(!partial_scaler.use_partial);
-    }
-    scaler_dfb.wait_front(partial_scaler.scaler_tile_count());
     if constexpr (is_sfpu) {
-        PACK((llk_pack_reduce_mask_config<reduce_dim, PackMode::Default>(output_dfb_id)));
+        // SFPU folds copy input directly and never read the scaler. Partial scalers cannot mask padding.
+        ASSERT(!has_partial);
     }
-
+    // REDUCE_SCALAR can't use a partial scaler because it applies the scaler twice.
+    if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
+        ASSERT(!has_partial);
+    }
+#ifdef ARCH_QUASAR
+    // The Quasar reduce LLK unpacks only face 0 of the scaler and applies it to every face, so a partial scaler
+    // also admits the same lanes of the next face. Use ReduceAlgorithm::TileSum.
+    ASSERT(!has_partial);
+#endif
+#ifdef ARCH_BLACKHOLE
+    // GMPOOL reads scaler face 0 for every data face here too, so padded face columns would win the MAX.
+    if constexpr (reduce_type == PoolType::MAX && reduce_dim == ReduceDim::REDUCE_ROW) {
+        ASSERT(!has_partial);
+    }
+#endif
+    // This call's auxiliary slice is [full scaler, optional partial scaler].
+    const uint32_t scaler_tile_count = has_partial ? 2u : 1u;
+    const uint32_t full_scaler_idx = auxiliary_tile_offset;
+    const uint32_t partial_scaler_idx = auxiliary_tile_offset + (has_partial ? 1u : 0u);
+    if constexpr (has_auxiliary) {
+        scaler_dfb.wait_front(auxiliary_tile_offset + scaler_tile_count);
+    }
+    if constexpr (is_sfpu) {
+        // Every pack in this call targets the same reduced output layout.
+        detail::configure_reduced_output_mask<reduce_dim, output_dfb_id>();
+    }
     constexpr uint32_t onetile = 1;
 
-    // Pattern dispatch based on reduce_dim
     if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
         // =================================================================
         // REDUCE_SCALAR: HW reduction - all tiles -> 1 output tile per batch
         // =================================================================
         const uint32_t stride = (input_memory_layout.row_stride > 0) ? input_memory_layout.row_stride : Wt;
         const uint32_t tiles_per_bulk = Ht * stride;
-        const uint32_t total_input_tiles = tiles_per_bulk * num_batches;
+        const uint32_t batch_stride =
+            input_memory_layout.batch_stride > 0 ? input_memory_layout.batch_stride : tiles_per_bulk;
+        const uint32_t total_input_tiles = batch_stride * num_batches;
         UNPACK((assert_input_dfb_size<input_policy>(input_dfb_id, tiles_per_bulk, total_input_tiles)));
         PACK((assert_output_dfb_size(output_dfb_id)));
 
-        // PersistentPolicy: wait for all tiles upfront
         if constexpr (waits_upfront(input_policy)) {
             input_dfb.wait_front(total_input_tiles);
         }
 
         uint32_t batch_offset = 0;
         for (uint32_t nc = 0; nc < num_batches; ++nc) {
-            // BulkWaitBulkPop: wait for all Ht×Wt tiles in bulk
             if constexpr (waits_bulk(input_policy)) {
                 input_dfb.wait_front(tiles_per_bulk);
             }
 
             tile_regs_acquire();
 
-            // Reload accumulator if needed (zero overhead when AccumulateT is NoAccumulation)
             reload_accumulator_if_needed<reduce_type, reduce_dim, AccumulateT, is_sfpu>(
                 input_dfb_id, scaler_dfb_id, accumulate);
 
@@ -1086,23 +1165,21 @@ ALWI void reduce(
             for (uint32_t ht = 0; ht < Ht; ++ht) {
                 for (uint32_t wt = 0; wt < Wt; ++wt) {
                     if constexpr (waits_per_tile(input_policy)) {
-                        // One-at-a-time: wait/pop per tile
                         input_dfb.wait_front(onetile);
-                        reduce_tile<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, 0, 0, dst_idx);
+                        reduce_tile<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, 0, full_scaler_idx, dst_idx);
                         input_dfb.pop_front(onetile);
                     } else if constexpr (waits_bulk(input_policy)) {
-                        // BulkWaitBulkPop: use indexed access
                         uint32_t tile_idx = ht * stride + wt;
-                        reduce_tile<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, tile_idx, 0, dst_idx);
-                    } else {  // PreloadedPolicy or PersistentPolicy: indexed access
+                        reduce_tile<reduce_type, reduce_dim>(
+                            input_dfb_id, scaler_dfb_id, tile_idx, full_scaler_idx, dst_idx);
+                    } else {
                         uint32_t tile_idx = batch_offset + ht * stride + wt;
-                        reduce_tile<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, tile_idx, 0, dst_idx);
+                        reduce_tile<reduce_type, reduce_dim>(
+                            input_dfb_id, scaler_dfb_id, tile_idx, full_scaler_idx, dst_idx);
                     }
                 }
             }
 
-            // Call post-reduce operation on the single accumulated DST register.
-            // No-op when PostReduceOp is the default NoOp.
             post_reduce_op(dst_idx);
             restore_reduce_after_post_op<reduce_type, reduce_dim, is_sfpu, PostReduceOp>(input_dfb_id, scaler_dfb_id);
 
@@ -1113,14 +1190,12 @@ ALWI void reduce(
             tile_regs_release();
             output_dfb.push_back(onetile);
 
-            // BulkWaitBulkPop: pop all tiles after processing
             if constexpr (waits_bulk(input_policy)) {
                 input_dfb.pop_front(tiles_per_bulk);
             }
 
-            // PreloadedPolicy or PersistentPolicy: update batch offset
             if constexpr (!should_pop(input_policy)) {
-                batch_offset += tiles_per_bulk;
+                batch_offset += batch_stride;
             }
         }
     } else if constexpr (reduce_dim == ReduceDim::REDUCE_ROW) {
@@ -1128,11 +1203,12 @@ ALWI void reduce(
         // REDUCE_ROW: W reduction - each row -> 1 output tile (Ht outputs per batch)
         // =================================================================
         const uint32_t stride = (input_memory_layout.row_stride > 0) ? input_memory_layout.row_stride : Wt;
-        const uint32_t total_input_tiles = Ht * stride * num_batches;
+        const uint32_t batch_stride =
+            input_memory_layout.batch_stride > 0 ? input_memory_layout.batch_stride : Ht * stride;
+        const uint32_t total_input_tiles = batch_stride * num_batches;
         UNPACK((assert_input_dfb_size<input_policy>(input_dfb_id, Wt, total_input_tiles)));
         PACK((assert_output_dfb_size(output_dfb_id)));
 
-        // PersistentPolicy: wait for all tiles upfront
         if constexpr (waits_upfront(input_policy)) {
             input_dfb.wait_front(total_input_tiles);
         }
@@ -1140,7 +1216,6 @@ ALWI void reduce(
         uint32_t index_offset = 0;
         for (uint32_t nc = 0; nc < num_batches; ++nc) {
             for (uint32_t ht = 0; ht < Ht; ++ht) {
-                // BulkWaitBulkPop: wait for entire row upfront
                 if constexpr (waits_bulk(input_policy)) {
                     input_dfb.wait_front(Wt);
                 }
@@ -1178,23 +1253,20 @@ ALWI void reduce(
                         }
                     } else {
                         // Last W-tile picks up the partial scaler when one was prepared by the reader.
-                        const uint32_t scaler_idx = (wt == Wt - 1) ? partial_scaler.partial_scaler_idx() : 0;
+                        const uint32_t scaler_idx = (wt == Wt - 1) ? partial_scaler_idx : full_scaler_idx;
                         if constexpr (waits_per_tile(input_policy)) {
-                            // One-at-a-time: wait/pop per tile
                             input_dfb.wait_front(onetile);
                             reduce_tile<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, 0, scaler_idx, dst_idx);
                             input_dfb.pop_front(onetile);
                         } else if constexpr (waits_bulk(input_policy)) {
-                            // BulkWaitBulkPop: use indexed access
                             reduce_tile<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, wt, scaler_idx, dst_idx);
-                        } else {  // PreloadedPolicy or PersistentPolicy: indexed access
+                        } else {
                             reduce_tile<reduce_type, reduce_dim>(
                                 input_dfb_id, scaler_dfb_id, wt + index_offset, scaler_idx, dst_idx);
                         }
                     }
                 }
 
-                // SFPU intra-tile finalize
                 if constexpr (is_sfpu) {
                     sfpu_reduce_init<reduce_type, reduce_format>();
                     sfpu_reduce<reduce_type, reduce_format, reduce_dim>(dst_idx, /*ct_dim=*/1, /*rt_dim=*/1);
@@ -1204,8 +1276,6 @@ ALWI void reduce(
                     }
                 }
 
-                // Call post-reduce operation (e.g., recip_tile for softmax)
-                // User's lambda can include reduce_uninit() if needed before custom ops
                 post_reduce_op(dst_idx);
                 restore_reduce_after_post_op<reduce_type, reduce_dim, is_sfpu, PostReduceOp>(
                     input_dfb_id, scaler_dfb_id);
@@ -1217,38 +1287,41 @@ ALWI void reduce(
                 tile_regs_release();
                 output_dfb.push_back(onetile);
 
-                // BulkWaitBulkPop: pop all tiles after processing
                 if constexpr (waits_bulk(input_policy)) {
                     input_dfb.pop_front(Wt);
                 }
 
-                // PreloadedPolicy or PersistentPolicy: update index offset
                 if constexpr (!should_pop(input_policy)) {
                     index_offset += stride;
                 }
             }
+            if constexpr (!should_pop(input_policy)) {
+                index_offset = (nc + 1) * batch_stride;
+            }
         }
     } else {
         // =================================================================
-        // REDUCE_COL: H reduction - each column -> 1 output tile (Wt outputs per batch)
-        // Need chunking due to DEST register limits
-        // StreamingPolicy: Tiles arrive in N C W_skip H W_chunk order (chunked by chunk_size)
-        // PreloadedPolicy: Tiles in row-major order, indexed as batch_offset + ht*stride + wt
+        // REDUCE_COL: H reduction - each column -> 1 output tile (Wt outputs per batch), chunked by DEST capacity
         // =================================================================
 
-        // Auto-detect chunk size from DEST register capacity
-        // Both reader (dataflow) and compute kernels compute this identically via DEST_AUTO_LIMIT
-        constexpr uint32_t chunk_size = is_sfpu ? (DEST_AUTO_LIMIT - 1) : DEST_AUTO_LIMIT;
+        // The reader must derive the same chunk size from DEST_AUTO_LIMIT.
+        constexpr uint32_t default_chunk_size = is_sfpu ? (DEST_AUTO_LIMIT - 1) : DEST_AUTO_LIMIT;
+        const uint32_t requested_chunk = output_group > 0 ? output_group : default_chunk_size;
+        const uint32_t chunk_size = requested_chunk < default_chunk_size ? requested_chunk : default_chunk_size;
+        // A popped input arrives in output_group-wide blocks, so clamping would read it in the wrong order.
+        if constexpr (should_pop(input_policy)) {
+            ASSERT(requested_chunk <= default_chunk_size || Wt <= default_chunk_size);
+        }
         const uint32_t stride = (input_memory_layout.row_stride > 0) ? input_memory_layout.row_stride : Wt;
         const uint32_t tiles_per_bulk = Ht * stride;
-        const uint32_t total_input_tiles = tiles_per_bulk * num_batches;
-        // Largest bulk wait is Ht * min(chunk_size, Wt): a narrow input (e.g. Wt == 1) never waits
-        // on a full DEST-sized chunk, so don't demand a DFB that deep.
+        const uint32_t batch_stride =
+            input_memory_layout.batch_stride > 0 ? input_memory_layout.batch_stride : tiles_per_bulk;
+        const uint32_t total_input_tiles = batch_stride * num_batches;
+        // A narrow input (Wt < chunk_size) never waits on a full chunk, so don't demand a DFB that deep.
         const uint32_t max_chunk = (Wt < chunk_size) ? Wt : chunk_size;
         UNPACK((assert_input_dfb_size<input_policy>(input_dfb_id, Ht * max_chunk, total_input_tiles)));
         PACK((assert_output_dfb_size(output_dfb_id)));
 
-        // PersistentPolicy: wait for all tiles upfront
         if constexpr (waits_upfront(input_policy)) {
             input_dfb.wait_front(total_input_tiles);
         }
@@ -1260,7 +1333,6 @@ ALWI void reduce(
                 uint32_t current_chunk = chunk_end - wt;
                 uint32_t tiles_in_chunk = Ht * current_chunk;
 
-                // BulkWaitBulkPop: wait for entire chunk upfront
                 if constexpr (waits_bulk(input_policy)) {
                     input_dfb.wait_front(tiles_in_chunk);
                 }
@@ -1280,15 +1352,14 @@ ALWI void reduce(
                 }
 
                 for (uint32_t ht = 0; ht < Ht; ++ht) {
-                    // Base dst_index: from accumulation config or 0 for multi-column output
                     uint32_t dst_idx = get_dst_index(accumulate);
                     // Last H-tile picks up the partial scaler when one was prepared by the reader.
-                    [[maybe_unused]] const uint32_t scaler_idx = (ht == Ht - 1) ? partial_scaler.partial_scaler_idx() : 0;
+                    [[maybe_unused]] const uint32_t scaler_idx = (ht == Ht - 1) ? partial_scaler_idx : full_scaler_idx;
                     for (uint32_t i = wt; i < chunk_end; ++i) {
                         if constexpr (is_sfpu) {
                             const bool is_first_tile =
                                 defer_acc ? (ht == 0) : detail::sfpu_is_first_tile(ht, accumulate);
-                            constexpr uint32_t sfpu_work_dst = chunk_size;
+                            constexpr uint32_t sfpu_work_dst = default_chunk_size;
                             if constexpr (waits_per_tile(input_policy)) {
                                 input_dfb.wait_front(onetile);
                                 detail::sfpu_copy_and_fold<reduce_type, reduce_format>(
@@ -1304,16 +1375,14 @@ ALWI void reduce(
                                     input_dfb_id, tile_idx, dst_idx, sfpu_work_dst, is_first_tile);
                             }
                         } else if constexpr (waits_per_tile(input_policy)) {
-                            // One-at-a-time: wait/pop per tile
                             input_dfb.wait_front(onetile);
                             reduce_tile<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, 0, scaler_idx, dst_idx);
                             input_dfb.pop_front(onetile);
                         } else if constexpr (waits_bulk(input_policy)) {
-                            // BulkWaitBulkPop: use indexed access
                             uint32_t tile_idx = ht * current_chunk + (i - wt);
                             reduce_tile<reduce_type, reduce_dim>(
                                 input_dfb_id, scaler_dfb_id, tile_idx, scaler_idx, dst_idx);
-                        } else {  // PreloadedPolicy or PersistentPolicy: indexed access
+                        } else {
                             uint32_t tile_idx = batch_offset + ht * stride + i;
                             reduce_tile<reduce_type, reduce_dim>(
                                 input_dfb_id, scaler_dfb_id, tile_idx, scaler_idx, dst_idx);
@@ -1322,7 +1391,6 @@ ALWI void reduce(
                     }
                 }
 
-                // SFPU intra-tile finalize per output slot
                 if constexpr (is_sfpu) {
                     const uint32_t sfpu_base_dst = get_dst_index(accumulate);
                     sfpu_reduce_init<reduce_type, reduce_format>();
@@ -1332,11 +1400,10 @@ ALWI void reduce(
                     }
                     if constexpr (defer_acc) {
                         fold_deferred_accumulator<reduce_type, reduce_format>(
-                            input_dfb_id, accumulate, sfpu_base_dst, /*work_dst=*/chunk_size, current_chunk);
+                            input_dfb_id, accumulate, sfpu_base_dst, /*work_dst=*/default_chunk_size, current_chunk);
                     }
                 }
 
-                // Post-reduce operation for each output tile in chunk
                 const uint32_t base_dst = get_dst_index(accumulate);
                 for (uint32_t i = 0; i < current_chunk; ++i) {
                     post_reduce_op(base_dst + i);
@@ -1353,79 +1420,22 @@ ALWI void reduce(
                 }
                 tile_regs_release();
 
-                // BulkWaitBulkPop: pop all tiles after processing
                 if constexpr (waits_bulk(input_policy)) {
                     input_dfb.pop_front(tiles_in_chunk);
                 }
             }
-            // Update batch_offset for indexed modes (PreloadedPolicy and PersistentPolicy)
             if constexpr (!should_pop(input_policy)) {
-                batch_offset += tiles_per_bulk;
+                batch_offset += batch_stride;
             }
         }
     }
 
-    // Cleanup. reduce_uninit takes the data operand: on Quasar it restores that operand's unpacker and ALU formats
-    // when a column reduce moved an MxFp4 input to the 2x-packed src format (a no-op for every other input).
     if constexpr (is_sfpu) {
         PACK((llk_pack_reduce_mask_clear()));
     } else {
+        // Quasar restores its MXFP4 source-format override from the input metadata.
         reduce_uninit(input_dfb_id);
     }
-}
-
-// =============================================================================
-// Mean = reduce<SUM> + an explicit caller-supplied 1/N normalization (see reduce_mean docs in the header).
-// =============================================================================
-template <
-    ReduceDim reduce_dim,
-    uint32_t input_dfb_id,
-    uint32_t scaler_dfb_id,
-    uint32_t output_dfb_id,
-    ReduceInputPolicy input_policy,
-    ReduceDataFormatReconfigMode reconfig_mode,
-    ReduceFp32Mode fp32_mode,
-    ReduceAlgorithm algorithm,
-    ReduceWithinTile within_tile,
-    typename AccumulateT>
-ALWI void reduce_mean(
-    ReduceInputBlockShape input_block_shape,
-    uint32_t n_reduced,
-    ReduceInputMemoryLayout input_memory_layout,
-    AccumulateT accumulate,
-    ReducePartialScaler partial_scaler) {
-    ASSERT(n_reduced > 0);
-    // 1/N as float bits for mul_unary_tile. N is the caller's true reduced-element count; the kernel never
-    // derives it from tile geometry. The multiply lands in a finalize post_reduce_op, which reduce() runs
-    // only on the finalizing chunk (so for cross-call Accumulate the 1/N applies once, to the grand total).
-    float inv_f = 1.0f / static_cast<float>(n_reduced);
-    uint32_t inv_bits = 0;
-    __builtin_memcpy(&inv_bits, &inv_f, sizeof(inv_bits));
-    reduce<
-        PoolType::SUM,
-        reduce_dim,
-        input_dfb_id,
-        scaler_dfb_id,
-        output_dfb_id,
-        input_policy,
-        reconfig_mode,
-        fp32_mode,
-        algorithm,
-        within_tile>(
-        input_block_shape,
-        input_memory_layout,
-        accumulate,
-        [inv_bits](uint32_t dst) {
-            // mul_unary_tile is an SFPU op and needs the common SFPU init to have run. Under Collapse the
-            // finalize's sfpu_reduce has just armed it, so the multiply free-rides (measurably cheaper — this
-            // is why binop_with_scalar_tile_init is absent there). Under Skip the reduce never touches the
-            // SFPU, so the multiply must arm it itself.
-            if constexpr (within_tile == ReduceWithinTile::Skip) {
-                binop_with_scalar_tile_init();
-            }
-            mul_unary_tile(dst, inv_bits);
-        },
-        partial_scaler);
 }
 
 }  // namespace compute_kernel_lib

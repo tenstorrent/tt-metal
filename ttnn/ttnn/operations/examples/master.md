@@ -219,7 +219,7 @@ ckl::eltwise_chain<ckl::SetupOwner::Caller>(
 rejected there); a 2D walk uses `grid(H, W)` with `TileAddressing::Strided` + a `StridedTileRange{base,
 row_stride}` per operand. **Odd N does not tile into halves.** For the specific case of summing tiles that
 are ALREADY reduced (per-core partials from an earlier `REDUCE_ROW`), `reduce_helpers_compute.hpp` does it
-for you — `ReduceAlgorithm::AccumulateViaAdd` + `ReduceWithinTile::Skip`.
+for you — `ReduceAlgorithm::TileSum` + `ReduceWithinTile::Skip`.
 
 ## ⭐⭐ T2 — [`compute_fusion`](compute_fusion/README.md)
 **Concept:** fusing a small expression through DEST vs. computing it as separate helper calls that
@@ -328,9 +328,9 @@ block (many output tiles), vs the matmul-reduce library — with a per-dim, per-
 compute.
 **Situation:** the fast reduce (accumulate the tiles, finalize once on the SFPU) is easy when a strip collapses
 to *one* output tile; a real reduce runs over a 2-D block and emits *many* output tiles, and you wonder if the
-fast path still wins there — and whether it clears the library's `REDUCE_COL` DST/chunk limit.
+fast path still wins there — and what happens to the library's `REDUCE_COL` DST/chunk limit.
 **Measured win (BH, 1 core, bf16 in / fp32 acc, reducing R tiles into one output):** the fast path becomes a
-**loop over output tiles** (one DEST each → no chunk limit) and each output costs the same as the single-strip
+**loop over output tiles** (one DEST each) and each output costs the same as the single-strip
 reduce, so a block ≈ `out_tiles × single-output`. It wins past a dim-dependent crossover: **row from ~4 reduced
 tiles → 5.35× @32t; scalar → 4.88× @32t; col → 3.37× @32t** (col wins least — the FPU `REDUCE_COL` datapath is
 already cheap). Below the crossover the single matmul-reduce is faster, so `dispatch` (row≥4, col≥8, scalar≥8)
@@ -338,10 +338,10 @@ falls back and is **never slower than the library**. Accuracy: equal in fp32, lo
 columns in fp32 before one rounding).
 **Gist:** to reduce a wide 2-D block along one dim, don't fold it into the matmul-reduce — loop over the output
 tiles, and for each accumulate its input subset (`add_tiles(acc_to_dest)`, one DEST) then finalize on the SFPU
-(`sfpu_reduce` + `mul_unary_tile` 1/N). One DEST per output also sidesteps the `REDUCE_COL` DST/chunk limit. It's
+(`sfpu_reduce` + `mul_unary_tile` 1/N). One DEST per output also avoids `REDUCE_COL` column groups when the input is resident (not under `BulkWaitBulkPop`). It's
 a **dispatched fast path, not a replacement**: it loses below the (dim-dependent) crossover, wins least on col,
 and the win is compute-only / single-core (most real reductions are data-movement-bound, where it won't show).
-The same `AccumulateViaAdd` datapath also (correctness-validated in the bench, not part of the perf table)
+The same `TileSum` datapath also (correctness-validated in the bench, not part of the perf table)
 handles **partial** (non-tile-aligned) row/col via a masked bcast-mul on the last tile, **streaming**
 (`WaitAndPopPerTile` — DST is the accumulator, ~2 tiles resident), and **cross-call accumulate** (a raw
 partial-sum CB tile folded into the pairwise add natively by parity — no `binary_dest_reuse` — finalized only on

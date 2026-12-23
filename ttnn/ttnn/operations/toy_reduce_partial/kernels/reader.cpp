@@ -32,11 +32,12 @@ void kernel_main() {
 
     float scaler_f = __builtin_bit_cast(float, scaler_bits);
 
-    if constexpr (has_partial) {
-        dataflow_kernel_lib::prepare_partial_reduce_scalers<cb_scaler, pool_type, reduce_dim, partial_dim>(scaler_f);
-    } else {
-        dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, pool_type, reduce_dim>(scaler_f);
-    }
+    dataflow_kernel_lib::prepare_reduce_auxiliary_tiles<
+        cb_scaler,
+        compute_kernel_lib::ReduceAlgorithm::Native,
+        pool_type,
+        reduce_dim,
+        has_partial ? partial_dim : 0>(scaler_f);
 
     // Stream input tiles
     uint32_t tile_bytes = get_tile_size(cb_in);

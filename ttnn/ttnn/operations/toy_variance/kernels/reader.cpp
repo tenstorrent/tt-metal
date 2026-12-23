@@ -40,23 +40,20 @@ void kernel_main() {
 
     Noc noc;
     DataflowBuffer dfb_in(dfb::in_tiles);
+    DataflowBuffer dfb_scaler(dfb::scaler);
     const auto acc_in = TensorAccessor(tensor::in);
     const uint32_t tile_bytes = dfb_in.get_tile_size();
 
     // Scaler = 1/N -> SUM reduce produces means directly. For non-tile-aligned W, also emit a
     // partial scaler tile that zeros out positions beyond partial_w; the compute kernel selects it
-    // for the last W-tile of the last block via ReducePartialScaler::with_partial().
+    // for the last W-tile of the last block via has_partial.
     float scaler_f = __builtin_bit_cast(float, scaler_bits);
-    if constexpr (HAS_PARTIAL_W) {
-        dataflow_kernel_lib::prepare_partial_reduce_scalers<
-            dfb::scaler,
-            ckernel::PoolType::SUM,
-            ckernel::ReduceDim::REDUCE_ROW,
-            partial_w>(scaler_f);
-    } else {
-        dataflow_kernel_lib::prepare_reduce_scaler<dfb::scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
-            scaler_f);
-    }
+    dataflow_kernel_lib::prepare_reduce_auxiliary_tiles<
+        dfb::scaler,
+        compute_kernel_lib::ReduceAlgorithm::Native,
+        ckernel::PoolType::SUM,
+        ckernel::ReduceDim::REDUCE_ROW,
+        HAS_PARTIAL_W ? partial_w : 0>(dfb_scaler, scaler_f);
 
     for (uint32_t pass = 0; pass < 2; ++pass) {
         for (uint32_t b = 0; b < NUM_BLOCKS; ++b) {

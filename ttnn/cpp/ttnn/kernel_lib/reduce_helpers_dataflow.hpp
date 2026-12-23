@@ -10,6 +10,7 @@
 #include "api/tile_constants.h"
 #include <type_traits>
 #include "ttnn/cpp/ttnn/kernel_lib/id_only_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/reduce_types.hpp"
 
 namespace dataflow_kernel_lib {
 
@@ -71,20 +72,6 @@ FORCE_INLINE void prepare_reduce_scaler(
     DFB& dfb, float scaler_f, uint32_t valid_reduce_dim_elements_in_tile = tt::constants::TILE_WIDTH);
 
 /**
- * @brief Fill a 0/1 MASK tile for the AccumulateViaAdd partial (non-tile-aligned) reduce path.
- *
- * Writes 1.0 in the first `valid_elems` positions along the reduce dimension and 0 elsewhere, in the
- * broadcast layout the compute consumes on the last tile: REDUCE_ROW -> row-0 (mul_tiles_bcast_rows),
- * REDUCE_COL -> col-0 (mul_tiles_bcast_cols). REDUCE_SCALAR is rejected (2-D partial unsupported).
- *
- * @tparam dfb_id DataflowBuffer ID to write the mask to (must be constexpr)
- * @tparam reduce_dim Reduction dimension (REDUCE_ROW or REDUCE_COL)
- * @param valid_elems Valid reduce-dim elements in the last tile, in [1, tile reduce-axis dim - 1].
- */
-template <uint32_t dfb_id, ReduceDim reduce_dim>
-FORCE_INLINE void prepare_reduce_mask(uint32_t valid_elems);
-
-/**
  * @brief Generate a reduce scaler tile with format and tile shape deduced from dfb_id
  *
  * Computes the appropriate scaler value based on pool type, reduce dimension,
@@ -133,58 +120,77 @@ KERNEL_LIB_ID_ONLY_HELPER FORCE_INLINE void calculate_and_prepare_reduce_scaler(
 }
 
 // =============================================================================
-// Partial-scaler convenience: emit a full + partial scaler tile pair
-//
-// When the reduce dimension is not tile-aligned, the compute kernel needs the
-// full scaler for all but the last reduce-dim iteration, and a partial scaler
-// (only `partial_positions` elements filled, the rest zeroed) for the last.
-//
-// These helpers emit two scaler tiles into the CB in that order:
-//   tile 0 → full scaler
-//   tile 1 → partial scaler
-//
-// Pair with compute_kernel_lib::ReducePartialScaler::with_partial() on the
-// compute side. REDUCE_SCALAR is not supported (scaler is applied twice).
+// Auxiliary tiles for compute_kernel_lib::reduce() with an explicit algorithm
 // =============================================================================
 
 /**
- * @brief Emit two scaler tiles for non-tile-aligned reduce dimensions
+ * @brief Push the auxiliary tiles one compute_kernel_lib::reduce() call reads, for the algorithm it uses.
  *
- * Writes a full-fill scaler tile followed by a partial-fill scaler tile to
- * `cb_id`. Each tile is computed with the same caller-provided float scaler;
- * only the number of valid positions differs.
+ * Give the dataflow kernel the same algorithm, reduce_dim and partial_elements as the compute kernel, and pass
+ * has_partial = (partial_elements != 0) to that reduce() call. Pushes
+ * compute_kernel_lib::reduce_auxiliary_tile_count(partial_elements != 0) tiles, in the order reduce() reads them:
+ * - ReduceAlgorithm::Native: the full scaler, then the partial scaler when partial_elements != 0. Both hold scale;
+ *   REDUCE_SCALAR applies its scaler twice, so there they hold sqrt(scale).
+ * - ReduceAlgorithm::TileSum: the 0/1 mask when partial_elements != 0, then a zero tile. scale is unused: pass it
+ *   to reduce() as scale_bits instead.
  *
- * @tparam cb_id Circular buffer ID to write the tiles to (must be constexpr)
- * @tparam pool_type Type of pooling operation (SUM, AVG, MAX)
- * @tparam reduce_dim Reduction dimension. REDUCE_SCALAR is rejected at compile time.
- * @tparam partial_positions Number of valid elements along the reduce axis in the
- *         partial tile. Must be in [1, tile_dim - 1]; if you'd pass tile_dim use
- *         prepare_reduce_scaler with the single-tile path instead.
- * @param scaler_f Float scaler value to fill both tiles with
- */
-template <uint32_t cb_id, PoolType pool_type, ReduceDim reduce_dim, uint32_t partial_positions>
-FORCE_INLINE void prepare_partial_reduce_scalers(float scaler_f);
-
-/**
- * @brief calculate-and-fill variant of prepare_partial_reduce_scalers
+ * @param scale Factor applied to the whole reduction: 1.0 for SUM/MAX, 1/N for AVG over N valid elements.
+ * @tparam partial_elements Valid elements of the last reduce-dim tile (1 to tile dim - 1); 0 when the reduce dim
+ *         is tile-aligned. REDUCE_ROW/REDUCE_COL only.
  *
- * Computes the standard reduce scaler from pool type, reduce dimension, and
- * reduce factor (1/N for AVG REDUCE_ROW/REDUCE_COL; 1.0 for SUM/MAX), then
- * emits the full + partial scaler tile pair via prepare_partial_reduce_scalers.
- *
- * @tparam cb_id Circular buffer ID
- * @tparam pool_type Pool type
- * @tparam reduce_dim Reduction dimension (REDUCE_SCALAR is rejected)
- * @tparam partial_positions Valid elements in the partial tile, in [1, tile_dim - 1]
- * @tparam reduce_factor Number of elements being reduced (used by AVG only)
+ * Native reductions on the SFPU paths (Int32, UInt32, bf16 MIN, Accurate fp32) read no auxiliary tile; they can
+ * skip this helper and pass compute_kernel_lib::REDUCE_NO_AUXILIARY_CB as the scaler CB. Float16_b and Float32
+ * auxiliary CBs only.
  */
 template <
-    uint32_t cb_id,
+    uint32_t dfb_id,
+    compute_kernel_lib::ReduceAlgorithm algorithm,
     PoolType pool_type,
     ReduceDim reduce_dim,
-    uint32_t partial_positions,
-    uint32_t reduce_factor = SUM_AND_MAX_REDUCE_FACTOR>
-FORCE_INLINE void calculate_and_prepare_partial_reduce_scalers();
+    uint32_t partial_elements = 0,
+    typename DFB,
+    std::enable_if_t<is_dataflow_buffer_v<std::remove_cv_t<DFB>>, int> = 0>
+FORCE_INLINE void prepare_reduce_auxiliary_tiles(DFB& dfb, float scale = 1.0f);
+
+/**
+ * @brief Fill and push one auxiliary tile of a physical pattern. prepare_reduce_auxiliary_tiles is built on it;
+ * use this directly only to lay out an auxiliary CB that prepare_reduce_auxiliary_tiles does not cover.
+ *
+ * FirstRow fills row 0 and FirstColumn fills column 0 over valid_elements; FirstRowPerFaceRow fills row 0 of each
+ * face over the valid elements in that face row. A full FirstRow scaler writes only the rows reduction reads;
+ * every other pattern zeroes the rest of the tile. value_bits is the fill value as float32 bits. Float16_b and
+ * Float32 only.
+ */
+template <
+    uint32_t dfb_id,
+    ttnn::kernel_lib::ReduceAuxiliaryTileType tile_type,
+    uint32_t valid_elements = tt::constants::TILE_WIDTH,
+    uint32_t value_bits = compute_kernel_lib::REDUCE_UNIT_SCALE_BITS,
+    typename DFB,
+    std::enable_if_t<is_dataflow_buffer_v<std::remove_cv_t<DFB>>, int> = 0>
+FORCE_INLINE void prepare_reduce_auxiliary_tile(DFB& dfb);
+
+// The id-only forms: build the DataflowBuffer from the id and run the forms above. See id_only_helpers.hpp.
+template <
+    uint32_t dfb_id,
+    compute_kernel_lib::ReduceAlgorithm algorithm,
+    PoolType pool_type,
+    ReduceDim reduce_dim,
+    uint32_t partial_elements = 0>
+KERNEL_LIB_ID_ONLY_HELPER FORCE_INLINE void prepare_reduce_auxiliary_tiles(float scale = 1.0f) {
+    DataflowBuffer dfb(dfb_id);
+    prepare_reduce_auxiliary_tiles<dfb_id, algorithm, pool_type, reduce_dim, partial_elements>(dfb, scale);
+}
+
+template <
+    uint32_t dfb_id,
+    ttnn::kernel_lib::ReduceAuxiliaryTileType tile_type,
+    uint32_t valid_elements = tt::constants::TILE_WIDTH,
+    uint32_t value_bits = compute_kernel_lib::REDUCE_UNIT_SCALE_BITS>
+KERNEL_LIB_ID_ONLY_HELPER FORCE_INLINE void prepare_reduce_auxiliary_tile() {
+    DataflowBuffer dfb(dfb_id);
+    prepare_reduce_auxiliary_tile<dfb_id, tile_type, valid_elements, value_bits>(dfb);
+}
 
 }  // namespace dataflow_kernel_lib
 
