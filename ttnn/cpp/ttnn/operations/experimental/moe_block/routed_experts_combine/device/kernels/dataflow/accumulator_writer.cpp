@@ -28,6 +28,7 @@ constexpr uint32_t cb_out = get_named_compile_time_arg_val(combine_names::kOutpu
 constexpr uint32_t cb_finished = get_named_compile_time_arg_val(combine_names::kFinishedCb);
 constexpr uint32_t row_bytes = get_named_compile_time_arg_val(combine_names::kRowBytes);
 constexpr uint32_t NT = get_named_compile_time_arg_val(combine_names::kRowTiles);
+constexpr uint32_t rows_per_tile = get_named_compile_time_arg_val(combine_names::kRowsPerTile);
 constexpr uint32_t A = get_named_compile_time_arg_val(combine_names::kAccumulatorCount);
 constexpr auto o_args =
     TensorAccessorArgs<get_named_compile_time_arg_val(combine_names::kAccumulatorWriterOutputAccessorFirstArg)>();
@@ -44,7 +45,8 @@ void kernel_main() {
         cb_wait_front(cb_finished, 1);
         const uint32_t token = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_finished));
         cb_wait_front(cb_out, NT);
-        noc_async_write(get_read_ptr(cb_out), o.get_noc_addr(token * A + me), row_bytes);
+        noc_async_write(
+            get_read_ptr(cb_out) + (token % rows_per_tile) * row_bytes, o.get_noc_addr(token * A + me), row_bytes);
         noc_async_writes_flushed();
         cb_pop_front(cb_out, NT);
         cb_pop_front(cb_finished, 1);
