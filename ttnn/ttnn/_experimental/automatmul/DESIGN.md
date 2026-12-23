@@ -17990,7 +17990,18 @@ Galaxy host's CPU, an 8-core quota shared with other builds, so noisy; tree f578
 cells max 148.8 -> 58.2 ms (rm_q27 148.8 -> 32.8, rm_m256 129 -> 40, rm_dt_up 68.3 -> 58.2, rm_il_head 71.6 -> 18.9);
 INT A q27_inproj_p128 prep 89.7 -> 55.4. Galaxy fused AG at S 8192 (krn_audit_tern2 PLANMS, laptop, fresh process per
 call): l70_ff2 153-167 -> 109-124 ms, q_attn_qkv 86-89 / 88-89, q_gdn_in 84 / 84-95, q_gdn_out 62-63 / 62. TTOP QB2
-host (Ryzen 7 9700X, tree f578c16be42): INT A max 29.6 ms, INT B 15.9, rm 26.4. Device Galaxy: job 307716 (pending).
+host (Ryzen 7 9700X): INT A max 29.6 ms, INT B 15.9, rm 26.4 (f578c16be42); 17.5 / 12.8 / 21.5 (f81f60f2fe7).
+Device Galaxy 307716 (bh-glx-110-a07u20, 75 W, load 4-5 of 64 threads; both trees in the same job, interleaved, one fresh
+process per cell; max / median of medians, ms; INT A / B run several cells per process, the first one cold):
+rm 139.5 -> 55.6 (rm_q27 138.8 -> ~30, rm_m256 114.9 -> ~35); INT A default threads 84.1 -> 77.0 (q27_gateup_p4k
+inplace, median 55.1; one thread 79.2 -> 69.6); INT B default 97.3 -> 43.6 (il_head_m32), one thread 63.5 -> 66.6;
+attention 78.4 -> 78.6 (qkt 32:4096:128:il; not reproduced offline: the harness's batched L1 call plans in 15-17 ms on
+the laptop); fused AG (p_plan13g, [first, 2nd, 3rd] in one process): S 8192 l70_ff2 270 -> 121-147, q_attn_qkv 140-168
+-> 116-157, q_gdn_in 126-157 -> 107-129, g3l8 107-121 -> 94-129, q_gdn_out 91-102 -> 88-103; but S <= 4096 slower in
+that process (q_gdn_out S4096 40-47 -> 54-69, g3l8 S4096 41-48 -> 46-102, q_attn_qkv S1024 15-17 -> 19-32): not seen
+offline in fresh processes (krn_audit_tern2, laptop: equal); suspected the split path's speculation (pool tasks) taking
+workers from the searches in a long-lived process (section 4 PLAN2-1). The nob pass: 2D_NOB=1 vs default on the new
+tree, rm max 48.8 vs 45.4, INT A 59.0 vs 80.0 (one cold cell): not the cause (REL5 307398 the same on head).
 
 **Open (section 4 PLAN2-1).** The fused collectives at S 8192 on Galaxy: price_ag runs both orientations' 2D searches
 per ibw (6 cost2d searches at S 8192, 40-70 ms each on the laptop) beside the split path's plan; each is a serial branch
@@ -18702,7 +18713,10 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   branch and bound with ~116 uneven M splits per pass that all reach their chooses because the unclocked chunk floors sit
   far below the 75 W prices). Levers: a clocked split floor (needs the pick memo's history kept exact), the searches'
   uneven chains on the idle pool threads (the Galaxy host has 64; nested speculation hurt on the 14-core laptop), or a
-  cache of price_ag per (weight, S) for warm calls.
+  cache of price_ag per (weight, S) for warm calls. Also open: device 307716 shows S <= 4096 calls slower in
+  p_plan13g's long-lived process with §2.117 (up to +35 ms; equal offline in fresh processes): first check would be
+  running ccl's alongside split-path plan without speculation (NestedScope around it too). And attention
+  (pl_qkt 32:4096:128:il 78.6 ms on device vs 15-17 ms for the harness's batched call): find what the op plans there.
 - **PLAN1-1 (planning time, collectives at one thread).** With AMM_PLAN_THREADS=1, 15 of c_int2's 334 collective calls
   plan in over 100 ms on the laptop (max ~136 ms; the S 8192 flux_o / wan_o all-gathers), the same on the head; with the
   default threads (half the cores) they are 45-88 ms. Cause: plan_2d_multi runs one unbounded cost2d::plan per (args,
