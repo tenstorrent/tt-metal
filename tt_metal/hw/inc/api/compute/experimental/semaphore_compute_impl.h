@@ -55,7 +55,9 @@
 
 // The compute semaphore's Max: host-baked from SemaphoreAdvancedOptions::max_value when set, else the
 // hardware ceiling. Every SEMINIT in this file programs it.
-#ifndef COMPUTE_SEMAPHORE_MAX
+#ifdef COMPUTE_SEMAPHORE_MAX
+#define COMPUTE_SEMAPHORE_BOUND  // host-baked: the kernel binds a compute semaphore
+#else
 #define COMPUTE_SEMAPHORE_MAX 15
 #endif
 inline constexpr std::uint32_t kComputeSemaphoreMax = COMPUTE_SEMAPHORE_MAX;
@@ -68,11 +70,14 @@ static_assert(kComputeSemaphoreMax >= 1 && kComputeSemaphoreMax <= 15, "COMPUTE_
  * Sets the Tensix hardware semaphore backing SemScope::COMPUTE_ATOMIC to Value 0 and Max =
  * COMPUTE_SEMAPHORE_MAX. Must run on the producing thread (PACK), whose first up() is then queued behind
  * it; requires that the previous kernel left the semaphore balanced at 0, which is why the host rejects
- * a nonzero initial_value on a compute binding. No-op on non-Blackhole builds and on the other threads.
+ * a nonzero initial_value on a compute binding. Quasar seeds it only when the kernel binds one (host-baked
+ * COMPUTE_SEMAPHORE_MAX), as the legacy Quasar startup does. No-op on the other threads.
  */
 __attribute__((always_inline)) inline void compute_semaphore_hw_startup() {
 #if defined(ARCH_BLACKHOLE) && defined(TRISC_PACK)
     ckernel::t6_semaphore_init(ckernel::semaphore::UNPACK_OPERAND_SYNC, /*value=*/0, kComputeSemaphoreMax);
+#elif defined(ARCH_QUASAR) && defined(TRISC_PACK) && defined(COMPUTE_SEMAPHORE_BOUND)
+    ckernel::trisc::t6_semaphore_init(ckernel::trisc::semaphore::PACK_UNPACK_L1, /*value=*/0, kComputeSemaphoreMax);
 #endif
 }
 
@@ -88,7 +93,7 @@ __attribute__((always_inline)) inline std::uintptr_t sem_l1_offset(std::uint32_t
 #if defined(ARCH_BLACKHOLE)
     return ckernel::semaphore::UNPACK_OPERAND_SYNC;
 #elif defined(ARCH_QUASAR)
-    return ckernel::trisc::semaphore::PACK_UNPACK;
+    return ckernel::trisc::semaphore::PACK_UNPACK_L1;
 #else
     // Other archs' LLKs do not define this index; fail only if a kernel actually constructs one.
     static_assert(always_false<core_type>, "compute semaphores are Blackhole and Quasar only");

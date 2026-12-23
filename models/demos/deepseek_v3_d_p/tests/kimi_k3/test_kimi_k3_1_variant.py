@@ -25,9 +25,8 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.k31_stage import (
     MESH_4X4,
     NUM_STAGES,
     NUM_STAGES_4X4,
-    PP4_MAX_USERS,
-    SP_AXIS_4X4,
-    STAGE0_4X4_MAX_USERS,
+    PP4_USERS,
+    STAGE0_4X4_ESTIMATED_USERS,
 )
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
@@ -78,7 +77,10 @@ def test_kimi_k3_1_inherits_no_k3_artifact(attr):
 
 
 def test_kimi_k3_1_flags():
-    assert not K31.supports_dflash  # Kimi-K3-DSpark targets K3
+    # DFlash2 for K3.1 attaches only with a checkpoint in DFLASH_HF_MODEL; K3's DSpark defaults are not inherited.
+    assert K31.supports_dflash and K31.dflash_model_default == ""
+    assert K31.dflash_golden_default and K31.dflash_golden_default != K3.dflash_golden_default
+    assert K31.dflash_partial_separate_plane  # partial travels as its own D2D segment (zero-copy) instead of 2H width
     assert not K31.passes_indexer_indices  # every DSA layer runs its own indexer
     assert K31.reference_attention_cls is None  # no K3.1 CPU reference; K3's MLA has no indexer
 
@@ -106,18 +108,19 @@ def _manifest_env(name: str) -> dict[str, str]:
 def test_kimi_k3_1_manifest_deploys_k31_as_k3_is_deployed(monkeypatch):
     """`kimi_k3_1.json` is `kimi_k3.json` with K3.1's model, user count and kvpe format; nothing else differs.
 
-    K3.1 declares K3's layout: 4x4 stages (two per galaxy, SP=4 on axis 1, TP=4 on axis 0, 2560-token chunks), so
+    K3.1 declares K3's layout: 4x4 stages (two per galaxy, SP=4, TP=4, 2560-token chunks), so
     the 93 layers run as eight stages on the adapter's AttnRes split boundaries, twelve layers each and nine on the
     last. The 8x4 layout stays reachable through run_multirank_pcc.sh's *_8x4 configs, which export it.
     """
     k3, k31 = _manifest_env("kimi_k3"), _manifest_env("kimi_k3_1")
-    layout = {"PREFILL_SP", "PREFILL_TP", "PREFILL_SP_AXIS", "PREFILL_CHUNK_SIZE"}
+    layout = {"PREFILL_SP", "PREFILL_TP", "PREFILL_CHUNK_SIZE"}
     assert {k: k31.get(k) for k in layout} == {k: k3[k] for k in layout}, "K3.1 declares K3's 4x4 layout"
     sp, tp = int(k31["PREFILL_SP"]), int(k31["PREFILL_TP"])
-    sp_axis = int(k31["PREFILL_SP_AXIS"])
-    assert (sp_axis, int(k31["PREFILL_CHUNK_SIZE"])) == (SP_AXIS_4X4, CHUNK_4X4)
-    assert tuple(sp if axis == sp_axis else tp for axis in (0, 1)) == MESH_4X4
-    own = {"PREFILL_MODEL", "PREFILL_NUM_USERS", "PREFILL_SCALED_FP8_KV_CACHE"}
+    assert int(k31["PREFILL_CHUNK_SIZE"]) == CHUNK_4X4
+    assert (sp, tp) == MESH_4X4
+    # PREFILL_HF_MODEL: K3 names its checkpoint (it keys K3's weight cache); K3.1's is the adapter default.
+    own = {"PREFILL_MODEL", "PREFILL_HF_MODEL", "PREFILL_NUM_USERS", "PREFILL_SCALED_FP8_KV_CACHE"}
+    assert "PREFILL_HF_MODEL" not in k31, "K3.1 must not inherit K3's checkpoint"
     assert {k: v for k, v in k31.items() if k not in own} == {k: v for k, v in k3.items() if k not in own}
     assert get_adapter(k31["PREFILL_MODEL"]) is K31
 
@@ -134,6 +137,6 @@ def test_kimi_k3_1_manifest_deploys_k31_as_k3_is_deployed(monkeypatch):
 
     # The context must be whole 2560-token chunks.
     assert int(k31["PREFILL_MAX_SEQ_LEN"]) == MAX_SEQ_LEN and MAX_SEQ_LEN % CHUNK_4X4 == 0
-    # The 4x4 slots sit below stage 0's measured maximum, which stages 4-6 of SC4 do not reach (MANIFEST_4X4_USERS).
-    assert int(k31["PREFILL_NUM_USERS"]) == MANIFEST_4X4_USERS < STAGE0_4X4_MAX_USERS
-    assert MANIFEST_4X4_USERS > PP4_MAX_USERS
+    # The 4x4 slots sit below stage 0's estimated capacity, which stages 4-6 of SC4 do not reach (MANIFEST_4X4_USERS).
+    assert int(k31["PREFILL_NUM_USERS"]) == MANIFEST_4X4_USERS < STAGE0_4X4_ESTIMATED_USERS
+    assert MANIFEST_4X4_USERS > PP4_USERS

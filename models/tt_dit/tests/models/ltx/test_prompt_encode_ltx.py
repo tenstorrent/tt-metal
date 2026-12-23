@@ -13,7 +13,7 @@ Two invariants the existing tests could not see:
 - **Distinct prompts must give distinct embeddings.** ``test_gemma_full`` encodes one prompt and
   PCC-checks it; a prompt-independent encoder passes that unchanged.
 - **The weights must come from the cache the *pipeline* uses.** The encoder-side cache key is
-  derived from ``checkpoint_name`` (``encoder_pair._load_connector``), so a test that builds the
+  derived from ``checkpoint_name`` (``encoder_pair.module_specs``), so a test that builds the
   pair with ``checkpoint_name=None`` loads a *different* ``ltx-connectors`` cache and never touches
   the one the pipeline reads. A stale/poisoned pipeline cache stays invisible to it. This test
   therefore passes the real checkpoint, so it loads exactly what the pipeline loads.
@@ -30,6 +30,7 @@ from loguru import logger
 import ttnn
 
 from ....pipelines.ltx.pipeline_ltx import LTXPipeline
+from ....utils import cache
 from ....utils.ltx import DEFAULT_LTX_PROMPT, default_ltx_checkpoint, default_ltx_gemma
 
 # Shares no subject, setting, or palette with DEFAULT_LTX_PROMPT (a woman with an acoustic
@@ -89,7 +90,8 @@ def test_prompt_conditioning(mesh_device):
     )
     pair = pipe.gemma_encoder_pair
     pair.checkpoint_name = LTXPipeline._resolve_checkpoint_file(ckpt)
-    pair.ensure_loaded()
+    for module, spec in pair.module_specs:
+        cache.load_model(module, **spec)
     assert pair._encoder_trace, "resident encoder must trace, else this guards nothing"
 
     # The pipeline's exact order: "warmup" captures the trace, the real prompts replay it.

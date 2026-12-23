@@ -12,9 +12,20 @@ namespace ttml::metal::ops::swiglu_elemwise_bw::device {
 
 void SwigluElemwiseBwDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    if (args.activation.kind == GluActivationKind::SwigluOai) {
+        check_swigluoai_constants(args.activation.alpha, args.activation.limit, "SwigluElemwiseBw");
+    }
+
     check_device_tensor(tensor_args.linear1, "SwigluElemwiseBw", "linear1");
     check_device_tensor(tensor_args.gate, "SwigluElemwiseBw", "gate");
     check_device_tensor(tensor_args.dL_dprod, "SwigluElemwiseBw", "dL_dprod");
+    check_default_tile(tensor_args.linear1, "SwigluElemwiseBw", "linear1");
+    check_default_tile(tensor_args.gate, "SwigluElemwiseBw", "gate");
+    check_default_tile(tensor_args.dL_dprod, "SwigluElemwiseBw", "dL_dprod");
+    // The outputs take linear1's logical shape with whole-tile padding, and the kernels walk linear1's padded shape.
+    check_tile_padding(tensor_args.linear1, "SwigluElemwiseBw", "linear1");
+    check_same_device(tensor_args.gate, tensor_args.linear1, "SwigluElemwiseBw", "gate", "linear1");
+    check_same_device(tensor_args.dL_dprod, tensor_args.linear1, "SwigluElemwiseBw", "dL_dprod", "linear1");
 
     const auto& expected_logical_shape = tensor_args.linear1.logical_shape();
     const auto& expected_padded_shape = tensor_args.linear1.padded_shape();
@@ -42,6 +53,8 @@ void SwigluElemwiseBwDeviceOperation::validate_on_program_cache_miss(
     if (tensor_args.preallocated_dL_dlinear1.has_value()) {
         check_device_tensor(
             tensor_args.preallocated_dL_dlinear1.value(), "SwigluElemwiseBw", "preallocated_dL_dlinear1");
+        check_default_tile(
+            tensor_args.preallocated_dL_dlinear1.value(), "SwigluElemwiseBw", "preallocated_dL_dlinear1");
         check_same_device(
             tensor_args.preallocated_dL_dlinear1.value(),
             tensor_args.linear1,
@@ -62,6 +75,7 @@ void SwigluElemwiseBwDeviceOperation::validate_on_program_cache_miss(
     }
     if (tensor_args.preallocated_dL_dgate.has_value()) {
         check_device_tensor(tensor_args.preallocated_dL_dgate.value(), "SwigluElemwiseBw", "preallocated_dL_dgate");
+        check_default_tile(tensor_args.preallocated_dL_dgate.value(), "SwigluElemwiseBw", "preallocated_dL_dgate");
         check_same_device(
             tensor_args.preallocated_dL_dgate.value(),
             tensor_args.linear1,
@@ -126,6 +140,7 @@ ttml_swiglu_elemwise_bw(
     const ttnn::Tensor& linear1,
     const ttnn::Tensor& gate,
     const ttnn::Tensor& dL_dprod,
+    const ttml::metal::GluActivation& activation,
     const std::optional<ttnn::Tensor>& preallocated_dL_dlinear1,
     const std::optional<ttnn::Tensor>& preallocated_dL_dgate) {
     using Op = ttml::metal::ops::swiglu_elemwise_bw::device::SwigluElemwiseBwDeviceOperation;
@@ -138,7 +153,11 @@ ttml_swiglu_elemwise_bw(
         .preallocated_dL_dgate = preallocated_dL_dgate,
     };
 
-    return ttnn::device_operation::launch<Op>(Op::operation_attributes_t{}, tensor_args);
+    // SiLU reads neither constant: its attributes stay at the defaults, so it keeps one program.
+    const auto attributes = activation.kind == ttml::metal::GluActivationKind::SwigluOai
+                                ? Op::operation_attributes_t{.activation = activation}
+                                : Op::operation_attributes_t{};
+    return ttnn::device_operation::launch<Op>(attributes, tensor_args);
 }
 
 }  // namespace ttnn::prim

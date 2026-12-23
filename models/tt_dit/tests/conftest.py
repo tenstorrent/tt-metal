@@ -6,15 +6,12 @@ from __future__ import annotations
 
 import os
 import shutil
-from typing import TYPE_CHECKING
 
+import pytest
 import torch
 from loguru import logger
 
 from models.tt_dit.utils import walltime
-
-if TYPE_CHECKING:
-    import pytest
 
 # Kernel/JIT cache per worktree: build_key ignores the source tree, so a shared cache root lets
 # sibling worktrees stomp each other's compiled kernels + prewarm manifest (a stale manifest then
@@ -88,3 +85,26 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:  # n
 num_torch_threads = max(1, os.cpu_count())
 logger.info(f"Setting torch num_threads to {num_torch_threads}")
 torch.set_num_threads(num_torch_threads)
+
+
+@pytest.fixture
+def vbench_after_device():
+    """VBench bundles to score on the device after the test has released it.
+
+    A test requests this fixture before ``mesh_device``, so pytest tears it down after the test's mesh
+    is closed: the scorer then opens a mesh of its own (all local chips, or VBENCH_TT_MESH). Scoring
+    cannot share the test's mesh, which reserves no L1_SMALL. A gate failure here is reported as an
+    error in the test's teardown, which fails the run like a test failure. Single host only.
+    """
+    bundles = []
+    yield bundles
+    if not bundles:
+        return
+    from models.tt_dit.utils import vbench_bundle
+    from models.tt_dit.vbench_tt.scorer import close_scorer
+
+    try:
+        for bundle in bundles:
+            vbench_bundle.evaluate(bundle, **vbench_bundle.device_scorer())
+    finally:
+        close_scorer("tt")

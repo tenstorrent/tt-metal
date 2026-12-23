@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/base_types.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt_stl/reflection.hpp>
 
 #include "ttnn/operations/experimental/moe_block/common/kernels/expert_activation_names.hpp"
@@ -24,7 +24,11 @@
 namespace ttnn::operations::experimental::moe_block {
 
 enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai };
-enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus };
+// The router's score of a logit. Softmax: the scores are exp(logits) - the top-K's weights, each score over the picks'
+// sum, are then the softmax over all experts renormalized over the picks, and its top-K the logits' (the softmax's
+// own denominator cancels). The exp is not shifted by the token's largest logit: the weights are the softmax's only
+// while a token's top-K logits stay inside fp32 exp's range, (-87.3, 88.7) - above it a score is inf, below it 0.
+enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus, Softmax };
 
 struct ExpertActivation {
     ExpertActivationKind kind = ExpertActivationKind::Silu;
@@ -93,6 +97,10 @@ struct MoEBlockConfig {
     // The mesh axis SP (the token shards) runs on; TP on the other. 1: the 4x4 tray-half stage (SP on the axis-1 ring,
     // TP on the axis-0 line) - the ops then work on the transposed mesh (mesh_routing.hpp MeshTopology.transposed).
     uint32_t sp_axis = 0;
+    // Every routed row stays in its token's TP column, so the block has no TP-axis port cores. Route words must name
+    // chips of the row's own column only (a row bound elsewhere would find no port). The MoE head, the MoE tail and
+    // the combine refuse it.
+    bool sp_traffic_only = false;
     uint32_t chunk_tokens = 0;  // the global chunk, all chips together (must be set: > 0)
     // The block's splits (MoEBlock's choice, MoEBlockResources::set_chunk_splits): the whole block (head, dispatch,
     // experts + combine, tail) runs a chunk as chunk_splits pieces of chunk_tokens / chunk_splits tokens - each piece
@@ -100,7 +108,7 @@ struct MoEBlockConfig {
     // plan for one piece (split_tokens); a call names its piece (split) for a padded chunk's real rows. 0 is 1.
     uint32_t chunk_splits = 0;
     // Test only: the MoE head's row blocks (its kernels' loop over the chunk's rows, a block's rows each). 0 (always,
-    // outside tests): the head's planner picks the count from its L1 fit - 1 wherever the chunk fits at once.
+    // outside tests): the head's planner picks the count (plan_moe_head).
     uint32_t force_head_row_blocks = 0;
     // Padding rows: the ops run the chunk with pad_tokens more tokens, pad_tokens / SP rows appended to each SP row's
     // (a chunk whose rows a mesh row are not a multiple of 32 x TP - the head's rows rule); they are padding tokens of

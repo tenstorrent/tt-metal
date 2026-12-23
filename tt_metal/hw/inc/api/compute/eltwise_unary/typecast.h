@@ -6,6 +6,9 @@
 
 #include "api/compute/common_globals.h"
 #ifdef TRISC_MATH
+#ifndef ARCH_QUASAR
+#include "ckernel_sfpu_round_to_bfp.h"
+#endif
 #include "ckernel_sfpu_typecast.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
@@ -76,7 +79,8 @@ inline constexpr bool _typecast_is_sfpu_no_op_(DataFormat src, DataFormat dst) {
  *  - Quasar: declare the circular buffers as Int8 and unpack the source to Dest. Int8 is a native
  *    Dest format there and its datums are sign-magnitude, which is what the shared kernel's SM8
  *    load and store decode, so the byte needs no reinterpretation on that path. Sign-magnitude
- *    has no -128, so the range is [-127, 127].
+ *    has no -128, so the range is [-127, 127]. In a 32-bit Dest the datum is a whole word the
+ *    packer reads as Int32 instead (#67811).
  *
  * Return value: None
  *
@@ -114,7 +118,7 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast,
-            (effective_input_format, effective_output_format, SFPU_ITERATIONS),
+            (effective_input_format, effective_output_format, is_fp32_dest_acc_en, SFPU_ITERATIONS),
             idst,
             VectorMode::RC));
     }
@@ -313,11 +317,23 @@ ALWI void typecast_tile(uint32_t idst) {
     } else if constexpr (in_format == DataFormat::Bfp8_b && out_format == DataFormat::Float16_b) {
         // no SFPU kernel needed, handled by unpacker
     } else if constexpr (in_format == DataFormat::Float16_b && out_format == DataFormat::Bfp8_b) {
-        // no SFPU kernel needed, handled by packer
+        MATH(SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            is_fp32_dest_acc_en,
+            calculate_round_to_bfp,
+            (APPROX, 8 /* ITERATIONS */, 7 /* MANT_BITS */),
+            idst,
+            VectorMode::RC));
     } else if constexpr (in_format == DataFormat::Bfp8_b && out_format == DataFormat::Float32) {
         // no SFPU kernel needed, handled by unpacker/packer
     } else if constexpr (in_format == DataFormat::Float32 && out_format == DataFormat::Bfp8_b) {
-        // no SFPU kernel needed, handled by packer
+        MATH(SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            is_fp32_dest_acc_en,
+            calculate_round_to_bfp,
+            (APPROX, 8 /* ITERATIONS */, 7 /* MANT_BITS */, true /* INPUT_FP32 */),
+            idst,
+            VectorMode::RC));
     } else if constexpr (in_format == DataFormat::Bfp4_b && out_format == DataFormat::UInt16) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -369,15 +385,33 @@ ALWI void typecast_tile(uint32_t idst) {
     } else if constexpr (in_format == DataFormat::Bfp4_b && out_format == DataFormat::Float16_b) {
         // no SFPU kernel needed, handled by unpacker
     } else if constexpr (in_format == DataFormat::Float16_b && out_format == DataFormat::Bfp4_b) {
-        // no SFPU kernel needed, handled by packer
+        MATH(SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            is_fp32_dest_acc_en,
+            calculate_round_to_bfp,
+            (APPROX, 8 /* ITERATIONS */, 3 /* MANT_BITS */),
+            idst,
+            VectorMode::RC));
     } else if constexpr (in_format == DataFormat::Bfp4_b && out_format == DataFormat::Bfp8_b) {
         // no SFPU kernel needed, handled by unpacker
     } else if constexpr (in_format == DataFormat::Bfp8_b && out_format == DataFormat::Bfp4_b) {
-        // no SFPU kernel needed, handled by packer
+        MATH(SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            is_fp32_dest_acc_en,
+            calculate_round_to_bfp,
+            (APPROX, 8 /* ITERATIONS */, 3 /* MANT_BITS */),
+            idst,
+            VectorMode::RC));
     } else if constexpr (in_format == DataFormat::Bfp4_b && out_format == DataFormat::Float32) {
         // no SFPU kernel needed, handled by unpacker/packer
     } else if constexpr (in_format == DataFormat::Float32 && out_format == DataFormat::Bfp4_b) {
-        // no SFPU kernel needed, handled by packer
+        MATH(SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            is_fp32_dest_acc_en,
+            calculate_round_to_bfp,
+            (APPROX, 8 /* ITERATIONS */, 3 /* MANT_BITS */, true /* INPUT_FP32 */),
+            idst,
+            VectorMode::RC));
     } else if constexpr (
         (in_format == DataFormat::Float32 || in_format == DataFormat::Float16_b || in_format == DataFormat::Bfp8_b ||
          in_format == DataFormat::Bfp4_b) &&

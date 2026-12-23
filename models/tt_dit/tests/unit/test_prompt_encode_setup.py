@@ -39,11 +39,15 @@ def test_prompt_setup_is_encoder_only(monkeypatch, tmp_path, checkpoint_kind):
             self.gemma_path = gemma_path
             self.checkpoint_name = None
 
-        def ensure_loaded(self):
-            assert self.checkpoint_name == str(checkpoint)
-            if checkpoint_kind == "hub":
-                assert events == ["resolved"]
-            events.append("loaded")
+        @property
+        def module_specs(self):
+            return [("encoder", {"sources": [self.checkpoint_name]})]
+
+    def load_model(module, *, sources):
+        assert module == "encoder" and sources == [str(checkpoint)]
+        if checkpoint_kind == "hub":
+            assert events == ["resolved"]
+        events.append("loaded")
 
     class EncodingStarted(Exception):
         pass
@@ -75,6 +79,7 @@ def test_prompt_setup_is_encoder_only(monkeypatch, tmp_path, checkpoint_kind):
     body.decorator_list = []
     namespace = {
         "LTXPipeline": pipeline_ltx.LTXPipeline,
+        "cache": SimpleNamespace(load_model=load_model),
         "default_ltx_checkpoint": lambda filename: reference,
         "default_ltx_gemma": lambda: "gemma-fixture",
     }

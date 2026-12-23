@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ...encoders.gemma.encoder_pair import GemmaTokenizerEncoderPair
 from ...utils import cache
 
 
@@ -362,3 +363,22 @@ def test_invalid_manifest_byte_count_is_a_cache_miss(byte_count, tmp_path):
     manifest["parameters"]["weight"]["bytes"] = byte_count
     marker.write_text(json.dumps(manifest))
     assert not cache._cache_is_complete(directory, module, key)
+
+
+def test_ltx_encoder_specs_name_their_source_files(checkpoint, tmp_path):
+    shard = tmp_path / "gemma/model-00001-of-00001.safetensors"
+    shard.parent.mkdir()
+    shard.touch()
+    pair = SimpleNamespace(
+        gemma_path=str(shard.parent),
+        gemma_ref="gemma",
+        checkpoint_name=str(checkpoint),
+        parallel_config=None,
+        mesh_device=SimpleNamespace(shape=(1, 1)),
+        gemma_encoder="gemma",
+        feature_extractor="features",
+        video_connector="video",
+        audio_connector="audio",
+    )
+    sources = {module: spec["sources"] for module, spec in GemmaTokenizerEncoderPair.module_specs.fget(pair)}
+    assert sources == {"gemma": [str(shard)], **dict.fromkeys(("features", "video", "audio"), [str(checkpoint)])}

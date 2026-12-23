@@ -4,46 +4,70 @@
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
+#include "api/core_local_mem.h"
+#include "api/scratchpad.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+#include "internal/local_mem/address_access.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 
 namespace detail {
 
+// Writes the front input token to its output page on this device
+template <typename InputDfb, typename OutputAddrGen>
 inline void dispatch_input_local_device_flushed(
-    uint32_t input_token_read_addr, uint64_t output_token_write_addr, uint32_t output_page_size) {
-    noc_async_write(input_token_read_addr, output_token_write_addr, output_page_size);
-    noc_async_writes_flushed();
+    const Noc& noc,
+    const InputDfb& cb_input,
+    const OutputAddrGen& output_addr_gen,
+    uint32_t global_token,
+    uint32_t output_page_size) {
+    noc.async_write(cb_input, output_addr_gen, output_page_size, {}, {.page_id = global_token});
+    noc.async_writes_flushed();
+}
+
+// Copies this core's indices into its own slice of the local metadata scratch buffer
+inline void dispatch_metadata_local_copy_flushed(
+    const Noc& noc, uint32_t src_l1_addr, uint32_t dst_l1_addr, uint32_t size_bytes) {
+    noc.async_write(CoreLocalMem<uint8_t>(src_l1_addr), CoreLocalMem<uint8_t>(dst_l1_addr), size_bytes, {}, {});
+    noc.async_writes_flushed();
 }
 
 // Insert helper that handles the local-device metadata path
+template <typename MetadataAddrGen>
 inline void dispatch_metadata_local_device(
+    const Noc& noc,
     uint32_t token_indices_address,
-    uint64_t metadata_write_addr,
+    const MetadataAddrGen& metadata_addr_gen,
+    uint32_t global_token,
     uint32_t metadata_page_size,
     uint64_t global_noc_semaphore_address,
     bool increment) {
     // send metadata to local device output buffer
-    noc_async_write(token_indices_address, metadata_write_addr, metadata_page_size);
-    noc_async_write_barrier();
+    noc.async_write(
+        CoreLocalMem<uint8_t>(token_indices_address),
+        metadata_addr_gen,
+        metadata_page_size,
+        {},
+        {.page_id = global_token});
+    noc.async_write_barrier();
     if (increment) {
         noc_semaphore_inc(global_noc_semaphore_address, 1);
-        noc_async_atomic_barrier();
+        noc.async_atomic_barrier();
     }
 }
 
-void zero_buffer_async(uint32_t cb_id, uint32_t bytes) {
-    Noc noc;
-    CircularBuffer cb(cb_id);
-    noc.async_write_zeros(cb, bytes);
+void zero_buffer_async(const Noc& noc, const Scratchpad<uint8_t>& sp, uint32_t bytes) {
+    noc.async_write_zeros(sp, bytes);
 }
 
-void zero_buffer_barrier() {
-    Noc noc;
-    noc.write_zeros_l1_barrier();
-}
+void zero_buffer_barrier(const Noc& noc) { noc.write_zeros_l1_barrier(); }
 
 }  // namespace detail
 
@@ -60,6 +84,7 @@ template <
     uint32_t MeshCols,
     ReplicateGroup Axis>
 inline void send_ring_completion_credit(
+    const Noc& noc,
     std::array<tt::tt_fabric::WorkerToFabricEdmSender, 4>& fabric_connections,
     volatile PACKET_HEADER_TYPE* packet_header_pos,
     volatile PACKET_HEADER_TYPE* packet_header_neg,
@@ -73,71 +98,37 @@ inline void send_ring_completion_credit(
             Axis,
             /*DoubleAntipodalAtomicInc=*/true>(
             fabric_connections, packet_header_pos, packet_header_neg, global_noc_semaphore_address);
-        noc_async_atomic_barrier();
+        noc.async_atomic_barrier();
     }
 }
 
 void kernel_main() {
-    constexpr uint32_t input_tensor_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t indices_tensor_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t mapping_tensor_cb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t packet_header_cb_id = get_compile_time_arg_val(3);
-    constexpr uint32_t send_preparation_buffer_cb_id = get_compile_time_arg_val(4);
+    constexpr uint32_t mapping_pages = get_arg(args::mapping_pages);
 
-    constexpr uint32_t input_pages = get_compile_time_arg_val(5);
-    constexpr uint32_t indices_pages = get_compile_time_arg_val(6);
-    constexpr uint32_t mapping_pages = get_compile_time_arg_val(7);
-    constexpr uint32_t output_pages = get_compile_time_arg_val(8);
-    constexpr uint32_t metadata_pages = get_compile_time_arg_val(9);
+    constexpr uint32_t output_page_size = get_arg(args::output_page_size);
+    constexpr uint32_t metadata_page_size = get_arg(args::metadata_page_size);
 
-    constexpr uint32_t input_page_size = get_compile_time_arg_val(10);
-    constexpr uint32_t indices_page_size = get_compile_time_arg_val(11);
-    constexpr uint32_t mapping_page_size = get_compile_time_arg_val(12);
-    constexpr uint32_t output_page_size = get_compile_time_arg_val(13);
-    constexpr uint32_t metadata_page_size = get_compile_time_arg_val(14);
+    constexpr uint32_t num_devices = get_arg(args::num_devices);
+    constexpr uint32_t selected_experts_k = get_arg(args::selected_experts_k);
+    constexpr uint32_t tokens_per_device = get_arg(args::tokens_per_device);
 
-    constexpr uint32_t num_devices = get_compile_time_arg_val(15);
-    constexpr uint32_t hidden_size = get_compile_time_arg_val(16);
-    constexpr uint32_t batch_size = get_compile_time_arg_val(17);
-    constexpr uint32_t selected_experts_k = get_compile_time_arg_val(18);
-    constexpr uint32_t experts = get_compile_time_arg_val(19);
-    constexpr uint32_t tokens_per_device = get_compile_time_arg_val(20);
+    constexpr tt::tt_fabric::Topology topology = (tt::tt_fabric::Topology)get_arg(args::topology);
 
-    constexpr uint32_t num_links = get_compile_time_arg_val(21);
-    constexpr tt::tt_fabric::Topology topology = (tt::tt_fabric::Topology)get_compile_time_arg_val(22);
+    constexpr uint32_t src_chip_id = get_arg(args::src_chip_id);
+    constexpr uint32_t mesh_rows = get_arg(args::mesh_rows);
+    constexpr uint32_t mesh_cols = get_arg(args::mesh_cols);  // ew_dim
+    constexpr uint32_t aligned_indices_page_size = get_arg(args::aligned_indices_page_size);
+    constexpr uint32_t aligned_mapping_page_size = get_arg(args::aligned_mapping_page_size);
 
-    constexpr uint32_t src_mesh_id = get_compile_time_arg_val(23);
-    constexpr uint32_t src_chip_id = get_compile_time_arg_val(24);
-    constexpr uint32_t mesh_rows = get_compile_time_arg_val(25);
-    constexpr uint32_t mesh_cols = get_compile_time_arg_val(26);  // ew_dim
-    constexpr uint32_t aligned_input_page_size = get_compile_time_arg_val(27);
-    constexpr uint32_t aligned_indices_page_size = get_compile_time_arg_val(28);
-    constexpr uint32_t aligned_mapping_page_size = get_compile_time_arg_val(29);
-    constexpr uint32_t aligned_output_page_size = get_compile_time_arg_val(30);
-    constexpr uint32_t aligned_metadata_page_size = get_compile_time_arg_val(31);
+    constexpr uint32_t fabric_max_packet_size = get_arg(args::fabric_max_packet_size);
+    constexpr uint32_t alignment = get_arg(args::alignment);
+    constexpr uint32_t write_page_by_page = get_arg(args::write_page_by_page);
+    constexpr uint32_t linearized_mesh_coord = get_arg(args::linearized_mesh_coord);
 
-    constexpr uint32_t fabric_max_packet_size = get_compile_time_arg_val(32);
-    constexpr uint32_t alignment = get_compile_time_arg_val(33);
-    constexpr uint32_t metadata_buffer_id = get_compile_time_arg_val(34);
-    constexpr uint32_t write_page_by_page = get_compile_time_arg_val(35);
-    constexpr uint32_t linearized_mesh_coord = get_compile_time_arg_val(36);
-
-    constexpr auto input_args = TensorAccessorArgs<37>();
-    constexpr auto indices_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
-    constexpr auto mapping_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
-    constexpr auto output_args = TensorAccessorArgs<mapping_args.next_compile_time_args_offset()>();
-    constexpr auto metadata_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
-
-    size_t rt_args_idx = 0;
-    uint32_t input_tensor_address = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t indices_tensor_address = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t mapping_tensor_address = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t output_tensor_address = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t metadata_tensor_address = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t global_semaphore_address = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t init_semaphore_address = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t token_start_idx = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t token_end_idx = get_arg_val<uint32_t>(rt_args_idx++);
+    GlobalSemaphore global_semaphore(global_sem::cross_device);
+    GlobalSemaphore init_semaphore(global_sem::init);
+    uint32_t token_start_idx = get_arg(args::token_start_idx);
+    uint32_t token_end_idx = get_arg(args::token_end_idx);
 
     constexpr uint8_t dest_chip_ids[num_devices] = DEST_CHIP_ID;
     constexpr uint8_t dest_mesh_ids[num_devices] = DEST_MESH_ID;
@@ -146,11 +137,15 @@ void kernel_main() {
     constexpr std::array<bool, num_directions> directions = DIRECTIONS;
 
     std::array<tt::tt_fabric::WorkerToFabricEdmSender, num_directions> fabric_connections;
-    open_direction_connections_async(directions, fabric_connections, rt_args_idx);
+    open_direction_connections_async(directions, fabric_connections, fabric::routes);
 
-    uint32_t send_preparation_buffer_address = get_write_ptr(send_preparation_buffer_cb_id);
-    detail::zero_buffer_async(
-        send_preparation_buffer_cb_id, (token_end_idx - token_start_idx) * num_devices * sizeof(uint8_t));
+    Noc noc;
+    DataflowBuffer cb_input(dfb::input);
+    DataflowBuffer cb_indices(dfb::indices);
+    DataflowBuffer cb_mapping(dfb::mapping);
+    Scratchpad<uint8_t> send_preparation(scratch::send_preparation);
+    const uint32_t send_preparation_bytes = (token_end_idx - token_start_idx) * num_devices * sizeof(uint8_t);
+    detail::zero_buffer_async(noc, send_preparation, send_preparation_bytes);
 
 #ifdef AXIS
     constexpr ReplicateGroup axis = ReplicateGroup(AXIS);
@@ -179,23 +174,21 @@ void kernel_main() {
     constexpr uint32_t device_stride = 1;
 #endif
 
-    const auto output_addr_gen = TensorAccessor(output_args, output_tensor_address);
-    const auto metadata_addr_gen = TensorAccessor(metadata_args, metadata_tensor_address);
+    const auto output_addr_gen = TensorAccessor(tensor::output);
+    const auto metadata_addr_gen = TensorAccessor(tensor::metadata);
 
-    uint32_t packet_header_buffer_address = get_read_ptr(packet_header_cb_id);
-    auto* unicast_packet_header = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_address);
-    auto* metadata_packet_header =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_address + sizeof(PACKET_HEADER_TYPE));
-    auto* completion_neg_packet_header =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_address + 2 * sizeof(PACKET_HEADER_TYPE));
+    auto* unicast_packet_header = PacketHeaderPool::allocate_header();
+    auto* metadata_packet_header = PacketHeaderPool::allocate_header();
+    auto* completion_neg_packet_header = PacketHeaderPool::allocate_header();
 
-    uint32_t base_indices_addr = get_read_ptr(indices_tensor_cb_id);
+    uint32_t base_indices_addr = cb_indices.get_read_ptr();
 
-    detail::zero_buffer_barrier();
+    detail::zero_buffer_barrier(noc);
     open_direction_connections_barrier(directions, fabric_connections);
 
     // Send initialization semaphore to configured targets for synchronization
-    const uint64_t init_noc_semaphore_addr = get_noc_addr(init_semaphore_address);
+    // Device 2.0 migration: legacy primitive retained: the fabric packet takes the semaphore's NoC address.
+    const uint64_t init_noc_semaphore_addr = get_noc_addr(init_semaphore.address());
     send_init_semaphore_to_configured_targets<
         linearized_mesh_coord,
         topology,
@@ -207,39 +200,39 @@ void kernel_main() {
 
     // Wait for all devices to complete initialization synchronization
     bool needs_barrier = false;
-    noc_semaphore_wait((uint32_t*)init_semaphore_address, dispatch_devices - 1);
-    noc_semaphore_set((uint32_t*)init_semaphore_address, 0);
+    init_semaphore.wait(dispatch_devices - 1);
+    init_semaphore.set(0);
 
     // Based on the selected experts, we dispatch the input tokens to the corresponding devices
-    cb_wait_front(mapping_tensor_cb_id, mapping_pages);
-    uint8_t* send_preparation_buffer = (uint8_t*)send_preparation_buffer_address;
+    cb_mapping.wait_front(mapping_pages);
+    // The NoC zeroed the bitmap; the lock drops any stale cached copy of it (Quasar DM cores).
+    const auto send_preparation_lock = send_preparation.scoped_lock(0, send_preparation_bytes);
     for (uint32_t local_token = token_start_idx; local_token < token_end_idx; local_token++) {
         // global_token is the global token index for the current token
         // we need the global token index to write to the output buffer – each global token that could potentially be
         // sent has a unique output buffer address to ensure that it is not overwritten by another token
         uint32_t global_token = (local_token + (tokens_per_device * dispatch_index));
-        uint64_t output_token_write_addr = output_addr_gen.get_noc_addr(global_token);
-        cb_wait_front(indices_tensor_cb_id, 1);
-        cb_wait_front(input_tensor_cb_id, 1);
-        uint32_t input_token_read_addr = get_read_ptr(input_tensor_cb_id);
-        uint16_t* token_indices = (uint16_t*)(get_read_ptr(indices_tensor_cb_id));
+        cb_indices.wait_front(1);
+        cb_input.wait_front(1);
+        uint32_t input_token_read_addr = cb_input.get_read_ptr();
+        uint16_t* token_indices = (uint16_t*)(cb_indices.get_read_ptr());
 
         for (uint32_t k = 0; k < selected_experts_k; k++) {
             // get the expert that is chosen for the current token
             uint16_t expert_chosen = token_indices[k];
             uint32_t expert_offset = expert_chosen * aligned_mapping_page_size;
-            uint16_t* devices_for_expert = (uint16_t*)(get_read_ptr(mapping_tensor_cb_id) + expert_offset);
+            uint16_t* devices_for_expert = (uint16_t*)(cb_mapping.get_read_ptr() + expert_offset);
 
             // find the devices that the expert lives on and dispatch the input tokens to them
             // if there is no tensor parallelism, then the token will only be sent to one device
             for (uint32_t d = device_begin_idx; d < device_end_idx; d += device_stride) {
                 if (devices_for_expert[d] == 1 &&
-                    send_preparation_buffer[(local_token - token_start_idx) * num_devices + d] == 0) {
-                    send_preparation_buffer[(local_token - token_start_idx) * num_devices + d] = 1;
+                    send_preparation[(local_token - token_start_idx) * num_devices + d] == 0) {
+                    send_preparation[(local_token - token_start_idx) * num_devices + d] = 1;
                     if (d == linearized_mesh_coord) {
                         // if the expert lives on the current device, we dispatch the input token to it
                         detail::dispatch_input_local_device_flushed(
-                            input_token_read_addr, output_token_write_addr, output_page_size);
+                            noc, cb_input, output_addr_gen, global_token, output_page_size);
                         needs_barrier = true;
                     } else if (is_configured_target<linearized_mesh_coord, mesh_rows, mesh_cols, axis>(d)) {
                         // if the expert lives on a remote device, we dispatch the input token to it
@@ -280,15 +273,16 @@ void kernel_main() {
                 }
             }
         }
-        cb_pop_front(indices_tensor_cb_id, 1);
-        cb_pop_front(input_tensor_cb_id, 1);
+        cb_indices.pop_front(1);
+        cb_input.pop_front(1);
     }
     if (needs_barrier) {
-        noc_async_write_barrier();
+        noc.async_write_barrier();
     }
     // Send our selected experts tensor to all other devices and signal that we are done dispatching the input tokens
     // with a semaphore
-    uint64_t global_noc_semaphore_address = get_noc_addr(global_semaphore_address);
+    // Device 2.0 migration: legacy primitive retained: the fabric packet takes the semaphore's NoC address.
+    uint64_t global_noc_semaphore_address = get_noc_addr(global_semaphore.address());
 
     // Ring: payloads to the antipode alternate arcs (routing tie), so a credit on the metadata packet could
     // overtake a payload on the other arc. There metadata carries no credit; a completion credit is sent on
@@ -302,7 +296,6 @@ void kernel_main() {
     if constexpr (write_page_by_page) {
         for (uint32_t local_token = token_start_idx; local_token < token_end_idx; local_token++) {
             uint32_t global_token = (local_token + (tokens_per_device * dispatch_index));
-            uint64_t metadata_write_addr = metadata_addr_gen.get_noc_addr(global_token);
             uint32_t token_indices_address =
                 base_indices_addr + ((local_token - token_start_idx) * aligned_indices_page_size);
 
@@ -311,8 +304,10 @@ void kernel_main() {
                 if (d == linearized_mesh_coord) {
                     // dispatch the metadata to the current device and increment the local copy of the semaphore
                     detail::dispatch_metadata_local_device(
+                        noc,
                         token_indices_address,
-                        metadata_write_addr,
+                        metadata_addr_gen,
+                        global_token,
                         metadata_page_size,
                         global_noc_semaphore_address,
                         !ring_completion);
@@ -361,23 +356,28 @@ void kernel_main() {
         }
         if constexpr (ring_completion) {
             // Local credit, once the local writes have landed.
-            noc_async_write_barrier();
+            noc.async_write_barrier();
             noc_semaphore_inc(global_noc_semaphore_address, 1);
-            noc_async_atomic_barrier();
+            noc.async_atomic_barrier();
         }
     } else {
         uint32_t indices_size = aligned_indices_page_size * tokens_per_device;
         uint32_t indices_size_per_core = aligned_indices_page_size * (token_end_idx - token_start_idx);
 
-        uint64_t intermediate_metadata_write_addr = get_noc_addr(get_read_ptr(metadata_buffer_id));
-        uint64_t noc_core_offset_md_write_addr = intermediate_metadata_write_addr + (dispatch_index * indices_size) +
-                                                 (token_start_idx * aligned_indices_page_size);
+        // Only the FullPacket impl binds the metadata scratchpad; peers write into it at this same address.
+        const Scratchpad<uint8_t> metadata_sp(*scratch::get_token_if_present<"metadata">());
+        uint32_t core_offset_md_l1_addr =
+            static_cast<uint32_t>(local_mem::detail::AddressAccess::address(metadata_sp.local_mem())) +
+            (dispatch_index * indices_size) + (token_start_idx * aligned_indices_page_size);
+        // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address of local L1 for a fabric
+        // packet.
+        uint64_t noc_core_offset_md_write_addr = get_noc_addr(core_offset_md_l1_addr);
 
         for (uint32_t d = device_begin_idx; d < device_end_idx; d += device_stride) {
             if (d == linearized_mesh_coord) {
                 // dispatch the metadata to the local device
-                detail::dispatch_input_local_device_flushed(
-                    base_indices_addr, noc_core_offset_md_write_addr, indices_size_per_core);
+                detail::dispatch_metadata_local_copy_flushed(
+                    noc, base_indices_addr, core_offset_md_l1_addr, indices_size_per_core);
             } else if (is_configured_target<linearized_mesh_coord, mesh_rows, mesh_cols, axis>(d)) {
                 if constexpr (is_1d_topology<topology>()) {
                     l1_only_fabric_send_chip_unicast_noc_unicast_with_semaphore_1d<
@@ -417,15 +417,15 @@ void kernel_main() {
             }
         }
         // Need to wait for the local flushed metadata write.
-        noc_async_write_barrier();
+        noc.async_write_barrier();
         noc_semaphore_inc(global_noc_semaphore_address, 1);
-        noc_async_atomic_barrier();
+        noc.async_atomic_barrier();
     }
 
     send_ring_completion_credit<ring_completion, linearized_mesh_coord, topology, mesh_rows, mesh_cols, axis>(
-        fabric_connections, metadata_packet_header, completion_neg_packet_header, global_noc_semaphore_address);
+        noc, fabric_connections, metadata_packet_header, completion_neg_packet_header, global_noc_semaphore_address);
 
-    cb_pop_front(mapping_tensor_cb_id, mapping_pages);
+    cb_mapping.pop_front(mapping_pages);
 
     close_direction_connections(directions, fabric_connections);
 }

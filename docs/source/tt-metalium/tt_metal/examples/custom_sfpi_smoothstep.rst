@@ -51,6 +51,8 @@ Program setup
 
 The host-side setup for this custom SFPI example follows the standard pattern: mesh device initialization, DRAM buffer creation, circular buffer allocation for kernel communication, and kernel creation. Unlike binary operations that require two input buffers, smoothstep is a unary operation requiring only a single input buffer (``src0_dram_buffer``) plus the output buffer (``dst_dram_buffer``). Correspondingly, we need only one input circular buffer (``cb_in0``) and one output buffer (``cb_out0``).
 
+The input is row-major on the host, but each page of a device buffer holds one 32x32 tile, stored as four 16x16 faces. ``tilize_nfaces`` converts the input to this tiled layout before the upload, treating it as a matrix that is one tile high and ``n_tiles`` tiles wide. See :ref:`Tiles<Tiles>` for the tile layout.
+
 .. code-block:: cpp
 
     // Create a 1x1 mesh on device 0 (same API scales to multi-device meshes)
@@ -58,7 +60,7 @@ The host-side setup for this custom SFPI example follows the standard pattern: m
     auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
     // Submit work via the mesh command queue: uploads/downloads and program execution
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     Program program = CreateProgram(*mesh_device);
 
     // A MeshWorkload is a collection of programs that will be executed on the mesh
@@ -75,6 +77,12 @@ The host-side setup for this custom SFPI example follows the standard pattern: m
     // DRAM buffers: single input + one output for unary operation
     auto src0_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_config, mesh_device.get());
     auto dst_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_config, mesh_device.get());
+
+    // Convert the row-major input (random values in [0, 1)) to the tiled layout and upload it
+    constexpr uint32_t n_rows = tt::constants::TILE_HEIGHT;
+    constexpr uint32_t n_cols = n_tiles * tt::constants::TILE_WIDTH;
+    std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
+    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_tiled, false);
 
     // Circular buffers for kernel communication
     CreateCircularBuffer(program, core, /* cb_in0 config */);
@@ -262,7 +270,7 @@ Back on the host, we set the runtime arguments for the kernels. Since this is a 
         n_tiles
     });
 
-Finally, we add the program to the mesh workload and enqueue it for execution, then read back the results from the destination DRAM buffer to verify correctness against the expected smoothstep function output.
+Finally, we add the program to the mesh workload and enqueue it for execution, then read back the results from the destination DRAM buffer to verify correctness against the expected smoothstep function output. The results come back in the tiled layout, so ``untilize_nfaces`` converts them back to row-major before the check.
 
 .. code-block:: cpp
 
@@ -276,6 +284,7 @@ Finally, we add the program to the mesh workload and enqueue it for execution, t
 
     std::vector<bfloat16> result_vec;
     distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, /*blocking*/ true);
+    result_vec = untilize_nfaces(result_vec, n_rows, n_cols);
 
     // Validation against golden smoothstep output
     for (size_t i = 0; i < result_vec.size(); ++i) {

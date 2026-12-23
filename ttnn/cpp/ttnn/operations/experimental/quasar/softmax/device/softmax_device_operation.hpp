@@ -25,6 +25,9 @@ struct SoftmaxDeviceOperation {
     static void validate_on_program_cache_miss(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
+    static ttsl::hash::hash_t compute_program_hash(
+        const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
+
     static spec_return_value_t compute_output_specs(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
@@ -37,6 +40,10 @@ Tensor softmax(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
     bool numeric_stable,
-    const ThreadPlan& threads = {});
+    bool fast_and_approximate_mode,
+    const ThreadPlan& threads = {},
+    bool dim_h = false,
+    bool has_explicit_compute_kernel_config = true,
+    SoftmaxResident resident = SoftmaxResident::Auto);
 
 }  // namespace ttnn::prim::qsr

@@ -4,8 +4,8 @@
 
 #include "dit_fused_distributed_rmsnorm_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include "ttnn/device.hpp"
 #include "ttnn/operations/common/hash_without_rows.hpp"
@@ -371,9 +371,7 @@ void DitFusedDistributedRmsnormDeviceOperation::validate_on_program_cache_miss(
     // per_head_norm skips the AG entirely; the kernel does NOT need a fabric
     // sem when this path is active, even for ring_size > 1.
     if (args.ring_size > 1 && !args.per_head_norm) {
-        TT_FATAL(
-            !args.multi_device_global_semaphore.empty(),
-            "multi_device_global_semaphore must be non-empty when ring_size > 1");
+        TT_FATAL(!args.global_semaphores.empty(), "multi_device_global_semaphore must be non-empty when ring_size > 1");
     }
     if (args.per_head_norm) {
         TT_FATAL(
@@ -496,7 +494,7 @@ ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_ha
     const auto map_hash = map.has_value() ? ttsl::hash::hash_objects_with_default_seed(
                                                 true, map->dtype(), map->layout(), map->memory_config())
                                           : ttsl::hash::hash_objects_with_default_seed(false);
-    // multi_device_global_semaphore is excluded: callers ping-pong it per launch, and
+    // global_semaphores is excluded: callers ping-pong it per launch, and
     // DitFusedDistributedRmsnormMeshWorkloadFactory::override_runtime_arguments re-applies it on every hit.
     return tt::tt_metal::operation::hash_operation<DitFusedDistributedRmsnormDeviceOperation>(
         args.epsilon,
@@ -566,8 +564,13 @@ Tensor dit_fused_distributed_rmsnorm(
     // Match composite ops' fused_rmsnorm_{pre,post}_allgather defaults so
     // both paths produce numerically equivalent output when the caller
     // omits compute_kernel_config: math_approx=false, fp32_dest_acc_en=true.
-    auto kernel_config_val = init_device_compute_kernel_config(
-        arch, compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4, false, true, false);
+    // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
+    // Use HiFi3 when fp32_dest_acc_en is True on Wormhole (less likely to give bad results).
+    const auto math_fidelity =
+        arch == tt::ARCH::WORMHOLE_B0 ? tt::tt_metal::MathFidelity::HiFi3 : tt::tt_metal::MathFidelity::HiFi4;
+    ttnn::verify_numerical_configuration(arch, compute_kernel_config);
+    auto kernel_config_val =
+        init_device_compute_kernel_config(arch, compute_kernel_config, math_fidelity, false, true, false);
 
     const uint32_t num_devices = ttnn::experimental::prim::dit_fused_norm_ring_size(mesh_device, cluster_axis);
 

@@ -2,22 +2,23 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import torch
 from helpers.golden_generators import (
     ReduceGapoolGolden,
     ReduceGolden,
     get_golden_generator,
 )
-from helpers.llk_params import DataFormat, ReduceDimension, ReducePool
+from helpers.llk_params import ReduceDimension, ReducePool
 from helpers.tilize_untilize import tilize_block, untilize_block
 
 from ..state import tile_dimensions
 
 
 def reduce_tile(tensor_a, tensor_b, config, operation, node, block_max=False):
-    output_format = config.sentinel.golden_math_format
-    if config.dest_acc.value and output_format.is_integer():
-        output_format = DataFormat.Int32
-    tile_shape = operation.tile_shape
+    output_format = (
+        node.dest_format if node.dest_format.is_integer() else node.src_format
+    )
+    tile_shape = node.src_a.tile_shape
     tile_dims = tile_dimensions(tile_shape)
     num_faces = tile_shape.total_num_faces()
     reduce_dim = ReduceDimension.Row if block_max else node.fpu.reduce_dim
@@ -66,3 +67,15 @@ def reduce_tile(tensor_a, tensor_b, config, operation, node, block_max=False):
         tile_dimensions=tile_dims,
         num_faces=num_faces,
     ).reshape(tile_dims)
+
+
+def dense_reduce_tile(reduced, reduce_dim, out_dims):
+    rows, cols = reduced.shape
+    out = torch.zeros(out_dims, dtype=reduced.dtype)
+    if reduce_dim == ReduceDimension.Column:
+        out[0, :cols] = reduced[0, :cols]
+    elif reduce_dim == ReduceDimension.Row:
+        out[:rows, 0] = reduced[:rows, 0]
+    else:
+        out[0, 0] = reduced[0, 0]
+    return out

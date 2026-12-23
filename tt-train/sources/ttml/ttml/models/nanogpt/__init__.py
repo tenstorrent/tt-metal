@@ -10,10 +10,11 @@ using ttml's C++ operations for computation.
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Optional, Literal
+from typing import TYPE_CHECKING, Literal, Optional
 
-import ttnn
 import ttml
 from ttml.modules import (
     AbstractModuleBase,
@@ -26,7 +27,9 @@ from ttml.modules import (
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .pos_embedding import PositionalEmbedding, TrainablePositionalEmbedding
 from .gpt_block import GPTBlock
-from .safetensors_loader import load_gpt2_from_safetensors
+
+if TYPE_CHECKING:
+    from ttml.formats.hf import HfSpec, LoadResult
 
 
 @dataclass
@@ -43,7 +46,7 @@ class NanoGPTConfig:
     n_embd: int = 768  # Embedding dimension
     n_layer: int = 12  # Number of transformer blocks
     n_head: int = 12  # Number of attention heads
-    dropout: float = 0.2  # Dropout probability (matching C++ default: dropout_prob = 0.2F)
+    dropout: float = 0.2  # Dropout probability
     bias: bool = True  # Use bias in linear layers and layer norm
     runner_type: RunnerType = RunnerType.Default  # For memory efficient block execution
     weight_tying: WeightTyingType = WeightTyingType.Disabled  # Ties tok_emb and fc weights
@@ -55,11 +58,7 @@ class NanoGPTConfig:
 
 
 class NanoGPT(AbstractModuleBase):
-    """NanoGPT model implemented in Python using ttml operations.
-
-    This implementation matches the C++ ttml::models::gpt2::Transformer class.
-    See tt-train/sources/ttml/models/gpt2.cpp for reference.
-    """
+    """NanoGPT model implemented in Python using ttml operations."""
 
     def __init__(self, config: NanoGPTConfig) -> None:
         super().__init__()
@@ -81,6 +80,9 @@ class NanoGPT(AbstractModuleBase):
 
         if config.weight_tying == ttml.models.WeightTyingType.Enabled:
             self.tok_emb.weight = self.fc.weight
+        else:
+            # Rows past the vocab round it up to a tile; checkpoints and exports leave them out.
+            self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         if config.positional_embedding_type == "trainable":
             self.pos_emb = TrainablePositionalEmbedding(
@@ -129,7 +131,7 @@ class NanoGPT(AbstractModuleBase):
         Returns:
             Logits tensor, shape [batch_size, 1, seq_len, vocab_size]
         """
-        # Token embedding (matching C++ tok_emb_out = (*tok_emb)(x))
+        # Token embedding
         tok_emb_out = self.tok_emb(idx)
         out = self.pos_emb(tok_emb_out)
 
@@ -152,10 +154,37 @@ class NanoGPT(AbstractModuleBase):
             self.ln_f_beta.tensor if self.ln_f_beta else None,
         )
 
-        # Output projection (matching C++ logits = (*fc)(out))
+        # Output projection
         logits = self.fc(out)
 
         return logits
+
+    def load_from_safetensors(
+        self,
+        safetensors_path: str | os.PathLike[str],
+        *,
+        ranks: Optional[Sequence[int]] = None,
+    ) -> LoadResult:
+        """Load HuggingFace GPT-2 weights from a directory of .safetensors files.
+
+        Collective under ``tt-run``, over every rank of the current context or the ranks listed in *ranks* (e.g.
+        ``ranks=[0]`` when only rank 0 owns the model).
+
+        Args:
+            safetensors_path: Directory holding the .safetensors file(s)
+            ranks: Optional rank subset under ``tt-run``
+        """
+        return load_from_safetensors(self, safetensors_path, ranks=ranks)
+
+    @classmethod
+    def hf_spec(
+        cls,
+        config: NanoGPTConfig,
+        parameter_names: Optional[Iterable[str]] = None,
+        root: Optional[str] = None,
+    ) -> HfSpec:
+        """The HuggingFace conversion spec for a NanoGPT built from *config*."""
+        return _build_hf_spec(config, parameter_names, root=root)
 
 
 def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:
@@ -164,6 +193,9 @@ def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:
 
 
 from .flops import calculate_flops_per_token
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
+
+load_gpt2_from_safetensors = load_from_safetensors
 
 __all__ = [
     "PositionalEmbedding",
@@ -174,5 +206,7 @@ __all__ = [
     "NanoGPTConfig",
     "calculate_flops_per_token",
     "create_nanogpt",
+    "load_from_safetensors",
     "load_gpt2_from_safetensors",
+    "patch_hf_config",
 ]

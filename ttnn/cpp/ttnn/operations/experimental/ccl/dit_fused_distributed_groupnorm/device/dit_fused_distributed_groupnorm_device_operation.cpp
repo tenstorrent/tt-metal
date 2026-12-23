@@ -4,8 +4,8 @@
 
 #include "dit_fused_distributed_groupnorm_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include "ttnn/device.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -125,9 +125,7 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
     TT_FATAL(args.ring_size >= 1, "ring_size must be >= 1");
     TT_FATAL(args.cluster_axis < 2, "cluster_axis must be 0 or 1");
     if (args.ring_size > 1) {
-        TT_FATAL(
-            !args.multi_device_global_semaphore.empty(),
-            "multi_device_global_semaphore must be non-empty when ring_size > 1");
+        TT_FATAL(!args.global_semaphores.empty(), "multi_device_global_semaphore must be non-empty when ring_size > 1");
     }
 
     const auto sizing = compute_sizing(args, input);
@@ -237,8 +235,14 @@ Tensor dit_fused_distributed_groupnorm(
     const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation) {
     using OperationType = ttnn::experimental::prim::DitFusedDistributedGroupnormDeviceOperation;
 
-    auto kernel_config_val = init_device_compute_kernel_config(
-        mesh_device.arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4, false, true, false);
+    const auto arch = mesh_device.arch();
+    // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
+    // Use HiFi3 when fp32_dest_acc_en is True on Wormhole (less likely to give bad results).
+    const auto math_fidelity =
+        arch == tt::ARCH::WORMHOLE_B0 ? tt::tt_metal::MathFidelity::HiFi3 : tt::tt_metal::MathFidelity::HiFi4;
+    ttnn::verify_numerical_configuration(arch, compute_kernel_config);
+    auto kernel_config_val =
+        init_device_compute_kernel_config(arch, compute_kernel_config, math_fidelity, false, true, false);
 
     const auto& mesh_view = mesh_device.get_view();
     const std::size_t num_devices = (cluster_axis == 0) ? mesh_view.num_rows() : mesh_view.num_cols();
@@ -256,7 +260,7 @@ Tensor dit_fused_distributed_groupnorm(
         .cluster_axis = cluster_axis,
         .ring_size = static_cast<uint32_t>(num_devices),
         .topology = topology_,
-        .multi_device_global_semaphore = multi_device_global_semaphore,
+        .global_semaphores = multi_device_global_semaphore,
         .sub_device_id = subdevice_id,
     };
 

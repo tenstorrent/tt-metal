@@ -14,7 +14,7 @@ but owns the orchestration so it fits MiniMax-M3:
   - NO expert groups (host gate; n_group=1 -> plain top-4)
   - emb=6144, hidden=3072, 128 experts / top-4 -> 4 experts/chip on 32 chips
 
-The EP machinery (deepseek_prefill.{dispatch,routed_expert_ffn,combine,...}) is reused
+The EP machinery (deepseek_prefill.{dispatch,unified_routed_expert_moe,combine,...}) is reused
 verbatim, with the fused unified_routed_expert_ffn kernel selected for M3's clamped
 swigluoai activation; only the shared-expert step of DeepSeek's TtMoe.forward is dropped.
 
@@ -135,15 +135,12 @@ class TtMiniMaxMoE(LightweightModule):
             mesh_device, expert_dispatch_table, dispatch_axis=0
         )
         self.dispatch_module = TtDispatchModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
             experts_per_chip=experts_per_chip,
             num_routed_experts=num_routed_experts,
             num_experts_per_tok=num_experts_per_tok,
             metadata_len=metadata_len,
             max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-            seq_len_per_chip=seq_len_per_chip,
-            emb_dim=emb_dim,
             cluster_axis=0,
             num_links=num_links,
             topology=topology,
@@ -154,9 +151,7 @@ class TtMiniMaxMoE(LightweightModule):
             max_dispatch_buffer_token_size >= worst_case_tokens
         ), f"init_zeros=False needs a drop-free dispatch buffer: {max_dispatch_buffer_token_size} < {worst_case_tokens}"
         self.combine_module = TtCombineModule(
-            mesh_device=mesh_device,
             dispatch_group_size=dispatch_group_size,
-            num_dispatch_groups=num_dispatch_groups,
             experts_per_chip=experts_per_chip,
             num_experts_per_tok=num_experts_per_tok,
             seq_len_per_chip=seq_len_per_chip,
@@ -259,7 +254,7 @@ class TtMiniMaxMoE(LightweightModule):
         else:
             indices, scores = topk_indices, topk_weights
         with zone("routing_setup", FINE):
-            tt_expert_offsets, tt_expert_token_counts, tt_expert_region_offsets, _, _ = self.routing_setup(
+            tt_expert_offsets, tt_expert_token_counts, tt_expert_region_offsets, _ = self.routing_setup(
                 ttnn_top_k_experts_indices=indices,
                 num_routed_experts=self.num_routed_experts,
                 num_experts_per_tok=self.num_experts_per_tok,
@@ -295,7 +290,6 @@ class TtMiniMaxMoE(LightweightModule):
                 self.dispatch_module.subdevice_id = overlap.dispatch_sd_id if overlap is not None else None
                 dispatched_buffer, metadata = self.dispatch_module(
                     x,
-                    scores,
                     indices,
                     tt_expert_offsets,
                     self.tt_expert_dispatch_table,

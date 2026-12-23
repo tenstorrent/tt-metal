@@ -13,13 +13,9 @@ from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.config import KDAConfig
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_equal,
-    decode_tail,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail, make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import make_small_kda_test_config, random_weights
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.kda import ttKDA
 from models.demos.deepseek_v3_d_p.tt.kda.weights import load_kda_weights
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -44,8 +40,8 @@ def _fabric_2d() -> dict:
     "mesh_device,tensor_parallel_axis,device_params",
     [
         pytest.param((1, 8), 1, _fabric_2d(), id="tp8-fabric2d"),
-        pytest.param((2, 4), 0, _fabric_2d(), id="tp2-axis0"),
-        pytest.param((2, 4), 1, _fabric_2d(), id="tp4-axis1"),
+        pytest.param((4, 2), 1, _fabric_2d(), id="tp2-4x2"),
+        pytest.param((2, 4), 1, _fabric_2d(), id="tp4-2x4"),
         pytest.param(
             (8, 4),
             1,
@@ -58,10 +54,12 @@ def _fabric_2d() -> dict:
 )
 # A bounded gate (Kimi-K3) folds the per-head decay scale into the decay projection and bias at load.
 @pytest.mark.parametrize("gate_lower_bound", [None, -5.0], ids=["softplus-gate", "bounded-gate"])
+@pytest.mark.parametrize("separate_output_gate", [False, True], ids=["fused-output-gate", "separate-output-gate"])
 def test_device_weight_placement(
     mesh_device: ttnn.MeshDevice,
     tensor_parallel_axis: int,
     gate_lower_bound: float | None,
+    separate_output_gate: bool,
 ) -> None:
     config = KDAConfig(
         hidden_size=64,
@@ -78,6 +76,7 @@ def test_device_weight_placement(
         config,
         state_dict,
         tensor_parallel_axis=tensor_parallel_axis,
+        separate_output_gate=separate_output_gate,
     )
     tensor_parallel_size = tuple(mesh_device.shape)[tensor_parallel_axis]
     local_heads = config.num_heads // tensor_parallel_size
@@ -105,6 +104,10 @@ def test_device_weight_placement(
         "norm": _host_shards(weights.norm),
         "tap": _host_shards(weights.convolution_taps[0]),
     }
+    if separate_output_gate:
+        fields["output_gate"] = _host_shards(weights.output_gate_projection)
+    else:
+        assert weights.output_gate_projection is None
 
     for physical_index in range(len(fields["input"])):
         tp_rank = (
@@ -124,14 +127,12 @@ def test_device_weight_placement(
             ),
             dim=0,
         ).T
-        expected_auxiliary = torch.cat(
-            (
-                state_dict["f_a_proj.weight"],
-                direct_gate[value_start:value_stop],
-                state_dict["b_proj.weight"][head_start:head_stop],
-            ),
-            dim=0,
-        ).T
+        # Beta's columns padded to a tile, then the output gate's.
+        beta = state_dict["b_proj.weight"][head_start:head_stop]
+        beta = torch.cat((beta, beta.new_zeros(-local_heads % ttnn.TILE_SIZE, beta.shape[-1])))
+        expected_auxiliary = torch.cat((state_dict["f_a_proj.weight"], beta), dim=0).T
+        expected_gate = direct_gate[value_start:value_stop].T
+        fused_gate = () if separate_output_gate else (expected_gate,)
         expected_tap = torch.cat(
             (
                 state_dict["q_conv1d.weight"][key_start:key_stop, 0, 0],
@@ -140,7 +141,7 @@ def test_device_weight_placement(
             )
         ).reshape(1, 1, -1)
         expected = {
-            "input": torch.cat((expected_qkv, expected_auxiliary), dim=-1),
+            "input": torch.cat((expected_qkv, expected_auxiliary, *fused_gate), dim=-1),
             "decay_output": decay_output[:, key_start:key_stop],
             "output": state_dict["o_proj.weight"][:, value_start:value_stop].T,
             "decay_scale": decay_scale[..., key_start:key_stop],
@@ -148,6 +149,8 @@ def test_device_weight_placement(
             "norm": state_dict["o_norm.weight"],
             "tap": expected_tap,
         }
+        if separate_output_gate:
+            expected["output_gate"] = expected_gate
         for name, expected_tensor in expected.items():
             # A bounded gate's scale and offset are FP32 on device; every other weight is BF16.
             fp32 = gate_lower_bound is not None and name in ("decay_scale", "decay_bias")

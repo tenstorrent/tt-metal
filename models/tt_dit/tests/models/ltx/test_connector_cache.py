@@ -19,10 +19,9 @@ import pytest
 
 import ttnn
 
-from ....encoders.gemma.encoder_pair import _read_connector_checkpoint
 from ....pipelines.ltx.pipeline_ltx import LTXPipeline
 from ....utils import cache
-from ....utils.ltx import default_ltx_checkpoint
+from ....utils.ltx import default_ltx_checkpoint, default_ltx_gemma
 
 POISONED = os.path.expanduser("~/.cache/tt-dit-ltxrt/ltx-2.3-22b-distilled-1.1")
 
@@ -57,18 +56,19 @@ def _ckpt() -> str | None:
 )
 def test_connector_cache_is_content_keyed(*, mesh_device):
     ckpt = _ckpt()
-    gemma = os.environ.get("GEMMA_PATH", "")
     if not ckpt:
         pytest.skip("LTX checkpoint not found")
 
     # checkpoint_name=None keeps the 22B transformer out of this test; the encoder pair is then
     # pointed at the real checkpoint so it keys exactly what the pipeline keys.
     pipe = LTXPipeline.create_pipeline(
-        mesh_device, checkpoint_name=None, gemma_path=gemma, mode="av", dynamic_load=False
+        mesh_device, checkpoint_name=None, gemma_path=default_ltx_gemma(), mode="av", dynamic_load=False
     )
     pair = pipe.gemma_encoder_pair
     pair.checkpoint_name = ckpt
-    pair.load_embeddings_connectors(lambda: _read_connector_checkpoint(ckpt))
+    for module, spec in pair.module_specs:
+        if module is not pair.gemma_encoder:
+            cache.load_model(module, **spec)
 
     name = os.path.basename(ckpt).removesuffix(".safetensors")
     modules = {
