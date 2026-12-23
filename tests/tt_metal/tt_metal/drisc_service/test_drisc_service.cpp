@@ -49,12 +49,19 @@ namespace {
 namespace abi = internal::drisc_service::abi;
 using internal::drisc_service::Client;
 using internal::drisc_service::Copy;
+using internal::drisc_service::device_page_bytes;
+using internal::drisc_service::device_page_done_word;
+using internal::drisc_service::device_page_holds_acked_word;
+using internal::drisc_service::device_page_retired_word;
+using internal::drisc_service::DeviceCommand;
 using internal::drisc_service::DeviceControlPage;
+using internal::drisc_service::DeviceSeat;
 using internal::drisc_service::DriscCore;
 using internal::drisc_service::IssuePath;
 using internal::drisc_service::max_mpfe_weight;
 using internal::drisc_service::MpfeWeights;
 using internal::drisc_service::num_nocs;
+using internal::drisc_service::queue_capacity;
 using internal::drisc_service::Seat;
 using internal::drisc_service::seat_of;
 using internal::drisc_service::SeatClient;
@@ -1592,6 +1599,148 @@ TEST_F(DriscService, DevicePageSeatRefusesHostIssue) {
         EXPECT_ANY_THROW(std::ignore = seat.issue_batch(std::span<const Copy>(&copy, 1))) << "noc=" << noc;
         EXPECT_EQ(seat.in_flight(), 0u) << "noc=" << noc;
     }
+}
+
+// Tensix-driven seats: start, stop, discard and long lists.
+class DriscServiceDeviceDriven : public DriscService, public ::testing::WithParamInterface<std::optional<uint32_t>> {};
+INSTANTIATE_TEST_SUITE_P(
+    SeatNocAndNoc0, DriscServiceDeviceDriven, ::testing::Values(std::nullopt, std::optional(0u), std::optional(2u)));
+
+TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
+    constexpr uint32_t bank = 0;
+    constexpr uint32_t noc = 1;
+    constexpr uint64_t page_addr = MEM_L1_SIZE / 2;
+    constexpr uint64_t dst_addr = page_addr + num_nocs * device_page_bytes;
+    constexpr uint32_t short_entries = 8;
+    constexpr uint32_t short_bytes = 4 * 1024;
+    constexpr uint32_t short_total = short_entries * short_bytes;
+    // More entries than a byte counts.
+    constexpr uint32_t long_entries = 1024;
+    constexpr uint32_t long_bytes = abi::CHUNK_SIZE;
+    constexpr uint32_t long_total = long_entries * long_bytes;
+    constexpr uint64_t long_src = dram_test_offset + short_total;
+    constexpr uint64_t short_list_addr = long_src + long_total;
+    constexpr uint64_t long_list_addr = short_list_addr + short_entries * sizeof(DeviceCommand);
+    constexpr std::chrono::milliseconds quiet{20};
+
+    const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
+    const auto read_tensix = [&](void* data, uint64_t addr, uint32_t size) {
+        device().umd.read_from_device(data, chip_id, tensix, addr, size);
+    };
+    const auto clear_tensix = [&](uint64_t addr, uint32_t size) {
+        const std::vector<uint8_t> zeros(size);
+        device().umd.write_to_device(zeros.data(), size, chip_id, tensix, addr);
+    };
+    clear_tensix(page_addr, num_nocs * device_page_bytes);
+    clear_tensix(dst_addr, short_total);
+
+    Client client(device().umd, chip_id, {bank}, IssuePath::Shared, {}, [&](uint32_t, uint32_t seat_noc) {
+        return DeviceControlPage{
+            .local_addr = page_addr + seat_noc * device_page_bytes,
+            .noc_xy_addr = abi::noc_xy(tensix.x, tensix.y),
+            .paced = true,
+            .noc0_write_vc = seat_noc == noc ? GetParam() : std::nullopt};
+    });
+    SeatClient& seat = client.seat(bank, noc);
+    const DeviceSeat slot = seat.device_seat();
+    EXPECT_ANY_THROW((void)seat.issue({client.dram(bank, 0), client.l1(tensix, dst_addr), short_bytes}));
+
+    // Entries of the long list share one destination.
+    const uint64_t bank_base = device().bank_offset(bank);
+    const auto list = [&](uint64_t src, uint32_t entries, uint32_t bytes, bool one_destination) {
+        std::vector<DeviceCommand> commands;
+        for (uint32_t i = 0; i < entries; i++) {
+            commands.push_back(bank_copy_command(
+                slot,
+                bank_base + src + uint64_t{i} * bytes,
+                tensix.x,
+                tensix.y,
+                dst_addr + (one_destination ? 0 : i * bytes),
+                bytes));
+        }
+        return commands;
+    };
+    const uint64_t nonce = next_nonce();
+    std::vector<uint32_t> words(short_total / sizeof(uint32_t));
+    fill_pattern(words.data(), short_total, nonce, bank, dram_test_offset);
+    device().write_dram(bank, dram_test_offset, words.data(), short_total);
+    const std::vector<DeviceCommand> short_list = list(dram_test_offset, short_entries, short_bytes, false);
+    const std::vector<DeviceCommand> long_list = list(long_src, long_entries, long_bytes, true);
+    device().write_dram(bank, short_list_addr, short_list.data(), short_entries * sizeof(DeviceCommand));
+    device().write_dram(bank, long_list_addr, long_list.data(), long_entries * sizeof(DeviceCommand));
+    const DeviceCommand run_short = bank_list_command(slot, bank_base + short_list_addr, short_entries);
+    const DeviceCommand run_long = bank_list_command(slot, bank_base + long_list_addr, long_entries);
+
+    const DriscCore core = device().core(seat_of(seat));
+    uint32_t posted = 0;
+    const auto post = [&](const DeviceCommand& command) {
+        core.write_l1(
+            slot.command_queue_addr + (posted % queue_capacity) * sizeof(command), command.data(), sizeof(command));
+        core.write_l1_u32(slot.doorbell_addr, ++posted);
+    };
+    const auto page = [&](uint32_t word) {
+        uint32_t value = 0;
+        read_tensix(&value, page_addr + noc * device_page_bytes + word * sizeof(uint32_t), sizeof(value));
+        return value;
+    };
+    const auto done = [&](uint32_t count) {
+        return wait_until(reply_timeout, [&] { return page(device_page_done_word) == count; });
+    };
+    uint32_t holds = 0;
+    const auto start = [&] { core.write_l1_u32(slot.run_addr, 1); };
+    const auto stop = [&] {
+        core.write_l1_u32(slot.run_addr, 0);
+        core.write_l1_u32(slot.holds_addr, ++holds);
+        return wait_until(reply_timeout, [&] { return page(device_page_holds_acked_word) == holds; });
+    };
+    const auto landed = [&] { return page(device_page_retired_word); };
+    const auto check_short = [&] {
+        read_tensix(words.data(), dst_addr, short_total);
+        EXPECT_EQ(pattern_mismatch(words.data(), short_total, nonce, bank, dram_test_offset), "");
+    };
+
+    post(run_short);
+    std::this_thread::sleep_for(quiet);
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    EXPECT_EQ(page(device_page_done_word), 0u);
+    read_tensix(words.data(), dst_addr, short_total);
+    EXPECT_TRUE(std::ranges::all_of(words, [](uint32_t w) { return w == 0; })) << "copied before a start";
+    EXPECT_EQ(landed(), 0u);
+
+    start();
+    EXPECT_EQ(seat.run_count(), 1);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    check_short();
+    EXPECT_EQ(landed(), short_total);
+
+    // Stop part way: only whole copies landed.
+    post(run_long);
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    const uint32_t stopped_at = landed();
+    EXPECT_GT(stopped_at, short_total);
+    EXPECT_LT(stopped_at, short_total + long_total) << "the stop came after the list ended";
+    EXPECT_EQ((stopped_at - short_total) % long_bytes, 0u);
+    EXPECT_EQ(page(device_page_done_word), posted - 1);
+    std::this_thread::sleep_for(quiet);
+    EXPECT_EQ(landed(), stopped_at) << "copied after a stop";
+
+    core.write_l1_u32(slot.discard_addr, posted);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    start();
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    EXPECT_EQ(landed(), stopped_at) << "copied a discarded list";
+
+    clear_tensix(dst_addr, short_total);
+    post(run_short);
+    start();
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    check_short();
+    EXPECT_EQ(landed(), stopped_at + short_total);
+
+    post(run_long);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    EXPECT_EQ(landed(), stopped_at + short_total + long_total);
 }
 
 }  // namespace
