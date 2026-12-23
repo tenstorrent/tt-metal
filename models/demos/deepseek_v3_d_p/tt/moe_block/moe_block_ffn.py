@@ -184,66 +184,6 @@ _CACHE_LISTINGS: dict = {}  # cache dir -> {tensor name: tensorbin}: one directo
 _ROUTED_DTYPE_TAG = {ttnn.bfloat4_b: "BFLOAT4_B", ttnn.bfloat8_b: "BFLOAT8_B"}
 
 
-def _cache_dir_writable(cache: Path) -> bool:
-    try:
-        cache.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return False
-    return os.access(cache, os.W_OK)
-
-
-def _head_cache_stem(layer_idx: int, head_key: tuple, sp_axis: int) -> str:
-    gx, gy, mt, kb, dtype_s = head_key
-    dt = dtype_s.rsplit(".", 1)[-1]
-    return f"layer_{layer_idx}.moe_head.{gx}x{gy}_mt{mt}_kb{kb}_{dt}_sp{sp_axis}"
-
-
-def _head_cache_paths(cache: Path, layer_idx: int, head_key: tuple, sp_axis: int) -> dict[str, Path]:
-    stem = _head_cache_stem(layer_idx, head_key, sp_axis)
-    return {field: cache / f"{stem}.{field}.tensorbin" for field in ("w", "w_router", "router_bias", "router_index")}
-
-
-def _tail_cache_path(cache: Path, layer_idx: int, sp_axis: int) -> Path:
-    return cache / f"layer_{layer_idx}.moe_tail.w_up_sp{sp_axis}.tensorbin"
-
-
-def _load_cached_head(mesh, cache: Path, layer_idx: int, head_key: tuple, sp_axis: int):
-    paths = _head_cache_paths(cache, layer_idx, head_key, sp_axis)
-    if not all(fp.is_file() for fp in paths.values()):
-        return None
-    loaded = {k: ttnn.load_tensor(str(fp), device=mesh) for k, fp in paths.items()}
-    return moe_block_utils.MoEHeadWeights(
-        loaded["w"], loaded["w_router"], loaded["router_bias"], loaded["router_index"]
-    )
-
-
-def _dump_cached_head(cache: Path, layer_idx: int, head_key: tuple, sp_axis: int, head) -> None:
-    if not _cache_dir_writable(cache):
-        return
-    paths = _head_cache_paths(cache, layer_idx, head_key, sp_axis)
-    try:
-        for field, fp in paths.items():
-            if not fp.is_file():
-                ttnn.dump_tensor(str(fp), getattr(head, field), mode=ttnn.DumpTensorMode.LOCAL)
-    except (OSError, RuntimeError) as exc:
-        logger.debug(f"MoE block layer {layer_idx}: skipping head weight cache dump to {cache}: {exc}")
-
-
-def _load_cached_tail(mesh, cache: Path, layer_idx: int, sp_axis: int):
-    fp = _tail_cache_path(cache, layer_idx, sp_axis)
-    return ttnn.load_tensor(str(fp), device=mesh) if fp.is_file() else None
-
-
-def _dump_cached_tail(cache: Path, layer_idx: int, sp_axis: int, w_up) -> None:
-    fp = _tail_cache_path(cache, layer_idx, sp_axis)
-    if fp.is_file() or not _cache_dir_writable(cache):
-        return
-    try:
-        ttnn.dump_tensor(str(fp), w_up, mode=ttnn.DumpTensorMode.LOCAL)
-    except (OSError, RuntimeError) as exc:
-        logger.debug(f"MoE block layer {layer_idx}: skipping tail weight cache dump to {cache}: {exc}")
-
-
 def _cache_routed_experts(
     mesh,
     layer_idx: int,
@@ -477,6 +417,7 @@ class TtMoEBlockFfn:
             lay.engine_rows,
             lay.row_tiles_per_core,
             lay.k_step_tiles,
+            self.dims.latent_dim is not None and lay.row_chunks > 1,
             str(block.dtypes.shared_weights),
         )
         return head, self._routed_key(self._routed_layout(block))
@@ -659,12 +600,6 @@ class TtMoEBlockFfn:
         res = block.resources
         t0 = time.time()
         head, w_up = self._heads.get(head_key), self._w_up
-        head_cache = self.cache if self.host_sd is None else None
-        if head_cache is not None:
-            if head is None:
-                head = _load_cached_head(self.mesh, head_cache, self.layer_idx, head_key, self.options.sp_axis)
-            if self.dims.latent_dim is not None and w_up is None:
-                w_up = _load_cached_tail(self.mesh, head_cache, self.layer_idx, self.options.sp_axis)
         need_host = head is None or (self.dims.latent_dim is not None and w_up is None)
         fut, pool = None, None
         if need_host and self.host_sd is None:
@@ -707,14 +642,10 @@ class TtMoEBlockFfn:
                     dtypes=block.dtypes,
                     accumulators=block.accumulators,
                 )
-                if head_cache is not None:
-                    _dump_cached_head(head_cache, self.layer_idx, head_key, self.options.sp_axis, head)
             if w_up is None and "latent_up" in w:
                 w_up = ttnn.experimental.moe_block.prepare_moe_tail_weights(
                     host("latent_up"), host("latent_norm"), resources=res, row_blocks=block.row_blocks
                 )
-                if head_cache is not None:
-                    _dump_cached_tail(head_cache, self.layer_idx, self.options.sp_axis, w_up)
             del w
         self._heads[head_key], self._w_up = head, w_up
         gidx, w_gu, w_d = routed

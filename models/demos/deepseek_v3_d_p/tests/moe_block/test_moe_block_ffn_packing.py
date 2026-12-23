@@ -250,8 +250,6 @@ def test_cold_cache_writes_routed_tensorbins_and_drops_host_sd(ops, monkeypatch,
 
     monkeypatch.setattr(mbf, "_cache_routed_experts", fake_cache_routed)
     monkeypatch.setattr(mbf.TtMoEBlockFfn, "_routed", spy_routed)
-    monkeypatch.setattr(mbf, "_load_cached_head", lambda *a, **kw: None)
-    monkeypatch.setattr(mbf, "_dump_cached_head", lambda *a, **kw: None)
 
     sd = _sd(False)
     partial_sd = {"routed_expert_weights": sd["routed_expert_weights"]}
@@ -293,45 +291,3 @@ def test_partial_host_sd_falls_back_to_adapter_without_keyerror(ops, monkeypatch
     ffn = mbf.TtMoEBlockFfn(SimpleNamespace(shape=(8, 4)), _cfg(False), layer_idx=1, state_dict=partial_sd)
     w = ffn._weights(_block(_lay()))
     assert w.head is not None and len(ops.heads) == 1
-
-
-def test_head_cache_hit_skips_checkpoint_and_prepare(ops, monkeypatch, tmp_path):
-    """A warm MoEHeadWeights cache hit skips host_weights() and prepare_moe_head_weights()."""
-    store = {}
-
-    def fake_load_head(mesh, cache, layer_idx, head_key, sp_axis):
-        return store.get((cache, layer_idx, head_key, sp_axis))
-
-    def fake_dump_head(cache, layer_idx, head_key, sp_axis, head):
-        store[(cache, layer_idx, head_key, sp_axis)] = head
-
-    host_calls = []
-    sd = _sd(False)
-    adapter = SimpleNamespace(
-        moe_block_nonrouted_weights=lambda layer_idx, hf_config=None: (
-            host_calls.append(layer_idx)
-            or {
-                "router_weight": sd["gate_weights"]["weight"].float(),
-                "router_bias": sd["gate_weights"]["e_score_correction_bias"].float(),
-                "gate": sd["shared_expert_weights"]["gate_proj"].float(),
-                "up": sd["shared_expert_weights"]["up_proj"].float(),
-                "down": sd["shared_expert_weights"]["down_proj"].float(),
-            }
-        )
-    )
-    monkeypatch.setattr(mbf, "model_adapter", lambda cfg: adapter)
-    monkeypatch.setattr(mbf, "block_order_perm", lambda mesh, epc, sp_axis=0: torch.arange(E, dtype=torch.long))
-    monkeypatch.setattr(mbf, "device_sources", lambda *a, **kw: ["dev_src"])
-    monkeypatch.setattr(mbf, "_load_cached_head", fake_load_head)
-    monkeypatch.setattr(mbf, "_dump_cached_head", fake_dump_head)
-
-    blk = _block(_lay())
-    ffn1 = mbf.TtMoEBlockFfn(SimpleNamespace(shape=(8, 4)), _cfg(False), layer_idx=2, cache_path=tmp_path)
-    w1 = ffn1._weights(blk)
-    assert len(host_calls) == 1 and len(ops.heads) == 1
-
-    ffn2 = mbf.TtMoEBlockFfn(SimpleNamespace(shape=(8, 4)), _cfg(False), layer_idx=2, cache_path=tmp_path)
-    w2 = ffn2._weights(blk)
-    assert w2.head == w1.head
-    assert len(host_calls) == 1, "warm head cache hit must not re-read checkpoint"
-    assert len(ops.heads) == 1, "warm head cache hit must not re-run prepare_moe_head_weights"
