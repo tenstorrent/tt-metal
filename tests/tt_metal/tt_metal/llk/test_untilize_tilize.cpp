@@ -1524,7 +1524,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDest) {
 }
 
 // Unpack-to-dest tilize with a nonzero input_tile_index per tile row (tilize_across_tile_rows.cpp), so the
-// cross-tile-row L1 offset goes through _llk_unpack_tilize_to_dest_set_src_offset_.
+// cross-tile-row L1 offset goes through the TILIZE_SRC_ADDR_OFFSET write in _llk_unpack_tilize_to_dest_.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDestCrossTileRows) {
     for (bool dst_full_sync_en : {true, false}) {
         run_quasar_tilize_untilize_test(

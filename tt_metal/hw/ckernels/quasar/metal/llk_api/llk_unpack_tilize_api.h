@@ -151,14 +151,13 @@ inline void llk_unpack_tilize_to_dest(
         get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
     LLK_ASSERT(num_tiles <= dest_section_tiles, "unpack tilize to dest: num_tiles exceeds the DEST section capacity");
     LLK_ASSERT(offset + num_tiles <= block_c_tiles, "unpack tilize to dest: the tiles must lie within one block row");
-    _llk_unpack_tilize_to_dest_set_src_offset_(tensor_shape, l1_base_idx);
-    _llk_unpack_tilize_to_dest_(offset, 0 /*dst_tile_idx*/, num_tiles);
+    _llk_unpack_tilize_to_dest_(l1_base_idx, offset, 0 /*dst_tile_idx*/, num_tiles, tensor_shape);
 }
 
 /**
  * @brief No-op on Quasar — tilize teardown is not required.
  *
- * Safe because tilize leaves the face/row counters at zero and every later op programs the state it reads.
+ * Safe because every later op's unpack init clears the face indices tilize leaves set and programs the state it reads.
  */
 inline void llk_unpack_tilize_uninit([[maybe_unused]] const std::uint32_t operand) {}
 

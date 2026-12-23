@@ -42,6 +42,9 @@ inline void _llk_unpack_tilize_to_dest_init_(const std::uint32_t full_ct_dim, co
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
+    // Unpack tilize to DEST leaves the UNP_A face indices set, so every unpack init clears them.
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
     LLK_ASSERT(tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM, "unpack-tilize to DEST supports 32x32 tiles only");
 
     ckernel::unpack::unpack_tilize_cfg_u unpk_cfg = {};
@@ -57,24 +60,9 @@ inline void _llk_unpack_tilize_to_dest_init_(const std::uint32_t full_ct_dim, co
 }
 
 /**
- * @brief Sets the L1 offset of the current row of tiles: the Z counter walks tiles across a row, not between rows.
- *
- * Drains UNPACK0 first, since the previous row's UNPACR_TILIZE may still be reading this CFG word.
- *
- * @param tensor_shape: Tile shape
- * @param l1_base_idx: Offset of the current row of tiles, in tile-width rows of the L1 buffer
- * @note Call once per row of tiles, before the @ref _llk_unpack_tilize_to_dest_ calls that tilize that row.
- */
-inline void _llk_unpack_tilize_to_dest_set_src_offset_(const TensorShape& tensor_shape, const std::uint32_t l1_base_idx)
-{
-    _llk_stall_cfg_on_<p_stall::UNPACK0>();
-    cfg_rmw(THCON_UNPACKER0_REG0_TILIZE_SRC_ADDR_OFFSET_RMW, l1_base_idx * tensor_shape.num_faces_c_dim);
-}
-
-/**
  * @brief Points the L1 and DEST counters at the first tile of a run.
  *
- * @param l1_tile_idx: Column index of the first tile within the row set by @ref _llk_unpack_tilize_to_dest_set_src_offset_
+ * @param l1_tile_idx: Column index of the first tile within its row of tiles
  * @param dst_tile_idx: DEST tile index of the first tile, relative to the section base
  */
 inline void _llk_unpack_tilize_to_dest_set_counters_(const std::uint32_t l1_tile_idx, const std::uint32_t dst_tile_idx)
@@ -91,32 +79,36 @@ inline void _llk_unpack_tilize_to_dest_set_counters_(const std::uint32_t l1_tile
 }
 
 /**
- * @brief Unpack-tilizes num_tiles tiles of the current row into DEST tiles [dst_tile_idx, dst_tile_idx + num_tiles) of
+ * @brief Unpack-tilizes num_tiles tiles of one row of tiles into DEST tiles [dst_tile_idx, dst_tile_idx + num_tiles) of
  *        the current section. No synchronization: bracket with the section handshake.
  *
- * @param l1_tile_idx: Column index of the first tile within the row set by @ref _llk_unpack_tilize_to_dest_set_src_offset_
+ * @param l1_base_idx: Offset of the row of tiles, in tile-width rows of the L1 buffer
+ * @param l1_tile_idx: Column index of the first tile within that row
  * @param dst_tile_idx: DEST tile index of the first tile, relative to the section base. dst_tile_idx + num_tiles must
  *        not exceed the section capacity (@ref get_dest_max_tiles). Pack reads the tiles back from the same indices.
  * @param num_tiles: Tiles to unpack, at least 1
+ * @param tensor_shape: Tile shape
  * @note Call @ref _llk_unpack_tilize_to_dest_init_ before this function.
  * @note Issues no MOP: one UNPACR_TILIZE per tile, each stepping the source and DEST Z counters by one tile, and the
  *       last one resets the counters.
- * @note Leaves the UNP_A source and DEST face index at 0 on return. The run addresses L1 and DEST through them and
- *       the Z counter steps the DEST one per tile, while the tile placers of the other unpack families set only TILE_SEL,
- *       so a leftover would shift their first tile, in this program or the next one on the core (tt-metal #62275).
+ * @note Leaves the UNP_A source and DEST face index set on return. Every unpack init clears them, since the tile
+ *       placers of the other unpack families set only TILE_SEL and a leftover would shift their first tile (tt-metal #62275).
  */
-inline void _llk_unpack_tilize_to_dest_(const std::uint32_t l1_tile_idx, const std::uint32_t dst_tile_idx, const std::uint32_t num_tiles)
+inline void _llk_unpack_tilize_to_dest_(
+    const std::uint32_t l1_base_idx,
+    const std::uint32_t l1_tile_idx,
+    const std::uint32_t dst_tile_idx,
+    const std::uint32_t num_tiles,
+    const TensorShape& tensor_shape)
 {
     LLK_ASSERT(num_tiles >= 1, "num_tiles must be at least 1");
+    // The Z counter walks tiles within a row, so the row goes through the L1 offset register.
+    cfg_rmw(THCON_UNPACKER0_REG0_TILIZE_SRC_ADDR_OFFSET_RMW, l1_base_idx * tensor_shape.num_faces_c_dim);
     _llk_unpack_tilize_to_dest_set_counters_(l1_tile_idx, dst_tile_idx);
     for (std::uint32_t tile = 1; tile < num_tiles; tile++)
     {
         TTI_UNPACR_TILIZE(
             0 /*reserved*/, 0 /*Cntr_Reset_Mask*/, 1 /*dst Z inc*/, 1 /*src Z inc*/, p_unpacr::UNP_DEST, BFD_ID_UNP0, 0 /*no dvalid*/);
     }
-    TTI_UNPACR_TILIZE(
-        0 /*reserved*/, 1 /*Cntr_Reset_Mask*/, 0 /*dst Z inc*/, 0 /*src Z inc*/, p_unpacr::UNP_DEST, BFD_ID_UNP0, 0 /*no dvalid*/);
-    // Clear the face index the run addressed through (see the @note above).
-    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
+    TTI_UNPACR_TILIZE(0 /*reserved*/, 1 /*Cntr_Reset_Mask*/, 0 /*dst Z inc*/, 0 /*src Z inc*/, p_unpacr::UNP_DEST, BFD_ID_UNP0, 0 /*no dvalid*/);
 }
