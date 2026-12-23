@@ -206,6 +206,7 @@ struct SolStepState {
     uint32_t pv_stride = 0;
     bool mm_fmt = false;
     bool v_waited = false;
+    bool use_exact_exp = false;
     uint32_t v_wait_tiles = 0;
     uint32_t s6_next = 0;
 };
@@ -282,11 +283,13 @@ static __attribute__((noinline, noclone)) void sol_s1_flush(SolStepState<kDst, k
     st.uu_tiles = 0;
 }
 
-// Pack-thread 21-bit accurate exp_21f on Blackhole (15 instrs/iter on FP32 DEST, 16 on BF16 DEST).
-// Programs LREG12 = scale / ln(2), LREG13 = c2, LREG14 = 127.0f (exact) or 133.0f (approx: exact * 2^6 = * 64),
-// hoists polynomial coefficients LREG6/LREG7, and records the per-vector body once into TRISC2 replay slots 0..15.
+// Pack-thread 21-bit accurate exp_21f on Blackhole (16 instrs/iter, fits TRISC2 replay slots 0..15).
+// Programs LREG12 = scale / ln(2), LREG13 = c2, LREG14 = bias_bf16 (127.0f = 0x42fe exact, 133.0f = 0x4305
+// approx * 64, or 105.0f = 0x42d2 approx * 2^-22 matching Schraudolph's 2^-28 exact octaves), hoists
+// polynomial coefficients LREG6/LREG7, and rounds FP32->BF16 RNE unconditionally so cb_qkt_im (BF16) and
+// cb_sum_in (Float32) receive bit-identical P_bf16 with zero truncation bias.
 template <uint32_t scale_fp32>
-ALWI void sol_exp_21f_packthread_init(const bool apply_col_bias) {
+ALWI void sol_exp_21f_packthread_init(const uint16_t bias_bf16) {
 #ifdef TRISC_PACK
     ckernel::sfpu::_init_sfpu_config_reg();
     ckernel::math::reset_counters(p_setrwc::SET_ABD_F);
@@ -301,9 +304,11 @@ ALWI void sol_exp_21f_packthread_init(const bool apply_col_bias) {
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0x27ac);
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0xa418);
     TTI_SFPCONFIG(0, p_sfpu::LREG13, 0);
-    // LREG14 = exponent bias: 127.0f (0x42fe) for exact, 133.0f (0x4305 = 127 + 6) for exact * 64 on approx.
-    if (apply_col_bias) {
+    // LREG14 = exponent bias (127.0f exact, 133.0f approx * 64, or 105.0f approx * 2^-22).
+    if (bias_bf16 == 0x4305u) {
         TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0x4305);
+    } else if (bias_bf16 == 0x42d2u) {
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0x42d2);
     } else {
         TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0x42fe);
     }
@@ -313,7 +318,7 @@ ALWI void sol_exp_21f_packthread_init(const bool apply_col_bias) {
     TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, 0x5ada);
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATA, 0x3c02);
 
-    constexpr int kBodyLen = DST_ACCUM_MODE ? 15 : 16;
+    constexpr int kBodyLen = 16;
     ckernel::load_replay_buf(0, kBodyLen, [] {
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
         TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LREG14, p_sfpu::LREG3, 0);
@@ -329,26 +334,24 @@ ALWI void sol_exp_21f_packthread_init(const bool apply_col_bias) {
         TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG1, 0);
         TTI_SFPAND(p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LREG0, 1);
         TTI_SFPSETEXP(0, p_sfpu::LREG1, p_sfpu::LREG0, 2);
-        if constexpr (!DST_ACCUM_MODE) {
-            TTI_SFP_STOCH_RND(
-                sfpi::SFPSTOCHRND_RND_EVEN,
-                0,
-                p_sfpu::LCONST_0,
-                p_sfpu::LREG0,
-                p_sfpu::LREG0,
-                sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        }
+        TTI_SFP_STOCH_RND(
+            sfpi::SFPSTOCHRND_RND_EVEN,
+            0,
+            p_sfpu::LCONST_0,
+            p_sfpu::LREG0,
+            p_sfpu::LREG0,
+            sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
     });
     TTI_SFPNOP;
 #else
-    (void)apply_col_bias;
+    (void)bias_bf16;
 #endif
 }
 
 ALWI void sol_exp_21f_packthread_tile(const uint32_t idst) {
 #ifdef TRISC_PACK
-    constexpr int kBodyLen = DST_ACCUM_MODE ? 15 : 16;
+    constexpr int kBodyLen = 16;
     _llk_math_eltwise_unary_sfpu_params_(
         []() {
 #pragma GCC unroll 8
@@ -381,11 +384,17 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         tile_regs_commit();
         tile_regs_wait();
 #if EXP_APPROX_MODE
-        PACK((llk_pack_relu_config(ReluConfig::zero())));
-        constexpr int iterations = 32;
-        constexpr VectorMode vector_mode_exp = VectorMode::None;
-        for (uint32_t i = 0; i < st.uu_tiles; ++i) {
-            exp_packthread_tile<true, false, InputClamping::None, iterations>(i, vector_mode_exp);
+        if (st.use_exact_exp) {
+            for (uint32_t i = 0; i < st.uu_tiles; ++i) {
+                sol_exp_21f_packthread_tile(i);
+            }
+        } else {
+            PACK((llk_pack_relu_config(ReluConfig::zero())));
+            constexpr int iterations = 32;
+            constexpr VectorMode vector_mode_exp = VectorMode::None;
+            for (uint32_t i = 0; i < st.uu_tiles; ++i) {
+                exp_packthread_tile<true, false, InputClamping::None, iterations>(i, vector_mode_exp);
+            }
         }
 #else
         for (uint32_t i = 0; i < st.uu_tiles; ++i) {
@@ -455,7 +464,9 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         }
 
 #if EXP_APPROX_MODE
-        PACK((llk_pack_relu_config(ReluConfig::none())));
+        if (!st.use_exact_exp) {
+            PACK((llk_pack_relu_config(ReluConfig::none())));
+        }
 #endif
         if (st.batch_completes) {
             PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
@@ -927,26 +938,26 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     st.v_wait_tiles = kKvSlotTiles;
 
 #if EXP_APPROX_MODE
-    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
-    PACK({
-        // Exact * 64 (= 2^6) on approx branch by shifting Schraudolph octave bias 28 -> 22.
-        constexpr uint32_t kExpOctavesExact = 28;
-        constexpr uint32_t kExpOctavesApprox = 22;
-        constexpr float exp_c_exact = 32500.818359375f - 256.0f * kExpOctavesExact;
-        constexpr float exp_c_approx = 32500.818359375f - 256.0f * kExpOctavesApprox;
-        constexpr uint32_t exp_c_exact_bits = __builtin_bit_cast(uint32_t, exp_c_exact);
-        constexpr uint32_t exp_c_approx_bits = __builtin_bit_cast(uint32_t, exp_c_approx);
-        if (apply_col_bias) {
-            TTI_SFPLOADI(0, 0xA, exp_c_approx_bits & 0xFFFF);
-            TTI_SFPLOADI(0, 0x8, exp_c_approx_bits >> 16);
-        } else {
+    if (apply_col_bias) {
+        // Use accurate exp_21f on the sparse approx branch (~9% of tiles at 15s) with bias 127 - 22 = 105 (0x42d2)
+        // so P_ap = 2^-22 * exp(...) = 64 * 2^-28 * exp(...) matches exact Schraudolph's 2^-28 scale exactly
+        // without Schraudolph's +/-3% piecewise-linear ripple on 64-token pooled blocks.
+        st.use_exact_exp = true;
+        sol_exp_21f_packthread_init<scale_fp32>(0x42d2u);
+    } else {
+        st.use_exact_exp = false;
+        exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+        PACK({
+            constexpr uint32_t kExpOctavesExact = 28;
+            constexpr float exp_c_exact = 32500.818359375f - 256.0f * kExpOctavesExact;
+            constexpr uint32_t exp_c_exact_bits = __builtin_bit_cast(uint32_t, exp_c_exact);
             TTI_SFPLOADI(0, 0xA, exp_c_exact_bits & 0xFFFF);
             TTI_SFPLOADI(0, 0x8, exp_c_exact_bits >> 16);
-        }
-        TTI_SFPCONFIG(0, 13, 0);
-    })
+            TTI_SFPCONFIG(0, 13, 0);
+        })
+    }
 #else
-    sol_exp_21f_packthread_init<scale_fp32>(apply_col_bias);
+    sol_exp_21f_packthread_init<scale_fp32>(apply_col_bias ? 0x4305u : 0x42feu);
 #endif
     {
         constexpr auto s5_flush = sol_s5_flush<
