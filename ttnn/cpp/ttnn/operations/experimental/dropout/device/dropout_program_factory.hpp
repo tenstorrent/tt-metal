@@ -30,8 +30,8 @@ struct DropoutProgramFactory {
 };
 
 struct DropoutMeshWorkloadFactory {
-    // The devices' programs differ only in the compute kernels' per-core seeds (each device offsets the seed by its
-    // id), so each range runs one program with those seeds as per-device run args.
+    // The devices' programs differ only in the compute kernels' seed (each device offsets the seed by its id; every
+    // core of a device gets the same one), so each range runs one program with that seed as a per-device run arg.
     static constexpr bool uses_per_device_run_args = true;
 
     static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
@@ -41,7 +41,7 @@ struct DropoutMeshWorkloadFactory {
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
     // Called once per range: DropoutProgramFactory's run args for the range's first device as the base, plus every
-    // device's per-core seeds.
+    // device's seed.
     static ttnn::device_operation::RangeRunArgs override_runtime_arguments(
         const DropoutParams& operation_attributes,
         const DropoutInputs& tensor_args,

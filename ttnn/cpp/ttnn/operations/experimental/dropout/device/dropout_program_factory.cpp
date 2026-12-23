@@ -372,10 +372,8 @@ ttnn::device_operation::ProgramArtifacts DropoutProgramFactory::create_program_a
     uint32_t uscale = std::bit_cast<uint32_t>(args.scale);
 
     // Convert probability (args.prob) to integer representation
-    // An element drops when its 31-bit draw is below prob_int. INT_MAX itself is a draw, so probability 1 takes 2^31,
-    // which every draw is below.
-    uint32_t prob_int =
-        args.prob >= 1.0f ? (1u << 31) : static_cast<uint32_t>(static_cast<double>(INT_MAX) * args.prob);
+    // An element drops when its 31-bit draw is below prob_int; dropout_keyed_tile takes INT_MAX as probability 1.
+    uint32_t prob_int = static_cast<uint32_t>(static_cast<double>(INT_MAX) * args.prob);
 
     // Group 1 compile-time arguments
     KernelSpec::CompileTimeArgs compute_group_1_args = {

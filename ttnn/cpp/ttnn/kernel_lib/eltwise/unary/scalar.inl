@@ -79,7 +79,8 @@ struct Dropout : PrngSeedTag, UnaryOp<Dropout<Slot>, Slot> {
 
 // DropoutKeyed — counter-based dropout. Tile i of the chain is tile start_tile + i of the stream, and its mask
 // is a function of (seed, that tile index, element position) alone, so it does not depend on which core runs
-// it or on what ran before. Nothing is seeded, so init is an ordinary static SFPU init.
+// it or on what ran before. On Wormhole and Blackhole nothing is seeded, so init is an ordinary static SFPU init.
+// Quasar has no counter hash: each tile there drains and reseeds the SFPU PRNG that other random ops share.
 template <Dst Slot>
 struct DropoutKeyed : UnaryOp<DropoutKeyed<Slot>, Slot> {
     uint32_t probability;
