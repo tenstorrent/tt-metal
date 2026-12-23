@@ -8,11 +8,10 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/global_semaphore.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
-#include "cpp/ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
-#include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
@@ -100,7 +99,7 @@ void kernel_main() {
     uint32_t opposite_core_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
     uint32_t opposite_core_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
     bool use_barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    size_t barrier_sem = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::barrier);
+    GlobalSemaphore barrier_sem(get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::barrier));
     const bool is_forward = get_arg_val<uint32_t>(arg_idx++);
     const bool is_first_device_in_direction = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t num_targets_in_direction = get_arg_val<uint32_t>(arg_idx++);
@@ -123,7 +122,6 @@ void kernel_main() {
     const size_t fabric_mux_buffer_index_offset = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t fabric_mux_channel_id = get_arg_val<uint32_t>(arg_idx++);
     uint32_t termination_sync_id = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t termination_sync_address = get_semaphore(termination_sync_id);
     uint32_t local_fabric_mux_status_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_flow_control_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_teardown_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
@@ -138,53 +136,10 @@ void kernel_main() {
     constexpr uint32_t ct_idx =
         num_ct_args + 2 * (ccl_routing_utils::num_line_unicast_args + ccl_routing_utils::num_line_multicast_args);
 
-#ifdef INTERMEDIATE_IS_SHARDED
-    constexpr uint32_t ct_offset = 7;
-
-    using intermediate_tensor_shard_info = ShardedInfo<
-        get_compile_time_arg_val(ct_idx),       // Memory layout
-        get_compile_time_arg_val(ct_idx + 1),   // The number of sharding cores
-        get_compile_time_arg_val(ct_idx + 2),   // The page size we offset each write to
-        get_compile_time_arg_val(ct_idx + 3),   // The number of pages in each sharding row not including padding pages
-        get_compile_time_arg_val(ct_idx + 4),   // This defines times when contiguous pages can't be calculated
-        get_compile_time_arg_val(ct_idx + 5),   // pages_per_shard_x
-        get_compile_time_arg_val(ct_idx + 6)>;  // pages_per_shard_y
-
-    const auto [intermediate_mapping_table, intermediate_rt_increment] =
-        experimental::shard_addr_gen_utils::get_shard_map<intermediate_tensor_shard_info>(get_arg_addr(arg_idx));
-    experimental::ShardedAddrGen<intermediate_tensor_shard_info> intermediate_addrgen = {
-        .bank_base_address = intermediate_address, .shard_array = intermediate_mapping_table};
-
-    arg_idx += intermediate_rt_increment;
-
-#else
     constexpr auto intermediate_tensor_args = TensorAccessorArgs<ct_idx>();
-    constexpr uint32_t ct_offset = intermediate_tensor_args.num_compile_time_args();
-    auto intermediate_addrgen = TensorAccessor(intermediate_tensor_args, intermediate_address);
-#endif
-
-#ifdef OUTPUT_IS_SHARDED
-    using output_tensor_shard_info = ShardedInfo<
-        get_compile_time_arg_val(ct_idx + ct_offset),       // Memory layout
-        get_compile_time_arg_val(ct_idx + ct_offset + 1),   // The number of sharding cores
-        get_compile_time_arg_val(ct_idx + ct_offset + 2),   // The page size we offset each write to
-        get_compile_time_arg_val(ct_idx + ct_offset + 3),   // The number of pages in each sharding row not including
-                                                            // padding pages
-        get_compile_time_arg_val(ct_idx + ct_offset + 4),   // This defines times when contiguous pages can't be
-                                                            // calculated
-        get_compile_time_arg_val(ct_idx + ct_offset + 5),   // pages_per_shard_x
-        get_compile_time_arg_val(ct_idx + ct_offset + 6)>;  // pages_per_shard_y
-
-    const auto [output_mapping_table, output_rt_increment] =
-        experimental::shard_addr_gen_utils::get_shard_map<output_tensor_shard_info>(get_arg_addr(arg_idx));
-    experimental::ShardedAddrGen<output_tensor_shard_info> output_addrgen = {
-        .bank_base_address = output_address, .shard_array = output_mapping_table};
-
-    arg_idx += output_rt_increment;
-#else
-    constexpr auto output_tensor_args = TensorAccessorArgs<ct_idx + ct_offset>();
-    auto output_addrgen = TensorAccessor(output_tensor_args, output_address);
-#endif
+    const auto intermediate_accessor = TensorAccessor(intermediate_tensor_args, intermediate_address);
+    constexpr auto output_tensor_args = TensorAccessorArgs<intermediate_tensor_args.next_compile_time_args_offset()>();
+    const auto output_accessor = TensorAccessor(output_tensor_args, output_address);
 
     tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel>* mux_connection_handle;
     tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel> mux_connection;
@@ -243,7 +198,7 @@ void kernel_main() {
                     static_cast<uint32_t>(1)});  // increment 1
 
             uint64_t opposite_direction_barrier_sem_noc_addr_in_pkt =
-                safe_get_noc_addr(opposite_core_sem_noc0_x, opposite_core_sem_noc0_y, barrier_sem, 0);
+                safe_get_noc_addr(opposite_core_sem_noc0_x, opposite_core_sem_noc0_y, barrier_sem.address(), 0);
             fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
                 mux_connection_handle,
                 pkt_hdr_seminc,
@@ -252,8 +207,8 @@ void kernel_main() {
             // Exactly one increment arrives: the two workers sharing a link (Dk forward and Dk+1
             // backward) handshake with each other, so the target is structurally 1 and does not
             // depend on barrier_target_count.
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 1);
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 0);
+            barrier_sem.wait_min(1);
+            barrier_sem.set(0);
         }
     }
 
@@ -351,7 +306,7 @@ void kernel_main() {
                         uint32_t first_intermediate_tile_id =
                             intermediate_tile_id_start + intermediate_row_offset + intermediate_pages_read_in_row;
                         auto noc_address0 = tt::tt_fabric::linear::addrgen_detail::get_noc_address(
-                            intermediate_addrgen, first_intermediate_tile_id, 0);
+                            intermediate_accessor, first_intermediate_tile_id, 0);
 
                         intermediate_pages_read_in_row++;
                         if (intermediate_pages_read_in_row == slice_Wt) {
@@ -377,7 +332,7 @@ void kernel_main() {
                             }
 
                             auto noc_address1 = tt::tt_fabric::linear::addrgen_detail::get_noc_address(
-                                intermediate_addrgen, second_intermediate_tile_id, 0);
+                                intermediate_accessor, second_intermediate_tile_id, 0);
                             fabric_unicast_noc_scatter_write_with_state<UnicastScatterWriteUpdateMask::DstAddrs>(
                                 mux_connection_handle,
                                 pkt_scatter_hdr,
@@ -433,12 +388,16 @@ void kernel_main() {
                     uint32_t num_pages_to_read = std::min(tiles_remaining_to_read, tile_granularity);
 
                     cb_compute_output.wait_front(tile_granularity);
-                    uint32_t l1_read_addr = cb_compute_output.get_read_ptr();
+                    uint32_t l1_read_offset = 0;
                     for (uint32_t j = 0; j < num_pages_to_read; ++j) {
                         uint32_t output_tile_id = output_tile_id_start + tiles_read;
-                        uint64_t noc_write_addr = output_addrgen.get_noc_addr(output_tile_id);
-                        noc_async_write(l1_read_addr, noc_write_addr, page_size);
-                        l1_read_addr += page_size;
+                        noc_obj.async_write(
+                            cb_compute_output,
+                            output_accessor,
+                            page_size,
+                            {.offset_bytes = l1_read_offset},
+                            {.page_id = output_tile_id});
+                        l1_read_offset += page_size;
                         tiles_read++;
                     }
 
@@ -465,15 +424,13 @@ void kernel_main() {
     if (mux_connection_valid) {
         tt::tt_fabric::fabric_client_disconnect(*mux_connection_handle);
 
+        Semaphore<> termination_sync(termination_sync_id);
         if (is_termination_master) {
-            Semaphore<> termination_sync(termination_sync_id);
             termination_sync.wait(num_mux_clients - 1);
             tt::tt_fabric::fabric_endpoint_terminate(
                 fabric_mux_x, fabric_mux_y, fabric_mux_l1_base + fabric_mux_termination_signal_offset);
         } else {
-            uint64_t dest_addr =
-                safe_get_noc_addr(termination_master_noc_x, termination_master_noc_y, termination_sync_address, 0);
-            noc_semaphore_inc(dest_addr, 1);
+            termination_sync.up(noc_obj, termination_master_noc_x, termination_master_noc_y, 1);
             noc_obj.async_atomic_barrier();
         }
     }
