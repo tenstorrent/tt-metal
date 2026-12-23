@@ -493,8 +493,8 @@ def custom_reward(completions, **kwargs):
 The dispatcher automatically matches parameter names to available data:
 - `completions` — decoded completion strings (always available)
 - `prompts` — decoded prompt strings (always available)
-- `tool_responses` — for each completion, the decoded tool responses that the sampler appended, each with its
-  chat-template wrapper (empty with no tools)
+- `tool_responses` — for each completion, one decoded string for each tool turn that the sampler appended, with its
+  chat-template wrapper (empty with no tools). Two calls in one turn give one string with two `<tool_response>` blocks.
 - Any dataset column name (e.g. `answer`, `category`) — matched by name
 
 If the function declares `**kwargs`, all available data is passed. If it does not,
