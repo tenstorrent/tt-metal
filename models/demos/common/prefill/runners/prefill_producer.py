@@ -756,6 +756,40 @@ class _ChunkRetireClock:
         )
 
 
+class _ForwardRetireMeter:
+    """Time complete forwards on the reader's clock, counting only their valid tokens."""
+
+    def __init__(self):
+        self._groups = {}
+        self._first = None
+        self._tokens = 0
+        self._intervals = 0
+        self._last = None
+
+    def issue(self, pushes: list[ChunkPush]) -> None:
+        group = {(p.slot_id, p.actual_start, p.actual_end) for p in pushes}
+        for key in group:
+            self._groups[key] = group
+
+    def retire(self, key: tuple, timestamp: float) -> None:
+        group = self._groups.pop(key)
+        # A sibling can have retired and its slot already have been reused with
+        # the same range. Only members of this particular forward count here.
+        if any(self._groups.get(k) is group for k in group):
+            return
+        if self._first is None:
+            self._first = timestamp
+        else:
+            self._tokens += sum(end - start for _, start, end in group)
+            self._intervals += 1
+        self._last = timestamp
+
+    def sample(self) -> tuple[int, int, float] | None:
+        if self._first is None or self._last <= self._first:
+            return None
+        return self._intervals, self._tokens, self._last - self._first
+
+
 def _run_continuous(cfg, batch, pool_of, push_fn, retired, drain) -> RunStats:
     """Feed fresh trace requests through the same admission and packed payload path as live inputs."""
     start = time.perf_counter()
@@ -764,17 +798,20 @@ def _run_continuous(cfg, batch, pool_of, push_fn, retired, drain) -> RunStats:
     submitted = 0
     admitted = {}
     latency_ms = []
+    meter = _ForwardRetireMeter()
+    before_drain = None
     deadline = start + cfg.duration_s
     last_progress = start
     while True:
         # An exhausted request still owns its slot until its last outstanding range retires.
         while not retired.empty():
-            key, failed = retired.get_nowait()
+            key, failed, retire_ts = retired.get_nowait()
             result = batch.retire(key, failed)
+            meter.retire(key, retire_ts)
             last_progress = time.perf_counter()
             if result:
                 _, entered = admitted.pop(key[0])
-                elapsed = last_progress - entered
+                elapsed = retire_ts - entered
                 logger.info(
                     f"[producer] REQUEST_DONE id={result.request_id} slot={key[0]} status={result.status} "
                     f"tokens={result.length} elapsed_ms={elapsed * 1000:.3f}"
@@ -796,6 +833,9 @@ def _run_continuous(cfg, batch, pool_of, push_fn, retired, drain) -> RunStats:
             break
         pushes = batch.issue(rng if cfg.interleave == "random" else None)
         if pushes:
+            # Snapshot only while there is still another forward to submit.
+            before_drain = meter.sample()
+            meter.issue(pushes)
             if cfg.p_gap and rng.random() < cfg.p_gap:
                 time.sleep(rng.uniform(*cfg.gap_ms) / 1000.0)
             for p in pushes:
@@ -813,6 +853,12 @@ def _run_continuous(cfg, batch, pool_of, push_fn, retired, drain) -> RunStats:
                 raise TimeoutError(f"no completions for live slots {list(admitted)}")
             time.sleep(0.001)
     stats.wall_s = time.perf_counter() - start
+    if before_drain and stats.completed == submitted:
+        intervals, tokens, seconds = before_drain
+        logger.info(
+            f"[producer] PRE_DRAIN intervals={intervals} valid_tokens={tokens} "
+            f"seconds={seconds:.6f} valid_tok_s={tokens / seconds:.3f}"
+        )
     if latency_ms:
         logger.info(
             f"[producer] REQUEST_LATENCY_MS p95={_percentile(sorted(latency_ms), 0.95):.3f} n={len(latency_ms)}"
@@ -2262,13 +2308,14 @@ def main() -> None:
         return pools_by_trace[slot_traces[slot_id]]
 
     def on_retired(key, cov):
-        retire_clock.on_retire(key, time.perf_counter())
+        retire_ts = time.perf_counter()
+        retire_clock.on_retire(key, retire_ts)
         if continuous:
             actual_ids = {i for lo, hi in cov.intervals for i in range(lo, hi)}
             if actual_ids != expected_ids:
                 raise ValueError(f"unexpected completion IDs for {key}: {actual_ids ^ expected_ids}")
             if not retire_clock.warmup:
-                retired.put((key, cov.failed))
+                retired.put((key, cov.failed, retire_ts))
             elif cov.failed:
                 raise RuntimeError(f"warmup failed for {key}")
 

@@ -560,7 +560,7 @@ def test_continuous_trace_refill(env, monkeypatch, width):
         rows, mtp, _ = producer._forward_payload(pushes, batch.tokens)
         for k, p in enumerate(producer._partial_runs_last(pushes)):
             sent.append((rows[0, 0, k * C], mtp[0, 0, k * (mtp.shape[-1] // width)]))
-            retired.put(((p.slot_id, p.actual_start, p.actual_end), False))
+            retired.put(((p.slot_id, p.actual_start, p.actual_end), False, producer.time.perf_counter()))
         return 1.0
 
     stats = producer._run_continuous(cfg, batch, lambda _: next(sources), push, retired, Mock())
@@ -583,3 +583,21 @@ def test_continuous_rejects_acks_outside_ownership(expect_error):
     clock.on_retire(key, 1.0)
     with expect_error(ValueError, "retired"):
         clock.on_ack(ack, require_push=True)
+
+
+def test_forward_rate_excludes_padding_and_handles_key_reuse():
+    meter = producer._ForwardRetireMeter()
+    a = producer.ChunkPush(0, 0, 0, 3, 3)
+    b = producer.ChunkPush(1, 0, 0, 4, 4)
+    meter.issue([a, b])
+    meter.retire((0, 0, 3), 1.0)
+    meter.issue([a])
+    meter.retire((1, 0, 4), 2.0)
+    assert meter.sample() is None
+    meter.retire((0, 0, 3), 2.5)
+    assert meter.sample() == (1, 3, 0.5)
+    meter.issue([b, a])
+    meter.retire((0, 0, 3), 3.0)
+    assert meter.sample() == (1, 3, 0.5)
+    meter.retire((1, 0, 4), 4.0)
+    assert meter.sample() == (2, 10, 2.0)
