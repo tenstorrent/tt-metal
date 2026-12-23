@@ -982,9 +982,12 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     // MOE_COMPUTE_WSLOTS=<n> (experiment, default off): weight CB slots (blocks) instead of moe_ring::weight_cb_slots
     const uint32_t weight_cb_slots_requested =
         moe_compute_env_uint("MOE_COMPUTE_WSLOTS", moe_ring::weight_cb_slots(weight_tiles_per_txn));
-    // Pair mode: at most 15 slots, to leave L1 for the row-B in2 CB (c_22).
+    // Pair mode: at most MOE_COMPUTE_PAIR_WSLOTS (default 14) slots, to leave L1 for the row-B in2 CB (c_22); 15 left
+    // the 40-layer harness 1,792 B short on the ring cores (runs/pair16b).
     const uint32_t weight_cb_slots_used =
-        mz_pair_used != 0 ? std::min<uint32_t>(weight_cb_slots_requested, 15u) : weight_cb_slots_requested;
+        mz_pair_used != 0
+            ? std::min<uint32_t>(weight_cb_slots_requested, moe_compute_env_uint("MOE_COMPUTE_PAIR_WSLOTS", 14u))
+            : weight_cb_slots_requested;
     std::vector<std::tuple<std::string, tt::CBIndex, tt::DataFormat, bool, uint32_t>> matmul_cb_specs0 = {
         // dm0's slots of one block each (moe_ring::weight_cb_slots: 3 for 14- and 20-tile transactions);
         // whole blocks so the ring buffer wraps on a block boundary.
