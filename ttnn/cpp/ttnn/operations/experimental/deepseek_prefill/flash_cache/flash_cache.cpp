@@ -183,7 +183,8 @@ Tensor stage_flash_history(
     const Tensor& storage,
     const Tensor& shard,
     const Tensor& prefix,
-    uint32_t capacity) {
+    uint32_t capacity,
+    bool rank_bound) {
     constexpr uint32_t pairs = chunk / 2;
     TT_FATAL(rows(values) == pairs, "Expected {} paired history rows", pairs);
     const uint32_t width = values.logical_shape()[-1];
@@ -199,7 +200,7 @@ Tensor stage_flash_history(
     check(prefix, u32, {1, 1, 1, 1});
     return run(
         {.kernel = "history.cpp",
-         .constants = {slots, capacity, 2 * width},
+         .constants = {slots, capacity, 2 * width, rank_bound},
          .scratch = 16448,
          .result = 3,
          .preserve_sharding = true},

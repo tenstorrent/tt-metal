@@ -15,20 +15,36 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import declared_seq_shard
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 
-def select_pairs(metadata, scores, positions, indices, slots, *, block_max=None, two_level_cutover=0):
-    if block_max is None:
-        ranked = rank_pairs(scores, positions)
-    else:
-        # Exercise the shared op's independent length gate on synthetic scores.
+def _pair_ends(mesh, width):
+    return ttnn.from_torch(
+        torch.arange(1, 2 * width, 2, dtype=torch.float32).reshape(1, 1, 1, width),
+        device=mesh,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+    )
+
+
+def select_pairs(metadata, scores, ends, positions, rank_length, indices, slots, *, two_level_indices=None):
+    # Synthetic scores and the noncausal reference scorer lack RingScore's future-key mask.
+    # Supply that producer contract here, including its per-row masked block maxima.
+    width = scores.shape[-1]
+    pos = ttnn.to_layout(ttnn.reshape(positions, [1, 1, 160, 1]), ttnn.TILE_LAYOUT)
+    visible = ttnn.le(ends, ttnn.typecast(pos, ttnn.float32))
+    tiled = ttnn.where(ttnn.typecast(visible, ttnn.bfloat16), ttnn.to_layout(scores, ttnn.TILE_LAYOUT), -float("inf"))
+    scores = ttnn.to_layout(tiled, ttnn.ROW_MAJOR_LAYOUT)
+    ranked = rank_pairs(scores, rank_length)
+    ttnn.experimental.deepseek_prefill.compose_flash_indices(metadata, scores, ranked, indices, slots)
+    if two_level_indices is not None:
+        blocks = ttnn.reshape(tiled, [1, 160, width // 32, 32])
+        maxima = ttnn.reshape(ttnn.max(blocks, dim=-1, keepdim=True), [1, 1, 160, width // 32])
         ranked = ttnn.experimental.topk_large_indices(
             scores,
             k=2048,
-            query_positions=positions,
-            key_compression_ratio=2,
-            block_max_tensor=block_max,
-            two_level_cutover=two_level_cutover,
+            valid_length_tensor=rank_length,
+            block_max_tensor=ttnn.to_layout(maxima, ttnn.ROW_MAJOR_LAYOUT),
+            two_level_cutover=65537,
         )
-    ttnn.experimental.deepseek_prefill.compose_flash_indices(metadata, scores, ranked, indices, slots)
+        ttnn.experimental.deepseek_prefill.compose_flash_indices(metadata, scores, ranked, two_level_indices, slots)
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -76,6 +92,7 @@ def _check_pair_history(mesh, cache, dispatch):
     _, host = payload(0)
     x = ttnn.to_device(host, mesh)
     score_width = cache.capacity + 5120
+    ends = _pair_ends(mesh, score_width)
     scores = ttnn.zeros((1, 1, 160, score_width), device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     indices = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 160, 640]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
@@ -99,9 +116,9 @@ def _check_pair_history(mesh, cache, dispatch):
         cache.write(x, x[..., :128], meta)
         assert declared_seq_shard_factor(cache.scratch.kv_shard) == 32
         assert declared_seq_shard_factor(cache.active_keys) == 32
-        select_pairs(meta, scores, positions, indices, 2)
+        select_pairs(meta, scores, ends, positions, cache.scratch.rank_length, indices, 2)
         logits = score(q, cache.active_keys, weights, meta)
-        ranked = cache.scratch.rank_and_gather(logits, positions)
+        ranked = cache.scratch.rank_and_gather(logits)
         ttnn.experimental.deepseek_prefill.compose_flash_indices(meta, logits, ranked, selected, 2, striped=True)
         if dispatch:
             cache.scratch.dispatch(meta, logits, ranked, compact_ids, 2)
@@ -118,7 +135,7 @@ def _check_pair_history(mesh, cache, dispatch):
     # The eager reference also populates the device program cache. Warm it
     # before capturing so those persistent buffers cannot alias the trace.
     expected = torch.zeros((2, 32 * cache.stride, 512), dtype=torch.bfloat16)
-    select_pairs(meta, reference_scores(expected[0, :0, :128]), positions, control, 2)
+    select_pairs(meta, reference_scores(expected[0, :0, :128]), ends, positions, cache.scratch.rank_length, control, 2)
     poison = ttnn.from_torch(
         torch.full((1, 1, 32 * cache.stride, 512), -336, dtype=torch.bfloat16),
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
@@ -170,7 +187,7 @@ def _check_pair_history(mesh, cache, dispatch):
             # real pair visible to the downstream selector. Q is repeated across
             # chips, so one reference shard covers every live score.
             ref = reference_scores(expected[slot, : cap // 2, :128])
-            select_pairs(meta, ref, positions, control, 2)
+            select_pairs(meta, ref, ends, positions, cache.scratch.rank_length, control, 2)
             want = read_shards(control).long()
             live_pair = (want >= 2 * DEPTH) & (want != 2**32 - 1)
             if dispatch:
@@ -229,7 +246,8 @@ def _check_pair_history(mesh, cache, dispatch):
     fresh_meta = ttnn.to_device(record(1, 0, 5120), mesh)
     fresh_positions = ttnn.to_device(addresses(0, 5120), mesh)
     entries = mesh.num_program_cache_entries()
-    select_pairs(fresh_meta, fresh_scores, fresh_positions, fresh_indices, 2)
+    fresh_bound = ttnn.to_device(_rank_length(mesh, 5120), mesh)
+    select_pairs(fresh_meta, fresh_scores, ends, fresh_positions, fresh_bound, fresh_indices, 2)
     assert entries > 0 and mesh.num_program_cache_entries() == entries
     rows = read_shards(fresh_indices).reshape(5120, 640)
     assert torch.equal(rows[-2, 128:], 2 * DEPTH + torch.arange(512))
@@ -237,6 +255,14 @@ def _check_pair_history(mesh, cache, dispatch):
     expected = row[:2560].argsort(descending=True, stable=True)[:512].sort().values
     assert selected[0] == DEPTH + 5120 - 128
     assert torch.equal(selected[128:], 2 * DEPTH + expected)
+
+
+def _rank_length(mesh, end):
+    return ttnn.from_torch(
+        torch.tensor([max(1, end // 64 * 32)]).reshape(1, 1, 1, 1),
+        dtype=ttnn.uint32,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
 
 
 def _pair_inputs(mesh, start, end):
@@ -260,6 +286,7 @@ def test_two_level_pair_ids(mesh_device):
     """Compare complete Flash lists across a traced cutover, including partial blocks and padding."""
     mesh = mesh_device
     width = 133120
+    ends = _pair_ends(mesh, width)
     values = torch.randn(1, 1, 160, width, generator=torch.Generator().manual_seed(41)).bfloat16()
     values[0, 0, 0].fill_(-5)  # The tie is clipped by both candidate counts.
     values[0, 0, 1] = (torch.arange(width) % 11 - 5).bfloat16()
@@ -267,16 +294,16 @@ def test_two_level_pair_ids(mesh_device):
     # For chip zero at start 131072, row 3 sees 65538 pairs. The next key is stale.
     values[0, 0, 3, 65537:65539] = torch.tensor([100, 200])
     scores = ttnn.from_torch(values, device=mesh)
-    maxima = ttnn.from_torch(values.view(1, 1, 160, -1, 32).amax(-1), device=mesh)
     control, trial = [
         ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for _ in range(2)
     ]
 
     meta, positions = [ttnn.to_device(x, mesh) for x in _pair_inputs(mesh, 0, 5120)]
 
+    bound = ttnn.to_device(_rank_length(mesh, 5120), mesh)
+
     def run():
-        select_pairs(meta, scores, positions, control, 2)
-        select_pairs(meta, scores, positions, trial, 2, block_max=maxima, two_level_cutover=65537)
+        select_pairs(meta, scores, ends, positions, bound, control, 2, two_level_indices=trial)
 
     for _ in range(2):
         run()
@@ -287,6 +314,7 @@ def test_two_level_pair_ids(mesh_device):
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     try:
         for start, end in ((0, 5120), (131072, 136192), (260096, 265119), (0, 31)):
+            ttnn.copy_host_to_device_tensor(_rank_length(mesh, end), bound)
             record, rows = _pair_inputs(mesh, start, end)
             ttnn.copy_host_to_device_tensor(record, meta)
             ttnn.copy_host_to_device_tensor(rows, positions)
@@ -338,10 +366,12 @@ def test_ring_two_level_pair_ids(mesh_device):
     ]
     meta, positions = [ttnn.to_device(x, mesh) for x in _pair_inputs(mesh, *cases[0])]
 
+    bound = ttnn.to_device(_rank_length(mesh, cases[0][1]), mesh)
+
     def run():
         for block_max, result in ((None, direct), (maxima, two_level)):
             scores = score(q, local, weights, meta, block_max=block_max)
-            ranked = rank_pairs(scores, positions, block_max=block_max)
+            ranked = rank_pairs(scores, bound, block_max=block_max)
             ttnn.experimental.deepseek_prefill.compose_flash_indices(meta, scores, ranked, result, 2)
 
     for _ in range(2):
@@ -353,6 +383,7 @@ def test_ring_two_level_pair_ids(mesh_device):
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     try:
         for start, end in cases:
+            ttnn.copy_host_to_device_tensor(_rank_length(mesh, end), bound)
             record, rows = _pair_inputs(mesh, start, end)
             ttnn.copy_host_to_device_tensor(record, meta)
             ttnn.copy_host_to_device_tensor(rows, positions)

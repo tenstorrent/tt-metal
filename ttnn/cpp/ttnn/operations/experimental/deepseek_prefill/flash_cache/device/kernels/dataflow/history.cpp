@@ -8,7 +8,8 @@
 constexpr uint32_t slots = get_compile_time_arg_val(0);
 constexpr uint32_t capacity = get_compile_time_arg_val(1);
 constexpr uint32_t width = get_compile_time_arg_val(2);
-constexpr auto meta_args = TensorAccessorArgs<3>();
+constexpr bool rank_bound = get_compile_time_arg_val(3);
+constexpr auto meta_args = TensorAccessorArgs<4>();
 constexpr auto new_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto store_args = TensorAccessorArgs<new_args.next_compile_time_args_offset()>();
 constexpr auto live_args = TensorAccessorArgs<store_args.next_compile_time_args_offset()>();
@@ -32,7 +33,12 @@ void kernel_main() {
     if (worker == 0) {
         // The gather rounds prefix + one slab up to whole slabs, including
         // one unused slab for an empty request. Only committed pairs can be selected.
-        words[0] = stop > flash_pairs::slab ? stop - flash_pairs::slab : 0;
+        if constexpr (rank_bound) {
+            // Empty records have no committed pairs; their composer discards all candidates.
+            words[0] = stop ? stop : 1;
+        } else {
+            words[0] = stop > flash_pairs::slab ? stop - flash_pairs::slab : 0;
+        }
         noc_async_write(buf, prefix.get_noc_addr(0), 4);
         noc_async_write_barrier();
     }

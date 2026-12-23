@@ -35,6 +35,7 @@ class HistoryScratch:
         self.capacity = storage.max_seq_len // 2
         self.stride = history_stride(self.capacity)
         self.prefix = uint32_buffer(mesh, 1, 1, 1, 1)
+        self.rank_length = uint32_buffer(mesh, 1, 1, 1, 1)
         self.kv_shard = history_shard(mesh, 1, self.stride, 512)
         self.key_shard = history_shard(mesh, 1, self.stride, 128)
         width = self.stride * 32
@@ -109,10 +110,10 @@ class HistoryScratch:
         )
         ttnn.experimental.deepseek_prefill.attach_flash_window(metadata, plan.compact_indices, selected, slots)
 
-    def rank_and_gather(self, scores, positions):
+    def rank_and_gather(self, scores):
         resources = self.overlap
         if resources is None:
-            ranked = rank_pairs(scores, positions)
+            ranked = rank_pairs(scores, self.rank_length)
             self.gather()
             return ranked
 
@@ -123,7 +124,7 @@ class HistoryScratch:
             try:
                 ranked = rank_pairs(
                     scores,
-                    positions,
+                    self.rank_length,
                     subdevice_id=resources.topk_subdevice_id,
                     sub_core_grids=resources.topk_core_grid,
                     dram_read_noc=ttnn.NOC.NOC_0,
@@ -161,19 +162,21 @@ class History:
     def write(self, kv, keys, metadata):
         # A 32-token resume shifts the first pair by 16 rows. Gather just the
         # incoming projections before routing by absolute pair ID on device.
-        def stage(src, dst, shard):
+        def stage(src, dst, shard, bound, *, rank_bound=False):
             gathered = gather_projection(src, 80, dst.shape[-1])
             ttnn.experimental.deepseek_prefill.stage_flash_history(
-                metadata, gathered, dst, shard, self.scratch.prefix, self.capacity
+                metadata, gathered, dst, shard, bound, self.capacity, rank_bound=rank_bound
             )
             return gathered
 
-        return stage(kv, self.kv, self.scratch.kv_shard), stage(keys, self.keys, self.active_keys)
+        return stage(kv, self.kv, self.scratch.kv_shard, self.scratch.prefix), stage(
+            keys, self.keys, self.active_keys, self.scratch.rank_length, rank_bound=True
+        )
 
 
 def rank_pairs(
     scores,
-    positions,
+    rank_length,
     *,
     block_max=None,
     subdevice_id=None,
@@ -189,8 +192,7 @@ def rank_pairs(
     return ttnn.experimental.topk_large_indices(
         scores,
         k=1024 if block_max is None else 2048,
-        query_positions=positions,
-        key_compression_ratio=2,
+        valid_length_tensor=rank_length,
         block_max_tensor=block_max,
         subdevice_id=subdevice_id,
         sub_core_grids=sub_core_grids,
@@ -226,10 +228,10 @@ class PairSource:
         maxima = scratch.block_max
         scores = self.score(q, self.history.active_keys, weights, metadata, block_max=maxima)
         if scratch.dispatching:
-            ranked = rank_pairs(scores, positions, block_max=maxima)
+            ranked = rank_pairs(scores, scratch.rank_length, block_max=maxima)
             scratch.dispatch(metadata, scores, ranked, self.selected, self.history.slots)
         else:
-            ranked = scratch.rank_and_gather(scores, positions)
+            ranked = scratch.rank_and_gather(scores)
             ttnn.experimental.deepseek_prefill.compose_flash_indices(
                 metadata, scores, ranked, self.selected, self.history.slots, striped=True
             )

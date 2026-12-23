@@ -49,15 +49,6 @@ void bind_topk_large_indices(nb::module_& mod) {
             * must be in [1, last dimension]; a bound below k returns sentinels for the missing indices; defaults to the full last dimension;
             * applied at runtime (no recompile), so a loop growing valid_length reuses one program.
 
-        Causal selection:
-            * query_positions is one packed UINT32 ROW_MAJOR DRAM row of absolute positions, one per flattened
-              input row (up to 4096). A query at p can see the first min(width, (p+1)//key_compression_ratio)
-              columns. UINT32_MAX denotes padding and returns only sentinel indices.
-            * key_compression_ratio defaults to 1. Other length bounds are incompatible with query_positions.
-            * With block_max_tensor, the longest visible prefix on this device determines the cutover on each
-              replay. Both the block maxima and the gathered candidates respect each row's own causal bound,
-              including a partially visible last block.
-
         Core selection:
             * ``subdevice_id`` selects a TENSIX subdevice from the active manager;
             * ``sub_core_grids`` optionally restricts work to a fully contained CoreRangeSet;
@@ -108,9 +99,7 @@ void bind_topk_large_indices(nb::module_& mod) {
         nb::arg("valid_end_tensor") = nb::none(),
         nb::arg("dram_read_noc") = nb::none(),
         nb::arg("block_max_tensor") = nb::none(),
-        nb::arg("two_level_cutover") = 0,
-        nb::arg("query_positions") = nb::none(),
-        nb::arg("key_compression_ratio") = 1);
+        nb::arg("two_level_cutover") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::topk_large_indices::detail

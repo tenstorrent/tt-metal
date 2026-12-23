@@ -35,14 +35,17 @@ void bind_flash_cache(nb::module_& mod) {
     ttnn::bind_function<"stage_flash_history", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Commit 2560 incoming BF16 pair rows by stripe and stage the selected slot's local prefix. "
-        "Capacity counts logical pairs. Prefix is a device scalar for high_bw_all_gather.",
+        "Capacity counts logical pairs. Prefix supplies the all-gather prefix or, with rank_bound, the positive top-k "
+        "search length.",
         &stage_flash_history,
         nb::arg("record").noconvert(),
         nb::arg("values").noconvert(),
         nb::arg("storage").noconvert(),
         nb::arg("shard").noconvert(),
         nb::arg("prefix").noconvert(),
-        nb::arg("capacity"));
+        nb::arg("capacity"),
+        nb::kw_only(),
+        nb::arg("rank_bound") = false);
     ttnn::bind_function<"compose_flash_indices", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Compose the window and 512 pairs from 1024 or 2048 ranked indices returned by topk_large_indices over finite "

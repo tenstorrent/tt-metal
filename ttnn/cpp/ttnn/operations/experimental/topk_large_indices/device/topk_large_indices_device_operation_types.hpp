@@ -47,13 +47,11 @@ struct operation_attributes_t {
     // Two-level programs (block_max_tensor) run two-level for a search length at least this large, single-level
     // below it (runtime, not hashed). An empty search always runs two-level.
     uint32_t two_level_cutover{0};
-    // Nonzero selects a packed row of absolute positions in the metadata binding.
-    uint32_t causal_ratio{0};
 };
 
 struct tensor_args_t {
     Tensor input_tensor;
-    // Optional UINT32 DRAM row. One valid length, or one position per query in causal mode.
+    // Optional 1-element UINT32 row-major DRAM tensor used for trace-safe valid lengths.
     std::optional<Tensor> valid_length_tensor{std::nullopt};
     bool has_valid_length_metadata() const { return valid_length_tensor.has_value(); }
     // Optional 1-element UINT32 row-major DRAM tensor holding the REAL token end. Without it the derived

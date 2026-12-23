@@ -738,7 +738,7 @@ def test_private_slot_storage(monkeypatch, expect_error):
         assert history.scratch is workspace
         assert history.kv.shape == (2, 1, 160, 512)
         assert history.keys.shape == (2, 1, 160, 128)
-    scratch.update((workspace.kv_shard, workspace.key_shard, workspace.prefix))
+    scratch.update((workspace.kv_shard, workspace.key_shard, workspace.prefix, workspace.rank_length))
     scratch.add(workspace.kv_gather)
     for shard in [
         workspace.kv_shard,
@@ -751,8 +751,8 @@ def test_private_slot_storage(monkeypatch, expect_error):
         assert [p.dim for p in topology.placements()] == [2, 2]
         assert [tuple(c) for c in topology.mesh_coords()] == [(r, c) for r in range(8) for c in range(4)]
     assert cache.buffers == exports and len(exports) == 5
-    assert len(private) == 28 and len(scratch) == 11
-    assert len(allocations) == len(set(exports) | private | scratch) == 44
+    assert len(private) == 28 and len(scratch) == 12
+    assert len(allocations) == len(set(exports) | private | scratch) == 45
     assert workspace.block_max is None
     large = SimpleNamespace(mesh=mesh, max_seq_len=1049600)
     assert HistoryScratch(large).block_max is None
@@ -923,6 +923,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
     scratch = runtime.overlap = H.HistoryScratch.__new__(H.HistoryScratch)
     runtime.stage = SimpleNamespace(served=cache, scratch=scratch)
     scratch.mesh = mesh
+    scratch.rank_length = "rank length"
     scratch.num_links = 1
     scratch.prefix, scratch.kv_shard, scratch.kv_gather = "prefix", "shard", "gather"
     resources = SimpleNamespace(
@@ -942,7 +943,8 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
     monkeypatch.setattr(H, "get_tt_ccl", lambda _: ccl)
     scratch.enable_overlap("auto")
 
-    def rank(scores, positions, **options):
+    def rank(scores, rank_length, **options):
+        assert rank_length == "rank length"
         assert active == [41]
         assert options == dict(subdevice_id=0, sub_core_grids="bottom", dram_read_noc=R.ttnn.NOC.NOC_0)
         return "ranked"
@@ -962,7 +964,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
             assert not active
             return
         for _ in range(count * 3):
-            assert scratch.rank_and_gather(None, None) == "ranked"
+            assert scratch.rank_and_gather(None) == "ranked"
             assert not active
 
     def begin(mesh, cq_id):

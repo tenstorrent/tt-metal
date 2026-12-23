@@ -36,7 +36,8 @@ Tensor stage_flash_history(
     const Tensor& storage,
     const Tensor& shard,
     const Tensor& prefix,
-    uint32_t capacity);
+    uint32_t capacity,
+    bool rank_bound = false);
 
 // Write local attention indices in window order then pair-position order.
 // For a 512-column unstriped output, write just the absolute pair IDs for sparse_kv_plan.
