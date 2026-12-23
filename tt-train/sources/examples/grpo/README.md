@@ -164,11 +164,9 @@ python3 eval_calc_gsm8k.py --models Qwen/Qwen3-1.7B-Base=base ichovpanTT/qwen3-1
 
 #### Results
 
-All runs start from the same 40-step SFT checkpoint. pass@1 on all 1,319 questions of each dataset, 16 samples per
-question, T 1.0, at most 1,024 tokens and 16 turns per sample. A sample is correct if the gold answer is the number in
-the last `<answer>`, or the last number outside the `<think>` blocks (tool calls and tool responses included). This is
-the method of the GSM8K eval without tools: the last-number fallback gives credit to a correct number in a wrong
-format, so the eval measures numeric accuracy, not the format. The training reward is stricter: it reads only the
+All runs start from the same 40-step SFT checkpoint. pass@1\* on all 1,319 questions of each dataset, 16 samples per
+question, T 1.0, at most 1,024 tokens and 16 turns per sample. `eval_calc_gsm8k.py` counts a sample as correct only
+if it has exactly one `<answer></answer>` pair and that number is the gold answer. The training reward reads the
 `<answer>` of the final turn. The TT sampler uses top-k 32; the GPU reference (vLLM) uses no top-k.
 
 ![pass@1 per checkpoint](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/pass1_vs_step.png)
@@ -183,17 +181,19 @@ format, so the eval measures numeric accuracy, not the format. The training rewa
 | GRPO step 250 | 78.4% | 76.7% | 64.4% | 69.8% | 48.9% | 49.5% | 36.3% | 41.0% |
 | GRPO step 300 | **78.6%** | 76.7% | 68.5% | 69.0% | **48.6%** | 49.4% | 40.3% | 39.7% |
 
-\* The eval that made the TT gsm-hard numbers had a bug in the gold compare: it compared the answer and the gold as
-text, so 26 of the 1,319 golds (for example small numbers such as 0.000002) could never match. These numbers are not
-rerun.
-`eval_calc_gsm8k.py` now writes each answer in the 6-decimal form of the gold before it compares them.
+\* Eval flaws. These numbers come from the earlier eval, which has two flaws:
+1. When a sample has no `<answer>`, the eval uses the last number in the text (tool calls and tool responses
+   included). This gives credit to a sample that does not give its answer in the correct place, and it helps the base
+   model most. The numbers here are not measured again with the rule above.
+2. gsm-hard, TT columns: the eval compared the answer and the gold as text, so 26 of the 1,319 golds with small
+   values (for example 0.000002, written as 2e-06) could never match. These numbers are not measured again.
 
 - TT, decoupled TIS: the async config with `importance_sampling: "decoupled-tis"`, seed 100, on 2 Blackhole p150b
   chips (1 trainer + 1 rollout). The step-300 checkpoint is
   [ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300).
 - TT, PPO-IS seeds 42 and 43: `importance_sampling: "ppo-is"`, before the no-answer and repeated-call penalties.
 - GPU reference: TRL, LoRA r 32 / alpha 64, lr 2e-5, Dr. GRPO loss, epsilon 0.2, colocated vLLM. Qwen3-1.7B-Base with
-  the tool prompt and no training scores 28.3% / 12.1%.
+  the tool prompt and no training scores 28.3% / 12.1%\*.
 
 PPO-IS against decoupled TIS ([Importance sampling](../../../docs/GRPO_TRAINER.md#importance-sampling)): 20 runs on
 one Blackhole Galaxy, 2 chips per run, {async, sync} rollouts × {PPO-IS, decoupled TIS} × seeds 1–5. Thin line: each

@@ -41,3 +41,9 @@ def test_generate_on_tt_passes_sampler_kwargs(monkeypatch, tmp_path):
     )
     assert seen["tools"] == ["calculator"] and seen["completions_per_prompt"] == 2
     assert completions == [[[7], [7]], [[7], [7]]]
+
+
+def test_score_sample_counts_only_a_single_answer_pair():
+    assert ttt_eval.score_sample("<think>40</think><answer>56</answer>", "56")["correct_answer"]
+    assert not ttt_eval.score_sample("so 7 * 8 = 56", "56")["correct_answer"]
+    assert not ttt_eval.score_sample("<answer>50</answer><answer>56</answer>", "56")["correct_answer"]

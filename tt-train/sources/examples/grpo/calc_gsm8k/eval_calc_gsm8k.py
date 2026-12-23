@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 
 from transformers import AutoTokenizer
-from ttml.datasets.gsm8k import extract_last_number, extract_tag_answer
+from ttml.datasets.gsm8k import extract_single_tag_answer
 from ttml.trainers import MultiTurnConfig
 from ttml.trainers.grpo_trainer.remote_rollout.ttt_eval import (
     CRITERIA,
@@ -36,9 +36,9 @@ DATASETS = {"calc-gsm8k": lambda: load_calc_gsm8k("test"), "gsm-hard": load_gsm_
 
 
 def score_calc_sample(text: str, gold: str) -> dict:
-    """score_sample, with each answer written as float_gold writes the gold: 2e-06 becomes "0.000002"."""
-    answers = [a for a in (extract_tag_answer(text), extract_last_number(text)) if a is not None]
-    return {**score_sample(text, gold), "correct_answer": gold in [float_gold(a) for a in answers]}
+    """score_sample, with the answer written as float_gold writes the gold: 2e-06 becomes "0.000002"."""
+    answer = extract_single_tag_answer(text)
+    return {**score_sample(text, gold), "correct_answer": answer is not None and float_gold(answer) == gold}
 
 
 def main() -> None:

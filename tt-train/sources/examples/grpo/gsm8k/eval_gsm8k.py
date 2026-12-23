@@ -26,7 +26,7 @@ import argparse
 
 from datasets import load_dataset
 from transformers import AutoConfig, AutoTokenizer
-from ttml.datasets.gsm8k import extract_hash_answer, extract_tag_answer, format_prompt
+from ttml.datasets.gsm8k import extract_hash_answer, extract_single_tag_answer, format_prompt
 from ttml.trainers.grpo_trainer.remote_rollout.ttt_eval import (
     CRITERIA,
     generate_on_tt,
@@ -104,7 +104,7 @@ def main() -> None:
         for q_idx in range(min(args.show, len(texts))):
             text = texts[q_idx][0]
             print("-" * 72)
-            print(f" [{q_idx}] gold={golds[q_idx]} answer={extract_tag_answer(text)}")
+            print(f" [{q_idx}] gold={golds[q_idx]} answer={extract_single_tag_answer(text)}")
             print(f" Q: {questions[q_idx]}")
             print(f" A:\n{text[: args.show_chars].strip()}")
 

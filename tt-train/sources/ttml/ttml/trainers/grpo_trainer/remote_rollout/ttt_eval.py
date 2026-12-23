@@ -21,8 +21,7 @@ from ttml.datasets.gsm8k import (
     FORMAT_RE,
     THINK_CLOSE,
     THINK_OPEN,
-    extract_last_number,
-    extract_tag_answer,
+    extract_single_tag_answer,
 )
 
 from .ttt_presets import bf16_attn_bfp8_mlp_optimizations, stop_and_pad
@@ -41,7 +40,7 @@ def pass_at_k(n: int, c: int, k: int) -> float:
 
 def score_sample(text: str, gold: str) -> dict:
     return {
-        "correct_answer": gold in (extract_tag_answer(text), extract_last_number(text)),
+        "correct_answer": extract_single_tag_answer(text) == gold,
         "tags_present": all(t in text for t in TAGS),
         "tags_exactly_once": all(text.count(t) == 1 for t in TAGS),
         "format_regex": bool(FORMAT_RE.search(text)),

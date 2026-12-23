@@ -79,7 +79,8 @@ def test_completions_writer_creates_the_output_dir(tmp_path):
 def test_eval_compares_the_answer_in_the_form_of_float_gold():
     evaluate = _load("eval_calc_gsm8k")
     assert evaluate.score_calc_sample("<answer>0.000002</answer>", "0.000002")["correct_answer"]
-    assert evaluate.score_calc_sample("so 7 * 8 = 56", "56")["correct_answer"]
+    assert not evaluate.score_calc_sample("so 7 * 8 = 56", "56")["correct_answer"]
+    assert not evaluate.score_calc_sample("<answer>56</answer> <answer>56</answer>", "56")["correct_answer"]
     assert not evaluate.score_calc_sample("<answer>322886701</answer>", "322886700")["correct_answer"]
 
 
