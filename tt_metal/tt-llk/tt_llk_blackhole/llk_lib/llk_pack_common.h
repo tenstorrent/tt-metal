@@ -102,13 +102,34 @@ inline void _llk_packer_set_math_semaphore_()
 // Wait for all writes to complete in L1 (header + data)
 // Tell math it can write again
 // Clear dest only when clear_dest is true
-template <DstSync Dst, bool is_fp32_dest_acc_en, bool clear_dest = true>
+// select_first: point the packer at the next half before the drain wait; accepted PACRs keep their DEST address, and
+// the next PACR comes after this call's waits.
+template <DstSync Dst, bool is_fp32_dest_acc_en, bool clear_dest = true, bool select_first = false>
 inline void _llk_pack_dest_section_done_()
 {
     namespace tr   = hal::tensix_registers;
     namespace sync = hal::sync;
 
     constexpr tr::DestWidth width = is_fp32_dest_acc_en ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16;
+
+    if constexpr (select_first && Dst == DstSync::SyncHalf)
+    {
+        const std::uint32_t released_half = dest_offset_id % 2;
+        hal_lib::flip_packer_dest_offset_id();
+        hal_lib::select_packer_dest_registers<Dst>();
+        if constexpr (clear_dest)
+        {
+            sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::PackerIdle>(); // wait for pack to finish
+            tr::Dst.mark_invalid(tr::DstMarkInvalid {
+                .scope = tr::ZeroScope::Half, .index = released_half, .width = width, .address_modifier = hal::AddressModifier::AddrMod1});
+            _llk_packer_set_math_semaphore_<p_stall::NONE>();
+        }
+        else
+        {
+            _llk_packer_set_math_semaphore_<p_stall::PACK>();
+        }
+        return;
+    }
 
     if constexpr (clear_dest)
     {
