@@ -19,7 +19,7 @@
       use_clip_grad_norm: false
       clip_grad_norm_max_norm: 1.0
       scheduler_type: identity    # or warmup_linear: warmup_steps (or warmup_ratio), then down to min_lr_ratio
-      sft_config: {...}           # the strategy's own block (ttml.jobs.sft); unknown keys are refused
+      sft_config: {...}           # the strategy's own block (ttml.jobs.strategies.sft); unknown keys are refused
     transformer_config:           # or a file of it, training_config.model_config
       model_type: llama           # the built-in implementation that builds the model; by default the checkpoint's
       runner_type: default        # memory_efficient: gradient checkpointing
@@ -418,7 +418,9 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
 
 def read_config(yaml_config: Mapping[str, Any]) -> Any:
     """The settings of the run *yaml_config* describes, checked with no device. Its ``training_config`` selects a
-    registered :class:`~ttml.jobs.strategies.JobStrategy` by its ``config_key`` (``sft_config`` is built in)."""
+    registered :class:`~ttml.jobs.strategies.JobStrategy` by its ``config_key`` (``sft_config`` is built in). If no
+    registered strategy matches yet, plug-ins are loaded once so plug-in strategies work in standalone calls."""
+    from .plugins import load_plugins
     from .strategies import strategy_config_keys, strategy_for_block
 
     if not isinstance(yaml_config, Mapping):
@@ -427,8 +429,17 @@ def read_config(yaml_config: Mapping[str, Any]) -> Any:
     _check_top_level_keys(yaml_config)
     block = training_block(yaml_config)
     strategy = strategy_for_block(block)
+    if strategy is None:
+        load_plugins()
+        strategy = strategy_for_block(block)
     if strategy is not None:
-        return strategy.read_config(yaml_config)
+        parsed = strategy.read_config(yaml_config)
+        if getattr(parsed, "strategy", None) != strategy.name:
+            raise ValueError(
+                f"strategy {strategy.name!r}.read_config() must return settings with .strategy == {strategy.name!r}, "
+                f"got {getattr(parsed, 'strategy', None)!r}"
+            )
+        return parsed
     if "grpo_config" in block:
         raise ValueError("ttml.jobs doesn't run GRPO yet: its examples run it (tt-train/sources/examples/grpo)")
     raise ValueError(f"training_config has no strategy block: ttml.jobs runs {', '.join(strategy_config_keys())}")

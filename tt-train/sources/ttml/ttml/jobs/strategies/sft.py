@@ -28,9 +28,9 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Optional, Sequence
 
-from pydantic import Field, ValidationError
+from pydantic import Field
 
-from .._block import Block, NonEmptyStr, OptionalNonEmptyStr, StrictBool, StrictInt
+from .._block import Block, NonEmptyStr, OptionalNonEmptyStr, StrictBool, StrictInt, read_block
 from .._registry import Registry
 from ..checkpoint import Checkpoints, CheckpointSettings, optimizer_identity, precision_identity
 from ..config import (
@@ -49,9 +49,9 @@ from ..config import (
     run_length,
     training_block,
 )
-from ..data import DataSettings, build_dataset_provider, check_dataset_provider, load_examples
+from ..data import DataSettings, build_dataset_provider, check_dataset_options, load_examples
 from ..device import plan_mesh
-from ..model import LoraSettings, ModelSettings, build_model_provider, check_model_provider
+from ..model import LoraSettings, ModelSettings, build_model_provider, check_model_options
 from . import PreparedRun, register_strategy
 
 if TYPE_CHECKING:
@@ -129,15 +129,7 @@ class SFTSettings:
 
 def _block(raw: Mapping[str, Any]) -> SFTBlock:
     """``sft_config`` checked field by field; errors name each field by its place in the config."""
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"{BLOCK} must be a mapping, got {raw!r}")
-    try:
-        return SFTBlock.model_validate(dict(raw))
-    except ValidationError as error:
-        problems = [
-            f"{BLOCK}.{'.'.join(str(part) for part in issue['loc'])}: {issue['msg']}" for issue in error.errors()
-        ]
-        raise ValueError("\n".join(problems)) from None
+    return read_block(SFTBlock, raw, BLOCK)
 
 
 def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
@@ -258,14 +250,35 @@ def register_loss(name: str, factory: Callable[[dict, LossContext], Callable]) -
     _LOSSES.register(name, factory)
 
 
+class _EmptyOptions(Block):
+    """Built-in ``cross_entropy`` takes no options."""
+
+
+def _builtin_cross_entropy(options: dict, context: LossContext) -> Callable:
+    """Built-in masked cross-entropy matching ``SFTTrainer``'s default loss (TP placement-aware)."""
+    import ttml
+
+    def loss(logits, batch):
+        per_token = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE)
+        if batch.loss_mask is not None:
+            per_token = ttml.ops.binary.mul(per_token, batch.loss_mask)
+        return ttml.ops.unary.mean(per_token)
+
+    return loss
+
+
+_builtin_cross_entropy.Options = _EmptyOptions  # type: ignore[attr-defined]
+register_loss("cross_entropy", _builtin_cross_entropy)
+
+
 def loss_names() -> list[str]:
     return _LOSSES.names()
 
 
 def check(config: SFTSettings) -> None:
-    """The strategy's checks before a device opens: the loss is registered."""
+    """The strategy's checks before a device opens: the loss is registered and its options match its schema."""
     if config.loss is not None:
-        _LOSSES.get(config.loss.type)
+        _LOSSES.validate_options(config.loss.type, config.loss.options, f"{BLOCK}.loss.options")
 
 
 def _pad_token_id(tokenizer: Any) -> int:
@@ -353,6 +366,7 @@ class SFTStrategy:
 
     name = "sft"
     config_key = "sft_config"
+    config_schema = SFTBlock
 
     def read_config(self, yaml_config: Mapping[str, Any]) -> SFTSettings:
         return read_sft(yaml_config)
@@ -361,17 +375,18 @@ class SFTStrategy:
         return sft_resume_identity(config)
 
     def prepare(self, config: SFTSettings, *, dataset: Any = None) -> PreparedRun:
-        # Pure in-memory checks first so config typos fail before downloading checkpoints or loading data.
+        # Pure in-memory checks first so config/option typos fail before downloading checkpoints or loading data.
         mesh = plan_mesh(config.device)
         mesh.check_batch(config.data.batch_size, "training_config.batch_size")
         check_optimizer(config.optimizer)
         check(config)
-        check_model_provider(config.model.provider)
+        check_model_options(config.model, f"{BLOCK}.model.options")
         if dataset is None:
-            check_dataset_provider(config.data.provider)
+            check_dataset_options(config.data, f"{BLOCK}.data.options")
 
         # Resolve model, checkpoints, and data (still with no device open).
         model = build_model_provider(config.model, mesh)
+        tokenizer = getattr(model, "tokenizer", None)
         checkpoints = (
             Checkpoints(
                 config.checkpoint,
@@ -387,7 +402,7 @@ class SFTStrategy:
         data_provider = (
             dataset
             if dataset is not None
-            else build_dataset_provider(config.data, model.tokenizer, config.model.max_sequence_length)
+            else build_dataset_provider(config.data, tokenizer, config.model.max_sequence_length)
         )
         examples = load_examples(data_provider, config.data)
         if examples.validation:
@@ -405,22 +420,22 @@ class SFTStrategy:
         return PreparedRun(
             strategy=self,
             config=config,
+            seed=config.run.seed,
             mesh=mesh,
             model_provider=model,
-            seed=config.run.seed,
             total_steps=total_steps,
             checkpoints=checkpoints,
             resume_path=resume_path,
             state=examples,
         )
 
-    def build_trainer(self, prepared: PreparedRun, built: "BuiltModel", callbacks: Sequence[Any]) -> Any:
+    def build_trainer(self, prepared: PreparedRun, built: Optional["BuiltModel"], callbacks: Sequence[Any]) -> Any:
         return build_trainer(
             prepared.config,
             built,
             prepared.state,
             prepared.mesh,
-            prepared.model_provider.tokenizer,
+            getattr(prepared.model_provider, "tokenizer", None),
             prepared.total_steps,
             callbacks,
             prepared.checkpoints,

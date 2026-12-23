@@ -113,6 +113,11 @@ def check_model_provider(name: str) -> None:
     _MODEL_PROVIDERS.get(name)
 
 
+def check_model_options(settings: ModelSettings, where: str = "training_config.sft_config.model.options") -> None:
+    """Verify ``settings.provider`` is registered and check ``settings.options`` against its ``Options`` schema."""
+    _MODEL_PROVIDERS.validate_options(settings.provider, settings.options, where)
+
+
 def build_model_provider(settings: ModelSettings, mesh: MeshPlan) -> ModelProvider:
     """The provider ``settings.provider`` names, made with no device open."""
     return _MODEL_PROVIDERS.get(settings.provider)(settings, mesh)

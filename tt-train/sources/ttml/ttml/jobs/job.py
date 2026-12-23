@@ -9,12 +9,14 @@ GRPO, or a fused specialized trainer) implements :class:`~ttml.jobs.strategies.J
 :func:`~ttml.jobs.strategies.register_strategy`:
 
 - ``setup(config)`` loads plug-ins, reads the config (``ttml.jobs.config``), delegates all pre-device validation and
-  preparation to ``strategy.prepare(...)``, then opens the device mesh, seeds RNGs, builds the model and trainer, and
-  loads any resume state. Any failure goes to ``on_setup_error`` and is re-raised.
+  preparation to ``strategy.prepare(...)``, then opens the device mesh (when ``prepared.mesh`` is set), seeds RNGs,
+  builds the model (when ``prepared.model_provider`` is set) and trainer, and loads any resume state. Any failure goes
+  to ``on_setup_error`` and is re-raised.
 - ``train()`` runs the trainer once per ``setup``. Any exception goes to ``on_train_error`` and is re-raised; the
   trainer's ``on_train_end`` fires only when its run finishes.
-- ``cleanup()`` frees the run and closes the device; it can run twice, and after any failure. The callbacks stay, so
-  one ``TrainingJob`` runs one config after another, as a service does.
+- ``cleanup()`` runs any optional ``strategy.cleanup(trainer)``, frees the run and closes the device; it can run
+  twice, and after any failure. The callbacks stay, so one ``TrainingJob`` runs one config after another, as a service
+  does.
 """
 
 from __future__ import annotations
@@ -53,17 +55,21 @@ class TrainingJob:
 
     def _reset(self) -> None:
         self.config: Any = None
+        self.strategy: Any = None
         self.trainer: Any = None
-        self.built: Any = None  # the BuiltModel
+        self.built: Any = None  # the BuiltModel (or None for strategies that build inside build_trainer)
         self.tokenizer: Any = None
         self.total_steps: Optional[int] = None
+        self._mesh: Any = None
         self._mesh_open = False
         self._trained = False
 
     @property
     def model(self) -> Any:
-        """The model being trained (a ``LoraModel`` for a LoRA run)."""
-        return self.built.model if self.built is not None else None
+        """The model being trained (a ``LoraModel`` for a LoRA run, or ``trainer.model`` for fused strategies)."""
+        if self.built is not None:
+            return self.built.model
+        return getattr(self.trainer, "model", None)
 
     def _fire(self, hook: str, *args: Any) -> None:
         """An error hook on every ``JobCallback``: one that raises is logged, and the others still run."""
@@ -92,22 +98,31 @@ class TrainingJob:
             raise
 
     def _build(self, config: Any) -> None:
-        strategy = get_strategy(config.strategy)
+        strategy = get_strategy(getattr(config, "strategy", None))
+        self.strategy = strategy
         prepared = strategy.prepare(config, dataset=self._dataset)
+        self.strategy = prepared.strategy
         self.tokenizer = getattr(prepared.model_provider, "tokenizer", None)
         self.total_steps = prepared.total_steps
 
-        # The device, then the run.
-        prepared.mesh.open()
-        self._mesh_open = True
+        # The device (when managed by TrainingJob), then the run.
+        if prepared.mesh is not None:
+            prepared.mesh.open()
+            self._mesh = prepared.mesh
+            self._mesh_open = True
         set_seed(prepared.seed)
-        self.built = prepared.model_provider.build()
-        if prepared.checkpoints is not None:
-            prepared.checkpoints.built = self.built
-        trainer = strategy.build_trainer(prepared, self.built, self.callbacks)
+        if prepared.model_provider is not None:
+            self.built = prepared.model_provider.build()
+            if prepared.checkpoints is not None:
+                prepared.checkpoints.built = self.built
+        trainer = prepared.strategy.build_trainer(prepared, self.built, self.callbacks)
         if prepared.resume_path is not None:
-            trainer.load_checkpoint(prepared.resume_path)
-            logger.info("resumed from %s at step %d", prepared.resume_path, trainer.step)
+            resumed = trainer.load_checkpoint(prepared.resume_path)
+            step = getattr(trainer, "step", resumed)
+            if step is None:
+                logger.info("resumed from %s", prepared.resume_path)
+            else:
+                logger.info("resumed from %s at step %s", prepared.resume_path, step)
         self.trainer = trainer
 
     # ── train ──
@@ -131,7 +146,12 @@ class TrainingJob:
     def cleanup(self) -> None:
         """Free the run and close the device. Safe to call more than once, and after a failure anywhere in ``setup``
         or ``train``; the callbacks are kept for the next run."""
-        mesh_open = self._mesh_open
+        strategy, trainer, mesh, mesh_open = self.strategy, self.trainer, self._mesh, self._mesh_open
+        if strategy is not None and callable(cleanup_fn := getattr(strategy, "cleanup", None)):
+            try:
+                cleanup_fn(trainer)
+            except Exception:  # noqa: BLE001 -- always finish resetting and closing the mesh
+                logger.exception("%s.cleanup failed", type(strategy).__name__)
         if mesh_open:
             try:
                 ttml.autograd.AutoContext.get_instance().reset_graph()
@@ -140,4 +160,7 @@ class TrainingJob:
         self._reset()
         gc.collect()
         if mesh_open:
-            close_mesh()
+            if mesh is not None and callable(getattr(mesh, "close", None)):
+                mesh.close()
+            else:
+                close_mesh()

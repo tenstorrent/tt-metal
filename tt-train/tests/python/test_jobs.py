@@ -139,21 +139,21 @@ def plugin(tmp_path, monkeypatch, registries):
         sys.modules.pop(name, None)
 
 
-def _examples(n: int, seed: int) -> list[dict]:
+def _examples(n: int, seed: int, vocab: int = 128) -> list[dict]:
     """Prompt/response examples of different lengths, up to SEQ: every batch is padded to SEQ."""
     rng = np.random.default_rng(seed)
     examples = []
     for i in range(n):
         length = SEQ - 3 * (i % 4)
-        ids = rng.integers(1, 128, length + 1).tolist()
+        ids = rng.integers(1, vocab, length + 1).tolist()
         prompt = 8
         labels = [-100] * (prompt - 1) + ids[prompt:]
         examples.append({"input_ids": ids[:-1], "labels": labels[:length]})
     return examples
 
 
-def _provider() -> InMemoryProvider:
-    return InMemoryProvider(_examples(8, seed=0), _examples(3, seed=1))
+def _provider(vocab: int = 128) -> InMemoryProvider:
+    return InMemoryProvider(_examples(8, seed=0, vocab=vocab), _examples(3, seed=1, vocab=vocab))
 
 
 SFT_KEYS = ("eval_on_start", "eval_on_end")
@@ -980,83 +980,149 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
         "losses",
         "optimizers",
     }
+    assert "cross_entropy" in registered_components()["losses"]
     assert ttml.jobs.register_loss is importlib.import_module("ttml.jobs.strategies.sft").register_loss
     assert ttml.jobs.loss_names is importlib.import_module("ttml.jobs.strategies.sft").loss_names
 
+    # Built-in cross_entropy validates empty options pre-device; custom component Options validate pre-device too.
+    bad_ce = _config()
+    _sft(bad_ce)["loss"] = {"type": "cross_entropy", "options": {"bogus": 1}}
+    _refused_before_a_device_opens(
+        bad_ce, ValueError, r"loss\.options\.bogus: Extra inputs are not permitted", expect_error
+    )
 
-def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, monkeypatch, expect_error):
-    """A specialized strategy with a fused model+loss trainer plugs into TrainingJob via register_strategy."""
-    from ttml.jobs import PreparedRun, register_strategy, strategy_names
+    # Checkpoints defensive guards: peft needs lora and non-None base_model; save requires built; _RunLosses handles dicts.
+    from ttml.jobs.checkpoint import Checkpoints, _RunLosses, resume_identity
+    from ttml.jobs.strategies import get_strategy
+
+    with expect_error(ValueError, "no strategy named"):
+        get_strategy(["unhashable"])
+    with expect_error(ValueError, "no strategy named None"):
+        resume_identity(object())
+
+    peft_cfg = read_config(_config(out="out", fmt="peft"))
+    no_base_hf = SimpleNamespace(exports_hf=True, base_model=None)
+    with expect_error(ValueError, "needs lora settings"):
+        Checkpoints(peft_cfg.checkpoint, resume_identity(peft_cfg), no_base_hf, lora=None, provider_name="my_store")
+    with expect_error(ValueError, "base_model_name_or_path"):
+        Checkpoints(
+            peft_cfg.checkpoint,
+            resume_identity(peft_cfg),
+            no_base_hf,
+            lora=peft_cfg.model.lora,
+            provider_name="my_store",
+        )
+    valid_hf = SimpleNamespace(exports_hf=True, base_model="org/base")
+    unbuilt = Checkpoints(peft_cfg.checkpoint, resume_identity(peft_cfg), valid_hf, lora=peft_cfg.model.lora)
+    with expect_error(RuntimeError, r"Checkpoints\.built must be set"):
+        unbuilt.save(SimpleNamespace(step=1))
+
+    losses_cb = _RunLosses()
+    losses_cb.on_step_end(None, 1, {"loss": 1.25})
+    losses_cb.on_eval_end(None, 1, {"val_loss": 0.75})
+    assert losses_cb.train_loss == pytest.approx(1.25) and losses_cb.eval_loss == pytest.approx(0.75)
+
+
+def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, plugin, monkeypatch, expect_error):
+    """A specialized fused fwd+loss strategy with dynamic Pydantic parameters plugs into TrainingJob with no fake
+    MeshPlan/ModelProvider shims, custom cleanup, stepless resume, and plugin auto-discovery in read_config()."""
+    from ttml.jobs import Block, PreparedRun, read_block, register_strategy, strategy_config_keys, strategy_names
 
     events: list[str] = []
-    job_mod = importlib.import_module("ttml.jobs.job")
-    monkeypatch.setattr(job_mod, "close_mesh", lambda: events.append("close_mesh"))
 
-    class FusedMesh:
-        def open(self):
-            events.append("open_mesh")
-
-    class FusedModelProvider:
-        tokenizer = None
-        base_model = None
-        exports_hf = False
-
-        def build(self):
-            events.append("build_model")
-            return SimpleNamespace(model="fused_model_and_loss", base="fused_model_and_loss", hf_spec=None)
+    class FusedParams(Block):
+        chunk_size: int = 128
+        fuse_lm_head: bool = True
 
     class FusedTrainer:
+        model = "fused_model_and_loss"
+
+        def load_checkpoint(self, path):
+            events.append(f"load:{path}")
+            return 2
+
         def train(self):
             events.append("fused_step_train")
 
     class FusedStrategy:
         name = "fused_sft"
         config_key = "fused_sft_config"
+        config_schema = FusedParams
 
         def read_config(self, yaml_config):
-            return SimpleNamespace(strategy=self.name, raw=dict(yaml_config["training_config"]["fused_sft_config"]))
+            params = read_block(FusedParams, yaml_config["training_config"][self.config_key], "fused_sft_config")
+            return SimpleNamespace(strategy=self.name, params=params)
 
         def resume_identity(self, config):
-            return {"strategy": self.name}
+            return {"strategy": self.name, "chunk_size": config.params.chunk_size}
 
         def prepare(self, config, *, dataset=None):
-            events.append("prepare")
-            return PreparedRun(
-                strategy=self,
-                config=config,
-                mesh=FusedMesh(),
-                model_provider=FusedModelProvider(),
-                seed=0,
-                total_steps=3,
-            )
+            events.append(f"prepare:{config.params.chunk_size}")
+            # mesh=None and model_provider=None: fused trainer owns its own model+loss build and teardown.
+            return PreparedRun(strategy=self, config=config, seed=0, total_steps=3, resume_path="/fake/ckpt-step-2")
 
         def build_trainer(self, prepared, built, callbacks):
-            events.append(f"build_trainer:{built.model}")
+            assert built is None
+            events.append("build_trainer")
             return FusedTrainer()
 
+        def cleanup(self, trainer):
+            events.append(f"strategy_cleanup:{trainer.model}")
+
     register_strategy(FusedStrategy())
-    assert "fused_sft" in strategy_names()
+    assert "fused_sft" in strategy_names() and "fused_sft_config" in strategy_config_keys()
+    assert "chunk_size" in FusedStrategy.config_schema.model_json_schema()["properties"]
 
     with expect_error(ValueError, "already registered"):
         register_strategy(FusedStrategy())
     with expect_error(ValueError, "more than one strategy block"):
         read_config({"training_config": {"sft_config": {}, "fused_sft_config": {}}})
+    with expect_error(ValueError, "fused_sft_config.bad_param: Extra inputs are not permitted"):
+        read_config({"training_config": {"fused_sft_config": {"bad_param": 1}}})
+
+    # Strategy whose read_config forgets .strategy fails cleanly in read_config().
+    class BadStrategy(FusedStrategy):
+        name = "bad_strat"
+        config_key = "bad_strat_config"
+
+        def read_config(self, yaml_config):
+            return SimpleNamespace()
+
+    register_strategy(BadStrategy())
+    with expect_error(ValueError, r"must return settings with \.strategy == 'bad_strat'"):
+        read_config({"training_config": {"bad_strat_config": {}}})
 
     job = TrainingJob()
     try:
-        job.setup({"training_config": {"fused_sft_config": {"chunk_size": 128}}})
-        assert job.total_steps == 3
+        job.setup({"training_config": {"fused_sft_config": {"chunk_size": 256}}})
+        assert job.total_steps == 3 and job.model == "fused_model_and_loss"
         job.train()
     finally:
         job.cleanup()
     assert events == [
-        "prepare",
-        "open_mesh",
-        "build_model",
-        "build_trainer:fused_model_and_loss",
+        "prepare:256",
+        "build_trainer",
+        "load:/fake/ckpt-step-2",
         "fused_step_train",
-        "close_mesh",
+        "strategy_cleanup:fused_model_and_loss",
     ]
+
+    # Standalone read_config() auto-loads plug-in strategies via $TTML_JOBS_PLUGINS.
+    plug = plugin(
+        "from types import SimpleNamespace\n"
+        "from ttml.jobs import register_strategy\n"
+        "class AutoStrat:\n"
+        "    name = 'auto_strat'\n"
+        "    config_key = 'auto_strat_config'\n"
+        "    config_schema = None\n"
+        "    def read_config(self, y): return SimpleNamespace(strategy='auto_strat')\n"
+        "    def resume_identity(self, c): return {}\n"
+        "    def prepare(self, c, *, dataset=None): raise AssertionError\n"
+        "    def build_trainer(self, p, b, cb): raise AssertionError\n"
+        "register_strategy(AutoStrat())\n"
+    )
+    monkeypatch.setenv("TTML_JOBS_PLUGINS", plug)
+    assert read_config({"training_config": {"auto_strat_config": {}}}).strategy == "auto_strat"
 
 
 def test_non_hf_model_provider_allows_omitted_model_source_and_tt_or_no_checkpoints(tmp_path, registries, expect_error):
@@ -1731,9 +1797,11 @@ def test_a_non_hf_model_trains_with_tt_and_without_checkpoints(tmp_path, registr
 @pytest.mark.requires_device
 def test_a_qwen3_lora_run_validates_and_saves_peft_adapters(qwen3_hf_dir, tmp_path):
     """Built-in Qwen3 trains through TrainingJob, validates, and writes a PEFT adapter."""
+    from hf_io_test_helpers import QWEN3_VOCAB
+
     record = Record()
     config = _config(qwen3_hf_dir, tmp_path, max_steps=2, eval_every=2)
-    _run(TrainingJob([record], dataset=_provider()), config)
+    _run(TrainingJob([record], dataset=_provider(vocab=QWEN3_VOCAB)), config)
     assert [step for step, _ in record.of("eval")] == [0, 2]
     assert [step for step, _ in record.of("save")] == [2]
     files = sorted(p.name for p in (tmp_path / "ckpt-step-2").iterdir())

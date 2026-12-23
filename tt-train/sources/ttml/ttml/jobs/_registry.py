@@ -2,17 +2,21 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Components a config picks by name: the model providers, the dataset providers and the SFT losses.
+"""Components a config picks by name: the model providers, the dataset providers and the losses.
 
 Each kind has a ``Registry``: a plug-in registers its components from its own module (``ttml.jobs.plugins``),
-a config names one (``sft_config``'s ``model.provider``, ``data.provider`` and ``loss.type``), and ``TrainingJob``
-looks every name up before it opens a device.
+a config names one, and ``TrainingJob`` looks every name up (and validates any declared Pydantic ``Options`` schema)
+before downloading models or opening a device.
 """
 
 from __future__ import annotations
 
 import threading
-from typing import Callable, Generic, TypeVar
+from typing import Any, Callable, Generic, Optional, TypeVar
+
+from pydantic import BaseModel
+
+from ._block import read_block
 
 Factory = TypeVar("Factory", bound=Callable)
 
@@ -22,7 +26,7 @@ class Registry(Generic[Factory]):
 
     Args:
         kind: What the factories make, for messages ("dataset provider").
-        key: The config field that names one, for messages ("training_config.sft_config.data.provider").
+        key: The config field that names one, for messages ("data.provider").
     """
 
     def __init__(self, kind: str, key: str) -> None:
@@ -57,6 +61,17 @@ class Registry(Generic[Factory]):
             f"no {self.kind} named {name!r}; registered: {registered}. {self.key} names one a plug-in "
             "registers (see ttml.jobs.plugins)"
         )
+
+    def options_schema(self, name: str) -> Optional[type[BaseModel]]:
+        """The Pydantic ``Options`` model declared by *name*'s factory, or ``None``."""
+        factory = self.get(name)
+        schema = getattr(factory, "Options", None)
+        return schema if isinstance(schema, type) and issubclass(schema, BaseModel) else None
+
+    def validate_options(self, name: str, options: Any, where: str) -> None:
+        """Verify *name* is registered and check *options* against its ``Options`` schema when declared."""
+        if (schema := self.options_schema(name)) is not None:
+            read_block(schema, options, where)
 
     def __contains__(self, name: object) -> bool:
         with self._lock:

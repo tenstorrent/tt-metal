@@ -2,15 +2,17 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The base of every config block and shared strict field types."""
+"""The base of every config block, shared strict field types, and how a block is read."""
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Mapping, Optional, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, StrictBool, StrictInt
+from pydantic import BaseModel, BeforeValidator, ConfigDict, StrictBool, StrictInt, ValidationError
 
 from ttml.common.utils import validate_finite_float, validate_non_empty_str
+
+B = TypeVar("B", bound=BaseModel)
 
 
 def _non_empty_str(value: Any) -> str:
@@ -39,4 +41,23 @@ class Block(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
-__all__ = ["Block", "FiniteFloat", "NonEmptyStr", "OptionalNonEmptyStr", "StrictBool", "StrictInt"]
+def read_block(block: type[B], raw: Any, where: str) -> B:
+    """*raw* read into *block*, checked field by field. The ``ValueError`` names each problem by its place in the
+    config (*where*, then the field); an unknown key also gets the keys *block* takes."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{where} must be a mapping, got {raw!r}")
+    try:
+        return block.model_validate(dict(raw))
+    except ValidationError as error:
+        problems = []
+        for issue in error.errors():
+            field = ".".join(str(part) for part in issue["loc"])
+            problem = f"{where}.{field}" if field else where
+            problem += f": {issue['msg'].removeprefix('Value error, ')}"
+            if issue["type"] == "extra_forbidden" and len(issue["loc"]) == 1:
+                problem += f" (it takes {', '.join(block.model_fields)})"
+            problems.append(problem)
+        raise ValueError("\n".join(problems)) from None
+
+
+__all__ = ["Block", "FiniteFloat", "NonEmptyStr", "OptionalNonEmptyStr", "StrictBool", "StrictInt", "read_block"]
