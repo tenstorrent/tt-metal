@@ -184,9 +184,10 @@ if it has exactly one `<answer></answer>` pair and that number is the gold answe
 \* Eval flaws. These numbers come from the earlier eval, which has two flaws:
 1. When a sample has no `<answer>`, the eval uses the last number in the text (tool calls and tool responses
    included). This gives credit to a sample that does not give its answer in the correct place, and it helps the base
-   model most. The numbers here are not measured again with the rule above.
+   model most. These numbers use the earlier rule; they are not recomputed with the strict rule.
 2. gsm-hard, TT columns: the eval compared the answer and the gold as text, so 26 of the 1,319 golds with small
-   values (for example 0.000002, written as 2e-06) could never match. These numbers are not measured again.
+   values (for example 0.000002, written as 2e-06) could never match. These numbers are not recomputed with the
+   fixed compare.
 
 - TT, decoupled TIS: the async config with `importance_sampling: "decoupled-tis"`, seed 100, on 2 Blackhole p150b
   chips (1 trainer + 1 rollout). The step-300 checkpoint is
