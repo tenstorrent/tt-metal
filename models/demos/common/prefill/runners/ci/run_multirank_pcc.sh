@@ -273,6 +273,13 @@ case "${MODEL}" in
     # PREFILL_D2D_TIMING=0 in the leg's cmd turns it off, e.g. to rule it out of a failure.
     RUNNER_ENV="${MTP_ENV} export PREFILL_D2D_TIMING=${PREFILL_D2D_TIMING:-1};"
     PRODUCER_ENV="${MTP_ENV} export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
+    for key in GLM54_HF_MODEL PREFILL_HF_MODEL TT_GLM54_PREFILL_TTNN_CACHE PREFILL_TTNN_CACHE; do
+      if [[ -v "$key" ]]; then
+        assignment=" export ${key}=$(printf '%q' "${!key}");"
+        RUNNER_ENV+="$assignment"
+        PRODUCER_ENV+="$assignment"
+      fi
+    done
     REQUEST_LEN=1044480
     # G1 limits capacity. Keep some margin below its previous single-stage limit of 35 slots.
     # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time

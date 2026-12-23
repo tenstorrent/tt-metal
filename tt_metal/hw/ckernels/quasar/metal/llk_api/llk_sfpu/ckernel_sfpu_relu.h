@@ -21,9 +21,9 @@ namespace sfpu {
 sfpi_inline sfpi::vFloat _relu_max_body_(sfpi::vFloat val, sfpi::vFloat threshold) {
     sfpi::vFloat result = val;
     v_if(result > threshold) { result = threshold; }
-    v_endif;
+    v_endif
     v_if(result < 0.0f) { result = 0.0f; }
-    v_endif;
+    v_endif
     return result;
 }
 

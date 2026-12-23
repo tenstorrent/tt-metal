@@ -2118,7 +2118,8 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_RelayDFB_HostRelationshipValidation
                                                                 uint8_t prefetcher_pipe_id,
                                                                 const std::optional<LLKMetadata>& llk_metadata,
                                                                 uint8_t /*pap*/,
-                                                                uint8_t /*cap*/) {
+                                                                uint8_t /*cap*/,
+                                                                uint8_t /*trisc_roles*/) {
                 EXPECT_EQ(name, "relay_dfb");
                 EXPECT_EQ(logical_id, expected_slot);
                 EXPECT_TRUE(is_relay);
@@ -3413,7 +3414,21 @@ enum class ResizePadRoom {
     PENDING,  // the ring is full, so the sender resizes only once the E1 receiver frees room for the pad
 };
 
-// Polls sem_addr on core until it reads 1 or `polls` 1 ms polls pass.
+// A 10,000-poll wait gets about 1M device clocks; on Quasar ttsim a poll takes about as long as the 1 ms sleep.
+constexpr uint32_t ttsim_clocks_per_poll = 100;
+
+// Waits one poll interval. ttsim only runs while the host clocks it, so a sleep gives it nothing; clock it instead.
+void wait_one_poll(ChipId device_id) {
+    if (MetalContext::instance().rtoptions().is_ttsim_simulator()) {
+        for (uint32_t i = 0; i < ttsim_clocks_per_poll; ++i) {
+            MetalContext::instance().get_cluster().advance_device_execution(device_id);
+        }
+    } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+// Polls sem_addr on core until it reads 1 or `polls` polls pass.
 bool poll_sem_set(distributed::MeshDevice& mesh_device, const CoreCoord& core, uint32_t sem_addr, uint32_t polls) {
     const auto device_id = mesh_device.get_device_ids()[0];
     const auto physical_core = mesh_device.worker_core_from_logical_core(core);
@@ -3423,7 +3438,7 @@ bool poll_sem_set(distributed::MeshDevice& mesh_device, const CoreCoord& core, u
         if (!sem_vals.empty() && sem_vals[0] == 1u) {
             return true;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        wait_one_poll(device_id);
     }
     return false;
 }
@@ -3510,6 +3525,7 @@ bool run_coordinated_resize(
         // fails the test but lets the rest of it run, so B still releases A.
         const uint32_t l1_alignment = MetalContext::instance().hal().get_alignment(HalMemType::L1);
         const uint32_t e1_units = total_entries_e1 * (e1 / l1_alignment);
+        const auto device_id = device.get_device_ids()[0];
         uint32_t sent = 0;
         uint32_t acked = 0;
         bool e1_arrived = false;
@@ -3521,7 +3537,7 @@ bool run_coordinated_resize(
                 e1_arrived = true;
                 break;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            wait_one_poll(device_id);
         }
         EXPECT_TRUE(e1_arrived)
             << "Timed out waiting for the E1 entries before checking resize backpressure; probe credits=" << sent << "/"

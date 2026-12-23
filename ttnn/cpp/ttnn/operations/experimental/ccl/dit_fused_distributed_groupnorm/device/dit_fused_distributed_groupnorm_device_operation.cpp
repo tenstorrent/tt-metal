@@ -125,9 +125,7 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
     TT_FATAL(args.ring_size >= 1, "ring_size must be >= 1");
     TT_FATAL(args.cluster_axis < 2, "cluster_axis must be 0 or 1");
     if (args.ring_size > 1) {
-        TT_FATAL(
-            !args.multi_device_global_semaphore.empty(),
-            "multi_device_global_semaphore must be non-empty when ring_size > 1");
+        TT_FATAL(!args.global_semaphores.empty(), "multi_device_global_semaphore must be non-empty when ring_size > 1");
     }
 
     const auto sizing = compute_sizing(args, input);
@@ -262,7 +260,7 @@ Tensor dit_fused_distributed_groupnorm(
         .cluster_axis = cluster_axis,
         .ring_size = static_cast<uint32_t>(num_devices),
         .topology = topology_,
-        .multi_device_global_semaphore = multi_device_global_semaphore,
+        .global_semaphores = multi_device_global_semaphore,
         .sub_device_id = subdevice_id,
     };
 

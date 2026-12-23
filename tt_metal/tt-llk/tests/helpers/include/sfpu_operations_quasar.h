@@ -232,6 +232,17 @@ constexpr std::uint32_t kDropoutSeed        = 0xDEADBEEFu;
 constexpr std::uint32_t kDropoutScaleBits   = 0x40000000u; // scale = 2.0f
 #endif
 
+// Softplus defaults (beta = 1, threshold = 20) match UnarySFPUGolden._softplus; SFPU_SOFTPLUS_PARAMS overrides them.
+#ifdef SOFTPLUS_TEST_BETA
+constexpr std::uint32_t kSoftplusBetaBits           = SOFTPLUS_TEST_BETA;
+constexpr std::uint32_t kSoftplusBetaReciprocalBits = SOFTPLUS_TEST_BETA_RECIP;
+constexpr std::uint32_t kSoftplusThresholdBits      = SOFTPLUS_TEST_THRESHOLD;
+#else
+constexpr std::uint32_t kSoftplusBetaBits           = 0x3F800000u; // 1.0f
+constexpr std::uint32_t kSoftplusBetaReciprocalBits = 0x3F800000u; // 1.0f
+constexpr std::uint32_t kSoftplusThresholdBits      = 0x41A00000u; // 20.0f
+#endif
+
 /**
  * @brief Seed the PRNG for dropout with an explicit seed (fuser path; the dispatcher passes kDropoutSeed).
  *
@@ -570,7 +581,7 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::erfinv)
     {
-        erfinv_init<APPROX>();
+        erfinv_init<APPROX, is_fp32_dest_acc_en>();
     }
     else if constexpr (OPERATION == SfpuType::i0)
     {
@@ -1195,8 +1206,6 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::softplus)
     {
-        // Softplus params beta / (1/beta) / threshold as fp32 bit patterns, matching the
-        // UnarySFPUGolden._softplus reference defaults (beta = 1.0, threshold = 20.0).
         SFPU_UNARY_CALL_TINY_TILE(
             DST_SYNC,
             is_fp32_dest_acc_en,
@@ -1205,9 +1214,9 @@ void call_unary_sfpu_operation_quasar(
             (false, is_fp32_dest_acc_en, ITERATIONS),
             dst_index,
             vector_mode,
-            static_cast<std::uint32_t>(0x3F800000),  // beta = 1.0 (fp32)
-            static_cast<std::uint32_t>(0x3F800000),  // 1/beta = 1.0 (fp32)
-            static_cast<std::uint32_t>(0x41A00000)); // threshold = 20.0 (fp32)
+            kSoftplusBetaBits,
+            kSoftplusBetaReciprocalBits,
+            kSoftplusThresholdBits);
     }
     else if constexpr (OPERATION == SfpuType::clamp)
     {
@@ -1606,7 +1615,8 @@ void call_unary_sfpu_operation_quasar(
     // Special-function family.
     else if constexpr (OPERATION == SfpuType::digamma)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_digamma, (APPROX, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_digamma, (APPROX, ITERATIONS, is_fp32_dest_acc_en), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::erf)
     {
@@ -1619,7 +1629,7 @@ void call_unary_sfpu_operation_quasar(
     else if constexpr (OPERATION == SfpuType::erfinv)
     {
         // calculate_erfinv fixes its own per-face ITERATIONS = 8, as on Blackhole.
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_erfinv, (APPROX), dst_index, vector_mode);
+        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_erfinv, (APPROX, is_fp32_dest_acc_en), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::i0)
     {
@@ -1954,6 +1964,11 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // Forwards APPROXIMATION_MODE to _init_reciprocal_ (LUT-only vs Newton).
         sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::DIV>();
     }
+    else if constexpr (OP == BinaryOp::XLOGY)
+    {
+        // Programs the log constants in vConstFloatPrgm0-2.
+        sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::XLOGY>();
+    }
     else if constexpr (quasar_binary_op_is_max_min(OP))
     {
         _init_binary_max_min_();
@@ -2131,7 +2146,7 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // logsigmoid_tile_init: loads the polynomial tail d6..d8 into vConstFloatPrgm0..2.
         logsigmoid_init<APPROXIMATION_MODE>();
     }
-    // ADD / SUB / GT / LT / LE / GE / COPY_DEST / RESHUFFLE_ROWS / MUL_SM_SHIFT23 are stateless — no init.
+    // ADD / SUB / GT / LT / LE / GE / COPY_DEST / RESHUFFLE_ROWS / MUL_SM_SHIFT23 / NEXTAFTER / NEXTAFTER_BF16 are stateless — no init.
 }
 
 /**
@@ -2385,6 +2400,18 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
             src1_tile,
             dst_tile,
             vector_mode);
+    }
+    else if constexpr (OP == BinaryOp::XLOGY || OP == BinaryOp::NEXTAFTER || OP == BinaryOp::NEXTAFTER_BF16)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_sfpu_binary,
+            (APPROXIMATION_MODE, OP, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
     }
     else if constexpr (OP == BinaryOp::ATAN2)
     {

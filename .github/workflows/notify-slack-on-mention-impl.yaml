@@ -130,7 +130,8 @@ jobs:
                 LINK=$(echo "$COMMENT" | jq -r '.html_url // ""')
                 ;;
               *)
-                echo "::notice::Unknown request kind '$KIND'"
+                # The raw request value is untrusted; it never goes to the log.
+                echo "::notice::Unknown request kind"
                 exit 0
                 ;;
             esac
@@ -206,49 +207,46 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Mentions to relay from $SENDER: $MENTIONED"
 
-  notify-slack:
+  # A private member reads as CONTRIBUTOR, and an editor who is not the author has no
+  # association at all, so ask the org. The only job of this file that can sign in.
+  # It runs only the shared workflow at a full commit. A bot sender is not checked.
+  member-check:
     needs: [gate]
-    if: needs.gate.outputs.has-mention == 'true'
+    if: ${{ needs.gate.outputs.has-mention == 'true' && needs.gate.outputs.sender-is-bot != 'true' }}
+    permissions:
+      id-token: write
+    uses: tenstorrent/.github/.github/workflows/org-member-check.yml@4f9b59edca537cc449ac62f3aa67b336f26fd455 # org-member-check-v1.1.0
+    with:
+      role: org-member-check-slack
+    secrets:
+      login: ${{ needs.gate.outputs.sender }}
+
+  # Relays the mentions of a sender who is not an org member, or of a bot. No id-token.
+  notify-slack:
+    needs: [gate, member-check]
+    if: >-
+      !cancelled() &&
+      needs.gate.result == 'success' &&
+      needs.gate.outputs.has-mention == 'true' &&
+      (needs.gate.outputs.sender-is-bot == 'true' ||
+       (needs.member-check.result == 'success' && needs.member-check.outputs.member != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      id-token: write # OSPO Vault login
+    permissions: {}
     steps:
-      - name: Get org token
-        id: vault
-        uses: tenstorrent/.github/actions/vault-secrets@fe8df371bc63659c93009dfbde88e570ab501465 # main
-        with:
-          role: tenstorrent--tt-metal--codeowners
-          github-token: github/token/org-bot-token
-
-      - name: Check org membership
-        id: member
-        if: needs.gate.outputs.sender-is-bot != 'true'
+      - name: Check org membership answer
         env:
-          ORG_TOKEN: ${{ steps.vault.outputs.token }}
-          SENDER: ${{ needs.gate.outputs.sender }}
+          SENDER_IS_BOT: ${{ needs.gate.outputs.sender-is-bot }}
+          MEMBER: ${{ needs.member-check.outputs.member }}
         run: |
-          # A private member reads as CONTRIBUTOR, and an editor who is not the author has no
-          # association at all, so ask the org. 204 means member, 404 outsider, anything else is an error.
-          MEMBER_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
-            -H "Authorization: Bearer ${ORG_TOKEN}" \
-            "https://api.github.com/orgs/${GITHUB_REPOSITORY_OWNER}/members/$SENDER" || echo "000")
-          case "$MEMBER_STATUS" in
-            204)
-              echo "Skipping: $SENDER is an org member"
-              echo "is-member=true" >> "$GITHUB_OUTPUT"
-              ;;
-            404)
-              echo "is-member=false" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "::error::Membership check for $SENDER failed (HTTP $MEMBER_STATUS)"
-              exit 1
-              ;;
-          esac
+          # An empty answer of the shared workflow is an error, never "not a member".
+          if [ "$SENDER_IS_BOT" != "true" ] && [ "$MEMBER" != "false" ]; then
+            echo "::error::The org membership check gave no answer."
+            exit 1
+          fi
 
       - name: Fetch Slack users
-        if: steps.member.outputs.is-member != 'true'
+        if: needs.member-check.outputs.member != 'true'
         env:
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
         run: |
@@ -297,7 +295,7 @@ jobs:
           mv "$TEMP_USERS_FILE" "${RUNNER_TEMP}/slack_users.json"
 
       - name: Send notification to Slack
-        if: steps.member.outputs.is-member != 'true'
+        if: needs.member-check.outputs.member != 'true'
         env:
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
           SLACK_CHANNEL_ID: ${{ vars.NOTIFY_SLACK_ON_MENTION_CHANNEL }}
@@ -482,15 +480,3 @@ jobs:
             sleep 1
           done
           exit $FAILED
-
-      - name: Revoke org token
-        if: always() && steps.vault.outputs.token != ''
-        env:
-          VAULT_GH_TOKEN: ${{ steps.vault.outputs.token }}
-        run: |
-          if ! curl -sS --fail --connect-timeout 10 --max-time 20 -X DELETE \
-            https://api.github.com/installation/token \
-            -H "Authorization: Bearer ${VAULT_GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json"; then
-            echo "::warning::Could not revoke the Vault token; it expires on its own"
-          fi
