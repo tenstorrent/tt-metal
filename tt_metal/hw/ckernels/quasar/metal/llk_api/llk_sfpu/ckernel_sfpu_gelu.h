@@ -170,7 +170,7 @@ sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x) {
         v_and(x > 2.78125f);
         result = x;
     }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -364,7 +364,7 @@ inline void calculate_gelu() {
             sfpi::vFloat xr = sfpi::dst_reg[0];
             sfpi::vFloat result = xr * phi;
             v_if(xr < GELU_SAT_NEXT) { result = 0.0f; }  // x <= -5.54259443: torch saturation
-            v_endif;
+            v_endif
             sfpi::dst_reg[0] = result;
             sfpi::dst_reg++;
         }
@@ -415,7 +415,7 @@ sfpi_inline sfpi::vFloat x_times_exp_negative_tail(sfpi::vFloat x, sfpi::vFloat 
     // Flush to zero when the scaled product underflows
     sfpi::vFloat result = 0.0f;
     v_if(new_exp > 0) { result = sfpi::setexp(x_poly, new_exp); }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -656,7 +656,7 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
         }
     }
     // For x <= -13.375, saturate to 0
-    v_endif;
+    v_endif
 
     return result;
 }

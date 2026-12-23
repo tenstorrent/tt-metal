@@ -86,7 +86,7 @@ inline void calculate_digamma() {
             piecewise_rational_eval_numer_denom<DIGAMMA_TAIL_NUM_DEGREE, DIGAMMA_TAIL_DEN_DEGREE>(
                 &DIGAMMA_TAIL_LUT[0], &DIGAMMA_TAIL_LUT[DIGAMMA_TAIL_NUM_DEGREE + 1], t, numer, denom);
         }
-        v_endif;
+        v_endif
         sfpi::vFloat result = numer * _sfpu_reciprocal_<2>(denom);
 #else
         sfpi::vFloat result = numer * _sfpu_reciprocal_<1>(denom);
@@ -119,9 +119,9 @@ inline void calculate_digamma() {
             // The log polynomial is finite at +inf. Returning x for exponent 128 keeps +inf, and keeps NaN
             // should a +NaN pass the x > 102 compare.
             v_if(sfpi::exexp(x) >= 128) { result = x; }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
