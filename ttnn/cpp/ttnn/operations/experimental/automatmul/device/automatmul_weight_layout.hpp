@@ -117,10 +117,12 @@ struct WeightLayout {
     // depend on the harvest). Empty (an offline record): cost::phys_columns' anchor rule. A sub-device view carries its
     // rectangle's columns.
     std::vector<int> phys_x;
-    // HRV2: the true physical columns of the mesh's dies (probe_geometry: tt-metal's harvest-aware NoC hop distances),
-    // one entry per distinct harvest, the first device's first; empty when not probed. Not in the content hash and read
-    // by no plan, price or placement: the K5 / K6 / K7 broadcast guard checks each (cost::guard_geometries; hang safety
-    // is per die), and it is a diagnostic. A sub-device view carries its rectangle's columns.
+    // HRV2: the physical columns of the mesh's dies (probe_geometry: tt-metal's harvest-aware NoC hop distances), one
+    // entry per distinct layout, the first device's first; empty when not probed. HRV3 (DESIGN.md 2.115): the distances
+    // fix a die's columns only up to a shift, so a die contributes every layout they fit (its true one among them; two
+    // on a die whose grid uses neither column 7 nor 16, e.g. a p300c die with 7 and 14 harvested). Not in the content
+    // hash and read by no plan, price or placement: the K5 / K6 / K7 broadcast guard checks each (cost::guard_geometries;
+    // hang safety is per die), and it is a diagnostic. A sub-device view carries its rectangle's columns.
     std::vector<std::vector<int>> die_phys_x;
     std::vector<Strip> strips;                     // 8 banks x 4, bank-major
 

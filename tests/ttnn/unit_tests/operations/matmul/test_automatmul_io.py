@@ -1011,9 +1011,11 @@ def test_io_die_columns(device):
     """HRV2 (DESIGN.md 2.53): planning does not depend on the die's harvest. A weight wrapped on a live die is planned on
     the column model (WeightLayout.phys_x: Tensix columns 1-6, 10, 11, ..., the same on every die), its east banks'
     readers start at column 7 (east of the DRAM column on every die) and their rows are tt-metal's anchors'. The die's
-    own columns (die_phys_x[0], from tt-metal's harvest-aware NoC hop distances; the broadcast guard's) are one per
-    logical column, ascending, all Tensix columns (1-7, 10-16) and as many west of the DRAM column (x < 9) as tt-metal's
-    east DRAM anchor says."""
+    own columns (die_phys_x, from tt-metal's harvest-aware NoC hop distances; the broadcast guard's): HRV3 (DESIGN.md
+    2.115) every layout the hop distances fit, at least one (the true one), more when they fix the columns only up to a
+    shift (a grid using neither column 7 nor 16, or neither 1 nor 10). Each is one column per logical column, ascending,
+    all Tensix columns (1-7, 10-16), as many west of the DRAM column (x < 9) as tt-metal's east DRAM anchor says, and at
+    tt-metal's NoC0 hop distances from logical column 0."""
     W = ttnn.from_torch(torch.randn(K0, N0), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     lay = amm._raw_weight(W, "HiFi2").layout
     west = max(6, lay.gx - 7)
@@ -1022,12 +1024,17 @@ def test_io_die_columns(device):
     anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
     for x, y, b, j in lay.readers:
         assert y == anchors[b].y and x == (0 if anchors[b].x == 0 else 7) + j, (x, y, b, j, anchors[b])
-    assert len(lay.die_phys_x) >= 1, lay.die_phys_x
-    px = list(lay.die_phys_x[0])
-    assert len(px) == lay.gx, px
-    assert all(a < b for a, b in zip(px, px[1:])), px
-    assert all(1 <= c <= 7 or 10 <= c <= 16 for c in px), px
-    assert sum(1 for c in px if c < 9) == anchors[4].x, (px, anchors[4].x)
+    hop = ttnn._ttnn.multi_device.experimental.get_worker_noc_hop_distance
+    d = [hop(device, ttnn.CoreCoord(0, 0), ttnn.CoreCoord(x, 0), ttnn.NOC.NOC_0) for x in range(lay.gx)]
+    fits = [list(px) for px in lay.die_phys_x]
+    assert len(fits) >= 1, fits
+    assert len(fits) == len(set(map(tuple, fits))), fits
+    for px in fits:
+        assert len(px) == lay.gx, px
+        assert all(a < b for a, b in zip(px, px[1:])), px
+        assert all(1 <= c <= 7 or 10 <= c <= 16 for c in px), px
+        assert sum(1 for c in px if c < 9) == anchors[4].x, (px, anchors[4].x)
+        assert [(c - px[0]) % 17 for c in px] == d, (px, d)
 
 
 # ---------------------------------------------------------------------------------------------- refusals

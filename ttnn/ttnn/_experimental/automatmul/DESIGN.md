@@ -12433,7 +12433,8 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
   - `WeightLayout::die_phys_x`: the true physical columns of every die of the mesh (tt-metal's harvest-aware NoC hop
     distances, `probe_phys_x` per mesh coordinate; distinct harvests, the first device's first). Not in the content
     hash; read by no plan, price or placement. Uses: the broadcast guard (below) and a diagnostic
-    (`layout.die_phys_x`).
+    (`layout.die_phys_x`). **HRV3 (§2.115): every layout a die's hop distances fit (they fix the columns only up to
+    a shift); the tie break by tt-metal's east DRAM anchor described in `probe_phys_x` before HRV3 never broke a tie.**
 - **Hang safety stays per die.** The K5 / K6 / K7 broadcast guard (§1.2 K6) checks physical trees: their links and hop
   counts move with the harvest. `cost::guard_geometries(w)` is the column model's geometry plus each probed die's; the
   planner's BANDS filter (`guard::bands_ok`), the gather sender cap (`bands_program.cpp`) and every launch check
@@ -17817,6 +17818,48 @@ q4 AG, 32 cells (x bf16 / bf8, S 512-4096), new / tt_fused 0.44-0.85 and new / h
 - Device-JIT gate (kjit, pinned clocks): 4815 kernel classes all compiled, device_fail_runs 0, not_compiled 0 (head 4692
   / 0 / 0).
 - -Werror sandbox build OK, 0 warnings.
+
+### 2.115 A die's probed columns are fixed only up to a shift: the guard checks every fit (HRV3, 2026-12-23)
+
+**Symptom.** REL5 a1 (TTOP qb2-120-p04t03, fw 19.8.1, head 18c0ed1dfd4): `test_io_die_columns` failed, plain and under
+FABRIC_BIT=1: `layout.die_phys_x == []`. It passed on exabox p04t04 (fw 19.17).
+
+**Cause: the probe, not the firmware.** `probe_phys_x` (§2.53) reads tt-metal's NoC0 hop distances from logical (0, 0)
+to (x, 0), which are `(phys(x) - phys(0)) mod 17`: relative. It kept the layouts whose columns are all Tensix columns
+(1-7, 10-16) and ascend, and returned nothing unless exactly one fit (a tie broken by tt-metal's east DRAM anchor).
+- Any shift of a fit by whole columns that keeps every column a Tensix column fits too. A shift by +1 is possible when
+  the logical grid uses neither column 7 nor 16, by -1 when it uses neither 1 nor 10.
+- The logical grid of a p300c die is 11 columns: 12 are enabled and tt-metal's dispatch takes the 12th. p04t03 die 0
+  has ENABLED_TENSIX_COL 0x2fdf (UMD order 1,16,2,15,...: columns 7 and 14 harvested), so its grid is columns 1-6,
+  10-13, 15, and 2-7, 11-14, 16 fits as well. The host's other three dies (0x3bfb, 0x3bef, 0x3f7b) use column 7 and
+  fit once. On exabox p04t04 (fw 19.17) die 0 (0x3fcf) fits once, which is why the test passed there, but dies 2 and 3
+  (0x2ffe, 0x2fbf) have two fits each: 3 of these 8 dies, on both firmwares. A 4-die mesh on p04t04 had no guard entry
+  for dies 2 and 3.
+- The tie break never worked: a shift never crosses the DRAM column (columns 8 and 9 are not Tensix), so every fit has
+  the same west column count, which is what tt-metal's east anchor says.
+- Not the firmware, the KMD or UMD: UMD builds the harvest mask from ENABLED_TENSIX_COL the same way on every firmware
+  (`BlackholeDeviceFirmware::get_chip_info`), and tt-smi's masks on that host give exactly the layouts above.
+  DEVICE: TBD
+
+**Was the empty list safe?** Not by construction. With no die entry the K5 / K6 / K7 guard checked only the column model
+(1-6, 10-14 for 11 columns), whose spacing differs from the die's (column 10 of the grid at 15, not 14), so it checked
+other trees than the die runs. §2.53's offline result (no candidate over the 830-run set refused on any known die's
+columns that the model accepts) says no release plan was exposed, but a plan outside that set had no per-die check on
+such a die. Galaxy has the same case (12-column grids: a chip with column 7 harvested and the dispatch on 16).
+
+**Fix.** `probe_phys_x` returns every layout that fits (one on most dies, two on these), and `die_phys_x` holds them all
+(distinct, the first device's first). The fits differ by a whole-column shift of the torus, so each broadcast tree, its
+links and its hop counts shift with it and the guard's verdict is the same on each; it checks all of them anyway, so
+the guard covers the true layout without that argument. No public tt-metal API gives a worker's absolute NoC0 column
+(the hop distances, the DRAM anchors, the closest worker to an ethernet core and the translated coordinates are all
+relative or harvest-blind), so the ambiguity is not resolved; it does not need to be. The dead tie break is removed.
+- Picks: unchanged wherever the probe found one layout (no input of any plan, price or placement changes; `die_phys_x`
+  is not in the content hash). On a die with two fits the guard now also checks the die's own trees, which can only
+  refuse a BANDS candidate that the model accepts (none over the 830-run set, §2.53).
+- Test: `test_io_die_columns` now asserts at least one fit, each one column per logical column, ascending, Tensix
+  columns, the east anchor's west count and tt-metal's hop distances from column 0.
+
+**Gates.** TBD
 
 ## 3. Rejected or removed: do not retry
 

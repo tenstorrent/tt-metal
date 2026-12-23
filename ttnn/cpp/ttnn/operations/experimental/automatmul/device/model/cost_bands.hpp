@@ -73,8 +73,8 @@ Geometry geometry(const WeightLayout& w);
 const Geometry& geometry_ref(const WeightLayout& w);  // P7: per-thread memo of geometry(w)
 // HRV2 (DESIGN.md 2.53): the geometries the K5 / K6 / K7 broadcast guard checks (amm_guard.hpp: the planner's BANDS
 // filter and every launch check). A broadcast tree's links and hops are physical, so hang safety is checked per die like
-// the DRAM door tables: the column model's geometry (geometry(w), the plan's own) and each probed die's
-// (WeightLayout::die_phys_x) that differs from it. Per-thread memo
+// the DRAM door tables: the column model's geometry (geometry(w), the plan's own) and each probed die layout
+// (WeightLayout::die_phys_x; HRV3: every layout a die's hop distances fit) that differs from it. Per-thread memo
 std::shared_ptr<const std::vector<Geometry>> guard_geometries(const WeightLayout& w);
 // ISR: the static request VC of each bank's weight readers for one program (_cost_bands.door_vcs): noc::assign_vcs
 // over the program's (logical reader core, bank) request routes on noc_w. -> bank -> vc
