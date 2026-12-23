@@ -9,6 +9,7 @@
 #include "impl/debug/inspector/data.hpp"
 #include "impl/debug/inspector/rpc_server_generated.hpp"
 #include "impl/program/program_impl.hpp"
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include "jit_build/jit_build_options.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
@@ -16,9 +17,11 @@
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include "distributed/mesh_socket_utils.hpp"
 #include "tt-metalium/workload/program.hpp"
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -101,6 +104,33 @@ std::optional<ContextId> lookup_mesh_buffer_context(const distributed::MeshBuffe
     return it != registry.contexts.end() ? std::optional<ContextId>(it->second) : std::nullopt;
 }
 
+// The ContextId of each tensor recorded, by its key, so that TensorDestroyed(key) finds its session.
+struct TensorContextRegistry {
+    std::mutex mutex;
+    std::unordered_map<const void*, ContextId> contexts;
+};
+
+TensorContextRegistry& tensor_contexts() {
+    static auto* registry = new TensorContextRegistry();  // never destroyed, as mesh_buffer_contexts()
+    return *registry;
+}
+
+void register_tensor(const void* key, ContextId context_id) {
+    auto& registry = tensor_contexts();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.contexts.insert_or_assign(key, context_id);
+}
+
+std::optional<ContextId> unregister_tensor(const void* key) {
+    if (!has_active_sessions()) {
+        return std::nullopt;
+    }
+    auto& registry = tensor_contexts();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto node = registry.contexts.extract(key);
+    return node.empty() ? std::nullopt : std::optional<ContextId>(node.mapped());
+}
+
 // The session of the context an object belongs to, or nullptr if the inspector is not active on that context.
 // Objects can outlive their context, e.g. cached programs after the mesh device owning it is closed. So the context is
 // looked up by id rather than through a pointer, and the events of such objects are dropped.
@@ -132,6 +162,11 @@ void on_session_destroyed(ContextId context_id) {
     {
         std::lock_guard<std::mutex> lock(registry.mutex);
         std::erase_if(registry.contexts, [context_id](const auto& entry) { return entry.second == context_id; });
+    }
+    {
+        auto& tensors = tensor_contexts();
+        std::lock_guard<std::mutex> lock(tensors.mutex);
+        std::erase_if(tensors.contexts, [context_id](const auto& entry) { return entry.second == context_id; });
     }
     registry.active_sessions.fetch_sub(1, std::memory_order_acq_rel);
 }
@@ -373,6 +408,11 @@ void Inspector::mesh_buffer_deallocated(const distributed::MeshBuffer* mesh_buff
     }
     try {
         remove_mesh_buffer(*data, mesh_buffer);
+        if (data->tensors_readable) {
+            // A tensor made in a new MeshBuffer here later is not a view of the tensors made in this one.
+            std::lock_guard<std::mutex> lock(data->first_tensor_in_memory_mutex);
+            data->first_tensor_in_memory.erase(mesh_buffer);
+        }
     } catch (const std::exception& e) {
         TT_INSPECTOR_LOG(data->rtoptions(), "Failed to log mesh buffer deallocated: {}", e.what());
     }
@@ -392,6 +432,13 @@ void Inspector::mesh_buffer_moved(const distributed::MeshBuffer* from, const dis
         remove_mesh_buffer(*data, from);
         if (data->mesh_buffer_logging_enabled) {
             data->logger.log_mesh_buffer_allocated(to);
+        }
+        if (data->tensors_readable) {
+            // The memory moved, and with it the first tensor made in it.
+            std::lock_guard<std::mutex> lock(data->first_tensor_in_memory_mutex);
+            if (auto node = data->first_tensor_in_memory.extract(from)) {
+                data->first_tensor_in_memory.insert_or_assign(to, node.mapped());
+            }
         }
         std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
         data->mesh_buffers_data.insert(to);
@@ -581,28 +628,152 @@ void Inspector::global_semaphore_reset(const distributed::MeshBuffer* buffer, ui
     }
 }
 
+namespace {
+std::atomic<experimental::inspector::TensorLookup> tensor_lookup{nullptr};
+}  // namespace
+
+void Inspector::set_tensor_lookup(experimental::inspector::TensorLookup lookup) noexcept { tensor_lookup = lookup; }
+
+experimental::inspector::TensorLookup Inspector::get_tensor_lookup() noexcept { return tensor_lookup.load(); }
+
+void Inspector::tensor_created(
+    const void* key,
+    uint64_t tensor_id,
+    const distributed::MeshDevice& mesh_device,
+    const distributed::MeshBuffer* memory) noexcept {
+    if (!has_active_sessions()) {
+        return;
+    }
+    const ContextId context_id = mesh_device.impl().get_context_id();
+    auto* data = get_inspector_data(context_id);
+    if (!data || !data->tensors_readable) {
+        return;
+    }
+    try {
+        register_tensor(key, context_id);  // first, so that TensorDestroyed always finds what is recorded
+        std::optional<uint64_t> view_of;
+        if (memory != nullptr) {
+            // E.g. 13 = an op's result, 14 = 13 reshaped: 14 is a view of 13.
+            std::lock_guard<std::mutex> memory_lock(data->first_tensor_in_memory_mutex);
+            const auto [first, inserted] = data->first_tensor_in_memory.try_emplace(memory, tensor_id);
+            if (!inserted && first->second != tensor_id) {
+                view_of = first->second;
+            }
+        }
+        const auto lock = data->lock_tensors_for_ttnn();
+        data->live_tensors_data.insert_or_assign(
+            key,
+            inspector::LiveTensorData{
+                .tensor_id = tensor_id,
+                .record_number = data->tensors_recorded++,
+                .mesh_id = mesh_device.id(),
+                .view_of = view_of});
+    } catch (const std::exception& e) {
+        TT_INSPECTOR_LOG(data->rtoptions(), "Failed to record tensor {}: {}", tensor_id, e.what());
+    }
+}
+
+void Inspector::tensor_destroyed(const void* key) noexcept {
+    const auto context_id = unregister_tensor(key);
+    if (!context_id.has_value()) {
+        return;
+    }
+    auto* data = get_inspector_data(*context_id);
+    if (!data) {
+        return;
+    }
+    try {
+        const auto lock = data->lock_tensors_for_ttnn();
+        data->live_tensors_data.erase(key);
+    } catch (const std::exception& e) {
+        TT_INSPECTOR_LOG(data->rtoptions(), "Failed to drop tensor: {}", e.what());
+    }
+}
+
 void Inspector::emit_debug_entry(
     const MetalContext& context,
-    const distributed::MeshWorkloadImpl* mesh_workload,
+    distributed::MeshWorkloadImpl& mesh_workload,
     uint64_t runtime_id,
     std::string_view operation_name,
-    std::vector<TensorSpec> tensor_specs,
+    std::vector<experimental::inspector::OperationTensor> tensors,
     std::optional<distributed::MeshTraceId> trace_id) noexcept {
     auto* data = context.get_inspector_data();
     if (!data) {
         return;
     }
     try {
+        // The ids the tensors were made with, as recorded: a new id ttnn gives one later is not used. The MeshDevice
+        // is the one of the first recorded tensor.
+        std::optional<uint64_t> tensors_recorded;
+        int mesh_id = -1;
+        if (data->tensors_readable) {
+            const auto lock = data->lock_tensors_for_ttnn();
+            tensors_recorded = data->tensors_recorded;
+            for (auto& tensor : tensors) {
+                const auto it = data->live_tensors_data.find(tensor.key);
+                if (it != data->live_tensors_data.end()) {
+                    tensor.tensor_id = it->second.tensor_id;
+                    mesh_id = mesh_id < 0 ? it->second.mesh_id : mesh_id;
+                }
+            }
+        }
+        // Recorded on the programs only if dispatched (not under a NO_DISPATCH capture) and a tensor gives the mesh.
+        auto& programs = mesh_workload.get_programs();
+        if (mesh_id >= 0 && std::ranges::none_of(programs, [](auto& entry) {
+                return GraphTracker::instance().hook_program(&entry.second);
+            })) {
+            std::lock_guard<std::mutex> lock(data->programs_mutex);
+            for (auto& [range, program] : programs) {
+                const auto it = data->programs_data.find(program.impl().get_id());
+                if (it != data->programs_data.end()) {
+                    it->second.last_tensors_recorded = tensors_recorded;
+                    it->second.last_runtime_id = runtime_id;
+                    it->second.last_mesh_id = mesh_id;
+                }
+            }
+        }
+        std::vector<inspector::OperationTensorData> tensor_data;
+        tensor_data.reserve(tensors.size());
+        uint32_t inputs = 0;
+        uint32_t outputs = 0;
+        const auto first_output = std::ranges::find_if(tensors, [](const auto& tensor) { return tensor.is_output; });
+        for (auto& tensor : tensors) {
+            // Counted even when left out, so the others keep their place among the op's arguments.
+            const uint32_t position = tensor.is_output ? outputs++ : inputs++;
+            // An op's arguments can hold the output it returns (a preallocated output, or generic_op's io_tensors):
+            // that buffer is listed once, as an output.
+            if (!tensor.is_output && tensor.mesh_buffer != nullptr &&
+                std::any_of(first_output, tensors.end(), [&](const auto& other) {
+                    return other.is_output && other.mesh_buffer == tensor.mesh_buffer;
+                })) {
+                continue;
+            }
+            auto& entry = tensor_data.emplace_back(inspector::OperationTensorData{
+                .tensor_id = tensor.tensor_id,
+                .spec = std::move(tensor.spec),
+                .is_output = tensor.is_output,
+                .position = position});
+            if (tensor.mesh_buffer != nullptr && tensor.mesh_buffer->is_allocated()) {
+                entry.per_core = experimental::per_core_allocation::is_per_core_allocation(
+                    tensor.mesh_buffer->device_local_config().sharding_args);
+                // Address 0: no device memory, as under graph capture.
+                if (!entry.per_core && tensor.mesh_buffer->address() != 0) {
+                    entry.address = tensor.mesh_buffer->address();
+                }
+                entry.size = tensor.mesh_buffer->device_local_size();
+            }
+        }
         if (trace_id.has_value()) {
             // Trace-capture path: route into the per-trace bucket so the entry survives until release_trace.
             std::lock_guard<std::mutex> lock(data->trace_runtime_entries_mutex);
             auto& bucket = data->trace_runtime_entries[*trace_id];
             auto& slot = bucket.emplace_back();
-            slot.workload_id = mesh_workload->get_id();
+            slot.workload_id = mesh_workload.get_id();
             slot.runtime_id = runtime_id;
             slot.operation_name = operation_name;
-            slot.tensor_specs = std::move(tensor_specs);
+            slot.tensors = std::move(tensor_data);
             slot.trace_id = trace_id;
+            slot.tensors_recorded = tensors_recorded;
             if (data->runtime_entries_logging_enabled) {
                 data->logger.log_runtime_entry(slot);
             }
@@ -610,11 +781,12 @@ void Inspector::emit_debug_entry(
             std::lock_guard<std::mutex> lock(data->runtime_entries_mutex);
             auto pos = data->runtime_entries_write_pos;
             auto& slot = data->runtime_entries[pos % inspector::Data::kRuntimeEntriesCapacity];
-            slot.workload_id = mesh_workload->get_id();
+            slot.workload_id = mesh_workload.get_id();
             slot.runtime_id = runtime_id;
             slot.operation_name = operation_name;
-            slot.tensor_specs = std::move(tensor_specs);
+            slot.tensors = std::move(tensor_data);
             slot.trace_id.reset();
+            slot.tensors_recorded = tensors_recorded;
             if (pos == 2 * inspector::Data::kRuntimeEntriesCapacity) {
                 data->runtime_entries_write_pos = inspector::Data::kRuntimeEntriesCapacity + 1;
             } else {
@@ -772,16 +944,23 @@ void EmitMeshWorkloadDebugEntry(
     tt::tt_metal::distributed::MeshWorkload& workload,
     uint64_t runtime_id,
     std::string_view operation_name,
-    std::vector<TensorSpec> tensor_specs,
+    std::vector<OperationTensor> tensors,
     std::optional<tt::tt_metal::distributed::MeshTraceId> trace_id) {
     tt::tt_metal::Inspector::emit_debug_entry(
-        mesh_device.impl().metal_context(),
-        &workload.impl(),
-        runtime_id,
-        operation_name,
-        std::move(tensor_specs),
-        trace_id);
+        mesh_device.impl().metal_context(), workload.impl(), runtime_id, operation_name, std::move(tensors), trace_id);
 }
+
+void SetTensorLookup(TensorLookup lookup) { tt::tt_metal::Inspector::set_tensor_lookup(lookup); }
+
+void TensorCreated(
+    const void* key,
+    std::uint64_t tensor_id,
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const tt::tt_metal::distributed::MeshBuffer* memory) {
+    tt::tt_metal::Inspector::tensor_created(key, tensor_id, mesh_device, memory);
+}
+
+void TensorDestroyed(const void* key) { tt::tt_metal::Inspector::tensor_destroyed(key); }
 
 }  // namespace experimental::inspector
 

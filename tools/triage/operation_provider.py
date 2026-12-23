@@ -32,7 +32,7 @@ Owner:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from dispatcher_data import run as get_dispatcher_data, DispatcherData, DispatcherCoreData
 from inspector_data import run as get_inspector_data, InspectorData
@@ -74,6 +74,10 @@ class OperationInfo:
     name: str
     parameters: str
     trace_id: int | None
+    # (tensor id, is output, place among the inputs or outputs): inputs, then outputs
+    tensors: list[tuple[int, bool, int]] = field(default_factory=list)
+    # At its launch, how many tensors were recorded by then: its kernel args mean older ones; None if not known
+    tensors_recorded: int | None = None
 
     @staticmethod
     def empty() -> "OperationInfo":
@@ -162,6 +166,8 @@ def _build_runtime_id_map(inspector_data: InspectorData) -> OperationRuntimeMap:
                 name=entry.operationName,
                 parameters=entry.operationParameters,
                 trace_id=trace_id,
+                tensors=[(int(t.tensorId), bool(t.isOutput), int(t.position)) for t in entry.tensors],
+                tensors_recorded=int(entry.tensorsRecorded) or None,
             )
         log_check(True, f"Built runtime_id map with {len(runtime_id_map)} operation(s)")
     except Exception as e:

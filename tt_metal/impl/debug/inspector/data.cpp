@@ -4,9 +4,12 @@
 
 #include <tt_stl/reflection.hpp>
 #include "data.hpp"
+#include "inspector.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <iterator>
 #include <map>
+#include <thread>
 #include <stdexcept>
 #include "rpc_server_controller.hpp"
 #include "logger.hpp"
@@ -23,22 +26,50 @@
 #include "tt_metal/fabric/control_plane.hpp"
 
 #include <fmt/format.h>
+#include <span>
+#include <enchantum/enchantum.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/memory/buffer/buffer_page_mapping.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/specification/kernel_hardware_types.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include "impl/buffers/buffer_impl.hpp"
+#include "impl/buffers/generate_buffer_page_mapping.hpp"
+#include "impl/tensor/spec/layout/tensor_layout_impl.hpp"
+#include "llrt/metal_soc_descriptor.hpp"
 
 namespace tt::tt_metal::inspector {
 
-std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs) {
-    if (tensor_specs.empty()) {
+std::string stringify_operation_tensors(const std::vector<OperationTensorData>& tensors) {
+    if (tensors.empty()) {
         return "Not captured";
     }
 
     constexpr size_t TENSOR_ARGS_BUFFER_SIZE = 4096;
     fmt::memory_buffer buf;
     buf.reserve(TENSOR_ARGS_BUFFER_SIZE);
-    for (size_t i = 0; i < tensor_specs.size(); ++i) {
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const auto& tensor = tensors[i];
         if (i > 0) {
             fmt::format_to(std::back_inserter(buf), ", ");
         }
-        fmt::format_to(std::back_inserter(buf), "[{}]: {}", i, tensor_specs[i]);
+        // Tensor(id=12, role=input, address=0x2d4c40, size=2048, spec=...); no address without device memory.
+        fmt::format_to(
+            std::back_inserter(buf),
+            "[{}]: Tensor(id={}, role={}",
+            i,
+            tensor.tensor_id,
+            tensor.is_output ? "output" : "input");
+        if (tensor.address) {
+            fmt::format_to(std::back_inserter(buf), ", address={:#x}, size={}", *tensor.address, tensor.size);
+        } else if (tensor.per_core) {
+            fmt::format_to(std::back_inserter(buf), ", address=per-core, size={}", tensor.size);
+        }
+        fmt::format_to(std::back_inserter(buf), ", spec={})", tensor.spec);
     }
     return std::string(buf.data(), buf.size());
 }
@@ -69,6 +100,9 @@ Data::Data(MetalContext& context, std::optional<int> rank, uint64_t fw_hash) :
             get_rpc_server().setGetSocketsCallback([this](auto result) { this->rpc_get_sockets(result); });
             get_rpc_server().setGetGlobalSemaphoresCallback(
                 [this](auto result) { this->rpc_get_global_semaphores(result); });
+            get_rpc_server().setGetTensorsCallback([this](auto result) { this->rpc_get_tensors(result); });
+            get_rpc_server().setGetProgramNamedArgsCallback(
+                [this](auto result) { this->rpc_get_program_named_args(result); });
             get_rpc_server().setGetMeshWorkloadRuntimeEntriesCallback(
                 [this](auto result) { this->rpc_get_mesh_workload_runtime_entries(result); });
             get_rpc_server().setGetDevicesInUseCallback([this](auto result) { this->rpc_get_devices_in_use(result); });
@@ -82,6 +116,7 @@ Data::Data(MetalContext& context, std::optional<int> rank, uint64_t fw_hash) :
                 [this](auto result) { this->rpc_get_metal_device_id_mappings(result); });
             get_rpc_server().setGetConfigurationCallback([this](auto result) { this->rpc_get_configuration(result); });
             get_rpc_server().setGetSystemMeshCallback([this](auto result) { this->rpc_get_system_mesh(result); });
+            tensors_readable = true;  // only once the server can read them
         } catch (const std::exception& e) {
             if (rtoptions.get_inspector_initialization_is_important()) {
                 TT_THROW("Failed to start Inspector RPC server: {}", e.what());
@@ -234,6 +269,475 @@ void Data::rpc_get_global_semaphores(rpc::Inspector::GetGlobalSemaphoresResults:
     }
 }
 
+namespace {
+
+template <typename ListBuilder, typename Container>
+void populate_uint32_list(ListBuilder list, const Container& values) {
+    uint32_t i = 0;
+    for (const auto value : values) {
+        list.set(i++, value);
+    }
+}
+
+void populate_tensor_regions(::capnp::List<rpc::TensorRegion>::Builder list, const std::vector<TensorRegion>& regions) {
+    uint32_t i = 0;
+    for (const auto& region_data : regions) {
+        auto region = list[i++];
+        region.setCoreX(region_data.core_x);
+        region.setCoreY(region_data.core_y);
+        region.setIsDram(region_data.is_dram);
+        region.setAddress(region_data.address);
+        region.setHostPageStart(region_data.host_page_start);
+        region.setNumPages(region_data.num_pages);
+        region.setHostPageStride(region_data.host_page_stride);
+        region.setHasShardCore(region_data.shard_core.has_value());
+        if (region_data.shard_core.has_value()) {
+            auto shard_core = region.initShardCore();
+            shard_core.setX(region_data.shard_core->x);
+            shard_core.setY(region_data.shard_core->y);
+        }
+        region.setNoc1CoreX(region_data.noc1_core_x);
+        region.setNoc1CoreY(region_data.noc1_core_y);
+        region.setDevicePage(region_data.device_page);
+    }
+}
+
+// A region at the first page of a bank: the core it is read through, and that page's address.
+// Same address math as slow dispatch (host_device_transfer.cpp).
+TensorRegion bank_region(const Buffer& buffer, IDevice* device, uint32_t bank_id, uint64_t buffer_address) {
+    TensorRegion region;
+    CoreCoord core;
+    if (buffer.is_dram()) {
+        const auto& soc_desc =
+            MetalContext::instance(extract_context_id(device)).get_cluster().get_soc_desc(device->id());
+        // A bank has an endpoint per NOC. On Blackhole they differ, and a NOC must not use the other's (SYS-1419).
+        // In NOC0 coordinates: tt-metal and tt-exalens disagree on the TRANSLATED coordinates of DRAM cores.
+        const auto endpoint = [&](uint8_t noc) {
+            const CoreCoord translated = soc_desc.get_preferred_worker_core_for_dram_view(bank_id, noc);
+            const tt::umd::CoreCoord noc0 = soc_desc.translate_coord_to(
+                tt::umd::CoreCoord(translated.x, translated.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
+                tt::CoordSystem::NOC0);
+            return CoreCoord(noc0.x, noc0.y);
+        };
+        core = endpoint(NOC::NOC_0);
+        const CoreCoord noc1_core = endpoint(NOC::NOC_1);
+        region.noc1_core_x = noc1_core.x;
+        region.noc1_core_y = noc1_core.y;
+        region.is_dram = true;
+        region.address = buffer_address + soc_desc.get_address_offset(bank_id);
+    } else {  // L1: a device tensor is in DRAM or L1
+        core = buffer.allocator()->get_logical_core_from_bank_id(bank_id);
+        region.address = buffer_address + buffer.allocator()->get_bank_offset(buffer.buffer_type(), bank_id);
+    }
+    region.core_x = core.x;
+    region.core_y = core.y;
+    return region;
+}
+
+// One region per bank: page p is page p / num_banks of bank p % num_banks.
+std::vector<TensorRegion> interleaved_regions(const Buffer& buffer, IDevice* device) {
+    const uint32_t num_banks = buffer.allocator()->get_num_banks(buffer.buffer_type());
+    const uint32_t num_pages = buffer.num_pages();
+    std::vector<TensorRegion> regions;
+    for (uint32_t bank_id = 0; bank_id < num_banks && bank_id < num_pages; ++bank_id) {
+        TensorRegion region = bank_region(buffer, device, bank_id, buffer.address());
+        region.host_page_start = bank_id;
+        region.num_pages = (num_pages - bank_id + num_banks - 1) / num_banks;
+        region.host_page_stride = num_banks;
+        regions.push_back(region);
+    }
+    return regions;
+}
+
+// One region per run of consecutive tensor pages on a core. Padding pages of a shard are skipped.
+std::vector<TensorRegion> sharded_regions(Buffer& buffer, IDevice* device) {
+    // A view of another Buffer has its own mapping, set before it is shared. Any other Buffer may fill its cached one
+    // on the app's thread at any time, so a new one is made instead.
+    std::shared_ptr<const BufferPageMapping> mapping =
+        buffer.impl().root_buffer_ ? buffer.impl().buffer_page_mapping_ : nullptr;
+    if (!mapping) {
+        mapping = std::make_shared<const BufferPageMapping>(generate_buffer_page_mapping(buffer));
+    }
+    const BufferPageMapping& page_mapping = *mapping;
+    const uint64_t aligned_page_size = buffer.aligned_page_size();
+    std::vector<TensorRegion> regions;
+    for (size_t core_id = 0; core_id < page_mapping.all_cores.size(); ++core_id) {
+        // A core without data may have no address of its own, like the spare cores of a per-core view.
+        const auto& core_page_mappings = page_mapping.core_page_mappings[core_id];
+        if (std::ranges::all_of(core_page_mappings, [](const auto& mapping) { return mapping.host_ranges.empty(); })) {
+            continue;
+        }
+        const CoreCoord& core = page_mapping.all_cores[core_id];
+        const uint32_t bank_id = buffer.allocator()->get_bank_ids_from_logical_core(buffer.buffer_type(), core)[0];
+        // A per-core allocated buffer has its own address on each core.
+        const uint64_t shard_address =
+            buffer.is_l1() ? experimental::per_core_allocation::get_shard_base_address(buffer, core) : buffer.address();
+        const TensorRegion first_page = bank_region(buffer, device, bank_id, shard_address);
+        for (const auto& core_page_mapping : core_page_mappings) {
+            for (const auto& host_range : core_page_mapping.host_ranges) {
+                const uint64_t device_page = core_page_mapping.device_start_page + host_range.device_page_offset;
+                TensorRegion region = first_page;
+                region.address += device_page * aligned_page_size;
+                region.host_page_start = host_range.host_page_start;
+                region.num_pages = host_range.num_pages;
+                region.shard_core = core;
+                region.device_page = static_cast<uint32_t>(device_page);
+                regions.push_back(region);
+            }
+        }
+    }
+    return regions;
+}
+
+// A shard's shape in pages, in the order of its pages on a core: N-D and not squeezed, unlike the buffer's
+// distribution spec. Empty if it cannot be told.
+std::vector<uint32_t> shard_shape_in_pages(const TensorSpec& spec, const Buffer& buffer) {
+    const auto& nd_shard_spec = spec.memory_config().nd_shard_spec();
+    const auto& distribution = buffer.buffer_distribution_spec();
+    if (nd_shard_spec && distribution) {
+        const Shape2D page = spec.tensor_layout().impl().compute_page_shape(spec.physical_shape());
+        const auto to_pages = [&](Shape shape) {
+            shape[-1] = (shape[-1] + page.width() - 1) / page.width();
+            if (shape.rank() >= 2) {
+                shape[-2] = (shape[-2] + page.height() - 1) / page.height();
+            }
+            return shape;
+        };
+        const Shape shard = to_pages(nd_shard_spec->shard_shape);
+        const Shape tensor = to_pages(spec.padded_shape());
+        // Only if these are the pages the buffer was made with: a view's spec may describe others.
+        if (tensor.rank() >= shard.rank()) {
+            const auto [squeezed_tensor, squeezed_shard] = detail::squeeze_shape_ranks(tensor, shard);
+            if (squeezed_tensor == distribution->tensor_shape_in_pages() &&
+                squeezed_shard == distribution->shard_shape_in_pages()) {
+                return std::vector<uint32_t>(shard.cbegin(), shard.cend());
+            }
+        }
+    }
+    if (buffer.has_shard_spec()) {
+        const auto shape = buffer.shard_spec().shape_in_pages();
+        return {shape[0], shape[1]};
+    }
+    return {};
+}
+
+// Where the pages of the tensor are on each of its devices that this host drives; nullopt if nothing can be read.
+std::optional<TensorPagesData> build_tensor_pages(
+    const LiveTensorData& recorded,
+    const distributed::MeshBuffer& mesh_buffer,
+    const TensorSpec& spec,
+    std::span<const distributed::MeshCoordinate> device_coords) {
+    // Before any Buffer is touched: a closed device's allocator is gone.
+    if (!mesh_buffer.is_allocated() || mesh_buffer.device()->impl().is_closed()) {
+        return std::nullopt;
+    }
+    std::vector<distributed::MeshCoordinate> local_devices;
+    for (const auto& coord : device_coords) {
+        if (mesh_buffer.device()->impl().is_local(coord)) {
+            local_devices.push_back(coord);
+        }
+    }
+    if (local_devices.empty()) {
+        return std::nullopt;  // the ranks that hold its devices list it
+    }
+    Buffer* reference_buffer = mesh_buffer.get_device_buffer(local_devices.front());
+    const bool per_core = experimental::per_core_allocation::is_per_core_allocation(*reference_buffer);
+    // Under graph capture with NO_DISPATCH, buffers get no device memory: address 0, or no per-core addresses.
+    if (per_core ? experimental::per_core_allocation::get_per_core_addresses(*reference_buffer).empty()
+                 : mesh_buffer.address() == 0) {
+        return std::nullopt;
+    }
+
+    TensorPagesData data;
+    data.recorded = recorded;
+    data.address = per_core ? 0 : mesh_buffer.address();  // each core has its own, in the regions
+    data.data_type = enchantum::to_string(spec.data_type());
+    data.layout = enchantum::to_string(spec.layout());
+    data.buffer_type = enchantum::to_string(reference_buffer->buffer_type());
+    data.memory_layout = enchantum::to_string(reference_buffer->buffer_layout());
+    data.logical_shape.assign(spec.logical_shape().cbegin(), spec.logical_shape().cend());
+    data.padded_shape.assign(spec.padded_shape().cbegin(), spec.padded_shape().cend());
+    data.physical_shape = {
+        static_cast<uint32_t>(spec.physical_shape().height()), static_cast<uint32_t>(spec.physical_shape().width())};
+    data.tile_shape = spec.tile().get_tile_shape();
+    data.face_shape = spec.tile().get_face_shape();
+    data.transpose_within_face = spec.tile().get_transpose_within_face();
+    data.transpose_of_faces = spec.tile().get_transpose_of_faces();
+    data.page_size = reference_buffer->page_size();
+    data.aligned_page_size = reference_buffer->aligned_page_size();
+    data.num_pages = reference_buffer->num_pages();
+    if (is_sharded(reference_buffer->buffer_layout())) {
+        data.shard_shape_in_pages = shard_shape_in_pages(spec, *reference_buffer);
+    }
+
+    // Only the devices the tensor is on: another one may have no buffer for it, or one holding other data.
+    for (const auto& coord : local_devices) {
+        Buffer* buffer = mesh_buffer.get_device_buffer(coord);
+        IDevice* device = buffer->device();
+        data.chip_ids.push_back(device->id());
+        data.chip_regions.push_back(TensorChipRegions{
+            .chip_id = static_cast<uint32_t>(device->id()),
+            .regions = is_sharded(buffer->buffer_layout()) ? sharded_regions(*buffer, device)
+                                                           : interleaved_regions(*buffer, device),
+        });
+    }
+    // Stored once if every device has the same regions.
+    const bool same_on_every_device = std::ranges::all_of(data.chip_regions, [&](const TensorChipRegions& chip) {
+        return chip.regions == data.chip_regions.front().regions;
+    });
+    if (same_on_every_device) {
+        data.regions = std::move(data.chip_regions.front().regions);
+        data.chip_regions.clear();
+    }
+    return data;
+}
+
+// The names metal gives a kernel's args: of its compile-time words, its named compile-time args with their values,
+// and of its runtime and common runtime words. A word without a name has an empty one.
+struct KernelArgNames {
+    std::vector<std::string> compile_time;
+    std::map<std::string, uint32_t> named_compile_time;
+    std::vector<std::string> runtime;
+    std::vector<std::string> common_runtime;
+};
+
+KernelArgNames kernel_arg_names(Kernel& kernel) {
+    KernelArgNames names;
+    auto& [compile_time_arg_names, named_compile_time_args, rta_names, crta_names] = names;
+    compile_time_arg_names.resize(kernel.compile_time_args().size());
+    const auto named = kernel.named_compile_time_args();
+    named_compile_time_args.insert(named.begin(), named.end());
+    // Metal 2.0 names words as the kernel does: by arg name, tensor::<accessor> or scratch::<accessor>.
+    // Varargs have no name.
+    rta_names = kernel.get_runtime_arg_names();
+    rta_names.resize(kernel.get_rta_layout().vararg_section_offset);
+    crta_names = kernel.get_common_runtime_arg_names();
+    crta_names.resize(kernel.get_crta_layout().vararg_section_offset);
+    for (const auto& binding : kernel.tensor_binding_handles()) {
+        const std::string name = "tensor::" + binding.accessor_name;
+        // A tensor's CTA words run up to the next tensor's.
+        auto cta_end = static_cast<uint32_t>(compile_time_arg_names.size());
+        for (const auto& other : kernel.tensor_binding_handles()) {
+            if (other.cta_offset > binding.cta_offset) {
+                cta_end = std::min(cta_end, other.cta_offset);
+            }
+        }
+        for (uint32_t i = binding.cta_offset; i < cta_end; i++) {
+            compile_time_arg_names.at(i) = fmt::format("{}[{}]", name, i - binding.cta_offset);
+        }
+        if (binding.is_per_node) {
+            rta_names.at(binding.addr_rta_offset / sizeof(uint32_t)) = name;
+            continue;
+        }
+        const uint32_t word = binding.addr_crta_offset / sizeof(uint32_t);
+        crta_names.at(word) = name;
+        for (uint32_t i = 0; i < binding.num_runtime_field_crta_words; i++) {
+            crta_names.at(word + 1 + i) =
+                binding.runtime_field_is_page_size ? name + ".page_size" : fmt::format("{}.shape[{}]", name, i);
+        }
+    }
+    for (const auto& scratchpad : kernel.scratchpad_binding_handles()) {
+        crta_names.at(scratchpad.addr_crta_word) = "scratch::" + scratchpad.accessor_name;
+    }
+
+    // Blaze-only experimental named args (removal tracked by issue #50953)
+    for (const auto& [ns, fields] : kernel.named_ct_arg_namespaces()) {
+        for (const auto& [field, value] : fields) {
+            named_compile_time_args[ns.empty() ? field : ns + "." + field] = value;
+        }
+    }
+    for (const auto& [ns, entries] : kernel.named_runtime_arg_namespaces()) {
+        for (const auto& entry : entries) {
+            auto& word_names = entry.dispatch == RuntimeArgDispatch::COMMON ? crta_names : rta_names;
+            const std::string name = ns.empty() ? entry.field : ns + "." + entry.field;
+            word_names.resize(std::max<size_t>(word_names.size(), entry.index + entry.length));
+            for (uint32_t i = 0; i < entry.length; i++) {
+                word_names[entry.index + i] = entry.length == 1 ? name : fmt::format("{}[{}]", name, i);
+            }
+        }
+    }
+
+    return names;
+}
+
+}  // namespace
+
+void Data::rpc_get_program_named_args(rpc::Inspector::GetProgramNamedArgsResults::Builder& results) {
+    struct Arg {
+        std::string name;
+        uint32_t value{};
+        std::vector<CoreCoord> cores;
+    };
+    // Runtime args are read where the kernel's dispatch keeps them, which holds the values of the last launch. Like
+    // the tensors, they are read while the threads that set them wait, as on a hang.
+    std::lock_guard<std::mutex> lock(programs_mutex);
+    const auto launched = std::ranges::count_if(
+        programs_data, [](const auto& entry) { return entry.second.last_tensors_recorded.has_value(); });
+    auto list = results.initPrograms(static_cast<uint32_t>(launched));
+    uint32_t p = 0;
+    for (const auto& [program_id, program_data] : programs_data) {
+        if (!program_data.last_tensors_recorded.has_value()) {
+            continue;  // ttnn has not launched it
+        }
+        auto out = list[p++];
+        out.setRuntimeId(program_data.last_runtime_id);
+        out.setTensorsRecorded(*program_data.last_tensors_recorded);
+        out.setMeshId(program_data.last_mesh_id);
+        auto kernels = out.initKernels(program_data.kernels.size());
+        uint32_t k = 0;
+        for (const auto& [kernel_id, kernel_data] : program_data.kernels) {
+            auto kernel_out = kernels[k++];
+            const auto kernel = kernel_data.kernel.lock();  // not null, as in populate_kernel
+            populate_core_ranges(
+                kernel_out.initCoreRanges(kernel->core_range_set().ranges().size()), kernel->core_range_set());
+            std::vector<Arg> args;
+            try {
+                const auto names = kernel_arg_names(*kernel);
+                for (const auto& [name, value] : names.named_compile_time) {
+                    args.push_back({.name = name, .value = value});
+                }
+                // The views start after the count word that watcher asserts add.
+                const auto& common = kernel->common_runtime_args_data();
+                for (size_t i = 0; i < names.common_runtime.size() && i < common.size(); i++) {
+                    if (!names.common_runtime[i].empty()) {
+                        args.push_back({.name = names.common_runtime[i], .value = common[i]});
+                    }
+                }
+                // One entry per name and value, with the cores that have it.
+                std::map<std::pair<size_t, uint32_t>, std::vector<CoreCoord>> runtime_values;
+                for (const auto& core : kernel->cores_with_runtime_args()) {
+                    const auto& values = kernel->runtime_args_data(core);
+                    for (size_t i = 0; i < names.runtime.size() && i < values.size(); i++) {
+                        if (!names.runtime[i].empty()) {
+                            runtime_values[{i, values[i]}].push_back(core);
+                        }
+                    }
+                }
+                for (auto& [word_value, cores] : runtime_values) {
+                    args.push_back(
+                        {.name = names.runtime[word_value.first],
+                         .value = word_value.second,
+                         .cores = std::move(cores)});
+                }
+            } catch (const std::exception& e) {
+                args.clear();
+                TT_INSPECTOR_LOG(
+                    rtoptions(), "Failed to read the named args of kernel {}: {}", kernel_data.name, e.what());
+            }
+            auto args_out = kernel_out.initArgs(args.size());
+            for (size_t a = 0; a < args.size(); a++) {
+                args_out[a].setName(args[a].name);
+                args_out[a].setValue(args[a].value);
+                auto cores = args_out[a].initCores(args[a].cores.size());
+                for (size_t c = 0; c < args[a].cores.size(); c++) {
+                    cores[c].setX(args[a].cores[c].x);
+                    cores[c].setY(args[a].cores[c].y);
+                }
+            }
+        }
+    }
+}
+
+std::unique_lock<std::mutex> Data::lock_tensors_for_ttnn() {
+    tensors_mutex_waiters.fetch_add(1, std::memory_order_relaxed);
+    std::unique_lock<std::mutex> lock(tensors_mutex);
+    tensors_mutex_waiters.fetch_sub(1, std::memory_order_relaxed);
+    return lock;
+}
+
+void Data::rpc_get_tensors(rpc::Inspector::GetTensorsResults::Builder& results) {
+    // A closed mesh's memory is freed, while its tensors may live on.
+    std::unordered_set<int> open_meshes;
+    {
+        std::lock_guard<std::mutex> lock(mesh_devices_mutex);
+        for (const auto& [mesh_id, mesh_device_data] : mesh_devices_data) {
+            try {
+                if (mesh_device_data.mesh_device != nullptr && mesh_device_data.mesh_device->is_initialized()) {
+                    open_meshes.insert(mesh_id);
+                }
+            } catch (const std::exception&) {
+                // Part way through a close: not open.
+            }
+        }
+    }
+    // One tensor at a time (see tensors_mutex). Not guarded: ttnn freeing memory a recorded tensor shares (a view, an
+    // out= op, release_mesh_tensor) while its pages are found; that needs the app to keep running, unlike on a hang.
+    std::vector<const void*> keys;
+    {
+        std::lock_guard<std::mutex> lock(tensors_mutex);
+        keys.reserve(live_tensors_data.size());
+        for (const auto& [key, tensor] : live_tensors_data) {
+            keys.push_back(key);
+        }
+    }
+    const auto lookup = Inspector::get_tensor_lookup();
+    std::vector<TensorPagesData> listed;
+    for (const void* key : keys) {
+        while (tensors_mutex_waiters.load(std::memory_order_relaxed) > 0) {
+            std::this_thread::yield();
+        }
+        std::lock_guard<std::mutex> lock(tensors_mutex);
+        const auto it = live_tensors_data.find(key);
+        if (it == live_tensors_data.end() || lookup == nullptr || !open_meshes.contains(it->second.mesh_id)) {
+            continue;  // gone since, or on a closed mesh
+        }
+        const LiveTensorData& tensor = it->second;
+        try {
+            // What it holds now: a write from the host, or an op, may have given it new memory.
+            const auto held = lookup(key);
+            if (!held) {
+                continue;  // its memory is freed
+            }
+            const MeshTensor& mesh_tensor = *held->mesh_tensor;
+            if (auto pages = build_tensor_pages(
+                    tensor, mesh_tensor.mesh_buffer(), mesh_tensor.tensor_spec(), held->device_coords)) {
+                listed.push_back(std::move(*pages));
+            }
+        } catch (const std::exception& e) {
+            TT_INSPECTOR_LOG(rtoptions(), "Failed to find the pages of tensor {}: {}", tensor.tensor_id, e.what());
+        }
+    }
+    std::ranges::sort(listed, {}, [](const TensorPagesData& pages) { return pages.recorded.tensor_id; });
+
+    auto tensors = results.initTensors(listed.size());
+    uint32_t i = 0;
+    for (const TensorPagesData& tensor_data : listed) {
+        auto tensor = tensors[i++];
+        tensor.setTensorId(tensor_data.recorded.tensor_id);
+        tensor.setRecordNumber(tensor_data.recorded.record_number);
+        tensor.setMeshId(tensor_data.recorded.mesh_id);
+        if (tensor_data.recorded.view_of) {
+            tensor.setViewOf(*tensor_data.recorded.view_of);
+        }
+        tensor.setAddress(tensor_data.address);
+        tensor.setDataType(tensor_data.data_type);
+        tensor.setLayout(tensor_data.layout);
+        tensor.setBufferType(tensor_data.buffer_type);
+        tensor.setMemoryLayout(tensor_data.memory_layout);
+        populate_uint32_list(tensor.initLogicalShape(tensor_data.logical_shape.size()), tensor_data.logical_shape);
+        populate_uint32_list(tensor.initPaddedShape(tensor_data.padded_shape.size()), tensor_data.padded_shape);
+        populate_uint32_list(tensor.initPhysicalShape(tensor_data.physical_shape.size()), tensor_data.physical_shape);
+        populate_uint32_list(tensor.initTileShape(tensor_data.tile_shape.size()), tensor_data.tile_shape);
+        populate_uint32_list(tensor.initFaceShape(tensor_data.face_shape.size()), tensor_data.face_shape);
+        tensor.setTransposeWithinFace(tensor_data.transpose_within_face);
+        tensor.setTransposeOfFaces(tensor_data.transpose_of_faces);
+        tensor.setPageSize(tensor_data.page_size);
+        tensor.setAlignedPageSize(tensor_data.aligned_page_size);
+        tensor.setNumPages(tensor_data.num_pages);
+        populate_uint32_list(
+            tensor.initShardShapeInPages(tensor_data.shard_shape_in_pages.size()), tensor_data.shard_shape_in_pages);
+        populate_uint32_list(tensor.initChipIds(tensor_data.chip_ids.size()), tensor_data.chip_ids);
+        populate_tensor_regions(tensor.initRegions(tensor_data.regions.size()), tensor_data.regions);
+        auto chip_regions = tensor.initChipRegions(tensor_data.chip_regions.size());
+        uint32_t j = 0;
+        for (const auto& chip_data : tensor_data.chip_regions) {
+            auto chip = chip_regions[j++];
+            chip.setChipId(chip_data.chip_id);
+            populate_tensor_regions(chip.initRegions(chip_data.regions.size()), chip_data.regions);
+        }
+    }
+}
+
 void Data::rpc_get_mesh_workload_runtime_entries(
     rpc::Inspector::GetMeshWorkloadRuntimeEntriesResults::Builder& results) {
     std::lock_guard<std::mutex> ring_lock(runtime_entries_mutex);
@@ -256,8 +760,15 @@ void Data::rpc_get_mesh_workload_runtime_entries(
         entry.setWorkloadId(re.workload_id);
         entry.setRuntimeId(re.runtime_id);
         entry.setOperationName(std::string(re.operation_name));
-        entry.setOperationParameters(stringify_tensor_specs(re.tensor_specs));
+        entry.setOperationParameters(stringify_operation_tensors(re.tensors));
+        auto tensors = entry.initTensors(re.tensors.size());
+        for (uint32_t i = 0; i < re.tensors.size(); ++i) {
+            tensors[i].setTensorId(re.tensors[i].tensor_id);
+            tensors[i].setIsOutput(re.tensors[i].is_output);
+            tensors[i].setPosition(re.tensors[i].position);
+        }
         entry.setTraceId(re.trace_id.has_value() ? **re.trace_id : kNoTraceId);
+        entry.setTensorsRecorded(re.tensors_recorded.value_or(0));
     };
 
     for (size_t i = 0; i < ring_count; ++i) {
@@ -482,58 +993,7 @@ void Data::populate_kernel(rpc::KernelData::Builder out, const KernelData& kerne
 
     // program_destroyed erases this entry before the program's kernels are destroyed.
     const auto kernel = kernel_data.kernel.lock();
-    std::vector<std::string> compile_time_arg_names(kernel->compile_time_args().size());
-    const auto named = kernel->named_compile_time_args();
-    std::map<std::string, uint32_t> named_compile_time_args(named.begin(), named.end());
-    // Metal 2.0 names words as the kernel does: by arg name, tensor::<accessor> or scratch::<accessor>.
-    // Varargs have no name.
-    auto rta_names = kernel->get_runtime_arg_names();
-    rta_names.resize(kernel->get_rta_layout().vararg_section_offset);
-    auto crta_names = kernel->get_common_runtime_arg_names();
-    crta_names.resize(kernel->get_crta_layout().vararg_section_offset);
-    for (const auto& binding : kernel->tensor_binding_handles()) {
-        const std::string name = "tensor::" + binding.accessor_name;
-        // A tensor's CTA words run up to the next tensor's.
-        auto cta_end = static_cast<uint32_t>(compile_time_arg_names.size());
-        for (const auto& other : kernel->tensor_binding_handles()) {
-            if (other.cta_offset > binding.cta_offset) {
-                cta_end = std::min(cta_end, other.cta_offset);
-            }
-        }
-        for (uint32_t i = binding.cta_offset; i < cta_end; i++) {
-            compile_time_arg_names.at(i) = fmt::format("{}[{}]", name, i - binding.cta_offset);
-        }
-        if (binding.is_per_node) {
-            rta_names.at(binding.addr_rta_offset / sizeof(uint32_t)) = name;
-            continue;
-        }
-        const uint32_t word = binding.addr_crta_offset / sizeof(uint32_t);
-        crta_names.at(word) = name;
-        for (uint32_t i = 0; i < binding.num_runtime_field_crta_words; i++) {
-            crta_names.at(word + 1 + i) =
-                binding.runtime_field_is_page_size ? name + ".page_size" : fmt::format("{}.shape[{}]", name, i);
-        }
-    }
-    for (const auto& scratchpad : kernel->scratchpad_binding_handles()) {
-        crta_names.at(scratchpad.addr_crta_word) = "scratch::" + scratchpad.accessor_name;
-    }
-
-    // Blaze-only experimental named args (removal tracked by issue #50953)
-    for (const auto& [ns, fields] : kernel->named_ct_arg_namespaces()) {
-        for (const auto& [field, value] : fields) {
-            named_compile_time_args[ns.empty() ? field : ns + "." + field] = value;
-        }
-    }
-    for (const auto& [ns, entries] : kernel->named_runtime_arg_namespaces()) {
-        for (const auto& entry : entries) {
-            auto& names = entry.dispatch == RuntimeArgDispatch::COMMON ? crta_names : rta_names;
-            const std::string name = ns.empty() ? entry.field : ns + "." + entry.field;
-            names.resize(std::max<size_t>(names.size(), entry.index + entry.length));
-            for (uint32_t i = 0; i < entry.length; i++) {
-                names[entry.index + i] = entry.length == 1 ? name : fmt::format("{}[{}]", name, i);
-            }
-        }
-    }
+    const auto [compile_time_arg_names, named_compile_time_args, rta_names, crta_names] = kernel_arg_names(*kernel);
 
     auto compile_time_args = out.initCompileTimeArgs(compile_time_arg_names.size() + named_compile_time_args.size());
     uint32_t i = 0;

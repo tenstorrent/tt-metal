@@ -40,6 +40,8 @@ private:
     void rpc_get_mesh_devices(rpc::Inspector::GetMeshDevicesResults::Builder& results);
     void rpc_get_sockets(rpc::Inspector::GetSocketsResults::Builder& results);
     void rpc_get_global_semaphores(rpc::Inspector::GetGlobalSemaphoresResults::Builder& results);
+    void rpc_get_tensors(rpc::Inspector::GetTensorsResults::Builder& results);
+    void rpc_get_program_named_args(rpc::Inspector::GetProgramNamedArgsResults::Builder& results);
     void rpc_get_mesh_workload_runtime_entries(rpc::Inspector::GetMeshWorkloadRuntimeEntriesResults::Builder& results);
     void rpc_get_devices_in_use(rpc::Inspector::GetDevicesInUseResults::Builder& results);
     void rpc_get_kernel(
@@ -93,6 +95,23 @@ private:
     std::unordered_map<int, inspector::MeshDeviceData> mesh_devices_data;
     std::unordered_map<const distributed::MeshBuffer*, inspector::MeshSocketData> mesh_sockets_data;
     std::unordered_map<const distributed::MeshBuffer*, inspector::GlobalSemaphoreData> global_semaphores_data;
+    // Live device tensors, by the key ttnn gives them (the address of their TensorAttributes). Held while the pages of
+    // one of them are found for tt-triage, so ttnn's TensorDestroyed waits at most that long.
+    std::mutex tensors_mutex;
+    // ttnn's threads waiting for tensors_mutex: tt-triage's read lets them have it first, since it takes the lock again
+    // right after letting go, once per tensor.
+    std::atomic<int> tensors_mutex_waiters{0};
+    std::unique_lock<std::mutex> lock_tensors_for_ttnn();
+    std::unordered_map<const void*, inspector::LiveTensorData> live_tensors_data;
+    // The id of the first tensor recorded in each MeshBuffer's memory, until the MeshBuffer is freed: a tensor made in
+    // it later is a view of that one. Under its own mutex, never held with tensors_mutex: a MeshBuffer can be freed on
+    // a thread that holds tensors_mutex (a MeshDevice released while getTensors reads it).
+    std::mutex first_tensor_in_memory_mutex;
+    std::unordered_map<const distributed::MeshBuffer*, uint64_t> first_tensor_in_memory;
+    // Whether anything can read the tensors: the RPC server, which also answers for the data saved on a timeout.
+    bool tensors_readable{false};
+    // How many tensors were recorded so far; also the record number of the next one. Held under tensors_mutex.
+    uint64_t tensors_recorded{0};
     static constexpr size_t kRuntimeEntriesCapacity = 8192;
     std::array<inspector::MeshWorkloadRuntimeEntry, kRuntimeEntriesCapacity> runtime_entries{};
     size_t runtime_entries_write_pos{0};
