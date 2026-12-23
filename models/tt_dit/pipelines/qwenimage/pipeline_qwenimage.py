@@ -29,7 +29,7 @@ from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConf
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, submesh_shape
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 from models.tt_dit.pipelines.qwenimage.text_encoder import (
     EDIT_FORMAT,
     EDIT_PLUS_FORMAT,
@@ -144,52 +144,62 @@ def _edit_spatial_buckets(resolutions: Sequence[tuple[int, int]], max_images: in
 
 
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
-    (2, 4): {
-        "cfg": (1, 0),
-        "sp": (2, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "encoder_fsdp": (2, 0),
-        "num_links": 1,
-        "resolutions": ((1024, 1024),),
-        "offload_vision_tower": True,
-    },
-    (4, 8): {
-        "cfg": (2, 1),
-        "sp": (4, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "encoder_fsdp": (4, 0),
-        "num_links": 4,
-    },
+    (2, 4): dict(
+        cfg=(1, 0),
+        sp=(2, 0),
+        tp=(4, 1),
+        encoder_tp=(4, 1),
+        encoder_fsdp=(2, 0),
+        num_links=1,
+        topology=ttnn.Topology.Linear,
+        resolutions=((1024, 1024),),
+        offload_vision_tower=True,
+    ),
+    (4, 8): dict(
+        cfg=(2, 1),
+        sp=(4, 0),
+        tp=(4, 1),
+        encoder_tp=(4, 1),
+        encoder_fsdp=(4, 0),
+        num_links=4,
+        topology=ttnn.Topology.Linear,
+    ),
 }
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
-    (2, 2): {
-        "cfg": (2, 0),
-        "sp": (1, 0),
-        "tp": (2, 1),
-        "encoder_tp": (2, 1),
-        "encoder_fsdp": None,
-        "num_links": 2,
-    },
-    (2, 4): {
-        "cfg": (2, 0),
-        "sp": (1, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "encoder_fsdp": None,
-        "num_links": 2,
-    },
-    (4, 8): {
-        "cfg": (2, 1),
-        "sp": (4, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "encoder_fsdp": None,
-        "num_links": 2,
-    },
+    (2, 2): dict(
+        cfg=(2, 0),
+        sp=(1, 0),
+        tp=(2, 1),
+        encoder_tp=(2, 1),
+        encoder_fsdp=None,
+        num_links=2,
+        topology=ttnn.Topology.Linear,
+    ),
+    (2, 4): dict(
+        cfg=(2, 0),
+        sp=(1, 0),
+        tp=(4, 1),
+        encoder_tp=(4, 1),
+        encoder_fsdp=None,
+        num_links=2,
+        topology=ttnn.Topology.Linear,
+    ),
+    (4, 8): dict(
+        cfg=(2, 1),
+        sp=(4, 0),
+        tp=(4, 1),
+        encoder_tp=(4, 1),
+        encoder_fsdp=None,
+        num_links=2,
+        topology=ttnn.Topology.Linear,
+    ),
 }
+
+# The warm-up traces every resolution of the preset. Measured per chip: BH 2x2 759 MB, BH 2x4 738 MB, BH 4x8 779 MB,
+# WH 2x4 (1024² only) 108 MB, WH 4x8 555 MB.
+_BH_TRACE_REGION_SIZE = 790_000_000
+_WH_TRACE_REGION_SIZES = {(2, 4): 110_000_000, (4, 8): 560_000_000}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -370,16 +380,48 @@ class QwenImagePipeline(PipelineAPIMixin):
     """
 
     @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        presets = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
+        if tuple(mesh_shape) not in presets:
+            raise ValueError(f"{cls.__name__} has no preset for a {tuple(mesh_shape)} mesh")
+        return {**presets[tuple(mesh_shape)], **overrides}
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The device params with the shape's text-to-image warm-up trace region; every preset runs Linear."""
+        if ttnn.device.is_blackhole():
+            trace_region_size = _BH_TRACE_REGION_SIZE
+        else:
+            trace_region_size = _WH_TRACE_REGION_SIZES[tuple(mesh_shape)]
+        params = {"trace_region_size": trace_region_size, **fabric_params(mesh_shape, ttnn.Topology.Linear)}
+        return with_device_overrides(params, overrides)
+
+    @classmethod
     def create_pipeline(
         cls,
         *,
         mesh_device: ttnn.MeshDevice,
         cfg_enabled: bool = True,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
+        dbcache: DBCacheConfig | None = None,
+        pipeline_config: dict | None = None,
     ) -> QwenImagePipeline:
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         config = QwenImagePipelineConfig.default(
             mesh_shape=mesh_device.shape,
+            topology=pipeline_config["topology"],
+            num_links=pipeline_config["num_links"],
+            dit_parallel_config=DiTParallelConfig.from_tuples(
+                cfg=pipeline_config["cfg"], sp=pipeline_config["sp"], tp=pipeline_config["tp"]
+            ),
+            encoder_parallel_config=EncoderParallelConfig.from_tuples(
+                tp=pipeline_config["encoder_tp"], sp=None, fsdp=pipeline_config["encoder_fsdp"]
+            ),
+            offload_vision_tower=pipeline_config.get("offload_vision_tower"),
+            resolutions=pipeline_config.get("resolutions"),
             cfg_enabled=cfg_enabled,
+            dbcache=dbcache,
             checkpoint_name=checkpoint_name,
         )
         return cls(device=mesh_device, config=config)
