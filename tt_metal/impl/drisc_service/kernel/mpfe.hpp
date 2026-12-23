@@ -61,8 +61,8 @@ __attribute__((noinline, optimize("Os"))) void mpfe_apply_weight(uint32_t idx, u
     mpfe_cur_weight[idx] = static_cast<uint8_t>(observed);
 }
 
-// Set the managed MPFE ports to the default at boot, since a crashed or hung run may have left a weight behind. Doesn't
-// check first: another endpoint's register read can corrupt ours (SYSIP-400), and only mpfe_apply_weight() verifies.
+// Set the managed MPFE ports to the default at boot, since a crashed or hung run may have left a weight behind. Always
+// writes instead of checking for a leftover first: that first read can return junk (see gddr_mc_write_mpfe_weight()).
 // A seat with mpfe_ports == {0, 0, 0} (the NoC1-endpoint-tile seat) makes no MC access and leaves header.mpfe_status
 // zero.
 __attribute__((noinline, optimize("Os"))) void mpfe_boot_reset() {
