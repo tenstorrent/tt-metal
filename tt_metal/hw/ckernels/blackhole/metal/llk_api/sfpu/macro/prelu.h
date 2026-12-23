@@ -48,7 +48,7 @@ public:
 
         const sfpi::vFloat scale = ckernel::sfpu::Converter::as_float(slope);
 
-        eltwise_unary<shape, padding, EltwiseOptions().unroll_vectors(0).create()>(
+        eltwise_unary<shape, padding>(
             output, input, [scale](const DestRegister& out, const DestRegister& in) __attribute__((always_inline)) {
                 sfpi::vFloat x = in;
                 v_if(x < 0.0f) { x = x * scale; }
