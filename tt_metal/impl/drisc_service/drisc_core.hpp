@@ -59,8 +59,9 @@ public:
     std::array<uint32_t, NUM_NOCS> read_niu_cfg() const;
 
     // A window onto this DRISC's L1 that stays mapped while it lives, for writes at L1 addresses below `size`: WC
-    // combines a write into one PCIe burst, UC sends each word on its own. Null when the device has no TLB to spare
-    // (it has 202 for every process to share).
+    // combines a write into one PCIe burst, UC sends each word on its own. Its NoC writes are posted, which the static
+    // VC UMD gives the window keeps in the order they left the host. Null when the device has no TLB to spare (it has
+    // 202 for every process to share).
     std::unique_ptr<tt::umd::IoWindow> map_l1(tt::umd::HostMemoryCaching caching, uint32_t size) const;
 
     tt::umd::Cluster& cluster() const { return *cluster_; }
