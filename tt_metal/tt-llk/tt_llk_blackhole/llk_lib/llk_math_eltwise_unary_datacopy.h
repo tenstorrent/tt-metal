@@ -388,7 +388,8 @@ inline void _llk_math_eltwise_unary_datacopy_(
 
 /**
  * @brief Math side of @ref _llk_unpack_A_block_: copy num_tiles tiles from start_dst_index.
- * @note On unpack to dest each tile takes its own DEST handshake (the loop below); the unpack thread loops per tile too.
+ * @note On unpack to dest, four-face 32-bit tiles at 32-bit DEST take one DEST slot handshake per block; the unpack thread's
+ *       @ref _llk_unpack_A_block_ must feed the same block (both threads decide by the same predicate).
  * @tparam type, Dst, is_fp32_dest_acc_en, src_b_bcast_type, unpack_to_dest: As @ref _llk_math_eltwise_unary_datacopy_.
  * @param start_dst_index: First DEST tile of the block.
  * @param num_tiles: Number of tiles of the block.
@@ -410,6 +411,47 @@ inline void _llk_math_eltwise_unary_datacopy_block_(
     LLK_ASSERT(
         (start_dst_index + num_tiles <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
         "The block exceeds the destination register sync region");
+    if constexpr (type == DataCopyType::A2D && src_b_bcast_type == BroadcastType::NONE && unpack_to_dest && is_fp32_dest_acc_en)
+    {
+        if (is_32bit_input(src_format, dst_format) && num_faces == 4)
+        {
+            // One DEST slot post for the block: the unpacker writes the tiles back to back from the first slot's address.
+            hal_lib::math_unpack_to_dest_math_ready();
+            hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(start_dst_index);
+            hal_lib::math_unpack_to_dest_tile_ready();
+
+            const std::uint32_t dst_format_masked = masked_data_format(dst_format);
+            const int clear_fp32                  = static_cast<int>(
+                dst_format_masked == (std::uint32_t)DataFormat::Float32 || dst_format_masked == (std::uint32_t)DataFormat::Int32 ||
+                dst_format_masked == (std::uint32_t)DataFormat::UInt32);
+            const std::uint32_t tiles_per_bank = clear_fp32 ? 4 : 8;
+            // A block that fills its half takes one clear instead of one per face: the clears sit between the unpack drain and the post
+#if !defined(TT_METAL_TTSIM) // one clear (CLR_HALF, zero flags cleared) for the whole half; the per-tile clears below do the rest
+            if constexpr (Dst == DstSync::SyncHalf)
+            {
+                if (num_tiles == tiles_per_bank && (start_dst_index & (tiles_per_bank - 1)) == 0)
+                {
+                    TT_ZEROACC(p_zeroacc::CLR_HALF, clear_fp32, 1 /*clear zero flags*/, hal::detail::value(hal::AddressModifier::AddrMod3), dest_offset_id % 2);
+                    return;
+                }
+            }
+#endif
+#pragma GCC unroll 0
+            for (std::uint32_t tile = 0; tile < num_tiles; tile++)
+            {
+                const std::uint32_t local_tile = (start_dst_index + tile) & (tiles_per_bank - 1);
+#pragma GCC unroll 0
+                for (std::uint32_t i = 0; i < num_faces; i++)
+                {
+                    hal::tensix_registers::Dst.mark_valid(
+                        {.face             = get_dest_index_in_faces(local_tile, i),
+                         .width            = clear_fp32 ? hal::tensix_registers::DestWidth::Bits32 : hal::tensix_registers::DestWidth::Bits16,
+                         .address_modifier = hal::AddressModifier::AddrMod3});
+                }
+            }
+            return;
+        }
+    }
     for (std::uint32_t tile = 0; tile < num_tiles; tile++)
     {
         _llk_math_eltwise_unary_datacopy_<type, Dst, is_fp32_dest_acc_en, src_b_bcast_type, unpack_to_dest>(

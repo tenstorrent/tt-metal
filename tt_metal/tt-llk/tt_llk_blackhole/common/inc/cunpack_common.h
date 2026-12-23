@@ -202,6 +202,14 @@ enum class BlockReplayBody : std::uint8_t
 constexpr std::uint8_t BLOCK_REPLAY_HALF_0 = 0x10;
 constexpr std::uint8_t BLOCK_REPLAY_HALF_1 = 0x20;
 
+// Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT (see llk_assert_fp32_dest_acc_en): whether the last unpack A init (its MOP)
+// reorders faces (transpose_of_faces). The unpack to dest block path leaves the Z counters to that MOP and does not run after such an init.
+#ifdef ENABLE_LLK_ASSERT
+inline bool llk_assert_unpack_A_transposed = false;
+#else
+extern bool llk_assert_unpack_A_transposed;
+#endif
+
 // Internal linkage: a kernel that never reads the record (no block call) drops the variable and the inits' stores to it.
 static inline BlockReplayBody &block_replay_body()
 {
