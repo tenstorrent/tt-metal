@@ -14,7 +14,8 @@
 #include <optional>
 
 #include <tt-metalium/workload/legacy/runtime_args_data.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 
 #include "all_gather_async_device_operation_types.hpp"
@@ -37,18 +38,18 @@ uint32_t all_gather_async_num_workers_per_direction(
     const AllGatherAsyncParams& operation_attributes, const Tensor& input, uint32_t output_data_size_bytes);
 
 struct DefaultMeshWorkloadFactory {
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllGatherAsyncParams& operation_attributes,
         const AllGatherAsyncInputs& tensor_args,
         Tensor& output_tensor,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    // The caller's semaphores and the row count can change on a cache hit.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const AllGatherAsyncParams& operation_attributes,
         const AllGatherAsyncInputs& tensor_args,
         Tensor& output_tensor,
-        const std::optional<ttnn::MeshCoordinate>& mesh_coordinate = std::nullopt);
+        const ttnn::MeshCoordinateRange& range);
 };
 
 }  // namespace ttnn::experimental::prim
@@ -56,9 +57,9 @@ struct DefaultMeshWorkloadFactory {
 namespace ttnn {
 using AllGatherDescriptorArtifacts = experimental::prim::AllGatherDescriptorArtifacts;
 
-// Appends the all-gather's CB, kernels, semaphores and fabric mux kernels to `desc`. Tensor addresses are buffer
-// bindings; the GlobalSemaphore addresses are not in the program hash, so the caller re-applies them on every cache
-// hit with apply_all_gather_async_minimal_default_semaphore_args().
+// all_gather_matmul_async's all-gather: appends the CB, kernels, semaphores and fabric mux kernels to `desc`. Tensor
+// addresses are buffer bindings; the GlobalSemaphore addresses are not in the program hash, so the caller re-applies
+// them on every cache hit with apply_all_gather_async_minimal_default_semaphore_args().
 AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_descriptor(
     tt::tt_metal::ProgramDescriptor& desc,
     const Tensor& input_tensor,
