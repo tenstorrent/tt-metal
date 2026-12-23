@@ -3,27 +3,13 @@
 
 """Quasar bring-up test for the compressed_custom_mm LLK.
 
-Exercises _llk_unpack_compressed_custom_mm_ / _llk_math_compressed_custom_mm_, the Quasar port of
+Exercises _llk_unpack_compressed_custom_mm_ / _llk_math_compressed_custom_mm_, the Quasar version of
 the Blackhole compressed_custom_mm (test_compressed_custom_mm.py): in0 [M, kt_dim * 32] with
-M in {1, 2, 4, 8}, times in1 [kt_dim * 32, ct_dim * 32] whose tiles each carry their own MX format,
-with all-zero tiles not stored. The unpacker takes every weight tile's address and format from the
-UNPACR0 ARG_FIFO, fed from the metadata on the RISC-V.
+M in {1, 2, 4, 8}, times in1 [kt_dim * 32, ct_dim * 32], where every in1 tile has its own MX format
+and all-zero tiles are not stored.
 
-Same host-side approach as the Blackhole test: all three inputs are prepacked L1 images, and the
-golden multiplies the dequantized in1, so MX rounding is folded into the golden instead of being
-charged against PCC.
-
-Axes:
-  * Weight assignment. MX is not a plain format axis here: switching format per tile is the
-    feature under test. Each uniform format checks one decode path on its own, "mixed" switches
-    formats and interleaves zero tiles (unpacked as zeroed SrcA banks), "zero_rows" adds k-rows
-    with no stored tile at all.
-  * (ct_dim, kt_dim, M): the grid corners plus odd sizes. The whole output is at most 16 tiles of
-    M rows, one dest section by contract, so there is no dest bank switch to cover.
-  * Fidelity: LoFi only. MX weights unpack to Float16_b, which get_valid_math_fidelities caps at LoFi.
-
-test_compressed_custom_mm_quasar_deepseek runs the realistic case: the DeepSeek shapes and weight
-distribution of the Blackhole test_matmul_custom_compressed_deepseek.
+As in the Blackhole test, all three inputs are written to L1 already packed, and the golden
+multiplies in1 after MX quantization, so the quantization error does not count against the result.
 """
 
 import pytest
@@ -63,14 +49,16 @@ from helpers.test_variant_parameters import (
 from helpers.tile_constants import FACE_C_DIM, calculate_tile_size_bytes
 from helpers.utils import matmul_acc_atol, passed_test
 
-# in0 is Float16_b. in1's L1 format comes per tile from the metadata; MxInt8, the widest, is what the
-# in1 buffer descriptor is programmed with, and format inference maps it to a Float16_b SrcA.
+# in0 is Float16_b. The format of an in1 tile comes from the metadata; the in1 buffer descriptor is
+# programmed with MxInt8. Both unpack to Float16_b, which is already exact at LoFi on Quasar.
 FORMATS = [
     InputOutputFormat(
         DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.MxInt8
     )
 ]
 
+# How the weight tiles get their formats: one format for all of them, a random mix with zero tiles,
+# and a mix where every odd k-row has zero tiles only.
 WEIGHT_ASSIGNMENTS = {
     "mxint8": lambda kt, ct: assign_uniform(kt, ct, DataFormat.MxInt8),
     "mxint4": lambda kt, ct: assign_uniform(kt, ct, DataFormat.MxInt4),
@@ -79,7 +67,7 @@ WEIGHT_ASSIGNMENTS = {
     "zero_rows": lambda kt, ct: assign_with_zero_rows(kt, ct),
 }
 
-# (ct_dim, kt_dim, M): a single tile, the widest row at full and minimum height, and odd sizes.
+# (ct_dim, kt_dim, M): a single tile, the widest output with 8 and with 1 in0 rows, and odd sizes.
 CT_KT_ROWS = [
     (1, 1, 1),
     (16, 2, 8),
@@ -88,9 +76,8 @@ CT_KT_ROWS = [
     (2, 4, 2),
 ]
 
-# DeepSeek weight distribution, as in the Blackhole test_matmul_custom_compressed_deepseek: the same
-# shapes (M, K, N in datums) and the same tile-granular DEEPSEEK_T420 mix, its BFP levels mapped onto
-# the Quasar MX formats of the same width.
+# The shapes (M, K, N in datums) and the DEEPSEEK_T420 weight mix of the Blackhole
+# test_matmul_custom_compressed_deepseek, each BFP format mapped to the MX format of the same width.
 DEEPSEEK_SHAPES = [
     (1, 256, 64),  #  8x2
     (1, 896, 32),  # 28x1
@@ -103,11 +90,11 @@ _BFP_CODE_TO_MX = {
     FMT_CODE["bfp2"]: DataFormat.MxInt2,
     FMT_CODE["bfp0"]: ZERO_TILE,
 }
-# Each seed redraws the layout at the same distribution.
+# The seed changes where the formats land, the mix stays the same.
 DEEPSEEK_SEEDS = [0]
 
-# Prepacked operands go to L1 verbatim; StimuliConfig only reserves their regions, in units of one
-# Float16_b output-shaped tile (2 * M * 16 datums).
+# The packed inputs are written to L1 as they are. StimuliConfig only reserves their space, counted in
+# Float16_b tiles of the output shape (2 * M * 16 datums).
 _RESERVATION_FORMAT = DataFormat.Float16_b
 
 
@@ -136,7 +123,7 @@ def _run_compressed_custom_mm(
     src_A, _, src_B, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=in0_dimensions,
-        stimuli_format_B=formats.input_format,  # generated in Float16_b, MX packing below
+        stimuli_format_B=formats.input_format,  # Float16_b here, packed to MX below
         input_dimensions_B=in1_dimensions,
         spec_A=spec,
         spec_B=spec,
@@ -161,8 +148,7 @@ def _run_compressed_custom_mm(
         input_B_format=DataFormat.Float16_b,
     ).reshape(in0_rows, ct_dim * TILE_DIM)
 
-    # in0's tiny-tile L1 layout is kt_dim tiles of two dense M x 16 faces, which is exactly the
-    # dense face run the Blackhole custom_mm tests use.
+    # in0 in L1 is kt_dim tiles of two M x 16 faces, the layout the Blackhole custom_mm tests use.
     in0_faces = pack_in0_faces(in0, kt_dim, formats.input_format)
 
     configuration = TestConfig(
@@ -265,7 +251,6 @@ def test_compressed_custom_mm_quasar_deepseek(formats, math_fidelity, shape, see
         K // TILE_DIM,
         M,
         make_assignment,
-        # Zero-mean, so the long-K outputs (kt up to 56) spread out; with [0, 1] they all land near
-        # K/4 and PCC compares little more than bf16 accumulation noise.
+        # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
         spec=StimuliSpec.uniform(low=-1.0, high=1.0),
     )
