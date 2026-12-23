@@ -132,7 +132,7 @@ class TtShiftedWindowAttention(nn.Module):
         B, H, W, C = input_tensor.shape
         pad_r = (self.window_size[1] - W % self.window_size[1]) % self.window_size[1]
         pad_b = (self.window_size[0] - H % self.window_size[0]) % self.window_size[0]
-        pad_values = (B, H + pad_r, W + pad_b, C)
+        pad_values = (B, H + pad_b, W + pad_r, C)
         input_tensor = ttnn.pad(input_tensor, pad_values, [0, 0, 0, 0], 0)
         _, pad_H, pad_W, _ = input_tensor.shape
 

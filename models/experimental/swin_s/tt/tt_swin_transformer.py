@@ -47,7 +47,7 @@ class TtSwinTransformer:
         index = 0
         for i_stage in range(1, 8, 2):
             stage = []
-            dim = embed_dim * 2**i_stage
+            dim = embed_dim * 2**index
             for i_layer in range(depths[index]):
                 stage.append(
                     self.block(
