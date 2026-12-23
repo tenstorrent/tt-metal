@@ -27,6 +27,7 @@ from models.experimental.mol1.modules.common import (
     MolTriangleMultiplication,
     ensure_mesh_device,
 )
+from models.experimental.mol1.ops.common import Mol1OpPrecision
 from models.tt_dit.layers.module import Module, ModuleList
 
 
@@ -115,6 +116,7 @@ class TTPairformerBlock(Module):
         dtype: ttnn.DataType = ttnn.bfloat16,
         single_dtype: Optional[ttnn.DataType] = None,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -126,6 +128,7 @@ class TTPairformerBlock(Module):
         self.mesh_device = mesh_device
         self.dtype = dtype
         self.single_dtype = dtype if single_dtype is None else single_dtype
+        self.op_precision = op_precision
 
         if self.hidden_scale_up:
             no_heads_pair = self.c_z // int(c_hidden_pair_att)
@@ -142,6 +145,7 @@ class TTPairformerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.tri_mul_in = MolTriangleMultiplication(
             c_z=self.c_z,
@@ -150,6 +154,7 @@ class TTPairformerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.tri_att_start = MolTriangleAttention(
             c_in=self.c_z,
@@ -159,6 +164,7 @@ class TTPairformerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         # Upstream PairformerBlock transposes z & pair_mask around tri_att_end (whose internal
         # starting=True). Setting starting=False here performs that exact single transpose.
@@ -170,6 +176,7 @@ class TTPairformerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.pair_transition = MolTransition(
             c_in=self.c_z,
@@ -177,9 +184,11 @@ class TTPairformerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
         if self.c_s > 0:
+            single_op_prec = None if self.single_dtype == ttnn.float32 else op_precision
             self.attention_pair_bias = MolAttentionPairBias(
                 has_s=False,
                 create_offset_ln_z=True,
@@ -190,6 +199,7 @@ class TTPairformerBlock(Module):
                 mesh_device=mesh_device,
                 dtype=self.single_dtype,
                 high_precision=high_precision,
+                op_precision=single_op_prec,
             )
             self.single_transition = MolTransition(
                 c_in=self.c_s,
@@ -197,6 +207,7 @@ class TTPairformerBlock(Module):
                 mesh_device=mesh_device,
                 dtype=self.single_dtype,
                 high_precision=high_precision,
+                op_precision=single_op_prec,
             )
         else:
             self.attention_pair_bias = None
@@ -290,6 +301,7 @@ class TTPairMixerBlock(Module):
         dtype: ttnn.DataType = ttnn.bfloat16,
         single_dtype: Optional[ttnn.DataType] = None,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -301,6 +313,7 @@ class TTPairMixerBlock(Module):
         self.mesh_device = mesh_device
         self.dtype = dtype
         self.single_dtype = dtype if single_dtype is None else single_dtype
+        self.op_precision = op_precision
 
         if self.hidden_scale_up:
             c_hidden_mul = self.c_z
@@ -314,6 +327,7 @@ class TTPairMixerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.tri_mul_in = MolTriangleMultiplication(
             c_z=self.c_z,
@@ -322,6 +336,7 @@ class TTPairMixerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.pair_transition = MolTransition(
             c_in=self.c_z,
@@ -329,9 +344,11 @@ class TTPairMixerBlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
         if self.c_s > 0:
+            single_op_prec = None if self.single_dtype == ttnn.float32 else op_precision
             self.attention_pair_bias = MolAttentionPairBias(
                 has_s=False,
                 create_offset_ln_z=True,
@@ -342,6 +359,7 @@ class TTPairMixerBlock(Module):
                 mesh_device=mesh_device,
                 dtype=self.single_dtype,
                 high_precision=high_precision,
+                op_precision=single_op_prec,
             )
             self.single_transition = MolTransition(
                 c_in=self.c_s,
@@ -349,6 +367,7 @@ class TTPairMixerBlock(Module):
                 mesh_device=mesh_device,
                 dtype=self.single_dtype,
                 high_precision=high_precision,
+                op_precision=single_op_prec,
             )
         else:
             self.attention_pair_bias = None
@@ -418,6 +437,7 @@ class TTPairformerWidthAdapter(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -434,6 +454,7 @@ class TTPairformerWidthAdapter(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
         else:
             self.pair_adapter = None
@@ -483,6 +504,7 @@ class TTPairformerStack(Module):
         dtype: ttnn.DataType = ttnn.bfloat16,
         single_dtype: Optional[ttnn.DataType] = None,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -536,6 +558,7 @@ class TTPairformerStack(Module):
                     mesh_device=mesh_device,
                     dtype=dtype,
                     high_precision=high_precision,
+                    op_precision=op_precision,
                 )
                 self._adapter_before_block[block_idx] = adapter_name
                 current_c_z = block_c_z
@@ -552,6 +575,7 @@ class TTPairformerStack(Module):
                     dtype=dtype,
                     single_dtype=single_dtype,
                     high_precision=high_precision,
+                    op_precision=op_precision,
                 )
             else:
                 block = TTPairformerBlock(
@@ -565,6 +589,7 @@ class TTPairformerStack(Module):
                     dtype=dtype,
                     single_dtype=single_dtype,
                     high_precision=high_precision,
+                    op_precision=op_precision,
                 )
             self.blocks.append(block)
 
@@ -577,6 +602,7 @@ class TTPairformerStack(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
 
     def forward(

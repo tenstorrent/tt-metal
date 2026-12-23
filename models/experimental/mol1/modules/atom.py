@@ -42,6 +42,7 @@ from models.experimental.mol1.ops.atom_ops import (
     rearrange_qk_to_dense_trunk_ttnn,
 )
 from models.experimental.mol1.ops.common import (
+    Mol1OpPrecision,
     get_compute_kernel_config,
     safe_deallocate,
 )
@@ -428,6 +429,7 @@ class TTAtomTransformer(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -450,6 +452,7 @@ class TTAtomTransformer(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
         self._local_cache: dict[tuple[int, int, int], dict[str, ttnn.Tensor]] = {}
@@ -575,6 +578,7 @@ class TTAtomAttentionEncoder(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -646,7 +650,7 @@ class TTAtomAttentionEncoder(Module):
                 high_precision=high_precision,
             )
             self.linear_no_bias_r = MolLinear(
-                3, self.c_atom, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+                3, self.c_atom, bias=False, mesh_device=mesh_device, dtype=geom_dtype, high_precision=True
             )
         else:
             self.layernorm_s = None
@@ -687,6 +691,7 @@ class TTAtomAttentionEncoder(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.linear_no_bias_q = MolLinear(
             self.c_atom, self.c_token, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
@@ -1212,7 +1217,15 @@ class TTAtomAttentionEncoder(Module):
             if has_step_cache:
                 assert self.linear_no_bias_r is not None
                 c_l = c_l_combined
-                r_proj = self.linear_no_bias_r(r_l)
+                r_in = ttnn.typecast(r_l, ttnn.float32) if r_l.dtype != ttnn.float32 else r_l
+                r_proj_f32 = self.linear_no_bias_r(r_in)
+                if r_in is not r_l:
+                    ttnn.deallocate(r_in)
+                if r_proj_f32.dtype != c_l.dtype:
+                    r_proj = ttnn.typecast(r_proj_f32, c_l.dtype)
+                    ttnn.deallocate(r_proj_f32)
+                else:
+                    r_proj = r_proj_f32
                 q_in = ttnn.add(c_l, r_proj)
                 ttnn.deallocate(r_proj)
                 owns_q_in = True
@@ -1243,7 +1256,15 @@ class TTAtomAttentionEncoder(Module):
                     c_l = c_l_new
                     owns_c_l = True
 
-                    r_proj = self.linear_no_bias_r(r_l)
+                    r_in = ttnn.typecast(r_l, ttnn.float32) if r_l.dtype != ttnn.float32 else r_l
+                    r_proj_f32 = self.linear_no_bias_r(r_in)
+                    if r_in is not r_l:
+                        ttnn.deallocate(r_in)
+                    if r_proj_f32.dtype != c_l.dtype:
+                        r_proj = ttnn.typecast(r_proj_f32, c_l.dtype)
+                        ttnn.deallocate(r_proj_f32)
+                    else:
+                        r_proj = r_proj_f32
                     q_in = ttnn.add(c_l, r_proj)
                     ttnn.deallocate(r_proj)
                     owns_q_in = True
@@ -1436,6 +1457,8 @@ class TTAtomAttentionDecoder(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.float32,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
+        coord_out_fp32: bool = False,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -1448,15 +1471,31 @@ class TTAtomAttentionDecoder(Module):
         self.n_keys = int(n_keys)
         self.mesh_device = mesh_device
         self.dtype = dtype
+        self.coord_out_dtype = ttnn.float32 if (coord_out_fp32 or dtype == ttnn.float32) else dtype
 
         self.linear_no_bias_a = MolLinear(
-            self.c_token, self.c_atom, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_token,
+            self.c_atom,
+            bias=False,
+            mesh_device=mesh_device,
+            dtype=dtype,
+            high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.layernorm_q = MolLayerNormModule(
-            self.c_atom, mesh_device=mesh_device, dtype=dtype, create_scale=True, create_offset=False
+            self.c_atom,
+            mesh_device=mesh_device,
+            dtype=self.coord_out_dtype,
+            create_scale=True,
+            create_offset=False,
         )
         self.linear_no_bias_out = MolLinear(
-            self.c_atom, 3, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_atom,
+            3,
+            bias=False,
+            mesh_device=mesh_device,
+            dtype=self.coord_out_dtype,
+            high_precision=True if self.coord_out_dtype == ttnn.float32 else high_precision,
         )
         self.atom_transformer = TTAtomTransformer(
             c_atom=self.c_atom,
@@ -1468,6 +1507,7 @@ class TTAtomAttentionDecoder(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
     def forward(
@@ -1505,7 +1545,10 @@ class TTAtomAttentionDecoder(Module):
                 owns_a2t = True
 
         try:
-            a_proj = self.linear_no_bias_a(a)
+            a_in = ttnn.typecast(a, self.dtype) if a.dtype != self.dtype else a
+            a_proj = self.linear_no_bias_a(a_in)
+            if a_in is not a:
+                ttnn.deallocate(a_in)
             a_atom = _broadcast_token_to_atom_ttnn(a_proj, a2t_tt)
             ttnn.deallocate(a_proj)
 

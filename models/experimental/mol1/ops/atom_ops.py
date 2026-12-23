@@ -22,7 +22,9 @@ import ttnn
 
 from models.experimental.mol1.ops.common import (
     TILE_SIZE,
+    Mol1OpPrecision,
     get_compute_kernel_config,
+    get_sdpa_compute_kernel_config,
     get_softmax_compute_config,
     round_up_tile,
 )
@@ -886,6 +888,7 @@ def local_windowed_attention_ttnn(
     local_mask_bias_ttnn: Optional[ttnn.Tensor] = None,
     bias_is_trunk_first: bool = False,
     precomputed_total_bias: Optional[ttnn.Tensor] = None,
+    op_precision: Optional[Mol1OpPrecision] = None,
 ) -> ttnn.Tensor:
     """Local 32x128 windowed attention matching upstream ``_local_attention`` (``primitives.py:559-656``).
 
@@ -1045,13 +1048,14 @@ def local_windowed_attention_ttnn(
 
         # ---- Attention core: BF16 SDPA vs FP32 composite ----
         if dtype == ttnn.bfloat16:
+            sdpa_exp_approx = bool(op_precision.sdpa_exp_approx) if op_precision is not None else False
             program_config = ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
                 q_chunk_size=n_queries,
                 k_chunk_size=n_keys,
-                exp_approx_mode=False,
+                exp_approx_mode=sdpa_exp_approx,
             )
-            ckc = get_compute_kernel_config(device, ttnn.bfloat16)
+            ckc = get_sdpa_compute_kernel_config(device, ttnn.bfloat16, op_precision=op_precision)
             attn_out = ttnn.transformer.scaled_dot_product_attention(
                 q_sdpa,
                 k_sdpa,

@@ -628,3 +628,37 @@ def test_write_cif_structure_roundtrip(tmp_path: Path) -> None:
         assert int(tokens[12]) == meta["res_id"][i]
         assert tokens[13] == meta["chain_id"][i]
         assert tokens[14] == "1"
+
+
+def test_precision_mode_config_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ttnn
+    from models.experimental.mol1.config import Mol1Config, resolve_mol1_config
+
+    monkeypatch.delenv("MOL1_LOW_PRECISION", raising=False)
+    cfg_default = resolve_mol1_config()
+    assert cfg_default.precision_mode == "lossless"
+    assert cfg_default.diffusion_dtype == ttnn.float32
+    assert cfg_default.confidence_dtype == ttnn.float32
+    assert cfg_default.trunk_precision is None
+
+    cfg_lp = Mol1Config.low_precision()
+    assert cfg_lp.precision_mode == "low_precision"
+    assert cfg_lp.diffusion_dtype == ttnn.bfloat16
+    assert cfg_lp.confidence_dtype == ttnn.bfloat16
+    assert cfg_lp.confidence_single_dtype == ttnn.float32
+    assert cfg_lp.trunk_residual_dtype == ttnn.float32
+    assert cfg_lp.trunk_single_dtype == ttnn.float32
+    assert cfg_lp.trunk_precision is not None
+    assert cfg_lp.trunk_precision.sdpa_fp32_dest_acc is False
+    assert cfg_lp.trunk_precision.weight_dtype == ttnn.bfloat8_b
+
+    assert resolve_mol1_config(precision_mode="low_precision").precision_mode == "low_precision"
+    assert resolve_mol1_config(precision_mode="lossless").precision_mode == "lossless"
+
+    monkeypatch.setenv("MOL1_LOW_PRECISION", "1")
+    assert resolve_mol1_config().precision_mode == "low_precision"
+    assert resolve_mol1_config(precision_mode="lossless").precision_mode == "lossless"
+
+    with pytest.raises(ValueError, match="Conflicting"):
+        resolve_mol1_config(config=cfg_lp, precision_mode="lossless")
+

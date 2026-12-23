@@ -15,6 +15,7 @@ import ttnn
 
 from .common import (
     TILE_SIZE,
+    Mol1OpPrecision,
     get_compute_kernel_config,
     get_softmax_compute_config,
     make_key_padding_bias_mask,
@@ -83,6 +84,7 @@ class OuterProductMeanOp:
         row_chunk_size: int = 64,
         msa_chunk_size: int = 512,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
         layer_norm: Optional[MolLayerNorm] = None,
         w1: Optional[ttnn.Tensor] = None,
         w2: Optional[ttnn.Tensor] = None,
@@ -102,7 +104,11 @@ class OuterProductMeanOp:
         self.row_chunk_size = int(row_chunk_size)
         self.msa_chunk_size = int(msa_chunk_size)
 
-        self.compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
+        mm_fid = op_precision.math_fidelity if op_precision is not None else None
+        mm_fp32d = op_precision.mm_fp32_dest_acc if op_precision is not None else True
+        self.compute_config = get_compute_kernel_config(
+            device, dtype, high_precision=high_precision, math_fidelity=mm_fid, fp32_dest_acc_en=mm_fp32d
+        )
         self.fp32_compute_config = get_compute_kernel_config(device, ttnn.float32)
 
         self.layer_norm = (
@@ -698,6 +704,7 @@ class MSAPairWeightedAveragingOp:
         dtype: ttnn.DataType = ttnn.bfloat16,
         msa_chunk_size: int = 128,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
         layernorm_m: Optional[MolLayerNorm] = None,
         layernorm_z: Optional[MolLayerNorm] = None,
         w_mv: Optional[ttnn.Tensor] = None,
@@ -717,7 +724,11 @@ class MSAPairWeightedAveragingOp:
         self.msa_pad_align = max(1, TILE_SIZE // math.gcd(TILE_SIZE, self.c))
         self.msa_chunk_size = round_up_tile(int(msa_chunk_size), align=self.msa_pad_align)
 
-        self.compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
+        mm_fid = op_precision.math_fidelity if op_precision is not None else None
+        mm_fp32d = op_precision.mm_fp32_dest_acc if op_precision is not None else True
+        self.compute_config = get_compute_kernel_config(
+            device, dtype, high_precision=high_precision, math_fidelity=mm_fid, fp32_dest_acc_en=mm_fp32d
+        )
         self.softmax_compute_config = get_softmax_compute_config(device)
         self._sigmoid_activation = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
 

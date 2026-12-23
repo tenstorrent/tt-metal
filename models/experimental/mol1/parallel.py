@@ -435,7 +435,10 @@ class Mol1CCLHelper:
         """
         assert len(x_3d.shape) == 3, f"Expected 3D tensor, got {tuple(x_3d.shape)}"
         x4 = ttnn.reshape(x_3d, (1, int(x_3d.shape[0]), int(x_3d.shape[1]), int(x_3d.shape[2])))
-        use_persistent = x4.dtype == ttnn.bfloat16
+        # On large N (e.g. 7wux N=1218), pinning double-sized Linear RS ping-pong buffers for both
+        # C=448 and C=320 consumes >11 GB DRAM and OOMs full 48-block trunk; use transient buffers above 300M elems.
+        n_elems = int(x_3d.shape[0]) * int(x_3d.shape[1]) * int(x_3d.shape[2])
+        use_persistent = (x4.dtype == ttnn.bfloat16) and (n_elems <= 300_000_000)
         cur = x4
         for axis in self._rs_axes():
             cur = self.ccl_manager.reduce_scatter(

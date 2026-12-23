@@ -16,11 +16,13 @@ import ttnn
 
 from models.experimental.mol1.ops.common import (
     TILE_SIZE,
+    Mol1OpPrecision,
     fp32_matmul_accurate,
     get_compute_kernel_config,
     get_layernorm_compute_config,
     get_layernorm_program_config,
     get_minimal_matmul_config,
+    get_sdpa_compute_kernel_config,
     get_softmax_compute_config,
     layernorm_to_dtype,
     make_key_padding_bias_mask,
@@ -112,6 +114,7 @@ class TriangleMultiplicationOp:
         w_z: ttnn.Tensor,
         w_g: ttnn.Tensor,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         self.c_z = c_z
         self.c_hidden = c_hidden
@@ -119,6 +122,7 @@ class TriangleMultiplicationOp:
         self.device = device
         self.dtype = dtype
         self.eps = eps
+        self.op_precision = op_precision
 
         self.ln_in_weight = ln_in_weight
         self.ln_in_bias = ln_in_bias
@@ -130,7 +134,23 @@ class TriangleMultiplicationOp:
         self.w_z = w_z
         self.w_g = w_g
 
-        self.mm_compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
+        mm_fid = op_precision.math_fidelity if op_precision is not None else None
+        mm_fp32d = op_precision.mm_fp32_dest_acc if op_precision is not None else True
+        bmm_fid = (
+            (op_precision.bmm_math_fidelity if op_precision.bmm_math_fidelity is not None else op_precision.math_fidelity)
+            if op_precision is not None
+            else None
+        )
+        bmm_fp32d = op_precision.bmm_fp32_dest_acc if op_precision is not None else True
+        self.bmm_act_dtype = (
+            op_precision.bmm_act_dtype if (op_precision is not None and dtype != ttnn.float32) else None
+        )
+        self.mm_compute_config = get_compute_kernel_config(
+            device, dtype, high_precision=high_precision, math_fidelity=mm_fid, fp32_dest_acc_en=mm_fp32d
+        )
+        self.bmm_compute_config = get_compute_kernel_config(
+            device, dtype, high_precision=high_precision, math_fidelity=bmm_fid, fp32_dest_acc_en=bmm_fp32d
+        )
         self.ln_compute_config = get_layernorm_compute_config(device)
         self.ln_program_config = get_layernorm_program_config(dtype)
         self._mask_cache: dict[tuple[int, int], ttnn.Tensor] = {}
@@ -213,6 +233,7 @@ class TriangleMultiplicationOp:
                 dim=-1,
                 config=split_cfg,
                 compute_kernel_config=self.mm_compute_config,
+                dtype=self.dtype,
             )
             a = multiply_sigmoid_gate(a_p, a_g, dtype=self.dtype)
             ttnn.deallocate(a_p)
@@ -405,15 +426,23 @@ class TriangleMultiplicationOp:
                 ttnn.deallocate(a_perm)
                 ttnn.deallocate(b_perm)
         else:
+            if self.bmm_act_dtype is not None and a_perm.dtype != self.bmm_act_dtype:
+                a_bmm = ttnn.typecast(a_perm, self.bmm_act_dtype)
+                b_bmm = ttnn.typecast(b_perm, self.bmm_act_dtype)
+                ttnn.deallocate(a_perm)
+                ttnn.deallocate(b_perm)
+            else:
+                a_bmm, b_bmm = a_perm, b_perm
             p = ttnn.matmul(
-                a_perm,
-                b_perm,
+                a_bmm,
+                b_bmm,
                 transpose_a=(not self.outgoing),
                 transpose_b=self.outgoing,
-                compute_kernel_config=self.mm_compute_config,
+                compute_kernel_config=self.bmm_compute_config,
+                dtype=self.dtype,
             )
-            ttnn.deallocate(a_perm)
-            ttnn.deallocate(b_perm)
+            ttnn.deallocate(a_bmm)
+            ttnn.deallocate(b_bmm)
 
         # Bit-exact 3.1x faster replacement for permute(p, (1, 2, 0))
         x = _fast_permute_cmn_to_mnc(p, deallocate_input=True)
@@ -535,7 +564,7 @@ class TriangleMultiplicationOp:
                     b_ch,
                     transpose_a=(not self.outgoing),
                     transpose_b=self.outgoing,
-                    compute_kernel_config=self.mm_compute_config,
+                    compute_kernel_config=self.bmm_compute_config,
                 )
 
             if owns_a_ch:
@@ -554,31 +583,61 @@ class TriangleMultiplicationOp:
 
             if self.dtype == ttnn.float32:
                 p = fp32_matmul_accurate(a_perm, b_full_perm, device=self.device, transpose_b=True)
+                ttnn.deallocate(a_perm)
+                if owns_b_full:
+                    ttnn.deallocate(b_full_perm)
             else:
-                p = ttnn.matmul(
-                    a_perm,
-                    b_full_perm,
-                    transpose_b=True,
-                    compute_kernel_config=self.mm_compute_config,
-                )
-            ttnn.deallocate(a_perm)
-            if owns_b_full:
-                ttnn.deallocate(b_full_perm)
+                if self.bmm_act_dtype is not None and a_perm.dtype != self.bmm_act_dtype:
+                    a_bmm = ttnn.typecast(a_perm, self.bmm_act_dtype)
+                    b_bmm = ttnn.typecast(b_full_perm, self.bmm_act_dtype)
+                    ttnn.deallocate(a_perm)
+                    if owns_b_full:
+                        ttnn.deallocate(b_full_perm)
+                    p = ttnn.matmul(
+                        a_bmm,
+                        b_bmm,
+                        transpose_b=True,
+                        compute_kernel_config=self.bmm_compute_config,
+                        dtype=self.dtype,
+                    )
+                    ttnn.deallocate(a_bmm)
+                    ttnn.deallocate(b_bmm)
+                else:
+                    p = ttnn.matmul(
+                        a_perm,
+                        b_full_perm,
+                        transpose_b=True,
+                        compute_kernel_config=self.bmm_compute_config,
+                        dtype=self.dtype,
+                    )
+                    ttnn.deallocate(a_perm)
+                    if owns_b_full:
+                        ttnn.deallocate(b_full_perm)
 
             x = _fast_permute_cmn_to_mnc(p, deallocate_input=True)  # [shard_rows, n_pad, C]
         else:
             # Incoming: p_partial[c, i, j] = sum_{k_local} a_perm[c, k_local, i] * b_perm[c, k_local, j]
             if self.dtype == ttnn.float32:
                 p_partial = fp32_matmul_accurate(a_perm, b_perm, device=self.device, transpose_a=True)
+                ttnn.deallocate(a_perm)
+                ttnn.deallocate(b_perm)
             else:
+                if self.bmm_act_dtype is not None and a_perm.dtype != self.bmm_act_dtype:
+                    a_bmm = ttnn.typecast(a_perm, self.bmm_act_dtype)
+                    b_bmm = ttnn.typecast(b_perm, self.bmm_act_dtype)
+                    ttnn.deallocate(a_perm)
+                    ttnn.deallocate(b_perm)
+                else:
+                    a_bmm, b_bmm = a_perm, b_perm
                 p_partial = ttnn.matmul(
-                    a_perm,
-                    b_perm,
+                    a_bmm,
+                    b_bmm,
                     transpose_a=True,
-                    compute_kernel_config=self.mm_compute_config,
+                    compute_kernel_config=self.bmm_compute_config,
+                    dtype=self.dtype,
                 )
-            ttnn.deallocate(a_perm)
-            ttnn.deallocate(b_perm)
+                ttnn.deallocate(a_bmm)
+                ttnn.deallocate(b_bmm)
 
             p, owns_p = ccl.reduce_scatter_dim1_3d(p_partial)  # [C, shard_rows, n_pad]
             ttnn.deallocate(p_partial)
@@ -720,6 +779,7 @@ class TriangleAttentionOp:
         default_fp32_chunk_size: int = 32,
         high_precision: Optional[bool] = None,
         scale_folded_in_wq: bool = False,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         self.c_in = c_in
         self.c_hidden = c_hidden
@@ -733,6 +793,7 @@ class TriangleAttentionOp:
         self.scale_folded_in_wq = bool(scale_folded_in_wq and dtype != ttnn.float32)
         self.sdpa_scale = 1.0 if self.scale_folded_in_wq else self.scale
         self.default_fp32_chunk_size = default_fp32_chunk_size
+        self.op_precision = op_precision
 
         self.ln_weight = ln_weight
         self.ln_bias = ln_bias
@@ -741,7 +802,16 @@ class TriangleAttentionOp:
         self.w_g = w_g
         self.w_o = w_o
 
-        self.mm_compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
+        mm_fid = op_precision.math_fidelity if op_precision is not None else None
+        mm_fp32d = op_precision.mm_fp32_dest_acc if op_precision is not None else True
+        self.mm_compute_config = get_compute_kernel_config(
+            device, dtype, high_precision=high_precision, math_fidelity=mm_fid, fp32_dest_acc_en=mm_fp32d
+        )
+        self.sdpa_compute_config = get_sdpa_compute_kernel_config(
+            device, dtype, high_precision=high_precision, op_precision=op_precision
+        )
+        self.sdpa_exp_approx = bool(op_precision.sdpa_exp_approx) if (op_precision is not None and dtype != ttnn.float32) else False
+        self.sdpa_act_dtype = op_precision.sdpa_act_dtype if (op_precision is not None and dtype != ttnn.float32) else None
         self.ln_compute_config = get_layernorm_compute_config(device)
         self.ln_program_config = get_layernorm_program_config(dtype)
         self.softmax_compute_config = get_softmax_compute_config(device)
@@ -819,12 +889,23 @@ class TriangleAttentionOp:
     ) -> tuple[ttnn.SDPAProgramConfig, Any]:
         """Return ``(SDPAProgramConfig, DeviceComputeKernelConfig)`` for BF16 TriangleAttention.
 
-        Defaults to ``MOL1_SDPA_MODE=stream_bf16`` (Streaming SDPA v2 + L1 broadcast-mask retention +
-        exact TTI exp + HiFi3): 3.8x-4.3x faster than legacy while clearing all Stage 2b/2c unit bars
-        (RMSE <= 1.0%, E2E RMSD=0.287 A). Setting ``MOL1_SDPA_MODE=stream_bf16_exp1`` enables approx
-        exp (10.6 ms at [320,10,1280,32], 9.3x-10.5x speedup) for low-precision mode.
+        - Lossless default (``stream_fp32``): Streaming SDPA v2 + ``streaming_fp32_dest=True`` +
+          L1 broadcast-mask retention (``retain_broadcast_mask=True``) + exact TTI exp + ``HiFi3``.
+          Passes all Stage 2b/2c unit bars (RMSE <= 0.92% <= 1.00%) and E2E 7r6r (RMSD=0.270 A)
+          while running 2.77x faster than legacy SDPA (40.3 ms vs 111.7 ms at [320,10,1280,32]).
+        - Low-precision default (``stream_bf16_exp1``, selected automatically by ``Mol1Config.low_precision()``):
+          Streaming SDPA v2 (``fp32_dest_acc_en=False``) + ``exp_approx_mode=True`` + ``retain_broadcast_mask=True``
+          + ``HiFi2`` (10.61 ms at [320,10,1280,32], 10.5x faster than legacy).
+        - Overrideable via ``MOL1_SDPA_MODE`` in ``{legacy, stream_fp32, stream_fp32_exp1, stream_bf16, stream_bf16_exp1}``.
         """
-        mode = os.environ.get("MOL1_SDPA_MODE", "stream_bf16").strip().lower()
+        env_mode = os.environ.get("MOL1_SDPA_MODE", "").strip().lower()
+        if env_mode:
+            mode = env_mode
+        elif self.sdpa_exp_approx or (self.op_precision is not None and not self.op_precision.sdpa_fp32_dest_acc):
+            mode = "stream_bf16_exp1" if self.sdpa_exp_approx else "stream_bf16"
+        else:
+            mode = "stream_fp32"
+
         grid = self.device.compute_with_storage_grid_size()
         chunk = _select_sdpa_chunk_size(n_padded, max_chunk=256)
         retain = bool(allow_retain_mask)
@@ -961,10 +1042,20 @@ class TriangleAttentionOp:
                 n_padded,
                 allow_retain_mask=can_retain,
             )
+            if self.sdpa_act_dtype is not None and q.dtype != self.sdpa_act_dtype:
+                q_sdpa = ttnn.typecast(q, self.sdpa_act_dtype)
+                k_sdpa = ttnn.typecast(k, self.sdpa_act_dtype)
+                v_sdpa = ttnn.typecast(v, self.sdpa_act_dtype)
+                ttnn.deallocate(q)
+                ttnn.deallocate(k)
+                ttnn.deallocate(v)
+            else:
+                q_sdpa, k_sdpa, v_sdpa = q, k, v
+
             o_concat = ttnn.transformer.scaled_dot_product_attention(
-                q,
-                k,
-                v,
+                q_sdpa,
+                k_sdpa,
+                v_sdpa,
                 attn_mask=attn_bias,
                 is_causal=False,
                 scale=self.sdpa_scale,
@@ -972,9 +1063,9 @@ class TriangleAttentionOp:
                 compute_kernel_config=eff_sdpa_cc,
                 output_concat_heads=True,
             )
-            ttnn.deallocate(q)
-            ttnn.deallocate(k)
-            ttnn.deallocate(v)
+            ttnn.deallocate(q_sdpa)
+            ttnn.deallocate(k_sdpa)
+            ttnn.deallocate(v_sdpa)
 
         if n_in < n_padded:
             o_sliced = ttnn.slice(o_concat, [0, 0, 0, 0], [b_chunk, 1, n_in, hd], pad_value=0.0)

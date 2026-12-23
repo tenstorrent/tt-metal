@@ -34,7 +34,7 @@ from models.experimental.mol1.modules.pairformer import (
     _as_compute_dtype,
     _residual_add_mixed,
 )
-from models.experimental.mol1.ops.common import safe_deallocate
+from models.experimental.mol1.ops.common import Mol1OpPrecision, safe_deallocate
 from models.tt_dit.layers.module import Module, ModuleList
 
 # Number of residue classes in upstream ``mol.data.constants.STD_RESIDUES_WITH_GAP`` (21 pro + 5 RNA + 5 DNA + 1 gap).
@@ -82,6 +82,7 @@ class TTMSAStack(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -105,6 +106,7 @@ class TTMSAStack(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.transition_m = MolTransition(
             c_in=self.c_m,
@@ -112,6 +114,7 @@ class TTMSAStack(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
     def _run_transition_chunked(self, m: ttnn.Tensor) -> ttnn.Tensor:
@@ -211,6 +214,7 @@ class TTMSABlock(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -229,6 +233,7 @@ class TTMSABlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         if not self.is_last_block:
             self.msa_stack: Optional[TTMSAStack] = TTMSAStack(
@@ -240,6 +245,7 @@ class TTMSABlock(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
         else:
             self.msa_stack = None
@@ -252,6 +258,7 @@ class TTMSABlock(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
     def forward(
@@ -327,6 +334,7 @@ class TTMSAModule(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -357,6 +365,7 @@ class TTMSAModule(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.linear_no_bias_s = MolLinear(
             self.c_s_inputs,
@@ -365,6 +374,7 @@ class TTMSAModule(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.blocks = ModuleList(
             TTMSABlock(
@@ -379,6 +389,7 @@ class TTMSAModule(Module):
                 mesh_device=mesh_device,
                 dtype=dtype,
                 high_precision=high_precision,
+                op_precision=op_precision,
             )
             for i in range(self.n_blocks)
         )
@@ -602,6 +613,7 @@ class TTTemplateEmbedder(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         high_precision: Optional[bool] = None,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -619,6 +631,7 @@ class TTTemplateEmbedder(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.layernorm_z = MolLayerNormModule(
             self.c_z,
@@ -632,6 +645,7 @@ class TTTemplateEmbedder(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.pairformer_stack = TTPairformerStack(
             c_s=0,
@@ -644,6 +658,7 @@ class TTTemplateEmbedder(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.layernorm_v = MolLayerNormModule(
             self.c,
@@ -657,6 +672,7 @@ class TTTemplateEmbedder(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
     def _build_single_template_at_torch(

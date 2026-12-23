@@ -29,6 +29,7 @@ from models.experimental.mol1.modules.diffusion_transformer import (
     TTDiffusionTransformer,
     TTProjectedPairBiases,
 )
+from models.experimental.mol1.ops.common import Mol1OpPrecision
 from models.tt_dit.layers.module import Module
 
 
@@ -140,6 +141,8 @@ class TTDiffusionModule(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.float32,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
+        residual_dtype: Optional[ttnn.DataType] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -154,6 +157,7 @@ class TTDiffusionModule(Module):
         self.n_keys = int(n_keys)
         self.mesh_device = mesh_device
         self.dtype = dtype
+        self.residual_dtype = dtype if residual_dtype is None else residual_dtype
 
         self.diffusion_conditioning = TTDiffusionConditioning(
             sigma_data=self.sigma_data,
@@ -163,6 +167,7 @@ class TTDiffusionModule(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.atom_attention_encoder = TTAtomAttentionEncoder(
             has_coords=True,
@@ -178,6 +183,7 @@ class TTDiffusionModule(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.layernorm_s = MolLayerNormModule(
             self.c_s,
@@ -193,6 +199,7 @@ class TTDiffusionModule(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.diffusion_transformer = TTDiffusionTransformer(
             c_a=self.c_token,
@@ -204,6 +211,7 @@ class TTDiffusionModule(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.layernorm_a = MolLayerNormModule(
             self.c_token,
@@ -223,6 +231,8 @@ class TTDiffusionModule(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
+            coord_out_fp32=True,
         )
 
     def prepare_caches(
@@ -360,7 +370,7 @@ class TTDiffusionModule(Module):
         if isinstance(t_hat_noise_level, torch.Tensor):
             t_tt = ttnn.from_torch(
                 t_hat_noise_level.detach().to(torch.float32).reshape(-1),
-                dtype=self.dtype,
+                dtype=ttnn.float32,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.mesh_device,
             )
@@ -428,14 +438,19 @@ class TTDiffusionModule(Module):
         ttnn.deallocate(a_token)
         ttnn.deallocate(s_proj)
 
-        # 4. DiffusionTransformer (24 blocks, FP32)
+        # 4. DiffusionTransformer (24 blocks; optional FP32 residual stream when diffusion_dtype=BF16)
+        if self.residual_dtype != a_in.dtype:
+            a_trans_in = ttnn.typecast(a_in, self.residual_dtype)
+            ttnn.deallocate(a_in)
+        else:
+            a_trans_in = a_in
         a_trans = self.diffusion_transformer(
-            a_in,
+            a_trans_in,
             s_single,
             z=None if projected_pair_biases is not None else z_pair_4d,
             projected_pair_biases=projected_pair_biases,
         )
-        ttnn.deallocate(a_in)
+        ttnn.deallocate(a_trans_in)
         ttnn.deallocate(s_single)
         if owns_z_pair:
             ttnn.deallocate(z_pair_out)
@@ -576,23 +591,27 @@ class TTDiffusionModule(Module):
         pair_row_chunk_size: Optional[int] = None,
     ) -> ttnn.Tensor:
         """One denoising step: ``x_noisy [S, N_atom, 3], t_hat [S] -> x_denoised [S, N_atom, 3]``."""
+        # Outer EDM preconditioning & skip connection always run in FP32 to preserve Angstrom precision.
+        coord_dtype = ttnn.float32
         c_in, c_skip, c_out = _make_sample_scale_tensor(
-            t_hat_noise_level, self.sigma_data, self.mesh_device, self.dtype
+            t_hat_noise_level, self.sigma_data, self.mesh_device, coord_dtype
         )
         t_tt = (
             ttnn.from_torch(
                 t_hat_noise_level.detach().to(torch.float32).reshape(-1),
-                dtype=self.dtype,
+                dtype=coord_dtype,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.mesh_device,
             )
             if isinstance(t_hat_noise_level, torch.Tensor)
             else t_hat_noise_level
         )
+        x_in = ttnn.typecast(x_noisy, coord_dtype) if x_noisy.dtype != coord_dtype else x_noisy
+        owns_x_in = x_in is not x_noisy
         owns_t = isinstance(t_hat_noise_level, torch.Tensor)
         try:
             return self.forward_step_device(
-                x_noisy=x_noisy,
+                x_noisy=x_in,
                 t_hat_noise_level=t_tt,
                 c_in=c_in,
                 c_skip=c_skip,
@@ -626,6 +645,8 @@ class TTDiffusionModule(Module):
                 pair_row_chunk_size=pair_row_chunk_size,
             )
         finally:
+            if owns_x_in:
+                ttnn.deallocate(x_in)
             if owns_t:
                 ttnn.deallocate(t_tt)
             ttnn.deallocate(c_in)

@@ -16,10 +16,12 @@ import ttnn
 
 from models.experimental.mol1.ops.common import (
     TILE_SIZE,
+    Mol1OpPrecision,
     fp32_matmul_accurate,
     get_compute_kernel_config,
     get_layernorm_compute_config,
     get_layernorm_program_config,
+    get_sdpa_compute_kernel_config,
     get_softmax_compute_config,
     layernorm_to_dtype,
     make_key_padding_bias_mask,
@@ -164,6 +166,7 @@ class AttentionPairBiasOp:
         b_a_last: Optional[ttnn.Tensor] = None,
         high_precision: Optional[bool] = None,
         q_already_scaled: bool = False,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         self.has_s = has_s
         self.c_a = c_a
@@ -180,6 +183,7 @@ class AttentionPairBiasOp:
         # Always scale by TRUE head_dim (e.g. 1/sqrt(24) or 1/sqrt(48)), NEVER head_dim_pad!
         self.scale = 1.0 / math.sqrt(head_dim)
         self.q_already_scaled = bool(q_already_scaled)
+        self.op_precision = op_precision
 
         self.ln_a_weight = ln_a_weight
         self.ln_a_bias = ln_a_bias
@@ -201,7 +205,17 @@ class AttentionPairBiasOp:
         self.w_a_last = w_a_last
         self.b_a_last = b_a_last
 
-        self.mm_compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
+        mm_fid = op_precision.math_fidelity if op_precision is not None else None
+        mm_fp32d = op_precision.mm_fp32_dest_acc if op_precision is not None else True
+        self.mm_compute_config = get_compute_kernel_config(
+            device, dtype, high_precision=high_precision, math_fidelity=mm_fid, fp32_dest_acc_en=mm_fp32d
+        )
+        self.sdpa_compute_config = get_sdpa_compute_kernel_config(
+            device, dtype, high_precision=high_precision, op_precision=op_precision
+        )
+        self.sdpa_exp_approx = (
+            bool(op_precision.sdpa_exp_approx) if (op_precision is not None and dtype != ttnn.float32) else False
+        )
         self.ln_compute_config = get_layernorm_compute_config(device)
         self.ln_program_config = get_layernorm_program_config(dtype)
         self.softmax_compute_config = get_softmax_compute_config(device)
@@ -351,7 +365,7 @@ class AttentionPairBiasOp:
             compute_with_storage_grid_size=(grid.x, grid.y),
             q_chunk_size=chunk,
             k_chunk_size=chunk,
-            exp_approx_mode=False,
+            exp_approx_mode=self.sdpa_exp_approx,
         )
 
     def project_pair_bias(
@@ -608,9 +622,9 @@ class AttentionPairBiasOp:
                 v,
                 attn_mask=pb,
                 is_causal=False,
-                scale=self.scale,
+                scale=1.0 if self.q_already_scaled else self.scale,
                 program_config=sdpa_cfg,
-                compute_kernel_config=self.mm_compute_config,
+                compute_kernel_config=self.sdpa_compute_config,
                 output_concat_heads=True,
             )
             ttnn.deallocate(q)

@@ -24,7 +24,7 @@ from models.experimental.mol1.modules.embedders import (
     TTFourierEmbedding,
     TTRelativePositionEncoding,
 )
-from models.experimental.mol1.ops.common import TILE_SIZE, safe_deallocate
+from models.experimental.mol1.ops.common import TILE_SIZE, Mol1OpPrecision, safe_deallocate
 from models.tt_dit.layers.module import Module
 
 
@@ -57,6 +57,7 @@ class TTDiffusionConditioning(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.float32,
         high_precision: bool = True,
+        op_precision: Optional[Mol1OpPrecision] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -91,6 +92,7 @@ class TTDiffusionConditioning(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.transition_z1 = MolTransition(
             self.c_z,
@@ -98,6 +100,7 @@ class TTDiffusionConditioning(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.transition_z2 = MolTransition(
             self.c_z,
@@ -105,6 +108,7 @@ class TTDiffusionConditioning(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
         # Lines 6-7: Single conditioning (width c_s + c_s_inputs = 833, non-32-aligned)
@@ -122,13 +126,14 @@ class TTDiffusionConditioning(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
-        # Lines 8-9: Noise level Fourier embedding
+        # Lines 8-9: Noise level Fourier embedding (always FP32 to avoid cos(2*pi*phase) BF16 aliasing)
         self.fourier_embedding = TTFourierEmbedding(
             c=self.c_noise_embedding,
             mesh_device=mesh_device,
-            dtype=dtype,
+            dtype=ttnn.float32,
         )
         self.layernorm_n = MolLayerNormModule(
             self.c_noise_embedding,
@@ -144,6 +149,7 @@ class TTDiffusionConditioning(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
         # Lines 10-12: Single transitions
@@ -153,6 +159,7 @@ class TTDiffusionConditioning(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
         self.transition_s2 = MolTransition(
             self.c_s,
@@ -160,6 +167,7 @@ class TTDiffusionConditioning(Module):
             mesh_device=mesh_device,
             dtype=dtype,
             high_precision=high_precision,
+            op_precision=op_precision,
         )
 
     def _cast_to_dtype(self, x: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
@@ -281,7 +289,10 @@ class TTDiffusionConditioning(Module):
             Tensor of shape ``[..., N_sample, 1, c_s]`` in TILE_LAYOUT.
         """
         t_shape = tuple(int(d) for d in t_hat_noise_level.shape)
-        t_cast, owns_t_cast = self._cast_to_dtype(t_hat_noise_level)
+        if t_hat_noise_level.dtype != ttnn.float32:
+            t_cast, owns_t_cast = ttnn.typecast(t_hat_noise_level, ttnn.float32), True
+        else:
+            t_cast, owns_t_cast = t_hat_noise_level, False
 
         # Reshape [..., N_sample] -> [..., N_sample, 1] in TILE_LAYOUT.
         if t_cast.layout != ttnn.ROW_MAJOR_LAYOUT:
