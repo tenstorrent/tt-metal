@@ -856,7 +856,7 @@ def resolve_moe_axis(device_cfg, mesh):
         raise ValueError(f"device_config.moe_axis ({moe_ax}) is out of range for mesh_shape of length {len(shape)}")
     names = list(mesh.axis_names)
     logical = names[moe_ax]
-    if logical in ("dp", "fsdp") and shape[moe_ax] > 1:
+    if logical in resolve_data_parallel_axes(mesh)[0]:
         raise ValueError(
             f"device_config.moe_axis ({moe_ax}) selects the data-parallel {logical!r} axis; sparse_ep "
             "experts cannot be sharded on the same axis as data parallelism. Use a dedicated mesh axis "
