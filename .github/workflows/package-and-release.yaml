@@ -664,7 +664,7 @@ jobs:
           echo "Successfully converted release $TAG_VERSION to prerelease"
 
   # Scans the .deb files of this run for secrets (Cycode), then publishes them to
-  # Cloudsmith with the shared action package-publish (OIDC, no stored key).
+  # Cloudsmith with the shared action cloudsmith-publish (OIDC, no stored key).
   # Runs only after the GitHub release of this run is published, and uses the
   # same package artifacts (no rebuild). No other job needs this job, so it does
   # not block or delay the release. One leg per Ubuntu build: each leg sends only
@@ -737,7 +737,7 @@ jobs:
           done
 
       - name: Scan and publish to Cloudsmith
-        uses: tenstorrent/.github/actions/package-publish@package-publish-v1.0.0 # immutable release, commit 9a8a5ae8146de1994a25301ea4946aae13948a7a
+        uses: tenstorrent/.github/actions/cloudsmith-publish@cloudsmith-publish-v1.0.0 # immutable release, commit c41f678bb8c7b4b4be479e096e7c416a53b6f2d0
         with:
           # The ~ubuntu<version> part of the package version keeps the two builds apart.
           files: |
