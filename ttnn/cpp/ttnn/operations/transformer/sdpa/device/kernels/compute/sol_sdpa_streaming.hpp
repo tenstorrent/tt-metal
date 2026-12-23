@@ -31,7 +31,7 @@ ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width
 
 namespace sol_sdpa_compute {
 
-constexpr uint32_t kMaxResidentSlots = 16;
+constexpr uint32_t kMaxResidentSlots = 32;
 constexpr uint32_t kMaxExactBlocks = 4;
 constexpr uint32_t kMaxExactTiles = 8;
 
@@ -516,6 +516,61 @@ static __attribute__((noinline, noclone)) void sol_normalize_slot() {
     sdpa_maybe_pack_reconfig_data_format<cb_out, cb_recip_scratch>();
 }
 
+// Rescales one resident slot's BF16 output accumulator (cb_prev_out[slot]) and Float32 sum accumulator
+// (cb_sum_in[slot]) by group-local BF16 alpha (cb_exp_max_diff[bcast_slot]).
+// Entry/exit: canonical BF16 unpacker and packer formats.
+template <
+    uint32_t Sq_chunk_t,
+    uint32_t DHt,
+    uint32_t kDst,
+    uint32_t cb_prev_out,
+    uint32_t cb_sum_in,
+    uint32_t cb_exp_max_diff>
+static __attribute__((noinline, noclone)) void sol_rescale_slot(const uint32_t slot, const uint32_t bcast_slot) {
+    constexpr uint32_t col_batch = (kDst / Sq_chunk_t < DHt) ? (kDst / Sq_chunk_t) : DHt;
+    const uint32_t out_row0 = slot * Sq_chunk_t;
+    const uint32_t bcast_row0 = bcast_slot * Sq_chunk_t;
+
+    // 1. Rescale cb_prev_out[slot] by cb_exp_max_diff[bcast_slot].
+    sdpa_maybe_reconfig_data_format<cb_exp_max_diff, cb_prev_out, cb_exp_max_diff, cb_exp_max_diff>();
+    sdpa_maybe_pack_reconfig_data_format<cb_exp_max_diff, cb_prev_out>();
+    mul_bcast_cols_init(cb_prev_out, cb_exp_max_diff);
+    for (uint32_t col_base = 0; col_base < DHt; col_base += col_batch) {
+        const uint32_t cur_cols = (DHt - col_base < col_batch) ? (DHt - col_base) : col_batch;
+        tile_regs_acquire();
+        uint32_t dst_index = 0;
+        for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+            for (uint32_t c = 0; c < cur_cols; ++c) {
+                mul_tiles_bcast_cols(
+                    cb_prev_out, cb_exp_max_diff, (out_row0 + r) * DHt + col_base + c, bcast_row0 + r, dst_index++);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_contiguous_rows(cb_prev_out, out_row0, Sq_chunk_t, DHt, col_base, cur_cols);
+        tile_regs_release();
+    }
+
+    // 2. Rescale Float32 cb_sum_in[slot] by BF16 cb_exp_max_diff[bcast_slot].
+    sdpa_maybe_reconfig_data_format<cb_prev_out, cb_sum_in, cb_exp_max_diff, cb_exp_max_diff>();
+    sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_sum_in>();
+    mul_bcast_cols_init(cb_sum_in, cb_exp_max_diff);
+    tile_regs_acquire();
+    for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+        mul_tiles_bcast_cols(cb_sum_in, cb_exp_max_diff, out_row0 + r, bcast_row0 + r, r);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    configure_single_tile_pack(cb_sum_in);
+    for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+        sdpa_pack_tile_ooo(r, cb_sum_in, out_row0 + r);
+    }
+    tile_regs_release();
+
+    sdpa_maybe_reconfig_data_format<cb_sum_in, cb_exp_max_diff, cb_exp_max_diff, cb_exp_max_diff>();
+    sdpa_maybe_pack_reconfig_data_format<cb_sum_in, cb_exp_max_diff>();
+}
+
 // Shared Blackhole streaming online-softmax + P@V + P@I engine (S2..S6b).
 // Precondition:
 //   - cb_qkt_im already holds scores at off[m] + r * W[m] + c, fronted and visible to UNPACK.
@@ -523,13 +578,14 @@ static __attribute__((noinline, noclone)) void sol_normalize_slot() {
 //   - cb_max_in, cb_sum_in, cb_prev_out fronted at full pass capacity.
 // Postcondition:
 //   - Updates cb_max_in, cb_sum_in, cb_prev_out in place for all slots[0..n_slots-1].
-//   - Waits cb_v_in (kv_slot_tiles) before first P@V (caller pops cb_v_in and cb_qkt_im).
+//   - Waits cb_v_in (kv_slot_tiles) before first P@V if !v_waited, setting v_waited=true.
 //   - Unpacker and packer restored to canonical (cb_qkt_im, cb_qkt_im) / cb_qkt_im.
 template <
     uint32_t Sq_chunk_t,
     uint32_t DHt,
     uint32_t scale_fp32,
     uint32_t kRunStride,
+    uint32_t kMaxGroupSlots,
     uint32_t cb_v_in,
     uint32_t cb_qkt_im,
     uint32_t cb_identity_scale_in,
@@ -539,7 +595,7 @@ template <
     uint32_t cb_max_in,
     uint32_t cb_sum_in,
     uint32_t cb_prev_out,
-    uint32_t kStatsCap,
+    uint32_t kGroupStatsCap,
     uint32_t kKvSlotTiles>
 static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     const uint8_t* slots,
@@ -550,7 +606,8 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     const uint8_t* run_ws,
     const uint8_t* n_runs,
     const uint32_t initialized_mask,
-    const bool apply_col_bias) {
+    const bool apply_col_bias,
+    bool& v_waited) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t max_cols_per_acq = kDst / Sq_chunk_t;
     constexpr uint32_t pv_w = sol_find_pv_w(DHt, max_cols_per_acq);
@@ -560,7 +617,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     static_assert(alpha_slots_per_acq >= 1, "alpha and new max of one slot must fit DEST together");
     constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
 
-    ASSERT(n_slots >= 1 && n_slots <= kMaxResidentSlots);
+    ASSERT(n_slots >= 1 && n_slots <= kMaxGroupSlots);
     const auto slot_init = [&](uint32_t g) -> bool { return ((initialized_mask >> slots[g]) & 1u) != 0; };
     const auto sidx = [&](uint32_t g, uint32_t r, uint32_t c) -> uint32_t { return off[g] + r * W[g] + c; };
 
@@ -576,11 +633,11 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     }
     bool rescale = false;
 
-    // ---- S2: row max over each member's W[g] columns, merged with stored max -> cb_max_scratch ----
+    // ---- S2: row max over each member's W[g] columns, merged with stored max -> group-local cb_max_scratch ----
     // cb_max_in holds unshifted running maxima for both exact and approx branches; the approx branch's
     // +ln(64) weight is applied as an exact +6 exponent bias inside S5 exp (zero BF16 ULP loss).
     {
-        CircularBuffer(cb_max_scratch).reserve_back(kStatsCap);
+        CircularBuffer(cb_max_scratch).reserve_back(kGroupStatsCap);
         configure_single_tile_pack(cb_max_scratch);
         uint32_t last_w = 0;
         for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
@@ -623,7 +680,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             tile_regs_wait();
             for (uint32_t gg = 0; gg < n_g; ++gg) {
                 for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                    sdpa_pack_tile_ooo(gg * Sq_chunk_t + r, cb_max_scratch, slots[g0 + gg] * Sq_chunk_t + r);
+                    sdpa_pack_tile_ooo(gg * Sq_chunk_t + r, cb_max_scratch, (g0 + gg) * Sq_chunk_t + r);
                 }
             }
             tile_regs_release();
@@ -631,11 +688,11 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         if (last_w != 0) {
             reduce_block_max_row_uninit_runtime(cb_qkt_im, false, false);
         }
-        cb_push_back_hold_wr_ptr(cb_max_scratch, kStatsCap);
-        CircularBuffer(cb_max_scratch).wait_front(kStatsCap);
-        CircularBuffer(cb_exp_max_diff).reserve_back(kStatsCap);
-        cb_push_back_hold_wr_ptr(cb_exp_max_diff, kStatsCap);
-        CircularBuffer(cb_exp_max_diff).wait_front(kStatsCap);
+        cb_push_back_hold_wr_ptr(cb_max_scratch, kGroupStatsCap);
+        CircularBuffer(cb_max_scratch).wait_front(kGroupStatsCap);
+        CircularBuffer(cb_exp_max_diff).reserve_back(kGroupStatsCap);
+        cb_push_back_hold_wr_ptr(cb_exp_max_diff, kGroupStatsCap);
+        CircularBuffer(cb_exp_max_diff).wait_front(kGroupStatsCap);
 
         // ---- S2b: lazy-rescale growth check ----
         if (n_init > 0) {
@@ -651,7 +708,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                     }
                     const uint32_t row0 = slots[g] * Sq_chunk_t;
                     for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                        sub_tiles(cb_max_scratch, cb_max_in, row0 + r, row0 + r, nb_tiles++);
+                        sub_tiles(cb_max_scratch, cb_max_in, g * Sq_chunk_t + r, row0 + r, nb_tiles++);
                     }
                 }
                 tile_regs_commit();
@@ -688,7 +745,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             rescale = static_cast<int16_t>(growth & 0xFFFFu) > static_cast<int16_t>(kLazyThrBits);
         }
 
-        // ---- S3: compute alpha (if rescale) & update cb_max_in ----
+        // ---- S3: compute group-local alpha (if rescale) & update cb_max_in ----
         if (rescale) {
             exp_packthread_tile_init<EXP_APPROX_MODE>();
         }
@@ -714,7 +771,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                     }
                     const uint32_t row0 = slots[g0 + gg] * Sq_chunk_t;
                     for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                        sub_tiles(cb_max_in, cb_max_scratch, row0 + r, row0 + r, a * Sq_chunk_t + r);
+                        sub_tiles(cb_max_in, cb_max_scratch, row0 + r, (g0 + gg) * Sq_chunk_t + r, a * Sq_chunk_t + r);
                     }
                     ++a;
                 }
@@ -728,7 +785,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                         continue;
                     }
                     for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                        copy_tile(cb_max_scratch, slots[g0 + gg] * Sq_chunk_t + r, copy_base + c * Sq_chunk_t + r);
+                        copy_tile(cb_max_scratch, (g0 + gg) * Sq_chunk_t + r, copy_base + c * Sq_chunk_t + r);
                     }
                     ++c;
                 }
@@ -747,7 +804,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                         continue;
                     }
                     for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                        sdpa_pack_tile_ooo(a * Sq_chunk_t + r, cb_exp_max_diff, slots[g0 + gg] * Sq_chunk_t + r);
+                        sdpa_pack_tile_ooo(a * Sq_chunk_t + r, cb_exp_max_diff, (g0 + gg) * Sq_chunk_t + r);
                     }
                     ++a;
                 }
@@ -771,24 +828,19 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
         UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
 
-        // ---- S4: rescale Float32 output & sum accumulators in place ----
+        // ---- S4: rescale BF16 output & Float32 sum accumulators in place ----
         if (rescale) {
-            sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_prev_out, cb_qkt_im, cb_exp_max_diff>();
-            sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_prev_out>();
             for (uint32_t g = 0; g < n_slots; ++g) {
                 if (!slot_init(g)) {
                     continue;
                 }
-                salad_correct_fused<Sq_chunk_t, DHt, kDst>(
-                    cb_prev_out, cb_sum_in, cb_exp_max_diff, cb_prev_out, cb_sum_in, slots[g], slots[g], slots[g]);
+                sol_rescale_slot<Sq_chunk_t, DHt, kDst, cb_prev_out, cb_sum_in, cb_exp_max_diff>(slots[g], g);
             }
-            sdpa_maybe_reconfig_data_format<cb_prev_out, cb_qkt_im, cb_exp_max_diff, cb_qkt_im>();
-            sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_qkt_im>();
         }
     }
 
     // ---- S5 + S6: interleaved pack-thread exp + P@V ----
-    SolStepState<kDst, kMaxResidentSlots> st{};
+    SolStepState<kDst, kMaxGroupSlots> st{};
     st.slots = slots;
     st.run_cols = run_cols;
     st.run_ws = run_ws;
@@ -796,6 +848,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     st.W = W;
     st.off = off;
     st.initialized_mask = initialized_mask;
+    st.v_waited = v_waited;
     st.v_wait_tiles = kKvSlotTiles;
 
 #if EXP_APPROX_MODE
@@ -829,7 +882,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             scale_fp32,
             kRunStride,
             kDst,
-            kMaxResidentSlots,
+            kMaxGroupSlots,
             cb_qkt_im,
             cb_v_in,
             cb_prev_out>;
@@ -870,6 +923,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         }
         s5_flush(st, true);
     }
+    v_waited = st.v_waited;
 
     // ---- S6b: row sums P @ I into Float32 cb_sum_in ----
     sdpa_maybe_reconfig_data_format<cb_v_in, cb_sum_identity, cb_qkt_im, cb_qkt_im>();
@@ -915,8 +969,8 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     sdpa_maybe_reconfig_data_format<cb_sum_identity, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
     sdpa_maybe_pack_reconfig_data_format<cb_sum_in, cb_qkt_im>();
 
-    CircularBuffer(cb_max_scratch).pop_front(kStatsCap);
-    CircularBuffer(cb_exp_max_diff).pop_front(kStatsCap);
+    CircularBuffer(cb_max_scratch).pop_front(kGroupStatsCap);
+    CircularBuffer(cb_exp_max_diff).pop_front(kGroupStatsCap);
     PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
     UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
     UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
@@ -927,6 +981,7 @@ template <
     uint32_t Sq_chunk_t,
     uint32_t DHt,
     uint32_t scale_fp32,
+    uint32_t kMaxGroupSlots,
     uint32_t cb_q_in,
     uint32_t cb_kt_in,
     uint32_t cb_v_in,
@@ -940,7 +995,7 @@ template <
     uint32_t cb_prev_out,
     uint32_t cb_key_bias,
     uint32_t kQkCap,
-    uint32_t kStatsCap,
+    uint32_t kGroupStatsCap,
     uint32_t kKvSlotTiles>
 static __attribute__((noinline, noclone)) void sol_exact_group_step(
     const uint8_t* slots,
@@ -952,13 +1007,14 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
     const uint32_t initialized_mask,
     const uint32_t batch_tiles,
     const uint8_t* bias_cols,
-    const uint32_t n_bias) {
+    const uint32_t n_bias,
+    bool& v_waited) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t kRunStride = kMaxExactBlocks;
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
     constexpr uint32_t max_cols_per_acq = kDst / Sq_chunk_t;
 
-    uint16_t off[kMaxResidentSlots];
+    uint16_t off[kMaxGroupSlots];
     uint32_t total = 0;
     for (uint32_t g = 0; g < n_slots; ++g) {
         off[g] = static_cast<uint16_t>(total);
@@ -969,7 +1025,7 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
     CircularBuffer(cb_qkt_im).reserve_back(kQkCap);
     sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
 
-    SolStepState<kDst, kMaxResidentSlots> st{};
+    SolStepState<kDst, kMaxGroupSlots> st{};
     st.W = W;
     st.off = off;
     {
@@ -982,7 +1038,7 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                 for (uint32_t q0 = 0; q0 < rw;) {
                     const uint32_t cw = (rw - q0) < max_cols_per_acq ? (rw - q0) : max_cols_per_acq;
                     if (st.uu_tiles + Sq_chunk_t * cw > kDst) {
-                        sol_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxResidentSlots>(st);
+                        sol_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxGroupSlots>(st);
                     }
                     if (st.uu == 0) {
                         tile_regs_acquire();
@@ -1008,7 +1064,7 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                 col += rw;
             }
         }
-        sol_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxResidentSlots>(st);
+        sol_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxGroupSlots>(st);
     }
     sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
 
@@ -1042,6 +1098,7 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
         DHt,
         scale_fp32,
         kRunStride,
+        kMaxGroupSlots,
         cb_v_in,
         cb_qkt_im,
         cb_identity_scale_in,
@@ -1051,8 +1108,9 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
         cb_max_in,
         cb_sum_in,
         cb_prev_out,
-        kStatsCap,
-        kKvSlotTiles>(slots, n_slots, W, off, run_cols, run_ws, n_runs, initialized_mask, /*apply_col_bias=*/false);
+        kGroupStatsCap,
+        kKvSlotTiles>(
+        slots, n_slots, W, off, run_cols, run_ws, n_runs, initialized_mask, /*apply_col_bias=*/false, v_waited);
 
     CircularBuffer(cb_qkt_im).pop_front(kQkCap);
 }
@@ -1064,6 +1122,8 @@ template <
     uint32_t C_t,
     uint32_t scale_fp32,
     uint32_t resident_slots,
+    uint32_t proxy_group_slots,
+    uint32_t max_group_slots,
     uint32_t kQkCap,
     uint32_t cb_q_in,
     uint32_t cb_kt_in,
@@ -1094,156 +1154,179 @@ void sol_process_pooled_chunk(
     constexpr uint32_t kBlockTokens = Sq_chunk_t * 32;
     constexpr uint32_t kC = C_t * 32;
     constexpr uint32_t kKvSlotTiles = kMaxExactTiles * DHt;
-    constexpr uint32_t kStatsCap = resident_slots * Sq_chunk_t;
+    constexpr uint32_t kGroupStatsCap = max_group_slots * Sq_chunk_t;
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
     constexpr uint32_t max_stilde_cols = kDst / Sq_chunk_t;
     static_assert(max_stilde_cols >= 1 && C_t <= kDst, "S_tilde slice and proxy row must fit DEST");
+    static_assert(proxy_group_slots <= max_group_slots && max_group_slots <= kMaxResidentSlots);
 
     const uint32_t blk_start = pc * kC;
     const uint32_t rem_blocks = nb - blk_start;
     const uint32_t active_blocks = rem_blocks < kC ? rem_blocks : kC;
     const uint32_t active_t = (active_blocks + 31u) / 32u;
 
-    // ==================== STEP 1: Proxy GEMM S_tilde[g] = Q[g] @ KC^T & proxy_scores[g] ====================
+    // ==================== STEPS 1 & 3 (Sub-grouped by proxy_group_slots to keep cb_qkt_im compact) ====================
     CircularBuffer(cb_kt_in).wait_front(kKvSlotTiles);
-    CircularBuffer(cb_qkt_im).reserve_back(kQkCap);
-    cb_push_back_hold_wr_ptr(cb_qkt_im, kQkCap);
-    CircularBuffer(cb_qkt_im).wait_front(kQkCap);
+    bool vc_waited = false;
+    const volatile uint32_t* plan_l1 = nullptr;
 
-    for (uint32_t g = 0; g < n_res; ++g) {
-        // 1a. S_tilde[g] = Q[g] @ KC^T -> cb_qkt_im at g * Sq_chunk_t * active_t
-        sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
-        for (uint32_t c0 = 0; c0 < active_t; c0 += max_stilde_cols) {
-            const uint32_t cw = (active_t - c0 < max_stilde_cols) ? (active_t - c0) : max_stilde_cols;
-            sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+    for (uint32_t pg0 = 0; pg0 < n_res; pg0 += proxy_group_slots) {
+        const uint32_t n_pg = (n_res - pg0 < proxy_group_slots) ? (n_res - pg0) : proxy_group_slots;
+        const bool is_last_pg = (pg0 + n_pg >= n_res);
+
+        CircularBuffer(cb_qkt_im).reserve_back(kQkCap);
+        cb_push_back_hold_wr_ptr(cb_qkt_im, kQkCap);
+        CircularBuffer(cb_qkt_im).wait_front(kQkCap);
+
+        for (uint32_t lg = 0; lg < n_pg; ++lg) {
+            const uint32_t g = pg0 + lg;
+            // 1a. S_tilde[lg] = Q[g] @ KC^T -> cb_qkt_im at lg * Sq_chunk_t * active_t
+            sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
+            for (uint32_t c0 = 0; c0 < active_t; c0 += max_stilde_cols) {
+                const uint32_t cw = (active_t - c0 < max_stilde_cols) ? (active_t - c0) : max_stilde_cols;
+                sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+                tile_regs_acquire();
+                uint32_t in0 = g * q_chunk_tiles;
+                uint32_t in1 = c0;
+                for (uint32_t d = 0; d < DHt; ++d) {
+                    sol_matmul_block(cb_q_in, cb_kt_in, in0, in1, 0, true, cw, Sq_chunk_t, DHt);
+                    in0++;
+                    in1 += active_t;
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_contiguous_rows(cb_qkt_im, lg * Sq_chunk_t, Sq_chunk_t, active_t, c0, cw);
+                if (c0 + cw >= active_t) {
+                    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                }
+                tile_regs_release();
+            }
+
+            // 1b. proxy_scores[g] = q_avg_row[g] @ S_tilde[lg] -> cb_proxy_scores (fixed C_t slot)
+            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+            sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_q_avg_row>();
+
+            CircularBuffer(cb_proxy_scores).reserve_back(C_t);
+            sol_mm_init_fid<MathFidelity::HiFi2>(cb_q_avg_row, cb_qkt_im, false, active_t, 1, Sq_chunk_t);
+            const uint32_t q_avg_base = ((tail_slot_mask >> g) & 1u) ? 2u : 0u;
+            const uint32_t s_base = lg * Sq_chunk_t * active_t;
             tile_regs_acquire();
-            uint32_t in0 = g * q_chunk_tiles;
-            uint32_t in1 = c0;
-            for (uint32_t d = 0; d < DHt; ++d) {
-                sol_matmul_block(cb_q_in, cb_kt_in, in0, in1, 0, true, cw, Sq_chunk_t, DHt);
-                in0++;
-                in1 += active_t;
+            for (uint32_t k = 0; k < Sq_chunk_t; ++k) {
+                sol_matmul_block_fid<MathFidelity::HiFi2>(
+                    cb_q_avg_row, cb_qkt_im, q_avg_base + k, s_base + k * active_t, 0, false, active_t, 1, Sq_chunk_t);
             }
             tile_regs_commit();
             tile_regs_wait();
-            pack_contiguous_rows(cb_qkt_im, g * Sq_chunk_t, Sq_chunk_t, active_t, c0, cw);
-            if (c0 + cw >= active_t) {
-                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+            configure_single_tile_pack(cb_proxy_scores);
+            for (uint32_t t = 0; t < active_t; ++t) {
+                sdpa_pack_tile_ooo(t, cb_proxy_scores, t);
             }
             tile_regs_release();
+            CircularBuffer(cb_proxy_scores).push_back(C_t);
         }
 
-        // 1b. proxy_scores[g] = q_avg_row[g] @ S_tilde[g] -> cb_proxy_scores (fixed C_t slot)
-        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
-        sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_q_avg_row>();
+        if (is_last_pg) {
+            CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
+        }
 
-        CircularBuffer(cb_proxy_scores).reserve_back(C_t);
-        sol_mm_init_fid<MathFidelity::HiFi2>(cb_q_avg_row, cb_qkt_im, false, active_t, 1, Sq_chunk_t);
-        const uint32_t q_avg_base = ((tail_slot_mask >> g) & 1u) ? 2u : 0u;
-        const uint32_t s_base = g * Sq_chunk_t * active_t;
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < Sq_chunk_t; ++k) {
-            sol_matmul_block_fid<MathFidelity::HiFi2>(
-                cb_q_avg_row, cb_qkt_im, q_avg_base + k, s_base + k * active_t, 0, false, active_t, 1, Sq_chunk_t);
+        // Step 3: Approximate Softmax on this sub-group (reuses S_tilde in cb_qkt_im!).
+        CircularBuffer(cb_route_plan).wait_front(1);
+        plan_l1 = reinterpret_cast<const volatile uint32_t*>(ckernel::get_tile_address(cb_route_plan, 0));
+        invalidate_l1_cache();
+        const uint32_t sub_has_approx_mask = plan_l1[0];
+        if (!is_last_pg) {
+            CircularBuffer(cb_route_plan).pop_front(1);
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        configure_single_tile_pack(cb_proxy_scores);
-        for (uint32_t t = 0; t < active_t; ++t) {
-            sdpa_pack_tile_ooo(t, cb_proxy_scores, t);
+
+        if (sub_has_approx_mask != 0u) {
+            configure_single_tile_pack(cb_qkt_im);
+            unary_bcast_init<BroadcastType::ROW>(cb_pooled_bias);
+            PACK((llk_pack_reconfig_l1_acc(1)));
+            uint8_t ap_slots[proxy_group_slots];
+            uint8_t ap_W[proxy_group_slots];
+            uint16_t ap_off[proxy_group_slots];
+            uint8_t ap_run_cols[proxy_group_slots * kMaxExactBlocks];
+            uint8_t ap_run_ws[proxy_group_slots * kMaxExactBlocks];
+            uint8_t ap_n_runs[proxy_group_slots];
+            uint32_t n_ap = 0;
+
+            for (uint32_t lg = 0; lg < n_pg; ++lg) {
+                if (((sub_has_approx_mask >> lg) & 1u) == 0u) {
+                    continue;
+                }
+                CircularBuffer(cb_pooled_bias).wait_front(C_t);
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < active_t; ++j) {
+                    unary_bcast<BroadcastType::ROW>(cb_pooled_bias, j, j);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                    const uint32_t out_base = (lg * Sq_chunk_t + r) * active_t;
+                    for (uint32_t j = 0; j < active_t; ++j) {
+                        pack_tile<true>(j, cb_qkt_im, out_base + j);
+                    }
+                }
+                tile_regs_release();
+                CircularBuffer(cb_pooled_bias).pop_front(C_t);
+
+                ap_slots[n_ap] = static_cast<uint8_t>(pg0 + lg);
+                ap_W[n_ap] = static_cast<uint8_t>(active_t);
+                ap_off[n_ap] = static_cast<uint16_t>(lg * Sq_chunk_t * active_t);
+                ap_run_cols[n_ap * kMaxExactBlocks] = 0;
+                ap_run_ws[n_ap * kMaxExactBlocks] = static_cast<uint8_t>(active_t);
+                ap_n_runs[n_ap] = 1;
+                ++n_ap;
+            }
+            end_mask_l1_accumulate();
+            unary_bcast_uninit<BroadcastType::ROW>(cb_pooled_bias);
+            PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+
+            sol_softmax_pv_from_qkt<
+                Sq_chunk_t,
+                DHt,
+                scale_fp32,
+                kMaxExactBlocks,
+                max_group_slots,
+                cb_v_in,
+                cb_qkt_im,
+                cb_identity_scale_in,
+                cb_sum_identity,
+                cb_max_scratch,
+                cb_exp_max_diff,
+                cb_max_in,
+                cb_sum_in,
+                cb_prev_out,
+                kGroupStatsCap,
+                kKvSlotTiles>(
+                ap_slots,
+                n_ap,
+                ap_W,
+                ap_off,
+                ap_run_cols,
+                ap_run_ws,
+                ap_n_runs,
+                initialized,
+                /*apply_col_bias=*/true,
+                vc_waited);
+            initialized |= (sub_has_approx_mask << pg0);
         }
-        tile_regs_release();
-        CircularBuffer(cb_proxy_scores).push_back(C_t);
+        CircularBuffer(cb_qkt_im).pop_front(kQkCap);
     }
-    CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
 
-    // ==================== STEP 3: Approximate Softmax (REUSES S_tilde in cb_qkt_im!) ====================
-    CircularBuffer(cb_route_plan).wait_front(1);
-    const volatile uint32_t* plan_l1 =
-        reinterpret_cast<const volatile uint32_t*>(ckernel::get_tile_address(cb_route_plan, 0));
-    invalidate_l1_cache();
+    if (!vc_waited) {
+        CircularBuffer(cb_v_in).wait_front(kKvSlotTiles);
+    }
+    CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
 
-    const uint32_t has_approx_mask = plan_l1[0];
+    // ==================== STEP 4: Exact K/V Inner Loop ====================
     uint32_t union_exact_bits[4];
     for (uint32_t w = 0; w < 4; ++w) {
         union_exact_bits[w] = plan_l1[1 + w];
     }
-
-    if (has_approx_mask != 0u) {
-        // Add pooled bias row onto S_tilde[g] in cb_qkt_im for every slot g with approx blocks.
-        configure_single_tile_pack(cb_qkt_im);
-        unary_bcast_init<BroadcastType::ROW>(cb_pooled_bias);
-        PACK((llk_pack_reconfig_l1_acc(1)));
-        uint8_t ap_slots[kMaxResidentSlots];
-        uint8_t ap_W[kMaxResidentSlots];
-        uint16_t ap_off[kMaxResidentSlots];
-        uint8_t ap_run_cols[kMaxResidentSlots * kMaxExactBlocks];
-        uint8_t ap_run_ws[kMaxResidentSlots * kMaxExactBlocks];
-        uint8_t ap_n_runs[kMaxResidentSlots];
-        uint32_t n_ap = 0;
-
-        for (uint32_t g = 0; g < n_res; ++g) {
-            if (((has_approx_mask >> g) & 1u) == 0u) {
-                continue;
-            }
-            CircularBuffer(cb_pooled_bias).wait_front(C_t);
-            tile_regs_acquire();
-            for (uint32_t j = 0; j < active_t; ++j) {
-                unary_bcast<BroadcastType::ROW>(cb_pooled_bias, j, j);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                const uint32_t out_base = (g * Sq_chunk_t + r) * active_t;
-                for (uint32_t j = 0; j < active_t; ++j) {
-                    pack_tile<true>(j, cb_qkt_im, out_base + j);
-                }
-            }
-            tile_regs_release();
-            CircularBuffer(cb_pooled_bias).pop_front(C_t);
-
-            ap_slots[n_ap] = static_cast<uint8_t>(g);
-            ap_W[n_ap] = static_cast<uint8_t>(active_t);
-            ap_off[n_ap] = static_cast<uint16_t>(g * Sq_chunk_t * active_t);
-            ap_run_cols[n_ap * kMaxExactBlocks] = 0;
-            ap_run_ws[n_ap * kMaxExactBlocks] = static_cast<uint8_t>(active_t);
-            ap_n_runs[n_ap] = 1;
-            ++n_ap;
-        }
-        end_mask_l1_accumulate();
-        unary_bcast_uninit<BroadcastType::ROW>(cb_pooled_bias);
-        // Ensure PACK's L1-accumulated pooled bias lands before S2 UNPACK reads cb_qkt_im.
-        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
-
-        sol_softmax_pv_from_qkt<
-            Sq_chunk_t,
-            DHt,
-            scale_fp32,
-            kMaxExactBlocks,
-            cb_v_in,
-            cb_qkt_im,
-            cb_identity_scale_in,
-            cb_sum_identity,
-            cb_max_scratch,
-            cb_exp_max_diff,
-            cb_max_in,
-            cb_sum_in,
-            cb_prev_out,
-            kStatsCap,
-            kKvSlotTiles>(
-            ap_slots, n_ap, ap_W, ap_off, ap_run_cols, ap_run_ws, ap_n_runs, initialized, /*apply_col_bias=*/true);
-        initialized |= has_approx_mask;
-    } else {
-        // Drain unused VC when all blocks are exact (or all slots are padding).
-        CircularBuffer(cb_v_in).wait_front(kKvSlotTiles);
-    }
-    CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
-    CircularBuffer(cb_qkt_im).pop_front(kQkCap);
-
-    // ==================== STEP 4: Exact K/V Inner Loop ====================
     uint32_t cur = 0;
     uint8_t batch_t[kMaxExactBlocks];
     while (true) {
@@ -1311,6 +1394,7 @@ void sol_process_pooled_chunk(
             CircularBuffer(cb_key_bias).wait_front(kMaxExactBlocks);
         }
 
+        bool v_batch_waited = false;
         if (n_group > 0u) {
             // Sort active members by width (stable insertion sort) so equal widths share MOP setup.
             const auto swap8 = [](uint8_t* arr, uint32_t a, uint32_t b) {
@@ -1334,7 +1418,7 @@ void sol_process_pooled_chunk(
             while (g0 < n_group) {
                 uint32_t g1 = g0;
                 uint32_t tiles = 0;
-                while (g1 < n_group && tiles + Sq_chunk_t * m_width[g1] <= kQkCap) {
+                while (g1 < n_group && (g1 - g0) < max_group_slots && tiles + Sq_chunk_t * m_width[g1] <= kQkCap) {
                     tiles += Sq_chunk_t * m_width[g1];
                     ++g1;
                 }
@@ -1343,6 +1427,7 @@ void sol_process_pooled_chunk(
                     Sq_chunk_t,
                     DHt,
                     scale_fp32,
+                    max_group_slots,
                     cb_q_in,
                     cb_kt_in,
                     cb_v_in,
@@ -1356,7 +1441,7 @@ void sol_process_pooled_chunk(
                     cb_prev_out,
                     cb_key_bias,
                     kQkCap,
-                    kStatsCap,
+                    kGroupStatsCap,
                     kKvSlotTiles>(
                     m_slots + g0,
                     g1 - g0,
@@ -1367,13 +1452,15 @@ void sol_process_pooled_chunk(
                     initialized,
                     batch_tiles,
                     bias_cols,
-                    n_bias);
+                    n_bias,
+                    v_batch_waited);
                 for (uint32_t m = g0; m < g1; ++m) {
                     initialized |= 1u << m_slots[m];
                 }
                 g0 = g1;
             }
-        } else {
+        }
+        if (!v_batch_waited) {
             CircularBuffer(cb_v_in).wait_front(kKvSlotTiles);
         }
 
