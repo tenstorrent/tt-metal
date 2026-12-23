@@ -19,8 +19,11 @@ void print_tensor_stats(const ttnn::Tensor& tensor, const std::string& name);
 ttnn::Tensor zeros_like(const ttnn::Tensor& tensor);
 ttnn::Tensor ones_like(const ttnn::Tensor& tensor);
 
-// The tensor itself when it is fp32, else its fp32 typecast. ttnn adds two fp32 tensors on the SFPU in IEEE fp32; an
-// add with a bf16 operand runs on the FPU, which reads the fp32 one with 10 fraction bits.
+// The tensor itself when it already has `dtype`, else its typecast to `dtype`.
+ttnn::Tensor as_dtype(const ttnn::Tensor& tensor, ttnn::DataType dtype);
+
+// as_dtype to fp32. ttnn adds two fp32 tensors on the SFPU in IEEE fp32; an add with a bf16 operand runs on the FPU,
+// which reads the fp32 one with 10 fraction bits.
 ttnn::Tensor as_fp32(const ttnn::Tensor& tensor);
 
 ttnn::Tensor empty(
