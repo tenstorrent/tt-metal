@@ -33,6 +33,7 @@ void kernel_main() {
     const address_t output_tensor_address = get_common_arg_val<address_t>(0);
     const uint32_t barrier_sem_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t w_neighbor_sem_addr = get_common_arg_val<uint32_t>(2);
+    const address_t input_tensor_address = get_common_arg_val<address_t>(3);
 
     // Per-core runtime args
     uint32_t arg_idx = 0;
@@ -44,7 +45,6 @@ void kernel_main() {
     const bool is_first_chip = get_arg_val<uint32_t>(arg_idx++);
     const bool is_last_chip = get_arg_val<uint32_t>(arg_idx++);
     const bool direction = get_arg_val<uint32_t>(arg_idx++);
-    const address_t input_tensor_address = get_arg_val<address_t>(arg_idx++);
     const uint32_t input_H_dev = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t padding_h = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t h_halo_hbot_base = get_arg_val<uint32_t>(arg_idx++);
