@@ -1054,6 +1054,11 @@ class Mol1Pipeline:
         atom_to_token_idx = input_feature_dict["atom_to_token_idx"]
         atom_to_tokatom_idx = input_feature_dict["atom_to_tokatom_idx"]
 
+        # Release trunk CCL ping-pong buffers before FP32 ConfidenceHead at large N so all 577M
+        # pipeline weights + FP32 N=1218 ConfidenceHead fit comfortably inside 32 GB DRAM.
+        if self._ccl is not None and int(z_trunk_f32.shape[-3]) > 640:
+            self._ccl.clear_caches()
+
         rep_coords_all = pred_coords[:, rep_mask, :].to(torch.float32).contiguous()  # [N_sample, N_tok, 3]
         n_sample = int(rep_coords_all.shape[0])
 

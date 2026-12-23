@@ -346,7 +346,7 @@ class TriangleMultiplicationOp:
         # ab_proj, ab_gate, ab) simultaneously exceeds single-chip 32 GB DRAM. Row-chunking keeps
         # intermediate peak under ~1.2 GB with identical math.
         valid_mask = self._get_valid_pair_mask(effective_valid, n_in, pair_mask)
-        fp32_trimul_chunk = int(os.environ.get("MOL1_FP32_TRIMUL_CHUNK", "256"))
+        fp32_trimul_chunk = int(os.environ.get("MOL1_FP32_TRIMUL_CHUNK", "128" if n_in > 900 else "256"))
         use_row_chunk = (
             self.dtype == ttnn.float32
             and fp32_trimul_chunk > 0
