@@ -2476,6 +2476,16 @@ class SFPU_DST_ROUNDING_MODE(TemplateParameter):
 
 
 @dataclass
+class SFPU_BINARY_OUT_TILE_OFFSET(TemplateParameter):
+    """``#define SFPU_BINARY_OUT_TILE_OFFSET <n>``: sfpu_binary_test.cpp writes each pair's result n tiles behind in0 (1: over in1, 2: a third tile). Not emitted, the source writes over in0."""
+
+    offset: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_BINARY_OUT_TILE_OFFSET {self.offset}"
+
+
+@dataclass
 class L1_ACC_DST(TemplateParameter):
     """L1 destination of each packed Dest tile (the C++ ``PackL1AccDst`` mirrors the Python enum)."""
 
