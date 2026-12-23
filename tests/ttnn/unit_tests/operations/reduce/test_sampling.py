@@ -376,7 +376,7 @@ def test_sampling_seeded_users_draw_independently(seed, device):
     k = ttnn.from_torch(torch.full([32], 32), device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
     p = ttnn.from_torch(torch.full([32], 1.0), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     temp = ttnn.from_torch(torch.ones(32), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-    picks = ttnn.to_torch(ttnn.sampling(values, indices, k=k, p=p, temp=temp, seed=seed)).flatten()[:32]
+    picks = ttnn.to_torch(ttnn.sampling(values, indices, k=k, p=p, temp=temp, seed=seed)).flatten()[:32].to(torch.int64)
     assert (picks < 32).all(), picks
     # 32 independent uniform picks from 32 tokens are all equal with probability 32^-31.
     assert len(set(picks.tolist())) > 1, picks
