@@ -88,6 +88,19 @@ def _idle_routes(z, U, n, rows_mesh, remap):
     return z
 
 
+def _live_users(x, B):
+    """packs / served outputs (tensors with a leading user dim B, nested in tuples) restricted to the live users (FD_IDLE)"""
+    if not IDLE or x is None:
+        return x
+    if torch.is_tensor(x):
+        if x.dim() >= 1 and x.shape[0] == B:
+            return x[[b for b in range(B) if b not in IDLE]].clone()
+        return x
+    if isinstance(x, (list, tuple)):
+        return type(x)(_live_users(v, B) for v in x)
+    return x
+
+
 def _live_logits(lg, U, n, cols):
     """the logits rows of live users only (FD_IDLE): device d is mesh row d // cols; its rows are its U users x n"""
     if not IDLE:
@@ -542,15 +555,15 @@ def test_draft2_round_ab(mesh_device):
                         fresh()
                         _xt(md, r.tid)
                         ttnn.synchronize_device(md)
-                        p1 = _host(r._readback(r.pack_mono))
+                        p1 = _live_users(_host(r._readback(r.pack_mono)), RP.B)
                         _xt(md, r.tid)
                         ttnn.synchronize_device(md)
-                        p2 = _host(r._readback(r.pack_mono))
+                        p2 = _live_users(_host(r._readback(r.pack_mono)), RP.B)
                         srv = {}
                         if SERVED and r.sampled and r.split_tail:
                             for tag, cfg in SCFG:
                                 fresh()
-                                srv[tag] = _served(r, Xr, base, cfg)
+                                srv[tag] = _live_users(_served(r, Xr, base, cfg), RP.B)
                         if (k, s) not in ref:
                             ref[(k, s)] = (lg, p1, p2, srv)
                             chk = dict(arm=i, v=v, ref=True, served=sorted(srv))
@@ -570,9 +583,10 @@ def test_draft2_round_ab(mesh_device):
                                 )
                             chk["pass"] = (
                                 chk["logits_bitexact"]
-                                and (bool(IDLE) or (chk["pack1_equal"] and chk["pack2_equal"]))
-                                and (bool(IDLE) or all(chk[f"served_{tag}_equal"] for tag in srv))
-                            )  # (FD_IDLE: the packs / served outputs hold the idle users' rows too; the live logits decide)
+                                and chk["pack1_equal"]
+                                and chk["pack2_equal"]
+                                and all(chk[f"served_{tag}_equal"] for tag in srv)
+                            )  # (FD_IDLE: logits, packs and served outputs of the live users only)
                             ok_all &= chk["pass"]
                         chk["sha"] = _digest(lg)
                         checks.append(chk)
