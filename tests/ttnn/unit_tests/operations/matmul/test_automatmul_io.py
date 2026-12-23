@@ -1012,7 +1012,7 @@ def test_io_die_columns(device):
     the column model (WeightLayout.phys_x: Tensix columns 1-6, 10, 11, ..., the same on every die), its east banks'
     readers start at column 7 (east of the DRAM column on every die) and their rows are tt-metal's anchors'. The die's
     own columns (die_phys_x, from tt-metal's harvest-aware NoC hop distances; the broadcast guard's): HRV3 (DESIGN.md
-    2.115) every layout the hop distances fit, at least one (the true one), more when they fix the columns only up to a
+    2.116) every layout the hop distances fit, at least one (the true one), more when they fix the columns only up to a
     shift (a grid using neither column 7 nor 16, or neither 1 nor 10). Each is one column per logical column, ascending,
     all Tensix columns (1-7, 10-16), as many west of the DRAM column (x < 9) as tt-metal's east DRAM anchor says, and at
     tt-metal's NoC0 hop distances from logical column 0."""

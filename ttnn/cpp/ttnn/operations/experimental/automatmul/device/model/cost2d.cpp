@@ -59,6 +59,8 @@
 #include <set>
 #include <stdexcept>
 
+#include <tt_stl/assert.hpp>
+
 #include "clock.hpp"
 #include "cost2d_internal.hpp"
 #include "cost_bands_internal.hpp"  // PV: the 3-kernel launch (T_LAUNCH_CYC, the empty program's points)
@@ -1732,6 +1734,25 @@ bool rm_noc0_nobank() {
 double rm_untilize_cycles(int64_t W, int64_t rows, bool fast, bool mm) {
     return RM_U_CALL + (mm ? RM_U_REINIT : 0.0) + double(W * rows) * (fast ? RM_U_TILE : RM_U_TILE_COPY);
 }
+namespace {
+// mm2d_compute's untilize of one subblock row (sh tile rows x pcn tiles) of a row-major output (NAT20; blk_pre's rm_uc,
+// and PLAN1's row-major floor in the chooser)
+double rm2d_untilize_row_cycles(int64_t pcn, int64_t sh, int64_t sw, double osc) {
+    const bool fast = osc <= 1.0 && pcn >= 2 && (sh == 1 || sw == pcn);
+    double uc = rm_untilize_cycles(pcn, sh, fast, true);
+    if (fast && rm2d_measured()) {  // NAT27: the 2D fast untilize's share of the row period, measured (held)
+        uc = C_RMU2_CALL + C_RMU2_TILE * double(pcn * sh);
+    }
+    // NAT23 probe (DESIGN.md 2.99.3, debug hook 2D_RMU="A:B"): mm2d_compute's untilize per subblock row priced as
+    // A + B per tile instead (the BANDS-measured RM_U_* constants; Galaxy 298223 q27_o_p512 zones C_RMR 2D W 14:
+    // 868 / 1284 / 1162 cycles on TRISC 0 / 1 / 2 against 3190 priced); A / B only until the 2D fit lands
+    if (const auto h = debug::get("2D_RMU"); h && !h->empty()) {
+        const auto c = h->find(':');
+        uc = std::stod(h->substr(0, c)) + double(pcn * sh) * std::stod(h->substr(c + 1));
+    }
+    return uc;
+}
+}  // namespace
 double rm_row_issue_cycles(int64_t runs) { return 8.0 * C::C_WPG + 32.0 * double(runs) * C::C_ISS1_REQ; }
 double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f) {
     // GDDR1 (DESIGN.md 2.85): a tile row's writes at one bank are its 4 datum rows (d, d + 8, d + 16, d + 24: each its
@@ -1741,51 +1762,152 @@ double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f) {
 double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f) {
     return noc::wr_door_cyc(seg_bytes) + door_loc_cyc(seg_bytes, regions, true, f);
 }
+namespace {
+// PLAN1 (planning time): rm_bank_conflict_ns's datum-row geometry. A bank-local address's bank is (b16 b15 b14 | b8)
+// and its row b17+ (noc::gddr::touched's map), so inside one 16 KB-aligned window the bank changes only with b8 (every
+// 256 B) and the row not at all: a window holding word addresses lo..hi touches BG0 = b8(lo), b8(hi), and both once
+// hi - lo >= 256. Windows are taken in address order and a later window's row overwrites an earlier one's for the same
+// bank, as touched keeps the last word's row: each segment in O(1) per window (it was every word through touched). A
+// datum row at base = k 128 KB + res touches the banks of the row at res, each in row k + (its row at res), so the
+// per-bank sums depend on res only: computed once per (segments, res) per thread.
+struct RbcRes {
+    std::array<double, 16> busy{};    // T_conf sums per bank (ns)
+    std::array<uint32_t, 16> ro{};    // the bank's row at res (a row offset from k)
+    std::array<uint8_t, 16> multi{};  // the bank holds two or more rows within one datum row
+    uint16_t mask = 0;
+};
+struct RbcSegs {
+    std::vector<std::pair<uint64_t, uint32_t>> segs;  // (offset in the datum row, bytes)
+    std::vector<std::array<double, 2>> seg_t;         // per segment: T_conf (write) and t_bus, ns
+    double bus_row = 0;                               // the datum row's t_bus sum (ns)
+    std::unordered_map<uint64_t, RbcRes> res;
+    const RbcRes& at(uint64_t r) {
+        if (const auto it = res.find(r); it != res.end()) {
+            return it->second;
+        }
+        constexpr uint64_t WIN = uint64_t(1) << 14;
+        RbcRes R;
+        std::array<uint8_t, 16> seen{};
+        for (size_t si = 0; si < segs.size(); ++si) {
+            const uint64_t a = r + segs[si].first;
+            const uint64_t wa0 = a / 64 * 64, wa1 = (a + std::max<uint32_t>(segs[si].second, 1) - 1) / 64 * 64;
+            uint16_t mask = 0;
+            std::array<uint32_t, 16> rw{};
+            for (uint64_t w0 = wa0 / WIN * WIN; w0 <= wa1; w0 += WIN) {
+                const uint64_t lo = std::max(wa0, w0), hi = std::min(wa1, w0 + WIN - 64);
+                const int hb = int((w0 >> 14) & 7) << 1;
+                const uint32_t row = uint32_t(w0 >> 17);
+                const int b_lo = hb | int((lo >> 8) & 1), b_hi = hb | int((hi >> 8) & 1);
+                mask |= uint16_t(1u << b_lo) | uint16_t(1u << b_hi);
+                rw[b_lo] = row;
+                rw[b_hi] = row;
+                if (hi - lo >= 256) {
+                    mask |= uint16_t(3u << hb);
+                    rw[hb] = row;
+                    rw[hb | 1] = row;
+                }
+            }
+            for (uint16_t m = mask; m != 0; m &= uint16_t(m - 1)) {
+                const int b = __builtin_ctz(m);
+                R.busy[b] += seg_t[si][0];
+                if (!seen[b]) {
+                    seen[b] = 1;
+                    R.ro[b] = rw[b];
+                } else if (rw[b] != R.ro[b]) {
+                    R.multi[b] = 1;
+                }
+            }
+            R.mask |= mask;
+        }
+        return res.emplace(r, R).first->second;
+    }
+};
+}  // namespace
+
 double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, bool perm) {
-    // (memo: the planner prices the same output geometry at every candidate's clock)
-    using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, bool>;
-    static thread_local std::map<Key, double> memo;
-    const Key key{rows, Nt, pcn, int64_t(ob * 64.0), regions, perm};
+    // (memo: the planner prices the same output geometry at every candidate's clock. PLAN1: keyed on what the value
+    // depends on: rows and regions only through reg and pcm, pcn only without perm)
+    const int64_t mt = internal::cdiv(rows, int64_t(32)), reg = std::max<int64_t>(1, std::min(regions, mt));
+    const int64_t pcm = internal::cdiv(mt, reg);
+    const int64_t pcn_k = perm ? 0 : pcn;
+    struct Key {
+        int64_t reg, pcm, Nt, pcn, ob64;
+        bool perm;
+        bool operator==(const Key&) const = default;
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            uint64_t h = 0x9E3779B97F4A7C15ull;
+            for (const int64_t v : {k.reg, k.pcm, k.Nt, k.pcn, k.ob64, int64_t(k.perm)}) {
+                h = (h ^ uint64_t(v)) * 0x100000001B3ull;
+                h ^= h >> 29;
+            }
+            return size_t(h);
+        }
+    };
+    static thread_local std::unordered_map<Key, double, KeyHash> memo;
+    const Key key{reg, pcm, Nt, pcn_k, int64_t(ob * 64.0), perm};
     if (const auto it = memo.find(key); it != memo.end()) {
         return it->second;
     }
-    const int64_t mt = internal::cdiv(rows, int64_t(32)), reg = std::max<int64_t>(1, std::min(regions, mt));
-    const int64_t pcm = internal::cdiv(mt, reg);
-    const uint64_t rowb = uint64_t(Nt) * 32 * uint64_t(ob);  // a datum row's page (Nt x 32 datums; 64 B multiple)
     // the segments of one datum row: perm, one per tile (32 datums); else one per column block of pcn tiles
-    std::vector<std::pair<uint64_t, uint32_t>> segs;
-    if (perm) {
-        for (int64_t n = 0; n < Nt; ++n) {
-            segs.emplace_back(uint64_t(n) * 32 * uint64_t(ob), uint32_t(32.0 * ob));
+    using SKey = std::tuple<int64_t, int64_t, int64_t, bool>;
+    static thread_local std::map<SKey, RbcSegs> seg_memo;
+    if (seg_memo.size() >= 256) {  // (bounded; the values do not depend on what is kept)
+        seg_memo.clear();
+    }
+    auto [sit, fresh] = seg_memo.try_emplace(SKey{Nt, pcn_k, int64_t(ob * 64.0), perm});
+    RbcSegs& S = sit->second;
+    if (fresh) {
+        if (perm) {
+            for (int64_t n = 0; n < Nt; ++n) {
+                S.segs.emplace_back(uint64_t(n) * 32 * uint64_t(ob), uint32_t(32.0 * ob));
+            }
+        } else {
+            for (int64_t c0 = 0; c0 < Nt; c0 += pcn) {
+                S.segs.emplace_back(uint64_t(c0) * 32 * uint64_t(ob), uint32_t(double(std::min(pcn, Nt - c0) * 32) * ob));
+            }
         }
-    } else {
-        for (int64_t c0 = 0; c0 < Nt; c0 += pcn) {
-            segs.emplace_back(uint64_t(c0) * 32 * uint64_t(ob), uint32_t(double(std::min(pcn, Nt - c0) * 32) * ob));
+        for (const auto& [off, by] : S.segs) {
+            S.seg_t.push_back({noc::gddr::t_conf_ns(by, true), noc::gddr::t_bus_ns(by)});
+            S.bus_row += S.seg_t.back()[1];
         }
     }
+    const uint64_t rowb = uint64_t(Nt) * 32 * uint64_t(ob);  // a datum row's page (Nt x 32 datums; 64 B multiple)
+    constexpr uint64_t SET = uint64_t(1) << 17;
+    // Two distinct rows per bank = first row + a flag (the set's size >= 2). Every sum is of integer ns (T_BURST 1,
+    // T_conf whole ns), so the totals are exact and the result bit-identical to the word walk (scratchpad/plan1/
+    // rbc_check: the head's function vs this one over a grid of keys)
     std::array<double, 16> busy{};
-    std::array<std::set<uint32_t>, 16> rws;
+    std::array<uint64_t, 16> row0{};
+    std::array<uint8_t, 16> nrow{};  // 0: no row yet, 1: one row (row0), 2: two or more distinct rows
     double bus = 0, n = 0;
     for (int64_t r = 0; r < reg; ++r) {
         const int64_t t = r * pcm;  // the region's first tile row: its rows of bank 0 are pages 4 t .. 4 t + 3
         for (int64_t j = 0; j < 4; ++j) {
             const uint64_t base = uint64_t(4 * t + j) * rowb;
-            for (const auto& [off, by] : segs) {
-                const auto br = noc::gddr::touched(base + off, by);
-                for (int b = 0; b < 16; ++b) {
-                    if ((br.mask >> b) & 1) {
-                        busy[b] += noc::gddr::t_conf_ns(by, true);
-                        rws[b].insert(br.row[b]);
-                    }
+            const RbcRes& R = S.at(base % SET);
+            const uint64_t k = base / SET;
+            for (uint16_t m = R.mask; m != 0; m &= uint16_t(m - 1)) {
+                const int b = __builtin_ctz(m);
+                busy[b] += R.busy[b];
+                const uint64_t row = k + R.ro[b];
+                if (R.multi[b]) {
+                    nrow[b] = 2;
+                } else if (nrow[b] == 0) {
+                    row0[b] = row;
+                    nrow[b] = 1;
+                } else if (nrow[b] == 1 && row != row0[b]) {
+                    nrow[b] = 2;
                 }
-                bus += noc::gddr::t_bus_ns(by);
-                n += 1.0;
             }
+            bus += S.bus_row;
+            n += double(S.segs.size());
         }
     }
     double worst = bus;
     for (int b = 0; b < 16; ++b) {
-        if (rws[b].size() >= 2) {
+        if (nrow[b] >= 2) {
             worst = std::max(worst, busy[b]);
         }
     }
@@ -2114,18 +2236,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     if (cfg.rm) {  // NAT20 (DESIGN.md 2.82 "Price"): mm2d_compute's untilize per subblock row, amm_rm::block's writer
         b.rm = true;
         b.rm_nsr = pcm / sh;
-        const bool fast = b.osc <= 1.0 && pcn >= 2 && (sh == 1 || sw == pcn);
-        p.rm_uc = rm_untilize_cycles(pcn, sh, fast, true);
-        if (fast && rm2d_measured()) {  // NAT27: the 2D fast untilize's share of the row period, measured (held)
-            p.rm_uc = C_RMU2_CALL + C_RMU2_TILE * double(pcn * sh);
-        }
-        // NAT23 probe (DESIGN.md 2.99.3, debug hook 2D_RMU="A:B"): mm2d_compute's untilize per subblock row priced as
-        // A + B per tile instead (the BANDS-measured RM_U_* constants; Galaxy 298223 q27_o_p512 zones C_RMR 2D W 14:
-        // 868 / 1284 / 1162 cycles on TRISC 0 / 1 / 2 against 3190 priced); A / B only until the 2D fit lands
-        if (const auto h = debug::get("2D_RMU"); h && !h->empty()) {
-            const auto c = h->find(':');
-            p.rm_uc = std::stod(h->substr(0, c)) + double(pcn * sh) * std::stod(h->substr(c + 1));
-        }
+        p.rm_uc = rm2d_untilize_row_cycles(pcn, sh, sw, b.osc);
         b.rm_wb = cfg.rm_wb;
         p.wc = double(sh) * rm_row_issue_cycles(rm_runs(pcn, cfg.rm_wb));
         p.odc = 0.0;  // (blk_at: the row segments' door at f)
@@ -4201,6 +4312,10 @@ struct LbIbw {
 struct LbSub {
     int64_t sh, sw, rem, ibw;
     double cyc, blk_cyc, rl_cyc, comp_cyc, out_cyc;
+    // PLAN1: a row-major output's floors after the first read (lb_rm), cycles: the last block's row untilizes after
+    // every K block's compute (rm_cyc), and its first row's untilize then the row writes' busiest door (rm_dcyc, + the
+    // door); each with the fence. rm_cyc < 0: not row-major
+    double rm_cyc = -1.0, rm_dcyc = 0.0;
 };
 struct LbGrid {
     int64_t Mt, Kt, Nt, pcm, pcn, nobm, nobw, nob, nbx, nby, cores, nt0, Nt_full;
@@ -4335,6 +4450,13 @@ struct LbGrid {
         if (posted_out(io, dout)) {  // KRN: the fence after the last page, as the prices add it
             s.out_cyc += fence_cycles(pcm, pcn);
         }
+        if (g.rm && sh > 0 && pcm % sh == 0) {  // PLAN1: lb_rm's cycles (every K block's compute, the last block's
+                                                // row untilizes, the fence)
+            const double ns = double(pcm / sh), uc = rm2d_untilize_row_cycles(pcn, sh, sw, osc);
+            const double fc = posted_out(io, dout) ? fence_cycles(pcm, pcn) : 0.0;
+            s.rm_cyc = double(q.nbt) * s.blk_cyc + ns * uc + fc;
+            s.rm_dcyc = double(q.nbt - 1) * s.blk_cyc + s.blk_cyc / ns + uc + fc;
+        }
         subs.push_back(s);
         return subs.back();
     }
@@ -4402,14 +4524,84 @@ double lb_unclocked(const LbGrid& G, const LbCfg& c) {
     return period(lb_span(G, c, c.q->fmax, C::F_MAX), uint32_t(G.cores), C::F_MAX);
 }
 
-std::pair<double, double> lb_clocked(const LbGrid& G, const LbCfg& c, const Cfg& cfg, double T0) {
+// PLAN1 (planning time): a row-major output's floor, a lower bound of the estimate (simple_span at any clock f <=
+// F_MAX and rho) that lower_bound leaves out. In simple_span compute's chain ends no earlier than in0's first read and
+// every K block's compute (c_last >= A0 + nbt t_blk + reload, A0 >= the first read at the aggregate: lb_span's
+// `first`), the last block starts at last_start = c_last - t_blk - reload, each of its ns subblock rows untilizes after
+// its compute (per_sub >= (t_blk + reload) / ns + rm_u), and the posted writes' fence follows; so
+//   span >= avail(ns - 1) + fence >= c_last + ns rm_u + fence                       (the rows' untilizes)
+//   span >= last_start + per_sub + rm_door_tail + fence >= ... + out_door + fence  (the row writes' busiest door).
+// At F_MAX: every term is cycles / f, the first read's latency and rate fall with the clock, and the door's time
+// (rm_door_rows_cycles / f) does not rise with it, so the value is at or below the estimate's at its own clock. The
+// reload, epilogue passes and writer issue are left out (each >= 0). Used only to skip a configuration the chooser
+// could not pick (it does not order the walk): the picks and prices are unchanged. < 0: not row-major.
+// the floor's span at a clock f (us); first: in0's first read at F_MAX (its latency and rate fall with the clock)
+double lb_rm_span(const LbGrid& G, const LbCfg& c, const Cfg& cfg, double first, double f) {
     const LbSub& s = *c.s;
-    const LbIbw& q = *c.q;
-    const auto span_at = [&](double f) { return lb_span(G, c, G.ft(q, f), f); };
-    double busy = double(G.nob) * kernel_busy(G.dtype, *G.fid, cfg.sh, cfg.sw, G.pcm, G.pcn, G.Kt, q.nb, s.cyc, s.rl_cyc,
-                                              G.cores, G.atb, cfg.th, cfg.tw);
+    const double fk = f * 1e3;
+    double t = first + s.rm_cyc / fk;
+    if (G.dout) {  // (blk_at's out_door at f: the writers' NoC as mm2d_program puts them)
+        const double od = rm_door_rows_cycles(G.Mt * 32, G.Nt, G.pcn, 2.0 * G.osc, G.nby, f, cfg.rm_wb > 1,
+                                              G.tr || cfg.rm_wb > 1 || !rm_noc0_nobank()) / fk;
+        t = std::max(t, first + s.rm_dcyc / fk + od);
+    }
+    return t;
+}
+// the bound's TDP activity (lb_clocked's: at most the estimate's)
+double lb_busy(const LbGrid& G, const LbCfg& c, const Cfg& cfg) {
+    const LbSub& s = *c.s;
+    double busy = double(G.nob) * kernel_busy(G.dtype, *G.fid, cfg.sh, cfg.sw, G.pcm, G.pcn, G.Kt, c.q->nb, s.cyc,
+                                              s.rl_cyc, G.cores, G.atb, cfg.th, cfg.tw);
     busy += G.busy_b0;
     busy += G.busy_b1;  // (NAT-4: an L1 weight's bytes cross the NoC only)
+    return busy;
+}
+double lb_rm_first(const LbGrid& G, const LbCfg& c) {
+    return G.din ? G.L0 + double(G.nby) * c.q->B0 / (c.q->fmax.agg * 1e3) : 0.0;
+}
+// the F_MAX value (< 0: not row-major)
+double lb_rm0(const LbGrid& G, const LbCfg& c, const Cfg& cfg) {
+    if (c.s->rm_cyc < 0.0) {
+        return -1.0;
+    }
+    return period(lb_rm_span(G, c, cfg, lb_rm_first(G, c), C::F_MAX), uint32_t(G.cores), C::F_MAX);
+}
+// The floor at the clock its activity allows, from the F_MAX value T0 (as lb_clocked: the estimate's activity is at
+// least lb_busy's, so its clock is at most clock(lb_busy / T) and its T at or above the fixed point T =
+// floor(clock(lb_busy / T))). The span is convex piecewise linear in 1 / f (fixed_clock's form): the cycle terms are
+// b / f and the door's per-segment max(cycles / f, ns) sums.
+double lb_rm_clk(const LbGrid& G, const LbCfg& c, const Cfg& cfg, double T0) {
+    const double first = lb_rm_first(G, c);
+    const uint32_t cores = uint32_t(G.cores);
+    const double busy = lb_busy(G, c, cfg);
+    if (const auto& cv = clk::curve_cached(G.dtype, *G.fid, cfg.dst16); cv.monotone) {
+        return clk::fixed_clock(
+                   [&](double f) { return f == C::F_MAX ? T0 : period(lb_rm_span(G, c, cfg, first, f), cores, f); },
+                   busy, cv)
+            .second;
+    }
+    auto h = [&](double T) {
+        const double f = clk::clock(G.dtype, *G.fid, busy / (T * 1e3), cfg.dst16);
+        return period(lb_rm_span(G, c, cfg, first, f), cores, f);
+    };
+    double hi = h(T0), lo = T0;
+    if (hi > T0) {
+        for (int i = 0; i < 12; ++i) {
+            const double mid = 0.5 * (lo + hi);
+            if (h(mid) > mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+    return lo;
+}
+
+std::pair<double, double> lb_clocked(const LbGrid& G, const LbCfg& c, const Cfg& cfg, double T0) {
+    const LbIbw& q = *c.q;
+    const auto span_at = [&](double f) { return lb_span(G, c, G.ft(q, f), f); };
+    const double busy = lb_busy(G, c, cfg);
     // PSF step 4: the clock's fixed point in closed form (span_at is convex piecewise linear in 1 / f)
     // (the bound at the clock its own activity allows: T = T_lb(clock(busy / T)); a contour that is not monotone in the
     // activity falls back to 12 bisection steps from below; DESIGN §2.36, clock.hpp fixed_clock)
@@ -5000,6 +5192,8 @@ struct ChunkState {
         double est_act = 0.0;
         // P8: the closed form's own clocked bound, once at or above some threshold (it only needs to decide skips)
         double lbs = 0.0, lbs_act = -1.0;
+        // PLAN1: a row-major output's floor (lb_rm0 at F_MAX, lb_rm_clk at its clock), once computed (NaN: not yet)
+        double lbr0 = std::numeric_limits<double>::quiet_NaN(), lbrc = std::numeric_limits<double>::quiet_NaN();
     };
     int64_t Mt, Kt, Nt, Nt_full, nt0;
     std::string dtype, fid, dt_eff;  // dt_eff: the dtype the price uses (tb_name when none)
@@ -5231,6 +5425,21 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
             continue;  // its lower_bound is at or above thr
         }
         auto* em = const_cast<ChunkState::Ent*>(e);
+        if (st.lbg[e->g]->g.rm) {  // PLAN1: the row-major floor (a skip only; the walk's order is lb's)
+            LbGrid& G = *st.lbg[e->g];
+            if (std::isnan(em->lbr0)) {
+                em->lbr0 = lb_rm0(G, lb_cfg(G, c), c);
+            }
+            if (em->lbr0 >= thr) {
+                continue;
+            }
+            if (std::isnan(em->lbrc)) {
+                em->lbrc = em->lbr0 < 0.0 ? em->lbr0 : lb_rm_clk(G, lb_cfg(G, c), c, em->lbr0);
+            }
+            if (em->lbrc >= thr) {
+                continue;
+            }
+        }
         if (!em->lbc) {
             LbGrid& G = *st.lbg[e->g];
             em->lbc = lb_clocked(G, lb_cfg(G, c), c, e->lb);
@@ -5260,6 +5469,9 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
             em->est = estimate(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.dtype, st.fid, st.full_cfg(c), st.io,
                                st.w_tb, 0.0, act_cyc);
             em->est_act = act_cyc;
+            // PLAN1: the row-major floor's skip is exact only if it never exceeds the estimate (debug builds)
+            TT_ASSERT(!st.lbg[e->g]->g.rm || std::max(em->lbr0, em->lbrc) <= em->est->first * (1 + 1e-9),
+                      "2D lb_rm above its estimate");
         }
         const auto& [t, tm] = *em->est;
         if (!best || t < best->t / tie || (t <= best->t * tie && pref(c, st.fid) > pref(best->cfg, st.fid))) {

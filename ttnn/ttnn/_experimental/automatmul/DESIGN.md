@@ -12433,7 +12433,7 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
   - `WeightLayout::die_phys_x`: the true physical columns of every die of the mesh (tt-metal's harvest-aware NoC hop
     distances, `probe_phys_x` per mesh coordinate; distinct harvests, the first device's first). Not in the content
     hash; read by no plan, price or placement. Uses: the broadcast guard (below) and a diagnostic
-    (`layout.die_phys_x`). **HRV3 (§2.115): every layout a die's hop distances fit (they fix the columns only up to
+    (`layout.die_phys_x`). **HRV3 (§2.116): every layout a die's hop distances fit (they fix the columns only up to
     a shift); the tie break by tt-metal's east DRAM anchor described in `probe_phys_x` before HRV3 never broke a tie.**
 - **Hang safety stays per die.** The K5 / K6 / K7 broadcast guard (§1.2 K6) checks physical trees: their links and hop
   counts move with the harvest. `cost::guard_geometries(w)` is the column model's geometry plus each probed die's; the
@@ -17819,7 +17819,64 @@ q4 AG, 32 cells (x bf16 / bf8, S 512-4096), new / tt_fused 0.44-0.85 and new / h
   / 0 / 0).
 - -Werror sandbox build OK, 0 warnings.
 
-### 2.115 A die's probed columns are fixed only up to a shift: the guard checks every fit (HRV3, 2026-12-23)
+### 2.115 Planning time: the row-major door terms in closed form, the 2D row-major floor, the 1D memo keys (PLAN1, 2026-12-23)
+
+Branch `tcheda/automatmul-plan1`. Trigger (NAT27's gates): the offline harness planned QB2 l70_ff2_p4k with a row-major
+output in ~2.1 s, on the head too. Tools: `scratchpad/plan1/` (HANDOFF.md; tm.py planning max / top N; the macOS
+`sample` summaries; rbc_check, rowsloc_check, nr_check: old vs new functions bit for bit). [M] measured, [D] derived.
+
+**Real, not the harness [M].** pharn calls cost::plan_call, the op's entry (native_matmul.cpp), with CostEpi::rm for a
+row-major output (the untilize_out program config). Head 18c0ed1dfd4, rm=1 over the 332 set: 128 cases over 100 ms, max
+2.18 s (Galaxy l70_ff2_p4k in place; QB2 1.8 s, q27_down_p4k 1.2 s); 498 set 175 over, max 1.85 s. Warm calls the
+same. REL4Q's release-suite planning (median 10.6 / max 46.2 ms) came from cmp4r / cmp7r's tiled wp.plan(); its
+row-major phase recorded no planning time and had no l70_ff2_p4k cell, so no row-major number existed.
+
+**Causes [M, D].** (1) cost2d::door_loc_cyc -> noc::gddr::rows_locality_cycles, priced per 2D candidate and clock,
+built 4 x regions one-request streams and computed door_locality's cross-stream conflict mass p_other (O(K^2) std::map
+work), which is not charged (§2.85, probe 296529); the charged own-stream bound has no pair m requests apart in a
+one-request stream, so the result is exactly 0 (§2.111 notes it). (2) cost2d::rm_bank_conflict_ns sent every 64 B word
+of every row segment through touched() with a std::set per bank: ~1 ms a key, ~14 ms a cold call.
+
+**Fixes, all exact (picks and prices bit-identical) [D, M].**
+- rows_locality_cycles in closed form (0 x f); rows_locality_ref keeps the enumeration (1.7 M points equal);
+  door_locality_cycles skips p_other (door_locality still reports it).
+- rm_bank_conflict_ns: a bank-local address's bank is (b16 b15 b14 | b8) and its row b17+, so a segment's banks are
+  O(1) per 16 KB window (b8 alone changes inside it); a datum row at k x 128 KB + res touches res's banks in row k + its
+  row at res, so the per-bank sums are cached per residue; every sum is whole ns (T_BURST 1, T_conf whole ns): exact in
+  any order. The memo keys on what the value depends on (reg, pcm, Nt, pcn without perm, ob, perm). 140 k keys equal.
+- The 2D chooser's row-major floor (lb_rm): span >= c_last + ns rm_u (the last block's row untilizes after its compute)
+  and >= last_start + per_sub + out_door (the row writes' busiest door), c_last >= in0's first read + nbt t_blk; at
+  F_MAX, then at the clock its activity allows (fixed_clock at lb_clocked's activity, which is at most the estimate's).
+  A skip only: the walk keeps lower_bound's order, so the tie band sees the same configurations in the same order.
+  Debug builds assert floor <= estimate (the offline stub throws: none on 332 / 498 row-major).
+- cost1d: the pure-function memos look up by a tuple of references (no Geo / Segs vector copies per hit); a layout
+  carries its rectangle counts (dispatch_terms no longer copies the layout and recounts per candidate and clock);
+  in1_shape / straddled_banks sweep the column-ordered strips (the full scan if the list is not ordered and disjoint);
+  1D_SDOY read once per debug generation.
+- Tried, not kept: a BANDS row-major floor in Planner::plan (BANDS' lower_bound sits ~25 % under its estimates on
+  these calls and the row-major part was below it: no job skipped).
+
+**Planning time (Mac, pharn, one case at a time, cold = the first call in a fresh process; laptop load 3-8 from other
+agents) [M].** Row-major 332: head max 1897 ms (127 over 100 ms) -> 85.3 ms (0 over); 498: 1620 ms (171 over) -> 62.1
+ms. Tiled 332: 70.2 -> 54.7 ms; 498: 58.2 -> 53.9 ms. Pinned 1000 MHz (AMM_FIXF=1.0, 4 at once): row-major 1449 -> 58 ms,
+tiled 55 -> 49 ms. The new max is Galaxy q27_qkvg_p128 prepared, row-major (BANDS): 122.6 -> 83.5 ms median of 8 fresh
+processes. Collectives (krn_audit_tern2 PLANMS, c_int2's 334 calls one at a time, default threads = half the cores):
+max 58-88 ms on both trees depending on the laptop's load (wan_o8_8192 45-63 ms: the 95.6 ms was load); at
+AMM_PLAN_THREADS=1, 15 of 334 are over 100 ms on both trees (max ~136 ms, the S 8192 flux_o / wan_o AG): the AG
+prices the split matmul's 2D plan per (args, ibw) as independent walks (plan_2d_multi), ~15-20 ms each; open
+(section 4 PLAN1-1). What remains in the single calls is diffuse: BANDS' Sim (std::map state per estimate), the 2D
+walk's per-configuration bounds, and the cold first fill of the thread-local memos (~20 ms on the BANDS / 1D cases).
+All picks, prices, determinism (fresh threads), 551 accuracy, krn / kspl / natw / f2d / torus / ccl audits and the
+device-JIT gate identical to the head (scratchpad/plan1/intg/land_p1.out).
+
+**Device (TTOP QB2 qb2-120-p03t08 die 0, t20261223T015000_PLAN1, tree 7d625d694b8) [M].** Single-die test files all
+pass (io 631, raw 132, act 127, act_fast 254, 1d 82, l1s 81, test_automatmul 185, nat12 577, tiny 232, sparse 151 / 151
+per test, ...; no kill, no hang). The op's own cold planning time on the device host (amm.stats() plan_ns around the
+first call, one fresh process per call; p_plan_rm.py): row-major max 70.2 ms (q27_down_p4k in place; l70_ff2_p4k in
+place 69.4), tiled max 46.9 ms (q27_down_p256 prepared), PCC >= 0.993 (bf4 prepared) on all 28. INT A (cmp7r, 17
+measured vs tt): geomean 0.826, max 0.963, 0 over; its planning cold median 17.4 ms, max 45.3 ms.
+
+### 2.116 A die's probed columns are fixed only up to a shift: the guard checks every fit (HRV3, 2026-12-23)
 
 **Symptom.** REL5 a1 (TTOP qb2-120-p04t03, fw 19.8.1, head 18c0ed1dfd4): `test_io_die_columns` failed, plain and under
 FABRIC_BIT=1: `layout.die_phys_x == []`. It passed on exabox p04t04 (fw 19.17).
@@ -17839,7 +17896,10 @@ to (x, 0), which are `(phys(x) - phys(0)) mod 17`: relative. It kept the layouts
   the same west column count, which is what tt-metal's east anchor says.
 - Not the firmware, the KMD or UMD: UMD builds the harvest mask from ENABLED_TENSIX_COL the same way on every firmware
   (`BlackholeDeviceFirmware::get_chip_info`), and tt-smi's masks on that host give exactly the layouts above.
-  DEVICE: TBD
+  DEVICE (TTOP p04t03, fw 19.8.1, tree 69a0c84aa4e, t20261223T034119_HRV3): every die's logical grid is 11 x 10. Die 0
+  (0x2fdf): tt-metal's NoC0 hops from column 0 are 0-5, 9-12, 14, and both 1-6, 10-13, 15 and 2-7, 11-14, 16 fit (the
+  new die_phys_x holds both; head 18c0ed1dfd4 gave [] on this die in REL5 a1). Dies 1-3: one fit each, equal to tt-smi's
+  ENABLED_TENSIX_COL columns.
 
 **Was the empty list safe?** Not by construction. With no die entry the K5 / K6 / K7 guard checked only the column model
 (1-6, 10-14 for 11 columns), whose spacing differs from the die's (column 10 of the grid at 15, not 14), so it checked
@@ -17859,7 +17919,12 @@ relative or harvest-blind), so the ambiguity is not resolved; it does not need t
 - Test: `test_io_die_columns` now asserts at least one fit, each one column per logical column, ascending, Tensix
   columns, the east anchor's west count and tt-metal's hop distances from column 0.
 
-**Gates.** TBD
+**Gates.** Offline (land.sh, head 18c0ed1dfd4 vs 69a0c84aa4e, then again after merging fef18634bb7): 332 / 498 0 picks
+or prices changed, determinism 0, accuracy 551 identical, krn 830 fabric off / on diff 0 (0 exposed), kspl / natw clean,
+f2g / tor / ccl / cov 0 structural and price differences; device-JIT gate (kjit) 4633 classes compiled, 0 device
+failures. The probe is not in the offline harness (it needs a live device), so these only show that nothing else
+moved. -Werror sandbox build OK. Device (TTOP p04t03): test_io_die_columns passes on each of the 4 dies
+(`--device-id 0..3`); test_automatmul_io 631 pass / 1 skip plain and under FABRIC_BIT=1. No kernel changed, so no race.
 
 ## 3. Rejected or removed: do not retry
 
@@ -18551,6 +18616,11 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
 
 
 ## 4. Open questions and known gaps
+
+- **PLAN1-1 (planning time, collectives at one thread).** With AMM_PLAN_THREADS=1, 15 of c_int2's 334 collective calls
+  plan in over 100 ms on the laptop (max ~136 ms; the S 8192 flux_o / wan_o all-gathers), the same on the head; with the
+  default threads (half the cores) they are 45-88 ms. Cause: plan_2d_multi runs one unbounded cost2d::plan per (args,
+  ibw); a shared bound across the ibw walks is not exact as written (the choice over ibws keeps tie-band order). §2.115.
 - **TINY18-1 (2026-12-21, §2.97 TINY18): Galaxy picks are priced at the 75 W contour on every Galaxy.** bh_110a_sc16
   now holds Galaxies above 75 W (a07u20: ~1.5x the 75 W times). There the price's clock is ~0.8 GHz against ~1.2 measured,
   so compute-heavy differences are over-valued: g_t16_m192_k2048_n8192_bf16 PK p3i2 -> p3i8 (TINY18's depth rule) 1.045

@@ -118,7 +118,7 @@ struct WeightLayout {
     // rectangle's columns.
     std::vector<int> phys_x;
     // HRV2: the physical columns of the mesh's dies (probe_geometry: tt-metal's harvest-aware NoC hop distances), one
-    // entry per distinct layout, the first device's first; empty when not probed. HRV3 (DESIGN.md 2.115): the distances
+    // entry per distinct layout, the first device's first; empty when not probed. HRV3 (DESIGN.md 2.116): the distances
     // fix a die's columns only up to a shift, so a die contributes every layout they fit (its true one among them; two
     // on a die whose grid uses neither column 7 nor 16, e.g. a p300c die with 7 and 14 harvested). Not in the content
     // hash and read by no plan, price or placement: the K5 / K6 / K7 broadcast guard checks each (cost::guard_geometries;

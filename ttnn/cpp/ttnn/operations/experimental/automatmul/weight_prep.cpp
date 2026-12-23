@@ -189,7 +189,7 @@ std::vector<float> pair_columns(const std::vector<float>& g, const std::vector<f
 // (WeightLayout::die_phys_x). The rule: NoC0 runs east on Blackhole's 17-column torus, so the hops from logical (0, 0)
 // to (x, 0) are (phys(x) - phys(0)) mod 17. Tensix columns are 1-7 and 10-16 (0 and 9: DRAM, 8: L2CPU / ARC); every
 // column must be a Tensix column and the columns ascend.
-// HRV3 (DESIGN.md 2.115): the distances are relative, so they fix phys(0) only up to a shift. Every layout that fits
+// HRV3 (DESIGN.md 2.116): the distances are relative, so they fix phys(0) only up to a shift. Every layout that fits
 // is returned, the true one among them. Two fit when the logical grid uses neither column 7 nor 16 (shift +1), or
 // neither 1 nor 10 (shift -1): e.g. a p300c die with columns 7 and 14 harvested, whose 11-column grid (the 12th
 // enabled column is the dispatch column's) is 1-6, 10-13, 15. A shift never crosses the DRAM column, so the fits share

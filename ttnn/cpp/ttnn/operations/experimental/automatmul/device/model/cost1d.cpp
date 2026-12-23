@@ -175,13 +175,15 @@ std::vector<int> phys_cols(const Geo& g) {
     return cost::phys_columns(g.east, g.gx, co);
 }
 
-// a small pure-function memo (the Python's lru_caches), per thread
+// a small pure-function memo (the Python's lru_caches), per thread. PLAN1 (planning time): looked up by a tuple of
+// references (std::forward_as_tuple; the same element comparisons as K's), so a hit copies no Geo / Segs vectors; K is
+// built only on a miss
 template <typename K, typename V>
 class Memo {
 public:
-    template <typename F>
-    std::shared_ptr<const V> get(const K& k, F&& f) {
-        auto it = m_.find(k);
+    template <typename Q, typename F>
+    std::shared_ptr<const V> get(const Q& q, F&& f) {
+        auto it = m_.find(q);
         if (it != m_.end()) {
             return it->second;
         }
@@ -189,12 +191,12 @@ public:
         if (m_.size() >= 8192) {
             m_.clear();
         }
-        m_.emplace(k, v);
+        m_.emplace(K(q), v);
         return v;
     }
 
 private:
-    std::map<K, std::shared_ptr<const V>> m_;
+    std::map<K, std::shared_ptr<const V>, std::less<>> m_;
 };
 
 using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int>;
@@ -202,7 +204,15 @@ using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int
 // HANG1-1 (DESIGN.md §2.68): a sub-device view's local row y is die row y + oy, so the response routes (bank endpoint ->
 // slice core) and the near placement's hops run to die row y + 2 + oy, as Geo::phys and the link terms do. Debug hook
 // 1D_SDOY=0: the earlier y + 2 (A / B only). The full die (oy 0) is unchanged either way.
-bool sdoy_enabled() { return debug::get_or("1D_SDOY", "1") != "0"; }
+bool sdoy_enabled() {  // (read once per debug::set generation, per thread)
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("1D_SDOY", "1") != "0";
+        gen = g;
+    }
+    return on;
+}
 
 std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
                                   bool corner, int oyr) {
@@ -356,6 +366,14 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
     for (const auto& [l, v] : link_bytes) {
         L.link_max = std::max(L.link_max, v);
     }
+    L.rects_holder = n_rects(L.holder);
+    std::vector<Core> others;
+    for (const auto& c : L.holder) {
+        if (c != L.snd) {
+            others.push_back(c);
+        }
+    }
+    L.rects_others = n_rects(others);
     return L;
 }
 
@@ -363,7 +381,7 @@ std::shared_ptr<const std::optional<Layout>> layout_ptr(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
     thread_local Memo<LayKey, std::optional<Layout>> memo;
     const int oyr = sdoy_enabled() ? geo.oy : 0;  // HANG1-1
-    return memo.get(LayKey{geo, Nt, pcn, w_tb, segs, place, corner, oyr},
+    return memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner, oyr),
                     [&] { return layout_impl(geo, Nt, pcn, w_tb, segs, place, corner, oyr); });
 }
 
@@ -561,6 +579,15 @@ std::optional<Layout> layout(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_
     return *layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner);
 }
 
+std::pair<int64_t, int64_t> layout_rects(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
+                                         bool corner) {
+    const auto p = layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner);
+    if (!p->has_value()) {
+        throw std::invalid_argument("cost1d: the placement does not fit");
+    }
+    return {(*p)->rects_holder, (*p)->rects_others};
+}
+
 std::pair<uint32_t, uint32_t> bbox(int64_t n, std::pair<uint32_t, uint32_t> grid) {
     const int64_t gx = std::min<int64_t>(n, grid.first);
     return {uint32_t(gx), uint32_t(cdiv(n, gx))};
@@ -701,6 +728,20 @@ uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb) {
     return weight_ok && ibw % 8 == 0 && sw == 1 && (ibw / 8) * tb <= 16384 ? ibw / 8 : 0;
 }
 
+// PLAN1 (planning time): the strips in column order without overlap (as the live strips are built), so the strips a
+// column window [n0, n1) overlaps are a contiguous run, found by a sweep instead of a scan of every strip per window
+// (the same strips in the same order: the same sums). Any other list takes the full scan.
+namespace {
+bool segs_sorted(const Segs& segs) {
+    for (size_t i = 1; i < segs.size(); ++i) {
+        if (segs[i][0] < segs[i - 1][0] + segs[i - 1][1] || segs[i - 1][1] <= 0) {
+            return false;
+        }
+    }
+    return segs.empty() || segs.back()[1] > 0;
+}
+}  // namespace
+
 In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
                    const Cfg* il_cfg) {
     In1Shape r;
@@ -733,10 +774,23 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
     std::array<double, 8> occ{};
     int64_t link = 0, nreq_max = 0;
     double rb = 0.0, rw = 0.0;
+    const bool sorted = segs_sorted(segs);
+    size_t first = 0;  // (sorted: the first strip ending after the window's start; windows ascend)
     for (int64_t x = 0; x < n; ++x) {
         const int64_t n0 = x * pcn, n1 = std::min(Nt, (x + 1) * pcn);
         int64_t nreq = 0, b = 0;
-        for (const auto& [c0, w, bank] : segs) {
+        size_t i0 = 0, i1 = segs.size();
+        if (sorted) {
+            while (first < segs.size() && segs[first][0] + segs[first][1] <= n0) {
+                ++first;
+            }
+            i0 = first;
+        }
+        for (size_t i = i0; i < i1; ++i) {
+            const auto& [c0, w, bank] = segs[i];
+            if (sorted && c0 >= n1) {
+                break;
+            }
             const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
             if (lo < hi) {
                 const int64_t sz = (hi - lo) * w_tb;
@@ -768,11 +822,24 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
 // binds. Bounded below by the busiest physical NoC0 link at LINK_B. DESIGN §2.5 "Superseded (N14)", §2.18 N14 / N15
 std::array<bool, 8> straddled_banks(int64_t Nt, int64_t pcn, const Segs& segs) {
     std::array<bool, 8> any{}, pure{};
+    const bool sorted = segs_sorted(segs);  // (PLAN1: the sweep of in1_shape)
+    size_t first = 0;
     for (int64_t n0 = 0; n0 < Nt; n0 += pcn) {
         const int64_t n1 = std::min(Nt, n0 + pcn);
         std::array<bool, 8> mine{};
         int nb = 0;
-        for (const auto& [c0, w, bank] : segs) {
+        size_t i0 = 0;
+        if (sorted) {
+            while (first < segs.size() && segs[first][0] + segs[first][1] <= n0) {
+                ++first;
+            }
+            i0 = first;
+        }
+        for (size_t i = i0; i < segs.size(); ++i) {
+            const auto& [c0, w, bank] = segs[i];
+            if (sorted && c0 >= n1) {
+                break;
+            }
             if (std::max(n0, c0) < std::min(n1, c0 + w) && !mine[size_t(bank)]) {
                 mine[size_t(bank)] = true;
                 ++nb;
@@ -912,7 +979,7 @@ double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
     const bool xn1 = !cfg.l1b && il_noc1_enabled() && (!cfg.trb || cfg.trb8 != 0);
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, bool, bool, bool>;
     thread_local Memo<K, double> memo;
-    return *memo.get(K{*cfg.geo, Nt, int64_t(cfg.pcn), w_tb, cfg.corner, bool(cfg.l1b), xn1}, [&] {
+    return *memo.get(std::forward_as_tuple(*cfg.geo, Nt, int64_t(cfg.pcn), w_tb, cfg.corner, bool(cfg.l1b), xn1), [&] {
         const Geo& g = *cfg.geo;
         const int64_t pcn = cfg.pcn, n = cdiv(Nt, pcn);
         const auto cl = core_layout(n, {uint32_t(g.gx), uint32_t(g.gy)}, cfg.corner);
@@ -1067,7 +1134,7 @@ double door_fluid(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const S
                   double chb, double ra, double act_row) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, double, double, double>;
     thread_local Memo<K, double> memo;
-    return *memo.get(K{geo, Nt, pcn, w_tb, segs, place, corner, chb, ra, act_row}, [&] {
+    return *memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner, chb, ra, act_row), [&] {
         const Layout& lay = need_layout(layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner));
         std::vector<noc::Route> paths;
         std::vector<double> sizes;
@@ -1123,7 +1190,7 @@ std::pair<int64_t, int64_t> write_link_pages(
     int noc_) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int64_t, int>;
     thread_local Memo<K, std::pair<int64_t, int64_t>> memo;
-    return *memo.get(K{geo, Nt, pcn, w_tb, segs, place, corner, Mt, noc_}, [&] {
+    return *memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner, Mt, noc_), [&] {
         const Layout& lay = need_layout(layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner));
         const auto& EP = noc_ == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
         std::map<noc::Link, int64_t> link;
@@ -1215,7 +1282,7 @@ double readahead_steal(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, co
                        bool corner) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool>;
     thread_local Memo<K, double> memo;
-    return *memo.get(K{geo, Nt, pcn, w_tb, segs, place, corner}, [&] {
+    return *memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner), [&] {
         const auto lp = layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner);
         if (!lp->has_value()) {
             return 0.0;
@@ -1301,7 +1368,7 @@ double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, cons
                      int64_t ibw) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int64_t>;
     thread_local Memo<K, double> memo;
-    return *memo.get(K{geo, Nt, pcn, w_tb, segs, place, corner, ibw}, [&] {
+    return *memo.get(std::forward_as_tuple(geo, Nt, pcn, w_tb, segs, place, corner, ibw), [&] {
         const auto lp = layout_ptr(geo, Nt, pcn, w_tb, segs, place, corner);
         if (!lp->has_value()) {
             return 0.0;
