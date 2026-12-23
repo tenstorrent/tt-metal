@@ -6,6 +6,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
+#include "experimental/kernel_args.h"
 
 /**
  * NOC APIs are prefixed w/ "ncrisc" (legacy name) but there's nothing NCRISC specific, they can be used on BRISC or
@@ -13,18 +14,18 @@
  * APIs explicit flushes need to be used since the calls are non-blocking
  * */
 void kernel_main() {
-    std::uint32_t dram_buffer_src_addr_base   = get_arg_val<uint32_t>(0);
-    std::uint32_t dram_src_bank_id            = get_arg_val<uint32_t>(1);
+    std::uint32_t dram_buffer_src_addr_base   = get_arg(args::dram_buffer_src_addr_base);
+    std::uint32_t dram_src_bank_id            = get_arg(args::dram_src_bank_id);
 
-    std::uint32_t dram_buffer_dst_addr_base   = get_arg_val<uint32_t>(2);
-    std::uint32_t dram_dst_bank_id            = get_arg_val<uint32_t>(3);
+    std::uint32_t dram_buffer_dst_addr_base   = get_arg(args::dram_buffer_dst_addr_base);
+    std::uint32_t dram_dst_bank_id            = get_arg(args::dram_dst_bank_id);
 
-    std::uint32_t dram_buffer_size            = get_arg_val<uint32_t>(4);
-    std::uint32_t num_tiles                   = get_arg_val<uint32_t>(5);
+    std::uint32_t dram_buffer_size            = get_arg(args::dram_buffer_size);
+    std::uint32_t num_tiles                   = get_arg(args::num_tiles);
 
-    std::uint32_t l1_buffer_addr              = get_arg_val<uint32_t>(6);
-    std::uint32_t l1_buffer_size_tiles        = get_arg_val<uint32_t>(7);
-    std::uint32_t l1_buffer_size_bytes        = get_arg_val<uint32_t>(8);
+    std::uint32_t l1_buffer_addr              = get_arg(args::l1_buffer_addr);
+    std::uint32_t l1_buffer_size_tiles        = get_arg(args::l1_buffer_size_tiles);
+    std::uint32_t l1_buffer_size_bytes        = get_arg(args::l1_buffer_size_bytes);
 
     std::uint32_t rd_wr_l1_buffer_size_tiles = l1_buffer_size_tiles / 2;
     std::uint32_t rd_wr_l1_buffer_size_bytes = l1_buffer_size_bytes / 2;

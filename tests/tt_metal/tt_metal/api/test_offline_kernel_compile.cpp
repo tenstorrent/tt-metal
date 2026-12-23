@@ -24,6 +24,7 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/program/program_impl.hpp"
 #include "device_fixture.hpp"
+#include "quasar_skip.hpp"
 #include "impl/context/metal_context.hpp"
 #include "jit_build/build.hpp"
 #include "llrt/rtoptions.hpp"
@@ -170,8 +171,7 @@ TEST_F(OfflineKernelCompileMockFixture, CPU_CBCompileConfigsFromProgramDeduplica
     CreateCircularBuffer(
         program,
         right_core,
-        CircularBufferConfig(kPageSize, {{CBIndex::c_0, DataFormat::Bfp8_b}})
-            .set_page_size(CBIndex::c_0, kPageSize));
+        CircularBufferConfig(kPageSize, {{CBIndex::c_0, DataFormat::Bfp8_b}}).set_page_size(CBIndex::c_0, kPageSize));
 
     const auto cb_compile_configs = experimental::CBCompileConfigsFromProgram(program, kernel);
     ASSERT_EQ(cb_compile_configs.size(), 1);
@@ -261,6 +261,8 @@ TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineEmitsExpectedSub
     EXPECT_TRUE(contains_nonempty_elf(kernel_subdir)) << "Expected at least one non-empty .elf under " << kernel_subdir;
 }
 
+constexpr const char* kPrecompiledKernelsAreGen1Only = "Precompiled kernels are not supported on Quasar.";
+
 }  // namespace
 
 // AnyDispatchMeshDeviceFixture (not MeshDeviceFixture) so these tests run under
@@ -268,6 +270,7 @@ TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineEmitsExpectedSub
 // requires slow dispatch, which always resolves to WORKER and cannot catch an
 // offline/runtime ETH build-key mismatch (#53160).
 TEST_F(AnyDispatchMeshDeviceFixture, RuntimePrecompiledHitLoadsWithoutJit) {
+    SKIP_ON_QUASAR(kPrecompiledKernelsAreGen1Only);
     if (offline_compile_unsupported_under_simulator()) {
         GTEST_SKIP() << "CompileKernelOffline has no precompiled firmware for the simulator build_key "
                         "(multi-erisc disabled); skipping under TT_METAL_SIMULATOR.";
@@ -290,6 +293,7 @@ TEST_F(AnyDispatchMeshDeviceFixture, RuntimePrecompiledHitLoadsWithoutJit) {
 }
 
 TEST_F(AnyDispatchMeshDeviceFixture, RuntimePrecompiledHitWithCbMetadataLoadsWithoutJit) {
+    SKIP_ON_QUASAR(kPrecompiledKernelsAreGen1Only);
     if (offline_compile_unsupported_under_simulator()) {
         GTEST_SKIP() << "CompileKernelOffline has no precompiled firmware for the simulator build_key "
                         "(multi-erisc disabled); skipping under TT_METAL_SIMULATOR.";
@@ -341,6 +345,7 @@ TEST_F(AnyDispatchMeshDeviceFixture, RuntimePrecompiledHitWithCbMetadataLoadsWit
 }
 
 TEST_F(AnyDispatchMeshDeviceFixture, RuntimeMissingPrecompiledFallsBackToJit) {
+    SKIP_ON_QUASAR(kPrecompiledKernelsAreGen1Only);
     const auto precompiled_config = make_precompiled_config(kMissingPrecompiledRoot, BinaryPolicy::JitCompile);
     Program program = create_precompiled_program(*this->devices_[0], precompiled_config);
 
@@ -351,6 +356,7 @@ TEST_F(AnyDispatchMeshDeviceFixture, RuntimeMissingPrecompiledFallsBackToJit) {
 }
 
 TEST_F(AnyDispatchMeshDeviceFixture, RuntimeMissingPrecompiledErrorsOnPolicyError) {
+    SKIP_ON_QUASAR(kPrecompiledKernelsAreGen1Only);
     const auto precompiled_config = make_precompiled_config(kMissingPrecompiledRoot, BinaryPolicy::Error);
     Program program = create_precompiled_program(*this->devices_[0], precompiled_config);
 

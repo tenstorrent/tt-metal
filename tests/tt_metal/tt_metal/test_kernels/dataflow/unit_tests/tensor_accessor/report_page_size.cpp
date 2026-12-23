@@ -2,34 +2,32 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Kernel that constructs a TensorAccessor from TensorAccessorArgs WITHOUT
-// passing page_size (so it defaults to AlignedPageSize), then writes the
-// resulting page_size to a DRAM output buffer for host-side verification.
+// Metal 2.0 kernel. Constructs a TensorAccessor from each of its two tensor bindings ("input_tensor" and
+// "second_tensor") without passing a page size, and writes the aligned page size each accessor reports to the L1
+// address given by the runtime arg "result_addr", for host-side verification.
+
+#include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+#include "risc_common.h"
+#endif
 
 void kernel_main() {
-    uint32_t input_addr = get_arg_val<uint32_t>(0);
-    uint32_t output_addr = get_arg_val<uint32_t>(1);
+    const uint32_t result_addr = get_arg(args::result_addr);
 
-    constexpr uint32_t input_ta_cta_offset = 0;
-    constexpr auto input_ta_args = TensorAccessorArgs<input_ta_cta_offset>();
+    // The page size is intentionally not given: it comes from the tensor binding.
+    const auto input_accessor = TensorAccessor(tensor::input_tensor);
+    const auto second_accessor = TensorAccessor(tensor::second_tensor);
 
-    constexpr uint32_t output_ta_cta_offset = input_ta_args.next_compile_time_args_offset();
-    constexpr auto output_ta_args = TensorAccessorArgs<output_ta_cta_offset>();
-
-    // page_size is intentionally omitted — it should default to AlignedPageSize
-    auto input_accessor = TensorAccessor(input_ta_args, input_addr);
-    auto output_accessor = TensorAccessor(output_ta_args, output_addr);
-
-    constexpr uint32_t output_cb = 0;
-    cb_reserve_back(output_cb, 1);
-    uint32_t l1_addr = get_write_ptr(output_cb);
-    auto* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_addr);
-    ptr[0] = input_accessor.get_aligned_page_size();
-    ptr[1] = output_accessor.get_aligned_page_size();
-
-    uint64_t dram_noc_addr = output_accessor.get_noc_addr(0);
-    noc_async_write(l1_addr, dram_noc_addr, output_accessor.get_aligned_page_size());
-    noc_async_write_barrier();
+    CoreLocalMem<uint32_t> result(result_addr);
+    result[0] = input_accessor.get_aligned_page_size();
+    result[1] = second_accessor.get_aligned_page_size();
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    // Quasar L1 is cacheable: flush so the host sees the values in node memory.
+    flush_l2_cache_range(result_addr, 2 * sizeof(uint32_t));
+#endif
 }

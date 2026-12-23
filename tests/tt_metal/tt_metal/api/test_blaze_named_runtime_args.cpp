@@ -10,6 +10,7 @@
 // 3. Named compile-time args accessible via blaze_ct_args:: namespace
 
 #include <gtest/gtest.h>
+#include "quasar_skip.hpp"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -44,7 +45,10 @@ using namespace tt;
 using namespace tt::tt_metal;
 using NamedArgsTest = MeshDevice1x1Fixture;
 
+constexpr const char* kBlazeNamedArgsAreGen1Only = "Blaze named kernel args are not supported on Quasar.";
+
 TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -89,6 +93,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
 }
 
 TEST_F(NamedArgsTest, TensixTestNamedArrayRuntimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -140,6 +145,7 @@ TEST_F(NamedArgsTest, TensixTestNamedArrayRuntimeArgs) {
 
 // Both header channels must remain usable together on the data-movement path.
 TEST_F(NamedArgsTest, TensixTestNamedCompileTimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -181,6 +187,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCompileTimeArgs) {
 }
 
 TEST_F(NamedArgsTest, TensixTestNamedPerCoreArrayRuntimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -239,6 +246,7 @@ TEST_F(NamedArgsTest, TensixTestNamedPerCoreArrayRuntimeArgs) {
 // Verifies that TRISC kernels can use the force-included legacy CT map together with
 // the Blaze header included by build_trisc_prolog. Both values must reach device L1.
 TEST_F(NamedArgsTest, TensixTestMixedNamedCompileTimeArgsComputeKernel) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -282,6 +290,7 @@ TEST_F(NamedArgsTest, TensixTestMixedNamedCompileTimeArgsComputeKernel) {
 // program.cpp appends named values after positional ones. This verifies the index mapping
 // is correct: positional at [0..N-1], named at [N..].
 TEST_F(NamedArgsTest, TensixTestMixedPositionalAndNamedRuntimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -330,6 +339,7 @@ TEST_F(NamedArgsTest, TensixTestMixedPositionalAndNamedRuntimeArgs) {
 
 // Test 2a: The legacy field still accepts repeated names with the same value.
 TEST_F(NamedArgsTest, TensixTestLegacyCTArgDedupSameValue) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -372,6 +382,7 @@ TEST_F(NamedArgsTest, TensixTestLegacyCTArgDedupSameValue) {
 // Test 2b: CT arg redefinition with conflicting values fails.
 // Two entries with the same name but different values should TT_FATAL.
 TEST_F(NamedArgsTest, TensixTestCTArgConflictFails) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
@@ -400,6 +411,7 @@ TEST_F(NamedArgsTest, TensixTestCTArgConflictFails) {
 // Test 3: Invalid named arg identifiers fail during Program construction.
 // Names must be valid C++ identifiers (alpha/underscore start, alphanumeric/underscore rest).
 TEST_F(NamedArgsTest, TensixTestInvalidIdentifierFails) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
