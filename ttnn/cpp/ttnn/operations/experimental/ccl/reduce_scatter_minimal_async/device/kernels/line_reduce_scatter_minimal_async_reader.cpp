@@ -2,82 +2,66 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/global_semaphore.h"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
 #include "api/debug/kernel_profiler.hpp"
+#include "experimental/kernel_args.h"
 #include <cstdint>
 #include <utility>
 #include "api/tensor/noc_traits.h"
-
-using address_t = uint32_t;
 
 ///////////////////////////////////////////////////
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t my_chip_id = get_compile_time_arg_val(0);
-constexpr uint32_t ring_size = get_compile_time_arg_val(1);
-constexpr uint32_t cb_input_id = get_compile_time_arg_val(2);
-constexpr uint32_t cb_intermediate_id = get_compile_time_arg_val(3);
-constexpr uint32_t cb_reader_output_id = get_compile_time_arg_val(4);
-constexpr uint32_t tile_granularity = get_compile_time_arg_val(5);
-constexpr uint32_t page_size = get_compile_time_arg_val(6);
-constexpr uint32_t ct_input_num_pages = get_compile_time_arg_val(7);
-constexpr uint32_t ct_input_batch_num_pages = get_compile_time_arg_val(8);
-constexpr uint32_t ct_input_channel_num_pages = get_compile_time_arg_val(9);
-constexpr uint32_t ct_output_batch_num_pages = get_compile_time_arg_val(10);
-constexpr uint32_t ct_output_channel_num_pages = get_compile_time_arg_val(11);
-constexpr uint32_t input_tensor_B = get_compile_time_arg_val(12);
-constexpr uint32_t input_tensor_Wt = get_compile_time_arg_val(13);
-constexpr uint32_t slice_C = get_compile_time_arg_val(14);
-constexpr uint32_t slice_Ht = get_compile_time_arg_val(15);
-constexpr uint32_t slice_Wt = get_compile_time_arg_val(16);
-constexpr bool sync_with_other_direction = get_compile_time_arg_val(17);
-constexpr uint32_t dim = get_compile_time_arg_val(18);
-constexpr bool runtime_rows = get_compile_time_arg_val(19);
+constexpr uint32_t my_chip_id = get_arg(args::my_chip_id);
+constexpr uint32_t ring_size = get_arg(args::ring_size);
+constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
+constexpr uint32_t page_size = get_arg(args::page_size);
+constexpr uint32_t ct_input_num_pages = get_arg(args::input_num_pages);
+constexpr uint32_t ct_input_batch_num_pages = get_arg(args::input_batch_num_pages);
+constexpr uint32_t ct_input_channel_num_pages = get_arg(args::input_channel_num_pages);
+constexpr uint32_t ct_output_batch_num_pages = get_arg(args::output_batch_num_pages);
+constexpr uint32_t ct_output_channel_num_pages = get_arg(args::output_channel_num_pages);
+constexpr uint32_t input_tensor_B = get_arg(args::input_tensor_B);
+constexpr uint32_t input_tensor_Wt = get_arg(args::input_tensor_Wt);
+constexpr uint32_t slice_C = get_arg(args::slice_C);
+constexpr uint32_t slice_Ht = get_arg(args::slice_Ht);
+constexpr uint32_t slice_Wt = get_arg(args::slice_Wt);
+constexpr bool sync_with_other_direction = get_arg(args::sync_with_other_direction);
+constexpr uint32_t dim = get_arg(args::dim);
+constexpr bool runtime_rows = get_arg(args::runtime_rows);
 
 void kernel_main() {
     ///////////////////////////////////////////////////
     // ARGS
     ///////////////////////////////////////////////////
 
-    uint32_t arg_idx = 0;
-    // Load the input tensor spec
-    address_t input_tensor_address = get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::input);
-    address_t intermediate_tensor_address =
-        get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::intermediate);
-    address_t output_tensor_address = get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::output);
-    GlobalSemaphore out_ready_sem(get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::semaphore_0));
-    Semaphore<> fwd_bwd_sem(get_arg_val<uint32_t>(arg_idx++));
-    const bool is_forward = get_arg_val<uint32_t>(arg_idx++);
-    const bool is_first_device_in_direction = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_targets_in_direction = get_arg_val<uint32_t>(arg_idx++);
-    const bool do_final_reduction = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t chunks_per_sync = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_pages_read_in_row = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_row_offset = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t worker_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_workers = get_arg_val<uint32_t>(arg_idx++);
+    GlobalSemaphore out_ready_sem(global_sem::out_ready);
+    Semaphore<> fwd_bwd_sem(sem::fwd_bwd);
+    const bool is_forward = get_arg(args::is_forward);
+    const bool is_first_device_in_direction = get_arg(args::is_first_device_in_direction);
+    const uint32_t num_targets_in_direction = get_arg(args::num_targets_in_direction);
+    const bool do_final_reduction = get_arg(args::do_final_reduction);
+    const uint32_t chunks_per_sync = get_arg(args::chunks_per_sync);
+    const uint32_t start_tiles_read = get_arg(args::start_tiles_read);
+    const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
+    const uint32_t start_pages_read_in_row = get_arg(args::start_pages_read_in_row);
+    const uint32_t start_row_offset = get_arg(args::start_row_offset);
 
-    constexpr auto input_tensor_args = TensorAccessorArgs<20>();
-    const auto input_tensor_accessor = TensorAccessor(input_tensor_args, input_tensor_address);
-    constexpr auto intermediate_tensor_args = TensorAccessorArgs<input_tensor_args.next_compile_time_args_offset()>();
-    const auto intermediate_tensor_accessor = TensorAccessor(intermediate_tensor_args, intermediate_tensor_address);
-    constexpr auto output_tensor_args = TensorAccessorArgs<intermediate_tensor_args.next_compile_time_args_offset()>();
-    const auto output_tensor_accessor = TensorAccessor(output_tensor_args, output_tensor_address);
+    const auto input_tensor_accessor = TensorAccessor(tensor::input);
+    const auto intermediate_tensor_accessor = TensorAccessor(tensor::intermediate);
+    const auto output_tensor_accessor = TensorAccessor(tensor::output);
 
     Noc noc_obj;
-    CircularBuffer cb_input(cb_input_id);
-    CircularBuffer cb_intermediate(cb_intermediate_id);
-    CircularBuffer cb_reader_output(cb_reader_output_id);
+    DataflowBuffer cb_input(dfb::input);
+    DataflowBuffer cb_intermediate(dfb::intermediate);
+    DataflowBuffer cb_reader_output(dfb::reader_output);
 
     /**
      * Intermediate buffer is double-sized (shape [2, *input_shape]) to accommodate forward and backward.
@@ -94,9 +78,10 @@ void kernel_main() {
     uint32_t row_offset_begin = start_row_offset;
     uint32_t intermediate_full_offset = is_forward ? 0 : input_num_pages;
     if constexpr (runtime_rows) {
-        const uint32_t input_Ht = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::input_Ht);
-        const uint32_t intermediate_half_pages =
-            get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::intermediate_half_pages);
+        constexpr uint32_t num_workers = get_arg(args::num_workers);
+        const uint32_t worker_id = get_arg(args::worker_id);
+        const uint32_t input_Ht = get_arg(args::input_Ht);
+        const uint32_t intermediate_half_pages = get_arg(args::intermediate_half_pages);
         input_num_pages = input_Ht * input_tensor_Wt;
         input_batch_num_pages = input_num_pages;
         input_channel_num_pages = input_num_pages;
@@ -141,7 +126,7 @@ void kernel_main() {
 
             if (is_first_device_in_direction) {
                 // We have no incoming slices, so forward directly to writer
-                CircularBuffer& cb_in0 = cb_reader_output;
+                DataflowBufferAnyPattern& cb_in0 = cb_reader_output;
                 for (uint32_t c = 0; c < slice_C; ++c) {
                     uint32_t input_pages_read_in_row = pages_in_row_begin;
                     uint32_t input_row_offset = row_offset_begin;
@@ -180,7 +165,7 @@ void kernel_main() {
                 }
             } else {
                 // I have incoming slices, so write my output to compute kernel and read intermediate input
-                CircularBuffer& cb_in0 = cb_input;
+                DataflowBufferAnyPattern& cb_in0 = cb_input;
                 for (uint32_t c = 0; c < slice_C; ++c) {
                     uint32_t input_pages_read_in_row = pages_in_row_begin;
                     uint32_t input_row_offset = row_offset_begin;
@@ -305,7 +290,7 @@ void kernel_main() {
                 channel_num_pages = input_channel_num_pages;
             }
 
-            CircularBuffer& cb_in0 = cb_input;
+            DataflowBufferAnyPattern& cb_in0 = cb_input;
             for (uint32_t c = 0; c < slice_C; ++c) {
                 uint32_t pages_read_in_row;
                 uint32_t row_offset;
