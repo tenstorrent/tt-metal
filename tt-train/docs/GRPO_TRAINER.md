@@ -654,7 +654,7 @@ and avoid duplicate CSV writes.
 
 Subclass `TrainerCallback` and override any hooks you need. In practice most
 users write a small callback that computes an auxiliary metric and injects it
-into the CSV — like the reverse-text example's eval callback:
+into the CSV:
 
 ```python
 from difflib import SequenceMatcher
@@ -986,18 +986,6 @@ python3 boolq/boolq_accuracy_example.py
 To evaluate a fine-tuned checkpoint, change `MODEL_ID` to the checkpoint
 directory containing `checkpoint.pkl`.
 
-### Reverse Text Training
-
-[`reverse_text/reverse_text_training_example.py`](../sources/examples/grpo/reverse_text/reverse_text_training_example.py) —
-trains Qwen3-0.6B to reverse text character-by-character on a single p150,
-ported from the prime-rl / verifiers TRL example. Rewards the similarity ratio
-between the text in the `<reversed_text>` tags and the true reversal, and runs a
-greedy eval on a held-out split every step.
-
-```bash
-python3 reverse_text/reverse_text_training_example.py
-```
-
 ### GSM8K Training
 
 [`gsm8k/gsm8k_training_example.py`](../sources/examples/grpo/gsm8k/gsm8k_training_example.py) —
@@ -1016,16 +1004,6 @@ chip), rewarding the correct answer and the `<think>`/`<answer>` format. See the
 
 ```bash
 python3 boolq/boolq_plot_example.py <output_dir>/grpo_metrics.csv reward_mean
-```
-
-[`reverse_text/reverse_text_plot_example.py`](../sources/examples/grpo/reverse_text/reverse_text_plot_example.py) —
-plots every reverse-text metric (reward, the three eval scores, completion
-length, and the step / generation times) as one grid. With no arguments it picks
-the newest run under `generated/tt-train/grpo_run/` and writes
-`grpo_metrics.png` beside its CSV.
-
-```bash
-python3 reverse_text/reverse_text_plot_example.py
 ```
 
 ---
