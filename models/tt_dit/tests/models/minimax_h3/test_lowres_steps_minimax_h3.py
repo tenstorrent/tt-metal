@@ -49,12 +49,14 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     lowres_handoff_rows,
     lowres_noise_rows,
 )
+from ....pipelines.minimax_h3.pipeline_minimax_h3_fast import MiniMaxH3FastPipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import MiniMaxH3FlashPipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from ....pipelines.minimax_h3.policy import (
     EROS_MAX_BETA7_FIX1,
     EROS_MAX_V1_TURBO,
     EROS_MAX_V1_TURBO_MYSTIC_025,
+    FAST_SOUND_ENV,
     FIRST_LATENT_HOLD_ENV,
     MINIMAX_H3_DURATIONS_S,
     PROMPT_KEYFRAMES_ENV,
@@ -434,6 +436,7 @@ def _frame_request(
         REFINE_STEPS_ENV,
         REFINE_COLOR_ENV,
         REFINE_SOUND_ENV,
+        FAST_SOUND_ENV,
         SAMPLER_ENV,
         FIRST_LATENT_HOLD_ENV,
     ):
@@ -1312,6 +1315,154 @@ def test_the_served_two_pass_recipes_decode_their_refine_passs_sound(monkeypatch
     lowres, forwards, refine, sampler = recipe
     env = _asks(lowres, refine, sampler)
     assert not _plain_request_keeps_first_passs_sound(monkeypatch, env, weights, forwards)
+
+
+def _fast_sound_requests(monkeypatch, sounds, env, forwards=3, references=None):
+    """One request per value of `MINIMAX_H3_FAST_SOUND` in `sounds` (None: unset), in turn on one LightX2V pipeline,
+    each with a start and a last picture or with `references`: its denoise passes (the rows and the noise levels of
+    the picture and the sound each was given, and the sound it left), the sound it decoded, and the switch's log
+    lines. The stand-in model adds a pass's number of forwards to the target rows."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    runs, log, frame = [], [], Image.new("RGB", (1344, 768), (90, 60, 30))
+    job = dict(image=frame, last_image=frame) if references is None else dict(references=references)
+    job |= dict(width=1344, height=768, num_frames=get_num_frames(10), num_inference_steps=forwards + 1, seed=5)
+
+    def denoise(transformer, layout, prompt, video, audio, *schedules, **kwargs):
+        seen = SimpleNamespace(video=video.clone(), audio=audio.clone(), left=audio.clone())
+        seen.picture_levels, seen.sound_levels = (schedule.sigmas.tolist() for schedule in schedules)
+        seen.left[layout.num_condition_audio_rows :] += schedules[1].num_inference_steps
+        runs[-1].passes.append(seen)
+        return video + schedules[0].num_inference_steps, seen.left
+
+    def request(pipeline):
+        pipeline.__class__, pipeline._denoise = MiniMaxH3TurboPipeline, denoise
+        pipeline.lora_path = Path("lightx2v/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors")
+        pipeline.hyperflow, pipeline.video_shift, pipeline.audio_shift = None, 6.0, 3.0
+        for sound in sounds:
+            monkeypatch.delenv(FAST_SOUND_ENV, raising=False)
+            if sound is not None:
+                monkeypatch.setenv(FAST_SOUND_ENV, sound)
+            runs.append(SimpleNamespace(passes=[]))
+            log.clear()
+            pipeline("a prompt", **job)
+            runs[-1].sound, runs[-1].log = pipeline.sounds[-1], [line for line in log if FAST_SOUND_ENV in line]
+
+    _frame_request(monkeypatch, env, references=references, request=request, log=log)
+    return runs
+
+
+def _pictures(*anchors):
+    return [MiniMaxH3Reference(image=Image.new("RGB", (1344, 768), (90, 60, 30)), anchor=anchor) for anchor in anchors]
+
+
+def _same_passes(run, today, *names):
+    """Whether each denoise pass of `run` was given what `today`'s was, by the names of what it was given."""
+    pairs = [(getattr(a, name), getattr(b, name)) for a, b in zip(run.passes, today.passes) for name in names]
+    same = [torch.equal(a, b) if isinstance(a, torch.Tensor) else a == b for a, b in pairs]
+    return len(run.passes) == len(today.passes) and all(same)
+
+
+def test_fast_sound_changes_the_sound_of_a_lightx2v_fast_request_and_not_its_picture(monkeypatch):
+    fast = _asks(3, 1, "euler")
+    # On one live pipeline: the switch is read at each request, and unset again it is as before.
+    today, last, grid4, again = _fast_sound_requests(monkeypatch, (None, "last", "grid4", None), fast)
+    first_pass, _no_forwards, refine = range(3)
+    for run in (today, last, grid4, again):  # 3 small forwards, then 1 at full size, on the same picture
+        assert [len(seen.picture_levels) - 1 for seen in run.passes] == [3, 0, 1]
+        assert _same_passes(run, today, "video", "picture_levels")
+    assert today.passes[first_pass].picture_levels == pytest.approx([1.0, 0.923, 0.75, 0.0], abs=1e-3)
+    assert today.passes[refine].picture_levels == pytest.approx([0.719, 0.0], abs=1e-3)
+    assert today.passes[refine].sound_levels == pytest.approx([0.561, 0.0], abs=1e-3)
+
+    for run in (today, again):  # unset: the sound of the small forwards, which end on clean
+        assert _same_passes(run, today, "audio", "sound_levels") and run.log == []
+        assert run.passes[first_pass].sound_levels == pytest.approx([1.0, 0.857, 0.6, 0.0], abs=1e-3)
+        assert torch.equal(run.sound, run.passes[first_pass].left) and run.sound is not run.passes[refine].left
+
+    assert _same_passes(last, today, "audio", "sound_levels")
+    assert last.sound is last.passes[refine].left and last.log == ["MINIMAX_H3_FAST_SOUND=last"]
+
+    assert torch.equal(grid4.passes[first_pass].audio, today.passes[first_pass].audio)
+    assert grid4.passes[first_pass].sound_levels == pytest.approx([1.0, 0.9, 0.75, 0.5])
+    assert grid4.passes[refine].sound_levels == pytest.approx([0.5, 0.0])
+    assert torch.equal(grid4.passes[refine].audio, grid4.passes[first_pass].left)  # as it was left: no fresh noise
+    assert grid4.sound is grid4.passes[refine].left and grid4.log == ["MINIMAX_H3_FAST_SOUND=grid4"]
+
+    # The same sound levels as 4 forwards of one schedule, 3 of them at the low size.
+    (split,) = _fast_sound_requests(monkeypatch, (None,), fast | {REFINE_STEPS_ENV: "0"}, forwards=4)
+    assert [seen.sound_levels for seen in split.passes] == [grid4.passes[i].sound_levels for i in (first_pass, refine)]
+
+
+@pytest.mark.parametrize(
+    ("sounds", "env", "forwards", "references", "why"),
+    [
+        (("last", "grid4"), {}, 4, None, "no low-res first stage with a refine pass"),  # 4 full steps
+        (("last", "grid4"), {REFINE_STEPS_ENV: "1"}, 3, None, "no low-res first stage with a refine pass"),
+        # Reference pictures with no soundtrack are one pass at full size, whatever the keys: its sound is stepped to
+        # clean there and none is thrown away.
+        *[
+            (("last", "grid4"), _asks(3, 1, "euler"), 3, pictures, "no low-res first stage with a refine pass")
+            for pictures in (_pictures("first", "last"), _pictures("first"), _pictures(None, None))
+        ],
+        (("last",), _asks(3, 1, "lcm"), 3, None, "the LCM sampler"),
+        (
+            ("last", "grid4"),
+            _asks(3, 1, "euler"),
+            3,
+            [*_pictures("first", "last"), MiniMaxH3Reference(audio=VOICE)],
+            "with a reference soundtrack the refine pass gives the sound already",
+        ),
+    ],
+)
+def test_fast_sound_changes_nothing_on_any_other_request_and_says_so(
+    monkeypatch, sounds, env, forwards, references, why
+):
+    today, *asked = _fast_sound_requests(monkeypatch, (None, *sounds), env, forwards=forwards, references=references)
+    assert today.log == []
+    for sound, run in zip(sounds, asked):
+        assert _same_passes(run, today, "video", "picture_levels", "audio", "sound_levels", "left")
+        assert torch.equal(run.sound, today.sound)
+        assert run.log == [f"MINIMAX_H3_FAST_SOUND={sound} changes nothing: {why}"]
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({FAST_SOUND_ENV: "on"}, "MINIMAX_H3_FAST_SOUND is 'last' or 'grid4', or unset for today's sound, got 'on'"),
+        ({FAST_SOUND_ENV: ""}, "MINIMAX_H3_FAST_SOUND is 'last' or 'grid4', or unset for today's sound, got ''"),
+        ({FAST_SOUND_ENV: "last", REFINE_SOUND_ENV: "off"}, "unset MINIMAX_H3_REFINE_SOUND=off"),
+        ({FAST_SOUND_ENV: "grid4", SAMPLER_ENV: "lcm"}, "MINIMAX_H3_FAST_SOUND=grid4 has no form for the LCM sampler"),
+    ],
+)
+def test_a_request_with_a_bad_fast_sound_is_refused_before_any_device_work(monkeypatch, expect_error, env, message):
+    prompts = _prompt_encodes(monkeypatch)
+    with expect_error(ValueError, message):
+        _frame_request(monkeypatch, _asks(3, 1, None) | env, forwards=3)
+    assert prompts == []
+
+
+@pytest.mark.parametrize("file", ["hyperflow", "flash", "pdd", "fasth3"])
+def test_fast_sound_grid4_is_refused_for_a_file_whose_steps_are_its_own(monkeypatch, expect_error, file):
+    cls = {"flash": MiniMaxH3FlashPipeline, "fasth3": MiniMaxH3FastPipeline}.get(file, MiniMaxH3TurboPipeline)
+    pipeline = _refine_pipeline(cls=cls)
+    pipeline._warming, pipeline.flash_layout = False, SimpleNamespace(gate=0.0)
+    if file == "pdd":
+        pipeline._pdd = {}
+    if file == "hyperflow":
+        pipeline.hyperflow = SimpleNamespace(
+            assert_forwards=lambda grid_points: None,
+            modality_sigmas=lambda shift: _scheduler(shift, 5).sigmas,
+            endpoints=lambda sigmas: 1.0 - sigmas[1:],
+        )
+    monkeypatch.delenv(SAMPLER_ENV, raising=False)
+    monkeypatch.delenv(REFINE_SOUND_ENV, raising=False)
+    monkeypatch.setenv(FAST_SOUND_ENV, "last")
+    pipeline._check_fast_sound(5)
+    monkeypatch.setenv(FAST_SOUND_ENV, "grid4")
+    with expect_error(ValueError, "MINIMAX_H3_FAST_SOUND=grid4 has no form for a file with step endpoints, PDD heads"):
+        pipeline._check_fast_sound(5)
+    pipeline._warming = True  # a load's warm-up runs no refine pass: only a request is refused
+    pipeline._check_fast_sound(5)
 
 
 @pytest.mark.parametrize("anchors", [(), ("first", "last")])

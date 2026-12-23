@@ -158,6 +158,7 @@ from .packing_ref2va import (
 from .policy import (
     ANCHOR_FADE_ENV,
     EROS_MAX_BETA7_FIX1,
+    FAST_SOUND_ENV,
     FIRST_LATENT_HOLD_ENV,
     LOWRES_SCALE_ENV,
     LOWRES_UPSCALE_ENV,
@@ -171,6 +172,7 @@ from .policy import (
     MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
     PRUNED_SPEED_DEFAULTS_OFF,
     REFINE_STEPS_ENV,
+    SAMPLER_ENV,
     SOL_DEFAULT_ON_REF,
     SOL_DEFAULT_ON_T2VA,
     SOL_DEFAULT_ON_WEIGHTS,
@@ -184,6 +186,7 @@ from .policy import (
     chroma_picture_ref,
     chroma_ramp_trim,
     decodable_canvases,
+    fast_sound,
     get_num_frames,
     image_keyframe_anchors,
     lcm_device_step,
@@ -2962,6 +2965,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
         refine_sound(os.environ)  # and so is a bad `MINIMAX_H3_REFINE_SOUND`
+        self._check_fast_sound(num_inference_steps)  # and a `MINIMAX_H3_FAST_SOUND` this pipeline has no form for
         sol_sparse_steps(os.environ)  # and so is a bad `H3_SOL_SPARSE_STEPS` or `H3_SOL_SPARSE_STEPS_JOB`
         kinds = ("bicubic", "trilinear", "learned")[: 3 if self._latent_upscaler else 2]
         if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in kinds:
@@ -3529,6 +3533,43 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         return [*nodes, grid]
 
+    def _check_fast_sound(self, num_inference_steps: int) -> None:
+        """Raises for a bad `MINIMAX_H3_FAST_SOUND`, and for `grid4` where the sound's levels are not free: under the
+        LCM sampler, and on a file with step endpoints, PDD heads or a grid of its own."""
+        if fast_sound(os.environ) != "grid4" or self._warming:
+            return
+        if os.environ.get(SAMPLER_ENV) == "lcm":
+            raise ValueError(f"{FAST_SOUND_ENV}=grid4 has no form for the LCM sampler: use the Euler sampler")
+        plain = MiniMaxH3Scheduler(shift=self.audio_shift)
+        plain.set_timesteps(num_inference_steps)
+        schedulers = None if self._pdd is not None else self._build_schedulers(num_inference_steps)
+        if (
+            schedulers is None
+            or self._step_endpoints(*schedulers) is not None
+            or not torch.equal(schedulers[1].sigmas, plain.sigmas)
+        ):
+            raise ValueError(
+                f"{FAST_SOUND_ENV}=grid4 has no form for a file with step endpoints, PDD heads or a grid of its own "
+                "(HyperFlow, Flash, PDD): unset it"
+            )
+
+    def _fast_sound(self, layout: MiniMaxH3PackedSequence, two_pass: bool) -> str | None:
+        """The `policy.fast_sound` of this request, None where it changes nothing; the log line says which. `two_pass`:
+        the request runs a low-res first stage and a refine pass."""
+        asked = fast_sound(os.environ)
+        if asked is None or self._warming:
+            return None
+        if not two_pass:
+            why = "no low-res first stage with a refine pass"
+        elif os.environ.get(SAMPLER_ENV) == "lcm":
+            why = "the LCM sampler"
+        elif layout.num_condition_audio_rows:
+            why = "with a reference soundtrack the refine pass gives the sound already"
+        else:
+            why = None
+        self._log(f"{FAST_SOUND_ENV}={asked}" + (f" changes nothing: {why}" if why else ""))
+        return None if why else asked
+
     def _denoise_and_decode(
         self,
         *,
@@ -3607,6 +3648,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             # room. Its cold request runs untraced, but stepping that one on the device would give its seed two clips.
             listed_weights = self._tile_overlap_weights() if reference_kinds is None else None
             recipe = (int(os.environ.get(LOWRES_STEPS_ENV, 0)), scheduler.num_inference_steps, refine_steps(os.environ))
+            sound = self._fast_sound(layout, refine is not None and isinstance(first_pass, tuple))
+            if sound == "grid4":
+                forwards, grid = scheduler.num_inference_steps, MiniMaxH3Scheduler(shift=self.audio_shift)
+                grid.set_timesteps(forwards + refine[1].num_inference_steps + 1)
+                audio_scheduler = grid.window(0, forwards)
+                refine = refine[0], grid.window(forwards, grid.num_inference_steps)
             lcm_on_device = not self.trace_denoise and lcm_device_step(
                 os.environ,
                 listed_weights,
@@ -3660,6 +3707,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 lcm_on_device=lcm_on_device,
             )
             if refine is not None:
+                noise = refine_noise.result()
+                if sound == "grid4":
+                    noise = noise[0], None
                 video_rows, audio_rows = self._denoise_refine(
                     transformer,
                     layout,
@@ -3669,7 +3719,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     *refine,
                     seed,
                     num_latent_frames,
-                    refine_noise.result(),
+                    noise,
                     condition_spec=condition_spec,
                     reference_kinds=reference_kinds,
                     keyframe_anchors=keyframe_anchors,
@@ -3679,7 +3729,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     own_sound=isinstance(first_pass, tuple)
                     and refine_sound(os.environ)
                     and (
-                        bool(layout.num_condition_audio_rows) or refine_sound_listed(os.environ, listed_weights, recipe)
+                        bool(layout.num_condition_audio_rows)
+                        or sound is not None
+                        or refine_sound_listed(os.environ, listed_weights, recipe)
                     ),
                     canvas=(latent_height, latent_width),
                     lcm_on_device=lcm_on_device,
@@ -4737,7 +4789,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         audio_scheduler: MiniMaxH3Scheduler,
         seed: int,
         num_latent_frames: int,
-        noise: tuple[torch.Tensor, torch.Tensor],
+        noise: tuple[torch.Tensor, torch.Tensor | None],
         keep_color: bool = False,
         own_sound: bool = False,
         **job,
@@ -4747,8 +4799,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         Returns the video rows and the sound's rows. The sound stays the first pass's, the pass steps a copy of the
         audio rows, but under `own_sound` the copy is the sound: its forwards at full size stepped it, beside the clean
         reference rows of a request with a reference soundtrack. The caller sets `own_sound` when the first pass was a
-        low-res stage, `policy.refine_sound` has it and the request has a reference soundtrack or a recipe
-        `policy.REFINE_SOUND_ON` lists. `job` is what `_denoise` takes of the job.
+        low-res stage, `policy.refine_sound` has it and the request has a reference soundtrack, a recipe
+        `policy.REFINE_SOUND_ON` lists or a `_fast_sound`. With no audio noise (None) the sound is stepped as the first
+        pass left it, at its schedule's first sigma. `job` is what `_denoise` takes of the job.
         `keep_color` is `policy.refine_color` of the request.
         """
         video_noise, audio_noise = noise
@@ -4760,7 +4813,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             (video_rows, layout.num_condition_video_rows, scheduler, video_noise),
             (audio_rows, layout.num_condition_audio_rows, audio_scheduler, audio_noise),
         ):
-            rows[first:] = schedule.scale_noise(rows[first:], schedule.timesteps[0], noise)
+            if noise is not None:
+                rows[first:] = schedule.scale_noise(rows[first:], schedule.timesteps[0], noise)
         if self._pdd is not None:
             nodes = self._pdd_refine_nodes()
             self._pdd_active = ({"video": nodes, "audio": nodes}, self._pdd_active[1])
