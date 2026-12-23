@@ -57,7 +57,6 @@ void logical_not_unary_init();
 void mask_init();
 void not_equal_zero_init();
 void power_init();
-void prelu_init();
 void relu_max_init();
 void reshuffle_rows_init();
 void right_shift_init();
@@ -188,8 +187,6 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         sfpu::not_equal_zero_init();
     } else if constexpr (sfpu_op == SfpuType::power) {
         sfpu::power_init();
-    } else if constexpr (sfpu_op == SfpuType::prelu) {
-        sfpu::prelu_init();
     } else if constexpr (sfpu_op == SfpuType::relu_max) {
         sfpu::relu_max_init();
     } else if constexpr (sfpu_op == SfpuType::reshuffle_rows) {
