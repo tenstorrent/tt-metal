@@ -53,6 +53,7 @@ constexpr hal::Operation unpack(const hal::unpack::Engine engine, const std::uin
 
 inline constexpr std::uint32_t unpack_srca = unpack(hal::unpack::Engine::Unpacker0, 1 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
 inline constexpr std::uint32_t unpack_srca_to_dest        = unpack(hal::unpack::Engine::Unpacker0, 1 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
+inline constexpr std::uint32_t unpack_srca_to_dest_full_tile = unpack(hal::unpack::Engine::Unpacker0, 0 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
 inline constexpr std::uint32_t unpack_srca_to_dest_column = unpack(hal::unpack::Engine::Unpacker0, 2 /*ch0_z*/, 2 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
 inline constexpr std::uint32_t unpack_srca_to_dest_transpose_of_faces =
     unpack(hal::unpack::Engine::Unpacker0, 2 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
@@ -176,6 +177,12 @@ inline void _llk_unpack_A_mop_config_(
             constexpr std::uint32_t outerloop = 2;
             constexpr std::uint32_t innerloop = 1;
             hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, hal_lib::unpack_A::unpack_srca_to_dest_column)));
+        }
+        else if (!transpose_of_faces && BType == BroadcastType::NONE && tensor_shape.face_r_dim == FACE_R_DIM)
+        {
+            constexpr std::uint32_t outerloop = 1;
+            constexpr std::uint32_t innerloop = 1;
+            hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(innerloop, hal_lib::unpack_A::unpack_srca_to_dest_full_tile)));
         }
         else
         {
@@ -385,6 +392,10 @@ inline void _llk_unpack_A_init_(
         if constexpr (BType == BroadcastType::ROW || BType == BroadcastType::SCALAR)
         {
             hal_lib::config_unpacker_x_end<p_setadc::UNP_A>(1);
+        }
+        else if (BType == BroadcastType::NONE && !transpose_of_faces && face_r_dim == FACE_R_DIM)
+        {
+            TT_SETADCXX(p_setadc::UNP_A, num_faces * FACE_R_DIM * FACE_C_DIM - 1, 0x0);
         }
         else
         {

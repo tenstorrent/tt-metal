@@ -331,21 +331,16 @@ inline void wait_for_dest_available()
 // snapshotting the prior register value into a GPR, we recompute the canonical baseline so the
 // restore is deterministic and order-independent.
 // Callers release UNPACK_SYNC after this returns, so configure_unpack_AB doesn't race these config writes.
-inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint32_t unpack_dst_format)
+inline void unpack_to_dest_tile_done(std::uint32_t &context_id, [[maybe_unused]] const std::uint32_t unpack_dst_format)
 {
     namespace cfg          = hal::cfg;
     namespace sync         = hal::sync;
-    constexpr auto Unp0Ch1 = cfg::Unpacker[0].AddrCtrl[cfg::UnpackerReg::Reg1];
     constexpr auto R2      = cfg::Thcon[cfg::Reg2];
     constexpr auto R5      = cfg::Thcon[cfg::Reg5];
 
     // t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST)
     sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::Unpacker0Idle>();
     sync::semaphore::post<UNPACK_TO_DEST_SEM>();
-    hal::scalar::set_low(hal::gpr<p_gpr_unpack::TMP_LO>(), LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT));
-    // Restore canonical Z-stride
-    cfg::write<cfg::Access::TensixCfgUnit, Unp0Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr_unpack::TMP_LO>());
     // Restore config context
     if (context_id == 0)
     {
@@ -364,21 +359,15 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
     // bank pointers
 }
 
-inline void set_dst_write_addr(const std::uint32_t &context_id, const std::uint32_t &unpack_dst_format)
+inline void set_dst_write_addr(const std::uint32_t &context_id, [[maybe_unused]] const std::uint32_t &unpack_dst_format)
 {
     namespace cfg          = hal::cfg;
-    constexpr auto Unp0Ch1 = cfg::Unpacker[0].AddrCtrl[cfg::UnpackerReg::Reg1];
     constexpr auto R2      = cfg::Thcon[cfg::Reg2];
     constexpr auto R5      = cfg::Thcon[cfg::Reg5];
 
     std::uint32_t dst_byte_addr = 16 * (4 + hal::sync::mailbox::read<hal::sync::Riscv::Math>()); // Apply fixed offset of 4*16 to dest address
     // Disable address bit swizzle
     cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::SrcASet::Base, cfg::Sec::S0, 0>(), cfg::set<cfg::SrcASet::SetOvrdWithAddr, cfg::Sec::S0, 0>());
-    // Set unpacker Z-stride to the canonical baseline for unpack_dst_format. Paired with
-    // unpack_to_dest_tile_done's canonical restore; no GPR snapshot of the prior value.
-    hal::scalar::set_low(hal::gpr<p_gpr_unpack::TMP_LO>(), LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT));
-    cfg::write<cfg::Access::TensixCfgUnit, Unp0Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr_unpack::TMP_LO>());
     if (context_id == 0)
     {
         cfg::write<cfg::Access::TensixCfgUnit, R2.Unpack_if_sel_cntx0, cfg::Sec::S0, 1>();

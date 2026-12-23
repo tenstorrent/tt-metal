@@ -973,11 +973,9 @@ inline void wait_for_dest_available()
 // snapshotting the prior register value into a GPR, we recompute the canonical baseline so the
 // restore is deterministic and order-independent.
 // Callers release UNPACK_SYNC after this returns, so configure_unpack_AB doesn't race these config writes.
-inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint32_t unpack_dst_format)
+inline void unpack_to_dest_tile_done(std::uint32_t &context_id, [[maybe_unused]] const std::uint32_t unpack_dst_format)
 {
     t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-    TT_SETDMAREG(0, LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT), 0, LO_16(p_gpr_unpack::TMP_LO));
-    TTI_WRCFG(p_gpr_unpack::TMP_LO, p_cfg::WRCFG_32b, UNP0_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32); // Restore canonical Z-stride
     // Restore config context
     if (context_id == 0)
     {
@@ -995,14 +993,10 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
     // bank pointers
 }
 
-inline void set_dst_write_addr(const std::uint32_t &context_id, const std::uint32_t &unpack_dst_format)
+inline void set_dst_write_addr(const std::uint32_t &context_id, [[maybe_unused]] const std::uint32_t &unpack_dst_format)
 {
     std::uint32_t dst_byte_addr = 16 * (4 + mailbox_read(ThreadId::MathThreadId)); // Apply fixed offset of 4*16 to dest address
     TTI_SETC16(SRCA_SET_Base_ADDR32, 0x0);                                         // Disable address bit swizzle
-    // Set unpacker Z-stride to the canonical baseline for unpack_dst_format. Paired with
-    // unpack_to_dest_tile_done's canonical restore; no GPR snapshot of the prior value.
-    TT_SETDMAREG(0, LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT), 0, LO_16(p_gpr_unpack::TMP_LO));
-    TTI_WRCFG(p_gpr_unpack::TMP_LO, p_cfg::WRCFG_32b, UNP0_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32);
     if (context_id == 0)
     {
         cfg_reg_rmw_tensix<THCON_SEC0_REG2_Unpack_if_sel_cntx0_RMW>(1);
