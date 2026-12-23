@@ -112,7 +112,10 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
     if device.core_grid.y == 7:
         pytest.skip()
 
-    core_x = get_group_norm_core_x(C, use_welford=False)
+    # The caller-supplied masks below force the negative-mask path, and they need channel cores that divide
+    # num_groups, so this stays on 8 columns on every arch. Blackhole's 10 columns leave the choice to the op's L1
+    # check; test_group_norm_sharded_split_groups_negative_mask covers that path.
+    core_x = 8
     core_y = 8
     grid_size = ttnn.CoreGrid(y=core_y, x=core_x)
 
@@ -136,17 +139,14 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
         layout=ttnn.ROW_MAJOR_LAYOUT,
     )
 
-    # Generate masks; groups that span channel cores (groups not divisible by grid_size.x) use group_norm's own.
-    input_mask_tensor = None
-    input_negative_mask_tensor = None
-    if num_groups % grid_size.x == 0:
-        input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B)
-        input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
+    # Generate input mask
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
-        input_negative_mask_tensor = ttnn.create_group_norm_input_negative_mask(
-            C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B
-        )
-        input_negative_mask_tensor = ttnn.to_device(input_negative_mask_tensor, device)
+    input_negative_mask_tensor = ttnn.create_group_norm_input_negative_mask(
+        C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B
+    )
+    input_negative_mask_tensor = ttnn.to_device(input_negative_mask_tensor, device)
 
     gamma = ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.x)
     beta = ttnn.create_group_norm_weight_bias_rm(torch_bias, C, grid_size.x)

@@ -3059,8 +3059,23 @@ def test_group_norm_sharded_split_groups(device, C, num_groups, grid_x, grid_y, 
         (320, 32, 5, 1, ttnn.ShardOrientation.ROW_MAJOR, False, False, "at least 2 cores per batch"),
         # Groups of 96 on 32-channel cores: group 0 covers cores 0, 1 and 2.
         (192, 2, 6, 8, ttnn.ShardOrientation.ROW_MAJOR, False, False, "spans more than 2 channel cores"),
+        # A 3-core group together with each setting above: that setting is reported, as it is for TILE input. ROW_MAJOR
+        # input sizes the CBs in ttnn.group_norm before the factory runs, and that sizing used to build the split layout
+        # first and fail on the 3-core group instead.
+        (192, 2, 8, 6, ttnn.ShardOrientation.COL_MAJOR, False, False, "need a ROW_MAJOR shard orientation"),
+        (192, 2, 6, 8, ttnn.ShardOrientation.ROW_MAJOR, False, True, "need input_mask=None"),
+        (192, 2, 6, 1, ttnn.ShardOrientation.ROW_MAJOR, False, False, "at least 2 cores per batch"),
     ],
-    ids=["welford", "col_major", "input_mask", "one_core_column", "group_on_3_cores"],
+    ids=[
+        "welford",
+        "col_major",
+        "input_mask",
+        "one_core_column",
+        "group_on_3_cores",
+        "col_major_group_on_3_cores",
+        "input_mask_group_on_3_cores",
+        "one_core_column_group_on_3_cores",
+    ],
 )
 def test_group_norm_sharded_split_groups_rejects(
     device, expect_error, C, num_groups, grid_x, grid_y, orientation, use_welford, with_mask, message
@@ -3163,10 +3178,10 @@ def test_group_norm_sharded_split_groups_program_cache(device):
     assert cache_entries[1] == cache_entries[0], f"second call did not hit the program cache: {cache_entries}"
 
 
-# Groups that span channel cores with the op's own negative-mask overlap (#40280). As in
-# test_group_norm_auto_negative_mask_synthesis, the L1 ballast leaves the overlap as the only layout that fits, so the
-# first call takes it and adds its own program cache entry, asserted below. 448 KB/core sits inside the range that
-# forces it on a 10x8 grid (about 300-600 KB for this shape). The second call, without ballast, takes the normal path.
+# Groups that span channel cores with the op's own negative-mask overlap (#40280). ttnn.group_norm takes the overlap only
+# when the normal layout's circular buffers do not fit in the free L1. The test measures what the normal layout needs
+# (a dry run) and the free L1 (from the allocator), fills L1 with a ballast tensor until the free space sits between
+# what the two layouts need, and checks with a second dry run that the op now picks the smaller layout.
 @pytest.mark.requires_grid_size((10, 8))
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE_SDXL_BG_N_MASK, indirect=True)
 def test_group_norm_sharded_split_groups_negative_mask(device):
@@ -3179,10 +3194,11 @@ def test_group_norm_sharded_split_groups_negative_mask(device):
     torch_output = torch_output.permute(0, 2, 3, 1).reshape(N, 1, H * W, C)
 
     shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    shard_shape = (N * H * W // grid_y, C // grid_x)
     sharded_mem_config = ttnn.MemoryConfig(
         ttnn.types.TensorMemoryLayout.BLOCK_SHARDED,
         ttnn.types.BufferType.L1,
-        ttnn.ShardSpec(shard_grid, (N * H * W // grid_y, C // grid_x), ttnn.ShardOrientation.ROW_MAJOR),
+        ttnn.ShardSpec(shard_grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
     )
     gamma_t, beta_t = (
         ttnn.from_torch(
@@ -3194,31 +3210,21 @@ def test_group_norm_sharded_split_groups_negative_mask(device):
         )
         for parameter in (torch_weight, torch_bias)
     )
+    # Program circular buffers start here; L1 tensors grow down from the top of L1 towards them.
+    cb_base = ttnn._ttnn.reports.get_device_info(device).address_at_first_l1_cb_buffer
 
-    def run(ballast_kb):
+    def upload_input():
         # A fresh input per call: the op writes its output over the input's L1 shard.
-        tt_input = ttnn.from_torch(
+        return ttnn.from_torch(
             torch_input.permute(0, 2, 3, 1).reshape(N, 1, H * W, C),
             dtype=ttnn.DataType.BFLOAT16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=device,
             memory_config=sharded_mem_config,
         )
-        ballast = None
-        if ballast_kb > 0:
-            ballast_cols = 512  # bf16, so ballast_kb rows of 1 KB per core
-            ballast = ttnn.from_torch(
-                torch.zeros((1, 1, ballast_kb * grid_y, ballast_cols * grid_x), dtype=torch.bfloat16),
-                dtype=ttnn.DataType.BFLOAT16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=device,
-                memory_config=ttnn.MemoryConfig(
-                    ttnn.types.TensorMemoryLayout.BLOCK_SHARDED,
-                    ttnn.types.BufferType.L1,
-                    ttnn.ShardSpec(shard_grid, (ballast_kb, ballast_cols), ttnn.ShardOrientation.ROW_MAJOR),
-                ),
-            )
-        tt_output = ttnn.group_norm(
+
+    def group_norm(tt_input):
+        return ttnn.group_norm(
             tt_input,
             num_groups=num_groups,
             weight=gamma_t,
@@ -3226,20 +3232,61 @@ def test_group_norm_sharded_split_groups_negative_mask(device):
             memory_config=sharded_mem_config,
             core_grid=ttnn.CoreGrid(y=grid_y, x=grid_x),
         )
+
+    def cb_bytes(tt_input):
+        """Per-core L1 of the circular buffers group_norm picks for tt_input with L1 as it is now. A NO_DISPATCH
+        capture builds that program without running it, so the input is left as it is."""
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+        try:
+            group_norm(tt_input)
+        finally:
+            graph = ttnn.graph.end_graph_capture()
+        return ttnn.graph.extract_resource_usage_per_core(graph).peak_dataflow_buffer
+
+    def run(tt_input):
+        tt_output = group_norm(tt_input)
         ttnn.synchronize_device(device)
-        if ballast is not None:
-            ttnn.deallocate(ballast)
         output = ttnn.to_torch(tt_output)
         ttnn.deallocate(tt_output)
         return output
 
-    entries_before = device.num_program_cache_entries()
-    overlap_output = run(ballast_kb=448)
+    tt_input = upload_input()
+    normal_cb_bytes = cb_bytes(tt_input)
+    normal_output = run(tt_input)
+
+    # The overlap swaps the full-shard untilize CB for a negative-mask CB of a few tiles, so it needs almost one input
+    # shard less. Aim the free L1 half a shard below what the normal layout needs: the normal layout no longer fits,
+    # the overlap does, with over 100 KB to spare either way on this shape. The ballast goes below the live input and
+    # lowers the free L1 by its own size.
+    tt_input = upload_input()
+    free_l1 = device.lowest_occupied_compute_l1_address() - cb_base
+    shard_bytes = shard_shape[0] * shard_shape[1] * 2  # bf16
+    ballast_cols = 512  # bf16, so rows of 1 KB per core
+    ballast_rows = -(-(free_l1 - (normal_cb_bytes - shard_bytes // 2)) // (ballast_cols * 2))
+    assert ballast_rows > 0, f"only {free_l1} B of L1 free, the normal layout needs {normal_cb_bytes} B"
+    ballast = ttnn.from_torch(
+        torch.zeros((1, 1, ballast_rows * grid_y, ballast_cols * grid_x), dtype=torch.bfloat16),
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(
+            ttnn.types.TensorMemoryLayout.BLOCK_SHARDED,
+            ttnn.types.BufferType.L1,
+            ttnn.ShardSpec(shard_grid, (ballast_rows, ballast_cols), ttnn.ShardOrientation.ROW_MAJOR),
+        ),
+    )
+    try:
+        overlap_cb_bytes = cb_bytes(tt_input)
+        # Only the overlap needs less than the normal layout.
+        assert overlap_cb_bytes < normal_cb_bytes, (
+            f"ballast did not force the negative-mask overlap: {overlap_cb_bytes} B of CBs with {ballast_rows} KB of "
+            f"ballast, {normal_cb_bytes} B without"
+        )
+        overlap_output = run(tt_input)
+    finally:
+        ttnn.deallocate(ballast)
+
     assert_numeric_metrics(
         torch_output, overlap_output, pcc_threshold=0.9999, rtol=0.065, atol=0.065, frobenius_threshold=0.016
     )
-    normal_output = run(ballast_kb=0)
-    # The overlap path is a different program, so each call adds its own cache entry; with no overlap both would
-    # share one.
-    assert device.num_program_cache_entries() == entries_before + 2, "ballast did not force the negative-mask overlap"
     assert torch.equal(overlap_output, normal_output), "negative-mask and normal split paths differ"
