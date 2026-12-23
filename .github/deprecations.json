@@ -187,6 +187,38 @@
       "introduced_by_pr": 65577,
       "grace": "4w",
       "owners": ["ezaiakinTT"]
+    },
+    {
+      "id": "ttnn-gather-sparse-grad",
+      "description": "The sparse_grad argument of ttnn.gather (Python) and the ttnn::gather overload that takes bool sparse_grad (C++) are deprecated (tt-metal#64304); call gather without it. Only false was ever accepted. The Python binding warns with FutureWarning through the shared helper when sparse_grad is passed. The C++ overload is not marked [[deprecated]] yet because tt-mlir calls it from its runtime and EmitC output and builds with -Werror, so the attribute would break its build; it gets the attribute, or is removed, once tt-mlir stops passing the argument. The cleanup PR deletes the bool overload from gather.hpp and gather.cpp, the sparse_grad argument and gather_with_deprecation_warning in gather_nanobind.cpp, tests/ttnn/unit_tests/gtests/test_gather_sparse_grad_compat.cpp, and test_gather_deprecated_sparse_grad in test_gather.py.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/data_movement/gather/gather.hpp",
+        "ttnn/cpp/ttnn/operations/data_movement/gather/gather.cpp",
+        "ttnn/cpp/ttnn/operations/data_movement/gather/gather_nanobind.cpp",
+        "tests/ttnn/unit_tests/gtests/test_gather_sparse_grad_compat.cpp",
+        "tests/ttnn/unit_tests/operations/data_movement/test_gather.py"
+      ],
+      "introduced_by_pr": 69744,
+      "deprecated_in": "0.85",
+      "grace": "4w",
+      "owners": ["abdulla-TT"]
+    },
+    {
+      "id": "moreh-softmax-family",
+      "description": "ttnn.moreh_softmax, ttnn.moreh_softmin, ttnn.moreh_logsoftmax and their backwards ttnn.moreh_softmax_backward, ttnn.moreh_softmin_backward and ttnn.moreh_logsoftmax_backward (Python), and the ttnn:: functions of the same names (C++), are deprecated. Replacements: ttnn.softmax for moreh_softmax, ttnn.softmax of the negated input for moreh_softmin, and ttml.ops.unary.log_softmax in tt-train for moreh_logsoftmax. For the last dimension, tt-train's ttml.ops.metal.softmax_backward replaces moreh_softmax_backward and its negation replaces moreh_softmin_backward; moreh_logsoftmax_backward has no drop-in replacement (ttml.ops.unary.log_softmax computes that gradient through autograd). The cleanup PR removes the backward ops only once tt-train's ttml.ops.metal.softmax_backward covers what they support beyond that (other axes, BFP8 inputs and a preallocated input_grad; a composite is fine, and its arguments follow tt-train's conventions rather than copying moreh's) and carries over moreh's backward test cases, as agreed in the tt-metal#70511 review and tracked in tt-metal#70847. tt-train was the only in-repo production caller and moved off them in tt-metal#69685. C++ callers get [[deprecated]]; Python callers get a FutureWarning through the shared helper. The cleanup PR deletes both ops (moreh_softmax and moreh_softmax_backward: their device operations, program factories and backward kernels, the bindings and the MorehSoftmaxOp and MorehSoftmaxBackwardOp enums, and the ttnn.operations.moreh aliases and golden functions), their tests (the unit and nightly moreh softmax, softmin and logsoftmax tests, the softmax cases in test_moreh_zero_divisor_guards.py, and the comparison-mode tests and alias entries that use them), and their entries in scripts/detect_undocumented_ttnn_ops.py, tests/sweep_framework/Allops.txt and tests/ttnn/profiling/ops_for_profiling.py. It moves the forward kernels in ttnn/cpp/ttnn/operations/moreh/moreh_softmax/device/kernels instead of deleting them: ttnn.softmax's general W, H and C program factories JIT them through SOFTMAX_KERNEL_PATH_GENERAL, so the cleanup moves them next to those factories and updates that path and the kernel list in ttnn/cpp/ttnn/operations/moreh/CMakeLists.txt.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/moreh/moreh_softmax/moreh_softmax.hpp",
+        "ttnn/cpp/ttnn/operations/moreh/moreh_softmax/moreh_softmax_nanobind.cpp",
+        "ttnn/cpp/ttnn/operations/moreh/moreh_softmax_backward/moreh_softmax_backward.hpp",
+        "ttnn/cpp/ttnn/operations/moreh/moreh_softmax_backward/moreh_softmax_backward_nanobind.cpp",
+        "ttnn/ttnn/operations/moreh.py"
+      ],
+      "introduced_by_pr": 70511,
+      "deprecated_in": "0.86",
+      "grace": "4w",
+      "owners": [
+        "mdragulaTT"
+      ]
     }
   ]
 }

@@ -433,7 +433,7 @@ class Llama(AbstractModuleBase):
         return _build_hf_spec(config, parameter_names, root=root)
 
 
-from .safetensors_loader import _build_hf_spec, load_from_safetensors, patch_hf_config
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 from .flops import calculate_flops_per_token
 
 __all__ = [
