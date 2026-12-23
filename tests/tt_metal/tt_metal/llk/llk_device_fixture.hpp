@@ -75,6 +75,7 @@ struct TtsimUnsupportedTest {
 inline constexpr TtsimUnsupportedTest kTtsimUnsupportedTests[] = {
     // ttsim exits the process (UnsupportedFunctionality).
     {"LLKQuasarMeshDeviceSingleCardFixture.ComputeSpecialValueFlags", "Quasar STICKY_BITS (0x88) is not modeled"},
+    {"LLKQuasarMeshDeviceSingleCardFixture.ComputeSpecialValueFlagsSfpu", "Quasar STICKY_BITS (0x88) is not modeled"},
     {"LLKMeshDeviceFixture.TensixComputeDropout", "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
     {"LLKMeshDeviceFixture.TensixComputeDropoutAfterFpuAdd", "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
     {"SingleCoreSfpuCompute/SingleCoreSingleMeshDeviceSfpuRandomParameterizedFixture.*",

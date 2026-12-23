@@ -19,34 +19,21 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "tests/tt_metal/tt_metal/test_kernels/compute/compute_special_value_flags.h"
 
 namespace tt::tt_metal {
+namespace {
 
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, ComputeSpecialValueFlags) {
+// Outside the valid flag range, with all flag bits clear so a masked check cannot pass on unwritten data.
+constexpr uint32_t kUnwrittenFlags = 0xDEAD0000;
+
+// With no snapshots the kernel runs SFPU arithmetic. Otherwise it decodes the supplied snapshots,
+// replacing the first with a register read if a nonzero test pattern was supplied.
+void run_flags_kernel(
+    distributed::MeshDevice& device, std::vector<uint32_t>& result, uint32_t test_pattern, uint32_t num_snapshots) {
     constexpr CoreCoord core = {0, 0};
-    // Distinct packer, FPU and SFPU fields, including the software-writable bit 7.
-    constexpr uint32_t test_pattern = 0xFACE;
-    struct Snapshot {
-        uint32_t raw;
-        uint32_t fpu;
-        uint32_t sfpu;
-        uint32_t packer;
-    };
-    constexpr std::array snapshots{
-        Snapshot{test_pattern, 0xC, 0xE, 0xFA},
-        Snapshot{0x0000, 0x0, 0x0, 0x00},
-        Snapshot{0x0070, 0x7, 0x0, 0x00},
-        Snapshot{0x000F, 0x0, 0xF, 0x00},
-        Snapshot{0xFF00, 0x0, 0x0, 0xFF},
-        Snapshot{0x0080, 0x8, 0x0, 0x00},
-        Snapshot{0xFFFF, 0xF, 0xF, 0xFF},
-        Snapshot{0xFFFF0000, 0x0, 0x0, 0x00},
-    };
-    // Four register results followed by (raw, FPU, SFPU, packer) for each snapshot.
-    constexpr uint32_t num_results = 4 + 4 * snapshots.size();
-    constexpr uint32_t result_bytes = num_results * sizeof(uint32_t);
-
-    auto& device = this->device();
+    const auto num_results = result.size();
+    const uint32_t result_bytes = num_results * sizeof(uint32_t);
     const NodeCoord node(core.x, core.y);
     const KernelSpecName compute{"compute"};
 
@@ -82,16 +69,10 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, ComputeSpecialValueFlags) {
     const uint32_t result_l1_addr =
         result_buffer->address() + device.allocator()->get_bank_offset(BufferType::L1, bank_id);
 
-    std::vector<uint32_t> result(num_results, 0xDEADBEEF);
-    // The kernel supplies the first snapshot from the hardware register.
-    for (uint32_t i = 1; i < snapshots.size(); ++i) {
-        result[4 + 4 * i] = snapshots[i].raw;
-    }
-    slow_dispatch::WriteToL1(device, core, result_l1_addr, result);
+    ASSERT_TRUE(slow_dispatch::WriteToL1(device, core, result_l1_addr, result));
 
     ProgramRunArgs params;
 
-    // Pass runtime args to the kernel
     params.kernel_run_args = {
         ProgramRunArgs::KernelRunArgs{
             .kernel = compute,
@@ -100,7 +81,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, ComputeSpecialValueFlags) {
                 {
                     {"result_l1_addr", result_l1_addr},
                     {"test_pattern", test_pattern},
-                    {"num_snapshots", static_cast<uint32_t>(snapshots.size())},
+                    {"num_snapshots", num_snapshots},
                 }),
         },
     };
@@ -109,23 +90,74 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, ComputeSpecialValueFlags) {
 
     LaunchProgram(device, std::move(program));
 
-    slow_dispatch::ReadFromL1(device, core, result_l1_addr, result_bytes, result);
-
+    ASSERT_TRUE(slow_dispatch::ReadFromL1(device, core, result_l1_addr, result_bytes, result));
     ASSERT_EQ(result.size(), num_results);
+}
 
-    EXPECT_EQ(result[0], 0u) << "Initial clear failed";
-    EXPECT_EQ(result[1], test_pattern) << "Incorrect register read";
-    EXPECT_EQ(result[2], test_pattern) << "Reading modified the sticky flags";
-    EXPECT_EQ(result[3], 0u) << "Final clear failed";
+}  // namespace
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, ComputeSpecialValueFlags) {
+    using namespace special_value_flags;
+    // Distinct packer, FPU and SFPU fields, including the software-writable bit 7.
+    constexpr uint32_t test_pattern = 0xFACE;
+    std::vector<uint32_t> result(snapshot_offset(1), kUnwrittenFlags);
+    ASSERT_NO_FATAL_FAILURE(run_flags_kernel(device(), result, test_pattern, 1));
+    EXPECT_EQ(result[InitialClear], 0u) << "Initial clear failed";
+    EXPECT_EQ(result[FirstRead], test_pattern) << "Incorrect register read";
+    EXPECT_EQ(result[SecondRead], test_pattern) << "Reading modified the sticky flags";
+    EXPECT_EQ(result[FinalClear], 0u) << "Final clear failed";
+
+    constexpr uint32_t offset = snapshot_offset(0);
+    EXPECT_EQ(result[offset + Raw], test_pattern);
+    EXPECT_EQ(result[offset + Fpu], 0xCu);
+    EXPECT_EQ(result[offset + Sfpu], 0xEu);
+    EXPECT_EQ(result[offset + Packer], 0xFAu);
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, ComputeSpecialValueFlagsExtraction) {
+    using namespace special_value_flags;
+    struct Snapshot {
+        uint32_t raw;
+        uint32_t fpu;
+        uint32_t sfpu;
+        uint32_t packer;
+    };
+    constexpr std::array snapshots{
+        Snapshot{0x0000, 0x0, 0x0, 0x00},
+        Snapshot{0x0070, 0x7, 0x0, 0x00},
+        Snapshot{0x000F, 0x0, 0xF, 0x00},
+        Snapshot{0xFF00, 0x0, 0x0, 0xFF},
+        Snapshot{0x0080, 0x8, 0x0, 0x00},
+        Snapshot{0xFACE, 0xC, 0xE, 0xFA},
+        Snapshot{0xFFFF, 0xF, 0xF, 0xFF},
+        Snapshot{0xFFFF0000, 0x0, 0x0, 0x00},
+    };
+    std::vector<uint32_t> result(snapshot_offset(snapshots.size()), kUnwrittenFlags);
+    for (uint32_t i = 0; i < snapshots.size(); ++i) {
+        result[snapshot_offset(i) + Raw] = snapshots[i].raw;
+    }
+    ASSERT_NO_FATAL_FAILURE(run_flags_kernel(device(), result, /*test_pattern=*/0, snapshots.size()));
 
     for (uint32_t i = 0; i < snapshots.size(); ++i) {
         SCOPED_TRACE(::testing::Message() << "Snapshot " << snapshots[i].raw);
-        const uint32_t offset = 4 + 4 * i;
-        EXPECT_EQ(result[offset], snapshots[i].raw);
-        EXPECT_EQ(result[offset + 1], snapshots[i].fpu);
-        EXPECT_EQ(result[offset + 2], snapshots[i].sfpu);
-        EXPECT_EQ(result[offset + 3], snapshots[i].packer);
+        const uint32_t offset = snapshot_offset(i);
+        EXPECT_EQ(result[offset + Raw], snapshots[i].raw);
+        EXPECT_EQ(result[offset + Fpu], snapshots[i].fpu);
+        EXPECT_EQ(result[offset + Sfpu], snapshots[i].sfpu);
+        EXPECT_EQ(result[offset + Packer], snapshots[i].packer);
     }
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, ComputeSpecialValueFlagsSfpu) {
+    using namespace special_value_flags;
+    constexpr uint32_t sfpu_infinity = 1u << 2;
+    std::vector<uint32_t> result(ArithmeticWords, kUnwrittenFlags);
+    ASSERT_NO_FATAL_FAILURE(run_flags_kernel(device(), result, /*test_pattern=*/0, /*num_snapshots=*/0));
+    EXPECT_EQ(result[FiniteControl], 0u) << "1 * 1 raised a flag";
+    EXPECT_EQ(result[InfinityProduct] & sfpu_infinity, sfpu_infinity)
+        << "+Inf * 1 did not raise the SFPU infinity flag";
+    EXPECT_EQ(result[FiniteProduct], result[InfinityProduct]) << "1 * 1 changed the sticky SFPU flags";
+    EXPECT_EQ(result[AfterClear], 0u) << "Clear did not reset arithmetic flags";
 }
 
 }  // namespace tt::tt_metal

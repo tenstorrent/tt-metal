@@ -296,7 +296,9 @@ inline void _llk_math_dest_section_done_()
  * @brief Read the shared sticky flags without clearing them.
  *
  * @return Raw STICKY_BITS snapshot, including the SFPU, FPU, and packer fields.
- * @note The read does not wait for in-flight Tensix instructions to complete.
+ * @note The read does not wait for producers. Synchronize with PACK and any isolated SFPU
+ * thread so the work being sampled has been issued and completed. A free Dest section is
+ * not proof that PACK has finished the preceding section.
  */
 inline std::uint32_t _llk_math_get_compute_special_value_flags_()
 {
@@ -306,7 +308,8 @@ inline std::uint32_t _llk_math_get_compute_special_value_flags_()
 /**
  * @brief Clear all sticky flags, including the SFPU, FPU, and packer fields.
  *
- * @note The write does not wait for in-flight Tensix instructions to complete.
+ * @note The write does not wait for producers. Order the clear after all prior work has
+ * completed and before new work starts, including on PACK and any isolated SFPU thread.
  */
 inline void _llk_math_clear_compute_special_value_flags_()
 {
