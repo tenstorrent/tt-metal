@@ -40,6 +40,7 @@ import os
 from typing import Callable, Optional
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.experimental.glm53.tt.common import (
@@ -310,6 +311,11 @@ class GLM53DecodeStage:
                 ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify, moe_service=moe_service
             )
         assert block or not verify or not self.tail or self.mtp is not None, "the verify step drafts with the MTP head"
+        if moe_service is not None and verify:
+            from models.experimental.glm53.tt.decode.persistent_moe import link_prefetch
+
+            n = link_prefetch(self.layers + ([self.mtp.layer] if self.mtp is not None else []))
+            logger.info(f"stage {layer_ids[0]}-{layer_ids[-1]}: {n} layers' attention weights prefetched into L1")
         if block and last:
             k = block - 1
             # row r's index (fp32 TILE [1, 1, 1, T]): the accept logic's one-hot / forced-draft masks

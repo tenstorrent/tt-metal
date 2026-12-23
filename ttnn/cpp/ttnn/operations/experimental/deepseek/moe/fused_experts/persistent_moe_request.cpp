@@ -15,8 +15,12 @@ Tensor persistent_moe_request(
     const Tensor& partials,
     const std::optional<Tensor>& streams,
     const std::optional<Tensor>& post,
-    const std::optional<Tensor>& comb) {
-    return ttnn::prim::persistent_moe_request(input_tensor, layer, request_socket, partials, streams, post, comb);
+    const std::optional<Tensor>& comb,
+    const std::vector<Tensor>& prefetch_src,
+    const std::vector<Tensor>& prefetch_dst,
+    const std::vector<std::vector<uint32_t>>& prefetch_order) {
+    return ttnn::prim::persistent_moe_request(
+        input_tensor, layer, request_socket, partials, streams, post, comb, prefetch_src, prefetch_dst, prefetch_order);
 }
 
 }  // namespace ttnn::experimental::deepseek::moe

@@ -582,6 +582,8 @@ class GLM53MLADecode:
         # the verify step's o_proj: matmul_decode on the [2, 32]-tile row, W_o as DRAM slabs (a copy: built before
         # DecodeLinear frees the interleaved weight)
         self.verify = verify
+        self.prefetched = False  # init_prefetch: the verify step's projections come from L1, filled before it
+        self.l1_qkv_a = self.l1_q_b = self.l1_uk = self.l1_uv = self.l1_o = None
         self.o_v = MatmulDecodeDram(ctx, self.w_o) if verify else None
         if ATTN_L1_W:
             self.o_mm = MatmulDecode(ctx, self.w_o, resident=True)
@@ -688,6 +690,39 @@ class GLM53MLADecode:
         self.selected_v = ctx.upload(torch.zeros(1, 1, tokens * self.topk, self.kvl + self.rope), ttnn.bfloat16, RM)
         # W_uv per head: o_lat [1, h, T, kv_lora] @ W_uv_h -> [1, h, T, vd] (block diagonal over the heads)
         self.uv_v = MatmulDecodeDram(ctx, self.w_uv_cat, batch=self.heads)
+
+    def init_prefetch(self) -> None:
+        """The verify step reads its projections from L1 slots (one set per stage, shared by its layers) that the MoE
+        server's request of the layer before fills from DRAM while the MoE runs (``ServedMoE.prefetch``): that layer
+        must run right before this one in every step. The qkv weights get a second DRAM copy, one shard per core."""
+        from models.experimental.glm53.tt.decode import qkv_core_sharded as cs
+
+        assert self.verify and not self.prefetched, "the prefetch serves the verify step's weights, once"
+        ctx, idx = self.ctx, self.w_idx_q if self.own_indexer else None
+        slots = ctx.__dict__.setdefault("attn_weight_slots", {})
+        src, dst, orders = [], [], []
+
+        def add(name, w, order, make):
+            key = (name, tuple(w.shape), w.dtype)
+            if key not in slots:
+                slots[key] = make()
+            src.append(w)
+            dst.append(slots[key])
+            orders.append(list(order or []))
+            return slots[key]
+
+        def add_qkv(name, arranged, dtype):
+            parts, shard_w = arranged
+            w, order = cs.prefetch_source(ctx, parts, shard_w, dtype)
+            return add(name, w, order, lambda: cs.prefetch_slot(ctx, parts[0].shape[-2], shard_w, dtype))
+
+        self.l1_qkv_a = add_qkv("qkv_a", cs.arrange_w_qkv_a_split(ctx, self.w_qkv_a_split), self.w_qkv_a_split.dtype)
+        self.l1_q_b = add_qkv("q_b", cs.arrange_w_q_b(ctx, self.w_q_b, idx), self.w_q_b.dtype)
+        self.l1_uk = add_qkv("uk", cs.arrange_w_uk(ctx, self.w_uk_cat), self.w_uk_cat.dtype)
+        self.l1_uv = add("uv", self.uv_v.w, self.uv_v.order, self.uv_v.slot)
+        self.l1_o = add("o", self.o_v.w, self.o_v.order, self.o_v.slot)
+        self.prefetch_args = dict(prefetch_src=src, prefetch_dst=dst, prefetch_order=orders)
+        self.prefetched = True
 
     # ---------------------------------------------------------------------------------------------------------------
     def input_mem(self) -> Optional[ttnn.MemoryConfig]:
@@ -923,8 +958,8 @@ class GLM53MLADecode:
             )
         ttnn.experimental.deepseek.mla.qkv_decode(
             x,
-            self.w_qkv_a_split,
-            self.w_q_b,
+            self.l1_qkv_a if self.prefetched else self.w_qkv_a_split,
+            self.l1_q_b if self.prefetched else self.w_q_b,
             self.kv_gamma,
             step.cos_rows,
             step.sin_rows,
@@ -941,7 +976,7 @@ class GLM53MLADecode:
             cluster_axis=ctx.axis,
             q_heads_tiled=True,
             q_nope_out=self.q_mqa_v,
-            w_uk=self.w_uk_cat,
+            w_uk=self.l1_uk if self.prefetched else self.w_uk_cat,
             num_tokens=t,
             **extra,
         )
@@ -977,9 +1012,9 @@ class GLM53MLADecode:
         if not FLASH_MQA_RM_KV:
             ttnn.deallocate(kv)
         # per head o_lat[h] @ W_uv[h], folded to the token-major [T, h * vd] row and multicast to o_proj's cores
-        o = self.uv_v(o_lat, output_core_grid=self.o_v.b_grid)
+        o = self.uv_v(o_lat, output_core_grid=self.o_v.b_grid, w_l1=self.l1_uv)
         ttnn.deallocate(o_lat)
-        out = self.o_v(o)  # partial [T, D], WIDTH_SHARDED on o_proj's cores
+        out = self.o_v(o, w_l1=self.l1_o)  # partial [T, D], WIDTH_SHARDED on o_proj's cores
         ttnn.deallocate(o)
         if not reduce or ctx.tp == 1:
             return out

@@ -570,18 +570,21 @@ class GLM53PersistentMoE:
         )
         ttnn.copy_host_to_device_tensor(host, self.inputs[requester] if tensor is None else tensor)
 
-    def request(self, requester: int, layer: int, tensor=None):
+    def request(self, requester: int, layer: int, tensor=None, prefetch=None):
         """Dispatches ``requester``'s request for ``layer`` without waiting: returns the reduced block, ``[1, 1, 1,
         rows * D]`` in ``tensor``'s spec (``(rows x 32)`` tiles for several rows), on every requester chip. ``tensor`` may
-        also be the block as ``[1, 1, rows, D]`` TILE in ``(rows x 32)`` tiles, in any memory; so is the result then."""
-        return self._send(requester, self.table_rows[layer], tensor)
+        also be the block as ``[1, 1, rows, D]`` TILE in ``(rows x 32)`` tiles, in any memory; so is the result then.
+        ``prefetch``: ``persistent_moe_request``'s ``prefetch_*`` arguments, copies the requester's idle cores make while
+        the MoE runs."""
+        return self._send(requester, self.table_rows[layer], tensor, prefetch)
 
-    def _send(self, requester: int, row: int, tensor=None):
+    def _send(self, requester: int, row: int, tensor=None, prefetch=None):
         return ttnn.experimental.deepseek.moe.persistent_moe_request(
             self.inputs[requester] if tensor is None else tensor,
             layer=row,
             request_socket=self.request_tx[requester],
             partials=self.partials[requester],
+            **(prefetch or {}),
         )
 
     def block_of(self, out) -> torch.Tensor:
@@ -733,9 +736,9 @@ class MoEService:
         )
         logger.info(f"MoE server: {len(layers)} layers launched in {time.perf_counter() - t0:.0f} s")
 
-    def request(self, requester: int, layer: int, m: ttnn.Tensor) -> ttnn.Tensor:
+    def request(self, requester: int, layer: int, m: ttnn.Tensor, prefetch=None) -> ttnn.Tensor:
         assert self.server is not None, "MoEService.launch before the first request"
-        return self.server.request(requester, layer, tensor=m)
+        return self.server.request(requester, layer, tensor=m, prefetch=prefetch)
 
     def stop(self) -> None:
         if self.server is not None:
@@ -752,6 +755,7 @@ class ServedMoE:
 
     def __init__(self, service: MoEService, requester: int, layer: int):
         self.service, self.requester, self.layer = service, requester, layer
+        self.prefetch = None  # the next layer's attention weights to bring into L1 meanwhile (link_prefetch)
 
     def decode_row(self, m: ttnn.Tensor) -> ttnn.Tensor:
         return self.service.request(self.requester, self.layer, m)
@@ -759,4 +763,25 @@ class ServedMoE:
     def decode_rows(self, m: ttnn.Tensor) -> ttnn.Tensor:
         """``m`` the normed rows ``[1, 1, T, D]`` in ``[T, 32]`` tiles."""
         assert m.shape[-2] == self.service.rows, f"{m.shape[-2]} rows to a server of {self.service.rows}-row blocks"
-        return self.service.request(self.requester, self.layer, m)
+        return self.service.request(self.requester, self.layer, m, self.prefetch)
+
+
+# GLM53_PMOE_PREFETCH=0: every attention reads its projections from DRAM. Default: on for steps of up to 2 tokens (an
+# 8-token step's attention leaves no L1 for the slots).
+PREFETCH = os.environ.get("GLM53_PMOE_PREFETCH", "")
+
+
+def link_prefetch(layers: Sequence) -> int:
+    """``layers``: a stage's decoder layers in the order every verify step runs them. Each one that follows a served
+    MoE gets its attention weights from L1, brought in from DRAM while that MoE runs on the server
+    (:meth:`~.attention.GLM53MLADecode.init_prefetch`). Returns how many."""
+    n = 0
+    for prev, nxt in zip(layers, layers[1:]):
+        if not getattr(prev.mlp, "served", False) or not nxt.attn.verify:
+            continue
+        if PREFETCH == "0" or (PREFETCH == "" and prev.mlp.service.rows > 2):
+            continue
+        nxt.attn.init_prefetch()
+        prev.mlp.prefetch = nxt.attn.prefetch_args
+        n += 1
+    return n

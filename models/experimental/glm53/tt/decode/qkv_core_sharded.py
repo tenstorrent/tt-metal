@@ -16,13 +16,17 @@ The core roles (``qkv_decode_program_factory.cpp``), on the op's whole ``n_cores
   ``[s * k_piece, (s + 1) * k_piece)`` of column ``c``. The chip's slice must be ``ceil(row tiles / tp)`` columns.
 
 The rearrangement runs on the host from each chip's slice; for bfp8 / bfp4 it is exact (whole 32-wide tile columns
-move, so every 16-element shared-exponent block keeps its members)."""
+move, so every 16-element shared-exponent block keeps its members).
+
+:func:`prefetch_source` keeps the same shards in DRAM instead, one ND shard a core, for ``persistent_moe_request`` to
+copy into an L1 tensor of the layouts above (:func:`prefetch_slot`) while the MoE server runs."""
 
 from __future__ import annotations
 
 import torch
 
 import ttnn
+from models.experimental.glm53.tt.common import DRAM, _dram_banks, bank_local_shard_order, permute_shards
 
 TILE = 32
 MAX_KS = 8  # the factory's kMaxKs
@@ -56,8 +60,45 @@ def _upload(ctx, slices: list[torch.Tensor], dtype, cores, shard_w: int) -> ttnn
     )
 
 
-def core_sharded_w_q_b(ctx, w_q_b: ttnn.Tensor, idx_wq_b: ttnn.Tensor | None) -> ttnn.Tensor:
+def prefetch_slot(ctx, rows: int, shard_w: int, dtype) -> ttnn.Tensor:
+    """A zeroed L1 WIDTH_SHARDED ``[rows, n_cores * shard_w]`` tensor in the op's core layout, to prefetch into."""
     n_cores, cores = _grid(ctx.device)
+    return _upload(ctx, [torch.zeros(rows, n_cores * shard_w)] * ctx.tp, dtype, cores, shard_w)
+
+
+def prefetch_source(ctx, slices: list[torch.Tensor], shard_w: int, dtype) -> tuple[ttnn.Tensor, list[int]]:
+    """Per-chip arranged slices (whole shards; the cores past them hold no weight) -> (the DRAM tensor, one ND shard
+    ``[rows, shard_w]`` a core, each in a bank near its core; the shard each core reads)."""
+    grid = ctx.device.compute_with_storage_grid_size()
+    rows, n = slices[0].shape[-2], slices[0].shape[-1] // shard_w
+    banks = _dram_banks(ctx)
+    order = bank_local_shard_order(ctx, [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)], banks)
+    nd = ttnn.NdShardSpec(
+        ttnn.Shape([rows, shard_w]),
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))}),
+        ttnn.ShardOrientation.ROW_MAJOR,
+        ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+    )
+    w = ttnn.from_torch(
+        torch.stack([permute_shards(s, order) for s in slices])[:, None],
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=ctx.device,
+        memory_config=DRAM,
+        mesh_mapper=ctx.shard(0),
+    )
+    out = ttnn.to_memory_config(w, ttnn.MemoryConfig(ttnn.BufferType.DRAM, nd))
+    ttnn.deallocate(w)
+    return out, order
+
+
+def _pad(slices: list[torch.Tensor], cols: int) -> list[torch.Tensor]:
+    return [torch.nn.functional.pad(s, (0, cols - s.shape[-1])) for s in slices]
+
+
+def arrange_w_q_b(ctx, w_q_b: ttnn.Tensor, idx_wq_b: ttnn.Tensor | None) -> tuple[list[torch.Tensor], int]:
+    """-> (per chip the columns of the cores that hold any, the shard width)."""
+    n_cores, _ = _grid(ctx.device)
     parts = _per_chip(w_q_b)
     if idx_wq_b is not None:
         parts = [
@@ -66,23 +107,31 @@ def core_sharded_w_q_b(ctx, w_q_b: ttnn.Tensor, idx_wq_b: ttnn.Tensor | None) ->
         ]
     total_q = parts[0].shape[-1] // TILE
     t_q = -(-total_q // n_cores)
-    out = []
-    for p in parts:
-        p = p.reshape(p.shape[-2], -1)
-        out.append(torch.nn.functional.pad(p, (0, n_cores * t_q * TILE - p.shape[-1])))
-    return _upload(ctx, out, w_q_b.dtype, cores, t_q * TILE)
+    return _pad([p.reshape(p.shape[-2], -1) for p in parts], -(-total_q // t_q) * t_q * TILE), t_q * TILE
+
+
+def core_sharded_w_q_b(ctx, w_q_b: ttnn.Tensor, idx_wq_b: ttnn.Tensor | None) -> ttnn.Tensor:
+    n_cores, cores = _grid(ctx.device)
+    parts, shard_w = arrange_w_q_b(ctx, w_q_b, idx_wq_b)
+    return _upload(ctx, _pad(parts, n_cores * shard_w), w_q_b.dtype, cores, shard_w)
+
+
+def arrange_w_uk(ctx, w_uk: ttnn.Tensor) -> tuple[list[torch.Tensor], int]:
+    n_cores, _ = _grid(ctx.device)
+    parts = [p.reshape(p.shape[-2], -1) for p in _per_chip(w_uk)]
+    cols = parts[0].shape[-1] // TILE
+    t_a = -(-cols // n_cores)
+    return _pad(parts, -(-cols // t_a) * t_a * TILE), t_a * TILE
 
 
 def core_sharded_w_uk(ctx, w_uk: ttnn.Tensor) -> ttnn.Tensor:
     n_cores, cores = _grid(ctx.device)
-    parts = [p.reshape(p.shape[-2], -1) for p in _per_chip(w_uk)]
-    t_a = -(-(parts[0].shape[-1] // TILE) // n_cores)
-    out = [torch.nn.functional.pad(p, (0, n_cores * t_a * TILE - p.shape[-1])) for p in parts]
-    return _upload(ctx, out, w_uk.dtype, cores, t_a * TILE)
+    parts, shard_w = arrange_w_uk(ctx, w_uk)
+    return _upload(ctx, _pad(parts, n_cores * shard_w), w_uk.dtype, cores, shard_w)
 
 
-def core_sharded_w_qkv_a_split(ctx, w: ttnn.Tensor) -> ttnn.Tensor:
-    n_cores, cores = _grid(ctx.device)
+def arrange_w_qkv_a_split(ctx, w: ttnn.Tensor) -> tuple[list[torch.Tensor], int]:
+    n_cores, _ = _grid(ctx.device)
     parts = [p.reshape(p.shape[-2], -1) for p in _per_chip(w)]
     k, per = parts[0].shape[-2], parts[0].shape[-1] // TILE
     k_t = k // TILE
@@ -91,11 +140,17 @@ def core_sharded_w_qkv_a_split(ctx, w: ttnn.Tensor) -> ttnn.Tensor:
     kp = -(-k_t // ks)
     out = []
     for p in parts:
-        o = torch.zeros(kp * TILE, n_cores * TILE)
+        o = torch.zeros(kp * TILE, per * ks * TILE)
         for c in range(per):
             for s in range(ks):
                 r0, r1 = min(s * kp, k_t) * TILE, min((s + 1) * kp, k_t) * TILE
                 core = c * ks + s
                 o[: r1 - r0, core * TILE : (core + 1) * TILE] = p[r0:r1, c * TILE : (c + 1) * TILE]
         out.append(o)
-    return _upload(ctx, out, w.dtype, cores, TILE)
+    return out, TILE
+
+
+def core_sharded_w_qkv_a_split(ctx, w: ttnn.Tensor) -> ttnn.Tensor:
+    n_cores, cores = _grid(ctx.device)
+    parts, shard_w = arrange_w_qkv_a_split(ctx, w)
+    return _upload(ctx, _pad(parts, n_cores * shard_w), w.dtype, cores, shard_w)
