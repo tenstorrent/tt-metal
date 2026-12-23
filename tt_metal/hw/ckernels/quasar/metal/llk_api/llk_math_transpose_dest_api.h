@@ -15,8 +15,8 @@
  * programming the srcA/srcB ALU format registers from the operand's dest data format and enabling 32-bit dest
  * when EN_32BIT_DEST is set, then, depending on the mode, records the bank0 replay buffer and programs the MOP.
  *
- * @note On the 8-row arch with EN_32BIT_DEST and transpose_of_faces false, init records no replay and programs no MOP:
- * @ref llk_math_transpose_dest issues the moves from the RISC.
+ * @note On the 8-row arch with a 16-bit Dest, or with EN_32BIT_DEST and transpose_of_faces false, init records no
+ * replay and programs no MOP: @ref llk_math_transpose_dest issues the moves from the RISC.
  *
  * @note Programs @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT, so a following op
  * (datacopy/matmul/reduce/binary) sees a different tracked state and reconfigures back to default.
@@ -41,7 +41,8 @@ inline void llk_math_transpose_dest_init(const std::uint32_t operand) {
  * @tparam EN_32BIT_DEST True if dest is in 32-bit mode.
  * @param dst_index Index of the tile in the dest register to transpose in place.
  * @note Call @ref llk_math_transpose_dest_init with the same template args first; this runs the MOP it programmed or,
- * for the 8-row 32-bit faces-No mode, issues the moves itself.
+ * for both 8-row 16-bit modes (faces Yes and faces No), the 8-row 32-bit faces-No mode and the 4-row 32-bit faces-Yes
+ * mode, issues the moves itself and runs no MOP.
  */
 template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
 inline void llk_math_transpose_dest(const std::uint32_t dst_index) {
