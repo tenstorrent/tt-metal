@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """Vision tower (TtVisionTower) vs HF Glm5NextVisionModel with the real ``model.visual.*`` weights (tests 1 and 2) or
-synthetic ones (test 3).
+synthetic ones (test 3). Tests 1 and 2 run on GLM-5.3-Flash's checkpoint and, with $GLM54_HF_MODEL, on GLM-5.4's:
+Flash's tower projecting to 6144 without the SwiGLU clamp.
 
     TT_VISIBLE_DEVICES=4 pytest models/demos/glm53_flash/tests/test_vision.py -s
 
@@ -27,6 +28,10 @@ synthetic weights and patches vs HF with the same config and weights (no checkpo
 """
 
 from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -54,6 +59,7 @@ HARD_BAR_IMAGES = ("noise", "textured_shapes", "stripes")
 # the stack encoder's L1-bounded tower (DeviceVisionEncoder's tower_kw: explicit matmul configs within 512 KiB of
 # CBs per core, a 32-row SDPA q chunk, the SwiGLU gate / up as two weights)
 SERVED_TOWER_KW = dict(mm_l1_budget=512 * 1024, sdpa_chunks=(32, 1024), split_swiglu=True)
+GLM54_ENV = "GLM54_HF_MODEL"  # GLM-5.4's checkpoint directory
 
 
 def synthetic_images(size: int = 448) -> dict[str, Image.Image]:
@@ -100,16 +106,32 @@ def build_hf_vision(vcfg, weights, dtype=torch.float32):
     return hf.to(dtype).eval()
 
 
-@pytest.fixture(scope="module")
-def ref():
-    from transformers import AutoConfig, AutoProcessor
+def hf_vision_config(snapshot: Path):
+    """The checkpoint's vision config as Glm5Next's. GLM-5.4's tower (``glm_loop_vision``, not in this transformers)
+    is Glm5Next's without the SwiGLU clamp, i.e. with an infinite limit."""
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
 
-    snapshot = default_snapshot_dir()
+    v = json.loads((snapshot / "config.json").read_text())["vision_config"]
+    v.pop("model_type")
+    return Glm5NextVisionConfig(**{"swiglu_limit": float("inf"), **v})
+
+
+@pytest.fixture(scope="module", params=["flash", "glm54"])
+def ref(request):
+    from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
+
+    if request.param == "flash":
+        snapshot = default_snapshot_dir()
+    elif os.environ.get(GLM54_ENV):
+        snapshot = Path(os.environ[GLM54_ENV])
+    else:
+        pytest.skip(f"GLM-5.4 needs ${GLM54_ENV}, its checkpoint directory")
     cfg = GLM53VisionConfig.from_snapshot(snapshot)
     weights = load_vision_weights(snapshot)
-    vcfg = AutoConfig.from_pretrained(str(snapshot)).vision_config
+    vcfg = hf_vision_config(snapshot)
     hf = build_hf_vision(vcfg, weights)
-    proc = AutoProcessor.from_pretrained(str(snapshot)).image_processor
+    proc_cfg = json.loads((snapshot / "processor_config.json").read_text())["image_processor"]
+    proc = Glm5NextImageProcessor(**{k: v for k, v in proc_cfg.items() if k != "image_processor_type"})
     images = synthetic_images()
     feats = proc(images=[images[n] for n in IMAGE_NAMES], return_tensors="pt")
     pv, grid = feats["pixel_values"], feats["image_grid_thw"]
