@@ -32,7 +32,6 @@ inline void write_data(
         input_num_tiles * page_bytes,
         {},
         {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = dst_addr_l});
-    cb_l.pop_front(input_num_tiles);
 
     //  for tensor s
     cb_s.wait_front(onetile);
@@ -42,7 +41,6 @@ inline void write_data(
         onetile * page_bytes,
         {},
         {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = dst_addr_s});
-    cb_s.pop_front(onetile);
 
     // for tensor m
     cb_m.wait_front(onetile);
@@ -53,6 +51,8 @@ inline void write_data(
         {},
         {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = dst_addr_m});
     noc.async_write_barrier();
+    cb_l.pop_front(input_num_tiles);
+    cb_s.pop_front(onetile);
     cb_m.pop_front(onetile);
 }
 void kernel_main() {
