@@ -2,15 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar compressed_custom_mm: in0 [M, kt_dim * 32] (M in {1, 2, 4, 8}) x in1 [kt_dim * 32, ct_dim * 32], where
-// every in1 tile has its own MX format and zero tiles are not stored. The contract is in
-// experimental/llk_compressed_custom_mm_common.h.
-//
-// Buffers, all written to L1 verbatim by the Python test:
-//   buffer_A: in0, kt_dim tiles of two dense M x 16 faces
+// Buffers, all written to L1 already packed by the Python test:
+//   buffer_A: in0, kt_dim tiles of two M x 16 faces
 //   buffer_B: the compressed in1 stream
-//   buffer_C: one metadata word per in1 tile
-//   buffer_Res: ct_dim output tiles of two dense M x 16 faces
+//   buffer_C: the metadata, one word per in1 tile
+//   buffer_Res: ct_dim output tiles of two M x 16 faces
 
 #include <cstdint>
 
@@ -40,8 +36,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
 
     set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
-    // Same unpacker roles as matmul: in0 -> UNPACR1/SrcB, in1 -> UNPACR0/SrcA. In ARG_FIFO mode 1 the in1
-    // descriptor only provides the 32x32 tile dimensions; each tile's address and format come from the metadata.
+    // Same unpacker roles as matmul: in0 -> UNPACR1/SrcB, in1 -> UNPACR0/SrcA.
+    // The in1 descriptor only gives the 32x32 tile shape, each tile's address and format come from the metadata.
     const auto bfd_a =
         ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Unp1>(tensor_shape_A, L1_ADDRESS(params.buffer_A[0]), formats.unpack_A_src);
     const auto bfd_b = ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Unp0>(
@@ -50,11 +46,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
     _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
-    _llk_unpack_compressed_custom_mm_(
-        L1_ADDRESS(params.buffer_B[0]),
-        params.buffer_C[0], // metadata: raw byte address, the RISC-V dereferences it
-        params.KT_DIM,
-        params.CT_DIM);
+    // The metadata address is a byte address, not L1_ADDRESS(): the RISC-V reads it.
+    _llk_unpack_compressed_custom_mm_(L1_ADDRESS(params.buffer_B[0]), params.buffer_C[0], params.KT_DIM, params.CT_DIM);
     _llk_unpack_compressed_custom_mm_uninit_();
 }
 
@@ -97,7 +90,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
-    // Output tile [M, 32]: in0's rows by in1's columns.
+    // Output tile [M, 32]: the rows of in0 by the columns of in1.
     const ckernel::TensorShape output_shape =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in1_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_B);
 

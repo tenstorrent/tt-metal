@@ -14,29 +14,20 @@ using namespace ckernel;
 using namespace ckernel::trisc;
 using namespace ckernel::math;
 
-/*************************************************************************
- * LLK MATH COMPRESSED CUSTOM MM
- *************************************************************************/
-
-// Same MVMUL stream as the standard matmul with rt_dim = 1: the MOP programmed by _llk_math_matmul_init_ does one
-// Tile x Tile multiply (4 MVMULs per fidelity phase for an in0 of up to 8 rows), releases SrcA and moves Dest to the
-// next output tile. Zero weight tiles need no special case here: the unpack thread hands them over as zeroed SrcA
-// banks. Multiplying by zero costs one MOP of FPU time, but it keeps the metadata off this thread, whose RISC-V
-// loop (an L1 load and a branch per tile) was slower than the FPU work it skipped.
+// Math side of compressed_custom_mm, see experimental/llk_compressed_custom_mm_common.h.
+//
+// This is the standard matmul with rt_dim = 1, one MOP run per weight tile. Zero weight tiles need no special
+// handling here: the unpack thread sends a zeroed SrcA bank for each of them, so math does not read the metadata.
 
 /**
  * @brief Initializes addrmods and the MOP for compressed matrix multiply: Input0 (SrcB) x compressed Input1 (SrcA).
  *
- * With rt_dim = 1 the matmul reuses SrcB across the row and steps Dest by one tile, whatever ct_dim is, so the
- * configuration does not depend on ct_dim.
- *
- * @tparam MATH_FIDELITY_TYPE: Controls multiplication precision via the number of FPU fidelity phases; higher values use more of the input mantissa bits,
- * values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @param src_a_format: SrcA register format, the format every weight tile unpacks to.
- * @param src_b_format: SrcB register format.
+ * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @param src_a_format: SrcA register format (input 1), the format every weight tile unpacks to.
+ * @param src_b_format: SrcB register format (input 0).
  * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32].
- * @note On the unpack thread, pair with @ref _llk_unpack_compressed_custom_mm_init_ (T0); on the pack thread, pair
- *       with @ref _llk_pack_matmul_init_ (T2).
+ * @note On the unpack thread, pair with @ref _llk_unpack_compressed_custom_mm_init_ (T0); on the pack thread, pair with
+ *       @ref _llk_pack_matmul_init_ (T2).
  * @note @ref _llk_math_compressed_custom_mm_ runs the configured matmul.
  */
 template <ckernel::MathFidelity MATH_FIDELITY_TYPE = ckernel::MathFidelity::LoFi>
@@ -44,16 +35,16 @@ inline void _llk_math_compressed_custom_mm_init_(const DataFormat src_a_format, 
 {
     LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
 
+    // The MOP multiplies one tile, releases SrcA and steps Dest to the next output tile, for any ct_dim.
     _llk_math_matmul_init_<MATH_FIDELITY_TYPE>(src_a_format, src_b_format, 1 /*ct_dim*/, 1 /*rt_dim*/, src_b_shape, DEFAULT_TENSOR_SHAPE);
 }
 
 /**
- * @brief Does compressed matrix multiply: Output [1, ct_dim] += Input0 [1, kt_dim] x Input1 [kt_dim, ct_dim], in tiles.
+ * @brief Does compressed matrix multiply: Output [1, ct_dim] += Input0 [1, kt_dim] x Input1 [kt_dim, ct_dim].
  *
- * Accumulates the ct_dim output tiles in Dest, starting at dst_index, over all kt_dim. The unpack thread turns
- * every zero weight tile into a zeroed SrcA bank, so this multiplies every tile and does not read the metadata.
+ * Accumulates the ct_dim output tiles in Dest over kt_dim, starting at dst_index.
  *
- * @param dst_index: Index of the first output tile in Dest, in units of output tiles.
+ * @param dst_index: Tile index of the first output tile in the destination register.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values = 1 - 16.
  * @note Call @ref _llk_math_compressed_custom_mm_init_ before this function.
@@ -70,7 +61,7 @@ inline void _llk_math_compressed_custom_mm_(const std::uint32_t dst_index, const
             ckernel_template::run_bank0_sw_cntl(instrn_buffer);
         }
 
-        // Release this row's SrcB and rewind Dest to the first output tile for the next k.
+        // Release SrcB and go back to the first output tile for the next k.
         TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_ABD_F);
     }
 }
