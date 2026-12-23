@@ -7,9 +7,9 @@ import pytest
 import torch
 
 from models.demos.common.prefill.long_context_accuracy import fp64_golden as registry
-from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.golden import open_reference
+from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.golden import open_reference, products
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.golden_producer import produce
-from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.score import require_report, score
+from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.score import require_report, score, slices
 from models.demos.deepseek_v3_d_p.tests.mtp_prefill.test_glm54_fp64 import tiny_layer
 
 
@@ -160,3 +160,22 @@ def test_hidden_windows(golden, expect_error):
         torch.testing.assert_close(full.field(name)[-2:], tail.field(name), rtol=0, atol=0)
     with expect_error(ValueError, "bad hidden extent"):
         produce(cp, cp.source, ids, "bad", hidden_rows=len(ids) + 1)
+
+
+def test_boundary_and_long_request_coverage():
+    config = _TinyCheckpoint().cfg
+    for rows in (5119, 5120, 5121, 1044480):
+        fields = products(config, rows)
+        for name, (start, _) in fields.items():
+            if name.endswith(".window"):
+                assert start == rows - config.loop_window_size
+            else:
+                assert start == (1039360 if rows == 1044480 else 0)
+    probes = slices(0, 5121)
+    positions = range(5121)
+    assert [list(positions[probes[k]]) for k in ("first", "before-5120", "after-5120", "last")] == [
+        [0],
+        [5119],
+        [5120],
+        [5120],
+    ]

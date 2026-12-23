@@ -32,7 +32,8 @@ def identity(source: dict, ids: torch.Tensor, *, retain_prefix: bool) -> dict:
 
 def products(config, rows: int, retain_prefix: bool = False, hidden_rows: int = 0) -> dict[str, tuple[int, int]]:
     """Map each sampled field to (start, width). The pass-2 window is resident only at the end."""
-    lo = 0 if retain_prefix else max(0, rows - 5120)
+    # The boundary pilot must retain position zero as well as both sides of 5,120.
+    lo = 0 if retain_prefix or rows <= 5121 else rows - 5120
     width = config.kv_lora_rank + config.qk_rope_head_dim
     fields = {"mtp.kv": (lo, width), "mtp.index": (lo, config.index_head_dim)}
     if retain_prefix:
