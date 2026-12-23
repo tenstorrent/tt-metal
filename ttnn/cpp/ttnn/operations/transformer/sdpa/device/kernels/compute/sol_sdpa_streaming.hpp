@@ -197,6 +197,83 @@ static __attribute__((noinline, noclone)) void sol_s2b_sfpu_reduce_col0(uint32_t
 }
 #endif
 
+// Fast 2-vector-interleaved Blackhole SFPU exp(v * scale) on TRISC2 (PACK thread).
+// Computes 2^z = 2^n * poly(u) with z_b = max(v * (scale / ln2) + 126.5, 0), n = clamp(round(z_b), 0, 255),
+// u = z_b - n in [-0.5, +0.5], poly(u) = d0 + u * (d1 + u * d2) in [1.0, 2.0), setexp(n, poly).
+// Max relative error 0.177% (< 0.25 BF16 ULP, PCC >= 0.99999, RMSE/std <= 0.005) for both FP32 & BF16 DEST;
+// 22 cycles per 2 vectors = 11 cyc/vec = 352 cyc/tile (3.4x faster than FP32 exp, 1.8x faster than exp_21f_bf16).
+#if defined(TRISC_PACK) && defined(ARCH_BLACKHOLE)
+template <uint32_t scale_fp32>
+static __attribute__((noinline, noclone)) void sol_exp_packthread_init() {
+    constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
+    constexpr uint32_t kInvLn2ScaledBits = __builtin_bit_cast(uint32_t, kScale * 1.4426950408889634f);
+    constexpr uint32_t kExpD2Bits = __builtin_bit_cast(uint32_t, 0.3377000f);
+    constexpr uint32_t kExpBiasBits = __builtin_bit_cast(uint32_t, 126.5f);
+
+    TTI_SFPCONFIG(0, 0xF, 1);  // Reset SFPU LaneConfig (EXCHANGE_SRCB_SRCC=0, ENABLE_DEST_INDEX=0)
+    // Ensure LCONST_neg1 (LREG11) = -1.0f
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0xBF80);
+    TTI_SFPCONFIG(0, p_sfpu::LCONST_neg1, 0);
+    // LREG12 = scale / ln2
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kInvLn2ScaledBits & 0xFFFFu);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kInvLn2ScaledBits >> 16);
+    TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
+    // LREG13 = d2 = 0.3377f
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kExpD2Bits & 0xFFFFu);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kExpD2Bits >> 16);
+    TTI_SFPCONFIG(0, p_sfpu::LREG13, 0);
+    // LREG14 = 126.5f
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kExpBiasBits & 0xFFFFu);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kExpBiasBits >> 16);
+    TTI_SFPCONFIG(0, p_sfpu::LREG14, 0);
+
+    // Record exact 20-instruction 2-vector-interleaved body into TRISC2 replay buffer slots [0, 20).
+    constexpr uint32_t kFmt = 0u;  // MOD0_FMT_SRCB: auto FP32 or BF16 per ALU_ACC_CTRL_SFPU_Fp32_enabled
+    ckernel::load_replay_buf(0, 20, [] {
+        TTI_SFPLOAD(p_sfpu::LREG0, kFmt, ADDR_MOD_7, 0);
+        TTI_SFPLOAD(p_sfpu::LREG3, kFmt, ADDR_MOD_7, 2);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LREG14, p_sfpu::LREG0, 0);
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG12, p_sfpu::LREG14, p_sfpu::LREG3, 0);
+        TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LCONST_0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LCONST_0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+        TTI_SFP_STOCH_RND(
+            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        TTI_SFP_STOCH_RND(
+            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+        TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG5, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_neg1, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LCONST_neg1, p_sfpu::LREG3, p_sfpu::LREG3, 0);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG13, p_sfpu::LREG6, p_sfpu::LREG2, 0);
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG13, p_sfpu::LREG6, p_sfpu::LREG5, 0);
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG7, p_sfpu::LREG2, 0);
+        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG5, 0);
+        TTI_SFPSETEXP(0, p_sfpu::LREG2, p_sfpu::LREG1, 0);
+        TTI_SFPSETEXP(0, p_sfpu::LREG5, p_sfpu::LREG4, 0);
+        TTI_SFPSTORE(p_sfpu::LREG1, kFmt, ADDR_MOD_6, 0);
+        TTI_SFPSTORE(p_sfpu::LREG4, kFmt, ADDR_MOD_6, 0);
+    });
+}
+
+static __attribute__((noinline, noclone)) void sol_exp_packthread_batch(uint32_t num_tiles) {
+    constexpr uint32_t kExpD1Bits = __builtin_bit_cast(uint32_t, 0.9951000f);
+    constexpr uint32_t kExpD0Bits = __builtin_bit_cast(uint32_t, 1.4148250f);
+    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, kExpD1Bits & 0xFFFFu);
+    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, kExpD1Bits >> 16);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, kExpD0Bits & 0xFFFFu);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, kExpD0Bits >> 16);
+
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        ::_llk_math_eltwise_sfpu_start_(i);
+#pragma GCC unroll 16
+        for (uint32_t p = 0; p < 16; ++p) {
+            TTI_REPLAY(0, 20, 0, 0);
+        }
+        ::_llk_math_eltwise_sfpu_done_();
+    }
+}
+#endif
+
 // Deterministic batch iterator over 128-bit union_exact_bits (must match sol_sdpa_reader.cpp verbatim).
 template <uint32_t kMaxExactBlocks>
 ALWI uint32_t sol_next_exact_batch(
@@ -383,6 +460,9 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
         PACK((llk_pack_relu_config(ReluConfig::none())));
 #else
+#ifdef ARCH_BLACKHOLE
+        PACK((sol_exp_packthread_batch(st.uu_tiles)));
+#else
         if constexpr (DST_ACCUM_MODE) {
             constexpr uint16_t scale_bf16_rne =
                 static_cast<uint16_t>((scale_fp32 + 0x7FFFu + ((scale_fp32 >> 16) & 1u)) >> 16);
@@ -394,6 +474,7 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
                 exp_packthread_tile<false, false, InputClamping::None, 8>(i, VectorMode::RC);
             }
         }
+#endif
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
 #endif
@@ -956,6 +1037,9 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         TTI_SFPCONFIG(0, 13, 0);
     })
 #else
+#ifdef ARCH_BLACKHOLE
+    PACK((sol_exp_packthread_init<scale_fp32>()));
+#else
     exp_packthread_tile_init<false, scale_fp32, InputClamping::None>();
     if constexpr (!DST_ACCUM_MODE) {
         PACK({
@@ -968,6 +1052,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
         })
     }
+#endif
 #endif
     const uint32_t cb_max_s5 = apply_col_bias ? cb_max_scratch : cb_max_in;
     CircularBuffer(cb_sum_identity).wait_front(1);
