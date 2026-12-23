@@ -5153,10 +5153,13 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         # calculate_clamped_silu_glu: silu(min(gate, limit)) * clamp(up, -limit, limit), gate = t1,
         # up = t2, with the SFPU's min / max order (a NaN ranks above every value, so the clamps
         # turn it into the limit).
+        # The exact product in float64, each operand at its input as the SFPU reads it (a subnormal as 0).
         limit = CLAMPED_SILU_GLU_LIMIT
-        gate = torch.tensor(sfpu_min(float(t1), limit), dtype=torch.float32)
+        gate = sfpu_min(float(t1), limit)
+        gate = torch.tensor(0.0 if abs(gate) < 2.0**-126 else gate, dtype=torch.float64)
         up = sfpu_max(sfpu_min(float(t2), limit), -limit)
-        return float(gate * torch.sigmoid(gate) * up)
+        up = 0.0 if abs(up) < 2.0**-126 else up
+        return float((gate / (1 + torch.exp(-gate))) * up)
 
     def _silu_glu(self, t1, t2):
         # The exact product of the leaves in float64,
