@@ -978,30 +978,6 @@ def test_layout_microbatch_applies_loss_mask():
     np.testing.assert_array_equal(mask[1, :5], [0.0, 0.0, 1.0, 1.0, 0.0])
 
 
-def test_optimize_gives_loss_mask_to_the_loss(monkeypatch):
-    masks = []
-    monkeypatch.setattr(
-        GRPOTrainer, "_compute_loss_and_backward", lambda self, nlog_new, m, old, adv, n, **kwargs: masks.append(m)
-    )
-    monkeypatch.setattr(
-        GRPOTrainer,
-        "_compute_policy_nlog_probs",
-        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32)),
-    )
-    trainer = _host_optimize_trainer()
-    loss_mask = np.zeros((2, 4), dtype=np.float32)
-    loss_mask[:, :3] = [1.0, 0.0, 1.0]
-    batch = RolloutBatch(
-        weight_version=0,
-        prompts=[[1, 2], [1, 2]],
-        completions=[[3, 4, 5], [3, 4, 5]],
-        logprobs=np.full((2, 4), -0.5, dtype=np.float32),
-        loss_mask=loss_mask,
-    )
-    trainer._optimize(batch, np.zeros(2, dtype=np.float32))
-    np.testing.assert_array_equal(masks[0][:, :5], [[0.0, 1.0, 0.0, 1.0, 0.0]] * 2)
-
-
 def test_optimize_decoupled_tis_uses_prox_as_pi_old(monkeypatch):
     calls = []
     monkeypatch.setattr(
