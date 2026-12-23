@@ -7,7 +7,7 @@ import os
 import pytest
 import torch
 from helpers.constraints import (
-    get_valid_dest_accumulation_modes,
+    get_valid_dest_accumulation_modes_unpack_to_dest,
     get_valid_math_fidelities,
 )
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -100,6 +100,12 @@ BROADCAST_TYPES = [
 ]
 
 
+def binary_broadcast_dest_acc_modes(formats):
+    # TODO(#70312): drop this override once get_num_blocks_and_num_tiles_in_block stops
+    # sizing Float32 + dest_acc=No as a 32-bit Dest.
+    return get_valid_dest_accumulation_modes_unpack_to_dest(formats)
+
+
 def binary_broadcast_tile_dimensions(formats, broadcast_type, *, is_perf=False):
     tile_sizes = (
         select_perf_tile_sizes(SUPPORTED_TILE_SIZES)
@@ -142,7 +148,7 @@ def binary_broadcast_math_fidelities(format, mathop):
 @pytest.mark.quasar
 @parametrize(
     formats=BINARY_BROADCAST_FORMATS,
-    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    dest_acc=binary_broadcast_dest_acc_modes,
     mathop=[
         MathOperation.Elwadd,
         MathOperation.Elwsub,
