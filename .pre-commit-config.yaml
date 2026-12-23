@@ -72,7 +72,6 @@ repos:
           tt_metal/hw/inc/api/dataflow/noc\.h|
           tt_metal/hw/inc/internal/tensor/generated_noc_addr\.h|
           tt_metal/hw/inc/internal/tensor/transfer_noc_addr\.h|
-          tt_metal/llrt/hal/tt-1xx/blackhole/bh_hal\.cpp|
           tt_metal/llrt/hal/tt-2xx/quasar/qa_hal\.cpp|
           tt_metal/tt-llk/tests/helpers/include/barrier\.h|
           tt_metal/tt-llk/tests/helpers/include/boot\.h|
@@ -80,7 +79,7 @@ repos:
           tt_metal/tt-llk/tests/helpers/src/brisc\.cpp|
           tt_metal/tt-llk/tests/helpers/src/trisc\.cpp|
           tt_metal/tt-llk/tests/python_tests/helpers/test_config\.py|
-          tt_metal/tt-llk/tt_llk_blackhole/common/inc/cpack_common\.h|
+          tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal_lib/pack_common\.h|
           ttnn/cpp/ttnn/operations/experimental/quasar/transpose/device/kernels/dataflow/writer_unary_transpose_wh_sharded_rm\.cpp
         )$
 - repo: local
