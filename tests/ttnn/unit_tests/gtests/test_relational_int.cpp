@@ -176,6 +176,13 @@ static bool int_tensors_match(DataType dtype, const ttnn::Tensor& expected_host,
     return ttnn::allclose<int32_t>(expected_host, output_host);
 }
 
+// Quasar has no UInt32 data format, and unary_*_tile_uint32 asserts there.
+// GTEST_SKIP returns from the calling test, so this stays a macro.
+#define SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(dtype)                               \
+    if ((dtype) == DataType::UINT32 && device_->arch() == tt::ARCH::QUASAR) {    \
+        GTEST_SKIP() << "UInt32 unary comparisons are not supported on Quasar."; \
+    }
+
 template <typename Op>
 void test_relational_float_scalar_impl(
     ttnn::MeshDevice& device,
@@ -196,6 +203,7 @@ void test_relational_float_scalar_impl(
 
 TEST_P(RelationalUnaryFloatScalarFixture, EqUnaryFloatScalar) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::eq_unary(t, v); }, p.scalar_input == s, "eq_unary");
@@ -203,6 +211,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, EqUnaryFloatScalar) {
 
 TEST_P(RelationalUnaryFloatScalarFixture, NeUnaryFloatScalar) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::ne_unary(t, v); }, p.scalar_input != s, "ne_unary");
@@ -210,6 +219,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, NeUnaryFloatScalar) {
 
 TEST_P(RelationalUnaryFloatScalarFixture, GtUnaryFloatScalar) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::gt_unary(t, v); }, p.scalar_input > s, "gt_unary");
@@ -217,6 +227,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, GtUnaryFloatScalar) {
 
 TEST_P(RelationalUnaryFloatScalarFixture, LtUnaryFloatScalar) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::lt_unary(t, v); }, p.scalar_input < s, "lt_unary");
@@ -224,6 +235,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, LtUnaryFloatScalar) {
 
 TEST_P(RelationalUnaryFloatScalarFixture, GeUnaryFloatScalar) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::ge_unary(t, v); }, p.scalar_input >= s, "ge_unary");
@@ -231,6 +243,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, GeUnaryFloatScalar) {
 
 TEST_P(RelationalUnaryFloatScalarFixture, LeUnaryFloatScalar) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::le_unary(t, v); }, p.scalar_input <= s, "le_unary");
@@ -239,6 +252,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, LeUnaryFloatScalar) {
 // The public scalar-first overloads route to the tensor-scalar compare with the operands swapped.
 TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstNe) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::ne(v, t); }, s != p.scalar_input, "ne(scalar, tensor)");
@@ -246,6 +260,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstNe) {
 
 TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstGt) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::gt(v, t); }, s > p.scalar_input, "gt(scalar, tensor)");
@@ -253,6 +268,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstGt) {
 
 TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstLt) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::lt(v, t); }, s < p.scalar_input, "lt(scalar, tensor)");
@@ -262,6 +278,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstLt) {
 // gez is constantly true and lez is equality.
 TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstGe) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::ge(v, t); }, s >= p.scalar_input, "ge(scalar, tensor)");
@@ -269,6 +286,7 @@ TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstGe) {
 
 TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstLe) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::le(v, t); }, s <= p.scalar_input, "le(scalar, tensor)");
@@ -276,10 +294,13 @@ TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstLe) {
 
 TEST_P(RelationalUnaryFloatScalarFixture, ScalarFirstEq) {
     auto p = GetParam();
+    SKIP_UINT32_UNARY_COMPARE_ON_QUASAR(p.dtype);
     const auto s = static_cast<int64_t>(p.scalar_param);
     test_relational_float_scalar_impl(
         *device_, p, [](const auto& t, float v) { return ttnn::eq(v, t); }, s == p.scalar_input, "eq(scalar, tensor)");
 }
+
+#undef SKIP_UINT32_UNARY_COMPARE_ON_QUASAR
 
 INSTANTIATE_TEST_SUITE_P(
     RelationalUnaryFloatScalarTests,
@@ -366,9 +387,60 @@ TEST_F(RelationalUnaryFloatScalarFixture, ScalarFirstIntegerScalarKeepsItsValue)
     // 16777217 is not a float32 value; the old parameter compared it as 16777216.
     both(DataType::INT32, 16777216, ScalarVariant{std::int32_t{16777217}}, 1, 0, 0);
     both(DataType::INT32, 16777217, ScalarVariant{std::int32_t{16777217}}, 1, 1, 1);
-    both(DataType::UINT32, 9, ScalarVariant{std::uint32_t{5}}, 0, 1, 0);
-    both(DataType::UINT32, 5, ScalarVariant{std::uint32_t{5}}, 1, 1, 1);
-    both(DataType::UINT32, 0, ScalarVariant{std::uint32_t{5}}, 1, 0, 0);
+    // UInt32 unary comparisons assert on Quasar. Skip them there and keep the Int32 cases above.
+    if (device_->arch() != tt::ARCH::QUASAR) {
+        both(DataType::UINT32, 9, ScalarVariant{std::uint32_t{5}}, 0, 1, 0);
+        both(DataType::UINT32, 5, ScalarVariant{std::uint32_t{5}}, 1, 1, 1);
+        both(DataType::UINT32, 0, ScalarVariant{std::uint32_t{5}}, 1, 0, 0);
+    }
+}
+
+// An integer literal selects ScalarVariant's int32_t alternative. On a float tensor the compare uses
+// that integer's value. The bits of int32 5, read as a float, are a denormal, which is not >= 4.
+TEST_F(RelationalUnaryFloatScalarFixture, IntegerScalarOnFloatTensorComparesByValue) {
+    namespace qsr = ttnn::operations::experimental::quasar::binary;
+    const ttnn::Shape shape({32, 32});
+
+    const auto check = [&](DataType dtype, auto ge_op, auto eq_op, const char* api, const char* dtype_name) {
+        const auto below = ttnn::full(shape, 4.0f, dtype, ttnn::TILE_LAYOUT, *device_);
+        const auto equal = ttnn::full(shape, 5.0f, dtype, ttnn::TILE_LAYOUT, *device_);
+        const auto ones = ttnn::full(shape, 1.0f, dtype, ttnn::TILE_LAYOUT, *device_);
+        const auto zeros = ttnn::full(shape, 0.0f, dtype, ttnn::TILE_LAYOUT, *device_);
+        const auto match = [&](const Tensor& actual, const Tensor& expected, int expected_value, const char* op) {
+            const bool same = dtype == DataType::BFLOAT16
+                                  ? ttnn::allclose<::bfloat16>(ttnn::from_device(expected), ttnn::from_device(actual))
+                                  : ttnn::allclose<float>(ttnn::from_device(expected), ttnn::from_device(actual));
+            TT_FATAL(same, "{} {}(5, {}) expected {}", api, op, dtype_name, expected_value);
+        };
+        match(ge_op(below), ones, 1, "ge");
+        match(eq_op(below), zeros, 0, "eq");
+        match(eq_op(equal), ones, 1, "eq");
+    };
+
+    check(
+        DataType::BFLOAT16,
+        [](const Tensor& t) { return ttnn::ge(5, t); },
+        [](const Tensor& t) { return ttnn::eq(5, t); },
+        "ttnn",
+        "BFLOAT16");
+    check(
+        DataType::FLOAT32,
+        [](const Tensor& t) { return ttnn::ge(5, t); },
+        [](const Tensor& t) { return ttnn::eq(5, t); },
+        "ttnn",
+        "FLOAT32");
+    check(
+        DataType::BFLOAT16,
+        [](const Tensor& t) { return qsr::ge(5, t); },
+        [](const Tensor& t) { return qsr::eq(5, t); },
+        "quasar",
+        "BFLOAT16");
+    check(
+        DataType::FLOAT32,
+        [](const Tensor& t) { return qsr::ge(5, t); },
+        [](const Tensor& t) { return qsr::eq(5, t); },
+        "quasar",
+        "FLOAT32");
 }
 
 // Host side only: the scalar word the generator emits for the int32 compare kernels is the
