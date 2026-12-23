@@ -948,3 +948,6 @@ tech_reports/AdvancedPerformanceOptimizationsForModels/TraceCorrectness.md @tche
 tech_reports/real_time_profiler/ @mo-tenstorrent @yusufbashiTT
 
 /models/experimental/qwen_image_2_1/ @changh95 @uaydonat @mtairum
+
+# This branch only: request review from the branch owner on every PR into it. Do not merge to main.
+* @pavlepopovic
