@@ -180,6 +180,10 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/swiglu_packed_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/device/swiglu_packed_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/device/swiglu_packed_bw_program_factory.cpp
+    # swigluoai Elemwise Forward
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swigluoai_elemwise_fw/swigluoai_elemwise_fw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swigluoai_elemwise_fw/device/swigluoai_elemwise_fw_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swigluoai_elemwise_fw/device/swigluoai_elemwise_fw_program_factory.cpp
     # SDPA Forward
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/sdpa_fw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/device/sdpa_fw_config.cpp

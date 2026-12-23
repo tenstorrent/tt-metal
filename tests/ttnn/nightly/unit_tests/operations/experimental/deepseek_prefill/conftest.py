@@ -6,6 +6,22 @@ import os
 
 from tt_py_test_utils_common.utility_functions import is_blackhole
 
+# Quasar imports these tests. Keep them out of the native prefill CI suite.
+if os.getenv("CI") == "true" or "TT_GH_CI_INFRA" in os.environ:
+    collect_ignore = [
+        "test_deepseek_moe_post_combine_reduce.py",
+        "test_deepseek_prefill_extract.py",
+        "test_deepseek_prefill_insert.py",
+        "test_masked_bincount.py",
+        "test_moe_grouped_topk.py",
+        "test_moe_grouped_topk_row_major_weights.py",
+        "test_moe_grouped_topk_stable.py",
+        "test_moe_grouped_topk_state.py",
+        "test_moe_grouped_topk_ties.py",
+        "test_moe_hash_gate.py",
+        "test_post_combine_reduce_row_index.py",
+    ]
+
 
 def pytest_configure(config):
     config.addinivalue_line(

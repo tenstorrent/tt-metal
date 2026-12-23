@@ -3,8 +3,7 @@
 
 """GLM-5.3 MoE FFN CPU reference (plain routed MoE, no device dispatch/combine).
 
-The routing is the *same* noaux_tc gate the device uses (and that test_ttnn_moe validates the on-device
-gate against): reference.modeling_deepseek.MoEGate with scoring_func="sigmoid", topk_method="noaux_tc",
+Routing uses reference.modeling_deepseek.MoEGate with scoring_func="sigmoid", topk_method="noaux_tc",
 norm_topk_prob=True, routed_scaling_factor=route_scale. Each token's selected experts are applied with
 TorchExpert (silu-gated FFN) and summed with the shared expert. This is the mathematical MoE result
 that the distributed TtMoe (dispatch -> experts -> combine) computes, so it composes into the block
