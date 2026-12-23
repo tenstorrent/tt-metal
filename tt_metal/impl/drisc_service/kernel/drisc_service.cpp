@@ -119,12 +119,49 @@ struct alignas(256) StreamState {
         uint32_t local_sent_base;
         uint32_t remote_sent_base;
         uint32_t krow_row_bytes;
-        uint32_t dram_pos[abi::STREAM_MAX_RECV];
+        // Per receiver, except in the krow_* overlays: a KRowMajor scatter (stream_mode 3) moves every receiver
+        // together. Plan [0] is for a client alone on the seat (48 KB chunks), plan [1] for a shared seat (24 KB
+        // chunks).
+        union {
+            uint32_t dram_pos[abi::STREAM_MAX_RECV];
+            struct {
+                uint32_t krow_dram_pos;
+                uint32_t krow_chunk_bytes;  // active plan
+                uint32_t krow_boff_step;    // active plan: bytes a full chunk advances in each receiver's block
+                uint32_t krow_boff;         // offset in each receiver's current block
+                uint32_t
+                    krow_free_units;  // ring space at the slowest receiver: last scan, less what was reserved since
+                uint32_t krow_reserved_units;  // credit units reserved at every receiver since the command started
+                uint32_t krow_plan_chunk_bytes[2];
+            };
+        };
         uint32_t sent_units[abi::STREAM_MAX_RECV];
-        uint32_t wr_off[abi::STREAM_MAX_RECV];
-        uint16_t blocks_done[abi::STREAM_MAX_RECV];
-        uint16_t cur_blk[abi::STREAM_MAX_RECV];
-        uint16_t blk_off_16[abi::STREAM_MAX_RECV];
+        uint32_t wr_off[abi::STREAM_MAX_RECV];  // KRowMajor scatter: only [0] advances until the command ends
+        union {
+            uint16_t blocks_done[abi::STREAM_MAX_RECV];
+            struct {
+                uint16_t rows;  // per chunk
+                uint16_t recv;  // per chunk
+                uint16_t dma_cap;
+            } krow_plan[2];
+        };
+        union {
+            uint16_t cur_blk[abi::STREAM_MAX_RECV];
+            struct {
+                uint16_t krow_rows_per_block;
+                uint16_t krow_chunk_rows;  // active plan
+                uint16_t krow_chunk_recv;  // active plan
+                uint16_t krow_block;
+                uint16_t krow_row;
+                uint16_t krow_recv;
+                uint16_t krow_enabled;
+                uint16_t krow_active_plan;
+            };
+        };
+        union {
+            uint16_t blk_off_16[abi::STREAM_MAX_RECV];
+            uint16_t krow_plan_boff_step[2];
+        };
         uint8_t next_r;
         uint8_t done_recv;
         uint8_t flags;
@@ -386,7 +423,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
         uint32_t eff_chunk = 0u;
         bool krow_contig = false;
         if (is_krow) {
-            st.pipe.cur_blk[6] = 0u;
+            st.pipe.krow_enabled = 0u;
             const uint32_t rbytes = st.pipe.krow_row_bytes;
             if (!is_streaming && num_recv >= 1u && rbytes > 0u && rbytes <= NOC_MAX_BURST_SIZE && blk >= rbytes) {
                 const uint32_t rows_per_block = blk / rbytes;
@@ -403,51 +440,51 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
                     row_bytes == num_recv * rbytes && same_wr) {
                     krow_contig = true;
                     st.stream_mode = 3u;
-                    // Precompute sole (48 KB) and shared (24 KB) chunk plans into unused per-receiver pipe fields.
                     compute_krow_plan(
                         l1::BOUNCE_BUFFER_SIZE / 2u,
                         row_bytes,
                         rows_per_block,
                         rbytes,
                         num_recv,
-                        st.pipe.blocks_done[0],
-                        st.pipe.blocks_done[1],
-                        st.pipe.dram_pos[6],
-                        st.pipe.blk_off_16[0]);
+                        st.pipe.krow_plan[0].rows,
+                        st.pipe.krow_plan[0].recv,
+                        st.pipe.krow_plan_chunk_bytes[0],
+                        st.pipe.krow_plan_boff_step[0]);
                     compute_krow_plan(
                         abi::CHUNK_SIZE,
                         row_bytes,
                         rows_per_block,
                         rbytes,
                         num_recv,
-                        st.pipe.blocks_done[3],
-                        st.pipe.blocks_done[4],
-                        st.pipe.dram_pos[7],
-                        st.pipe.blk_off_16[1]);
-                    const uint8_t sole_cap =
-                        (raw_cap == 0u) ? compute_auto_dma_cap(st.pipe.dram_pos[6], true) : st.dma_read_cap;
-                    const uint8_t shared_cap =
-                        (raw_cap == 0u) ? compute_auto_dma_cap(st.pipe.dram_pos[7], false) : st.dma_read_cap;
-                    st.pipe.blocks_done[2] = sole_cap;
-                    st.pipe.blocks_done[5] = shared_cap;
-                    // Start active plan on sole (48 KB); accept_pipe_krow switches to shared at
-                    // cur_row==0&&cur_recv==0.
-                    st.pipe.cur_blk[0] = static_cast<uint16_t>(rows_per_block);
-                    st.pipe.cur_blk[1] = st.pipe.blocks_done[0];
-                    st.pipe.cur_blk[2] = st.pipe.blocks_done[1];
-                    st.pipe.cur_blk[3] = 0u;  // cur_block
-                    st.pipe.cur_blk[4] = 0u;  // cur_row
-                    st.pipe.cur_blk[5] = 0u;  // cur_recv
-                    st.pipe.cur_blk[6] = 1u;  // krow_contig enabled
-                    st.pipe.cur_blk[7] = 0u;  // active plan: 0 = sole (48 KB), 1 = shared (24 KB)
-                    st.pipe.dram_pos[0] = static_cast<uint32_t>(st.desc.dram_src_base);
-                    st.pipe.dram_pos[1] = st.pipe.dram_pos[6];
-                    st.pipe.dram_pos[2] = st.pipe.blk_off_16[0];
-                    st.pipe.dram_pos[3] = 0u;  // cur_boff inside current K-block slot (bytes)
-                    st.pipe.dram_pos[4] = 0u;  // cached min_free_u watermark across all receivers
-                    st.pipe.dram_pos[5] = 0u;  // cumulative KRowMajor credit units reserved across all receivers
+                        st.pipe.krow_plan[1].rows,
+                        st.pipe.krow_plan[1].recv,
+                        st.pipe.krow_plan_chunk_bytes[1],
+                        st.pipe.krow_plan_boff_step[1]);
+                    const uint8_t sole_cap = (raw_cap == 0u)
+                                                 ? compute_auto_dma_cap(st.pipe.krow_plan_chunk_bytes[0], true)
+                                                 : st.dma_read_cap;
+                    const uint8_t shared_cap = (raw_cap == 0u)
+                                                   ? compute_auto_dma_cap(st.pipe.krow_plan_chunk_bytes[1], false)
+                                                   : st.dma_read_cap;
+                    st.pipe.krow_plan[0].dma_cap = sole_cap;
+                    st.pipe.krow_plan[1].dma_cap = shared_cap;
+                    // Start active plan on sole (48 KB); accept_pipe_krow switches plans at a block start.
+                    st.pipe.krow_rows_per_block = static_cast<uint16_t>(rows_per_block);
+                    st.pipe.krow_chunk_rows = st.pipe.krow_plan[0].rows;
+                    st.pipe.krow_chunk_recv = st.pipe.krow_plan[0].recv;
+                    st.pipe.krow_block = 0u;
+                    st.pipe.krow_row = 0u;
+                    st.pipe.krow_recv = 0u;
+                    st.pipe.krow_enabled = 1u;
+                    st.pipe.krow_active_plan = 0u;
+                    st.pipe.krow_dram_pos = static_cast<uint32_t>(st.desc.dram_src_base);
+                    st.pipe.krow_chunk_bytes = st.pipe.krow_plan_chunk_bytes[0];
+                    st.pipe.krow_boff_step = st.pipe.krow_plan_boff_step[0];
+                    st.pipe.krow_boff = 0u;
+                    st.pipe.krow_free_units = 0u;
+                    st.pipe.krow_reserved_units = 0u;
                     st.dma_read_cap = sole_cap;
-                    eff_chunk = st.pipe.dram_pos[6];
+                    eff_chunk = st.pipe.krow_plan_chunk_bytes[0];
                 }
             }
         }
@@ -487,12 +524,12 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
     st.all_issued = true;
 }
 
-// Shared KRowMajor all-receiver credit watermark refresh (only scans all receivers when cached min_free_u runs dry).
+// Shared KRowMajor all-receiver credit watermark refresh (only scans all receivers when krow_free_units runs dry).
 __attribute__((noinline, optimize("Os"))) bool krow_refresh_space(StreamState& st, uint32_t need_u) {
     const uint32_t nrecv = st.desc.num_receivers;
     const uint32_t ack_base = st.ack_base;
     const uint32_t ring_u = st.pipe.ring_units;
-    const uint32_t sent_delta = st.pipe.dram_pos[5];
+    const uint32_t sent_delta = st.pipe.krow_reserved_units;
     uint32_t min_avail = ring_u;
     for (uint32_t r = 0u; r < nrecv; ++r) {
         const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
@@ -502,7 +539,7 @@ __attribute__((noinline, optimize("Os"))) bool krow_refresh_space(StreamState& s
             min_avail = avail_u;
         }
     }
-    st.pipe.dram_pos[4] = min_avail;
+    st.pipe.krow_free_units = min_avail;
     return min_avail >= need_u;
 }
 
@@ -544,14 +581,14 @@ __attribute__((noinline, optimize("Os"))) bool pipe_carve_ready(uint32_t slot) {
     const uint32_t gap_u = st.pipe.gap_units;
     const uint32_t usable = st.pipe.usable_bytes;
     if (st.stream_mode == 3u) {
-        if (st.pipe.cur_blk[3] >= total) {
+        if (st.pipe.krow_block >= total) {
             return false;
         }
-        if (st.pipe.cur_blk[4] != 0u || st.pipe.cur_blk[5] != 0u) {
+        if (st.pipe.krow_row != 0u || st.pipe.krow_recv != 0u) {
             return true;
         }
         const uint32_t need_u = blk_u + ((st.pipe.wr_off[0] + blk == usable) ? gap_u : 0u);
-        return (st.pipe.dram_pos[4] >= need_u) || krow_refresh_space(st, need_u);
+        return (st.pipe.krow_free_units >= need_u) || krow_refresh_space(st, need_u);
     }
     uint32_t r = st.pipe.next_r;
     for (uint32_t tries = 0; tries < nrecv; ++tries) {
@@ -788,24 +825,24 @@ FORCE_INLINE bool issue_krow_scatter_write(
 
 __attribute__((noinline, optimize("Os"))) static void krow_switch_plan(StreamState& st, uint32_t want_plan) {
     if (want_plan != 0u) {
-        st.pipe.cur_blk[1] = st.pipe.blocks_done[3];
-        st.pipe.cur_blk[2] = st.pipe.blocks_done[4];
-        st.dma_read_cap = static_cast<uint8_t>(st.pipe.blocks_done[5]);
-        st.pipe.dram_pos[1] = st.pipe.dram_pos[7];
-        st.pipe.dram_pos[2] = st.pipe.blk_off_16[1];
+        st.pipe.krow_chunk_rows = st.pipe.krow_plan[1].rows;
+        st.pipe.krow_chunk_recv = st.pipe.krow_plan[1].recv;
+        st.dma_read_cap = static_cast<uint8_t>(st.pipe.krow_plan[1].dma_cap);
+        st.pipe.krow_chunk_bytes = st.pipe.krow_plan_chunk_bytes[1];
+        st.pipe.krow_boff_step = st.pipe.krow_plan_boff_step[1];
     } else {
-        st.pipe.cur_blk[1] = st.pipe.blocks_done[0];
-        st.pipe.cur_blk[2] = st.pipe.blocks_done[1];
-        st.dma_read_cap = static_cast<uint8_t>(st.pipe.blocks_done[2]);
-        st.pipe.dram_pos[1] = st.pipe.dram_pos[6];
-        st.pipe.dram_pos[2] = st.pipe.blk_off_16[0];
+        st.pipe.krow_chunk_rows = st.pipe.krow_plan[0].rows;
+        st.pipe.krow_chunk_recv = st.pipe.krow_plan[0].recv;
+        st.dma_read_cap = static_cast<uint8_t>(st.pipe.krow_plan[0].dma_cap);
+        st.pipe.krow_chunk_bytes = st.pipe.krow_plan_chunk_bytes[0];
+        st.pipe.krow_boff_step = st.pipe.krow_plan_boff_step[0];
     }
-    st.pipe.cur_blk[7] = static_cast<uint16_t>(want_plan);
+    st.pipe.krow_active_plan = static_cast<uint16_t>(want_plan);
 }
 
 __attribute__((noinline, optimize("Os"))) static void finish_pipe_krow(StreamState& st, Client& client, uint32_t wr) {
     const uint32_t nrecv = st.desc.num_receivers;
-    const uint32_t sent_delta = st.pipe.dram_pos[5];
+    const uint32_t sent_delta = st.pipe.krow_reserved_units;
     for (uint32_t r = 0u; r < nrecv; ++r) {
         st.pipe.sent_units[r] += sent_delta;
         st.pipe.wr_off[r] = wr;
@@ -813,7 +850,7 @@ __attribute__((noinline, optimize("Os"))) static void finish_pipe_krow(StreamSta
         sslot[0] = st.pipe.sent_units[r];
         sslot[1] = wr;
     }
-    st.pipe.dram_pos[5] = 0u;
+    st.pipe.krow_reserved_units = 0u;
     finish_pipe_stream(st, client, wr);
 }
 
@@ -830,16 +867,16 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
     StreamState& st = streams[slot];
 
     while (!txn_ring.full()) {
-        const uint32_t cur_blk = st.pipe.cur_blk[3];
+        const uint32_t cur_blk = st.pipe.krow_block;
         if (__builtin_expect(cur_blk >= st.desc.total_blocks, 0)) {
             return ACCEPT_CMD_DONE;
         }
-        const uint32_t cur_row = st.pipe.cur_blk[4];
-        const uint32_t cur_recv = st.pipe.cur_blk[5];
+        const uint32_t cur_row = st.pipe.krow_row;
+        const uint32_t cur_recv = st.pipe.krow_recv;
         const bool at_blk_start = (cur_row | cur_recv) == 0u;
         if (at_blk_start) {
             const uint32_t want_plan = shared ? 1u : 0u;
-            if (__builtin_expect(want_plan != st.pipe.cur_blk[7], 0)) {
+            if (__builtin_expect(want_plan != st.pipe.krow_active_plan, 0)) {
                 krow_switch_plan(st, want_plan);
             }
         }
@@ -847,9 +884,9 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
             return ACCEPT_STALL_PIPE;
         }
 
-        const uint32_t rpc_rows = st.pipe.cur_blk[1];
-        const uint32_t rpc_recv = st.pipe.cur_blk[2];
-        const uint32_t rows_per_block = st.pipe.cur_blk[0];
+        const uint32_t rpc_rows = st.pipe.krow_chunk_rows;
+        const uint32_t rpc_recv = st.pipe.krow_chunk_recv;
+        const uint32_t rows_per_block = st.pipe.krow_rows_per_block;
         const uint32_t nrecv = st.desc.num_receivers;
         const uint32_t rem_rows = rows_per_block - cur_row;
         const uint32_t cur_rows = (rem_rows < rpc_rows) ? rem_rows : rpc_rows;
@@ -857,7 +894,7 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
         const uint32_t count = (rem_recv < rpc_recv) ? rem_recv : rpc_recv;
         const uint32_t rbytes = st.pipe.krow_row_bytes;
         const uint32_t bytes = __builtin_expect(cur_rows == rpc_rows && count == rpc_recv, 1)
-                                   ? st.pipe.dram_pos[1]
+                                   ? st.pipe.krow_chunk_bytes
                                    : ((cur_rows == 1u) ? (count * rbytes) : (cur_rows * st.desc.dram_recv_stride));
 
         if (shared && turn > 0u && bytes > abi::CHUNK_SIZE - turn) {
@@ -867,7 +904,7 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
         const uint32_t blk = st.desc.block_bytes;
         const uint32_t usable = st.pipe.usable_bytes;
         const uint32_t need_u = st.pipe.blk_units + ((wr + blk == usable) ? st.pipe.gap_units : 0u);
-        if (at_blk_start && __builtin_expect(st.pipe.dram_pos[4] < need_u, 0)) {
+        if (at_blk_start && __builtin_expect(st.pipe.krow_free_units < need_u, 0)) {
             if (!krow_refresh_space(st, need_u)) {
                 return ACCEPT_STALL_CREDIT;
             }
@@ -877,13 +914,13 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
             return ACCEPT_STALL_PIPE;
         }
         if (at_blk_start) {
-            st.pipe.dram_pos[4] -= need_u;
-            st.pipe.dram_pos[5] += need_u;
+            st.pipe.krow_free_units -= need_u;
+            st.pipe.krow_reserved_units += need_u;
         }
 
-        const uint32_t cur_boff = st.pipe.dram_pos[3];
-        const uint32_t chunk_src = st.pipe.dram_pos[0];
-        st.pipe.dram_pos[0] = chunk_src + bytes;
+        const uint32_t cur_boff = st.pipe.krow_boff;
+        const uint32_t chunk_src = st.pipe.krow_dram_pos;
+        st.pipe.krow_dram_pos = chunk_src + bytes;
 
         const bool rows_end = (cur_row + cur_rows == rows_per_block);
         uint32_t next_recv = cur_recv + count;
@@ -893,21 +930,21 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
             next_recv = 0u;
             const uint32_t next_row = cur_row + cur_rows;
             if (next_row == rows_per_block) {
-                st.pipe.cur_blk[4] = 0u;
-                st.pipe.dram_pos[3] = 0u;
+                st.pipe.krow_row = 0u;
+                st.pipe.krow_boff = 0u;
                 next_blk = cur_blk + 1u;
-                st.pipe.cur_blk[3] = static_cast<uint16_t>(next_blk);
+                st.pipe.krow_block = static_cast<uint16_t>(next_blk);
                 next_wr = wr + blk;
                 if (next_wr >= usable) {
                     next_wr = 0u;
                 }
                 st.pipe.wr_off[0] = next_wr;
             } else {
-                st.pipe.cur_blk[4] = static_cast<uint16_t>(next_row);
-                st.pipe.dram_pos[3] = cur_boff + ((cur_rows == rpc_rows) ? st.pipe.dram_pos[2] : (cur_rows * rbytes));
+                st.pipe.krow_row = static_cast<uint16_t>(next_row);
+                st.pipe.krow_boff = cur_boff + ((cur_rows == rpc_rows) ? st.pipe.krow_boff_step : (cur_rows * rbytes));
             }
         }
-        st.pipe.cur_blk[5] = static_cast<uint16_t>(next_recv);
+        st.pipe.krow_recv = static_cast<uint16_t>(next_recv);
 
         const bool last = (next_blk == st.desc.total_blocks);
         const uint32_t trid = txn_ring.claim_trid();
