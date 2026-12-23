@@ -71,20 +71,12 @@ computing metrics.
 `quality.vbench.*` and `quality.clip` are scored by `models/tt_dit/vbench_tt` (see its README) from
 the clips written as MP4. On a Blackhole machine they run on the device; elsewhere VBench's own CPU
 models run. `VBENCH_SCORER=cpu|tt` overrides the choice. The device scorer opens a mesh of its own,
-which needs L1_SMALL, so it cannot share the model's mesh:
+which needs L1_SMALL, so it cannot share the model's mesh: the harness closes the model's mesh, then
+scores in the same process.
 
-- Single host: the harness closes the model's mesh, then scores in the same process.
-- Multi-host (e.g. `bh-quad-4x32`), or when the caller passes its own mesh: the run writes the clips and
-  `pending_scores.json`, and its verdict is `pending` (exit code 0). Finish the run on the first host,
-  once every rank has exited:
-
-  ```bash
-  python -m models.tt_dit.tools.model_perf --score_run runs/<test id>/<timestamp>
-  ```
-
-  This scores the clips, checks their bounds and rewrites `result.json` with the final verdict and exit
-  code. In CI the step follows the `tt-run` command, as `vbench_bundle evaluate` does for the Wan2.2
-  tests.
+The harness runs on a single host. Quad Galaxy specs (`bh-quad-4x32`) are kept, but `validate` refuses
+them as unsupported for now: a multi-host run needs rank-0-only reporting and scoring after every rank
+has exited (TODO in `perf/harness.py`).
 
 ## Config fields
 

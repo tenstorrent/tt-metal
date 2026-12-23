@@ -456,6 +456,12 @@ def test_validate_and_get_reference(tmp_path, expect_error):
         harness.validate(make_spec(accuracy_mode={"scale": 3}), reference)
     with expect_error(SpecError, "accuracy_mode keys"):  # the reference's runner is checked too
         harness.validate(test, make_reference(test, accuracy_mode={"bogus": 1}))
+    with expect_error(SpecError, "does not support quad Galaxy machines yet"):
+        harness.validate(make_spec(machine_spec="bh-quad-4x32"))
+    with expect_error(SpecError, "does not support quad Galaxy machines yet"):  # the reference side too
+        harness.validate(test, make_reference(test, machine_spec="bh-quad-4x32"))
+    quad = harness.run(make_spec(machine_spec="bh-quad-4x32"), output_dir=tmp_path / "quad")
+    assert quad.verdict == "error" and FakeScaleRunner.runs == 0  # refused before anything runs
     from models.tt_dit.perf import cache
 
     with expect_error(cache.ReferenceNotCached, "--rerun_reference"):
@@ -493,8 +499,6 @@ def test_finish_result_verdicts(tmp_path):
     assert result.verdict == "pass" and [m.name for m in result.metrics] == ["x"]
     harness.finish_result(result, [passed, failed])
     assert result.verdict == "fail"
-    harness.finish_result(result, [harness.Scores({}, passed.checked, pending=["quality.clip"])])
-    assert result.verdict == "pending"
     harness.finish_result(result, [passed, failed], proposals={"proposed_perf_spec.json": {"x": {"baseline": 1.0}}})
     assert result.verdict == "pass" and (tmp_path / "proposed_perf_spec.json").is_file()
 
@@ -518,7 +522,7 @@ def test_cli_exit_codes(tmp_path, expect_error):
     with expect_error(SystemExit, "2"):
         model_perf.main(["--test_config", str(good), "--reference_config", str(good)])
     with expect_error(SystemExit, "2"):
-        model_perf.main(["--test_config", str(good), "--score_run", str(tmp_path)])
+        model_perf.main(["--test_config", str(good), "--test_run", str(tmp_path)])
 
 
 def test_cli_compare_runs(tmp_path, expect_error):
@@ -606,40 +610,12 @@ def test_run_scores_in_process(tmp_path, fake_scorer):
     assert result.info["scorer"] == "cpu"
     assert fake_scorer["score"][0] == ("scored_0.mp4", "a cat", ("imaging_quality", "clip_score"), "cpu")
     assert fake_scorer["close"] == ["cpu"]
-    assert not (tmp_path / harness.PENDING_SCORES).exists()
 
 
-def test_run_defers_device_scoring_then_finishes(tmp_path, fake_scorer, monkeypatch):
-    from models.tt_dit.perf import machine
-
-    monkeypatch.setenv("VBENCH_SCORER", "tt")
-    monkeypatch.setattr(machine, "is_multihost", lambda: True)
-    result = harness.run(video_spec(), output_dir=tmp_path)
-    assert result.verdict == "pending" and result.exit_code == 0, result.errors
-    assert fake_scorer["score"] == []
-    assert "quality.clip" not in {m.name for m in result.metrics}
-    assert (tmp_path / harness.PENDING_SCORES).is_file()
-    assert json.loads((tmp_path / "result.json").read_text())["verdict"] == "pending"
-
-    monkeypatch.setattr(machine, "is_multihost", lambda: False)
-    assert model_perf.main(["--score_run", str(tmp_path)]) == 0
-    written = json.loads((tmp_path / "result.json").read_text())
-    assert written["verdict"] == "pass"
-    statuses = {m["name"]: m["status"] for m in written["metrics"]}
-    assert statuses["quality.vbench.imaging_quality"] == "pass" and statuses["quality.clip"] == "pass"
-    assert statuses["time.total_s"] == "unbounded"  # the run's own metrics are kept
-    assert "pending_scoring" not in written and "scored_after_run" in written
-    assert {call[3] for call in fake_scorer["score"]} == {"tt"}
-    assert not (tmp_path / harness.PENDING_SCORES).exists()
-    assert model_perf.main(["--score_run", str(tmp_path)]) == 2  # nothing left to score
-
-
-def test_finish_scoring_fails_on_bound(tmp_path, fake_scorer, monkeypatch):
-    monkeypatch.setenv("VBENCH_SCORER", "tt")
+def test_scored_metric_fails_on_bound(tmp_path, fake_scorer):
     spec = video_spec(perf_spec={"quality.vbench.imaging_quality": {"low": 0.5}})
-    assert harness.run(spec, mesh_device=object(), output_dir=tmp_path).verdict == "pending"
-    finished = harness.finish_scoring(tmp_path)
-    assert finished.verdict == "fail" and finished.exit_code == 1
+    result = harness.run(spec, output_dir=tmp_path)
+    assert result.verdict == "fail" and result.exit_code == 1
 
 
 def test_mp4_encode_decode(tmp_path):

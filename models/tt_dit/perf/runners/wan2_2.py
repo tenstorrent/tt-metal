@@ -310,8 +310,6 @@ class Wan22PipelineRunner(Runner):
             with torch.no_grad():
                 self.pipeline(**call, num_inference_steps=2, seed=inputs["seeds"][0])  # compiles, captures traces
         ttnn.synchronize_device(self.mesh_device)
-        if ttnn.using_distributed_env():
-            ttnn.distributed_context_barrier()
 
         profiler = BenchmarkProfiler()
         clips, iterations = [], []

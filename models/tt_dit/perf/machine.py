@@ -27,7 +27,6 @@ def detect() -> dict[str, Any]:
         "arch": ttnn.get_arch_name(),
         "cluster_type": str(ttnn.cluster.get_cluster_type()),
         "system_mesh_shape": tuple(ttnn._ttnn.multi_device.SystemMeshDescriptor().shape()),
-        "distributed": bool(ttnn.using_distributed_env()),
     }
 
 
@@ -49,19 +48,6 @@ def check(machine_spec: dict[str, Any], detected: dict[str, Any] | None = None) 
             f"({have_size} devices)"
         )
     return detected
-
-
-def check_mesh(machine_spec: dict[str, Any], mesh_device: Any) -> dict[str, Any]:
-    """For a mesh opened by someone else (pytest): its arch and shape must be the spec's."""
-    import ttnn
-
-    arch, shape = ttnn.get_arch_name(), tuple(mesh_device.shape)
-    if arch != machine_spec["arch"] or shape != tuple(machine_spec["mesh_shape"]):
-        raise MachineMismatch(
-            f"{machine_spec['name']} needs a {machine_spec['arch']} {tuple(machine_spec['mesh_shape'])} mesh, "
-            f"got a {arch} {shape} mesh"
-        )
-    return {"arch": arch, "mesh_shape": shape}
 
 
 def _size(shape: tuple[int, ...]) -> int:
@@ -125,26 +111,3 @@ def _ttnn_runtime():
     except ImportError:
         return None
     return ttnn if hasattr(ttnn, "using_distributed_env") else None
-
-
-def is_rank_zero() -> bool:
-    ttnn = _ttnn_runtime()
-    if ttnn is None:
-        return True
-    return not ttnn.distributed_context_is_initialized() or int(ttnn.distributed_context_get_rank()) == 0
-
-
-def is_multihost() -> bool:
-    """More than one process in the distributed context: rank 0 cannot open its chips on its own."""
-    ttnn = _ttnn_runtime()
-    return (
-        ttnn is not None
-        and bool(ttnn.distributed_context_is_initialized())
-        and int(ttnn.distributed_context_get_size()) > 1
-    )
-
-
-def barrier() -> None:
-    ttnn = _ttnn_runtime()
-    if ttnn is not None and ttnn.using_distributed_env():
-        ttnn.distributed_context_barrier()

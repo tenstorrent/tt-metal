@@ -7,7 +7,6 @@
     python -m models.tt_dit.tools.model_perf --test_config <test_config.json>
     python -m models.tt_dit.tools.model_perf --test_config <test_config.json> \\
         --reference_config <reference_config.json> --reference_perf_spec <reference_perf_spec.json>
-    python -m models.tt_dit.tools.model_perf --score_run <output_dir>
     # two runs made separately, compared without a device; the reference may also be the cached one
     python -m models.tt_dit.tools.model_perf --test_run <output_dir> --reference_run <output_dir> \\
         --reference_perf_spec <reference_perf_spec.json>
@@ -18,9 +17,8 @@ writes `<output_dir>/result.json` with each metric's value, bounds and status.
 Exit codes: 0 every hard bound passed; 1 a hard bound failed or a bounded metric is missing;
 2 error (bad config, wrong machine, reference not cached, or the run crashed).
 
-VBench and CLIP metrics score on a Blackhole device (VBENCH_SCORER=cpu|tt overrides). A multi-host run
-cannot score in its own processes: it exits 0 with verdict "pending", and `--score_run <output_dir>`,
-run on the first host after every rank has exited, scores the clips and gives the final exit code.
+VBench and CLIP metrics score on a Blackhole device (VBENCH_SCORER=cpu|tt overrides), after the model's
+mesh is closed. Single-host machines only: a quad Galaxy spec is refused as unsupported for now.
 """
 
 from __future__ import annotations
@@ -36,9 +34,6 @@ from models.tt_dit.perf.spec import ReferenceBasedModelPerfSpec, ReferenceFreeMo
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--test_config", type=Path, help="ReferenceFreeModelPerfSpec as JSON")
-    parser.add_argument(
-        "--score_run", type=Path, metavar="OUTPUT_DIR", help="score a run's pending VBench/CLIP metrics"
-    )
     parser.add_argument("--test_run", type=Path, metavar="OUTPUT_DIR", help="compare a saved run; no device")
     parser.add_argument("--reference_config", type=Path, help="the reference side, as JSON; read from the cache")
     parser.add_argument("--reference_run", type=Path, metavar="OUTPUT_DIR", help="the reference side as a saved run")
@@ -53,12 +48,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output_dir", type=Path, help="default: runs/<test id>/<timestamp>/, or <test_run>/vs_<reference>/"
     )
     args = parser.parse_args(argv)
-    if sum(x is not None for x in (args.test_config, args.score_run, args.test_run)) != 1:
-        parser.error("give exactly one of --test_config, --test_run and --score_run")
-    if args.score_run is not None and any(
-        (args.reference_config, args.reference_perf_spec, args.rerun_reference, args.generate_baseline, args.output_dir)
-    ):
-        parser.error("--score_run takes no other options")
+    if (args.test_config is None) == (args.test_run is None):
+        parser.error("give exactly one of --test_config and --test_run")
     if args.reference_config is not None and args.reference_run is not None:
         parser.error("give the reference as --reference_config or --reference_run, not both")
     has_reference = args.reference_config is not None or args.reference_run is not None
@@ -77,10 +68,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.score_run is not None:
-        result = harness.finish_scoring(args.score_run)
-        print(result.summary())
-        return result.exit_code
     try:
         result = _compare(args) if args.test_run is not None else _run(args)
     except (OSError, SpecError) as e:

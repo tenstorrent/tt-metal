@@ -12,11 +12,9 @@ id, which is `<model>/<case>/<machine>[/vs_<name>]`:
 
 The harness opens the config's `machine_spec.mesh_shape` with the runner's device parameters and
 closes it before the metrics, as the command line does; the `mesh_device` fixture is not used, because
-the device VBench scorer needs the chips for a mesh of its own. On a multi-host run the scored metrics
-are left pending and the test passes on everything else; score them afterwards with
-`python -m models.tt_dit.tools.model_perf --score_run <dir>`. References are read from the cache; CI never
-reruns them, so they must be there (see TT_DIT_TEST_GOLDEN_CACHE_DIR). result.json goes to $TT_DIT_PERF_OUT
-(default `runs/`).
+the device VBench scorer needs the chips for a mesh of its own. Quad Galaxy specs fail as unsupported
+for now (multi-host). References are read from the cache; CI never reruns them, so they must be there
+(see TT_DIT_TEST_GOLDEN_CACHE_DIR). result.json goes to $TT_DIT_PERF_OUT (default `runs/`).
 """
 
 from __future__ import annotations
@@ -27,7 +25,7 @@ from pathlib import Path
 import pytest
 from loguru import logger
 
-from models.tt_dit.perf import harness, machine
+from models.tt_dit.perf import harness
 from models.tt_dit.perf.spec import (
     REFERENCE_CONFIG,
     REFERENCE_PERF_SPEC,
@@ -63,11 +61,8 @@ def test_model_perf(test_config: Path, reference_dir: Path | None, request) -> N
         )
     output_dir = Path(os.environ.get("TT_DIT_PERF_OUT", "runs")) / request.node.callspec.id.replace("/", "__")
     result = harness.run(test, reference, output_dir=output_dir)
-    if os.environ.get("CI") == "true" and machine.is_rank_zero() and result.verdict != "error":
+    if os.environ.get("CI") == "true" and result.verdict != "error":
         _report_benchmark(test, result)
-    if result.verdict == "pending":
-        logger.warning(f"{result.summary()}\nresult: {output_dir / 'result.json'}")
-        return
     assert result.verdict == "pass", f"{result.summary()}\nresult: {output_dir / 'result.json'}"
 
 
