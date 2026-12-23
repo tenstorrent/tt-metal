@@ -7,27 +7,25 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ozaki_k_padding.hpp"
 
 void kernel_main() {
-    const uint32_t weight_addr = get_arg_val<uint32_t>(0);
-    const uint32_t tile_start = get_arg_val<uint32_t>(1);
-    const uint32_t num_tiles = get_arg_val<uint32_t>(2);
+    const uint32_t tile_start = get_arg(args::tile_start);
+    const uint32_t num_tiles = get_arg(args::num_tiles);
 
-    constexpr uint32_t k_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t n_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t k_tail = get_compile_time_arg_val(2);
+    constexpr uint32_t k_tiles = get_arg(args::k_tiles);
+    constexpr uint32_t n_tiles = get_arg(args::n_tiles);
+    constexpr uint32_t k_tail = get_arg(args::k_tail);
 
-    constexpr auto weight_accessor_args = TensorAccessorArgs<3>();
-    const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
+    const auto weight_accessor = TensorAccessor(tensor::weight);
 
-    constexpr uint32_t cb_weight_in = 0;
     constexpr uint32_t kCbPages = 32u;
     constexpr uint32_t kStreamChunk = 16u;
-    const uint32_t tile_bytes = get_local_cb_interface(cb_weight_in).fifo_page_size;
 
     Noc noc;
-    DataflowBuffer weight_in_cb(cb_weight_in);
+    DataflowBuffer weight_in_cb(dfb::weight_in);
+    const uint32_t tile_bytes = weight_in_cb.get_entry_size();
 
     const uint32_t tiles_per_batch = k_tiles * n_tiles;
 #if !TRANSPOSE_B
