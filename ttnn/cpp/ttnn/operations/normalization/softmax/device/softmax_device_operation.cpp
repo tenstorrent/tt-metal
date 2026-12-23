@@ -393,6 +393,18 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
                         !(attributes.is_causal_mask && mask.layout() == Layout::ROW_MAJOR),
                         "A causal mask needs TILE layout with SoftmaxShardedMultiCoreProgramConfig; a ROW_MAJOR mask "
                         "holds one row per batch, which the sharded reader streams only once");
+                    if (attributes.is_causal_mask && !mask.is_sharded() &&
+                        !attributes.is_scale_causal_mask_hw_dims_softmax) {
+                        // The default sharded reader walks an interleaved causal mask one shard-width row at a
+                        // time (see reader_unary_sharded_sm.cpp), so a mask narrower or wider than the input
+                        // misaligns every subsequent row read with the mask's own tile layout instead of just
+                        // the first one, silently reading the wrong tiles or past the end of the mask.
+                        TT_FATAL(
+                            mask.padded_shape()[-1] == input_shape[-1],
+                            "A causal mask must be as wide as the input ({}), got {}",
+                            input_shape[-1],
+                            mask.padded_shape()[-1]);
+                    }
                     if (attributes.is_causal_mask && mask.is_sharded()) {
                         // The compute reads the resident mask shard as if it had the input's shard geometry.
                         TT_FATAL(
