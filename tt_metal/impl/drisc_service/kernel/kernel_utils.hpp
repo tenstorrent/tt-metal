@@ -199,6 +199,20 @@ inline uint32_t noc_try_write_packet_with_trid(
     return n;
 }
 
+// noc_try_write_packet_with_trid() on NoC0, from a NoC1 seat.
+inline uint32_t noc0_try_write_packet_with_trid(
+    uint32_t src_l1, abi::NocEndpoint dst, uint32_t len_bytes, uint32_t trid, uint32_t vc) {
+    if (!noc_cmd_buf_ready(0, write_cmd_buf)) {
+        return 0;
+    }
+    const uint32_t n = len_bytes > NOC_MAX_BURST_SIZE ? uint32_t(NOC_MAX_BURST_SIZE) : len_bytes;
+    noc_write_init_state<write_cmd_buf, CQ_NOC_mkp>(0, vc);
+    ncrisc_noc_set_transaction_id<true>(0, write_cmd_buf, trid);
+    noc_wwrite_with_state<DM_DEDICATED_NOC, write_cmd_buf, CQ_NOC_SNDL, CQ_NOC_SEND, CQ_NOC_wait>(
+        0, src_l1, dst.noc_xy_addr, dst.local_addr, n);
+    return n;
+}
+
 // Issues one posted packet to an on-chip L1 endpoint (RET_ADDR_MID == 0) via write_reg_cmd_buf.
 // Returns bytes issued (and increments noc_posted_writes_num_issued[NIU]), or 0 if cmd buf is busy.
 template <uint32_t NIU>

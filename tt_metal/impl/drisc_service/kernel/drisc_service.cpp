@@ -167,6 +167,7 @@ FORCE_INLINE void start_transaction(
     t.dma_read_pending = local || dma_readable(src, payload_bytes);
     t.noc_read_pending = !t.dma_read_pending;
     t.dma_write = local;
+    t.noc0_write_vc_plus_1 = clients[slot].noc0_write_vc_plus_1;
     if (t.dma_read_pending) {
         if (dma.reads < dma_read_queue_depth) {
             experimental::dma_async_read<false>(dma_read_stream, src.local_addr, t.l1_addr, payload_bytes);
@@ -323,7 +324,8 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
                 }
             }
         } else {
-            flushed = ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid);
+            flushed = ncrisc_noc_nonposted_write_with_transaction_id_flushed(
+                t.noc0_write_vc_plus_1 != 0 ? 0 : noc_index, trid);
         }
         if (!flushed) {
             break;
@@ -352,6 +354,22 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
         txn_ring.retire();
     }
     return done_changed;
+}
+
+// Writes on NoC0; false while packets remain.
+__attribute__((noinline, optimize("Os"))) bool issue_noc0_write(
+    uint32_t trid, const Transaction& t, TransactionRing& txn_ring) {
+    while (txn_ring.write_issued_bytes() < t.payload_bytes) {
+        const uint32_t done = txn_ring.write_issued_bytes();
+        const uint32_t n = noc0_try_write_packet_with_trid(
+            t.l1_addr + done, t.dst.at_offset(done), t.payload_bytes - done, trid, t.noc0_write_vc_plus_1 - 1);
+        if (n == 0) {
+            return false;
+        }
+        txn_ring.add_write_issued_bytes(n);
+    }
+    txn_ring.mark_write_issued();
+    return true;
 }
 
 // Issues writes for reading transactions in ring order up to the first whose read has not landed, then publishes the
@@ -462,6 +480,14 @@ FORCE_INLINE void issue_writes(
             txn_ring.mark_write_issued();
             continue;
         }
+        if constexpr (noc_index != 0) {
+            if (t.noc0_write_vc_plus_1 != 0) {
+                if (!issue_noc0_write(trid, t, txn_ring)) {
+                    break;
+                }
+                continue;
+            }
+        }
         if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
             const uint32_t n = noc_try_write_packet_with_trid(t.l1_addr, t.dst, t.payload_bytes, trid);
             if (n == 0) {
@@ -540,6 +566,7 @@ __attribute__((noinline, optimize("Os"))) bool try_attach(uint32_t s) {
     if (slot.pacing.enabled != 0) {
         paced_mask |= 1u << s;
     }
+    client.noc0_write_vc_plus_1 = slot.pacing.noc0_write_vc_plus_1;
     // Apply before acking ATTACH so the client's first command runs under the requested weight.
     recompute_mpfe_weights();
     slot.ack = request;

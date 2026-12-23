@@ -247,10 +247,11 @@ static_assert(sizeof(ServiceHeader) <= NOC_ALIGNMENT);
 
 // How Tensix cores pace the slot they drive.
 struct DevicePacing {
-    uint32_t enabled;  // host: nonzero for a device-paced slot
-    int32_t run;       // device: starts minus stops; copies while positive
-    uint32_t holds;    // device: stops so far
-    uint32_t discard;  // device: commands below this index are dropped
+    uint32_t enabled;               // host: nonzero for a device-paced slot
+    int32_t run;                    // device: starts minus stops; copies while positive
+    uint32_t holds;                 // device: stops so far
+    uint32_t discard;               // device: commands below this index are dropped
+    uint32_t noc0_write_vc_plus_1;  // host: 0 writes on the seat's NoC
 };
 
 // One client's slot. The host fills control_page, mpfe_weights, pacing and doorbell, then writes

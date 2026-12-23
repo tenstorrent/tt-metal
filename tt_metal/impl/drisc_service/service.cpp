@@ -304,6 +304,16 @@ SeatClientImpl::SeatClientImpl(
             mpfe_weights_[p],
             max_mpfe_weight);
     }
+    if (device_page_.has_value() && device_page_->noc0_write_vc.has_value()) {
+        TT_FATAL(
+            seat.noc == free_tile_noc && (seat.noc2axi_mask & 1u) == 0 &&
+                *device_page_->noc0_write_vc < num_unicast_vcs,
+            "drisc_service: chip {} bank {} NoC{} seat cannot write on NoC0 VC {}",
+            seat.chip,
+            seat.bank,
+            seat.noc,
+            *device_page_->noc0_write_vc);
+    }
     gate_.emplace(seat.id, gate_timeout);
     lock_ = SeatLock::try_acquire_client(seat.id);
     TT_FATAL(
@@ -488,7 +498,10 @@ void SeatClientImpl::request_attach(uint32_t slot) {
                                                        mpfe_weights_[mpfe_noc0_endpoint_tile])
                                                  : 0u;
     core_.write_l1_u32(abi::L1CommandBlockLayout::mpfe_weights_addr(slot), packed_weights);
-    const abi::DevicePacing pacing{.enabled = device_page_.has_value() && device_page_->paced};
+    abi::DevicePacing pacing{.enabled = device_page_.has_value() && device_page_->paced};
+    if (device_page_.has_value() && device_page_->noc0_write_vc.has_value()) {
+        pacing.noc0_write_vc_plus_1 = *device_page_->noc0_write_vc + 1;
+    }
     core_.write_l1(abi::L1CommandBlockLayout::pacing_addr(slot), &pacing, sizeof(pacing));
     core_.write_l1_u32(abi::L1CommandBlockLayout::doorbell_addr(slot), 0);
     // Zero per-slot CMD_STREAM receiver ACK slots while holding SeatGate on a free/reset slot so stale L1
