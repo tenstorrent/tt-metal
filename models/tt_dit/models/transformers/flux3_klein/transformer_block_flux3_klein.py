@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
 
 import ttnn
@@ -34,7 +32,8 @@ _WH_4K_IMAGE = 65536
 _WH_4K_LENGTHS = {_WH_4K_IMAGE} | {_WH_4K_IMAGE + text + cond for text in TEXT_BUCKETS for cond in (0, 4096, 16384)}
 _WH_SWEPT_CHUNKS = {
     65536: {0: (160, 512), 512: (160, 512), 1024: (160, 512), 2048: (160, 512), 4096: (160, 512)},
-    16384: {0: (256, 256), 512: (256, 256), 1024: (256, 256)},
+    # 2048x2048 keeps 512-wide k chunks for the streaming path: at 256 its bf16 running sums drift to ~23 dB.
+    16384: {0: (256, 512), 512: (256, 512), 1024: (256, 512)},
     4096: {0: (128, 256), 512: (128, 256), 1024: (96, 256), 2048: (96, 256), 4096: (96, 256)},
 }
 # (image, reference, text) rows where a reference-length sweep beat the default; the others measured best at it.
@@ -52,6 +51,18 @@ WH_RING_SDPA_CHUNKS = {
     **{image + text: c for image, by_text in _WH_SWEPT_CHUNKS.items() for text, c in by_text.items()},
     **{sum(rows): c for rows, c in _WH_REFERENCE_CHUNKS.items()},
 }
+
+
+class _WormholeAttention(Attention):
+    """Ring SDPA below 4096x4096 runs the streaming compute path with exact exp, which is faster there and stays above
+    30 dB of the FP32 reference. Its running sums are bf16, which over the ~129 k chunks of a 4096x4096 sequence drift
+    to ~26 dB, so those lengths keep the fp32 path."""
+
+    def get_ring_sdpa_program_config(self, per_device_seq_len: int) -> ttnn.SDPAProgramConfig:
+        streaming = per_device_seq_len < _WH_4K_IMAGE
+        self.ring_sdpa_streaming_fp32_dest = streaming
+        self.ring_sdpa_exp_approx = not streaming
+        return super().get_ring_sdpa_program_config(per_device_seq_len)
 
 
 class Flux3KleinTransformerBlock(Module):
@@ -72,7 +83,7 @@ class Flux3KleinTransformerBlock(Module):
         mlp_hidden_dim = MLP_RATIO * HIDDEN
         fsdp_mesh_axis = parallel_config.sequence_parallel.mesh_axis if is_fsdp else None
 
-        self.attn = Attention(
+        self.attn = (Attention if is_blackhole() else _WormholeAttention)(
             query_dim=HIDDEN,
             head_dim=HEAD_DIM,
             heads=HEADS,
@@ -99,7 +110,6 @@ class Flux3KleinTransformerBlock(Module):
             self.attn.ring_sdpa_q_chunk_max = None
             # SDPA also runs on the CCL row's cores right of the fused all-gather, which takes 2 * num_links of them
             self.attn.ring_sdpa_ccl_row_start_x = 2 * ccl_manager.num_links
-            self.attn.ring_sdpa_streaming_fp32_dest = bool(os.environ.get("KLEIN_SDPA_STREAMING"))
         self.norm = DistributedLayerNorm(
             HIDDEN,
             norm_eps=1e-6,
