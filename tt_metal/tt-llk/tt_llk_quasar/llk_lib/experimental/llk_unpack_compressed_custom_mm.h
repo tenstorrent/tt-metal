@@ -141,8 +141,9 @@ inline void _llk_unpack_compressed_custom_mm_(
         // stored tile.
         if (__builtin_expect(_llk_compressed_custom_mm_is_zero_tile_(entry), 0))
         {
-            // No data in L1: hand math a zeroed SrcA bank, so it can run the same matmul for every tile.
-            TTI_UNPACR_NOP(p_unpacr::UNP_A, 1 /*Set_Dvalid*/, 0, 0, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
+            // No data in L1: hand math a zeroed SrcA bank, so it can run the same matmul for every tile. The clear
+            // waits for the bank it writes, as an unpack does, so it can run while math still reads the other bank.
+            TTI_UNPACR_NOP(p_unpacr::UNP_A, 1 /*Set_Dvalid*/, p_unpacr::UNP_STALL_UNP_WR, 0 /*Bank_Clr_Ctrl*/, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
         }
         else
         {
