@@ -17,12 +17,21 @@ uint8_t mpfe_ports[abi::MPFE_NUM_PORTS] = {};
 uint8_t mpfe_cur_weight[abi::MPFE_NUM_PORTS] = {};
 uint32_t mpfe_status_word[abi::MPFE_NUM_PORTS] = {};
 
+FORCE_INLINE bool is_managed_mpfe_port(uint8_t port) {
+    return !(port < abi::MPFE_FIRST_PORT || port > abi::MPFE_LAST_PORT);
+}
+
+FORCE_INLINE bool sets_mpfe_weight(const Client& client) {
+    static_assert(abi::MPFE_NUM_PORTS == 3);
+    return (client.mpfe_weight[0] | client.mpfe_weight[1] | client.mpfe_weight[2]) != 0;
+}
+
 // Write `target` to managed MPFE port `idx` with read-back verification and up to abi::MPFE_MAX_RETRIES retries.
 // Updates ServiceHeader::mpfe_status[idx] with WRITTEN_BIT, port, this write's expected/observed weight, maximum retry
 // count across all writes, and sticky mismatch bit.
 __attribute__((noinline, optimize("Os"))) void mpfe_apply_weight(uint32_t idx, uint32_t target) {
     const uint8_t port = mpfe_ports[idx];
-    if (port < 1u || port > 3u) {
+    if (!is_managed_mpfe_port(port)) {
         return;
     }
     uint32_t observed = 0;
@@ -61,7 +70,7 @@ __attribute__((noinline, optimize("Os"))) void mpfe_boot_check() {
         mpfe_ports[idx] = port;
         mpfe_cur_weight[idx] = 0;
         mpfe_status_word[idx] = 0;
-        if (port < 1u || port > 3u) {
+        if (!is_managed_mpfe_port(port)) {
             command_block->header.mpfe_status[idx] = 0;
             continue;
         }
@@ -80,18 +89,17 @@ __attribute__((noinline, optimize("Os"))) void mpfe_boot_check() {
 // The managed MPFE ports take the weights of the earliest-attached live (attached or draining) client that set any
 // weight, or the default if none did; written only on change.
 __attribute__((noinline, optimize("Os"))) void recompute_mpfe_weights() {
-    static_assert(abi::MPFE_NUM_PORTS == 3);
     const Client* owner = nullptr;
     for (uint32_t s = 0; s < abi::MAX_CLIENTS; ++s) {
         const Client& client = clients[s];
-        if (client.state != SLOT_IDLE && (client.mpfe_weight[0] | client.mpfe_weight[1] | client.mpfe_weight[2]) != 0 &&
+        if (client.state != SLOT_IDLE && sets_mpfe_weight(client) &&
             (owner == nullptr || static_cast<int32_t>(client.attach_seq - owner->attach_seq) < 0)) {
             owner = &client;
         }
     }
     for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
         const uint8_t port = mpfe_ports[idx];
-        if (port < 1u || port > 3u) {
+        if (!is_managed_mpfe_port(port)) {
             continue;
         }
         const uint32_t target = owner != nullptr ? owner->mpfe_weight[idx] : GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT;

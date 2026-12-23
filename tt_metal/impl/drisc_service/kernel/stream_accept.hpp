@@ -35,14 +35,14 @@ FORCE_INLINE bool issue_krow_scatter_write(
     uint32_t trid, Transaction& t, TransactionRing& txn_ring, bool wait_posted_depart) {
     const uint32_t s_noc = (noc_index == 0) ? 0u : t.stream_noc;
     volatile uint32_t* const cb = noc_cmd_buf_base(s_noc, write_reg_cmd_buf);
-    if (cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY) {
+    if (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY) {
         return false;
     }
     const uint32_t rbytes = t.scatter_blk_bytes;
     const uint32_t count = t.stream_fan;
     const uint32_t cur_rows = t.krow_rows;
     if (rbytes != last_pwrite_len[s_noc]) {
-        cb[(NOC_AT_LEN_BE - NOC_REGS_START_ADDR) >> 2] = rbytes;
+        cb[cmd_buf_reg(NOC_AT_LEN_BE)] = rbytes;
         last_pwrite_len[s_noc] = rbytes;
     }
     const uint32_t row_stride = (cur_rows > 1u) ? (count * rbytes) : 0u;
@@ -52,18 +52,18 @@ FORCE_INLINE bool issue_krow_scatter_write(
     const uint16_t* const xys = krow_scatter_xy[trid] + t.stream_recv;
     for (uint32_t k = 0u; k < count; ++k) {
         if (k != 0u) {
-            while (cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
+            while (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
         }
-        cb[(NOC_RET_ADDR_COORDINATE - NOC_REGS_START_ADDR) >> 2] = xys[k];
+        cb[cmd_buf_reg(NOC_RET_ADDR_COORDINATE)] = xys[k];
         uint32_t src = src_k;
         uint32_t dst = dst_base;
         for (uint32_t j = 0u; j < cur_rows; ++j) {
             if (j != 0u) {
-                while (cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
+                while (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
             }
-            cb[(NOC_TARG_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = src;
-            cb[(NOC_RET_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = dst;
-            cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] = NOC_CTRL_SEND_REQ;
+            cb[cmd_buf_reg(NOC_TARG_ADDR_LO)] = src;
+            cb[cmd_buf_reg(NOC_RET_ADDR_LO)] = dst;
+            cb[cmd_buf_reg(NOC_CMD_CTRL)] = NOC_CTRL_SEND_REQ;
             ++posted_issued;
             src += row_stride;
             dst += rbytes;
@@ -75,22 +75,21 @@ FORCE_INLINE bool issue_krow_scatter_write(
     if (t.stream_blocks != 0u) {
         volatile uint32_t* const at_cb = noc_cmd_buf_base(s_noc, write_at_cmd_buf);
         uint32_t sent_addr = t.stream_sent_l1_addr;
-        while (at_cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
-        at_cb[(NOC_AT_LEN_BE - NOC_REGS_START_ADDR) >> 2] = NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) |
-                                                            NOC_AT_IND_32((sent_addr >> 2) & 0x3) |
-                                                            NOC_AT_IND_32_SRC(0);
+        while (at_cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
+        at_cb[cmd_buf_reg(NOC_AT_LEN_BE)] = NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) |
+                                            NOC_AT_IND_32((sent_addr >> 2) & 0x3) | NOC_AT_IND_32_SRC(0);
         if (t.stream_blocks != last_sent_delta[s_noc]) {
-            at_cb[(NOC_AT_DATA - NOC_REGS_START_ADDR) >> 2] = t.stream_blocks;
+            at_cb[cmd_buf_reg(NOC_AT_DATA)] = t.stream_blocks;
             last_sent_delta[s_noc] = t.stream_blocks;
         }
         for (uint32_t m = 0u; m < count; ++m) {
             if (m != 0u) {
-                while (at_cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
+                while (at_cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
             }
-            at_cb[(NOC_TARG_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = sent_addr;
-            at_cb[(NOC_TARG_ADDR_COORDINATE - NOC_REGS_START_ADDR) >> 2] = xys[m];
-            at_cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] = NOC_CTRL_SEND_REQ;
-            sent_addr += 16u;
+            at_cb[cmd_buf_reg(NOC_TARG_ADDR_LO)] = sent_addr;
+            at_cb[cmd_buf_reg(NOC_TARG_ADDR_COORDINATE)] = xys[m];
+            at_cb[cmd_buf_reg(NOC_CMD_CTRL)] = NOC_CTRL_SEND_REQ;
+            sent_addr += credit_slot_bytes;
         }
         noc_nonposted_atomics_acked[s_noc] += count;
         last_sent_addr[s_noc] = ~0u;
@@ -129,13 +128,29 @@ __attribute__((noinline, optimize("Os"))) static void finish_pipe_krow(StreamSta
     for (uint32_t r = 0u; r < nrecv; ++r) {
         st.pipe.sent_units[r] += sent_delta;
         st.pipe.wr_off[r] = wr;
-        volatile uint32_t* sslot = reinterpret_cast<volatile uint32_t*>(st.pipe.local_sent_base + (r << 4));
+        volatile uint32_t* sslot =
+            reinterpret_cast<volatile uint32_t*>(st.pipe.local_sent_base + (r << credit_slot_shift));
         sslot[0] = st.pipe.sent_units[r];
         sslot[1] = wr;
     }
     st.pipe.krow_reserved_units = 0u;
     finish_pipe_stream(st, client, wr);
 }
+
+// Transaction's byte fields, from client_slot to the end, as words.
+constexpr uint32_t flags_offset = offsetof(Transaction, client_slot);
+constexpr uint32_t flag_words = (sizeof(Transaction) - flags_offset) / sizeof(uint32_t);
+constexpr uint32_t flag_word(uint32_t field_offset) { return (field_offset - flags_offset) / sizeof(uint32_t); }
+constexpr uint32_t flag_shift(uint32_t field_offset) { return 8u * (field_offset % sizeof(uint32_t)); }
+static_assert(flags_offset % sizeof(uint32_t) == 0);
+static_assert(
+    flag_shift(offsetof(Transaction, client_slot)) == 0 && flag_shift(offsetof(Transaction, stream_noc)) == 0);
+static_assert(
+    flag_word(offsetof(Transaction, stream_recv)) == flag_word(offsetof(Transaction, client_slot)) &&
+    flag_word(offsetof(Transaction, stream_fan)) == flag_word(offsetof(Transaction, client_slot)));
+static_assert(
+    flag_word(offsetof(Transaction, last_of_cmd)) == flag_word(offsetof(Transaction, stream_noc)) &&
+    flag_word(offsetof(Transaction, dma_read_pending)) == flag_word(offsetof(Transaction, stream_noc)));
 
 // Unified KRowMajor contiguous-row/receiver carver on BounceArena (<= 48 KB sole / <= 24 KB shared) + TransactionRing.
 // Reads StreamState fields directly from local RAM.
@@ -237,33 +252,34 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
         t.payload_bytes = bytes;
         t.alloc_bytes = extent.alloc_bytes;
         t.stream_blocks = rows_end ? need_u : 0u;
-        t.stream_sent_l1_addr = st.pipe.remote_sent_base + (cur_recv << 4);
+        t.stream_sent_l1_addr = st.pipe.remote_sent_base + (cur_recv << credit_slot_shift);
         t.scatter_blk_bytes = rbytes;
-        static_assert(
-            offsetof(Transaction, client_slot) == 52u && offsetof(Transaction, stream_recv) == 53u &&
-            offsetof(Transaction, stream_fan) == 54u && offsetof(Transaction, scatter_idx) == 55u &&
-            offsetof(Transaction, stream_noc) == 56u && offsetof(Transaction, last_of_cmd) == 57u &&
-            offsetof(Transaction, dma_read_pending) == 58u && offsetof(Transaction, noc_read_pending) == 59u &&
-            offsetof(Transaction, dma_write) == 60u && offsetof(Transaction, krow_rows) == 61u);
-        // Bytes 52..63 as three words: scatter_idx, noc_read_pending, dma_write = 0; dma_read_pending = 1.
-        uint32_t flags[3];
-        flags[0] = slot | (cur_recv << 8) | (count << 16);
-        flags[1] = ((noc_index != 0) ? st.stream_noc : 0u) | (static_cast<uint32_t>(last) << 8) | (1u << 16);
+        // The byte fields from client_slot on, written as whole words; the ones not named here are 0.
+        uint32_t flags[flag_words];
+        flags[flag_word(offsetof(Transaction, client_slot))] =
+            slot | (cur_recv << flag_shift(offsetof(Transaction, stream_recv))) |
+            (count << flag_shift(offsetof(Transaction, stream_fan)));
+        flags[flag_word(offsetof(Transaction, stream_noc))] =
+            ((noc_index != 0) ? st.stream_noc : 0u) |
+            (static_cast<uint32_t>(last) << flag_shift(offsetof(Transaction, last_of_cmd))) |
+            (1u << flag_shift(offsetof(Transaction, dma_read_pending)));
         if (count > 1u) {
-            static_assert(offsetof(abi::StreamDesc, recv_noc_xy) % 4u == 0u);
-            static_assert(sizeof(st.desc.recv_noc_xy) == 16u);
-            flags[2] = cur_rows << 8;
-            const uint32_t* const sxy = reinterpret_cast<const uint32_t*>(st.desc.recv_noc_xy);
-            uint32_t* const dxy = reinterpret_cast<uint32_t*>(krow_scatter_xy[trid]);
-            dxy[0] = sxy[0];
-            dxy[1] = sxy[1];
-            dxy[2] = sxy[2];
-            dxy[3] = sxy[3];
+            flags[flag_word(offsetof(Transaction, krow_rows))] = cur_rows
+                                                                 << flag_shift(offsetof(Transaction, krow_rows));
+            static_assert(sizeof(krow_scatter_xy[trid]) == sizeof(st.desc.recv_noc_xy));
+            static_assert(sizeof(st.desc.recv_noc_xy) == 4 * sizeof(uint32_t));
+            static_assert(offsetof(abi::StreamDesc, recv_noc_xy) % sizeof(uint32_t) == 0);
+            const uint32_t* const src_xy = reinterpret_cast<const uint32_t*>(st.desc.recv_noc_xy);
+            uint32_t* const dst_xy = reinterpret_cast<uint32_t*>(krow_scatter_xy[trid]);
+            dst_xy[0] = src_xy[0];
+            dst_xy[1] = src_xy[1];
+            dst_xy[2] = src_xy[2];
+            dst_xy[3] = src_xy[3];
         } else {
             t.dst.noc_xy_addr = st.desc.recv_noc_xy[cur_recv];
-            flags[2] = 0u;
+            flags[flag_word(offsetof(Transaction, krow_rows))] = 0u;
         }
-        __builtin_memcpy(reinterpret_cast<uint8_t*>(&t) + 52u, flags, sizeof(flags));
+        __builtin_memcpy(reinterpret_cast<uint8_t*>(&t) + flags_offset, flags, sizeof(flags));
 
         experimental::dma_async_read<false>(dma_read_stream, chunk_src, extent.addr, bytes);
         dma.read_started = true;
@@ -323,8 +339,9 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
             return ACCEPT_STALL_CREDIT;
         }
         for (uint32_t r = 0; r < nrecv; ++r) {
-            const uint32_t sent = *reinterpret_cast<const volatile uint32_t*>(st.pipe.local_sent_base + (r << 4));
-            const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
+            const uint32_t sent =
+                *reinterpret_cast<const volatile uint32_t*>(st.pipe.local_sent_base + (r << credit_slot_shift));
+            const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
             if (acked != sent) {
                 return ACCEPT_STALL_CREDIT;
             }
@@ -354,9 +371,9 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
                 next = 0u;
                 adj_bytes = ring_bytes - cur;
             }
-            const uint32_t adj_units = adj_bytes >> 4;
+            const uint32_t adj_units = adj_bytes / credit_unit_bytes;
             if (adj_units != 0u) {
-                const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
+                const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
                 const uint32_t out_u = st.pipe.sent_units[r] - acked;
                 const uint32_t free_u = (out_u >= ring_u) ? 0u : (ring_u - out_u);
                 if (free_u < adj_units) {
@@ -365,12 +382,13 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
                 }
                 st.pipe.sent_units[r] += adj_units;
                 st.pipe.wr_off[r] = next;
-                volatile uint32_t* sslot = reinterpret_cast<volatile uint32_t*>(st.pipe.local_sent_base + (r << 4));
+                volatile uint32_t* sslot =
+                    reinterpret_cast<volatile uint32_t*>(st.pipe.local_sent_base + (r << credit_slot_shift));
                 sslot[0] = st.pipe.sent_units[r];
                 sslot[1] = next;
                 noc_inc_sent_credit(
                     st.desc.recv_noc_xy[r],
-                    st.pipe.remote_sent_base + (r << 4),
+                    st.pipe.remote_sent_base + (r << credit_slot_shift),
                     adj_units,
                     (noc_index == 0) ? 0u : st.stream_noc);
             }
@@ -418,7 +436,7 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
         if (!continue_run) {
             return ctrl;
         }
-        if (st.stream_mode == 3u) {
+        if (st.stream_mode == STREAM_MODE_PIPE_KROW) {
             return ACCEPT_STALL_PIPE;
         }
     }
@@ -456,7 +474,8 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
             if (bdone < total) {
                 wr = st.pipe.wr_off[r];
                 if (!sub_block) {
-                    const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
+                    const uint32_t acked =
+                        *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
                     const uint32_t out_u = st.pipe.sent_units[r] - acked;
                     const uint32_t avail_u = (out_u >= ring_u) ? 0u : (ring_u - out_u);
                     if (avail_u >= blk_u) {
@@ -472,7 +491,8 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
                         uint32_t cbytes = cand * blk;
                         while (cand > 0u) {
                             if (wr + cbytes <= usable) {
-                                const uint32_t nu = (cbytes >> 4) + ((wr + cbytes == usable) ? gap_u : 0u);
+                                const uint32_t nu =
+                                    (cbytes / credit_unit_bytes) + ((wr + cbytes == usable) ? gap_u : 0u);
                                 if (nu <= avail_u) {
                                     run = cand;
                                     bytes = cbytes;
@@ -493,7 +513,8 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
                     boff = static_cast<uint32_t>(st.pipe.blk_off_16[r]) << 4;
                     bool ok = true;
                     if (boff == 0u) {
-                        const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
+                        const uint32_t acked =
+                            *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
                         const uint32_t out_u = st.pipe.sent_units[r] - acked;
                         const uint32_t avail_u = (out_u >= ring_u) ? 0u : (ring_u - out_u);
                         const uint32_t nu = blk_u + ((wr + blk == usable) ? gap_u : 0u);
@@ -570,7 +591,8 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
             const uint32_t new_done = st.pipe.blocks_done[r] + run;
             st.pipe.blocks_done[r] = static_cast<uint16_t>(new_done);
             if (new_done == total) {
-                volatile uint32_t* sslot = reinterpret_cast<volatile uint32_t*>(st.pipe.local_sent_base + (r << 4));
+                volatile uint32_t* sslot =
+                    reinterpret_cast<volatile uint32_t*>(st.pipe.local_sent_base + (r << credit_slot_shift));
                 sslot[0] = st.pipe.sent_units[r];
                 sslot[1] = next_wr;
                 ++st.pipe.done_recv;
@@ -598,7 +620,7 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
         t.dma_write = false;
         t.stream_recv = cur_r;
         t.stream_blocks = credit_u;
-        t.stream_sent_l1_addr = st.pipe.remote_sent_base + (cur_r << 4);
+        t.stream_sent_l1_addr = st.pipe.remote_sent_base + (cur_r << credit_slot_shift);
         t.stream_fan = 1u;
         t.scatter_idx = 0u;
         t.krow_rows = 0u;

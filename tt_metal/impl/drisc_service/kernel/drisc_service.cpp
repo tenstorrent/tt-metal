@@ -123,7 +123,7 @@ FORCE_INLINE void start_transaction(
     t.noc_read_pending = !t.dma_read_pending;
     t.dma_write = local;
     if (t.dma_read_pending) {
-        if (dma.reads < 4) {
+        if (dma.reads < dma_read_queue_depth) {
             experimental::dma_async_read<false>(dma_read_stream, src.local_addr, t.l1_addr, payload_bytes);
         } else {
             experimental::dma_async_read<true>(dma_read_stream, src.local_addr, t.l1_addr, payload_bytes);
@@ -214,7 +214,8 @@ FORCE_INLINE uint32_t accept_transactions(TransactionRing& txn_ring, BounceArena
         AcceptOutcome outcome;
         if (carve.state == CARVE_STREAM_NEXT) {
             StreamState& st = streams[slot];
-            if (st.stream_mode == 3u && st.pipe.sub_state == PIPE_SUB_RUN && st.desc.total_blocks != 0u) {
+            if (st.stream_mode == STREAM_MODE_PIPE_KROW && st.pipe.sub_state == PIPE_SUB_RUN &&
+                st.desc.total_blocks != 0u) {
                 if (dma.reads >= st.dma_read_cap) {
                     outcome = ACCEPT_STALL_PIPE;
                 } else {
@@ -580,6 +581,10 @@ __attribute__((noinline, optimize("Os"))) void service_shutdown() {
     command_block->header.state = abi::SERVICE_STOPPED;
 }
 
+// Ticks between doorbell checks of the attached but idle slots while another slot is active.
+constexpr uint32_t idle_doorbell_poll_ticks = 16;
+static_assert(is_power_of_2(idle_doorbell_poll_ticks));
+
 int main() {
     service_boot();
 
@@ -594,7 +599,7 @@ int main() {
         if ((spins & (abi::SLOT_SCAN_TICK_INTERVAL - 1)) == 0 && !scan_slots()) {
             break;
         }
-        if (active_mask == 0 || (spins & 15) == 0) {
+        if (active_mask == 0 || (spins & (idle_doorbell_poll_ticks - 1)) == 0) {
             uint32_t idle = attached_mask & ~active_mask;
             for (; idle != 0; idle &= idle - 1) {
                 const uint32_t s = __builtin_ctz(idle);
