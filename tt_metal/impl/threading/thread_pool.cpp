@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -688,47 +689,42 @@ public:
         }
     }
 
-    // Caller, on `caller_cpu`: wakes the workers, then runs the calls of a participant bound to `caller_cpu`, if any.
-    // That participant could not run until the caller waits, so it is claimed and never woken: the wake tree passes
-    // over it to its children, and if it is the root, the caller wakes the root's children itself.
-    void wake_and_run_own(int caller_cpu) noexcept {
-        size_t own = NO_INDEX;
+    // Caller, before publishing: claims the participant bound to `caller_cpu`, if any, for this thread to run. It could
+    // not run until the caller waits. No worker can hold the job yet, so the claim always succeeds, and every worker
+    // that sees the job sees it claimed.
+    std::optional<size_t> claim_own(int caller_cpu) noexcept {
         for (size_t node = 0; node < participants_.size(); node++) {
             if (static_cast<int>(participants_[node]->cpu()) == caller_cpu) {
-                own = node;
-                break;
+                claims_[node].use.store(use_, std::memory_order_relaxed);
+                return node;
             }
         }
-        if (own == NO_INDEX) {
-            participants_[0]->wake();
-            return;
-        }
-        // Claimed before any wake, so that wake_subtree passes over it to its children.
-        bool claimed = false;
-        run_if_unclaimed(own, [&] {
-            claimed = true;
-            if (own == 0) {
-                for_each_child(0, [this](size_t child) { wake_subtree(child); });
-            } else {
-                participants_[0]->wake();
-            }
-        });
-        if (!claimed) {
+        return std::nullopt;
+    }
+
+    // Caller, after publishing: wakes the workers. A participant the caller claimed is never woken: if it is the root,
+    // the caller wakes the root's children; otherwise the wake tree passes over it to its children.
+    void wake(std::optional<size_t> own) noexcept {
+        if (own == 0) {
+            for_each_child(0, [this](size_t child) { wake_subtree(child); });
+        } else {
             participants_[0]->wake();
         }
     }
 
-    // Runs all calls of participant `node` in order, so that calls for one worker never overlap. `after_claim` runs
-    // once the participant is claimed, before its calls.
-    template <typename AfterClaim = void (*)()>
-    void run_if_unclaimed(size_t node, AfterClaim after_claim = [] {}) noexcept {
+    // Runs all calls of participant `node` in order, so that calls for one worker never overlap.
+    void run_if_unclaimed(size_t node) noexcept {
         // A read first: the caller's sweep would otherwise pay one serialized exchange per participant a worker
         // already claimed.
         if (claims_[node].use.load(std::memory_order_relaxed) == use_ ||
             claims_[node].use.exchange(use_, std::memory_order_acq_rel) == use_) {
             return;
         }
-        after_claim();
+        run_calls(node);
+    }
+
+    // Runs the calls of a participant this thread claimed, in order.
+    void run_calls(size_t node) noexcept {
         for (uint32_t call = first_call_[node]; call != NO_INDEX; call = next_call_[call]) {
             try {
                 (*fn_)(call);
@@ -961,7 +957,7 @@ public:
                                  ? phys_device_to_thread_id_[device_idx.value()]
                                  : (thread_idx_.fetch_add(1, std::memory_order_relaxed) % num_workers_);
         completion_.add();
-        caller_cpu_.store(sched_getcpu(), std::memory_order_relaxed);
+        note_caller_cpu(sched_getcpu());
         workers_[thread_id]->enqueue(std::move(f));
     }
 
@@ -1010,9 +1006,13 @@ public:
         // seq_cst pairs with the workers' check before they park: either the first participant sees the job, or
         // wake() sees it parked. It wakes the others as it starts; awake workers see the job on their own.
         const int caller_cpu = sched_getcpu();
-        caller_cpu_.store(caller_cpu, std::memory_order_relaxed);
+        note_caller_cpu(caller_cpu);
+        const std::optional<size_t> own = job->claim_own(caller_cpu);
         published_.store(job->published(), std::memory_order_seq_cst);
-        job->wake_and_run_own(caller_cpu);
+        job->wake(own);
+        if (own) {
+            job->run_calls(*own);
+        }
         // The workers are woken first to last, so take participants from the back. The caller runs the calls of
         // every participant no worker has claimed, so the job finishes even if some workers are never woken.
         for (size_t node = participants.size(); node-- > 0;) {
@@ -1086,6 +1086,13 @@ private:
 
     // Declared before the executors so that it outlives them.
     Completion completion_;
+    // Records the CPU of a thread that enqueues or calls parallel_for. Written only when it changes: workers read it.
+    void note_caller_cpu(int cpu) noexcept {
+        if (caller_cpu_.load(std::memory_order_relaxed) != cpu) {
+            caller_cpu_.store(cpu, std::memory_order_relaxed);
+        }
+    }
+
     // Store the number of workers to repeated lookups
     const uint32_t num_workers_;
     // parallel_for jobs, reused; declared before the executors, which refer to them.
