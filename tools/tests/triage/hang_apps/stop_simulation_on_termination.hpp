@@ -125,8 +125,10 @@ inline void run_shutdown_thread() {
 
 extern "C" inline void handle_termination_signal(int signal_number) {
     detail::termination_signal = signal_number;
-    // test_triage.py looks for this message (its SIMULATOR_SIGNAL_TAKEN: change the two together) to
-    // tell an app that took a SIGINT here from one that died of it before main() installed this handler.
+    // test_triage.py looks for this message (its SIMULATOR_SIGNAL_TAKEN, and with the prefix its
+    // SIMULATOR_SIGNAL_LINE: change them together). It sends no SIGINT of its own to an app that printed
+    // the line, since after a SIGINT a second one kills the app before teardown ends, and it tells an app
+    // that took a SIGINT here from one that died of it before main() installed this handler.
     detail::trace_with_number("received signal ", signal_number);
     detail::trace("handing over to the shutdown thread so the simulator is released.");
 

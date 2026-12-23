@@ -72,9 +72,17 @@ SIMULATOR_TEARDOWN_FINISHED = "teardown finished; the simulator has been release
 # Printed by handle_termination_signal(), in the same header, when it takes a signal and before it makes a second one
 # of that kind fatal; change the two together. The handler writes this text in one write too.
 SIMULATOR_SIGNAL_TAKEN = "received signal "
+# The handler's line up to the signal number, prefix included, which nothing else prints. The cleanup sends no SIGINT to
+# an app that has printed it. The app writes its prefix separately, so another writer to its stderr can split the line;
+# the cleanup then sends its SIGINT as if the line had not come.
+SIMULATOR_SIGNAL_LINE = "[hang-app] " + SIMULATOR_SIGNAL_TAKEN
 APP_SHUTDOWN_TIMEOUT_SECONDS = 20
 # How long an app's last lines may take to come through its pipes after it has exited.
 APP_OUTPUT_GRACE_SECONDS = 5
+# How long the cleanup lets a simulator app's output show SIMULATOR_SIGNAL_LINE before it sends its own SIGINT. The
+# handler prints the line as soon as it takes a signal, so this only has to cover the line's way through the pipe. Keep
+# it short: it also gives an app interrupted as it starts that much longer to start its simulator job.
+APP_SIGNAL_CHECK_SECONDS = 0.1
 # The signals the fixture takes while a simulator app runs, each with the handler Python starts with.
 INTERRUPT_SIGNALS = (
     (signal.SIGINT, signal.default_int_handler),
@@ -324,7 +332,9 @@ def past_capture(request):
         yield
 
 
-def simulator_release_problem(app: str, proc: subprocess.Popen, output: AppOutput | None, killed: bool) -> str | None:
+def simulator_release_problem(
+    app: str, proc: subprocess.Popen, output: AppOutput | None, killed: bool, sent_sigint: bool
+) -> str | None:
     """Why a simulator job the app started may still be running after the app has exited, or None if the app reported
     that its teardown ran to the end after it launched its workload, or if it started nothing."""
     launched = output is not None and output.ready_line_seen
@@ -342,7 +352,8 @@ def simulator_release_problem(app: str, proc: subprocess.Popen, output: AppOutpu
             return None
         return f"{app} was stopped before it launched its workload, so a simulator job it started may still be running."
     if killed:
-        ended = f"did not exit within {APP_SHUTDOWN_TIMEOUT_SECONDS}s of its SIGINT and was killed"
+        stop = "its SIGINT" if sent_sigint else "the signal it had taken"
+        ended = f"did not exit within {APP_SHUTDOWN_TIMEOUT_SECONDS}s of {stop} and was killed"
     elif proc.returncode < 0:
         ended = f"was killed by signal {-proc.returncode}"
     else:
@@ -525,15 +536,15 @@ def cause_hang_with_app(request):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env={**env, **app_configuration.get("env", {})},
-            # On a simulator the app needs exactly one SIGINT, the one the finally below sends, to tear down and
-            # release the simulator: a second one kills it before it does. In a session of its own, a Ctrl-C reaches
-            # only pytest.
+            # On a simulator the app needs exactly one SIGINT, which the finally below sends unless the app has taken a
+            # signal already, to tear down and release the simulator: a second one kills it before it does. In a
+            # session of its own, a Ctrl-C reaches only pytest.
             start_new_session=on_simulator,
         )
         output = AppOutput(
             proc,
             SIMULATOR_LAUNCH_MARKER if on_simulator else "Device timeout detected as expected.",
-            (SIMULATOR_SIGNAL_TAKEN, SIMULATOR_TEARDOWN_FINISHED) if on_simulator else (),
+            (SIMULATOR_SIGNAL_TAKEN, SIMULATOR_SIGNAL_LINE, SIMULATOR_TEARDOWN_FINISHED) if on_simulator else (),
         )
         holding_interrupts = False
         if interrupted:
@@ -583,9 +594,18 @@ def cause_hang_with_app(request):
         problem = None
         try:
             if proc is not None:
-                # Clean up the hung application
+                # Clean up the hung application. On a simulator, an app whose output shows that it has taken a signal,
+                # for example from a `pkill -INT -f triage` that matched pytest too, is tearing down already and needs
+                # no SIGINT: after a SIGINT, a second one would kill it before it releases the simulator. Send the
+                # SIGINT even if the check is cut short, as a pytest-timeout alarm would.
                 killed = False
-                proc.send_signal(signal.SIGINT)
+                sent_sigint = True
+                try:
+                    if on_simulator and output is not None:
+                        sent_sigint = not output.wait_for_line(SIMULATOR_SIGNAL_LINE, APP_SIGNAL_CHECK_SECONDS)
+                finally:
+                    if sent_sigint:
+                        proc.send_signal(signal.SIGINT)
                 try:
                     proc.wait(timeout=APP_SHUTDOWN_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired:
@@ -593,7 +613,7 @@ def cause_hang_with_app(request):
                     proc.wait()
                     killed = True
                 if on_simulator:
-                    problem = simulator_release_problem(app_label, proc, output, killed)
+                    problem = simulator_release_problem(app_label, proc, output, killed, sent_sigint)
         finally:
             # SIGINT last, so that no KeyboardInterrupt cuts this short; the app is gone, so SIGTERM and SIGHUP can now
             # kill pytest without leaving it behind.
