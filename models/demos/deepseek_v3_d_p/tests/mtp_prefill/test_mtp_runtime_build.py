@@ -53,3 +53,51 @@ def test_build_mtp_predictor_passes_the_trunks_moe_impl(monkeypatch, tmp_path, m
 
     assert "moe_impl" in built, "TtPrefillRuntime._build_mtp_predictor must pass moe_impl to TtMTPPredictor"
     assert built["moe_impl"] == moe_impl
+
+
+@pytest.mark.parametrize("levels,depth", [(0, 0), (1, 1), (1, 4), (4, 4)])
+def test_glm54_runtime_layout(levels, depth):
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
+
+    cfg = SimpleNamespace(mtp_levels=levels, mtp_decode_levels=depth)
+    assert TtPrefillRuntimeConfig.mtp_ack_levels.fget(cfg) == depth
+
+
+def test_glm54_release_cache_cold_warm_and_missing_index(tmp_path):
+    """Exercise the published filenames and the production completeness checker without writing shared storage."""
+    import os
+    from pathlib import Path
+
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
+    from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
+    from models.demos.deepseek_v3_d_p.tt.mtp_prefill.tt_mtp import TtMTPPredictor
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
+    from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker, report_and_clear
+
+    if not os.environ.get("GLM54_HF_MODEL"):
+        pytest.skip("requires the release checkpoint and prepared cache")
+    adapter = GLM54Adapter()
+    runtime = TtGlm54Runtime.__new__(TtGlm54Runtime)
+    runtime.hf_config = adapter.load_hf_config()
+    # Use the known BH cache leaf, even when collecting on a host with no visible devices.
+    root = Path(os.environ["TT_GLM54_PREFILL_TTNN_CACHE"]) / "glm_5_4_bh_32dev" / "8x4"
+    runtime.config = SimpleNamespace(weight_cache_path=root)
+    cfg, path = runtime._mtp_config_and_cache(1)
+    assert path == root / "mtp" and cfg.mtp_layer_idx == 78 and cfg.index_share_for_mtp_iteration
+    (missing,) = path.glob("layer_78.mla.indexer_wk_*.tensorbin")
+    for file in path.glob("*.tensorbin"):
+        if file != missing:
+            (tmp_path / file.name).symlink_to(file)
+    try:
+        for kv_only in (True, False):
+            for cache, expected in ((path, True), (tmp_path, False), (path, True)):
+                init_checker(cache)
+                for _ in range(2):
+                    assert (
+                        TtMTPPredictor.check_cache_complete(
+                            cache, 78, model_cfg=GLM54Config, kv_only=kv_only, owns_indexer=True
+                        )
+                        == expected
+                    )
+    finally:
+        report_and_clear()

@@ -108,6 +108,16 @@ MULTITURN_LEVEL_PCC = {
 def _assert_level_pcc(expected, actual, pcc: float, k: int, what: str):
     """Plain PCC at level 1 (``k == 0``). Deeper free-running levels share a large common row, which plain PCC
     rewards even in an output that only repeats it, so there each column's mean over the rows is removed first."""
+    if expected.dtype == torch.float64:
+        from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import Bar, check
+
+        actual = actual.double()
+        if k > 0:
+            expected, actual = expected - expected.mean(0), actual - actual.mean(0)
+        metrics, errors = check(what, expected, actual, Bar(pcc, None))
+        assert not errors and metrics["pcc"] >= pcc, (what, metrics, errors)
+        logger.info(f"{what} FP64: {metrics}")
+        return
     if k > 0:
         expected, actual = expected.float(), actual.float()
         expected, actual, what = expected - expected.mean(0), actual - actual.mean(0), f"{what} centered"
@@ -900,6 +910,50 @@ def test_mtp_multiturn_pcc(
     """``TtMTPPredictor`` over a multi-turn conversation on one cache vs a whole-conversation reference.
     Free-running: the real next tokens; each level's hidden is the level below's output, on the device and in
     the reference."""
+    layer_idx = mtp_cfg.mtp_layer_idx
+    config = _glm53_config_for_mtp(config_only, CACHE_LEN, layer_idx)
+    *_, layer_state_dict = _glm_layer_weights(variant, config, mtp_layer_state_dict)
+    device_weights, weight_cache_path = _mtp_device_weights(
+        variant, mesh_device, layer_idx, use_pretrained, mtp_state_dict, layer_state_dict, sp_axis
+    )
+
+    def reference(index_share):
+        return _multiturn_reference(
+            config, mtp_state_dict, layer_state_dict, use_pretrained, layer_idx, index_share, num_levels
+        )
+
+    _check_multiturn(
+        GLM53Config,
+        config,
+        mesh_device,
+        device_params,
+        num_links,
+        sp_axis,
+        turns,
+        num_levels,
+        use_pretrained,
+        mtp_cfg,
+        device_weights,
+        weight_cache_path,
+        reference,
+    )
+
+
+def _check_multiturn(
+    model_cfg,
+    config_only,
+    mesh_device,
+    device_params,
+    num_links,
+    sp_axis,
+    turns,
+    num_levels,
+    use_pretrained,
+    mtp_cfg,
+    device_weights,
+    weight_cache_path,
+    reference,
+):
     topology = per_axis_topology(device_params["fabric_config"])
     tp_axis = 1 - sp_axis
     mesh_shape = list(mesh_device.shape)
@@ -913,18 +967,14 @@ def test_mtp_multiturn_pcc(
     assert chunks[-1][0] + CHUNK <= CACHE_LEN, f"turns {turns} write past the {CACHE_LEN}-token cache"
     assert total <= REFERENCE_LEN and num_levels <= MAX_LEVELS, f"turns {turns} at K={num_levels} outgrow the reference"
 
-    *_, layer_state_dict = _glm_layer_weights(variant, config, mtp_layer_state_dict)
     module_pcc = MTP_MODULE_OUTPUT_PCC[use_pretrained]
     logger.info(f"[mtp multiturn] use_pretrained={use_pretrained} K={num_levels} turns={turns} chunks={chunks}")
-    device_weights, weight_cache_path = _mtp_device_weights(
-        variant, mesh_device, layer_idx, use_pretrained, mtp_state_dict, layer_state_dict, sp_axis
-    )
     # The turn schedule is the only axis the predictor does not depend on, so its cases share one build.
     predictor = acquire_module(
         mesh_device,
         (
             "TtMTPPredictor multiturn",
-            variant.name,
+            model_cfg,
             use_pretrained,
             num_levels,
             num_links,
@@ -936,7 +986,7 @@ def test_mtp_multiturn_pcc(
         lambda: TtMTPPredictor(
             mesh_device,
             config,
-            GLM53Config,
+            model_cfg,
             device_weights,
             mtp_cfg,
             seq_len=CHUNK,
@@ -1046,9 +1096,7 @@ def test_mtp_multiturn_pcc(
     ttnn.deallocate(sp_rank)
 
     t0 = time.monotonic()
-    ref = _multiturn_reference(
-        config, mtp_state_dict, layer_state_dict, use_pretrained, layer_idx, predictor.index_share, num_levels
-    )
+    ref = reference(predictor.index_share)
     logger.info(f"[mtp multiturn] CPU reference took {time.monotonic() - t0:.1f}s")
 
     limits = [(FUSED_MTP_PCC, module_pcc, KVPE_PCC, KVPE_PCC), *MULTITURN_LEVEL_PCC[use_pretrained]]
@@ -1083,9 +1131,150 @@ def test_mtp_multiturn_pcc(
             index.shape[1],
         )
         index_k = rotate_index_keys(config, raw)
-        _, msg = assert_with_pcc(ref["index_k"][:total], index_k[:total], INDEX_K_PCC)
-        logger.info(f"[mtp multiturn] L1 index-K PCC: {msg}")
+        _assert_level_pcc(ref["index_k"][:total], index_k[:total], INDEX_K_PCC, 0, "[mtp multiturn] L1 index-K")
         assert torch.count_nonzero(raw[tail:]) == 0, f"the index cache has rows written at or past {tail}"
 
     ttnn.synchronize_device(mesh_device)
     logger.success(f"[mtp multiturn] K={num_levels} turns={turns} passed")
+
+
+def _release_predictor_inputs():
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
+    from models.demos.deepseek_v3_d_p.tests.mtp_prefill.glm54_reference import load_components, release
+    from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
+
+    cp, path, _ = release()
+    config = cp.text_config(CACHE_LEN)
+    mtp_cfg = MTPConfig.from_hf_config(config)
+    enable_mtp_indexer_slot(config, mtp_cfg.mtp_layer_idx)
+    init_checker(path)
+    assert TtMTPPredictor.check_cache_complete(
+        path,
+        mtp_cfg.mtp_layer_idx,
+        cache_name_prefix=MTP_CACHE_PREFIX,
+        experts_per_chip=GLM54Config.NUM_ROUTED_EXPERTS // 32,
+        model_cfg=GLM54Config,
+        owns_indexer=True,
+    )
+    return GLM54Config, config, mtp_cfg, path, load_components()
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, num_links, sp_axis", _MESH_PARAMS[:1], indirect=["mesh_device", "device_params"]
+)
+@pytest.mark.parametrize("num_levels", [1, 4], ids=["levels1", "levels4"])
+@pytest.mark.parametrize("turns", _MULTITURN_TURNS)
+@pytest.mark.timeout(0)
+def test_glm54_mtp_multiturn_pcc(mesh_device, device_params, num_links, sp_axis, num_levels, turns):
+    model_cfg, config, mtp_cfg, path, ref = _release_predictor_inputs()
+
+    def reference(index_share):
+        assert index_share
+        return ref
+
+    _check_multiturn(
+        model_cfg,
+        config,
+        mesh_device,
+        device_params,
+        num_links,
+        sp_axis,
+        turns,
+        num_levels,
+        True,
+        mtp_cfg,
+        {"mtp": {}, "layer": {}},
+        path,
+        reference,
+    )
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, num_links, sp_axis", _MESH_PARAMS[:1], indirect=["mesh_device", "device_params"]
+)
+@pytest.mark.parametrize("levels", [1, 4], ids=["levels1", "levels4"])
+@pytest.mark.timeout(0)
+def test_glm54_mtp_predictor_pcc(mesh_device, device_params, num_links, sp_axis, levels):
+    """Run the actual release block. Check fusion, output and head norm and the two physical histories."""
+    from models.demos.deepseek_v3_d_p.tests.mtp_prefill.glm54_reference import component_inputs
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
+
+    model_cfg, config, mtp_cfg, path, ref = _release_predictor_inputs()
+    config.max_seq_len = CHUNK
+    table, h0, ids = component_inputs(config.hidden_size)
+
+    def run(depth, kv_only):
+        predictor = TtMTPPredictor(
+            mesh_device,
+            config,
+            model_cfg,
+            {"mtp": {}, "layer": {}},
+            mtp_cfg,
+            seq_len=CHUNK,
+            num_levels=levels,
+            decode_levels=depth,
+            kv_only_last_level=kv_only,
+            layer_idx=mtp_cfg.mtp_layer_idx,
+            tp_axis=1 - sp_axis,
+            num_links=num_links,
+            topology=per_axis_topology(device_params["fabric_config"]),
+            sp_axis=sp_axis,
+            gate_fallback_mode=GateComputeMode.DEVICE_FP32,
+            weight_cache_path=path,
+            cache_name_prefix=MTP_CACHE_PREFIX,
+            layer_num=levels,
+        )
+        kv, rope, index = _mtp_device_caches(config, mesh_device, CHUNK, levels, sp_axis=sp_axis)
+
+        def embed(k, _):
+            return _to_device(table[ids[k + 1 : k + 1 + CHUNK]][None], mesh_device, sp_axis)
+
+        try:
+            result = predictor.forward(
+                embed,
+                _to_device(h0[None, :CHUNK], mesh_device, sp_axis),
+                rope,
+                kv,
+                actual_isl=CHUNK,
+                index_kv_cache=index,
+                return_indexer_indices=not kv_only,
+            )
+            if not kv_only:
+                assert result.indexer_indices[0] is not None
+                assert all(t is result.indexer_indices[0] for t in result.indexer_indices)
+                for k in range(levels):
+                    for name, values, base in (
+                        ("x", result.x, FUSED_MTP_PCC),
+                        ("out", result.out, MTP_MODULE_OUTPUT_PCC[True]),
+                        ("normed", result.out_head_normed, MTP_MODULE_OUTPUT_PCC[True]),
+                    ):
+                        actual = _from_device(values[k], mesh_device, sp_axis)[0, 0]
+                        _assert_level_pcc(
+                            ref[name][k, :CHUNK],
+                            actual,
+                            _accumulated_pcc(base, k, MTP_MODULE_OUTPUT_PCC[True]),
+                            0,
+                            name,
+                        )
+            raw = striped_cache_to_host(kv.storage, mesh_device, sp_axis)
+            keys = striped_cache_to_host(index, mesh_device, sp_axis)
+            slot = config.indexer_types[: mtp_cfg.mtp_layer_idx].count("full")
+            _assert_level_pcc(
+                ref["index_k"][:CHUNK], rotate_index_keys(config, keys[slot].float()), INDEX_K_PCC, 0, "index"
+            )
+            for k in range(levels):
+                for part in (slice(None, config.kv_lora_rank), slice(config.kv_lora_rank, None)):
+                    threshold = _accumulated_pcc(KVPE_PCC, k, MTP_MODULE_OUTPUT_PCC[True])
+                    _assert_level_pcc(
+                        ref["kvpe"][k, :CHUNK, part], kv.unpack_host(raw[k])[:, part], threshold, 0, f"KV L{k+1}"
+                    )
+            return raw, keys[slot]
+        finally:
+            predictor.module.layer.release_sub_device_managers()
+
+    run(levels, False)
+    if levels == 1:
+        single = run(1, True)
+        shared = run(4, True)
+        for a, b in zip(single, shared):
+            assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))

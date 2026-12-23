@@ -67,7 +67,7 @@ def _device_shards(geometry: MTPTraceGeometry, name: str, mesh_device) -> list:
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], ids=["8x4"], indirect=True)
-@pytest.mark.parametrize("num_levels", [7, 3], ids=["levels7", "levels3"])
+@pytest.mark.parametrize("num_levels", [7, 3, 1], ids=["levels7", "levels3", "levels1"])
 def test_mtp_trace_geometry_multi_chunk_bit_exact(mesh_device, num_levels):
     sp = mesh_device.shape[SP_AXIS]
     geometry = MTPTraceGeometry(

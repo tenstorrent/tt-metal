@@ -93,11 +93,11 @@ SCHEDULE_AXIS = {
 ends mid-chunk, and ``multiturn*`` run two turns on one cache, varying where the resume and the turn end sit.
 """
 
-MTP_LEVEL_AXIS = (4, 7)
-"""The level counts this test runs: MTP4 and MTP7, the two shipping configurations.
+MTP_LEVEL_AXIS = (4, 7, 1)
+"""The level counts this test runs: K=4 and K=7 plus the single-history prefill path.
 
 MTP7 is free on the wire -- ``num_mtp_tokens`` rounds both up to the same tile -- so only the KVPE
-depth, the levels replayed and the host cost differ. K = 1 is the debugging leg, in ``test_mtp.py``."""
+depth, the levels replayed and the host cost differ."""
 
 
 for _k in MTP_LEVEL_AXIS:
