@@ -215,7 +215,7 @@ jobs:
     if: ${{ needs.gate.outputs.has-mention == 'true' && needs.gate.outputs.sender-is-bot != 'true' }}
     permissions:
       id-token: write
-    uses: tenstorrent/.github/.github/workflows/org-member-check.yml@4f9b59edca537cc449ac62f3aa67b336f26fd455 # org-member-check-v1.1.0
+    uses: tenstorrent/.github/.github/workflows/org-member-check.yml@67d43b17311f35e9580c4d3425db119f1544a669 # org-member-check-v1.1.1
     with:
       role: org-member-check-slack
     secrets:
