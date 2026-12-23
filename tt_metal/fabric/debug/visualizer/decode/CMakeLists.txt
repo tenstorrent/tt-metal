@@ -50,7 +50,7 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/tools
 )
 
-if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+if(NOT TT_METAL_SKIP_LINKING AND (NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR))
     set(ui_dir "${CMAKE_CURRENT_SOURCE_DIR}/../ui")
     set(ui_build_dir "${PROJECT_BINARY_DIR}/fabric_visualizer")
     file(

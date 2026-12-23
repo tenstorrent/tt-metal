@@ -80,7 +80,7 @@ classDiagram
 
 ## Compile-Time Contract Sync
 
-The default native build runs `fabric_decode --emit-ts` whenever the decoder changes. The `fabric_visualizer_types` target writes `fabric_visualizer/decoded_types.d.ts` under the build directory. Its TypeScript configuration uses `rootDirs` to resolve the UI's relative imports against this file. Cross builds need a configured emulator to run the decoder.
+The default native build runs `fabric_decode --emit-ts` whenever the decoder changes. The `fabric_visualizer_types` target writes `fabric_visualizer/decoded_types.d.ts` under the build directory. Its TypeScript configuration uses `rootDirs` to resolve the UI's relative imports against this file. Cross builds need a configured emulator to run the decoder. Builds with `TT_METAL_SKIP_LINKING=ON` omit this target because they produce no runnable decoder.
 
 Run the checks from the repository root with a configured build directory.
 
