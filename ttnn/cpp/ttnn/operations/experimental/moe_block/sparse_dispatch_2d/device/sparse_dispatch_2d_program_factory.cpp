@@ -140,8 +140,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     // Port kernels run idle on cells used only by another chip. Exclude the entire union from staging.
     const auto port_cells = port_cell_ranges(port_cores);
     const CoreRangeSet port_set(port_cells);
-    const CoreRangeSet workers(
-        CoreRange(worker_origin, {relay::kOriginX + relay::kWidth - 1, relay::kOriginY + relay::kHeight - 1}));
+    const auto workers = codec_worker_grid();
     const auto payload = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
     TT_FATAL(mesh->arch() == tt::ARCH::BLACKHOLE, "Packed dispatch requires Blackhole");
     const auto encoded = wire::packet_plan(row_bytes, payload);
