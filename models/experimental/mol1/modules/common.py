@@ -33,9 +33,13 @@ from models.experimental.mol1.ops.attention import (
 from models.experimental.mol1.ops.common import (
     TILE_SIZE,
     _split_fp32_to_bf16_pair,
+    default_bf16_high_precision,
     get_compute_kernel_config,
     get_layernorm_compute_config,
+    get_minimal_matmul_config,
+    layernorm_to_dtype,
     minimal_matmul_linear,
+    multiply_sigmoid_gate,
     round_up_tile,
 )
 from models.experimental.mol1.ops.msa import MSAPairWeightedAveragingOp, OuterProductMeanOp
@@ -71,7 +75,7 @@ class MolLinear(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         fused_activation=None,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
         use_fp32_split: bool = True,
     ) -> None:
         super().__init__()
@@ -208,6 +212,17 @@ class MolLayerNormModule(Module):
         memory_config: Optional[ttnn.MemoryConfig] = None,
         dtype: Optional[ttnn.DataType] = None,
     ) -> ttnn.Tensor:
+        target_dtype = self.dtype if dtype is None else dtype
+        if residual_input_tensor is None and memory_config is None and x.dtype != target_dtype:
+            return layernorm_to_dtype(
+                x,
+                weight=self.weight.data if self.weight is not None else None,
+                bias=self.bias.data if self.bias is not None else None,
+                epsilon=self.eps,
+                target_dtype=target_dtype,
+                compute_kernel_config=self.compute_kernel_config,
+                program_config=self.program_config,
+            )
         return ttnn.layer_norm(
             x,
             epsilon=self.eps,
@@ -264,7 +279,6 @@ class MolAdaptiveLayerNorm(Module):
             bias=True,
             mesh_device=mesh_device,
             dtype=dtype,
-            fused_activation=ttnn.UnaryOpType.SIGMOID,
             high_precision=high_precision,
         )
         self.linear_nobias_s = MolLinear(
@@ -279,7 +293,9 @@ class MolAdaptiveLayerNorm(Module):
     def prepare_cond(self, s: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Precompute constant ``(gate, shift)`` for a request-constant conditioning tensor ``s``."""
         s_norm = self.layernorm_s(s)
-        gate = self.linear_s(s_norm)
+        gate_raw = self.linear_s(s_norm)
+        gate = ttnn.sigmoid(gate_raw)
+        ttnn.deallocate(gate_raw)
         shift = self.linear_nobias_s(s_norm)
         ttnn.deallocate(s_norm)
         return gate, shift
@@ -302,12 +318,12 @@ class MolAdaptiveLayerNorm(Module):
 
         assert s is not None
         s_norm = self.layernorm_s(s)
-        gate = self.linear_s(s_norm)
+        gate_raw = self.linear_s(s_norm)
         shift = self.linear_nobias_s(s_norm)
         ttnn.deallocate(s_norm)
 
-        scaled = ttnn.multiply(gate, a_norm)
-        ttnn.deallocate(gate)
+        scaled = multiply_sigmoid_gate(a_norm, gate_raw, dtype=self.dtype)
+        ttnn.deallocate(gate_raw)
         ttnn.deallocate(a_norm)
 
         out = ttnn.add(scaled, shift)
@@ -335,7 +351,7 @@ class MolTransition(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         use_fused_swiglu: Optional[bool] = None,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -409,9 +425,20 @@ class MolTransition(Module):
     def _forward_chunk(self, x: ttnn.Tensor) -> ttnn.Tensor:
         y = self.layernorm1(x)
         if self.use_fused_swiglu:
+            m_rows = 1
+            for d in tuple(y.shape)[:-1]:
+                m_rows *= int(d)
+            mm_cfg = get_minimal_matmul_config(
+                self.mesh_device,
+                m_rows,
+                self.c_in,
+                2 * self.hidden_dim,
+                fuse_swiglu=True,
+            )
             h = ttnn.experimental.minimal_matmul(
                 y,
                 self.w_ab_swiglu.data,
+                config=mm_cfg,
                 compute_kernel_config=self.compute_config,
                 fuse_swiglu=True,
             )
@@ -531,7 +558,6 @@ class MolConditionedTransitionBlock(Module):
             bias=True,
             mesh_device=mesh_device,
             dtype=dtype,
-            fused_activation=ttnn.UnaryOpType.SIGMOID,
             high_precision=high_precision,
         )
 
@@ -548,7 +574,9 @@ class MolConditionedTransitionBlock(Module):
     def prepare_cond(self, s: ttnn.Tensor) -> tuple[tuple[ttnn.Tensor, ttnn.Tensor], ttnn.Tensor]:
         """Precompute constant ``((adaln_gate, adaln_shift), out_gate)`` for constant ``s``."""
         adaln_cond = self.adaln.prepare_cond(s)
-        out_gate = self.linear_s(s)
+        out_gate_raw = self.linear_s(s)
+        out_gate = ttnn.sigmoid(out_gate_raw)
+        ttnn.deallocate(out_gate_raw)
         return adaln_cond, out_gate
 
     def forward(
@@ -588,9 +616,9 @@ class MolConditionedTransitionBlock(Module):
             return out
 
         assert s is not None
-        gate = self.linear_s(s)
-        out = ttnn.multiply(gate, proj)
-        ttnn.deallocate(gate)
+        gate_raw = self.linear_s(s)
+        out = multiply_sigmoid_gate(proj, gate_raw, dtype=self.dtype)
+        ttnn.deallocate(gate_raw)
         ttnn.deallocate(proj)
         return out
 
@@ -607,7 +635,7 @@ class MolTriangleMultiplication(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         eps: float = 1e-5,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -617,11 +645,18 @@ class MolTriangleMultiplication(Module):
         self.mesh_device = mesh_device
         self.dtype = dtype
         self.eps = float(eps)
-        self.high_precision = bool(high_precision)
+        self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
+        self.use_split4 = (dtype != ttnn.float32) and (self.c_hidden % TILE_SIZE == 0)
 
         self.layer_norm_in = MolLayerNormModule(self.c_z, mesh_device=mesh_device, dtype=dtype, eps=eps)
-        self.w_ab_proj = Parameter(total_shape=[self.c_z, 2 * self.c_hidden], device=mesh_device, dtype=dtype)
-        self.w_ab_gate = Parameter(total_shape=[self.c_z, 2 * self.c_hidden], device=mesh_device, dtype=dtype)
+        if self.use_split4:
+            self.w_ab_all = Parameter(total_shape=[self.c_z, 4 * self.c_hidden], device=mesh_device, dtype=dtype)
+            self.w_ab_proj = None
+            self.w_ab_gate = None
+        else:
+            self.w_ab_all = None
+            self.w_ab_proj = Parameter(total_shape=[self.c_z, 2 * self.c_hidden], device=mesh_device, dtype=dtype)
+            self.w_ab_gate = Parameter(total_shape=[self.c_z, 2 * self.c_hidden], device=mesh_device, dtype=dtype)
         self.layer_norm_out = MolLayerNormModule(self.c_hidden, mesh_device=mesh_device, dtype=dtype, eps=eps)
         self.w_z = Parameter(total_shape=[self.c_hidden, self.c_z], device=mesh_device, dtype=dtype)
         self.w_g = Parameter(total_shape=[self.c_z, self.c_z], device=mesh_device, dtype=dtype)
@@ -635,12 +670,18 @@ class MolTriangleMultiplication(Module):
             self._op = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
-        if "linear_a_p.weight" in state and "linear_b_p.weight" in state:
-            w_ab = torch.cat([state.pop("linear_a_p.weight").detach(), state.pop("linear_b_p.weight").detach()], dim=0)
-            state["w_ab_proj"] = w_ab.transpose(0, 1).contiguous()
-        if "linear_a_g.weight" in state and "linear_b_g.weight" in state:
-            w_g = torch.cat([state.pop("linear_a_g.weight").detach(), state.pop("linear_b_g.weight").detach()], dim=0)
-            state["w_ab_gate"] = w_g.transpose(0, 1).contiguous()
+        if self.use_split4:
+            req = ("linear_a_p.weight", "linear_b_p.weight", "linear_a_g.weight", "linear_b_g.weight")
+            if all(k in state for k in req):
+                w_all = torch.cat([state.pop(k).detach() for k in req], dim=0)
+                state["w_ab_all"] = w_all.transpose(0, 1).contiguous()
+        else:
+            if "linear_a_p.weight" in state and "linear_b_p.weight" in state:
+                w_ab = torch.cat([state.pop("linear_a_p.weight").detach(), state.pop("linear_b_p.weight").detach()], dim=0)
+                state["w_ab_proj"] = w_ab.transpose(0, 1).contiguous()
+            if "linear_a_g.weight" in state and "linear_b_g.weight" in state:
+                w_g = torch.cat([state.pop("linear_a_g.weight").detach(), state.pop("linear_b_g.weight").detach()], dim=0)
+                state["w_ab_gate"] = w_g.transpose(0, 1).contiguous()
         if "linear_z.weight" in state:
             state["w_z"] = state.pop("linear_z.weight").detach().transpose(0, 1).contiguous()
         if "linear_g.weight" in state:
@@ -658,8 +699,9 @@ class MolTriangleMultiplication(Module):
                 eps=self.eps,
                 ln_in_weight=self.layer_norm_in.weight.data,
                 ln_in_bias=self.layer_norm_in.bias.data,
-                w_ab_proj=self.w_ab_proj.data,
-                w_ab_gate=self.w_ab_gate.data,
+                w_ab_all=self.w_ab_all.data if self.w_ab_all is not None else None,
+                w_ab_proj=self.w_ab_proj.data if self.w_ab_proj is not None else None,
+                w_ab_gate=self.w_ab_gate.data if self.w_ab_gate is not None else None,
                 ln_out_weight=self.layer_norm_out.weight.data,
                 ln_out_bias=self.layer_norm_out.bias.data,
                 w_z=self.w_z.data,
@@ -701,7 +743,7 @@ class MolTriangleAttention(Module):
         eps: float = 1e-5,
         inf: float = 1e9,
         default_fp32_chunk_size: int = 32,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -714,7 +756,7 @@ class MolTriangleAttention(Module):
         self.eps = float(eps)
         self.inf = float(inf)
         self.default_fp32_chunk_size = int(default_fp32_chunk_size)
-        self.high_precision = bool(high_precision)
+        self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
 
         hd = self.no_heads * self.c_hidden
         self.layer_norm = MolLayerNormModule(self.c_in, mesh_device=mesh_device, dtype=dtype, eps=eps)
@@ -735,9 +777,12 @@ class MolTriangleAttention(Module):
         if "linear.weight" in state:
             state["w_bias"] = state.pop("linear.weight").detach().transpose(0, 1).contiguous()
         if all(k in state for k in ("mha.linear_q.weight", "mha.linear_k.weight", "mha.linear_v.weight")):
+            w_q = state.pop("mha.linear_q.weight").detach()
+            if self.dtype != ttnn.float32:
+                w_q = w_q * (1.0 / math.sqrt(self.c_hidden))
             w_qkv = torch.cat(
                 [
-                    state.pop("mha.linear_q.weight").detach(),
+                    w_q,
                     state.pop("mha.linear_k.weight").detach(),
                     state.pop("mha.linear_v.weight").detach(),
                 ],
@@ -769,6 +814,7 @@ class MolTriangleAttention(Module):
                 w_o=self.w_o.data,
                 default_fp32_chunk_size=self.default_fp32_chunk_size,
                 high_precision=self.high_precision,
+                scale_folded_in_wq=(self.dtype != ttnn.float32),
             )
         return self._op
 
@@ -816,7 +862,7 @@ class MolAttentionPairBias(Module):
         cross_attention_mode: bool = False,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -831,7 +877,7 @@ class MolAttentionPairBias(Module):
         self.cross_attention_mode = bool(cross_attention_mode)
         self.mesh_device = mesh_device
         self.dtype = dtype
-        self.high_precision = bool(high_precision)
+        self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
         self.scale = 1.0 / math.sqrt(self.head_dim)
 
         # Input norm(s)
@@ -928,7 +974,6 @@ class MolAttentionPairBias(Module):
                 bias=False,
                 mesh_device=mesh_device,
                 dtype=dtype,
-                fused_activation=ttnn.UnaryOpType.SIGMOID,
                 high_precision=high_precision,
             )
             self.linear_o = MolLinear(
@@ -943,7 +988,6 @@ class MolAttentionPairBias(Module):
                 bias=True,
                 mesh_device=mesh_device,
                 dtype=dtype,
-                fused_activation=ttnn.UnaryOpType.SIGMOID,
                 high_precision=high_precision,
             )
         else:
@@ -1191,7 +1235,9 @@ class MolAttentionPairBias(Module):
         assert self.has_s, "prepare_local_cond requires has_s=True"
         ln_a_cond = self.layernorm_a.prepare_cond(s)
         ln_kv_cond = self.layernorm_kv.prepare_cond(s) if self.cross_attention_mode else None
-        out_gate = self.linear_a_last(s)
+        out_gate_raw = self.linear_a_last(s)
+        out_gate = ttnn.sigmoid(out_gate_raw)
+        ttnn.deallocate(out_gate_raw)
         return {
             "ln_a_cond": ln_a_cond,
             "ln_kv_cond": ln_kv_cond,
@@ -1287,11 +1333,11 @@ class MolAttentionPairBias(Module):
         ttnn.deallocate(attn_h)
 
         # Gating uses q_x = a_norm
-        g = self.linear_g(a_norm)
+        g_raw = self.linear_g(a_norm)
         ttnn.deallocate(a_norm)
-        o_gated = ttnn.multiply(o_flat, g)
+        o_gated = multiply_sigmoid_gate(o_flat, g_raw, dtype=self.dtype)
         ttnn.deallocate(o_flat)
-        ttnn.deallocate(g)
+        ttnn.deallocate(g_raw)
 
         out = self.linear_o(o_gated)
         ttnn.deallocate(o_gated)
@@ -1304,9 +1350,9 @@ class MolAttentionPairBias(Module):
                 out = out_final
             else:
                 assert s is not None
-                out_gate = self.linear_a_last(s)
-                out_final = ttnn.multiply(out_gate, out)
-                ttnn.deallocate(out_gate)
+                out_gate_raw = self.linear_a_last(s)
+                out_final = multiply_sigmoid_gate(out, out_gate_raw, dtype=self.dtype)
+                ttnn.deallocate(out_gate_raw)
                 ttnn.deallocate(out)
                 out = out_final
         return out
@@ -1363,7 +1409,7 @@ class MolOuterProductMean(Module):
         msa_chunk_size: int = 512,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -1375,7 +1421,7 @@ class MolOuterProductMean(Module):
         self.msa_chunk_size = int(msa_chunk_size)
         self.mesh_device = mesh_device
         self.dtype = dtype
-        self.high_precision = bool(high_precision)
+        self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
 
         self.layer_norm = MolLayerNormModule(self.c_m, mesh_device=mesh_device, dtype=dtype)
         self.linear_1 = MolLinear(
@@ -1467,7 +1513,7 @@ class MolMSAPairWeightedAveraging(Module):
         msa_chunk_size: int = 128,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -1478,7 +1524,7 @@ class MolMSAPairWeightedAveraging(Module):
         self.msa_chunk_size = int(msa_chunk_size)
         self.mesh_device = mesh_device
         self.dtype = dtype
-        self.high_precision = bool(high_precision)
+        self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
 
         hc = self.c * self.n_heads
         self.layernorm_m = MolLayerNormModule(self.c_m, mesh_device=mesh_device, dtype=dtype)

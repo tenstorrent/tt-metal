@@ -21,8 +21,10 @@ from models.experimental.mol1.ops.common import (
     get_layernorm_compute_config,
     get_layernorm_program_config,
     get_softmax_compute_config,
+    layernorm_to_dtype,
     make_key_padding_bias_mask,
     minimal_matmul_linear,
+    multiply_sigmoid_gate,
     round_up_tile,
 )
 
@@ -87,10 +89,10 @@ def _pad_head_in_weight(weight: torch.Tensor, n_heads: int, head_dim: int, head_
     return padded.reshape(c_out, n_heads * head_dim_pad)
 
 
-def _select_sdpa_chunk_size(n_padded: int, max_chunk: int = 128) -> int:
-    """Pick the largest tile-aligned chunk size in ``(128, 64, 32)`` dividing ``n_padded``."""
-    for candidate in (128, 64, 32):
-        if candidate <= max_chunk and candidate <= n_padded and n_padded % candidate == 0:
+def _select_sdpa_chunk_size(n_padded: int, max_chunk: int = 256) -> int:
+    """Pick the largest tile-aligned chunk size in ``(256, 128, 64, 32)`` <= ``n_padded``."""
+    for candidate in (256, 128, 64, 32):
+        if candidate <= max_chunk and candidate <= n_padded:
             return candidate
     return TILE_SIZE
 
@@ -160,7 +162,7 @@ class AttentionPairBiasOp:
         # Output AdaLN-Zero gate (when has_s=True)
         w_a_last: Optional[ttnn.Tensor] = None,
         b_a_last: Optional[ttnn.Tensor] = None,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
         q_already_scaled: bool = False,
     ) -> None:
         self.has_s = has_s
@@ -344,7 +346,7 @@ class AttentionPairBiasOp:
 
     def _sdpa_program_config(self, n_padded: int) -> ttnn.SDPAProgramConfig:
         grid = self.device.compute_with_storage_grid_size()
-        chunk = _select_sdpa_chunk_size(n_padded, max_chunk=128)
+        chunk = _select_sdpa_chunk_size(n_padded, max_chunk=256)
         return ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=(grid.x, grid.y),
             q_chunk_size=chunk,
@@ -366,13 +368,14 @@ class AttentionPairBiasOp:
         applies the key-axis ``-inf`` padding mask once so repeated denoising steps skip both
         ``FillPad`` and 100 MB ``add(pb, key_pad_bias)`` on every block.
         """
-        z_norm = ttnn.layer_norm(
+        z_norm = layernorm_to_dtype(
             z,
             weight=self.ln_z_weight,
             bias=self.ln_z_bias,
             epsilon=self.eps_z,
-            program_config=self.ln_program_config,
+            target_dtype=self.dtype,
             compute_kernel_config=self.ln_compute_config,
+            program_config=self.ln_program_config,
         )
         bias = minimal_matmul_linear(
             z_norm,
@@ -413,33 +416,34 @@ class AttentionPairBiasOp:
 
     def _apply_input_norm(self, a: ttnn.Tensor, s: Optional[ttnn.Tensor]) -> ttnn.Tensor:
         """Apply LayerNorm (``has_s=False``) or AdaptiveLayerNorm (``has_s=True``)."""
-        a_ln = ttnn.layer_norm(
+        a_ln = layernorm_to_dtype(
             a,
             weight=self.ln_a_weight,
             bias=self.ln_a_bias,
             epsilon=self.eps_a,
-            program_config=self.ln_program_config,
+            target_dtype=self.dtype,
             compute_kernel_config=self.ln_compute_config,
+            program_config=self.ln_program_config,
         )
         if not self.has_s:
             return a_ln
 
         assert s is not None, "AttentionPairBiasOp with has_s=True requires single conditioning tensor s."
-        s_ln = ttnn.layer_norm(
+        s_ln = layernorm_to_dtype(
             s,
             weight=self.adaln_s_weight,
             bias=self.adaln_s_bias,
             epsilon=self.eps_s,
-            program_config=self.ln_program_config,
+            target_dtype=self.dtype,
             compute_kernel_config=self.ln_compute_config,
+            program_config=self.ln_program_config,
         )
-        gate = minimal_matmul_linear(
+        gate_raw = minimal_matmul_linear(
             s_ln,
             self.adaln_w_s,
             bias=self.adaln_b_s,
             device=self.device,
             compute_kernel_config=self.mm_compute_config,
-            fused_activation=ttnn.UnaryOpType.SIGMOID,
         )
         shift = minimal_matmul_linear(
             s_ln,
@@ -449,8 +453,8 @@ class AttentionPairBiasOp:
         )
         ttnn.deallocate(s_ln)
 
-        scaled = ttnn.multiply(gate, a_ln)
-        ttnn.deallocate(gate)
+        scaled = multiply_sigmoid_gate(a_ln, gate_raw, dtype=self.dtype)
+        ttnn.deallocate(gate_raw)
         ttnn.deallocate(a_ln)
 
         out = ttnn.add(scaled, shift)
@@ -584,6 +588,10 @@ class AttentionPairBiasOp:
             o_heads = fp32_matmul_accurate(probs, v, device=self.device)
             ttnn.deallocate(probs)
             ttnn.deallocate(v)
+
+            # 5. Concat heads: [B, H, N_pad, D_eff] -> [B, 1, N_pad, H * D_eff]
+            o_concat = ttnn.experimental.nlp_concat_heads(o_heads)
+            ttnn.deallocate(o_heads)
         else:
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
                 qkv_4d,
@@ -594,7 +602,7 @@ class AttentionPairBiasOp:
             ttnn.deallocate(qkv)
 
             sdpa_cfg = self._sdpa_program_config(n_padded)
-            o_heads = ttnn.transformer.scaled_dot_product_attention(
+            o_concat = ttnn.transformer.scaled_dot_product_attention(
                 q,
                 k,
                 v,
@@ -603,6 +611,7 @@ class AttentionPairBiasOp:
                 scale=self.scale,
                 program_config=sdpa_cfg,
                 compute_kernel_config=self.mm_compute_config,
+                output_concat_heads=True,
             )
             ttnn.deallocate(q)
             ttnn.deallocate(k)
@@ -610,10 +619,6 @@ class AttentionPairBiasOp:
 
         if owns_pb:
             ttnn.deallocate(pb)
-
-        # 5. Concat heads: [B, H, N_pad, D_eff] -> [B, 1, N_pad, H * D_eff]
-        o_concat = ttnn.experimental.nlp_concat_heads(o_heads)
-        ttnn.deallocate(o_heads)
 
         if n_in < n_padded:
             o_sliced = ttnn.slice(o_concat, [0, 0, 0, 0], [batch, 1, n_in, hd_eff], pad_value=0.0)
@@ -624,16 +629,15 @@ class AttentionPairBiasOp:
 
         # 6. Head gating + output projection.
         if self.w_g is not None:
-            g = minimal_matmul_linear(
+            g_raw = minimal_matmul_linear(
                 a_norm,
                 self.w_g,
                 device=self.device,
                 compute_kernel_config=self.mm_compute_config,
-                fused_activation=ttnn.UnaryOpType.SIGMOID,
             )
-            o_gated = ttnn.multiply(o_flat, g)
+            o_gated = multiply_sigmoid_gate(o_flat, g_raw, dtype=self.dtype)
             ttnn.deallocate(o_concat)
-            ttnn.deallocate(g)
+            ttnn.deallocate(g_raw)
             o_flat = o_gated
 
         ttnn.deallocate(a_norm)
@@ -649,17 +653,16 @@ class AttentionPairBiasOp:
         # 7. AdaLN-Zero output gating when has_s=True: sigmoid(linear_a_last(s)) * out.
         if self.has_s:
             assert s_3d is not None
-            out_gate = minimal_matmul_linear(
+            out_gate_raw = minimal_matmul_linear(
                 s_3d,
                 self.w_a_last,
                 bias=self.b_a_last,
                 device=self.device,
                 compute_kernel_config=self.mm_compute_config,
-                fused_activation=ttnn.UnaryOpType.SIGMOID,
             )
-            out_gated = ttnn.multiply(out, out_gate)
+            out_gated = multiply_sigmoid_gate(out, out_gate_raw, dtype=self.dtype)
             ttnn.deallocate(out)
-            ttnn.deallocate(out_gate)
+            ttnn.deallocate(out_gate_raw)
             out = out_gated
 
         if was_2d:

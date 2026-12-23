@@ -64,7 +64,7 @@ from models.experimental.mol1.modules.diffusion import (
     compute_sample_scales_cpu,
     release_diffusion_caches,
 )
-from models.experimental.mol1.ops.common import safe_deallocate
+from models.experimental.mol1.ops.common import default_bf16_high_precision, safe_deallocate
 from models.experimental.mol1.ops.confidence_ops import build_slot_bucket_plan
 from models.experimental.mol1.parallel import Mol1CCLHelper, is_trunk_parallel_enabled
 from models.tt_dit.utils.substate import pop_substate
@@ -179,7 +179,7 @@ class Mol1Pipeline:
         mesh_device: ttnn.MeshDevice,
         config: Optional[Mol1Config] = None,
         parallel_config: Optional[Mol1ParallelConfig] = None,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         ensure_mesh_device(mesh_device)
         self.mesh_device = mesh_device
@@ -191,7 +191,7 @@ class Mol1Pipeline:
             )
         self.parallel_config = parallel_config
         self.num_devices = int(mesh_device.get_num_devices())
-        self.high_precision = bool(high_precision)
+        self.high_precision = default_bf16_high_precision() if high_precision is None else bool(high_precision)
         self.weights_loaded = False
         self._ccl: Optional[Mol1CCLHelper] = None
 
@@ -203,7 +203,8 @@ class Mol1Pipeline:
             sigma_data=cfg.sigma_data,
         )
 
-        # Trunk modules (lossless BF16 with FP32 internal geometry/accumulators where required)
+        # Trunk modules (lossless BF16 HiFi2 by default, gated by MOL1_BF16_HIFI4=1;
+        # FP32 internal geometry/residuals/single-track always stay HiFi4)
         self.input_embedder = TTInputFeatureEmbedder(
             c_atom=cfg.c_atom,
             c_atompair=cfg.c_atompair,
@@ -214,7 +215,7 @@ class Mol1Pipeline:
             n_keys=cfg.n_keys_local,
             mesh_device=mesh_device,
             dtype=cfg.trunk_dtype,
-            high_precision=high_precision,
+            high_precision=self.high_precision,
         )
         self.relative_position_encoding = TTRelativePositionEncoding(
             r_max=cfg.r_max,
@@ -222,7 +223,7 @@ class Mol1Pipeline:
             c_z=cfg.c_z,
             mesh_device=mesh_device,
             dtype=cfg.trunk_dtype,
-            high_precision=high_precision,
+            high_precision=self.high_precision,
         )
         self.template_embedder = TTTemplateEmbedder(
             n_blocks=cfg.template_n_blocks,
@@ -232,7 +233,7 @@ class Mol1Pipeline:
             hidden_scale_up=cfg.hidden_scale_up,
             mesh_device=mesh_device,
             dtype=cfg.trunk_dtype,
-            high_precision=high_precision,
+            high_precision=self.high_precision,
         )
         self.msa_module = TTMSAModule(
             n_blocks=cfg.msa_n_blocks,
@@ -243,7 +244,7 @@ class Mol1Pipeline:
             hidden_scale_up=cfg.hidden_scale_up,
             mesh_device=mesh_device,
             dtype=cfg.trunk_dtype,
-            high_precision=high_precision,
+            high_precision=self.high_precision,
         )
         self.pairformer_stack = TTPairformerStack(
             n_blocks=cfg.pairformer_n_blocks,
@@ -258,7 +259,7 @@ class Mol1Pipeline:
             mesh_device=mesh_device,
             dtype=cfg.trunk_dtype,
             single_dtype=cfg.trunk_single_dtype,
-            high_precision=high_precision,
+            high_precision=self.high_precision,
         )
         self.trunk_recycling_init = TTTrunkRecyclingInit(
             c_s=cfg.c_s,
@@ -266,10 +267,10 @@ class Mol1Pipeline:
             c_s_inputs=cfg.c_s_inputs,
             mesh_device=mesh_device,
             dtype=cfg.trunk_residual_dtype,
-            high_precision=high_precision,
+            high_precision=True,
         )
 
-        # Diffusion, Distogram, and ConfidenceHead (lossless FP32 for N <= 2560)
+        # Diffusion, Distogram, and ConfidenceHead (lossless FP32 HiFi4 for N <= 2560)
         self.diffusion_module = TTDiffusionModule(
             sigma_data=cfg.sigma_data,
             c_atom=cfg.c_atom,
@@ -288,14 +289,14 @@ class Mol1Pipeline:
             n_keys=cfg.n_keys_local,
             mesh_device=mesh_device,
             dtype=cfg.diffusion_dtype,
-            high_precision=high_precision,
+            high_precision=True,
         )
         self.distogram_head = TTDistogramHead(
             c_z=cfg.c_z,
             no_bins=cfg.no_bins,
             mesh_device=mesh_device,
             dtype=cfg.distogram_dtype,
-            high_precision=high_precision,
+            high_precision=True,
         )
         self.confidence_head = TTConfidenceHead(
             n_blocks=cfg.confidence_n_blocks,
@@ -313,7 +314,7 @@ class Mol1Pipeline:
             hidden_scale_up=cfg.hidden_scale_up,
             mesh_device=mesh_device,
             dtype=cfg.confidence_dtype,
-            high_precision=high_precision,
+            high_precision=True,
         )
 
     def _named_components(self) -> list[tuple[str, Any]]:
@@ -337,7 +338,7 @@ class Mol1Pipeline:
             f"trunk={self.config.trunk_dtype}:trunk_resid={self.config.trunk_residual_dtype}:"
             f"trunk_single={self.config.trunk_single_dtype}:"
             f"diff={self.config.diffusion_dtype}:"
-            f"conf={self.config.confidence_dtype}:hp={self.high_precision}:fmt=v2_hdpad_qscale"
+            f"conf={self.config.confidence_dtype}:hp={self.high_precision}:fmt=v3_a1_a3_opt"
         )
         return hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:16]
 
@@ -1278,7 +1279,7 @@ def create_pipeline(
     cache_dir: Optional[str | Path] = None,
     config: Optional[Mol1Config] = None,
     parallel_config: Optional[Mol1ParallelConfig] = None,
-    high_precision: bool = True,
+    high_precision: Optional[bool] = None,
     strict: bool = True,
 ) -> Mol1Pipeline:
     """Factory function to construct and optionally load a ``Mol1Pipeline``."""
