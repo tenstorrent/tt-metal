@@ -8,6 +8,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include <tt-metalium/vocabulary/node_coord.hpp>
@@ -50,6 +51,8 @@ struct SRAMArena;
 }  // namespace tt::tt_metal::experimental
 
 namespace tt::tt_metal::distributed {
+class D2HSocket;
+class H2DSocket;
 class MeshSocket;
 }  // namespace tt::tt_metal::distributed
 
@@ -116,10 +119,10 @@ struct ProgramAdvancedOptions {
     // MeshSocket parameters (experimental)
     ////////////////////////////////////////////////////////////////////////////////
 
-    // MeshSocketParameters name each MeshSocket endpoint the Program's kernels use.
-    // The actual MeshSocket objects are supplied via AdvancedProgramRunArgs::mesh_socket_args.
-    // Each parameter must be bound by at least one kernel (KernelAdvancedOptions::mesh_socket_bindings).
-    // See mesh_socket_parameter.hpp.
+    // MeshSocketParameters name each socket endpoint the Program's kernels use.
+    // The actual sockets (MeshSocket, H2DSocket or D2HSocket) are supplied via
+    // AdvancedProgramRunArgs::mesh_socket_args. Each parameter must be bound by at least one kernel
+    // (KernelAdvancedOptions::mesh_socket_bindings). See mesh_socket_parameter.hpp.
     Group<MeshSocketParameter> mesh_socket_parameters;
 
     ////////////////////////////////////////////////////////////////////////////////
@@ -317,8 +320,8 @@ struct KernelAdvancedOptions {
     // ProgramAdvancedOptions::mesh_socket_parameters) on each of its nodes.
     // At most one kernel may bind a given parameter on a given node, and that kernel has one thread.
     // The kernel builds the socket interface from the binding token:
-    //   create_sender_socket_interface(mesh_socket::<accessor_name>)
-    //   create_receiver_socket_interface(mesh_socket::<accessor_name>)
+    //   create_sender_socket_interface(mesh_socket::<accessor_name>)    for a sender MeshSocket or a D2HSocket
+    //   create_receiver_socket_interface(mesh_socket::<accessor_name>)  for a receiver MeshSocket or an H2DSocket
     struct MeshSocketBinding {
         MeshSocketParamName mesh_socket_parameter_name;  // identify the parameter within the ProgramSpec
         std::string accessor_name;                       // MeshSocket accessor name (used in the kernel source code)
@@ -635,21 +638,28 @@ struct AdvancedProgramRunArgs {
     // MeshSocket arguments (experimental)
     ////////////////////////////////////////////////////////////////////////////////
 
-    // The actual MeshSocket argument. (Non-owning reference.)
-    using MeshSocketArgument = std::reference_wrapper<const distributed::MeshSocket>;
+    // The actual socket argument: a MeshSocket, or a host socket (H2DSocket or D2HSocket). (Non-owning reference.)
+    using MeshSocketArgument = std::variant<
+        std::reference_wrapper<const distributed::MeshSocket>,
+        std::reference_wrapper<const distributed::H2DSocket>,
+        std::reference_wrapper<const distributed::D2HSocket>>;
 
     // A MeshSocketArgument must be specified:
     //  For EVERY MeshSocketParameter in the ProgramSpec, when calling Program::set_program_run_args.
     //  For any SUBSET of MeshSocketParameters, when calling Program::update_program_run_args.
     //
-    // The supplied MeshSocket MUST live on the MeshDevice the Program was built for, and every node
+    // The supplied socket MUST live on the MeshDevice the Program was built for, and every node
     // of each kernel that binds the parameter MUST be an endpoint core of the socket.
+    // For a host socket:
+    //  - The Program runs on one device and the kernel on one node, because the socket has one endpoint core.
+    //  - The endpoint MUST be a Tensix core.
+    //  - A connector (H2DSocket::connect or D2HSocket::connect) is not accepted, because it has no MeshDevice.
     //
-    // A different MeshSocket may be supplied for each Program execution.
+    // A different socket may be supplied for each Program execution.
     //
-    // CAUTION: MeshSocket is an RAII object. The user is responsible for keeping it alive until
+    // CAUTION: Each socket is an RAII object. The user is responsible for keeping it alive until
     //          the last Program execution that uses it has completed on the device. A stale binding
-    //          to a destroyed MeshSocket (e.g. one retained by a Program::update_program_run_args call that
+    //          to a destroyed socket (e.g. one retained by a Program::update_program_run_args call that
     //          omits it) will produce undefined behavior.
     Table<MeshSocketParamName, MeshSocketArgument> mesh_socket_args;
 };
