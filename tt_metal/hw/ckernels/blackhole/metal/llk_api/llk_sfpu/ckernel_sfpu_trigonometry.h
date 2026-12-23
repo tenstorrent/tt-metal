@@ -1000,6 +1000,9 @@ inline void _calculate_cosine_(const int iterations) {
 // This helper bakes the magic seed and refinement constants in as immediates so
 // it leaves the program registers untouched for log1p. Input is assumed >= 0
 // (always true here: x*x + 1 for asinh, (x-1)*(x+1) for acosh with x >= 1).
+// SFPU_SQRT_GE0_SEED is the inverse-square-root seed, shared with the two-row form _sfpu_sqrt_ge0_x2_ below.
+inline constexpr int SFPU_SQRT_GE0_SEED = 0x5f1110a0;
+
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_sqrt_ge0_(sfpi::vFloat x) {
     // Fast inverse-square-root seed (same constant the shared sqrt kernel uses
@@ -1007,7 +1010,7 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_ge0_(sfpi::vFloat x) {
     // y ~= 1 / sqrt(x): y <- y * (1.5 - 0.5 * x * y * y).
     sfpi::vFloat half_x = sfpi::addexp(x, -1);  // 0.5 * x
     sfpi::vInt i = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x) >> 1);
-    sfpi::vFloat y = sfpi::as<sfpi::vFloat>(0x5f1110a0 - i);
+    sfpi::vFloat y = sfpi::as<sfpi::vFloat>(SFPU_SQRT_GE0_SEED - i);
 
     y = y * (1.5f - half_x * y * y);
     y = y * (1.5f - half_x * y * y);
@@ -1024,6 +1027,45 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_ge0_(sfpi::vFloat x) {
     v_if(x == 0.0f) { a = 0.0f; }
     v_endif;
     return a;
+}
+
+// _sfpu_sqrt_ge0_<true> for two rows at once: ra = sqrt(sa), rb = sqrt(sb). The same seed, the same three Newton
+// steps, the same correction step and the same zero fix-up, every step issued once for row A and once for row B, so
+// that no multiply-add is read by the instruction right behind it. Keep the two in sync: a change of the number of
+// steps, of the correction step or of the zero fix-up in one has to be made in the other.
+// Unlike the one-row form, 0.5 * s is formed again in each Newton step instead of being kept, and the seed and 1.5
+// sit in one LReg each; that is what lets two chains fit into the eight LRegs.
+sfpi_inline void _sfpu_sqrt_ge0_x2_(sfpi::vFloat& ra, sfpi::vFloat& rb, sfpi::vFloat sa, sfpi::vFloat sb) {
+    sfpi::vInt magic = SFPU_SQRT_GE0_SEED;
+    sfpi::vInt ia = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(sa) >> 1);
+    sfpi::vInt ib = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(sb) >> 1);
+    sfpi::vFloat ya = sfpi::as<sfpi::vFloat>(magic - ia);
+    sfpi::vFloat yb = sfpi::as<sfpi::vFloat>(magic - ib);
+    sfpi::vFloat c15 = 1.5f;
+    sfpi::vFloat ta, tb;
+    for (int n = 0; n < 3; n++) {
+        ta = sfpi::addexp(sa, -1);
+        tb = sfpi::addexp(sb, -1);
+        ta = ta * ya;
+        tb = tb * yb;
+        ta = c15 - ta * ya;
+        tb = c15 - tb * yb;
+        ya = ya * ta;
+        yb = yb * tb;
+    }
+    ra = sa * ya;
+    rb = sb * yb;
+    ta = sa - ra * ra;
+    tb = sb - rb * rb;
+    ta = 0.5f * ta;
+    tb = 0.5f * tb;
+    ra = ra + ta * ya;
+    rb = rb + tb * yb;
+    // sqrt(0) must be exactly 0; the reciprocal seed produces inf*0 = NaN there.
+    v_if(sa == 0.0f) { ra = 0.0f; }
+    v_endif;
+    v_if(sb == 0.0f) { rb = 0.0f; }
+    v_endif;
 }
 
 }  // namespace ckernel::sfpu
@@ -1045,6 +1087,7 @@ namespace ckernel::sfpu {
 // one). log1p then runs once per row; the argument of row B waits in the one LReg log1p leaves free.
 template <int ITERATIONS>
 inline void _calculate_acosh_fp32_two_rows_() {
+    static_assert(ITERATIONS % 2 == 0, "_calculate_acosh_fp32_two_rows_ processes rows in pairs");
     constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
     constexpr float LN2 = 0.6931471805599453f;
     for (int d = 0; d < ITERATIONS; d += 2) {
@@ -1059,37 +1102,9 @@ inline void _calculate_acosh_fp32_two_rows_() {
         sa = sa * arga;
         sb = sb * argb;
 
-        // root = sqrt(s): _sfpu_sqrt_ge0_<true> written out for both rows.
-        sfpi::vInt magic = 0x5f1110a0;
-        sfpi::vInt ia = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(sa) >> 1);
-        sfpi::vInt ib = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(sb) >> 1);
-        sfpi::vFloat ya = sfpi::as<sfpi::vFloat>(magic - ia);
-        sfpi::vFloat yb = sfpi::as<sfpi::vFloat>(magic - ib);
-        sfpi::vFloat c15 = 1.5f;
-        sfpi::vFloat ta, tb;
-        for (int n = 0; n < 3; n++) {
-            ta = sfpi::addexp(sa, -1);
-            tb = sfpi::addexp(sb, -1);
-            ta = ta * ya;
-            tb = tb * yb;
-            ta = c15 - ta * ya;
-            tb = c15 - tb * yb;
-            ya = ya * ta;
-            yb = yb * tb;
-        }
-        sfpi::vFloat ra = sa * ya;
-        sfpi::vFloat rb = sb * yb;
-        ta = sa - ra * ra;
-        tb = sb - rb * rb;
-        ta = 0.5f * ta;
-        tb = 0.5f * tb;
-        ra = ra + ta * ya;
-        rb = rb + tb * yb;
-        // sqrt(0) must be exactly 0; the reciprocal seed produces inf*0 = NaN there.
-        v_if(sa == 0.0f) { ra = 0.0f; }
-        v_endif;
-        v_if(sb == 0.0f) { rb = 0.0f; }
-        v_endif;
+        // root = sqrt(s) for both rows.
+        sfpi::vFloat ra, rb;
+        _sfpu_sqrt_ge0_x2_(ra, rb, sa, sb);
 
         // log1p argument: x - 1 in the large region, (x - 1) + sqrt((x - 1)(x + 1)) below it.
         sfpi::vFloat large = LOG1P_LARGE;
