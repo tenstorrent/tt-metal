@@ -110,6 +110,49 @@ def test_perf_eltwise_unary_datacopy_block(
     )
 
 
+# The early context poll of the per tile unpack (the plain A2D copy and Float32 unpack to dest), alone and with main's unpack to dest handshake.
+@pytest.mark.perf
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32]),
+    dest_acc=get_valid_dest_accumulation_modes,
+    tile_dimensions=[[32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[128, 256]],
+    early_poll_and_ack=[(True, False), (True, True)],
+    run_types=[ALL_PERF_RUN_TYPES],
+    loop_factor=[32],
+    is_perf=[True],
+)
+def test_perf_eltwise_unary_datacopy_early_poll(
+    perf_report,
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+    early_poll_and_ack,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    early_poll, math_risc_ack = early_poll_and_ack
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        DestSync.Half,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        early_poll=early_poll,
+        math_risc_ack=math_risc_ack,
+    )
+
+
 @pytest.mark.perf
 @parametrize(
     **DATACOPY_SUB_BYTE_SWEEP,

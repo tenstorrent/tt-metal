@@ -504,7 +504,9 @@ inline void _llk_unpack_A_uninit_()
  * @note The tilize init writes the srcA Z stride of its dst format and its uninit restores the canonical stride of the dst format it is given.
  * @note With z_stride_per_tile false the operand's configure or srcA reconfig must have run and nothing since may have left the srcA Z stride
  *       non canonical (writers: the unpack A configure, the unpack common srcA reconfig, and the fast tilize, which restores it).
- * @tparam math_risc_ack: The math thread takes its MATH_DONE post back itself (main's handshake); wait on UNPACK_TO_DEST instead.
+ * @tparam math_risc_ack: The math thread takes its MATH_DONE post back itself (the RISC-acknowledged handshake); wait on UNPACK_TO_DEST instead.
+ * @tparam early_context_poll: Read the context semaphore before the counter reset and flip the context from a local copy (opt in).
+ *         The plain SrcA copy only (BType NONE, z_stride_per_tile false): it has no SrcB hand-off for a broadcast.
  * @param address: L1 address of the source tile.
  * @param unpack_src_format: Source data format of the operand in L1.
  * @param unpack_dst_format: Destination data format the operand is converted to.
@@ -522,13 +524,63 @@ template <
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
     bool unpack_to_dest                          = false,
     bool z_stride_per_tile                       = false,
-    bool math_risc_ack                           = false>
+    bool math_risc_ack                           = false,
+    bool early_context_poll                      = false>
 inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpack_src_format = 0, const std::uint32_t unpack_dst_format = 0)
 {
     namespace hcfg = hal::cfg;
     namespace sync = hal::sync;
     namespace adc  = hal::counters::adc;
     LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+
+    if constexpr (early_context_poll)
+    {
+        static_assert(BType == BroadcastType::NONE && !z_stride_per_tile, "early_context_poll is the plain SrcA copy only");
+        std::uint32_t contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+        adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
+        const hcfg::StateBank bank = hcfg::state_bank();
+        std::uint32_t context      = unp_cfg_context;
+        while (contexts_in_use >= 2)
+        {
+            contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+        }
+        if constexpr (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>())
+        {
+            bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(context, address);
+        }
+        else
+        {
+            bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[1].Cntx[0].Base, hcfg::Unpacker[1].Cntx[1].Base>(context, address);
+        }
+        sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
+        if constexpr (unpack_to_dest)
+        {
+            if (is_32bit_input(unpack_src_format, unpack_dst_format))
+            {
+                hal_lib::set_dst_write_addr_keep_z(context);
+                if constexpr (math_risc_ack)
+                {
+                    hal_lib::wait_for_dest_available_unpack_to_dest_max();
+                }
+                else
+                {
+                    hal_lib::wait_for_dest_available();
+                }
+            }
+        }
+        sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+        if constexpr (unpack_to_dest)
+        {
+            if (is_32bit_input(unpack_src_format, unpack_dst_format))
+            {
+                hal_lib::unpack_to_dest_tile_done_keep_z(context);
+            }
+        }
+        sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
+        hal_lib::switch_config_context_from(context);
+        return;
+    }
 
     // Clear z/w start counters
     adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();

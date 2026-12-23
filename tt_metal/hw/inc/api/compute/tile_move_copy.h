@@ -10,6 +10,11 @@
 #include "api/compute/sentinel/compute_kernel_sentinel.h"
 #include "sanitizer/api.h"
 #include "llk_assert.h"
+#ifdef ARCH_BLACKHOLE
+#include "llk_kernel_flags.h"
+#include "llk_copy_kernel.h"
+#include "api/compute/matmul_fe_mark.h"
+#endif
 
 #ifdef TRISC_MATH
 #include "llk_math_unary_datacopy_api.h"
@@ -109,6 +114,10 @@ ALWI void copy_init(
 // clang-format on
 ALWI void dummy_unpack(std::uint32_t cb_id) { UNPACK((llk_unpack_dummy(cb_id))); }
 
+// The early poll of the unpack context in copy_tile (Blackhole; other architectures ignore it): KernelDefault picks it
+// from the kernel (see copy_tile), On and Off state it for the call.
+enum class CopyTileEarlyPoll { KernelDefault, Off, On };
+
 // clang-format off
 /**
  * Copies a single tile from the specified input CB and writes the result to
@@ -123,6 +132,9 @@ ALWI void dummy_unpack(std::uint32_t cb_id) { UNPACK((llk_unpack_dummy(cb_id)));
  * On Quasar with UnpackToDestEn, call tile_regs_borrow<FROM, DstClient::UNPACK>() before copying
  * and tile_regs_return<FROM, DstClient::UNPACK>() afterward. FROM must own the Dest section.
  *
+ * On Blackhole, the template argument early_poll_mode (CopyTileEarlyPoll) states whether the call polls the unpack context early;
+ * the default KernelDefault picks it from the kernel (see the body); On and Off override it for the call.
+ *
  * Return value: None
  *
  * | Argument       | Description                                       | Data type | Valid range                                         | required |
@@ -132,13 +144,30 @@ ALWI void dummy_unpack(std::uint32_t cb_id) { UNPACK((llk_unpack_dummy(cb_id)));
  * | dst_tile_index | The index of the tile in the DST register         | uint32_t  | Must be less than the size of the DST register (16) | True     |
  * */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    CopyTileEarlyPoll early_poll_mode = CopyTileEarlyPoll::KernelDefault>
 ALWI void copy_tile(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
 #endif
+#if defined(ARCH_BLACKHOLE)
+    // The context semaphore is read before the address writes, so the per-tile chain overlaps its latency. Off for: a
+    // size-mode kernel; a kernel with an integer CB (the longer call enlarges the program); a kernel the unary factory
+    // lists (LLK_COPY_KERNEL keeps main's code, and the list holds three math kernels as well as the copies); a kernel
+    // with a plain matmul call (marks 7 and 8), whose output copy runs one tile per DEST acquire. early_poll_mode On or
+    // Off overrides that choice for the call.
+    constexpr bool early_poll = early_poll_mode == CopyTileEarlyPoll::On ||
+                                (early_poll_mode == CopyTileEarlyPoll::KernelDefault && !LLK_SIZE_MODE &&
+                                 !::ckernel::llk_int_cbs(unpack_src_format) && !LLK_COPY_KERNEL &&
+                                 !matmul_fe_mark::is_used_d<7, std::integral_constant<bool, is_fp32_dest_acc_en>>(0) &&
+                                 !matmul_fe_mark::is_used_d<8, std::integral_constant<bool, is_fp32_dest_acc_en>>(0));
+    UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn, early_poll>(
+        in_cb_id, in_tile_index, dst_tile_index)));
+#else
     UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         in_cb_id, in_tile_index, dst_tile_index)));
+#endif
     MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(
         dst_tile_index, in_cb_id)));
 }

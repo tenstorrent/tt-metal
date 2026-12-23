@@ -260,6 +260,8 @@ def _unary_datacopy_config(
     tilize_first_format=None,  # a tilize init with this format and the uninit run after the configure, with no srcA reconfig
     reconfig_from_16b: bool = False,  # srcA configured for Float16_b, then reconfigured to the operand's format
     unpack_block: bool = False,
+    early_poll: bool = False,  # _llk_unpack_A_ early_context_poll
+    math_risc_ack: bool = False,  # main's unpack to dest handshake on both threads
 ):
     """The unary datacopy configuration, its golden, and whether it checks the fp8 zero flush.
 
@@ -363,6 +365,8 @@ def _unary_datacopy_config(
                 for name, on in (
                     ("DATACOPY_PACK_BLOCK", pack_block),
                     ("DATACOPY_TILES_BACK_TO_BACK", back_to_back),
+                    ("DATACOPY_EARLY_POLL", early_poll),
+                    ("DATACOPY_MATH_RISC_ACK", math_risc_ack),
                 )
                 if on
             ],
@@ -696,4 +700,39 @@ def test_eltwise_unary_datacopy_sub_byte_bfp_block(
         input_dimensions,
         quantize_golden_input=True,
         unpack_block=True,
+    )
+
+
+# The early context poll of the per tile unpack, alone, with main's unpack to dest handshake (the production one), and both: the plain
+# A2D copy (Float16_b) and Float32 unpack to dest, with 32 and 4 tiles so the unpack context flips repeat.
+DATACOPY_EARLY_POLL_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32]),
+    dest_acc=get_valid_dest_accumulation_modes,
+    tile_dimensions=[[32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[64, 64], [128, 256]],
+    early_poll_and_ack=[(True, False), (False, True), (True, True)],
+)
+
+
+@skip_for_wormhole
+@parametrize(**DATACOPY_EARLY_POLL_SWEEP)
+def test_eltwise_unary_datacopy_early_poll(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+    early_poll_and_ack,
+):
+    early_poll, math_risc_ack = early_poll_and_ack
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        DestSync.Half,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        early_poll=early_poll,
+        math_risc_ack=math_risc_ack,
     )
