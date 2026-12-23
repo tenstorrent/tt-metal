@@ -33,7 +33,7 @@ from ttml.fsdp import _ShardedState, fsdp_axis_of
 from ttml.modules.parameter import Parameter
 
 from ._errors import CheckpointError, LayoutError, LazyParameterError, MissingKeyError, TopologyError
-from ._index import Entry
+from ._index import Entry, alias_map
 from ._layouts import DECLARATIONS, Identity, Segments, Transform, declared_transform
 from ._planner import TensorInfo
 from ._topology import Label, Placement, global_shape, tp_split
@@ -173,6 +173,41 @@ def _python_parameters(model, params) -> tuple[dict[int, list[str]], dict[int, d
     return names, declarations
 
 
+def _grouped_buffers(model, root: str) -> list[tuple[str, Any, tuple[str, ...]]]:
+    """Group ``_named_buffers(model)`` by object identity while keeping buffer references alive."""
+    names: dict[int, list[str]] = {}
+    tensors: dict[int, Any] = {}
+    for name, tensor in _named_buffers(model):  # the autograd tensors the Buffer wrappers registered
+        tensors[id(tensor)] = tensor
+        names.setdefault(id(tensor), []).append(f"{MODEL_PREFIX}{root}/{name.replace('.', '/')}")
+    return [(keys[0], tensors[ident], tuple(sorted(set(keys)))) for ident, keys in names.items()]
+
+
+def collect_model_names(model, *, include_buffers: bool = False) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Collect parameter names and tied-alias map without resharding FSDP or reading device buffers.
+
+    Raises ``LazyParameterError`` if any parameter is unmaterialized. Returns ``(param_names, name_to_primary)`` where
+    ``param_names`` lists ``role == "param"`` FQNs (in ``model.parameters()`` order) and ``name_to_primary`` maps every
+    primary name and tied alias (plus buffers when ``include_buffers=True``) to its primary FQN.
+    """
+    raw_params = model.parameters()
+    py_names, _ = _python_parameters(model, raw_params)
+    param_names = tuple(raw_params)
+    entries: list[tuple[str, tuple[str, ...], str]] = [
+        (
+            f"{MODEL_PREFIX}{fqn}",
+            tuple(sorted({f"{MODEL_PREFIX}{fqn}", *(f"{MODEL_PREFIX}{n}" for n in py_names.get(id(t), []))})),
+            fqn,
+        )
+        for fqn, t in raw_params.items()
+    ]
+    if include_buffers:
+        root = _root_name(model, raw_params)
+        for primary_key, _, live_keys in _grouped_buffers(model, root):
+            entries.append((primary_key, live_keys, primary_key[len(MODEL_PREFIX) :]))
+    return param_names, alias_map(entries, MODEL_PREFIX)
+
+
 def _module_name(key: str) -> str:
     return key.rsplit("/", 2)[-2] if key.count("/") >= 2 else key
 
@@ -290,20 +325,13 @@ def only_trainable(live: list[LiveTensor]) -> list[LiveTensor]:
 def _collect_buffers(model, root: str) -> list[LiveTensor]:
     """Buffers are state a training step updates without the optimizer (a MoE's load-balancing bias): saved and
     loaded like parameters, under role ``"buffer"``. A buffer reachable under several names is one entry."""
-    names: dict[int, list[str]] = {}
-    tensors: dict[int, Any] = {}
-    for name, tensor in _named_buffers(model):  # the autograd tensors the Buffer wrappers registered
-        tensors[id(tensor)] = tensor
-        names.setdefault(id(tensor), []).append(f"{MODEL_PREFIX}{root}/{name.replace('.', '/')}")
     live: list[LiveTensor] = []
-    for ident, keys in names.items():
-        tensor = tensors[ident]
+    for primary_key, tensor, live_keys in _grouped_buffers(model, root):
         value = tensor.get_value(NATIVE)
         label = label_of(value)
         local_shape = tuple(int(n) for n in value.shape)
-        live_keys = tuple(sorted(set(keys)))
         info = TensorInfo(
-            keys[0],
+            primary_key,
             "buffer",
             dtype_name(value),
             layout_name(value),
@@ -313,7 +341,7 @@ def _collect_buffers(model, root: str) -> list[LiveTensor]:
             live_keys,
             tp_split=tp_split(label, None, len(local_shape)),
         )
-        live.append(LiveTensor(keys[0], tensor, info))
+        live.append(LiveTensor(primary_key, tensor, info))
     return live
 
 
