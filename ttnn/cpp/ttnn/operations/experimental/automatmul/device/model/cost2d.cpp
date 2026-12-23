@@ -53,6 +53,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <tuple>
 #include <numeric>
 #include <unordered_map>
@@ -67,6 +68,7 @@
 #include "noc.hpp"
 #include "../amm_lock_scheme.hpp"
 #include "il_req.hpp"
+#include "plan_pool.hpp"  // PLAN2
 #include "../amm_hw.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost2d {
@@ -6053,6 +6055,18 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     };
     std::map<Key, std::optional<Choice>> memo;
     std::map<Key, std::optional<double>> memo_b;
+    // PLAN2 (DESIGN.md 2.117): choose_state results computed ahead on the planner's threads, keyed by the chunk and the
+    // exact bound (choose_state is a function of the chunk's state, the bound and act_cyc: its cached per-entry values
+    // are the same whenever they are computed), filled by the uneven splits' speculation below
+    struct SpecKey {
+        Key k;
+        bool has;
+        double b;
+        bool operator<(const SpecKey& o) const { return std::tie(k, has, b) < std::tie(o.k, o.has, o.b); }
+    };
+    bool spec_on = false;
+    std::mutex spec_mu;
+    std::map<SpecKey, std::optional<Choice>> spec_res;
     auto pick = [&](int64_t mt, int64_t nt, int64_t n0, std::optional<double> b) -> std::optional<Choice> {
         const Key key{mt, nt, n0};
         auto it = memo.find(key);
@@ -6062,7 +6076,14 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
             redo = mb.has_value() && (!b.has_value() || *b > *mb);
         }
         if (redo) {
-            memo[key] = choose_state(state(mt, nt, n0), b, act_cyc);
+            std::optional<std::optional<Choice>> pre;  // PLAN2: computed ahead (spec below), the same (chunk, bound)
+            if (spec_on) {
+                std::lock_guard<std::mutex> g(spec_mu);
+                if (auto sit = spec_res.find(SpecKey{key, b.has_value(), b ? *b : 0.0}); sit != spec_res.end()) {
+                    pre = sit->second;
+                }
+            }
+            memo[key] = pre ? std::move(*pre) : choose_state(state(mt, nt, n0), b, act_cyc);
             memo_b[key] = b;
         }
         return memo[key];
@@ -6170,6 +6191,8 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     };
     // Chunking (DESIGN §2.4): for 1-4 N chunks, the fewest even M chunks (up to 8) where every chunk has a config
     // that fits L1; each chunk is its own program, so a split's price is the SUM of its chunks' prices.
+    // PLAN2 (DESIGN.md 2.117): the splits are listed first (feasibility only) and tried in the same order as before
+    std::vector<std::pair<Part, Part>> splits;
     std::vector<std::pair<int64_t, std::pair<Part, Part>>> fewest;
     for (int64_t nn = 1; nn <= ((kw.one_chunk || kw.ochunk) ? 1 : 4); ++nn) {  // (GCL4 C8: one N part)
         const int64_t Ntc = cdiv(Nt, nn);
@@ -6202,13 +6225,14 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
                 continue;
             }
             fewest.push_back({nn, {mch, nch}});
-            try_split(mch, nch);
+            splits.emplace_back(mch, nch);
             break;
         }
         if (kw.one_chunk) {  // GCL3: the one-chunk plan only (nn = nm = 1), no uneven split
-            return best;
+            break;
         }
     }
+    const size_t n_fewest = splits.size();
     // UNEVEN_SPLIT = 1 (AMM_2D_UNEVEN=M): two-way uneven M splits
     // (on whole grid rows of g >= 6 rows, the first part within [1/4, 3/4] of M; measured -0.2..-8.3 % on 5 points,
     // DESIGN §2.4 Chunking. The bounds 6 and 1/4: a search-space limit, PROVENANCE UNKNOWN)
@@ -6224,21 +6248,153 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
         }
         return std::vector<int64_t>(out.begin(), out.end());
     };
-    for (const auto& [nn, mn] : fewest) {
-        const auto& [mch0, nch0] = mn;
-        if (mch0.size() <= 2 && nn <= 2) {
-            for (int64_t a : parts(Mt, grid.second, m_mult)) {
-                const Part mch{{0, a}, {a, Mt - a}};
-                bool ok = true;
-                for (const auto& [x, mt] : mch) {
-                    for (const auto& [y, nt] : nch0) {
-                        ok = ok && feasible(mt, nt);
+    if (!kw.one_chunk) {
+        for (const auto& [nn, mn] : fewest) {
+            const auto& [mch0, nch0] = mn;
+            if (mch0.size() <= 2 && nn <= 2) {
+                for (int64_t a : parts(Mt, grid.second, m_mult)) {
+                    const Part mch{{0, a}, {a, Mt - a}};
+                    bool ok = true;
+                    for (const auto& [x, mt] : mch) {
+                        for (const auto& [y, nt] : nch0) {
+                            ok = ok && feasible(mt, nt);
+                        }
+                    }
+                    if (ok) {
+                        splits.emplace_back(mch, nch0);
                     }
                 }
-                if (ok) {
-                    try_split(mch, nch0);
+            }
+        }
+    }
+    for (size_t i = 0; i < n_fewest; ++i) {
+        try_split(splits[i].first, splits[i].second);
+    }
+    // PLAN2 (DESIGN.md 2.117): the uneven splits' chooses computed ahead. Each split's chain is replayed on the
+    // planner's threads as try_split would run it if the cap stayed where the fewest splits left it (no uneven split
+    // improving the best, the usual case): its chunks' least bounds, then each chunk's choose at the bound try_split
+    // would give it (the same expression in the same order). The results go to spec_res by (chunk, exact bound); the
+    // splits are then tried in order as before and pick takes a result from there only when its bound is that exact
+    // value (a different cap or a memo hit only means a miss: pick computes it). Each thread works on chunk states of
+    // its own (a ChunkState caches as it chooses) with a PcMemo of its own.
+    const size_t n_uneven = splits.size() - n_fewest;
+    if (n_uneven > 1 && plan_pool::plan_threads() > 1) {
+        const std::optional<double> cap0 = best ? std::optional<double>(best->first) : bound;
+        struct Own {
+            PcMemo pcm;
+            std::map<Key, std::unique_ptr<ChunkState>> st;
+        };
+        std::mutex own_mu;
+        std::map<std::thread::id, std::unique_ptr<Own>> owns;
+        // each chain's total where it priced every chunk (a split that would set the best), INF otherwise; a chain's
+        // cap is the least of cap0 and the totals of the earlier chains done by then (the cap try_split will see when
+        // those predictions hold)
+        std::vector<std::atomic<double>> tots(n_uneven);
+        std::vector<std::atomic<char>> tdone(n_uneven);
+        for (size_t j = 0; j < n_uneven; ++j) {
+            tots[j].store(INF);
+            tdone[j].store(0);
+        }
+        auto own_state = [&](Own& o, int64_t mt, int64_t nt, int64_t n0) -> ChunkState& {
+            auto& q = o.st[Key{mt, nt, n0}];
+            if (!q) {
+                q = std::make_unique<ChunkState>(mt, Kt, nt, dtype, fid, io, grid, budget, w_tb, Nt, n0, kw, &o.pcm);
+            }
+            return *q;
+        };
+        auto chain = [&](size_t j) -> char {
+            struct Done {
+                std::vector<std::atomic<char>>& d;
+                size_t j;
+                ~Done() { d[j].store(1); }
+            } done_{tdone, j};
+            std::optional<double> cap = cap0;
+            for (size_t i = 0; i < j; ++i) {
+                if (tdone[i].load()) {
+                    const double t = tots[i].load();
+                    if (t < INF && (!cap || t < *cap)) {
+                        cap = t;
+                    }
                 }
             }
+            Own* o = nullptr;
+            {
+                std::lock_guard<std::mutex> g(own_mu);
+                auto& q = owns[std::this_thread::get_id()];
+                if (!q) {
+                    q = std::make_unique<Own>();
+                }
+                o = q.get();
+            }
+            const auto& [mch, nch] = splits[n_fewest + j];
+            std::vector<std::array<int64_t, 4>> chunks;
+            for (const auto& [m0, mt] : mch) {
+                for (const auto& [n0, nt] : nch) {
+                    chunks.push_back({m0, mt, n0, nt});
+                }
+            }
+            std::vector<double> rest;
+            for (const auto& c : chunks) {
+                const auto m = own_state(*o, c[1], c[3], c[2]).min_lb();
+                if (!m) {
+                    return 0;
+                }
+                rest.push_back(*m);
+            }
+            double srest = 0;
+            for (double v : rest) {
+                srest += v;
+            }
+            if (cap && srest >= *cap) {
+                return 0;
+            }
+            double tot = 0.0;
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                const auto& [m0, mt, n0, nt] = chunks[i];
+                std::optional<double> lim;
+                if (cap) {
+                    double sm = 0;
+                    for (size_t k = i + 1; k < rest.size(); ++k) {
+                        sm += rest[k];
+                    }
+                    lim = *cap - tot - sm;
+                }
+                const SpecKey sk{Key{mt, nt, n0}, lim.has_value(), lim ? *lim : 0.0};
+                std::optional<std::optional<Choice>> have;
+                {
+                    std::lock_guard<std::mutex> g(spec_mu);
+                    if (auto it = spec_res.find(sk); it != spec_res.end()) {
+                        have = it->second;
+                    }
+                }
+                if (!have) {
+                    have = choose_state(own_state(*o, mt, nt, n0), lim, act_cyc);
+                    std::lock_guard<std::mutex> g(spec_mu);
+                    spec_res.emplace(sk, *have);
+                }
+                if (!*have) {
+                    return 0;
+                }
+                tot += (*have)->t;
+            }
+            if (!cap || tot < *cap) {
+                tots[j].store(tot);
+            }
+            return 0;
+        };
+        spec_on = true;
+        plan_pool::Ahead<char> ahead(
+            n_uneven, [&](size_t j) { return chain(j); }, [](size_t) { return 0.0; }, [](char) { return INF; }, INF,
+            1.0 + TIE);
+        for (size_t j = 0; j < n_uneven; ++j) {
+            // (this split's chain done on a worker, or left: try_split then reads its chooses or computes them)
+            (void)ahead.wait_or_skip(j);
+            try_split(splits[n_fewest + j].first, splits[n_fewest + j].second);
+        }
+        ahead.finish();
+    } else {
+        for (size_t j = 0; j < n_uneven; ++j) {
+            try_split(splits[n_fewest + j].first, splits[n_fewest + j].second);
         }
     }
     return best;

@@ -19,7 +19,9 @@
 //   thread exactly as before and takes each price it needs from take(i); the workers price the candidates in that order
 //   ahead of it, and stop once a candidate's bound reaches the least price any of them has seen x tie (never above the
 //   walk's best, so a stop only leaves candidates to the walk). take(i) returns a worker's price, else prices i on the
-//   calling thread (while a worker holds i, the calling thread prices the next free candidate meanwhile).
+//   calling thread (while a worker holds i, the calling thread prices the next free candidate meanwhile);
+//   wait_or_skip(i) waits for a worker's price of i or leaves i to the caller unpriced.
+// - Nested: a pool task (and the collectives' searches on the caller, NestedScope) plans on its own thread only.
 
 #pragma once
 
@@ -43,6 +45,15 @@
 #include "clock.hpp"
 
 namespace ttnn::experimental::prim::automatmul::plan_pool {
+
+// no nested parallelism: inside a pool task, or a caller's share of one (NestedScope), plan_threads() is 1
+inline thread_local int t_nested = 0;
+struct NestedScope {
+    NestedScope() { ++t_nested; }
+    ~NestedScope() { --t_nested; }
+    NestedScope(const NestedScope&) = delete;
+    NestedScope& operator=(const NestedScope&) = delete;
+};
 
 class PlanPool {
 public:
@@ -81,6 +92,7 @@ private:
                 t = std::move(q_.front());
                 q_.pop_front();
             }
+            const NestedScope nested;
             t();
         }
     }
@@ -92,6 +104,9 @@ private:
 };
 
 inline unsigned plan_threads() {
+    if (t_nested > 0) {
+        return 1;
+    }
     if (const char* e = std::getenv("AMM_PLAN_THREADS"); e != nullptr && *e) {
         return unsigned(std::clamp(std::atoi(e), 1, 16));
     }
@@ -281,6 +296,20 @@ public:
                 s.cv.wait(l, [&] { return s.state[i].load() >= 2; });
             }
         }
+    }
+    // without pricing here: true when a worker has priced i (waiting for one that holds it), false when none had taken
+    // it (it is then left to the caller; no worker takes it later)
+    bool wait_or_skip(size_t i) {
+        State& s = *s_;
+        int e = 0;
+        if (s.state[i].compare_exchange_strong(e, 3)) {
+            return false;
+        }
+        if (e == 1) {
+            std::unique_lock<std::mutex> l(s.mu);
+            s.cv.wait(l, [&] { return s.state[i].load() >= 2; });
+        }
+        return s.state[i].load() == 2;
     }
     // stop the workers and wait for those inside a price (they read the caller's candidates)
     void finish() {

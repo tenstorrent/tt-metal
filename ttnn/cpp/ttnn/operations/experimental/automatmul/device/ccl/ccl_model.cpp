@@ -578,6 +578,7 @@ std::vector<std::optional<Plan2D>> plan_2d_multi(
     };
     std::atomic<size_t> next{0};
     auto work = [&] {
+        const plan_pool::NestedScope nested;  // PLAN2: each search on its own thread (the searches are the parallel work)
         const FabricScope fab_scope(true);
         const clk::ModelScope clk_scope(mdl);
         const CclRoomScope room_scope(room);
