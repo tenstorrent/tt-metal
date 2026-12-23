@@ -654,4 +654,93 @@ AxisRouteTopology derive_axis_topology(const MeshGraph& mesh_graph, MeshId mesh_
     return derive_line_axis_topology(mesh_graph, mesh_id, axis);
 }
 
+const AxisRouteTopology* ExpressMeshRings::ring_for_direction(RoutingDirection direction) const {
+    if (express_ == nullptr) {
+        return nullptr;
+    }
+    const int axis = [&] {
+        switch (direction) {
+            case RoutingDirection::N:
+            case RoutingDirection::S: return 0;
+            case RoutingDirection::E:
+            case RoutingDirection::W: return 1;
+            case RoutingDirection::Z: return express_->axis_dim;
+            default: TT_THROW("ring_for_direction: {} is not a port direction", enchantum::to_string(direction));
+        }
+    }();
+    return axis == express_->axis_dim ? express_ : orthogonal_;
+}
+
+int ExpressMeshRings::coord_of(const AxisRouteTopology& rings, ChipId chip) const {
+    return static_cast<int>(mesh_graph_.chip_to_coordinate(mesh_id_, chip)[rings.axis_dim]);
+}
+
+std::optional<int> ExpressMeshRings::coord_of_neighbor(
+    const AxisRouteTopology& rings, ChipId chip, RoutingDirection direction) const {
+    for (const auto& [neighbor, edge] : mesh_graph_.get_intra_mesh_connectivity()[*mesh_id_][chip]) {
+        if (edge.port_direction == direction) {
+            return coord_of(rings, neighbor);
+        }
+    }
+    return std::nullopt;
+}
+
+bool ExpressMeshRings::is_protected_ring_edge(ChipId chip, RoutingDirection egress) const {
+    const auto* rings = ring_for_direction(egress);
+    if (rings == nullptr) {
+        return false;
+    }
+    const int coord = coord_of(*rings, chip);
+    const auto peer = coord_of_neighbor(*rings, chip, egress);
+    if (!peer.has_value() || rings->is_leaf(coord) || rings->is_leaf(*peer)) {
+        return false;
+    }
+    if (rings->domain_of[coord] != rings->domain_of[*peer]) {
+        return false;  // a crossover joins two rings; it belongs to neither
+    }
+    return rings->ring_distance(rings->domain_of[coord], coord, *peer) == 1;
+}
+
+bool ExpressMeshRings::are_same_directed_ring_edges(
+    ChipId chip, RoutingDirection ingress, RoutingDirection egress) const {
+    const auto* rings = ring_for_direction(ingress);
+    // Both hops must ride the same ring, so a turn between the two axes is never the same view.
+    if (rings == nullptr || rings != ring_for_direction(egress) || !is_protected_ring_edge(chip, ingress) ||
+        !is_protected_ring_edge(chip, egress)) {
+        return false;
+    }
+    const int coord = coord_of(*rings, chip);
+    const auto from = coord_of_neighbor(*rings, chip, ingress);
+    const auto to = coord_of_neighbor(*rings, chip, egress);
+    if (!from.has_value() || !to.has_value()) {
+        return false;
+    }
+    const int domain = rings->domain_of[coord];
+    const int n = static_cast<int>(rings->forward_cycle[domain].size());
+    const auto forward_step = [&](int a, int b) {
+        return (rings->pos_in_domain[b] - rings->pos_in_domain[a] + n) % n == 1;
+    };
+    // Arriving from the ingress neighbor and leaving toward the egress one must step the same way
+    // around the cycle: both forward, or both reverse.
+    return (forward_step(*from, coord) && forward_step(coord, *to)) ||
+           (forward_step(coord, *from) && forward_step(*to, coord));
+}
+
+bool ExpressMeshRings::continuation_allowed(ChipId chip, RoutingDirection ingress, RoutingDirection egress) const {
+    if (express_ == nullptr || ring_for_direction(egress) != express_ || !is_protected_ring_edge(chip, egress)) {
+        return true;  // nothing protected on the express axis is being acquired, so nothing to gate
+    }
+    const int row = coord_of(*express_, chip);
+    const auto from_row = coord_of_neighbor(*express_, chip, ingress);
+    if (!from_row.has_value() || express_->is_leaf(row) || express_->is_leaf(*from_row)) {
+        return true;  // worker injection, or arrival over a leaf-run or anchor edge
+    }
+    if (express_->domain_of[*from_row] == express_->domain_of[row]) {
+        return true;  // already riding this ring: transit, not an acquisition
+    }
+    // Arrived over a crossover, so the packet carries the ingress side's family. Only the family
+    // marked as continuing may acquire the other; the reverse crossing is terminal.
+    return express_->domain_of[*from_row] == express_->continue_src_domain;
+}
+
 }  // namespace tt::tt_fabric
