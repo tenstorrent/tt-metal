@@ -215,7 +215,16 @@ class TtMoEBlockV2Layer:
         # (rf-pstep, DSV41_RFP_P_RC=1, default off) decode's expert replicas (DSV41_MOE_RC) in P: the layer's 12 + R slot
         # tensors read in place, the head routing about half of a replicated expert's picks to its copy (tt/p_rc.py)
         self.rc, self.rc_rep = 0, None
-        if shared is not None and os.environ.get("DSV41_RFP_P_RC") == "1" and int(shared.get("rc", 0) or 0) > 0:
+        # (DSV41_RFP_P_RC_CHUNKS="5120,..": only these P chunk sizes route to the replicas - each (chunk, R) pair is its own block
+        # and its persistent words take an L1_SMALL slab: at B=16 (R on 18 layers) the 1024 lane's R=1 block does not fit)
+        rc_chunks = os.environ.get("DSV41_RFP_P_RC_CHUNKS", "")
+        rc_chunk_ok = not rc_chunks or str(int(chunk)) in rc_chunks.split(",")
+        if (
+            shared is not None
+            and os.environ.get("DSV41_RFP_P_RC") == "1"
+            and rc_chunk_ok
+            and int(shared.get("rc", 0) or 0) > 0
+        ):
             self.rc, self.rc_rep = int(shared["rc"]), shared["rc_rep"]
         self.slots = self.epc + self.rc
         if shared is not None:
