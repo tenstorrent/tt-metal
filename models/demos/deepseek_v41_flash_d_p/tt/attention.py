@@ -1337,7 +1337,22 @@ class TtWindowCache:
         """trace B step 3: the carry ids F-S10's fixed read takes for a chunk at ``start`` (ring_carry_ids of the ring the carry comes
         from, lo 0): what the host half writes before a traced ring-carry chunk"""
         g = self.geo
-        return ring_carry_ids(self._carry_ring(start), start, 0, int(g.tp) * int(g.sp))
+        ring = self._carry_ring(start)
+        chips = int(g.tp) * int(g.sp)
+        if os.environ.get("DSV41_PH_PREP", "0") != "1":
+            return ring_carry_ids(ring, start, 0, chips)
+        # (lane rf-phost DSV41_PH_PREP: a pure function of the ring's block owners, start mod RING (or start itself below WINDOW, where
+        #  rows below 0 take the zero row) and the chip count; cached per ring: the same tensor values as computing it)
+        s = int(start)
+        key = (s % RING if s >= WINDOW else -1 - s, tuple(ring.own), chips)
+        cache = ring.__dict__.setdefault("_ph_carry_ids", {})
+        out = cache.get(key)
+        if out is None:
+            out = ring_carry_ids(ring, s, 0, chips)
+            if len(cache) >= 256:
+                cache.clear()
+            cache[key] = out
+        return out.clone()
 
     def book_snapshot(self, end: int) -> None:
         """write_snapshot's host state (snap_missing, snap_cap) after a chunk ending at ``end`` (src = this cache), no device work"""

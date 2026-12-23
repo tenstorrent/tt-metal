@@ -351,6 +351,25 @@ def vlin_on():
     return os.environ.get("DSV41_PH_VLIN", "0") == "1"
 
 
+def prep_on():
+    """DSV41_PH_PREP=1 (lane rf-phost L4 option 2, default off; read per call): the traced rebuild's host tables (each piece's ids / runs
+    host tensors) are content-addressed: computed once for (h, start, piece size, mesh row, the pages they read / the key slots they read)
+    and reused, and they can be computed ahead (``prep_rebuild``) on the host while another request's final runs. Pure functions of the
+    key: the same bytes go to the device as without the switch."""
+    import os
+
+    return os.environ.get("DSV41_PH_PREP", "0") == "1"
+
+
+_PREP_MAX = 16  # (each view keeps its last few prepared tables: the next request's and the current one's)
+
+
+def _prep_put(cache, key, val):
+    cache[key] = val
+    while len(cache) > _PREP_MAX:
+        cache.pop(next(iter(cache)))
+
+
 def view_prefix_mode():
     """PONE_STORE_VIEW_PREFIX (wire 12-03; default off): a bind at h rebuilds only [m, h) of a read view, m = the longest prefix of
     positions the view already holds for this binding. "1": the bind's keys AND its src (the request whose pool rows the binding's
@@ -890,12 +909,20 @@ class KVCache:
         b = st._bound()
         _rb_begin(st)
         P = tr["P"]
-        ids_all, runs_all = _rb_call(st, "plan", self._plan_pieces, h, start, P, b.row)
+        tabs = self._prep_tables(h, start, st._pages, b.row) if prep_on() else None
+        if tabs is None:
+            ids_all, runs_all = _rb_call(st, "plan", self._plan_pieces, h, start, P, b.row)
+            tabs = ((per, runs) for per, runs in zip(ids_all, runs_all))
         pieces = 0
-        for per, runs in zip(ids_all, runs_all):
-            ids_h = _rb_call(st, "host", st._host_rep, per.reshape(1, -1))
+        for t in tabs:
+            if isinstance(t[1], list):  # (computed here: the host tensors now)
+                per, runs = t
+                ids_h = _rb_call(st, "host", st._host_rep, per.reshape(1, -1))
+                runs_h = _rb_call(st, "host", st._host_rep, runs_table(runs, RUNS_MAX))
+            else:  # (DSV41_PH_PREP: prepared host tensors of these exact pages)
+                ids_h, runs_h = t
+                _rb_count(st, "rb_pieces_prepared")
             _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, ids_h, tr["ids"])
-            runs_h = _rb_call(st, "host", st._host_rep, runs_table(runs, RUNS_MAX))
             _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, runs_h, tr["runs"])
             if "tid" in tr:
                 _rb_call(st, "exec", ttnn.execute_trace, st.md, tr["tid"], cq_id=0, blocking=False)
@@ -907,18 +934,60 @@ class KVCache:
             pieces += 1
             yield pieces
 
-    def _plan_pieces(self, h, start, P, mrow):
+    def _prep_key(self, h, start, pages, mrow):
+        """(DSV41_PH_PREP) the content key of a rebuild's piece tables: h, start, the piece size, the mesh row and the page ids the
+        entries [start / r, h / r) of every source read (pool_row_ids reads pages [0, ceil(entries / per page)))"""
+        need = 0
+        for L in sorted(self.buf):
+            r = SRC_RATIO[L]
+            E = int(h) // r
+            if E > int(start) // r:
+                need = max(need, (E - 1) // (PAGE_TOKENS // r) + 1)
+        pg = torch.as_tensor(pages, dtype=torch.long)[:need]
+        return (int(h), int(start), int(self._tr["P"]), int(mrow), int(pg.numel()), pg.numpy().tobytes())
+
+    def prep_rebuild(self, h, start, pages, mrow):
+        """(DSV41_PH_PREP, host only: no device op, no store state) the host tensors of a rebuild of [start, h) reading ``pages`` on
+        mesh row ``mrow``, kept under their content key; rebuild_iter replays them when its bind reads the same pages. -> pieces
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import RUNS_MAX, runs_table
+
+        if self._tr is None:
+            return 0
+        st = self.store
+        key = self._prep_key(h, start, pages, mrow)
+        cache = self.__dict__.setdefault("_prep", {})
+        if key in cache:
+            return len(cache[key])
+        ids_all, runs_all = self._plan_pieces(h, start, self._tr["P"], mrow, pages=pages)
+        out = [
+            (st._host_rep(per.reshape(1, -1)), st._host_rep(runs_table(runs, RUNS_MAX)))
+            for per, runs in zip(ids_all, runs_all)
+        ]
+        _prep_put(cache, key, out)
+        return len(out)
+
+    def _prep_tables(self, h, start, pages, mrow):
+        """the prepared host tensors of this rebuild, or None (not prepared: rebuild_iter computes them as before)"""
+        cache = self.__dict__.get("_prep") or {}
+        if not cache:
+            return None
+        return cache.get(self._prep_key(h, start, pages, mrow))
+
+    def _plan_pieces(self, h, start, P, mrow, pages=None):
         """every piece of a traced rebuild at once (vectorized; option 1, coordinator 12-04): the sources' entries [start / r, h / r)
         concatenated in source order and cut every P rows (<= 4 sources: never RUNS_MAX runs a piece) -> (ids [pieces, P] int32, SKIP
-        past the last entry; runs a piece [(k, mrow P + offset, e0, n)]): the same pieces as the eager packing"""
+        past the last entry; runs a piece [(k, mrow P + offset, e0, n)]): the same pieces as the eager packing. ``pages`` (default the
+        bound user's): DSV41_PH_PREP's ahead-of-bind preparation"""
         st = self.store
+        pages = st._pages if pages is None else torch.as_tensor(pages, dtype=torch.long)
         segs, off = [], 0
         for k, L in enumerate(sorted(self.buf)):
             r = SRC_RATIO[L]
             E, s = int(h) // r, int(start) // r
             assert E <= self.E[L] and s * r == int(start), (L, h, start, self.E[L])
             if E > s:
-                segs.append((k, s, off, E - s, view_rows(st._pages, L, E, E)[s:E]))
+                segs.append((k, s, off, E - s, view_rows(pages, L, E, E)[s:E]))
                 off += E - s
         if not off:
             return torch.empty(0, P, dtype=torch.int32), []
@@ -1590,11 +1659,21 @@ class BlockKeyCache:
                     self._sel_host[sk] = self._sel_multi(r, P, K, mrow)
                 sel_h = _rb_call(st, "host", st._host, self._sel_host[sk], dims=(0, None))
                 _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, sel_h, tr["sel"])
-            pids_all, cid_all = _rb_call(st, "plan", self._plan_key_pieces, Ls, u, s, E, P)
-            for pids, cid in zip(pids_all, cid_all):
-                pids_h = _rb_call(st, "host", st._host_rep, pids.reshape(1, -1))
+            pk = (tuple(Ls), int(u), int(s), int(E), int(P))
+            prepped = (self.__dict__.get("_prep") or {}).get(pk) if prep_on() else None
+            if prepped is None:
+                pids_all, cid_all = _rb_call(st, "plan", self._plan_key_pieces, Ls, u, s, E, P)
+                tabs = zip(pids_all, cid_all)
+            else:  # (DSV41_PH_PREP: the prepared host tensors of this user's key slots; a pure function of the key)
+                tabs = prepped
+            for pids, cid in tabs:
+                if prepped is None:
+                    pids_h = _rb_call(st, "host", st._host_rep, pids.reshape(1, -1))
+                    cid_h = _rb_call(st, "host", st._host_rep, cid.reshape(1, -1))
+                else:
+                    pids_h, cid_h = pids, cid
+                    _rb_count(st, "rb_pieces_prepared")
                 _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, pids_h, tr["pids"])
-                cid_h = _rb_call(st, "host", st._host_rep, cid.reshape(1, -1))
                 _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, cid_h, tr["cid"])
                 if "tid" in tr:
                     _rb_call(st, "exec", ttnn.execute_trace, st.md, tr["tid"], cq_id=0, blocking=False)
@@ -1614,6 +1693,31 @@ class BlockKeyCache:
         out = torch.zeros(R, 16, dtype=torch.long)
         out[:, 0] = (int(mrow) * R + torch.arange(R)) * int(K) * n_out
         return out
+
+    def prep_rebuild(self, h, start, user):
+        """(DSV41_PH_PREP, host only) the host tensors of every group's key pieces of a rebuild of [start, h) for local user ``user``,
+        kept under (group, user, s, E, piece size): rebuild_iter replays them. -> pieces"""
+        st = self.store
+        cache = self.__dict__.setdefault("_prep", {})
+        n = 0
+        for Ls, tr in self._trs.items():
+            r, P = tr["r"], tr["P"]
+            E, s = int(h) // r, int(start) // r
+            if E <= s:
+                continue
+            pk = (tuple(Ls), int(user), int(s), int(E), int(P))
+            if pk not in cache:
+                pids_all, cid_all = self._plan_key_pieces(Ls, user, s, E, P)
+                _prep_put(
+                    cache,
+                    pk,
+                    [
+                        (st._host_rep(a.reshape(1, -1)), st._host_rep(b.reshape(1, -1)))
+                        for a, b in zip(pids_all, cid_all)
+                    ],
+                )
+            n += len(cache[pk])
+        return n
 
     def _plan_key_pieces(self, Ls, u, s, E, P):
         """every group piece of a traced rebuild at once (vectorized; option 1): -> (pids [pieces, K npg] int32: the slab pages of local

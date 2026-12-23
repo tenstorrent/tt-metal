@@ -800,6 +800,13 @@ class PPrefill:
             return out
         # the sync: every enqueued chunk is done once the final ones are ("pending": this step's chunks + the earlier steps' still in flight)
         self.last["pending"] = len(self._inflight)
+        if (
+            os.environ.get("DSV41_PH_L4", "0") == "1"
+        ):  # (lane rf-phost L4 option 2: the next request's HOST-only prep in this wait)
+            from models.demos.blackhole.deepseek_v41_flash.tt import ph_l4 as PL4
+
+            if PL4.pending(self):
+                self.last["ph_l4"] = PL4.run_pending(self)
         got = self.backend.first(fin, bool(want_logits))
         self._inflight.clear()
         self.stats["final_syncs"] += 1
