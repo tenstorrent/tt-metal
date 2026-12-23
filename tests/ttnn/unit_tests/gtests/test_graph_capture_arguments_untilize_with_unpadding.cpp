@@ -56,9 +56,9 @@ TEST_F(TestGraphCaptureArgumentsUntilizeWithUnpadding, UntilizeWithUnpadding) {
     EXPECT_TRUE(op_attrs.find("BufferType::DRAM") != std::string::npos);
 
     // The host-side op identity now carries one space heuristic bit (height) instead of
-    // separate width and height bits.
-    EXPECT_TRUE(op_attrs.find(", 1, 0, 1, std::nullopt)") != std::string::npos);
-    EXPECT_TRUE(op_attrs.find(", 1, 0, 0, 1, std::nullopt)") == std::string::npos);
+    // separate width and height bits. runtime_rows comes last, and is off here.
+    EXPECT_TRUE(op_attrs.find(", 1, 0, 1, std::nullopt, 0)") != std::string::npos);
+    EXPECT_TRUE(op_attrs.find(", 1, 0, 0, 1, std::nullopt, 0)") == std::string::npos);
 
     const auto& tensor_args = operation.arguments[1];
     EXPECT_TRUE(tensor_args.find("Tensor(") != std::string::npos);
