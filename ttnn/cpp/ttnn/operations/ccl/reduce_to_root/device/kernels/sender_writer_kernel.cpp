@@ -4,6 +4,7 @@
 ///
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
@@ -25,12 +26,11 @@ using tt::data_movement::common::round_up;
 
 void kernel_main() {
     constexpr uint32_t fabric_ct_idx = get_compile_time_arg_val(0);
-    constexpr uint32_t packet_header_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t packet_cb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t alignment = get_compile_time_arg_val(3);
-    constexpr uint32_t input_num_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t page_size_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t payload_size_bytes = get_compile_time_arg_val(6);
+    constexpr uint32_t packet_cb_id = get_compile_time_arg_val(1);
+    constexpr uint32_t alignment = get_compile_time_arg_val(2);
+    constexpr uint32_t input_num_tiles = get_compile_time_arg_val(3);
+    constexpr uint32_t page_size_bytes = get_compile_time_arg_val(4);
+    constexpr uint32_t payload_size_bytes = get_compile_time_arg_val(5);
 
     constexpr size_t packet_header_size_bytes = sizeof(PACKET_HEADER_TYPE);
 
@@ -102,21 +102,15 @@ void kernel_main() {
     tt::tt_fabric::fabric_client_connect(*mux_connection_handle);
 
     Noc noc;
-    CircularBuffer packet_header_cb(packet_header_cb_id);
     CircularBuffer packet_cb(packet_cb_id);
 
-    packet_header_cb.reserve_back(1);
-    uint32_t packet_header_addr = packet_header_cb.get_write_ptr();
-    packet_header_cb.push_back(1);
-
-    auto* packet_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_addr);
+    auto* packet_header_ptr = PacketHeaderPool::allocate_header();
     fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)packet_header_ptr, dst_num_hops);
 
-    uint32_t packet_idx = 0;
-
     //  wait for receiver to signal it is ready
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive_semaphore_addr), 1);
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive_semaphore_addr), 0);
+    GlobalSemaphore receive_semaphore(receive_semaphore_addr);
+    receive_semaphore.wait_min(1);
+    receive_semaphore.set(0);
 
     packet_cb.wait_front(1);
     uint32_t packet_base_addr = packet_cb.get_write_ptr();

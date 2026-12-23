@@ -4,6 +4,7 @@
 ///
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/endpoints.h"
 #include "api/dataflow/circular_buffer.h"
@@ -50,7 +51,6 @@ inline void read_from_local(
         input_num_tiles * page_bytes,
         {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = src_addr_l},
         {});
-    cb_in_l.push_back(input_num_tiles);
 
     // for tensor s
     cb_in_s.reserve_back(onetile);
@@ -61,7 +61,6 @@ inline void read_from_local(
         onetile * page_bytes,
         {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = src_addr_s},
         {});
-    cb_in_s.push_back(onetile);
 
     // for tensor m
     cb_in_m.reserve_back(onetile);
@@ -73,23 +72,24 @@ inline void read_from_local(
         {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = src_addr_m},
         {});
     noc.async_read_barrier();
+    cb_in_l.push_back(input_num_tiles);
+    cb_in_s.push_back(onetile);
     cb_in_m.push_back(onetile);
 }
 
 void kernel_main() {
     constexpr uint32_t fabric_ct_idx = get_compile_time_arg_val(0);
-    constexpr uint32_t packet_header_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t packet_cb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t receiver_cb_id_l = get_compile_time_arg_val(3);
-    constexpr uint32_t receiver_cb_id_s = get_compile_time_arg_val(4);
-    constexpr uint32_t receiver_cb_id_m = get_compile_time_arg_val(5);
-    constexpr uint32_t alignment = get_compile_time_arg_val(6);
-    constexpr uint32_t compute_cb_l = get_compile_time_arg_val(7);
-    constexpr uint32_t compute_cb_s = get_compile_time_arg_val(8);
-    constexpr uint32_t compute_cb_m = get_compile_time_arg_val(9);
-    constexpr uint32_t input_num_tiles = get_compile_time_arg_val(10);
-    constexpr uint32_t page_size_bytes = get_compile_time_arg_val(11);
-    constexpr uint32_t packet_size_bytes = get_compile_time_arg_val(12);
+    constexpr uint32_t packet_cb_id = get_compile_time_arg_val(1);
+    constexpr uint32_t receiver_cb_id_l = get_compile_time_arg_val(2);
+    constexpr uint32_t receiver_cb_id_s = get_compile_time_arg_val(3);
+    constexpr uint32_t receiver_cb_id_m = get_compile_time_arg_val(4);
+    constexpr uint32_t alignment = get_compile_time_arg_val(5);
+    constexpr uint32_t compute_cb_l = get_compile_time_arg_val(6);
+    constexpr uint32_t compute_cb_s = get_compile_time_arg_val(7);
+    constexpr uint32_t compute_cb_m = get_compile_time_arg_val(8);
+    constexpr uint32_t input_num_tiles = get_compile_time_arg_val(9);
+    constexpr uint32_t page_size_bytes = get_compile_time_arg_val(10);
+    constexpr uint32_t packet_size_bytes = get_compile_time_arg_val(11);
 
     constexpr size_t packet_header_size_bytes = sizeof(PACKET_HEADER_TYPE);
 
@@ -160,21 +160,16 @@ void kernel_main() {
 
     tt::tt_fabric::fabric_client_connect(*mux_connection_handle);
 
-    CircularBuffer packet_header_cb(packet_header_cb_id);
     CircularBuffer packet_cb(packet_cb_id);
     CircularBuffer receiver_cb_l(receiver_cb_id_l);
     CircularBuffer receiver_cb_s(receiver_cb_id_s);
     CircularBuffer receiver_cb_m(receiver_cb_id_m);
 
-    packet_header_cb.reserve_back(1);
-    const uint32_t sem_header_addr = packet_header_cb.get_write_ptr();
-    packet_header_cb.push_back(1);
-
     // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address of a GlobalSemaphore for the
     // fabric packet header.
     const uint64_t sender_sem_noc_addr = get_noc_addr(core_noc_x, core_noc_y, sender_semaphore_addr);
 
-    auto* sem_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(sem_header_addr);
+    auto* sem_header_ptr = PacketHeaderPool::allocate_header();
     fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)sem_header_ptr, sender_num_hops);
     sem_header_ptr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sender_sem_noc_addr, 1});
 
@@ -199,9 +194,9 @@ void kernel_main() {
         1,
         input_num_tiles);
 
-    auto local_semaphore_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sender_semaphore_addr);
-    noc_semaphore_wait(local_semaphore_ptr, 1);
-    noc_semaphore_set(local_semaphore_ptr, 0);
+    GlobalSemaphore sender_semaphore(sender_semaphore_addr);
+    sender_semaphore.wait(1);
+    sender_semaphore.set(0);
 
     tt::tt_fabric::fabric_client_disconnect(*mux_connection_handle);
 
@@ -216,7 +211,6 @@ void kernel_main() {
         noc.async_atomic_barrier();
     }
     const uint32_t aligned_page_size_bytes = align(page_size_bytes, alignment);
-    uint32_t packet_idx = 0;
 
     receiver_cb_l.reserve_back(input_num_tiles);
     uint32_t dest_page_base_addr = receiver_cb_l.get_write_ptr();
