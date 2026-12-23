@@ -1555,11 +1555,6 @@ CoreCoord MeshDeviceImpl::dram_grid_size() const {
         local_devices_, [](const auto* device) { return device->dram_grid_size(); });
 }
 
-uint32_t MeshDeviceImpl::num_dram_bank_endpoints() const {
-    return validate_and_get_reference_value(
-        local_devices_, [](const auto* device) { return device->num_dram_bank_endpoints(); });
-}
-
 // Device property methods that can be delegated to reference device
 CoreCoord MeshDeviceImpl::grid_size() const {
     if (mesh_properties_.has_value()) {
@@ -2291,7 +2286,6 @@ int MeshDevice::get_clock_rate_mhz() const { return pimpl_->get_clock_rate_mhz()
 CoreCoord MeshDevice::grid_size() const { return pimpl_->grid_size(); }
 CoreCoord MeshDevice::logical_grid_size() const { return pimpl_->logical_grid_size(); }
 CoreCoord MeshDevice::dram_grid_size() const { return pimpl_->dram_grid_size(); }
-uint32_t MeshDevice::num_dram_bank_endpoints() const { return pimpl_->num_dram_bank_endpoints(); }
 CoreCoord MeshDevice::virtual_noc0_coordinate(uint8_t noc_index, CoreCoord coord) const {
     return pimpl_->virtual_noc0_coordinate(noc_index, coord);
 }

@@ -752,10 +752,6 @@ CoreCoord Device::dram_grid_size() const {
     return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).get_dram_grid_size();
 }
 
-uint32_t Device::num_dram_bank_endpoints() const {
-    return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).get_dram_compute_grid_size().y;
-}
-
 CoreCoord Device::compute_with_storage_grid_size() const {
     const auto& dispatch_core_config = context_->get_dispatch_core_manager().get_dispatch_core_config();
     auto grid = tt::get_compute_grid_size(MetalEnvAccessor(*env_).impl(), id_, num_hw_cqs_, dispatch_core_config);
