@@ -49,8 +49,13 @@ private:
 
     // Every fabric launch builds through here: start the launch's build session, then build each device's fabric
     // program into fabric_programs_. on_compiled(i) runs on the calling thread, in device order, once device i is done.
-    // With compile false it stops after the layout exchange.
-    void build_fabric_programs(bool parallel, const std::function<void(size_t)>& on_compiled = {}, bool compile = true);
+    // With compile false it stops after the layout exchange. after_exchange() runs once, on the calling thread, when
+    // every rank's routers are built and their layouts exchanged, before any device is compiled or configured.
+    void build_fabric_programs(
+        bool parallel,
+        const std::function<void(size_t)>& on_compiled = {},
+        bool compile = true,
+        const std::function<void()>& after_exchange = {});
 
     // task(i) for every device, on worker threads when parallel; on_done(i) as in build_fabric_programs().
     void for_each_device(

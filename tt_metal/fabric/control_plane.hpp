@@ -138,8 +138,26 @@ public:
     bool fabric_uses_flat_addressing() const;
     void configure_routing_tables_for_fabric_flat_address();
     void configure_routing_tables_for_fabric_ethernet_channels();
+    // Routing information and telemetry for this host's chips, written before the routers are built. The worker
+    // connection tables come later (write_worker_connection_tables_to_all_chips).
     void write_routing_tables_to_all_chips() const;
     void write_fabric_telemetry_to_all_chips(const FabricNodeId& fabric_node_id) const;
+
+    // One chip's worker connection tables: an entry and a valid bit per router eth channel. `worker` goes to fabric mux
+    // cores (to every core when the tensix extension is off), `dispatcher` to dispatch mux cores, `tensix` to plain
+    // worker cores.
+    struct WorkerConnectionTables {
+        FabricNodeId node{MeshId{0}, 0};
+        ChipId physical_chip_id = 0;
+        tt::tt_fabric::tensix_fabric_connections_l1_info_t worker{};
+        tt::tt_fabric::tensix_fabric_connections_l1_info_t dispatcher{};
+        tt::tt_fabric::tensix_fabric_connections_l1_info_t tensix{};
+    };
+    // The tables of every chip of this host. Touches no device.
+    std::vector<WorkerConnectionTables> compute_worker_connection_tables() const;
+    // Writes them and waits for the writes to land. Once per launch, after the routers are built and before any kernel
+    // that reads them is configured.
+    void write_worker_connection_tables_to_all_chips() const;
 
     // Return mesh_id, chip_id from physical chip id
     FabricNodeId get_fabric_node_id_from_physical_chip_id(ChipId physical_chip_id) const;
@@ -626,7 +644,9 @@ private:
         const RoutingTable& intra_mesh_routing_table,
         const RoutingTable& inter_mesh_routing_table,
         const Routing2DActionVectors* action_vectors_2d) const;
-    void write_fabric_connections_to_tensix_cores(MeshId mesh_id, ChipId chip_id) const;
+    WorkerConnectionTables compute_chip_worker_connection_tables(const FabricNodeId& src_fabric_node_id) const;
+    // This host's chips of a mesh
+    std::vector<FabricNodeId> local_user_fabric_nodes(MeshId mesh_id) const;
     // Helper functions to compute and embed routing path tables
     void compute_and_embed_1d_routing_path_table(MeshId mesh_id, routing_l1_info_t& routing_info) const;
     Routing2DActionVectors compute_2d_routing_action_vectors(

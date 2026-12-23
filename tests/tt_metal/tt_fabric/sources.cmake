@@ -51,6 +51,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_data_movement/test_basic_fabric_mux.cpp
     fabric_data_movement/test_basic_fabric_mux_v2.cpp
     fabric_data_movement/test_host_rdma.cpp
+    fabric_data_movement/test_worker_connection_table.cpp
     fabric_data_movement/test_host_rdma_completions.cpp
     fabric_data_movement/test_host_rdma_services.cpp
     fabric_data_movement/test_fabric_traffic_generator_kernel.cpp
