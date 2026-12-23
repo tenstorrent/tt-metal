@@ -404,89 +404,133 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint64_t cap_from_avail = avail_l1 > kPostCacheHeadroom ? avail_l1 - kPostCacheHeadroom : 0u;
     const uint64_t usable_l1 = std::min(cap_from_total, cap_from_avail);
 
-    // First maximize resident_slots (minimize Q passes using early-pop 1x KV & minimal Step 1+3 sub-group width),
-    // then widen Step 1+3/Step 4 groups, then independently upgrade kt_buf_mult / v_buf_mult to 2x,
-    // and finally grow qk_cap into any remaining L1 to minimize Step 4 sub-group splits.
+    // Plan L1 allocation for a candidate exact batch width B: maximize resident_slots (minimize Q passes),
+    // widen Step 1+3/Step 4 groups, independently upgrade K/V double-buffering, and grow qk_cap into remaining L1.
+    struct SolL1Plan {
+        bool valid = false;
+        uint32_t max_exact_blocks = 0;
+        uint32_t num_passes = 0;
+        uint32_t resident_slots = 0;
+        uint32_t proxy_group_slots = 0;
+        uint32_t num_pg_groups = 0;
+        uint32_t max_group_slots = 0;
+        uint32_t kt_buf_mult = 1;
+        uint32_t v_buf_mult = 1;
+        uint32_t qk_cap = 0;
+        uint32_t exp_diff_cap = 0;
+    };
     const uint32_t max_candidate_slots = std::min(kSolMaxResidentSlots, std::max(1u, max_q_per_core_per_head));
-    const uint32_t max_exact_blocks = kSolMaxExactBlocks;
-    uint32_t fit_slots = max_candidate_slots;
-    while (fit_slots > 0) {
-        const uint32_t min_pg = std::min(fit_slots, kSolMinProxyGroupSlots);
-        if (cb_bytes_for_cfg(fit_slots, min_pg, min_pg, 0u, max_exact_blocks, 1u, 1u) <= usable_l1) {
-            break;
+    const auto plan_l1_for_b = [&](uint32_t cand_b) -> SolL1Plan {
+        SolL1Plan p{};
+        p.max_exact_blocks = cand_b;
+        uint32_t fit_slots = max_candidate_slots;
+        while (fit_slots > 0) {
+            const uint32_t min_pg = std::min(fit_slots, kSolMinProxyGroupSlots);
+            if (cb_bytes_for_cfg(fit_slots, min_pg, min_pg, 0u, cand_b, 1u, 1u) <= usable_l1) {
+                break;
+            }
+            --fit_slots;
         }
-        --fit_slots;
-    }
+        if (fit_slots == 0) {
+            return p;
+        }
+        p.valid = true;
+        p.resident_slots = fit_slots;
+        p.num_passes = (max_q_per_core_per_head > 0) ? tt::div_up(max_q_per_core_per_head, fit_slots) : 1u;
+        if (max_q_per_core_per_head > 0) {
+            p.resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, p.num_passes));
+        }
+
+        const uint32_t min_pg = std::min(p.resident_slots, kSolMinProxyGroupSlots);
+        uint32_t fit_pg = p.resident_slots;
+        while (fit_pg > min_pg && cb_bytes_for_cfg(p.resident_slots, fit_pg, fit_pg, 0u, cand_b, 1u, 1u) > usable_l1) {
+            --fit_pg;
+        }
+        p.num_pg_groups = tt::div_up(p.resident_slots, fit_pg);
+        p.proxy_group_slots = std::min(fit_pg, tt::div_up(p.resident_slots, p.num_pg_groups));
+
+        const uint32_t cand_exact_tiles = cand_b * kSolBlockTiles;
+        p.qk_cap =
+            std::max(p.proxy_group_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * cand_exact_tiles);
+
+        p.max_group_slots = p.resident_slots;
+        while (p.max_group_slots > p.proxy_group_slots &&
+               cb_bytes_for_cfg(p.resident_slots, p.proxy_group_slots, p.max_group_slots, p.qk_cap, cand_b, 1u, 1u) >
+                   usable_l1) {
+            --p.max_group_slots;
+        }
+
+        p.kt_buf_mult =
+            (cb_bytes_for_cfg(p.resident_slots, p.proxy_group_slots, p.max_group_slots, p.qk_cap, cand_b, 2u, 1u) <=
+             usable_l1)
+                ? 2u
+                : 1u;
+        p.v_buf_mult =
+            (p.kt_buf_mult == 2u &&
+             cb_bytes_for_cfg(p.resident_slots, p.proxy_group_slots, p.max_group_slots, p.qk_cap, cand_b, 2u, 2u) <=
+                 usable_l1)
+                ? 2u
+                : 1u;
+
+        const uint32_t max_useful_qk_cap = p.max_group_slots * kSolBlockTiles * cand_exact_tiles;
+        const uint64_t used_before_qk = cb_bytes_for_cfg(
+            p.resident_slots, p.proxy_group_slots, p.max_group_slots, p.qk_cap, cand_b, p.kt_buf_mult, p.v_buf_mult);
+        if (usable_l1 > used_before_qk && p.qk_cap < max_useful_qk_cap) {
+            const uint32_t extra_tiles = static_cast<uint32_t>((usable_l1 - used_before_qk) / bf16_tile_size);
+            uint32_t cand_qk = std::min(max_useful_qk_cap, p.qk_cap + extra_tiles);
+            while (cand_qk > p.qk_cap &&
+                   cb_bytes_for_cfg(
+                       p.resident_slots,
+                       p.proxy_group_slots,
+                       p.max_group_slots,
+                       cand_qk,
+                       cand_b,
+                       p.kt_buf_mult,
+                       p.v_buf_mult) > usable_l1) {
+                --cand_qk;
+            }
+            p.qk_cap = cand_qk;
+        }
+        p.exp_diff_cap = calc_exp_diff_cap(p.max_group_slots);
+        return p;
+    };
+
+    SolL1Plan l1_plan = plan_l1_for_b(kSolMaxExactBlocks);
     TT_FATAL(
-        fit_slots > 0,
+        l1_plan.valid,
         "SolSDPA CBs require {} B for 1 resident slot, exceeding usable L1 {} B (avail {}, total {})",
-        cb_bytes_for_cfg(1, 1, 1, 0u, max_exact_blocks, 1u, 1u),
+        cb_bytes_for_cfg(1, 1, 1, 0u, kSolMaxExactBlocks, 1u, 1u),
         usable_l1,
         avail_l1,
         total_l1);
 
-    // Tighten resident_slots to the actual balanced pass width so leftover L1 can upgrade KV buffering & group width.
-    uint32_t resident_slots = fit_slots;
-    if (max_q_per_core_per_head > 0) {
-        const uint32_t num_passes = tt::div_up(max_q_per_core_per_head, fit_slots);
-        resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, num_passes));
-    }
-
-    // Widen proxy_group_slots FIRST (using early-pop 1x KV buffering) so Step 1+3 runs in minimal waves.
-    const uint32_t min_pg = std::min(resident_slots, kSolMinProxyGroupSlots);
-    uint32_t fit_pg = resident_slots;
-    while (fit_pg > min_pg &&
-           cb_bytes_for_cfg(resident_slots, fit_pg, fit_pg, 0u, max_exact_blocks, 1u, 1u) > usable_l1) {
-        --fit_pg;
-    }
-    const uint32_t num_pg_groups = tt::div_up(resident_slots, fit_pg);
-    const uint32_t proxy_group_slots = std::min(fit_pg, tt::div_up(resident_slots, num_pg_groups));
-    const uint32_t max_exact_tiles = max_exact_blocks * kSolBlockTiles;
-    uint32_t qk_cap =
-        std::max(proxy_group_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * max_exact_tiles);
-
-    // Widen max_group_slots (for Step 4 exact grouping) up to resident_slots.
-    uint32_t max_group_slots = resident_slots;
-    while (max_group_slots > proxy_group_slots &&
-           cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, qk_cap, max_exact_blocks, 1u, 1u) >
-               usable_l1) {
-        --max_group_slots;
-    }
-
-    // Independently upgrade K and V double-buffering whenever they fit without shrinking pg/mg.
-    const uint32_t kt_buf_mult =
-        (cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, qk_cap, max_exact_blocks, 2u, 1u) <=
-         usable_l1)
-            ? 2u
-            : 1u;
-    const uint32_t v_buf_mult =
-        (kt_buf_mult == 2u &&
-         cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, qk_cap, max_exact_blocks, 2u, 2u) <=
-             usable_l1)
-            ? 2u
-            : 1u;
-
-    // Grow qk_cap into remaining free L1 so Step 4 exact batches avoid unnecessary sub-group splits.
-    const uint32_t max_useful_qk_cap = max_group_slots * kSolBlockTiles * max_exact_tiles;
-    const uint64_t used_before_qk = cb_bytes_for_cfg(
-        resident_slots, proxy_group_slots, max_group_slots, qk_cap, max_exact_blocks, kt_buf_mult, v_buf_mult);
-    if (usable_l1 > used_before_qk && qk_cap < max_useful_qk_cap) {
-        const uint32_t extra_tiles = static_cast<uint32_t>((usable_l1 - used_before_qk) / bf16_tile_size);
-        uint32_t cand_qk = std::min(max_useful_qk_cap, qk_cap + extra_tiles);
-        while (cand_qk > qk_cap &&
-               cb_bytes_for_cfg(
-                   resident_slots,
-                   proxy_group_slots,
-                   max_group_slots,
-                   cand_qk,
-                   max_exact_blocks,
-                   kt_buf_mult,
-                   v_buf_mult) > usable_l1) {
-            --cand_qk;
+    // Adaptive exact batch width:
+    // - Compact K/V formats (bf8, multi-pass): widen to B=16 when it achieves 1 Step 1+3 wave (halves batch count
+    //   and S2/S2b/sync overhead while filling DEST cleanly).
+    // - Wide K/V formats (bf16, L1-constrained with >=3 Step 1+3 waves): tighten to B=6 when doing so keeps the
+    //   same pass count while cutting Step 1+3 waves and widening max_group_slots/qk_cap.
+    if (k_tile_size < bf16_tile_size && l1_plan.num_passes >= 2u) {
+        const SolL1Plan wide = plan_l1_for_b(16u);
+        if (wide.valid && wide.num_pg_groups == 1u && wide.num_passes <= l1_plan.num_passes + 1u) {
+            l1_plan = wide;
         }
-        qk_cap = cand_qk;
+    } else if (k_tile_size >= bf16_tile_size && l1_plan.num_pg_groups >= 3u) {
+        const SolL1Plan tight = plan_l1_for_b(6u);
+        if (tight.valid && tight.num_passes == l1_plan.num_passes && tight.num_pg_groups < l1_plan.num_pg_groups) {
+            l1_plan = tight;
+        }
     }
-    const uint32_t exp_diff_cap = calc_exp_diff_cap(max_group_slots);
+
+    const uint32_t max_exact_blocks = l1_plan.max_exact_blocks;
+    const uint32_t max_exact_tiles = max_exact_blocks * kSolBlockTiles;
+    const uint32_t num_passes_plan = l1_plan.num_passes;
+    const uint32_t resident_slots = l1_plan.resident_slots;
+    const uint32_t proxy_group_slots = l1_plan.proxy_group_slots;
+    const uint32_t max_group_slots = l1_plan.max_group_slots;
+    const uint32_t kt_buf_mult = l1_plan.kt_buf_mult;
+    const uint32_t v_buf_mult = l1_plan.v_buf_mult;
+    const uint32_t qk_cap = l1_plan.qk_cap;
+    const uint32_t exp_diff_cap = l1_plan.exp_diff_cap;
 
     for (uint32_t c = 0; c < num_cores; ++c) {
         assignments[c].waves_per_pass = 1u;
@@ -834,7 +878,13 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         uint32_t seg_ndests[2] = {0, 0};
     };
     std::vector<McastCoreConfig> mcast_cfgs(num_cores);
-    const uint32_t mcast_max_group = (k_tile_size >= bf16_tile_size) ? max_g_size : 0u;
+    // Adaptive sub-group K/V forwarding width:
+    // - Single-pass with 2x K buffering: full head-group mcast eliminates DRAM contention with zero lockstep tax.
+    // - Multi-pass with 2x K buffering: 3-core sub-groups balance 3x DRAM savings against low union inflation.
+    // - 1x K buffering (L1-tight long-seq bf16 & bf8): 2-core pairwise unicast cuts DRAM 2x with minimal lockstep
+    //   barrier and adjacent-Q union inflation.
+    const uint32_t mcast_max_group =
+        (num_passes_plan == 1u && kt_buf_mult >= 2u) ? max_g_size : ((kt_buf_mult >= 2u) ? 3u : 2u);
     if (mcast_max_group >= 2u && num_cores >= NH && nb > 0u) {
         uint32_t c0 = 0;
         while (c0 < num_cores) {
