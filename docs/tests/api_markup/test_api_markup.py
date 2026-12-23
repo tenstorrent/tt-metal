@@ -103,6 +103,25 @@ def test_stylesheet_still_matches_the_markup(page, selector):
     )
 
 
+def _cpp_param_names(page, function: str) -> list[str]:
+    for definition in page.cssselect("dl.cpp.function"):
+        if function in definition.cssselect("dt")[0].text_content():
+            return [name.text_content().strip() for name in definition.cssselect(".tt-api-param-name")]
+    raise AssertionError(f"the fixture has no C++ function {function}")
+
+
+@pytest.mark.parametrize(
+    "function, expected",
+    [
+        ("tt_metal_launch", ["device_id", "core_count"]),  # table without a header row
+        ("tt_metal_wait", ["device_id", "timeout_ms"]),  # header row "Argument / Description"
+    ],
+)
+def test_cpp_parameter_list_shows_only_the_parameters(page, function, expected):
+    # A header row labels the columns; it must not become a parameter named "Argument".
+    assert _cpp_param_names(page, function) == expected
+
+
 def _anchor_id(heading) -> str:
     """Resolve a heading to the anchor docs-toc.js will link it to.
 

@@ -29,6 +29,23 @@ C++ page (breathe-shaped parameter table)
       * - core_count
         - how many cores to use
 
+C++ page with a header row (Breathe's "Argument / Description" form)
+--------------------------------------------------------------------
+
+.. cpp:function:: void tt_metal_wait(int device_id, int timeout_ms)
+
+   Waits for the device.
+
+   .. list-table::
+      :header-rows: 1
+
+      * - Argument
+        - Description
+      * - device_id
+        - the device to wait on
+      * - timeout_ms
+        - how long to wait, in milliseconds
+
 Returns field in the form the ttnn pages emit
 ----------------------------------------------
 
