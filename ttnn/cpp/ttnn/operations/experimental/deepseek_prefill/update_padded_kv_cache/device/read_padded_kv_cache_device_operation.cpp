@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "read_padded_kv_cache_device_operation.hpp"
-#include "chip_table_mesh_workload.hpp"
+#include "kv_cache_mesh_workload.hpp"
 #include "kv_cache_linearization.hpp"
 #include "kv_cache_metadata.hpp"
 
@@ -17,7 +17,6 @@
 #include <tt-metalium/utils/work_split.hpp>
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include "ttnn/operations/experimental/deepseek_prefill/chip_position/chip_position_table.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache {
@@ -43,15 +42,6 @@ using Op = ReadPaddedKvCacheDeviceOperation;
 
 uint32_t chunk_rows_per_chip(const Op::operation_attributes_t& args, const Op::tensor_args_t& tensor_args) {
     return args.chunk_size_global / kv_cache_linear_factor(tensor_args.cache, args.cluster_axis, args.tp_axis);
-}
-
-std::optional<std::vector<uint32_t>> whole_mesh_chip_table(
-    const Op::operation_attributes_t& args, const Op::tensor_args_t& tensor_args) {
-    const auto& cache = tensor_args.cache;
-    return chip_lookup_table(
-        *cache.device(), cache.device_storage().get_coords(), [&](const ttnn::MeshCoordinate& coord) {
-            return kv_cache_linear_coord(cache, coord, args.cluster_axis, args.tp_axis);
-        });
 }
 
 // The call's structure: everything the program key hashes and the output spec is computed from. Checked before that
@@ -184,8 +174,7 @@ ttsl::hash::hash_t Op::compute_program_hash(const operation_attributes_t& args, 
         cache.layout(),
         cache.memory_config(),
         cache.padded_shape(),
-        tensor_args.slot_idx.memory_config(),
-        chip_mapping_hash(*cache.device(), cache.device_storage().get_coords()));
+        tensor_args.slot_idx.memory_config());
 }
 
 tt::tt_metal::ProgramDescriptor Op::ProgramFactory::create_descriptor(
@@ -196,10 +185,8 @@ tt::tt_metal::ProgramDescriptor Op::ProgramFactory::create_descriptor(
     TT_FATAL(mesh_dispatch_coordinate.has_value(), "read_padded_kv_cache requires a mesh dispatch coordinate");
     const auto& cache = tensor_args.cache;
     auto* device = cache.device();
-    const std::vector<uint32_t> chip_table = whole_mesh_chip_table(args, tensor_args).value_or(std::vector<uint32_t>{});
     const uint32_t linear_coord =
-        chip_table.empty() ? kv_cache_linear_coord(cache, *mesh_dispatch_coordinate, args.cluster_axis, args.tp_axis)
-                           : 0;
+        kv_cache_linear_coord(cache, *mesh_dispatch_coordinate, args.cluster_axis, args.tp_axis);
     const uint32_t linear_factor = kv_cache_linear_factor(cache, args.cluster_axis, args.tp_axis);
     const uint32_t chunk_local = chunk_rows_per_chip(args, tensor_args);
     const uint32_t total_rows = args.num_read_layers * chunk_local;
@@ -250,10 +237,6 @@ tt::tt_metal::ProgramDescriptor Op::ProgramFactory::create_descriptor(
     });
     kernel.emplace_common_runtime_args({cache.mesh_tensor()});
     kernel.emplace_common_runtime_args({output.mesh_tensor()});
-    kernel.named_compile_time_args.emplace_back(
-        "chip_table_offset", static_cast<uint32_t>(kernel.compile_time_args.size()));
-    kernel.named_compile_time_args.emplace_back("chip_table_size", static_cast<uint32_t>(chip_table.size()));
-    kernel.compile_time_args.insert(kernel.compile_time_args.end(), chip_table.begin(), chip_table.end());
 
     const uint32_t g1_cores = core_group_1.num_cores();
     uint32_t first_row = 0;
@@ -271,11 +254,7 @@ Op::MeshWorkloadFactory::cached_mesh_workload_t Op::MeshWorkloadFactory::create_
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output) {
-    if (!whole_mesh_chip_table(args, tensor_args).has_value()) {
-        return descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output);
-    }
-    return create_chip_table_mesh_workload<descriptor_adapter_t, ProgramFactory>(
-        args, tensor_coords, tensor_args, output);
+    return create_kv_mesh_workload<descriptor_adapter_t, ProgramFactory>(args, tensor_coords, tensor_args, output, 1);
 }
 
 void Op::MeshWorkloadFactory::override_runtime_arguments(
