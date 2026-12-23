@@ -134,6 +134,14 @@ RouterGraphInputs GraphFabricBuilder::inputs_of(RouterIndex router) const {
             acks = acks.value_or(false) || e.first_level_ack;  // the graph checked that a router's edges agree
         }
     }
+    for (const auto& turn : g.routers[router].trimmed_turns) {
+        const size_t entry = fabric_context_.is_2D_routing_enabled()
+                                 ? get_receiver_channel_compact_index(
+                                       builder::routing_direction_to_eth_direction(*g.routers[router].port.direction),
+                                       builder::routing_direction_to_eth_direction(*turn.to))
+                                 : 0;
+        in.trimmed_downstreams.at(turn.vc) |= 1u << entry;
+    }
     for (ChannelIndex c : g.channels_of(router, ChannelKind::Sender)) {
         const uint32_t i = base[g.channels[c].vc] + graph_.index_in_vc[c];
         in.injection[i] = graph_.enters_ring[c];

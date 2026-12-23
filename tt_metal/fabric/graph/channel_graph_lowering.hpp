@@ -12,6 +12,7 @@
 #include "fabric_graph_types.hpp"
 #include "fabric_wiring_rules.hpp"
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"
+#include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 
 namespace tt::tt_fabric::graph {
 
@@ -36,6 +37,12 @@ struct ChannelGraph {
 
 // The slot the kernel expects this channel in: the worker's, or the one stock gives the producer's direction.
 uint32_t stock_channel_index(const LogicalGraph& graph, ChannelIndex channel, Topology topology);
+
+// Each chip's port capabilities, as the stock builder classifies them.
+std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const LogicalGraph& graph);
+
+// The channels the stock builder gives this router (router_vc_shape), by its family and not by what feeds it.
+RouterVcShape stock_router_shape(const Port& port, const PerDirectionCapabilities& chip, const WiringOptions& options);
 
 // A router gets the senders it uses (at least one per fabric VC, so the kernel sees every VC).
 ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology);

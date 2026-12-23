@@ -79,6 +79,16 @@ void apply_vc_override_to_bitfield(
 
 }  // namespace
 
+ChannelTrimmingOverrides every_channel_used(
+    const std::array<std::size_t, builder_config::MAX_NUM_VCS>& sender_channels_per_vc,
+    const std::array<std::size_t, builder_config::MAX_NUM_VCS>& receiver_channels_per_vc) {
+    ChannelTrimmingOverrides row;
+    row.sender_channel_min_packet_size_seen_bytes_by_vc.fill(std::numeric_limits<uint16_t>::max());
+    set_all_channel_bits(row.sender_channel_used_bitfield_by_vc, sender_channels_per_vc);
+    set_all_channel_bits(row.receiver_channel_data_forwarded_bitfield_by_vc, receiver_channels_per_vc);
+    return row;
+}
+
 void apply_global_overrides_to_entry(
     ChannelTrimmingOverrides& entry,
     const ChannelTrimmingGlobalOverrides& global_overrides,
@@ -152,11 +162,7 @@ std::optional<ChannelTrimmingOverrides> resolve_channel_trimming_for_router(
 
     if (!result.has_value()) {
         // No capture entry — construct a fully-enabled baseline for the override to modify
-        ChannelTrimmingOverrides baseline;
-        baseline.sender_channel_min_packet_size_seen_bytes_by_vc.fill(std::numeric_limits<uint16_t>::max());
-        set_all_channel_bits(baseline.sender_channel_used_bitfield_by_vc, sender_channels_per_vc);
-        set_all_channel_bits(baseline.receiver_channel_data_forwarded_bitfield_by_vc, receiver_channels_per_vc);
-        result = baseline;
+        result = every_channel_used(sender_channels_per_vc, receiver_channels_per_vc);
     }
 
     if (has_global_override) {
@@ -171,7 +177,9 @@ struct RouterChannelCounts {
     std::array<std::size_t, builder_config::MAX_NUM_VCS> receiver = {};
 };
 
-RouterChannelCounts compute_router_channel_counts(
+}  // namespace
+
+RouterVcShape stock_router_vc_shape(
     const FabricContext& fabric_context,
     const ControlPlane& control_plane,
     const FabricNodeId& fabric_node_id,
@@ -190,13 +198,22 @@ RouterChannelCounts compute_router_channel_counts(
         chip_capabilities.at(direction) = EdgeCapability::INTRAMESH_CARDINAL;
     }
     const auto& intermesh_config = fabric_context.get_builder_context().get_intermesh_vc_config();
-    const auto vc_shape = router_vc_shape(
+    return router_vc_shape(
         topology,
         direction,
         chip_capabilities,
         express_axis_of(control_plane, fabric_node_id.mesh_id),
         &intermesh_config);
+}
 
+namespace {
+
+RouterChannelCounts compute_router_channel_counts(
+    const FabricContext& fabric_context,
+    const ControlPlane& control_plane,
+    const FabricNodeId& fabric_node_id,
+    RoutingDirection direction) {
+    const auto vc_shape = stock_router_vc_shape(fabric_context, control_plane, fabric_node_id, direction);
     RouterChannelCounts counts;
     for (uint32_t vc = 0; vc < vc_shape.num_vcs; ++vc) {
         counts.sender[vc] = vc_shape.sender_counts[vc];
@@ -213,6 +230,11 @@ std::optional<Vc0TrimFastPathInfo> resolve_vc0_trim_fast_path_info(
     const auto& capture_overrides = builder_context.get_channel_trimming_overrides();
     if (!has_real_channel_trimming_capture_entry(capture_overrides, chip_id, eth_chan)) {
         return std::nullopt;
+    }
+    // where routers size their own channels, a row is in its router's own channel numbers
+    if (const auto* own = builder_context.find_router_trimming_row(chip_id, eth_chan)) {
+        return try_derive_vc0_trim_fast_path_info(
+            own->row, own->vc0_senders, builder_context.get_channel_trimming_global_overrides());
     }
 
     auto resolved_overrides = resolve_channel_trimming_for_router(
@@ -451,13 +473,20 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
     const auto& capture_overrides = builder_context.get_channel_trimming_overrides();
     const bool local_router_has_real_capture_entry =
         has_real_channel_trimming_capture_entry(capture_overrides, device->id(), location.eth_chan);
-    auto channel_trimming_overrides_for_router = resolve_channel_trimming_for_router(
-        capture_overrides,
-        builder_context.get_channel_trimming_global_overrides(),
-        device->id(),
-        location.eth_chan,
-        actual_sender_channels_per_vc,
-        actual_receiver_channels_per_vc);
+    std::optional<ChannelTrimmingOverrides> channel_trimming_overrides_for_router;
+    if (fabric_context.sizes_channels_per_router()) {
+        if (const auto* own = builder_context.find_router_trimming_row(device->id(), location.eth_chan)) {
+            channel_trimming_overrides_for_router = own->row;
+        }
+    } else {
+        channel_trimming_overrides_for_router = resolve_channel_trimming_for_router(
+            capture_overrides,
+            builder_context.get_channel_trimming_global_overrides(),
+            device->id(),
+            location.eth_chan,
+            actual_sender_channels_per_vc,
+            actual_receiver_channels_per_vc);
+    }
 
     auto local_vc0_fast_path_info =
         local_router_has_real_capture_entry && channel_trimming_overrides_for_router.has_value()

@@ -71,6 +71,7 @@ set(UNIT_TESTS_FABRIC_SRC
     graph/test_logical_graph_lowering.cpp
     graph/test_channel_inventory.cpp
     graph/test_channel_targets.cpp
+    graph/test_channel_trimming.cpp
     graph/test_slot_policy.cpp
     graph/test_channel_layout.cpp
     graph/test_fabric_graph_turns.cpp

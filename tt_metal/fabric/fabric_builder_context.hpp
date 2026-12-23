@@ -229,6 +229,15 @@ public:
     const ChannelTrimmingGlobalOverrides& get_channel_trimming_global_overrides() const {
         return channel_trimming_global_overrides_;
     }
+    // Where each router sizes its own channels: the owned routers' rows (absent without a profile or an override), and
+    // for a capture, their senders. The fabric graph sets both.
+    void set_router_trimming_rows(RouterTrimmingRows rows) { router_trimming_rows_ = std::move(rows); }
+    const RouterTrimmingRow* find_router_trimming_row(ChipId chip, chan_id_t eth_chan) const {
+        const auto it = router_trimming_rows_.find(make_override_key(chip, eth_chan));
+        return it == router_trimming_rows_.end() ? nullptr : &it->second;
+    }
+    void set_captured_routers(CapturedRouterMap routers) { captured_routers_ = std::move(routers); }
+    const CapturedRouterMap& get_captured_routers() const { return captured_routers_; }
 
     // ============ Intermesh VC Configuration ============
     const IntermeshVCConfig& get_intermesh_vc_config() const { return intermesh_vc_config_; }
@@ -251,6 +260,8 @@ private:
 
     // Global channel trimming overrides loaded from override YAML (if specified)
     ChannelTrimmingGlobalOverrides channel_trimming_global_overrides_;
+    RouterTrimmingRows router_trimming_rows_;
+    CapturedRouterMap captured_routers_;
 
     IntermeshVCConfig intermesh_vc_config_;
 

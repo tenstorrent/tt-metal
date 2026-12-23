@@ -53,6 +53,7 @@ set(FABRIC_SOURCES
     graph/ring_lowering.cpp
     graph/channel_graph_lowering.cpp
     graph/channel_inventory.cpp
+    graph/channel_trimming.cpp
     graph/channel_allocator.cpp
     graph/channel_targets.cpp
     graph/slot_policy.cpp

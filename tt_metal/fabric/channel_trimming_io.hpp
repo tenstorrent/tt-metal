@@ -13,6 +13,8 @@
 #include <hostdevcommon/fabric_common.h>                  // chan_id_t
 #include <yaml-cpp/yaml.h>
 
+#include "tt_metal/fabric/channel_trimming_import.hpp"
+
 namespace tt::tt_fabric {
 
 // Parse "chip_N" → N
@@ -57,5 +59,12 @@ std::filesystem::path get_channel_trimming_capture_path(const std::string& logs_
 //   - directory    → <dir>/rank_<N>.yaml for this process's rank; TT_FATAL if missing.
 // Capture and replay must use the same world size and mesh→rank binding.
 std::filesystem::path resolve_channel_trimming_profile_path(const std::string& profile_path);
+
+// One router's row, inside its map: `capture` in the router's own channel numbers, written in the file's ids.
+void emit_captured_router(
+    YAML::Emitter& emitter,
+    const ChannelTrimmingOverrides& capture,
+    const CapturedRouter& router,
+    const char* direction);
 
 }  // namespace tt::tt_fabric

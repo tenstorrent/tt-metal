@@ -629,6 +629,9 @@ __attribute__((noinline, noclone, optimize("Os"))) void init_downstream_links(
             links[entry].credit_noc_addr = get_noc_addr(
                 x, y, get_stream_reg_write_addr(setup[entry].remote_stream), tt::tt_fabric::edm_to_downstream_noc);
             dense++;
+        } else if constexpr (zero_trimmed_downstream_credits) {
+            // a packet for a trimmed downstream waits: an earlier fabric may have left a count here
+            init_ptr_val(setup[entry].local_stream, 0);
         }
         progress[entry] = {/*free_slots=*/0, /*next_slot_addr=*/links[entry].first_slot_addr};
     }

@@ -7,13 +7,17 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <numeric>
+#include <optional>
 #include <set>
 #include <tuple>
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include <tt-logger/tt-logger.hpp>
+#include "tt_metal/fabric/channel_trimming_io.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt_stl/assert.hpp>
 
@@ -21,6 +25,7 @@
 #include "channel_targets.hpp"
 #include "channel_inventory.hpp"
 #include "channel_layout.hpp"
+#include "channel_trimming.hpp"
 #include "fabric_graph_inputs.hpp"
 #include "fabric_wiring_rules.hpp"
 #include "graph_fabric_builder.hpp"
@@ -140,6 +145,68 @@ void take_sender_positions(ChannelGraph& g, const std::map<RouterKey, SizedRoute
     std::erase_if(g.legacy_slots, [&](const LegacySlot& slot) {
         return sized.contains(router_key(g.logical.routers[slot.router]));
     });
+}
+
+TrimmingProfile trimming_profile(const FabricContext& fabric_context) {
+    const auto& rtoptions = fabric_context.get_rtoptions();
+    const auto& builder = fabric_context.get_builder_context();
+    TrimmingProfile profile{
+        .rows = builder.get_channel_trimming_overrides(), .overrides = builder.get_channel_trimming_global_overrides()};
+    if (profile.rows) {
+        profile.routers = load_captured_routers(
+            resolve_channel_trimming_profile_path(rtoptions.get_fabric_trimming_profile_path()).string());
+    }
+    return profile;
+}
+
+// What the router builders and the capture's export need once the channels have their numbers: each owned router's row
+// in its own numbers, and for a capture its senders' names and ids.
+void publish_trimming(
+    FabricContext& fabric_context,
+    const ChannelGraph& g,
+    const std::map<RouterIndex, ChannelTrimmingOverrides>& trimming,
+    const RowKeyOf& row_key,
+    const WiringOptions& options) {
+    const bool captures = fabric_context.get_rtoptions().get_enable_channel_trimming_capture();
+    if (trimming.empty() && !captures) {
+        return;
+    }
+    RouterTrimmingRows rows;
+    CapturedRouterMap captured;
+    for (RouterIndex r = 0; r < g.logical.routers.size(); ++r) {
+        const auto key = row_key(r);
+        if (!key) {
+            continue;
+        }
+        auto router = captured_router(g.logical, r, options);
+        const auto senders = g.logical.channels_of(r, ChannelKind::Sender);
+        for (size_t i = 0; i < senders.size(); ++i) {
+            const uint32_t vc = g.logical.channels[senders[i]].vc;
+            router.senders[i].channel =
+                std::accumulate(g.sender_counts[r].begin(), g.sender_counts[r].begin() + vc, 0u) +
+                g.index_in_vc[senders[i]];
+        }
+        if (const auto row = trimming.find(r); row != trimming.end()) {
+            std::vector<uint32_t> forwarding_vcs;
+            for (const auto& e : g.logical.edges) {
+                const auto& from = g.logical.channels[e.from];
+                if (e.transport == Transport::Noc && from.router == r) {
+                    forwarding_vcs.push_back(from.vc);
+                }
+            }
+            rows.emplace(
+                *key,
+                RouterTrimmingRow{
+                    .row = in_own_channels(row->second, router, forwarding_vcs),
+                    .vc0_senders = g.sender_counts[r].at(0)});
+        }
+        captured.emplace(*key, std::move(router));
+    }
+    auto& builder = fabric_context.get_builder_context();
+    builder.set_router_trimming_rows(std::move(rows));
+    if (captures) {
+        builder.set_captured_routers(std::move(captured));
+    }
 }
 
 // the graph's link peers are the control plane's, down to the eth channel
@@ -324,7 +391,7 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     log_info(
         tt::LogFabric,
         "fabric graph: channels sized {}",
-        per_router ? "per router" : "by the stock allocator (not Blackhole, or channel trimming is on)");
+        per_router ? "per router" : "by the stock allocator (not Blackhole)");
     WiringOptions options{
         .topology = topology,
         .vc_config = fabric_context.get_builder_context().get_intermesh_vc_config(),
@@ -392,6 +459,30 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         const auto rank = mesh_graph.get_host_rank_for_chip(node.mesh_id, node.chip_id);
         return !rank.has_value() || *rank == host_rank;
     };
+
+    // trim: the senders a workload's profile shows unused
+    const auto eth_chans = bind_eth_channels(logical, live_eth_chans);
+    std::vector<std::optional<uint64_t>> row_keys(logical.routers.size());
+    for (RouterIndex r = 0; r < logical.routers.size(); ++r) {
+        if (const auto& node = logical.routers[r].port.node; owns(node)) {
+            row_keys[r] = make_override_key(control_plane.get_physical_chip_id_from_fabric_node_id(node), eth_chans[r]);
+        }
+    }
+    const auto row_key = [&row_keys](RouterIndex r) { return row_keys.at(r); };
+    std::map<RouterIndex, ChannelTrimmingOverrides> trimming;
+    if (const auto profile = per_router ? trimming_profile(fabric_context) : TrimmingProfile{};
+        profile.rows.has_value() || profile.overrides.has_any_override()) {
+        trimming = trimming_rows(logical, profile, row_key, options);
+        const auto trimmed = trim(logical, trimming, options);
+        log_info(
+            tt::LogFabric,
+            "fabric graph: trimmed {} channels the profile shows unused, on {} routers with a row; traffic that needs "
+            "one stalls",
+            trimmed.size(),
+            trimming.size());
+        log_debug(tt::LogFabric, "fabric graph: trimmed {}", fmt::join(trimmed, ", "));
+    }
+
     SizedRouters sized;
     if (per_router) {
         sized = size_routers(fabric_context, logical, options, owns, [&](const LogicalRouter& router, uint32_t vc) {
@@ -421,6 +512,10 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         "bubble flow control",
         bubble_flow_control_problems(channels.logical, channels.enters_ring, vc_runs_bubble_flow_control));
 
+    if (per_router) {
+        publish_trimming(fabric_context, channels, trimming, row_key, options);
+    }
+
     // physical: addresses from each router's own layout, else from the stock allocator; then the legacy link pairings
     const auto& reference = stock_allocator(fabric_context);
     // only this host's meshes: the reference is sized for them, and other hosts' receivers come from the exchange
@@ -441,7 +536,7 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         "channel buffer",
         buffer_overlaps(
             *graph_, fabric_context.get_builder_context().get_fabric_router_config().channel_buffer_size_bytes));
-    graph_->eth_chans = bind_eth_channels(graph_->logical, live_eth_chans);
+    graph_->eth_chans = eth_chans;
     check_link_peers(*graph_, control_plane);
     graph_->links = legacy_link_pairings(graph_->logical, topology, wrap_around_meshes);
     graph_->handshake_masters = legacy_handshake_masters(graph_->logical, graph_->eth_chans);

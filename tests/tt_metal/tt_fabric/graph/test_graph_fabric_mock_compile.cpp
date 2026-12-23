@@ -12,16 +12,24 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 #include <string>
 
+#include <unistd.h>
+
 #include <enchantum/enchantum.hpp>
+#include <yaml-cpp/yaml.h>
 
 #include <tt-metalium/execution/distributed.hpp>
+#include "tt_metal/fabric/channel_trimming_export.hpp"
+#include "tt_metal/fabric/channel_trimming_io.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -122,11 +130,13 @@ bool sizes_channels_per_router() {
 }
 
 // Opens the whole mock system as `set_fabric` sets the fabric up, records the snapshot, and closes it again.
-std::vector<std::string> build_and_snapshot(const std::function<void()>& set_fabric) {
+std::vector<std::string> build_and_snapshot(
+    const std::function<void()>& set_fabric, const std::function<void()>& while_up = [] {}) {
     set_fabric();
     using namespace tt::tt_metal::distributed;
     auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
     auto lines = snapshot(*mesh);
+    while_up();
     mesh->close();
     SetFabricConfig(FabricConfig::DISABLED);
     return lines;
@@ -269,29 +279,183 @@ TEST_F(GraphFabricMockTest, BuildsRepeat) {
     expect_builds_repeat([] { SetFabricConfig(FabricConfig::FABRIC_2D); });
 }
 
-// On Blackhole every fabric the graph builds has its channels sized per router, but for the ones whose channels are
-// trimmed: the trimming files name stock channel positions, so those keep the stock layouts.
-TEST_F(GraphFabricMockTest, TrimmedFabricsKeepStockLayouts) {
-    using namespace tt::tt_metal::distributed;
-    auto& context = tt::tt_metal::MetalContext::instance();
-    const bool blackhole = context.hal().get_arch() == tt::ARCH::BLACKHOLE;
-    if (!context.rtoptions().get_fabric_graph_builder()) {
-        GTEST_SKIP() << "the graph builder is off";
-    }
-    for (const bool capture : {false, true}) {
-        context.rtoptions().set_enable_channel_trimming_capture(capture);
-        SetFabricConfig(FabricConfig::FABRIC_2D);
-        auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
-        const auto& builder = context.get_control_plane().get_fabric_context().get_builder_context();
-        EXPECT_EQ(sizes_channels_per_router(), blackhole && !capture) << "capture " << capture;
-        for (const auto id : mesh->get_device_ids()) {
-            EXPECT_GT(builder.get_num_fabric_initialized_routers(id), 0u) << "chip " << id;
+// Every router of the running fabric, as a capture names it
+std::map<std::pair<ChipId, chan_id_t>, CapturedRouter> captured_routers() {
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    std::map<std::pair<ChipId, chan_id_t>, CapturedRouter> out;
+    for (const MeshId mesh : control_plane.get_local_mesh_id_bindings()) {
+        for (const auto& coord : control_plane.get_coord_range(mesh, MeshScope::LOCAL)) {
+            const FabricNodeId node(mesh, control_plane.get_mesh_graph().coordinate_to_chip(mesh, coord));
+            for (const auto& [chan, facing] : control_plane.get_active_fabric_eth_channels(node)) {
+                out.emplace(
+                    std::pair{control_plane.get_physical_chip_id_from_fabric_node_id(node), chan},
+                    captured_router_of(control_plane.get_fabric_context(), control_plane, node, chan, facing));
+            }
         }
-        mesh->close();
-        SetFabricConfig(FabricConfig::DISABLED);
     }
-    context.rtoptions().set_enable_channel_trimming_capture(false);
+    return out;
 }
+
+class GraphFabricTrimming : public GraphFabricMockTest, public ::testing::WithParamInterface<FabricConfig> {
+protected:
+    using Routers = std::map<std::pair<ChipId, chan_id_t>, CapturedRouter>;
+
+    void SetUp() override {
+        GraphFabricMockTest::SetUp();
+        if (!IsSkipped() && (!rtoptions().get_fabric_graph_builder() ||
+                             tt::tt_metal::MetalContext::instance().hal().get_arch() != tt::ARCH::BLACKHOLE)) {
+            GTEST_SKIP() << "the stock allocator sizes this fabric's channels";
+        }
+        profile_ = std::filesystem::path(::testing::TempDir()) / fmt::format("trimming_profile_{}.yaml", ::getpid());
+    }
+    void TearDown() override {
+        rtoptions().set_fabric_trimming_profile_path("");
+        rtoptions().set_enable_channel_trimming_capture(false);
+        std::filesystem::remove(profile_);
+        GraphFabricMockTest::TearDown();
+    }
+    static llrt::RunTimeOptions& rtoptions() { return tt::tt_metal::MetalContext::instance().rtoptions(); }
+
+    // The routers a capture build of the fabric names, with the graph builder on or off
+    Routers capture(bool graph) {
+        rtoptions().set_enable_channel_trimming_capture(true);
+        rtoptions().set_fabric_graph_builder(graph);
+        Routers routers;
+        build_and_snapshot([&] { SetFabricConfig(GetParam()); }, [&] { routers = captured_routers(); });
+        rtoptions().set_enable_channel_trimming_capture(false);
+        rtoptions().set_fabric_graph_builder(true);
+        return routers;
+    }
+    // A profile in which the senders `uses` picks were used
+    using Uses = std::function<bool(const CapturedRouter&, const CapturedSender&)>;
+    void write_profile(const Routers& routers, const Uses& uses) {
+        YAML::Emitter out;
+        out << YAML::BeginMap << YAML::Key << "channel_trimming_capture" << YAML::Value << YAML::BeginMap;
+        std::optional<ChipId> open;
+        for (const auto& [at, router] : routers) {
+            if (open != at.first) {
+                if (open) {
+                    out << YAML::EndMap;
+                }
+                open = at.first;
+                out << YAML::Key << fmt::format("chip_{}", at.first) << YAML::Value << YAML::BeginMap;
+            }
+            ChannelTrimmingOverrides row;
+            for (const auto& s : router.senders) {
+                if (uses(router, s)) {
+                    row.sender_channel_used_bitfield_by_vc |= 1u << s.channel;
+                    row.sender_channel_max_packet_size_seen_bytes_by_vc[s.channel] = 4096;
+                }
+            }
+            row.receiver_channel_data_forwarded_bitfield_by_vc = 0b11;
+            row.sender_channel_forwarded_to_bitfield_by_vc = {1, 1};
+            row.used_noc_send_type_by_vc_bitfield = {1, 1};
+            out << YAML::Key << fmt::format("eth_channel_{}", at.second) << YAML::Value << YAML::BeginMap;
+            emit_captured_router(out, row, router, "NORTH");
+            out << YAML::EndMap;
+        }
+        out << YAML::EndMap << YAML::EndMap << YAML::EndMap;
+        std::ofstream(profile_) << out.c_str();
+        rtoptions().set_fabric_trimming_profile_path(profile_.string());
+    }
+
+    std::filesystem::path profile_;
+};
+
+// A capture names each router and sender the same whether the stock builder or the graph sized it, so either fabric's
+// capture trims the other. The graph has fewer senders: the turns no route takes are not there.
+TEST_P(GraphFabricTrimming, CapturesNameChannelsAlikeInBothLayouts) {
+    const auto graph = capture(true);
+    const auto stock = capture(false);
+    ASSERT_FALSE(graph.empty());
+    ASSERT_EQ(graph.size(), stock.size());
+    for (const auto& [at, router] : graph) {
+        const auto& other = stock.at(at);
+        EXPECT_EQ(router.router, other.router);
+        for (const auto& s : router.senders) {
+            EXPECT_TRUE(std::any_of(
+                other.senders.begin(),
+                other.senders.end(),
+                [&](const auto& o) { return o.name == s.name && o.id == s.id; }))
+                << router.router << " " << s.name << " id " << s.id;
+        }
+    }
+}
+
+// A stock-sized capture that used every turn a route takes changes no channel, slot or address. With one turn unused on
+// every router that has it, exactly those senders are gone and the routers that lost one give its slots to the rest.
+// So too with no VC0 turn used at all: a router between meshes then keeps one sender, while what it receives still
+// crosses onto VC1 (the build refuses a router that would not forward it). Every kernel compiles.
+TEST_P(GraphFabricTrimming, TrimsExactlyTheUnusedSenders) {
+    const auto set_fabric = [] { SetFabricConfig(GetParam()); };
+    const auto stock = capture(/*graph=*/false);
+    const auto graph = capture(/*graph=*/true);
+    std::set<std::string> routed;
+    for (const auto& [at, router] : graph) {
+        for (const auto& s : router.senders) {
+            routed.insert(router.router + s.name);
+        }
+    }
+    const auto used = [&](const CapturedRouter& r, const CapturedSender& s) {
+        return routed.contains(r.router + s.name);
+    };
+    // 1D has one forwarding sender per router: the E-facing ones go. 2D: the turn from S on either VC, wherever a
+    // router has it.
+    const auto one_turn = [&](const CapturedRouter& r, const CapturedSender& s) {
+        return used(r, s) && (s.name == "vc0/fwd<S" || s.name == "vc1/fwd<S" ||
+                              (s.name == "vc0/fwd" && r.router.find(".E.") != std::string::npos));
+    };
+    const auto all_vc0 = [&](const CapturedRouter& r, const CapturedSender& s) {
+        return used(r, s) && s.name.starts_with("vc0/fwd");
+    };
+
+    // by router: its senders, and the slots of its worker channel
+    std::map<std::string, std::pair<size_t, size_t>> whole;
+    const auto record = [](auto& into) {
+        return [&into] {
+            const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+            const auto& builder = control_plane.get_fabric_context().get_builder_context();
+            for (const auto& [at, router] : captured_routers()) {
+                const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(at.first);
+                const auto& layout = builder.get_router_channel_layout(node, at.second);
+                into[router.router] = {
+                    layout.senders[0].size() + layout.senders[1].size(), layout.senders[0].at(0).num_slots};
+            }
+        };
+    };
+    const auto untrimmed = build_and_snapshot(set_fabric, record(whole));
+    write_profile(stock, used);
+    EXPECT_EQ(build_and_snapshot(set_fabric), untrimmed);
+
+    for (const Uses& dropped : {Uses(one_turn), Uses(all_vc0)}) {
+        std::map<std::string, std::pair<size_t, size_t>> trimmed;
+        write_profile(stock, [&](const auto& r, const auto& s) { return used(r, s) && !dropped(r, s); });
+        build_and_snapshot(set_fabric, record(trimmed));
+        ASSERT_EQ(trimmed.size(), whole.size());
+        size_t lost = 0;
+        size_t deeper = 0;
+        for (const auto& [at, router] : graph) {
+            const size_t gone = std::count_if(
+                router.senders.begin(), router.senders.end(), [&](const auto& s) { return dropped(router, s); });
+            EXPECT_EQ(trimmed.at(router.router).first, whole.at(router.router).first - gone) << router.router;
+            EXPECT_GE(trimmed.at(router.router).second, whole.at(router.router).second) << router.router;
+            lost += gone;
+            deeper += trimmed.at(router.router).second > whole.at(router.router).second;
+        }
+        EXPECT_GT(lost, 0u);
+        EXPECT_GT(deeper, 0u);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Trimmed,
+    GraphFabricTrimming,
+    ::testing::Values(
+        FabricConfig::FABRIC_1D,
+        FabricConfig::FABRIC_1D_RING,
+        FabricConfig::FABRIC_2D,
+        FabricConfig::FABRIC_2D_TORUS_XY),
+    [](const auto& info) { return std::string(enchantum::to_string(info.param)); });
 
 // The worker tables a launch would write hold each router's worker channel as its layout has it. Mock: computed, never
 // written.
@@ -464,44 +628,25 @@ TEST_F(GraphFabricMockTest, EthCoreWorkerConnectionIsTheTensixOne) {
     mesh->close();
 }
 
-// One router's published layout: each channel's (base address, slots) per VC, and its host_rdma channel.
-struct LayoutView {
-    std::array<std::vector<std::pair<uint32_t, uint32_t>>, builder_config::MAX_NUM_VCS> senders;
-    std::array<std::vector<std::pair<uint32_t, uint32_t>>, builder_config::MAX_NUM_VCS> receivers;
-    std::optional<uint32_t> host_rdma_sender;
-    bool operator==(const LayoutView&) const = default;
-};
-
-// Opens the whole mock system with host RDMA on, under the graph or the stock builder, and reads every router's layout.
-std::map<std::pair<FabricNodeId, chan_id_t>, LayoutView> host_rdma_layouts(FabricConfig fabric, bool graph) {
+// Opens the whole mock system with host RDMA on, under the graph or the stock builder: every router as a capture names
+// it, for the routers whose layout has a host RDMA channel.
+std::map<std::pair<ChipId, chan_id_t>, CapturedRouter> host_rdma_routers(FabricConfig fabric, bool graph) {
     auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     rtoptions.set_fabric_graph_builder(graph);
     rtoptions.set_enable_fabric_host_rdma(true);
-    SetFabricConfig(fabric);
-    using namespace tt::tt_metal::distributed;
-    auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
-    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
-    const auto& builder_context = control_plane.get_fabric_context().get_builder_context();
-    std::map<std::pair<FabricNodeId, chan_id_t>, LayoutView> layouts;
-    for (const auto id : mesh->get_device_ids()) {
-        const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(id);
-        for (const auto& [chan, direction] : control_plane.get_active_fabric_eth_channels(node)) {
-            const auto& layout = builder_context.get_router_channel_layout(node, chan);
-            LayoutView view{.host_rdma_sender = layout.host_rdma_sender};
-            for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-                for (const auto& ch : layout.senders[vc]) {
-                    view.senders[vc].emplace_back(ch.base_address, ch.num_slots);
-                }
-                for (const auto& ch : layout.receivers[vc]) {
-                    view.receivers[vc].emplace_back(ch.base_address, ch.num_slots);
-                }
-            }
-            layouts.emplace(std::make_pair(node, chan), std::move(view));
-        }
-    }
-    mesh->close();
-    SetFabricConfig(FabricConfig::DISABLED);
-    return layouts;
+    std::map<std::pair<ChipId, chan_id_t>, CapturedRouter> routers;
+    build_and_snapshot(
+        [&] { SetFabricConfig(fabric); },
+        [&] {
+            const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+            const auto& builder = control_plane.get_fabric_context().get_builder_context();
+            routers = captured_routers();
+            std::erase_if(routers, [&](const auto& r) {
+                const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(r.first.first);
+                return !builder.get_router_channel_layout(node, r.first.second).host_rdma_sender.has_value();
+            });
+        });
+    return routers;
 }
 
 class GraphFabricHostRdma : public GraphFabricMockTest, public ::testing::WithParamInterface<FabricConfig> {
@@ -517,25 +662,32 @@ protected:
     void TearDown() override {
         if (!IsSkipped()) {
             tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_host_rdma(false);
-            tt::tt_metal::MetalContext::instance().rtoptions().set_enable_channel_trimming_capture(false);
         }
         GraphFabricMockTest::TearDown();
     }
 };
 
-// Where the graph builder keeps the stock layouts (channel trimming), host RDMA routers are laid out as the stock
-// builder does, host_rdma channel included.
-TEST_P(GraphFabricHostRdma, MatchesStockBuilder) {
-    tt::tt_metal::MetalContext::instance().rtoptions().set_enable_channel_trimming_capture(true);
-    const auto stock = host_rdma_layouts(GetParam(), /*graph=*/false);
-    const auto graph = host_rdma_layouts(GetParam(), /*graph=*/true);
+// The routers with a host RDMA channel are the stock builder's, and a trimming capture names the channel alike.
+TEST_P(GraphFabricHostRdma, HasTheStockBuildersChannel) {
+    const auto stock = host_rdma_routers(GetParam(), /*graph=*/false);
+    const auto graph = host_rdma_routers(GetParam(), /*graph=*/true);
     ASSERT_FALSE(stock.empty());
     EXPECT_EQ(graph.size(), stock.size());
-    for (const auto& [key, want] : stock) {
-        const auto it = graph.find(key);
-        ASSERT_NE(it, graph.end()) << key.first << " chan " << int(key.second) << ": no graph-built router";
-        EXPECT_TRUE(want.host_rdma_sender.has_value()) << key.first << " chan " << int(key.second);
-        EXPECT_TRUE(it->second == want) << key.first << " chan " << int(key.second);
+    const auto channel_of = [](const CapturedRouter& r) {
+        std::vector<std::pair<std::string, uint32_t>> found;
+        for (const auto& s : r.senders) {
+            if (s.name.find("host_rdma") != std::string::npos) {
+                found.emplace_back(s.name, s.id);
+            }
+        }
+        return found;
+    };
+    for (const auto& [at, want] : stock) {
+        const auto it = graph.find(at);
+        ASSERT_NE(it, graph.end()) << want.router << ": no graph-built host RDMA channel";
+        EXPECT_EQ(it->second.router, want.router);
+        EXPECT_EQ(channel_of(want).size(), 1u) << want.router;
+        EXPECT_EQ(channel_of(it->second), channel_of(want)) << want.router;
     }
 }
 

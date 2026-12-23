@@ -388,6 +388,8 @@ struct RouterGraphInputs {
     std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer;  // a link the control plane does not know
     // per VC with eth edges here, whether they carry first-level ACKs
     std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> first_level_ack{};
+    // per VC, the downstream entries (compact, one bit each) a trimming profile took out
+    std::array<uint32_t, builder_config::MAX_NUM_VCS> trimmed_downstreams{};
 };
 
 /*
@@ -630,6 +632,7 @@ public:
     std::optional<Vc2DomainInputs> vc2_domain_;
     RouterChannelLayout layout_;  // as published
     std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> graph_first_level_ack_{};
+    std::array<uint32_t, builder_config::MAX_NUM_VCS> trimmed_downstreams_{};
 
     bool build_in_worker_connection_mode = false;
     size_t firmware_context_switch_interval = default_firmware_context_switch_interval;

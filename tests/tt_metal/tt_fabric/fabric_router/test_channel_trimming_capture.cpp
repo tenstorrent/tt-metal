@@ -198,13 +198,22 @@ void verify_capture_roundtrip(const std::vector<EthCoreCaptureResult>& pre_expor
     // Import back
     auto imported = load_channel_trimming_overrides(yaml_path.string());
 
-    // Compare: for each pre-export capture, the imported entry must match
+    // Compare: for each pre-export capture, the imported entry must match, in the file's channel ids
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
     for (const auto& cap : pre_export_captures) {
         uint64_t key = make_override_key(cap.physical_chip_id, cap.channel_id);
         ASSERT_TRUE(imported.contains(key)) << "Missing imported entry for chip=" << cap.physical_chip_id
                                             << " eth_chan=" << static_cast<int>(cap.channel_id);
-        EXPECT_EQ(imported.at(key), cap.capture) << "Roundtrip mismatch for chip=" << cap.physical_chip_id
-                                                 << " eth_chan=" << static_cast<int>(cap.channel_id);
+        const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(cap.physical_chip_id);
+        const auto channels = control_plane.get_active_fabric_eth_channels(node);
+        const auto channel =
+            std::find_if(channels.begin(), channels.end(), [&](const auto& c) { return c.first == cap.channel_id; });
+        ASSERT_NE(channel, channels.end());
+        const auto router = captured_router_of(
+            control_plane.get_fabric_context(), control_plane, node, cap.channel_id, channel->second);
+        EXPECT_EQ(imported.at(key), in_stock_ids(cap.capture, router))
+            << "Roundtrip mismatch for chip=" << cap.physical_chip_id
+            << " eth_chan=" << static_cast<int>(cap.channel_id);
     }
 }
 

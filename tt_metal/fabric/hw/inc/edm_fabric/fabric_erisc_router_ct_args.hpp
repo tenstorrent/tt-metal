@@ -847,6 +847,9 @@ constexpr bool disable_rx_ch2_forwarding = get_named_compile_time_arg_val("DISAB
 constexpr std::array<bool, MAX_NUM_VCS> is_vc_forwarding_disabled = {
     disable_rx_ch0_forwarding, disable_rx_ch1_forwarding, disable_rx_ch2_forwarding};
 
+// Whether a trimming profile took out a downstream of this router (its entry stays, and gets no credits).
+constexpr bool zero_trimmed_downstream_credits = NAMED_CT_ARG_OR("ZERO_TRIMMED_DOWNSTREAM_CREDITS", 0) != 0;
+
 constexpr bool ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE =
     get_named_compile_time_arg_val("ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE");
 constexpr size_t RESOURCE_USAGE_CAPTURE_OUTPUT_L1_ADDRESS =

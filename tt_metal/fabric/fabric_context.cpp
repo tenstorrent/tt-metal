@@ -266,10 +266,8 @@ FabricContext::FabricContext(
 }
 
 bool FabricContext::sizes_channels_per_router() const {
-    const bool trims_channels = rtoptions_.has_fabric_trimming_profile() || rtoptions_.has_fabric_trimming_override() ||
-                                rtoptions_.get_enable_channel_trimming_capture();
     return rtoptions_.get_fabric_graph_builder() && cluster_.arch() == tt::ARCH::BLACKHOLE &&
-           !this->is_tensix_enabled() && !trims_channels;
+           !this->is_tensix_enabled();
 }
 
 // Destructor needed because of unique_ptr with forward-declared FabricBuilderContext

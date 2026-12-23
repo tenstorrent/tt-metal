@@ -17,8 +17,6 @@
 
 namespace tt::tt_fabric::graph {
 
-namespace {
-
 std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const LogicalGraph& g) {
     std::map<FabricNodeId, PerDirectionCapabilities> chips;
     for (const auto& r : g.routers) {
@@ -26,6 +24,18 @@ std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const Logical
     }
     return chips;
 }
+
+RouterVcShape stock_router_shape(const Port& port, const PerDirectionCapabilities& chip, const WiringOptions& options) {
+    const auto axis = options.express_axis.find(port.node.mesh_id);
+    return router_vc_shape(
+        options.topology,
+        *port.direction,
+        chip,
+        axis == options.express_axis.end() ? ExpressAxis::NONE : axis->second,
+        &options.vc_config);
+}
+
+namespace {
 
 std::optional<ChannelIndex> host_rdma_channel_of(const LogicalGraph& g, RouterIndex r) {
     for (ChannelIndex c : g.channels_of(r, ChannelKind::Sender)) {
@@ -119,13 +129,7 @@ void legacy_stock_sender_counts(ChannelGraph& cg, const WiringOptions& options) 
     const auto& g = cg.logical;
     for (RouterIndex r = 0; r < g.routers.size(); ++r) {
         const auto& port = g.routers[r].port;
-        const auto axis = options.express_axis.find(port.node.mesh_id);
-        const auto shape = router_vc_shape(
-            options.topology,
-            *port.direction,
-            cg.chips.at(port.node),
-            axis == options.express_axis.end() ? ExpressAxis::NONE : axis->second,
-            &options.vc_config);
+        const auto shape = stock_router_shape(port, cg.chips.at(port.node), options);
         auto& counts = cg.sender_counts[r];
         // the host_rdma channel is VC0's last sender once padded to the stock width: the stock layout's place for it,
         // or past it when the router has a sender the stock layout has no slot for (a VC0 turn from Z, say)

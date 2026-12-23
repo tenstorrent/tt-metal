@@ -112,8 +112,7 @@ public:
     bool is_tensix_enabled() const { return fabric_tensix_config_ != tt::tt_fabric::FabricTensixConfig::DISABLED; }
 
     // Whether each router sizes its channel buffers from the channels its own wiring gives it, instead of taking the
-    // fabric-wide layout: the graph builder's Blackhole builds. Tensix fabrics keep the stock builder, and channel
-    // trimming (a capture, a profile or an override) names channels by their fabric-wide position.
+    // fabric-wide layout: the graph builder's Blackhole builds. Tensix fabrics keep the stock builder.
     bool sizes_channels_per_router() const;
 
     // ============ Packet Specs ============

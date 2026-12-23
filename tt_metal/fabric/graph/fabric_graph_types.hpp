@@ -52,12 +52,19 @@ struct PerimeterPort {
 using RouterIndex = uint32_t;
 using ChannelIndex = uint32_t;
 
+// A turn a workload's profile showed unused (channel_trimming.hpp): the way out of the chip it took, on a VC.
+struct TrimmedTurn {
+    uint32_t vc = 0;
+    PortDirection to{RoutingDirection::N};
+};
+
 // One router per port.
 struct LogicalRouter {
     std::string id;
     Port port;
     std::optional<RouterIndex> peer;  // router at the other end of the link
     std::vector<ChannelIndex> channels;
+    std::vector<TrimmedTurn> trimmed_turns;  // out of this router's receivers
 };
 
 enum class ChannelKind : uint8_t { Sender, Receiver };
