@@ -3,6 +3,8 @@
 
 """GLM-5.4 sliding window cache layout, storage ownership and traced writes."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -16,12 +18,13 @@ from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils im
     cache_bytes,
     make_sliding_window_cache,
     replicated_uint32_scalar,
+    window_config,
     window_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import two_bank_mesh_params
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowLayout
+from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache, SlidingWindowLayout
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import TwoBankIndex
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import TT_CCL, get_tt_ccl
 
@@ -47,6 +50,13 @@ def test_sliding_window_cache_layout(expect_error):
     for chunk in (1024, CHUNK - 32):
         with expect_error(ValueError, "whole 32-row stripes"):
             SlidingWindowLayout(1, 28, chunk)
+
+    for dims in ((2, 8), (8, 2), (32,), (2, 4, 4)):
+        shape = ttnn.MeshShape(list(dims))
+        mesh = SimpleNamespace(shape=shape, get_num_devices=shape.mesh_size)
+        mla = SimpleNamespace(config=window_config("scaled_fp8"), mesh_device=mesh, slot_num=1, active_seq_len=CHUNK)
+        with expect_error(ValueError, "requires a 4x4 or 2D 32-chip mesh"):
+            SlidingWindowCache(mla)
 
 
 @pytest.mark.parametrize("cache_first", [False, True])

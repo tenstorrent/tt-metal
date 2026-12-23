@@ -59,6 +59,9 @@ class SlidingWindowCache:
             mesh.get_num_devices(),
             config.loop_window_size,
         )
+        mesh_shape = list(mesh.shape)
+        if len(mesh_shape) != 2 or (layout.chips == 16 and mesh_shape != [4, 4]):
+            raise ValueError(f"Sliding window cache requires a 4x4 or 2D 32-chip mesh, got {mesh_shape}")
         self.sp_axis = mla.sp_axis
         if mla.tp_shard_kv_axis is None:
             raise ValueError("Sliding window cache requires TP-deduplicated KV")
@@ -69,7 +72,7 @@ class SlidingWindowCache:
                 hf_config=config,
                 mesh_device=mesh,
                 seq_len=rows,
-                mesh_shape=list(mesh.shape),
+                mesh_shape=mesh_shape,
                 sp_axis=self.sp_axis,
                 num_kvpe_cache_layers=1,
                 num_users=1,
