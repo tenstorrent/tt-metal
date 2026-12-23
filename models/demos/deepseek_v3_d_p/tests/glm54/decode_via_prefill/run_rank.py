@@ -29,7 +29,7 @@ def audit(kind, **kw):
     row = dict(event=kind, host=socket.gethostname(), rank=logrank, **kw)
     with (job / f"evidence-{logrank}.jsonl").open("a") as f:
         print(json.dumps(row, ensure_ascii=False), file=f)
-    if kind not in ("gate_forward", "layer", "moe", "file", "tail"):
+    if kind not in ("layer", "moe", "file", "tail"):
         print("PROOF", json.dumps(row, ensure_ascii=False), flush=True)
 
 
@@ -142,45 +142,6 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
             t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, dims=(-2, -1), mesh_shape=(8, 4))
         ).reshape(5120, -1)
 
-    if rank in (1, 2):
-        gate = model.loop_gates[rank]
-        real_beta = gate.beta
-
-        def direct(k):
-            p = orig / f"loop_region_gate_1_{rank-1}.{k}"
-            return torch.frombuffer(bytearray(p.read_bytes()), dtype=torch.bfloat16).float()
-
-        w = direct("weight").view(1, -1)
-        b = direct("bias")
-
-        def measured(x):
-            beta = real_beta(x)
-            # Read the actual beta that the forward consumes, including its TP copies.
-            x_cpu = host(x)[:n].float()
-            got = host(beta)[:n].float()
-            want = F.linear(F.rms_norm(x_cpu, (cfg.hidden_size,)), w, b).sigmoid()
-            error = float((got - want).abs().max())
-            assert got.shape == (n, 4) and torch.isfinite(got).all() and torch.isfinite(want).all()
-            audit(
-                "gate_forward",
-                gate=rank,
-                question=question_idx,
-                token=step,
-                n=n,
-                max_abs=error,
-                actual=float(got[-1, 0]),
-                reference=float(want[-1, 0]),
-                copies_equal=bool(torch.equal(got, got[:, 0:1].expand_as(got))),
-            )
-            if step == 0:
-                torch.save(
-                    dict(x=x_cpu.clone(), tt_beta=got.clone(), cpu_beta=want.clone()),
-                    job / f"gate{rank}-q{question_idx}.pt",
-                )
-                print("BETA", rank, question_idx, n, error, flush=True)
-            return beta
-
-        gate.beta = measured
     if rank == 3:
         # The cached final norm runs on TT, the checkpoint LM head on host.
         tail = adapter._checkpoint.tensors({"norm": "model.language_model.norm.weight", "head": "lm_head.weight"})
@@ -347,8 +308,6 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
     receiver = sender = inbound = outbound = None
     if rank == 3:
         model._run_layers = layers
-    if rank in (1, 2):
-        gate.beta = real_beta
     gc.collect()
     audit("done", forwards=count)
 

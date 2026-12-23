@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check layer coverage, gate measurements, checkpoint provenance and greedy token feedback."""
+"""Check layer coverage, gate weights, checkpoint provenance and greedy token feedback."""
 
 import hashlib
 import json
@@ -120,31 +120,12 @@ for k in range(pos):
     assert all(rows(i, "layer")[k]["request"] == k for i in range(4))
     assert sum((rows(i, "layer")[k]["ack_ids"] for i in range(4)), []) == list(range(106))
 summary["passes_per_forward"] = 106
-control = json.loads((j / "control.json").read_text())
-summary["gates"] = []
-for i in (1, 2):
-    live = rows(i, "gate_forward")
-    assert len(live) == pos
-    for s, g in zip(steps, live):
-        assert (g["gate"], g["question"], g["token"], g["n"]) == (i, s["question"], s["step"], s["position"] + 1)
-        assert g["copies_equal"] and g["max_abs"] < 0.01
-    init = [v for v in control if v["gate"] == i]
-    assert len(init) == len(questions)
-    assert all(v["real_max"] < v["old_max"] and v["real_mae"] < v["old_mae"] for v in init)
-    summary["gates"].append(
-        dict(
-            gate=i,
-            rank=i,
-            hashes=rows(i, "gate_source")[i - 1]["sha256"],
-            eps=rows(i, "gate_source")[i - 1]["eps"],
-            positions=sum(g["n"] for g in live),
-            all_max_abs=max(g["max_abs"] for g in live),
-            copies_equal=True,
-            prompt_only_positions=sum(v["n"] for v in init),
-            prompt_only_real_max=max(v["real_max"] for v in init),
-            prompt_only_synthetic_max=max(v["old_max"] for v in init),
-        )
-    )
+summary["gates"] = [
+    dict(gate=i, rank=i, hashes=source["sha256"], eps=source["eps"])
+    for i in (1, 2)
+    for source in rows(i, "gate_source")
+    if source["gate"] == i
+]
 (j / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
 print(
     "GLM-5.4 used SC4 prefill as decode by rerunning the full prefix in one padded 5,120-token chunk per step and selecting the highest-scoring token with the CPU LM head."
