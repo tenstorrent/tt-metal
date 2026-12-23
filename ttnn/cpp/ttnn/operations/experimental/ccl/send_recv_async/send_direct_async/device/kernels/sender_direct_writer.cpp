@@ -71,11 +71,13 @@ void kernel_main() {
     const uint32_t handshake_base_addr = local_mem::detail::AddressAccess::address(handshake.local_mem());
     const uint32_t advertise_stage_addr = handshake_base_addr + handshake_page_size;
 
-    // Clear the valid flag before advertising so we never observe a stale completion.
-    handshake[DEST_VALID_OFFSET / sizeof(uint32_t)] = 0;
-
-    // Stage the address the receiver should write its dest-info struct back to.
-    handshake[handshake_page_size / sizeof(uint32_t)] = handshake_base_addr;
+    {
+        const auto lock = handshake.scoped_lock(0, handshake.size());
+        // Clear the valid flag before advertising so we never observe a stale completion.
+        handshake[DEST_VALID_OFFSET / sizeof(uint32_t)] = 0;
+        // Stage the address the receiver should write its dest-info struct back to.
+        handshake[handshake_page_size / sizeof(uint32_t)] = handshake_base_addr;
+    }
 
     //////////////////////////////////////////////////
     // STEP 1: advertise the handshake-buffer address over the socket
@@ -96,10 +98,16 @@ void kernel_main() {
     //////////////////////////////////////////////////
     // STEP 2: wait for the receiver to write back the destination tensor info
     //////////////////////////////////////////////////
-    do {
+    uint32_t output_base_addr = 0;
+    for (bool dest_valid = false; !dest_valid;) {
         invalidate_l1_cache();
-    } while (handshake[DEST_VALID_OFFSET / sizeof(uint32_t)] == 0);
-    const uint32_t output_base_addr = handshake[DEST_OUTPUT_ADDR_OFFSET / sizeof(uint32_t)];
+        // A new lock per poll, so that each one reads what the receiver has written.
+        const auto lock = handshake.scoped_lock(0, handshake_page_size / sizeof(uint32_t));
+        dest_valid = handshake[DEST_VALID_OFFSET / sizeof(uint32_t)] != 0;
+        if (dest_valid) {
+            output_base_addr = handshake[DEST_OUTPUT_ADDR_OFFSET / sizeof(uint32_t)];
+        }
+    }
 
     // The receiver's output tensor has the input's layout, at the address the receiver sent.
     const auto input = TensorAccessor(tensor::input);

@@ -23,6 +23,9 @@ void SendAsyncD2HDeviceOperation::validate_on_program_cache_miss(
         d2h_socket->get_mesh_device() != nullptr,
         "send_async_d2h: D2HSocket has no MeshDevice; this op requires the owner-side socket, not a "
         "cross-process connector");
+    TT_FATAL(
+        d2h_socket->get_mesh_device() == input_tensor.device(),
+        "send_async_d2h: D2HSocket and input tensor must be on the same MeshDevice");
 
     const auto active_cores = d2h_socket->get_active_cores();
     TT_FATAL(

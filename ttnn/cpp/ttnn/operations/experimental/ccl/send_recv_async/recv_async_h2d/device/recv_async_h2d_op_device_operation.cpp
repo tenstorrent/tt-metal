@@ -27,6 +27,9 @@ void RecvAsyncH2DDeviceOperation::validate_on_program_cache_miss(
         h2d_socket->get_mesh_device() != nullptr,
         "recv_async_h2d: H2DSocket has no MeshDevice; this op requires the owner-side socket, not a "
         "cross-process connector");
+    TT_FATAL(
+        h2d_socket->get_mesh_device() == output_tensor.device(),
+        "recv_async_h2d: H2DSocket and output tensor must be on the same MeshDevice");
 
     const auto active_cores = h2d_socket->get_active_cores();
     TT_FATAL(
