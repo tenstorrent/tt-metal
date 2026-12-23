@@ -3536,19 +3536,19 @@ def test_native_prediction_tables_cover_their_cases():
 # --- Ops with an activation chain, and pow ----------------------------------------------------------------------------
 #
 # OpConfig lowers each of these ops to the FPU or the SFPU kernel with an activation chain on a, on b or on the result.
-# In bf16 rsub, the logical ops, ldexp, logaddexp, logaddexp2, squared_difference, bias_gelu and hypot run the FPU
-# kernel, and so does divide in fast and approximate mode. In fp32 rsub, the logical ops, ldexp, logaddexp, logaddexp2
-# and squared_difference run the SFPU kernel. pow, atan2 and the compares run the SFPU kernel with no chain, in both
-# formats. Each case clears the program cache, so that it builds its own program, and compares the output with a model
+# In bf16 rsub, the logical ops, ldexp, squared_difference, bias_gelu and hypot run the FPU kernel, and so does divide in
+# fast and approximate mode. In fp32 rsub, the logical ops, ldexp and squared_difference run the SFPU kernel.
+# logaddexp, logaddexp2, pow, atan2 and the compares run the SFPU kernel with no chain, in both formats. Each case clears the program cache, so that it builds its own program, and compares the output with a model
 # of the chain on the operands as the device holds them.
 #
 # The model of each step: the FPU adds and subtracts as _fpu_add_bf16 says, and multiplies with rounding to nearest
 # even. In bf16 the SFPU square drops the low 16 bits of its fp32 product. NEG, NEZ and EXP2 of an integer are exact,
 # so the logical ops and ldexp are exact. In fp32 the SFPU adds, subtracts and multiplies with rounding to nearest
-# even. A step that approximates (SQRT, EXP, LOG, EXP2, LOG2, GELU, RECIP) takes the device's own unary op on the
+# even. A step that approximates (SQRT, GELU, RECIP) takes the device's own unary op on the
 # model's input to that step: the unary op runs the same SFPU function in its own program, so the model holds the
 # binary op's chain to it bit for bit. A compare writes 1 or 0, so it is exact. pow and atan2 are each one SFPU function
-# with no unary twin: each is held to its measured bound against torch on the device operands.
+# with no unary twin: each is held to its measured bound against torch on the device operands. So are logaddexp and
+# logaddexp2, by _TORCH_CHAIN_TOL: their results cross zero, where a ULP bound means nothing.
 
 _CHAIN_SHAPE = (12 * 32, 24 * 32)  # 288 tiles, 9 per cluster: one full FPU batch and a short one, two SFPU batches
 _CHAIN_B_SHAPE = {"tt": _CHAIN_SHAPE, "row": (1, 24 * 32), "col": (12 * 32, 1), "scalar": (1, 1)}
@@ -3632,17 +3632,13 @@ def _chain_model(device, op, dtype, a, b):
         if op == "squared_difference":
             d = a - b
             return d * d
-        exp, log = (ttnn.exp2, ttnn.log2) if op == "logaddexp2" else (ttnn.exp, ttnn.log)
-        return unary(log, unary(exp, a) + unary(exp, b)).to(tdt)
+        raise ValueError(op)
     if op == "rsub":
         return _fpu_add_bf16(-a, b)
     if op == "squared_difference":
         return _sfpu_square_bf16(_fpu_add_bf16(a, -b).float()).to(tdt)
     if op == "hypot":
         return unary(ttnn.sqrt, _fpu_add_bf16(_sfpu_square_bf16(a), _sfpu_square_bf16(b)).float()).to(tdt)
-    if op in ("logaddexp", "logaddexp2"):
-        exp, log = (ttnn.exp2, ttnn.log2) if op == "logaddexp2" else (ttnn.exp, ttnn.log)
-        return unary(log, _fpu_add_bf16(unary(exp, a), unary(exp, b)).float()).to(tdt)
     if op == "bias_gelu":
         return unary(_gelu, _fpu_add_bf16(a, b).float()).to(tdt)
     if op == "divide_fast":
@@ -3667,7 +3663,7 @@ _CHAIN_OPS = {
     "atan2": ("atan2", {}, "signed"),
     **{op: (op, {}, "cmp") for op in _COMPARES},
 }
-# The model takes exp, log, sqrt, gelu and the reciprocal from the device's own unary ops, so it cannot see a wrong one.
+# The model takes sqrt, gelu and the reciprocal from the device's own unary ops, so it cannot see a wrong one.
 # torch checks these ops' results: by PCC, and by a bound that also sees a constant scale or offset. Measured on ttsim
 # v1.17.0, bf16 needs atol 0.011 at rtol 2^-6, and fp32 no atol at rtol 1e-5.
 _TORCH_CHAIN_TOL = {"bfloat16": (2**-6, 0.03), "float32": (1e-4, 1e-5)}
@@ -3683,7 +3679,7 @@ _NO_SCALAR = ("tt", "row", "col", "scalar")
 # (op, dtype, forms). A form is "tt" (b has a's shape), "ts" (b is a Python scalar), the subtile broadcast of b ("row",
 # "col" or "scalar"), "inplace" (tt through the op's in-place form, which writes the result into a), "l1_height" (tt
 # on borrowed L1 shards) or "ragged" (tt on _RAGGED_SHAPE). The two placement forms run on ops with a chain on a, on b
-# and on the result (logaddexp, hypot, logical_xor) and on squared_difference in fp32. Each compare takes its own
+# and on the result (hypot, logical_xor), on logaddexp and on squared_difference in fp32. Each compare takes its own
 # predicate, operand order or inversion in the SFPU compare, so each runs tt in both formats. lt also runs every form of
 # b, eq also runs with a Python scalar b, and ge also runs in place in bf16.
 _CHAIN_TABLE = [
@@ -3759,9 +3755,10 @@ def test_native_op_chains_match_the_model(device, op, dtype, form):
         fn, ulp = (torch.pow, _POW_ULP) if op == "pow" else (torch.atan2, _ATAN2_ULP)
         golden = fn(a_full.double(), b_full.double()).to(got.dtype)
         differ = _matches_none(got, [golden], ulp[dtype])
-    else:
+        assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from torch"
+    elif op not in ("logaddexp", "logaddexp2"):
         differ = _matches_none(got, [_chain_model(device, op, dtype_tt, a_full, b_full)])
-    assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from the model"
+        assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from the model"
     if op in _TORCH_CHAINS:
         ref = _TORCH_CHAINS[op](a_full.double(), b_full.double()).float()
         assert_with_pcc(ref, got.float(), 0.999)
@@ -3769,6 +3766,31 @@ def test_native_op_chains_match_the_model(device, op, dtype, form):
         assert torch.allclose(
             got.float(), ref, rtol=rtol, atol=atol
         ), f"max |got - torch| {(got.float() - ref).abs().max()}"
+
+
+# logaddexp and logaddexp2 lie in [max(a, b), max(a, b) + 1], so a finite pair has a finite result. exp(a) or 2**a alone
+# overflows to inf, or underflows to 0, on every large value here. Each value meets each other one, itself included.
+_LOGADDEXP_VALUES = (0.0, 1.0, -1.0, 100.0, -100.0, 100.5, -100.5, 200.0, -200.0, 201.0, -201.0, 1e4, -1e4, 1e30, -1e30)
+_LOGADDEXP_VALUES += (math.inf, -math.inf, math.nan)
+_LOGADDEXP_TOL = {"bfloat16": (2**-7, 2**-8), "float32": (1e-6, 1e-6)}
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("op", ["logaddexp", "logaddexp2"])
+def test_native_logaddexp_does_not_overflow(device, op, dtype):
+    """Every pair of large, small and special operands matches torch."""
+    values = torch.tensor(_LOGADDEXP_VALUES)
+    a, b = torch.meshgrid(values, values, indexing="ij")
+    cfg = dict(dtype=getattr(ttnn, dtype), layout=ttnn.TILE_LAYOUT, device=device)
+    ta, tb = ttnn.from_torch(a, **cfg), ttnn.from_torch(b, **cfg)
+    a_held, b_held = ttnn.to_torch(ta).double(), ttnn.to_torch(tb).double()
+    got = ttnn.to_torch(getattr(ttnn.experimental.quasar, op)(ta, tb)).double()
+    golden = getattr(torch, op)(a_held, b_held)
+    rtol, atol = _LOGADDEXP_TOL[dtype]
+    wrong = ~torch.isclose(got, golden, rtol=rtol, atol=atol, equal_nan=True)
+    failures = [(x.item(), y.item(), g.item()) for x, y, g in zip(a_held[wrong], b_held[wrong], got[wrong])]
+    assert not failures, f"{len(failures)} of {wrong.numel()} pairs are wrong, as (a, b, result): {failures[:8]}"
 
 
 # remainder with a Python scalar reaches binary_ng only with an activation or a dtype; else it runs the unary remainder.
@@ -4303,13 +4325,10 @@ def _format_model(device, op, a, b, out_dtype):
     elif op in _COMPARES:
         result = _COMPARES[op](a, b).float()
     elif op in ("logaddexp", "logaddexp2"):
-        exp, log = (ttnn.exp2, ttnn.log2) if op == "logaddexp2" else (ttnn.exp, ttnn.log)
-        result = _device_unary(
-            device,
-            log,
-            _device_unary(device, exp, a, ttnn.float32) + _device_unary(device, exp, b, ttnn.float32),
-            ttnn.float32,
-        )
+        # The op's own fp32 result, which test_native_op_chains_match_the_model holds to torch.
+        cfg = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        ta, tb = ttnn.from_torch(a, **cfg), ttnn.from_torch(b, **cfg)
+        result = ttnn.to_torch(getattr(ttnn.experimental.quasar, op)(ta, tb))
     else:
         raise ValueError(op)
     return result.to(torch.float32 if widening else torch.bfloat16)

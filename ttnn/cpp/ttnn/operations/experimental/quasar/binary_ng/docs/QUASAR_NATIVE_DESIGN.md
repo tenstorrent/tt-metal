@@ -904,21 +904,17 @@ contiguous range. The tile count per cluster is the same: the first (tiles mod 3
 
 **Drift of the shared code.** The Quasar copy of the code that the factories share is older than production's.
 Since the copy, production added dtype-policy and fast/approximate-mode validation, `scalar_is_lhs`, shard
-volumes computed in `invoke`, SFPU routing changes for RSUB, SQUARED_DIFFERENCE, LOGADDEXP, LOGADDEXP2 and
-NEXTAFTER, and three fixes in `is_native_L1_sharding`: L1 only, the output's shard spec must equal a's, and a
-guard for ND shards. Production also defines `INP_FLOAT32` for an activation on an fp32 operand. Two of these
-drifts change what native computes (ttsim v1.18.0, 2026-12-15). (1) logaddexp and logaddexp2: production runs a
-fused SFPU kernel, and the Quasar copy still builds log(exp(a) + exp(b)). So native returns +inf where exp
-overflows (an input above about 88.7; 128 for logaddexp2), in bf16 and fp32: a = 100 in logaddexp and a = 200 in
-logaddexp2 give +inf. (2) The Quasar copy does not define `INP_FLOAT32`, so an fp32 op with an erf, i1, digamma,
-elu, celu or selu activation runs the bf16 algorithm: an fp32 op with an ERF activation has a maximum error of
-3.2e-3. See the open issues in `QUASAR_PARITY_GAPS.md` §5. The other drifts do not reach a native result. The
-missing sharding fixes do reach the Metal 2.0 factory: a scalar or broadcast op whose output has another shard
-spec may still hit the hang that production fixed (not run). Native also keeps its own copy of production's
-borrow decision
-(`legacy_borrows_output_shard`), so a change in production does not reach it. A call to production's
-`get_shard_volumes` would remove that copy; it would be the first include of an `eltwise/binary_ng` header in
-the Quasar tree.
+volumes computed in `invoke`, SFPU routing changes for RSUB, SQUARED_DIFFERENCE and NEXTAFTER, and three fixes
+in `is_native_L1_sharding`: L1 only, the output's shard spec must equal a's, and a guard for ND shards.
+Production also defines `INP_FLOAT32` for an activation on an fp32 operand. One of these drifts changes what
+native computes (ttsim v1.18.0, 2026-12-15): the Quasar copy does not define `INP_FLOAT32`, so an fp32 op with
+an erf, i1, digamma, elu, celu or selu activation runs the bf16 algorithm: an fp32 op with an ERF activation
+has a maximum error of 3.2e-3. See the open issues in `QUASAR_PARITY_GAPS.md` §5. The other drifts do not reach
+a native result. The missing sharding fixes do reach the Metal 2.0 factory: a scalar or broadcast op whose
+output has another shard spec may still hit the hang that production fixed (not run). Native also keeps its own
+copy of production's borrow decision (`legacy_borrows_output_shard`), so a change in production does not reach
+it. A call to production's `get_shard_volumes` would remove that copy; it would be the first include of an
+`eltwise/binary_ng` header in the Quasar tree.
 
 Production also takes the FPU batch from the DST mode: 8 tiles in a 16-bit DST, 4 in a 32-bit DST. The Metal 2.0
 factory takes 8 in both modes. So where the FPU kernel meets a 32-bit DST (§3.6) and all three operands are

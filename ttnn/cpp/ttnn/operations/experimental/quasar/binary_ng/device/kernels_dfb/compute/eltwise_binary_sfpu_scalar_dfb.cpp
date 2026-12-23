@@ -30,6 +30,8 @@
 #include "api/compute/binary_max_min.h"
 #include "api/compute/binary_comp.h"
 #include "api/compute/atan2.h"
+#include "api/compute/logaddexp.h"
+#include "api/compute/logaddexp2.h"
 #include "api/compute/binary_remainder.h"
 // SFPU op headers NOT yet ported to Quasar: they unconditionally pull in WH/BH-only ckernel impls or
 // symbols (InstrModLoadStore, DataFormat::UInt32, ckernel_sfpu_div_int32_floor.h, ...) absent from the

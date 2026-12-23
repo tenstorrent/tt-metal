@@ -174,7 +174,7 @@ direct "what Quasar LLK can do that the op didn't exercise" list.
 **Fusable activations** — the op tests `tanh`/`square`/`sigmoid`/`gelu` fusion
 (`test_no_bcast_activation_supported`, post + lhs, bf16), all **sim-certified `✓`** on Quasar (`gelu`:
 interleaved/height × post/lhs). `bias_gelu` (`ADD` + post `GELU`) works too.
-- Run only inside op chains: `exp`, `sqrt`, `nez` and `reciprocal`, in logaddexp, hypot, the logical ops and fast
+- Run only inside op chains: `exp2`, `sqrt`, `nez` and `reciprocal`, in ldexp, hypot, the logical ops and fast
   divide; no test fuses them as a user activation. `rsqrt` and `eqz`/`gtz`/`ltz`/`gez`/`lez` are not exercised.
 
 **Binary ops** (bf16, gate-admitted, matrix `✓`) — op tests cover add/sub/mul/div everywhere, plus
@@ -199,13 +199,6 @@ an output outside the rule (a's format, bfloat16 from an MX input, or MX from a 
 (group-2 / nD stride path). (Uneven height/block shards ARE covered by the resnet canary.)
 
 **Open issues: the native gate admits these, but the results are wrong** (ttsim v1.18.0, 2026-12-15):
-- **logaddexp and logaddexp2 overflow to +inf.** The Quasar copy of `OpConfig` builds log(exp(a) + exp(b)), with
-  exp2 and log2 for logaddexp2. Production runs a fused SFPU kernel, max(a, b) + log1p(exp(-|a - b|)). So native
-  returns +inf where exp overflows: an input above about 88.7, or 128 for logaddexp2. a = 100 in logaddexp and
-  a = 200 in logaddexp2 give +inf in all 1,024 elements, in bf16 and fp32. From the code, the chain also returns
-  -inf where both exps underflow (not run). Quasar has the fused kernel (`logaddexp.h`, `ckernel_sfpu_logaddexp.h`):
-  copy production's routing and admit bf16 SFPU logaddexp in the gate. The native op-chain test does not see the
-  overflow, because its operands are in [-2, 2]. Issue to be filed.
 - **An fp32 op with an erf, i1, digamma, elu, celu or selu activation gets bf16-level accuracy.** Production's
   `add_activation_defines` adds `INP_FLOAT32` for an fp32 operand, and the Quasar copy does not. The Quasar
   ckernels select the fp32 algorithm only under `INP_FLOAT32`, so native runs the bf16 algorithm on fp32 data. An

@@ -28,6 +28,8 @@
 #include "api/compute/binary_comp.h"
 #include "api/compute/binary_remainder.h"
 #include "api/compute/atan2.h"
+#include "api/compute/logaddexp.h"
+#include "api/compute/logaddexp2.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"

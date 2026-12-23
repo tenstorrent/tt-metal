@@ -126,8 +126,8 @@ Dtype is called out in the Quasar cell where it differs (bf16 is the model-relev
 | `bias_gelu` | `ADD` + post `GELU` | ✓ | `✓` | `ADD` + post `GELU`, both supported |
 | `hypot` | `SQUARE`·`SQUARE`·`ADD`·post `SQRT` | ✓ | `✓` | all ✓ |
 | `logical_and` / `or` / `xor` | `NEZ`·`NEZ`·(`MUL`/`ADD`)·post `NEZ` | ✓ | `✓` | `NEZ` ✓ |
-| `logaddexp` | `EXP`·`EXP`·`ADD`·post `LOG` | ✓ | `✓*` | none: sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`). But the chain overflows: the native factory returns +inf for an input above about 88.7, in bf16 and fp32 (ttsim v1.18.0, 2026-12-15). Production runs the fused kernel, which Quasar has too (`ckernel_sfpu_logaddexp.h`); see `../QUASAR_PARITY_GAPS.md` §5 |
-| `logaddexp2` | `EXP2`·`EXP2`·`ADD`·post `LOG2` | ✓ | `✓*` | none: sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`). But the chain overflows: the native factory returns +inf for an input above about 128, in bf16 and fp32 (ttsim v1.18.0, 2026-12-15). Production runs the fused kernel, which Quasar has too (`ckernel_sfpu_logaddexp2.h`); see `../QUASAR_PARITY_GAPS.md` §5 |
+| `logaddexp` | one SFPU op, `logaddexp_binary_tile` | ✓ | `✓*` | none: sim-certified on ttsim v1.19.0 through binary_ng (`test_native_op_chains_match_the_model`, `test_native_logaddexp_does_not_overflow`); bridge `ckernel_sfpu_logaddexp.h` |
+| `logaddexp2` | one SFPU op, `logaddexp2_binary_tile` | ✓ | `✓*` | none: sim-certified on ttsim v1.19.0 through binary_ng (`test_native_op_chains_match_the_model`, `test_native_logaddexp_does_not_overflow`); bridge `ckernel_sfpu_logaddexp2.h` |
 | `ldexp` | rhs `EXP2` · `MUL` | ✓ | `✓*` | none: sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`) |
 
 ## Table 2 — Fusable activations (WH baseline)
@@ -163,10 +163,10 @@ still confirm them.
 | Activation | WH | Quasar | Evidence / to-close |
 |---|:--:|---|---|
 | `exp` | ✓ | `✓` | `eltwise_unary/exp.h` Quasar path |
-| `exp2` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`), in `ldexp` and `logaddexp2`; bridge `ckernel_sfpu_exp2.h` |
+| `exp2` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`), in `ldexp`; bridge `ckernel_sfpu_exp2.h` |
 | `expm1` | ✓ | `✓` | static (2026-12-15, compile pending): `expm1_tile` (`compute_kernel_api.h`) → `ckernel_sfpu_expm1.h`; fuser test `Expm1` |
-| `log` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`), in `logaddexp`; bridge `ckernel_sfpu_log.h` |
-| `log2` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`), in `logaddexp2`; bridge `ckernel_sfpu_log.h` |
+| `log` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains; no binary_ng op runs it now; bridge `ckernel_sfpu_log.h` |
+| `log2` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains; no binary_ng op runs it now; bridge `ckernel_sfpu_log.h` |
 | `log10` | ✓ | `✓` | static (2026-12-15, compile pending): `log_with_base_tile` (`compute_kernel_api.h`) → `ckernel_sfpu_log.h`; LLK tests `Log10`, `LogWithBase` |
 | `log1p` | ✓ | `✓` | static (2026-12-15, compile pending): `eltwise_unary/log1p.h` → `ckernel_sfpu_log1p.h`; fuser tests `sfpu_log1p_*.yaml` |
 

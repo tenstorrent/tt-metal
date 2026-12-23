@@ -144,7 +144,7 @@ def test_fused_activation_sharded_chunks(device, op_name, dtype, side):
 def test_activation_intermediate_format(device, dtype, shapes):
     a, ah = _input(device, shapes[0], dtype, 1)
     b, bh = _input(device, shapes[1], dtype, 5)
-    # LOGADDEXP's implicit EXP preprocessing changes block-float inputs to BF16
+    # LDEXP's implicit EXP2 preprocessing changes block-float inputs to BF16
     # intermediates. The SrcA reference must describe the intermediate, not input.
-    out = ttnn.experimental.quasar.logaddexp(a, b, dtype=ttnn.bfloat16, sub_core_grids=_GRID)
-    assert_allclose(torch.logaddexp(ah, bh), ttnn.to_torch(out).float(), rtol=0.03, atol=0.03)
+    out = ttnn.experimental.quasar.ldexp(a, b, dtype=ttnn.bfloat16, sub_core_grids=_GRID)
+    assert_allclose(torch.ldexp(ah, bh), ttnn.to_torch(out).float(), rtol=0.03, atol=0.03)

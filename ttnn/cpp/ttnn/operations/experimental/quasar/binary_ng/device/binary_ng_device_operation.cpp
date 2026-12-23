@@ -46,7 +46,7 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
             return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
         case DIV: return !fast_and_approximate_mode || (a == FLOAT32 && b == FLOAT32) || (a == INT32 && b == INT32);
         case LOGADDEXP:
-        case LOGADDEXP2:
+        case LOGADDEXP2: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == BFLOAT8_B || a == BFLOAT4_B);
         case LDEXP:
         case BIAS_GELU:
         case HYPOT: return (a == FLOAT32 && b == FLOAT32);
@@ -796,8 +796,8 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
                 return false;
             }
             break;
-        // In bf16 OpConfig chains these around an FPU op, and in fp32 around an SFPU op. rsub in fp32, and pow, atan2
-        // and the compares in both formats, are one SFPU op.
+        // In bf16 OpConfig chains these around an FPU op, and in fp32 around an SFPU op. rsub in fp32, and logaddexp,
+        // logaddexp2, pow, atan2 and the compares in both formats, are one SFPU op.
         case BinaryOpType::RSUB:
         case BinaryOpType::LOGICAL_AND:
         case BinaryOpType::LOGICAL_OR:
@@ -858,15 +858,16 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         return false;
     }
     // Implied by the format, but checked, so that a routing change is refused instead of running untested: fp32 runs
-    // only the SFPU kernel, and bf16 and MX run only multiply, divide, maximum, minimum, pow, remainder, atan2 and the
-    // compares on the SFPU kernel. A compare runs only the SFPU kernel: its FPU chain (subtract, then a compare with
-    // zero) is not validated on Quasar.
+    // only the SFPU kernel, and bf16 and MX run only multiply, divide, maximum, minimum, pow, remainder, atan2,
+    // logaddexp, logaddexp2 and the compares on the SFPU kernel. A compare runs only the SFPU kernel: its FPU chain
+    // (subtract, then a compare with zero) is not validated on Quasar.
     if ((fp32 || compare) && !attributes.is_sfpu) {
         return false;
     }
     if (!fp32 && attributes.is_sfpu && op_type != BinaryOpType::MUL && op_type != BinaryOpType::DIV &&
         op_type != BinaryOpType::MAXIMUM && op_type != BinaryOpType::MINIMUM && op_type != BinaryOpType::POWER &&
-        op_type != BinaryOpType::REMAINDER && op_type != BinaryOpType::ATAN2 && !compare) {
+        op_type != BinaryOpType::REMAINDER && op_type != BinaryOpType::ATAN2 && op_type != BinaryOpType::LOGADDEXP &&
+        op_type != BinaryOpType::LOGADDEXP2 && !compare) {
         return false;
     }
     // Only the six base ops are validated with MX. Divide in fast and approximate mode on the FPU kernel is a

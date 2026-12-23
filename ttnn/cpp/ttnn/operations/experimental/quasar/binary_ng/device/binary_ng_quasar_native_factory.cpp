@@ -660,8 +660,7 @@ ProgramArtifacts create_native_artifacts(
     const bool has_rhs_act = !compute_defines["PROCESS_RHS_ACTIVATIONS(i)"].empty();
     const bool post_a = has_lhs_act && !held_a;
     const bool post_b = has_rhs_act && !held_b;
-    const bool op_has_exp =
-        op_type == BinaryOpType::LOGADDEXP || op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::LOGADDEXP2;
+    const bool op_has_exp = op_type == BinaryOpType::LDEXP;
 
     // --- Operand Maps. Each operand's dims in tiles; its Map is the identity where its mode is FULL and its dims are
     // the output's, and only such an operand is borrowed. A unit outer dim where the output's is above 1 is an
