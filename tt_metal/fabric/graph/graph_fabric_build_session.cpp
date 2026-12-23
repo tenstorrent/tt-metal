@@ -207,32 +207,21 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
             perimeter_.size(),
             down,
             domain_ports.size());
-        const bool z_ports_get_routers =
-            stock_z_boundary_router_fits(fabric_context.get_builder_context().get_intermesh_vc_config());
-        const auto is_unroutable_z_port = [&](const PerimeterPort& p) {
-            return *p.direction == RoutingDirection::Z && !z_ports_get_routers;
-        };
-        for (const auto& p : perimeter_) {
-            if (is_unroutable_z_port(p)) {
-                log_warning(
-                    tt::LogFabric,
-                    "fabric graph: no inter-domain router on Z port {} chan {} plane {}: it would reuse the stock "
-                    "inter-mesh boundary router, which needs VC1 or intermesh_vc_disabled",
-                    p.node,
-                    p.eth_chan,
-                    p.plane);
-            }
-        }
-        // every other live perimeter port keeps its router: one landing on a plane without routers on its chip is an aux
+        // every live perimeter port gets its router: one landing on a plane without routers on its chip is an aux
         // router, which an owning router on the side splits onto (#65598). A down one relays (#65596) where its chip
         // routes its plane (ports_from_perimeter).
-        std::vector<PerimeterPort> with_routers;
-        std::copy_if(perimeter_.begin(), perimeter_.end(), std::back_inserter(with_routers), [&](const auto& p) {
-            return !is_unroutable_z_port(p);
-        });
-        const auto open_ports = ports_from_perimeter(with_routers, ports);
+        const auto open_ports = ports_from_perimeter(perimeter_, ports);
         std::set<std::tuple<FabricNodeId, RoutingDirection, uint32_t>> routed;
         for (const auto& p : open_ports) {
+            // an inter-domain router on Z is its own router family (router_vc_shape), which the express turn rules
+            // don't model next to a chord; an express mesh's chord takes the chip's Z, so none is expected there. A Z
+            // cable that gets no router (down, with no live link to relay through) builds nothing, so it is fine.
+            TT_FATAL(
+                *p.direction != RoutingDirection::Z || !express_axis.contains(p.node.mesh_id),
+                "fabric graph: perimeter port {} plane {} is on Z of an express mesh, which inter-domain doesn't "
+                "support",
+                p.node,
+                p.plane);
             routed.emplace(p.node, *p.direction, p.plane);
         }
         ports.insert(ports.end(), open_ports.begin(), open_ports.end());
@@ -287,12 +276,14 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     mark_ring_entries(channels, options, [&control_plane](const FabricNodeId& node) {
         return make_protected_ring_queries(control_plane, node);
     });
-    // as the router builder decides them
+    // the router builder's own question (FabricContext::router_needs_deadlock_avoidance)
     const auto deadlock_avoidance = [&](RouterIndex r) {
         const auto& port = channels.logical.routers[r].port;
-        return port.capability != EdgeCapability::INTERMESH &&
-               fabric_context.need_deadlock_avoidance_support(
-                   control_plane, port.node, control_plane.routing_direction_to_eth_direction(*port.direction));
+        return fabric_context.router_needs_deadlock_avoidance(
+            control_plane,
+            port.node,
+            control_plane.routing_direction_to_eth_direction(*port.direction),
+            port.capability);
     };
     const auto runs_bubble_flow_control = [&](RouterIndex r, uint32_t vc) {
         return deadlock_avoidance(r) && builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
