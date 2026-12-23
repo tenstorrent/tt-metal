@@ -11,6 +11,7 @@
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 #include <array>
+#include <optional>
 #include <cstdint>
 #include <ostream>
 #include <string>
@@ -201,12 +202,28 @@ private:
         receiver_channels_base_address = {};
 };
 
-// The link peer's receivers as named CT args (no sender entries).
-void emit_peer_receiver_allocations_ct_args(
-    std::unordered_map<std::string, uint32_t>& named_args,
+// The link peer's receiver each of this router's sender VCs writes into: its first slot address and slot count on the
+// peer, by the sender's VC (one endpoint per sender VC, whatever the receiver's position on the peer); none where the
+// VC's senders need no peer receiver.
+using PeerReceiversBySenderVc = std::array<std::optional<RouterChannelLayout::Channel>, builder_config::MAX_NUM_VCS>;
+
+// REMOTE_RECEIVER_VC_<v>_ALLOC_ENTRY for a sender VC with no peer receiver (the kernel refuses to read it)
+inline constexpr uint32_t kNoRemoteReceiver = 0xff;
+
+// Each sender VC's peer receiver from the peer's published layout. A VC with senders needs the peer's receiver of the
+// same VC, exactly one: absent or ambiguous is refused. A VC without senders needs none, whatever the peer has. An
+// inter-domain router writes every VC into the peer domain's VC2 receiver, whose values arrive at connect: the layout's
+// VC2 receiver, where there is one, is a stand-in, never required.
+PeerReceiversBySenderVc resolve_peer_receivers(
     const RouterChannelLayout& peer_layout,
-    const FabricStaticSizedChannelsAllocator& local_allocator,
-    size_t num_kernel_receiver_channels);
+    const std::array<size_t, builder_config::MAX_NUM_VCS>& sender_channels_per_vc,
+    bool inter_domain);
+
+// The remote allocation block as named CT args: one entry per resolved sender VC, in VC order
+// (REMOTE_ALLOC_ENTRY_<e>_BASE/_SLOTS), and each VC's entry (REMOTE_RECEIVER_VC_<v>_ALLOC_ENTRY, kNoRemoteReceiver
+// where none).
+void emit_peer_receiver_allocations_ct_args(
+    std::unordered_map<std::string, uint32_t>& named_args, const PeerReceiversBySenderVc& receivers);
 
 // Implementation of virtual print method
 inline void FabricStaticSizedChannelsAllocator::print(std::ostream& os) const {

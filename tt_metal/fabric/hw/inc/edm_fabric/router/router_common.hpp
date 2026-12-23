@@ -56,10 +56,7 @@ constexpr bool is_2d = is_2d_fabric != 0;
 
 // VC1 (multi-mesh fabrics): VC1 sender channels, a VC1 receiver channel, and VC1's downstream connections in the
 // runtime args.
-constexpr bool has_vc1 = router_shape.has_vc1;  // ACTUAL_VC1_SENDER_CHANNELS > 0
-
-// VC2 (neighbour exchange): a worker channel and a receiver channel that only delivers.
-constexpr bool has_vc2 = ACTUAL_VC2_SENDER_CHANNELS > 0;
+constexpr bool has_vc1 = router_shape.has_vc1;
 
 // Tensix mux mode (FabricTensixConfig::MUX): the fabric's mux of each direction feeds that router's worker channel with
 // everything for its link and takes the forwards of the other directions' routers. The host's flag is also set under
@@ -190,12 +187,8 @@ constexpr bool is_receiver_role = any_receiver_channel_serviced;
 // The host's receiver channel of VC: its index in the host's per-channel arrays (RX_CH_<r>_*,
 // RECEIVER_NUM_BUFFERS_ARRAY, the stream ids); NUM_RECEIVER_CHANNELS where VC has none.
 constexpr size_t receiver_channel_of(size_t vc) {
-    for (size_t rx = 0; rx < NUM_RECEIVER_CHANNELS; rx++) {
-        if (vc_of_receiver_channel(rx) == vc) {
-            return rx;
-        }
-    }
-    return NUM_RECEIVER_CHANNELS;
+    return vc < MAX_NUM_VCS && receiver_channel_by_vc[vc] != kNoReceiverChannel ? receiver_channel_by_vc[vc]
+                                                                                : NUM_RECEIVER_CHANNELS;
 }
 
 // Whether this router runs VC's receiver channel: a VC it is configured for, unless channel trimming took the channel
@@ -227,7 +220,8 @@ template <typename T, size_t N>
 constexpr std::array<T, MAX_NUM_VCS> receiver_channel_entry_by_vc(const std::array<T, N>& by_receiver_channel) {
     std::array<T, MAX_NUM_VCS> out{};
     for (size_t vc = 0; vc < MAX_NUM_VCS; vc++) {
-        const size_t rx = vc == 2 ? receiver_channel_of(2) : vc;
+        // a VC with no receiver here takes the channel of its own index (never read: nothing forwards on it)
+        const size_t rx = receiver_channel_of(vc) < NUM_RECEIVER_CHANNELS ? receiver_channel_of(vc) : vc;
         out[vc] = rx < N ? by_receiver_channel[rx] : T{};
     }
     return out;
@@ -354,7 +348,9 @@ static_assert(NUM_ACTIVE_ERISCS == 1 || NUM_ACTIVE_ERISCS == 2, "the router runs
 static_assert(NUM_ACTIVE_ERISCS == 1 || multi_txq_enabled, "on two ERISCs each role needs a TX queue of its own");
 static_assert(
     NUM_ACTIVE_ERISCS == 1 || !(is_sender_role && is_receiver_role), "on two ERISCs each ERISC runs one role");
-static_assert(NUM_RECEIVER_CHANNELS == 1 + (has_vc1 ? 1 : 0) + (has_vc2 ? 1 : 0), "one receiver channel per VC");
+// At most one receiver channel per VC: the map (receiver_channel_by_vc) is one-to-one onto the channels
+// (receiver_map_is_valid). A VC can have a receiver without senders here (an inter-domain router's VC2).
+static_assert(NUM_RECEIVER_CHANNELS <= MAX_NUM_VCS, "at most three receiver channels (none on a relaying router)");
 static_assert(!has_vc1 || is_2d, "VC1 needs a 2D fabric");
 
 }  // namespace fabric_router

@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
+#include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 #include "tt_metal/fabric/compute_mesh_router_builder.hpp"
@@ -358,37 +359,38 @@ std::optional<manifest::L1At<std::byte>> describe_leftover_l1(const RouterDescri
 
 using manifest::FieldIndex;
 
-// The role a stream field's register has for the channel or edge at `index`: the field's own, `role`, except a VC2
-// sender channel's free slots, which ride VC2's pinned register.
+// The role a stream field's register, `stream_id`, has for the channel or edge at `index`: the field's own, `role`,
+// except a VC2 worker channel's free slots, which ride VC2's pinned register.
 manifest::StreamRegisterRole resolve_stream_register_role(
-    const manifest::StreamRegisterRole& role, const FieldIndex& index) {
-    if (role == manifest::StreamRegisterRole(StreamRole::SENDER_FREE_SLOTS) && index.vc == 2) {
+    const manifest::StreamRegisterRole& role, const FieldIndex& index, uint32_t stream_id) {
+    if (role == manifest::StreamRegisterRole(StreamRole::SENDER_FREE_SLOTS) && index.vc == 2 &&
+        stream_id == StreamRegAssignments::IncrementOnWrite::vc2_sender_free_slots_stream_id) {
         return StreamRole::VC2_SENDER_FREE_SLOTS;
     }
     return role;
 }
 
-// The stream id the stream assignment gives `role` for the channel or edge at `index`, or k_unused_stream_id when it
-// gives none. Each role's index means what StreamRole says: the sender channel within its VC, the receiver channel,
-// or the downstream edge's compact index.
+// The stream id `role` has for the channel or edge at `index`, or k_unused_stream_id when it has none: a channel's from
+// the router's published layout, a downstream edge's credits from the stream assignment.
 uint32_t get_assigned_stream_id(
-    const StreamAssignment& assignment, const manifest::StreamRegisterRole& role, const FieldIndex& index) {
-    const auto get_assigned_id = [&](StreamRole stream_role, uint32_t vc, uint32_t position) {
-        return assignment.has(stream_role, vc, position) ? assignment.id(stream_role, vc, position)
-                                                         : k_unused_stream_id;
+    const RouterChannelLayout& layout,
+    const StreamAssignment& assignment,
+    const manifest::StreamRegisterRole& role,
+    const FieldIndex& index) {
+    const auto get_channel_register = [&](const std::vector<RouterChannelLayout::Channel>& channels) {
+        return index.channel < channels.size() ? channels[index.channel].credit_register : k_unused_stream_id;
     };
     return std::visit(
         ttsl::overloaded{
             [&](StreamRole stream_role) -> uint32_t {
                 switch (stream_role) {
-                    case StreamRole::SENDER_FREE_SLOTS: return get_assigned_id(stream_role, index.vc, index.channel);
-                    // The VC2 sender's register is pinned, and assigned whenever VC2 has a sender channel.
-                    case StreamRole::VC2_SENDER_FREE_SLOTS:
-                        return StreamRegAssignments::IncrementOnWrite::vc2_sender_free_slots_stream_id;
-                    // Keyed by the receiver channel, with no index within it.
-                    case StreamRole::RECEIVER_PKTS_SENT: return get_assigned_id(stream_role, index.compact, 0);
+                    case StreamRole::SENDER_FREE_SLOTS:
+                    case StreamRole::VC2_SENDER_FREE_SLOTS: return get_channel_register(layout.senders[index.vc]);
+                    case StreamRole::RECEIVER_PKTS_SENT: return get_channel_register(layout.receivers[index.vc]);
                     case StreamRole::DOWNSTREAM_FREE_SLOTS:
-                        return get_assigned_id(stream_role, index.vc, index.edge - 1);
+                        return assignment.has(stream_role, index.vc, index.edge - 1)
+                                   ? assignment.id(stream_role, index.vc, index.edge - 1)
+                                   : k_unused_stream_id;
                     case StreamRole::SENDER_PKTS_ACKED:
                     case StreamRole::SENDER_PKTS_COMPLETED:
                     case StreamRole::VC2_RECEIVER_FREE_SLOTS:
@@ -457,8 +459,7 @@ manifest::content::StreamReg describe_stream_register(
     };
 }
 
-// Checks `stream_id`, which `name` is fed, against the stream id the stream assignment gives `role` for the channel or
-// edge at `index`.
+// Checks `stream_id`, which `name` is fed, against the stream id `role` has for the channel or edge at `index`.
 void check_assigned_stream_id(
     const RouterDescribeContext& router_ctx,
     std::string_view name,
@@ -466,11 +467,14 @@ void check_assigned_stream_id(
     const manifest::StreamRegisterRole& role,
     const FieldIndex& index) {
     const MeshId mesh_id = router_ctx.router.get_local_fabric_node_id().mesh_id;
-    const uint32_t assigned =
-        get_assigned_stream_id(router_ctx.manifest_context.builder_context.get_stream_assignment(mesh_id), role, index);
+    const uint32_t assigned = get_assigned_stream_id(
+        router_ctx.router.get_channel_layout().value(),
+        router_ctx.manifest_context.builder_context.get_stream_assignment(mesh_id),
+        role,
+        index);
     TT_FATAL(
         stream_id == assigned,
-        "Fabric manifest: field {} is fed stream id {}, but the stream assignment gives its role {} stream id {}",
+        "Fabric manifest: field {} is fed stream id {}, but its role {} has stream id {}",
         name,
         stream_id,
         std::visit([](auto value) { return visualizer::lower_enum_name(value); }, role),
@@ -554,7 +558,7 @@ Member make_member(
         if (value == k_unused_stream_id) {
             return std::nullopt;
         }
-        const manifest::StreamRegisterRole role = resolve_stream_register_role(*source.role, index);
+        const manifest::StreamRegisterRole role = resolve_stream_register_role(*source.role, index, value);
         check_assigned_stream_id(router_ctx, name, value, role, index);
         return manifest::StreamReg<T>{
             describe_stream_register(router_ctx, value, role, manifest::get_manifest_type_name<T>())};
@@ -671,15 +675,19 @@ RouterChannelLayout::Channel read_channel_slots(RouterArgs& args, const std::str
     };
 }
 
-// Per ERISC, the slots of the peer's receiver channel `receiver` (a compact index), read as the kernel's
-// RemoteReceiverChannel reads them (router_sender.hpp): REMOTE_RECEIVER_CH_<c>_ALLOC_ENTRY, then that entry's
-// REMOTE_ALLOC_ENTRY_<i>_BASE and _SLOTS.
-std::vector<RouterChannelLayout::Channel> describe_peer_receiver_slots(RouterArgs& args, uint32_t receiver) {
-    std::vector<RouterChannelLayout::Channel> slots_by_erisc;
+// Per ERISC, the slots of the peer's receiver channel that this router's senders on `vc` write into, read as the
+// kernel's RemoteReceiverChannel reads them (router_sender.hpp): REMOTE_RECEIVER_VC_<v>_ALLOC_ENTRY, then that entry's
+// REMOTE_ALLOC_ENTRY_<i>_BASE and _SLOTS. Null when the router has no senders on the VC.
+std::vector<std::optional<RouterChannelLayout::Channel>> describe_peer_receiver_slots(RouterArgs& args, uint32_t vc) {
+    std::vector<std::optional<RouterChannelLayout::Channel>> slots_by_erisc;
     slots_by_erisc.reserve(args.num_eriscs());
     for (uint32_t erisc = 0; erisc < args.num_eriscs(); ++erisc) {
-        const uint32_t entry = args.read_erisc_arg(erisc, fmt::format("REMOTE_RECEIVER_CH_{}_ALLOC_ENTRY", receiver));
-        slots_by_erisc.push_back({
+        const uint32_t entry = args.read_erisc_arg(erisc, fmt::format("REMOTE_RECEIVER_VC_{}_ALLOC_ENTRY", vc));
+        if (entry == kNoRemoteReceiver) {
+            slots_by_erisc.emplace_back(std::nullopt);
+            continue;
+        }
+        slots_by_erisc.push_back(RouterChannelLayout::Channel{
             .base_address = args.read_erisc_arg(erisc, fmt::format("REMOTE_ALLOC_ENTRY_{}_BASE", entry)),
             .num_slots = args.read_erisc_arg(erisc, fmt::format("REMOTE_ALLOC_ENTRY_{}_SLOTS", entry)),
         });
@@ -836,7 +844,7 @@ manifest::ReceiverChannel describe_receiver_channel(const ChannelContext& ctx, c
         slots.base_address,
         slots.num_slots,
         ctx.channel_buffer_size);
-    receiver.peer_receiver_slots = describe_peer_receiver_slots(router_ctx.args, c);
+    receiver.peer_receiver_slots = describe_peer_receiver_slots(router_ctx.args, index.vc);
     receiver.fields = describe_sourced_fields<manifest::ReceiverChannelFields>(router_ctx, index);
     return receiver;
 }
@@ -879,19 +887,9 @@ ChannelContext make_channel_context(const RouterDescribeContext& router_ctx) {
     };
 }
 
-// Where VC `vc`'s senders start in the fabric's free-slots stream table: VC0's at 0, the others where the kernel is
-// told (fabric_position_for_compact_sender).
-uint32_t get_fabric_position_start(const ChannelContext& ctx, uint32_t vc) {
-    if (vc == 0) {
-        return 0;
-    }
-    return ctx.router_ctx.args.read_router_arg(fmt::format("VC{}_FABRIC_POSITION_START", vc));
-}
-
 // The FieldIndex of each of the router's VCs and channels, in VC then channel order. A channel's compact index is the
-// flat id the builder numbers it by (RouterVcShape::flat_sender_id, flat_receiver_id); a sender's fabric position is
-// its VC's start in the free-slots stream table plus its channel (fabric_position_for_compact_sender). The edges' come
-// with the edges (describe_router_edges).
+// flat id the builder numbers it by (RouterVcShape::flat_sender_id, flat_receiver_id). The edges' come with the edges
+// (describe_router_edges).
 manifest::RouterFieldIndices list_vc_and_channel_indices(const ChannelContext& ctx) {
     const RouterVcShape& vc_shape = ctx.vc_shape;
     for (uint32_t vc = vc_shape.num_vcs; vc < builder_config::MAX_NUM_VCS; ++vc) {
@@ -904,11 +902,9 @@ manifest::RouterFieldIndices list_vc_and_channel_indices(const ChannelContext& c
     manifest::RouterFieldIndices indices;
     for (uint32_t vc = 0; vc < vc_shape.num_vcs; ++vc) {
         indices.vcs.push_back({.vc = vc});
-        const uint32_t position_start = get_fabric_position_start(ctx, vc);
         for (uint32_t channel = 0; channel < vc_shape.sender_counts[vc]; ++channel) {
             indices.senders.push_back({
                 .compact = vc_shape.flat_sender_id(vc, channel),
-                .fabric_position = position_start + channel,
                 .vc = vc,
                 .channel = channel,
             });
@@ -919,6 +915,22 @@ manifest::RouterFieldIndices list_vc_and_channel_indices(const ChannelContext& c
         }
     }
     return indices;
+}
+
+// The slots of the sender channel that downstream entry `entry` of `vc` forwards into, as the kernel reads them: the
+// entry's field of DOWNSTREAM_VC<v>_SENDER_NUM_BUFFERS (DownstreamRingSizes::packed).
+uint32_t read_landing_num_slots(RouterArgs& args, uint32_t vc, uint32_t entry) {
+    const uint32_t packed = args.read_router_arg(fmt::format("DOWNSTREAM_VC{}_SENDER_NUM_BUFFERS", vc));
+    return (packed >> (entry * downstream_sender_num_buffers_bits)) & ((1u << downstream_sender_num_buffers_bits) - 1);
+}
+
+// Claims, as padding, the ring sizes of VCs the router has no downstream edge on, and the peer receiver of VCs it has
+// no receiver on: each is fed for every VC.
+void claim_unused_vc_args(RouterArgs& args) {
+    for (uint32_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        args.claim_padding(fmt::format("DOWNSTREAM_VC{}_SENDER_NUM_BUFFERS", vc));
+        describe_peer_receiver_slots(args, vc);  // claims what it reads
+    }
 }
 
 // The router's edges on `vc`, ordered by edge. Adds each edge's FieldIndex to `edge_indices`.
@@ -957,6 +969,7 @@ std::vector<manifest::DownstreamEdge> describe_downstream_edges(
                     .channel = connection.dest_vc_sender_channel,
                 },
             .through_tensix_mux = connection.dest_is_tensix,
+            .landing_num_slots = read_landing_num_slots(router_ctx.args, vc, slot),
         });
     }
     std::ranges::sort(edges, {}, [](const manifest::DownstreamEdge& edge) { return edge.number; });
@@ -1057,6 +1070,7 @@ manifest::Router describe_router(
     manifest::RouterFieldIndices indices = list_vc_and_channel_indices(ctx);
     auto vcs = describe_vcs(ctx, indices);
     claim_unused_sender_allocations(args, indices.senders);
+    claim_unused_vc_args(args);
     manifest::claim_router_padding(args, indices);
 
     auto fields_by_erisc = describe_sourced_fields<manifest::RouterFields>(router_ctx, {});

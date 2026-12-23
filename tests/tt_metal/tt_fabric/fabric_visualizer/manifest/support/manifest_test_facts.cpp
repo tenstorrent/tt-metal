@@ -237,7 +237,6 @@ ManifestFacts make_facts_with_every_part() {
         .first_level_ack = true,
         .injection_min_free_slots = 2,
         .forwarding_disabled = false,
-        .downstream_sender_num_slots = 8,
         .opens_downstream_connections = true,
         .downstream_edm_size = 4,
     };
@@ -388,7 +387,7 @@ uint32_t add_erisc(Router& router, const Erisc& erisc) {
         for (auto& receiver : router_vc.receivers) {
             receiver.forwards_on_vc.emplace_back(std::nullopt);
             receiver.peer_receiver_slots.push_back(
-                receiver.peer_receiver_slots.empty() ? RouterChannelLayout::Channel{}
+                receiver.peer_receiver_slots.empty() ? std::optional<RouterChannelLayout::Channel>{}
                                                      : receiver.peer_receiver_slots.front());
             receiver.fields.emplace_back();
         }
@@ -413,6 +412,7 @@ DownstreamEdge& add_sibling_edge(
             .number = edge,
             .downstream_channel = to,
             .through_tensix_mux = through_tensix_mux,
+            .landing_num_slots = 8,
             .fields = std::vector<DownstreamEdgeFields>(source.eriscs.size()),
         });
     set_producer_from_edge(get_local_chip(facts, chip_path(from.node)).routers, from, added);

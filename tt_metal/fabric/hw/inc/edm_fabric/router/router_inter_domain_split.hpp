@@ -163,9 +163,9 @@ __attribute__((noinline, cold)) bool send(
     entry = static_cast<uint8_t>(pieces - 1);
     while (internal_::eth_txq_is_busy(sender_txq_id)) {
     }
-    // all VCs send into the peer's one VC2 receiver channel
-    remote_update_ptr_val<RemoteReceiverChannel<0>::packets_received_stream, sender_txq_id>(
-        static_cast<int32_t>(pieces));
+    // all VCs send into the peer's one VC2 receiver channel, whose register every VC names (the host resolves it;
+    // RemoteReceiverChannel is not for an inter-domain router)
+    remote_update_ptr_val<remote_receiver_packets_received_streams[0], sender_txq_id>(static_cast<int32_t>(pieces));
     while (internal_::eth_txq_is_busy(sender_txq_id)) {
     }
     return true;

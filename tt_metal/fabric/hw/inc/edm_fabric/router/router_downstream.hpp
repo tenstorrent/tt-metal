@@ -34,7 +34,7 @@ namespace fabric_router {
 // ---------------------------------------------------------------------------------------------------------------------
 
 // The host's downstream args exist per VC for the VCs that forward to other routers: VC0, VC1, and VC2 on inter-domain
-// fabrics (VC<n>_DOWNSTREAM_EDM_SIZE, DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY, the runtime args' per-VC blocks).
+// fabrics (VC<n>_DOWNSTREAM_EDM_SIZE, DOWNSTREAM_VC<n>_SENDER_NUM_BUFFERS, the runtime args' per-VC blocks).
 constexpr std::array<size_t, 3> DOWNSTREAM_EDM_COUNT_BY_VC = {
     VC0_DOWNSTREAM_EDM_SIZE, VC1_DOWNSTREAM_EDM_SIZE, VC2_DOWNSTREAM_EDM_SIZE};
 
@@ -50,6 +50,18 @@ constexpr std::array<uint32_t, 3> DOWNSTREAM_SENDER_POSITIONS_BY_VC = {
 static_assert(
     MAX_NUM_SENDER_CHANNELS <= (1u << downstream_sender_position_bits),
     "a fabric position does not fit in a DOWNSTREAM_VC<n>_SENDER_POSITIONS field");
+
+// The ring size of each downstream entry's sender channel for this router's traffic (its slots on the downstream
+// router), per VC that forwards to routers: 8 bits per entry, entry 0 lowest (DOWNSTREAM_VC<n>_SENDER_NUM_BUFFERS). The
+// host reads it off the downstream router's own layout; an entry with no downstream holds the VC's largest ring.
+using tt::tt_fabric::downstream_sender_num_buffers_bits;
+constexpr std::array<uint32_t, 3> DOWNSTREAM_SENDER_NUM_BUFFERS_BY_VC = {
+    NAMED_CT_ARG("DOWNSTREAM_VC0_SENDER_NUM_BUFFERS"),
+    NAMED_CT_ARG("DOWNSTREAM_VC1_SENDER_NUM_BUFFERS"),
+    NAMED_CT_ARG("DOWNSTREAM_VC2_SENDER_NUM_BUFFERS")};
+static_assert(
+    (1u << downstream_sender_num_buffers_bits) - 1 <= stream_count_mask,
+    "a ring size does not fit in a free-slots register");
 
 // The downstreams a router can forward to on VC, one bit per name. In 2D, the directions with an entry, but an
 // E/W-facing router inside a mesh never turns a packet onto N/S (Y first); intermesh routers (a landing decodes Y
@@ -104,10 +116,29 @@ struct DownstreamTraits {
     static constexpr size_t vc = VC;
     static_assert(VC < DOWNSTREAM_EDM_COUNT_BY_VC.size(), "the host lists downstream routers for VC0, VC1 and VC2");
     static constexpr size_t count = DOWNSTREAM_EDM_COUNT_BY_VC[VC];
-    // the host records a bank's ring size where it lists the bank (a scatter bank: as VC0's)
-    static constexpr uint32_t num_slots = DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY[CREDIT_VC];
+    // Entry `entry`'s ring size; the host records a bank's ring sizes where it lists the bank (a scatter bank: as
+    // VC0's).
+    static constexpr uint32_t num_slots_of(size_t entry) {
+        return (DOWNSTREAM_SENDER_NUM_BUFFERS_BY_VC[CREDIT_VC] >> (entry * downstream_sender_num_buffers_bits)) &
+               ((1u << downstream_sender_num_buffers_bits) - 1);
+    }
     // The last slot's offset from the ring's base (the ring wraps after it).
-    static constexpr uint32_t last_slot_offset = (num_slots - 1) * channel_buffer_size;
+    static constexpr uint32_t last_slot_offset_of(size_t entry) {
+        return (num_slots_of(entry) - 1) * channel_buffer_size;
+    }
+    template <size_t ENTRY>
+    static constexpr uint32_t num_slots = num_slots_of(ENTRY);
+    template <size_t ENTRY>
+    static constexpr uint32_t last_slot_offset = last_slot_offset_of(ENTRY);
+    // Whether every entry's ring has one size (then a forward that picks its entry at run time needs no lookup).
+    static constexpr bool uniform_ring_size = [] {
+        for (size_t entry = 1; entry < count; entry++) {
+            if (num_slots_of(entry) != num_slots_of(0)) {
+                return false;
+            }
+        }
+        return true;
+    }();
     static constexpr uint8_t data_cmd_buf = CommandBuffers::forward_data[VC];
     static constexpr uint8_t sync_cmd_buf = CommandBuffers::forward_credits[VC];
     static constexpr uint8_t noc = tt::tt_fabric::edm_to_downstream_noc;
@@ -115,37 +146,17 @@ struct DownstreamTraits {
     // This router's local copy of entry ENTRY's free-slots register (the downstream credits it as it sends).
     template <size_t ENTRY>
     static constexpr uint32_t local_credit_stream = local_downstream_credit_streams[CREDIT_VC][ENTRY];
-    // The position the direction ranking gives entry ENTRY's sender channel for this router's traffic: VC's first
-    // forwarding position (VC0's channel 0 is its worker channel), plus this router's direction's compact index on the
-    // downstream; a 1D downstream has one forwarding channel. Only forwarding_position's check reads it.
-    template <size_t ENTRY>
-    static constexpr size_t ranked_forwarding_position() {
-        constexpr size_t first = VC == 0 ? 1 : VC == 1 ? VC1_FABRIC_POSITION_START : VC2_FABRIC_POSITION_START;
-        if constexpr (is_2d) {
-            constexpr eth_chan_directions facing = downstream_direction(ENTRY);
-            return first + Routing2DCodec::compact_index_on(facing, static_cast<eth_chan_directions>(my_direction));
-        } else {
-            return first;
-        }
-    }
-    // Entry ENTRY's sender channel for traffic arriving from this router's direction, by its fabric position, as the
-    // host placed it (DOWNSTREAM_SENDER_POSITIONS_BY_VC).
+    // Entry ENTRY's sender channel for traffic arriving from this router's direction, by its position on the downstream
+    // router, as the host placed it (DOWNSTREAM_SENDER_POSITIONS_BY_VC); only the channel-trimming capture reads it.
     template <size_t ENTRY>
     static constexpr size_t forwarding_position() {
         static_assert(ENTRY * downstream_sender_position_bits < 32, "the host packs the positions in one word");
-        constexpr size_t position =
-            (DOWNSTREAM_SENDER_POSITIONS_BY_VC[VC] >> (ENTRY * downstream_sender_position_bits)) &
-            ((1u << downstream_sender_position_bits) - 1);
-        // While every router of a fabric has the same sender layout, the host's placement is the direction ranking
-        // (ranked_forwarding_position). This check holds the host to it until routers' layouts differ, when it goes.
-        static_assert(
-            position == ranked_forwarding_position<ENTRY>(),
-            "the host's downstream sender position differs from the direction ranking");
-        return position;
+        return (DOWNSTREAM_SENDER_POSITIONS_BY_VC[VC] >> (ENTRY * downstream_sender_position_bits)) &
+               ((1u << downstream_sender_position_bits) - 1);
     }
-    // That channel's free-slots register, on the downstream.
+    // That channel's free-slots register, on the downstream: the host names it (the downstream's own register).
     template <size_t ENTRY>
-    static constexpr uint32_t remote_credit_stream = sender_free_slots_streams[forwarding_position<ENTRY>()];
+    static constexpr uint32_t remote_credit_stream = remote_downstream_free_slots_streams[CREDIT_VC][ENTRY];
 
     // Whether VC's forwards go to one destination for the whole run, which its forward buffer pair then keeps
     // (FullPresetForwards): the router picks no downstream at run time (not intermesh, not on a mesh's edge), and every
@@ -158,7 +169,6 @@ struct DownstreamTraits {
                                             pair_has_one_destination<VC>(std::make_index_sequence<MAX_NUM_VCS>{});
 
     static_assert(count > 0 && count <= max_downstreams);
-    static_assert(num_slots <= stream_count_mask);
 };
 
 // Forward command buffers. Every forward to a router is two commands on its VC's forwarding command buffers
@@ -457,7 +467,8 @@ struct Downstreams {
         DownstreamSenderChannelProgress& downstream = progress[entry];
         const uint32_t dst = downstream.next_slot_addr;
         ForwardCommands<VC>::template forward<entry>(links[entry], dst, src_addr, size_bytes, trid);
-        downstream.next_slot_addr = slot_after(dst, links[entry].first_slot_addr, Traits::last_slot_offset);
+        downstream.next_slot_addr =
+            slot_after(dst, links[entry].first_slot_addr, Traits::template last_slot_offset<entry>);
         progress_log::log_downstream_next_slot<VC, entry>(downstream.next_slot_addr);
         downstream.free_slots--;
         increment_local_update_ptr_val<Traits::template local_credit_stream<entry>>(-1);
@@ -554,7 +565,14 @@ __attribute__((noinline)) void scatter_forward_all(
         while (!noc_cmd_buf_ready(Traits::noc, Traits::data_cmd_buf)) {
         }
         forward_stateless<Traits::noc, Traits::data_cmd_buf>(link, dst, src_addr, size_bytes, trid);
-        progress.next_slot_addr = slot_after(dst, link.first_slot_addr, Traits::last_slot_offset);
+        // the entry is known only at run time: its ring's end is a lookup unless every ring has one size
+        uint32_t last_slot_offset;
+        if constexpr (Traits::uniform_ring_size) {
+            last_slot_offset = Traits::template last_slot_offset<0>;
+        } else {
+            last_slot_offset = Traits::last_slot_offset_of(entry);
+        }
+        progress.next_slot_addr = slot_after(dst, link.first_slot_addr, last_slot_offset);
         progress.free_slots--;
         increment_local_update_ptr_val(static_cast<uint8_t>(local_downstream_credit_streams[0][entry]), -1);
     }
@@ -607,7 +625,7 @@ __attribute__((noinline)) void init_downstreams(Downstreams<VC, CREDIT_VC>& down
         links[entry] = {0, 0, 0};
         if ((args.entries >> entry) & 1u) {
             *reinterpret_cast<volatile uint32_t*>(args.teardown_sems[dense]) = 0;
-            init_ptr_val<Traits::template local_credit_stream<entry>>(Traits::num_slots);
+            init_ptr_val<Traits::template local_credit_stream<entry>>(Traits::template num_slots<entry>);
             const uint32_t x = dense_noc_x(args, dense);
             const uint32_t y = dense_noc_y(args, dense);
             links[entry].first_slot_addr = args.first_slot_addrs[dense];

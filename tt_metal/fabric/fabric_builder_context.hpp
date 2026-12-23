@@ -203,6 +203,7 @@ public:
     const RouterChannelLayout* find_router_channel_layout(FabricNodeId node, chan_id_t eth_chan) const {
         return router_channel_layouts_.find(node, eth_chan);
     }
+    std::vector<std::string> router_link_problems() const { return router_channel_layouts_.link_problems(); }
     PeerLayout get_peer_router_channel_layout(FabricNodeId node, chan_id_t eth_chan) const {
         return router_channel_layouts_.peer(node, eth_chan);
     }

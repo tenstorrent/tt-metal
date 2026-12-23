@@ -23,7 +23,8 @@ struct RouterShape {
     uint32_t downstreams_vc0;
     uint32_t downstreams_vc1;
     uint32_t downstreams_vc2;
-    // The router has VC1 sender channels, and then VC1's downstream block.
+    // The router has VC1's downstream block: a receiver here forwards on VC1 (VC1's own, or VC0 crossing over). Not
+    // the same as having VC1 senders: an intermesh router may forward onto VC1 with none.
     bool has_vc1;
     // VC2 forwards, and then has VC2's downstream block. A router can have VC2 channels that only deliver (neighbour
     // exchange).
@@ -47,7 +48,9 @@ constexpr RouterShape read_router_shape(const ReadArg& read, const HasArg& has) 
     shape.max_sender_channels = read("MAX_NUM_SENDER_CHANNELS");
     shape.downstreams_vc0 = read("NUM_DOWNSTREAM_SENDERS_VC0");
     shape.downstreams_vc1 = read("NUM_DOWNSTREAM_SENDERS_VC1");
-    shape.has_vc1 = read("ACTUAL_VC1_SENDER_CHANNELS") > 0;
+    // VC1's downstream block: a receiver here forwards on VC1 (VC1's own, or VC0 crossing over), whether or not the
+    // router has VC1 senders (VC1_DOWNSTREAM_BLOCK)
+    shape.has_vc1 = read("VC1_DOWNSTREAM_BLOCK") != 0;
     // VC2 forwards when the builder emits VC2_DOWNSTREAM_EDM_SIZE, and only then NUM_DOWNSTREAM_SENDERS_VC2.
     shape.vc2_forwards = has("VC2_DOWNSTREAM_EDM_SIZE");
     shape.downstreams_vc2 = shape.vc2_forwards ? read("NUM_DOWNSTREAM_SENDERS_VC2") : 0;

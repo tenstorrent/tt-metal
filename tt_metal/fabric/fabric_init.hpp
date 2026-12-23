@@ -43,8 +43,8 @@ std::optional<FabricDeviceBuild> build_fabric_routers(
     const FabricBuildSession& session);
 
 // Between the phases, once per launch on every rank (a collective across hosts): gives each router the channel layout
-// of the router across its link. Also the launch's gate: pass phase 1's exception here rather than throwing it, and
-// every rank fails together. A single rank just rethrows it.
+// of the router across its link, and checks that every link has a receiver to write into. Also the launch's gate: pass
+// phase 1's exception here rather than throwing it, and every rank fails together. A single rank just rethrows it.
 // Follow-ups: gate where every rank runs (fabric-disabled or managed-mode ranks skip this), a phase-2 gate, error text.
 void exchange_fabric_router_channel_layouts(tt::tt_metal::MetalEnvImpl& env_impl, const std::exception_ptr& phase1_error);
 

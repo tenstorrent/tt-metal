@@ -323,6 +323,10 @@ public:
 
     tt::tt_fabric::fabric_connection_info_t get_host_rdma_connection_info(
         FabricNodeId fabric_node_id, chan_id_t eth_chan) const;
+    // The connection of a local worker to a built router: the worker table's entry, edm_direction left unset
+    tt::tt_fabric::fabric_connection_info_t get_worker_connection_info(
+        FabricNodeId fabric_node_id, chan_id_t eth_chan) const;
+    // A producer's connection to one of a built router's VC0 sender channels, from that router's own layout.
     // edm_direction left unset
     tt::tt_fabric::fabric_connection_info_t get_router_connection_info(
         FabricNodeId fabric_node_id, chan_id_t eth_chan, uint32_t sender_channel) const;
@@ -663,6 +667,7 @@ private:
         tt::tt_fabric::fabric_connection_info_t& worker_connection_info,
         tt::tt_fabric::fabric_connection_info_t& dispatcher_connection_info,
         tt::tt_fabric::fabric_connection_info_t& tensix_connection_info,
+        const FabricNodeId& fabric_node_id,
         ChipId physical_chip_id,
         chan_id_t eth_channel_id) const;
 

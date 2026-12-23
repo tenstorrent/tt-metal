@@ -68,14 +68,13 @@ constexpr size_t VC2_LOCAL_CHANNEL_START = ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_V
 constexpr size_t OWN_SENDER_CHANNELS =
     ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS + ACTUAL_VC2_SENDER_CHANNELS;
 
-// The shared sender free-slots table is fabric-flat: every router uses the same host-assigned VC base
-// offsets, so a downstream lookup can resolve another router's register through this router's table.
-// This router's own arrays stay compact (VC*_LOCAL_CHANNEL_START); the two index spaces convert
-// through fabric_position_for_compact_sender.
+// The stream-credit tables (to_sender_packets_acked_streams, _completed_streams) are fabric-flat: the host lays them
+// out by the fabric's maximum sender counts. This router's own arrays stay compact (VC*_LOCAL_CHANNEL_START); the two
+// index spaces convert through fabric_position_for_compact_sender.
 constexpr size_t VC1_FABRIC_POSITION_START = NAMED_CT_ARG("VC1_FABRIC_POSITION_START");
 constexpr size_t VC2_FABRIC_POSITION_START = NAMED_CT_ARG("VC2_FABRIC_POSITION_START");
 
-// A channel's fabric position in the shared table, from this router's compact channel index.
+// A channel's fabric position in those tables, from this router's compact channel index.
 constexpr size_t fabric_position_for_compact_sender(size_t compact_index) {
     if (compact_index < ACTUAL_VC0_SENDER_CHANNELS) {
         return compact_index;
@@ -151,10 +150,8 @@ constexpr size_t handshake_addr = NAMED_CT_ARG("HANDSHAKE_ADDR");
 
 static_assert(fuse_receiver_flush_and_completion_ptr == 1, "fuse_receiver_flush_and_completion_ptr must be 0");
 
-constexpr size_t VC0_RECEIVER_CHANNEL = 0;
-constexpr size_t VC1_RECEIVER_CHANNEL = 1;
-// VC2 receiver is after VC0 (and VC1 if active). For single-hop, the receiver writes locally.
-constexpr size_t VC2_RECEIVER_CHANNEL = (ACTUAL_VC1_SENDER_CHANNELS > 0) ? 2 : 1;
+// A VC with no receiver channel on this router (receiver_channel_by_vc)
+constexpr size_t kNoReceiverChannel = 0xff;
 
 // Doesn't REALLY matter but for consistency I picked the next available ID
 constexpr size_t worker_info_offset_past_connection_semaphore = 32;
@@ -195,9 +192,14 @@ constexpr std::array<bool, MAX_NUM_VCS> is_vc_configured = {
 // acks the packet's arrival, rather than at its completion (ENABLE_FIRST_LEVEL_ACK_VC<n>).
 constexpr std::array<bool, MAX_NUM_VCS> is_vc_first_level_ack_enabled = {
     ENABLE_FIRST_LEVEL_ACK_VC0, ENABLE_FIRST_LEVEL_ACK_VC1, ENABLE_FIRST_LEVEL_ACK_VC2};
-// The VC's receiver channel's index in the host's per-receiver-channel arrays (on both routers of a link).
+// Each VC's receiver channel: its index in the host's per-receiver-channel arrays (RX_CH_<r>_*, the allocation
+// entries, TO_RECEIVER_<r>_PKTS_SENT_ID), the host's numbering of the router's receivers in VC order;
+// kNoReceiverChannel where the router has no receiver on the VC (RECEIVER_CHANNEL_OF_VC<v>). The host decides it: a VC
+// whose receiver holds no storage has none (an inter-domain router's VC0 where each router sizes its own channels).
 constexpr std::array<size_t, MAX_NUM_VCS> receiver_channel_by_vc = {
-    VC0_RECEIVER_CHANNEL, VC1_RECEIVER_CHANNEL, VC2_RECEIVER_CHANNEL};
+    NAMED_CT_ARG("RECEIVER_CHANNEL_OF_VC0"),
+    NAMED_CT_ARG("RECEIVER_CHANNEL_OF_VC1"),
+    NAMED_CT_ARG("RECEIVER_CHANNEL_OF_VC2")};
 // Whether the VC's receiver channel forwards onto VC1's downstream routers here (crossover, on an intermesh router:
 // FABRIC_2D_VC0_CROSSOVER_TO_VC1, VC2_CROSSOVER_TO_VC1); VC1's forwards on VC1.
 constexpr std::array<bool, MAX_NUM_VCS> is_vc_crossover_to_vc1 = {
@@ -216,11 +218,17 @@ constexpr size_t VC2_DOWNSTREAM_EDM_SIZE = NAMED_CT_ARG_OR("VC2_DOWNSTREAM_EDM_S
 // ============================================================================
 // Free-slots stream registers
 // ============================================================================
-// The free-slots stream register of each sender channel, by fabric position (the host's
-// SENDER_CHANNEL_<p>_FREE_SLOTS_STREAM_ID: the table is the same on every router, so a router can name a downstream
-// router's register).
-constexpr std::array<uint32_t, MAX_NUM_SENDER_CHANNELS> sender_free_slots_streams =
-    tt::tt_fabric::named_ct_arg_array<uint32_t, MAX_NUM_SENDER_CHANNELS>("SENDER_CHANNEL_", "_FREE_SLOTS_STREAM_ID");
+// Each of this router's sender channels' own free-slots register, by compact index
+// (SENDER_CH_<c>_FREE_SLOTS_STREAM_ID): the host names it, so nothing here maps a position to a register.
+constexpr std::array<uint32_t, MAX_NUM_SENDER_CHANNELS> own_sender_free_slots_streams =
+    tt::tt_fabric::named_ct_arg_array<uint32_t, MAX_NUM_SENDER_CHANNELS>("SENDER_CH_", "_FREE_SLOTS_STREAM_ID");
+
+// The packets-received register of the remote receiver each VC's senders write into, on the link peer
+// (VC<v>_REMOTE_RECEIVER_PKTS_SENT_ID): the peer's own register, named by the host.
+constexpr std::array<uint32_t, MAX_NUM_VCS> remote_receiver_packets_received_streams = {
+    NAMED_CT_ARG("VC0_REMOTE_RECEIVER_PKTS_SENT_ID"),
+    NAMED_CT_ARG("VC1_REMOTE_RECEIVER_PKTS_SENT_ID"),
+    NAMED_CT_ARG("VC2_REMOTE_RECEIVER_PKTS_SENT_ID")};
 
 // Downstream entries per VC in the host's tables: one per direction a downstream router can be in.
 constexpr size_t NUM_DOWNSTREAM_ENTRIES_PER_VC = tt::tt_fabric::num_downstream_free_slots_names_per_vc;
@@ -258,6 +266,30 @@ constexpr std::array<std::array<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>, MAX_NU
             tt::tt_fabric::k_unused_stream_id,
             /*index_offset=*/1),
     }};
+// Each downstream entry's free-slots register on the downstream router (the sender channel there that takes this
+// router's traffic), by the VC whose local credit registers keep this router's copies, as those
+// (VC<n>_DOWNSTREAM_EDGE_<entry + 1>_REMOTE_FREE_SLOTS_STREAM_ID): the host names the downstream's own register.
+constexpr std::array<std::array<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>, MAX_NUM_VCS>
+    remote_downstream_free_slots_streams = {{
+        tt::tt_fabric::named_ct_arg_array_if<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>(
+            "VC0_DOWNSTREAM_EDGE_",
+            "_REMOTE_FREE_SLOTS_STREAM_ID",
+            all_downstream_entries(true),
+            tt::tt_fabric::k_unused_stream_id,
+            /*index_offset=*/1),
+        tt::tt_fabric::named_ct_arg_array_if<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>(
+            "VC1_DOWNSTREAM_EDGE_",
+            "_REMOTE_FREE_SLOTS_STREAM_ID",
+            all_downstream_entries(true),
+            tt::tt_fabric::k_unused_stream_id,
+            /*index_offset=*/1),
+        tt::tt_fabric::named_ct_arg_array_if<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>(
+            "VC2_DOWNSTREAM_EDGE_",
+            "_REMOTE_FREE_SLOTS_STREAM_ID",
+            all_downstream_entries(vc2_forwards),
+            tt::tt_fabric::k_unused_stream_id,
+            /*index_offset=*/1),
+    }};
 // Remote channel info (always available; 0 when inactive)
 constexpr size_t remote_worker_sender_channel = NAMED_CT_ARG("REMOTE_WORKER_SENDER_CHANNEL");
 
@@ -274,15 +306,13 @@ constexpr std::array<size_t, NUM_SENDER_CHANNELS> SENDER_TO_ENTRY_IDX = channel_
 constexpr std::array<size_t, NUM_RECEIVER_CHANNELS> RECEIVER_TO_ENTRY_IDX =
     channel_allocs::receiver_channel_to_entry_index;
 
-// The link peer's receiver channels, which this router's senders write into
-using eth_remote_channel_allocs = ChannelAllocations<RemoteChannelAllocationNames, 0, NUM_RECEIVER_CHANNELS>;
-
-constexpr std::array<size_t, NUM_RECEIVER_CHANNELS> REMOTE_RECEIVER_TO_ENTRY_IDX =
+// The link peer's receiver each sender VC writes into, by the sender's VC (REMOTE_RECEIVER_VC_<v>_ALLOC_ENTRY): its
+// entry in the remote block, or kNoRemoteReceiver where the host resolved none (a VC without senders). The host
+// resolves it from the peer's own layout, so the peer's receivers need not match this router's in count or position.
+using eth_remote_channel_allocs = ChannelAllocations<RemoteChannelAllocationNames, 0, MAX_NUM_VCS>;
+constexpr size_t kNoRemoteReceiver = 0xff;
+constexpr std::array<size_t, MAX_NUM_VCS> REMOTE_RECEIVER_ENTRY_OF_VC =
     eth_remote_channel_allocs::receiver_channel_to_entry_index;
-
-// Slots in each VC's downstream sender channel (on the next router), one per receiver channel
-constexpr std::array<size_t, MAX_NUM_RECEIVER_CHANNELS> DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY =
-    tt::tt_fabric::named_ct_arg_array<size_t, MAX_NUM_RECEIVER_CHANNELS>("VC", "_DOWNSTREAM_SENDER_NUM_BUFFERS");
 
 // ============================================================================
 // Sender channel connection info addresses (named args)
@@ -404,11 +434,34 @@ constexpr bool sender_channel_uses_counter_credits(size_t sender_channel) {
 // VC1 has no senders, so asking the plan for "channel 1" there would hand VC2 whatever VC1 chose and
 // leave its sender listening on the other transport.
 constexpr size_t vc_of_receiver_channel(size_t receiver_channel) {
-    if (ACTUAL_VC2_SENDER_CHANNELS > 0 && receiver_channel == VC2_RECEIVER_CHANNEL) {
-        return 2;
+    for (size_t vc = 0; vc < MAX_NUM_VCS; vc++) {
+        if (receiver_channel_by_vc[vc] == receiver_channel) {
+            return vc;
+        }
     }
-    return receiver_channel;
+    return MAX_NUM_VCS;
 }
+
+// The map is one-to-one onto the router's receiver channels: each channel is one VC's, each VC has at most one.
+constexpr bool receiver_map_is_valid() {
+    for (size_t rx = 0; rx < NUM_RECEIVER_CHANNELS; rx++) {
+        size_t owners = 0;
+        for (size_t vc = 0; vc < MAX_NUM_VCS; vc++) {
+            owners += receiver_channel_by_vc[vc] == rx;
+        }
+        if (owners != 1) {
+            return false;
+        }
+    }
+    for (size_t vc = 0; vc < MAX_NUM_VCS; vc++) {
+        if (receiver_channel_by_vc[vc] != kNoReceiverChannel && receiver_channel_by_vc[vc] >= NUM_RECEIVER_CHANNELS) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(
+    receiver_map_is_valid(), "RECEIVER_CHANNEL_OF_VC<v> must number the router's receiver channels once each");
 
 constexpr bool receiver_channel_uses_counter_credits(size_t receiver_channel) {
     switch (vc_of_receiver_channel(receiver_channel)) {
@@ -422,16 +475,18 @@ constexpr bool receiver_channel_uses_counter_credits(size_t receiver_channel) {
 // one mechanism and the sender polls the other, the sender's slots never free, and the link wedges
 // with no error. Cheap to state, and the failure it catches is a silent hang.
 static_assert(
-    ACTUAL_VC0_SENDER_CHANNELS == 0 ||
-        sender_channel_uses_counter_credits(0) == receiver_channel_uses_counter_credits(VC0_RECEIVER_CHANNEL),
+    ACTUAL_VC0_SENDER_CHANNELS == 0 || receiver_channel_by_vc[0] == kNoReceiverChannel ||
+        sender_channel_uses_counter_credits(0) == receiver_channel_uses_counter_credits(receiver_channel_by_vc[0]),
     "VC0 sender and receiver disagree on credit transport");
 static_assert(
-    ACTUAL_VC1_SENDER_CHANNELS == 0 || sender_channel_uses_counter_credits(VC1_LOCAL_CHANNEL_START) ==
-                                           receiver_channel_uses_counter_credits(VC1_RECEIVER_CHANNEL),
+    ACTUAL_VC1_SENDER_CHANNELS == 0 || receiver_channel_by_vc[1] == kNoReceiverChannel ||
+        sender_channel_uses_counter_credits(VC1_LOCAL_CHANNEL_START) ==
+            receiver_channel_uses_counter_credits(receiver_channel_by_vc[1]),
     "VC1 sender and receiver disagree on credit transport");
 static_assert(
-    ACTUAL_VC2_SENDER_CHANNELS == 0 || sender_channel_uses_counter_credits(VC2_LOCAL_CHANNEL_START) ==
-                                           receiver_channel_uses_counter_credits(VC2_RECEIVER_CHANNEL),
+    ACTUAL_VC2_SENDER_CHANNELS == 0 || receiver_channel_by_vc[2] == kNoReceiverChannel ||
+        sender_channel_uses_counter_credits(VC2_LOCAL_CHANNEL_START) ==
+            receiver_channel_uses_counter_credits(receiver_channel_by_vc[2]),
     "VC2 sender and receiver disagree on credit transport");
 
 constexpr size_t iterations_between_ctx_switch_and_teardown_checks =
@@ -725,18 +780,30 @@ constexpr bool enable_trid_flush_check_on_noc_txn = false;
 constexpr bool is_persistent_fabric = true;
 
 namespace tt::tt_fabric {
-static_assert(
-    receiver_channel_local_write_noc_ids[0] == edm_to_local_chip_noc,
-    "edm_to_local_chip_noc must equal to receiver_channel_local_write_noc_ids");
-static constexpr uint8_t edm_to_downstream_noc = receiver_channel_forwarding_noc_ids[0];
+// The router's NoCs and local-write command buffer, one per router (EDM_TO_DOWNSTREAM_NOC, EDM_LOCAL_WRITE_NOC,
+// EDM_LOCAL_WRITE_CMD_BUF): every receiver channel it has uses them, and a router may have none (a relaying
+// inter-domain router).
+static constexpr uint8_t edm_to_downstream_noc = NAMED_CT_ARG("EDM_TO_DOWNSTREAM_NOC");
+constexpr uint8_t edm_local_write_noc = NAMED_CT_ARG("EDM_LOCAL_WRITE_NOC");
+static_assert(edm_local_write_noc == edm_to_local_chip_noc, "edm_to_local_chip_noc must equal EDM_LOCAL_WRITE_NOC");
+constexpr bool every_receiver_uses_the_routers_nocs() {
+    for (size_t c = 0; c < NUM_RECEIVER_CHANNELS; c++) {
+        if (receiver_channel_forwarding_noc_ids[c] != edm_to_downstream_noc ||
+            receiver_channel_local_write_noc_ids[c] != edm_local_write_noc ||
+            receiver_channel_local_write_cmd_buf_ids[c] != NAMED_CT_ARG("EDM_LOCAL_WRITE_CMD_BUF")) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(every_receiver_uses_the_routers_nocs(), "every receiver channel uses the router's NoCs");
 #ifdef ARCH_BLACKHOLE
 static constexpr uint8_t worker_handshake_noc = noc_index;
 #else
 static constexpr uint8_t worker_handshake_noc = sender_channel_ack_noc_ids[0];
 #endif
-constexpr bool local_chip_noc_equals_downstream_noc =
-    receiver_channel_forwarding_noc_ids[0] == receiver_channel_local_write_noc_ids[0];
-static constexpr uint8_t local_chip_data_cmd_buf = receiver_channel_local_write_cmd_buf_ids[0];
+constexpr bool local_chip_noc_equals_downstream_noc = edm_to_downstream_noc == edm_local_write_noc;
+static constexpr uint8_t local_chip_data_cmd_buf = NAMED_CT_ARG("EDM_LOCAL_WRITE_CMD_BUF");
 // The router's pair of NoC VCs, chosen by the host: forwards to the next router go out on one, writes to this chip on
 // the other, so that a packet's local writes do not queue behind its forward.
 static constexpr uint8_t forward_noc_vc = NAMED_CT_ARG("EDM_NOC_VC_FORWARD");
@@ -767,11 +834,6 @@ constexpr std::array<size_t, NUM_SENDER_CHANNELS> SENDER_NUM_BUFFERS_ARRAY =
 
 constexpr std::array<size_t, NUM_RECEIVER_CHANNELS> RECEIVER_NUM_BUFFERS_ARRAY =
     build_num_slots_array<channel_allocs, RECEIVER_TO_ENTRY_IDX, NUM_RECEIVER_CHANNELS>();
-
-constexpr std::array<size_t, NUM_RECEIVER_CHANNELS> REMOTE_RECEIVER_NUM_BUFFERS_ARRAY = build_num_slots_array<
-    eth_remote_channel_allocs,
-    eth_remote_channel_allocs::receiver_channel_to_entry_index,
-    NUM_RECEIVER_CHANNELS>();
 
 }  // namespace tt::tt_fabric
 
@@ -844,8 +906,8 @@ constexpr bool is_inter_domain_router =
     has_named_ct_arg("INTER_DOMAIN_ROUTER") && NAMED_CT_ARG("INTER_DOMAIN_ROUTER") != 0;
 constexpr uint32_t inter_domain_ctrl_addr = is_inter_domain_router ? NAMED_CT_ARG("INTER_DOMAIN_CTRL_ADDR") : 0;
 static_assert(!is_inter_domain_router || NUM_ACTIVE_ERISCS == 2, "inter-domain routers run on two ERISCs");
-// An inter-domain router whose link is down relays all it sends into the relay sender channel (VC0, at fabric position
-// INTER_DOMAIN_RELAY_SENDER_POSITION) of a same-side router on another plane (router_inter_domain_relay.hpp).
+// An inter-domain router whose link is down relays all it sends into the relay sender channel (VC0) of a same-side
+// router on another plane (router_inter_domain_relay.hpp).
 constexpr bool is_inter_domain_relay = NAMED_CT_ARG_OR("INTER_DOMAIN_RELAY", 0) != 0;
 // A live inter-domain router owning a plane, with a same-side aux router (a live link, no plane in this domain): it
 // splits what it would send over its link by destination chip (the low bit set: to the aux router's relay sender),
@@ -855,7 +917,9 @@ constexpr bool is_inter_domain_split = NAMED_CT_ARG_OR("INTER_DOMAIN_SPLIT", 0) 
 constexpr bool has_inter_domain_relay_target = router_shape.inter_domain_relay;
 static_assert(has_inter_domain_relay_target == (is_inter_domain_relay || is_inter_domain_split));
 constexpr uint32_t inter_domain_relay_num_slots = NAMED_CT_ARG_OR("INTER_DOMAIN_RELAY_NUM_SLOTS", 0);
-constexpr uint32_t inter_domain_relay_sender_position = NAMED_CT_ARG_OR("INTER_DOMAIN_RELAY_SENDER_POSITION", 0);
+// The relay target's free-slots register on its router (INTER_DOMAIN_RELAY_REMOTE_FREE_SLOTS_STREAM_ID)
+constexpr uint32_t inter_domain_relay_remote_free_slots_stream =
+    NAMED_CT_ARG("INTER_DOMAIN_RELAY_REMOTE_FREE_SLOTS_STREAM_ID");
 // its copy of the target's free slots, which the target credits: VC0's first downstream register, which a perimeter
 // router never forwards on (it has no VC0 receiver; the host checks)
 constexpr uint32_t inter_domain_relay_credit_stream = local_downstream_credit_streams[0][0];
@@ -882,6 +946,14 @@ constexpr uint32_t inter_domain_rx_relay_num_slots = NAMED_CT_ARG_OR("INTER_DOMA
 // The aux's copy of the owner's free receive-relay slots, which the owner credits: VC0's second downstream register (a
 // perimeter router never forwards on VC0, and an aux router neither relays nor scatters)
 constexpr uint32_t inter_domain_rx_relay_credit_stream = local_downstream_credit_streams[0][1];
+// The owner's receive relay queue's packets-received register, which an aux router bumps
+// (INTER_DOMAIN_RX_RELAY_REMOTE_STREAM_ID)
+constexpr uint32_t inter_domain_rx_relay_remote_stream = NAMED_CT_ARG("INTER_DOMAIN_RX_RELAY_REMOTE_STREAM_ID");
+// The owner's receive relay queue is its VC0 receiver channel
+constexpr size_t inter_domain_rx_queue_channel = receiver_channel_by_vc[0];
+// The send relay's transaction ID for its NoC copies (INTER_DOMAIN_RELAY_TRID): no receiver write carries it, but for a
+// receive relay's on a router that is also a split owner, where each may wait for the other's
+constexpr uint8_t inter_domain_relay_trid = NAMED_CT_ARG("INTER_DOMAIN_RELAY_TRID");
 static_assert(!(is_inter_domain_rx_relay || is_inter_domain_rx_relayed) || is_inter_domain_router);
 static_assert(!(is_inter_domain_rx_relay && is_inter_domain_rx_relayed), "an aux router owns no plane");
 static_assert(!(is_inter_domain_rx_relay && (is_inter_domain_relay || is_inter_domain_scatter)));

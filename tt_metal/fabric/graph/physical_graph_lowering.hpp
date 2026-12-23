@@ -55,6 +55,16 @@ using IsLocal = std::function<bool(const FabricNodeId&)>;
 // from a separate pass.
 PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allocate, const IsLocal& is_local = {});
 
+// The same with a layout per router (its own, where each router sizes its channels), and the receiver channels
+// that hold no storage (their router's layout has no receiver of their VC; they get no address).
+using RouterLayoutSource = std::function<RouterChannelLayout(
+    RouterIndex, const std::array<size_t, builder_config::MAX_NUM_VCS>& sender_counts)>;
+PhysicalGraph lower_to_physical(
+    ChannelGraph graph,
+    const RouterLayoutSource& layout_of,
+    const IsLocal& is_local,
+    const std::function<bool(ChannelIndex)>& without_storage);
+
 // Channel buffers that overlap in a laid-out router's L1, across all its VCs.
 std::vector<std::string> buffer_overlaps(const PhysicalGraph& graph, size_t slot_bytes);
 

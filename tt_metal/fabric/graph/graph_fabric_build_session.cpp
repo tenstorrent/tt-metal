@@ -303,13 +303,22 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
 
     // physical: addresses from the stock allocator, then the legacy link pairings
     const auto& reference = stock_allocator(fabric_context);
+    std::vector<MeshId> mesh_of;
+    mesh_of.reserve(channels.logical.routers.size());
+    for (const auto& router : channels.logical.routers) {
+        mesh_of.push_back(router.port.node.mesh_id);
+    }
     // only this host's meshes: the reference is sized for them, and other hosts' receivers come from the exchange
     graph_ = lower_to_physical(
         std::move(channels),
-        [&reference](const auto& sender_counts) {
-            return FabricStaticSizedChannelsAllocator(reference, sender_counts).get_layout();
+        [&](RouterIndex r, const std::array<size_t, builder_config::MAX_NUM_VCS>& sender_counts) {
+            auto layout = FabricStaticSizedChannelsAllocator(reference, sender_counts).get_layout();
+            assign_registers_by_position(
+                layout, fabric_context.get_builder_context().get_stream_assignment(mesh_of[r]));
+            return layout;
         },
-        [local = local_meshes(control_plane)](const FabricNodeId& node) { return local.contains(node.mesh_id); });
+        [local = local_meshes(control_plane)](const FabricNodeId& node) { return local.contains(node.mesh_id); },
+        /*without_storage=*/{});
     std::map<std::pair<FabricNodeId, RoutingDirection>, std::vector<chan_id_t>> perimeter_chans;
     for (const auto& p : perimeter_) {
         perimeter_chans[{p.node, *p.direction}].push_back(p.eth_chan);
