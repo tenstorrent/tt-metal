@@ -111,7 +111,9 @@ void kernel_main() {
     constexpr bool network_stable = stable_sort && !fused_keys;
 
     constexpr std::uint32_t input_dfb_index = dfb::input;
+#if !INDEX_TILES_ON_COMPUTE
     constexpr std::uint32_t index_dfb_index = dfb::index;
+#endif
     constexpr std::uint32_t input_transposed_dfb_index = dfb::input_transposed;
     constexpr std::uint32_t values_dfb_index = dfb::values;
     // Fused-key mode binds no index workspace or index output DFB here (the indices ride inside the
@@ -123,6 +125,8 @@ void kernel_main() {
 
     // Runtime args
     const auto direction_init = get_arg(args::direction_init);
+    // First width tile of this core's chunk: the index tiles built in DEST carry global positions.
+    const std::uint32_t start_wt = get_arg(args::start_wt);
 
     // Constants
     // Dest indices for where to unpack the tiles for the llk
@@ -136,12 +140,21 @@ void kernel_main() {
     // Supports K only up to 64
     const int end_phase = (K <= 64) ? logk - 1 : 5;
 
+#if INDEX_TILES_ON_COMPUTE
+    // No index CB on this core: the index tiles are built in DEST.
+    compute_kernel_hw_startup(input_dfb_index, input_transposed_dfb_index, input_transposed_dfb_index);
+#else
     compute_kernel_hw_startup(input_dfb_index, index_dfb_index, input_transposed_dfb_index);
+#endif
     ckernel::topk_tile_init<fused_keys>();
     constexpr auto tie_order = ckernel::topk_tie_order_from_global_direction(largest != 0);
 
     DataflowBuffer input_dfb(input_dfb_index);
+#if INDEX_TILES_ON_COMPUTE
+    auto& index_dfb = input_dfb;  // no index DFB: stands in for the argument process_and_sort_tiles never touches
+#else
     DataflowBuffer index_dfb(index_dfb_index);
+#endif
     DataflowBuffer input_transposed_dfb(input_transposed_dfb_index);
     DataflowBuffer index_transposed_dfb(index_transposed_dfb_index);
     DataflowBuffer values_dfb(values_dfb_index);
@@ -163,7 +176,8 @@ void kernel_main() {
             Wt,                    // Width tiles for this local chunk
             switch_dir,            // Whether to alternate sort direction
             ascending,             // Current sort direction
-            end_phase);            // Ending phase for local sort
+            end_phase,             // Ending phase for local sort
+            start_wt);             // Global width tile of this chunk's first tile
 
         std::uint32_t num_k_sequences = (Wt * 32) / K;  // Number of K-element sequences in chunk
 

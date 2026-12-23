@@ -304,7 +304,9 @@ void mask_and_topk(
         // streaming in input and index tiles to transpose and bitonic local sort them, two tiles at a time
         for (uint32_t wt = 0; wt < Wt; wt += 2) {
             input_dfb.wait_front(2);
+#if !INDEX_TILES_ON_COMPUTE
             index_dfb.wait_front(2);
+#endif
 
             // Before transposing, add expert_mask to the two input tiles and store the result in masked_input_dfb.
             tile_regs_acquire();
@@ -331,17 +333,24 @@ void mask_and_topk(
             transpose_tile(masked_input_dfb_index, 1, 1);
             masked_input_dfb.pop_front(2);
 
+#if INDEX_TILES_ON_COMPUTE
+            // The index tile is a per-column constant, so its transpose is built in DEST directly.
+            ckernel::topk_fill_index_tiles<2, 2>(wt * 32);
+#else
             reconfig_data_format_srca(index_dfb_index);
             transpose_init(index_dfb_index);
             transpose_tile(index_dfb_index, 0, 2);
             transpose_tile(index_dfb_index, 1, 3);
+#endif
 
             // llk_topk_sort -> inplace
             ckernel::topk_local_sort(0, static_cast<int>(ascending), logk - 1);
 
             tile_regs_commit();
 
+#if !INDEX_TILES_ON_COMPUTE
             index_dfb.pop_front(2);
+#endif
 
             tile_regs_wait();
             // pack value tiles into cb_intermed0
@@ -474,7 +483,14 @@ void kernel_main() {
     DataflowBuffer input_dfb(dfb::input);
     DataflowBuffer expert_mask_dfb(dfb::expert_mask);
     DataflowBuffer masked_input_dfb(dfb::masked_input);
+#if INDEX_TILES_ON_COMPUTE
+    // No index DFB: the index tiles are built in DEST, and the input DFB stands in for the unused argument.
+    constexpr uint32_t index_dfb_or_none = 0;
+    auto& index_dfb = input_dfb;
+#else
+    constexpr uint32_t index_dfb_or_none = dfb::index;
     DataflowBuffer index_dfb(dfb::index);
+#endif
     DataflowBuffer input_transposed_dfb(dfb::input_transposed);
     DataflowBuffer index_transposed_dfb(dfb::index_transposed);
     DataflowBuffer values_dfb(dfb::values);
@@ -497,7 +513,7 @@ void kernel_main() {
         dfb::input,
         dfb::expert_mask,
         dfb::masked_input,
-        dfb::index,
+        index_dfb_or_none,
         dfb::input_transposed,
         dfb::index_transposed,
         dfb::values,

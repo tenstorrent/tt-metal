@@ -208,6 +208,12 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
     const std::uint32_t compute_tile_size = tile_size(compute_cb_data_format);
 
     const auto& device = input_tensor.device();
+    // Generated index tiles: on Wormhole and Blackhole the local compute kernel builds each one in
+    // DEST from the lane id (topk_fill_index_tiles), so the index CB is not created and the reader
+    // streams values only. Other architectures keep the DM generator, and a caller-supplied indices
+    // tensor is streamed through the CB as before.
+    const bool index_tiles_on_compute = !tensor_args.indices.has_value() && (device.arch() == tt::ARCH::WORMHOLE_B0 ||
+                                                                             device.arch() == tt::ARCH::BLACKHOLE);
 
     const auto input_shape = input_tensor.padded_shape();
     const std::uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
@@ -313,13 +319,16 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
         .data_format_metadata = input_cb_data_format,
     });
 
-    // Input indices (double-buffered, generated on-demand or read from DRAM)
-    spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = INDEX_DFB,
-        .entry_size = index_tile_size,
-        .num_entries = cb_in_units,
-        .data_format_metadata = index_cb_data_format,
-    });
+    // Input indices (double-buffered, generated on-demand or read from DRAM); absent when the compute
+    // kernel builds the index tiles in DEST.
+    if (!index_tiles_on_compute) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = INDEX_DFB,
+            .entry_size = index_tile_size,
+            .num_entries = cb_in_units,
+            .data_format_metadata = index_cb_data_format,
+        });
+    }
 
     // Gathered values (aggregation buffer for final core).
     // Uses compute_cb_data_format (bf16 when input is bfp8/bfp4): the local cores write
@@ -477,18 +486,17 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
         .source = "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/dataflow/reader_create_index_local_topk.cpp",
         .compiler_options =
             {
-                .defines = {{"GENERATE_INDICES", tensor_args.indices.has_value() ? "0" : "1"}},
+                .defines =
+                    {
+                        {"GENERATE_INDICES", tensor_args.indices.has_value() ? "0" : "1"},
+                        {"INDEX_TILES_ON_COMPUTE", index_tiles_on_compute ? "1" : "0"},
+                    },
             },
         .dfb_bindings =
             {
                 DFBBinding{
                     .dfb_spec_name = INPUT_DFB,  // Input values destination
                     .accessor_name = "input",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = INDEX_DFB,  // Input indices destination
-                    .accessor_name = "index",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
             },
@@ -502,6 +510,13 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
         .runtime_arg_schema = {.runtime_arg_names = {"start_ht", "start_wt", "is32_bit_data"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
+    if (!index_tiles_on_compute) {
+        reader_local.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = INDEX_DFB,  // Input indices destination
+            .accessor_name = "index",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+    }
     for (const auto& [name, value] : topk_width_padding_defines(tensor_args.input, args.largest)) {
         reader_local.compiler_options.defines.emplace(name, value);
     }
@@ -686,17 +701,16 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
         .source = "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/compute/topk_local.cpp",
         // A compute kernel's legacy default optimization level is O3, while the Metal 2.0
         // default is O2 for every kernel kind, so it has to be stated to keep the level.
-        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .compiler_options =
+            {
+                .defines = {{"INDEX_TILES_ON_COMPUTE", index_tiles_on_compute ? "1" : "0"}},
+                .opt_level = KernelBuildOptLevel::O3,
+            },
         .dfb_bindings =
             {
                 DFBBinding{
                     .dfb_spec_name = INPUT_DFB,  // Input values stream
                     .accessor_name = "input",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = INDEX_DFB,  // Input indices stream
-                    .accessor_name = "index",
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
                 DFBBinding{
@@ -716,7 +730,7 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
                 },
             },
         .compile_time_args = compute_args(Wt_local),
-        .runtime_arg_schema = {.runtime_arg_names = {"direction_init"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"direction_init", "start_wt"}},
         // 32-bit indices require the full-width DST registers so the index values survive the
         // transpose/sort datapath without truncation. Fused keys are 32-bit words and need 32-bit
         // DEST for the same reason (and for the exact bf16->fp32 value widening the fuse relies on).
@@ -743,6 +757,13 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
             .dfb_spec_name = LOCAL_OUTPUT_IND_DFB,  // Local TopK indices output
             .accessor_name = "output_ind",
             .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+    }
+    if (!index_tiles_on_compute) {
+        compute_local.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = INDEX_DFB,  // Input indices stream
+            .accessor_name = "index",
+            .endpoint_type = DFBEndpointType::CONSUMER,
         });
     }
 
@@ -857,7 +878,8 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKMultiCoreProgr
         AddRuntimeArgsForNode(
             compute_local_run_args.runtime_arg_values,
             core,
-            {{"direction_init", static_cast<std::uint32_t>(ascending)}});
+            {{"direction_init", static_cast<std::uint32_t>(ascending)},
+             {"start_wt", core_id * Wt_local}});  // first width tile of this core's chunk (index tiles built in DEST)
 
         core_id++;               // Advance to next width chunk
         ascending = !ascending;  // Alternate sort direction for bitonic sequence
