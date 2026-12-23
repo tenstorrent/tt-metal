@@ -97,10 +97,20 @@ constexpr uint32_t kFeHdrHits = 8;
 constexpr uint32_t kFeHdrPieceFlags = 12;
 constexpr uint32_t kFeHdrWords = 16;
 // The banked path (banked_reader.cpp): its helper cores are this many sets of 4 (one per I-tile), and expert slot e
-// (0 the shared expert, 1 + h hit h) is set e % kFeHelperSets's in wave e / kFeHelperSets. One row's 9 slots are one
-// wave; 8 rows' 65 at most are 8.
+// (0 the shared expert, 1 + h hit h) is set e % kFeHelperSets's in wave e / kFeHelperSets: 8 rows' 65 slots at most are
+// 9 waves of the 8 sets left beside two cores a bank (FE_BANK_SPLIT 2), 8 of the 9 sets beside one.
+#if defined(FE_HELPER_SETS)
+constexpr uint32_t kFeHelperSets = FE_HELPER_SETS;
+#else
 constexpr uint32_t kFeHelperSets = 9;
-constexpr uint32_t kFeMaxHelperWaves = 8;
+#endif
+constexpr uint32_t kFeMaxHelperWaves = 9;
+// Bank cores per DRAM bank: core w = b + num_banks * h computes slice h of bank b's output columns.
+#if defined(FE_BANK_SPLIT)
+constexpr uint32_t kFeBankSplit = FE_BANK_SPLIT;
+#else
+constexpr uint32_t kFeBankSplit = 1;
+#endif
 // On a helper core, past the go words: one word per wave, the cumulative count of bank partials landed in the wave's
 // part of cb_hin (one counter for all waves could not tell a bank's early next-wave partial from a late one of this
 // wave). The helper clears them at the stop, as the go words.
