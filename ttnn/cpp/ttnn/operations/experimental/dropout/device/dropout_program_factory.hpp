@@ -18,9 +18,9 @@ struct DropoutProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const DropoutParams& args, const DropoutInputs& tensor_args, Tensor& output);
 
-    // Re-derives ALL per-dispatch state (seed, src/dst tensor bindings, per-core tile counts/offsets)
-    // on every cache hit -- applied to the cached program in place, no spec rebuild. seed is
-    // hash-excluded (per-device offset applied when use_per_device_seed); supersedes the framework's
+    // Re-derives the per-dispatch state (seed, src/dst tensor bindings) on every cache hit -- applied to the
+    // cached program in place, no spec rebuild; the per-core tile counts/offsets are fixed by the hash and kept.
+    // seed is hash-excluded (per-device offset applied when use_per_device_seed); supersedes the framework's
     // tensor-binding refresh, so both tensor bindings are re-supplied here.
     static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const DropoutParams& operation_attributes,
