@@ -157,13 +157,9 @@ def run_mamba_decode(
     total_length = num_input_tokens + generated_sequence_length - 1
 
     with torch.no_grad():
+        # Feed the rest of the prompt. No callback here: these tokens are already part of the prompt
         for token_idx in range(0, num_prefill_by_decode_tokens):
-            start = time.time()
             model(input_tokens[:, token_idx].unsqueeze(1))
-            end = time.time()
-
-            next_token = input_tokens[:, token_idx + 1]  # Force next token instead of using predicted one
-            callback(next_token, end - start)
 
         total_decode_time = 0
         total_decode_tokens = 0
