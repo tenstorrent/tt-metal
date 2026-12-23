@@ -463,28 +463,6 @@ def _cache_shard_dims(sp_axis, tp_axis, tp_shard_kv):
     return dims
 
 
-def _write_scaled_fp8_cache_from_host(tt_kvpe_cache, cache_host, mesh_device, mesh_mapper):
-    """Pack a host [latent || RoPE] cache on device into the scaled-FP8 cache (packing on host via
-    ttnn.from_torch corrupts scale/RoPE bytes that look like FP8 NaNs)."""
-    latent_dim = tt_kvpe_cache.geometry.latent_dim
-    latent, rope = (
-        ttnn.from_torch(
-            half.contiguous(),
-            device=mesh_device,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=mesh_mapper,
-        )
-        for half in (cache_host[..., :latent_dim], cache_host[..., latent_dim:])
-    )
-    packed = tt_kvpe_cache.pack(latent, rope)
-    ttnn.deallocate(latent)
-    ttnn.deallocate(rope)
-    ttnn.copy(packed, tt_kvpe_cache.storage)
-    ttnn.deallocate(packed)
-
-
 def _preload_kvpe_prefix_from_trace(
     tt_kvpe_cache,
     trace_dir,
@@ -548,7 +526,9 @@ def _preload_kvpe_prefix_from_trace(
     cache_shard_dims = _cache_shard_dims(sp_axis, tp_axis, tp_shard_kv)
     mesh_mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=cache_shard_dims)
     if tt_kvpe_cache.format == MlaKvCacheFormat.SCALED_FP8:
-        _write_scaled_fp8_cache_from_host(tt_kvpe_cache, cache_host, mesh_device, mesh_mapper)
+        from models.demos.deepseek_v3_d_p.utils.test_utils import write_scaled_fp8_cache_from_host
+
+        write_scaled_fp8_cache_from_host(tt_kvpe_cache, cache_host, mesh_device, mesh_mapper)
     else:
         cache_host_tt = ttnn.from_torch(cache_host, dtype=host_dtype, layout=host_layout, mesh_mapper=mesh_mapper)
         ttnn.copy_host_to_device_tensor(cache_host_tt, tt_kvpe_cache.storage)

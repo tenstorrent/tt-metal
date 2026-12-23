@@ -602,3 +602,25 @@ def token_normalized(t: torch.Tensor) -> torch.Tensor:
     """
     x = t.float()
     return x / x.pow(2).mean(dim=-1, keepdim=True).clamp_min(1e-12).sqrt()
+
+
+def write_scaled_fp8_cache_from_host(tt_kvpe_cache, cache_host, mesh_device, mesh_mapper):
+    """Pack a host [latent || RoPE] cache on device into the scaled-FP8 cache (packing on host via
+    ttnn.from_torch corrupts scale/RoPE bytes that look like FP8 NaNs)."""
+    latent_dim = tt_kvpe_cache.geometry.latent_dim
+    latent, rope = (
+        ttnn.from_torch(
+            half.contiguous(),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=mesh_mapper,
+        )
+        for half in (cache_host[..., :latent_dim], cache_host[..., latent_dim:])
+    )
+    packed = tt_kvpe_cache.pack(latent, rope)
+    ttnn.deallocate(latent)
+    ttnn.deallocate(rope)
+    ttnn.copy(packed, tt_kvpe_cache.storage)
+    ttnn.deallocate(packed)

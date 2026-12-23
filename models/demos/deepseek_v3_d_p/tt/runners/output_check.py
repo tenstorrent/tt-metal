@@ -147,7 +147,18 @@ def _striped_interval(storage, mesh, plane: int, start: int, end: int, chunk: in
 
 
 def read_glm54_cache(
-    kv_caches, mesh, config, *, slot: int, slots: int, chunk: int, sp_axis: int, name: str, start: int, end: int
+    kv_caches,
+    mesh,
+    config,
+    *,
+    slot: int,
+    slots: int,
+    chunk: int,
+    sp_axis: int,
+    name: str,
+    start: int,
+    end: int,
+    mtp_levels: int = 1,
 ) -> torch.Tensor:
     """Read the K=1 physical history. Ring rows are the canonical second copy."""
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import rotate_index_keys
@@ -158,8 +169,8 @@ def read_glm54_cache(
     layer = trunk if label == "mtp" else int(label.removeprefix("L"))
     kv = kv_caches.kvpe
     index = kv_caches.index
-    n_kv = trunk + 1
-    n_index = config.indexer_types[:trunk].count("full") + 1
+    n_kv = trunk + mtp_levels
+    n_index = config.indexer_types[:trunk].count("full") + int(mtp_levels > 0)
     if (
         not 0 <= slot < slots
         or kv.storage.shape[0] != slots * n_kv

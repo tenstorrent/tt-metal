@@ -130,8 +130,18 @@ def test_mtp_generate_embedding_one_row_matches_tile(mesh_device, device_params,
         timings[name] = (time.perf_counter() - t0) / 5 * 1e3
     logger.info(f"generate embedding: old {timings['old']:.3f} ms, new {timings['new']:.3f} ms (host wall, synced)")
 
+    from models.demos.deepseek_v3_d_p.tt.runners.output_check import observe_glm54_token
+
+    observe_glm54_token(model)
     old = _per_device(old_path())
+    old_ids = _per_device(model.observed_token)
+    observe_glm54_token(model)
     new = _per_device(new_path())
+    new_ids = _per_device(model.observed_token)
+    assert len(old_ids) == len(new_ids) == sp * tp
+    for reference, selected in zip(old_ids, new_ids):
+        assert int(reference.flatten()[local_row % tile]) == int(selected.item())
+
     r = local_row % tile
     for dev, (o, n) in enumerate(zip(old, new)):
         # Chip c's 32 rows sit at [32c, 32c + 32); every row of the new path must match the reference.
