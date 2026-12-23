@@ -997,8 +997,9 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
             defines["FABRIC_2D_VC1_SERVICED"] = "";
         }
 
-        // FABRIC_2D_VC2_SERVICED: Set when router has VC2 sender channels
-        bool vc2_active = vc_shape_.sender_counts[2] > 0;
+        // FABRIC_2D_VC2_SERVICED: the router is configured for VC2: it has VC2 sender channels or a VC2 receiver (an
+        // inter-domain router that sizes its own channels receives VC2 with no VC2 sender; stock pads it with some)
+        bool vc2_active = vc_shape_.sender_counts[2] > 0 || vc_shape_.receiver_counts[2] > 0;
         if (vc2_active) {
             defines["FABRIC_2D_VC2_SERVICED"] = "";
         }

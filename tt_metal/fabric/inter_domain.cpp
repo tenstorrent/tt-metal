@@ -128,6 +128,12 @@ const RouterChannelLayout& layout_of(const InterDomainPort& port) {
     return *layout;
 }
 
+// The port's VC2 receiver. A router that sizes its own channels has none where its link is down.
+RouterChannelLayout::Channel vc2_receiver_of(const InterDomainPort& port) {
+    const auto& vc2 = layout_of(port).receivers[2];
+    return vc2.empty() ? RouterChannelLayout::Channel{} : vc2.front();
+}
+
 uint32_t layout_fingerprint(const InterDomainPort& port) {
     const auto& config = router_config(port);
     uint32_t h = 2166136261u;
@@ -140,7 +146,7 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
           // a VC2 route spans the larger domain's grid: both ends size their headers alike
           fabric_context(port).get_fabric_packet_header_size_bytes(),
           // a router's senders bump its own VC2 receiver's register on the peer too; it depends on the domain's VCs
-          size_t{layout_of(port).receivers[2].at(0).credit_register}}) {
+          size_t{vc2_receiver_of(port).credit_register}}) {
         h = (h ^ static_cast<uint32_t>(v)) * 16777619u;
     }
     return h;
@@ -166,7 +172,7 @@ uint64_t get_inter_domain_port_asic(const InterDomainPort& port) {
 }
 
 InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint32_t domain_id) {
-    const auto& vc2_rx = layout_of(port).receivers[2].at(0);
+    const auto vc2_rx = vc2_receiver_of(port);
     return InterDomainMetadata{
         .domain_id = domain_id,
         .vc2_receiver_channel_addr = vc2_rx.base_address,

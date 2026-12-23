@@ -52,8 +52,12 @@ using ChannelAllocator = std::function<RouterChannelLayout(
 using IsLocal = std::function<bool(const FabricNodeId&)>;
 
 // Addresses from the allocator, one local router at a time (every router without is_local). Link pairings come
-// from a separate pass.
-PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allocate, const IsLocal& is_local = {});
+// from a separate pass. `without_storage`: receivers the layouts leave out, which get no address.
+PhysicalGraph lower_to_physical(
+    ChannelGraph graph,
+    const ChannelAllocator& allocate,
+    const IsLocal& is_local = {},
+    const std::set<ChannelIndex>& without_storage = {});
 
 // Channel buffers that overlap in a laid-out router's L1, across all its VCs.
 std::vector<std::string> buffer_overlaps(const PhysicalGraph& graph, size_t slot_bytes);

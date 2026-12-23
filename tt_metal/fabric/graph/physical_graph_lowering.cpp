@@ -16,7 +16,11 @@
 
 namespace tt::tt_fabric::graph {
 
-PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allocate, const IsLocal& is_local) {
+PhysicalGraph lower_to_physical(
+    ChannelGraph graph,
+    const ChannelAllocator& allocate,
+    const IsLocal& is_local,
+    const std::set<ChannelIndex>& without_storage) {
     PhysicalGraph pg;
     static_cast<ChannelGraph&>(pg) = std::move(graph);
     const auto& g = pg.logical;
@@ -41,6 +45,14 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
         for (ChannelIndex c : g.routers[r].channels) {
             const auto& ch = g.channels[c];
             const bool sender = ch.kind == ChannelKind::Sender;
+            if (without_storage.contains(c)) {
+                TT_FATAL(
+                    !sender && layout.receivers[ch.vc].empty(),
+                    "fabric graph: {} {} holds no storage, but its router's layout has it",
+                    g.routers[r].id,
+                    channel_name(ch));
+                continue;
+            }
             const auto& built = sender ? layout.senders[ch.vc] : layout.receivers[ch.vc];
             const uint32_t i = sender ? pg.index_in_vc[c] : 0;
             TT_FATAL(

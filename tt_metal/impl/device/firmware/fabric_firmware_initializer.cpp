@@ -368,6 +368,8 @@ void FabricFirmwareInitializer::init(
         build_fabric_programs(/*parallel=*/false);
     } else {
         // The fabric manager launched the routers; build them again, uncompiled, for their channel layouts.
+        // They come out as the manager's only when this process has its fabric settings, TT_METAL_FABRIC_GRAPH_BUILDER
+        // included: on Blackhole it decides whether each router sizes its own channels.
         build_fabric_programs(/*parallel=*/false, {}, /*compile=*/false);
         log_info(tt::LogMetal, "Fabric initialized through Fabric Manager");
     }

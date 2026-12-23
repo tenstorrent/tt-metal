@@ -5,16 +5,22 @@
 #include "graph_fabric_build_session.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <set>
 #include <tuple>
 
 #include <enchantum/enchantum.hpp>
+#include <fmt/format.h>
 
 #include <tt-logger/tt-logger.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt_stl/assert.hpp>
 
+#include "channel_allocator.hpp"
+#include "channel_targets.hpp"
+#include "channel_inventory.hpp"
+#include "channel_layout.hpp"
 #include "fabric_graph_inputs.hpp"
 #include "fabric_wiring_rules.hpp"
 #include "graph_fabric_builder.hpp"
@@ -23,6 +29,7 @@
 #include "physical_graph_lowering.hpp"
 #include "ring_lowering.hpp"
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
+#include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 
@@ -61,6 +68,78 @@ std::map<MeshId, ExpressAxis> express_axes(const ControlPlane& control_plane) {
 std::set<MeshId> local_meshes(const ControlPlane& control_plane) {
     const auto bound = control_plane.get_local_mesh_id_bindings();
     return {bound.begin(), bound.end()};
+}
+
+// The routers this host owns, each sized from the channels its wiring gives it
+struct SizedRouters {
+    std::map<RouterKey, SizedRouter> routers;
+    std::set<ChannelIndex> without_storage;  // their receivers that nothing can reach
+};
+
+// Discovers the fabric's channels, then sizes the owned routers' and lays them out.
+SizedRouters size_routers(
+    const FabricContext& fabric_context,
+    const LogicalGraph& logical,
+    const WiringOptions& options,
+    const std::function<bool(const FabricNodeId&)>& owns,
+    const std::function<bool(const LogicalRouter&, uint32_t vc)>& runs_bubble_flow_control) {
+    const auto& builder = fabric_context.get_builder_context();
+    const auto& cfg = builder.get_fabric_router_config();
+    const auto& region = cfg.available_buffer_memory_regions.at(0);
+    const auto inventory = build_inventory(
+        logical,
+        InventoryOptions{
+            .vc2_forwards = options.vc_config.vc2_forwards,
+            .owns = owns,
+            .runs_bubble_flow_control = runs_bubble_flow_control});
+    const RouterBudget budget{
+        .buffer_base = static_cast<uint32_t>(region.get_start_address()),
+        .buffer_end = static_cast<uint32_t>(region.get_start_address() + region.get_size()),
+        .slot_bytes = static_cast<uint32_t>(cfg.channel_buffer_size_bytes)};
+
+    SizedRouters sized;
+    for (const auto& f : inventory.channels) {
+        if (f.owned && !f.needs_storage) {
+            sized.without_storage.insert(f.channel);
+        }
+    }
+    const TargetConditions conditions{
+        .max_payload_bytes = static_cast<uint32_t>(fabric_context.get_fabric_max_payload_size_bytes()),
+        .is_2d = is_2D_topology(fabric_context.get_fabric_topology()),
+        .has_rings = is_ring_or_torus(fabric_context.get_fabric_topology())};
+    const auto allocated = allocate_routers(inventory, depth_needs(inventory, conditions), budget.slots());
+    for (const auto& [router, allocation] : allocated) {
+        const auto& registers = builder.get_stream_assignment(router.node.mesh_id);
+        sized.routers.emplace(router, lay_out(allocation, inventory.wire, budget, registers));
+    }
+    log_info(
+        tt::LogFabric,
+        "fabric graph: {} routers sized per router, {} slots of {} B each; {}; {}",
+        sized.routers.size(),
+        budget.slots(),
+        budget.slot_bytes,
+        describe_targets(conditions),
+        describe_shortfall(allocated));
+    return sized;
+}
+
+// Puts the sized routers' senders where their layouts have them, instead of at stock's positions among its spare slots.
+void take_sender_positions(ChannelGraph& g, const std::map<RouterKey, SizedRouter>& sized) {
+    for (RouterIndex r = 0; r < g.logical.routers.size(); ++r) {
+        const auto it = sized.find(router_key(g.logical.routers[r]));
+        if (it == sized.end()) {
+            continue;
+        }
+        for (uint32_t vc = 0; vc < g.sender_counts[r].size(); ++vc) {
+            g.sender_counts[r][vc] = static_cast<uint32_t>(it->second.layout.senders[vc].size());
+        }
+        for (ChannelIndex c : g.logical.channels_of(r, ChannelKind::Sender)) {
+            g.index_in_vc[c] = it->second.sender_index.at(channel_key(g.logical, c));
+        }
+    }
+    std::erase_if(g.legacy_slots, [&](const LegacySlot& slot) {
+        return sized.contains(router_key(g.logical.routers[slot.router]));
+    });
 }
 
 // the graph's link peers are the control plane's, down to the eth channel
@@ -241,11 +320,17 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         }
         fabric_context.get_builder_context().set_inter_domain_ports(std::move(api_ports));
     }
+    const bool per_router = fabric_context.sizes_channels_per_router();
+    log_info(
+        tt::LogFabric,
+        "fabric graph: channels sized {}",
+        per_router ? "per router" : "by the stock allocator (not Blackhole, or channel trimming is on)");
     WiringOptions options{
         .topology = topology,
         .vc_config = fabric_context.get_builder_context().get_intermesh_vc_config(),
         .express_axis = express_axis,
         .wrap_around_meshes = wrap_around_meshes,
+        .only_turns_routes_take = per_router,
         .ring_queries = [&control_plane](const FabricNodeId& node) {
             return make_protected_ring_queries(control_plane, node);
         }};
@@ -276,20 +361,50 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     if (inter_domain) {
         record_planes_and_splits(fabric_context, logical);
     }
-
-    // channel graph: each router's slots, and which senders enter a protected ring
-    auto channels = lower_to_channels(std::move(logical), topology);
-    legacy_stock_sender_counts(channels, options);  // stock-sized routers until #65720
-    mark_ring_entries(channels, options);
-    // the router builder's own question (FabricContext::router_needs_deadlock_avoidance)
-    const auto deadlock_avoidance = [&](RouterIndex r) {
-        const auto& port = channels.logical.routers[r].port;
+    // where the builder runs bubble flow control: deadlock avoidance on the router's port, on the VCs that use it
+    const auto runs_deadlock_avoidance = [&](const LogicalRouter& router) {
+        const auto& port = router.port;
         return fabric_context.router_needs_deadlock_avoidance(
             control_plane,
             port.node,
             control_plane.routing_direction_to_eth_direction(*port.direction),
             port.capability);
     };
+    std::map<std::pair<FabricNodeId, RoutingDirection>, std::vector<chan_id_t>> perimeter_chans;
+    for (const auto& p : perimeter_) {
+        perimeter_chans[{p.node, *p.direction}].push_back(p.eth_chan);
+    }
+    for (const auto& p : domain_ports) {
+        perimeter_chans[{p.port.node, *p.port.direction}].push_back(p.eth_chan);
+    }
+    const auto live_eth_chans = [&](const FabricNodeId& node, RoutingDirection d) {
+        const auto it = perimeter_chans.find({node, d});
+        return it != perimeter_chans.end() ? it->second
+                                           : control_plane.get_active_fabric_eth_routing_planes_in_direction(node, d);
+    };
+    // this host's chips: its meshes, and of a mesh split across hosts only the chips of its host rank
+    const auto& mesh_graph = control_plane.get_mesh_graph();
+    const auto host_rank = control_plane.get_local_host_rank_id_binding();
+    const auto owns = [local = local_meshes(control_plane), &mesh_graph, host_rank](const FabricNodeId& node) {
+        if (!local.contains(node.mesh_id)) {
+            return false;
+        }
+        const auto rank = mesh_graph.get_host_rank_for_chip(node.mesh_id, node.chip_id);
+        return !rank.has_value() || *rank == host_rank;
+    };
+    SizedRouters sized;
+    if (per_router) {
+        sized = size_routers(fabric_context, logical, options, owns, [&](const LogicalRouter& router, uint32_t vc) {
+            return builder_config::bubble_flow_control_enabled_on_vc(vc, topology) && runs_deadlock_avoidance(router);
+        });
+    }
+
+    // channel graph: each router's slots, and which senders enter a protected ring
+    auto channels = lower_to_channels(std::move(logical), topology);
+    legacy_stock_sender_counts(channels, options);  // for the routers that keep stock's sizes
+    take_sender_positions(channels, sized.routers);
+    mark_ring_entries(channels, options);
+    const auto deadlock_avoidance = [&](RouterIndex r) { return runs_deadlock_avoidance(channels.logical.routers[r]); };
     const auto runs_bubble_flow_control = [&](RouterIndex r, uint32_t vc) {
         return deadlock_avoidance(r) && builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
     };
@@ -306,34 +421,27 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         "bubble flow control",
         bubble_flow_control_problems(channels.logical, channels.enters_ring, vc_runs_bubble_flow_control));
 
-    // physical: addresses from the stock allocator, then the legacy link pairings
+    // physical: addresses from each router's own layout, else from the stock allocator; then the legacy link pairings
     const auto& reference = stock_allocator(fabric_context);
     // only this host's meshes: the reference is sized for them, and other hosts' receivers come from the exchange
     graph_ = lower_to_physical(
         std::move(channels),
         [&](const LogicalRouter& router, const auto& sender_counts) {
+            if (const auto own = sized.routers.find(router_key(router)); own != sized.routers.end()) {
+                return own->second.layout;
+            }
             auto layout = FabricStaticSizedChannelsAllocator(reference, sender_counts).get_layout();
             assign_registers_by_position(
                 layout, fabric_context.get_builder_context().get_stream_assignment(router.port.node.mesh_id));
             return layout;
         },
-        [local = local_meshes(control_plane)](const FabricNodeId& node) { return local.contains(node.mesh_id); });
-    std::map<std::pair<FabricNodeId, RoutingDirection>, std::vector<chan_id_t>> perimeter_chans;
-    for (const auto& p : perimeter_) {
-        perimeter_chans[{p.node, *p.direction}].push_back(p.eth_chan);
-    }
-    for (const auto& p : domain_ports) {
-        perimeter_chans[{p.port.node, *p.port.direction}].push_back(p.eth_chan);
-    }
+        [local = local_meshes(control_plane)](const FabricNodeId& node) { return local.contains(node.mesh_id); },
+        sized.without_storage);
     throw_if_any(
         "channel buffer",
         buffer_overlaps(
             *graph_, fabric_context.get_builder_context().get_fabric_router_config().channel_buffer_size_bytes));
-    graph_->eth_chans = bind_eth_channels(graph_->logical, [&](const FabricNodeId& node, RoutingDirection d) {
-        const auto it = perimeter_chans.find({node, d});
-        return it != perimeter_chans.end() ? it->second
-                                           : control_plane.get_active_fabric_eth_routing_planes_in_direction(node, d);
-    });
+    graph_->eth_chans = bind_eth_channels(graph_->logical, live_eth_chans);
     check_link_peers(*graph_, control_plane);
     graph_->links = legacy_link_pairings(graph_->logical, topology, wrap_around_meshes);
     graph_->handshake_masters = legacy_handshake_masters(graph_->logical, graph_->eth_chans);
@@ -359,6 +467,5 @@ std::unique_ptr<FabricBuilder> GraphFabricBuildSession::make_device_builder(
     }
     return std::make_unique<GraphFabricBuilder>(device, program, fabric_context, dispatch_core_type, *graph_);
 }
-
 
 }  // namespace tt::tt_fabric::graph
