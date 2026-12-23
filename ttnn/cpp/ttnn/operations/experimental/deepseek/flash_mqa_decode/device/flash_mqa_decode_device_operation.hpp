@@ -19,6 +19,8 @@ namespace ttnn::operations::experimental::deepseek::flash_mqa_decode {
 
 // The SDPA custom matmul works on (8, 32) Q tiles: one tile row of 8 heads per core.
 inline constexpr uint32_t kHeadsPerCore = 8;
+// Words before the keys in a row of fused_lightning_select_kv's picks: {count, 3 unused}.
+inline constexpr uint32_t kPicksHeaderWords = 4;
 
 struct FlashMqaDecodeDeviceOperation {
     struct operation_attributes_t {
@@ -56,6 +58,12 @@ struct FlashMqaDecodeDeviceOperation {
         std::optional<Tensor> sin;
         // num_rows > 1: the block's new kv rows (TILE [1, 1, 32, head_dim], row j = block row j).
         std::optional<Tensor> new_kv;
+        // Token rows: fused_lightning_select_kv's picks_output and the cache's page table; kv is then the paged
+        // ROW_MAJOR cache [blocks, 1, block_size, head_dim] and token j attends the rows of its first n_j picks.
+        std::optional<Tensor> picks;
+        std::optional<Tensor> page_table;
+        // With picks: the picked rows, fetched ahead (mla.qkv_decode's mqa_rows); its cores run the op.
+        std::optional<Tensor> kv_rows;
     };
 
     // Token-rows mode: num_rows > 1 and no new_kv. q is [1, 1, num_rows * heads, head_dim] with token j's heads at rows
@@ -114,6 +122,9 @@ ttnn::Tensor flash_mqa_decode(
     uint32_t num_rows = 1,
     bool dense_selected = false,
     uint32_t row_groups = 0,
-    uint32_t head_dim_v = 0);
+    uint32_t head_dim_v = 0,
+    const std::optional<ttnn::Tensor>& picks = std::nullopt,
+    const std::optional<ttnn::Tensor>& page_table = std::nullopt,
+    const std::optional<ttnn::Tensor>& kv_rows = std::nullopt);
 
 }  // namespace ttnn::prim

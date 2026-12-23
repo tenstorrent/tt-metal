@@ -87,6 +87,10 @@ Tensor flash_mqa_decode(
     uint32_t num_rows = 1,
     bool dense_selected = false,
     uint32_t row_groups = 0,
-    uint32_t head_dim_v = 0);
+    uint32_t head_dim_v = 0,
+    const std::optional<Tensor>& picks = std::nullopt,
+    const std::optional<Tensor>& page_table = std::nullopt,
+    // with picks: the rows are already here (mla.qkv_decode's mqa_rows), in L1 on this op's cores
+    const std::optional<Tensor>& kv_rows = std::nullopt);
 
 }  // namespace ttnn::experimental::deepseek

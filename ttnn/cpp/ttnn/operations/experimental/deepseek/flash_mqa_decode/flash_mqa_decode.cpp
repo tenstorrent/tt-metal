@@ -28,7 +28,10 @@ Tensor flash_mqa_decode(
     uint32_t num_rows,
     bool dense_selected,
     uint32_t row_groups,
-    uint32_t head_dim_v) {
+    uint32_t head_dim_v,
+    const std::optional<Tensor>& picks,
+    const std::optional<Tensor>& page_table,
+    const std::optional<Tensor>& kv_rows) {
     return ttnn::prim::flash_mqa_decode(
         q,
         kv,
@@ -49,7 +52,10 @@ Tensor flash_mqa_decode(
         num_rows,
         dense_selected,
         row_groups,
-        head_dim_v);
+        head_dim_v,
+        picks,
+        page_table,
+        kv_rows);
 }
 
 }  // namespace ttnn::experimental::deepseek

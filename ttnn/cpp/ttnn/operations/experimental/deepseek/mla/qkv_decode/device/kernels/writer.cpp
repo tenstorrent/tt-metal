@@ -41,7 +41,7 @@ using namespace tt::tt_fabric::linear::experimental;
 
 namespace {
 constexpr uint32_t CB_X = 0, CB_P1_OUT = 2, CB_ROW = 3, CB_Q_OUT = 14, CB_KV_OUT = 18, CB_POS = 19, CB_IK_OUT = 26,
-                   CB_QN_ROW = 27, CB_A_OUT = 30, CB_PART = 11;
+                   CB_QN_ROW = 27, CB_A_OUT = 30, CB_PART = 11, CB_SCALE_Q = 6, CB_CS = 12, CB_TRANS = 13;
 constexpr uint32_t kHalfRowBytes = 32;
 constexpr uint32_t kFaceBytes = 16 * 16 * 2;  // a bf16 face; face 1's row 0 starts here
 
@@ -91,6 +91,10 @@ void kernel_main() {
     constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
     constexpr uint32_t heads = get_named_compile_time_arg_val("heads");
     constexpr uint32_t kRowTileBytes = 64 * tokens;  // a [T, 32] bf16 row tile
+    constexpr uint32_t norm_core = get_named_compile_time_arg_val("norm_core");  // n_cores: none
+    constexpr uint32_t sq_sem = get_named_compile_time_arg_val("sq_sem");
+    constexpr uint32_t cs_sem = get_named_compile_time_arg_val("cs_sem");
+    constexpr uint32_t cs_root = get_named_compile_time_arg_val("cs_root");
 
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto w1_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -110,6 +114,7 @@ void kernel_main() {
     constexpr auto iwo_args = TensorAccessorArgs<ipt_args.next_compile_time_args_offset()>();
     constexpr auto qr_args = TensorAccessorArgs<iwo_args.next_compile_time_args_offset()>();
     constexpr auto qi_args = TensorAccessorArgs<qr_args.next_compile_time_args_offset()>();
+    constexpr auto wuk_args = TensorAccessorArgs<qi_args.next_compile_time_args_offset()>();
 
     uint32_t arg = 0;
     const uint32_t num_p1 = get_arg_val<uint32_t>(arg++);
@@ -140,7 +145,10 @@ void kernel_main() {
     // a K piece of a column (part > 0) goes to the column's owner, which multicasts the finished column
     const uint32_t num_row_p1 = part > 0 ? 0u : num_p1;
     const uint32_t x_addr = get_arg_val<uint32_t>(arg++);
-    arg += 6;  // w_qkv_a, w_q_b, kv_gamma, cos, sin, trans_mat: the reader's
+    arg += 3;  // w_qkv_a, w_q_b, kv_gamma: the reader's
+    const uint32_t cos_addr = get_arg_val<uint32_t>(arg++);
+    const uint32_t sin_addr = get_arg_val<uint32_t>(arg++);
+    const uint32_t trans_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t cache_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t pos_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t q_addr = get_arg_val<uint32_t>(arg++);
@@ -152,6 +160,7 @@ void kernel_main() {
     const uint32_t qr_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t qi_addr = get_arg_val<uint32_t>(arg++);
     arg += 1;  // w_uk: the reader's
+    arg += 4;  // mqa_picks, mqa_page_table, mqa_rows, this core's index among their cores: the reader's
     const uint32_t mc_start_x = get_arg_val<uint32_t>(arg++);
     const uint32_t mc_start_y = get_arg_val<uint32_t>(arg++);
     const uint32_t mc_end_x = get_arg_val<uint32_t>(arg++);
@@ -240,6 +249,33 @@ void kernel_main() {
     // A multicast rectangle is given start-to-end in the direction the NoC routes.
     const uint64_t mc_base = noc_index == 0 ? get_noc_multicast_addr(mc_start_x, mc_start_y, mc_end_x, mc_end_y, 0)
                                             : get_noc_multicast_addr(mc_end_x, mc_end_y, mc_start_x, mc_start_y, 0);
+    if (core_index == cs_root) {
+        // ---- cos, sin, trans_mat: read once, multicast into every core's CBs (every core reading them queues on
+        // the few banks that hold these tiles), then cs_sem ----
+        const auto cos_t = TensorAccessor(cos_args, cos_addr);
+        const auto sin_t = TensorAccessor(sin_args, sin_addr);
+        const auto trans = TensorAccessor(trans_args, trans_addr);
+        const uint32_t cs_l1 = CircularBuffer(CB_CS).get_write_ptr();  // this RISC never pushes: the base
+        const uint32_t trans_l1 = CircularBuffer(CB_TRANS).get_write_ptr();
+        const uint32_t tile_bytes = get_tile_size(CB_CS);
+        for (uint32_t r = 0; r < rope_t; ++r) {
+            noc_async_read_page(r, cos_t, cs_l1 + r * tile_bytes);
+            noc_async_read_page(r, sin_t, cs_l1 + (rope_t + r) * tile_bytes);
+        }
+        noc_async_read_page(0, trans, trans_l1);
+        noc_async_read_barrier();
+        const uint32_t sem = get_semaphore(cs_sem);
+        if constexpr (n_cores > 1) {
+            noc_async_write_multicast(cs_l1, mc_base | cs_l1, 2 * rope_t * tile_bytes, n_cores - 1);
+            noc_async_write_multicast(trans_l1, mc_base | trans_l1, get_tile_size(CB_TRANS), n_cores - 1);
+            noc_async_write_barrier();
+        }
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 1);
+        if constexpr (n_cores > 1) {
+            noc_semaphore_set_multicast(sem, mc_base | sem, n_cores - 1);
+            noc_async_write_barrier();
+        }
+    }
     if constexpr (x_bytes > 0) {
         if (core_index == 0) {
             // ---- x: read once, multicast into every core's CB_X (the same address everywhere), then x_sem ----
@@ -362,6 +398,21 @@ void kernel_main() {
         forward(row + col_base * kRowTileBytes, me, ring_size);  // this chip's own run, last
     }
 #endif
+
+    if constexpr (norm_core < n_cores) {
+        if (core_index == norm_core) {  // s_q into every core's CB_SCALE_Q, then sq_sem
+            CircularBuffer cb_sq(CB_SCALE_Q);
+            cb_sq.wait_front(1);
+            const uint32_t sq_l1 = cb_sq.get_read_ptr();
+            const uint32_t sem = get_semaphore(sq_sem);
+            noc_async_write_multicast(sq_l1, mc_base | sq_l1, get_tile_size(CB_SCALE_Q), n_cores - 1);
+            noc_async_write_barrier();
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 1);
+            noc_semaphore_set_multicast(sem, mc_base | sem, n_cores - 1);
+            noc_async_write_barrier();
+            cb_sq.pop_front(1);
+        }
+    }
 
     // ---- q: row 0 of each finished tile into the q row ----
     const uint32_t qn_row = CircularBuffer(CB_QN_ROW).get_write_ptr();  // the same address on every core

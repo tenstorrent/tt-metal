@@ -81,6 +81,11 @@ void bind_qkv_decode(nb::module_& mod) {
                 (row ``t * heads + h``: token t, head h); ``idx_w_out`` is ``[cores, 1, T, idx_w_heads]`` and
                 ``idx_q_replica`` ``[cores, T * ring * idx_q_heads, 1, idx_head_dim]`` (token t's heads at rows
                 ``[t * ring * idx_q_heads, ...)``): fused_lightning_select_kv's Sq = T inputs.
+            mqa_picks, mqa_page_table, mqa_rows, mqa_s_blocks: fetch the kv rows flash_mqa_decode attends next while
+                this op runs (num_tokens > 1, no indexer key: the picks must be there before the op). ``mqa_picks`` /
+                ``mqa_page_table`` are its ``picks`` / ``page_table`` and ``mqa_rows`` its ``kv_rows``: ROW_MAJOR
+                bfloat16 HEIGHT_SHARDED in L1, each core's chunks of 64 rows one after another. A row this call writes
+                may arrive with its old value; flash_mqa_decode re-reads each token's last num_tokens rows.
 
         Returns:
             [q ``[1, 1, 1, heads * qk_head_dim]`` (q_heads_tiled: q_nope), q_a ``[1, 1, 1, q_lora]`` (unnormalized;
@@ -121,7 +126,11 @@ void bind_qkv_decode(nb::module_& mod) {
         nb::arg("cluster_axis") = 0,
         nb::arg("qkv_a_split") = false,
         nb::arg("w_uk") = nb::none(),
-        nb::arg("num_tokens") = 1);
+        nb::arg("num_tokens") = 1,
+        nb::arg("mqa_picks") = nb::none(),
+        nb::arg("mqa_page_table") = nb::none(),
+        nb::arg("mqa_rows") = nb::none(),
+        nb::arg("mqa_s_blocks") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::mla::detail

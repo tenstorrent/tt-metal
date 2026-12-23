@@ -87,6 +87,14 @@ void bind_flash_mqa_decode(::nanobind::module_& mod) {
             head_dim_v (int): V's width, the first ``head_dim_v`` columns of each K row (MLA: K = ``[latent | rope]``,
                 V = the latent); 0 (default) is ``head_dim`` (K == V). Single-row and token-rows modes only.
 
+            picks (Optional[ttnn.Tensor]): token rows only, with ``page_table``: ``fused_lightning_select_kv``'s
+                ``picks_output``. ``kv`` is then the paged ROW_MAJOR cache ``[blocks, 1, block_size, head_dim]`` and
+                token ``j`` attends the cache rows of its first ``n_j`` picks, read straight from the cache.
+            page_table (Optional[ttnn.Tensor]): int32 ``[1, max_blocks]``, the cache block of each block of keys.
+            kv_rows (Optional[ttnn.Tensor]): with ``picks``: the picked rows, already in L1 (``mla.qkv_decode``'s
+                ``mqa_rows``), HEIGHT_SHARDED over ``num_rows * head groups * num_s_blocks`` cores, which then run the
+                op. Only each token's last ``num_rows`` rows (the step's own) are read from ``kv``.
+
         Returns:
             ttnn.Tensor: ``[1, 1, heads, head_dim_v]`` bfloat16 row-major (block mode: see ``num_rows``).
         )doc",
@@ -111,7 +119,10 @@ void bind_flash_mqa_decode(::nanobind::module_& mod) {
         nb::arg("num_rows") = 1,
         nb::arg("dense_selected") = false,
         nb::arg("row_groups") = 0,
-        nb::arg("head_dim_v") = 0);
+        nb::arg("head_dim_v") = 0,
+        nb::arg("picks") = std::nullopt,
+        nb::arg("page_table") = std::nullopt,
+        nb::arg("kv_rows") = std::nullopt);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::detail

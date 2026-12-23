@@ -340,6 +340,15 @@ WidthShardedAllReduceMeshWorkloadFactory::create_coalesced_at(
     const uint32_t link_pages = reducers_per_link * group_pages;
     const uint32_t group_bytes = group_pages * face_bytes;
     const uint32_t num_reducers = num_links * reducers_per_link;
+    // The sum is elementwise over raw bytes, so the reducers view a group as the tallest tiles that divide it: a
+    // 32x32 tile adds 32 faces in one operation.
+    uint32_t sum_tile_faces = TILE_HEIGHT;
+    while (group_pages % sum_tile_faces != 0) {
+        sum_tile_faces /= 2;
+    }
+    const Tile sum_tile({sum_tile_faces, TILE_WIDTH}, false);
+    const uint32_t sum_tile_bytes = sum_tile.get_tile_size(df);
+    const uint32_t group_tiles = group_pages / sum_tile_faces;
 
     auto sub_device_cores = mesh_device->worker_cores(
         tt::tt_metal::HalProgrammableCoreType::TENSIX, sub_device_id.value_or(mesh_device->get_sub_device_ids().at(0)));
@@ -379,23 +388,23 @@ WidthShardedAllReduceMeshWorkloadFactory::create_coalesced_at(
             .set_page_size(reserved_packet_header_CB_index, packet_header_size_bytes));
 
     // Reducer CBs
-    const uint32_t reduction_cb_pages = 2u * ring_size * group_pages;
+    const uint32_t reduction_cb_tiles = 2u * ring_size * group_tiles;
     const uint32_t reduction_cb_index = tt::CBIndex::c_1;
     auto cb_reduction = tt::tt_metal::CreateCircularBuffer(
         program,
         reducer_core_range,
-        tt::tt_metal::CircularBufferConfig(reduction_cb_pages * face_bytes, {{reduction_cb_index, df}})
-            .set_page_size(reduction_cb_index, face_bytes)
-            .set_tile_dims(reduction_cb_index, face)
+        tt::tt_metal::CircularBufferConfig(reduction_cb_tiles * sum_tile_bytes, {{reduction_cb_index, df}})
+            .set_page_size(reduction_cb_index, sum_tile_bytes)
+            .set_tile_dims(reduction_cb_index, sum_tile)
             .set_globally_allocated_address(*scratch->buffer()));
 
     const uint32_t out_cb_index = tt::CBIndex::c_2;
     auto cb_out = tt::tt_metal::CreateCircularBuffer(
         program,
         reducer_core_range,
-        tt::tt_metal::CircularBufferConfig(group_pages * face_bytes, {{out_cb_index, df}})
-            .set_page_size(out_cb_index, face_bytes)
-            .set_tile_dims(out_cb_index, face));
+        tt::tt_metal::CircularBufferConfig(group_tiles * sum_tile_bytes, {{out_cb_index, df}})
+            .set_page_size(out_cb_index, sum_tile_bytes)
+            .set_tile_dims(out_cb_index, sum_tile));
 
     constexpr uint32_t kMetaPageBytes = 64;
     const uint32_t meta_cb_index = tt::CBIndex::c_4;
@@ -450,7 +459,7 @@ WidthShardedAllReduceMeshWorkloadFactory::create_coalesced_at(
         tt::tt_metal::DataMovementConfig{
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
             .noc = tt::tt_metal::NOC::NOC_1,
-            .compile_args = {reduction_cb_index, meta_cb_index, ring_size, group_pages}});
+            .compile_args = {reduction_cb_index, meta_cb_index, ring_size, group_tiles}});
     tt::tt_metal::SetRuntimeArgs(
         program,
         reducer_reader_kernel_id,
@@ -465,7 +474,7 @@ WidthShardedAllReduceMeshWorkloadFactory::create_coalesced_at(
         "reduction_coalesced.cpp",
         reducer_core_range,
         tt::tt_metal::ComputeConfig{
-            .compile_args = {reduction_cb_index, out_cb_index, meta_cb_index, ring_size, group_pages}});
+            .compile_args = {reduction_cb_index, out_cb_index, meta_cb_index, ring_size, group_tiles}});
 
     const auto reducer_writer_kernel_id = tt::tt_metal::CreateKernel(
         program,
@@ -475,7 +484,7 @@ WidthShardedAllReduceMeshWorkloadFactory::create_coalesced_at(
         tt::tt_metal::DataMovementConfig{
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
             .noc = tt::tt_metal::NOC::NOC_0,
-            .compile_args = {out_cb_index, group_pages}});
+            .compile_args = {out_cb_index, group_tiles}});
     tt::tt_metal::SetCommonRuntimeArgs(
         program, reducer_writer_kernel_id, {static_cast<uint32_t>(output_tensor.buffer()->address())});
 

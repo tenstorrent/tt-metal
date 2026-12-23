@@ -96,8 +96,10 @@ ALWI void scale_tile(uint32_t src, uint32_t idx, uint32_t scale_cb, uint32_t out
 // eps) of G = sum src @ src^T on the whole tile in DEST (as tokens == 1 does on [0][0]; |G| keeps the cross-token
 // entries finite), into CB_TMP; R * I (CB_ROT); then @ ONES spreads each diagonal entry along its row. Every step
 // after DEST is exact on R's TF32 value, the operand the tokens == 1 scaling multiplies by too.
-template <uint32_t count, uint32_t tokens>
-ALWI void rms_scale(uint32_t src, uint32_t scale_cb, uint32_t inv_n_bits, uint32_t eps_bits) {
+// for_tiles(add) calls add(t) for every t in [0, count), in any order (it may wait for the tiles as they land).
+template <uint32_t tokens, typename ForTiles>
+ALWI void rms_scale_over(
+    uint32_t src, uint32_t scale_cb, uint32_t inv_n_bits, uint32_t eps_bits, const ForTiles& for_tiles) {
     CircularBuffer out(scale_cb);
     reconfig_full_operand(src, src);
     pack_reconfig_data_format<true>(tokens > 1 ? CB_TMP : scale_cb);
@@ -106,9 +108,7 @@ ALWI void rms_scale(uint32_t src, uint32_t scale_cb, uint32_t inv_n_bits, uint32
         CircularBuffer gram(CB_TMP), diag(CB_ROT);
         gram.reserve_back(1);
         tile_regs_acquire();
-        for (uint32_t t = 0; t < count; ++t) {
-            matmul_tiles(src, src, t, t, 0);
-        }
+        for_tiles([&](uint32_t t) { matmul_tiles(src, src, t, t, 0); });
         abs_tile_init();
         abs_tile(0);
         binop_with_scalar_tile_init();
@@ -137,9 +137,7 @@ ALWI void rms_scale(uint32_t src, uint32_t scale_cb, uint32_t inv_n_bits, uint32
     } else {
         out.reserve_back(1);
         tile_regs_acquire();
-        for (uint32_t t = 0; t < count; ++t) {
-            matmul_tiles(src, src, t, t, 0);
-        }
+        for_tiles([&](uint32_t t) { matmul_tiles(src, src, t, t, 0); });
         binop_with_scalar_tile_init();
         mul_unary_tile(0, inv_n_bits);
         add_unary_tile(0, eps_bits);
@@ -151,6 +149,15 @@ ALWI void rms_scale(uint32_t src, uint32_t scale_cb, uint32_t inv_n_bits, uint32
     pack_tile(0, scale_cb);
     tile_regs_release();
     out.push_back(1);
+}
+
+template <uint32_t count, uint32_t tokens>
+ALWI void rms_scale(uint32_t src, uint32_t scale_cb, uint32_t inv_n_bits, uint32_t eps_bits) {
+    rms_scale_over<tokens>(src, scale_cb, inv_n_bits, eps_bits, [](const auto& add) {
+        for (uint32_t t = 0; t < count; ++t) {
+            add(t);
+        }
+    });
 }
 
 // out_cb += src[idx] * cos_r + (src[idx] @ trans_mat) * sin_r: the interleaved pairs of the tile rotated in place.
@@ -214,6 +221,8 @@ void kernel_main() {
     constexpr uint32_t qa_stream = get_named_compile_time_arg_val("qa_stream");
     constexpr uint32_t per_t = get_named_compile_time_arg_val("per_t");
     constexpr uint32_t ring = get_named_compile_time_arg_val("idx_ring_size");
+    constexpr uint32_t n_cores = get_named_compile_time_arg_val("n_cores");
+    constexpr uint32_t norm_core = get_named_compile_time_arg_val("norm_core");  // n_cores: none
 
     uint32_t arg = 0;
     const uint32_t num_p1 = get_arg_val<uint32_t>(arg++);
@@ -231,7 +240,8 @@ void kernel_main() {
         ik[s] = get_arg_val<uint32_t>(arg++);
     }
     const uint32_t num_a = get_arg_val<uint32_t>(arg++);
-    arg += 2;  // a_first, core index
+    arg += 1;  // a_first
+    const bool is_norm = get_arg_val<uint32_t>(arg++) == norm_core;
     const uint32_t k0 = get_arg_val<uint32_t>(arg++);
     const uint32_t k1 = get_arg_val<uint32_t>(arg++);
     const uint32_t part = get_arg_val<uint32_t>(arg++);  // > 0: K piece `part` of a column, summed by its owner
@@ -287,7 +297,7 @@ void kernel_main() {
         cb_x.pop_front(k_tiles);
     }
 
-    if (num_q > 0 || num_kv > 0 || num_ik > 0) {
+    if (num_q > 0 || num_kv > 0 || num_ik > 0 || is_norm) {
         cb_cs.wait_front(2 * rope_t);
         cb_trans.wait_front(1);
         if constexpr (tokens > 1) {  // the per-row norms' identity and ones tiles, kept to the end of phase 2
@@ -296,14 +306,9 @@ void kernel_main() {
         }
 
         // ---- phase 2: q ----
-        if (num_q > 0 && qa_stream) {
-            cb_wqb.wait_front(q_lora_t * t_q);
-            reconfig_full_operand(CB_WQB, CB_QA);
-            pack_reconfig_data_format<true>(CB_MM);
-            matmul_init(CB_QA, CB_WQB, /*transpose=*/0);
-            cb_mm.reserve_back(num_q);
-            tile_regs_acquire();
-            uint32_t have = 0;  // q_a tiles landed (each at its place k in CB_QA)
+        // f(k) for every q_a tile k (at its place in CB_QA), a chip's run at a time as the runs land
+        const auto for_landed_qa = [&](const auto& f) {
+            uint32_t have = 0;
             for (uint32_t m = 0; m < ring; ++m) {
                 const uint32_t lo = ((chip + 1 + m) % ring) * per_t;
                 const uint32_t hi = lo + per_t < q_lora_t ? lo + per_t : q_lora_t;
@@ -313,11 +318,28 @@ void kernel_main() {
                 have += hi - lo;
                 cb_qa.wait_front(have);
                 for (uint32_t k = lo; k < hi; ++k) {
-                    for (uint32_t j = 0; j < num_q; ++j) {
-                        matmul_tiles(CB_QA, CB_WQB, k, k * t_q + j, j);
-                    }
+                    f(k);
                 }
             }
+        };
+        if constexpr (norm_core < n_cores) {
+            if (is_norm) {  // no q tiles here: q_a's scale for the cores that have them (the writer multicasts it)
+                rms_scale_over<tokens>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits, for_landed_qa);
+                cb_qa.pop_front(q_lora_t);
+            }
+        }
+        if (num_q > 0 && qa_stream) {
+            cb_wqb.wait_front(q_lora_t * t_q);
+            reconfig_full_operand(CB_WQB, CB_QA);
+            pack_reconfig_data_format<true>(CB_MM);
+            matmul_init(CB_QA, CB_WQB, /*transpose=*/0);
+            cb_mm.reserve_back(num_q);
+            tile_regs_acquire();
+            for_landed_qa([&](uint32_t k) {
+                for (uint32_t j = 0; j < num_q; ++j) {
+                    matmul_tiles(CB_QA, CB_WQB, k, k * t_q + j, j);
+                }
+            });
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < num_q; ++j) {
@@ -326,7 +348,9 @@ void kernel_main() {
             tile_regs_release();
             cb_mm.push_back(num_q);
             cb_wqb.pop_front(q_lora_t * t_q);
-            rms_scale<q_lora_t, tokens>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);
+            if constexpr (norm_core == n_cores) {
+                rms_scale<q_lora_t, tokens>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);
+            }
         } else if (num_q > 0) {
             cb_qa.wait_front(q_lora_t);
             rms_scale<q_lora_t, tokens>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);

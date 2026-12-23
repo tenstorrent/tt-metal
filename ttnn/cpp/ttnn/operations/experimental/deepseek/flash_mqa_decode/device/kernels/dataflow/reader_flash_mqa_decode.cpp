@@ -36,6 +36,13 @@ void kernel_main() {
     constexpr uint32_t cb_cs_raw = get_named_compile_time_arg_val("cb_cs_raw");
     constexpr bool io_tile = get_named_compile_time_arg_val("io_tile") == 1;  // q (and the output) in 32x32 tiles
     constexpr uint32_t cb_q_in = get_named_compile_time_arg_val("cb_q_in");
+    // kv is a paged cache: this core's replica of the picks names the keys each token attends, in order.
+    constexpr bool has_picks = get_named_compile_time_arg_val("has_picks") == 1;
+    constexpr uint32_t picks_row_words = get_named_compile_time_arg_val("picks_row_words");
+    constexpr uint32_t picks_header_words = get_named_compile_time_arg_val("picks_header_words");
+    constexpr uint32_t kv_block_size = get_named_compile_time_arg_val("kv_block_size");
+    constexpr uint32_t page_table_bytes = get_named_compile_time_arg_val("page_table_bytes");
+    constexpr uint32_t cb_page_table = get_named_compile_time_arg_val("cb_page_table");
 
     constexpr auto q_args = TensorAccessorArgs<0>();
     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
@@ -43,6 +50,9 @@ void kernel_main() {
     constexpr auto lengths_args = TensorAccessorArgs<selected_args.next_compile_time_args_offset()>();
     constexpr auto cos_args = TensorAccessorArgs<lengths_args.next_compile_time_args_offset()>();
     constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();
+    constexpr auto page_table_args = TensorAccessorArgs<sin_args.next_compile_time_args_offset()>();
+    constexpr auto out_args = TensorAccessorArgs<page_table_args.next_compile_time_args_offset()>();
+    constexpr uint32_t num_tokens = get_named_compile_time_arg_val("num_tokens");  // > 1: token rows
 
     uint32_t arg_idx = 0;
     const uint32_t q_addr = get_arg_val<uint32_t>(arg_idx++);
@@ -57,6 +67,9 @@ void kernel_main() {
     // row.
     const uint32_t token = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t token_base_tile_row = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t picks_addr = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t page_table_addr = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t out_addr = get_arg_val<uint32_t>(arg_idx++);
 
     constexpr uint32_t k_chunk_tiles = Sk_chunk_t * DHt;
 
@@ -65,6 +78,11 @@ void kernel_main() {
     constexpr uint32_t num_lengths = has_selected_first_row ? 4 : (has_ring_offset ? 3 : 2);
     // the page's first 2 * (token + 1) words (a 16 B-aligned read from the page start)
     noc_async_read(lengths_reader.get_noc_addr(0), lengths_l1, (num_lengths + 2 * token) * sizeof(uint32_t));
+    uint32_t table_l1 = 0;
+    if constexpr (has_picks) {
+        table_l1 = get_write_ptr(cb_page_table);
+        noc_async_read(TensorAccessor(page_table_args, page_table_addr).get_noc_addr(0), table_l1, page_table_bytes);
+    }
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* lengths_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lengths_l1) + 2 * token;
     const flash_mqa_decode::Lengths lengths =
@@ -146,9 +164,33 @@ void kernel_main() {
             uint32_t page = ring_first_tile_row * 32 + chunk.first_row;
             cb_reserve_back(cb_k_rm, k_chunk_tiles);
             uint32_t rm_l1 = get_write_ptr(cb_k_rm);
-            for (uint32_t r = 0; r < k_chunk_size; ++r) {
-                noc_async_read(kv_reader.get_noc_addr(page++), rm_l1, kv_row_bytes);
-                rm_l1 += kv_row_bytes;
+            if constexpr (has_picks) {
+                invalidate_l1_cache();
+                const uint32_t* const table = reinterpret_cast<const uint32_t*>(table_l1);
+                const uint32_t* const keys = reinterpret_cast<const uint32_t*>(picks_addr) + token * picks_row_words +
+                                             picks_header_words + chunk.first_row;
+                // the rows fetched ahead are in place, but for the token's last num_tokens: this step may have written
+                // them since
+                constexpr bool has_kv_rows = get_named_compile_time_arg_val("has_kv_rows") == 1;
+                uint32_t r0 = 0;
+                if constexpr (has_kv_rows) {
+                    const uint32_t kept = lengths.ring > num_tokens ? lengths.ring - num_tokens : 0;
+                    r0 = kept > chunk.first_row ? flash_mqa_decode::min_u32(kept - chunk.first_row, k_chunk_size) : 0;
+                    rm_l1 += r0 * kv_row_bytes;
+                }
+                const uint32_t r1 = has_kv_rows ? chunk.valid_rows : k_chunk_size;
+                for (uint32_t r = r0; r < r1; ++r) {
+                    // the rows past the valid ones are masked: any finite row does
+                    const uint32_t key = keys[r < chunk.valid_rows ? r : chunk.valid_rows - 1];
+                    page = table[key / kv_block_size] * kv_block_size + key % kv_block_size;
+                    noc_async_read(kv_reader.get_noc_addr(page), rm_l1, kv_row_bytes);
+                    rm_l1 += kv_row_bytes;
+                }
+            } else {
+                for (uint32_t r = 0; r < k_chunk_size; ++r) {
+                    noc_async_read(kv_reader.get_noc_addr(page++), rm_l1, kv_row_bytes);
+                    rm_l1 += kv_row_bytes;
+                }
             }
             noc_async_read_barrier();
             cb_push_back(cb_k_rm, k_chunk_tiles);
@@ -221,6 +263,23 @@ void kernel_main() {
                 }
             }
             cb_push_back(cb_cs, rope_tiles);
+        }
+    }
+
+    if constexpr (io_tile && num_tokens > 1) {
+        if (s_block == 0) {  // the second half of the output's tiles (the first: the writer)
+            constexpr uint32_t vDHt = get_named_compile_time_arg_val("vDHt");
+            constexpr uint32_t cb_out_rm = get_named_compile_time_arg_val("cb_out_rm");
+            cb_wait_front(cb_out_rm, vDHt);
+            flash_mqa_decode::write_token_rows<vDHt, heads_per_core, num_tokens>(
+                get_read_ptr(cb_out_rm),
+                TensorAccessor(out_args, out_addr),
+                head_group * heads_per_core,
+                token,
+                vDHt / 2,
+                vDHt,
+                [](uint32_t src, uint64_t dst, uint32_t bytes) { noc_async_write(src, dst, bytes); });
+            noc_async_write_barrier();
         }
     }
 }

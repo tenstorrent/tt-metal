@@ -60,6 +60,10 @@ std::vector<ttnn::Tensor> qkv_decode(
     uint32_t cluster_axis = 0,
     bool qkv_a_split = false,
     const std::optional<ttnn::Tensor>& w_uk = std::nullopt,
-    uint32_t num_tokens = 1);
+    uint32_t num_tokens = 1,
+    const std::optional<ttnn::Tensor>& mqa_picks = std::nullopt,
+    const std::optional<ttnn::Tensor>& mqa_page_table = std::nullopt,
+    const std::optional<ttnn::Tensor>& mqa_rows = std::nullopt,
+    uint32_t mqa_s_blocks = 0);
 
 }  // namespace ttnn::experimental::deepseek::mla

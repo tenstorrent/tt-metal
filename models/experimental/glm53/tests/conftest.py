@@ -16,7 +16,16 @@ import pytest
 import ttnn
 
 MESH_SHAPE = tuple(int(v) for v in os.environ.get("GLM53_MESH_SHAPE", "8x4").lower().split("x"))
+# Tensor L1 per core. Below the default (~1.39 MB) the kernel-config buffer grows: qkv_decode's kernels (63 KB) and
+# flash_mqa_decode's (33 KB) do not fit the default 69 KB together, so the second loaded only once the first was done
+# (~9 us per attention). 0: the default.
+WORKER_L1 = int(os.environ.get("GLM53_WORKER_L1", 1345000))
 TRACE_REGION = int(os.environ.get("GLM_PP_TRACE_REGION", 128 << 20))  # bytes per chip, for the traced decode
+
+
+def open_galaxy():
+    extra = {"worker_l1_size": WORKER_L1} if WORKER_L1 else {}
+    return ttnn.open_mesh_device(ttnn.MeshShape(*MESH_SHAPE), trace_region_size=TRACE_REGION, **extra)
 
 
 @pytest.fixture(scope="session")
@@ -24,7 +33,7 @@ def galaxy():
     if ttnn.get_num_devices() < MESH_SHAPE[0] * MESH_SHAPE[1]:
         pytest.skip(f"needs a {MESH_SHAPE[0]} x {MESH_SHAPE[1]} Galaxy")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH_SHAPE), trace_region_size=TRACE_REGION)
+    mesh = open_galaxy()
     yield mesh
     ttnn.close_mesh_device(mesh)
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
