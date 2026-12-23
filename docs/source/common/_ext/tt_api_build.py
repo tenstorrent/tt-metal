@@ -123,14 +123,21 @@ def _shape_param_tables(doctree: nodes.document) -> int:
     come from the columns the header labels "Name" and "Description", or else
     the first two. The other columns (such as a kernel API table's data type,
     valid range and required flag) go on a line of their own, each with its
-    header label. A header row (Breathe puts it in a ``thead``) labels the
-    columns, so it does not become a parameter row.
+    header label. Breathe puts a table's header row in a ``thead``. On a
+    function with one table, an "Argument | Description" header is dropped, so
+    it does not read as a parameter named "Argument". Every other header stays:
+    a "Template Parameter" header is the only label of its table's rows, a
+    "Param Type | Name | Description" header labels the name and description
+    columns, and on a function with several tables the headers tell the tables
+    apart.
     """
     count = 0
     for desc in doctree.findall(addnodes.desc):
         if desc.get("domain") != "cpp":
             continue
-        for table in list(desc.findall(nodes.table)):
+        # A nested desc, such as a class's member function, shapes its own tables.
+        tables = [table for table in desc.findall(nodes.table) if _owning_desc(table) is desc]
+        for table in tables:
             rows = list(table.findall(nodes.row))
             if not rows:
                 continue
@@ -139,10 +146,14 @@ def _shape_param_tables(doctree: nodes.document) -> int:
             labels = _header_labels(table)
             name_index, desc_index = _name_and_description_columns(labels)
             for row in rows:
-                if isinstance(row.parent, nodes.thead):
-                    continue
                 cells = list(row.findall(nodes.entry))
                 if len(cells) < 2:
+                    continue
+                if (
+                    isinstance(row.parent, nodes.thead)
+                    and len(tables) == 1
+                    and cells[0].astext().strip().lower() == "argument"
+                ):
                     continue
                 if max(name_index, desc_index) < len(cells):
                     row_name, row_desc = name_index, desc_index
@@ -207,6 +218,14 @@ def _extra_columns(cells: list[nodes.Element], labels: list[str]):
     if not out:
         return None
     return nodes.inline("", "", *out, classes=["tt-api-param-desc", "tt-api-param-meta"])
+
+
+def _owning_desc(node: nodes.Node) -> addnodes.desc | None:
+    """The nearest desc that contains the node."""
+    parent = node.parent
+    while parent is not None and not isinstance(parent, addnodes.desc):
+        parent = parent.parent
+    return parent
 
 
 def _detached(cell: nodes.Element) -> list[nodes.Node]:
