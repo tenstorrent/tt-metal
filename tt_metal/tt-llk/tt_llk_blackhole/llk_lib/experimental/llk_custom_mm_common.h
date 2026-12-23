@@ -75,6 +75,21 @@ constexpr bool custom_mm_hifi2_dense_phase1_scratch(const CustomMmDestLayout lay
 constexpr std::uint32_t CUSTOM_MM_MVMULS_PER_PHASE = 4;
 constexpr std::uint32_t CUSTOM_MM_HIFI2_NUM_MVMULS = 2 * CUSTOM_MM_MVMULS_PER_PHASE;
 
+// Phase-1 DEST row offset for DefaultSplitAcc HiFi2: each 64-row tile has unused rows +32..+63. Kept for in0 faces
+// under 8 rows with ct_dim >= 2 (8-row in0 faces and ct_dim == 1 regress on the unpack/math handoff and keep shared
+// rows). Evaluated once per init or call, never per tile.
+constexpr std::uint32_t CUSTOM_MM_HIFI2_DEFAULT_PHASE1_OFFSET = 32;
+
+constexpr bool custom_mm_hifi2_phase1_rows(const CustomMmDestLayout layout, const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
+{
+    return layout == CustomMmDestLayout::DefaultSplitAcc && operandB_face_r_dim != 8 && ct_dim >= 2;
+}
+
+constexpr std::uint32_t custom_mm_hifi2_phase1_offset(const CustomMmDestLayout layout)
+{
+    return layout == CustomMmDestLayout::DenseSplitAcc ? CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET : CUSTOM_MM_HIFI2_DEFAULT_PHASE1_OFFSET;
+}
+
 // Faces in a narrow in1 tile: [32, 16], or [16, 32] with transpose. A full in1 tile has MAX_NUM_FACES.
 constexpr std::uint32_t CUSTOM_MM_NARROW_IN1_NUM_FACES = MAX_NUM_FACES / 2;
 
