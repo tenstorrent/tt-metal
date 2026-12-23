@@ -27,17 +27,17 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """RMSNorm with fp32 accumulation, matching TtDistributedRmsNorm."""
-    xf = x.float()
+    """Use FP32 accumulation for low-precision inputs and preserve FP64 for CPU goldens."""
+    xf = x if x.dtype == torch.float64 else x.float()
     out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
-    return (out * weight.float()).to(x.dtype)
+    return (out * weight.to(xf.dtype)).to(x.dtype)
 
 
 def dense_ffn(x: torch.Tensor, gate_proj: torch.Tensor, up_proj: torch.Tensor, down_proj: torch.Tensor) -> torch.Tensor:
     """GLM dense FFN: down( silu(x @ gate^T) * (x @ up^T) ). Projection weights are [out, in]."""
-    xf = x.float()
-    h = torch.nn.functional.silu(xf @ gate_proj.float().t()) * (xf @ up_proj.float().t())
-    return (h @ down_proj.float().t()).to(x.dtype)
+    xf = x if x.dtype == torch.float64 else x.float()
+    h = torch.nn.functional.silu(xf @ gate_proj.to(xf.dtype).t()) * (xf @ up_proj.to(xf.dtype).t())
+    return (h @ down_proj.to(xf.dtype).t()).to(x.dtype)
 
 
 def glm_decoder_layer_reference(

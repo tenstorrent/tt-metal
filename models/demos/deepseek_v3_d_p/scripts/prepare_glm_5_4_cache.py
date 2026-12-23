@@ -102,15 +102,11 @@ def _parallel_layers(checkpoint_dir: Path, work: Path, pending: list[int], worke
 def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1) -> Path:
     import ttnn
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
-    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config, glm_5_4_hf_config
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
     from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping
     from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
     from models.demos.deepseek_v3_d_p.tt.mtp_prefill.tt_mtp import TtFusedMTP, TtMTPPredictor
-    from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import (
-        MTP_CACHE_PREFIX,
-        MTP_TENSOR_SUFFIXES,
-        enable_mtp_indexer_slot,
-    )
+    from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import MTP_CACHE_PREFIX, enable_mtp_indexer_slot
     from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
     from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
     from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
@@ -118,17 +114,7 @@ def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1) -> Path:
     from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker, mesh_cache_key
 
     checkpoint = GLM54Checkpoint(checkpoint_dir)
-    config = glm_5_4_hf_config()
-    for key in (
-        "num_hidden_layers",
-        "hidden_size",
-        "vocab_size",
-        "n_routed_experts",
-        "first_k_dense_replace",
-        "indexer_types",
-    ):
-        if checkpoint.config[key] != getattr(config, key):
-            raise ValueError(f"Checkpoint {key} does not match the GLM-5.4 runtime")
+    config = checkpoint.text_config(8192)
     mtp_config = MTPConfig.from_hf_config(checkpoint.config)
     enable_mtp_indexer_slot(config, mtp_config.mtp_layer_idx)
     shape = (8, 4)
@@ -165,8 +151,7 @@ def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1) -> Path:
                 )
 
             def mtp_head(part: Path) -> None:
-                prefix = f"model.language_model.layers.{mtp_config.mtp_layer_idx}."
-                weights = checkpoint.tensors({alias: prefix + suffix for suffix, alias in MTP_TENSOR_SUFFIXES.items()})
+                weights = checkpoint.mtp_weights()
                 TtFusedMTP.build_ttnn_cache(weights, mtp_config, mesh, part)
                 TtDistributedRmsNorm.build_ttnn_cache(
                     weights["shared_head_norm"], config.hidden_size, mesh, part, MTP_CACHE_PREFIX + ".shared_head_norm"

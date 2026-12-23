@@ -4,7 +4,7 @@
 """GLM-5.4 reference operations on explicit tensors: the damp gate and the two-bank sparse MLA.
 
 Each op takes every input as a tensor so a device test can feed it the device's own inputs (teacher forcing).
-All math runs in float32 and returns float32.
+FP64 inputs stay in FP64. Lower-precision inputs accumulate in FP32.
 
 Two-bank sparse MLA (loop pass >= 2, assumptions A2-A6 in ``glm_5_4_config``) extends the GLM-5.3 op
 ``cpu_deepseek_v32.sparse_sdpa_prefill.sparse_mla`` to two key banks under one softmax:
@@ -50,7 +50,7 @@ def damp_gate_reference(
         eps: RMSNorm epsilon.
 
     Returns:
-        (x_k, beta), float32; beta is [..., width].
+        (x_k, beta), float32 or float64; beta is [..., width].
     """
     hidden = x_prev.shape[-1]
     width = proj_weight.shape[0]
@@ -60,10 +60,10 @@ def damp_gate_reference(
         raise ValueError(f"gate weight must be [1, {hidden}] or [{hidden}, {hidden}], got {tuple(proj_weight.shape)}")
     if proj_bias.shape != (width,) or norm_weight.shape != (hidden,):
         raise ValueError(f"gate bias {tuple(proj_bias.shape)} / norm {tuple(norm_weight.shape)} do not match width")
-    x = x_prev.float()
-    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * norm_weight.float()
-    beta = torch.sigmoid(normed @ proj_weight.float().t() + proj_bias.float())
-    return x + beta * (h.float() - x), beta
+    x = x_prev if x_prev.dtype == torch.float64 else x_prev.float()
+    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * norm_weight.to(x.dtype)
+    beta = torch.sigmoid(normed @ proj_weight.to(x.dtype).t() + proj_bias.to(x.dtype))
+    return x + beta * (h.to(x.dtype) - x), beta
 
 
 def window_indices(q_start: int, seq_len: int, window: int, *, kv_start: int = 0) -> torch.Tensor:
@@ -105,7 +105,7 @@ def _gather_bank(kvpe: torch.Tensor, indices: torch.Tensor) -> tuple[torch.Tenso
     valid = idx[~masked]
     if valid.numel() and (int(valid.min()) < 0 or int(valid.max()) >= kvpe.shape[0]):
         raise IndexError(f"bank index out of range [0, {kvpe.shape[0]}): [{int(valid.min())}, {int(valid.max())}]")
-    rows = kvpe.float()[torch.where(masked, torch.zeros_like(idx), idx)]
+    rows = (kvpe if kvpe.dtype == torch.float64 else kvpe.float())[torch.where(masked, torch.zeros_like(idx), idx)]
     return rows, masked
 
 
@@ -136,7 +136,7 @@ def two_bank_sparse_mla(
     out = []
     # Query rows are independent; blocks bound the gathered keys ([rows, ka + kb, D] float32) to ~1 GB at production
     # sizes (5120 rows x 2176 keys x 576 would be 26 GB at once). Same math per row.
-    block = _ROW_BLOCK
+    block = 32 if q.dtype == torch.float64 else _ROW_BLOCK
     for lo in range(0, seq_len, block):
         hi = min(lo + block, seq_len)
         rows_a, masked_a = _gather_bank(kvpe_a, indices_a[..., lo:hi, :])
@@ -144,7 +144,7 @@ def two_bank_sparse_mla(
         rows = torch.cat([rows_a, rows_b], dim=1)  # [s, ka + kb, D]
         masked = torch.cat([masked_a, masked_b], dim=1)  # [s, ka + kb]
 
-        scores = torch.einsum("hsd,sjd->hsj", q[0, :, lo:hi].float(), rows) * scale  # [H, s, ka + kb]
+        scores = torch.einsum("hsd,sjd->hsj", q[0, :, lo:hi].to(rows.dtype), rows) * scale  # [H, s, ka + kb]
         scores = scores.masked_fill(masked.unsqueeze(0), float("-inf"))
         probs = scores.softmax(dim=-1)
         out.append(torch.einsum("hsj,sjc->hsc", probs, rows[..., :latent_dim]))

@@ -139,6 +139,17 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
     text = {
         "model_type": "glm_loop_text",
         "dtype": "bfloat16",
+        **{k: v for k, v in vars(glm_5_4_hf_config()).items() if isinstance(v, (float, int, list))},
+        "indexer_rope_interleave": True,
+        "rope_interleave": True,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 8000000},
+        "n_group": 1,
+        "topk_group": 1,
+        "scoring_func": "sigmoid",
+        "topk_method": "noaux_tc",
+        "norm_topk_prob": True,
+        "routed_scaling_factor": 2.5,
+        "num_experts_per_tok": 8,
         "indexer_types": glm_5_4_hf_config().indexer_types,
         "loop_prelude_layers": 26,
         "loop_layers": 28,
@@ -165,6 +176,16 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
     assert adapter.ttnn_cache_default == f"/mnt/weka/model-cache/scratch/zai-org/{model}-Cache/{model}-Cache-prefill"
     assert config.quantization_config == release.get("quantization_config")
     assert config.loop_gate_eps == torch.finfo(torch.float32).eps
+    for name, invalid in (
+        ("num_nextn_predict_layers", 2),
+        ("index_share_for_mtp_iteration", False),
+        ("index_topk", 128),
+    ):
+        original = adapter._checkpoint.config[name]
+        adapter._checkpoint.config[name] = invalid
+        with expect_error(ValueError, name):
+            adapter.load_hf_config()
+        adapter._checkpoint.config[name] = original
     gates = adapter.loop_gate_weights(config)
     assert len(gates) == 2
     for i, gate in enumerate(gates):

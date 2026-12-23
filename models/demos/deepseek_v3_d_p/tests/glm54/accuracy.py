@@ -143,14 +143,18 @@ def check(name: str, expected: torch.Tensor, actual: torch.Tensor, bar: Bar) -> 
     """``actual`` against ``expected`` under ``bar``: (metrics, failures). Empty failures means it passed.
 
     Returns instead of raising so a test can report every check, and a negative control can assert that a fault
-    fails. Tensors are compared in FP32 (a device bf16 read against an FP32 reference)."""
-    expected, actual = expected.detach().float(), actual.detach().float()
+    fails. Promote device reads to the reference precision."""
+    dtype = torch.float64 if expected.dtype == torch.float64 else torch.float32
+    expected, actual = expected.detach().to(dtype), actual.detach().to(dtype)
+    if not expected.numel() or not actual.numel():
+        return {}, [f"{name} empty comparison"]
     result = measure_accuracy(expected, actual, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse)
     failures, metrics = list(result.failures), {}
     if expected.shape != actual.shape or not (torch.isfinite(expected).all() and torch.isfinite(actual).all()):
         return metrics, failures
     metrics["pcc"] = result.pcc
     metrics["nrmse"] = result.nrmse
+    metrics["linf"] = result.linf
     metrics["gain"] = fitted_gain(expected, actual)
     # |actual| / |expected|, reported only. Not a magnitude-only quantity: with actual = s * expected + r (r orthogonal),
     # gain = s and norm_ratio = sqrt(s^2 + |r|^2 / |expected|^2), so uncorrelated error alone lifts it above 1

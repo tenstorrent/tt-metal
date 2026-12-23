@@ -102,21 +102,7 @@ class GLM54Adapter(GLM53Adapter):
         return self.config_builder(max_seq=max_seq)
 
     def _release_hf_config(self, max_seq: int = 8192):
-        import torch
-
-        config = glm_5_4_hf_config(max_seq=max_seq)
-
-        # The release applies parameter-free torch RMSNorm with its opmath dtype's default epsilon.
-        text = self._checkpoint.config
-        config.loop_gate_eps = torch.finfo(torch.float32).eps
-        config.model_type = text["model_type"]
-        config.loop_first_layer = text["loop_prelude_layers"]
-        config.loop_last_layer = config.loop_first_layer + text["loop_layers"] - 1
-        config.loop_count = text["loop_cycles"]
-        config.loop_window_size = text["loop_swa_window"]
-        config.indexer_types = list(text["indexer_types"])
-        config.quantization_config = self._checkpoint.quantization_config
-        return config
+        return self._checkpoint.text_config(max_seq)
 
     @property
     def config_builder(self):
@@ -135,15 +121,7 @@ class GLM54Adapter(GLM53Adapter):
 
     def loop_gate_weights(self, hf_config) -> list:
         if self._release_path:
-            import torch
-
-            gates = []
-            for cycle in range(hf_config.loop_count):
-                prefix = f"loop_region_gate_1_{cycle}"
-                gate = self._checkpoint.tensors({"proj_weight": prefix + ".weight", "proj_bias": prefix + ".bias"})
-                gate["norm_weight"] = torch.ones_like(gate["proj_weight"][0])
-                gates.append(gate)
-            return gates
+            return self._checkpoint.loop_gates()
 
         from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
 

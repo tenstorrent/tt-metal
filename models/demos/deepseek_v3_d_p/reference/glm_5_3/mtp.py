@@ -38,7 +38,8 @@ def fused_mtp_reference(
 
     e = rms_norm(embed, enorm_weight, eps)
     h = rms_norm(hidden, hnorm_weight, eps)
-    return (torch.cat([e, h], dim=-1).float() @ eh_proj_weight.float().t()).to(embed.dtype)
+    dtype = torch.float64 if embed.dtype == torch.float64 else torch.float32
+    return (torch.cat([e, h], dim=-1).to(dtype) @ eh_proj_weight.to(dtype).t()).to(embed.dtype)
 
 
 def glm_mtp_module_reference(

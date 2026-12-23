@@ -196,3 +196,32 @@ def test_glm54_cache_matches_checkpoint_contents_across_copies(tmp_path, expect_
         stream.write(b"\0")
     with expect_error(ValueError, "checkpoint weights.safetensors differs"):
         replica.assert_generation(identity)
+
+
+def test_glm54_mxfp8_fp64_and_invalid_scales(tmp_path, expect_error):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
+
+    key = "model.language_model.layers.78.eh_proj.weight"
+    config = {
+        "model_type": "glm_loop",
+        "text_config": {"num_hidden_layers": 78},
+        "quantization_config": {"quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [1, 32]},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    payload = torch.ones(2, 64)
+    payload[1, 0] = 448
+
+    def read(scales):
+        write_shards(tmp_path, {"params": {key: payload.to(torch.float8_e4m3fn), key + "_scale_inv": scales}})
+        return GLM54Checkpoint(tmp_path).tensors({"eh_proj": key}, dtype=torch.float64)["eh_proj"]
+
+    scales = torch.tensor([[126, 127], [254, 128]], dtype=torch.uint8)
+    result = read(scales)
+    assert result.dtype == torch.float64
+    assert result[:, [31, 32]].tolist() == [[0.5, 1.0], [2.0**127, 2.0]]
+    assert result[1, 0].item() == 448 * 2.0**127
+    scales[1, 1] = 255
+    assert read(scales)[1, 32:].isnan().all()
+    for bad in (scales[:1].clone(), scales.float()):
+        with expect_error(ValueError, "UE8M0"):
+            read(bad)

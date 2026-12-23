@@ -240,3 +240,16 @@ def test_looped_stack_dense_selection_chunked_matches_single_shot():
     for name in ("gate1.out", "L1.pass2.kvpe", "L2.pass2.kvpe", "gate2.out"):
         failures += check(name, single.checkpoints[name], chunked.checkpoints[name], BARS["ref.chunked_vs_single"])[1]
     assert not failures, failures
+
+
+def test_fp64_gate_uses_pass_input_and_configured_epsilon():
+    x = torch.tensor([[0.0002, -0.0003 + 2**-42]], dtype=torch.float64)
+    h = x + 1
+    gain = torch.ones_like(x[0])
+    proj = torch.tensor([[1.0, -0.5]], dtype=x.dtype)
+    out, beta = damp_gate_reference(
+        x, h, norm_weight=gain, proj_weight=proj, proj_bias=gain[:1], eps=GLM54Config.GATE_RMS_NORM_EPS
+    )
+    expected = torch.sigmoid(1 + (x[0, 0] - 0.5 * x[0, 1]) / (x.square().sum() / 2 + 1.1920929e-7).sqrt())
+    torch.testing.assert_close(beta.squeeze(), expected, atol=2e-16, rtol=1e-15)
+    torch.testing.assert_close(out, x + expected, atol=2e-16, rtol=1e-15)
