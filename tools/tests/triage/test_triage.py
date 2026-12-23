@@ -63,6 +63,14 @@ SIMULATOR_POLL_INTERVAL_SECONDS = 2
 # Printed by print_launch_marker() in hang_apps/launch_marker.hpp, which says why; change the two together.
 SIMULATOR_LAUNCH_MARKER = "[hang-app] launching the workload that hangs."
 APP_SHUTDOWN_TIMEOUT_SECONDS = 20
+# The signals the fixture takes while a simulator app runs, each with the handler Python starts with.
+INTERRUPT_SIGNALS = (
+    (signal.SIGINT, signal.default_int_handler),
+    (signal.SIGTERM, signal.SIG_DFL),
+    (signal.SIGHUP, signal.SIG_DFL),
+)
+# The fixture raises a KeyboardInterrupt for one of those signals only this long after the last one it raised.
+INTERRUPT_REPEAT_SECONDS = 3
 
 # A mark, not a skip inside the fixture: on silicon the fixture starts by resetting the board when
 # TT_METAL_RESET_DEVICE_AFTER_HANG=1, and a mark skips before the fixture runs.
@@ -358,12 +366,35 @@ def cause_hang_with_app(request):
     )
 
     output = AppOutput(proc, SIMULATOR_LAUNCH_MARKER if on_simulator else "Device timeout detected as expected.")
-    # In its own session the app also misses a SIGTERM sent to pytest's process group, as `timeout` sends it, and pytest
-    # would die of it without stopping the app. Unless something else handles SIGTERM, take it as a Ctrl-C instead.
-    take_sigterm = on_simulator and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    # While a simulator app runs, take SIGINT, SIGTERM and SIGHUP, unless someone else handles them, and raise a
+    # KeyboardInterrupt for them, so that the cleanup below stops the app. In its own session the app gets none of the
+    # signals sent to pytest's process group, and SIGTERM and SIGHUP would kill pytest without stopping it, leaving it,
+    # or the simulator job it started, running. Hold the signals during the cleanup, which an interrupt would cut short,
+    # and raise one that came meanwhile afterwards. Otherwise raise one per INTERRUPT_REPEAT_SECONDS: `timeout` sends
+    # each signal to pytest and to its group, and passes a terminal's Ctrl-C on to both again, and a second
+    # KeyboardInterrupt on its way to the cleanup could cut it short. A signal that comes later raises another, in case
+    # triage swallowed the first; shouldstop ends the session after the current test even if every one is swallowed.
+    taken_signals = {
+        signum: default for signum, default in INTERRUPT_SIGNALS if on_simulator and signal.getsignal(signum) is default
+    }
+    interrupted = False
+    interrupt_raised_at = None
+    holding_interrupts = False
+
+    def take_interrupt(signum, frame):
+        nonlocal interrupted, interrupt_raised_at
+        interrupted = True
+        request.session.shouldstop = f"received {signal.Signals(signum).name}"
+        if holding_interrupts:
+            return
+        now = time.monotonic()
+        if interrupt_raised_at is None or now - interrupt_raised_at >= INTERRUPT_REPEAT_SECONDS:
+            interrupt_raised_at = now
+            raise KeyboardInterrupt
+
     try:
-        if take_sigterm:
-            signal.signal(signal.SIGTERM, signal.default_int_handler)
+        for signum in taken_signals:
+            signal.signal(signum, take_interrupt)
         expected_results = app_configuration.get("expected_results", {})
         if on_simulator:
             request.cls.exalens_context = wait_for_simulated_hang(app, expected_results, proc, output)
@@ -401,16 +432,23 @@ def cause_hang_with_app(request):
 
         yield
     finally:
-        if take_sigterm:
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        # Clean up the hung application
-        proc.send_signal(signal.SIGINT)
+        holding_interrupts = True
         try:
-            proc.wait(timeout=APP_SHUTDOWN_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            # Clean up the hung application
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=APP_SHUTDOWN_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        finally:
+            # SIGINT last, so that no KeyboardInterrupt cuts this short; the app is gone, so SIGTERM and SIGHUP can now
+            # kill pytest without leaving it behind.
+            for signum, default in reversed(taken_signals.items()):
+                signal.signal(signum, default)
         output.print()
+        if interrupted and interrupt_raised_at is None:
+            raise KeyboardInterrupt
 
 
 def simulator_configuration(config_id: str, app: str, env: dict[str, str], expected_results: dict):
