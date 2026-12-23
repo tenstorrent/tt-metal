@@ -750,6 +750,57 @@ def test_driver_runs_slabs_then_long_then_short_chunks(prefill_fakes, start: int
         assert calls[-2:] == [("finish", 32, start + count), ("synchronize",)]
 
 
+@pytest.mark.parametrize(
+    ("count", "passes"),
+    (
+        (100, [(128, 100)]),  # one padded 128-row chunk
+        (2048 + 128 + 40, [(SLAB, SLAB), (128, 128), (32, 32), (32, 8)]),
+        (
+            5000,
+            [(SLAB, SLAB), (SLAB, SLAB), (SLAB, 904)],
+        ),  # the legacy plan: two slabs, 7 long chunks, one padded 32-row chunk
+    ),
+)
+def test_cost_plan_chooses_slabs_then_pads_the_last_pass(prefill_fakes, count: int, passes) -> None:
+    """The cost-based plan (the driver's default): the passes ``plan_cover`` chooses, the last one padded in whichever form is
+    cheapest (its pad inputs written, its real rows handed to ``finish_prefill`` as ``tail``)."""
+
+    calls, model = prefill_fakes.log, prefill_fakes.model
+    pads, tails = [], []
+    model.write_chunk_pad = lambda chunk_state, real_rows: pads.append((chunk_state.rows, real_rows))
+
+    def finish_prefill(state, chunk_state, prefilled, *, rope_shift=0, tail=None):
+        calls.append(("finish", chunk_state.rows, prefilled))
+        tails.append(tail)
+
+    model.finish_prefill = finish_prefill
+    tokens = list(range(1000, 1000 + count))
+    prefill = driver_module.Qwen38ChunkPrefill(
+        model,
+        "mesh",
+        "state",
+        STATES[32],
+        None,
+        forced_step=prefill_fakes.forced_step,
+        long_chunk_state=STATES[128],
+        slab_state=STATES[SLAB],
+        plan="cost",
+    )
+    result = prefill.run(tokens, start_position=0, ple_context=None)
+    assert result.position == count and result.timing.plan == "cost"
+    chosen = driver_module.plan_cover(
+        count, position=0, context=model.allocated_context, slab_rows=SLAB, long_chunks=True
+    )
+    assert [(spec.rows, spec.real) for spec in chosen] == passes
+    pad = driver_module.CHUNK_PAD_TOKEN_ID
+    prepared = [call for call in calls if call[0] == "prepare"]
+    assert [(call[1], sum(token != pad for token in call[2])) for call in prepared] == passes
+    assert [token for call in prepared for token in call[2]][:count] == tokens
+    rows, real = passes[-1]
+    assert pads == ([(rows, real)] if rows > 32 and real < rows else [])
+    assert tails == [(STATES[rows], real) if rows > 32 and real < rows else None]
+
+
 def test_driver_prepares_the_next_slab_while_the_current_one_replays(prefill_fakes) -> None:
     """With slab k queued the host waits for slab k - 1's event, so slab k + 1's inputs are prepared while slab k
     runs; the chunks after keep the every-``event_interval`` sync."""
@@ -814,7 +865,14 @@ def test_driver_rejects_a_slab_without_the_long_chunks_or_with_mtp(expect_error,
     def chunk_prefill(**kwargs):
         forms = {"long_chunk_state": STATES[128], "slab_state": STATES[SLAB]} | kwargs
         return driver_module.Qwen38ChunkPrefill(
-            prefill_fakes.model, "mesh", "state", STATES[32], None, forced_step=prefill_fakes.forced_step, **forms
+            prefill_fakes.model,
+            "mesh",
+            "state",
+            STATES[32],
+            None,
+            forced_step=prefill_fakes.forced_step,
+            plan="legacy",
+            **forms,
         )
 
     for refused in (

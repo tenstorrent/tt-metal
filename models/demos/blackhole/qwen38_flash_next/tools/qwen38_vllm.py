@@ -1,6 +1,59 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+"""vLLM adapter over the traced chain: one resident slot, host sampling from full-vocabulary logits, no MTP.
+
+vllm-tt-plugin constructs ``Qwen38ForCausalLM`` through ``initialize_vllm_model`` on the mesh it opened.  The chain
+is built as the chat server builds it (``sampling=True``, so the full-vocabulary gather compiles in the warm pass)
+and is complete when ``Qwen38TracedChain.open`` returns: both warmups are checks plus one smoke pass.
+``prefill_forward`` resets the state, runs the chunk driver over all prompt tokens but the last, teacher-forces the
+last one and reads its full logits; ``decode_forward`` teacher-forces the token vLLM sampled and reads the next row.
+Both return CPU fp32 ``[1, 1, VOCAB_SIZE]`` with the LM head's padding rows at ``-inf``.  vLLM's page table and KV
+cache are accepted and ignored: the QSA caches are the chain's resident ones, masked by position.  Every
+configuration the adapter cannot serve is refused before the device is touched.
+
+Under the plugin's device-sampling contract (``--additional-config '{"tt": {"sample_on_device_mode": "decode_only"}}'``)
+a decode step arrives with ``sampling_params`` (the plugin's ``TTSamplingParams`` as per-row lists) and must return the
+token instead of the row.  A plain greedy row (temperature 0, no penalty) returns the device's greedy
+token from the token row, for decode and for prefill, without the full-logits gather (a row that asks for the sampled token's logprob keeps
+its token and also reads its full row).  Any other row: the adapter reads the full row and samples on the host with vLLM's sampler semantics
+(``vllm/v1/sample/sampler.py``: penalties, temperature, top-k, top-p, exponential-noise draw) computed over the row's
+top candidates wherever that is exact, and over the full row otherwise. vLLM's own ``Sampler`` sorts the full
+248,320-wide row. The reduced route preserves its distribution; the token stream for a given seed differs because
+the noise is drawn over the candidates. Historical fork sampling timings are not measurements of this port.
+The plugin decides host or device per step before the call (min_p, logit_bias, bad_words, allowed_token_ids,
+min_tokens, structured output and top-N logprobs stay on its host sampler) and a step without ``sampling_params`` returns
+the row as before.  At 8 or 32 devices the plugin keeps a row with ``logprobs=0`` (the sampled token's logprob) on device
+sampling and expects ``(tokens, logprobs)`` back whenever any row of the step asks for it: the adapter reads those rows,
+returns the raw logprob (``log_softmax`` of the row, padding at ``-inf``, before temperature, penalties, top-k and
+top-p; vLLM's ``raw_logprobs``) and never changes the drawn token.  Prefill sampling (mode ``"all"``) is refused at warmup: prefill returns the row.
+
+The prefill form is the environment's (``prefill_form``): ``QWEN38_PREFILL_SLAB`` (default 2048) opens the chain
+with a prefill slab of that many rows ahead of the 128-row and 32-row chunks; ``0`` or ``off`` serves without the
+slab, where ``QWEN38_LONG_CHUNKS=1`` still turns the 128-row chunks on.  The slab's resident dense weights are
+admitted against the free DRAM when the chain opens; a refusal ends the start-up naming the knob, never a silent
+fallback.  ``QWEN38_PREFILL_PLAN`` (``cost``, the default, or ``legacy``; anything else is refused by name) picks how a
+prompt's rows are covered by those forms: ``cost`` the cheapest sequence of passes with one padded last pass, ``legacy``
+the slabs, then 128-row chunks, then 32-row chunks and a padded 32-row tail (``tools/qwen38_prefill_driver``).  One log
+line after the open states the form the chain opened in and the plan.
+
+Batch mode (``max_num_seqs`` 2..32, P2a): one plain-lane-body trace with B = ``max_num_seqs`` lanes, residue-free, over
+a paged KV pool that IS vLLM's block pool (page size = block size, page id = vLLM block id; vLLM never hands out block
+0, which is the pool's scratch page).  ``initialize_vllm_model`` builds the weights and components but does not open the
+chain; ``allocate_kv_cache`` reads ``num_blocks`` and ``block_size`` from the plugin's shape, opens the chain with the
+lane decoder's ``prepare`` as its warm hook (the lane tensors must exist before the chain captures) and captures the
+lane trace.  ``prefill_forward`` runs the B=1 chain prefill per row and imports it into the lane that owns
+``empty_slots[i]``; ``decode_forward`` replays the lane trace once for all live rows.  A host map slot -> lane follows
+the plugin's ``slot_remap`` (no device moves: the lanes stay where they are); with decode buckets on (32 lanes) a new
+request takes the lowest free lane, swapping the slot -> lane map, so live requests stay in the low lanes.  A seeded host draw uses a generator
+seeded from (seed, position), so it does not depend on ``reset_sampling_state`` or on the other lanes.  ``max_num_seqs`` 1
+keeps the single-slot path above unchanged.
+
+vLLM imports this module in its registry inspection, frontend, engine and worker processes: no device is opened
+here and ``sys.argv`` is not read.
+"""
+
+from __future__ import annotations
 
 import math
 import os
