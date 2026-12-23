@@ -245,7 +245,7 @@ static_assert(offsetof(ServiceHeader, mpfe_ports) == 39);
 static_assert(offsetof(ServiceHeader, mpfe_status) == 44);
 static_assert(sizeof(ServiceHeader) <= NOC_ALIGNMENT);
 
-// How Tensix cores pace the slot they drive.
+// How Tensix cores pace the slot they drive. It takes copies and lists, not CMD_STREAM.
 struct DevicePacing {
     uint32_t enabled;               // host: nonzero for a device-paced slot
     int32_t run;                    // device: starts minus stops; copies while positive
