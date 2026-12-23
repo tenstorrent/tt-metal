@@ -680,10 +680,15 @@ jobs:
   # Is the person who set the label in tenstorrent/regression-approve? The only job of this file
   # that can sign in to OSPO's setup, which admits only merge_group and only this commit of the
   # shared workflow. A check that fails leaves the decision to .github/llk-perf-approvers.
+  # It also runs when the list already accepts, on purpose: each run then shows that the team
+  # check works, before the list is removed. It does not run when the gate itself does not run.
   llk-perf-merge-gate-team-check:
     name: LLK perf merge gate (team check)
     needs: [llk-perf-merge-gate-changes]
-    if: github.event_name == 'merge_group' && needs.llk-perf-merge-gate-changes.outputs.labeler-id != ''
+    if: >-
+      ${{ github.event_name == 'merge_group'
+          && needs.llk-perf-merge-gate-changes.outputs.changed == 'true'
+          && needs.llk-perf-merge-gate-changes.outputs.labeler-id != '' }}
     permissions:
       id-token: write
     uses: tenstorrent/.github/.github/workflows/org-member-check.yml@67d43b17311f35e9580c4d3425db119f1544a669 # org-member-check-v1.1.1
@@ -722,10 +727,10 @@ jobs:
             echo "::notice::Label accepted by .github/llk-perf-approvers. The team check ${TEAM}; it was not needed."
           elif [ "$TEAM_ACCEPTS" = true ]; then
             echo "::notice::Label accepted by the tenstorrent/regression-approve team check."
-          elif [ "$TEAM_ANSWERED" = true ]; then
-            echo "::notice::Label not accepted: not in .github/llk-perf-approvers, and refused by the tenstorrent/regression-approve team check."
           else
-            echo "::warning::Label not accepted: not in .github/llk-perf-approvers, and the tenstorrent/regression-approve team check ${TEAM}."
+            # One text for "refused" and for "no answer": the changes job names the person, so this
+            # line must not say which one it was. The team check job shows if it failed.
+            echo "::notice::Label not accepted by .github/llk-perf-approvers or by the tenstorrent/regression-approve team check."
           fi
 
   llk-perf-merge-gate-measure:
