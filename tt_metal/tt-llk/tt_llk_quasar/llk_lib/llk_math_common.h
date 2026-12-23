@@ -9,6 +9,7 @@
 #include "cmath_common.h"
 #include "llk_defs.h"
 #include "llk_sync.h"
+#include "tensix.h"
 using namespace ckernel;
 using namespace ckernel::trisc;
 using namespace ckernel::math;
@@ -289,4 +290,24 @@ inline void _llk_math_dest_section_done_()
         TTI_STALLWAIT(p_stall::STALL_CFG, 0, p_stall::MATH, p_stall::WAIT_SFPU);
         _set_dest_section_base_<TRISC_ID>(base_addr);
     }
+}
+
+/**
+ * @brief Read the FPU sticky special-value flags (e.g. NaN/Inf detection) accumulated since the last clear.
+ *
+ * @return Raw value of the FPU sticky bits register.
+ */
+inline std::uint32_t _llk_math_get_compute_special_value_flags_()
+{
+    return RISCV_DEBUG_REGS->STICKY_BITS;
+}
+
+/**
+ * @brief Clear the FPU sticky special-value flags register.
+ *
+ * @note Read with @ref _llk_math_get_compute_special_value_flags_ to observe flags accumulated after this clear.
+ */
+inline void _llk_math_clear_compute_special_value_flags_()
+{
+    RISCV_DEBUG_REGS->STICKY_BITS = 0;
 }

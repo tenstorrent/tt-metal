@@ -18,7 +18,7 @@
 
 #ifdef TRISC_MATH
 #include "llk_math_common_api.h"
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE) || defined(ARCH_QUASAR)
 #include "llk_math_debug.h"
 #endif
 #include "llk_math_matmul_api.h"
@@ -1314,12 +1314,15 @@ ALWI void unary_min_tile(uint32_t idst, uint32_t param0) {
  */
 ALWI void unary_min_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_min, sfpu::unary_max_min_init, (false /* IS_MAX */))); }
 
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 ALWI uint32_t get_compute_special_value_flags() {
     uint32_t ret_val = 0;
     MATH((ret_val = llk_math_get_compute_special_value_flags()));
     return ret_val;
 }
+
+ALWI void clear_compute_special_value_flags() { MATH((llk_math_clear_compute_special_value_flags())); }
+
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 
 ALWI uint32_t get_compute_special_value_flags_fpu(uint32_t special_value_flags_reg) {
     uint32_t ret_val = 0;
@@ -1333,7 +1336,6 @@ ALWI uint32_t get_compute_special_value_flags_sfpu(uint32_t special_value_flags_
     return ret_val;
 }
 
-ALWI void clear_compute_special_value_flags() { MATH((llk_math_clear_compute_special_value_flags())); }
 #endif
 
 }  // namespace ckernel
