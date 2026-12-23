@@ -12,6 +12,7 @@
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
+#define LLK_PERF_HW_STARTUP_ZONE // every thread of this kernel opens a HW_STARTUP zone, the SFPU stub included
 #include "sfpu_stub.h"
 #include "tensor_shape.h"
 
@@ -52,11 +53,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_reduce_col_tilizeA_strided_init_<POOL_TYPE>(ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::BFD_ID_UNP1, FULL_CT_DIM, tensor_shape);
     };
 
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
-        START_PERF_MEASURE("INIT")
+        ZONE_SCOPED("HW_STARTUP")
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
-
+    }
+    {
+        START_PERF_MEASURE("INIT")
         reduce_init();
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
@@ -141,12 +145,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const auto tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        _llk_math_pack_sync_init_<dest_sync>();
-    }
-
     // The math half of tilizeA_B_reduce_init.
     const auto reduce_init = [&]()
     {
@@ -170,6 +168,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
     };
 
+    DataFormat math_format = static_cast<DataFormat>(formats.math);
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            _llk_math_pack_sync_init_<dest_sync>();
+        }
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    }
     {
         START_PERF_MEASURE("INIT")
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
@@ -177,9 +185,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Math isolate keeps the FPU→PACK dest-dvalid producer setup.
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
-
-        DataFormat math_format = static_cast<DataFormat>(formats.math);
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
 
         reduce_init();
 
@@ -245,10 +250,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const auto tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
-        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        }
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+        // tilizeA_B_reduce_init has no pack part, so no reduce mask.
+        _llk_pack_init_(bfd_pack, tensor_shape, TILE_CNT);
     }
     {
         START_PERF_MEASURE("INIT")
@@ -259,12 +272,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_zero_dest_dvalid_handshake_for_pack();
         }
 
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
-        constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-
-        // tilizeA_B_reduce_init has no pack part, so no reduce mask.
-        _llk_pack_init_(bfd_pack, tensor_shape, TILE_CNT);
         PROFILER_SYNC();
     }
     {
