@@ -133,14 +133,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
         REINIT_DECOY_FORMAT, REINIT_DECOY_FORMAT, tensor_shape, ACC_TO_DEST);
 #endif
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        _llk_math_pack_sync_init_<dest_sync>();
-    }
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            _llk_math_pack_sync_init_<dest_sync>();
+        }
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
     }
     {
@@ -232,14 +231,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
-    }
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        }
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
         _llk_pack_init_(bfd_pack, tensor_shape, 1 /*num_tiles_per_pack*/);
