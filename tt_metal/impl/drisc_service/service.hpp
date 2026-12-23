@@ -125,7 +125,8 @@ public:
     bool done(uint64_t ticket) const { return completed() >= ticket; }
 
     // Spins until in_flight() is 0. Throws at `deadline`, with the counters, the seat's state and heartbeat, and the
-    // slot words. Client::drain() passes one deadline to all its seats.
+    // slot words. Client::drain() passes one deadline to all its seats. Throws at once on a seat attached with a device
+    // control page.
     void drain_until(std::chrono::steady_clock::time_point deadline) const;
 
     // abi::ServiceState, from L1 over PCIe.

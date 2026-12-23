@@ -99,12 +99,22 @@ inline constexpr uint32_t max_windows_per_chip = 16;
 
 class SeatClientImpl;
 
-// Bench-branch device-seat helpers (needed by svc_gu).
+// Attaches a seat for an issuer on the device, such as an X280, in place of the host. The issuer writes commands and
+// the doorbell at the addresses in the seat's DeviceSeat, and the kernel writes done_count to this page, in the
+// issuer's memory.
+//
+// Before the Client is destroyed, stop the issuer and wait until done_count reaches its doorbell. The destructor can
+// check neither, and a late command would land in a slot another client may hold by then. If the issuer cannot be
+// drained, stop it first and then destroy the Client: the kernel drops the unfinished commands. The pipe of a dropped
+// stream is no longer usable, as its saved credits don't match what its receivers got: create a new one.
+//
+// One client per seat may stream at a time: pipe config pages and wait signals share one area of the DRISC's L1.
 struct DeviceControlPage {
     uint64_t local_addr = 0;
     uint32_t noc_xy_addr = 0;
 };
 
+// Where a device issuer reaches its slot. Addresses are in the L1 of DRISC (drisc_x, drisc_y).
 struct DeviceSeat {
     uint32_t drisc_x = 0, drisc_y = 0;
     uint32_t noc = 0;
@@ -151,6 +161,7 @@ public:
     [[nodiscard]] std::optional<uint64_t> issue_batch(std::span<const Copy> copies);
 
     // Commands issued and not yet completed (a batch counts once). Submitting thread only, like completed() and done().
+    // Always 0 on a seat attached with a device control page.
     uint32_t in_flight() const;
 
     // Commands the kernel has completed (a batch counts once), from the control page in host memory; 0 on a seat
@@ -165,7 +176,7 @@ public:
     bool done(uint64_t ticket) const;
 
     // Spins until in_flight() is 0. Throws on `timeout`, with the counters, the seat's state and heartbeat, and the
-    // slot words.
+    // slot words, and at once on a seat attached with a device control page: only the issuer knows what it issued.
     void drain(std::chrono::milliseconds timeout) const;
 
     // True while the kernel serves slots, from L1 over PCIe.
@@ -185,7 +196,7 @@ public:
     // messages.
     std::string describe_state() const;
 
-    // Bench-branch: device-driven seat coordinates and L1 addresses (valid when attached with a device control page).
+    // For the issuer of a seat attached with a device control page.
     DeviceSeat device_seat() const;
 
 private:
