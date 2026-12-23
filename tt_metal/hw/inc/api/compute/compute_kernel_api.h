@@ -1314,15 +1314,12 @@ ALWI void unary_min_tile(uint32_t idst, uint32_t param0) {
  */
 ALWI void unary_min_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_min, sfpu::unary_max_min_init, (false /* IS_MAX */))); }
 
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE) || defined(ARCH_QUASAR)
 ALWI uint32_t get_compute_special_value_flags() {
     uint32_t ret_val = 0;
     MATH((ret_val = llk_math_get_compute_special_value_flags()));
     return ret_val;
 }
-
-ALWI void clear_compute_special_value_flags() { MATH((llk_math_clear_compute_special_value_flags())); }
-
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 
 ALWI uint32_t get_compute_special_value_flags_fpu(uint32_t special_value_flags_reg) {
     uint32_t ret_val = 0;
@@ -1336,6 +1333,16 @@ ALWI uint32_t get_compute_special_value_flags_sfpu(uint32_t special_value_flags_
     return ret_val;
 }
 
+#ifdef ARCH_QUASAR
+// Like the FPU and SFPU helpers, decode the supplied snapshot on MATH without rereading the register.
+ALWI uint32_t get_compute_special_value_flags_packer(uint32_t special_value_flags_reg) {
+    uint32_t ret_val = 0;
+    MATH((ret_val = llk_math_extract_compute_special_value_flags_packer(special_value_flags_reg)));
+    return ret_val;
+}
+#endif
+
+ALWI void clear_compute_special_value_flags() { MATH((llk_math_clear_compute_special_value_flags())); }
 #endif
 
 }  // namespace ckernel

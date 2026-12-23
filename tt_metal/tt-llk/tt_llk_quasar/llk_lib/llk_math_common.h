@@ -293,9 +293,10 @@ inline void _llk_math_dest_section_done_()
 }
 
 /**
- * @brief Read the FPU sticky special-value flags (e.g. NaN/Inf detection) accumulated since the last clear.
+ * @brief Read the shared sticky flags without clearing them.
  *
- * @return Raw value of the FPU sticky bits register.
+ * @return Raw STICKY_BITS snapshot, including the SFPU, FPU, and packer fields.
+ * @note The read does not wait for in-flight Tensix instructions to complete.
  */
 inline std::uint32_t _llk_math_get_compute_special_value_flags_()
 {
@@ -303,9 +304,9 @@ inline std::uint32_t _llk_math_get_compute_special_value_flags_()
 }
 
 /**
- * @brief Clear the FPU sticky special-value flags register.
+ * @brief Clear all sticky flags, including the SFPU, FPU, and packer fields.
  *
- * @note Read with @ref _llk_math_get_compute_special_value_flags_ to observe flags accumulated after this clear.
+ * @note The write does not wait for in-flight Tensix instructions to complete.
  */
 inline void _llk_math_clear_compute_special_value_flags_()
 {
