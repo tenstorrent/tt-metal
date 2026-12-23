@@ -269,8 +269,8 @@ or, in code, on the built model (after `ttml.fsdp.fully_shard`, if FSDP is used)
 fused = ttml.parallel.fuse_sequence_parallel(model)  # the names of the layers it marked
 ```
 
-- `ColumnParallelLinear` calls `ttml.ops.linear.sharded_input_linear`. The forward gathers the input's rows inside the matmul (`all_gather_minimal_matmul_outer_dim_async`). The backward sums the input gradient over the axis and scatters it along the rows inside its matmul (`minimal_matmul_row_reduce_scatter_async`).
-- `RowParallelLinear` calls `ttml.ops.linear.sharded_output_linear`. The forward sums the partial products and scatters them along the rows inside the matmul. The backward gathers the output gradient inside the input gradient's matmul.
+- `ColumnParallelLinear` calls `ttml.ops.linear.all_gather_linear`. The forward gathers the input's rows inside the matmul (`all_gather_minimal_matmul_outer_dim_async`). The backward sums the input gradient over the axis and scatters it along the rows inside its matmul (`minimal_matmul_row_reduce_scatter_async`).
+- `RowParallelLinear` calls `ttml.ops.linear.reduce_scatter_linear`. The forward sums the partial products and scatters them along the rows inside the matmul. The backward gathers the output gradient inside the input gradient's matmul.
 
 A layer is marked when it is a `ColumnParallelLinear` or a `RowParallelLinear` itself (not a LoRA linear) with
 `sequence_parallel`, on a TP axis of more than one device. Two kinds of layers are left as they are:

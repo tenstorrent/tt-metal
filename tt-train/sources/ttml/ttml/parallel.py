@@ -63,7 +63,7 @@ def fuse_sequence_parallel(model: AbstractModuleBase) -> list[str]:
 
     A fused column-parallel layer gathers its sequence-sharded input over fabric while its matmul runs, and a fused
     row-parallel layer sums its partial outputs and scatters them along the sequence while its matmul runs
-    (``ttml.ops.linear.sharded_input_linear`` / ``sharded_output_linear``), instead of an all-gather before and a
+    (``ttml.ops.linear.all_gather_linear`` / ``reduce_scatter_linear``), instead of an all-gather before and a
     reduce-scatter after.
 
     Only ``ColumnParallelLinear`` and ``RowParallelLinear`` themselves are marked, not layers with a forward of their
