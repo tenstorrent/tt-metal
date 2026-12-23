@@ -93,7 +93,7 @@ std::unique_ptr<tt::umd::IoWindow> DriscCore::map_l1(tt::umd::HostMemoryCaching 
             translated_,
             MEM_DRISC_L1_NOC_OFFSET,
             tt::umd::HostIoWindowConfig{caching, size},
-            tt::umd::IoOrdering::Strict,
+            tt::umd::IoOrdering::POSTED,
             std::nullopt,
             tt::umd::WindowFlags::UnicastWrite);
     } catch (const std::exception& e) {
