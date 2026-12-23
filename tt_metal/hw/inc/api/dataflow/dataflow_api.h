@@ -2561,12 +2561,28 @@ inline void RISC_POST_HEARTBEAT(uint32_t& heartbeat) {
  * | Argument                            | Description                                    | Data type | Valid range   | required |
  * |-------------------------------------|------------------------------------------------|-----------|---------------|----------|
  * | src_base_addr                       | Base address on the source endpoint that the saved read state selects | uint32_t | See \a src_addr | True |
- * | src_addr                            | Byte offset added to \a src_base_addr. The 32-bit sum gives the low 32 bits of the address on the source endpoint and cannot carry past them. On Wormhole, Blackhole and Quasar NoC API v1, the higher address bits (including PCIe routing) come from the address given to the set_state call. On Quasar NoC API v2 and v3, the saved state keeps only the endpoint, and with v3 the sum must also fit in the endpoint window's local-address field | uint32_t | \a src_base_addr + \a src_addr is an address on the source endpoint | True |
+ * | src_addr                            | Byte offset added to \a src_base_addr (see the notes below) | uint32_t | \a src_base_addr + \a src_addr is an address on the source endpoint | True |
  * | dest_addr                           | Address in local L1 memory on destination core | uint32_t  | 0..L1 size    | True     |
- * | trid                                | Transaction id to throttle on: before it issues the read, the call waits until at most 128 requests with this id are outstanding on this NoC (8 on Quasar). Non-posted writes that use the id count too. It does not wait for them to complete (see \a noc_async_read_barrier_with_trid). The read itself uses the id set by \a noc_async_read_set_trid; pass that id to throttle on these reads | uint32_t | 0x0 - 0xF (0x0 - 0x7 on Quasar) | False |
+ * | trid                                | Transaction id to throttle on before the read is issued (see the notes below) | uint32_t | 0x0 - 0xF (0x0 - 0x7 on Quasar) | False |
  * | noc                                 | Which NOC to use for the transaction           | uint8_t   | 0 to NUM_NOCS - 1 | False    |
- * | skip_ptr_update (template argument) | Leave the read out of the issued-read count. On Wormhole, Blackhole and Quasar NoC API v1, \a noc_async_read_barrier compares against that count, and so does the watcher's end-of-kernel check on Wormhole and Blackhole: add each skipped read back with \a noc_async_read_inc_num_issued before either (\a noc_async_read_barrier_with_trid does not update the count) | bool | true or false | False |
- * | skip_cmdbuf_chk (template argument) | Skip waiting for read_cmd_buf to be ready (only when the caller knows it is ready). On Quasar only NoC API v1 has this wait; with v2 (the default) or v3, the flag has no effect | bool | true or false | False |
+ * | skip_ptr_update (template argument) | Leave the read out of the issued-read count (see the notes below) | bool | true or false | False |
+ * | skip_cmdbuf_chk (template argument) | Skip waiting for read_cmd_buf to be ready, only when the caller knows it is (see the notes below) | bool | true or false | False |
+ *
+ * Notes:
+ * - \a src_addr: the 32-bit sum \a src_base_addr + \a src_addr gives the low 32 bits of the address on the source
+ *   endpoint and cannot carry past them. On Wormhole, Blackhole and Quasar NoC API v1, the higher address bits
+ *   (including PCIe routing) come from the address given to the set_state call. On Quasar NoC API v2 and v3, the
+ *   saved state keeps only the endpoint, and with v3 the sum must also fit in the endpoint window's local-address
+ *   field.
+ * - \a trid: before it issues the read, the call waits until at most 128 requests with this id are outstanding on
+ *   this NoC (8 on Quasar). Non-posted writes that use the id count too. It does not wait for them to complete (see
+ *   \a noc_async_read_barrier_with_trid). The read itself uses the id set by \a noc_async_read_set_trid; pass that id
+ *   to throttle on these reads.
+ * - \a skip_ptr_update: on Wormhole, Blackhole and Quasar NoC API v1, \a noc_async_read_barrier compares against the
+ *   issued-read count, and so does the watcher's end-of-kernel check on Wormhole and Blackhole. Add each skipped read
+ *   back with \a noc_async_read_inc_num_issued before either; \a noc_async_read_barrier_with_trid does not update the
+ *   count.
+ * - \a skip_cmdbuf_chk: on Quasar, only NoC API v1 has this wait; with v2 (the default) or v3, the flag has no effect.
  */
 // clang-format on
 template <bool skip_ptr_update = false, bool skip_cmdbuf_chk = false>
