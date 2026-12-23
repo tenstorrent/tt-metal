@@ -116,7 +116,7 @@ def test_flash_mqa_decode_time(stage, heads):
     )
 
 
-def run_tokens(ctx, q, kv, ns, layout):
+def run_tokens(ctx, q, kv, ns, layout, kv_layout=ttnn.TILE_LAYOUT):
     """Token rows: q [T, heads, DK] (token-major rows), kv [T, ROWS, DK] (token j's own selected block), ns[j] rows."""
     T, heads = q.shape[0], q.shape[1]
     up = lambda t, dtype, lay: ttnn.from_torch(
@@ -128,7 +128,7 @@ def run_tokens(ctx, q, kv, ns, layout):
         mesh_mapper=ctx.replicate(),
     )
     qt = up(q.reshape(1, 1, T * heads, DK), ttnn.bfloat16, layout)
-    kvt = up(kv.reshape(1, 1, T * ROWS, DK), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    kvt = up(kv.reshape(1, 1, T * ROWS, DK), ttnn.bfloat16, kv_layout)
     pairs = [v for n in ns for v in (n, 0)]
     lengths = up(torch.tensor([[[pairs]]], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
     ckc = ttnn.init_device_compute_kernel_config(
@@ -155,16 +155,20 @@ def run_tokens(ctx, q, kv, ns, layout):
 
 @pytest.mark.parametrize("heads", [8, 16])
 @pytest.mark.parametrize("layout", ["rm", "tile"])
-@pytest.mark.parametrize("ns", [(1, 2), (64, 65), (1000, 1001), (2048, 2048), (2047, 2048)])
-def test_flash_mqa_decode_token_rows(stage, heads, layout, ns):
+@pytest.mark.parametrize("ns", [(1, 2), (64, 65), (1000, 1001), (2048, 2048), (2047, 2048), (70, 2048, 1, 600)])
+@pytest.mark.parametrize("kv_layout", ["kv_tile", "kv_rm"])
+def test_flash_mqa_decode_token_rows(stage, heads, layout, ns, kv_layout):
     """Two tokens of a speculative verify step (the bonus token and the MTP draft), each over its own top-k rows."""
     ctx = TPContext(stage)
     T = len(ns)
+    if heads // 8 * T > ctx.device.compute_with_storage_grid_size().y:
+        pytest.skip("more token rows than the grid holds")
     torch.manual_seed(heads * 13 + ns[0])
     q = torch.randn(T, heads, DK).bfloat16()
     kv = torch.randn(T, ROWS, DK).bfloat16()
     lay = ttnn.TILE_LAYOUT if layout == "tile" else ttnn.ROW_MAJOR_LAYOUT
-    _, out, _ = run_tokens(ctx, q, kv, ns, lay)
+    kv_lay = ttnn.ROW_MAJOR_LAYOUT if kv_layout == "kv_rm" else ttnn.TILE_LAYOUT
+    _, out, _ = run_tokens(ctx, q, kv, ns, lay, kv_lay)
     got = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
     if layout == "tile":
         # [1, heads, T, DV] in (T, 32) tiles: head h's tokens in one tile row
@@ -188,8 +192,10 @@ def test_flash_mqa_decode_token_rows_time(stage, heads):
     q = torch.randn(2, heads, DK).bfloat16()
     kv = torch.randn(2, ROWS, DK).bfloat16()
     fn2, _, _ = run_tokens(ctx, q, kv, (ROWS, ROWS), ttnn.TILE_LAYOUT)
+    fn_rm, _, _ = run_tokens(ctx, q, kv, (ROWS, ROWS), ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT)
     fn1, _, _ = run(ctx, q[0], kv[0], ROWS, ttnn.TILE_LAYOUT)
     print(
-        f"\n{heads} heads x {ROWS} rows: 2 tokens in one call {traced_us(ctx.device, fn2):.1f} us, "
+        f"\n{heads} heads x {ROWS} rows: 2 tokens in one call {traced_us(ctx.device, fn2):.1f} us "
+        f"(kv row-major: {traced_us(ctx.device, fn_rm):.1f} us), "
         f"one token {traced_us(ctx.device, fn1):.1f} us"
     )

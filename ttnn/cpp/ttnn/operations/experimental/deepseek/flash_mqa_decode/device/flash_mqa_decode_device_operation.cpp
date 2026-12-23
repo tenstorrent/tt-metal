@@ -82,10 +82,15 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
             name,
             head_dim,
             shape);
+        // kv alone (no block mode, no selected_kv) may be ROW_MAJOR bf16: the op tilizes it.
+        const bool rm_ok = &t == &kv && !tensor_args.new_kv.has_value() && !tensor_args.selected_kv.has_value() &&
+                           t.dtype() == DataType::BFLOAT16;
         TT_FATAL(
-            t.layout() == Layout::TILE && t.tensor_spec().tile().get_height() == 32 &&
-                t.tensor_spec().tile().get_width() == 32,
-            "flash_mqa_decode: {} must be in 32x32 TILE layout",
+            (rm_ok && t.layout() == Layout::ROW_MAJOR) ||
+                (t.layout() == Layout::TILE && t.tensor_spec().tile().get_height() == 32 &&
+                 t.tensor_spec().tile().get_width() == 32),
+            "flash_mqa_decode: {} must be in 32x32 TILE layout (or kv bfloat16 ROW_MAJOR, without new_kv and "
+            "selected_kv)",
             name);
         TT_FATAL(
             t.dtype() == DataType::BFLOAT16 || t.dtype() == DataType::BFLOAT8_B,

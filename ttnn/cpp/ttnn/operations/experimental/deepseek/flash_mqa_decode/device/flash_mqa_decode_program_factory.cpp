@@ -59,6 +59,9 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
     const bool has_rope = tensor_args.cos.has_value();
     // q given in 32x32 tiles: the reader takes each head group's rows of them, and the output is tiled the same way.
     const bool io_tile = q.layout() == Layout::TILE;
+    // kv given ROW_MAJOR (as fused_lightning_select_kv writes it): the reader brings its rows and compute tilizes all
+    // of the core's chunks before attending them (the attention holds DEST across its chunks).
+    const bool kv_rm = kv.layout() == Layout::ROW_MAJOR;
     const uint32_t rope_tiles = has_rope ? tensor_args.cos->logical_shape()[3] / TILE_WIDTH : 0;
     auto* device = q.device();
 
@@ -119,6 +122,7 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
     constexpr uint8_t cb_sink_scratch = tt::CBIndex::c_14;
     constexpr uint8_t cb_cs = tt::CBIndex::c_15;
     constexpr uint8_t cb_cs_raw = tt::CBIndex::c_16;
+    constexpr uint8_t cb_k_rm = tt::CBIndex::c_17;
 
     tt::tt_metal::ProgramDescriptor desc;
     const auto add_cb = [&](uint8_t index,
@@ -141,7 +145,11 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
     const uint32_t receive_slots = num_tree_steps + 1;
     add_cb(cb_q_in, DHt, bf16_df, tiny_tile_bytes, tiny_desc);
     // Double-buffered so the next chunk's DRAM read overlaps this chunk's compute.
-    add_cb(cb_k_in, 2 * Sk_chunk_t * DHt, kv_df, k_tile_bytes, full_desc);
+    const uint32_t max_block_chunks = (ring_capacity / args.k_chunk_size + num_s_blocks - 1) / num_s_blocks;
+    add_cb(cb_k_in, (kv_rm ? max_block_chunks : 2) * Sk_chunk_t * DHt, kv_df, k_tile_bytes, full_desc);
+    if (kv_rm) {
+        add_cb(cb_k_rm, 2 * Sk_chunk_t * DHt, kv_df, k_tile_bytes, full_desc);  // 32 rows a tile row of pages
+    }
     add_cb(cb_mask, 2, bf16_df, tiny_tile_bytes, std::nullopt);
     add_cb(cb_ms_in, receive_slots, bf16_df, tiny_tile_bytes, tiny_desc);
     add_cb(cb_out_in, receive_slots * vDHt, bf16_df, tiny_tile_bytes, tiny_desc);
@@ -202,6 +210,9 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         {"cb_q_in", cb_q_in},
         {"io_tile", io_tile ? 1u : 0u},
         {"cb_k_in", cb_k_in},
+        {"kv_rm", kv_rm ? 1u : 0u},
+        {"kv_row_bytes", head_dim * static_cast<uint32_t>(kv.element_size())},
+        {"cb_k_rm", cb_k_rm},
         {"cb_mask", cb_mask},
         {"cb_lengths", cb_lengths},
         {"cb_lengths_scratch", cb_reader_lengths},
@@ -279,6 +290,8 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         {"cb_q_in", cb_q_in},
         {"cb_q_rm", cb_q_rm},
         {"cb_k_in", cb_k_in},
+        {"kv_rm", kv_rm ? 1u : 0u},
+        {"cb_k_rm", cb_k_rm},
         {"cb_mask", cb_mask},
         {"cb_ms_in", cb_ms_in},
         {"cb_out_in", cb_out_in},
