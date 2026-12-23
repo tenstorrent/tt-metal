@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The bring-up kit (``ttml.training.bringup``) on a small Llama ``transformers`` saves, and on bring-ups that get
+"""The bring-up kit (``ttml.jobs.bringup``) on a small Llama ``transformers`` saves, and on bring-ups that get
 something wrong: a tensor nothing reads, a layout that leaves a parameter out, a preset the model can't split for, a
 preset whose hf_config isn't the model's, an adapter PEFT reads as another projection."""
 
@@ -19,8 +19,8 @@ import numpy as np
 import pytest
 
 from ttml.models import Llama
-from ttml.training import register_preset
-from ttml.training.bringup import check_bringup, main
+from ttml.jobs import register_preset
+from ttml.jobs.bringup import check_bringup, main
 
 safetensors_numpy = pytest.importorskip("safetensors.numpy")
 pytest.importorskip("transformers")
@@ -54,7 +54,7 @@ def fp32_dir(hf_dir, tmp_path_factory):
 @pytest.fixture
 def registries():
     """The presets as the test found them, afterwards."""
-    presets = importlib.import_module("ttml.training.presets")
+    presets = importlib.import_module("ttml.jobs.presets")
     presets._load_builtins()
     saved = dict(presets._PRESETS)
     yield
