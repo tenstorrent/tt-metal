@@ -380,7 +380,7 @@ class TriangleMultiplicationOp:
         import os as _os
 
         use_trimul_a2a = (
-            _os.environ.get("MOL1_TRIMUL_A2A", "0").strip().lower() in ("1", "true", "yes", "on")
+            _os.environ.get("MOL1_TRIMUL_A2A", "1").strip().lower() in ("1", "true", "yes", "on")
             and (self.c_hidden % ccl.num_devices == 0)
         )
         if use_trimul_a2a:
@@ -1103,7 +1103,7 @@ class TriangleAttentionOp:
         )
         ttnn.deallocate(qkv)
 
-        mode = _os.environ.get("MOL1_SDPA_MODE", "stream_fp32").strip().lower()
+        mode = _os.environ.get("MOL1_SDPA_MODE", "stream_bf16").strip().lower()
         grid = self.device.compute_with_storage_grid_size()
         if mode == "legacy":
             chunk = 256 if (n_pad >= 256 and n_pad % 256 == 0) else _select_sdpa_chunk_size(n_pad, max_chunk=128)
@@ -1114,13 +1114,13 @@ class TriangleAttentionOp:
                 exp_approx_mode=False,
             )
             sdpa_cc = self.mm_compute_config
-        elif mode == "stream_bf16":
+        elif mode in ("stream_bf16", "stream_bf16_exp1"):
             chunk = 256 if n_pad >= 256 else _select_sdpa_chunk_size(n_pad, max_chunk=128)
             sdpa_cfg = ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=(grid.x, grid.y),
                 q_chunk_size=chunk,
                 k_chunk_size=chunk,
-                exp_approx_mode=False,
+                exp_approx_mode=(mode == "stream_bf16_exp1"),
                 retain_broadcast_mask=True,
             )
             sdpa_cc = ttnn.init_device_compute_kernel_config(
@@ -1131,13 +1131,13 @@ class TriangleAttentionOp:
                 packer_l1_acc=True,
             )
         else:
-            # Default: Streaming SDPA v2 with FP32 dest accumulation + L1 broadcast-mask retention.
+            # Streaming SDPA v2 with FP32 dest accumulation + L1 broadcast-mask retention.
             chunk = 256 if n_pad >= 256 else _select_sdpa_chunk_size(n_pad, max_chunk=128)
             sdpa_cfg = ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=(grid.x, grid.y),
                 q_chunk_size=chunk,
                 k_chunk_size=chunk,
-                exp_approx_mode=False,
+                exp_approx_mode=(mode == "stream_fp32_exp1"),
                 streaming_fp32_dest=True,
                 retain_broadcast_mask=True,
             )
