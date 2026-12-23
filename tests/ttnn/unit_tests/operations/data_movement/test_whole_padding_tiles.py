@@ -452,3 +452,20 @@ def test_small_tile_view_to_sharded_does_not_recurse(device, expect_error):
     )
     with expect_error(RuntimeError, "same tile shape"):
         ttnn.to_memory_config(viewed, memory_config)
+
+
+@pytest.mark.parametrize(
+    "input_config, output_config",
+    [(ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG), (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)],
+    ids=["dram_to_l1", "l1_to_dram"],
+)
+def test_reshape_regrouping_leading_dims_to_another_memory(device, input_config, output_config):
+    """Regrouping only the leading dims is a view in the input's memory. An output elsewhere needs a copy, which reads
+    the input's tiles on the default tile grid, so the whole padding tiles have to go first."""
+    torch.manual_seed(0)
+    x = torch.randn([1, 2, 64, 96]).bfloat16()
+    row_major = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=input_config)
+    padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 2, 64, 128]), 7.0, memory_config=input_config)
+    result = ttnn.reshape(padded, ttnn.Shape([2, 1, 64, 96]), memory_config=output_config)
+    assert result.memory_config().buffer_type == output_config.buffer_type
+    assert torch.equal(ttnn.to_torch(result), x.reshape(2, 1, 64, 96))

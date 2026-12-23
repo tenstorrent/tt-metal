@@ -28,7 +28,6 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/experimental/tensor_apis_with_pad_values.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
 
@@ -923,9 +922,11 @@ ttnn::Tensor reshape_dispatch(
                                             padded_shape == default_tile_padded_shape(logical_shape);
         const auto default_padded_shape = default_tile_padded_shape(tensor_shape);
         // Two reshapes keep their view: one that only regroups unpadded leading dims and keeps the last two dims,
-        // whose pages are already in order, and one that changes the volume, which asks for the padding pages.
+        // whose pages are already in order, and one that changes the volume, which asks for the padding pages. The
+        // first needs the output where the input is, as this_is_view does below; otherwise the reshape kernels run.
         // A reshape to the same shape still rebuilds: it is how with_default_tile_padding normalizes a tensor.
-        bool regroups_leading_dims = logical_shape != tensor_shape && logical_shape.rank() >= 2 &&
+        bool regroups_leading_dims = !mem_config.is_sharded() && mem_config.is_l1() == tensor.memory_config().is_l1() &&
+                                     logical_shape != tensor_shape && logical_shape.rank() >= 2 &&
                                      tensor_shape.rank() >= 2 && shape_last_dim == tensor_shape_last_dim &&
                                      shape_second_last_dim == tensor_shape_second_last_dim;
         for (int i = 0; regroups_leading_dims && i < static_cast<int>(tensor_shape.rank()) - 2; ++i) {
