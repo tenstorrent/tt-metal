@@ -1,35 +1,12 @@
 {
-  "note": "test_performance_wan.py bh_4x32sp1tp0 resolution_720p i2v, cached as WanPipelineConfig.default caches i2v",
+  "note": "test_performance_wan.py bh_4x32sp1tp0 resolution_720p i2v, uncached as WanPipelineConfig.default runs on multi-host meshes (DBCache is single-host only)",
   "model_name": "wan2.2",
   "model_component": {
     "name": "pipeline"
   },
   "accuracy_mode": {
-    "name": "i2v_dbcache_default",
-    "dbcache": {
-      "high_noise": {
-        "Fn_compute_blocks": 1,
-        "Bn_compute_blocks": 0,
-        "residual_diff_threshold": 0.12,
-        "max_continuous_cached_steps": 2,
-        "warmup_interval": 2,
-        "taylorseer_order": 1,
-        "cfg_diff_compute_separate": true,
-        "max_warmup_steps": 4,
-        "max_cached_steps": 8
-      },
-      "low_noise": {
-        "Fn_compute_blocks": 1,
-        "Bn_compute_blocks": 0,
-        "residual_diff_threshold": 0.12,
-        "max_continuous_cached_steps": 2,
-        "warmup_interval": 2,
-        "taylorseer_order": 1,
-        "cfg_diff_compute_separate": true,
-        "max_warmup_steps": 2,
-        "max_cached_steps": 20
-      }
-    }
+    "name": "nocache",
+    "dbcache": null
   },
   "machine_spec": "bh-quad-4x32",
   "input_spec": {

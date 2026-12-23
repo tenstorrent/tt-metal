@@ -221,7 +221,6 @@ def reference_free(spec: ReferenceFreeModelPerfSpec, output: Output) -> dict[str
             value = fn(output, ctx)
             if value is not None:
                 values[name] = value
-    check_requested(spec)
     return values
 
 

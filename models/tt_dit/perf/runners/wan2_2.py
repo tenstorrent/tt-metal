@@ -416,7 +416,8 @@ class Wan22TransformerBlockRunner(Runner):
             prompt_seq_len=inputs["prompt_seq_len"],
             seed=inputs.get("seed", 0),
         )
-        torch_block = parent.blocks[inputs.get("block", 0)].eval()
+        self.block_index = inputs.get("block", 0)
+        torch_block = parent.blocks[self.block_index].eval()
         del parent
         if not self.is_tt:
             dtype = {"fp32": torch.float32, "bf16": torch.bfloat16}[self.spec.accuracy_mode.get("dtype", "fp32")]
@@ -459,7 +460,11 @@ class Wan22TransformerBlockRunner(Runner):
 
         start = time.perf_counter()
         out = torch_block_reference(
-            self.torch_block, self.inputs, commit_hash=self.commit_hash, golden_dir=DEFAULT_HARNESS_GOLDEN_DIR
+            self.torch_block,
+            self.inputs,
+            commit_hash=self.commit_hash,
+            block_index=self.block_index,
+            golden_dir=DEFAULT_HARNESS_GOLDEN_DIR,
         )
         # From the golden cache this times a file read, not the block; a cpu reference reports no speedup anyway.
         return Output(kind="tensor", tensor=out.float(), timings={"run": time.perf_counter() - start})

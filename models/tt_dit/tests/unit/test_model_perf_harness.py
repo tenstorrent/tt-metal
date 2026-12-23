@@ -171,6 +171,9 @@ def test_check_statuses_and_verdict():
     assert bounds.verdict(list(results.values())) == "fail"
     assert bounds.verdict([results["a"], results["c"], results["e"]]) == "pass"
     assert bounds.check({"x": float("nan")}, {"x": {"low": 0}}, side="test")[0].status == bounds.FAIL
+    # PSNR of identical clips is +inf: within a low bound, outside a high one.
+    assert bounds.check({"x": float("inf")}, {"x": {"low": 35}}, side="test")[0].status == bounds.PASS
+    assert bounds.check({"x": float("inf")}, {"x": {"high": 35}}, side="test")[0].status == bounds.FAIL
 
 
 def test_propose():
@@ -229,8 +232,9 @@ def test_reference_free_metrics_expand_wildcards(expect_error):
     assert values["sanity.shape_ok"] == 1.0
     assert {"sanity.std", "sanity.mean_frame_delta", "quality.lab_b"} <= set(values)
     assert "sanity.first_frame_pcc" not in values  # no seed image: not applicable
+    # An unknown metric is refused by validate, before the model runs; reference_free does not check again.
     with expect_error(metrics.MetricError, "unknown metrics"):
-        metrics.reference_free(make_spec(output_spec={"kind": "video", "metrics": ["quality.nope"]}), out)
+        harness.validate(make_spec(output_spec={"kind": "video", "metrics": ["quality.nope"]}))
 
 
 def test_scored_dimensions(monkeypatch, expect_error):
@@ -399,8 +403,8 @@ def test_saved_video_is_exact(tmp_path, expect_error):
     cache.save_output(tmp_path / "image", make_spec(output_spec={"kind": "image"}), image, {})
     assert np.array_equal(cache.load_output(tmp_path / "image")[0].clips[0], clips[0][0])
 
-    (tmp_path / "output_1.mkv").unlink()  # as a cache entry from before exact outputs: an MP4 only
-    with expect_error(cache.OutputNotSaved, "only a lossy MP4"):
+    (tmp_path / "output_1.mkv").unlink()
+    with expect_error(cache.OutputNotSaved, "has no output_1.mkv"):
         cache.load_output(tmp_path)
 
 
@@ -414,6 +418,35 @@ def test_bf16_tensor_saved_exactly(tmp_path):
     assert loaded.dtype == torch.bfloat16 and torch.equal(loaded, out)
     upcast = metrics.tensor_comparison(out.float() * 1.01, out.float())
     assert metrics.tensor_comparison(out.float() * 1.01, loaded) == pytest.approx(upcast)
+
+
+def test_torch_block_reference_keyed_by_block(tmp_path, monkeypatch):
+    """Two blocks with the same inputs get their own golden entries, not one another's output."""
+    torch = pytest.importorskip("torch")
+    from models.tt_dit.models.transformers.wan2_2 import block_io
+
+    monkeypatch.delenv("TT_DIT_TEST_GOLDEN_CACHE_DIR", raising=False)
+
+    class Scale(torch.nn.Module):
+        def __init__(self, scale):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(float(scale)))
+
+        def forward(self, *, hidden_states, **kwargs):
+            return hidden_states * self.scale
+
+    generator = torch.Generator().manual_seed(0)
+    inputs = block_io.BlockInputs(
+        *(torch.randn(shape, generator=generator) for shape in [(1, 4, 8)] * 3 + [(1, 4, 1, 2)] * 2), key="tiny"
+    )
+
+    def reference(block, index):
+        return block_io.torch_block_reference(block, inputs, commit_hash="c", block_index=index, golden_dir=tmp_path)
+
+    zero, five = reference(Scale(1), 0), reference(Scale(5), 5)
+    assert torch.equal(five, 5 * zero)
+    assert torch.equal(reference(Scale(-1), 5), five)  # from the cache: the block-5 entry, not block 0's
+    assert torch.equal(reference(Scale(-1), 0), zero)
 
 
 # ----------------------------------------------------------------------------- steps

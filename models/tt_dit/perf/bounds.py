@@ -48,7 +48,8 @@ def check(values: dict[str, float], perf_spec: dict[str, Bounds], *, side: str) 
         if value is None:
             status = MISSING
         else:
-            ok = math.isfinite(value) and (low is None or value >= low) and (high is None or value <= high)
+            # NaN (e.g. PCC of a constant output) fails; +inf (PSNR of identical clips) passes a low bound.
+            ok = not math.isnan(value) and (low is None or value >= low) and (high is None or value <= high)
             status = PASS if ok else (FAIL if gate == "hard" else REPORT_FAIL)
         results.append(
             MetricResult(

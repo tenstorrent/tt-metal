@@ -183,7 +183,7 @@ def test_wan_transformer_block(
     torch_model = parent_torch_model.blocks[0]
     torch_model.eval()
     inputs = random_block_inputs(parent_torch_model.config, B=B, T=T, H=H, W=W, prompt_seq_len=prompt_seq_len)
-    torch_spatial_out = torch_block_reference(torch_model, inputs, commit_hash=commit_hash)
+    torch_spatial_out = torch_block_reference(torch_model, inputs, commit_hash=commit_hash, block_index=0)
     state_dict = torch_model.state_dict()
     config = parent_torch_model.config
 

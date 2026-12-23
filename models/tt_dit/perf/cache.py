@@ -129,9 +129,7 @@ def load_output(directory: Path) -> tuple[Output, dict[str, Any]]:
         for index in range(meta["num_clips"]):
             path = directory / f"output_{index}.mkv"
             if not path.is_file():
-                lossy = (directory / f"output_{index}.mp4").is_file() or (directory / f"clip_{index}.mp4").is_file()
-                why = "only a lossy MP4, made before outputs were kept exactly; run it again" if lossy else "none"
-                raise OutputNotSaved(f"{directory} has no exact frames for clip {index} ({why})")
+                raise OutputNotSaved(f"{directory} has no {path.name}; run it again")
             frames = read_video(path)
             output.clips.append(frames[0] if output.kind == "image" else frames)
     return output, meta

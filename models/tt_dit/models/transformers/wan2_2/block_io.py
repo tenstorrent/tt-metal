@@ -214,18 +214,19 @@ def gather_block_output(output, mesh_device, *, sp_axis: int, tp_axis: int, n: i
 
 
 def torch_block_reference(
-    block, inputs: BlockInputs, *, commit_hash: str, golden_dir: Path | None = None
+    block, inputs: BlockInputs, *, commit_hash: str, block_index: int, golden_dir: Path | None = None
 ) -> torch.Tensor:
     """The torch block's (B, N, D) output, from the golden cache if it holds one for these inputs.
 
     The cache is `utils.golden`'s: TT_DIT_TEST_GOLDEN_CACHE_DIR, else `golden_dir` (None: no cache, as the
     tests run by default). An entry holds the output and the inputs' digest, not the inputs, which
-    `random_block_inputs` regenerates from the seed.
+    `random_block_inputs` regenerates from the seed. `block_index` is the block's index in the transformer:
+    the key names it (block 0's entries keep the key they had before blocks were told apart).
     """
     from models.tt_dit.utils.golden import load_golden, save_golden
 
     dtype = next(block.parameters()).dtype
-    key = f"{inputs.key}_{str(dtype).removeprefix('torch.')}"
+    key = f"{inputs.key}_{str(dtype).removeprefix('torch.')}" + (f"_block{block_index}" if block_index else "")
     digest = inputs.digest()
     cached = load_golden(commit_hash, GOLDEN_TEST_NAME, key, default_dir=golden_dir)
     if cached is not None:
