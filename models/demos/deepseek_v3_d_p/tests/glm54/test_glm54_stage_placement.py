@@ -253,3 +253,13 @@ def test_loop_count_and_stage_config():
     g2 = stage_config(config, (2,))
     assert g2 is not config and g2.indexer_types == stage_indexer_types(config, (2,))
     assert config.indexer_types == model_map
+
+
+def test_glm54_legacy_moe_is_reserved_for_explicit_test_and_cache_builds(monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import TTMOE, moe_impl_of
+
+    monkeypatch.setenv("MOE_IMPL", TTMOE)
+    with expect_error(ValueError, "runs on the MoE block only"):
+        moe_impl_of(GLM54Config)
+    assert moe_impl_of(GLM54Config, TTMOE) == TTMOE

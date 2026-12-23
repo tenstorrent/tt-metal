@@ -146,7 +146,7 @@ Ring-attention all-gather (shared by ring_joint, sparse_ring and the indexer): s
 
 Many records are already at minimum (1x4 ring, 1x2 line), so their mesh is unchanged.
 
-These multi-device ops in the extracts are **not** in `OPS`: `deepseek_prefill.{combine,dispatch,dispatch_fabric2d,offset_cumsum}`, `dit_fused_distributed_{layernorm,rmsnorm}`, `halo_scatter`, `neighbor_pad_halo`, `moe_gpt`, `fused_rms_minimal`, and `transformer.ring_distributed_scaled_dot_product_attention`.
+These multi-device ops in the extracts are **not** in `OPS`: `deepseek_prefill.{combine,dispatch,offset_cumsum}`, `dit_fused_distributed_{layernorm,rmsnorm}`, `halo_scatter`, `neighbor_pad_halo`, `moe_gpt`, `fused_rms_minimal`, and `transformer.ring_distributed_scaled_dot_product_attention`.
 
 ## Not modelled / assumptions
 
