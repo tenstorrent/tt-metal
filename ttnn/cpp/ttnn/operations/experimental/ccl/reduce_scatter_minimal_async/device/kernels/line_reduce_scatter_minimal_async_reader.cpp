@@ -8,9 +8,8 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
-#include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
+#include "api/dataflow/global_semaphore.h"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
-#include "cpp/ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
 #include "api/debug/kernel_profiler.hpp"
 #include <cstdint>
 #include <utility>
@@ -39,10 +38,9 @@ constexpr uint32_t input_tensor_Wt = get_compile_time_arg_val(13);
 constexpr uint32_t slice_C = get_compile_time_arg_val(14);
 constexpr uint32_t slice_Ht = get_compile_time_arg_val(15);
 constexpr uint32_t slice_Wt = get_compile_time_arg_val(16);
-constexpr uint32_t fuse_op = get_compile_time_arg_val(17);
-constexpr bool sync_with_other_direction = get_compile_time_arg_val(18);
-constexpr uint32_t dim = get_compile_time_arg_val(19);
-constexpr bool runtime_rows = get_compile_time_arg_val(20);
+constexpr bool sync_with_other_direction = get_compile_time_arg_val(17);
+constexpr uint32_t dim = get_compile_time_arg_val(18);
+constexpr bool runtime_rows = get_compile_time_arg_val(19);
 
 void kernel_main() {
     ///////////////////////////////////////////////////
@@ -55,7 +53,7 @@ void kernel_main() {
     address_t intermediate_tensor_address =
         get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::intermediate);
     address_t output_tensor_address = get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::output);
-    size_t out_ready_sem = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::semaphore_0);
+    GlobalSemaphore out_ready_sem(get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::semaphore_0));
     Semaphore<> fwd_bwd_sem(get_arg_val<uint32_t>(arg_idx++));
     const bool is_forward = get_arg_val<uint32_t>(arg_idx++);
     const bool is_first_device_in_direction = get_arg_val<uint32_t>(arg_idx++);
@@ -69,87 +67,12 @@ void kernel_main() {
     const uint32_t worker_id = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t num_workers = get_arg_val<uint32_t>(arg_idx++);
 
-    constexpr uint32_t ct_idx = 21;
-
-#ifdef INPUT_IS_SHARDED
-    constexpr uint32_t ct_offset_one = 7;
-
-    using input_tensor_shard_info = ShardedInfo<
-        get_compile_time_arg_val(ct_idx),       // Memory layout
-        get_compile_time_arg_val(ct_idx + 1),   // The number of sharding cores
-        get_compile_time_arg_val(ct_idx + 2),   // The page size we offset each write to
-        get_compile_time_arg_val(ct_idx + 3),   // The number of pages in each sharding row not including padding pages
-        get_compile_time_arg_val(ct_idx + 4),   // This defines times when contiguous pages can't be calculated
-        get_compile_time_arg_val(ct_idx + 5),   // pages_per_shard_x
-        get_compile_time_arg_val(ct_idx + 6)>;  // pages_per_shard_y
-
-    const auto [input_mapping_table, input_rt_increment] =
-        experimental::shard_addr_gen_utils::get_shard_map<input_tensor_shard_info>(get_arg_addr(arg_idx));
-    experimental::ShardedAddrGen<input_tensor_shard_info> input_tensor_addrgen = {
-        .bank_base_address = input_tensor_address, .shard_array = input_mapping_table};
-
-    arg_idx += input_rt_increment;
-#else
-    constexpr auto input_tensor_args = TensorAccessorArgs<ct_idx>();
-    constexpr uint32_t ct_offset_one = input_tensor_args.num_compile_time_args();
-    auto input_tensor_addrgen = TensorAccessor(input_tensor_args, input_tensor_address);
-#endif
-
-#ifdef INTERMEDIATE_IS_SHARDED
-    constexpr uint32_t ct_offset_two = 7;
-
-    constexpr uint32_t inter_start_ct_idx = ct_idx + ct_offset_one;
-    using intermediate_tensor_shard_info = ShardedInfo<
-        get_compile_time_arg_val(inter_start_ct_idx),       // Memory layout
-        get_compile_time_arg_val(inter_start_ct_idx + 1),   // The number of sharding cores
-        get_compile_time_arg_val(inter_start_ct_idx + 2),   // The page size we offset each write to
-        get_compile_time_arg_val(inter_start_ct_idx + 3),   // The number of pages in each sharding row not including
-                                                            // padding pages
-        get_compile_time_arg_val(inter_start_ct_idx + 4),   // This defines times when contiguous pages can't be
-                                                            // calculated
-        get_compile_time_arg_val(inter_start_ct_idx + 5),   // pages_per_shard_x
-        get_compile_time_arg_val(inter_start_ct_idx + 6)>;  // pages_per_shard_y
-
-    const auto [intermediate_mapping_table, intermediate_rt_increment] =
-        experimental::shard_addr_gen_utils::get_shard_map<intermediate_tensor_shard_info>(get_arg_addr(arg_idx));
-    experimental::ShardedAddrGen<intermediate_tensor_shard_info> intermediate_tensor_addrgen = {
-        .bank_base_address = intermediate_tensor_address, .shard_array = intermediate_mapping_table};
-
-    arg_idx += intermediate_rt_increment;
-#else
-    constexpr auto intermediate_tensor_args = TensorAccessorArgs<ct_idx + ct_offset_one>();
-    constexpr uint32_t ct_offset_two = intermediate_tensor_args.num_compile_time_args();
-    auto intermediate_tensor_addrgen = TensorAccessor(intermediate_tensor_args, intermediate_tensor_address);
-#endif
-
-#ifdef OUTPUT_IS_SHARDED
-    constexpr uint32_t output_start_ct_idx = ct_idx + ct_offset_one + ct_offset_two;
-    using output_tensor_shard_info = ShardedInfo<
-        get_compile_time_arg_val(output_start_ct_idx),       // Memory layout
-        get_compile_time_arg_val(output_start_ct_idx + 1),   // The number of sharding cores
-        get_compile_time_arg_val(output_start_ct_idx + 2),   // The page size we offset each write to
-        get_compile_time_arg_val(output_start_ct_idx + 3),   // The number of pages in each sharding row not including
-                                                             // padding pages
-        get_compile_time_arg_val(output_start_ct_idx + 4),   // This defines times when contiguous pages can't be
-                                                             // calculated
-        get_compile_time_arg_val(output_start_ct_idx + 5),   // pages_per_shard_x
-        get_compile_time_arg_val(output_start_ct_idx + 6)>;  // pages_per_shard_y
-
-    const auto [output_mapping_table, output_rt_increment] =
-        experimental::shard_addr_gen_utils::get_shard_map<output_tensor_shard_info>(get_arg_addr(arg_idx));
-    experimental::ShardedAddrGen<output_tensor_shard_info> output_tensor_addrgen = {
-        .bank_base_address = output_tensor_address, .shard_array = output_mapping_table};
-
-    arg_idx += output_rt_increment;
-#else
-    constexpr auto output_tensor_args = TensorAccessorArgs<ct_idx + ct_offset_one + ct_offset_two>();
-    auto output_tensor_addrgen = TensorAccessor(output_tensor_args, output_tensor_address);
-#endif
-
-    ReduceScatterOpReceiver matmul_receiver;
-    if constexpr (fuse_op) {
-        matmul_receiver = ReduceScatterOpReceiver(arg_idx);
-    }
+    constexpr auto input_tensor_args = TensorAccessorArgs<20>();
+    const auto input_tensor_accessor = TensorAccessor(input_tensor_args, input_tensor_address);
+    constexpr auto intermediate_tensor_args = TensorAccessorArgs<input_tensor_args.next_compile_time_args_offset()>();
+    const auto intermediate_tensor_accessor = TensorAccessor(intermediate_tensor_args, intermediate_tensor_address);
+    constexpr auto output_tensor_args = TensorAccessorArgs<intermediate_tensor_args.next_compile_time_args_offset()>();
+    const auto output_tensor_accessor = TensorAccessor(output_tensor_args, output_tensor_address);
 
     Noc noc_obj;
     CircularBuffer cb_input(cb_input_id);
@@ -191,9 +114,6 @@ void kernel_main() {
     uint32_t sem_target = 0;
 
     for (uint32_t b = 0; b < input_tensor_B; b++) {
-        if (fuse_op) {
-            matmul_receiver.wait_for_matmul_batch(b);
-        }
         int slice_idx = is_forward ? ring_size - 1 : 0;
         uint32_t batch_offset = input_batch_num_pages * b;
 
@@ -234,12 +154,16 @@ void kernel_main() {
                         uint32_t num_pages_to_read = std::min(tiles_remaining_to_read, tile_granularity);
 
                         cb_in0.reserve_back(tile_granularity);
-                        uint32_t l1_write_addr = cb_in0.get_write_ptr();
+                        uint32_t l1_write_offset = 0;
                         for (uint32_t j = 0; j < num_pages_to_read; ++j) {
                             uint32_t tile_id = input_tile_id_start + input_row_offset + input_pages_read_in_row;
-                            uint64_t noc_read_addr = input_tensor_addrgen.get_noc_addr(tile_id);
-                            noc_async_read(noc_read_addr, l1_write_addr, page_size);
-                            l1_write_addr += page_size;
+                            noc_obj.async_read(
+                                input_tensor_accessor,
+                                cb_in0,
+                                page_size,
+                                {.page_id = tile_id},
+                                {.offset_bytes = l1_write_offset});
+                            l1_write_offset += page_size;
 
                             input_pages_read_in_row++;
                             if (input_pages_read_in_row == slice_Wt) {
@@ -272,12 +196,16 @@ void kernel_main() {
                         uint32_t num_pages_to_read = std::min(tiles_remaining_to_read, tile_granularity);
 
                         cb_in0.reserve_back(tile_granularity);
-                        uint32_t l1_write_addr = cb_in0.get_write_ptr();
+                        uint32_t l1_write_offset = 0;
                         for (uint32_t j = 0; j < num_pages_to_read; ++j) {
                             uint32_t tile_id = input_tile_id_start + input_row_offset + input_pages_read_in_row;
-                            uint64_t noc_read_addr = input_tensor_addrgen.get_noc_addr(tile_id);
-                            noc_async_read(noc_read_addr, l1_write_addr, page_size);
-                            l1_write_addr += page_size;
+                            noc_obj.async_read(
+                                input_tensor_accessor,
+                                cb_in0,
+                                page_size,
+                                {.page_id = tile_id},
+                                {.offset_bytes = l1_write_offset});
+                            l1_write_offset += page_size;
 
                             input_pages_read_in_row++;
                             if (input_pages_read_in_row == slice_Wt) {
@@ -288,20 +216,23 @@ void kernel_main() {
                         tiles_read += num_pages_to_read;
 
                         if (chunk_count % chunks_per_sync == 0) {
-                            noc_semaphore_wait_min(
-                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), ++sem_target);
+                            out_ready_sem.wait_min(++sem_target);
                         }
                         chunk_count++;
 
                         // read the next intermediate slice out of intermediate buffer, and put it in intermediate CB
                         cb_intermediate.reserve_back(tile_granularity);
-                        l1_write_addr = cb_intermediate.get_write_ptr();
+                        l1_write_offset = 0;
                         for (uint32_t j = 0; j < num_pages_to_read; ++j) {
                             uint32_t tile_id =
                                 intermediate_tile_id_start + intermediate_row_offset + intermediate_pages_read_in_row;
-                            uint64_t noc_read_addr = intermediate_tensor_addrgen.get_noc_addr(tile_id);
-                            noc_async_read(noc_read_addr, l1_write_addr, page_size);
-                            l1_write_addr += page_size;
+                            noc_obj.async_read(
+                                intermediate_tensor_accessor,
+                                cb_intermediate,
+                                page_size,
+                                {.page_id = tile_id},
+                                {.offset_bytes = l1_write_offset});
+                            l1_write_offset += page_size;
 
                             intermediate_pages_read_in_row++;
                             if (intermediate_pages_read_in_row == slice_Wt) {
@@ -402,17 +333,25 @@ void kernel_main() {
                     uint32_t num_pages_to_read = std::min(tiles_remaining_to_read, tile_granularity);
 
                     cb_in0.reserve_back(tile_granularity);
-                    uint32_t l1_write_addr = cb_in0.get_write_ptr();
+                    uint32_t l1_write_offset = 0;
                     for (uint32_t j = 0; j < num_pages_to_read; ++j) {
                         uint32_t tile_id = tile_id_start + row_offset + pages_read_in_row;
-                        uint64_t noc_read_addr;
                         if (accumulate_output) {
-                            noc_read_addr = output_tensor_addrgen.get_noc_addr(tile_id);
+                            noc_obj.async_read(
+                                output_tensor_accessor,
+                                cb_in0,
+                                page_size,
+                                {.page_id = tile_id},
+                                {.offset_bytes = l1_write_offset});
                         } else {
-                            noc_read_addr = input_tensor_addrgen.get_noc_addr(tile_id);
+                            noc_obj.async_read(
+                                input_tensor_accessor,
+                                cb_in0,
+                                page_size,
+                                {.page_id = tile_id},
+                                {.offset_bytes = l1_write_offset});
                         }
-                        noc_async_read(noc_read_addr, l1_write_addr, page_size);
-                        l1_write_addr += page_size;
+                        l1_write_offset += page_size;
 
                         pages_read_in_row++;
                         if (pages_read_in_row == slice_Wt) {
@@ -423,20 +362,23 @@ void kernel_main() {
                     tiles_read += num_pages_to_read;
 
                     if (chunk_count % chunks_per_sync == 0) {
-                        noc_semaphore_wait_min(
-                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), ++sem_target);
+                        out_ready_sem.wait_min(++sem_target);
                     }
                     chunk_count++;
 
                     // read the next intermediate slice out of the intermediate buffer, and put it in intermediate CB
                     cb_intermediate.reserve_back(tile_granularity);
-                    l1_write_addr = cb_intermediate.get_write_ptr();
+                    l1_write_offset = 0;
                     for (uint32_t j = 0; j < num_pages_to_read; ++j) {
                         uint32_t intermediate_tile_id =
                             intermediate_tile_id_start + intermediate_row_offset + intermediate_pages_read_in_row;
-                        uint64_t noc_read_addr = intermediate_tensor_addrgen.get_noc_addr(intermediate_tile_id);
-                        noc_async_read(noc_read_addr, l1_write_addr, page_size);
-                        l1_write_addr += page_size;
+                        noc_obj.async_read(
+                            intermediate_tensor_accessor,
+                            cb_intermediate,
+                            page_size,
+                            {.page_id = intermediate_tile_id},
+                            {.offset_bytes = l1_write_offset});
+                        l1_write_offset += page_size;
 
                         intermediate_pages_read_in_row++;
                         if (intermediate_pages_read_in_row == slice_Wt) {
@@ -455,5 +397,5 @@ void kernel_main() {
         }
     }
     // Reset my output ready semaphore
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), 0);
+    out_ready_sem.set(0);
 }

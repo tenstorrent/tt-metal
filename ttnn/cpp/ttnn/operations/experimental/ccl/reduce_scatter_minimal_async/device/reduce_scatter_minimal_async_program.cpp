@@ -26,7 +26,6 @@
 #include "ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
 #include "ttnn/operations/ccl/ccl_host_datastructures.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 #include "ttnn/operations/math.hpp"
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -224,7 +223,6 @@ std::vector<uint32_t> get_line_reader_compile_args(
     const uint32_t slice_C,
     const uint32_t slice_Ht,
     const uint32_t slice_Wt,
-    const bool fuse_op,
     const uint32_t sync_with_other_direction,
     const uint32_t normalized_dim,
     const bool runtime_rows) {
@@ -262,7 +260,6 @@ std::vector<uint32_t> get_line_reader_compile_args(
         slice_C,                    // slice_C
         slice_Ht,                   // slice_Ht
         slice_Wt,                   // slice_Wt
-        fuse_op,                    //         fuse_op
         sync_with_other_direction,  // sync_with_other_direction
         normalized_dim,             // dim
         runtime_rows,               // runtime_rows
@@ -1467,33 +1464,16 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
     const uint32_t input_channel_num_pages = input_batch_num_pages / input_tensor_C;
     const uint32_t output_channel_num_pages = output_batch_num_pages / slice_C;
 
-    bool input_is_sharded = input_tensor.is_sharded();
-    bool intermediate_is_sharded = intermediate_tensor.is_sharded();
-    bool output_is_sharded = output_tensor.is_sharded();
     const bool runtime_rows = ttnn::experimental::ccl::reduce_scatter_line_runtime_rows(
         topology,
         normalized_dim,
         input_tensor_B,
         slice_C,
-        input_tensor.layout() == tt::tt_metal::Layout::TILE && !input_is_sharded && !intermediate_is_sharded &&
-            !output_is_sharded,
+        input_tensor.layout() == tt::tt_metal::Layout::TILE && !input_tensor.is_sharded() &&
+            !intermediate_tensor.is_sharded() && !output_tensor.is_sharded(),
         chunks_per_sync,
         num_workers_per_direction_opt);
 
-    std::map<std::string, std::string> reader_compute_defines;
-    std::map<std::string, std::string> writer_compute_defines;
-
-    if (input_is_sharded) {
-        reader_compute_defines["INPUT_IS_SHARDED"] = "1";
-    }
-    if (intermediate_is_sharded) {
-        reader_compute_defines["INTERMEDIATE_IS_SHARDED"] = "1";
-        writer_compute_defines["INTERMEDIATE_IS_SHARDED"] = "1";
-    }
-    if (output_is_sharded) {
-        reader_compute_defines["OUTPUT_IS_SHARDED"] = "1";
-        writer_compute_defines["OUTPUT_IS_SHARDED"] = "1";
-    }
     // KERNEL CREATION
     // Common Kernel Runtime Args
     const bool sync_with_other_direction = !(is_first_chip || is_last_chip);
@@ -1551,26 +1531,13 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
             slice_C,
             slice_Ht,
             slice_Wt,
-            fuse_op,
             sync_with_other_direction,
             normalized_dim,
             runtime_rows);
 
-    if (input_is_sharded) {
-        shard_builder::extend_sharding_compile_time_args(input_tensor, sender_reader_compile_args);
-    } else {
-        tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
-    }
-    if (intermediate_is_sharded) {
-        shard_builder::extend_sharding_compile_time_args(intermediate_tensor, sender_reader_compile_args);
-    } else {
-        tt::tt_metal::TensorAccessorArgs(intermediate_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
-    }
-    if (output_is_sharded) {
-        shard_builder::extend_sharding_compile_time_args(output_tensor, sender_reader_compile_args);
-    } else {
-        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
-    }
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(intermediate_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
 
     std::string sender_reader_kernel_path =
         normalized_dim == 0 ? "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
@@ -1582,7 +1549,7 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
         program,
         sender_reader_kernel_path,
         sender_worker_core_range_set,
-        tt::tt_metal::ReaderDataMovementConfig(sender_reader_compile_args, reader_compute_defines));
+        tt::tt_metal::ReaderDataMovementConfig(sender_reader_compile_args));
 
     // Writer
     std::vector<uint32_t> sender_writer_compile_args =
@@ -1630,16 +1597,8 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
     sender_writer_compile_args.insert(
         sender_writer_compile_args.end(), mcast_backward_args.begin(), mcast_backward_args.end());
 
-    if (intermediate_is_sharded) {
-        shard_builder::extend_sharding_compile_time_args(intermediate_tensor, sender_writer_compile_args);
-    } else {
-        tt::tt_metal::TensorAccessorArgs(intermediate_tensor.mesh_tensor()).append_to(sender_writer_compile_args);
-    }
-    if (output_is_sharded) {
-        shard_builder::extend_sharding_compile_time_args(output_tensor, sender_writer_compile_args);
-    } else {
-        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(sender_writer_compile_args);
-    }
+    tt::tt_metal::TensorAccessorArgs(intermediate_tensor.mesh_tensor()).append_to(sender_writer_compile_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(sender_writer_compile_args);
 
     std::string sender_writer_kernel_path =
         normalized_dim == 0 ? "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
@@ -1651,7 +1610,7 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
         program,
         sender_writer_kernel_path,
         sender_worker_core_range_set,
-        tt::tt_metal::WriterDataMovementConfig(sender_writer_compile_args, writer_compute_defines));
+        tt::tt_metal::WriterDataMovementConfig(sender_writer_compile_args));
 
     // Reduce kernel
     auto sender_reduce_kernel_config = tt::tt_metal::ComputeConfig{
@@ -1771,15 +1730,6 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
                     reader_rt_args.push_back(num_workers);
                 }
 
-                if (input_is_sharded) {
-                    shard_builder::extend_sharding_run_time_args(input_tensor, reader_rt_args);
-                }
-                if (intermediate_is_sharded) {
-                    shard_builder::extend_sharding_run_time_args(intermediate_tensor, reader_rt_args);
-                }
-                if (output_is_sharded) {
-                    shard_builder::extend_sharding_run_time_args(output_tensor, reader_rt_args);
-                }
                 set_runtime_args(program, reader_kernel_id, core, reader_rt_args);
 
                 CoreCoord termination_master_virtual_core =
@@ -1819,16 +1769,6 @@ ReduceScatterDescriptorArtifacts build_line_reduce_scatter_minimal_async_program
                     termination_master_virtual_core,
                     program,
                     writer_args);
-                if (intermediate_is_sharded || output_is_sharded) {
-                    std::vector<uint32_t> sharding_rt_args;
-                    if (intermediate_is_sharded) {
-                        shard_builder::extend_sharding_run_time_args(intermediate_tensor, sharding_rt_args);
-                    }
-                    if (output_is_sharded) {
-                        shard_builder::extend_sharding_run_time_args(output_tensor, sharding_rt_args);
-                    }
-                    writer_args.append(sharding_rt_args);
-                }
                 program.kernels[writer_kernel_id].emplace_runtime_args(core, writer_args);
 
                 std::vector<uint32_t> reduce_rt_args = {
