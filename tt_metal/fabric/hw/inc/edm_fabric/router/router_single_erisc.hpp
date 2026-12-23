@@ -82,7 +82,7 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
             }
 #endif
             sender::after_round<true>(
-                round, s.states.loop_local_progress(), s.states, [] { return receiver::vc0_register_empty(); });
+                round, s.states.loop_local_progress(), s.states, [] { return receiver::heartbeat_register_empty(); });
         }
     }
 }

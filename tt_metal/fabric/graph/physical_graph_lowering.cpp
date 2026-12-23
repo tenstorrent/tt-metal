@@ -17,6 +17,20 @@
 namespace tt::tt_fabric::graph {
 
 PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allocate, const IsLocal& is_local) {
+    return lower_to_physical(
+        std::move(graph),
+        [&allocate](RouterIndex, const std::array<size_t, builder_config::MAX_NUM_VCS>& counts) {
+            return allocate(counts);
+        },
+        is_local,
+        {});
+}
+
+PhysicalGraph lower_to_physical(
+    ChannelGraph graph,
+    const RouterLayoutSource& layout_of,
+    const IsLocal& is_local,
+    const std::function<bool(ChannelIndex)>& without_storage) {
     PhysicalGraph pg;
     static_cast<ChannelGraph&>(pg) = std::move(graph);
     const auto& g = pg.logical;
@@ -28,7 +42,7 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
         }
         std::array<size_t, builder_config::MAX_NUM_VCS> counts{};
         std::copy(pg.sender_counts[r].begin(), pg.sender_counts[r].end(), counts.begin());
-        const RouterChannelLayout& layout = pg.layouts[r] = allocate(counts);
+        const RouterChannelLayout& layout = pg.layouts[r] = layout_of(r, counts);
         for (uint32_t vc = 0; vc < pg.sender_counts[r].size(); ++vc) {
             TT_FATAL(
                 layout.senders[vc].size() == pg.sender_counts[r][vc],
@@ -41,6 +55,15 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
         for (ChannelIndex c : g.routers[r].channels) {
             const auto& ch = g.channels[c];
             const bool sender = ch.kind == ChannelKind::Sender;
+            if (!sender && without_storage && without_storage(c)) {
+                TT_FATAL(
+                    layout.receivers[ch.vc].empty(),
+                    "fabric graph: {} {} holds no storage, but its router's layout has a vc{} receiver",
+                    g.routers[r].id,
+                    channel_name(ch),
+                    ch.vc);
+                continue;
+            }
             const auto& built = sender ? layout.senders[ch.vc] : layout.receivers[ch.vc];
             const uint32_t i = sender ? pg.index_in_vc[c] : 0;
             TT_FATAL(

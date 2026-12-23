@@ -16,6 +16,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -27,18 +28,30 @@ class DistributedContext;
 
 namespace tt::tt_fabric {
 
-// A router's channel buffers: each channel's first slot address and slot count, by VC.
+class StreamAssignment;
+
+// What the other end of any connection to a router needs of its channels, by VC. The one record of them: the routers
+// feeding a router, the router across its link, its workers and other domains all read it.
 struct RouterChannelLayout {
     struct Channel {
-        uint32_t base_address = 0;
+        uint32_t base_address = 0;  // first slot
         uint32_t num_slots = 0;
+        // the stream register the channel's producer writes: a sender's free slots, a receiver's packets received
+        uint32_t credit_register = k_unused_stream_id;
     };
     std::array<std::vector<Channel>, builder_config::MAX_NUM_VCS> senders;
     std::array<std::vector<Channel>, builder_config::MAX_NUM_VCS> receivers;
-    // The router's host_rdma sender channel (its VC0 index), if it has one. Local only: the exchange between hosts
-    // carries receivers.
+    // Local only from here: the exchange between hosts carries receivers.
+    // The VC0 senders (their VC0 index) that a local worker and host RDMA write into, if the router has them.
+    std::optional<uint32_t> worker_sender;
     std::optional<uint32_t> host_rdma_sender;
+    // The router across the link, which this router's senders write into; none leaving the domain.
+    std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer;
 };
+
+// Fills in what a layout sized by the stock allocator leaves out: the worker is VC0's first sender, and each channel's
+// register is the one the mesh's table gives its position (receivers count across the VCs, in VC order).
+void assign_registers_by_position(RouterChannelLayout& layout, const StreamAssignment& registers);
 
 // No router across a link in this launch: the far chip isn't part of the fabric build (only some of the cluster's chips
 // were opened). The router then sizes its far receivers off its own, as stock does.
@@ -62,6 +75,7 @@ public:
             uint32_t vc = 0;
             uint32_t base_address = 0;
             uint32_t num_slots = 0;
+            uint32_t credit_register = k_unused_stream_id;
         };
         std::array<Receiver, builder_config::num_max_receiver_channels> receivers{};
     };
@@ -93,6 +107,9 @@ public:
     // The router across a link: null when nothing on its chip was built this launch; fatal when its chip was built but
     // that router wasn't.
     PeerLayout peer(FabricNodeId node, chan_id_t eth_chan) const;
+    // After the exchange, this rank's routers whose senders have nowhere to write (empty: none): the router across the
+    // link has no single receiver of their VC with slots and a register. A link into a chip that was not built is fine.
+    std::vector<std::string> link_problems() const;
 
     // The two halves of the exchange, without the collectives.
     static std::vector<Record> pack(const Map& layouts);
@@ -102,6 +119,9 @@ public:
         Map& layouts, const std::vector<Record>& gathered, const std::vector<uint32_t>& num_records, size_t this_rank);
 
 private:
+    // whether this launch built any router of the chip
+    bool built(FabricNodeId node) const;
+
     mutable std::mutex mutex_;
     Map layouts_;
     uint32_t launch_generation_ = 0;

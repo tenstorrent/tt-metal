@@ -109,6 +109,12 @@ static_assert(
     num_downstream_free_slots_names_per_vc * downstream_sender_position_bits <= 32,
     "a VC's downstream sender positions must fit in one word");
 
+// DOWNSTREAM_VC<v>_SENDER_NUM_BUFFERS: for each downstream entry, the number of slots in the sender channel there that
+// takes this router's traffic (its ring), in a field of this many bits, entry 0 lowest.
+constexpr uint32_t downstream_sender_num_buffers_bits = 8;
+static_assert(
+    num_downstream_free_slots_names_per_vc * downstream_sender_num_buffers_bits <= 32,
+    "a VC's downstream ring sizes must fit in one word");
 // The count in a stream credit register (packets received, free slots). A count never exceeds its channel's slot
 // count, and every channel static_asserts its slot count against this mask, so the low 11 bits hold it.
 inline constexpr std::uint32_t stream_count_mask = 0x7FF;

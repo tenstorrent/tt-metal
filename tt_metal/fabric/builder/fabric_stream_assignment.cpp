@@ -26,6 +26,22 @@ void StreamRequirements::add(StreamRole role, uint32_t vc, uint32_t count) {
     groups.push_back(Group{role, vc, count});
 }
 
+std::array<std::optional<uint32_t>, builder_config::MAX_NUM_VCS> receiver_channels_by_vc(
+    const std::array<bool, builder_config::MAX_NUM_VCS>& has_receiver) {
+    static_assert(builder_config::MAX_NUM_VCS == 3, "the receiver channel rule names three VCs");
+    std::array<std::optional<uint32_t>, builder_config::MAX_NUM_VCS> out{};
+    if (has_receiver[0]) {
+        out[0] = 0;
+    }
+    if (has_receiver[1]) {
+        out[1] = 1;
+    }
+    if (has_receiver[2]) {
+        out[2] = has_receiver[1] ? 2 : 1;
+    }
+    return out;
+}
+
 StreamRequirements stream_requirements(const StreamPlacementInputs& placement, const CreditTransportPlan& plan) {
     StreamRequirements need;
     need.sender_counts = placement.max_sender_counts;
@@ -45,11 +61,18 @@ StreamRequirements stream_requirements(const StreamPlacementInputs& placement, c
     // VC1 has no receiver and channel 2 when it does, so keying by VC left channel 1 unassigned in
     // exactly the VC2-without-VC1 case: arrivals incremented the out-of-range sentinel and the
     // receiver polled it forever, stalling the link with the packets already delivered.
-    const bool vc1_has_receiver = placement.max_receiver_counts[1] > 0;
-    const bool vc2_has_receiver = placement.max_receiver_counts[2] > 0;
-    need.add(StreamRole::RECEIVER_PKTS_SENT, 0, placement.max_receiver_counts[0] > 0 ? 1 : 0);
-    need.add(StreamRole::RECEIVER_PKTS_SENT, 1, (vc1_has_receiver || vc2_has_receiver) ? 1 : 0);
-    need.add(StreamRole::RECEIVER_PKTS_SENT, 2, (vc1_has_receiver && vc2_has_receiver) ? 1 : 0);
+    std::set<uint32_t> receiver_channels;  // ascending: the groups keep their order, so their ids do too
+    for (const auto& c : receiver_channels_by_vc(
+             {placement.max_receiver_counts[0] > 0,
+              placement.max_receiver_counts[1] > 0,
+              placement.max_receiver_counts[2] > 0})) {
+        if (c.has_value()) {
+            receiver_channels.insert(*c);
+        }
+    }
+    for (const uint32_t c : receiver_channels) {
+        need.add(StreamRole::RECEIVER_PKTS_SENT, c, 1);
+    }
 
     // A VC still on registers needs one ack (VC0 only) and one completion register per sender.
     if (!plan.vc0_uses_counters) {
@@ -82,7 +105,10 @@ StreamRequirements stream_requirements(const StreamPlacementInputs& placement, c
     need.add(StreamRole::SENDER_FREE_SLOTS, 1, placement.max_sender_counts[1]);
     if (placement.vc2_forwards) {
         need.add(StreamRole::DOWNSTREAM_FREE_SLOTS, 2, downstream_span_per_vc);
-        need.add(StreamRole::SENDER_FREE_SLOTS, 2, placement.max_sender_counts[2] - 1);
+        need.add(
+            StreamRole::SENDER_FREE_SLOTS,
+            2,
+            placement.max_sender_counts[2] - 1);
     }
 
     need.vc2_present = placement.vc2_present;
@@ -130,9 +156,6 @@ std::set<std::string> expected_stream_name_set(bool vc2_forwards) {
             names.insert(fmt::format("VC{}_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_{}_STREAM_ID", vc, compact));
         }
     }
-    for (uint32_t flat = 0; flat < builder_config::get_max_sender_channel_count(vc2_forwards); ++flat) {
-        names.insert(fmt::format("SENDER_CHANNEL_{}_FREE_SLOTS_STREAM_ID", flat));
-    }
     names.insert("VC2_RECEIVER_FREE_SLOTS_STREAM_ID");
     names.insert("TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID");
     names.insert("MULTI_RISC_TEARDOWN_SYNC_STREAM_ID");
@@ -159,6 +182,32 @@ bool StreamAssignment::has(StreamRole role, uint32_t vc, uint32_t index) const {
         }
     }
     return false;
+}
+
+uint32_t StreamAssignment::sender_free_slots(uint32_t vc, uint32_t vc_index, bool vc2_worker) const {
+    if (vc == 2 && vc2_worker) {
+        if (vc_index == 0) {
+            return StreamRegAssignments::IncrementOnWrite::vc2_sender_free_slots_stream_id;
+        }
+        --vc_index;
+    }
+    return has(StreamRole::SENDER_FREE_SLOTS, vc, vc_index) ? id(StreamRole::SENDER_FREE_SLOTS, vc, vc_index)
+                                                            : k_unused_stream_id;
+}
+
+uint32_t StreamAssignment::sender_free_slots_at(uint32_t position) const {
+    for (uint32_t vc = builder_config::MAX_NUM_VCS; vc-- > 0;) {
+        if (position >= sender_flat_base_[vc] && (vc != 2 || vc2_present_)) {
+            return sender_free_slots(vc, position - sender_flat_base_[vc]);
+        }
+    }
+    return k_unused_stream_id;
+}
+
+uint32_t StreamAssignment::receiver_packets_received(uint32_t receiver_channel) const {
+    return has(StreamRole::RECEIVER_PKTS_SENT, receiver_channel, 0)
+               ? id(StreamRole::RECEIVER_PKTS_SENT, receiver_channel, 0)
+               : k_unused_stream_id;
 }
 
 uint32_t StreamAssignment::group_count(StreamRole role, uint32_t vc) const {
@@ -189,17 +238,7 @@ void StreamAssignment::emit_flat_table(
     // kernel's declared extent, and that failure belongs to this table, not the aggregate count.
     TT_FATAL(flat <= extent, "Table {} walked {} flat positions, the kernel declares {}", pattern, flat, extent);
     for (; flat < extent; ++flat) {
-        // The VC2 sender's flat slot rides its pinned register, not the sentinel.
-        const bool is_vc2_slot = role == StreamRole::SENDER_FREE_SLOTS && vc2_present_ && flat == sender_flat_base_[2];
-        const bool is_vc2_forwarding = role == StreamRole::SENDER_FREE_SLOTS && vc2_present_ &&
-                                       flat > sender_flat_base_[2] && has(role, 2, flat - sender_flat_base_[2] - 1);
-        uint32_t stream_id = k_unused_stream_id;
-        if (is_vc2_slot) {
-            stream_id = StreamRegAssignments::IncrementOnWrite::vc2_sender_free_slots_stream_id;
-        } else if (is_vc2_forwarding) {
-            stream_id = id(role, 2, flat - sender_flat_base_[2] - 1);
-        }
-        out.emplace_back(fmt::format(fmt::runtime(pattern), flat), stream_id);
+        out.emplace_back(fmt::format(fmt::runtime(pattern), flat), k_unused_stream_id);
     }
 }
 
@@ -228,12 +267,6 @@ std::vector<std::pair<std::string, uint32_t>> StreamAssignment::named_args() con
                                                                     : k_unused_stream_id);
         }
     }
-
-    emit_flat_table(
-        StreamRole::SENDER_FREE_SLOTS,
-        "SENDER_CHANNEL_{}_FREE_SLOTS_STREAM_ID",
-        builder_config::get_max_sender_channel_count(vc2_forwards_),
-        out);
 
     // Pinned entries: the pinned id when the consumer is live, else the sentinel.
     out.emplace_back(

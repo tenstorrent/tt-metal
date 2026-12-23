@@ -358,13 +358,14 @@ export interface ReceiverChannel {
     serviced_by_eriscs: number[];
     forwards_on_vc: (number | null)[];
     ring_buffer: L1 | null;
-    peer_receiver_slots: RouterChannelSlots[];
+    peer_receiver_slots: (RouterChannelSlots | null)[];
     fields: ReceiverChannelFields[];
 }
 
 export interface RouterChannelSlots {
     base_address: number;
     num_slots: number;
+    credit_register: number;
 }
 
 export interface ReceiverChannelFields {
@@ -384,6 +385,7 @@ export interface DownstreamEdge {
     number: number;
     downstream_channel: string;
     through_tensix_mux: boolean;
+    landing_num_slots: number;
     fields: DownstreamEdgeFields[];
 }
 
@@ -401,7 +403,6 @@ export interface RouterVcFields {
     first_level_ack: boolean;
     injection_min_free_slots: number | null;
     forwarding_disabled: boolean;
-    downstream_sender_num_slots: number;
     opens_downstream_connections: boolean | null;
     downstream_edm_size: number | null;
 }

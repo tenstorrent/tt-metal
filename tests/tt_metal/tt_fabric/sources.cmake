@@ -42,6 +42,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_router_channel_layouts.cpp
     fabric_router/test_fabric_host_sync.cpp
     fabric_router/test_router_layouts_mock.cpp
+    fabric_router/test_downstream_ring_sizes.cpp
     fabric_router/test_fabric_slot_and_trid_allocators.cpp
     disaggregation/test_kv_chunk_address_table_protobuf.cpp
     fabric_data_movement/test_basic_fabric_apis.cpp

@@ -61,8 +61,8 @@ struct SenderChannel {
     static constexpr uint32_t num_slots = SENDER_NUM_BUFFERS_ARRAY[CH];
     static constexpr uint32_t first_slot_addr = channel_allocs::Entry<SENDER_TO_ENTRY_IDX[CH]>::base_address;
     static constexpr uint32_t last_slot_addr = first_slot_addr + (num_slots - 1) * channel_buffer_size;
-    // Its free-slots register: the host's table is by fabric position, the same on every router.
-    static constexpr uint32_t free_slots_stream = sender_free_slots_streams[fabric_position_for_compact_sender(CH)];
+    // Its free-slots register, as the host names it
+    static constexpr uint32_t free_slots_stream = own_sender_free_slots_streams[CH];
     // Counters the remote receiver writes over the link.
     static constexpr uint32_t completion_counter_addr =
         sender_channel_counter_addr(to_sender_remote_completion_counters_base_address, CH);
@@ -161,15 +161,17 @@ struct SenderChannels {
         "a static upstream connection is a forwarding channel's");
 };
 
-// The remote router's receiver channel of VC: its slots and its packets-received register.
+// The remote router's receiver channel VC's senders write into: its slots and its packets-received register. Not for
+// an inter-domain router, whose peer's receiver comes at connect (PeerReceiverChannelProgress).
 template <size_t VC>
 struct RemoteReceiverChannel {
-    static constexpr size_t rx = receiver_channel_by_vc[is_inter_domain_router ? 2 : VC];
-    static constexpr uint32_t num_slots = REMOTE_RECEIVER_NUM_BUFFERS_ARRAY[rx];
-    static constexpr uint32_t first_slot_addr =
-        eth_remote_channel_allocs::Entry<REMOTE_RECEIVER_TO_ENTRY_IDX[rx]>::base_address;
+    static_assert(!is_inter_domain_router, "an inter-domain router's peer receiver comes at connect");
+    static constexpr size_t entry = REMOTE_RECEIVER_ENTRY_OF_VC[VC];
+    static_assert(entry != kNoRemoteReceiver, "the host resolved no remote receiver for this VC's senders");
+    static constexpr uint32_t num_slots = eth_remote_channel_allocs::Entry<entry>::num_slots;
+    static constexpr uint32_t first_slot_addr = eth_remote_channel_allocs::Entry<entry>::base_address;
     static constexpr uint32_t last_slot_addr = first_slot_addr + (num_slots - 1) * channel_buffer_size;
-    static constexpr uint32_t packets_received_stream = to_receiver_packets_sent_streams[rx];
+    static constexpr uint32_t packets_received_stream = remote_receiver_packets_received_streams[VC];
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -240,6 +242,17 @@ private:
 
     uint32_t word;
 };
+
+// The remote receiver channel's slots, where this build knows them: an in-build or cross-rank peer's; an inter-domain
+// peer's arrive at connect (the host checks the sender's minimum against the peer's record), so no bound here
+template <size_t VC>
+constexpr uint32_t remote_receiver_slots() {
+    if constexpr (is_inter_domain_router) {
+        return ~uint32_t{0};
+    } else {
+        return RemoteReceiverChannel<VC>::num_slots;
+    }
+}
 
 // The remote receiver progress VC's channels send against: on an inter-domain router every VC sends into the peer's one
 // VC2 receiver channel, so every VC takes VC0's.
@@ -610,7 +623,7 @@ FORCE_INLINE bool send(
     static_assert(
         !SenderChannel<CH>::bubble_flow_control_injection ||
             (SenderChannel<CH>::remote_free_slots_to_send >= 2 &&
-             SenderChannel<CH>::remote_free_slots_to_send <= RemoteReceiverChannel<VC>::num_slots),
+             SenderChannel<CH>::remote_free_slots_to_send <= remote_receiver_slots<VC>()),
         "an injection channel sends with at least two and at most all of the remote receiver channel's slots free");
     const uint32_t slot_addr = next_slot_addr;
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
@@ -678,7 +691,7 @@ FORCE_INLINE bool send(
     }
     // The remote router's packets-received register +1: after the data, on the same TX queue.
     if (!split) {
-        remote_update_ptr_val<RemoteReceiverChannel<VC>::packets_received_stream, sender_txq_id>(1);
+        remote_update_ptr_val<remote_receiver_packets_received_streams[VC], sender_txq_id>(1);
     }
     sent++;
     if constexpr (telemetry::counts_sent) {
@@ -1330,7 +1343,7 @@ __attribute__((noinline)) void init_channel_streams() {
     for_each_index<OWN_SENDER_CHANNELS>([](auto ch) {
         constexpr size_t CH = decltype(ch)::value;
         constexpr size_t position = fabric_position_for_compact_sender(CH);
-        init_ptr_val<sender_free_slots_streams[position]>(SENDER_NUM_BUFFERS_ARRAY[CH]);
+        init_ptr_val<own_sender_free_slots_streams[CH]>(SENDER_NUM_BUFFERS_ARRAY[CH]);
         init_stream_if_used<to_sender_packets_acked_streams[position]>(0);
         init_stream_if_used<to_sender_packets_completed_streams[position]>(0);
         if constexpr (ENABLE_CHANNEL_PROGRESS_LOG && is_sender_channel_serviced[CH]) {

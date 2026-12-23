@@ -257,18 +257,21 @@ void append_fabric_connection_rt_args(
             fabric_context.get_cluster().get_virtual_eth_core_from_channel(src_chip_id, fabric_router_channel);
 
         const auto& edm_config = fabric_context.get_builder_context().get_fabric_router_config();
-        auto* channel_allocator = edm_config.channel_allocator.get();
-        auto* const static_channel_allocator =
-            dynamic_cast<tt::tt_fabric::FabricStaticSizedChannelsAllocator*>(channel_allocator);
+        // the router's worker channel, from its own layout
+        const auto& layout =
+            fabric_context.get_builder_context().get_router_channel_layout(src_fabric_node_id, fabric_router_channel);
         TT_FATAL(
-            static_channel_allocator != nullptr, "Channel allocator must be a FabricStaticSizedChannelsAllocator.");
-        // Sender channel 0 is always for local worker in the new design
-        const auto sender_channel = 0;
+            layout.worker_sender.has_value(),
+            "Router {} eth chan {} has no worker channel",
+            src_fabric_node_id,
+            fabric_router_channel);
+        const auto sender_channel = *layout.worker_sender;
+        const auto& channel = layout.senders[0].at(sender_channel);
         tt::tt_fabric::SenderWorkerAdapterSpec edm_connection = {
             .edm_noc_x = fabric_router_virtual_core.x,
             .edm_noc_y = fabric_router_virtual_core.y,
-            .edm_buffer_base_addr = static_channel_allocator->get_sender_channel_base_address(sender_channel),
-            .num_buffers_per_channel = static_channel_allocator->get_sender_channel_number_of_slots(sender_channel),
+            .edm_buffer_base_addr = channel.base_address,
+            .num_buffers_per_channel = channel.num_slots,
             .edm_l1_sem_addr = edm_config.sender_channels_local_flow_control_semaphore_address[sender_channel],
             .edm_connection_handshake_addr = edm_config.sender_channels_connection_semaphore_address[sender_channel],
             .edm_worker_location_info_addr = edm_config.sender_channels_worker_conn_info_base_address[sender_channel],

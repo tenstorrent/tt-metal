@@ -69,18 +69,11 @@ void StaticSizedChannelConnectionWriterAdapter::add_downstream_connection(
             adapter_spec.edm_worker_location_info_addr;
     }
 
-    // The router keeps one downstream buffer count per VC (router_downstream.hpp, DownstreamTraits::num_slots): every
-    // sender channel this VC forwards into must have the same number of buffers.
-    const size_t vc_num_buffers = this->downstream_sender_channels_num_buffers.at(inbound_vc_idx);
-    TT_FATAL(
-        vc_num_buffers == 0 || vc_num_buffers == adapter_spec.num_buffers_per_channel,
-        "VC{} forwards into downstream sender channels of {} and {} buffers, but the router keeps one downstream buffer "
-        "count per VC: every forwarding channel of a VC must have the same number of buffers",
-        inbound_vc_idx,
-        vc_num_buffers,
-        adapter_spec.num_buffers_per_channel);
-    this->downstream_sender_channels_num_buffers.at(inbound_vc_idx) = adapter_spec.num_buffers_per_channel;
-    this->downstream_edms_connected_by_vc_set.insert(inbound_vc_idx);
+    // The router keeps one ring size per downstream entry (router_downstream.hpp, DownstreamTraits::num_slots): the
+    // downstream sender channel's own slot count, from that router's layout.
+    const size_t entry = is_2D_routing ? get_receiver_channel_compact_index(my_direction, downstream_direction) : 0;
+    this->downstream_ring_sizes.record(inbound_vc_idx, entry, adapter_spec.num_buffers_per_channel);
+    this->downstream_free_slots_registers.at(inbound_vc_idx).at(entry) = adapter_spec.free_slots_register;
 }
 
 uint32_t StaticSizedChannelConnectionWriterAdapter::get_packed_downstream_sender_channel_ids(uint32_t vc_idx) const {
@@ -332,21 +325,11 @@ uint32_t StaticSizedChannelConnectionWriterAdapter::encode_noc_ord_for_2d(
 
 void StaticSizedChannelConnectionWriterAdapter::emit_ct_args(
     std::unordered_map<std::string, uint32_t>& named_args) const {
-    // One per VC, up to MAX_NUM_RECEIVER_CHANNELS: the kernel reads them all (DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY)
-    for (size_t vc_idx = 0; vc_idx < builder_config::num_max_receiver_channels; vc_idx++) {
-        named_args[fmt::format("VC{}_DOWNSTREAM_SENDER_NUM_BUFFERS", vc_idx)] =
-            static_cast<uint32_t>(this->downstream_sender_channels_num_buffers[vc_idx]);
-    }
-
-    // Validate that all connected VCs have non-zero buffer counts
-    // downstream_sender_channels_num_buffers is indexed by VC (receiver channel), not by sender channel
-    for (size_t vc_idx = 0; vc_idx < builder_config::num_max_receiver_channels; vc_idx++) {
-        if (this->downstream_edms_connected_by_vc_set.contains(vc_idx)) {
-            TT_FATAL(
-                this->downstream_sender_channels_num_buffers[vc_idx] != 0,
-                "Downstream sender channels num buffers must be greater than 0 for vc_idx: {}",
-                vc_idx);
-        }
+    // One word per VC: the kernel reads DOWNSTREAM_VC0..2_SENDER_NUM_BUFFERS.
+    static_assert(builder_config::num_max_receiver_channels == 3, "the kernel reads three VCs' ring sizes");
+    for (uint32_t vc_idx = 0; vc_idx < builder_config::num_max_receiver_channels; vc_idx++) {
+        named_args[fmt::format("DOWNSTREAM_VC{}_SENDER_NUM_BUFFERS", vc_idx)] =
+            this->downstream_ring_sizes.packed(vc_idx);
     }
 }
 

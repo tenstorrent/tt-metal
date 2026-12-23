@@ -29,7 +29,6 @@ constexpr auto k_describe_router_indexed_args = std::to_array<DescribeRouterInde
     {CompileTimeArg{"IS_SENDER_CHANNEL_{}_SERVICED", ArgIndex::COMPACT}, FieldsOwner::SENDER_CHANNEL},
     {CompileTimeArg{"SENDER_CH_{}_IS_WORKER_CHANNEL", ArgIndex::COMPACT}, FieldsOwner::SENDER_CHANNEL},
     {CompileTimeArg{"IS_RECEIVER_CHANNEL_{}_SERVICED", ArgIndex::COMPACT}, FieldsOwner::RECEIVER_CHANNEL},
-    {CompileTimeArg{"VC{}_FABRIC_POSITION_START", ArgIndex::VC}, FieldsOwner::VC},
 });
 
 // The router's own parts of `owner`'s kind.
@@ -64,10 +63,6 @@ std::vector<FieldIndex> list_fed_indices(ArgIndex index, FieldsOwner owner) {
                 owner == FieldsOwner::SENDER_CHANNEL ? builder_config::num_max_sender_channels
                                                      : builder_config::num_max_receiver_channels,
                 [](uint32_t i) { return FieldIndex{.compact = i}; });
-            break;
-        case ArgIndex::FABRIC_POSITION:
-            add_each(
-                builder_config::num_max_sender_channels, [](uint32_t i) { return FieldIndex{.fabric_position = i}; });
             break;
         case ArgIndex::VC: add_each(builder_config::MAX_NUM_VCS, [](uint32_t i) { return FieldIndex{.vc = i}; }); break;
         case ArgIndex::VC_AND_EDGE:

@@ -85,9 +85,41 @@ void check_fabric_launch_headers(const std::vector<RouterChannelLayouts::LaunchH
     TT_FATAL(!mismatch, "fabric launch: ranks disagree on the launch:{}", launches);
 }
 
+namespace {
+
+// Every rank checks its routers' links on the exchanged layouts, then all share one status word, so that a rank with a
+// broken link stops every rank before any kernel is built.
+void check_router_links(
+    const FabricBuilderContext& builder, const tt::tt_metal::distributed::multihost::DistributedContext& context) {
+    const auto problems = builder.router_link_problems();
+    constexpr size_t max_logged = 8;
+    for (size_t i = 0; i < std::min(problems.size(), max_logged); ++i) {
+        log_error(tt::LogFabric, "fabric launch: {}", problems[i]);
+    }
+    const auto world_size = static_cast<size_t>(*context.size());
+    uint32_t count = static_cast<uint32_t>(problems.size());
+    std::vector<uint32_t> counts(world_size, count);
+    if (world_size > 1) {
+        context.all_gather(
+            ttsl::as_writable_bytes(ttsl::Span<uint32_t>{&count, 1}),
+            ttsl::as_writable_bytes(ttsl::Span<uint32_t>{counts.data(), counts.size()}));
+    }
+    std::string failed;
+    for (size_t rank = 0; rank < world_size; ++rank) {
+        if (counts[rank] != 0) {
+            failed += fmt::format("{}rank {} has {}", failed.empty() ? "" : ", ", rank, counts[rank]);
+        }
+    }
+    TT_FATAL(failed.empty(), "fabric launch: broken links between routers: {} (see its log)", failed);
+}
+
+}  // namespace
+
 void exchange_fabric_router_channel_layouts(tt::tt_metal::MetalEnvImpl& env_impl, const std::exception_ptr& phase1_error) {
-    const RouterChannelLayouts::LaunchHeader header{
-        .status = phase1_error ? 1u : 0u, .fabric_config = static_cast<uint32_t>(env_impl.get_fabric_config())};
+    auto& builder = env_impl.get_control_plane().get_fabric_context().get_builder_context();
+    RouterChannelLayouts::LaunchHeader header{
+        .status = phase1_error ? 1u : 0u,
+        .fabric_config = static_cast<uint32_t>(env_impl.get_fabric_config()),};
     const auto& context = env_impl.full_world_distributed_context();
     if (phase1_error) {
         if (*context.size() == 1) {
@@ -101,8 +133,8 @@ void exchange_fabric_router_channel_layouts(tt::tt_metal::MetalEnvImpl& env_impl
             log_error(tt::LogFabric, "fabric launch: phase-1 build failed with an unknown exception");
         }
     }
-    env_impl.get_control_plane().get_fabric_context().get_builder_context().exchange_router_channel_layouts(
-        context, header, check_fabric_launch_headers);
+    builder.exchange_router_channel_layouts(context, header, &check_fabric_launch_headers);
+    check_router_links(builder, context);
 }
 
 std::unique_ptr<tt::tt_metal::Program> compile_fabric_program(

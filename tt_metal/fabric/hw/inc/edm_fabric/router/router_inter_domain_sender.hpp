@@ -134,7 +134,7 @@ FORCE_INLINE void visit_forwarding_channels_out_of_line(
             static constexpr ForwardingChannelConstants constants = forwarding_channel_constants<CH>();
             auto& state = states.forwarding.template get<CH>();
             visit_forwarding_channel_out_of_line<
-                RemoteReceiverChannel<remote_progress_vc<SenderChannel<CH>::vc>>::packets_received_stream>(
+                remote_receiver_packets_received_streams[remote_progress_vc<SenderChannel<CH>::vc>]>(
                 constants,
                 state.progress,
                 state.upstream_free_slots_addr,

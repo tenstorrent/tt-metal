@@ -131,11 +131,11 @@ TEST(StreamAssignmentTest, Vc2ForwardingGetsSendersAndDownstreams) {
     }
     const uint32_t vc2_base = 4;
     EXPECT_EQ(
-        args.at("SENDER_CHANNEL_" + std::to_string(vc2_base) + "_FREE_SLOTS_STREAM_ID"),
-        StreamRegAssignments::IncrementOnWrite::vc2_sender_free_slots_stream_id);
+        a.sender_free_slots_at(vc2_base), StreamRegAssignments::IncrementOnWrite::vc2_sender_free_slots_stream_id);
     std::set<uint32_t> ids;
     for (uint32_t ch = 1; ch < 4; ++ch) {
-        const uint32_t id = args.at("SENDER_CHANNEL_" + std::to_string(vc2_base + ch) + "_FREE_SLOTS_STREAM_ID");
+        const uint32_t id = a.sender_free_slots_at(vc2_base + ch);
+        EXPECT_EQ(id, a.sender_free_slots(2, ch));
         EXPECT_LT(id, StreamRegAssignments::num_eth_stream_registers);
         ids.insert(id);
     }
@@ -200,13 +200,12 @@ TEST(StreamAssignmentTest, PinnedIdThirtyHasAtMostOneLiveConsumer) {
 TEST(StreamAssignmentTest, EmittedNameSetIsExactlyTheKernelSet) {
     const auto a = make_stream_assignment(stream_requirements(legacy_2d_placement(), CreditTransportPlan{}));
     const auto names = emitted_names(a);
-    // 3 receiver + 5 acked + 9 completed + 8 downstream + 10 sender-free + 2 pinned + 2 scratch,
+    // 3 receiver + 5 acked + 9 completed + 8 downstream + 2 pinned + 2 scratch,
     // derived from the declared extents rather than pinned as a count.
     EXPECT_EQ(names.size(), num_stream_register_names);
     EXPECT_TRUE(names.contains("TO_RECEIVER_0_PKTS_SENT_ID"));
     EXPECT_TRUE(names.contains("TO_RECEIVER_2_PKTS_SENT_ID"));
     EXPECT_TRUE(names.contains("TO_SENDER_8_PKTS_COMPLETED_ID"));
-    EXPECT_TRUE(names.contains("SENDER_CHANNEL_9_FREE_SLOTS_STREAM_ID"));
     EXPECT_TRUE(names.contains("VC2_RECEIVER_FREE_SLOTS_STREAM_ID"));
     EXPECT_TRUE(names.contains("TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID"));
     EXPECT_TRUE(names.contains("MULTI_RISC_TEARDOWN_SYNC_STREAM_ID"));
@@ -239,7 +238,7 @@ TEST(StreamAssignmentTest, FreeSlotsEmitPlacementWhileAckedEmitsActivity) {
     for (const auto& [name, value] : a.named_args()) {
         values.emplace(name, value);
     }
-    EXPECT_EQ(values["SENDER_CHANNEL_4_FREE_SLOTS_STREAM_ID"], 4u);      // real id: placement, not activity
+    EXPECT_EQ(a.sender_free_slots(0, 4), 4u);                            // real id: placement, not activity
     EXPECT_EQ(values["TO_SENDER_4_PKTS_ACKED_ID"], k_unused_stream_id);  // sentinel: activity
     EXPECT_FALSE(a.has(StreamRole::SENDER_PKTS_COMPLETED, 0, 0));
     EXPECT_TRUE(a.has(StreamRole::SENDER_PKTS_COMPLETED, 1, 0));
@@ -255,12 +254,12 @@ TEST(StreamAssignmentTest, InactiveConsumersEmitTheSentinel) {
     }
     EXPECT_EQ(values["TO_SENDER_4_PKTS_ACKED_ID"], 10u);  // the formerly missing fifth ack
     // The worker-facing pin, agreeing with the header worker-space and ControlPlane read:
-    EXPECT_EQ(values["SENDER_CHANNEL_0_FREE_SLOTS_STREAM_ID"], 0u);
+    EXPECT_EQ(a.sender_free_slots(0, 0), 0u);
     // Everything inactive emits the out-of-range sentinel, so no real register is ever clobbered
     // by an absent consumer.
     EXPECT_EQ(values["TO_RECEIVER_1_PKTS_SENT_ID"], k_unused_stream_id);
     EXPECT_EQ(values["VC1_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_1_STREAM_ID"], k_unused_stream_id);
-    EXPECT_EQ(values["SENDER_CHANNEL_5_FREE_SLOTS_STREAM_ID"], k_unused_stream_id);
+    EXPECT_EQ(a.sender_free_slots_at(5), k_unused_stream_id);
     EXPECT_EQ(values["VC2_RECEIVER_FREE_SLOTS_STREAM_ID"], k_unused_stream_id);
     EXPECT_EQ(values["TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID"], k_unused_stream_id);
     // Scratch always emits the pinned ids.

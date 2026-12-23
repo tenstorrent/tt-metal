@@ -123,7 +123,7 @@ template <size_t KEY>
 struct ReceiverChannel {
     // the VC its packets travel on (the receive relay's: VC2), and the host's index of the channel
     static constexpr size_t vc = KEY == kReceiveRelayKey ? 2 : KEY;
-    static constexpr size_t rx = KEY == kReceiveRelayKey ? 0 : receiver_channel_of(KEY);
+    static constexpr size_t rx = KEY == kReceiveRelayKey ? inter_domain_rx_queue_channel : receiver_channel_of(KEY);
 
     // num_slots slots of channel_buffer_size bytes from first_slot_addr, each starting with its packet header.
     static constexpr uint32_t num_slots = RECEIVER_NUM_BUFFERS_ARRAY[rx];
@@ -248,19 +248,30 @@ struct ReceiverChannelState {
 // across inter-domain connects and disconnects (the domain's links connect and disconnect together, and the aux
 // router's side of the loop carries on too), so its state lives here, not in the receiver loop's ReceiverChannelStates,
 // which each connection starts afresh. Its arrivals register is neither drained nor reset with the link's.
-template <size_t KEY>
+// The receive relay queue's state where the router runs it: a partial specialization, so a router without the queue
+// (one without any receiver channel included) never names the queue's channel
+template <size_t KEY, bool RUNS>
 struct ReceiveRelayState {};
-template <>
-struct ReceiveRelayState<1> {
-    ReceiverChannelState<kReceiveRelayKey> channel{};
+template <size_t KEY>
+struct ReceiveRelayState<KEY, true> {
+    ReceiverChannelState<KEY> channel{};
 };
-inline ReceiveRelayState<runs_receive_relay ? 1 : 0> receive_relay_state{};
+inline ReceiveRelayState<kReceiveRelayKey, runs_receive_relay> receive_relay_state{};
 // receive_relay_state, named through a template argument so a router without a receive relay (no `channel`) names it
 // only in template-dependent code
 template <typename Dependent>
 FORCE_INLINE auto& receive_relay_state_of() {
     return receive_relay_state;
 }
+// The receive relay's key, named through a template argument for the same reason
+template <typename Dependent>
+constexpr size_t receive_relay_key_of = kReceiveRelayKey;
+// The receiver channels' buffers, named through a template argument so a router without a receiver channel never names
+// them
+template <typename Dependent>
+struct ReceiverBuffersOf {
+    using type = ReceiverChannelBuffersFromAllocs<PACKET_HEADER_TYPE, channel_allocs, RECEIVER_TO_ENTRY_IDX>;
+};
 
 // One credit sender for every channel: the counts are one L1 block indexed by remote sender channel, and the channels'
 // remote sender channels differ, so one credit frame per pass carries every channel's credits. An object of its own:
@@ -399,7 +410,7 @@ __attribute__((noinline)) void init_receive_relay_target(const InterDomainReceiv
     t.arrivals = get_noc_addr(
         args.noc_x,
         args.noc_y,
-        get_stream_reg_write_addr(to_receiver_packets_sent_streams[0]),
+        get_stream_reg_write_addr(inter_domain_rx_relay_remote_stream),
         ReceiveRelayTarget::noc);
     t.first_slot_addr = args.first_slot_addr;
     t.next_slot_addr = args.first_slot_addr;
@@ -831,9 +842,27 @@ FORCE_INLINE bool send_credit_frame(Credits& credits, uint32_t txq_status_at_pas
     return true;
 }
 
-// Telemetry's RX heartbeat idle test, once per round: VC0's register only, so the heartbeat still moves while another
-// VC's channel is stuck.
-FORCE_INLINE bool vc0_register_empty() { return read_stream_count<ReceiverChannel<0>::packets_received_stream>() == 0; }
+// The lowest VC with a receiver channel here: VC0 on every router that has VC0's (an inter-domain router may have
+// none, and a relaying one no receiver channel at all: MAX_NUM_VCS)
+constexpr size_t heartbeat_vc = [] {
+    for (size_t vc = 0; vc < MAX_NUM_VCS; vc++) {
+        if (receiver_channel_by_vc[vc] != kNoReceiverChannel) {
+            return vc;
+        }
+    }
+    return MAX_NUM_VCS;
+}();
+
+// Telemetry's RX heartbeat idle test, once per round: one VC's register only (heartbeat_vc), so the heartbeat still
+// moves while another VC's channel is stuck; always idle on a router without a receiver channel.
+template <size_t VC = heartbeat_vc>
+FORCE_INLINE bool heartbeat_register_empty() {
+    if constexpr (VC < MAX_NUM_VCS) {
+        return read_stream_count<ReceiverChannel<VC>::packets_received_stream>() == 0;
+    } else {
+        return true;
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Where the channel states live, and the loop
@@ -912,13 +941,13 @@ FORCE_INLINE void pass(
         ReceiveRelayCredits relay_credits;
         bool no_frame = false;  // nothing of the receive relay goes in the credit frame
         auto& relay = receive_relay_state_of<LoopCopy>().channel;
-        step<kReceiveRelayKey>(
+        step<receive_relay_key_of<LoopCopy>>(
             relay.progress,
             relay.sources,
             downstreams,
             relay_credits,
             no_frame,
-            read_stream_raw<ReceiverChannel<kReceiveRelayKey>::packets_received_stream>(),
+            read_stream_raw<ReceiverChannel<receive_relay_key_of<LoopCopy>>::packets_received_stream>(),
             my_chip);
     }
     if (credit_frame_due) {
@@ -969,9 +998,8 @@ FORCE_INLINE Connections set_up_channels(const RuntimeArgs& args) {
         if constexpr (udm_mode) {
             init_relay(downstreams.relay, args.relay);
         }
-        auto receiver_channels =
-            ReceiverChannelBuffersFromAllocs<PACKET_HEADER_TYPE, channel_allocs, RECEIVER_TO_ENTRY_IDX>::make();
-        receiver_channels.init<channel_allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
+        auto receiver_channels = ReceiverBuffersOf<Connections>::type::make();
+        receiver_channels.template init<channel_allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
         if constexpr (is_inter_domain_rx_relay) {
             init_receive_relay_target(args.inter_domain_receive_relay);
         }
@@ -1075,7 +1103,7 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
         end_round(round, true);
         if constexpr (telemetry::any_option) {
             telemetry::round_end</*SENDER=*/false, /*RECEIVER=*/true>(
-                [] { return false; }, [] { return vc0_register_empty(); });
+                [] { return false; }, [] { return heartbeat_register_empty(); });
         }
     }
 }
