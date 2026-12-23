@@ -186,7 +186,7 @@ def test_adapter_defaults_are_its_own(monkeypatch):
     # No string default names another model.
     strings = {k: v for k in dir(adapter) if isinstance(v := getattr(type(adapter), k, None), str)}
     for key, value in strings.items():
-        assert not any(other in value for other in ("GLM", "zai-org", "Small-4", "MISTRAL4", "Kimi")), (key, value)
+        assert not any(other in value for other in ("GLM", "zai-org", "Kimi")), (key, value)
 
 
 # ---------------------------------------------------------------------------

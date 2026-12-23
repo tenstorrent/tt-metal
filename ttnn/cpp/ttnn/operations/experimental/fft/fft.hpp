@@ -37,6 +37,21 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> ifft(
     const ttnn::Tensor& spectrum_imag,
     FFTPrecision precision = FFTPrecision::Precise);
 
+// Real-input FFT (rfft) — half-length device-side path.
+//
+// Direct forward DFT of a real signal x[0..N_logical-1] using the
+// half-length trick: pack the real sequence as z[n] = x[2n] + i·x[2n+1],
+// run an inner complex FFT at N_logical/2 (SPL), then unscramble in-place
+// on-device to produce the (B, N_logical/2) complex output in scipy's
+// packed layout (out_imag[0] holds the Nyquist bin's real part).
+//
+// Scope v1:
+//   * fp32 input, ROW_MAJOR
+//   * N_logical pow-2 in [4096, 8192]  (inner N_logical/2 must be > 1024 → SPL)
+//   * B pow-2, >= 1
+std::tuple<ttnn::Tensor, ttnn::Tensor> rfft(
+    const ttnn::Tensor& input_real, FFTPrecision precision = FFTPrecision::Precise);
+
 // Three-pass Cooley–Tukey composite for very large N (2^20 < N ≤ 2^30).
 //
 // ⚠ The input MUST already be pre-shaped to (B·N1·N2, N3) where

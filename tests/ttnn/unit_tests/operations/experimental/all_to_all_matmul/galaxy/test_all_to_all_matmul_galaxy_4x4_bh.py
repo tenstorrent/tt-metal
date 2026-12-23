@@ -183,12 +183,13 @@ def test_qstem_4x4(mesh_device, axis, case, buf, cores):
         compute_kernel_config=fwd.compute_config(),
         qk_rope_head_dim=R,
     )
-    core_grid = ATTENTION_CORES if cores == "attention" else None
-    res = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, core_grid=core_grid, **kw)
+    if cores == "attention":
+        kw["core_grid"] = ATTENTION_CORES
+    sem = fwd.ready_semaphore_for(mesh_device)
 
     def run_once():
         return ttnn.experimental.all_to_all_matmul(
-            q_tt, w_tt, resources=res, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw
+            q_tt, w_tt, ready_semaphore=sem, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw
         )
 
     ref = fwd.qstem_reference(q, w, shape)
@@ -250,10 +251,10 @@ def test_converse_4x4(mesh_device, axis, case, buf, concat_heads):
         in_dim=2,
         out_dim=1,
     )
-    res = ttnn.experimental.all_to_all_matmul_resources(attn_tt, w_tt, **kw)
+    sem = fwd.ready_semaphore_for(mesh_device)
 
     def run_once():
-        return ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, resources=res, concat_heads=concat_heads, **kw)
+        return ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, ready_semaphore=sem, concat_heads=concat_heads, **kw)
 
     def check(out, what):
         for coord, got in local_shards(out, mesh_device):
@@ -303,9 +304,8 @@ def test_concat_heads_refuses_heads_sharded_on_other_axis_4x4(mesh_device, expec
         in_dim=2,
         out_dim=1,
     )
-    res = ttnn.experimental.all_to_all_matmul_resources(attn_tt, w_tt, **kw)
     with expect_error(RuntimeError, "concat_heads needs the heads whole"):
-        ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, resources=res, concat_heads=True, **kw)
+        fwd.a2amm(attn_tt, w_tt, concat_heads=True, **kw)
 
 
 @_blackhole
@@ -321,7 +321,7 @@ def test_wrong_topology_refused_4x4(mesh_device, axis, expect_error):
     ring = layout()[axis] == "RING"
     wrong = ttnn.Topology.Linear if ring else ttnn.Topology.Ring
     with expect_error(ValueError, "does not wrap" if ring else "no wrap link"):
-        ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, cluster_axis=axis, topology=wrong, qk_rope_head_dim=R)
+        fwd.a2amm(q_tt, w_tt, cluster_axis=axis, topology=wrong, qk_rope_head_dim=R)
 
 
 @_blackhole
@@ -338,7 +338,7 @@ def test_core_grid_refused_4x4(mesh_device, cores, expect_error):
     end = ttnn.CoreCoord(3, 0) if cores == "ports_only" else ttnn.CoreCoord(grid.x, 0)  # 2 links: 4 port cores
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), end)])
     with expect_error(ValueError, "core_grid"):
-        ttnn.experimental.all_to_all_matmul_resources(
+        fwd.a2amm(
             q_tt,
             w_tt,
             cluster_axis=1,

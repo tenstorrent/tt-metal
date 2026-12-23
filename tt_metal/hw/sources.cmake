@@ -243,6 +243,7 @@ set(HW_JIT_API_HEADERS
     inc/api/dataflow/semaphore_binding_token.h
     inc/api/dataflow/global_semaphore.h
     inc/api/dataflow/fabric_connection_binding_token.h
+    inc/api/dataflow/fabric_mux_binding_token.h
     inc/api/dataflow/global_semaphore_binding_token.h
     inc/api/dataflow/mesh_socket_binding_token.h
     inc/api/core_local_mem.h
@@ -293,6 +294,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/llk_metadata.h
     inc/internal/mod_div_lib.h
     inc/internal/pch.h
+    inc/internal/pch_compute.h
     inc/internal/risc_attribs.h
     inc/internal/runtime_reload.h
     inc/internal/scoped_lock_cache_ops.h
@@ -303,6 +305,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/dataflow/dataflow_api_common.h
     inc/internal/dataflow/dataflow_api_raw.h
     inc/internal/dataflow/dataflow_cmd_bufs.h
+    inc/internal/dataflow/fabric_mux_binding_args.h
     inc/internal/dataflow/noc_address_backend_xy.h
     inc/internal/debug/assert_common.h
     inc/internal/debug/dprint_buffer.h

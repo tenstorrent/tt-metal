@@ -9,8 +9,14 @@ import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0, skip_for_slow_dispatch
 from tests.ttnn.unit_tests.operations.reduce.test_reduction import enabled_program_cache
+from tests.ttnn.unit_tests.operations.reduce.reduction_graph_utils import assert_width_shard_placement
+
+
+def _single_core_grid():
+    origin = ttnn.CoreCoord(0, 0)
+    return ttnn.CoreRangeSet({ttnn.CoreRange(origin, origin)})
 
 
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b])
@@ -116,6 +122,135 @@ def test_std_w_streaming_output_padding_is_finite(device):
     assert torch.isfinite(padded_output).all()
 
 
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+@pytest.mark.parametrize(
+    "shards, width",
+    [(4, 4096), (4, 2097), (8, 8192), (8, 8191), (8, 8193), (8, 8224)],
+)
+def test_fp32_width_shard_statistics(device, enabled_program_cache, shards, width):
+    grid = device.compute_with_storage_grid_size()
+    # One row group beyond eight-way capacity forces the four-way path on either grid.
+    four_shard_tile_rows = grid.x * grid.y // 8 + 1
+    shape = (1, 1, 32 * four_shard_tile_rows, width) if shards == 4 else (2, 1, 33, width)
+    generator = torch.Generator().manual_seed(69121)
+    values = torch.randn(shape, generator=generator) + 65536
+    values += (torch.arange(shape[-1]) // 512) * 0.25
+    values[..., 0, :] = 65536
+    values[..., 1, :] = 65536
+    values[..., 1, 0] = 65520
+    values[..., 2, :] = 65536
+    values[..., 2, -1] = 65520
+    data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    if width % 32:
+        data = ttnn.fill_implicit_tile_padding(data, -65536.0)
+    one_core = _single_core_grid()
+    for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
+        assert_width_shard_placement(device, data, shards, tt_op)
+        for correction in (False, True):
+            for scalar in (1.0, -1.5):
+                kwargs = dict(dim=-1, keepdim=True, correction=correction, scalar=scalar)
+                reference = torch_op(values.double() * scalar, dim=-1, keepdim=True, correction=int(correction))
+                padded = tt_op(data, **kwargs).cpu().to_torch_with_padded_shape()
+                actual = padded[..., : shape[-2], :1].double()
+                single = ttnn.to_torch(tt_op(data, sub_core_grids=one_core, **kwargs)).double()
+                torch.testing.assert_close(actual, reference, rtol=1e-4, atol=1e-7)
+                torch.testing.assert_close(actual, single, rtol=1e-3, atol=1e-6)
+                assert torch.count_nonzero(padded[..., 1:]) == 0
+
+
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+def test_fp32_width_shard_weighted_delta(device):
+    # Each shard is constant. Some squared mean differences would flush to zero
+    # before applying the population weight, even though the weighted term is normal.
+    means = torch.tensor([-1.0, -1.5, -1.0, -1.5, 1.0, 1.5, 1.0, 1.5])
+    values = means.repeat_interleave(64).repeat(32, 1) * (2.0**-63)
+    data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
+        assert_width_shard_placement(device, data, 8, tt_op)
+        ref = torch_op(values.double(), dim=-1, keepdim=True, correction=0)
+        actual = ttnn.to_torch(tt_op(data, dim=-1, keepdim=True, correction=False))
+        torch.testing.assert_close(actual.double(), ref, rtol=1e-5, atol=0)
+
+
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+@pytest.mark.parametrize(
+    "single_core",
+    [
+        pytest.param(True, id="single_core"),
+        pytest.param(
+            False,
+            id="width_shards",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="FP32 squared residuals around the shard mean can flush to zero before the Welford merge",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("torch_op,tt_op", [(torch.var, ttnn.var), (torch.std, ttnn.std)], ids=["var", "std"])
+@pytest.mark.parametrize(
+    "pattern,exponent,scalar",
+    [
+        pytest.param([3, 5], 64, 1.0, id="partial_loss"),
+        pytest.param([1, 1, 1, -1], 63, 1.0, id="minimum_normal"),
+        pytest.param([1, 1, 1, -1], 63, 2.0**63, id="scaled"),
+    ],
+)
+def test_fp32_width_shard_small_residuals(device, single_core, torch_op, tt_op, pattern, exponent, scalar):
+    # Alternating signs by quarter give a global mean of zero. Within a shard,
+    # the smaller residuals are 2^-64, whose squares fall below FP32's normal range.
+    signs = torch.tensor([1.0, -1.0, 1.0, -1.0]).repeat_interleave(256)
+    row = torch.tensor(pattern).repeat(signs.numel() // len(pattern)) * signs * (2.0**-exponent)
+    values = row.repeat(32, 1)
+    data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    grid = _single_core_grid() if single_core else None
+    actual = tt_op(data, dim=-1, keepdim=True, correction=False, scalar=scalar, sub_core_grids=grid)
+    reference = torch_op(values.double() * scalar, dim=-1, keepdim=True, correction=0)
+    torch.testing.assert_close(ttnn.to_torch(actual).double(), reference, rtol=1e-5, atol=0)
+
+
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+@skip_for_slow_dispatch()
+def test_fp32_width_shard_sub_device_fallback(device, enabled_program_cache):
+    grid = device.compute_with_storage_grid_size()
+
+    def partition(first_row, last_row):
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, first_row), ttnn.CoreCoord(grid.x - 1, last_row))})
+        return ttnn.SubDevice([cores])
+
+    # A column of eight workers would straddle the boundary between these partitions.
+    manager = device.create_sub_device_manager([partition(0, 3), partition(4, grid.y - 1)], 3200)
+    device.load_sub_device_manager(manager)
+    try:
+        values = torch.randn(32, 8192, generator=torch.Generator().manual_seed(69121))
+        data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
+            assert_width_shard_placement(device, data, 1, tt_op)
+            ref = torch_op(values.double(), dim=-1, keepdim=True, correction=0)
+            actual = ttnn.to_torch(tt_op(data, dim=-1, keepdim=True, correction=False))
+            torch.testing.assert_close(actual.double(), ref, rtol=1e-4, atol=0)
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(manager)
+
+
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+@pytest.mark.parametrize("width,base", [(32768, 1025.0), (33024, 1025.0), (65536, 1050.1)])
+def test_fp32_width_shard_var_std_outlier_position(device, width, base):
+    values = torch.full((32, width), base, dtype=torch.float32)
+    # Identical populations in every row. Move the large residual from the
+    # beginning to the end of a shard without changing the FP64 variance.
+    for row, col in enumerate((0, 1, width // 8 - 1, width - 1)):
+        values[row::4, col] = 0
+    data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
+        assert_width_shard_placement(device, data, 8, tt_op)
+        ref = torch_op(values.double(), dim=-1, keepdim=True, correction=0)
+        actual = ttnn.to_torch(tt_op(data, dim=-1, keepdim=True, correction=False)).double()
+        torch.testing.assert_close(actual, ref, rtol=2e-5, atol=0)
+
+
 @pytest.mark.parametrize("ttnn_op", [ttnn.var, ttnn.std], ids=["var", "std"])
 @pytest.mark.parametrize(
     "torch_dtype,ttnn_dtype",
@@ -183,8 +318,9 @@ def test_std_var_w_h_output_padding_is_zero(device, ttnn_op, torch_op, dtype, di
 @pytest.mark.parametrize(
     "shape,dim",
     [
-        ((32, 8192), -1),
-        ((32, 16384), -1),
+        # Odd tile counts keep these on the ordinary W replay and streaming paths.
+        ((32, 8192 - 32), -1),
+        ((32, 16384 - 32), -1),
         ((4096, 32), -2),
         ((4097, 32), -2),
         ((12289, 32), -2),
@@ -219,8 +355,10 @@ def test_var_fp32_large_reduction_translation_stability(device, shape, dim):
     assert_numeric_metrics(torch_ref, actual, rtol=1e-3, atol=1e-3, frobenius_threshold=2e-3, check_pcc=False)
 
 
-def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_cache):
+@pytest.mark.parametrize("shards", [8, 1], ids=["default_grid", "single_core"])
+def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_cache, shards):
     torch.manual_seed(20260731)
+    options = dict(correction=True, sub_core_grids=_single_core_grid() if shards == 1 else None)
     # This FP32 row requires 512 KiB of replay storage.
     torch_input = (torch.randn((1, 1, 32, 4096), dtype=torch.float32) + 1e4).contiguous()
     warm_input = ttnn.from_torch(
@@ -231,18 +369,19 @@ def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_c
         memory_config=ttnn.L1_MEMORY_CONFIG,
     )
     for ttnn_op in (ttnn.var, ttnn.std):
-        warm_output = ttnn_op(warm_input, dim=-1, keepdim=True, correction=True)
+        assert_width_shard_placement(device, warm_input, shards, ttnn_op, **options)
+        warm_output = ttnn_op(warm_input, dim=-1, keepdim=True, **options)
         ttnn.synchronize_device(device)
         warm_output.deallocate(force=True)
     warm_input.deallocate(force=True)
 
     # Reuse the same operation keys after allocator state changes. Without the
     # occupied-L1 cache discriminator, this resurrects the replay programs.
-    # Leave half a replay row free in each bank: enough for streaming and the
-    # interleaved input, but too little for full-row replay on either architecture.
+    # Leave enough room for streaming and the interleaved input, but not for
+    # either full-row replay or an eight-way width shard and its gather buffers.
     memory_view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
     replay_bytes = torch_input.numel() * torch_input.element_size()
-    remaining_bytes_per_bank = replay_bytes // 2
+    remaining_bytes_per_bank = replay_bytes // (8 if is_blackhole() or is_wormhole_b0() else 2)
     bf16_tile_bytes = 32 * 32 * 2
     free_bytes_per_bank = memory_view.largest_contiguous_bytes_free_per_bank
     if free_bytes_per_bank <= replay_bytes:
@@ -271,7 +410,7 @@ def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_c
 
     for torch_op, ttnn_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
         reference = torch_op(torch_input.to(torch.float64), dim=-1, keepdim=True, correction=1)
-        actual = ttnn.to_torch(ttnn.from_device(ttnn_op(tt_input, dim=-1, keepdim=True, correction=True)))
+        actual = ttnn.to_torch(ttnn.from_device(ttnn_op(tt_input, dim=-1, keepdim=True, **options)))
 
         assert torch.isfinite(actual).all()
         assert_numeric_metrics(reference, actual, rtol=1e-3, atol=1e-3, frobenius_threshold=2e-3, check_pcc=False)
@@ -282,9 +421,10 @@ def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_c
 
 @pytest.mark.skipif(not is_blackhole(), reason="The near-capacity reservation is calibrated for Blackhole L1")
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 1024 * 1024}], indirect=True)
-def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cache):
+@pytest.mark.parametrize("width", [8192, 32768], ids=["single_core", "width_shards"])
+def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cache, width):
     torch.manual_seed(20260910)
-    torch_input = torch.randn((1, 1, 32, 8192), dtype=torch.float32)
+    torch_input = torch.randn((1, 1, 32, width), dtype=torch.float32)
     tt_input = ttnn.from_torch(
         torch_input,
         dtype=ttnn.float32,
@@ -293,14 +433,16 @@ def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cac
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
-    # Warm the cache while L1_SMALL is empty. Its reserved region must still be
-    # excluded from the CB budget: this row would otherwise use 1 MiB of replay.
+    core_grid = _single_core_grid()
+    # Ignoring the reservation would admit 1 MiB of one-core replay at 8192,
+    # or 556 KiB per core for eight shards at 32768. Neither fits ordinary L1.
+    kwargs = dict(dim=-1, keepdim=True, correction=True, sub_core_grids=core_grid if width == 8192 else None)
+    # Warm the cache while L1_SMALL is empty, before allocating the sentinel.
     for ttnn_op in (ttnn.var, ttnn.std):
-        warm_output = ttnn_op(tt_input, dim=-1, keepdim=True, correction=True)
+        warm_output = ttnn_op(tt_input, **kwargs)
         ttnn.synchronize_device(device)
         warm_output.deallocate(force=True)
 
-    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
     sentinel_memory_config = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         ttnn.BufferType.L1_SMALL,
@@ -318,7 +460,7 @@ def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cac
     for _ in range(2):
         for torch_op, ttnn_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
             reference = torch_op(torch_input.to(torch.float64), dim=-1, keepdim=True, correction=1)
-            actual = ttnn.to_torch(ttnn_op(tt_input, dim=-1, keepdim=True, correction=True))
+            actual = ttnn.to_torch(ttnn_op(tt_input, **kwargs))
             assert_numeric_metrics(reference, actual, rtol=1e-3, atol=1e-3, frobenius_threshold=2e-3, check_pcc=False)
             torch.testing.assert_close(ttnn.to_torch(sentinel), sentinel_reference, rtol=0, atol=0)
 

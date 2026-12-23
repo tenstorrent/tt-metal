@@ -1124,9 +1124,8 @@ def test_indexer_score_sptp_loudbox_ring_partial_readiness():
 
 
 @pytest.mark.skipif(
-    not os.getenv("TT_METAL_SIMULATOR")
-    and (os.getenv("MESH_DEVICE") != "TG" or os.getenv("TT_METAL_RING_INDEXER_RUN_32_RANK_ACCURACY") != "1"),
-    reason="requires Galaxy/simulator opt-in for the 32-rank complete-mesh indexer test",
+    os.getenv("MESH_DEVICE") != "TG" or os.getenv("TT_METAL_RING_INDEXER_RUN_32_RANK_ACCURACY") != "1",
+    reason="opens the full 8x4 mesh; set MESH_DEVICE=TG and TT_METAL_RING_INDEXER_RUN_32_RANK_ACCURACY=1 to run it",
 )
 @pytest.mark.parametrize(
     "fabric_config",

@@ -8,7 +8,7 @@ import re
 import pytest
 import torch
 import ttnn
-from tt_py_test_utils_common.utility_functions import torch_random
+from tt_py_test_utils_common.utility_functions import is_quasar, torch_random
 
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc, assert_with_ulp
 from tests.ttnn.utils.docstring_support import (
@@ -16,6 +16,7 @@ from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_quasar_dtypes,
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
@@ -388,7 +389,7 @@ def test_fill_pad_sharded(device, fill_value, shape, shard_scheme, dtype):
     assert_quality(padded_torch_tensor, padded_torch_output_tensor)
 
 
-def _make_interior_core_block_shard_memory_config(shape):
+def _make_interior_core_block_shard_memory_config(shape, orientation=ttnn.ShardOrientation.ROW_MAJOR):
     """2×2 block shards (64×64 elements = 2×2 tiles) over a 128×128-padded tensor.
 
     Exercises interior-core skip (rp=0, bp=0 → no kernels placed) and all four
@@ -404,13 +405,21 @@ def _make_interior_core_block_shard_memory_config(shape):
     ), f"interior-core block shard fixture expects 128×128 padded tensor, got {padded_shape[-2]}×{padded_shape[-1]}"
 
     shard_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))])
-    shard_spec = ttnn.ShardSpec(shard_grid, (64, 64), ttnn.ShardOrientation.ROW_MAJOR)
+    shard_spec = ttnn.ShardSpec(shard_grid, (64, 64), orientation)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+
+SHARD_ORIENTATIONS = pytest.mark.parametrize(
+    "orientation",
+    [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR],
+    ids=["row_major", "col_major"],
+)
 
 
 @pytest.mark.parametrize("fill_value", [1])
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.uint32])
-def test_fill_pad_sharded_interior_block_core(device, fill_value, dtype):
+@SHARD_ORIENTATIONS
+def test_fill_pad_sharded_interior_block_core(device, fill_value, dtype, orientation):
     """Cover interior-core skip and all four sharded writer (rp, bp) KernelSpec combos.
 
     (97, 97) pads to 128×128 (4×4 tiles). 2×2 block shards of 64×64 elements (2×2 tiles)
@@ -421,7 +430,57 @@ def test_fill_pad_sharded_interior_block_core(device, fill_value, dtype):
     torch_input_tensor, padded_torch_tensor = create_nd_padded_tiled_tensor(
         shape, 32, fill_value, ttnn_dtype_to_torch_dtype[dtype]
     )
-    input_mem_config = _make_interior_core_block_shard_memory_config(shape)
+    input_mem_config = _make_interior_core_block_shard_memory_config(shape, orientation)
+
+    input_tensor = ttnn.to_device(
+        ttnn.from_torch(torch_input_tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT),
+        device,
+        memory_config=input_mem_config,
+    )
+
+    output_tensor = ttnn.fill_implicit_tile_padding(input_tensor, fill_value, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    padded_torch_output_tensor = ttnn.from_device(output_tensor).to_torch_with_padded_shape()
+
+    assert_quality(padded_torch_tensor, padded_torch_output_tensor)
+
+
+def _block_shard_grid(shard_counts, orientation, extra_cores=(0, 0)):
+    """The core grid for (shard rows, shard columns) block shards: COL_MAJOR places shard (row r, column c) on core
+    (r, c), ROW_MAJOR on core (c, r). extra_cores widens the grid by that many cores holding no shard."""
+    rows, cols = shard_counts
+    x, y = (rows, cols) if orientation == ttnn.ShardOrientation.COL_MAJOR else (cols, rows)
+    return x + extra_cores[0], y + extra_cores[1]
+
+
+@pytest.mark.parametrize(
+    "shape, shard_shape, extra_cores",
+    [
+        ((1, 1, 100, 256), (64, 128), (0, 0)),
+        ((1, 1, 100, 288), (64, 96), (0, 0)),
+        ((1, 1, 33, 17), (32, 32), (0, 0)),
+        ((1, 1, 1, 33), (32, 32), (1, 1)),
+    ],
+    ids=["100x256_2x2_shards", "100x288_2x3_shards", "33x17_2x1_shards", "1x33_1x2_shards_with_empty_cores"],
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.uint32])
+@SHARD_ORIENTATIONS
+def test_fill_pad_block_sharded_orientations(device, shape, shard_shape, extra_cores, dtype, orientation):
+    """Each core fills the padding of the block shard the buffer places on it, in both shard orientations, including
+    on a grid with cores that hold no shard."""
+    padded_h, padded_w = math.ceil(shape[-2] / 32) * 32, math.ceil(shape[-1] / 32) * 32
+    shard_counts = (math.ceil(padded_h / shard_shape[0]), math.ceil(padded_w / shard_shape[1]))
+    grid_x, grid_y = _block_shard_grid(shard_counts, orientation, extra_cores)
+    grid_size = device.compute_with_storage_grid_size()
+    if grid_size.x < grid_x or grid_size.y < grid_y:
+        pytest.skip(f"needs a worker grid of at least {grid_x}x{grid_y}")
+    fill_value = 1
+    torch.manual_seed(0)
+    torch_input_tensor, padded_torch_tensor = create_nd_padded_tiled_tensor(
+        shape, 32, fill_value, ttnn_dtype_to_torch_dtype[dtype]
+    )
+    shard_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))])
+    shard_spec = ttnn.ShardSpec(shard_grid, shard_shape, orientation)
+    input_mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, shard_spec)
 
     input_tensor = ttnn.to_device(
         ttnn.from_torch(torch_input_tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT),
@@ -611,13 +670,24 @@ def _check_fill(input_tensor, fill_value, signed_zeros=True, **kwargs):
 
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.fill_implicit_tile_padding))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.fill_implicit_tile_padding))
-def test_fill_implicit_tile_padding_docstring_supported_inputs(dtype, layout, buffer_type, device):
+def test_fill_implicit_tile_padding_docstring_supported_inputs(dtype, layout, buffer_type, device, expect_error):
     """Runs every dtype, layout and interleaved buffer type the ttnn.fill_implicit_tile_padding docstring lists on
     inputs of rank 2, 3 and 4, also with ``memory_config`` and ``sub_core_grids``, and compares the padded output
-    exactly."""
+    exactly. On Quasar, a dtype that the docstring's Quasar sentence leaves out must raise."""
     check_readable(dtype, layout, buffer_type)
     memory_config = interleaved_memory_config(buffer_type)
     fill_values = _docstring_fill_values(dtype)
+    if is_quasar() and dtype not in docstring_quasar_dtypes(ttnn.fill_implicit_tile_padding, "input"):
+        input_tensor = ttnn.from_torch(
+            full_range_input((40, 16), dtype, nan=False),
+            dtype=dtype,
+            layout=layout,
+            device=device,
+            memory_config=memory_config,
+        )
+        with expect_error(RuntimeError, "(?i)quasar"):
+            ttnn.fill_implicit_tile_padding(input_tensor, fill_values[0])
+        return
     # The rank-2 and rank-3 inputs are one tile wide, so every value, full_range_input's special values included,
     # passes through the fill. The rank-4 input also has inner tiles, and tiles with only right or only bottom padding.
     for shape in ((40, 16), (3, 40, 20), (1, 2, 70, 80)):
@@ -638,13 +708,16 @@ def test_fill_implicit_tile_padding_docstring_supported_inputs(dtype, layout, bu
             continue
         for fill_value in fill_values:
             _check_fill(input_tensor, fill_value, signed_zeros=signed_zeros)
-    _check_fill(
-        input_tensor,
-        fill_values[0],
-        signed_zeros=signed_zeros,
-        memory_config=memory_config,
-        sub_core_grids=SUB_CORE_GRIDS,
-    )
+    # SUB_CORE_GRIDS needs a grid of at least 5x4 cores; a smaller grid, such as a 2-core simulator's, runs the rest.
+    grid = device.compute_with_storage_grid_size()
+    if all(r.end.x < grid.x and r.end.y < grid.y for r in SUB_CORE_GRIDS.ranges()):
+        _check_fill(
+            input_tensor,
+            fill_values[0],
+            signed_zeros=signed_zeros,
+            memory_config=memory_config,
+            sub_core_grids=SUB_CORE_GRIDS,
+        )
 
 
 def _docstring_sharded_line():

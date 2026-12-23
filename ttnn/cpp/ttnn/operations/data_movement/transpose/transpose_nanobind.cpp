@@ -18,6 +18,8 @@
 namespace ttnn::operations::data_movement::detail {
 
 void bind_transpose(nb::module_& mod) {
+    // The Quasar BFLOAT16 NaN and -0.0 rule in this docstring comes from tenstorrent/tt-metal#67719: #67889 made
+    // Wormhole and Blackhole keep both, but Quasar's LLK has no UInt16 unpack.
     const auto* doc =
         R"doc(
             Returns a tensor with dimensions ``dim1`` and ``dim2`` of the input tensor swapped.
@@ -51,7 +53,11 @@ void bind_transpose(nb::module_& mod) {
 
                 ``BFLOAT8_B`` and ``BFLOAT4_B`` are supported for interleaved tensors of rank 4 or less.
 
-                ``BFLOAT16`` input values must not be NaN or -0.0 when ``dim1`` or ``dim2`` is the last dimension.
+                TILE tensors must use 32x32 tiles, except in a transpose that keeps the input's memory configuration and
+                whose ``dim1`` and ``dim2`` name the same dimension or two size-1 dimensions before the last two.
+
+                On Quasar, ``BFLOAT16`` input values must not be NaN when ``dim1`` or ``dim2`` is the last dimension, and
+                ``-0.0`` can come out as ``0.0``.
 
                 MX tensors (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``; Quasar only) are TILE layout only. The N<->C swap
                 moves whole tiles and runs natively, as does a transpose that moves no data. Every other transpose requires

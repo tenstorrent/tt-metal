@@ -414,6 +414,7 @@ def test_import_config_defers_budget_check(monkeypatch, expect_error):
     ):
         monkeypatch.setattr(producer, name, getattr(producer, name))  # restored after the reloads below
     monkeypatch.delenv("PREFILL_CHUNK_SIZE", raising=False)
+    monkeypatch.setenv("PREFILL_MODEL", "glm_5_3")
     monkeypatch.setenv("PREFILL_FORWARD_TOKENS_BUDGET", str(8 * C))
     producer._load_env_config(check_budget=False)  # the import-time call, before a manifest sets the chunk size
     with expect_error(AssertionError, "PREFILL_FORWARD_TOKENS_BUDGET"):

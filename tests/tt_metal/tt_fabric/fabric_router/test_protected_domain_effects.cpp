@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <enchantum/enchantum.hpp>
 #include <filesystem>
 #include <optional>
 #include <vector>
@@ -276,12 +277,12 @@ TEST(ProtectedDomainEffectsTest, IntrameshXIntoYIsRejectedRatherThanClassified) 
 
 // A node whose every edge is protected and where no two hops share a directed ring, so the axis
 // comparison alone decides between ENTER and the rest of the ladder.
-ProtectedRingQueries x_express_queries() {
+ProtectedRingQueries all_edges_protected(ExpressAxis axis) {
     ProtectedRingQueries queries;
     queries.is_protected_ring_edge = [](RoutingDirection) { return true; };
     queries.are_same_directed_ring_edges = [](RoutingDirection, RoutingDirection) { return false; };
     queries.continuation_allowed = [](RoutingDirection, RoutingDirection) { return true; };
-    queries.express_axis = ExpressAxis::X;
+    queries.express_axis = axis;
     return queries;
 }
 
@@ -301,7 +302,7 @@ TEST(ProtectedDomainEffectsTest, XExpressChordIsNotProtectedY) {
 }
 
 TEST(ProtectedDomainEffectsTest, XExpressTurnOntoTheChordAcquiresX) {
-    const auto q = x_express_queries();
+    const auto q = all_edges_protected(ExpressAxis::X);
 
     // Y -> chord is the dimension change, so it acquires the X resource.
     EXPECT_EQ(
@@ -312,8 +313,7 @@ TEST(ProtectedDomainEffectsTest, XExpressTurnOntoTheChordAcquiresX) {
 }
 
 TEST(ProtectedDomainEffectsTest, ProducerEffectsRefuseQueriesWithoutAnExpressAxis) {
-    auto q = x_express_queries();
-    q.express_axis = ExpressAxis::NONE;
+    const auto q = all_edges_protected(ExpressAxis::NONE);
     EXPECT_ANY_THROW(classify_producer_effect(q, RoutingDirection::N, k_cardinal, RoutingDirection::E, k_cardinal));
 }
 
@@ -329,7 +329,8 @@ TEST(ProtectedDomainEffectsTest, ExpressEgressFlagsLandOnTheirProducerSlots) {
     // the ring-fed N producer is transit; both X producers are dimension-order-unwired.
     const builder::RouterProducerSlots slots(
         builder::routing_direction_to_eth_direction(RoutingDirection::Z), {5, 4, 0});
-    const ExpressInjectionPolicy policy(q, caps, ZPortRole::EXPRESS_CHORD, RoutingDirection::Z, k_express);
+    const ExpressInjectionPolicy policy(
+        q, caps, ZPortRole::EXPRESS_CHORD, RoutingDirection::Z, k_express, /*intermesh_vc_disabled=*/false);
     const auto flags = compute_sender_channel_injection_flags(slots, /*vc=*/0, policy);
     EXPECT_EQ(flags, std::vector<bool>({true, false, false, false, true}));
 }
@@ -343,7 +344,8 @@ TEST(ProtectedDomainEffectsTest, UnprotectedEgressFlagsNothing) {
     // -- including the chord producer, which wires in but acquires nothing.
     const builder::RouterProducerSlots slots(
         builder::routing_direction_to_eth_direction(RoutingDirection::S), {5, 4, 0});
-    const ExpressInjectionPolicy policy(q, caps, ZPortRole::EXPRESS_CHORD, RoutingDirection::S, k_cardinal);
+    const ExpressInjectionPolicy policy(
+        q, caps, ZPortRole::EXPRESS_CHORD, RoutingDirection::S, k_cardinal, /*intermesh_vc_disabled=*/false);
     const auto flags = compute_sender_channel_injection_flags(slots, /*vc=*/0, policy);
     EXPECT_EQ(flags, std::vector<bool>({false, false, false, false, false}));
 }
@@ -357,7 +359,8 @@ TEST(ProtectedDomainEffectsTest, ReverseCardinalEgressFlagsTheLeafAndWorker) {
     // leaf-fed S producer acquire; the chord producer is reverse-ring transit; X unwired.
     const builder::RouterProducerSlots slots(
         builder::routing_direction_to_eth_direction(RoutingDirection::N), {5, 4, 0});
-    const ExpressInjectionPolicy policy(q, caps, ZPortRole::EXPRESS_CHORD, RoutingDirection::N, k_cardinal);
+    const ExpressInjectionPolicy policy(
+        q, caps, ZPortRole::EXPRESS_CHORD, RoutingDirection::N, k_cardinal, /*intermesh_vc_disabled=*/false);
     const auto flags = compute_sender_channel_injection_flags(slots, /*vc=*/0, policy);
     EXPECT_EQ(flags, std::vector<bool>({true, false, false, true, false}));
 }
@@ -370,7 +373,8 @@ TEST(ProtectedDomainEffectsTest, LeafRouterSkipsTheAbsentZSlot) {
     caps.at(RoutingDirection::Z) = std::nullopt;
     const builder::RouterProducerSlots slots(
         builder::routing_direction_to_eth_direction(RoutingDirection::N), {5, 4, 0});
-    const ExpressInjectionPolicy policy(q, caps, ZPortRole::NONE, RoutingDirection::N, k_cardinal);
+    const ExpressInjectionPolicy policy(
+        q, caps, ZPortRole::NONE, RoutingDirection::N, k_cardinal, /*intermesh_vc_disabled=*/false);
     const auto flags = compute_sender_channel_injection_flags(slots, /*vc=*/0, policy);
     EXPECT_EQ(flags, std::vector<bool>({false, false, false, false, false}));
 }
@@ -387,9 +391,34 @@ TEST(ProtectedDomainEffectsTest, Vc1ShiftsProducerSlotsAndLandedCarrierAcquires)
     // 0..3. The landing acquires; W is dimension-order-unwired; N is transit; S acquires.
     const builder::RouterProducerSlots slots(
         builder::routing_direction_to_eth_direction(RoutingDirection::Z), {5, 4, 0});
-    const ExpressInjectionPolicy policy(q, caps, ZPortRole::EXPRESS_CHORD, RoutingDirection::Z, k_express);
+    const ExpressInjectionPolicy policy(
+        q, caps, ZPortRole::EXPRESS_CHORD, RoutingDirection::Z, k_express, /*intermesh_vc_disabled=*/false);
     const auto flags = compute_sender_channel_injection_flags(slots, /*vc=*/1, policy);
     EXPECT_EQ(flags, std::vector<bool>({true, false, false, true}));
+}
+
+TEST(ProtectedDomainEffectsTest, ZBoundaryLandingAcquiresOnTheWiredVc) {
+    auto caps = canonical_express_endpoint_capabilities();
+    caps.at(RoutingDirection::Z) = k_intermesh;
+
+    for (const auto axis : {ExpressAxis::X, ExpressAxis::Y}) {
+        SCOPED_TRACE(enchantum::to_string(axis));
+        const auto q = all_edges_protected(axis);
+        for (const auto egress : {RoutingDirection::N, RoutingDirection::E, RoutingDirection::S, RoutingDirection::W}) {
+            SCOPED_TRACE(enchantum::to_string(egress));
+            const builder::RouterProducerSlots slots(builder::routing_direction_to_eth_direction(egress), {5, 4, 0});
+            const ExpressInjectionPolicy vc_off(
+                q, caps, ZPortRole::BOUNDARY, egress, k_cardinal, /*intermesh_vc_disabled=*/true);
+            const ExpressInjectionPolicy vc_on(
+                q, caps, ZPortRole::BOUNDARY, egress, k_cardinal, /*intermesh_vc_disabled=*/false);
+
+            // Z is the last slot on each cardinal router, after the worker on VC0 and the other cardinals.
+            const bool north_south = egress == RoutingDirection::N || egress == RoutingDirection::S;
+            EXPECT_EQ(compute_sender_channel_injection_flags(slots, /*vc=*/0, vc_off).back(), north_south);
+            EXPECT_FALSE(compute_sender_channel_injection_flags(slots, /*vc=*/0, vc_on).back());
+            EXPECT_TRUE(compute_sender_channel_injection_flags(slots, /*vc=*/1, vc_on).back());
+        }
+    }
 }
 
 }  // namespace

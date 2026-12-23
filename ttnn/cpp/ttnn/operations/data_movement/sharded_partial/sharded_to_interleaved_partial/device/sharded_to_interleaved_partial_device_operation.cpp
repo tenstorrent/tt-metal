@@ -46,9 +46,11 @@ void ShardedToInterleavedPartialDeviceOperation::validate_on_program_cache_miss(
             cache_rows,
             args.num_slices,
             slice_rows);
+        // An empty input writes nothing (skip_launch), so it has no slice size to match.
         TT_FATAL(
-            input_tensor.physical_volume() / input_tensor.padded_shape()[-1] == slice_rows &&
-                input_tensor.padded_shape()[-1] == cache_tensor.padded_shape()[-1],
+            input_tensor.logical_volume() == 0 ||
+                (input_tensor.physical_volume() / input_tensor.padded_shape()[-1] == slice_rows &&
+                 input_tensor.padded_shape()[-1] == cache_tensor.padded_shape()[-1]),
             "The slice must have the {} rows and the width {} of one slice of the cache tensor, but its padded shape "
             "is {}",
             slice_rows,
@@ -60,7 +62,8 @@ void ShardedToInterleavedPartialDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(input_tensor.is_allocated(), "Operands to shard need to be allocated in buffers on device!");
 
     TT_FATAL(input_tensor.memory_config().is_sharded(), "Input tensor must be sharded");
-    if (input_tensor.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
+    if (input_tensor.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
+        input_tensor.logical_volume() != 0) {
         if (input_tensor.padded_shape()[-1] % shard_spec.shape[1] != 0 ||
             ((input_tensor.physical_volume() / input_tensor.padded_shape()[-1]) % shard_spec.shape[0]) != 0) {
             TT_FATAL(

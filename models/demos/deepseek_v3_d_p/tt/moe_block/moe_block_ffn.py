@@ -105,8 +105,7 @@ class MoEBlockFfnOptions:
 
 @dataclass
 class MoEBlockPacking:
-    """A packed forward's MoE padding for the MoE block - TtMoe's PackedPadding (moe/tt_moe_gate_prefill.py) for the
-    block, built once a forward and shared by every MoE layer. Eager: the forward's chunks (PrefillChunks, empty ones
+    """Shared padding information for all MoE layers. Eager forwards use the chunks (empty ones
     at the tail); traced: its metadata words on device (common/prefill/prefill_chunk.py forward_metadata_words - the
     runtime's persistent record, rewritten before every replay). The block's planner reads each chunk's real rows from
     them and skips the pad rows (a partial chunk's, ahead of a full one too); nothing else is built."""
@@ -117,9 +116,6 @@ class MoEBlockPacking:
     def ffn_kwargs(self) -> dict:
         assert (self.chunks is None) != (self.forward_metadata is None), "MoEBlockPacking: chunks or forward_metadata"
         return dict(chunks=self.chunks) if self.chunks is not None else dict(forward_metadata=self.forward_metadata)
-
-    def deallocate(self) -> None:  # (as PackedPadding's; the runtime owns forward_metadata)
-        pass
 
 
 def _combine_config(opts: "MoEBlockFfnOptions"):
@@ -318,22 +314,10 @@ class TtMoEBlockFfn:
         frozen = lambda v: tuple(frozen(x) for x in v) if isinstance(v, (list, tuple)) else v  # noqa: E731
         return tuple((k, frozen(flat.get(k))) for k in cls._ROUTED_PACKING)
 
-    def _routed_layout(self, block) -> dict:
-        """The flat plan (as_dict) the block's routed experts are laid out for."""
-        R, C = tuple(self.mesh.shape)
-        N, E = R * C, self.dims.num_experts
-        kw = block.expert_kw
-        return moe_block_utils.flat_routed_expert_plan(
-            self.mesh,
-            self.dims.routed_width,
-            self.dims.routed_expert_hidden_dim,
-            E // N,
-            E,
-            kw["max_tokens_per_expert"],
-            weights_bf8=False,
-            pin=1,
-            layout=kw["layout"],
-        ).as_dict()
+    @staticmethod
+    def _routed_layout(block) -> dict:
+        """Use the streaming plan already fitted to the combine arena, including its weight layout."""
+        return block.plan.flat_plan.as_dict()
 
     def _packing(self, block) -> tuple:
         """(head key, routed key): what this layer's prepared weights' layouts depend on, for the block. The chunk picks
@@ -364,7 +348,6 @@ class TtMoEBlockFfn:
         R, C = tuple(self.mesh.shape)
         N, E = R * C, self.dims.num_experts
         epc, Hr, I = E // N, self.dims.routed_width, self.dims.routed_expert_hidden_dim
-        kw = block.expert_kw
         lay = self._routed_layout(block)
         key = (Hr, I, epc, self._routed_key(lay))  # (the face map is a function of the plan's packing fields)
         # (the layer's sources go to DRAM GATHER_EXPERTS local experts at a time and are freed after their gather:

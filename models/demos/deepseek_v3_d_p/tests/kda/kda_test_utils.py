@@ -104,19 +104,6 @@ def collect_accuracy_and_determinism_results(
     return reference_outputs, reference_outputs_host, mismatch_marker_host
 
 
-def height_sharded_memory_config(
-    device: ttnn.Device, leading: int, matrix_height: int, matrix_width: int
-) -> ttnn.MemoryConfig:
-    cores = ttnn.num_cores_to_corerangeset(leading, device.compute_with_storage_grid_size(), row_wise=True)
-    return ttnn.create_sharded_memory_config(
-        (leading, matrix_height, matrix_width),
-        core_grid=cores,
-        strategy=ttnn.ShardStrategy.HEIGHT,
-        orientation=ttnn.ShardOrientation.ROW_MAJOR,
-        use_height_and_width_as_shard_shape=True,
-    )
-
-
 def qkv_host_inputs(
     *,
     sequence: int = 64,

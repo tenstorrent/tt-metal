@@ -2,10 +2,10 @@
 
 ## Run it
 
-Kimi K2.7, no trace, 20 iterations per run, 20 runs — copy-paste from anywhere:
+GLM-5.3, no trace, 20 iterations per run, 20 runs — copy-paste from anywhere:
 
 ```bash
-MODEL=KIMI_K2_7 TRACE_ID=notrace ITERS_ID=iters20 TT_METAL_HOME=/data/$USER/tt-metal /data/$USER/tt-metal/models/demos/deepseek_v3_d_p/scripts/launch.sh 20
+MODEL=GLM5_3 TRACE_ID=notrace ITERS_ID=iters20 TT_METAL_HOME=/data/$USER/tt-metal /data/$USER/tt-metal/models/demos/deepseek_v3_d_p/scripts/launch.sh 20
 ```
 
 `./launch.sh [loop_count] [log_name]` — both optional (20, and
@@ -36,7 +36,6 @@ unset, the `weight_cache_path` fixture silently builds a fresh cache under the H
 
 | `MODEL` | test function | variant / layers |
 |---|---|---|
-| `KIMI_K2_7` | `test_kimi_prefill_transformer_chunked_perf` | `kimi_k2_7` / `L61` |
 | `GLM5_3` | `test_glm_prefill_transformer_chunked_no_pcc` | `glm53` / `L78` |
 
 The rest of the node id, overridable per run. These are parametrize **ids**, not values —
@@ -82,7 +81,7 @@ uses defaults. `launch.sh` re-emits them onto both run panes.
 | `parse_iteration_times.py` | Per-iteration timing (min / avg / max) from any log with `Starting iteration:`. |
 
 Args are `<log_name> [loop_count]` throughout, so any pane can be run standalone against a live run
-(`MODEL=KIMI_K2_7 ./watch.sh LOG_name 20`). `REFRESH=` overrides a watcher's interval.
+(`MODEL=GLM5_3 ./watch.sh LOG_name 20`). `REFRESH=` overrides a watcher's interval.
 
 ## Why host_stats.sh watches hugepages
 

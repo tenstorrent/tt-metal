@@ -10,7 +10,6 @@ Per host, once:
 - `bash build_metal.sh` and `bash create_venv.sh` in that clone.
 - The model's TTNN weight cache reachable at the adapter's default path, or
   `PREFILL_TTNN_CACHE` pointed elsewhere:
-  - kimi27: `/mnt/weka/model-cache/scratch/moonshotai/Kimi-K2_7-Code-Cache/Kimi-K2_7-Code-Cache-prefill`
   - glm53: `/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill`
 - Passwordless ssh between the hosts, both directions.
 
@@ -71,13 +70,12 @@ python3 $TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py \
   --mpi-args "-x PATH --tag-output" \
   bash -lc "cd $TT_METAL_HOME; \
     export PYTHONPATH=$TT_METAL_HOME; \
-    export PREFILL_MANIFEST=$TT_METAL_HOME/models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi27.json; \
+    export PREFILL_MANIFEST=$TT_METAL_HOME/models/demos/deepseek_v3_d_p/tt/runners/manifests/glm53.json; \
     exec python3 -m models.demos.common.prefill.runners.prefill_runner"
 ```
 
 The mesh-graph descriptor is per-SKU, not per-model; `sc4_mgd.textproto` is shared
-across models. For glm53, swap the manifest path to `glm53.json`, or use the
-static binding in 3b.
+across models. For a static GLM binding, see 3b.
 
 The runner allocates, captures its trace, warms up, logs `setup complete,
 entering request loop`, and then blocks there until requests arrive. That idle
@@ -88,8 +86,7 @@ phase-1 discovery cache to `./generated/ttrun` under the launch directory, so
 run it somewhere writable.
 
 `PREFILL_MANIFEST` must be exported inside the `bash -lc` string. Passed through
-`--mpi-args -x` it reaches only the local rank, and the other ranks fall back to
-defaults — which shows up much later as a D2D chunk plan mismatch.
+`--mpi-args -x` it reaches only the local rank, and the other ranks will fail startup without an explicit `PREFILL_MODEL`.
 
 ## 3b. GLM-5.3 from a static rank binding
 

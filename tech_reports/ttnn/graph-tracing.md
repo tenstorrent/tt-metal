@@ -617,7 +617,7 @@ Example device-op `function_start` params:
 {
   "name": "ttnn::prim::PadDeviceOperation",
   "inputs": "2",
-  "program_factory_type": "ttnn::prim::PadRmReaderWriterMultiCoreProgramFactory",
+  "program_factory_type": "ttnn::prim::PadRmReaderWriterMultiCoreDefaultProgramFactory",
   "program_factory_index": 0,
   "program_cache_hit": false
 }

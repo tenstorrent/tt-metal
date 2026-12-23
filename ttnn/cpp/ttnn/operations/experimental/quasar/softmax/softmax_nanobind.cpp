@@ -26,7 +26,7 @@ void bind_softmax(nb::module_& mod) {
         Keyword args:
             dim (int): must resolve to the last or second-to-last dimension. Defaults to `-1`.
             memory_config (ttnn.MemoryConfig, optional): Defaults to `None`.
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): Defaults to `None`.
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): Defaults to `None`, which resolves to the config :func:`ttnn.softmax` uses for the same input: fp32 accumulation and, for a non-FLOAT32 input, the approximate (hardware table) exp.
             numeric_stable (bool): subtract the row max before the exponent. Defaults to `True`.
             fast_and_approximate_mode (bool): FLOAT32 only. `False` runs every step on the SFPU in full float32.
                 `True` keeps the max subtraction on the SFPU and runs the row sum and the final multiply on the
@@ -38,8 +38,9 @@ void bind_softmax(nb::module_& mod) {
 
         Note:
             MX inputs are expanded to Float16_b by the unpacker and the result is packed back to the input's MX
-            format. The row statistics stay in Float16_b (Float32 with ``fp32_dest_acc_en``), so the output is
-            quantized once.
+            format. The row sum and its reciprocal stay in Float16_b (Float32 with ``fp32_dest_acc_en``), so the
+            output is quantized once. The exps are kept in Float16_b unless the caller passes a config with
+            ``fp32_dest_acc_en``.
         )doc";
 
     ttnn::bind_function<"softmax", "ttnn.experimental.quasar.">(

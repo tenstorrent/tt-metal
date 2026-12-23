@@ -619,6 +619,16 @@ static ttnn::Tensor fix_conv_output_logical_nhw(
     return ttnn::operations::experimental::quasar::reshape(out, ttnn::Shape(new_logical), out.padded_shape());
 }
 
+// The sharded factory always runs with the split reader off (it rejects a forced-on split reader), so the
+// config must say so before any L1 estimate: get_cb_info() leaves an unset force_split_reader to the split-reader
+// timing check, which throws for MX output dtypes.
+static Conv2dConfig with_split_reader_resolved(Conv2dConfig conv_config) {
+    if (!conv_config.force_split_reader.has_value()) {
+        conv_config.force_split_reader = false;
+    }
+    return conv_config;
+}
+
 Result conv2d_L1(
     const ttnn::Tensor& input_tensor_,
     const ttnn::Tensor& weight_tensor_,
@@ -638,7 +648,7 @@ Result conv2d_L1(
     const std::optional<const Conv2dConfig>& conv_config_,
     const std::optional<const DeviceComputeKernelConfig>& compute_config_,
     const std::optional<const MemoryConfig>& memory_config) {
-    Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
+    Conv2dConfig conv_config = with_split_reader_resolved(conv_config_.value_or(Conv2dConfig()));
     const DataType output_dtype = dtype.value_or(input_tensor_.dtype());
     std::array<uint32_t, 4> padding_n4 = sliding_window::get_pair_n4_padding(padding);
     const auto& weight_tensor = weight_tensor_;
@@ -858,11 +868,23 @@ Result conv2d_L1(
     // LLK fix can be validated on the no-spill path without editing code.
     const bool arch_is_wormhole = device->arch() == tt::ARCH::WORMHOLE_B0;
     const bool force_stem_nospill = (std::getenv("TT_METAL_QSR_STEM_FORCE_NOSPILL") != nullptr);
-    const bool stem_nospill_optout =
-        arch_is_wormhole && !force_stem_nospill && (kernel_size[0] == 4) && (kernel_size[1] == 4);
+    // The opt-out is keyed on the tilize width (full K == 8 tiles), not just the 4x4 kernel: a 4x4 conv with
+    // more input channels has a wider full K and runs the no-spill path like the 3x3 layers.
+    constexpr uint32_t kWhFastTilizeBadWidthTiles = 8;
+    const bool stem_nospill_optout = arch_is_wormhole && !force_stem_nospill && (kernel_size[0] == 4) &&
+                                     (kernel_size[1] == 4) && (full_inner_dim_k_ntiles == kWhFastTilizeBadWidthTiles);
     const bool force_conv_no_spill = (!arch_is_quasar || split_env_requested) && height_sharded_conv && !mm_conv &&
                                      !conv_is_1d_depthwise && (kernel_size[0] > 1) && !stem_nospill_optout &&
                                      (full_inner_dim_k_ntiles <= kQuasarConvNoSpillMaxKTiles);
+    // A height-sharded conv with full_inner_dim but a one-kernel-row act_block_w makes the factory gather the
+    // whole window into an ACT block sized for one row (overrun, and the compute kernel waits for tiles the
+    // reader never pushes). The opt-out keeps act_block_w at one kernel row, so it also drops full_inner_dim and
+    // the conv takes the per-kernel-row (sliced) path, which is what the original ttnn.conv2d does for every
+    // height-sharded conv.
+    if (stem_nospill_optout && height_sharded_conv && !mm_conv && !conv_is_1d_depthwise &&
+        !conv_config.enable_activation_reuse) {
+        conv_config.full_inner_dim = false;
+    }
     if (force_conv_no_spill) {
         opt_conv_op_block_config.act_block_w_ntiles = full_inner_dim_k_ntiles;
         conv_config.full_inner_dim = true;
@@ -953,7 +975,10 @@ Result conv2d_L1(
     // act_block_w=full_K), but the DPRINT proved block-sharding splits K across the GRID columns (nbw2 on the
     // 2-core grid) regardless of act_block_w -> the split never engages and act_block_w=full_K + nbw2 is an
     // inconsistent K config. HEIGHT_SHARDED is the only single-K-block shape, so keep this HS-only.
-    const bool force_1x1_nonmm_split = arch_is_quasar && split_env_requested && height_sharded_conv && !mm_conv &&
+    // Applies on WH/BH as well as Quasar: under the split env the device op sizes the output as the tilized
+    // activation [M, K] and the factory runs Program A for every single-K-block height-sharded conv on any chip,
+    // so Program B must run too or the op returns the K-wide activation instead of the N-wide conv output.
+    const bool force_1x1_nonmm_split = split_env_requested && height_sharded_conv && !mm_conv &&
                                        !conv_is_1d_depthwise && (kernel_size[0] == 1) && (kernel_size[1] == 1) &&
                                        (full_inner_dim_k_ntiles <= kQuasarConvNoSpillMaxKTiles);
     if (force_1x1_nonmm_split) {
@@ -1919,7 +1944,7 @@ Result conv2d_DRAM(
     const std::optional<const DeviceComputeKernelConfig>& compute_config_,
     const std::optional<const MemoryConfig>& memory_config_,
     const std::optional<const Conv2dSliceConfig>& dram_slice_config_) {
-    Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
+    Conv2dConfig conv_config = with_split_reader_resolved(conv_config_.value_or(Conv2dConfig()));
     const DataType output_dtype = dtype.value_or(input_tensor.dtype());
     std::array<uint32_t, 4> padding_n4 = sliding_window::get_pair_n4_padding(padding);
     bool mm_conv = use_matmul_for_1x1_conv(kernel_size, stride, padding_n4, dilation, groups, conv_config);

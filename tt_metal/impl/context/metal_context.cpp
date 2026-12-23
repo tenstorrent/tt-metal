@@ -26,6 +26,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "device/firmware/risc_firmware_initializer.hpp"
 #include "dispatch/dispatch_settings.hpp"
+#include "impl/experimental/blaze/named_kernel_args_impl.hpp"
 #include "jit_build/build_env_manager.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "fabric/fabric_host_utils.hpp"
@@ -530,6 +531,7 @@ MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_e
     env_(&metal_env), context_id_(context_id) {
     check_context_id(context_id);
     build_env_manager_ = std::make_unique<BuildEnvManager>(hal());
+    named_arg_namespace_cache_ = std::make_unique<experimental::blaze::NamedArgNamespaceCache>();
     // Construct before the dispatch managers: dispatch core (re)initialization queries it to exclude
     // claimed service cores from the FD pool.
     service_core_manager_ = std::make_unique<internal::ServiceCoreManager>(MetalEnvAccessor(*this->env_).impl(), *this);
@@ -786,25 +788,6 @@ void MetalContext::init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker
         DispatchCoreConfig{},
         ttsl::Span<const std::uint32_t>{},
         rtoptions().get_mock_cluster_desc_path());
-}
-
-// ─── Command queue id stack ──────────────────────────────────────────────────
-
-thread_local MetalContext::CommandQueueIdStack MetalContext::command_queue_id_stack_for_thread_;
-
-uint8_t MetalContext::current_command_queue_id_for_thread() {
-    if (!MetalContext::instance_exists(DEFAULT_CONTEXT_ID)) {
-        return 0;
-    }
-    const auto& cq_stack = MetalContext::instance().get_command_queue_id_stack_for_thread();
-    return cq_stack.empty() ? 0 : cq_stack.back();
-}
-
-MetalContext::CommandQueueIdStack& MetalContext::get_command_queue_id_stack_for_thread() {
-    return MetalContext::command_queue_id_stack_for_thread_;
-}
-const MetalContext::CommandQueueIdStack& MetalContext::get_command_queue_id_stack_for_thread() const {
-    return MetalContext::command_queue_id_stack_for_thread_;
 }
 
 bool MetalContext::is_coord_in_range(CoreCoord coord, CoreType core_type) {

@@ -440,7 +440,6 @@ def test_kimi_adapters_take_media():
 
     assert get_adapter("kimi_k3").supports_media
     assert get_adapter("kimi_k3_1").supports_media
-    assert not get_adapter("kimi_k2_7").supports_media
 
 
 # --- The adapter opens the reader as MiniMax-M3's does, so a deployment's media settings carry over ---
@@ -1089,7 +1088,6 @@ def test_only_k31_takes_traced_media():
     k31, k3 = get_adapter("kimi_k3_1"), get_adapter("kimi_k3")
     assert k31.supports_traced_media and k31.supports_packed_forward_trace and k31.supports_packed_forward_d2h_acks
     assert not getattr(k3, "supports_traced_media", False)
-    assert not getattr(get_adapter("kimi_k2_7"), "supports_traced_media", False)
 
 
 def test_traced_replays_match_a_fresh_splice_over_a_sequence_of_forwards(monkeypatch):
@@ -1382,7 +1380,6 @@ def _runner_gate(name):
         ("kimi_k3_1", 4, True, 1, "0", False),  # one chunk per forward without D2H acks: refused as packed is
         ("kimi_k3_1", 4, True, 4, "0", False),  # no D2H acks: refused (the gate requires them)
         ("kimi_k3", 4, True, 4, "1", False),  # K3: no runner-driven packed trace
-        ("kimi_k2_7", 4, True, 4, "1", False),  # no traced splice at all
     ],
 )
 def test_runner_refuses_traced_media_misconfigs_at_import(model, media, trace, forward_chunks, d2h, passes):

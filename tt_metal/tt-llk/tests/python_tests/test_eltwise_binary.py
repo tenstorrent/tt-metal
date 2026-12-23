@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
     get_valid_math_fidelities,
@@ -22,6 +23,7 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     EltwiseBinaryReuseDestType,
+    MathFidelity,
     MathOperation,
     PerfRunType,
     Transpose,
@@ -50,6 +52,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
     PER_OPERAND_SRC_FORMATS,
+    PER_TILE_RECONFIG,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
@@ -105,13 +108,18 @@ MIXED_FP32_ADD_ATOL = 2**-9
 MIXED_INPUT_FORMATS_B = list(
     dict.fromkeys(formats.input_format_B for formats in MIXED_INPUT_FORMATS)
 )
+# Pairs that also reconfigure both sources before every tile, as groupnorm/layernorm/sdpa call
+# reconfig_data_format(srca, srcb) between ops on Float16_b/Bfp8_b operands.
+PER_TILE_RECONFIG_FORMATS = MIXED_INPUT_FORMATS[:2]
 
 
-def mixed_fp32_mul_max_ulp(output_format, acc_to_dest, math_fidelity):
-    """ULP budget for a Float16_b x Float32 multiply.
+def fp32_mul_max_ulp(output_format, acc_to_dest, math_fidelity):
+    """ULP budget for a Float16_b x Float32 multiply, and a Float32 x Float32 one on Blackhole.
 
-    The golden masks the bf16 SrcA and the TF32-truncated SrcB per fidelity phase and sums the
-    phases in fp32 as Dest does, so one tile's product packed as Float32 is bit-exact. With
+    The golden masks each source's mantissa (bf16 or TF32-truncated) per fidelity phase and sums
+    the phases in fp32 as Dest does, so one tile's product packed as Float32 is bit-exact. That
+    makes the check fidelity-exact: a Float32 x Float32 product computed at the wrong fidelity
+    misses by far more than the budget, where the default Float32 tolerance would pass it. With
     acc_to_dest every phase of the second tile is a separate multiply that Dest adds onto the
     first tile's sum, rounding after each phase, while the golden adds that tile's finished
     product once. Each rounding is within half an ULP, so the two orders differ by at most
@@ -150,6 +158,42 @@ def get_mixed_math_fidelities(formats, mathop):
         get_valid_math_fidelities(formats_B, mathop)
     )
     return [fidelity for fidelity in ALL_MATH_FIDELITIES if fidelity in wanted]
+
+
+# Float32 multiply at LoFi/HiFi2 on Wormhole/Blackhole doubles the Float32 multiply cells of the
+# base and broadcast sweeps, which pushes the PR smoke past its time limit. Those cells run in the
+# nightly-marked twins; the smoke keeps HiFi3/HiFi4.
+FP32_MUL_NIGHTLY_FIDELITIES = (MathFidelity.LoFi, MathFidelity.HiFi2)
+
+
+def get_eltwise_binary_math_fidelities(formats, mathop, *, nightly=False):
+    """The smoke's fidelities, or with nightly=True only the Float32 multiply ones it leaves out."""
+    return [
+        fidelity
+        for fidelity in get_valid_math_fidelities(formats, mathop)
+        if (
+            formats.input_format == DataFormat.Float32
+            and mathop == MathOperation.Elwmul
+            and fidelity in FP32_MUL_NIGHTLY_FIDELITIES
+        )
+        == nightly
+    ]
+
+
+def get_fp32_input_formats(dest_acc):
+    """The base sweep's pairs with a Float32 SrcA, for the nightly Float32 multiply twins."""
+    return [
+        formats
+        for formats in _get_valid_formats(dest_acc)
+        if formats.input_format == DataFormat.Float32
+    ]
+
+
+def get_per_tile_reconfig(formats, math_fidelity):
+    """The reconfig writes formats only, so one fidelity covers it; LoFi leaves it least hidden."""
+    if formats in PER_TILE_RECONFIG_FORMATS and math_fidelity == MathFidelity.LoFi:
+        return [False, True]
+    return [False]
 
 
 def get_eltwise_binary_math_ops(formats, *, is_perf=False):
@@ -309,7 +353,7 @@ def _accumulated_output_dimensions(
 
 
 def _fp32_dest_pair(formats):
-    """32-bit DEST when either operand format or the output is Float32."""
+    """Pairs the dest_acc=Yes sweep keeps: Float32 on either side."""
     return (
         formats.input_format == DataFormat.Float32
         or formats.output_format == DataFormat.Float32
@@ -378,6 +422,7 @@ def _run_eltwise_binary_test(
     *,
     tile_dimensions_B=None,
     srcb_bf16_round_bits=False,
+    per_tile_reconfig=False,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -412,6 +457,17 @@ def _run_eltwise_binary_test(
     )
     mixed_formats = formats.input_format_B != formats.input_format
     mixed_fp32_srcb = mixed_formats and formats.input_format_B == DataFormat.Float32
+    # Blackhole only for now. Wormhole keeps the default tolerance for Float32 x Float32 until a
+    # Wormhole run across fidelities, acc_to_dest, transpose and broadcast (HiFi4 repeated, for
+    # the HiFi4 + fp32 Dest issue #38306) confirms these budgets there.
+    # 32-bit Dest only: the golden sums the phases in fp32, and a 16-bit Dest rounds every phase.
+    fp32_operands = (
+        get_chip_architecture() == ChipArchitecture.BLACKHOLE
+        and dest_acc == DestAccumulation.Yes
+        and formats.input_format == DataFormat.Float32
+        and formats.input_format_B == DataFormat.Float32
+        and formats.output_format in (DataFormat.Float32, DataFormat.Float16_b)
+    )
     if srcb_bf16_round_bits:
         # Set the TF32 mantissa's three bits below bf16 to 0b100 and keep the random bits
         # under them: SrcB is never on the bf16 grid, and rounding it to bf16 would carry into
@@ -513,13 +569,20 @@ def _run_eltwise_binary_test(
             face_r_dim=face_r_dim,
         )
 
-    # When transpose/broadcast already quantized an operand (BFP -> float16_b),
-    # pass None to skip re-quantization in EltwiseBinaryGolden.
+    # Transpose and broadcast already quantized a block-float operand to Float16_b; any other
+    # operand keeps its own format, so the golden masks what the source register holds.
+    def _prepared_format(fmt):
+        return DataFormat.Float16_b if fmt.is_block_float() else fmt
+
     golden_input_format_A = (
-        None if transpose_srca == Transpose.Yes else formats.input_format
+        _prepared_format(formats.input_format)
+        if transpose_srca == Transpose.Yes
+        else formats.input_format
     )
     golden_input_format_B = (
-        None if broadcast_type != BroadcastType.None_ else formats.input_format_B
+        _prepared_format(formats.input_format_B)
+        if broadcast_type != BroadcastType.None_
+        else formats.input_format_B
     )
     golden_tensor = binary_golden(
         mathop,
@@ -555,7 +618,8 @@ def _run_eltwise_binary_test(
             # the same column as the Quasar side.
             ENABLE_DIRECT_INDEXING(False),
         ]
-        + ([PER_OPERAND_SRC_FORMATS()] if mixed_formats else []),
+        + ([PER_OPERAND_SRC_FORMATS()] if mixed_formats else [])
+        + [PER_TILE_RECONFIG(per_tile_reconfig)],
         "runtimes": [
             generate_input_dim(
                 input_dimensions,
@@ -619,9 +683,9 @@ def _run_eltwise_binary_test(
     ):
         # Tight enough to tell which SrcB format math was configured with.
         check_kwargs = {"custom_atol": MIXED_FP32_ADD_ATOL, "custom_rtol": 0}
-    elif mixed_fp32_srcb and mathop == MathOperation.Elwmul:
+    elif mathop == MathOperation.Elwmul and (mixed_fp32_srcb or fp32_operands):
         check_kwargs = {
-            "max_ulp": mixed_fp32_mul_max_ulp(
+            "max_ulp": fp32_mul_max_ulp(
                 formats.output_format, acc_to_dest, math_fidelity
             )
         }
@@ -639,7 +703,9 @@ def _run_eltwise_binary_test(
     unpack_to_dest=[False],
     formats=lambda dest_acc: _get_valid_formats(dest_acc),
     mathop=lambda formats: get_eltwise_binary_math_ops(formats),
-    math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
+    math_fidelity=lambda formats, mathop: get_eltwise_binary_math_fidelities(
+        formats, mathop
+    ),
     transpose_srca=get_eltwise_binary_transpose,
     tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
         transpose_srca, BroadcastType.None_
@@ -654,6 +720,57 @@ def _run_eltwise_binary_test(
     acc_to_dest=get_eltwise_binary_acc_to_dest,
 )
 def test_eltwise_binary(
+    dest_acc,
+    dest_sync,
+    unpack_to_dest,
+    formats,
+    mathop,
+    math_fidelity,
+    transpose_srca,
+    input_dimensions,
+    tile_dimensions,
+    acc_to_dest,
+):
+    _run_eltwise_binary_test(
+        dest_acc,
+        dest_sync,
+        unpack_to_dest,
+        formats,
+        BroadcastType.None_,
+        mathop,
+        math_fidelity,
+        transpose_srca,
+        input_dimensions,
+        tile_dimensions,
+        acc_to_dest,
+    )
+
+
+# Float32 multiply at LoFi/HiFi2 runs nightly; see FP32_MUL_NIGHTLY_FIDELITIES.
+@pytest.mark.nightly
+@parametrize(
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_sync=[DestSync.Half],
+    unpack_to_dest=[False],
+    formats=get_fp32_input_formats,
+    mathop=[MathOperation.Elwmul],
+    math_fidelity=lambda formats, mathop: get_eltwise_binary_math_fidelities(
+        formats, mathop, nightly=True
+    ),
+    transpose_srca=get_eltwise_binary_transpose,
+    tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
+        transpose_srca, BroadcastType.None_
+    ),
+    input_dimensions=lambda dest_acc, dest_sync, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
+        dest_acc,
+        dest_sync,
+        formats,
+        tile_dimensions,
+        existing_dimensions=[[256, 32]],
+    ),
+    acc_to_dest=get_eltwise_binary_acc_to_dest,
+)
+def test_eltwise_binary_fp32_mul_low_fidelity(
     dest_acc,
     dest_sync,
     unpack_to_dest,
@@ -698,6 +815,7 @@ def test_eltwise_binary(
         existing_dimensions=[[256, 32]],
     ),
     acc_to_dest=get_eltwise_binary_acc_to_dest,
+    per_tile_reconfig=get_per_tile_reconfig,
 )
 def test_eltwise_binary_mixed_formats(
     dest_acc,
@@ -709,6 +827,7 @@ def test_eltwise_binary_mixed_formats(
     input_dimensions,
     tile_dimensions,
     acc_to_dest,
+    per_tile_reconfig,
 ):
     _run_eltwise_binary_test(
         dest_acc,
@@ -722,6 +841,7 @@ def test_eltwise_binary_mixed_formats(
         input_dimensions,
         tile_dimensions,
         acc_to_dest,
+        per_tile_reconfig=per_tile_reconfig,
     )
 
 

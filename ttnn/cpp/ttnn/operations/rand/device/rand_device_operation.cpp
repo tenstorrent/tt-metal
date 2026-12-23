@@ -6,7 +6,10 @@
 #include "ttnn/tensor/storage.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
+#include <ctime>
+#include <limits>
 #include <memory>
+#include <random>
 
 namespace ttnn::operations::rand {
 
@@ -52,6 +55,11 @@ RandDeviceOperation::tensor_return_value_t RandDeviceOperation::create_output_te
 
 }  // namespace ttnn::operations::rand
 
+namespace {
+std::mt19937 rng(std::time(nullptr));
+std::uniform_int_distribution<std::uint32_t> distribution(1, std::numeric_limits<std::int32_t>::max());
+}  // namespace
+
 namespace ttnn::prim {
 ttnn::operations::rand::RandDeviceOperation::tensor_return_value_t uniform(
     const ttnn::Shape& shape,
@@ -65,6 +73,11 @@ ttnn::operations::rand::RandDeviceOperation::tensor_return_value_t uniform(
     ttsl::SmallVector<bool> mesh_dim_is_sharded,
     std::optional<tt::tt_metal::TensorTopology> tensor_topology) {
     using OperationType = ttnn::operations::rand::RandDeviceOperation;
+    // Seed 0 asks for a fresh seed on every dispatch. It is drawn here, once, because the factories run per mesh
+    // coordinate and would each draw their own. The seed is not part of the program cache key.
+    if (seed == 0) {
+        seed = distribution(rng);
+    }
     std::optional<std::vector<ttnn::MeshCoordinate>> restricted_mesh_coords;
     if (tensor_topology.has_value() && tensor_topology->mesh_coords().size() < device.num_devices()) {
         restricted_mesh_coords = tensor_topology->mesh_coords();
