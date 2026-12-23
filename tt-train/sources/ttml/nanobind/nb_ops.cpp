@@ -308,12 +308,12 @@ void py_module(nb::module_& m) {
             "does the same for the activation's grad and reduce-scatters the weight's grad back to stripes, averaged "
             "over the ring. If the weight tensor holds the gathered value by then, it is the plain linear backward.");
         py_linear.def(
-            "sharded_input_linear",
+            "all_gather_linear",
             [](const autograd::TensorPtr& tensor,
                const autograd::TensorPtr& weight,
                std::optional<const autograd::TensorPtr> bias,
                std::optional<uint32_t> cluster_axis) -> autograd::TensorPtr {
-                return ttml::ops::sharded_input_linear_op(tensor, weight, bias.value_or(nullptr), cluster_axis);
+                return ttml::ops::all_gather_linear_op(tensor, weight, bias.value_or(nullptr), cluster_axis);
             },
             nb::arg("tensor"),
             nb::arg("weight"),
@@ -324,8 +324,8 @@ void py_module(nb::module_& m) {
             "and scatters it back along the rows inside its matmul. Where the fused ops cannot run it is the plain "
             "linear on all_gather.");
         py_linear.def(
-            "sharded_output_linear",
-            &ttml::ops::sharded_output_linear_op,
+            "reduce_scatter_linear",
+            &ttml::ops::reduce_scatter_linear_op,
             nb::arg("tensor"),
             nb::arg("weight"),
             nb::arg("cluster_axis") = nb::none(),

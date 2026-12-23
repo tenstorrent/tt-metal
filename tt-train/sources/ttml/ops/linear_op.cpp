@@ -266,7 +266,7 @@ autograd::TensorPtr sharded_weight_linear_op(
     return out;
 }
 
-autograd::TensorPtr sharded_input_linear_op(
+autograd::TensorPtr all_gather_linear_op(
     const autograd::TensorPtr& tensor,
     const autograd::TensorPtr& weight,
     const autograd::TensorPtr& bias,
@@ -314,9 +314,8 @@ autograd::TensorPtr sharded_input_linear_op(
             // The activation's grad, out_grad @ weight, is a partial sum on every device: summed over the axis, every
             // device keeps the rows of its own stripe.
             if (tensor->get_requires_grad()) {
-                const auto tensor_grad = ttnn_fixed::distributed::matmul_reduce_scatter(
-                    out_grad, weight_value, cluster_axis, /* transpose_a */ false, /* transpose_b */ false);
-                tensor->add_grad(ttnn::reshape(tensor_grad, stripe.logical_shape()));
+                tensor->add_grad(ttnn_fixed::distributed::matmul_reduce_scatter(
+                    out_grad, weight_value, cluster_axis, /* transpose_a */ false, /* transpose_b */ false));
             }
 
             if (bias && bias->get_requires_grad()) {
@@ -328,7 +327,7 @@ autograd::TensorPtr sharded_input_linear_op(
     return out;
 }
 
-autograd::TensorPtr sharded_output_linear_op(
+autograd::TensorPtr reduce_scatter_linear_op(
     const autograd::TensorPtr& tensor, const autograd::TensorPtr& weight, const std::optional<uint32_t> cluster_axis) {
     const auto& input_shape = tensor->get_value().logical_shape();
     const int rows_dim = static_cast<int>(input_shape.rank()) - 2;
@@ -354,7 +353,7 @@ autograd::TensorPtr sharded_output_linear_op(
             auto [tensor_grad, gathered_grad] = ttnn_fixed::distributed::all_gather_rows_matmul(
                 out_grad, weight_value, cluster_axis, /* transpose_b */ false, weight_needs_grad);
             whole_grad = std::move(gathered_grad);
-            tensor->add_grad(ttnn::reshape(tensor_grad, tensor_value.logical_shape()));
+            tensor->add_grad(tensor_grad);
         }
 
         // The weight's grad, all_gather(out_grad)^T @ tensor, needs no second gather: that op left the gathered grad

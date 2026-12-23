@@ -241,7 +241,7 @@ class ColumnParallelLinear(AbstractModuleBase):
         if self.fused_sequence_parallel and not _fsdp_gathers_in_matmul(self.weight):
             if ttml.sharding.shard_dim(x, self.cluster_axis) != SEQUENCE_DIM:
                 raise _input_layout_error("A column-parallel layer", x, "sharded along the sequence", self.cluster_axis)
-            x = ttml.ops.linear.sharded_input_linear(x, self.weight.tensor, bias_t, self.cluster_axis)
+            x = ttml.ops.linear.all_gather_linear(x, self.weight.tensor, bias_t, self.cluster_axis)
         else:
             if self.replicate_input:
                 x = replicate_for_tp(x, self.cluster_axis, self.sequence_parallel)
@@ -312,7 +312,7 @@ class RowParallelLinear(AbstractModuleBase):
     def forward(self, x):
         x = shard_features(x, self.cluster_axis)
         if self.fused_sequence_parallel and not _fsdp_gathers_in_matmul(self.weight):
-            x = ttml.ops.linear.sharded_output_linear(x, self.weight.tensor, self.cluster_axis)
+            x = ttml.ops.linear.reduce_scatter_linear(x, self.weight.tensor, self.cluster_axis)
         else:
             x = _linear(x, self.weight, None)
             x = sum_tp_partials(x, self.cluster_axis, self.sequence_parallel)
