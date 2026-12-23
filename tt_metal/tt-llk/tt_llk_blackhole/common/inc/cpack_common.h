@@ -327,10 +327,16 @@ __attribute__((noinline)) bool is_packer_to_L1_conversion_supported(const DataFo
     return is_packer_to_L1_early_conversion_supported(in_reg, out_l1) || is_packer_to_L1_late_conversion_supported(in_reg, out_l1);
 }
 
+inline constexpr std::uint32_t normalize_pack_hw_src_format(const std::uint32_t masked_fmt)
+{
+    const std::uint32_t mask = -static_cast<std::uint32_t>(masked_fmt == to_underlying(DataFormat::Bfp8_b));
+    return masked_fmt ^ (mask & (to_underlying(DataFormat::Bfp8_b) ^ to_underlying(DataFormat::Float16_b)));
+}
+
 template <PackMode pack_mode = PackMode::Default>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
-    std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
+    const std::uint32_t x_stride = 1u << ((0x06061606u >> ((pack_src_format & 0xfu) << 1)) & 0x3u);
     std::uint32_t y_stride = FACE_C_DIM * x_stride;
     std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
 
@@ -422,7 +428,7 @@ inline void set_packer_config(
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
     const std::uint32_t pack_hw_src_format =
-        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : normalize_pack_hw_src_format(pack_output_src_format);
 
     // Set packer config
     pack_config_u config;
@@ -517,7 +523,7 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
     const std::uint32_t pack_hw_src_format =
-        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : normalize_pack_hw_src_format(pack_output_src_format);
 
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_output_src_format), static_cast<DataFormat>(pack_output_dst_format)),
@@ -894,7 +900,7 @@ __attribute__((noinline)) void are_packers_configured_correctly(
 
     // Special case for Fp8_e4m3: Gasket feeds Float16 into the packer for L1 output.
     const std::uint32_t pack_hw_src_format =
-        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : normalize_pack_hw_src_format(pack_output_src_format);
 
     if (config.in_data_format != pack_hw_src_format)
     {

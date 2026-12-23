@@ -38,6 +38,8 @@ namespace cfg  = hal::cfg;
 namespace sync = hal::sync;
 namespace adc  = hal::counters::adc;
 
+using ckernel::packer::normalize_pack_hw_src_format;
+
 // Place a value into field F of its CFG word, like the (v << SHAMT) & MASK of the raw defines.
 template <const cfg::Field& F, cfg::Sec S = cfg::Sec::S0>
 constexpr std::uint32_t place(const std::uint32_t value)
@@ -84,9 +86,27 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
     constexpr auto Ch1 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg1];
 
-    // datum_size_in_bytes() as a nibble lookup: with the ternary chain GCC specializes the SETDMAREGs below per datum
-    // size and moves the Float32 case out of line, a cold-fetch detour in every hw-configure.
-    const std::uint32_t x_stride = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
+    constexpr auto get_packer_x_stride = [](const std::uint32_t fmt) constexpr -> std::uint32_t {
+        return 1u << ((0x06061606u >> ((fmt & 0xfu) << 1)) & 0x3u);
+    };
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Float32)) == 4);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Tf32)) == 4);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Int32)) == 4);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Float16)) == 2);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Float16_b)) == 2);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::UInt16)) == 2);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Bfp8_b)) == 2);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Bfp8)) == 1);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Bfp4)) == 1);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Bfp4_b)) == 1);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Int8)) == 1);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::UInt8)) == 1);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Lf8)) == 1);
+    static_assert(get_packer_x_stride(to_underlying(DataFormat::Fp8_e4m3)) == 1);
+
+    // datum_size_in_bytes() as a 2-bit LUT: maps Bfp8_b (6) -> 2 (BF16 width in Dest) branchlessly,
+    // avoiding cold-branch GCC cloning while keeping BytesPerDatum = 2 Dest addressing exact.
+    const std::uint32_t x_stride = 1u << ((0x06061606u >> ((pack_src_format & 0xfu) << 1)) & 0x3u);
     std::uint32_t y_stride = FACE_C_DIM * x_stride;
     std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
 
@@ -195,7 +215,7 @@ inline void set_packer_config(
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
     const std::uint32_t pack_hw_src_format =
-        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : normalize_pack_hw_src_format(pack_output_src_format);
 
     // Packer config words 0 and 2 (word 1 is L1_Dest_addr, set up on every pack)
     const std::uint32_t exp_section_size =
@@ -355,7 +375,7 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
     const std::uint32_t pack_hw_src_format =
-        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : normalize_pack_hw_src_format(pack_output_src_format);
 
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_output_src_format), static_cast<DataFormat>(pack_output_dst_format)),
