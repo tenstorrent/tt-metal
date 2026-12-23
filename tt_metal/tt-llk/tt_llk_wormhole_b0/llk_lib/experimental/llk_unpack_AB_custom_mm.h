@@ -34,10 +34,12 @@ using namespace ckernel::unpacker;
 
 namespace custom_mm_wh
 {
+// ADDDMAREG takes 3 cycles when both operands sit in one aligned group of four GPRs (4 otherwise), so in1's steps, taken
+// every tile, share TMP0's group (12-15).
 constexpr std::uint32_t GPR_ADDR_A  = p_gpr_unpack::TMP0;   // running SrcA (in1) L1 base
 constexpr std::uint32_t GPR_ADDR_B  = p_gpr_unpack::TMP1;   // running SrcB (in0) L1 base
-constexpr std::uint32_t GPR_BLOCK_A = 40;                   // in1 step between output columns (free unpack GPR)
-constexpr std::uint32_t GPR_INNER_A = 52;                   // in1 step to the next k-tile (free unpack GPR)
+constexpr std::uint32_t GPR_BLOCK_A = 14;                   // in1 step between output columns (free unpack GPR)
+constexpr std::uint32_t GPR_INNER_A = 15;                   // in1 step to the next k-tile (free unpack GPR)
 constexpr std::uint32_t GPR_STEP_B  = p_gpr_unpack::TMP_LO; // in0 step to the next k-tile
 
 // in0 unpacked face by face (face_r_dim below 8), set by the init.
@@ -62,6 +64,15 @@ inline void bump_base(const std::uint32_t gpr_addr, const std::uint32_t gpr_step
     TT_ADDDMAREG(0, gpr_addr, gpr_addr, gpr_step);
     TT_REG2FLOP(1, 0, 0, 0, cfg_addr - THCON_CFGREG_BASE_ADDR32, gpr_addr);
     TTI_NOP; // REG2FLOP settles before the next UNPACR reads the base
+}
+
+// base(cfg_addr) = gpr_next, the next tile's address computed one step ahead; then gpr_next += gpr_step for the tile
+// after it. The add stands in for bump_base's NOP: it holds the thread while REG2FLOP settles.
+template <std::uint32_t cfg_addr>
+inline void advance_base(const std::uint32_t gpr_next, const std::uint32_t gpr_step)
+{
+    TT_REG2FLOP(1, 0, 0, 0, cfg_addr - THCON_CFGREG_BASE_ADDR32, gpr_next);
+    TT_ADDDMAREG(0, gpr_next, gpr_next, gpr_step);
 }
 } // namespace custom_mm_wh
 
@@ -125,8 +136,9 @@ inline void _llk_unpack_AB_custom_mm_run_(
 
     cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
     cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_b;
-    set_gpr32(GPR_ADDR_A, address_a);
-    set_gpr32(GPR_ADDR_B, address_b);
+    // The address GPRs run one tile ahead of the bases (advance_base).
+    set_gpr32(GPR_ADDR_A, address_a + (ct_dim == 1 ? inner_increment : block_increment));
+    set_gpr32(GPR_ADDR_B, address_b + tile_size_b);
     set_gpr32(GPR_BLOCK_A, block_increment);
     set_gpr32(GPR_INNER_A, inner_increment);
     set_gpr32(GPR_STEP_B, tile_size_b);
@@ -152,9 +164,11 @@ inline void _llk_unpack_AB_custom_mm_run_(
                 {
                     TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00000000, 1); // in0 tile (both faces), set dvalid
                 }
-                bump_base<THCON_SEC1_REG3_Base_address_ADDR32>(GPR_ADDR_B, GPR_STEP_B);
+                advance_base<THCON_SEC1_REG3_Base_address_ADDR32>(GPR_ADDR_B, GPR_STEP_B);
             }
-            bump_base<THCON_SEC0_REG3_Base_address_ADDR32>(GPR_ADDR_A, ct + 1 == ct_dim ? GPR_INNER_A : GPR_BLOCK_A);
+            // The step out of the next tile: to the next k-tile when that one ends its row of output columns.
+            const bool next_ends_row = ct_dim == 1 || ct + 2 == ct_dim;
+            advance_base<THCON_SEC0_REG3_Base_address_ADDR32>(GPR_ADDR_A, next_ends_row ? GPR_INNER_A : GPR_BLOCK_A);
         }
     }
 
