@@ -1,4 +1,4 @@
-# AccumulateViaAdd vs ReduceTile — perf across math fidelity x reduce dim x tiles/output (single core)
+# TileSum vs Native — perf across math fidelity x reduce dim x tiles/output (single core)
 
 box=bh-50-special-mstaletovic-for-reservation-48793  arch=BH  cores=1  N=3 (median)  kernel-iters=100  input bf16, output fp32, fp32 accum. R = reduced tiles per (single) output tile.
 ns = median device-kernel ns per whole-block reduce. (×) = reduce_tile_ns / acc_via_add_ns (>1 = fast path wins).

@@ -5,7 +5,8 @@
 """Device tests for the explicit reduce() parameters: algorithm, within-tile, reduce factor, partial mode,
 reload mode, output group, auxiliary offset, batch stride and the auxiliary tile patterns.
 
-The file has no test_ prefix so directory runs (sanity, nightly) skip it; run it by path."""
+The file has no test_ prefix so directory runs (sanity, nightly) skip it; run it by path. test_reduce_explicit_smoke.py
+runs a subset of these cases in CI."""
 
 from dataclasses import dataclass
 import math
@@ -70,6 +71,7 @@ class ReduceCase:
     input_cb_tiles: int = 0
     post_exp: bool = False
     accumulator_to_dest: bool = False
+    fidelity: str = "HiFi4"
 
     @property
     def additive(self) -> bool:
@@ -82,12 +84,6 @@ class ReduceCase:
             or (self.input_dtype == "fp32" and self.fp32_mode == "Accurate")
             or (self.input_dtype == "bf16" and self.pool == "MIN")
         )
-
-    @property
-    def partial_mode(self) -> str:
-        if not self.partial:
-            return "None"
-        return "Mask" if self.additive else "Scaler"
 
     @property
     def row_stride(self) -> int:
@@ -148,8 +144,13 @@ class ReduceCase:
         """Column group in which a streamed REDUCE_COL input arrives."""
         if self.additive:
             return 1 if self.policy == "WaitAndPopPerTile" else (self.output_group or DEST_LIMIT)
-        default = DEST_LIMIT - 1 if self.uses_sfpu else DEST_LIMIT
-        return min(self.output_group, default) if self.output_group else default
+        return self.output_group or (DEST_LIMIT - 1 if self.uses_sfpu else DEST_LIMIT)
+
+    @property
+    def helper_output_group(self) -> int:
+        """output_group passed to reduce(): streamed TileSum REDUCE_COL accepts only 1."""
+        streamed_col = self.dim == "REDUCE_COL" and self.policy == "WaitAndPopPerTile"
+        return 1 if self.additive and streamed_col else self.output_group
 
     @property
     def auxiliary_tiles(self) -> list[tuple[str, int, float]]:
@@ -305,6 +306,20 @@ def _partial_cases() -> list[ReduceCase]:
                     cols=cols,
                     algorithm="TileSum",
                     partial=valid,
+                )
+            )
+        # One tile per output, so any precision the mask multiply drops is not diluted by unmasked tiles.
+        for dtype in ("bf16", "fp32"):
+            cases.append(
+                _case(
+                    f"partial-mask-LoFi-{dtype}-{dim}",
+                    dim=dim,
+                    rows=1,
+                    cols=1,
+                    algorithm="TileSum",
+                    input_dtype=dtype,
+                    partial=17,
+                    fidelity="LoFi",
                 )
             )
     return cases
@@ -587,6 +602,8 @@ def _regression_cases() -> list[ReduceCase]:
     # REDUCE_SCALAR is left out: its sum is large enough that exp(-0.01 * sum) is within atol either way.
     for dim in ("REDUCE_ROW", "REDUCE_COL"):
         rows, cols, batches = _shape_for_dim(dim)
+        if dim == "REDUCE_COL":
+            cols = 2 * DEST_LIMIT  # Native Bulk asserts that whole column groups tile the input CB.
         for calls in (2, 3):
             cases.append(
                 _case(
@@ -728,9 +745,9 @@ def _defines(case: ReduceCase) -> list[tuple[str, str]]:
         ("REDUCE_ALGORITHM", f"compute_kernel_lib::ReduceAlgorithm::{case.algorithm}"),
         ("REDUCE_WITHIN_TILE", f"compute_kernel_lib::ReduceWithinTile::{case.within_tile}"),
         ("REDUCE_SCALE_BITS", hex(case.scale_bits)),
-        ("REDUCE_PARTIAL_MODE", f"compute_kernel_lib::ReducePartialMode::{case.partial_mode}"),
+        ("REDUCE_HAS_PARTIAL", str(case.partial > 0).lower()),
         ("REDUCE_RELOAD_MODE", f"compute_kernel_lib::AccumulateReloadMode::{case.reload}"),
-        ("REDUCE_OUTPUT_GROUP", str(case.output_group)),
+        ("REDUCE_OUTPUT_GROUP", str(case.helper_output_group)),
         ("REDUCE_AUXILIARY_OFFSET", str(case.auxiliary_offset)),
         ("REDUCE_AUXILIARY_CB", auxiliary_cb),
     ]
@@ -741,7 +758,7 @@ def _defines(case: ReduceCase) -> list[tuple[str, str]]:
 
 def _compute_config(case: ReduceCase) -> ttnn.ComputeConfigDescriptor:
     config = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=getattr(ttnn.MathFidelity, case.fidelity),
         fp32_dest_acc_en=True,
         dst_full_sync_en=False,
     )
@@ -946,7 +963,13 @@ def _run_case(device, case: ReduceCase) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _skip_reason(device, case: ReduceCase) -> str | None:
-    if "QUASAR" not in str(device.arch()).upper():
+    arch = str(device.arch()).upper()
+    if "BLACKHOLE" in arch:
+        if not case.additive and case.pool == "MAX" and case.dim == "REDUCE_ROW" and case.partial:
+            # TODO: remove with the helper's guard once Blackhole applies every scaler face to MAX REDUCE_ROW.
+            return "Blackhole MAX REDUCE_ROW ignores the partial scaler (#60736); the helper rejects it"
+        return None
+    if "QUASAR" not in arch:
         return None
     if case.uses_sfpu and case.input_dtype != "bf16":
         return "The reduce helper rejects Int32 and accurate fp32 SFPU reduce paths on Quasar"
@@ -961,26 +984,10 @@ def _skip_reason(device, case: ReduceCase) -> str | None:
     return None
 
 
-@pytest.mark.parametrize("case", ALL_CASES, ids=lambda case: case.name)
-def test_reduce_explicit_modes(device, request, case: ReduceCase):
+def check_case(device, case: ReduceCase) -> None:
     reason = _skip_reason(device, case)
     if reason:
         pytest.skip(reason)
-    # TODO: fix the partial reduce scaler for MAX reduce on Blackhole. Blackhole's MAX REDUCE_ROW gives every
-    # data face scaler face 0 since tt-metal #60736, so the partial scaler no longer zeroes padded face columns.
-    if (
-        "BLACKHOLE" in str(device.arch()).upper()
-        and not case.additive
-        and case.pool == "MAX"
-        and case.dim == "REDUCE_ROW"
-        and case.partial
-    ):
-        request.node.add_marker(
-            pytest.mark.xfail(
-                reason="Fails with the partial reduce scaler on Blackhole; TODO fix for MAX REDUCE_ROW (#60736)",
-                strict=True,
-            )
-        )
 
     actual, expected = _run_case(device, case)
     if case.input_dtype == "int32":
@@ -994,6 +1001,26 @@ def test_reduce_explicit_modes(device, request, case: ReduceCase):
         torch.testing.assert_close(
             actual.to(torch.float64), expected.to(torch.float64), rtol=0.01, atol=0.01, msg=case.name
         )
+
+
+@pytest.mark.parametrize("case", ALL_CASES, ids=lambda case: case.name)
+def test_reduce_explicit_modes(device, case: ReduceCase):
+    check_case(device, case)
+
+
+@pytest.mark.parametrize("dim", ("REDUCE_ROW", "REDUCE_COL"))
+def test_reduce_tile_sum_rejects_accurate_fp32(device, expect_error, dim):
+    case = _case(
+        f"accurate-TileSum-{dim}",
+        dim=dim,
+        rows=2,
+        cols=3,
+        algorithm="TileSum",
+        input_dtype="fp32",
+        fp32_mode="Accurate",
+    )
+    with expect_error(RuntimeError, "cannot honour ReduceFp32Mode::Accurate"):
+        _run_case(device, case)
 
 
 @pytest.mark.parametrize("input_dtype, fp32_mode", (("bf16", "Fast"), ("fp32", "Accurate")))

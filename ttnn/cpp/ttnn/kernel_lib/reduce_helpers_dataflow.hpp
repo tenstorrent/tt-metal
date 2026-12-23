@@ -127,7 +127,7 @@ KERNEL_LIB_ID_ONLY_HELPER FORCE_INLINE void calculate_and_prepare_reduce_scaler(
  * @brief Push the auxiliary tiles one compute_kernel_lib::reduce() call reads, for the algorithm it uses.
  *
  * Give the dataflow kernel the same algorithm, reduce_dim and partial_elements as the compute kernel, and pass
- * compute_kernel_lib::reduce_partial_mode(algorithm, partial_elements != 0) to that reduce() call. Pushes
+ * has_partial = (partial_elements != 0) to that reduce() call. Pushes
  * compute_kernel_lib::reduce_auxiliary_tile_count(partial_elements != 0) tiles, in the order reduce() reads them:
  * - ReduceAlgorithm::Native: the full scaler, then the partial scaler when partial_elements != 0. Both hold scale;
  *   REDUCE_SCALAR applies its scaler twice, so there they hold sqrt(scale).

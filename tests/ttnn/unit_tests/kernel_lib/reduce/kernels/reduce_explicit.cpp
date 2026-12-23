@@ -72,7 +72,7 @@ ALWI void run_reduce_calls(
             layout,
             make_accumulation<call>(),
             make_post_op(),
-            REDUCE_PARTIAL_MODE,
+            REDUCE_HAS_PARTIAL,
             REDUCE_OUTPUT_GROUP,
             REDUCE_AUXILIARY_OFFSET);
 

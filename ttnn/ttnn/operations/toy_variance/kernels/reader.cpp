@@ -46,7 +46,7 @@ void kernel_main() {
 
     // Scaler = 1/N -> SUM reduce produces means directly. For non-tile-aligned W, also emit a
     // partial scaler tile that zeros out positions beyond partial_w; the compute kernel selects it
-    // for the last W-tile of the last block via ReducePartialMode::Scaler.
+    // for the last W-tile of the last block via has_partial.
     float scaler_f = __builtin_bit_cast(float, scaler_bits);
     dataflow_kernel_lib::prepare_reduce_auxiliary_tiles<
         dfb::scaler,

@@ -28,9 +28,6 @@ void kernel_main() {
 
     compute_kernel_hw_startup(cb_in, cb_scaler, cb_out);
 
-    constexpr auto partial_mode =
-        compute_kernel_lib::reduce_partial_mode(compute_kernel_lib::ReduceAlgorithm::Native, has_partial != 0);
-
     constexpr auto block_shape = compute_kernel_lib::ReduceInputBlockShape::of(Ht, Wt, NC);
 
     if constexpr (pool_type_sum) {
@@ -47,7 +44,7 @@ void kernel_main() {
                 compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
                 compute_kernel_lib::NoAccumulation{},
                 compute_kernel_lib::NoOp{},
-                partial_mode);
+                has_partial != 0);
         } else {
             compute_kernel_lib::reduce<
                 PoolType::SUM,
@@ -61,7 +58,7 @@ void kernel_main() {
                 compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
                 compute_kernel_lib::NoAccumulation{},
                 compute_kernel_lib::NoOp{},
-                partial_mode);
+                has_partial != 0);
         }
     } else {
         if constexpr (reduce_row_mode) {
@@ -77,7 +74,7 @@ void kernel_main() {
                 compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
                 compute_kernel_lib::NoAccumulation{},
                 compute_kernel_lib::NoOp{},
-                partial_mode);
+                has_partial != 0);
         } else {
             compute_kernel_lib::reduce<
                 PoolType::MAX,
@@ -91,7 +88,7 @@ void kernel_main() {
                 compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
                 compute_kernel_lib::NoAccumulation{},
                 compute_kernel_lib::NoOp{},
-                partial_mode);
+                has_partial != 0);
         }
     }
 

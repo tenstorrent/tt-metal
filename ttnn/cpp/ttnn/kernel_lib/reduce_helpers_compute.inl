@@ -218,7 +218,7 @@ ALWI void reduce_tile_sum(
     OutputDFB& output_dfb,
     ReduceInputBlockShape shape,
     ReduceInputMemoryLayout input_memory_layout,
-    ReducePartialMode partial_mode,
+    bool has_partial,
     AccumulateT accumulate,
     PostReduceOp post_reduce_op,
     uint32_t output_group,
@@ -254,8 +254,6 @@ ALWI void reduce_tile_sum(
     const uint32_t n_out = is_row ? (Ht * NC) : (is_col ? (Wt * NC) : NC);
 
     // The caller's compile-time scale covers the whole reduction, never just this call's tiles.
-    ASSERT(partial_mode == ReducePartialMode::None || partial_mode == ReducePartialMode::Mask);
-    const bool has_partial = partial_mode == ReducePartialMode::Mask;
     // Each additive auxiliary slice contains an optional mask, then a required zero.
     const uint32_t mask_idx = auxiliary_tile_offset;
     const uint32_t full_cnt = has_partial ? (cnt - 1u) : cnt;  // tiles summed via pure add_tiles
@@ -291,10 +289,11 @@ ALWI void reduce_tile_sum(
     }
     // reduce() asserts the compile-time restrictions; wait_front/reserve_back assert capacity.
     ASSERT(input_dfb_id != output_dfb_id && Ht > 0 && Wt > 0 && NC > 0);
+    UNPACK(ASSERT(!dfb_unpacks_to_dest(input_dfb_id)));  // add_tiles reads the input through SrcA/SrcB
     if constexpr (input_policy == ReduceInputPolicy::WaitAndPopPerTile) {
         UNPACK(ASSERT(get_dfb_num_pages(input_dfb_id) >= 2));
         if constexpr (is_col) {
-            ASSERT(output_group <= 1);
+            ASSERT(output_group == 1 || Wt == 1);
         }
     }
 #ifndef ARCH_QUASAR  // is_valid_dfb_tile_page_size is WH/BH only
@@ -314,6 +313,7 @@ ALWI void reduce_tile_sum(
         // Indexed input uses the selected reload mode; streamed and grouped input always copy-seed.
         [[maybe_unused]] const uint32_t acc_cb = accumulate.config.cb_accumulator;
         ASSERT(input_dfb_id != acc_cb);
+        ASSERT(accumulate.config.dst_index == 0);
         if constexpr (!streamed_input) {
             // FoldViaAdd reads acc_cb via SrcB, which an UnpackToDestFp32 CB does not allow.
             UNPACK(ASSERT(accumulate.reload != AccumulateReloadMode::FoldViaAdd || !dfb_unpacks_to_dest(acc_cb)));
@@ -322,10 +322,8 @@ ALWI void reduce_tile_sum(
 #endif
         }
     }
-    if (required_aux_tiles > 0) {
-        ASSERT(input_dfb_id != scaler_dfb_id && output_dfb_id != scaler_dfb_id);
-        scaler_dfb.wait_front(required_aux_tiles);
-    }
+    ASSERT(input_dfb_id != scaler_dfb_id && output_dfb_id != scaler_dfb_id);
+    scaler_dfb.wait_front(required_aux_tiles);
     if constexpr (helper_waits_block) {
         input_dfb.wait_front(in_tiles);  // Bulk / WaitUpfront: whole resident block, indexed per output
     }
@@ -338,15 +336,17 @@ ALWI void reduce_tile_sum(
     };
 
     // Fold the masked last reduce-dim tile into DST. The bcast shorthands overwrite DST, so this calls the LLK
-    // with acc_to_dest=1 and clear_fp32_dst_acc=false.
+    // with acc_to_dest=1 and clear_fp32_dst_acc=false. LoFi would drop input mantissa bits; the 0/1 mask needs no
+    // more than HiFi2.
+    [[maybe_unused]] constexpr auto mask_fidelity = ckernel::MathFidelity::HiFi2;
     [[maybe_unused]] auto fold_partial_last = [&](uint32_t last_idx, uint32_t dst_idx = 0) {
         // Compressed inputs use a float mask: switch SrcB to it and restore it afterwards.
         reconfig_data_format_srcb(input_dfb_id, scaler_dfb_id);
-        MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, MASK_BCAST, MATH_FIDELITY>(
+        MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, MASK_BCAST, mask_fidelity>(
             input_dfb_id, scaler_dfb_id, 1)));
         UNPACK((llk_unpack_AB_init<MASK_BCAST>(input_dfb_id, scaler_dfb_id)));
         UNPACK((llk_unpack_AB<MASK_BCAST>(input_dfb_id, scaler_dfb_id, last_idx, mask_idx)));
-        MATH((llk_math_eltwise_binary<ckernel::EltwiseBinaryType::ELWMUL, MASK_BCAST, DST_ACCUM_MODE, MATH_FIDELITY>(
+        MATH((llk_math_eltwise_binary<ckernel::EltwiseBinaryType::ELWMUL, MASK_BCAST, DST_ACCUM_MODE, mask_fidelity>(
             dst_idx, false)));
         reconfig_data_format_srcb(scaler_dfb_id, input_dfb_id);
     };
@@ -865,7 +865,7 @@ ALWI void reduce(
     ReduceInputMemoryLayout input_memory_layout,
     AccumulateT accumulate,
     PostReduceOp post_reduce_op,
-    ReducePartialMode partial_mode,
+    bool has_partial,
     uint32_t output_group,
     uint32_t auxiliary_tile_offset) {
     // Int32, UInt32, bf16 MIN and Accurate fp32 route to the SFPU via is_sfpu_reduce_path<>(); others use FPU/GMPOOL.
@@ -930,7 +930,7 @@ ALWI void reduce(
         scale_bits == REDUCE_UNIT_SCALE_BITS || algorithm == ReduceAlgorithm::TileSum || is_sfpu,
         "ReduceAlgorithm::Native carries its scale in the scaler tile, so scale_bits must be 1.0f");
     if constexpr (!has_auxiliary) {
-        ASSERT(partial_mode == ReducePartialMode::None);
+        ASSERT(!has_partial);
     }
     if constexpr (algorithm == ReduceAlgorithm::TileSum) {
 #ifdef ARCH_QUASAR
@@ -947,23 +947,33 @@ ALWI void reduce(
             !is_int_reduce_format(reduce_format),
             "ReduceAlgorithm::TileSum: float only (add_tiles + sfpu_reduce). Int32/UInt32 must use "
             "ReduceAlgorithm::Native.");
+        static_assert(
+            reduce_format != DataFormat::Float32 || fp32_mode != ReduceFp32Mode::Accurate,
+            "ReduceAlgorithm::TileSum sums Float32 on the FPU, which cannot honour ReduceFp32Mode::Accurate. Use "
+            "ReduceAlgorithm::Native, or ReduceFp32Mode::Fast");
+        static_assert(
+            within_tile == ReduceWithinTile::Skip || dfb_has_32x32_tiles<input_dfb_id>(),
+            "ReduceWithinTile::Collapse needs 32x32 tiles: sfpu_reduce assumes four 16x16 faces");
         // One row/column mask cannot express a 2-D partial corner, so REDUCE_SCALAR rejects partial.
         if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
-            ASSERT(partial_mode == ReducePartialMode::None);
+            ASSERT(!has_partial);
         }
         // Skip inputs are already collapsed along the reduce axis, so a lane mask has nothing to mask.
         if constexpr (within_tile == ReduceWithinTile::Skip) {
-            ASSERT(partial_mode == ReducePartialMode::None);
+            ASSERT(!has_partial);
         }
-        // REDUCE_SCALAR and streamed input cannot skip padded rows, so they require a contiguous layout.
+        // REDUCE_SCALAR and popped input cannot skip padded rows, so they require contiguous rows. Popped input
+        // cannot skip padding between batches either.
         if (input_memory_layout.row_stride != 0) {
             ASSERT(input_memory_layout.row_stride >= input_block_shape.cols);
-            if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
+            if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR || should_pop(input_policy)) {
                 ASSERT(input_memory_layout.row_stride == input_block_shape.cols);
             }
-            if constexpr (input_policy == ReduceInputPolicy::WaitAndPopPerTile) {
-                ASSERT(input_memory_layout.row_stride == input_block_shape.cols);
-            }
+        }
+        if constexpr (should_pop(input_policy)) {
+            ASSERT(
+                input_memory_layout.batch_stride == 0 ||
+                input_memory_layout.batch_stride == input_block_shape.rows * input_block_shape.cols);
         }
         detail::reduce_tile_sum<
             reduce_type,
@@ -982,7 +992,7 @@ ALWI void reduce(
             output_dfb,
             input_block_shape,
             input_memory_layout,
-            partial_mode,
+            has_partial,
             accumulate,
             post_reduce_op,
             output_group,
@@ -1021,7 +1031,7 @@ ALWI void reduce(
                 }
                 post_reduce_op(dst);
             },
-            partial_mode,
+            has_partial,
             output_group,
             auxiliary_tile_offset);
         return;
@@ -1083,25 +1093,29 @@ ALWI void reduce(
     } else {
         reduce_init<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, output_dfb_id);
     }
-    ASSERT(partial_mode == ReducePartialMode::None || partial_mode == ReducePartialMode::Scaler);
     if constexpr (is_sfpu) {
         // SFPU folds copy input directly and never read the scaler. Partial scalers cannot mask padding.
-        ASSERT(partial_mode == ReducePartialMode::None);
+        ASSERT(!has_partial);
     }
     // REDUCE_SCALAR can't use a partial scaler because it applies the scaler twice.
     if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
-        ASSERT(partial_mode == ReducePartialMode::None);
+        ASSERT(!has_partial);
     }
 #ifdef ARCH_QUASAR
     // The Quasar reduce LLK unpacks only face 0 of the scaler and applies it to every face, so a partial scaler
-    // also admits the same lanes of the next face. Use ReduceAlgorithm::TileSum with ReducePartialMode::Mask.
-    ASSERT(partial_mode != ReducePartialMode::Scaler);
+    // also admits the same lanes of the next face. Use ReduceAlgorithm::TileSum.
+    ASSERT(!has_partial);
 #endif
-    const bool has_partial_scaler = partial_mode == ReducePartialMode::Scaler;
+#ifdef ARCH_BLACKHOLE
+    // GMPOOL reads scaler face 0 for every data face here too, so padded face columns would win the MAX.
+    if constexpr (reduce_type == PoolType::MAX && reduce_dim == ReduceDim::REDUCE_ROW) {
+        ASSERT(!has_partial);
+    }
+#endif
     // This call's auxiliary slice is [full scaler, optional partial scaler].
-    const uint32_t scaler_tile_count = has_partial_scaler ? 2u : 1u;
+    const uint32_t scaler_tile_count = has_partial ? 2u : 1u;
     const uint32_t full_scaler_idx = auxiliary_tile_offset;
-    const uint32_t partial_scaler_idx = auxiliary_tile_offset + (has_partial_scaler ? 1u : 0u);
+    const uint32_t partial_scaler_idx = auxiliary_tile_offset + (has_partial ? 1u : 0u);
     if constexpr (has_auxiliary) {
         scaler_dfb.wait_front(auxiliary_tile_offset + scaler_tile_count);
     }
@@ -1285,6 +1299,10 @@ ALWI void reduce(
         constexpr uint32_t default_chunk_size = is_sfpu ? (DEST_AUTO_LIMIT - 1) : DEST_AUTO_LIMIT;
         const uint32_t requested_chunk = output_group > 0 ? output_group : default_chunk_size;
         const uint32_t chunk_size = requested_chunk < default_chunk_size ? requested_chunk : default_chunk_size;
+        // A popped input arrives in output_group-wide blocks, so clamping would read it in the wrong order.
+        if constexpr (should_pop(input_policy)) {
+            ASSERT(requested_chunk <= default_chunk_size || Wt <= default_chunk_size);
+        }
         const uint32_t stride = (input_memory_layout.row_stride > 0) ? input_memory_layout.row_stride : Wt;
         const uint32_t tiles_per_bulk = Ht * stride;
         const uint32_t batch_stride =

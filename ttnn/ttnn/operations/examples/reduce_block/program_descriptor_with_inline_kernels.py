@@ -18,13 +18,13 @@ the 1-D example uses, applied per output tile. The subset per output tile is the
     REDUCE_SCALAR:               output (nc)   = all Ht*Wt tiles of batch nc                 -> NC tiles
 
 Because each output tile uses a single DEST register (accumulate, then finalize in place), the fast path
-handles an arbitrary block one DEST at a time — it never hits the DEST/chunk limit the library's REDUCE_COL
-path chunks around.
+handles an arbitrary block one DEST at a time. The library variants chunk REDUCE_COL columns by the DEST limit
+under the popping policies, so a wide column block needs a resident policy (wait_upfront / no_wait) there.
 
 Variants:
-  reduce_tile               — the reduce library, default datapath (ReduceAlgorithm::Auto -> ReduceTile,
+  reduce_tile               — the reduce library, default datapath (ReduceAlgorithm::Native,
                               FPU matmul-with-ones), AVG so the 1/N is per dim.
-  accumulate_via_add        — the reduce library with the opt-in ReduceAlgorithm::AccumulateViaAdd.
+  accumulate_via_add        — the reduce library with the opt-in ReduceAlgorithm::TileSum.
   accumulate_via_add_inline — the per-output-tile accumulate + SFPU-finalize loop as a standalone
                               hand-written kernel (init hoisted out of the kernel_iters loop).
   dispatch                  — accumulate_via_add when the reduced tile count per output (row=Wt, col=Ht,
@@ -48,9 +48,9 @@ CB_OUT = 16  # output tiles, fp32, tensor-backed (count depends on dim)
 
 VARIANTS = ("reduce_tile", "accumulate_via_add", "accumulate_via_add_inline", "dispatch")
 BASELINE = "reduce_tile"
-# reduce_tile               = the reduce library, default datapath (ReduceAlgorithm::Auto -> ReduceTile:
+# reduce_tile               = the reduce library, default datapath (ReduceAlgorithm::Native:
 #                             FPU matmul-with-ones reduce_tile per input tile).
-# accumulate_via_add        = the reduce library with the opt-in ReduceAlgorithm::AccumulateViaAdd.
+# accumulate_via_add        = the reduce library with the opt-in ReduceAlgorithm::TileSum.
 # accumulate_via_add_inline = the same algorithm as a standalone hand-written kernel, with the one-time
 #                             init hoisted OUT of the kernel_iters loop (the init-hoisted reference).
 
@@ -66,13 +66,16 @@ _POLICY_ID = {"bulk": 0, "stream": 1, "wait_upfront": 2, "no_wait": 3}
 POLICIES = tuple(_POLICY_ID)
 _NO_POP = ("wait_upfront", "no_wait")
 
+# DEST_AUTO_LIMIT (half sync) per accumulation dtype: the column-group size of a popping REDUCE_COL.
+_DEST_LIMIT = {"fp32": 4, "bf16": 8}
+
 # TileSum cross-call reload strategy (later-chunk accumulator fold), for the accumulate bake-off.
 # fold = FoldViaAdd (acc as add_tiles SRCB operand; Default-acc only); copy_pairs = CopySeedPairs (copy_tile
 # reload + pairwise new + auxiliary-zero leftover; safe for UnpackToDestFp32 acc); copy_sfpu = CopySeedSfpuAdd.
 _RELOAD_ID = {"fold": 0, "copy_pairs": 1, "copy_sfpu": 2}
 RELOADS = tuple(_RELOAD_ID)
 
-# ReduceWithinTile selector (AccumulateViaAdd only). collapse = the normal two-step reduce (cross-tile add,
+# ReduceWithinTile selector (TileSum only). collapse = the normal two-step reduce (cross-tile add,
 # then the SFPU folds the 32 lanes inside the tile); skip = drop that second step, for inputs already
 # collapsed on the reduce axis (a cross-core combine of per-core partials).
 WITHIN_TILE = ("collapse", "skip")
@@ -263,8 +266,7 @@ void kernel_main() {
 # =============================================================================
 # Helper kernel — the reduce library over the general (Ht, Wt, NC) block, AVG pool. The `algo` CT arg
 # selects the library datapath: 0 = Native (FPU matmul-with-ones), 1 = TileSum.
-# `policy` selects one of the four ReduceInputPolicy values for BOTH datapaths; `avg_direct` makes the
-# TileSum path use PoolType::AVG instead of PoolType::SUM with the same compile-time scale_bits.
+# `policy` selects one of the four ReduceInputPolicy values for BOTH datapaths.
 #
 # The per-iter reduce dispatch is hoisted into a TEMPLATE (do_reduce_block) so `if constexpr (algo)` GENUINELY
 # discards the dead branch. kernel_main is not a template, so an `if constexpr (algo)` there would still
@@ -273,7 +275,7 @@ void kernel_main() {
 # static_asserts, breaking the reduce_tile kernel compile. In a template, the discarded branch is not
 # instantiated, so each build compiles only its own algo's reduce().
 # CT args: [Ht, Wt, NC, dim, kernel_iters, out_tiles, algo, partial_elems, policy_id, recfg, row_stride,
-#           scale_bits, avg_direct, skip_within]
+#           scale_bits, skip_within]
 # =============================================================================
 _HELPER_BLOCK_KERNEL = r"""
 #include <cstdint>
@@ -292,14 +294,13 @@ template <
     uint32_t algo,
     uint32_t dim,
     uint32_t policy_id,
-    uint32_t avg_direct,
     uint32_t skip_within,
     uint32_t scale_bits>
 ALWI void do_reduce_block(
     [[maybe_unused]] uint32_t iter,
     compute_kernel_lib::ReduceInputBlockShape shape,
     compute_kernel_lib::ReduceInputMemoryLayout ml,
-    compute_kernel_lib::ReducePartialMode pm,
+    bool has_partial,
     [[maybe_unused]] uint32_t recfg) {
     using namespace compute_kernel_lib;
     using ckernel::PoolType;
@@ -317,14 +318,13 @@ ALWI void do_reduce_block(
     // (a cross-core combine of per-core partials), so the finalize's sfpu_reduce is dropped.
     constexpr ReduceWithinTile WT = (skip_within == 1u) ? ReduceWithinTile::Skip : ReduceWithinTile::Collapse;
     if constexpr (algo == 1u) {
-        constexpr PoolType POOL = (avg_direct == 1u) ? PoolType::AVG : PoolType::SUM;
         const bool none_now = (recfg == 1u) && (iter > 0u);
         if (none_now) {
-            reduce<POOL, RDIM, cb_in, cb_scaler, cb_out, POLICY, RECFG::NONE, ReduceFp32Mode::Fast, ALG, WT, scale_bits>(
-                shape, ml, NoAccumulation{}, NoOp{}, pm);
+            reduce<PoolType::SUM, RDIM, cb_in, cb_scaler, cb_out, POLICY, RECFG::NONE, ReduceFp32Mode::Fast, ALG, WT, scale_bits>(
+                shape, ml, NoAccumulation{}, NoOp{}, has_partial);
         } else {
             reduce<
-                POOL,
+                PoolType::SUM,
                 RDIM,
                 cb_in,
                 cb_scaler,
@@ -334,12 +334,12 @@ ALWI void do_reduce_block(
                 ReduceFp32Mode::Fast,
                 ALG,
                 WT,
-                scale_bits>(shape, ml, NoAccumulation{}, NoOp{}, pm);
+                scale_bits>(shape, ml, NoAccumulation{}, NoOp{}, has_partial);
         }
     } else {
         // Native: AVG via the reader-computed 1/N scaler.
         reduce<PoolType::AVG, RDIM, cb_in, cb_scaler, cb_out, POLICY, RECFG::INPUT_AND_OUTPUT, ReduceFp32Mode::Fast, ALG>(
-            shape, ml, NoAccumulation{}, NoOp{}, pm);
+            shape, ml, NoAccumulation{}, NoOp{}, has_partial);
     }
 }
 }  // namespace
@@ -357,15 +357,13 @@ void kernel_main() {
     constexpr uint32_t recfg = get_compile_time_arg_val(9);  // 1 = ReduceDataFormatReconfigMode::NONE after 1st call
     constexpr uint32_t row_stride = get_compile_time_arg_val(10);  // tile pitch per row (0=contiguous=Wt)
     constexpr uint32_t scale_bits = get_compile_time_arg_val(11);  // float32 bits of 1/N for TileSum mean
-    constexpr uint32_t avg_direct = get_compile_time_arg_val(12);  // 1 = TileSum uses reduce<AVG>
-    constexpr uint32_t skip_within = get_compile_time_arg_val(13);  // 1 = ReduceWithinTile::Skip (inputs pre-collapsed)
+    constexpr uint32_t skip_within = get_compile_time_arg_val(12);  // 1 = ReduceWithinTile::Skip (inputs pre-collapsed)
     constexpr uint32_t row_pitch = (row_stride > 0u) ? row_stride : Wt;
     constexpr uint32_t in_tiles = Ht * row_pitch * NC;  // resident block incl. padded rows
     constexpr bool pops_input = (policy_id <= 1u);  // Bulk + WaitAndPop pop the input; no-pop policies do not
 
     using namespace compute_kernel_lib;
     constexpr ReduceAlgorithm ALG = (algo == 1u) ? ReduceAlgorithm::TileSum : ReduceAlgorithm::Native;
-    constexpr ReducePartialMode PM = reduce_partial_mode(ALG, partial_elems > 0u);
     const auto SHAPE = ReduceInputBlockShape::of(Ht, Wt, NC);
     const auto ML = (row_stride > 0u) ? ReduceInputMemoryLayout::with_row_stride(row_stride)
                                       : ReduceInputMemoryLayout::contiguous();
@@ -391,7 +389,7 @@ void kernel_main() {
             cb_reserve_back(cb_in, in_tiles);
             cb_push_back(cb_in, in_tiles);  // resident sharded input -> re-arm each iter
         }
-        do_reduce_block<algo, dim, policy_id, avg_direct, skip_within, scale_bits>(iter, SHAPE, ML, PM, recfg);
+        do_reduce_block<algo, dim, policy_id, skip_within, scale_bits>(iter, SHAPE, ML, partial_elems > 0u, recfg);
         if (iter + 1 < kernel_iters) {
             cb_wait_front(cb_out, out_tiles);
             cb_pop_front(cb_out, out_tiles);
@@ -431,7 +429,7 @@ ALWI void do_accum_chunk(
     uint32_t c, bool is_last,
     compute_kernel_lib::ReduceInputBlockShape shape,
     compute_kernel_lib::ReduceInputMemoryLayout ml,
-    compute_kernel_lib::ReducePartialMode pm,
+    bool has_partial,
     compute_kernel_lib::AccumulateReloadMode reload) {
     using namespace compute_kernel_lib;
     using ckernel::PoolType;
@@ -454,10 +452,10 @@ ALWI void do_accum_chunk(
             ReduceFp32Mode::Fast,
             ALG,
             ReduceWithinTile::Collapse,
-            mean_scale_bits>(shape, ml, Accumulate::at_last(cb_acc, c).with_reload(reload), NoOp{}, pm);
+            mean_scale_bits>(shape, ml, Accumulate::at_last(cb_acc, c).with_reload(reload), NoOp{}, has_partial);
     } else {
         reduce<PoolType::SUM, RDIM, cb_in, cb_scaler, cb_acc, POLICY, RECFG, ReduceFp32Mode::Fast, ALG>(
-            shape, ml, Accumulate::at(cb_acc, c).with_reload(reload), NoOp{}, pm);
+            shape, ml, Accumulate::at(cb_acc, c).with_reload(reload), NoOp{}, has_partial);
     }
 }
 }  // namespace
@@ -481,7 +479,6 @@ void kernel_main() {
     constexpr AccumulateReloadMode RELOAD = (reload_id == 0u)   ? AccumulateReloadMode::FoldViaAdd
                                             : (reload_id == 2u) ? AccumulateReloadMode::CopySeedSfpuAdd
                                                                 : AccumulateReloadMode::CopySeedPairs;
-    constexpr ReducePartialMode PM = reduce_partial_mode(ReduceAlgorithm::TileSum, partial_elems > 0u);
     const auto SHAPE = ReduceInputBlockShape::of(Ht, Wt, NC);
     const auto ML = (row_stride > 0u) ? ReduceInputMemoryLayout::with_row_stride(row_stride)
                                       : ReduceInputMemoryLayout::contiguous();
@@ -496,7 +493,7 @@ void kernel_main() {
     cb_push_back(cb_in, in_tiles);
     for (uint32_t iter = 0; iter < kernel_iters; ++iter) {
         for (uint32_t c = 0; c < num_chunks; ++c) {
-            do_accum_chunk<dim, mean_scale_bits>(c, (c + 1u == num_chunks), SHAPE, ML, PM, RELOAD);
+            do_accum_chunk<dim, mean_scale_bits>(c, (c + 1u == num_chunks), SHAPE, ML, partial_elems > 0u, RELOAD);
         }
         if (iter + 1 < kernel_iters) {
             cb_wait_front(cb_out, out_tiles);
@@ -626,7 +623,7 @@ def _resolve(variant, dim, Ht, Wt):
 
 
 def _mean_n(dim, Ht, Wt, partial_elems):
-    """N_true = real elements reduced into each output (the mean divisor the CALLER supplies to reduce_mean).
+    """N_true = real elements reduced into each output (the mean divisor the CALLER supplies).
     partial_elems>0 -> the last reduce-dim tile holds that many valid elements, so N_true =
     (reduced_tiles-1)*32 + partial_elems (ROW/COL only); else the tile-aligned count."""
     if partial_elems > 0:
@@ -654,7 +651,6 @@ def create_program_descriptor(
     partial_elems=0,
     stream=False,
     policy="bulk",
-    avg_direct=False,
     reconfig=None,
     row_stride=0,
     within_tile="collapse",
@@ -694,10 +690,11 @@ def create_program_descriptor(
         # example wiring for those is proven on the bulk policy).
         if policy in _NO_POP and partial_elems:
             raise ValueError("no-pop policies are exercised tile-aligned in this example")
-    if avg_direct and variant != "accumulate_via_add":
-        raise ValueError("avg_direct (reduce<AVG> geometry 1/N) is an accumulate_via_add lever")
-    if avg_direct and partial_elems:
-        raise ValueError("avg_direct requires a tile-aligned reduce dimension; use reduce_mean for partial input")
+    if dim == "col" and policy == "bulk" and variant != "accumulate_via_add_inline" and Wt > _DEST_LIMIT[accum]:
+        raise ValueError(
+            f"col with policy='bulk' needs Wt <= {_DEST_LIMIT[accum]} for accum={accum!r}, got {Wt}: wider blocks are "
+            "consumed in column groups, but the resident shard is row-major; use policy='wait_upfront'"
+        )
     if reconfig not in (None, "none_after_first"):
         raise ValueError(f"reconfig must be None or 'none_after_first', got {reconfig!r}")
     if reconfig and variant != "accumulate_via_add":
@@ -706,12 +703,10 @@ def create_program_descriptor(
         raise ValueError(f"within_tile must be one of {WITHIN_TILE}, got {within_tile!r}")
     if within_tile == "skip":
         # ReduceWithinTile::Skip: the input tiles are already collapsed on the reduce axis, so the reduce is a
-        # pure cross-tile sum (the SFPU finalize is dropped). AccumulateViaAdd + SUM only -> the reduce_mean
-        # form (SUM + caller 1/N), so avg_direct is out; partial is rejected by the library (nothing to mask).
+        # pure cross-tile sum (the SFPU finalize is dropped). TileSum + SUM only (SUM + caller 1/N);
+        # partial is rejected by the library (nothing to mask).
         if variant != "accumulate_via_add":
             raise ValueError("within_tile='skip' is an accumulate_via_add lever")
-        if avg_direct:
-            raise ValueError("within_tile='skip' is SUM-only; reduce<AVG> geometry 1/N needs the collapse")
         if partial_elems:
             raise ValueError("within_tile='skip' rejects partial (a lane mask has nothing to mask)")
         if dim not in ("row", "col"):
@@ -800,7 +795,6 @@ def create_program_descriptor(
             int(reconfig == "none_after_first"),
             row_stride,
             scale_bits,
-            int(avg_direct),
             int(within_tile == "skip"),
         ],
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=fp32_dest),
@@ -830,7 +824,6 @@ def run_op(
     partial_elems=0,
     stream=False,
     policy="bulk",
-    avg_direct=False,
     reconfig=None,
     row_stride=0,
     within_tile="collapse",
@@ -857,7 +850,6 @@ def run_op(
         partial_elems=partial_elems,
         stream=stream,
         policy=policy,
-        avg_direct=avg_direct,
         reconfig=reconfig,
         row_stride=row_stride,
         within_tile=within_tile,
@@ -866,7 +858,7 @@ def run_op(
 
 
 # =============================================================================
-# Cross-call Accumulate (AccumulateViaAdd) — the reduce dim is split into `num_chunks` chunks, each folding a
+# Cross-call Accumulate (TileSum) — the reduce dim is split into `num_chunks` chunks, each folding a
 # running RAW partial-sum tile (cb_acc) into the pairwise add; the last chunk finalizes into cb_out. SUM pool.
 # Each chunk re-reduces the SAME resident block, so the result is num_chunks * sum(block, reduce_dim).
 # =============================================================================

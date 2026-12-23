@@ -51,7 +51,7 @@ void kernel_main() {
         ckl::ReduceInputMemoryLayout::contiguous(),
         ckl::NoAccumulation{},
         ckl::NoOp{},
-        ckl::reduce_partial_mode(algorithm, has_partial),
+        has_partial,
         col_group);
 
     // reduce() waits for the auxiliary tiles but never pops them, so several calls can share them.
