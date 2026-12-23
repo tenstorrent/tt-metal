@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -369,6 +370,59 @@ program on worker cores the op leaves idle; ids must not collide with the op's o
 0 = the bank count). The worker cores moe_compute (FullCcl, Blackhole ring) runs kernels on, mux cores included: a guest program must avoid them.)doc");
 }
 
+void bind_moe_combine_barrier_info(nb::module_& mod) {
+    mod.def(
+        "moe_combine_barrier_info",
+        [](ttnn::MeshDevice* mesh_device,
+           uint32_t combine_token_parallel_cores,
+           uint32_t combine_data_parallel_cores,
+           uint32_t hidden_size,
+           uint32_t cluster_axis,
+           uint32_t num_links,
+           tt::tt_fabric::Topology topology,
+           const ttnn::CoreRangeSet& mux_core_range_set,
+           uint32_t ring_size) {
+            const auto ring = ring_size != 0
+                                  ? ring_size
+                                  : static_cast<uint32_t>(mesh_device
+                                                              ->get_optimal_dram_bank_to_logical_worker_assignment(
+                                                                  tt::tt_metal::NOC::RISCV_0_default)
+                                                              .size());
+            const auto combine_cores = ttnn::experimental::prim::get_moe_combine_cores(
+                mesh_device,
+                combine_token_parallel_cores,
+                combine_data_parallel_cores,
+                hidden_size,
+                mux_core_range_set,
+                ring);
+            auto info = ttnn::experimental::prim::moe_combine_barrier_info(
+                *mesh_device,
+                combine_cores,
+                combine_token_parallel_cores,
+                combine_data_parallel_cores,
+                cluster_axis,
+                num_links,
+                topology);
+            return std::make_pair(std::move(info.link_sync_cores), info.expected_increments);
+        },
+        nb::arg("mesh_device"),
+        nb::arg("combine_token_parallel_cores"),
+        nb::arg("combine_data_parallel_cores"),
+        nb::arg("hidden_size"),
+        nb::arg("cluster_axis"),
+        nb::arg("num_links"),
+        nb::arg("topology"),
+        nb::arg("mux_core_range_set") = ttnn::CoreRangeSet(),
+        nb::arg("ring_size") = 0,
+        R"doc(Final barrier of moe_compute's fused combine (FullCcl): ``(link_sync_cores, expected_increments)``, the
+logical link-sync core of each link in link order and the atomic increments each receives on the caller's
+``optional_cross_device_semaphore`` per call. With ``MOE_COMBINE_DEFER_BARRIER=1`` moe_compute does not wait for them;
+the consumer waits for ``expected_increments`` on those cores and resets the semaphore to 0. Pass the call's resolved
+``num_links`` and ``topology`` (Linear or Ring; a Ring over 2 devices resolves to Linear), its ``cluster_axis``, the
+combine core counts of ``get_moe_combine_cores`` and ``ring_size`` as in ``moe_compute_used_cores``. moe_compute logs
+the values it built with (prefix MOE_COMBINE_BARRIER) when the flag is on.)doc");
+}
+
 void bind_get_moe_tilize_drain_core(nb::module_& mod) {
     const auto* doc = R"doc(
         Return the drain tilize core for moe_compute (``tilize_cores[0]``).
@@ -397,6 +451,7 @@ void bind_get_moe_tilize_drain_core(nb::module_& mod) {
 
 void bind_moe_compute_utils(nb::module_& mod) {
     bind_moe_compute_guest(mod);
+    bind_moe_combine_barrier_info(mod);
     nb::class_<ttnn::experimental::WeightCoreShardMaps>(mod, "WeightCoreShardMaps")
         .def_ro("w0_w1_shard_map", &ttnn::experimental::WeightCoreShardMaps::w0_w1_shard_map)
         .def_ro("w2_shard_map", &ttnn::experimental::WeightCoreShardMaps::w2_shard_map)

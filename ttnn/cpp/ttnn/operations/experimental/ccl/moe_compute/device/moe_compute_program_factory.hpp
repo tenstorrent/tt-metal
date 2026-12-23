@@ -59,4 +59,22 @@ ttnn::CoreRange get_moe_worker_mcast_bounding_box(
     const CoreRangeSet& mux_core_range_set,
     uint32_t bh_ring_size);
 
+// The fused combine's final barrier (combine_fabric.hpp finish()): the link-sync core of each link (logical, in link
+// order) receives expected_increments atomic increments on the final semaphore from the other devices of its replicate
+// group. With MOE_COMBINE_DEFER_BARRIER on, the consumer waits for them and resets the semaphore.
+struct MoECombineBarrierInfo {
+    std::vector<ttnn::CoreCoord> link_sync_cores;
+    uint32_t expected_increments = 0;
+};
+
+// combine_cores as the op selects them (get_moe_combine_cores); the rest as resolved in the op's combine params.
+MoECombineBarrierInfo moe_combine_barrier_info(
+    const ttnn::MeshDevice& mesh_device,
+    const std::vector<ttnn::CoreCoord>& combine_cores,
+    uint32_t combine_token_parallel_cores,
+    uint32_t combine_data_parallel_cores,
+    uint32_t cluster_axis,
+    uint32_t num_links,
+    tt::tt_fabric::Topology topology);
+
 }  // namespace ttnn::experimental::prim

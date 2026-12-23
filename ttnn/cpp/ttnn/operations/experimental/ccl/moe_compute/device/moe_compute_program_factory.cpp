@@ -238,6 +238,39 @@ ttnn::CoreRange get_moe_worker_mcast_bounding_box(
     return selection.all_worker_cores_range_set.bounding_box();
 }
 
+MoECombineBarrierInfo moe_combine_barrier_info(
+    const ttnn::MeshDevice& mesh_device,
+    const std::vector<ttnn::CoreCoord>& combine_cores,
+    const uint32_t combine_token_parallel_cores,
+    const uint32_t combine_data_parallel_cores,
+    const uint32_t cluster_axis,
+    const uint32_t num_links,
+    const tt::tt_fabric::Topology topology) {
+    // compute_worker_layout keeps all combine_data_parallel_cores segments or fails the build, so the combine's
+    // workers are the first tp * dp combine cores, split evenly over the links (plan_combine_fabric).
+    const uint32_t num_workers = combine_token_parallel_cores * combine_data_parallel_cores;
+    TT_FATAL(
+        num_links > 0 && num_workers % num_links == 0 && num_workers <= combine_cores.size(),
+        "moe_combine_barrier_info: {} combine workers over {} links, {} combine cores",
+        num_workers,
+        num_links,
+        combine_cores.size());
+    const uint32_t num_workers_per_link = num_workers / num_links;
+    MoECombineBarrierInfo info;
+    info.link_sync_cores.reserve(num_links);
+    for (uint32_t link = 0; link < num_links; ++link) {
+        info.link_sync_cores.push_back(combine_cores.at(link * num_workers_per_link));
+    }
+    // combine_fabric.hpp: replicate_group_devices = num_devices / (axis 0 ? mesh_cols : mesh_rows), and a ring delivers
+    // the antipodal device's increment from both directions.
+    const auto& view = mesh_device.get_view();
+    const auto replicate_factor = static_cast<uint32_t>(cluster_axis == 0 ? view.num_cols() : view.num_rows());
+    const uint32_t replicate_group_devices = static_cast<uint32_t>(view.num_devices()) / replicate_factor;
+    info.expected_increments =
+        topology == tt::tt_fabric::Topology::Linear ? replicate_group_devices - 1 : replicate_group_devices;
+    return info;
+}
+
 tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     const MoEComputeParams& args,
     const ttnn::MeshCoordinate& mesh_coordinate,
@@ -255,6 +288,7 @@ tt::tt_metal::WorkloadDescriptor MoEComputeMeshWorkloadFactory::create_workload_
     tt::tt_metal::WorkloadDescriptor workload;
 
     constexpr auto combine_core_range_set_return_index = 5;
+    constexpr auto combine_cores_return_index = 8;
 
     auto* mesh_device = tensor_args.tilize_input_tensor.device();
     const auto& tilize_input_shape = tensor_args.tilize_input_tensor.tensor_spec().logical_shape();
@@ -282,6 +316,33 @@ tt::tt_metal::WorkloadDescriptor MoEComputeMeshWorkloadFactory::create_workload_
 
         std::tie(init_barrier_semaphore, final_barrier_semaphore) = add_selective_reduce_combine_barrier_semaphores(
             workload, mesh_device, combine_core_range_set, args.combine_params->optional_cross_device_semaphore);
+
+        if (args.defer_barrier != 0) {
+            // The consumer of the deferred barrier waits on this semaphore's address, so it must be the caller's.
+            TT_FATAL(
+                args.combine_params->optional_cross_device_semaphore.has_value(),
+                "moe_compute: MOE_COMBINE_DEFER_BARRIER needs the caller's optional_cross_device_semaphore");
+            const auto& combine_params = *args.combine_params;
+            const auto info = moe_combine_barrier_info(
+                *mesh_device,
+                std::get<combine_cores_return_index>(core_ret),
+                combine_params.num_token_parallel_cores,
+                combine_params.num_data_parallel_cores,
+                combine_params.axis,
+                combine_params.num_links,
+                combine_params.topology);
+            std::string cores;
+            for (const auto& core : info.link_sync_cores) {
+                cores += (cores.empty() ? "" : " ") + core.str();
+            }
+            log_info(
+                tt::LogOp,
+                "MOE_COMBINE_BARRIER layer_id={} semaphore=0x{:x} link_sync_cores=[{}] expected_increments={}",
+                args.layer_id,
+                static_cast<uint32_t>(combine_params.optional_cross_device_semaphore->address()),
+                cores,
+                info.expected_increments);
+        }
     }
 
     for (const auto& coord : tensor_coords.coords()) {
@@ -1897,6 +1958,9 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
             "combine writer kernel index drifted: writer {}, expected {}",
             combine_writer_kernel_idx,
             kCombineWriterKernelIdx);
+        if (args.defer_barrier != 0 && args.path == MoEComputePath::FullCcl) {
+            desc.kernels[combine_writer_kernel_idx].defines.emplace_back("COMBINE_DEFER_FINAL_BARRIER", "1");
+        }
         if (args.path == MoEComputePath::SingleDevice) {
             TT_FATAL(
                 desc.kernels.size() == combine_writer_kernel_idx + 1,

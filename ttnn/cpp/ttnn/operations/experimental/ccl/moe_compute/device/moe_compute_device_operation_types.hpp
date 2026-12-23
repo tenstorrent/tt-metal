@@ -91,6 +91,13 @@ struct MoEComputeParams {
     // env-only and unhashed: toggling them inside one process reuses cached programs.)
     uint32_t pair_key = 0;
 
+    // MOE_COMBINE_DEFER_BARRIER (env, read when the op is called; 0 = off; FullCcl only): the fused combine's link-sync
+    // cores send their final-barrier increments and close the mux, then end without waiting for the other devices'
+    // increments or resetting the semaphore, so the next op can start before the slowest device. The consumer must
+    // wait for and reset the caller's cross_device_semaphore on the link-sync cores (moe_combine_barrier_info).
+    // Keyed in the program hash only when on, so the stock hash is unchanged.
+    uint32_t defer_barrier = 0;
+
     // Same value as combine_params->axis (single source of truth when combine_params is set).
     // ComputeOnly path returns nullopt; Full-path call-sites must unwrap with .value().
     std::optional<uint32_t> cluster_axis() const {
@@ -123,6 +130,9 @@ struct MoEComputeParams {
         }
         if (pair_key != 0) {
             attrs.emplace_back("pair_key", pair_key);
+        }
+        if (defer_barrier != 0) {
+            attrs.emplace_back("defer_barrier", defer_barrier);
         }
         return attrs;
     }

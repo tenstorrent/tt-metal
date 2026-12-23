@@ -810,10 +810,16 @@ std::vector<ttnn::Tensor> moe_compute(
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .guest_id = experimental::prim::take_pending_guest(),
-        .pair_key = [] {
-            const char* v = std::getenv("MOE_COMPUTE_PAIR");
-            return (v == nullptr || *v == '\0') ? 0u : static_cast<uint32_t>(std::atoi(v));
-        }()};
+        .pair_key =
+            [] {
+                const char* v = std::getenv("MOE_COMPUTE_PAIR");
+                return (v == nullptr || *v == '\0') ? 0u : static_cast<uint32_t>(std::atoi(v));
+            }(),
+        .defer_barrier =
+            [] {
+                const char* v = std::getenv("MOE_COMBINE_DEFER_BARRIER");
+                return (v == nullptr || *v == '\0') ? 0u : static_cast<uint32_t>(std::atoi(v));
+            }()};
     TT_FATAL(
         attributes.guest_id == 0 || attributes.path == experimental::prim::MoEComputePath::FullCcl,
         "moe_compute: a guest program runs only on the FullCcl path");
@@ -830,6 +836,10 @@ std::vector<ttnn::Tensor> moe_compute(
         return ttnn::device_operation::launch<OperationType>(attributes, tensor_args);
     }
     TT_FATAL(attributes.guest_id == 0, "moe_compute: the expert-rows path takes no guest program");
+    // rows_combine.cpp always runs the final barrier itself; a consumer waiting on it would hang.
+    TT_FATAL(
+        attributes.defer_barrier == 0 || attributes.path != experimental::prim::MoEComputePath::FullCcl,
+        "moe_compute: MOE_COMBINE_DEFER_BARRIER is not supported on the expert-rows path");
     // the expert rows path: the rows and the routing table, then moe_compute's outputs from them
     const auto rows_and_table = ttnn::prim::moe_expert_rows(
         tilize_input_tensor,

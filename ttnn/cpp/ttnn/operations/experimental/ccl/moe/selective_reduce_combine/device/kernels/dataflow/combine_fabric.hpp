@@ -158,12 +158,16 @@ public:
             noc.async_atomic_barrier();
             // the barrier packets sit in the mux channel; the mux forwards them before it terminates
             close();
+#ifndef COMBINE_DEFER_FINAL_BARRIER
             // a ring delivers the antipodal device's increment from both directions
             constexpr uint32_t expected_increments =
                 topology == tt::tt_fabric::Topology::Linear ? replicate_group_devices - 1 : replicate_group_devices;
             auto* final_semaphore = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(final_semaphore_addr);
             noc_semaphore_wait(final_semaphore, expected_increments);
             noc_semaphore_set(final_semaphore, 0);
+#endif
+            // With COMBINE_DEFER_FINAL_BARRIER (moe_compute's MOE_COMBINE_DEFER_BARRIER) a later kernel on this core
+            // waits for and resets final_semaphore, so the program ends without waiting for the slowest device.
         } else {
             close();
             // Device 2.0 migration: legacy primitive retained: the link sync semaphore is a get_semaphore(id) address
