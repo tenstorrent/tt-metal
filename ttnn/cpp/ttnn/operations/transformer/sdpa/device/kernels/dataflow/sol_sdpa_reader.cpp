@@ -60,7 +60,7 @@ FORCE_INLINE Bf16Threshold make_bf16_threshold(uint32_t tau_bits) {
     return {0x8000u, limit, false, false};
 }
 
-FORCE_INLINE uint32_t range_mask_in_word(uint32_t lo, uint32_t hi, uint32_t w_base) {
+__attribute__((noinline)) uint32_t range_mask_in_word(uint32_t lo, uint32_t hi, uint32_t w_base) {
     if (lo > hi || hi < w_base || lo >= w_base + 32u) {
         return 0u;
     }
@@ -102,7 +102,7 @@ FORCE_INLINE uint32_t sol_next_exact_batch(
 }
 
 // Fill a bf16 tile with 0 on columns [0, real_cols) and neg_bf16 on [real_cols, 32) across all 4 faces.
-SOL_SDPA_HOT void generate_key_bias_tile(const Noc& noc, uint32_t dst_addr, uint32_t real_cols, uint32_t neg_bf16) {
+__attribute__((noinline)) void generate_key_bias_tile(const Noc& noc, uint32_t dst_addr, uint32_t real_cols, uint32_t neg_bf16) {
     const uint8_t noc_id = noc.get_noc_id();
     uint32_t vals[2 * kFaceRowWords];
     for (uint32_t w = 0; w < 2 * kFaceRowWords; ++w) {
@@ -191,10 +191,45 @@ __attribute__((noinline)) void issue_v_reads_noinline(
     }
 }
 
+SOL_SDPA_HOT uint32_t score_proxy_tile_nonneg(
+    const volatile tt_l1_ptr uint32_t* tile_ptr, uint32_t lo, uint32_t limit) {
+    uint32_t score_bits = 0u;
+    for (uint32_t half = 0u; half < 2u; ++half) {
+        const volatile tt_l1_ptr uint32_t* ptr = tile_ptr + (half ? kFaceWords : 0u);
+        uint32_t half_bits = 0u;
+        for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
+            const uint32_t w = ptr[i];
+            const uint32_t p0 = static_cast<uint32_t>(((w & 0xFFFFu) - lo) < limit);
+            const uint32_t p1 = static_cast<uint32_t>(((w >> 16) - lo) < limit);
+            half_bits |= (p0 | (p1 << 1)) << (2u * i);
+        }
+        score_bits |= half_bits << (half ? 16u : 0u);
+    }
+    return score_bits;
+}
+
+SOL_SDPA_HOT uint32_t score_proxy_tile_neg(const volatile tt_l1_ptr uint32_t* tile_ptr, uint32_t limit) {
+    uint32_t score_bits = 0u;
+    for (uint32_t half = 0u; half < 2u; ++half) {
+        const volatile tt_l1_ptr uint32_t* ptr = tile_ptr + (half ? kFaceWords : 0u);
+        uint32_t half_bits = 0u;
+        for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
+            const uint32_t w = ptr[i];
+            const uint32_t s0 = w & 0xFFFFu;
+            const uint32_t s1 = w >> 16;
+            const uint32_t p0 = static_cast<uint32_t>((s0 < 0x7F81u) | ((s0 - 0x8000u) < limit));
+            const uint32_t p1 = static_cast<uint32_t>((s1 < 0x7F81u) | ((s1 - 0x8000u) < limit));
+            half_bits |= (p0 | (p1 << 1)) << (2u * i);
+        }
+        score_bits |= half_bits << (half ? 16u : 0u);
+    }
+    return score_bits;
+}
+
 // Route one resident slot g from cb_proxy_scores row 0 (active_t tiles).
-// Compiled at -O2 (SOL_SDPA_HOT) with precomputed chunk/band bitmasks and branchless 16-bit BF16 threshold checks.
+// Outer control stays at -Os for compact NCRISC text (<70.7KB Tracy); inner 32-block scorers run at -O2.
 template <bool kTrackDensity>
-SOL_SDPA_HOT bool route_slot_from_proxy(
+__attribute__((noinline)) bool route_slot_from_proxy(
     uint32_t proxy_base_addr,
     uint32_t active_t,
     const uint32_t (&chunk_valid_bits)[4],
@@ -235,10 +270,6 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
 
     bool has_approx = false;
     uint32_t local_kept = 0u;
-    const uint32_t lo = thresh.lo;
-    const uint32_t limit = thresh.limit;
-    const bool nonneg = thresh.nonneg;
-    const bool impossible = thresh.impossible;
 
     for (uint32_t ti = 0; ti < active_t; ++ti) {
         const uint32_t valid_w = chunk_valid_bits[ti];
@@ -248,46 +279,11 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
         const uint32_t forced_w = (chunk_forced_bits[ti] | range_mask_in_word(band_lo, band_hi, ti << 5)) & valid_w;
         uint32_t bits_w = forced_w;
 
-        if (forced_w != valid_w && !impossible) {
-            const volatile tt_l1_ptr uint32_t* f0 =
+        if (forced_w != valid_w && !thresh.impossible) {
+            const volatile tt_l1_ptr uint32_t* tile_ptr =
                 reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(proxy_base_addr + ti * kBf16TileBytes);
-            const volatile tt_l1_ptr uint32_t* f1 = f0 + kFaceWords;
-            uint32_t score_bits = 0u;
-            if (nonneg) {
-#pragma GCC unroll 8
-                for (uint32_t i = 0; i < kFaceRowWords; ++i) {
-                    const uint32_t w = f0[i];
-                    const uint32_t p0 = static_cast<uint32_t>(((w & 0xFFFFu) - lo) < limit);
-                    const uint32_t p1 = static_cast<uint32_t>(((w >> 16) - lo) < limit);
-                    score_bits |= (p0 << (2u * i)) | (p1 << (2u * i + 1u));
-                }
-#pragma GCC unroll 8
-                for (uint32_t i = 0; i < kFaceRowWords; ++i) {
-                    const uint32_t w = f1[i];
-                    const uint32_t p0 = static_cast<uint32_t>(((w & 0xFFFFu) - lo) < limit);
-                    const uint32_t p1 = static_cast<uint32_t>(((w >> 16) - lo) < limit);
-                    score_bits |= (p0 << (16u + 2u * i)) | (p1 << (16u + 2u * i + 1u));
-                }
-            } else {
-#pragma GCC unroll 8
-                for (uint32_t i = 0; i < kFaceRowWords; ++i) {
-                    const uint32_t w = f0[i];
-                    const uint32_t s0 = w & 0xFFFFu;
-                    const uint32_t s1 = w >> 16;
-                    const uint32_t p0 = static_cast<uint32_t>((s0 < 0x7F81u) | ((s0 - 0x8000u) < limit));
-                    const uint32_t p1 = static_cast<uint32_t>((s1 < 0x7F81u) | ((s1 - 0x8000u) < limit));
-                    score_bits |= (p0 << (2u * i)) | (p1 << (2u * i + 1u));
-                }
-#pragma GCC unroll 8
-                for (uint32_t i = 0; i < kFaceRowWords; ++i) {
-                    const uint32_t w = f1[i];
-                    const uint32_t s0 = w & 0xFFFFu;
-                    const uint32_t s1 = w >> 16;
-                    const uint32_t p0 = static_cast<uint32_t>((s0 < 0x7F81u) | ((s0 - 0x8000u) < limit));
-                    const uint32_t p1 = static_cast<uint32_t>((s1 < 0x7F81u) | ((s1 - 0x8000u) < limit));
-                    score_bits |= (p0 << (16u + 2u * i)) | (p1 << (16u + 2u * i + 1u));
-                }
-            }
+            const uint32_t score_bits = thresh.nonneg ? score_proxy_tile_nonneg(tile_ptr, thresh.lo, thresh.limit)
+                                                      : score_proxy_tile_neg(tile_ptr, thresh.limit);
             bits_w = (forced_w | score_bits) & valid_w;
         }
 
@@ -306,9 +302,29 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
     return has_approx;
 }
 
+SOL_SDPA_HOT void write_pooled_bias_row0_full(
+    uint32_t dst_addr,
+    uint32_t active_t,
+    const uint32_t (&chunk_valid_bits)[4],
+    const uint32_t (&slot_bits)[4],
+    uint32_t neg_bf16) {
+    const uint32_t lut[4] = {0u, neg_bf16, neg_bf16 << 16, neg_bf16 | (neg_bf16 << 16)};
+    for (uint32_t ti = 0u; ti < active_t; ++ti) {
+        volatile tt_l1_ptr uint32_t* tile =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
+        uint32_t m = slot_bits[ti] | ~chunk_valid_bits[ti];
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            volatile tt_l1_ptr uint32_t* p = tile + (half ? kFaceWords : 0u);
+            for (uint32_t w = 0u; w < kFaceRowWords; ++w) {
+                p[w] = lut[m & 3u];
+                m >>= 2;
+            }
+        }
+    }
+}
+
 // Write ONLY row 0 of active_t tiles in cb_pooled_bias (compute reads row 0 via unary_bcast<ROW>).
-// Fast straight-line 4-entry LUT path for all_full chunks (handles full and partial-width tiles alike).
-SOL_SDPA_HOT void write_pooled_bias_row0(
+__attribute__((noinline)) void write_pooled_bias_row0(
     uint32_t dst_addr,
     uint32_t active_t,
     uint32_t active_blocks,
@@ -318,29 +334,7 @@ SOL_SDPA_HOT void write_pooled_bias_row0(
     const uint32_t (&slot_bits)[4],
     uint32_t neg_bf16) {
     if (all_full) {
-        const uint32_t lut[4] = {0u, neg_bf16, neg_bf16 << 16, neg_bf16 | (neg_bf16 << 16)};
-        for (uint32_t ti = 0; ti < active_t; ++ti) {
-            volatile tt_l1_ptr uint32_t* f0 =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
-            volatile tt_l1_ptr uint32_t* f1 = f0 + kFaceWords;
-            const uint32_t m = slot_bits[ti] | ~chunk_valid_bits[ti];
-            f0[0] = lut[m & 3u];
-            f0[1] = lut[(m >> 2) & 3u];
-            f0[2] = lut[(m >> 4) & 3u];
-            f0[3] = lut[(m >> 6) & 3u];
-            f0[4] = lut[(m >> 8) & 3u];
-            f0[5] = lut[(m >> 10) & 3u];
-            f0[6] = lut[(m >> 12) & 3u];
-            f0[7] = lut[(m >> 14) & 3u];
-            f1[0] = lut[(m >> 16) & 3u];
-            f1[1] = lut[(m >> 18) & 3u];
-            f1[2] = lut[(m >> 20) & 3u];
-            f1[3] = lut[(m >> 22) & 3u];
-            f1[4] = lut[(m >> 24) & 3u];
-            f1[5] = lut[(m >> 26) & 3u];
-            f1[6] = lut[(m >> 28) & 3u];
-            f1[7] = lut[(m >> 30) & 3u];
-        }
+        write_pooled_bias_row0_full(dst_addr, active_t, chunk_valid_bits, slot_bits, neg_bf16);
     } else {
         for (uint32_t ti = 0; ti < active_t; ++ti) {
             volatile tt_l1_ptr uint32_t* tile =

@@ -1776,13 +1776,17 @@ void sol_process_pooled_chunk(
         CircularBuffer(cb_qkt_im).wait_front(kQkCap);
 
         // 1a. Batched S_tilde[0..n_pg-1] = Q[pg0+lg] @ KC^T with ONE format reconfig,
-        //     c0 outer / lg inner (at most 2 matmul/pack inits), and ONE PACK_DONE barrier.
+        //     c0 outer / lg inner (skipping redundant init when cw repeats), and ONE PACK_DONE barrier.
         sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
+        uint32_t prev_cw = 0u;
         for (uint32_t c0 = 0; c0 < active_t; c0 += max_stilde_cols) {
             const uint32_t cw = (active_t - c0 < max_stilde_cols) ? (active_t - c0) : max_stilde_cols;
             const bool is_last_c0 = (c0 + cw >= active_t);
-            sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
-            configure_row_pack_width(cb_qkt_im, cw);
+            if (cw != prev_cw) {
+                sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+                configure_row_pack_width(cb_qkt_im, cw);
+                prev_cw = cw;
+            }
             for (uint32_t lg = 0; lg < n_pg; ++lg) {
                 const uint32_t g = pg0 + lg;
                 tile_regs_acquire();
@@ -1807,31 +1811,48 @@ void sol_process_pooled_chunk(
             CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
         }
 
-        // 1b. Batched proxy_scores[0..n_pg-1] = q_avg_row[g] @ S_tilde[lg] with ONE PACK_DONE barrier,
-        //     ONE format reconfig, ONE HiFi2 sol_mm_init_fid, and ONE pack config.
+        // 1b. Batched proxy_scores[0..n_pg-1] = q_avg_row[g] @ S_tilde[lg] with multi-slot DEST batching
+        //     (kDst / active_t slots per acquire), ONE format reconfig, ONE HiFi2 init, and outlined pack.
         UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
         UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
         sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_q_avg_row>();
         sol_mm_init_fid<MathFidelity::HiFi2>(cb_q_avg_row, cb_qkt_im, false, active_t, 1, Sq_chunk_t);
         configure_single_tile_pack(cb_proxy_scores);
 
-        for (uint32_t lg = 0; lg < n_pg; ++lg) {
-            const uint32_t g = pg0 + lg;
-            CircularBuffer(cb_proxy_scores).reserve_back(C_t);
-            const uint32_t q_avg_base = ((tail_slot_mask >> g) & 1u) ? 2u : 0u;
-            const uint32_t s_base = lg * Sq_chunk_t * active_t;
+        const uint32_t slot_batch = kDst / active_t;
+        for (uint32_t lg0 = 0; lg0 < n_pg; lg0 += slot_batch) {
+            const uint32_t nb_lg = (n_pg - lg0 < slot_batch) ? (n_pg - lg0) : slot_batch;
             tile_regs_acquire();
-            for (uint32_t k = 0; k < Sq_chunk_t; ++k) {
-                sol_matmul_block_fid<MathFidelity::HiFi2>(
-                    cb_q_avg_row, cb_qkt_im, q_avg_base + k, s_base + k * active_t, 0, false, active_t, 1, Sq_chunk_t);
+            for (uint32_t s = 0; s < nb_lg; ++s) {
+                const uint32_t lg = lg0 + s;
+                const uint32_t g = pg0 + lg;
+                const uint32_t q_avg_base = ((tail_slot_mask >> g) & 1u) ? 2u : 0u;
+                const uint32_t s_base = lg * Sq_chunk_t * active_t;
+                const uint32_t dst_base = s * active_t;
+                for (uint32_t k = 0; k < Sq_chunk_t; ++k) {
+                    sol_matmul_block_fid<MathFidelity::HiFi2>(
+                        cb_q_avg_row,
+                        cb_qkt_im,
+                        q_avg_base + k,
+                        s_base + k * active_t,
+                        dst_base,
+                        false,
+                        active_t,
+                        1,
+                        Sq_chunk_t);
+                }
             }
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t t = 0; t < active_t; ++t) {
-                sdpa_pack_tile_ooo(t, cb_proxy_scores, t);
+            for (uint32_t s = 0; s < nb_lg; ++s) {
+                CircularBuffer(cb_proxy_scores).reserve_back(C_t);
+                const uint32_t dst_base = s * active_t;
+                for (uint32_t t = 0; t < active_t; ++t) {
+                    sdpa_pack_tile_ooo(dst_base + t, cb_proxy_scores, t);
+                }
+                CircularBuffer(cb_proxy_scores).push_back(C_t);
             }
             tile_regs_release();
-            CircularBuffer(cb_proxy_scores).push_back(C_t);
         }
 
         // Step 3: Approximate Softmax on this sub-group (reuses S_tilde in cb_qkt_im!).
@@ -1848,9 +1869,10 @@ void sol_process_pooled_chunk(
         }
 
         if (sub_has_approx_mask != 0u) {
-            configure_single_tile_pack(cb_qkt_im);
+            const bool bias_blocked = configure_row_pack_width(cb_qkt_im, active_t);
             unary_bcast_init<BroadcastType::ROW>(cb_pooled_bias);
             PACK((llk_pack_reconfig_l1_acc(1)));
+            uint8_t ap_lg[proxy_group_slots];
             uint8_t ap_slots[proxy_group_slots];
             uint8_t ap_W[proxy_group_slots];
             uint16_t ap_off[proxy_group_slots];
@@ -1863,22 +1885,7 @@ void sol_process_pooled_chunk(
                 if (((sub_has_approx_mask >> lg) & 1u) == 0u) {
                     continue;
                 }
-                CircularBuffer(cb_pooled_bias).wait_front(C_t);
-                tile_regs_acquire();
-                for (uint32_t j = 0; j < active_t; ++j) {
-                    unary_bcast<BroadcastType::ROW>(cb_pooled_bias, j, j);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                    const uint32_t out_base = (lg * Sq_chunk_t + r) * active_t;
-                    for (uint32_t j = 0; j < active_t; ++j) {
-                        sdpa_pack_tile_ooo(j, cb_qkt_im, out_base + j);
-                    }
-                }
-                tile_regs_release();
-                CircularBuffer(cb_pooled_bias).pop_front(C_t);
-
+                ap_lg[n_ap] = static_cast<uint8_t>(lg);
                 ap_slots[n_ap] = static_cast<uint8_t>(pg0 + lg);
                 ap_W[n_ap] = static_cast<uint8_t>(active_t);
                 ap_off[n_ap] = static_cast<uint16_t>(lg * Sq_chunk_t * active_t);
@@ -1886,6 +1893,36 @@ void sol_process_pooled_chunk(
                 ap_run_ws[n_ap * kRunStride] = static_cast<uint8_t>(active_t);
                 ap_n_runs[n_ap] = 1;
                 ++n_ap;
+            }
+
+            for (uint32_t b0 = 0; b0 < n_ap; b0 += slot_batch) {
+                const uint32_t nb_b = (n_ap - b0 < slot_batch) ? (n_ap - b0) : slot_batch;
+                tile_regs_acquire();
+                for (uint32_t s = 0; s < nb_b; ++s) {
+                    const uint32_t dst_base = s * active_t;
+                    CircularBuffer(cb_pooled_bias).wait_front(C_t);
+                    for (uint32_t j = 0; j < active_t; ++j) {
+                        unary_bcast<BroadcastType::ROW>(cb_pooled_bias, j, dst_base + j);
+                    }
+                    CircularBuffer(cb_pooled_bias).pop_front(C_t);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t s = 0; s < nb_b; ++s) {
+                    const uint32_t lg = ap_lg[b0 + s];
+                    const uint32_t dst_base = s * active_t;
+                    for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                        const uint32_t out_base = (lg * Sq_chunk_t + r) * active_t;
+                        if (bias_blocked) {
+                            sdpa_pack_tile_ooo(dst_base, cb_qkt_im, out_base);
+                        } else {
+                            for (uint32_t j = 0; j < active_t; ++j) {
+                                sdpa_pack_tile_ooo(dst_base + j, cb_qkt_im, out_base + j);
+                            }
+                        }
+                    }
+                }
+                tile_regs_release();
             }
             end_mask_l1_accumulate();
             unary_bcast_uninit<BroadcastType::ROW>(cb_pooled_bias);
