@@ -965,6 +965,8 @@ inline void config_unpacker_x_end(const std::uint32_t face_r_dim)
 
 inline void wait_for_dest_available()
 {
+    t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK | p_stall::STALL_SYNC>(semaphore::MATH_DONE);
+    t6_semaphore_get<>(semaphore::MATH_DONE);
     t6_semaphore_wait_on_max<p_stall::STALL_UNPACK>(semaphore::UNPACK_TO_DEST);
 }
 
