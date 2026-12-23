@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "../../utils/helpers.h"
@@ -40,18 +41,6 @@ inline __attribute__((always_inline)) void write_thread_word(const std::uint32_t
 }
 
 /**
- * @brief Reject the state-reset register as an RMWCIB destination at compile time.
- *
- * @tparam Addr: State-CFG word address, relative to the selected bank.
- * @note Use MMIO or a GPR transfer for state-reset writes, which RMWCIB ignores.
- */
-template <std::uint32_t Addr>
-inline constexpr void rmwcib_check_address()
-{
-    static_assert(Addr != STATE_RESET_EN_ADDR32, "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
-}
-
-/**
  * @brief Update selected state-CFG bits with RMWCIB instructions, one per affected byte.
  *
  * Bytes containing runtime fields use TT_RMWCIB. Constant-only bytes use
@@ -67,7 +56,7 @@ inline constexpr void rmwcib_check_address()
 template <std::uint32_t Addr, std::uint32_t Shamt, std::uint32_t Mask, std::uint32_t RuntimeMask = Mask, std::uint32_t ConstantData = 0>
 inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t value)
 {
-    rmwcib_check_address<Addr>();
+    static_assert(Addr != STATE_RESET_EN_ADDR32, "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
 
     // Take each byte from the unshifted value, so a field above bit 8 masks instead of shifting up and back down.
     const auto byte = [value](const std::uint32_t lsb) -> std::uint32_t { return (lsb >= Shamt ? value >> (lsb - Shamt) : value << (Shamt - lsb)) & 0xffu; };
@@ -131,7 +120,7 @@ inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t va
 template <std::uint32_t Addr, std::uint32_t Mask, std::uint32_t Data>
 inline __attribute__((always_inline)) void rmw_write_word()
 {
-    rmwcib_check_address<Addr>();
+    static_assert(Addr != STATE_RESET_EN_ADDR32, "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
 
     if constexpr ((Mask & 0x000000ffu) != 0u)
     {
@@ -223,6 +212,13 @@ inline __attribute__((always_inline)) void write_word()
     }
 }
 
+template <std::uint32_t Addr, std::size_t ArrayCount, std::size_t... I>
+inline __attribute__((always_inline)) void write_words_mmio(
+    volatile std::uint32_t* tt_reg_ptr cfg, const std::array<std::uint32_t, ArrayCount>& values, std::index_sequence<I...>)
+{
+    ((cfg[Addr + I] = values[I]), ...);
+}
+
 /**
  * @brief Copy complete words from an array to consecutive state-CFG locations through MMIO.
  *
@@ -249,9 +245,19 @@ inline __attribute__((always_inline)) void write_array_mmio(volatile std::uint32
     static_assert(Count <= StateCfgWordCount - addr, "CFG array write crosses the end of the state bank");
     static_assert(Count <= anchor_word_limit(F, S), "CFG array write extends past its anchor field");
 
-    for (std::uint32_t i = 0; i < Count; ++i)
+    // Up to this many words GCC fully unrolls the copy anyway; doing it here keeps it from being unrolled only after
+    // inlining, where the leftover loop skews the caller's register allocation. Larger copies stay a loop.
+    constexpr std::uint32_t StraightLineWordLimit = 16;
+    if constexpr (Count <= StraightLineWordLimit)
     {
-        cfg[addr + i] = values[i];
+        write_words_mmio<addr>(cfg, values, std::make_index_sequence<Count> {});
+    }
+    else
+    {
+        for (std::uint32_t i = 0; i < Count; ++i)
+        {
+            cfg[addr + i] = values[i];
+        }
     }
 }
 
@@ -313,139 +319,196 @@ inline __attribute__((always_inline)) void write_gpr(const GprWrite<F, S, GprInd
 }
 
 /**
- * @brief Check a runtime field value and accumulate it when its destination group has multiple fields.
- *
- * LLK_ASSERT checks the unshifted value against the field width. Constants are
- * already combined in Plan. Single fields and GPR transfers are handled at emission.
- *
- * @tparam Plan: Compile-time write plan matching the operation sequence.
- * @tparam Index: Position of operation in that sequence.
- * @tparam Operation: Field-assignment or GPR-transfer type, deduced from operation.
- * @param data: Zero-initialized per-group words into which runtime fields are ORed.
- * @param operation: Input operand at Index.
+ * @brief How one planned group is emitted.
  */
-template <const auto& Plan, std::size_t Index, typename Operation>
-inline __attribute__((always_inline)) void accumulate_write_data(std::array<std::uint32_t, Plan.group_count>& data, const Operation& operation)
+enum class WriteGroupKind
 {
-    if constexpr (is_field_assignment_v<Operation> && !is_constant_field_assignment_v<Operation>)
+    Constant, ///< Every operand is a compile-time constant.
+    Gpr,      ///< Standalone GPR transfer.
+    Single,   ///< One runtime field, shifted at emission.
+    RmwState, ///< Several fields in a state-CFG word written with RMWCIB.
+    Packed,   ///< Several fields packed into one word write.
+};
+
+/**
+ * @brief Select the emission path for a planned group.
+ *
+ * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
+ * @param group: Planned group.
+ * @return The emission path used by @ref write_group.
+ */
+template <Access A>
+inline constexpr WriteGroupKind write_group_kind(const WriteGroup& group)
+{
+    if (group.all_constant)
     {
-        LLK_ASSERT(operation.value <= (Operation::mask >> Operation::shift), "value exceeds field width");
-        if constexpr (Plan.groups[Plan.group_of[Index]].count > 1)
-        {
-            data[Plan.group_of[Index]] |= encode<Plan.groups[Plan.group_of[Index]].mask>(operation);
-        }
+        return WriteGroupKind::Constant;
     }
+    if (group.is_gpr)
+    {
+        return WriteGroupKind::Gpr;
+    }
+    if (group.count == 1)
+    {
+        return WriteGroupKind::Single;
+    }
+    if (A == Access::TensixCfgUnit && group.scope == RegisterScope::State)
+    {
+        return WriteGroupKind::RmwState;
+    }
+    return WriteGroupKind::Packed;
 }
 
 /**
- * @brief Emit an operand's destination group only when the operand is the group's first member.
+ * @brief Check an operand's runtime value and store it in its group's runtime word.
  *
- * Combine precomputed constants with accumulated runtime fields. For state CFG,
- * mixed groups can use immediate RMWCIB instructions for constant-only bytes.
+ * LLK_ASSERT checks a runtime field value against the field width. A group with
+ * several fields ORs the encoded value. A single-field group keeps the unshifted
+ * value, which is shifted at emission. A runtime-indexed GPR transfer keeps the
+ * GPR index. Constant fields never reach this function: the plan already holds their data.
  *
- * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
- * @tparam Plan: Compile-time write plan matching the operation sequence.
- * @tparam Index: Position of operation in that sequence.
+ * The template arguments are the group's position and layout, not the whole plan,
+ * so batches that place the same field the same way share one instantiation.
+ *
+ * @tparam Group: Index of the operand's group in the plan.
+ * @tparam Count: Number of operands in that group.
+ * @tparam GroupMask: Union of destination bits written by that group.
  * @tparam Operation: Field-assignment or GPR-transfer type, deduced from operation.
- * @param cfg: State-CFG bank base for MMIO. Unused for Tensix instructions.
- * @param data: Runtime group data prepared by @ref accumulate_write_data.
- * @param operation: Operand at Index, including the value or GPR identity for direct emission.
+ * @tparam GroupCount: Number of groups in the plan, deduced from runtime.
+ * @param runtime: Zero-initialized per-group runtime words.
+ * @param operation: Input operand.
  */
-template <Access A, const auto& Plan, std::size_t Index, typename Operation>
-inline __attribute__((always_inline)) void write_planned_operation(
-    volatile std::uint32_t* tt_reg_ptr cfg, const std::array<std::uint32_t, Plan.group_count>& data, const Operation& operation)
+template <std::size_t Group, std::size_t Count, std::uint32_t GroupMask, typename Operation, std::size_t GroupCount>
+inline __attribute__((always_inline)) void store_runtime_value(
+    [[maybe_unused]] std::array<std::uint32_t, GroupCount>& runtime, [[maybe_unused]] const Operation& operation)
 {
-    constexpr std::size_t group_index = Plan.group_of[Index];
-    constexpr auto& group             = Plan.groups[group_index];
-    if constexpr (group.first == Index)
+    if constexpr (is_gpr_write_v<Operation>)
     {
-        if constexpr (group.all_constant)
+        if constexpr (std::is_same_v<std::remove_cv_t<decltype(operation.source)>, hal::Gpr<hal::detail::DynamicGprIndex>>)
         {
-            if constexpr (A == Access::TensixCfgUnit)
-            {
-                write_word<group.scope, group.addr, group.mask, group.data>();
-            }
-            else
-            {
-                write_word<A, group.scope, group.addr, 0 /*Shamt*/, group.mask>(group.data, cfg);
-            }
+            runtime[Group] = operation.source.index;
         }
-        else if constexpr (is_gpr_write_v<Operation>)
+    }
+    else
+    {
+        static_assert(!is_constant_field_assignment_v<Operation>, "constant fields are combined in the plan and carry no runtime value");
+        LLK_ASSERT(operation.value <= (Operation::mask >> Operation::shift), "value exceeds field width");
+        if constexpr (Count > 1)
         {
-            write_gpr<A>(operation);
-        }
-        else if constexpr (group.count == 1)
-        {
-            // Preserve the single-field path: shift the value only at emission.
-            write_word<A, group.scope, group.addr, Operation::shift, group.mask>(operation.value, cfg);
-        }
-        else if constexpr (A == Access::TensixCfgUnit && group.scope == RegisterScope::State)
-        {
-            rmw_write_word<group.addr, 0 /*Shamt*/, group.mask, group.runtime_mask, group.data>(group.data | data[group_index]);
+            runtime[Group] |= encode<GroupMask>(operation);
         }
         else
         {
-            write_word<A, group.scope, group.addr, 0 /*Shamt*/, group.mask>(group.data | data[group_index], cfg);
+            runtime[Group] = operation.value;
         }
     }
 }
 
 /**
- * @brief Accumulate runtime fields, then emit groups in first-occurrence order.
+ * @brief Emit one planned group.
  *
- * The unnamed index-sequence argument pairs each operation with its position in Plan.
- * All runtime field checks and accumulation precede the first emitted write.
+ * Combine precomputed constants with the group's runtime word. For state CFG,
+ * mixed groups can use immediate RMWCIB instructions for constant-only bytes.
+ * Every template argument is a plain value except GprOperation, so groups with
+ * the same layout share one instantiation across batches.
+ *
+ * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
+ * @tparam Kind: Emission path from @ref write_group_kind.
+ * @tparam Scope: Destination register space.
+ * @tparam Addr: Destination word address within Scope.
+ * @tparam Shift: Field shift for WriteGroupKind::Single. Zero otherwise.
+ * @tparam Mask: Union of destination bits written by the group.
+ * @tparam RuntimeMask: Bits written by runtime fields.
+ * @tparam Data: OR of the group's positioned constant field values.
+ * @tparam GprOperation: GprWrite type for WriteGroupKind::Gpr. void otherwise.
+ * @param cfg: State-CFG bank base for MMIO. Unused for Tensix instructions.
+ * @param runtime: Group runtime word from @ref store_runtime_value.
+ */
+template <
+    Access A,
+    WriteGroupKind Kind,
+    RegisterScope Scope,
+    std::uint32_t Addr,
+    std::uint32_t Shift,
+    std::uint32_t Mask,
+    std::uint32_t RuntimeMask,
+    std::uint32_t Data,
+    typename GprOperation>
+inline __attribute__((always_inline)) void write_group([[maybe_unused]] volatile std::uint32_t* tt_reg_ptr cfg, [[maybe_unused]] const std::uint32_t runtime)
+{
+    if constexpr (Kind == WriteGroupKind::Constant)
+    {
+        if constexpr (A == Access::TensixCfgUnit)
+        {
+            write_word<Scope, Addr, Mask, Data>();
+        }
+        else
+        {
+            write_word<A, Scope, Addr, 0 /*Shamt*/, Mask>(Data, cfg);
+        }
+    }
+    else if constexpr (Kind == WriteGroupKind::Gpr)
+    {
+        GprOperation transfer {};
+        if constexpr (std::is_same_v<decltype(transfer.source), hal::Gpr<hal::detail::DynamicGprIndex>>)
+        {
+            transfer.source.index = runtime;
+        }
+        write_gpr<A>(transfer);
+    }
+    else if constexpr (Kind == WriteGroupKind::Single)
+    {
+        // Preserve the single-field path: shift the value only at emission.
+        write_word<A, Scope, Addr, Shift, Mask>(runtime, cfg);
+    }
+    else if constexpr (Kind == WriteGroupKind::RmwState)
+    {
+        rmw_write_word<Addr, 0 /*Shamt*/, Mask, RuntimeMask, Data>(Data | runtime);
+    }
+    else
+    {
+        write_word<A, Scope, Addr, 0 /*Shamt*/, Mask>(Data | runtime, cfg);
+    }
+}
+
+/**
+ * @brief Store runtime values, then emit groups in first-occurrence order.
+ *
+ * The first unnamed index sequence enumerates Plan.runtime_operands, so constant
+ * operands instantiate nothing here. The second enumerates Plan's groups. All
+ * runtime field checks precede the first emitted write.
  *
  * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
  * @tparam Plan: Compile-time write plan matching Operations.
- * @tparam Indices: Consecutive operand positions starting at zero.
+ * @tparam Runtime: Consecutive positions in Plan.runtime_operands starting at zero.
+ * @tparam Groups: Consecutive group positions starting at zero.
  * @tparam Operations: Field-assignment and GPR-transfer types in call order.
  * @param cfg: State-CFG bank base for MMIO. Unused for Tensix instructions.
  * @param operations: Input operands in the order used to construct Plan.
  */
-template <Access A, const auto& Plan, std::size_t... Indices, typename... Operations>
+template <Access A, const auto& Plan, std::size_t... Runtime, std::size_t... Groups, typename... Operations>
 inline __attribute__((always_inline)) void write_planned_operations(
-    volatile std::uint32_t* tt_reg_ptr cfg, std::index_sequence<Indices...>, const Operations&... operations)
+    volatile std::uint32_t* tt_reg_ptr cfg, std::index_sequence<Runtime...>, std::index_sequence<Groups...>, const Operations&... operations)
 {
-    std::array<std::uint32_t, Plan.group_count> data {};
-    (accumulate_write_data<Plan, Indices>(data, operations), ...);
-    (write_planned_operation<A, Plan, Indices>(cfg, data, operations), ...);
-}
-
-/**
- * @brief Validate a CFG write batch and execute its compile-time plan.
- *
- * Reject overlapping destination bits or spans at compile time. Resolve the MMIO
- * bank once for the batch. Field assignments to the same word share a group even
- * when separated by a GPR transfer. Each group emits at its first occurrence.
- *
- * @tparam A: Access::MMIO for state-CFG field assignments, or Access::TensixCfgUnit for field assignments and GPR transfers.
- * @tparam Operations: Operand types produced by @ref set or @ref from_gpr, in call order.
- * @param operations: Field assignments and GPR transfers to execute.
- * @note Split writes into separate calls when hardware programming order must prevent grouping across operands.
- */
-template <Access A, typename... Operations>
-inline __attribute__((always_inline)) void write_operations(const Operations&... operations)
-{
-    constexpr auto& plan = write_plan_v<Operations...>;
-    if constexpr ((is_field_assignment_v<Operations> && ...))
-    {
-        static_assert(A == Access::MMIO || A == Access::TensixCfgUnit, "field-assignment CFG writes require Access::MMIO or Access::TensixCfgUnit");
-        static_assert(plan.disjoint, "overlapping CFG field assignments in one physical word");
-    }
-    else
-    {
-        static_assert(A == Access::TensixCfgUnit, "heterogeneous cfg::write supports Access::TensixCfgUnit only");
-        static_assert(plan.disjoint, "overlapping field assignments or GPR destination spans in cfg::write");
-    }
-
-    volatile std::uint32_t* tt_reg_ptr cfg = nullptr;
-    if constexpr (A == Access::MMIO)
-    {
-        static_assert(((Operations::scope == RegisterScope::State) && ...), "Access::MMIO cannot write thread CFG assignments");
-        cfg = state_cfg_bank();
-    }
-    write_planned_operations<A, plan>(cfg, std::index_sequence_for<Operations...> {}, operations...);
+    [[maybe_unused]] const void* const operands[] = {&operations...};
+    std::array<std::uint32_t, Plan.group_count> runtime {};
+    (store_runtime_value<
+         Plan.group_of[Plan.runtime_operands[Runtime]],
+         Plan.groups[Plan.group_of[Plan.runtime_operands[Runtime]]].count,
+         Plan.groups[Plan.group_of[Plan.runtime_operands[Runtime]]].mask>(
+         runtime, *static_cast<const __type_pack_element<Plan.runtime_operands[Runtime], Operations...>*>(operands[Plan.runtime_operands[Runtime]])),
+     ...);
+    (write_group<
+         A,
+         write_group_kind<A>(Plan.groups[Groups]),
+         Plan.groups[Groups].scope,
+         Plan.groups[Groups].addr,
+         Plan.groups[Groups].shift,
+         Plan.groups[Groups].mask,
+         Plan.groups[Groups].runtime_mask,
+         Plan.groups[Groups].data,
+         std::conditional_t<Plan.groups[Groups].is_gpr, __type_pack_element<Plan.groups[Groups].first, Operations...>, void>>(cfg, runtime[Groups]),
+     ...);
 }
 
 } // namespace hal::cfg::detail
