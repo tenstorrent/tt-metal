@@ -2109,8 +2109,8 @@ class PoneBackend:
                 first.setdefault((h % c, h % PTS.RING if h % c else -1), h)
             out, extra = [], set()
             for v in hp:
-                ex = v.endswith("*")
-                q, r, sx = (int(x) for x in v.rstrip("*").split("/"))
+                ex = v[-1:] in ("*", "+")  # ("+": the same mark, safe in an unquoted shell word)
+                q, r, sx = (int(x) for x in v.rstrip("*+").split("/"))
                 h = first.get((q, r))
                 if h is None or h + sx > maxp or self._request_size(h, h + sx) != c:
                     continue
