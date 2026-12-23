@@ -21,8 +21,16 @@
  * id-free stand-in for the CB-id API's unpack_src_format[operandB_id]); it is [[maybe_unused]] for the others.
  *************************************************************************/
 
-template <ckernel::experimental::LLKMemDescriptor DESC_A, BroadcastType BType = BroadcastType::NONE>
-inline void llk_unpack_AB_init(const ckernel::Transpose transpose = ckernel::Transpose::None) {
+// DESC_B and the L1 bases are for Quasar, which programs both operands' buffer descriptors at init; Blackhole
+// ignores them (B takes A's shape, as before).
+template <
+    ckernel::experimental::LLKMemDescriptor DESC_A,
+    BroadcastType BType = BroadcastType::NONE,
+    ckernel::experimental::LLKMemDescriptor DESC_B = DESC_A>
+inline void llk_unpack_AB_init(
+    const ckernel::Transpose transpose = ckernel::Transpose::None,
+    [[maybe_unused]] const std::uint32_t l1_base_a = 0,
+    [[maybe_unused]] const std::uint32_t l1_base_b = 0) {
     SAN_HOOK(unsupported());
     llk_unpack_AB_init_impl<BType>(DESC_A.shape, transpose);
 }

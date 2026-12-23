@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Turn gathered rows into XR x SBT tiles for the X multicaster. Packed
+// Turn gathered rows into XR x SBT tiles for the direct X feeder. Packed
 // dispatch splits the exponent and mantissa planes, standalone BF16 uses fast tilize.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/packed_expert_rows.hpp"
 #include <cstdint>

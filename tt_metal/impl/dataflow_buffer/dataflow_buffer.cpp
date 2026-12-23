@@ -1732,6 +1732,14 @@ bool has_dm_risc(uint16_t risc_mask) { return (risc_mask & 0xFF) != 0; }
 
 bool has_tensix_risc(uint16_t risc_mask) { return (risc_mask & 0x0F00) != 0; }
 
+// A side with implicit sync gets txn ids unless it is Tensix-only.
+static bool dfb_side_uses_txn_ids(const DataflowBufferConfig& config, bool is_producer) {
+    const uint16_t mask = is_producer ? config.producer_risc_mask : config.consumer_risc_mask;
+    const bool implicit_sync =
+        is_producer ? config.enable_producer_implicit_sync : config.enable_consumer_implicit_sync;
+    return implicit_sync && (has_dm_risc(mask) || !has_tensix_risc(mask));
+}
+
 static std::pair<uint8_t, uint8_t> get_tc_counts(const DfbGroup& group) {
     uint8_t num_producer_tcs = 0;
     uint8_t num_consumer_tcs = 0;
@@ -2590,6 +2598,26 @@ uint32_t ProgramImpl::add_dataflow_buffer(
     return dfb->id;
 }
 
+void ProgramImpl::validate_dataflow_buffer_noc_api_version(ContextId device_context_id) const {
+    const auto& context = MetalContext::instance(device_context_id);
+    // An ATT map selects NOC API v3 whatever the version option says.
+    if (!context.hal().has_tile_counter_registers() || context.rtoptions().get_quasar_noc_api_version() != 1 ||
+        context.rtoptions().get_noc_att_map().has_value()) {
+        return;
+    }
+    // NOC API v1 sends implicit-sync reads and writes as NIU commands, whose txn id is 4 bits, so a response counts
+    // against id & 15. The DFB pool hands out ids from HW_TXN_ID_MAX (31) down, so the ISR never sees a DFB's own
+    // ids complete and its kernels hang.
+    for (const auto& dfb : this->dataflow_buffers_) {
+        TT_FATAL(
+            !dfb_side_uses_txn_ids(dfb->config, /*is_producer=*/true) &&
+                !dfb_side_uses_txn_ids(dfb->config, /*is_producer=*/false),
+            "DFB {} uses implicit sync on a DM side, which TT_METAL_QUASAR_NOC_API_VERSION=1 does not support: "
+            "use NOC API v2 (the default) or explicit sync",
+            dfb->id);
+    }
+}
+
 // Allocates TCs and remapper indices, per (dfb, core).
 void ProgramImpl::finalize_dataflow_buffer_configs() {
     if (this->dataflow_buffers_.empty()) {
@@ -3207,7 +3235,7 @@ void ProgramImpl::finalize_single_dfb_config(
     // Producer and consumer sides are checked independently — the underlying hardware mechanism
     // is per-side (separate IE_1/IE_2 masks driving separate ISR handlers).
     if (dfb->groups.empty()) {
-        if (config.enable_producer_implicit_sync && !producer_is_tensix_only) {
+        if (dfb_side_uses_txn_ids(config, /*is_producer=*/true)) {
             const uint32_t producer_block_size = dfb_effective_block_entries(*dfb, /*is_producer=*/true);
             const bool producer_credits_split = dfb_dm_side_credits_split(*dfb, /*is_producer=*/true);
             const uint32_t producer_counter_share = dfb_dm_side_counter_share(*dfb, /*is_producer=*/true);
@@ -3243,7 +3271,7 @@ void ProgramImpl::finalize_single_dfb_config(
                 dfb->producer_txn_descriptor.num_entries_per_txn_id_per_tc);
         }
 
-        if (config.enable_consumer_implicit_sync && !consumer_is_tensix_only) {
+        if (dfb_side_uses_txn_ids(config, /*is_producer=*/false)) {
             const bool consumes_all = (config.cap == ::dfb::AccessPattern::ALL);
             const uint32_t consumer_block_size = dfb_effective_block_entries(*dfb, /*is_producer=*/false);
             const bool consumer_credits_split = dfb_dm_side_credits_split(*dfb, /*is_producer=*/false);
