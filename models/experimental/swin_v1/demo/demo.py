@@ -15,8 +15,8 @@ from PIL import Image
 from tqdm import tqdm
 
 from models.demos.utils.common_demo_utils import InputExample
-from models.experimental.swin_s.common import SWIN_S_L1_SMALL_SIZE, get_batch
-from models.experimental.swin_s.runner.performant_runner import SwinSPerformantRunner
+from models.experimental.swin_v1.common import SWIN_S_L1_SMALL_SIZE, get_batch
+from models.experimental.swin_v1.runner.performant_runner import SwinSPerformantRunner
 
 # A labelled image folder: one subfolder per class, named by the classifier's class index (0 to 999),
 # holding that class's images. Without it, the demo runs on random images and reports no accuracy.

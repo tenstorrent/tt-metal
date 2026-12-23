@@ -21,7 +21,7 @@ def test_perf_device_bare_metal_swin_s(batch_size, model_name, expected_perf):
     num_iterations = 1
     margin = 0.03
 
-    command = f"pytest models/experimental/swin_s/tests/pcc/test_ttnn_swin_transformer.py::test_swin_s_transformer[pretrained_weight_true-0]"
+    command = f"pytest models/experimental/swin_v1/tests/pcc/test_ttnn_swin_transformer.py::test_swin_s_transformer[pretrained_weight_true-0]"
 
     cols = ["DEVICE FW", "DEVICE KERNEL", "DEVICE BRISC KERNEL"]
 

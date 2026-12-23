@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
-from models.experimental.swin_s.runner.performant_runner_infra import SwinSPerformanceRunnerInfra
+from models.experimental.swin_v1.runner.performant_runner_infra import SwinSPerformanceRunnerInfra
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 

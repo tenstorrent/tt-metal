@@ -7,11 +7,11 @@ import pytest
 from transformers.models.swin.modeling_swin import SwinAttention, window_partition, window_reverse
 
 import ttnn
-from models.experimental.swin_s.tt.tt_shifted_window_attention import TtShiftedWindowAttention
+from models.experimental.swin_v1.tt.tt_shifted_window_attention import TtShiftedWindowAttention
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters
-from models.experimental.swin_s.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
-from models.experimental.swin_s.tt.common import (
+from models.experimental.swin_v1.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.tt.common import (
     model_memory_config,
     preprocess_linear_bias,
     preprocess_linear_weight,

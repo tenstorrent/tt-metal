@@ -13,7 +13,7 @@ import ttnn
 from models.demos.utils.common_demo_utils import get_data_loader, load_imagenet_dataset
 from models.demos.vision.classification.mobilenetv2.common import MOBILENETV2_BATCH_SIZE, MOBILENETV2_L1_SMALL_SIZE
 from models.experimental.efficientnetb0.common import EFFICIENTNETB0_L1_SMALL_SIZE
-from models.experimental.swin_s.common import SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.common import SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_v2.common import SWIN_V2_L1_SMALL_SIZE
 from models.experimental.vovnet.common import VOVNET_L1_SMALL_SIZE
 
@@ -694,8 +694,8 @@ def test_efficientnetb0_image_classification_eval_dp(
 def run_swin_s_image_classification_eval(
     device, model_type, device_batch_size, res, model_location_generator, reset_seeds
 ):
-    from models.experimental.swin_s.common import get_batch, load_torch_model
-    from models.experimental.swin_s.runner.performant_runner import SwinSPerformantRunner
+    from models.experimental.swin_v1.common import get_batch, load_torch_model
+    from models.experimental.swin_v1.runner.performant_runner import SwinSPerformantRunner
 
     batch_size = device_batch_size * device.get_num_devices()
     if model_type == "torch_model":

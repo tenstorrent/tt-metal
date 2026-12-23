@@ -24,7 +24,7 @@ https://arxiv.org/abs/2103.14030
 From the repository root, classify images with trace and two command queues:
 
 ```sh
-pytest models/experimental/swin_s/demo/demo.py::test_swin_s_demo
+pytest models/experimental/swin_v1/demo/demo.py::test_swin_s_demo
 ```
 
 By default the demo runs 100 random 224x224 images, which only shows that the model runs end to end.
@@ -35,7 +35,7 @@ classifies the first 100 images, taking one class after another, logs the expect
 label of each, and the top-1 accuracy over them:
 
 ```sh
-SWIN_IMAGE_DIR=<folder> pytest models/experimental/swin_s/demo/demo.py::test_swin_s_demo
+SWIN_IMAGE_DIR=<folder> pytest models/experimental/swin_v1/demo/demo.py::test_swin_s_demo
 ```
 
 The images are prepared as the Hugging Face model's image processor prepares its inputs: the whole
@@ -57,13 +57,13 @@ On both chips of an N300 (`test_e2e_performant_dp`), the end-to-end throughput i
 - Trace + 2CQ end-to-end throughput at batch 1, on one device and on every device of a mesh:
 
 ```sh
-pytest models/experimental/swin_s/tests/perf/test_e2e_performant.py::test_e2e_performant
-pytest models/experimental/swin_s/tests/perf/test_e2e_performant.py::test_e2e_performant_dp
+pytest models/experimental/swin_v1/tests/perf/test_e2e_performant.py::test_e2e_performant
+pytest models/experimental/swin_v1/tests/perf/test_e2e_performant.py::test_e2e_performant_dp
 ```
 - Device kernel throughput, against a target for each architecture:
 
 ```sh
-pytest models/experimental/swin_s/tests/perf/test_perf.py::test_perf_device_bare_metal_swin_s
+pytest models/experimental/swin_v1/tests/perf/test_perf.py::test_perf_device_bare_metal_swin_s
 ```
 
 ### Minimum requirements
@@ -81,20 +81,20 @@ pytest models/experimental/swin_s/tests/perf/test_perf.py::test_perf_device_bare
   with pretrained weights, and checks its logits against the PyTorch reference:
 
 ```sh
-pytest --disable-warnings models/experimental/swin_s/tests/pcc/test_ttnn_swin_transformer.py
+pytest --disable-warnings models/experimental/swin_v1/tests/pcc/test_ttnn_swin_transformer.py
 ```
 - The other tests in `tests/pcc/` check one module each (MLP, patch merging, shifted window
   attention, Swin block) of every stage against the matching module of the reference:
 
 ```sh
-pytest --disable-warnings models/experimental/swin_s/tests/pcc/
+pytest --disable-warnings models/experimental/swin_v1/tests/pcc/
 ```
 - `tests/unit/` is not run in CI. Its test checks the window attention on non-square stage-1 maps
   (128x64 and 64x128), whose height and width get different window padding; run it on changes
   to the attention's padding or window partition:
 
 ```sh
-pytest --disable-warnings models/experimental/swin_s/tests/unit/
+pytest --disable-warnings models/experimental/swin_v1/tests/unit/
 ```
 
 ### Reduced grid
@@ -106,7 +106,7 @@ patch embedding's convolution slices its DRAM input. The tests and the demo pass
 cores:
 
 ```sh
-TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 pytest models/experimental/swin_s/tests/pcc/
+TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 pytest models/experimental/swin_v1/tests/pcc/
 ```
 
 The override is the inclusive end coordinate of the worker grid, so `1,0` is a 2x1 grid.
@@ -120,13 +120,13 @@ end-to-end test, the performance tests and the demo read it; the module tests al
 full model:
 
 ```sh
-SWIN_NUM_LAYERS=1 pytest models/experimental/swin_s/tests/pcc/test_ttnn_swin_transformer.py
+SWIN_NUM_LAYERS=1 pytest models/experimental/swin_v1/tests/pcc/test_ttnn_swin_transformer.py
 ```
 
 ## Project Structure
 
 ```
-models/experimental/swin_s/
+models/experimental/swin_v1/
 ├── common.py              # Reference model and image preprocessing from Hugging Face, math fidelity, SWIN_NUM_LAYERS
 ├── demo/demo.py           # Image classification demo, trace + 2CQ
 ├── runner/

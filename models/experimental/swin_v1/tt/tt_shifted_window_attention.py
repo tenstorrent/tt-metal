@@ -6,7 +6,7 @@ import ttnn
 import torch.nn as nn
 
 from models.common.tensor_utils import align_shape_to_tile
-from models.experimental.swin_s.tt.common import fits_in_l1, largest_divisor_at_most, matmul_compute_config
+from models.experimental.swin_v1.tt.common import fits_in_l1, largest_divisor_at_most, matmul_compute_config
 
 
 def roll(tensor, shifts, dims, memory_config=ttnn.L1_MEMORY_CONFIG):

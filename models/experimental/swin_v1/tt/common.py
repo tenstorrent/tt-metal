@@ -6,7 +6,7 @@ import math
 
 import ttnn
 from tt_py_test_utils_common.ttnn_utility_functions import get_shard_grid_from_num_cores
-from models.experimental.swin_s.common import SWIN_S_MATH_FIDELITY
+from models.experimental.swin_v1.common import SWIN_S_MATH_FIDELITY
 
 
 class Conv:

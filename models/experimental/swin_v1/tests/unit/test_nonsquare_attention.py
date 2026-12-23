@@ -16,10 +16,10 @@ import ttnn
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.experimental.swin_s.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
-from models.experimental.swin_s.tt.common import activation_memory_config
-from models.experimental.swin_s.tt.tt_shifted_window_attention import TtShiftedWindowAttention
-from models.experimental.swin_s.tests.pcc.test_ttnn_shifted_window_attention import (
+from models.experimental.swin_v1.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.tt.common import activation_memory_config
+from models.experimental.swin_v1.tt.tt_shifted_window_attention import TtShiftedWindowAttention
+from models.experimental.swin_v1.tests.pcc.test_ttnn_shifted_window_attention import (
     create_custom_mesh_preprocessor,
     preprocess_attn_mask,
     shifted_window_attention,

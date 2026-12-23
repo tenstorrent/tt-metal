@@ -10,15 +10,15 @@ from transformers import SwinForImageClassification
 import ttnn
 from ttnn.model_preprocessing import preprocess_model_parameters
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
-from models.experimental.swin_s.tt.tt_swin_transformer import TtSwinTransformer
-from models.experimental.swin_s.tests.pcc.test_ttnn_swin_transformer_block import (
+from models.experimental.swin_v1.tt.tt_swin_transformer import TtSwinTransformer
+from models.experimental.swin_v1.tests.pcc.test_ttnn_swin_transformer_block import (
     create_custom_mesh_preprocessor as create_custom_mesh_preprocessor_transformer_block,
 )
-from models.experimental.swin_s.tests.pcc.test_ttnn_patchmerging import (
+from models.experimental.swin_v1.tests.pcc.test_ttnn_patchmerging import (
     create_custom_mesh_preprocessor as create_custom_mesh_preprocessor_patch_merging,
 )
-from models.experimental.swin_s.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
-from models.experimental.swin_s.tt.common import (
+from models.experimental.swin_v1.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.tt.common import (
     input_memory_config,
     preprocess_layernorm_parameter,
     preprocess_linear_bias,

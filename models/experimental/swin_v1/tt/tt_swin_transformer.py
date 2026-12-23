@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from torch import nn
-from models.experimental.swin_s.tt.tt_swin_transformer_block import TtSwinTransformerBlock
-from models.experimental.swin_s.tt.tt_patchmerging import TtPatchMerging
+from models.experimental.swin_v1.tt.tt_swin_transformer_block import TtSwinTransformerBlock
+from models.experimental.swin_v1.tt.tt_patchmerging import TtPatchMerging
 import ttnn
-from models.experimental.swin_s.tt.common import (
+from models.experimental.swin_v1.tt.common import (
     Conv,
     activation_memory_config,
     largest_divisor_at_most,

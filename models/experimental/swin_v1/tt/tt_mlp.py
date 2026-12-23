@@ -4,7 +4,7 @@
 
 import ttnn
 
-from models.experimental.swin_s.tt.common import linear
+from models.experimental.swin_v1.tt.common import linear
 
 # Input channels of the first and second linear that run height-sharded (stages 1-2 and stages 1-3); the
 # others leave the program config to ttnn.

@@ -7,8 +7,8 @@ import pytest
 import torch
 from loguru import logger
 import ttnn
-from models.experimental.swin_s.runner.performant_runner import SwinSPerformantRunner
-from models.experimental.swin_s.common import SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.runner.performant_runner import SwinSPerformantRunner
+from models.experimental.swin_v1.common import SWIN_S_L1_SMALL_SIZE
 
 
 def run_e2e_performant(

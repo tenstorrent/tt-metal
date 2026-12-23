@@ -4,7 +4,7 @@
 
 import ttnn
 
-from models.experimental.swin_s.tt.common import linear
+from models.experimental.swin_v1.tt.common import linear
 
 
 # Input channels of the reduction linear that runs height-sharded (stages 1 and 2); the last merge leaves the

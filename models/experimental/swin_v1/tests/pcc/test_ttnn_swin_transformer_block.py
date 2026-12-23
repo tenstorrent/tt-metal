@@ -7,17 +7,17 @@ import pytest
 from transformers.models.swin.modeling_swin import SwinLayer
 
 import ttnn
-from models.experimental.swin_s.tt.tt_swin_transformer_block import TtSwinTransformerBlock
+from models.experimental.swin_v1.tt.tt_swin_transformer_block import TtSwinTransformerBlock
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters
-from models.experimental.swin_s.tests.pcc.test_ttnn_shifted_window_attention import (
+from models.experimental.swin_v1.tests.pcc.test_ttnn_shifted_window_attention import (
     create_custom_mesh_preprocessor as create_custom_mesh_preprocessor_shifted_window_attention,
 )
-from models.experimental.swin_s.tests.pcc.test_ttnn_mlp import (
+from models.experimental.swin_v1.tests.pcc.test_ttnn_mlp import (
     create_custom_mesh_preprocessor as create_custom_mesh_preprocessor_mlp,
 )
-from models.experimental.swin_s.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
-from models.experimental.swin_s.tt.common import (
+from models.experimental.swin_v1.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.tt.common import (
     model_memory_config,
     preprocess_layernorm_parameter,
 )

@@ -4,8 +4,8 @@
 
 import ttnn
 import torch.nn as nn
-from models.experimental.swin_s.tt.tt_mlp import TtMLP
-from models.experimental.swin_s.tt.tt_shifted_window_attention import TtShiftedWindowAttention
+from models.experimental.swin_v1.tt.tt_mlp import TtMLP
+from models.experimental.swin_v1.tt.tt_shifted_window_attention import TtShiftedWindowAttention
 
 
 class TtSwinTransformerBlock(nn.Module):
