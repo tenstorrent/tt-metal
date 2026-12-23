@@ -4911,6 +4911,8 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         denormal = yf.abs() < torch.finfo(torch.float32).tiny
         yf = torch.where(denormal & ~torch.signbit(yf), 0.0, yf)
         res = xf * torch.log(yf)
+        # torch.xlogy(0, y) == 0 for any non-NaN y; the kernel now mirrors that x == 0 short-circuit.
+        res = torch.where((xf == 0) & ~torch.isnan(yf), torch.zeros_like(res), res)
         return res.to(x.dtype) if isinstance(x, torch.Tensor) else res.item()
 
     @staticmethod
