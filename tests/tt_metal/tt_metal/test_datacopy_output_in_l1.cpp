@@ -139,7 +139,7 @@ TEST_F(UnitMeshFixture, DatacopyOutputInL1) {
     // Execute
     std::vector<uint32_t> src_vec =
         create_random_vector_of_bfloat16(buffer_size, 100, std::chrono::system_clock::now().time_since_epoch().count());
-    auto& cq = this->device().mesh_command_queue();
+    auto& cq = this->device().mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, src_dram_buffer, src_vec, /*blocking=*/true);
 
     ProgramRunArgs params;

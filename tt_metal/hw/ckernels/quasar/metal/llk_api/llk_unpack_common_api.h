@@ -43,7 +43,7 @@ inline void llk_unpack_program_bfd(const std::uint32_t operand_id) {
     // llk_pack_program_bfd). Tied to the DFB<->buffer-descriptor decouple work.
     ckernel::trisc::program_bfd<E, MODE>(
         get_operand_tensor_shape(operand_id),
-        get_local_dfb_interface(operand_id).tc_slots[0].base_addr,
+        dfb_ring_base_addr(get_local_dfb_interface(operand_id)),
         static_cast<std::uint32_t>(unpack_src_format[operand_id]));
 }
 
@@ -163,6 +163,25 @@ inline void llk_unpack_reconfig_data_format(
         srca_old_operand, srca_new_operand);
     llk_unpack_reconfig_data_format_srcb<EN_32BIT_DEST, dim_stride_target, skip_int8>(
         srcb_old_operand, srcb_new_operand);
+}
+
+/**
+ * @brief In a kernel that unpacks to a 32-bit Dest, set unpacker 1 to the format of the operand it reads.
+ *
+ * In such a kernel, a SrcA-route init sets unpacker 1 to its own operand's format (its datacopy retags SrcB through
+ * unpacker 1). SrcB reconfig tracking does not see that write, so each init that unpacks an operand into SrcB sets
+ * unpacker 1 back to that operand's format. A 32-bit table format is not written, because SrcB does not take it.
+ *
+ * @param operand_id: Operand id (not the DFB id) of the operand that unpacker 1 reads
+ */
+inline void llk_unpack_set_unp1_format(const std::uint32_t operand_id) {
+    if constexpr (DST_ACCUM_MODE && UnpackToDestEn) {
+        const auto fmt = static_cast<DataFormat>(unpack_dst_format[operand_id]);
+        if (fmt != DataFormat::Float32 && fmt != DataFormat::Int32) {
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, DST_ACCUM_MODE>(
+                unpack_src_format[operand_id], unpack_dst_format[operand_id]);
+        }
+    }
 }
 
 /**

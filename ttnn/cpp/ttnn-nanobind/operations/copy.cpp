@@ -59,6 +59,9 @@ void bind_global_typecast(nb::module_& mod) {
                 -  If preallocated output tensor is used, it must match the input tensor's shape and the output layout (output_layout, or the input layout when not given).
                 -  BFLOAT8_B and BFLOAT4_B outputs require TILE output layout.
                 -  With a layout change, sub_core_grids is supported only when the op runs in one pass (32x32 tiles, full-row row-major pages, aligned block width); otherwise it raises.
+                -  MX formats (``ttnn.MX_DTYPES``) exist in TILE layout only. An MX tensor can be cast to or from
+                   BFLOAT16, FLOAT32 or another MX format; casts between an MX format and an integer or fp8 type
+                   are rejected (cast through BFLOAT16 first).
         )doc";
 
     ttnn::bind_function<"typecast">(

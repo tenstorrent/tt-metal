@@ -15,13 +15,13 @@
 #include <stdexcept>
 
 #include <internal/fabric.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 
 #include "fabric_fixture.hpp"
 #include "impl/context/metal_context.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 
 namespace tt::tt_fabric::fabric_router_tests {
 namespace {

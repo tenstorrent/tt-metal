@@ -12,6 +12,7 @@
 #include "ckernel.h"
 #include "ckernel_ops.h"
 #include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_load_macro.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
@@ -171,7 +172,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
     // +inf. Blackhole's final bf16 rounding (SFPSTOCHRND) turns that NaN into +inf; Quasar's SFP_STOCH_RND
     // keeps the NaN, so saturate explicitly.
     v_if(exponential_part >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     if constexpr (!is_fp32_dest_acc_en) {
         // LRegs work on float32 data. If DST is bfloat16 then SFPSTORE will truncate it.
@@ -275,9 +276,9 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
     v_if(e < 255) {
         y = sfpi::setexp(r, e);
         v_if(e < 1) { y = 0.0f; }  // underflow, incl. subnormals
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
     return y;
 }
 
@@ -330,12 +331,15 @@ template <
     bool EN_32BIT_DEST,
     [[maybe_unused]] bool SCALE_EN = false,
     int ITERATIONS = SFPU_ITERATIONS,
-    [[maybe_unused]] bool CLAMP_NEGATIVE = true>
-void calculate_exponential([[maybe_unused]] const std::uint32_t exp_base_scale_factor = p_sfpu::kCONST_1_FP16B) {
+    [[maybe_unused]] bool CLAMP_NEGATIVE = true,
+    bool SCALE_FP32 = false>
+void calculate_exponential(
+    [[maybe_unused]] const std::uint32_t exp_base_scale_factor = SCALE_FP32 ? p_sfpu::kCONST_1_FP32
+                                                                            : p_sfpu::kCONST_1_FP16B) {
     static_assert(SCALE_EN == false, "Non-default SCALE_EN not supported in Quasar exp");
     static_assert(CLAMP_NEGATIVE == true, "Non-default CLAMP_NEGATIVE not supported in Quasar exp");
     LLK_ASSERT(
-        exp_base_scale_factor == p_sfpu::kCONST_1_FP16B,
+        exp_base_scale_factor == (SCALE_FP32 ? p_sfpu::kCONST_1_FP32 : p_sfpu::kCONST_1_FP16B),
         "Scaling is not supported in the current version of exp on Quasar.");
     SfpuDestOp<ExpAlgo<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
@@ -382,8 +386,12 @@ inline void _exp_init_loadmacro_(
     TT_SFPSTORE(p_sfpu::MACRO_CAPTURE_INSTR6, store_sfpmem, ADDR_MOD_0, 0b0, STORE_OFFSET);
 
     // Sequence 0: SIMPLE runs instr 4 into STG, STORE runs instr 6 from STG.
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0x0244);  // [MAD | SIMPLE]
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0xCE02);  // [STORE | ROUND]
+    constexpr std::uint32_t unused_slot = 0x02;
+    constexpr std::uint32_t simple_slot = loadmacro_slot(LOADMACRO_SLOT_STG, 0, 4);
+    constexpr std::uint32_t store_slot = loadmacro_slot(LOADMACRO_SLOT_VB_IS_VD | LOADMACRO_SLOT_STG, 1, 6);
+    static_assert(((unused_slot << 8) | simple_slot) == 0x0244 && ((store_slot << 8) | unused_slot) == 0xCE02);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, (unused_slot << 8) | simple_slot);  // [MAD | SIMPLE]
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, (store_slot << 8) | unused_slot);   // [STORE | ROUND]
     TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ0, 0x0);
     TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: no instr may issue the cycle after SFPCONFIG
 

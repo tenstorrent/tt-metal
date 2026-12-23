@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <vector>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
@@ -237,7 +237,7 @@ std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_compile_time_main_args(
         static_cast<uint32_t>(num_iters_between_teardown_checks_),
         core_type_index_,
         (uint32_t)wait_for_fabric_endpoint_ready,
-        static_cast<uint32_t>(in_program_local_l1_),
+        l1_placement_compile_time_arg(),
         program_local_l1_cb_index_,
         l1_base_semaphore_id_};
 }
@@ -523,6 +523,29 @@ void FabricMuxConfig::place_in_program_local_l1(
     in_program_local_l1_ = true;
     program_local_l1_cb_index_ = placement.cb_index;
     l1_base_semaphore_id_ = placement.l1_base_semaphore_id;
+}
+
+uint32_t FabricMuxConfig::place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id) {
+    const uint32_t map_size = validate_program_local_l1_placement();
+    in_program_local_l1_ = true;
+    l1_base_in_common_runtime_arg_ = true;
+    l1_base_semaphore_id_ = l1_base_semaphore_id;
+    return map_size;
+}
+
+uint32_t FabricMuxConfig::l1_placement_compile_time_arg() const {
+    // Where the mux kernel's L1 map is.
+    // The mux kernel defines the same values (tt_fabric_mux.cpp, compile-time arg 18).
+    enum class L1PlacementKind : uint32_t {
+        FIXED_ADDRESSES = 0,
+        PROGRAM_CIRCULAR_BUFFER = 1,
+        M2_CRTA = 2,
+    };
+    if (!in_program_local_l1_) {
+        return static_cast<uint32_t>(L1PlacementKind::FIXED_ADDRESSES);
+    }
+    return static_cast<uint32_t>(
+        l1_base_in_common_runtime_arg_ ? L1PlacementKind::M2_CRTA : L1PlacementKind::PROGRAM_CIRCULAR_BUFFER);
 }
 
 bool FabricMuxConfig::is_in_program_local_l1() const { return in_program_local_l1_; }

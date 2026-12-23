@@ -8,11 +8,11 @@
 #include <map>
 #include <optional>
 #include <ostream>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/reflection.hpp>
@@ -158,11 +158,15 @@ tt::tt_fabric::Topology FabricContext::get_topology_from_config(tt::tt_fabric::F
     return tt::tt_fabric::Topology::Linear;
 }
 
-size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& control_plane) const {
-    const PacketHeaderConfig config{
+PacketHeaderConfig FabricContext::get_packet_header_config() const {
+    return {
         .is_2d = is_2D_routing_enabled_,
         .extension_words = routing_1d_extension_words_,
         .route_buffer_size = routing_2d_buffer_size_};
+}
+
+size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& control_plane) const {
+    const PacketHeaderConfig config = get_packet_header_config();
     const size_t header_size =
         visit_packet_header_type(config, []<typename Header>(std::type_identity<Header>) { return sizeof(Header); });
 
@@ -267,6 +271,27 @@ bool FabricContext::is_wrap_around_mesh(MeshId mesh_id) const {
     return it->second;
 }
 
+void FabricContext::keep_vc2_links_on_planes() {
+    if (!this->inter_domain_mesh_) {
+        return;
+    }
+    const auto planes = this->control_plane_.get_domain_routing_plane_count();
+    if (!planes) {
+        return;
+    }
+    auto& vc2_links = this->inter_domain_mesh_->vc2_links;
+    const auto all = vc2_links.size();
+    vc2_links = links_on_planes(vc2_links, *planes);
+    if (vc2_links.size() < all) {
+        log_info(
+            tt::LogFabric,
+            "inter-domain: VC2-only links on {} routing planes, {} of {} left unused",
+            *planes,
+            all - vc2_links.size(),
+            all);
+    }
+}
+
 bool FabricContext::is_switch_mesh(MeshId mesh_id) const {
     // Stub: returns false for now (all meshes are compute meshes)
     // TODO: Implement when switch mesh support lands - delegate to ControlPlane
@@ -292,7 +317,15 @@ const FabricBuilderContext& FabricContext::get_builder_context() const {
     return *builder_context_;
 }
 
-bool FabricContext::need_deadlock_avoidance_support(
+bool FabricContext::router_needs_deadlock_avoidance(
+    const ControlPlane& control_plane,
+    const FabricNodeId& fabric_node_id,
+    eth_chan_directions direction,
+    EdgeCapability capability) const {
+    return link_is_on_ring(capability) && axis_has_protected_ring(control_plane, fabric_node_id, direction);
+}
+
+bool FabricContext::axis_has_protected_ring(
     const ControlPlane& control_plane, const FabricNodeId& fabric_node_id, eth_chan_directions direction) const {
     // The topology token cannot answer this under express routing: express chords can close a protected
     // ring on an axis the descriptor advertises as a line, so Topology::Torus would drop the bubble on a
@@ -307,7 +340,7 @@ bool FabricContext::need_deadlock_avoidance_support(
         return true;
     }
     if (topology_ == Topology::Torus) {
-        // Express meshes returned above, so a Z port here is an inter-mesh link or inter-domain cable: on no ring.
+        // Express meshes returned above, so Z is no axis here: it closes no ring.
         if (direction == eth_chan_directions::Z) {
             return false;
         }

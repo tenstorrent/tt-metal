@@ -19,7 +19,7 @@
 #include <vector>
 
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 #include "tt-metalium/discovery/cluster.hpp"
 #include "fabric_fixture.hpp"
@@ -72,7 +72,7 @@ int world_size() {
 
 // The ControlPlane-backed tests below need real channel binding, unlike everything above them.
 bool cluster_available() {
-    return tt::tt_metal::MetalContext::instance().rtoptions().get_mock_enabled() ||
+    return tt::tt_metal::MetalContext::instance().rtoptions().has_mock_cluster_desc() ||
            tt::tt_metal::MetalContext::instance().get_cluster().get_cluster_type() ==
                tt::tt_metal::ClusterType::BLACKHOLE_GALAXY;
 }
@@ -529,7 +529,7 @@ top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
 // laziness (x_rings are only derived for express meshes) rather than a property of the derivation --
 // X closes on this fixture, so the ordinary derivation would answer here. The non-express X
 // flow-control answer comes from the topology token (see
-// FabricContext::need_deadlock_avoidance_support's fallthrough), not from these predicates.
+// FabricContext::axis_has_protected_ring's fallthrough), not from these predicates.
 TEST(AxisRouteTopologyTest, NoExpressTopologyYieldsNoRingState) {
     MeshGraph mesh_graph(
         tt::tt_metal::ClusterType::BLACKHOLE_GALAXY,

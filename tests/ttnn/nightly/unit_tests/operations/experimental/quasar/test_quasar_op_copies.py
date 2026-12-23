@@ -54,18 +54,11 @@ QUASAR_OP_COPIES = (
             "attn_res_block_mix",
             "attn_res_block_stats",
             "attn_res_gather_softmax",
-            "attn_res_weighted_reduce_nc",
             "combine",
-            "combine_fabric2d",
             "compressor_state_exchange",
             "csa_compressor",
             "dispatch",
-            "dispatch_fabric2d",
-            "dispatch_fabric2d_buffers",
             "extract",
-            "hybrid_routed_expert_moe",
-            "hybrid_routed_expert_moe_channel_semaphore_count",
-            "hybrid_routed_expert_moe_forwarding_buffer",
             "inbound_socket_service_sync",
             "insert",
             "masked_bincount",
@@ -73,7 +66,6 @@ QUASAR_OP_COPIES = (
             "moe_fused_swiglu",
             "moe_grouped_topk",
             "moe_hash_gate",
-            "moe_padding_config",
             "offset_cumsum",
             "outbound_socket_service_sync",
             "pack_scaled_fp8_kv_cache",
@@ -81,7 +73,6 @@ QUASAR_OP_COPIES = (
             "per_token_cast_to_fp8",
             "post_combine_reduce",
             "rotary_embedding_indexed",
-            "routed_expert_ffn",
             "unified_routed_expert_moe",
             "update_padded_kv_cache",
             "zero_padded_kv_cache",
@@ -92,8 +83,6 @@ QUASAR_OP_COPIES = (
         for name in (
             "affine_exclusive_scan",
             "chain_affine_transforms",
-            "entry_correction",
-            "indexed_entry_copy",
             "prepare_chunk_recurrence",
             "qkv_causal_conv1d_silu",
             "qkv_causal_conv1d_silu_with_carry",
@@ -129,16 +118,6 @@ def test_quasar_upsample_nearest(device, layout, batch_size, channels, height, w
     assert_with_pcc(expected, actual, 0.9999)
 
 
-# 17x17 -> 4x3 becomes a 5x7 avg pool with stride (4, 6). On Wormhole the existing Quasar avg_pool2d (pool_generic)
-# returns garbage for any window of more than 16 elements with stride > 1, because it sums device memory that was
-# never cleared (the original ttnn.avg_pool2d does not). On a freshly opened device that memory happens to be zero,
-# so the case passes; after earlier tests it fails. Not strict for that reason.
-# Tracked in https://github.com/tenstorrent/tt-metal/issues/66262 (remove this xfail once it is fixed).
-_LARGE_WINDOW_AVG_POOL_XFAIL = pytest.mark.xfail(
-    reason="Quasar avg_pool2d reads uncleared memory for >16-element windows with stride > 1 (#66262)", strict=False
-)
-
-
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize(
     "pool_type, batch_size, channels, in_h, in_w, out_h, out_w",
@@ -147,7 +126,7 @@ _LARGE_WINDOW_AVG_POOL_XFAIL = pytest.mark.xfail(
         ("max", 1, 64, 14, 14, 7, 7),
         ("avg", 1, 128, 16, 16, 1, 1),
         ("max", 1, 128, 16, 16, 1, 1),
-        pytest.param("avg", 1, 32, 17, 17, 4, 3, marks=_LARGE_WINDOW_AVG_POOL_XFAIL),
+        ("avg", 1, 32, 17, 17, 4, 3),
         ("max", 1, 32, 17, 17, 4, 3),
     ],
 )

@@ -4,7 +4,7 @@
 import itertools
 import math
 import struct
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Dict
 
@@ -33,6 +33,7 @@ from helpers.llk_params import (
     DstRoundingMode,
     MathOperation,
     PerfRunType,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import (
@@ -73,10 +74,17 @@ from helpers.test_variant_parameters import (
     SFPU_DST_ROUNDING_MODE,
     SIGN_MAGNITUDE_FORMAT,
     TILE_COUNT,
+    VECTOR_MODE,
     ZERO_POINT,
+    TemplateParameter,
     generate_input_dim,
 )
-from helpers.tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM
+from helpers.tile_constants import (
+    DEFAULT_TILE_C_DIM,
+    DEFAULT_TILE_R_DIM,
+    MAX_FACE_ELEMENTS,
+    MAX_TILE_ELEMENTS,
+)
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import (
     assert_bf16_separates_rne,
@@ -243,6 +251,9 @@ _UNREGISTERED_BINARY_OPS = frozenset(
         MathOperation.SfpuRsubInt32,
         MathOperation.SfpuCopyDest,
         MathOperation.SfpuSiluGlu,
+        MathOperation.SfpuClampedSiluGlu,
+        MathOperation.SfpuSituGlu,
+        MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
     }
 )
 
@@ -517,6 +528,23 @@ def _logsigmoid_stimuli_spec():
 # =============================================================================
 
 
+# The faces of a tile each VectorMode makes the SFPU dispatch process.
+_PROCESSED_FACES = {
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.RC: (0, 1, 2, 3),
+}
+
+
+def _skipped_result_faces(vector_mode, num_elements):
+    """Bool mask over the flat (in0, in1) tile-pair buffer: True on the faces of each
+    in0/result tile the vector mode skips. Those faces pack the datacopied in0."""
+    position = torch.arange(num_elements) % (2 * MAX_TILE_ELEMENTS)
+    face = position // MAX_FACE_ELEMENTS
+    processed = torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
+    return (position < MAX_TILE_ELEMENTS) & ~processed
+
+
 def _override_src_A(src_A, src_A_override, *, repeat):
     """Replace the generated operand buffer with an explicit one, cast to its dtype.
 
@@ -539,6 +567,34 @@ def _override_src_A(src_A, src_A_override, *, repeat):
     return override
 
 
+def _moe_gate_pair_golden(
+    generate_golden, pair, key_chunk, golden_format, dest_acc, output_format
+):
+    """The (x, bias) pair after moe_gate_sqrt_softplus_add_bias: the score over x, the key over bias.
+
+    The kernel ignores the out index and writes both operand tiles, so the shared golden's
+    (key in tile 0, bias untouched in tile 1) is rearranged. The score is the same golden with
+    a zero bias, so it keeps the key's Dest and pack modelling.
+    """
+    tile = _ELEMENTS_PER_TILE
+    zero_bias = pair.clone()
+    zero_bias[tile:] = 0
+    score = generate_golden(
+        MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
+        zero_bias,
+        0,
+        1,
+        0,
+        32,
+        [64, 32],
+        golden_format,
+        dest_acc=dest_acc,
+        output_format=output_format,
+    )
+    key_chunk = key_chunk.flatten()
+    return torch.cat((score.flatten()[:tile], key_chunk[:tile]))
+
+
 def sfpu_binary(
     formats,
     dest_acc,
@@ -559,8 +615,12 @@ def sfpu_binary(
     approx_mode=ApproximationMode.No,
     dst_rounding_mode=DstRoundingMode.Default,
     check_contract=True,
+    vector_mode=VectorMode.RC,
 ):
-    """*unspecified_nonfinite_sign* compares a non-finite result by magnitude only.
+    """*vector_mode* selects the faces of the even (result) tile the op runs on; the
+    other faces keep the datacopied in0.
+
+    *unspecified_nonfinite_sign* compares a non-finite result by magnitude only.
 
     For the one case where the sign genuinely is not specified: a NaN the kernel generated,
     packed as a signed infinity through a pipeline too narrow to hold it, on Wormhole. The
@@ -725,8 +785,25 @@ def sfpu_binary(
         if isinstance(chunk, tuple):
             chunk, generated_nan = chunk
             generated_nan_chunks.append(generated_nan)
+        if mathop == MathOperation.SfpuMoeGateSqrtSoftplusAddBias:
+            chunk = _moe_gate_pair_golden(
+                generate_golden,
+                golden_src[offset : offset + elements_per_pair],
+                chunk,
+                golden_format,
+                dest_acc,
+                formats.output_format,
+            )
         golden_chunks.append(chunk.flatten())
     golden_tensor = torch.cat(golden_chunks)
+
+    if vector_mode != VectorMode.RC:
+        if mixed_formats or broadcast_type not in (None, LlkBroadcastType.None_):
+            raise ValueError(
+                "a partial vector_mode is modelled only for unbroadcast, same-format operands"
+            )
+        skipped = _skipped_result_faces(vector_mode, golden_tensor.numel())
+        golden_tensor[skipped] = golden_src.flatten().to(golden_tensor.dtype)[skipped]
 
     bcast = broadcast_type if broadcast_type else LlkBroadcastType.None_
 
@@ -746,20 +823,23 @@ def sfpu_binary(
         "test_name": "sources/sfpu_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(block_dimensions, block_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
             ITERATIONS(iterations),
             BROADCAST_TYPE(bcast),
             SFPU_BCAST_DIM(LlkBroadcastType.None_),
+            # Unread by sfpu_binary_test.cpp. Present so the report columns match the bcast kernel.
+            SFPU_BCAST_NORMALIZE(),
             SFPU_DST_ROUNDING_MODE(dst_rounding_mode),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
+            VECTOR_MODE(vector_mode),
         ],
         "runtimes": [
             TILE_COUNT(result_tile_cnt),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(0),
             OUT_ZERO_POINT(0),
@@ -874,6 +954,22 @@ DIV_SWEEP = dict(
     ),
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
 )
+# The SDPA running max calls binary_max_tile with VectorMode.C. R and C run on
+# the same-format bf16/fp32 rows only; the other format pairs stay on RC.
+_PARTIAL_VECTOR_MODE_FORMATS = input_output_formats(
+    [DataFormat.Float16_b, DataFormat.Float32], same=True
+)
+
+
+def _max_min_vector_modes(mathop, formats):
+    if (
+        mathop in (MathOperation.SfpuBinaryMax, MathOperation.SfpuBinaryMin)
+        and formats in _PARTIAL_VECTOR_MODE_FORMATS
+    ):
+        return [VectorMode.RC, VectorMode.R, VectorMode.C]
+    return [VectorMode.RC]
+
+
 FLOAT_EXTENDED_SWEEP = dict(
     formats=input_output_formats(
         [
@@ -889,6 +985,7 @@ FLOAT_EXTENDED_SWEEP = dict(
         MathOperation.SfpuBinaryRemainder,
     ],
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    vector_mode=_max_min_vector_modes,
 )
 MASK_SWEEP = dict(
     formats=_BF16_FP32_FORMATS,
@@ -1097,8 +1194,35 @@ def test_eltwise_binary_sfpu_div(formats, dest_acc, **run_kwargs):
     )
 
 
+# Every dividend class over both signed zeros; the random and nightly edge sweeps never
+# divide by -0. The golden flushes a subnormal dividend, so it gives NaN like 0 / 0.
+_DIV_BY_SIGNED_ZERO_PAIRS = [
+    (a, b)
+    for a in (0.0, -0.0, 1.5, -1.5, 1e-40, -1e-40, math.inf, -math.inf, math.nan)
+    for b in (0.0, -0.0)
+]
+
+
+# Float32 with a 32-bit Dest delivers -0.0 and subnormal operands to the SFPU intact.
+@parametrize(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=[DestAccumulation.Yes],
+)
+def test_eltwise_binary_sfpu_div_by_signed_zero(formats, dest_acc):
+    sfpu_binary(
+        formats,
+        dest_acc,
+        MathOperation.SfpuElwdiv,
+        src_A_override=_build_paired_tile_override(
+            _DIV_BY_SIGNED_ZERO_PAIRS, torch.float32
+        ),
+    )
+
+
 @parametrize(**FLOAT_EXTENDED_SWEEP)
-def test_eltwise_binary_sfpu_float_extended(formats, dest_acc, mathop, **run_kwargs):
+def test_eltwise_binary_sfpu_float_extended(
+    formats, dest_acc, mathop, vector_mode, **run_kwargs
+):
     # max/min (SFPSWAP) and fmod/remainder (fp32 reciprocal) binary kernels with no
     # dedicated production BinaryOp; driven through the same in-DST harness as add/sub.
     skip_if_32bit_input_without_dest_acc(formats, dest_acc)
@@ -1123,6 +1247,7 @@ def test_eltwise_binary_sfpu_float_extended(formats, dest_acc, mathop, **run_kwa
         dest_acc,
         mathop,
         broadcast_type=LlkBroadcastType.None_,
+        vector_mode=vector_mode,
         **run_kwargs,
     )
 
@@ -1373,6 +1498,48 @@ def test_eltwise_binary_sfpu_silu_glu(formats, dest_acc, mathop, **run_kwargs):
     )
 
 
+# The fused GLU kernels of the routed-expert SwiGLU (clamped_silu_glu_tile, situ_glu_tile) and
+# the MoE router's gate key (moe_gate_sqrt_softplus_add_bias_tile). Blackhole has the only
+# kernels. The GLUs round to bf16 in-kernel on a 16-bit Dest; the MoE gate needs a 32-bit Dest,
+# as does a Float32 input.
+FUSED_GLU_SWEEP = dict(
+    formats=_BF16_FP32_FORMATS,
+    mathop=[
+        MathOperation.SfpuClampedSiluGlu,
+        MathOperation.SfpuSituGlu,
+        MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
+    ],
+    dest_acc=lambda formats, mathop: (
+        [DestAccumulation.Yes]
+        if formats.input_format.is_32_bit()
+        or mathop == MathOperation.SfpuMoeGateSqrtSoftplusAddBias
+        else [DestAccumulation.No, DestAccumulation.Yes]
+    ),
+)
+
+# (tile0, tile1) uniform domains, the configs production compiles. GLUs, (gate, up): both signs,
+# past each clamp / softcap, and below where the logistic factor underflows; clamped_silu_glu
+# clamps gate above 10 and up to [-10, 10], situ_glu softcaps gate at beta 4 and up at beta 25.
+# MoE gate, (x, bias): x spans the softplus threshold at 20 and the router-logit range, bias is
+# the router's; both the score over x and the key over bias are checked.
+_FUSED_GLU_SPECS = {
+    MathOperation.SfpuClampedSiluGlu: ((-110.0, 20.0), (-20.0, 20.0)),
+    MathOperation.SfpuSituGlu: ((-110.0, 20.0), (-60.0, 60.0)),
+    MathOperation.SfpuMoeGateSqrtSoftplusAddBias: ((-30.0, 40.0), (-2.0, 2.0)),
+}
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(**FUSED_GLU_SWEEP)
+def test_eltwise_binary_sfpu_fused_glu(formats, dest_acc, mathop, **run_kwargs):
+    spec_A, spec_B = (
+        StimuliSpec(distribution=DistributionKind.UNIFORM, low=low, high=high)
+        for low, high in _FUSED_GLU_SPECS[mathop]
+    )
+    sfpu_binary(formats, dest_acc, mathop, spec_A=spec_A, spec_B=spec_B, **run_kwargs)
+
+
 # dest_acc stays an axis: a single-axis `parametrize` hands pytest 1-tuples, which `--op` cannot
 # read, so this is the same shape as test_eltwise_binary_sfpu_int_uniform.
 @parametrize(mathop=[MathOperation.SfpuXlogy], dest_acc=[DestAccumulation.Yes])
@@ -1472,21 +1639,24 @@ def _run_sfpu_binary_word_pairs(
         "test_name": "sources/sfpu_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
             ITERATIONS(iterations),
             BROADCAST_TYPE(LlkBroadcastType.None_),
             SFPU_BCAST_DIM(LlkBroadcastType.None_),
+            # Unread by sfpu_binary_test.cpp. Present so the report columns match the bcast kernel.
+            SFPU_BCAST_NORMALIZE(),
             # The shared math driver reads this for every op. These ops do not use it.
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(zero_point_bits),
             OUT_ZERO_POINT(out_zero_point_bits),
@@ -2911,20 +3081,23 @@ def _run_sfpu_add_top_row(
         "test_name": "sources/sfpu_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
             ITERATIONS(iterations),
             BROADCAST_TYPE(LlkBroadcastType.None_),
             SFPU_BCAST_DIM(LlkBroadcastType.None_),
+            # Unread by sfpu_binary_test.cpp. Present so the report columns match the bcast kernel.
+            SFPU_BCAST_NORMALIZE(),
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(False),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(0),
             OUT_ZERO_POINT(0),
@@ -3031,8 +3204,8 @@ def test_eltwise_binary_sfpu_add_top_row_int32_across_zero(formats, dest_acc, ma
 # =============================================================================
 # Broadcast kernel
 #
-# SFPU binary with row/column broadcast (BCAST_COL / BCAST_ROW). Uses its own
-# 3-tile kernel source (sources/sfpu_binary_bcast_test.cpp) with a custom init
+# SFPU binary with row/column broadcast (BCAST_COL / BCAST_ROW), and the normalize
+# forms. Uses its own kernel source (sources/sfpu_binary_bcast_test.cpp) with a custom init
 # and full-tile driver; InstrModLoadStore::DEFAULT works for any float dest
 # format (compute is FP32). Unpack is always BroadcastType::NONE; the dim lives
 # in dest as SFPU_BCAST_DIM, not unpack BROADCAST_TYPE.
@@ -3066,6 +3239,77 @@ BCAST_SWEEP = dict(
 )
 
 
+# The layernorm / groupnorm (Welford) forms of the same kernel file, (x - mean) * inv_std with the
+# statistics broadcast from column 0 (or element [0, 0] for Scalar), in place on the data tile:
+# sfpu_normalize_bcast_col, _col_two_tiles (two data tiles), sfpu_residual_normalize_bcast_col
+# ((x + residual - mean) * inv_std) and sfpu_normalize_bcast_scalar. "None" is the plain bcast.
+# Each value is the kernel's constant of that form (NORMALIZE_NONE .. NORMALIZE_SCALAR in
+# sources/sfpu_binary_bcast_test.cpp): change both sides together.
+_BCAST_NORMALIZE_VALUES = {
+    "None": 0,  # NORMALIZE_NONE
+    "Col": 1,  # NORMALIZE_COL
+    "ColTwoTiles": 2,  # NORMALIZE_COL_TWO_TILES
+    "ResidualCol": 3,  # RESIDUAL_NORMALIZE_COL
+    "Scalar": 4,  # NORMALIZE_SCALAR
+}
+
+
+@dataclass
+class SFPU_BCAST_NORMALIZE(TemplateParameter):
+    """Selects the form sources/sfpu_binary_bcast_test.cpp runs (BCAST_NORMALIZE)."""
+
+    sfpu_bcast_normalize: str = "None"
+
+    def convert_to_cpp(self) -> str:
+        value = _BCAST_NORMALIZE_VALUES[self.sfpu_bcast_normalize]
+        return f"constexpr std::uint32_t BCAST_NORMALIZE = {value};"
+
+
+# The compute API requires a 32-bit Dest. Float16_b inputs reach it through SrcA, Float32
+# unpacks to Dest. Statistics are drawn as Welford leaves them: any mean, inv_std > 0.
+NORMALIZE_BCAST_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float32, DataFormat.Float16_b], same=True),
+    sfpu_bcast_normalize=["Col", "ColTwoTiles", "ResidualCol", "Scalar"],
+    # The kernel reads no mathop. A subtract-then-scale: SfpuElwsub labels the report row and
+    # lets the SFPU report's mathop selection pick these ids.
+    mathop=[MathOperation.SfpuElwsub],
+    dest_acc=[DestAccumulation.Yes],
+)
+
+
+def _normalize_bcast_stimuli(formats, variant):
+    """_sfpu_binary_bcast_stimuli's tuple for a normalize form: data tiles (buffer_A) and
+    [mean, inv_std] tiles (buffer_B)."""
+    gen = torch.Generator().manual_seed(0)
+    dtype = format_dict[formats.input_format]
+    data_tiles = 2 if variant in ("ColTwoTiles", "ResidualCol") else 1
+    data = torch.empty(data_tiles, 32, 32).uniform_(-4.0, 4.0, generator=gen).to(dtype)
+    mean = torch.empty(32, 32).uniform_(-1.0, 1.0, generator=gen).to(dtype)
+    inv_std = torch.empty(32, 32).uniform_(0.25, 2.0, generator=gen).to(dtype)
+    stats = torch.stack((mean, inv_std))
+
+    # The SFPU's float32 sequence: x + residual, then + (-mean), then * inv_std.
+    x = data.to(torch.float32)
+    if variant == "Scalar":
+        m, s = mean[0, 0].float(), inv_std[0, 0].float()
+    else:
+        m, s = mean[:, :1].float(), inv_std[:, :1].float()
+    inputs = [x[0] + x[1]] if variant == "ResidualCol" else list(x)
+    golden = torch.stack([(t - m) * s for t in inputs])
+
+    def tilize(tiles, fmt):
+        return tilize_block(tiles.flatten(), [32 * len(tiles), 32], fmt).flatten()
+
+    return (
+        tilize(data, formats.input_format),
+        tilize(stats, formats.input_format),
+        tilize(golden, formats.output_format),
+        len(data),
+        len(stats),
+        len(golden),
+    )
+
+
 def _golden_sfpu_binary_bcast(
     src_A: torch.Tensor,
     src_B: torch.Tensor,
@@ -3097,6 +3341,7 @@ def _run_sfpu_binary_bcast(
     dest_acc,
     *,
     src_B_override=None,
+    normalize="None",
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -3106,28 +3351,12 @@ def _run_sfpu_binary_bcast(
 ):
     input_dimensions = [32, 32]
 
-    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
-        stimuli_format_A=formats.input_format,
-        input_dimensions_A=input_dimensions,
-        stimuli_format_B=formats.input_format,
-        input_dimensions_B=input_dimensions,
-    )
-
-    # The broadcast operand is the one tile in buffer_B; an explicit src_B controls it fully.
-    if src_B_override is not None:
-        if src_B_override.numel() != src_B.numel():
-            raise ValueError("SFPU bcast override must be exactly one tile")
-        src_B = src_B_override.to(src_B.dtype).flatten()
-
-    # Bfp8_b stimuli are effectively Float16_b in dest after unpack; golden
-    # computes and tilizes at that precision to match.
-    golden_format = (
-        DataFormat.Float16_b
-        if formats.input_format == DataFormat.Bfp8_b
-        else formats.input_format
-    )
-    golden_tensor = _golden_sfpu_binary_bcast(
-        src_A, src_B, broadcast_type, _BCAST_BINARY_OPS[mathop], golden_format
+    stimuli_A, stimuli_B, golden_tensor, tile_cnt_A, tile_cnt_B, tile_cnt_res = (
+        _normalize_bcast_stimuli(formats, normalize)
+        if normalize != "None"
+        else _sfpu_binary_bcast_stimuli(
+            formats, broadcast_type, mathop, input_dimensions, src_B_override
+        )
     )
 
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
@@ -3144,35 +3373,37 @@ def _run_sfpu_binary_bcast(
         "test_name": "sources/sfpu_binary_bcast_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
             ITERATIONS(iterations),
             BROADCAST_TYPE(LlkBroadcastType.None_),
             SFPU_BCAST_DIM(broadcast_type),
+            SFPU_BCAST_NORMALIZE(normalize),
             # Unread by this kernel. Present so the report columns match sfpu_binary.
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(False),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A + tile_cnt_B),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(0),
             # Unread by this kernel. Present so the report columns match sfpu_binary.
             OUT_ZERO_POINT(0),
         ],
         "variant_stimuli": StimuliConfig(
-            tilize_block(src_A, input_dimensions, formats.input_format).flatten(),
+            stimuli_A,
             formats.input_format,
-            tilize_block(src_B, input_dimensions, formats.input_format).flatten(),
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
-            tile_count_res=1,
+            tile_count_res=tile_cnt_res,
         ),
         "dest_acc": dest_acc,
         "unpack_to_dest": unpack_to_dest,
@@ -3201,6 +3432,43 @@ def _run_sfpu_binary_bcast(
     assert_against_contract(mathop, formats, dest_acc, golden_tensor, res_tensor)
 
 
+def _sfpu_binary_bcast_stimuli(
+    formats, broadcast_type, mathop, input_dimensions, src_B_override
+):
+    """Tilized buffer_A / buffer_B stimuli, the golden and the A / B / result tile counts of the plain bcast."""
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+    )
+
+    # The broadcast operand is the one tile in buffer_B; an explicit src_B controls it fully.
+    if src_B_override is not None:
+        if src_B_override.numel() != src_B.numel():
+            raise ValueError("SFPU bcast override must be exactly one tile")
+        src_B = src_B_override.to(src_B.dtype).flatten()
+
+    # Bfp8_b stimuli are effectively Float16_b in dest after unpack; golden
+    # computes and tilizes at that precision to match.
+    golden_format = (
+        DataFormat.Float16_b
+        if formats.input_format == DataFormat.Bfp8_b
+        else formats.input_format
+    )
+    golden_tensor = _golden_sfpu_binary_bcast(
+        src_A, src_B, broadcast_type, _BCAST_BINARY_OPS[mathop], golden_format
+    )
+    return (
+        tilize_block(src_A, input_dimensions, formats.input_format).flatten(),
+        tilize_block(src_B, input_dimensions, formats.input_format).flatten(),
+        golden_tensor,
+        tile_cnt_A,
+        tile_cnt_B,
+        1,
+    )
+
+
 @parametrize(**BCAST_SWEEP)
 def test_eltwise_binary_sfpu_bcast(
     formats,
@@ -3220,6 +3488,26 @@ def test_eltwise_binary_sfpu_bcast(
         dest_acc = DestAccumulation.Yes
 
     _run_sfpu_binary_bcast(formats, sfpu_bcast_dim, mathop, dest_acc, **run_kwargs)
+
+
+@parametrize(**NORMALIZE_BCAST_SWEEP)
+def test_eltwise_binary_sfpu_normalize_bcast(
+    formats, sfpu_bcast_normalize, mathop, dest_acc, **run_kwargs
+):
+    # The kernel reads neither the mathop nor (beyond its init) the bcast dim; they label the
+    # report row: a subtract-then-scale, broadcast from a column or a scalar.
+    _run_sfpu_binary_bcast(
+        formats,
+        (
+            LlkBroadcastType.Scalar
+            if sfpu_bcast_normalize == "Scalar"
+            else LlkBroadcastType.Column
+        ),
+        mathop,
+        dest_acc,
+        normalize=sfpu_bcast_normalize,
+        **run_kwargs,
+    )
 
 
 # BCAST_COL loads the even columns, so SFPU lanes 1..7 hold the discarded tile columns 2, 4, ..., 14;
@@ -3265,3 +3553,300 @@ def test_eltwise_binary_sfpu_bcast_col_nonfinite_ignored_columns(
         src_B_override=_column_vector_with_nonfinite_ignored_columns(),
         **run_kwargs,
     )
+
+
+# =============================================================================
+# Shallow depth
+# =============================================================================
+# The family sweeps above fill Dest. [64, 32] is one in0/in1 pair: one result tile, production
+# depth 1, and two operand tiles, the tile_cnt of the Quasar twins. [128, 32] is two pairs:
+# sharded depth 2. Shared with perf_eltwise_binary_sfpu.py.
+SHALLOW_DIMENSIONS = [[64, 32], [128, 32]]
+_SHALLOW_FLOAT_FORMATS = input_output_formats(
+    [DataFormat.Float16_b, DataFormat.Float32], same=True
+)
+
+FLOAT_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    broadcast_type=[LlkBroadcastType.None_],
+    mathop=[
+        MathOperation.SfpuElwadd,
+        MathOperation.SfpuElwmul,
+        MathOperation.SfpuCopyDest,
+    ],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+DIV_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+ATAN2_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    mathop=[MathOperation.SfpuAtan2],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+MAX_MIN_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    mathop=[MathOperation.SfpuBinaryMax, MathOperation.SfpuBinaryMin],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+# The Int32 ops of the Quasar int sweep, without Gcd and Lcm.
+INT_SHALLOW_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Int32]),
+    mathop=[
+        MathOperation.SfpuElwadd,
+        MathOperation.SfpuMulInt32,
+        MathOperation.SfpuElwLt,
+        MathOperation.SfpuElwGt,
+        MathOperation.SfpuElwLe,
+        MathOperation.SfpuElwGe,
+        MathOperation.SfpuCopyDest,
+    ],
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+
+
+@parametrize(**FLOAT_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_float_shallow(
+    formats, dest_acc, mathop, broadcast_type, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_float(
+        formats,
+        dest_acc,
+        mathop,
+        broadcast_type,
+        input_dimensions=input_dimensions,
+        **run_kwargs,
+    )
+
+
+@parametrize(**DIV_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_div_shallow(
+    formats, dest_acc, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_div(
+        formats, dest_acc, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+@parametrize(**ATAN2_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_atan2_shallow(
+    formats, dest_acc, mathop, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_atan2(
+        formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+@parametrize(**MAX_MIN_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_max_min_shallow(
+    formats, dest_acc, mathop, input_dimensions, **run_kwargs
+):
+    # Skip here as well as in the wrapped driver: the accuracy-budget gate reads each
+    # driver's own source for its skip predicates.
+    skip_if_32bit_input_without_dest_acc(formats, dest_acc)
+    test_eltwise_binary_sfpu_float_extended(
+        formats,
+        dest_acc,
+        mathop,
+        VectorMode.RC,
+        input_dimensions=input_dimensions,
+        **run_kwargs,
+    )
+
+
+@parametrize(**INT_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_int_shallow(
+    formats, dest_acc, mathop, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_int(
+        formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+# fmod edges, Float32 into a 32-bit Dest (the pipeline that delivers -0.0, subnormals, inf and NaN to the SFPU intact).
+_FMOD_TINY = torch.finfo(torch.float32).tiny
+_FMOD_IEEE_CASES = {
+    # sign combinations, exact multiples (zero result) and non-multiples
+    "signs": [
+        (a, b)
+        for a in (-7.0, -6.0, -5.5, -4.0, -1.0, 1.0, 4.0, 5.5, 6.0, 7.0)
+        for b in (2.0, -2.0, 3.0, -3.0, 0.5, -0.5)
+    ],
+    # a == +-b, a == -b, a below / above b
+    "equal_opposite_smaller": [
+        (3.0, 3.0),
+        (-3.0, -3.0),
+        (3.0, -3.0),
+        (-3.0, 3.0),
+        (1.0, 3.0),
+        (-1.0, 3.0),
+        (3.0, 1.0),
+        (-3.0, 1.0),
+    ],
+    # -0.0 and +0.0 dividends; zero results keep the sign of a
+    "zero_dividend": [
+        (a, b) for a in (0.0, -0.0) for b in (2.0, -2.0, 0.5, 7.25, 1e30, -1e30)
+    ],
+    # quotient around the reciprocal-error scale: just below and above integer multiples
+    "near_multiple": [
+        (2.9999998, 1.0),
+        (3.0000002, 1.0),
+        (-2.9999998, 1.0),
+        (-3.0000002, 1.0),
+        (0.99999994, 1.0),
+        (1.0000001, 1.0),
+        (0.99999994, 0.33333334),
+        (6.0, 2.0000002),
+        (6.0, 1.9999999),
+    ],
+}
+
+# Characterization, not a spec: these pin the current non-IEEE results as a regression tripwire, and the listed
+# behaviors are accepted, not endorsed. a == b gives a zero with the sign of a for inf/inf, NaN/NaN and -0/-0 (0/0 is NaN), a NaN operand or
+# a zero divisor with a != b gives NaN, a finite a over an infinite b gives NaN (torch gives a), and quotients above
+# about 2^22 lose the remainder. Each entry is (a bits, b bits, result bits); NaN matches any NaN, zero sign is
+# compared. The result takes the sign of a (copysgn), also for the wrong magnitudes of large quotients and for a == b.
+_FMOD_PINNED_CASES = {
+    "zero_divisor": [
+        (0x3F800000, 0x00000000, 0x7FC00000),
+        (0x3F800000, 0x80000000, 0x7FC00000),
+        (0xBF800000, 0x00000000, 0x7FC00000),
+        (0xBF800000, 0x80000000, 0x7FC00000),
+        (0x40B00000, 0x00000000, 0x7FC00000),
+        (0x40B00000, 0x80000000, 0x7FC00000),
+        (0x00000000, 0x00000000, 0x7FC00000),
+        (0x00000000, 0x80000000, 0x7FC00000),
+        (0x80000000, 0x00000000, 0x7FC00000),
+        (0x80000000, 0x80000000, 0x80000000),
+    ],
+    "inf_dividend": [
+        (0x7F800000, 0x40000000, 0x7FC00000),
+        (0x7F800000, 0xC0000000, 0x7FC00000),
+        (0x7F800000, 0x3F000000, 0x7FC00000),
+        (0x7F800000, 0x7F800000, 0x00000000),
+        (0x7F800000, 0xFF800000, 0x7FC00000),
+        (0xFF800000, 0x40000000, 0x7FC00000),
+        (0xFF800000, 0xC0000000, 0x7FC00000),
+        (0xFF800000, 0x3F000000, 0x7FC00000),
+        (0xFF800000, 0x7F800000, 0x7FC00000),
+        (0xFF800000, 0xFF800000, 0x80000000),
+    ],
+    "inf_divisor": [
+        (0x40B00000, 0x7F800000, 0x7FC00000),
+        (0x40B00000, 0xFF800000, 0x7FC00000),
+        (0xC0B00000, 0x7F800000, 0x7FC00000),
+        (0xC0B00000, 0xFF800000, 0x7FC00000),
+        (0x0DA24260, 0x7F800000, 0x7FC00000),
+        (0x0DA24260, 0xFF800000, 0x7FC00000),
+        (0x00000000, 0x7F800000, 0x7FC00000),
+        (0x00000000, 0xFF800000, 0x7FC00000),
+        (0x7F61B1E6, 0x7F800000, 0x7FC00000),
+        (0x7F61B1E6, 0xFF800000, 0x7FC00000),
+    ],
+    "nan_operand": [
+        (0x7FC00000, 0x40000000, 0x7FC00000),
+        (0x40000000, 0x7FC00000, 0x7FC00000),
+        (0x7FC00000, 0x7FC00000, 0x00000000),
+        (0x7FC00000, 0x00000000, 0x7FC00000),
+        (0x00000000, 0x7FC00000, 0x7FC00000),
+        (0x7F800000, 0x7FC00000, 0x7FC00000),
+    ],
+    "subnormal": [
+        (0x000116C2, 0x40000000, 0x00000000),
+        (0x800116C2, 0x40000000, 0x80000000),
+        (0x40000000, 0x000116C2, 0x7FC00000),
+        (0xC0000000, 0x800116C2, 0x7FC00000),
+        (0x000116C2, 0x000116C2, 0x00000000),
+        (0x00800000, 0x40000000, 0x00800000),
+        (0x40000000, 0x00800000, 0x00000000),
+        (0x01000000, 0x00800000, 0x00000000),
+    ],
+    "large_quotient": [
+        (0x4A800002, 0x3F800000, 0x00000000),
+        (0x4B000001, 0x3F800000, 0x00000000),
+        (0x4B800001, 0x3F800000, 0x00000000),
+        (0xCA800002, 0x3F800000, 0x80000000),
+        (0x501502F9, 0x40400000, 0x43FD0000),
+        (0xD01502F9, 0x40400000, 0xC3FD0000),
+        (0x60AD78EC, 0x40E00000, 0x54000000),
+        (0x7F61B1E6, 0x3F8CCCCD, 0x73200000),
+        (0x7F61B1E6, 0x012355E6, 0x7F800000),
+        (0x4B400001, 0x40400000, 0x3F800000),
+    ],
+    "extreme_normals": [
+        (0x7F7FFFFF, 0x7F7FFFFF, 0x00000000),
+        (0x7F7FFFFF, 0x3F800000, 0x00000000),
+        (0xFF7FFFFF, 0x7149F2CA, 0xF2A6C1A7),
+        (0x00800000, 0x00800000, 0x00000000),
+        (0x00800000, 0x01000000, 0x00800000),
+        (0x01400000, 0x01000000, 0x00800000),
+        (0x3F800000, 0x7F7FFFFF, 0x3F800000),
+        (0xBF800000, 0x7F7FFFFF, 0xBF800000),
+    ],
+}
+
+
+def _fmod_edge_run(pairs):
+    src = _build_paired_tile_override(pairs, torch.float32)
+    res, _ = sfpu_binary(
+        input_output_formats([DataFormat.Float32])[0],
+        DestAccumulation.Yes,
+        MathOperation.SfpuBinaryFmod,
+        src_A_override=src,
+        input_dimensions=_EXACT_DIMS,
+        check_contract=False,
+    )
+    return (
+        src[:_ELEMENTS_PER_TILE],
+        src[_ELEMENTS_PER_TILE:],
+        res[:_ELEMENTS_PER_TILE].to(torch.float32),
+    )
+
+
+def _fmod_same_bits_or_nan(got, want):
+    # Bit-exact, zero sign included; NaNs match any NaN (the payload is unspecified).
+    both_nan = torch.isnan(got) & torch.isnan(want)
+    return (fp32_bits_as_int32(got) == fp32_bits_as_int32(want)) | both_nan
+
+
+def _fmod_report(name, a, b, got, want, same):
+    bad = (~same).nonzero().flatten().tolist()
+    assert not bad, f"fmod {name}: {len(bad)} lanes differ, first " + ", ".join(
+        f"fmod({float(a[i])!r}, {float(b[i])!r}) got {float(got[i])!r} want {float(want[i])!r}"
+        for i in bad[:8]
+    )
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@pytest.mark.parametrize("case", list(_FMOD_IEEE_CASES))
+def test_eltwise_binary_sfpu_fmod_edges(case):
+    # Against torch.fmod, subnormal operands read as zero, zero sign compared, NaNs by value.
+    a, b, got = _fmod_edge_run(_FMOD_IEEE_CASES[case])
+    a, b = (
+        torch.where(x.abs() < _FMOD_TINY, torch.copysign(torch.zeros_like(x), x), x)
+        for x in (a, b)
+    )
+    want = torch.fmod(a, b)
+    _fmod_report(case, a, b, got, want, _fmod_same_bits_or_nan(got, want))
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@pytest.mark.parametrize("case", list(_FMOD_PINNED_CASES))
+def test_eltwise_binary_sfpu_fmod_edges_pinned(case):
+    table = _FMOD_PINNED_CASES[case]
+    pairs = [tuple(_fp32_from_bits([w]).item() for w in row[:2]) for row in table]
+    a, b, got = _fmod_edge_run(pairs)
+    expected = {(row[0], row[1]): row[2] for row in table}
+    a_bits, b_bits = (
+        fp32_bits_as_int32(x).to(torch.int64) & 0xFFFFFFFF for x in (a, b)
+    )
+    want = _fp32_from_bits([expected[(int(x), int(y))] for x, y in zip(a_bits, b_bits)])
+    _fmod_report(case, a, b, got, want, _fmod_same_bits_or_nan(got, want))

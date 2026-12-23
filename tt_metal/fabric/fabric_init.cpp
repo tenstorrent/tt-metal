@@ -10,7 +10,7 @@
 #include "tt_metal/fabric/fabric_builder.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
 #include "tt_metal/fabric/mcast_reverse_tree.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
@@ -108,6 +108,9 @@ void exchange_fabric_router_channel_layouts(tt::tt_metal::MetalEnvImpl& env_impl
 std::unique_ptr<tt::tt_metal::Program> compile_fabric_program(
     tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::IDevice* device, FabricDeviceBuild build) {
     build.builder->create_kernels();
+    if (env_impl.get_control_plane().get_fabric_context().get_rtoptions().get_generate_fabric_manifest()) {
+        build.builder->publish_manifest_chip();
+    }
     build.program->impl().compile(
         device, env_impl.get_control_plane().get_fabric_context().get_rtoptions().get_fast_dispatch());
     return std::move(build.program);
@@ -115,7 +118,7 @@ std::unique_ptr<tt::tt_metal::Program> compile_fabric_program(
 
 void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::IDevice* device) {
     auto soc_desc = env_impl.get_cluster().get_soc_desc(device->id());
-    if (soc_desc.arch == tt::ARCH::QUASAR &&
+    if (soc_desc.get_arch() == tt::ARCH::QUASAR &&
         soc_desc.get_arch_descriptor().get_ip_variant() == tt::IpVariant::HORIZON) {
         return;  // Horizon uses crossbar; no ERISC cores to configure.
     }

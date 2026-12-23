@@ -8,6 +8,7 @@
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +32,7 @@ int main() {
         auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
         // Submit work via the mesh command queue: uploads/downloads and program execution.
-        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 
         // Define some constants that will be used throughout the program.
         // * Processing 64 tiles
@@ -41,6 +42,9 @@ int main() {
         constexpr uint32_t elements_per_tile = tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
         constexpr uint32_t tile_size_bytes = sizeof(bfloat16) * elements_per_tile;
         constexpr uint32_t dram_buffer_size = tile_size_bytes * n_tiles;
+        // Each input is a row-major matrix that is one tile high and n_tiles tiles wide.
+        constexpr uint32_t n_rows = tt::constants::TILE_HEIGHT;
+        constexpr uint32_t n_cols = n_tiles * tt::constants::TILE_WIDTH;
 
         // Configure mesh buffers. Use single-tile page size so transfers operate tile-by-tile.
         distributed::DeviceLocalBufferConfig dram_config{
@@ -141,13 +145,18 @@ int main() {
         constexpr float val_to_add = -1.0f;
         std::vector<bfloat16> b_data(elements_per_tile * n_tiles, bfloat16(val_to_add));
 
+        // The device works on 32x32 tiles, each stored as four 16x16 faces, so convert both inputs from row-major to
+        // that tiled layout before the upload. a_data stays row-major for the golden check below.
+        std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
+        std::vector<bfloat16> b_tiled = tilize_nfaces(b_data, n_rows, n_cols);
+
         // Upload the data from host to the device. The final argument is set to false. This indicates to Metalium that
         // the upload is non-blocking, an upload will be launched, but the function will return immediately, before the
         // upload is complete. This is useful for performance reasons, as it allows the host to continue while the
         // upload is in progress. Note that the host is responsible for ensuring that the upload is complete before the
         // memory holding the data is freed.
-        distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_data, /*blocking=*/false);
-        distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b_data, /*blocking=*/false);
+        distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_tiled, /*blocking=*/false);
+        distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b_tiled, /*blocking=*/false);
 
         // Set the runtime arguments for the kernels. This also registers the kernels with the program.
         SetRuntimeArgs(program, reader, core, {src0_dram_buffer->address(), src1_dram_buffer->address(), n_tiles});
@@ -165,6 +174,8 @@ int main() {
         // The vector is automatically resized to fit the data.
         std::vector<bfloat16> result_vec;
         distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, /*blocking*/ true);
+        // The result comes back in the tiled layout. Convert it back to row-major to compare it with a_data.
+        result_vec = untilize_nfaces(result_vec, n_rows, n_cols);
 
         // Compare the result with the input. The result should be the input plus val_to_add.
         constexpr float eps = 1e-2f; // loose tolerance because of the nature of bfloat16
