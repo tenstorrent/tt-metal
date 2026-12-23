@@ -48,22 +48,6 @@ namespace sfpu {
 constexpr std::uint32_t FP32_EXP_BIAS = 127;
 
 /**
- * @brief Constants of the ln(x) cubic used by _calculate_log_body_ / _init_log_.
- *
- * Minimax cubic for ln(x) on [1, 2), x * (x * (x * A + B) + C) + D, max |error| 4.4e-04.
- * _init_log_ holds LN2, A and B in vConstFloatPrgm0-2. C and D are bound by the caller to a
- * vFloat outside its row loop so they stay in an LREG: sfpi 7.83.0 reloads a non-16-bit-exact
- * fp32 literal with an SFPLOADI pair at every use.
- */
-struct LogPoly {
-    static constexpr float LN2 = 0.69314718f;
-    static constexpr float A = 0.10968964f;
-    static constexpr float B = -0.72910421f;
-    static constexpr float C = 2.11263230f;
-    static constexpr float D = -1.49277612f;
-};
-
-/**
  * @brief Constants of the ln(x) cubic used by _calculate_log_body_no_init_, which owns no
  * program constant register.
  *
@@ -78,132 +62,6 @@ struct LogPolyNoInit {
     static constexpr float C = 0x2.4f5388p+0f;
     static constexpr float D = 0x1.952992p+0f;
 };
-
-/**
- * @brief ln(in) from the cubic on the mantissa plus exponent * ln2, before the ln(0) = -inf fixup.
- *
- * @param in: Input value.
- * @param c: LogPoly::C, bound by the caller outside its row loop.
- * @param d: LogPoly::D, bound by the caller outside its row loop.
- * @note Call @ref _init_log_ before this function; it reads vConstFloatPrgm0-2.
- */
-sfpi_inline sfpi::vFloat _calculate_log_series_(const sfpi::vFloat in, const sfpi::vFloat c, const sfpi::vFloat d) {
-    ////////////////////////////
-    // "normalize to calculation range"
-    ////////////////////////////
-    sfpi::vFloat x = setexp(in, FP32_EXP_BIAS);  // rescale in to [1, 2)
-
-    ////////////////////////////
-    // Minimax cubic approximation of ln(x) on x in [1, 2), Horner form:
-    // x * (x * (x * A + B) + C) + D, see LogPoly
-    ////////////////////////////
-    sfpi::vFloat a = sfpi::vConstFloatPrgm1;
-    sfpi::vFloat b = sfpi::vConstFloatPrgm2;
-    sfpi::vFloat series_result = x * (x * (x * a + b) + c) + d;
-
-    ////////////////////////////
-    // Convert exponent to float
-    ////////////////////////////
-    auto exp = sfpi::convert<sfpi::vSMag>(sfpi::exexp(in));
-
-    sfpi::vFloat expf = sfpi::convert<sfpi::vFloat>(exp, sfpi::RoundMode::Nearest);
-    sfpi::vFloat vConstLn2 = sfpi::vConstFloatPrgm0;
-    return expf * vConstLn2 + series_result;  // exp correction: ln(1+x) + exp*ln(2)
-}
-
-/**
- * @brief One row of ln(x) in place in Dest.
- *
- * The zero test is bitwise, so -0.0 is not mapped to -inf: XLOGY turns -0.0 into NaN before
- * calling, _calculate_log_ returns a finite value for it. On a 32-bit Dest, a caller that
- * holds a sign-clear operand in a register can use @ref _calculate_log_body_on_reg_ instead;
- * see its @note for where the two differ.
- *
- * @param c: LogPoly::C, bound outside the caller's row loop.
- * @param d: LogPoly::D, bound outside the caller's row loop.
- * @param dst_idx: Dest tile index of the row.
- * @note Call @ref _init_log_ first.
- */
-sfpi_inline void _calculate_log_body_(const sfpi::vFloat c, const sfpi::vFloat d, const std::uint32_t dst_idx = 0) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
-
-    sfpi::vFloat in = sfpi::dst_reg[dst_idx * dst_tile_size_sfpi];
-    sfpi::vFloat result = _calculate_log_series_(in, c, d);
-
-    ////////////////////////////
-    // Base case when input is 0. ln(0) = -inf (bitwise test, -0.0 is not selected; see above)
-    ////////////////////////////
-    v_if(in == 0.0F) { result = -std::numeric_limits<float>::infinity(); }
-    v_endif;
-
-    sfpi::dst_reg[dst_idx * dst_tile_size_sfpi] = result;
-}
-
-/**
- * @brief ln(in) of a value already held in a register, with no Dest load or store.
- *
- * Same arithmetic as _calculate_log_body_, for a caller that holds its operand in a register
- * and would otherwise store it to Dest, run the in-place body and reload the result (two
- * SFPSTOREs and two SFPLOADs per row).
- *
- * The -inf lane is every input whose biased exponent is 0: +-0 *and* the denormals. For a
- * sign-clear input that is what the Dest round trip it replaces produces: on a 32-bit Dest the
- * round trip flushes a denormal to a zero of the same sign (measured on Wormhole: xlogy(1, y)
- * reads -inf for y = 0x00000001 and 0x007FFFFF), so the in-place body sees +0 there. An
- * `in == 0.0F` test would instead return a finite value for a denormal (about -88.0..-87.3
- * for a positive one: setexp gives 1.m and exexp the raw 0 - 127, since SFPEXEXP does not
- * normalize).
- *
- * @param in: Input value.
- * @param c: LogPoly::C, bound outside the caller's row loop.
- * @param d: LogPoly::D, bound outside the caller's row loop.
- * @note Call @ref _init_log_ first.
- * @note Equivalent to the store / _calculate_log_body_ / reload round trip only on a 32-bit
- *       Dest and for sign-clear inputs. On a 16-bit Dest the store also truncates the log
- *       before the reload. For -0.0 and a negative denormal (flushed to -0.0) the in-place
- *       body's bitwise zero test misses, so the round trip returns a finite value where this
- *       body returns -inf. XLOGY stays bit-identical only because its `in1 < 0.0f` guard
- *       overwrites those lanes with NaN.
- */
-sfpi_inline sfpi::vFloat _calculate_log_body_on_reg_(
-    const sfpi::vFloat in, const sfpi::vFloat c, const sfpi::vFloat d) {
-    sfpi::vFloat result = _calculate_log_series_(in, c, d);
-
-    v_if(sfpi::exexp(in, sfpi::ExponentMode::Biased) == 0) { result = -std::numeric_limits<float>::infinity(); }
-    v_endif;
-
-    return result;
-}
-
-/**
- * @brief One row of log_base(x) = ln(x) * base_scale in place in Dest.
- *
- * The ln(0) = -inf fixup is applied after the scaling. Same bitwise zero test as
- * _calculate_log_body_, so -0.0 is not mapped to -inf.
- *
- * @param c: LogPoly::C, bound outside the caller's row loop.
- * @param d: LogPoly::D, bound outside the caller's row loop.
- * @param base_scale: 1/ln(base), bound outside the caller's row loop.
- * @param dst_idx: Dest tile index of the row.
- * @note Call @ref _init_log_ first.
- */
-sfpi_inline void _calculate_log_with_base_body_(
-    const sfpi::vFloat c, const sfpi::vFloat d, const sfpi::vFloat base_scale, const std::uint32_t dst_idx = 0) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
-
-    sfpi::vFloat in = sfpi::dst_reg[dst_idx * dst_tile_size_sfpi];
-    sfpi::vFloat result = _calculate_log_series_(in, c, d) * base_scale;
-
-    ////////////////////////////
-    // Base case when input is 0. ln(0) = -inf (bitwise test, -0.0 is not selected)
-    ////////////////////////////
-    v_if(in == 0.0F) { result = -std::numeric_limits<float>::infinity(); }
-    v_endif;
-
-    sfpi::dst_reg[dst_idx * dst_tile_size_sfpi] = result;
-}
 
 /**
  * @brief ln(base) without any program constant register.
@@ -249,51 +107,6 @@ sfpi_inline sfpi::vFloat _calculate_log_body_no_init_(sfpi::vFloat base, const L
  */
 sfpi_inline sfpi::vFloat _calculate_log_body_no_init_(sfpi::vFloat base) {
     return _calculate_log_body_no_init_(base, LogPolyNoInit::LN2, LogPolyNoInit::D);
-}
-
-/**
- * @brief ln(x), or log_base(x) when HAS_BASE_SCALING, on iterations rows of Dest in place.
- *
- * C, D and the base scale are bound once here and stay in LREGs across the row loop.
- * -0.0 is not mapped to -inf (bitwise zero test).
- *
- * @tparam APPROXIMATION_MODE: Unused.
- * @tparam HAS_BASE_SCALING: Multiply ln(x) by the base scale, values = <true/false>
- * @tparam ITERATIONS: Unused; the row count is the runtime iterations argument.
- * @param iterations: Number of Dest rows to process.
- * @param log_base_scale_factor: 1/ln(base) as fp16a bits; read only when HAS_BASE_SCALING.
- * @note Call @ref _init_log_ first.
- */
-template <bool APPROXIMATION_MODE, bool HAS_BASE_SCALING, int ITERATIONS>
-inline void _calculate_log_(const int iterations, std::uint32_t log_base_scale_factor) {
-    const sfpi::vFloat c = LogPoly::C;
-    const sfpi::vFloat d = LogPoly::D;
-    if constexpr (HAS_BASE_SCALING) {
-        const sfpi::vFloat base_scale = sfpi::sFloat16a(log_base_scale_factor);
-#pragma GCC unroll 8
-        for (int i = 0; i < iterations; i++) {
-            _calculate_log_with_base_body_(c, d, base_scale);
-            sfpi::dst_reg++;
-        }
-    } else {
-#pragma GCC unroll 8
-        for (int i = 0; i < iterations; i++) {
-            _calculate_log_body_(c, d);
-            sfpi::dst_reg++;
-        }
-    }
-}
-
-/**
- * @brief Program vConstFloatPrgm0-2 with LogPoly::LN2, A and B for _calculate_log_body_.
- *
- * @tparam APPROXIMATION_MODE: Unused; the same constants serve both modes.
- */
-template <bool APPROXIMATION_MODE>
-inline void _init_log_() {
-    sfpi::vConstFloatPrgm0 = LogPoly::LN2;
-    sfpi::vConstFloatPrgm1 = LogPoly::A;
-    sfpi::vConstFloatPrgm2 = LogPoly::B;
 }
 
 /**
