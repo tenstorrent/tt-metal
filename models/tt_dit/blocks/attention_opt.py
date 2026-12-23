@@ -351,7 +351,9 @@ class Attention(Module):
     def _ring_sdpa_dynamic(
         self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, logical_n: ttnn.Tensor
     ) -> ttnn.Tensor:
-        """`logical_n` is the token count as a one-element uint32 device tensor."""
+        """`logical_n` is the token count as a one-element uint32 device tensor.
+        The masks cover only the end of the whole sequence, so only the last
+        device may hold padding rows, at its end."""
         sp_axis = self.parallel_config.sequence_parallel.mesh_axis
         capacity = self.row_capacity * self.parallel_config.sequence_parallel.factor
         grid = self.get_ring_sdpa_core_grid(-1)
