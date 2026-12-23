@@ -33,7 +33,7 @@ sfpi_inline sfpi::vFloat _sfpu_logaddexp_max_gap_(const sfpi::vFloat& a, const s
         result = a + b;
         gap = 0.0f;
     }
-    v_endif;
+    v_endif
     return gap;
 }
 

@@ -90,7 +90,7 @@ def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
     glm53_dir = tmp_path / "glm_5_3_bh_32dev" / "8x4"
     glm53_dir.mkdir(parents=True)
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
-    monkeypatch.setattr(mla_adapter, "is_blackhole", lambda: True)
+    monkeypatch.setattr("models.common.utility_functions.is_blackhole", lambda: True)
     monkeypatch.setattr(mla_adapter.ttnn, "get_num_devices", lambda: 32)
     adapter = GLM54Adapter()
     assert adapter.name == "glm_5_4"
@@ -179,6 +179,46 @@ def test_transformer_runs_each_stage_and_its_gate(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("last_pos", [105, 101], ids=["full", "shortened"])
+def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
+
+    model = TtGlm54Transformer.__new__(TtGlm54Transformer)
+    # The final stage starts at pass 82. Ending at 101 skips four coda layers but keeps MTP at 106.
+    stage = schedule.rank_slice(82, last_pos - 82 + 1)
+    model.first_layer_idx, model.num_layers = stage.first_layer, stage.num_layers
+    model._ack_positions = {step: i for i, step in enumerate(schedule.passes)}
+    model.mtp_predictor = SimpleNamespace(first_cache_slot=stage.num_layers)
+    model.num_mtp_levels = 1
+    model.is_first_rank, model.is_last_rank = False, True
+    model.is_chunked, model.indexed_rope = True, object()
+    model.padding_side, model.norm = "right", None
+    model._run_layers = lambda *args, **kwargs: (object(), None)
+    acks = []
+
+    def predict(*args, layer_ack_base, on_layer_complete, **kwargs):
+        on_layer_complete(layer_ack_base)
+        return None, None
+
+    if traced:
+        model.run_mtp_traced = predict
+    else:
+        model.run_mtp = predict
+    model.forward(
+        object(),
+        None,
+        actual_isl=32,
+        actual_start=0,
+        mtp_union=SimpleNamespace(num_levels=1),
+        mtp_geometry=object() if traced else None,
+        on_layer_complete=acks.append,
+    )
+    assert acks == [106]
+
+
 def test_transformer_handoff_roles():
     import models.demos.deepseek_v3_d_p.tt.glm54.transformer as tpt
 
@@ -253,3 +293,13 @@ def test_loop_count_and_stage_config():
     g2 = stage_config(config, (2,))
     assert g2 is not config and g2.indexer_types == stage_indexer_types(config, (2,))
     assert config.indexer_types == model_map
+
+
+def test_glm54_legacy_moe_is_reserved_for_explicit_test_and_cache_builds(monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import TTMOE, moe_impl_of
+
+    monkeypatch.setenv("MOE_IMPL", TTMOE)
+    with expect_error(ValueError, "runs on the MoE block only"):
+        moe_impl_of(GLM54Config)
+    assert moe_impl_of(GLM54Config, TTMOE) == TTMOE

@@ -219,10 +219,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 for (int current_tile_pair_idx = 0; current_tile_pair_idx < num_pairs; ++current_tile_pair_idx)
                 {
-                    // The datacopy addrmod/MOP depend only on the constant row count, not on
+                    // The datacopy addrmod/MOP depend only on the constant tile shape, not on
                     // the per-stage format, so configure once per pair. The SFPU topk ops below may
                     // reprogram bank0, so this stays inside the pipeline loop.
-                    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(4 * FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+                    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(ckernel::DEFAULT_TENSOR_SHAPE /*32x32*/);
 
                     for (Stage stage : {Stage::Values, Stage::Indices})
                     {

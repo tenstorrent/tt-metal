@@ -127,7 +127,7 @@ for (...) {
 }
 ```
 
-Each such call issues **one NOC transaction**, this is one entry on a STRIDED or ALL side and one whole block on a BLOCKED side. Credits are posted/acked by the **DM0 ISR** when that transaction’s threshold is hit.
+Each such call issues **one NOC transaction**, this is one entry on a STRIDED or ALL side and one whole block on a BLOCKED side (a block of an interleaved tensor may take several, see [BLOCKED](#blocked)). Credits are posted/acked by the **DM0 ISR** when that transaction’s threshold is hit.
 
 ### When the kernel returns
 
@@ -309,6 +309,11 @@ Same dealing as STRIDED with a block of `block_size` entries as the unit: block 
 
 
 ALL → BLOCKED is not allowed. Limits: `block_size ≤ 65535` or `≤ 1023` with a Tensix endpoint; with implicit sync a block must also fit one NOC packet.
+
+**Implicit sync with interleaved tensors:** an interleaved tensor's pages are spread over its banks (with 2 DRAM banks, pages 0, 1, 2, 3 sit in banks 0, 1, 0, 1), so one NOC transaction cannot move a block of them. The host picks how an implicit-sync BLOCKED DM side moves such a block:
+
+- **Bank-major ring:** for DRAM tensors with one entry per page, when the DFB allows it, one NOC transaction per DRAM bank, and the ring stores the block grouped by bank (pages 0, 2, 1, 3). The implicit-sync call must use the tensor's `TensorAccessor` (or a `PageView` of it) with `{.page_id}`. Compute ops that work tile by tile are fine; tilize, untilize and a few other ops that walk a whole block in page order trigger a watcher assert, and so do hand-driven `push_back` / `wait_front` / `pop_front`. To keep page order, add the DFB to `disable_dfb_implicit_sync_for` of its BLOCKED DM kernels and move the blocks by hand.
+- **Otherwise** the ring stays in page order. A side whose kernel binds an interleaved tensor with one entry of more than 32 bytes per page moves one entry per transaction, unless its pages sit back to back. Every other side moves a block in one transaction.
 
 **TC count (BLOCKED):**
 
@@ -524,7 +529,7 @@ sequenceDiagram
 
 - Threshold / `per_txn` / `per_txn_per_tc` as above — programmed so each TC gets the **same** increment per ISR fire
 - **ALL consumer:** threshold scales by `#consumers` so the IRQ waits for the full collective batch
-- Each `async_read` / `async_write` with `NocOptions::TXN_ID` still issues **one** NOC transaction: one entry on a STRIDED or ALL side and one whole block on a BLOCKED side
+- Each `async_read` / `async_write` with `NocOptions::TXN_ID` still issues **one** NOC transaction: one entry on a STRIDED or ALL side and one whole block on a BLOCKED side (a block of an interleaved tensor may take several, see [BLOCKED](#blocked))
 - Partial last batches that never hit the ISR threshold are credited by DM0 at kernel exit, once every DM issuing on that DFB side has returned ([C6](#c6-kernel-exit-finish-and-barriers))
 
 
@@ -592,7 +597,7 @@ The host only accepts batches that cover whole round-robin rounds of a DM's coun
 **Kernel DM (DM2–7), `dfb_dm_kernel_exit`.** The DFBs it is bound to come from the kernel's bindings at compile time (`KERNEL_BOUND_DFB_MASK` in `kernel_bindings_generated.h`), or for a legacy kernel from this hart's participation mask in the DFB config.
 
 1. For each implicit-sync DFB, wait until its reads and writes on the DFB's txn ids have completed (`TR_ACK` and `WR_SENT` 0 on every txn id), so tiles-to-process counts all of them. Then zero the progress for the next launch.
-2. Write `loop` and `pos` for each such DFB to its exit record (`g_dfb_exit_record[hart][lowest txn id of the side]`), then set its run state (its `subordinate_sync` byte) to `RUN_SYNC_MSG_DFB_DRAINING` (watcher shows `E`).
+2. Write `loop` and `pos` for each such DFB to its exit record (`g_dfb_exit_record[hart][lowest txn id of the side]`), or `DFB_EXIT_RECORD_EXPLICIT` if the DM credited that side with explicit `push_back` / `pop_front`, then set its run state (its `subordinate_sync` byte) to `RUN_SYNC_MSG_DFB_DRAINING` (watcher shows `E`).
 3. Wait for its implicit-sync writes to land, per DFB txn id.
 4. Drain.
 
@@ -603,7 +608,7 @@ The host only accepts batches that cover whole round-robin rounds of a DM's coun
 By then every issuer's transactions have completed, so each txn id's last batch is final: a full one has raised its interrupt-pending bit, and a partial one never will. `dfb_dm0_flush_side`:
 
 1. masks the ISR. If any of the side's pending bits is set, it unmasks so the ISR credits that batch, then checks again.
-2. tops up each issuer's counters to `expected − actual`. `expected` comes from the exit record; `actual` is the live counter, which already includes every batch the ISR credited.
+2. tops up each issuer's counters to `expected − actual`. `expected` comes from the exit record; `actual` is the live counter, which already includes every batch the ISR credited. An issuer whose record is `DFB_EXIT_RECORD_EXPLICIT` is skipped: its credits are already on the counters, and their count per launch has no bound, so the 16-bit gap check can't hold for them. One DM can't use both explicit credits and implicit-sync ops on one side (an `ASSERT` refuses it).
 3. clears the side's tiles-to-process counts and its pending bits, so the ISR can never credit them again, then unmasks. Clearing a count does not clear its pending bit, and a bit set after step 1 belongs to a batch step 2 already credited.
 
 **Compute TRISC (pack/unpack), `dfb_trisc_kernel_exit`.** Drains every DFB the Neo is bound to. Unpack skips counters another TRISC of the Neo owns.

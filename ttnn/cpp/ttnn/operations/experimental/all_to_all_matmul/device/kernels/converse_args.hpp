@@ -10,6 +10,14 @@
 //
 // Worker kernels (reader, writer, compute) take no per-core runtime args: every per-core value sits in one
 // common-arg table per kernel, one word per logical core index y * grid_x + x.
+//
+// State across calls: only the caller's ready_semaphore, on (at least) the fabric_tx cores, in the forward direction's
+// ready fields (all_to_all_matmul_args.hpp: kReadyFieldBits per ring position, the sender's): a destination's peer
+// announces that its program runs with 1 << (kReadyFieldBits * its position), which can land before this chip's
+// program has started; each tx core waits for, and takes back, one ready per destination, so the word is zero after
+// every call. Everything else is the call's own: the done counter is a cb_sync slot of the tx core, zeroed before its
+// ready goes out (a peer's done follows its data, which follows that ready); the per-head block counters are program
+// semaphores (set to zero by dispatch before any core of the program starts).
 namespace all_to_all_matmul_converse {
 
 // Circular buffer ids.
@@ -21,7 +29,8 @@ constexpr uint32_t OUT = 3;
 constexpr uint32_t TX_STAGE = 4;
 constexpr uint32_t TX_ADDRS = 5;  // fabric_tx writer: per-packet destination address table (scratch)
 constexpr uint32_t TX_META = 6;   // fabric_tx reader -> writer: per batch [k, packet code x tx_batch]
-constexpr uint32_t LAST = TX_META;
+constexpr uint32_t SYNC = 7;      // fabric_tx writer: the done counter (one 16 B slot; same address on every core)
+constexpr uint32_t LAST = SYNC;
 }  // namespace cb
 
 // Index of each kernel in ProgramDescriptor::kernels (= its handle in the cached Program).
@@ -90,7 +99,7 @@ enum : uint32_t {
 };
 }  // namespace writer_ct
 
-// [out_addr, my_pos, grid_x, table_base, block-counter address per head slot..., table from table_base]
+// [out_addr, my_pos, grid_x, table_base, block-counter semaphore id per head slot..., table from table_base]
 namespace writer_common {
 enum : uint32_t { OUT_ADDR, MY_POS, GRID_X, TABLE_BASE, COUNTERS, COUNT = COUNTERS };
 }  // namespace writer_common
@@ -138,13 +147,13 @@ enum : uint32_t {
 };
 }  // namespace tx_reader_ct
 
-// Per-core: [num_heads, then per head (worker noc x, worker noc y, head idx in worker, counter addr)].
+// Per-core: [num_heads, then per head (worker noc x, worker noc y, head idx in worker, block-counter semaphore id)].
 namespace tx_reader_rt {
 enum : uint32_t { NUM_HEADS, HEADS, COUNT = HEADS };
 }  // namespace tx_reader_rt
 
 namespace tx_reader_head {
-enum : uint32_t { WORKER_NOC_X, WORKER_NOC_Y, HEAD_IDX, COUNTER_ADDR, COUNT };
+enum : uint32_t { WORKER_NOC_X, WORKER_NOC_Y, HEAD_IDX, COUNTER_SEM, COUNT };
 }  // namespace tx_reader_head
 
 // ---------------- fabric_tx writer ----------------
@@ -164,7 +173,8 @@ enum : uint32_t {
     MAX_DESTS,    // most destinations on one tx core in the plan (1 on a ring)
     HEAD_STRIDE,  // as writer_ct
     ROW_STRIDE,
-    COUNT  // then TensorAccessorArgs(output)
+    CB_SYNC,  // the done counter
+    COUNT     // then TensorAccessorArgs(output)
 };
 }  // namespace tx_writer_ct
 
@@ -176,8 +186,9 @@ namespace tx_writer_rt {
 enum : uint32_t { NUM_DESTS, NUM_HEADS, DESTS, COUNT = DESTS };
 }  // namespace tx_writer_rt
 
+// DST_POS: the destination's position along cluster_axis (the ready field its peer announces in).
 namespace tx_writer_dest {
-enum : uint32_t { DST_MESH_ID, DST_CHIP_ID, PEER_NOC_X, PEER_NOC_Y, COUNT };
+enum : uint32_t { DST_MESH_ID, DST_CHIP_ID, PEER_NOC_X, PEER_NOC_Y, DST_POS, COUNT };
 }  // namespace tx_writer_dest
 
 // One word per head, in the tx reader's head order: the head's local index on its destination and the destination's
@@ -188,8 +199,9 @@ constexpr uint32_t DEST_SHIFT = 16;
 }  // namespace head_word
 
 // Common: what is the same on every tx core of the chip (the output address is the only per-call value).
+// READY_ADDR: the caller's ready_semaphore.
 namespace tx_writer_common {
-enum : uint32_t { OUT_ADDR, MY_POS, SEM_READY_ADDR, SEM_DONE_ADDR, COUNT };
+enum : uint32_t { OUT_ADDR, MY_POS, READY_ADDR, COUNT };
 }  // namespace tx_writer_common
 
 }  // namespace all_to_all_matmul_converse

@@ -27,6 +27,7 @@ default) - they skip without them, and fail in CI."""
 
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -51,6 +52,7 @@ from tt_py_test_utils_common.moe_block_op_checks import (
     median_us,
     op_device_times,
     perf_failure,
+    traced_block_device_times,
     traced_op_device_times,
 )
 
@@ -373,6 +375,299 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
     assert result.ok, "\n".join(result.failures)
 
 
+# ------------------------------------------------------------------------------------------------------ skewed routing
+SKEW_ROUTINGS = ("skewed", "two_hot_idle")
+SKEW_ALL_ROUTINGS = ("uniform", *SKEW_ROUTINGS)
+SKEW_REF_SAMPLES = 64  # strided real rows checked against the host reference per routing
+SKEW_DET_REPLAYS = 3  # extra traced replays checked bit-identical against the eager output per routing
+SKEW_PERF_MARGIN = 0.03
+# Longest chip-local head-to-tail traced device time (us; median of PERF_RUNS replays) by case id, from Blaze
+# prefill CI run 51096962305 (bh_sc1, 1350 MHz AICLK): (uniform, skewed, two_hot_idle).
+SKEW_E2E_US = {
+    "dsv41_flash-8x4-5120": (931.2, 1065.6, 975.7),
+    "glm53-8x4-5120": (889.8, 1161.0, 905.1),
+    "glm53-8x4-5120-packed-2560@0-1700@300": (882.9, 1211.7, 892.4),
+    "glm53-8x4-5120-real3100@1000": (872.4, 1017.9, 861.5),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2410.6, 2847.8, 2501.3),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (1488.2, 1631.5, 1513.0),
+    "kimi_k3-8x4-5120": (1859.2, 1960.3, 1930.3),
+    "kimi_k3-8x4-5120-real2000@5120": (1810.4, 1782.7, 1874.3),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3277.7, 3358.0, 3376.2),
+    "kimi_k3_1-xy4-2560": (2823.0, 2860.8, 2879.3),
+    "minimax_m4-8x4-5120": (2236.5, 2621.0, 2429.5),
+    "mistral_large_4-8x4-5120": (1167.7, 1824.8, 1273.4),
+}
+
+
+def _skew_target_z(preset: str, num_experts: int, chips: int, seed: int = 7) -> torch.Tensor:
+    """Target mean router-logit shift (in units of noise-logit std) over experts in block order."""
+    if preset == "skewed":
+        # Realistic power-law skew across a random permutation of experts (~10-20x max expert, ~1.5-3x hottest chip).
+        g = torch.Generator().manual_seed(seed + 100)
+        rank = torch.empty(num_experts, dtype=torch.float32)
+        rank[torch.randperm(num_experts, generator=g)] = torch.arange(1, num_experts + 1, dtype=torch.float32)
+        return 1.6 * rank**-0.55
+    if preset == "two_hot_idle":
+        # Two long expert runs on every active chip and one completely idle chip (0 tokens).
+        t2 = torch.zeros(chips, num_experts // chips, dtype=torch.float32)
+        t2[:-1, 0] = 2.0
+        t2[:-1, 1] = 1.8
+        t2[-1, :] = -6.0
+        return t2.reshape(-1)
+    raise ValueError(f"unknown skew routing preset: {preset!r}")
+
+
+def _skewed_x(
+    preset: str,
+    base_x_f32: torch.Tensor,
+    gate_weights: dict,
+    score_func: str,
+    chips: int,
+    seed: int = 7,
+) -> torch.Tensor:
+    """Shift base_x along the minimum-norm pseudoinverse of router_weight so W @ u == target.
+
+    Works uniformly across sigmoid, sqrtsoftplus and bias-free softmax routers without changing weights or biases, so
+    every skewed routing reuses the exact same compiled programs, weights and captured trace.
+    """
+    W = gate_weights["weight"].float()  # [E, H]
+    E = W.shape[0]
+    sigma = (base_x_f32[: min(256, base_x_f32.shape[0])] @ W.T).std().item()
+    target = sigma * _skew_target_z(preset, E, chips, seed=seed)
+    bias = gate_weights.get("e_score_correction_bias")
+    if bias is not None and score_func == "sigmoid":
+        # Cancel small random bias jitter in sigmoid space so every active chip's hot experts stay balanced.
+        desired = torch.sigmoid(target)
+        target = torch.logit((desired - bias.float()).clamp(1e-4, 1.0 - 1e-4))
+    # E << H (128..896 << 4096..7168): solve the small E x E Gram system for the minimum-norm preimage u = W^T (W W^T)^-1 t.
+    u = W.T @ torch.linalg.solve(W @ W.T, target)
+    return (base_x_f32 + u.unsqueeze(0)).to(torch.bfloat16)
+
+
+def _copy_x(x: torch.Tensor, x_tt, mesh_device, case: BlockCase, H: int):
+    R, C = tuple(mesh_device.shape)
+    x_host = ttnn.from_torch(
+        x.reshape(1, 1, case.chunk, H),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(R, C), dims=_mesh_dims(case)),
+    )
+    ttnn.copy_host_to_device_tensor(x_host, x_tt)
+
+
+def _routing_counts(head, num_experts: int, chips: int) -> torch.Tensor:
+    """Per-(chip, local_expert) planned real-token counts from moe_head.counts."""
+    epc = num_experts // chips
+    return torch.stack(
+        [
+            ttnn.to_torch(d).reshape(-1)[i * epc : (i + 1) * epc].to(torch.int64)
+            for i, d in enumerate(ttnn.get_device_tensors(head.counts))
+        ]
+    )
+
+
+def _check_skew_counts(preset: str, counts: torch.Tensor, label: str):
+    per_e = counts.flatten().float()
+    per_c = counts.sum(dim=1).float()
+    mean_e = per_e.mean().item()
+    mean_c = per_c.mean().item()
+    max_e = int(per_e.max().item())
+    zero_e = int((counts == 0).sum().item())
+    max_c, min_c = int(per_c.max().item()), int(per_c.min().item())
+    zero_c = int((per_c == 0).sum().item())
+    logger.info(
+        f"SKEW {label}: max_e {max_e} / mean {mean_e:.1f} ({max_e / max(mean_e, 1e-6):.1f}x), "
+        f"zero_e {zero_e}/{counts.numel()} | chip max {max_c} / min {min_c} "
+        f"({max_c / max(mean_c, 1e-6):.1f}x), idle_chips {zero_c}/{counts.shape[0]}"
+    )
+    if preset == "skewed":
+        assert max_e > 4.0 * mean_e, f"{label}: skewed routing did not skew max expert ({max_e} vs mean {mean_e:.1f})"
+    elif preset == "two_hot_idle":
+        assert not counts[-1].any(), f"{label}: expected final chip idle, got {int(counts[-1].sum())} rows"
+        if counts.shape[1] > 2:
+            assert (
+                counts[:-1, :2] > counts[:-1, 2:].amax(dim=1, keepdim=True)
+            ).all(), f"{label}: two hot experts did not dominate every active chip"
+
+
+SKEW_CASES = [c for c in CASES if c.weights == "random"]
+
+
+@_parametrize(SKEW_CASES)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(600)
+def test_moe_block_skew(case, mesh_device, device_params):
+    """Skewed routing suite via router-matrix pseudoinverse on one block and one captured trace:
+
+    Phase 1 (eager, no active trace): generates skewed inputs via W_router pseudoinverse, verifies
+    zero kernel recompilation (program cache entries unchanged), checks achieved routing skew on
+    device, and verifies sampled accuracy against the host reference.
+    Phase 2 (single captured trace): replays all routings in-place via copy_host_to_device_tensor,
+    checks bit-exact determinism (traced == eager across replays) and reroute recovery
+    (uniform -> skewed presets -> uniform), and logs longest chip-local head-to-tail span
+    max_chip(tail_end - head_start), per-op critical-path times, observed AICLK, and wall-clock time.
+    """
+    t_total = time.perf_counter()
+    m = MODELS[case.model]
+    R, C = tuple(mesh_device.shape)
+    chips = R * C
+    H = m.cfg.EMB_SIZE
+    E = m.cfg.NUM_ROUTED_EXPERTS
+
+    t0 = time.perf_counter()
+    run = _setup(case, mesh_device, combine_snap=COMBINE_SNAP)
+    sd = run.ffn._test_sd
+    x_by_routing = {"uniform": run.ffn._test_x}
+    base_x_f32 = torch.randn(case.chunk, H, generator=torch.Generator().manual_seed(7)) * m.x_scale
+    gate_w = sd["gate_weights"]
+    score_func = getattr(m.cfg, "SCORE_FUNC", "sigmoid")
+
+    # Warm program cache on uniform before checking cache stability across routings.
+    ttnn.deallocate(run())
+    base_cache_entries = mesh_device.num_program_cache_entries()
+    t_setup = time.perf_counter() - t0
+
+    real = _real_rows(case, _sp(case, mesh_device))
+    real_idx = real.nonzero(as_tuple=True)[0]
+    sample_idx = real_idx[torch.linspace(0, len(real_idx) - 1, min(SKEW_REF_SAMPLES, len(real_idx))).long()]
+    head_block = run.ffn._block(case.chunk, run.F)
+
+    # Phase 1: eager forward, zero-recompile check, routing verification, and sampled accuracy.
+    eager_bits = {}
+    wall_eager = {}
+
+    t_u0 = time.perf_counter()
+    y_u = run()
+    eager_bits["uniform"] = _to_host(y_u, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16).clone()
+    ttnn.deallocate(y_u)
+    assert mesh_device.num_program_cache_entries() == base_cache_entries
+    wall_eager["uniform"] = (0.0, time.perf_counter() - t_u0, 0.0)
+
+    for preset in SKEW_ROUTINGS:
+        t_g0 = time.perf_counter()
+        x_skew = _skewed_x(preset, base_x_f32, gate_w, score_func, chips)
+        x_by_routing[preset] = x_skew
+        t_gen = time.perf_counter() - t_g0
+
+        t_e0 = time.perf_counter()
+        _copy_x(x_skew, run.x_tt, mesh_device, case, H)
+        y_tt = run()
+        y_host = _to_host(y_tt, mesh_device, case.chunk, H, case)
+        ttnn.deallocate(y_tt)
+        assert torch.isfinite(y_host).all(), f"{case.id} {preset}: non-finite outputs"
+
+        cache_entries = mesh_device.num_program_cache_entries()
+        assert (
+            cache_entries == base_cache_entries
+        ), f"{case.id} {preset}: program cache grew from {base_cache_entries} to {cache_entries} (recompiled!)"
+        counts = _routing_counts(head_block.last_head, E, chips)
+        _check_skew_counts(preset, counts, f"{case.id} {preset}")
+        eager_bits[preset] = y_host.to(torch.bfloat16).view(torch.int16).clone()
+        t_eag = time.perf_counter() - t_e0
+
+        t_r0 = time.perf_counter()
+        want = m.reference(x_skew[sample_idx].contiguous(), sd)
+        acc = measure_accuracy(
+            want.reshape(-1, H).float(),
+            y_host[sample_idx].float(),
+            name=f"{case.id} {preset} ({len(sample_idx)} real rows):",
+            pcc_threshold=run.pcc,
+            nrmse_threshold=m.nrmse,
+        )
+        t_ref = time.perf_counter() - t_r0
+        logger.info(
+            f"SKEW_ACC {case.id} {preset}: PCC {acc.pcc:.6f}, NRMSE {acc.nrmse:.5f} "
+            f"over {len(sample_idx)} rows [ref {t_ref:.2f}s]"
+        )
+        assert acc.ok, "\n".join(acc.failures)
+        wall_eager[preset] = (t_gen, t_eag, t_ref)
+
+    # Phase 2: capture one trace (with MeshBarrier for clean device timings) and replay all routings in place.
+    t_tc0 = time.perf_counter()
+    _copy_x(x_by_routing["uniform"], run.x_tt, mesh_device, case, H)
+    barrier = MeshBarrier(mesh_device) if os.environ.get("MOE_PERF_BARRIER", "1") == "1" else None
+    tid = None
+    y_tr = None
+    try:
+        if barrier is not None:
+            barrier()
+        ttnn.synchronize_device(mesh_device)
+        pre_capture_cache = mesh_device.num_program_cache_entries()
+        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        if barrier is not None:
+            barrier()
+        y_tr = run()
+        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+        trace_cache_entries = mesh_device.num_program_cache_entries()
+        assert (
+            trace_cache_entries == pre_capture_cache
+        ), f"{case.id}: trace capture grew program cache from {pre_capture_cache} to {trace_cache_entries}"
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+        t_trace_cap = time.perf_counter() - t_tc0
+
+        measured_e2e = {}
+        for preset in SKEW_ALL_ROUTINGS:
+            t_pf0 = time.perf_counter()
+            if preset != "uniform":
+                _copy_x(x_by_routing[preset], run.x_tt, mesh_device, case, H)
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)  # warm replay on new x
+            e2e_ns, t_ops, min_freq = traced_block_device_times(mesh_device, tid, PERF_RUNS)
+            for rep in range(SKEW_DET_REPLAYS):
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                y_rep_bits = _to_host(y_tr, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16)
+                assert torch.equal(
+                    eager_bits[preset], y_rep_bits
+                ), f"{case.id} {preset}: traced replay {rep} differs from eager output"
+            t_perf = time.perf_counter() - t_pf0
+            e2e_us = median_us(e2e_ns)
+            measured_e2e[preset] = e2e_us
+            ops_us = {op: median_us(t_ops[op]) for op in BLOCK_OPS}
+            t_gen, t_eag, t_ref = wall_eager[preset]
+            logger.info(
+                f"SKEW_PERF {case.id} {preset:12s}: e2e {e2e_us:6.1f} us "
+                + f"(min {min(e2e_ns) / 1e3:.1f}, max {max(e2e_ns) / 1e3:.1f}, aiclk {min_freq * 1e3:.0f} MHz) | "
+                + " | ".join(f"{op} {ops_us[op]:6.1f}" for op in BLOCK_OPS)
+                + f" us [wall: gen {t_gen:.2f}s, eager {t_eag:.2f}s, ref {t_ref:.2f}s, traced {t_perf:.2f}s]"
+            )
+
+        # Reroute recovery: uniform again on the same captured trace must be bit-identical to initial uniform.
+        t_rr0 = time.perf_counter()
+        _copy_x(x_by_routing["uniform"], run.x_tt, mesh_device, case, H)
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+        y_uniform_again = _to_host(y_tr, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16)
+        assert torch.equal(
+            eager_bits["uniform"], y_uniform_again
+        ), f"{case.id}: uniform replay after skewed routings differs from initial uniform output"
+        t_reroute = time.perf_counter() - t_rr0
+    finally:
+        if tid is not None:
+            ttnn.release_trace(mesh_device, tid)
+        if y_tr is not None:
+            ttnn.deallocate(y_tr)
+        if barrier is not None:
+            barrier.close()
+
+    t_all = time.perf_counter() - t_total
+    logger.info(
+        f"SKEW_TIME {case.id}: total {t_all:.2f}s (setup {t_setup:.2f}s, trace_cap {t_trace_cap:.2f}s, "
+        f"reroute {t_reroute:.2f}s, eager_cache {base_cache_entries}, trace_cache {trace_cache_entries})"
+    )
+    if TEST_LANDING is not None:
+        logger.info(f"SKEW_PERF {case.id} landing {TEST_LANDING}: measured only")
+        return
+    baselines = dict(zip(SKEW_ALL_ROUTINGS, SKEW_E2E_US[case.id])) if case.id in SKEW_E2E_US else {}
+    assert_no_perf_failures(
+        perf_failure(
+            f"{case.id} {preset} e2e",
+            measured_e2e[preset],
+            baselines.get(preset),
+            SKEW_PERF_MARGIN,
+            where=f'SKEW_E2E_US["{case.id}"] ({", ".join(SKEW_ALL_ROUTINGS)})',
+        )
+        for preset in SKEW_ALL_ROUTINGS
+    )
+
+
 @PARAMS
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
@@ -410,8 +705,9 @@ BLOCK_US = {
     "glm53-4x4-y-10240": (1232.1, 607.3, 2015.9, 190.0),
     "glm53-4x4-y-5120": (534.4, 320.2, 1178.1, 100.8),
     "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
-    # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs)
-    "glm53-8x4-5120": (189.8, 213.7, 689.3, 68.3),
+    # GLM-5.3 and Kimi K3 8x4 5k dispatch medians are from Blaze prefill CI run 49167290917.
+    # Other GLM-5.3 8x4 5k timings are the mean of two runs on a 14 kW Galaxy.
+    "glm53-8x4-5120": (189.8, 165.7, 689.3, 68.3),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
     "glm53-xy4-2560": (199.2, 135.3, 871.6, 52.2),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),
@@ -420,22 +716,23 @@ BLOCK_US = {
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
     "kimi_k3-4x4-y-7680": (585.4, 363.5, 2867.4, 143.9),
     "kimi_k3-8x4-10240": (870.3, 324.8, 1686.2, 248.0),
-    "kimi_k3-8x4-5120": (414.4, 188.0, 1274.9, 130.2),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
+    "kimi_k3-8x4-5120": (414.4, 127.5, 1274.9, 130.2),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
     "kimi_k3-8x4-5120-weka-L1": (427.1, 203.2, 1542.2, 163.3),
     # (K3 / K3.1 carve rows: the CI-gated ones (K3.1 2.5k, K3 packed 5k / 10k) from a CI run; the rest local b07u08 runs
     # of main, mean of 2; with the logits ahead of the x gather: K3 unpacked 5k / 10k local b07u08, mean of 2; K3
     # 5k / 10k moe_head with mixed gate / up passes: local b06u08 (it matched b07u08 before them), mean of 2)
     "kimi_k3-xy4-10240": (1350.7, 357.6, 3163.6, 394.3),
     # (K3 packed 10k combine: the mean of three CI hosts, 2783 - 3059 us)
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 379.7, 2957.4, 399.3),
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 278.0, 2957.4, 399.3),
     "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
-    "kimi_k3_1-xy4-2560": (373.1, 115.4, 2308.5, 126.4),
-    # (Mistral Large 4: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 145.7, 2432.6, 219.0),
+    "kimi_k3_1-xy4-2560": (373.1, 78.8, 2308.5, 126.4),
+    # Mistral Large 4 dispatch: 35 BFP8 replays on Blackhole 4x4 line x ring, 6,208-byte payload.
+    # (Other ops: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
     # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
     # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
-    "mistral_large_4_stage-4x4-2560": (290.8, 141.6, 1400.4, 58.1),
+    "mistral_large_4_stage-4x4-2560": (290.8, 94.9, 1400.4, 58.1),
     "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
     "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
@@ -454,12 +751,9 @@ BLOCK_US = {
 # own margin, from the measured run-to-run spread: (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 # Every other case keeps perf_failure's one-sided limit (baseline + perf_margin + SLACK_US).
 BAND_MARGINS = {
-    # (each op's range over the 14 runs of BLOCK_US on one 130 W Galaxy (14 kW class), 2026-12-11: moe_head
-    # 288.8-292.7, sparse_dispatch_2d 139.2-143.9, routed_experts_combine 1383.8-1417.1 us (tray half 1 ~1.6% slower),
-    # half-ranges ±0.7%, ±1.7%, ±1.2% -> ±5%; moe_tail 54.8-61.4 us, ±5.7% -> ±10%. Not pooled: 8 earlier runs of the
-    # same day on the same host (7 on tray half 0, 1 on half 1), before a main sync that
-    # changed runtime and fabric code: sparse_dispatch_2d read ~3% higher there (142.4-148.4), moe_tail up to 66.6 (2 of
-    # the 8 above this band). Another host can sit outside these bands on host offset alone.)
+    # Dispatch round medians were 92.8-95.9 us with BFP8 (seven rounds of five replays).
+    # On the original 130 W Galaxy, 14 runs across both tray halves gave head 288.8-292.7,
+    # combine 1383.8-1417.1 and tail 54.8-61.4 us. Host differences can exceed these bands.
     "mistral_large_4_stage-4x4-2560": (0.05, 0.05, 0.05, 0.10),
 }
 # test_moe_block_perf's cases: a Mistral Large 4 case without baselines would only log its numbers, so it does not run.

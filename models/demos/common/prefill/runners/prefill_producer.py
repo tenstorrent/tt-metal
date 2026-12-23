@@ -21,7 +21,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.adapter import DEFAULT_MODEL, get_adapter
+from models.demos.common.prefill.adapter import selected_adapter, validate_manifest_model
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
@@ -67,6 +67,8 @@ def _apply_manifest_env(manifest_path: str) -> dict:
 
     with open(manifest_path) as f:
         manifest = yaml.safe_load(f) or {}
+
+    validate_manifest_model(manifest)
 
     def sd(key, val):
         if val is not None:
@@ -166,7 +168,12 @@ def _load_env_config(check_budget: bool = True) -> None:
     MTP_LEVELS = int(os.environ.get("PREFILL_MTP_LEVELS", 0))
     # Decode's level count: the levels past MTP_LEVELS are table aliases of level 0's rows, acked with it.
     MTP_DECODE_LEVELS = int(os.environ.get("PREFILL_MTP_DECODE_LEVELS", MTP_LEVELS))
-    ADAPTER = get_adapter(os.environ.get("PREFILL_MODEL", DEFAULT_MODEL))
+    if not check_budget and not os.environ.get("PREFILL_MODEL"):
+        # Importing payload helpers does not launch a producer. main() applies the manifest first.
+        ADAPTER = PASS_SCHEDULE = None
+        NUM_LAYERS = NUM_ACK_LAYERS = 0
+        return
+    ADAPTER = selected_adapter()
     # Default from the adapter's own depth (see prefill_runner.py's MODEL_CFG.NUM_LAYERS
     # pattern) rather than a literal -- a hardcoded default silently under-covers any model
     # deeper than that literal when a manifest omits PREFILL_NUM_LAYERS.
@@ -269,9 +276,7 @@ def _forward_payload(pushes: list, pool_of) -> tuple:
 
 
 def _partial_runs_last(pushes: list) -> list:
-    """``pushes`` with the slot runs that end in a partial chunk after the others. The MoE masks every pad row wherever
-    it sits (PackedPadding), but its dispatch loop stops at each chip's last real row, so trailing pad rows cost
-    nothing and pad rows ahead of a non-empty chunk still cost a loop pass (packed_routed_pad_rows). Whole runs
+    """``pushes`` with the slot runs that end in a partial chunk after the others. Trailing padding shortens the dispatch loop on models that use packed_real_rows. Whole runs
     move, so each slot's chunks stay one run in order (validate_chunks); only a run's last chunk can be partial."""
     runs = []
     for p in pushes:
@@ -444,10 +449,10 @@ def _completion_layers_per_chunk(kv_table) -> int:
 
 
 def _completion_layer_bound(chunk_layers: int) -> int:
-    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash). A looped
-    model's later passes ack under ids past its layers (pass_schedule.loop_ack_id), which the axis also covers."""
-    bound = NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
-    return bound if PASS_SCHEDULE is None else max(bound, PASS_SCHEDULE.ack_id_bound)
+    """A shortened run still labels MTP after the full pass schedule. Count only the records it sends."""
+    extras = chunk_layers - NUM_ACK_LAYERS
+    base = len(PASS_SCHEDULE) if extras and PASS_SCHEDULE is not None else NUM_LAYERS
+    return base + extras
 
 
 def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -886,9 +891,7 @@ def _read_slot_kv_and_check_pcc(
     golden_cap = int(os.environ.get("PREFILL_PCC_GOLDEN_LEN", "0"))
     if golden_cap:
         real_len = min(real_len, golden_cap)
-    if ADAPTER.name == "gemma4_d_p":
-        from models.demos.gemma4_d_p.tt.runners.kv_validation import read_slot_kv_and_check_pcc as check
-    elif ADAPTER.name == "minimax_m3":
+    if ADAPTER.name == "minimax_m3":
         check = _read_slot_kv_and_check_pcc_m3
     elif ADAPTER.name == "llama_3p1_8b":
         check = _read_slot_kv_and_check_pcc_llama
@@ -2244,6 +2247,9 @@ def main() -> None:
         received_completions != expected_completions
     ):
         logger.error(f"[producer] layer completions: received {received_completions}/{expected_completions}")
+        verify_ok = False
+    if drain is not None and drain.reader.failed_chunks:
+        logger.error(f"[producer] {drain.reader.failed_chunks} chunk(s) failed")
         verify_ok = False
 
     if world_size > 1:
