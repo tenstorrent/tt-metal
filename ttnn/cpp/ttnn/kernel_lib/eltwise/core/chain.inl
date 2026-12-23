@@ -28,22 +28,22 @@ namespace compute_kernel_lib {
 
 constexpr bool is_legal_input_policy(WaitPolicy wait, PopPolicy pop) noexcept {
     switch (wait) {
-        case WaitPolicy::None: return pop == PopPolicy::None || pop == PopPolicy::PerTile || pop == PopPolicy::AtEnd;
-        case WaitPolicy::PerTile: return pop == PopPolicy::None || pop == PopPolicy::PerTile;
+        case WaitPolicy::None: return (pop == PopPolicy::None) || (pop == PopPolicy::PerTile) || (pop == PopPolicy::AtEnd);
+        case WaitPolicy::PerTile: return (pop == PopPolicy::None) || (pop == PopPolicy::PerTile);
         case WaitPolicy::PerBlockSize: return pop == PopPolicy::PerBlockSize;
-        case WaitPolicy::Upfront: return pop == PopPolicy::None || pop == PopPolicy::PerTile || pop == PopPolicy::AtEnd;
-        case WaitPolicy::Cumulative: return pop == PopPolicy::None || pop == PopPolicy::AtEnd;
+        case WaitPolicy::Upfront: return (pop == PopPolicy::None) || (pop == PopPolicy::PerTile) || (pop == PopPolicy::AtEnd);
+        case WaitPolicy::Cumulative: return (pop == PopPolicy::None) || (pop == PopPolicy::AtEnd);
     }
     return false;
 }
 
 constexpr bool is_legal_output_policy(ReservePolicy reserve, PushPolicy push) noexcept {
     switch (reserve) {
-        case ReservePolicy::None: return push == PushPolicy::None || push == PushPolicy::AtEnd;
+        case ReservePolicy::None: return (push == PushPolicy::None) || (push == PushPolicy::AtEnd);
         case ReservePolicy::PerTile: return push == PushPolicy::PerTile;
         case ReservePolicy::PerBlockSize: return push == PushPolicy::PerBlockSize;
         case ReservePolicy::Upfront:
-            return push == PushPolicy::PerTile || push == PushPolicy::PerBlockSize || push == PushPolicy::AtEnd;
+            return (push == PushPolicy::PerTile) || (push == PushPolicy::PerBlockSize) || (push == PushPolicy::AtEnd);
         case ReservePolicy::PerOuter: return push == PushPolicy::PerOuter;
         case ReservePolicy::OneUpfront: return push == PushPolicy::OneAtEnd;
     }
@@ -57,35 +57,35 @@ constexpr bool is_legal_input_policy_for_mapping(InputTileMapping kind, WaitPoli
 
     switch (kind) {
         case InputTileMapping::Block:
-            return (wait == WaitPolicy::PerBlockSize && pop == PopPolicy::PerBlockSize) ||
-                   (wait == WaitPolicy::Cumulative && (pop == PopPolicy::None || pop == PopPolicy::AtEnd)) ||
-                   ((wait == WaitPolicy::Upfront || wait == WaitPolicy::None) &&
-                    (pop == PopPolicy::None || pop == PopPolicy::AtEnd));
+            return ((wait == WaitPolicy::PerBlockSize) && (pop == PopPolicy::PerBlockSize)) ||
+                   ((wait == WaitPolicy::Cumulative) && ((pop == PopPolicy::None) || (pop == PopPolicy::AtEnd))) ||
+                   (((wait == WaitPolicy::Upfront) || (wait == WaitPolicy::None)) &&
+                    ((pop == PopPolicy::None) || (pop == PopPolicy::AtEnd)));
         case InputTileMapping::Row:
-            return (wait == WaitPolicy::Upfront || wait == WaitPolicy::None) &&
-                   (pop == PopPolicy::None || pop == PopPolicy::AtEnd);
+            return ((wait == WaitPolicy::Upfront) || (wait == WaitPolicy::None)) &&
+                   ((pop == PopPolicy::None) || (pop == PopPolicy::AtEnd));
         case InputTileMapping::Col:
-            return (wait == WaitPolicy::PerTile && pop == PopPolicy::PerTile) ||
-                   ((wait == WaitPolicy::Upfront || wait == WaitPolicy::None) &&
-                    (pop == PopPolicy::None || pop == PopPolicy::AtEnd));
+            return ((wait == WaitPolicy::PerTile) && (pop == PopPolicy::PerTile)) ||
+                   (((wait == WaitPolicy::Upfront) || (wait == WaitPolicy::None)) &&
+                    ((pop == PopPolicy::None) || (pop == PopPolicy::AtEnd)));
         case InputTileMapping::Scalar:
-            return wait == WaitPolicy::None || wait == WaitPolicy::PerTile || wait == WaitPolicy::Upfront;
+            return (wait == WaitPolicy::None) || (wait == WaitPolicy::PerTile) || (wait == WaitPolicy::Upfront);
     }
     return false;
 }
 
 constexpr bool is_legal_input_policy_with_base(WaitPolicy wait, PopPolicy pop) noexcept {
     if (wait == WaitPolicy::Upfront) {
-        return pop == PopPolicy::None || pop == PopPolicy::PerTile || pop == PopPolicy::AtEnd;
+        return (pop == PopPolicy::None) || (pop == PopPolicy::PerTile) || (pop == PopPolicy::AtEnd);
     }
-    return wait == WaitPolicy::None && (pop == PopPolicy::None || pop == PopPolicy::AtEnd);
+    return (wait == WaitPolicy::None) && ((pop == PopPolicy::None) || (pop == PopPolicy::AtEnd));
 }
 
 constexpr bool is_legal_output_policy_with_base(ReservePolicy reserve, PushPolicy push) noexcept {
     if (reserve == ReservePolicy::None) {
-        return push == PushPolicy::None || push == PushPolicy::AtEnd;
+        return (push == PushPolicy::None) || (push == PushPolicy::AtEnd);
     }
-    return reserve == ReservePolicy::Upfront && push == PushPolicy::AtEnd;
+    return (reserve == ReservePolicy::Upfront) && (push == PushPolicy::AtEnd);
 }
 
 // A reader that stages (or cumulatively grows) a multi-tile window owns that CB
@@ -94,7 +94,7 @@ constexpr bool is_legal_output_policy_with_base(ReservePolicy reserve, PushPolic
 // from input() itself so new reader elements and policy additions
 // cannot drift through copied per-element flags.
 constexpr bool input_owns_cb_window(InputSpec spec) noexcept {
-    return spec.wait == WaitPolicy::Upfront || spec.wait == WaitPolicy::Cumulative;
+    return (spec.wait == WaitPolicy::Upfront) || (spec.wait == WaitPolicy::Cumulative);
 }
 
 // A peer which pops a staged CB front invalidates the owner's absolute window indices.
@@ -740,7 +740,7 @@ ALWI constexpr uint32_t idx(
     } else {
         static_assert(M == InputTileMapping::Block);
         if constexpr (Addressing == TileAddressing::Strided) {
-            return row * row_stride + column;
+            return (row * row_stride) + column;
         } else {
             return flat_index;
         }
@@ -752,7 +752,7 @@ ALWI constexpr uint32_t idx(
 // retain ordinary absolute-row indexing.
 template <InputTileMapping M, WaitPolicy Wait, PopPolicy Pop, TileAddressing Addressing>
 ALWI constexpr uint32_t input_idx(uint32_t flat_index, uint32_t row, uint32_t column, uint32_t row_stride) noexcept {
-    if constexpr (M == InputTileMapping::Col && Wait == WaitPolicy::PerTile && Pop == PopPolicy::PerTile) {
+    if constexpr ((M == InputTileMapping::Col) && (Wait == WaitPolicy::PerTile) && (Pop == PopPolicy::PerTile)) {
         return 0;
     } else {
         return idx<M, Addressing>(flat_index, row, column, row_stride);
@@ -1467,7 +1467,7 @@ struct detail::BinaryFpuImpl : BinaryFpuTag {
         const uint32_t b_idx = tile_base_value<AddressingB>(b.tile_base) +
                                detail::input_idx<BMapping, BWait, BPop, AddressingB>(b_flat, ht, b_wt, b.row_stride);
         const uint32_t dst =
-            Accumulation != DestAccumulation::Disabled ? to_u32(DstSlot) : to_u32(DstSlot) + slot_offset;
+            (Accumulation != DestAccumulation::Disabled) ? to_u32(DstSlot) : (to_u32(DstSlot) + slot_offset);
         if constexpr (Bcast == BroadcastDim::None) {
             if constexpr (Op == BinaryFpuOp::Add) {
                 add_tiles(CbA, CbB, a_idx, b_idx, dst);
@@ -1711,18 +1711,18 @@ template <class E>
 constexpr InputSpec b_input_of();  // defined below (defaults to caller-managed)
 
 constexpr bool input_supports_block(InputSpec spec) {
-    return (spec.wait == WaitPolicy::Upfront && (spec.pop == PopPolicy::None || spec.pop == PopPolicy::AtEnd)) ||
-           (spec.wait == WaitPolicy::Cumulative && (spec.pop == PopPolicy::None || spec.pop == PopPolicy::AtEnd)) ||
-           (spec.wait == WaitPolicy::None && (spec.pop == PopPolicy::None || spec.pop == PopPolicy::AtEnd)) ||
-           (spec.wait == WaitPolicy::PerBlockSize && spec.pop == PopPolicy::PerBlockSize);
+    return ((spec.wait == WaitPolicy::Upfront) && ((spec.pop == PopPolicy::None) || (spec.pop == PopPolicy::AtEnd))) ||
+           ((spec.wait == WaitPolicy::Cumulative) && ((spec.pop == PopPolicy::None) || (spec.pop == PopPolicy::AtEnd))) ||
+           ((spec.wait == WaitPolicy::None) && ((spec.pop == PopPolicy::None) || (spec.pop == PopPolicy::AtEnd))) ||
+           ((spec.wait == WaitPolicy::PerBlockSize) && (spec.pop == PopPolicy::PerBlockSize));
 }
 
 constexpr bool output_supports_block(OutputSpec spec) {
     switch (spec.reserve) {
-        case ReservePolicy::None: return spec.push == PushPolicy::None || spec.push == PushPolicy::AtEnd;
+        case ReservePolicy::None: return (spec.push == PushPolicy::None) || (spec.push == PushPolicy::AtEnd);
         case ReservePolicy::PerTile: return false;
         case ReservePolicy::PerBlockSize: return spec.push == PushPolicy::PerBlockSize;
-        case ReservePolicy::Upfront: return spec.push == PushPolicy::PerBlockSize || spec.push == PushPolicy::AtEnd;
+        case ReservePolicy::Upfront: return (spec.push == PushPolicy::PerBlockSize) || (spec.push == PushPolicy::AtEnd);
         case ReservePolicy::PerOuter: return spec.push == PushPolicy::PerOuter;
         case ReservePolicy::OneUpfront: return spec.push == PushPolicy::OneAtEnd;
     }
@@ -1929,11 +1929,11 @@ constexpr uint32_t transient_lane_width_of() {
 template <class E>
 constexpr bool wait_a_per_row_of() {
     if constexpr (is_binary_fpu_op_v<E>) {
-        return E::AWait == WaitPolicy::PerTile && E::APop == PopPolicy::PerTile && E::AMapping == InputTileMapping::Col;
+        return (E::AWait == WaitPolicy::PerTile) && (E::APop == PopPolicy::PerTile) && (E::AMapping == InputTileMapping::Col);
     } else if constexpr (is_runtime_conditional_sequence_op_v<E>) {
         return false;
     } else if constexpr (is_cb_reader_op_v<E>) {
-        return E::Wait == WaitPolicy::PerTile && E::Pop == PopPolicy::PerTile && E::Mapping == InputTileMapping::Col;
+        return (E::Wait == WaitPolicy::PerTile) && (E::Pop == PopPolicy::PerTile) && (E::Mapping == InputTileMapping::Col);
     } else {
         return false;
     }
@@ -1943,7 +1943,7 @@ template <class E>
 constexpr bool wait_b_per_row_of() {
     if constexpr (is_binary_fpu_op_v<E>) {
         if constexpr (!E::same_dfb) {
-            return E::BWait == WaitPolicy::PerTile && E::BPop == PopPolicy::PerTile && E::BMapping == InputTileMapping::Col;
+            return (E::BWait == WaitPolicy::PerTile) && (E::BPop == PopPolicy::PerTile) && (E::BMapping == InputTileMapping::Col);
         }
     }
     return false;
@@ -1952,11 +1952,11 @@ constexpr bool wait_b_per_row_of() {
 template <class E>
 constexpr bool pop_a_per_row_of() {
     if constexpr (is_binary_fpu_op_v<E>) {
-        return E::AWait == WaitPolicy::PerTile && E::APop == PopPolicy::PerTile && E::AMapping == InputTileMapping::Col;
+        return (E::AWait == WaitPolicy::PerTile) && (E::APop == PopPolicy::PerTile) && (E::AMapping == InputTileMapping::Col);
     } else if constexpr (is_runtime_conditional_sequence_op_v<E>) {
         return false;
     } else if constexpr (is_cb_reader_op_v<E>) {
-        return E::Wait == WaitPolicy::PerTile && E::Pop == PopPolicy::PerTile && E::Mapping == InputTileMapping::Col;
+        return (E::Wait == WaitPolicy::PerTile) && (E::Pop == PopPolicy::PerTile) && (E::Mapping == InputTileMapping::Col);
     } else {
         return false;
     }
@@ -1966,7 +1966,7 @@ template <class E>
 constexpr bool pop_b_per_row_of() {
     if constexpr (is_binary_fpu_op_v<E>) {
         if constexpr (!E::same_dfb) {
-            return E::BWait == WaitPolicy::PerTile && E::BPop == PopPolicy::PerTile && E::BMapping == InputTileMapping::Col;
+            return (E::BWait == WaitPolicy::PerTile) && (E::BPop == PopPolicy::PerTile) && (E::BMapping == InputTileMapping::Col);
         }
     }
     return false;
@@ -2074,18 +2074,18 @@ constexpr bool ct_reader_collide(const ElemDesc* d, int n) {
                 continue;
             }
             uint32_t a0 = d[i].dfb_a, a1 = d[i].dfb_b, b0 = d[j].dfb_a, b1 = d[j].dfb_b;
-            if ((a0 != INVALID_DFB && d[i].a_owns_cb_window &&
-                 ((a0 == b0 && (d[j].a_owns_cb_window || d[j].a_pops_cb_front)) ||
-                  (a0 == b1 && (d[j].b_owns_cb_window || d[j].b_pops_cb_front)))) ||
-                (a1 != INVALID_DFB && d[i].b_owns_cb_window &&
-                 ((a1 == b0 && (d[j].a_owns_cb_window || d[j].a_pops_cb_front)) ||
-                  (a1 == b1 && (d[j].b_owns_cb_window || d[j].b_pops_cb_front)))) ||
-                (b0 != INVALID_DFB && d[j].a_owns_cb_window &&
-                 ((b0 == a0 && (d[i].a_owns_cb_window || d[i].a_pops_cb_front)) ||
-                  (b0 == a1 && (d[i].b_owns_cb_window || d[i].b_pops_cb_front)))) ||
-                (b1 != INVALID_DFB && d[j].b_owns_cb_window &&
-                 ((b1 == a0 && (d[i].a_owns_cb_window || d[i].a_pops_cb_front)) ||
-                  (b1 == a1 && (d[i].b_owns_cb_window || d[i].b_pops_cb_front))))) {
+            if (((a0 != INVALID_DFB) && d[i].a_owns_cb_window &&
+                 (((a0 == b0) && (d[j].a_owns_cb_window || d[j].a_pops_cb_front)) ||
+                  ((a0 == b1) && (d[j].b_owns_cb_window || d[j].b_pops_cb_front)))) ||
+                ((a1 != INVALID_DFB) && d[i].b_owns_cb_window &&
+                 (((a1 == b0) && (d[j].a_owns_cb_window || d[j].a_pops_cb_front)) ||
+                  ((a1 == b1) && (d[j].b_owns_cb_window || d[j].b_pops_cb_front)))) ||
+                ((b0 != INVALID_DFB) && d[j].a_owns_cb_window &&
+                 (((b0 == a0) && (d[i].a_owns_cb_window || d[i].a_pops_cb_front)) ||
+                  ((b0 == a1) && (d[i].b_owns_cb_window || d[i].b_pops_cb_front)))) ||
+                ((b1 != INVALID_DFB) && d[j].b_owns_cb_window &&
+                 (((b1 == a0) && (d[i].a_owns_cb_window || d[i].a_pops_cb_front)) ||
+                  ((b1 == a1) && (d[i].b_owns_cb_window || d[i].b_pops_cb_front))))) {
                 return true;
             }
         }
@@ -2095,8 +2095,8 @@ constexpr bool ct_reader_collide(const ElemDesc* d, int n) {
 constexpr bool ct_writer_collide(const ElemDesc* d, int n) {
     for (int i = 0; i < n; ++i) {
         for (int j = i + 1; j < n; ++j) {
-            if (d[i].is_pack && d[j].is_pack && d[i].pack_dfb == d[j].pack_dfb &&
-                d[i].pack_dst_slot == d[j].pack_dst_slot) {
+            if (d[i].is_pack && d[j].is_pack && (d[i].pack_dfb == d[j].pack_dfb) &&
+                (d[i].pack_dst_slot == d[j].pack_dst_slot)) {
                 return true;
             }
         }
@@ -2238,7 +2238,7 @@ constexpr bool ct_dest_accumulation_pack_matches(const ElemDesc* d, int n) {
         }
     }
     for (int i = 0; i < n; ++i) {
-        if (d[i].is_pack && d[i].pack_dst_slot != sticky) {
+        if (d[i].is_pack && (d[i].pack_dst_slot != sticky)) {
             return false;
         }
     }
@@ -2600,7 +2600,7 @@ inline constexpr bool participates_in_compute_v = is_cb_reader_op_v<E> || is_des
 template <class E>
 constexpr bool waits_upfront() {
     if constexpr (is_binary_fpu_op_v<E>) {
-        return E::AWait == WaitPolicy::Upfront || (!E::same_dfb && E::BWait == WaitPolicy::Upfront);
+        return (E::AWait == WaitPolicy::Upfront) || (!E::same_dfb && (E::BWait == WaitPolicy::Upfront));
     } else if constexpr (is_cb_reader_op_v<E>) {
         return E::Wait == WaitPolicy::Upfront;
     }
@@ -2610,7 +2610,7 @@ constexpr bool waits_upfront() {
 template <class E>
 constexpr bool reserves_upfront() {
     if constexpr (is_cb_writer_op_v<E>) {
-        return E::Reserve == ReservePolicy::Upfront || E::Reserve == ReservePolicy::OneUpfront;
+        return (E::Reserve == ReservePolicy::Upfront) || (E::Reserve == ReservePolicy::OneUpfront);
     }
     return false;
 }
@@ -2618,7 +2618,7 @@ constexpr bool reserves_upfront() {
 template <class E>
 constexpr bool reserves_upfront_pushes_per_block() {
     if constexpr (is_cb_writer_op_v<E>) {
-        return E::Reserve == ReservePolicy::Upfront && E::Push == PushPolicy::PerBlockSize;
+        return (E::Reserve == ReservePolicy::Upfront) && (E::Push == PushPolicy::PerBlockSize);
     }
     return false;
 }
@@ -2626,7 +2626,7 @@ constexpr bool reserves_upfront_pushes_per_block() {
 template <class E>
 constexpr bool pops_at_end() {
     if constexpr (is_binary_fpu_op_v<E>) {
-        return E::APop == PopPolicy::AtEnd || (!E::same_dfb && E::BPop == PopPolicy::AtEnd);
+        return (E::APop == PopPolicy::AtEnd) || (!E::same_dfb && (E::BPop == PopPolicy::AtEnd));
     } else if constexpr (is_cb_reader_op_v<E>) {
         return E::Pop == PopPolicy::AtEnd;
     }
@@ -2636,7 +2636,7 @@ constexpr bool pops_at_end() {
 template <class E>
 constexpr bool pushes_at_end() {
     if constexpr (is_cb_writer_op_v<E>) {
-        return E::Push == PushPolicy::AtEnd || E::Push == PushPolicy::OneAtEnd;
+        return (E::Push == PushPolicy::AtEnd) || (E::Push == PushPolicy::OneAtEnd);
     }
     return false;
 }
@@ -2735,8 +2735,8 @@ ALWI void emit_pre_element_transitions() {
     constexpr bool reconf_a = (curr_a != NO_PREV_DFB) && (curr_a != prev_a);
     constexpr bool reconf_b = (curr_b != NO_PREV_DFB) && (curr_b != prev_b);
     constexpr bool reconf_p = (curr_p != NO_PREV_DFB) && (curr_p != prev_p);
-    constexpr bool known_prev_a = prev_a != NO_PREV_DFB && prev_a != CONDITIONAL_DFB;
-    constexpr bool known_prev_b = prev_b != NO_PREV_DFB && prev_b != CONDITIONAL_DFB;
+    constexpr bool known_prev_a = (prev_a != NO_PREV_DFB) && (prev_a != CONDITIONAL_DFB);
+    constexpr bool known_prev_b = (prev_b != NO_PREV_DFB) && (prev_b != CONDITIONAL_DFB);
 
     // Pack-side deferral: in heterogeneous chains, only the first opt-in pack
     // site (prev_p == NO_PREV_DFB) emits at boot. Later sites defer to per-stage
@@ -2800,7 +2800,7 @@ ALWI void emit_pre_element_transitions() {
 // state). The LLK's compare-and-skip on matching formats keeps the cost to
 // a few cycles when adjacent stages happen to share a dtype.
 ALWI void emit_per_stage_pack_reconfig(uint32_t curr_p, uint32_t prev_chain, uint32_t last_pack_cb, bool pack_hetero) {
-    if (!pack_hetero || curr_p == NO_PREV_DFB) {
+    if (!pack_hetero || (curr_p == NO_PREV_DFB)) {
         return;
     }
     // Wraparound: first opt-in pack site has no in-chain prev; on iter ≥ 1 the
@@ -2943,7 +2943,7 @@ ALWI void elem_apply_compute(
         // here: it's hoisted once to the chain boundary (elem_wait_upfront, pre-loop fold), so it's
         // placed exactly once rather than re-issued per block-iter relying on idempotency.
         if constexpr (is_binary_fpu_op_v<ElemT>) {
-            if constexpr (ElemT::AWait == WaitPolicy::PerTile && ElemT::AMapping != InputTileMapping::Col) {
+            if constexpr ((ElemT::AWait == WaitPolicy::PerTile) && (ElemT::AMapping != InputTileMapping::Col)) {
                 emit_wait<true>(input_a_buffer(elem), 1);
             } else if constexpr (ElemT::AWait == WaitPolicy::Cumulative) {
                 emit_wait<true>(input_a_buffer(elem), i_flat + inner_count);
@@ -2951,7 +2951,7 @@ ALWI void elem_apply_compute(
                 emit_wait<true>(input_a_buffer(elem), block_sync_count);
             }
             if constexpr (!ElemT::same_dfb) {
-                if constexpr (ElemT::BWait == WaitPolicy::PerTile && ElemT::BMapping != InputTileMapping::Col) {
+                if constexpr ((ElemT::BWait == WaitPolicy::PerTile) && (ElemT::BMapping != InputTileMapping::Col)) {
                     emit_wait<true>(input_b_buffer(elem), 1);
                 } else if constexpr (ElemT::BWait == WaitPolicy::Cumulative) {
                     emit_wait<true>(input_b_buffer(elem), i_flat + inner_count);
@@ -2960,7 +2960,7 @@ ALWI void elem_apply_compute(
                 }
             }
         } else {
-            if constexpr (ElemT::Wait == WaitPolicy::PerTile && ElemT::Mapping != InputTileMapping::Col) {
+            if constexpr ((ElemT::Wait == WaitPolicy::PerTile) && (ElemT::Mapping != InputTileMapping::Col)) {
                 emit_wait<true>(input_a_buffer(elem), 1);
             } else if constexpr (ElemT::Wait == WaitPolicy::Cumulative) {
                 emit_wait<true>(input_a_buffer(elem), i_flat + inner_count);
@@ -2987,25 +2987,25 @@ ALWI void elem_apply_compute(
                         SlotBase + j * chain_lane_width);
                 } else {
                     const uint32_t i_arg = use_local_idx ? j : (i_flat + j);
-                    elem.exec(i_arg, ht, wt + j, SlotBase + j * chain_lane_width);
+                    elem.exec(i_arg, ht, wt + j, SlotBase + (j * chain_lane_width));
                 }
             }
         }
         if constexpr (is_binary_fpu_op_v<ElemT>) {
-            if constexpr (ElemT::APop == PopPolicy::PerTile && ElemT::AMapping != InputTileMapping::Col) {
+            if constexpr ((ElemT::APop == PopPolicy::PerTile) && (ElemT::AMapping != InputTileMapping::Col)) {
                 emit_pop<true>(input_a_buffer(elem), 1);
             } else if constexpr (ElemT::APop == PopPolicy::PerBlockSize) {
                 emit_pop<true>(input_a_buffer(elem), block_sync_count);
             }
             if constexpr (!ElemT::same_dfb) {
-                if constexpr (ElemT::BPop == PopPolicy::PerTile && ElemT::BMapping != InputTileMapping::Col) {
+                if constexpr ((ElemT::BPop == PopPolicy::PerTile) && (ElemT::BMapping != InputTileMapping::Col)) {
                     emit_pop<true>(input_b_buffer(elem), 1);
                 } else if constexpr (ElemT::BPop == PopPolicy::PerBlockSize) {
                     emit_pop<true>(input_b_buffer(elem), block_sync_count);
                 }
             }
         } else {
-            if constexpr (ElemT::Pop == PopPolicy::PerTile && ElemT::Mapping != InputTileMapping::Col) {
+            if constexpr ((ElemT::Pop == PopPolicy::PerTile) && (ElemT::Mapping != InputTileMapping::Col)) {
                 emit_pop<true>(input_a_buffer(elem), 1);
             } else if constexpr (ElemT::Pop == PopPolicy::PerBlockSize) {
                 emit_pop<true>(input_a_buffer(elem), block_sync_count);
@@ -3017,7 +3017,7 @@ ALWI void elem_apply_compute(
             elem.init();  // instance dispatch (see convention note above)
         }
         for (uint32_t j = 0; j < inner_count; ++j) {
-            elem.exec(i_flat + j, SlotBase + j * chain_lane_width);
+            elem.exec(i_flat + j, SlotBase + (j * chain_lane_width));
         }
     }
 }
@@ -3102,20 +3102,20 @@ ALWI void emit_wait_upfront(SelectedElement<E> selected, uint32_t Ht, uint32_t W
             const uint32_t base_a = tile_base_value<E::AddressingA>(e.a.tile_base);
             const uint32_t base_b = tile_base_value<E::AddressingB>(e.b.tile_base);
             const uint32_t base = base_a > base_b ? base_a : base_b;
-            if constexpr (E::AWait == WaitPolicy::Upfront && E::APop == PopPolicy::PerTile) {
-                emit_wait<true>(input_a_buffer(e), Ht * Wt + base);
+            if constexpr ((E::AWait == WaitPolicy::Upfront) && (E::APop == PopPolicy::PerTile)) {
+                emit_wait<true>(input_a_buffer(e), (Ht * Wt) + base);
             } else if constexpr (E::AWait == WaitPolicy::Upfront) {
                 emit_wait<true>(input_a_buffer(e), detail::window<E::AMapping>(Ht, Wt) + base);
             }
         } else {
-            if constexpr (E::AWait == WaitPolicy::Upfront && E::APop == PopPolicy::PerTile) {
+            if constexpr ((E::AWait == WaitPolicy::Upfront) && (E::APop == PopPolicy::PerTile)) {
                 emit_wait<true>(input_a_buffer(e), Ht * Wt + tile_base_value<E::AddressingA>(e.a.tile_base));
             } else if constexpr (E::AWait == WaitPolicy::Upfront) {
                 emit_wait<true>(
                     input_a_buffer(e),
                     detail::window<E::AMapping>(Ht, Wt) + tile_base_value<E::AddressingA>(e.a.tile_base));
             }
-            if constexpr (E::BWait == WaitPolicy::Upfront && E::BPop == PopPolicy::PerTile) {
+            if constexpr ((E::BWait == WaitPolicy::Upfront) && (E::BPop == PopPolicy::PerTile)) {
                 emit_wait<true>(input_b_buffer(e), Ht * Wt + tile_base_value<E::AddressingB>(e.b.tile_base));
             } else if constexpr (E::BWait == WaitPolicy::Upfront) {
                 emit_wait<true>(
@@ -3124,7 +3124,7 @@ ALWI void emit_wait_upfront(SelectedElement<E> selected, uint32_t Ht, uint32_t W
             }
         }
     } else if constexpr (is_cb_reader_op_v<E>) {
-        if constexpr (E::Wait == WaitPolicy::Upfront && E::Pop == PopPolicy::PerTile) {
+        if constexpr ((E::Wait == WaitPolicy::Upfront) && (E::Pop == PopPolicy::PerTile)) {
             emit_wait<true>(input_a_buffer(e), Ht * Wt + tile_base_value<E::Addressing>(e.tile_base));
         } else if constexpr (E::Wait == WaitPolicy::Upfront) {
             emit_wait<true>(
@@ -3329,7 +3329,7 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
     // An empty walk is a valid no-op.  Return before any init or DFB lifecycle operation: an
     // upfront wait/reserve for zero tiles is not merely redundant, it can consume a caller-owned
     // window that the chain was asked not to touch.
-    if (shape.Ht == 0 || shape.Wt == 0) {
+    if ((shape.Ht == 0) || (shape.Wt == 0)) {
         return;
     }
     if constexpr ((detail::reserves_upfront_pushes_per_block<Es>() || ...)) {
@@ -3339,7 +3339,7 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
     // uniform; the SFPU side then re-inits per tile.
     constexpr bool hoist_math = chain_hoist_math_mop_v<Chain>;
     constexpr bool hoist_sfpu = chain_hoist_sfpu_v<Chain>;
-    if constexpr (Owner == InitReconfigOwner::Chain && !detail::eltwise_chain_skip_compute_v) {
+    if constexpr ((Owner == InitReconfigOwner::Chain) && !detail::eltwise_chain_skip_compute_v) {
 #ifdef ARCH_QUASAR
         // See elem_apply_pack: point the packer at the chain's only output DFB. A previous helper or
         // raw pack may have left it on another DFB. pack_init programs the DFB's own format, so it goes
@@ -3427,7 +3427,7 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
              ...);
         }
         for (uint32_t wt_base = 0; wt_base < Wt;) {
-            const uint32_t inner_count = (wt_base + block_size <= Wt) ? block_size : (Wt - wt_base);
+            const uint32_t inner_count = ((wt_base + block_size) <= Wt) ? block_size : (Wt - wt_base);
             const uint32_t block_sync_count = synchronize_full_blocks ? block_size : inner_count;
             const uint32_t i_flat = row_base + wt_base;
             if constexpr (!dest_accumulation) {
@@ -3462,7 +3462,7 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
                              detail::select_element<is_pack_tile_op_v<Es>>(elts), i_flat, ht, wt_base, j, chain_lane_w),
                          ...);
                         if constexpr (!detail::eltwise_chain_skip_compute_v) {
-                            if (i_flat == 0 && j == 0) {
+                            if ((i_flat == 0) && (j == 0)) {
                                 pack_reconfig_l1_acc(1);
                             }
                         }
