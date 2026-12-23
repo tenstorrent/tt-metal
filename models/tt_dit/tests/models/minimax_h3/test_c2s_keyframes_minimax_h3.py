@@ -454,7 +454,7 @@ def test_sparse_layout_takes_keyframe_anchor_rows_as_prefix():
 
 class _StandIn:
     """The mixin on a pipeline object made without its constructor, with fabricated encoders and an Euler stand-in
-    for the base `_denoise` (the pattern of the host's `test_c2s_variants_pipeline_units.py`)."""
+    for the base `_denoise`."""
 
     SEED = 3
     FRAMES = 37  # 5 s
