@@ -97,19 +97,24 @@ ALWI void sol_mm_init(
     }
 }
 
+ALWI void sol_pv_mm_reinit_no_replay(
+    uint32_t in0_cb, uint32_t in1_cb, bool transpose, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
+    UNPACK((llk_unpack_AB_matmul_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim)));
+    if constexpr (sdpa_matmul_fidelity_set) {
+        MATH((matmul_configure_addrmod_reinit<sdpa_matmul_fidelity, MM_THROTTLE>(
+            transpose, 32, 32, 32, 32, false)));
+    } else {
+        MATH((matmul_configure_addrmod_reinit<MATH_FIDELITY, MM_THROTTLE>(transpose, 32, 32, 32, 32, false)));
+    }
+    MATH((math::reset_counters(p_setrwc::SET_ABD_F)));
+}
+
 ALWI void sol_pv_mm_setup(
     uint32_t in0_cb, uint32_t in1_cb, bool transpose, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
     if constexpr ((sdpa_matmul_fidelity_set && sdpa_matmul_fidelity == MathFidelity::LoFi) || sdpa_compute_lofi) {
         sol_mm_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
     } else {
-        UNPACK((llk_unpack_AB_matmul_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim)));
-        if constexpr (sdpa_matmul_fidelity_set) {
-            MATH((matmul_configure_addrmod_reinit<sdpa_matmul_fidelity, MM_THROTTLE>(
-                transpose, 32, 32, 32, 32, false)));
-        } else {
-            MATH((matmul_configure_addrmod_reinit<MATH_FIDELITY, MM_THROTTLE>(transpose, 32, 32, 32, 32, false)));
-        }
-        MATH((math::reset_counters(p_setrwc::SET_ABD_F)));
+        sol_pv_mm_reinit_no_replay(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
     }
 }
 
@@ -196,110 +201,283 @@ static __attribute__((noinline, noclone)) void sol_s2b_sfpu_reduce_col0(uint32_t
 }
 #endif
 
-// Fast 2-vector-interleaved Blackhole SFPU exp(v * scale) * 2^shift on TRISC2 (PACK thread).
-// Computes 2^z = 2^n * poly(u) with z_b = max(v * (scale / ln2) + bias, 0), n = clamp(round(z_b), 0, 255),
-// u = z_b - n in [-0.5, +0.5], poly(u) = d0 + u * (d1 + u * d2) in [1.0, 2.0), setexp(n, poly).
+// Blackhole SFPLOADMACRO 4-pipe-overlapped lossless quadratic exp(v * scale) * 2^shift on TRISC2 (PACK thread).
+// Computes 2^z = 2^n * poly(u) with z = max(v * (scale / ln2) + bias, 0), n = clamp(round(z), 0, 255),
+// u = z - n in [-0.5, +0.5], poly(u) = (d0 + u * (d1 + u * d2)) * 0.9995 in [1.0, 1.996), setexp(n, poly).
+// Scaling poly by 0.9995 cancels identically in softmax P/sum(P) and guarantees RNE BF16(poly) never carries
+// into exp=128, letting FP32->BF16 RNE run before macro-scheduled SFPSETEXP->LREG16->SFPSTORE with zero
+// Footnote-dagger conflicts. Uses UnitDelayKind=0xF (WaitForElapsedInstructions) for deterministic timing.
+// 253 cyc/tile FP32 DEST (15-insn/2-vec replay, -99 cyc vs 352) / 236 cyc/tile BF16 DEST (14-insn/2-vec replay).
 // bias_mode: 0 -> 126.5f (exact), 1 -> 132.5f (approx * 64), 2 -> 104.5f (approx * 2^-22 matching Schraudolph 2^-28).
-// Under DST_ACCUM_MODE, rounds FP32->BF16 RNE before SFPSTORE so cb_qkt_im (BF16) and cb_sum_in (FP32) get bit-identical P_bf16.
-// Max relative error 0.177% (< 0.25 BF16 ULP, PCC >= 0.99999, RMSE/std <= 0.005); 352 cyc/tile (FP32) / 320 cyc/tile (BF16).
 #if defined(TRISC_PACK) && defined(ARCH_BLACKHOLE)
 template <uint32_t scale_fp32>
 static __attribute__((noinline, noclone)) void sol_exp_packthread_init(const uint32_t bias_mode) {
     constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
+    constexpr float kPolyScale = 0.9995f;
     constexpr uint32_t kInvLn2ScaledBits = __builtin_bit_cast(uint32_t, kScale * 1.4426950408889634f);
-    constexpr uint32_t kExpD2Bits = __builtin_bit_cast(uint32_t, 0.3377000f);
+    constexpr uint32_t kExpD1Bits = __builtin_bit_cast(uint32_t, 0.9951000f * kPolyScale);
+    constexpr uint32_t kExpD2Bits = __builtin_bit_cast(uint32_t, 0.3377000f * kPolyScale);
     constexpr uint32_t kBiasExactBits = __builtin_bit_cast(uint32_t, 126.5f);
     constexpr uint32_t kBiasApprox64Bits = __builtin_bit_cast(uint32_t, 132.5f);
     constexpr uint32_t kBiasApproxLoFiBits = __builtin_bit_cast(uint32_t, 104.5f);
 
+    ckernel::sfpu::_init_sfpu_config_reg();
+    ckernel::math::reset_counters(p_setrwc::SET_ABD_F);
     TTI_SFPCONFIG(0, 0xF, 1);  // Reset SFPU LaneConfig (EXCHANGE_SRCB_SRCC=0, ENABLE_DEST_INDEX=0)
-    // Ensure LCONST_neg1 (LREG11) = -1.0f
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0xBF80);
-    TTI_SFPCONFIG(0, p_sfpu::LCONST_neg1, 0);
-    // LREG12 = scale / ln2
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kInvLn2ScaledBits & 0xFFFFu);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kInvLn2ScaledBits >> 16);
-    TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
-    // LREG13 = d2 = 0.3377f
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kExpD2Bits & 0xFFFFu);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kExpD2Bits >> 16);
-    TTI_SFPCONFIG(0, p_sfpu::LREG13, 0);
-    // LREG14 = bias (126.5f exact, 132.5f approx * 64, or 104.5f approx * 2^-22)
-    if (bias_mode == 1u) {
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kBiasApprox64Bits & 0xFFFFu);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kBiasApprox64Bits >> 16);
-    } else if (bias_mode == 2u) {
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kBiasApproxLoFiBits & 0xFFFFu);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kBiasApproxLoFiBits >> 16);
-    } else {
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kBiasExactBits & 0xFFFFu);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kBiasExactBits >> 16);
-    }
-    TTI_SFPCONFIG(0, p_sfpu::LREG14, 0);
 
-    // Record 2-vector-interleaved body into TRISC2 replay buffer slots [0, kBodyLen).
+    const auto load_cfg32 = [](uint32_t dest, uint32_t word) {
+        TT_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, word & 0xFFFFu);
+        TT_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, word >> 16);
+        TT_SFPCONFIG(0, dest, 0);
+    };
+
+    // Programmable constants: LREG11 = d1*k, LREG12 = scale/ln2, LREG13 = d2*k, LREG14 = bias.
+    // (LREG11 is restored to -1.0f by sol_exp_packthread_uninit after S5.)
+    load_cfg32(p_sfpu::LREG11, kExpD1Bits);
+    load_cfg32(p_sfpu::LREG12, kInvLn2ScaledBits);
+    load_cfg32(p_sfpu::LREG13, kExpD2Bits);
+    load_cfg32(
+        p_sfpu::LREG14,
+        (bias_mode == 1u) ? kBiasApprox64Bits : ((bias_mode == 2u) ? kBiasApproxLoFiBits : kBiasExactBits));
+
+    // InstructionTemplate[0..3] (selectors 4..7):
+    //   T0 (4): MAD    z = LREG12 * macroVD + LREG14 -> macroVD
+    //   T1 (5): Simple SWAP max(macroVD, LCONST_0) -> macroVD
+    //   T2 (6): MAD    p = LREG2 * macroVD + LREG7 -> macroVD
+    //   T3 (7): Simple SETEXP(VC=macroVD, VB=LREG1 -> VD=LREG16)
+    constexpr uint32_t kTmpl0 = TT_OP_SFPMAD(p_sfpu::LREG12, 0, p_sfpu::LREG14, 0, 0);
+    constexpr uint32_t kTmpl1 = TT_OP_SFPSWAP(0, 0, p_sfpu::LCONST_0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    constexpr uint32_t kTmpl2 = TT_OP_SFPMAD(p_sfpu::LREG2, 0, p_sfpu::LREG7, 0, 0);
+    constexpr uint32_t kTmpl3 = TT_OP_SFPSETEXP(0, 0, p_sfpu::LREG1, 0);
+    load_cfg32(0u, kTmpl0);
+    load_cfg32(1u, kTmpl1);
+    load_cfg32(2u, kTmpl2);
+    load_cfg32(3u, kTmpl3);
+
+    // Sequence[0..3] (dest 4..7):
+    //   Seq0 (LM0_A): MAD=T0@d0 (0x84), Simple=T1@d3(FP32)/d2(BF16)
+    //   Seq1 (LM0_B): MAD=T0@d0 (0x84), Simple=T1@d4
+    //   Seq2 (LM1_A): MAD=T2@d2 (0x96), Simple=T3@d5(FP32)/d4(BF16)->L16, Store=L16@d6(FP32)/d5(BF16)
+    //   Seq3 (LM1_B): MAD=T2@d2 (0x96), Store=macroVD(L6)@d7
+    if constexpr (DST_ACCUM_MODE) {
+        load_cfg32(4u, 0x0000841du);
+        load_cfg32(5u, 0x00008425u);
+        load_cfg32(6u, 0x7300966fu);
+        load_cfg32(7u, 0x3b009600u);
+    } else {
+        load_cfg32(4u, 0x00008415u);
+        load_cfg32(5u, 0x00008425u);
+        load_cfg32(6u, 0x6b009667u);
+        load_cfg32(7u, 0x3b009600u);
+    }
+    // Misc (dest 8): StoreMod0=0 (MOD0_FMT_SRCB), UnitDelayKind=0xF (WaitForElapsedInstructions).
+    TTI_SFPCONFIG(0xF00, 8, 1);
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+
+    // Record steady-state 2-vector body into TRISC2 replay slots [0, kBodyLen)
+    // and epilogue into [kBodyLen, kBodyLen + kEpiLen) (total 28/26 <= 32 slots).
     constexpr uint32_t kFmt = 0u;  // MOD0_FMT_SRCB: auto FP32 or BF16 per ALU_ACC_CTRL_SFPU_Fp32_enabled
-    constexpr int kBodyLen = DST_ACCUM_MODE ? 22 : 20;
-    ckernel::load_replay_buf(0, kBodyLen, [] {
-        TTI_SFPLOAD(p_sfpu::LREG0, kFmt, ADDR_MOD_7, 0);
-        TTI_SFPLOAD(p_sfpu::LREG3, kFmt, ADDR_MOD_7, 2);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LREG14, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG12, p_sfpu::LREG14, p_sfpu::LREG3, 0);
-        TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LCONST_0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
-        TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LCONST_0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
-        TTI_SFP_STOCH_RND(
-            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
-        TTI_SFP_STOCH_RND(
-            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
-        TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
-        TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG5, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
-        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_neg1, p_sfpu::LREG0, p_sfpu::LREG0, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LCONST_neg1, p_sfpu::LREG3, p_sfpu::LREG3, 0);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG13, p_sfpu::LREG6, p_sfpu::LREG2, 0);
-        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG13, p_sfpu::LREG6, p_sfpu::LREG5, 0);
-        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG7, p_sfpu::LREG2, 0);
-        TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG5, 0);
-        TTI_SFPSETEXP(0, p_sfpu::LREG2, p_sfpu::LREG1, 0);
-        TTI_SFPSETEXP(0, p_sfpu::LREG5, p_sfpu::LREG4, 0);
-        if constexpr (DST_ACCUM_MODE) {
+    constexpr uint32_t kNegVa = 1u;  // SFPMAD_MOD1_NEGATE_VA
+    if constexpr (DST_ACCUM_MODE) {
+        ckernel::load_replay_buf(0, 15, [] {
+            TTI_SFPLOADMACRO((0u << 2) | 0u, kFmt, ADDR_MOD_7, 2u | 0u);  // c0: LM0_A (L0)
+            TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
             TTI_SFP_STOCH_RND(
-                sfpi::SFPSTOCHRND_RND_EVEN,
+                sfpi::SFPSTOCHRND_RND_NEAREST,
                 0,
-                p_sfpu::LCONST_0,
-                p_sfpu::LREG1,
-                p_sfpu::LREG1,
+                9,
+                p_sfpu::LREG5,
+                p_sfpu::LREG5,
                 sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, kNegVa);
+            TTI_SFPLOADMACRO((3u << 2) | 2u, kFmt, ADDR_MOD_6, 0u | 1u);  // c4: LM1_B (L6), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG6, 0);
             TTI_SFP_STOCH_RND(
-                sfpi::SFPSTOCHRND_RND_EVEN,
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+            TTI_SFPLOADMACRO((1u << 2) | 3u, kFmt, ADDR_MOD_7, 2u | 0u);  // c7: LM0_B (L3)
+            TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG2, kNegVa);
+            TTI_SFPSETEXP(0, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
                 0,
-                p_sfpu::LCONST_0,
+                9,
                 p_sfpu::LREG4,
-                p_sfpu::LREG4,
+                p_sfpu::LREG6,
                 sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-        }
-        TTI_SFPSTORE(p_sfpu::LREG1, kFmt, ADDR_MOD_6, 0);
-        TTI_SFPSTORE(p_sfpu::LREG4, kFmt, ADDR_MOD_6, 0);
-    });
+            TTI_SFPLOADMACRO((2u << 2) | 1u, kFmt, ADDR_MOD_6, 0u | 1u);  // c12: LM1_A (L5), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG5, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        });
+        ckernel::load_replay_buf(15, 13, [] {
+            TTI_SFPNOP;
+            TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                9,
+                p_sfpu::LREG5,
+                p_sfpu::LREG5,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, kNegVa);
+            TTI_SFPLOADMACRO((3u << 2) | 2u, kFmt, ADDR_MOD_6, 0u | 1u);  // LM1_B (L6), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG6, 0);
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPSETEXP(0, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                9,
+                p_sfpu::LREG4,
+                p_sfpu::LREG6,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPNOP;  // Drain final Store_B
+        });
+    } else {
+        ckernel::load_replay_buf(0, 14, [] {
+            TTI_SFPLOADMACRO((0u << 2) | 0u, kFmt, ADDR_MOD_7, 2u | 0u);  // c0: LM0_A (L0)
+            TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, kNegVa);
+            TTI_SFPLOADMACRO((3u << 2) | 2u, kFmt, ADDR_MOD_6, 0u | 1u);  // c3: LM1_B (L6), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG6, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+            TTI_SFPLOADMACRO((1u << 2) | 3u, kFmt, ADDR_MOD_7, 2u | 0u);  // c6: LM0_B (L3)
+            TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG2, kNegVa);
+            TTI_SFPSETEXP(0, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                9,
+                p_sfpu::LREG4,
+                p_sfpu::LREG6,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPLOADMACRO((2u << 2) | 1u, kFmt, ADDR_MOD_6, 0u | 1u);  // c11: LM1_A (L5), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG5, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        });
+        ckernel::load_replay_buf(14, 12, [] {
+            TTI_SFPNOP;
+            TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, kNegVa);
+            TTI_SFPLOADMACRO((3u << 2) | 2u, kFmt, ADDR_MOD_6, 0u | 1u);  // LM1_B (L6), RWC+=2
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG6, 0);
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPSETEXP(0, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST,
+                0,
+                9,
+                p_sfpu::LREG4,
+                p_sfpu::LREG6,
+                sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFPNOP;  // Drain final Store_B
+        });
+    }
+}
+
+static __attribute__((noinline, noclone)) void sol_exp_packthread_uninit() {
+    TTI_SFPCONFIG(0, p_sfpu::LCONST_neg1, 1);  // Restore LREG11 = -1.0f
+    TTI_SFPCONFIG(0, 8, 1);                    // Reset LoadMacroConfig.Misc = 0
+    TTI_SFPNOP;
+    TTI_SFPNOP;
 }
 
 static __attribute__((noinline, noclone)) void sol_exp_packthread_batch(uint32_t num_tiles) {
-    constexpr uint32_t kExpD1Bits = __builtin_bit_cast(uint32_t, 0.9951000f);
-    constexpr uint32_t kExpD0Bits = __builtin_bit_cast(uint32_t, 1.4148250f);
-    constexpr int kBodyLen = DST_ACCUM_MODE ? 22 : 20;
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, kExpD1Bits & 0xFFFFu);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, kExpD1Bits >> 16);
+    if (num_tiles == 0u) {
+        return;
+    }
+    constexpr float kPolyScale = 0.9995f;
+    constexpr uint32_t kExpD0Bits = __builtin_bit_cast(uint32_t, 1.4148250f * kPolyScale);
+    constexpr uint32_t kFmt = 0u;
+    constexpr uint32_t kNegVa = 1u;
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, kExpD0Bits & 0xFFFFu);
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, kExpD0Bits >> 16);
 
-    for (uint32_t i = 0; i < num_tiles; ++i) {
-        ::_llk_math_eltwise_sfpu_start_(i);
-#pragma GCC unroll 16
-        for (uint32_t p = 0; p < 16; ++p) {
-            TTI_REPLAY(0, kBodyLen, 0, 0);
+    // Chain all num_tiles contiguous DEST tiles (RWC.Dst is 10-bit on Blackhole: 0..1023) with ONE
+    // prologue and ONE epilogue: 240 + 13/num_tiles cyc/tile FP32 (~241.6) / 224 + 12/num_tiles BF16 (~225.5).
+    const uint32_t n_rep = num_tiles * 16u - 1u;
+    ::_llk_math_eltwise_sfpu_start_(0);
+    if constexpr (DST_ACCUM_MODE) {
+        // Prologue for pair 0 (15 cycles)
+        TTI_SFPLOADMACRO((0u << 2) | 0u, kFmt, ADDR_MOD_7, 0u | 0u);  // t0: LM0_A (L0) @ addr 0
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFP_STOCH_RND(
+            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        TTI_SFPLOADMACRO((1u << 2) | 3u, kFmt, ADDR_MOD_7, 2u | 0u);  // t7: LM0_B (L3) @ addr 2
+        TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG2, kNegVa);
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPLOADMACRO((2u << 2) | 1u, kFmt, ADDR_MOD_6, 0u | 1u);  // t12: LM1_A (L5) @ addr 0, RWC+=2
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG5, 0);
+        TTI_SFP_STOCH_RND(
+            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        for (uint32_t p = 0; p < n_rep; ++p) {
+            TTI_REPLAY(0, 15, 0, 0);
         }
-        ::_llk_math_eltwise_sfpu_done_();
+        TTI_REPLAY(15, 13, 0, 0);
+    } else {
+        // Prologue for pair 0 (14 cycles)
+        TTI_SFPLOADMACRO((0u << 2) | 0u, kFmt, ADDR_MOD_7, 0u | 0u);  // t0: LM0_A (L0) @ addr 0
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFP_STOCH_RND(
+            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        TTI_SFPLOADMACRO((1u << 2) | 3u, kFmt, ADDR_MOD_7, 2u | 0u);  // t6: LM0_B (L3) @ addr 2
+        TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG2, kNegVa);
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPLOADMACRO((2u << 2) | 1u, kFmt, ADDR_MOD_6, 0u | 1u);  // t11: LM1_A (L5) @ addr 0, RWC+=2
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG11, p_sfpu::LREG5, 0);
+        TTI_SFP_STOCH_RND(
+            sfpi::SFPSTOCHRND_RND_NEAREST, 0, 9, p_sfpu::LREG3, p_sfpu::LREG4, sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+        for (uint32_t p = 0; p < n_rep; ++p) {
+            TTI_REPLAY(0, 14, 0, 0);
+        }
+        TTI_REPLAY(14, 12, 0, 0);
     }
+    ::_llk_math_eltwise_sfpu_done_();
 }
+
+#ifndef DISABLE_SFPLOADMACRO
+// Multi-tile chained Blackhole Schraudolph SFPLOADMACRO exp (replays [0, 32) set up by exp_packthread_tile_init):
+// eliminates per-tile start/STALLWAIT/drain/done overhead (~78 -> 64.5 cyc/tile).
+static __attribute__((noinline, noclone)) void sol_exp_approx_packthread_batch(uint32_t num_tiles) {
+    if (num_tiles == 0u) {
+        return;
+    }
+    ::_llk_math_eltwise_sfpu_start_(0);
+    const uint32_t n_rep = num_tiles * 2u;
+    for (uint32_t p = 0; p < n_rep; ++p) {
+        TTI_REPLAY(0, 32, 0, 0);
+    }
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG3, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    ::_llk_math_eltwise_sfpu_done_();
+}
+#endif
 #endif
 
 // Deterministic batch iterator over 128-bit union_exact_bits (must match sol_sdpa_reader.cpp verbatim).
@@ -382,7 +560,10 @@ struct SolStepState {
     uint32_t n_done = 0;
     uint32_t batch_idx = 0;
     bool batch_completes = false;
-    uint32_t init_cw = 0;
+    bool sub_init_done = false;
+    bool pv_replay_loaded = false;
+    bool relu_on = false;
+    bool l1_acc_on = false;
     uint32_t pv_stride = 0;
     bool mm_fmt = false;
     bool v_waited = false;
@@ -401,9 +582,20 @@ static __attribute__((noinline, noclone)) void sol_pv_member(
     const uint8_t* run_ws,
     const uint32_t n_runs,
     uint32_t& pv_stride,
-    uint32_t& pk_w) {
-    if (pv_stride != w) {
+    bool& pv_replay_loaded,
+    uint32_t& pk_w,
+    bool& l1_acc_on) {
+    if (!pv_replay_loaded) {
         sol_pv_mm_setup(cb_qkt_im, cb_v_in, false, pv_w, Sq_chunk_t, w);
+        pv_replay_loaded = true;
+        pv_stride = w;
+    } else if (pv_stride == 0u) {
+        // Returning from S5 sub_bcast_cols: replay buffer [16, 32) is untouched, only reinit addrmods & unpack.
+        sol_pv_mm_reinit_no_replay(cb_qkt_im, cb_v_in, false, pv_w, Sq_chunk_t, w);
+        pv_stride = w;
+    } else if (pv_stride != w) {
+        // Consecutive S6 member with different kt_dim w: MATH addrmods & replay are already valid, only update UNPACK.
+        UNPACK((llk_unpack_AB_matmul_init(cb_qkt_im, cb_v_in, false, pv_w, Sq_chunk_t, w)));
         pv_stride = w;
     }
     const bool blocked = should_use_blocked_pack_width(pv_w);
@@ -434,18 +626,20 @@ static __attribute__((noinline, noclone)) void sol_pv_member(
             configure_pack_width(cb_prev_out, want);
             pk_w = want;
         }
-        PACK((llk_pack_reconfig_l1_acc(acc ? 1 : 0)));
+        if (acc != l1_acc_on) {
+            PACK((llk_pack_reconfig_l1_acc(acc ? 1 : 0)));
+            l1_acc_on = acc;
+        }
         for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
             const uint32_t idx = (out_row0 + r) * DHt + v0;
             if (blocked) {
-                sdpa_pack_tile_ooo(r * pv_w, cb_prev_out, idx);
+                pack_tile<true>(r * pv_w, cb_prev_out, idx);
             } else {
                 for (uint32_t c = 0; c < pv_w; ++c) {
                     sdpa_pack_tile_ooo(r * pv_w + c, cb_prev_out, idx + c);
                 }
             }
         }
-        PACK((llk_pack_reconfig_l1_acc(0)));
         tile_regs_release();
     }
 }
@@ -573,12 +767,19 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
             }
 #endif
         } else {
-            PACK((llk_pack_relu_config(ReluConfig::zero())));
+            if (!st.relu_on) {
+                PACK((llk_pack_relu_config(ReluConfig::zero())));
+                st.relu_on = true;
+            }
+#if defined(ARCH_BLACKHOLE) && !defined(DISABLE_SFPLOADMACRO)
+            PACK((sol_exp_approx_packthread_batch(st.uu_tiles)));
+#else
             constexpr int iterations = 32;
             constexpr VectorMode vector_mode_exp = VectorMode::None;
             for (uint32_t i = 0; i < st.uu_tiles; ++i) {
                 exp_packthread_tile<true, false, InputClamping::None, iterations>(i, vector_mode_exp);
             }
+#endif
         }
 #else
 #ifdef ARCH_BLACKHOLE
@@ -592,6 +793,10 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 
         // 1. Pack P into cb_qkt_im (inlined pack_tile<true> on S5 hot path).
+        if (st.l1_acc_on) {
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            st.l1_acc_on = false;
+        }
         {
             uint32_t dst = 0;
             for (uint32_t u = 0; u < st.uu; ++u) {
@@ -618,16 +823,15 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         }
 
         // 2. Packer L1-accumulate P directly into Float32 cb_sum_in (eliminates S6b P@I matmul).
-        //    Runs while ReluConfig::zero() is still active under EXP_APPROX_MODE.
+        //    c-outer / r-inner interleaves destination tiles across rows (avoiding back-to-back same-tile L1 RMW)
+        //    and halves l1_acc toggles on uninitialized slots. Keeps l1_acc_on live into S6 PV.
         {
             sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_sum_in>();
             if (st.pk_w != 1u) {
                 configure_single_tile_pack(cb_sum_in);
                 st.pk_w = 1u;
             }
-            bool acc_on = false;
-            PACK((llk_pack_reconfig_l1_acc(0)));
-            uint32_t dst = 0;
+            uint32_t dst_base = 0;
             for (uint32_t u = 0; u < st.uu; ++u) {
                 const uint32_t cw = st.unit_cw[u];
                 const uint32_t c0 = st.unit_c0[u];
@@ -635,27 +839,20 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
                 const uint32_t slot = st.slots[g];
                 const bool slot_was_init = ((st.initialized_mask >> slot) & 1u) != 0u;
                 const uint32_t out_row0 = slot * Sq_chunk_t;
-                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                    for (uint32_t c = 0; c < cw; ++c) {
-                        const bool need_acc = slot_was_init || (c0 > 0u) || (c > 0u);
-                        if (need_acc != acc_on) {
-                            PACK((llk_pack_reconfig_l1_acc(need_acc ? 1 : 0)));
-                            acc_on = need_acc;
-                        }
-                        pack_tile<true>(dst++, cb_sum_in, out_row0 + r);
+                for (uint32_t c = 0; c < cw; ++c) {
+                    const bool need_acc = slot_was_init || (c0 > 0u) || (c > 0u);
+                    if (need_acc != st.l1_acc_on) {
+                        PACK((llk_pack_reconfig_l1_acc(need_acc ? 1 : 0)));
+                        st.l1_acc_on = need_acc;
+                    }
+                    for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                        pack_tile<true>(dst_base + r * cw + c, cb_sum_in, out_row0 + r);
                     }
                 }
-            }
-            if (acc_on) {
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                dst_base += Sq_chunk_t * cw;
             }
         }
 
-#if EXP_APPROX_MODE
-        if (!st.use_exact_exp) {
-            PACK((llk_pack_relu_config(ReluConfig::none())));
-        }
-#endif
         if (st.batch_completes) {
             PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
         }
@@ -674,6 +871,12 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
     }
     while (st.s6_next < st.n_done && (final || static_cast<uint32_t>(st.cbatch[st.s6_next]) + 1u < st.batch_idx)) {
         const uint32_t g = st.s6_next;
+#if EXP_APPROX_MODE
+        if (st.relu_on) {
+            PACK((llk_pack_relu_config(ReluConfig::none())));
+            st.relu_on = false;
+        }
+#endif
         if (!pv_pack_fmt) {
             sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_prev_out>();
             pv_pack_fmt = true;
@@ -690,7 +893,7 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
             sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_v_in, cb_qkt_im, cb_qkt_im>();
             st.mm_fmt = true;
         }
-        st.init_cw = 0;
+        st.sub_init_done = false;
         const uint32_t slot = st.slots[g];
         sol_pv_member<Sq_chunk_t, DHt, pv_w, cb_qkt_im, cb_v_in, cb_prev_out>(
             slot,
@@ -701,7 +904,9 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
             st.run_ws + g * kRunStride,
             st.n_runs[g],
             st.pv_stride,
-            st.pk_w);
+            st.pv_replay_loaded,
+            st.pk_w,
+            st.l1_acc_on);
         ++st.s6_next;
     }
     if (pv_pack_fmt) {
@@ -1257,14 +1462,13 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                 if (st.uu_tiles + Sq_chunk_t * cw > kDst) {
                     s5_flush(st, false);
                 }
-                if (cw != st.init_cw) {
-                    s5_flush(st, false);
+                if (!st.sub_init_done) {
                     if (st.mm_fmt) {
                         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
                         st.mm_fmt = false;
                     }
                     sub_bcast_cols_init_short_custom(cb_qkt_im, cb_max_in, cw);
-                    st.init_cw = cw;
+                    st.sub_init_done = true;
                     st.pv_stride = 0;
                 }
                 if (st.uu == 0) {
@@ -1287,6 +1491,25 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         }
         s5_flush(st, true);
     }
+    if (st.l1_acc_on) {
+        PACK((llk_pack_reconfig_l1_acc(0)));
+        st.l1_acc_on = false;
+    }
+#if EXP_APPROX_MODE
+    if (st.relu_on) {
+        PACK((llk_pack_relu_config(ReluConfig::none())));
+        st.relu_on = false;
+    }
+#endif
+#ifdef ARCH_BLACKHOLE
+#if EXP_APPROX_MODE
+    if (st.use_exact_exp) {
+        PACK((sol_exp_packthread_uninit()));
+    }
+#else
+    PACK((sol_exp_packthread_uninit()));
+#endif
+#endif
     v_waited = st.v_waited;
     if (st.mm_fmt) {
         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
@@ -1376,7 +1599,16 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                         tile_regs_acquire();
                     }
                     if (cw != mm_cw) {
-                        sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+                        if constexpr (
+                            (sdpa_matmul_fidelity_set && sdpa_matmul_fidelity == MathFidelity::LoFi) ||
+                            sdpa_compute_lofi) {
+                            sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+                        } else if (mm_cw == 0u) {
+                            sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+                        } else {
+                            // HiFi no-MOP addrmods and replay image are independent of ct_dim=cw; only update UNPACK.
+                            UNPACK((llk_unpack_AB_matmul_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt)));
+                        }
                         mm_cw = cw;
                     }
                     uint32_t in0 = static_cast<uint32_t>(slots[g]) * q_chunk_tiles;
@@ -1632,7 +1864,7 @@ void sol_process_pooled_chunk(
                 for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
                     const uint32_t out_base = (lg * Sq_chunk_t + r) * active_t;
                     for (uint32_t j = 0; j < active_t; ++j) {
-                        pack_tile<true>(j, cb_qkt_im, out_base + j);
+                        sdpa_pack_tile_ooo(j, cb_qkt_im, out_base + j);
                     }
                 }
                 tile_regs_release();
