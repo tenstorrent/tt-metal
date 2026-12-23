@@ -23,30 +23,82 @@ static constexpr std::uint32_t FUSED_ACT_SILU_SCALED = 8;
 // MATH as well as PACK: MatmulSwiGLU drives these from the math thread.
 #if defined(TRISC_PACK) || defined(TRISC_MATH)
 #include "ckernel_sfpu_sigmoid.h"
+#include "ckernel_sfpu_silu.h"
 
 namespace ckernel {
 namespace sfpu {
 
+template <bool ALPHA_NEG, typename C0, typename C1, typename C2>
+sfpi_inline sfpi::vFloat _sfpu_clamped_silu_gate_bf16_(
+    sfpi::vFloat xc, sfpi::vFloat neg_abs_alpha_over_ln2, C0 c0, C1 c1f, C2 c2f) {
+    sfpi::vFloat xlog2 = sfpi::abs(xc) * neg_abs_alpha_over_ln2 + (127.0f + SILU_BF16_SHIFT);
+    xlog2 = sfpi::max(xlog2, 0.0f);
+    sfpi::vFloat tk = _silu_exp2_(xlog2, c0, c1f, c2f);
+    sfpi::vFloat inv = SILU_BF16_SCALE;
+    sfpi::vFloat d = tk * inv + 1.0f;
+    sfpi::vFloat xc_tk = xc * tk;
+    sfpi::vFloat y = sfpi::approx_recip(d);
+    sfpi::vFloat nr = sfpi::vConstFloatPrgm0 - d * y;
+    xc_tk = xc_tk * inv;
+    if constexpr (ALPHA_NEG) {
+        v_if(xc > 0.0f) {
+            xc = xc_tk;
+        }
+        v_endif;
+    } else {
+        v_if(xc < 0.0f) {
+            xc = xc_tk;
+        }
+        v_endif;
+    }
+    return (xc * y) * nr;
+}
+
 // Gate activation: clamp(x, max=limit) * sigmoid(alpha * clamp(x, max=limit))
 template <bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_clamped_silu_gate(std::uint32_t limit_bits, std::uint32_t alpha_bits) {
-    sfpi::vFloat alpha_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(alpha_bits));
+    if constexpr (!is_fp32_dest_acc_en) {
+        const bool alpha_neg = (alpha_bits & 0x80000000u) != 0;
+        const std::uint32_t neg_abs_alpha_bits = alpha_bits | 0x80000000u;
+        sfpi::vFloat neg_abs_alpha_over_ln2 = sfpi::as<sfpi::vFloat>(sfpi::vInt(neg_abs_alpha_bits)) * EXP_21F_ONE_LN2;
+        sfpi::vFloat c0 = EXP_21F_C0, c1 = SILU_C1F, c2 = SILU_C2F;
+
+        if (alpha_neg) {
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat limit_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(limit_bits));
-
-        x = sfpi::min(x, limit_f);
-
-        sfpi::vFloat sig = _sfpu_sigmoid_<is_fp32_dest_acc_en>(alpha_f * x);
-        sfpi::vFloat result = x * sig;
-
-        if constexpr (!is_fp32_dest_acc_en) {
-            result = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest));
+            for (int d = 0; d < ITERATIONS; d++) {
+                sfpi::vFloat x = sfpi::dst_reg[0];
+                sfpi::vFloat limit_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(limit_bits));
+                sfpi::vFloat xc = sfpi::min(x, limit_f);
+                sfpi::vFloat result = _sfpu_clamped_silu_gate_bf16_<true>(xc, neg_abs_alpha_over_ln2, c0, c1, c2);
+                result = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest));
+                sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
+            }
+        } else {
+#pragma GCC unroll 8
+            for (int d = 0; d < ITERATIONS; d++) {
+                sfpi::vFloat x = sfpi::dst_reg[0];
+                sfpi::vFloat limit_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(limit_bits));
+                sfpi::vFloat xc = sfpi::min(x, limit_f);
+                sfpi::vFloat result = _sfpu_clamped_silu_gate_bf16_<false>(xc, neg_abs_alpha_over_ln2, c0, c1, c2);
+                result = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest));
+                sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
+            }
         }
+    } else {
+        sfpi::vFloat alpha_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(alpha_bits));
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+            sfpi::vFloat limit_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(limit_bits));
 
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
+            x = sfpi::min(x, limit_f);
+
+            sfpi::vFloat sig = _sfpu_sigmoid_<is_fp32_dest_acc_en>(alpha_f * x);
+            sfpi::vFloat result = x * sig;
+
+            sfpi::dst_reg[0] = result;
+            sfpi::dst_reg++;
+        }
     }
 }
 
