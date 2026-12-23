@@ -10,9 +10,7 @@
 #include "ckernel.h"
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
-#include "ckernel_sfpu_add.h"
 #include "ckernel_sfpu_conversions.h"
-#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_recip.h"
 #include "llk_defs.h"
@@ -185,17 +183,17 @@ inline void calculate_sfpu_binary_face(
  * @brief LLK caller for binary SFPU operations: ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16, over
  *        the faces selected by @p vector_mode.
  *
- * ADD/SUB/RSUB/MUL with no bf16 narrowing record their four-instruction body once per call and replay it once per
- * SFP row pair through @ref _llk_math_eltwise_sfpu_replay_faces_; the SFPSTORE advances Dest through ADDR_MOD_6,
- * programmed by @ref sfpu_binary_init. DIV, XLOGY, NEXTAFTER, NEXTAFTER_BF16 and the NearestEven forms run
- * @ref calculate_sfpu_binary_face per face.
+ * ADD/SUB/RSUB/MUL with no bf16 narrowing and a whole face of rows (ITERATIONS == 8) record their four-instruction
+ * body once per call and replay it once per SFP row pair through @ref _llk_math_eltwise_sfpu_replay_faces_; the
+ * SFPSTORE advances Dest through ADDR_MOD_6, programmed by @ref sfpu_binary_init. DIV, XLOGY, NEXTAFTER,
+ * NEXTAFTER_BF16, the NearestEven forms and any other row count run @ref calculate_sfpu_binary_face per face.
  *
  * The template parameters follow the BH order, so one Compute API call compiles on every arch;
  * TILE_SHAPE is Quasar-only and comes last.
  *
  * @tparam APPROXIMATION_MODE: unused, preserved to match the BH metal signature
  * @tparam BINOP: selects which binary op to compute
- * @tparam ITERATIONS: number of sfpi rows per face; 8 (the replayed forms walk whole faces)
+ * @tparam ITERATIONS: number of sfpi rows per face; the replayed forms need 8 (a whole face)
  * @tparam is_fp32_dest_acc_en: enables FP32 DEST accumulation (skips bf16 RNE for DIV, ADD, SUB, RSUB)
  * @tparam dst_rounding_mode: bf16 narrowing applied to ADD/SUB/RSUB results (no-op if is_fp32_dest_acc_en).
  *         DIV ignores this and always rounds RNE, to match BH semantics.
@@ -219,10 +217,16 @@ inline void calculate_sfpu_binary(
             BINOP == BinaryOp::DIV || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::NEXTAFTER ||
             BINOP == BinaryOp::NEXTAFTER_BF16,
         "calculate_sfpu_binary only supports ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16");
+    static_assert(
+        dst_rounding_mode == DstRoundingMode::Default || BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB ||
+            BINOP == BinaryOp::RSUB,
+        "NearestEven rounding parameter is currently supported for ADD, SUB and RSUB only");
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
+    // The replayed body walks whole faces; a partial count (the fuser passes iterations // 4) keeps the per-face path.
     if constexpr (
         BINOP == BinaryOp::DIV || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::NEXTAFTER ||
-        BINOP == BinaryOp::NEXTAFTER_BF16 || round_to_bf16_rne) {
+        BINOP == BinaryOp::NEXTAFTER_BF16 || round_to_bf16_rne ||
+        ITERATIONS * ckernel::math::SFP_ROWS != ckernel::FACE_R_DIM) {
         _llk_math_eltwise_sfpu_apply_vector_mode_(
             calculate_sfpu_binary_face<
                 APPROXIMATION_MODE,
@@ -388,6 +392,9 @@ inline void calculate_sfpu_binary_div(
  * For DIV, programs the Newton-Raphson reciprocal constant; for XLOGY, the 32-bit Dest log constants in
  * vConstFloatPrgm0-2 (log_init); for ADD, SUB, RSUB and MUL, ADDR_MOD_6 for the replayed store of
  * @ref calculate_sfpu_binary; no-op for the other ops.
+ *
+ * @note ADD, SUB, RSUB and MUL: ADDR_MOD_6 and replay slots 0..3 are shared, so run this init after any other SFPU
+ *       init and right before the op.
  *
  * @tparam APPROXIMATION_MODE: forwarded to the op-specific init
  * @tparam BINOP: selects which op's init to run
