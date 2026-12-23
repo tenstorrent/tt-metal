@@ -177,6 +177,8 @@ ones this package applies (the ops' arguments):
   CCL_DEPTH=n         C++: the gathers' packets of reads in flight per worker (default 8, <= 15; A / B only)
   CCL_ROW4=0          C++: the 4-tile gather reader without its row form (per-tile cursor; A / B, priced as such)
   CCL_SEGK=0|1        C++: the gathers forward per K block (0) or per row chunk (1) (A / B only)
+  CCL_SEG1D=0         C++: the forwarding granularity priced on 2D torus rings only, not on a Galaxy's 1D ring of 4
+                      (GCL16, DESIGN.md 2.117; A / B only: the head's 48-packet rule there)
   CCL_PLRD=1          C++: the fused gather's placement ranked by the packet time it is priced at: the 2-tile reader
                       with its NoC1 split, NoC1 senders with the incoming payload writes (DESIGN.md 2.80; A / B only)
   CCL_M1R=0           C++: drop the Galaxy rule that keeps the fused gather off NoC1 senders on shared routes (M1;
@@ -328,7 +330,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "PIPE_HOLD", "PIPE_HOLDR", "PIPE_OWN", "PIPE_AVO", "PIPE_AVOG", "PIPE_AVOPLANT", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "WREQ", "2D_ILREQ", "2D_RMU", "RM_GD0", "2D_RMBLK", "CCL_TR", "CCL_TRS", "CCL_KFIX", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
+                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "WREQ", "2D_ILREQ", "2D_RMU", "RM_GD0", "2D_RMBLK", "CCL_TR", "CCL_TRS", "CCL_KFIX", "CCL_SEG1D", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
                    "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK", "TINY_PKK", "PK_DOOR", "PK_D8", "PK_NBMIN", "PK_CB", "PK_REP", "PK_CALL", "TH_P1", "BANDS_PO", "XP_KEEP", "1D_I0ISS",
                    "1D_I0BLK", "1D_I0DOOR", "2D_NOB", "CCL_RD1", "CCL_ACKED", "XRD_RDVC", "DRAMCHK"})
 
