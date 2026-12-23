@@ -518,8 +518,12 @@ static __attribute__((noinline, noclone)) void sol_normalize_slot() {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t batch = DHt < kDst ? DHt : kDst;
     CircularBuffer(cb_col_identity).wait_front(1);
-    sdpa_maybe_reconfig_data_format<cb_recip_scratch, cb_sum_in, cb_recip_scratch, cb_recip_scratch>();
     for (uint32_t s = 0; s < Sq_chunk_t; ++s) {
+        if (s == 0) {
+            sdpa_maybe_reconfig_data_format<cb_recip_scratch, cb_sum_in, cb_recip_scratch, cb_recip_scratch>();
+        } else {
+            sdpa_maybe_reconfig_data_format<cb_prev_out, cb_sum_in, cb_recip_scratch, cb_recip_scratch>();
+        }
         copy_init(cb_sum_in);
         CircularBuffer(cb_sum_in).wait_front(1);
         CircularBuffer(cb_recip_scratch).reserve_back(1);
