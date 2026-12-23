@@ -347,7 +347,7 @@ After program execution, the host reads back L1 memory from every core and verif
 | `subblock_k_dim`      | `uint32_t`   | Pages per subblock in the K dimension. Default: 1. |
 | `page_size_bytes`     | `uint32_t`   | Size of one page in bytes. Each variant sets it to 2048 in `run_single_test`. |
 | `l1_data_format`      | `DataFormat` | Data format for moved data. Default: `Float16_b`. |
-| `dram_bank_id`        | `uint32_t`   | DRAM bank that all cores read in1 from. Default: 0. |
+| `dram_bank_id`        | `uint32_t`   | DRAM bank that the row 0 cores read in1 from in the 1D variants. Default: 0. |
 
 ## Test Cases
 
