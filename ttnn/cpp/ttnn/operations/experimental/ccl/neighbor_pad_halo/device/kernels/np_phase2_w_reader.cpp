@@ -89,7 +89,9 @@ void kernel_main() {
                     for (uint32_t rr = r; g < W_COALESCE && rr < outer_dim_size; rr += NP_NUM_DRAM_BANKS) {
                         g++;
                     }
-                    cb_reserve_back(cb_output_id, g);
+                    // Always a full group of entries, so that a short tail group never leaves a later one crossing the
+                    // CB's end.
+                    cb_reserve_back(cb_output_id, W_COALESCE);
                     const uint32_t base_l1 = get_write_ptr(cb_output_id);
                     for (uint32_t m = 0; m < g; m++) {
                         const uint32_t rel = r + m * NP_NUM_DRAM_BANKS;
@@ -113,7 +115,7 @@ void kernel_main() {
                         }
                     }
                     noc_async_read_barrier();
-                    cb_push_back(cb_output_id, g);
+                    cb_push_back(cb_output_id, W_COALESCE);
                     r += g * NP_NUM_DRAM_BANKS;  // next group start on this bank
                 }
             }
