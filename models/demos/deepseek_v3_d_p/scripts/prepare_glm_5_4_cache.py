@@ -22,9 +22,11 @@ import os
 import shutil
 import signal
 import tempfile
+import threading
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
+from multiprocessing.reduction import DupFd
 from pathlib import Path
 
 from loguru import logger
@@ -51,30 +53,47 @@ def _write_layer(checkpoint, config, mesh, idx: int, part: Path) -> None:
     TtPrefillBlock.build_ttnn_cache(checkpoint.layer(idx), idx, part, mesh, config, GLM54Config)
 
 
-def _worker_layer(checkpoint_dir: Path, work: Path, idx: int) -> None:
+def _watch_publisher() -> None:
+    """Exit even an idle pool process if its publishing parent is killed."""
+    parent = multiprocessing.parent_process()
+
+    def watch() -> None:
+        parent.join()
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _worker_layer(checkpoint_dir: Path, work: Path, idx: int, publisher_lock) -> None:
     """Spawned workers own their reader and mesh. Only the parent assembles and publishes."""
     import ttnn
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
     from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
     from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
 
-    checkpoint = GLM54Checkpoint(checkpoint_dir)
-    config = glm_5_4_hf_config()
-    enable_mtp_indexer_slot(config, config.num_hidden_layers)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(8, 4))
-    try:
-        build_part(work, f"layer_{idx}", partial(_write_layer, checkpoint, config, mesh, idx))
-    finally:
-        ttnn.close_mesh_device(mesh)
+    # SCM_RIGHTS duplicates the same open file description and hence the parent's flock.
+    # An immediate retry cannot enter while a previous publisher's child can still rename a part.
+    with os.fdopen(publisher_lock.detach(), "a"):
+        checkpoint = GLM54Checkpoint(checkpoint_dir)
+        config = glm_5_4_hf_config()
+        enable_mtp_indexer_slot(config, config.num_hidden_layers)
+        mesh = ttnn.open_mesh_device(ttnn.MeshShape(8, 4))
+        try:
+            build_part(work, f"layer_{idx}", partial(_write_layer, checkpoint, config, mesh, idx))
+        finally:
+            ttnn.close_mesh_device(mesh)
 
 
-def _parallel_layers(checkpoint_dir: Path, work: Path, pending: list[int], workers: int) -> None:
+def _parallel_layers(checkpoint_dir: Path, work: Path, pending: list[int], workers: int, lock_fd: int) -> None:
     # Submit at most one layer per process at a time. A failure drains only the bounded active batch;
     # exiting the pool joins the children before the parent releases its publication lock.
-    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+    with ProcessPoolExecutor(
+        max_workers=workers, mp_context=multiprocessing.get_context("spawn"), initializer=_watch_publisher
+    ) as pool:
         for start in range(0, len(pending), workers):
             futures = [
-                pool.submit(_worker_layer, checkpoint_dir, work, idx) for idx in pending[start : start + workers]
+                pool.submit(_worker_layer, checkpoint_dir, work, idx, DupFd(lock_fd))
+                for idx in pending[start : start + workers]
             ]
             for job in futures:
                 job.result()
@@ -160,7 +179,7 @@ def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1) -> Path:
                 for idx in pending:
                     build_part(work, f"layer_{idx}", partial(_write_layer, checkpoint, config, mesh, idx))
             else:
-                _parallel_layers(checkpoint_dir, work, pending, workers)
+                _parallel_layers(checkpoint_dir, work, pending, workers, lock.fileno())
 
             checkpoint.assert_generation(generation)
             # Hard links assemble the runtime's flat layout without duplicating the weight data.
