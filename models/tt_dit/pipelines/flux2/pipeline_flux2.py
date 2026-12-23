@@ -43,7 +43,7 @@ _T = TypeVar("_T")
 # server offers. Other aspect ratios would need padding the latents to whole tiles per device.
 _DEFAULT_RESOLUTIONS = ((1024, 1024), (2048, 2048))
 
-# The prompt's token count, padded to it whatever the prompt.
+# The prompt is always padded to this length.
 _PROMPT_SEQUENCE_LENGTH = 512
 
 # The parallel layout per mesh shape: the DiT's SP and TP axes, the text encoder's TP axis, the VAE's
@@ -801,8 +801,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         pixels = torch.from_numpy(np.asarray(image)).float()[None] / 127.5 - 1.0
         h_axis = self._vae_parallel.h_parallel.mesh_axis if self._vae_parallel.h_parallel is not None else None
         w_axis = self._vae_parallel.w_parallel.mesh_axis if self._vae_parallel.w_parallel is not None else None
-        # bfloat16 in torch, so from_torch does no device tilize/typecast, which compiles per size;
-        # converting in ttnn on the host is slower (about 45 ms against 20 ms at 1024²).
+        # bfloat16 in torch, so from_torch does no device tilize/typecast, which compiles per size.
         tt_pixels = from_torch(
             pixels.to(torch.bfloat16),
             device=self._mesh_device,
@@ -819,9 +818,6 @@ class Flux2Pipeline(PipelineAPIMixin):
         else:
             tt_latents = self._vae_encoder.forward(tt_pixels)
 
-        # The encoder leaves its output split over the H and W axes; the host
-        # assembles it, as for the decoded image, so on a single host no gather
-        # program is built per reference size.
         latents = fast_device_to_host(
             tt_latents,
             self._mesh_device,
