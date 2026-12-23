@@ -24,7 +24,7 @@ using address_t = uint32_t;
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 constexpr uint32_t cb0_id = get_compile_time_arg_val(0);
-// This chip's values: common runtime args 3, 4, 5 (per device), set at kernel start.
+// This chip's values: common runtime args 3, 4, 5, set at kernel start.
 uint32_t current_device_id = 0;
 constexpr uint32_t num_devices = get_compile_time_arg_val(1);
 constexpr uint32_t concat_dim_size = get_compile_time_arg_val(2);
