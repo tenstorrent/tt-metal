@@ -33,6 +33,9 @@ BF16_TILE_BYTES = 32 * 32 * 2
 # Free L1 per core left for the matmul that must shrink: less than the fixed-budget blocking of BIG needs on Wormhole
 # and Blackhole, enough for a shrunk blocking.
 SHRUNK_FREE_L1_BYTES = 128 * 1024
+# Free L1 per core left for the 512-wide matmul with A in L1: below what its provisional 16x16-tile block needs
+# (1,310,720 B) and above what the 8x8-tile block it shrinks to needs (393,216 B).
+A_IN_L1_FREE_L1_BYTES = 512 * 1024
 # M, K, N. The fixed-budget blocking of BIG (all DRAM) does not fit in SHRUNK_FREE_L1_BYTES; SMALL's is one tile.
 BIG = (2048, 2048, 2048)
 SMALL = (128, 256, 192)
@@ -173,8 +176,9 @@ def test_matmul_auto_config_in_trace_hits_cache_from_another_l1_state(
     [
         (BIG, ttnn.DRAM_MEMORY_CONFIG, SHRUNK_FREE_L1_BYTES),
         # A in L1: the provisional 16x16-tile block the selection sizes first fits an empty L1 only, and this
-        # 16x16-tile matmul gets another config without it. Half of L1 is left free.
-        ((512, 512, 512), ttnn.L1_MEMORY_CONFIG, None),
+        # 16x16-tile matmul gets another config without it. The free L1 is set between the two estimates, so the
+        # shrink does not depend on how much L1 the device has.
+        ((512, 512, 512), ttnn.L1_MEMORY_CONFIG, A_IN_L1_FREE_L1_BYTES),
     ],
     ids=["2048_dram", "512_a_in_l1"],
 )
@@ -187,7 +191,7 @@ def test_matmul_auto_config_that_must_shrink_is_fatal_in_trace(
     program_config = small_blocking_config(device, shape)
     # a capture cannot compile a program: warm up the explicit config's
     ttnn.matmul(a, b, program_config=program_config).deallocate()
-    filler = occupy_l1(device, leave_free_bytes if leave_free_bytes is not None else free_l1_per_core(device) // 2)
+    filler = occupy_l1(device, leave_free_bytes)
 
     def run():
         with expect_error(RuntimeError, "without a program config is not trace-safe") as error:
@@ -238,3 +242,20 @@ def test_matmul_auto_config_shrinks_outside_trace(device, isolate_program_cache)
     # with L1 free again the fixed-budget blocking is back
     assert_with_pcc(reference, ttnn.to_torch(ttnn.matmul(a, b)).to(torch.float32), 0.999)
     assert device.num_program_cache_entries() == entries + 1
+
+
+def test_matmul_auto_config_that_must_shrink_in_no_dispatch_capture(device, isolate_program_cache):
+    """A NO_DISPATCH graph capture enqueues nothing, so the trace check on the shrink path must not look up the
+    selected command queue: the default device has a single queue, and the capture runs under queue 1."""
+    _, a, b = make_inputs(device, BIG)
+    filler = occupy_l1(device, SHRUNK_FREE_L1_BYTES)
+
+    with ttnn.command_queue(1):
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+        try:
+            ttnn.matmul(a, b)
+        finally:
+            captured_graph = ttnn.graph.end_graph_capture()
+
+    assert len(captured_graph) > 0
+    filler.deallocate()

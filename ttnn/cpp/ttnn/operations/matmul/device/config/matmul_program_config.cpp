@@ -5,6 +5,7 @@
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
 #include "ttnn/core.hpp"
+#include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
 #include <algorithm>
 #include <ranges>
@@ -1102,6 +1103,11 @@ bool same_program_config(const MatmulProgramConfig& a, const MatmulProgramConfig
 // A trace replays the programs that were dispatched while it was captured, so an op whose program depends on the
 // allocator's state cannot be captured safely (#46533).
 bool is_trace_capture_active(const Tensor& input_tensor_a) {
+    // A NO_DISPATCH graph capture enqueues nothing, so it is never part of a trace, and it must not look up the
+    // selected command queue: the device may not have it (device_operation.hpp guards its own lookups the same way).
+    if (ttnn::device_operation::detail::graph_capture_blocks_dispatch()) {
+        return false;
+    }
     return ttnn::current_mesh_command_queue(*input_tensor_a.device()).trace_id().has_value();
 }
 
