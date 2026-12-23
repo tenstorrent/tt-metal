@@ -17,29 +17,30 @@ import copy
 import json
 import math
 import operator
-import os
 import re
 import shutil
-import struct
-import sys
-import tempfile
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import ttnn
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import (
-    BF16_DTYPE as _BF16,
-    STORED_FLOAT_DTYPES as _STORED_FLOAT_DTYPES,
-    finite_range,
-    native_dtype as _native_dtype,
-    range_fits_dtype,
+from ttml.common.utils import FLOAT_INPUT_DTYPES as _EXPORT_DTYPES, STORED_FLOAT_DTYPES as _STORED_FLOAT_DTYPES
+from ttml.formats import (
+    CustomTransform,
+    PathLike,
+    WeightRule,
+    apply_to_target,
+    cast_for_export as _cast_for_export,
+    check_canonical_shape,
+    check_rank_zero as _check_rank_zero,
+    export_dtype as _export_dtype,
+    save_safetensors_streaming as _save_safetensors_streaming,
+    staged_install as _staged_install,
+    validate_out_dir as _validate_out_dir,
 )
-from ttml.formats import CustomTransform, PathLike, WeightRule, apply_to_target, check_canonical_shape
 
 from ._spec import (
     HF_DTYPE_NAMES,
@@ -75,8 +76,6 @@ WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
 
 _MODEL_PREFIX = "model/"
 _STORED_DTYPE_NAMES: Mapping[str, np.dtype] = {tag: HF_FLOAT_DTYPES[tag] for tag in _STORED_FLOAT_DTYPES}
-_SAFETENSORS_DTYPE_TAGS: Mapping[np.dtype, str] = {dt: tag for tag, dt in HF_FLOAT_DTYPES.items()}
-_EXPORT_DTYPES = frozenset(HF_FLOAT_DTYPES.values())
 _INT_RE = re.compile(r"([0-9]+)")
 
 
@@ -114,104 +113,6 @@ def _validate_max_shard_size(max_shard_size: int | str) -> int:
     if size <= 0:
         raise ValueError(f"max_shard_size must be positive, got {size}")
     return size
-
-
-def _save_safetensors_streaming(
-    tensors: Mapping[str, np.ndarray],
-    path: Path,
-    *,
-    metadata: Mapping[str, str] | None = None,
-) -> None:
-    """Write a ``.safetensors`` file by streaming each tensor's bytes directly without duplicating the whole shard."""
-    header: dict[str, Any] = {}
-    if metadata:
-        for k, v in metadata.items():
-            if not (isinstance(k, str) and isinstance(v, str)):
-                raise ValueError(f"safetensors metadata must map str -> str, got {k!r}: {type(v).__name__}")
-        header["__metadata__"] = dict(metadata)
-    offset = 0
-    for name, raw in tensors.items():
-        native = _native_dtype(raw.dtype)
-        tag = _SAFETENSORS_DTYPE_TAGS.get(native)
-        if tag is None:
-            raise ValueError(f"{name}: unsupported safetensors dtype {raw.dtype}")
-        end = offset + raw.nbytes
-        header[name] = {"dtype": tag, "shape": list(raw.shape), "data_offsets": [offset, end]}
-        offset = end
-
-    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    pad = (-len(header_bytes)) % 8
-    if pad:
-        header_bytes += b" " * pad
-
-    with open(path, "wb") as out:
-        out.write(struct.pack("<Q", len(header_bytes)))
-        out.write(header_bytes)
-        for raw in tensors.values():
-            if raw.nbytes == 0:
-                continue
-            arr = raw
-            if arr.dtype.byteorder == ">" or (sys.byteorder == "big" and arr.dtype.byteorder == "="):
-                arr = arr.astype(arr.dtype.newbyteorder("<"))
-            if not arr.flags.c_contiguous:
-                arr = np.ascontiguousarray(arr)
-            out.write(memoryview(arr.reshape(-1).view(np.uint8)))
-            del arr
-
-
-def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dtype:
-    """The numpy dtype to write. *dtype* overrides; otherwise the one dtype the parameters share."""
-    if dtype is not None:
-        try:
-            resolved = np.dtype(dtype)
-        except TypeError:
-            resolved = None
-        if resolved not in _EXPORT_DTYPES:
-            names = ", ".join(sorted(item.name for item in _EXPORT_DTYPES))
-            raise ValueError(f"dtype must be one of {names}; the loaders read those back. Got {dtype!r}")
-        return resolved
-    if len(stored) != 1:
-        names = ", ".join(sorted(item.name for item in stored)) or "none"
-        raise ValueError(f"parameters are stored as {names}; pass dtype to write them as one dtype")
-    return next(iter(stored))
-
-
-def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarray:
-    """Cast *value* to *target*, refusing non-real dtypes and narrowing casts that overflow finite values."""
-    native = _native_dtype(value.dtype)
-    is_float = native in _EXPORT_DTYPES or np.issubdtype(native, np.floating)
-    is_int = native.kind in ("i", "u")
-    if not (is_float or is_int):
-        raise ValueError(f"{name}: cannot export {value.dtype} tensor as {target}")
-    if value.dtype == target:
-        return value
-    # float16 finite range (<= 65504) fits completely inside bfloat16 (<= 3.39e38), so it cannot overflow.
-    can_overflow = not (np.can_cast(native, target, "safe") or (native == np.float16 and target == _BF16))
-    if value.size > 0 and can_overflow:
-        with np.errstate(over="ignore", invalid="ignore"):
-            if is_float and native.itemsize == 2:
-                lo, hi = finite_range(value, widen_f32=True)
-            else:
-                lo, hi = value.min(), value.max()
-                if is_float and not (np.isfinite(lo) and np.isfinite(hi)):
-                    lo, hi = finite_range(value, widen_f32=False)
-            if lo is not None and not range_fits_dtype(lo, hi, target):
-                raise ValueError(f"{name}: converting {value.dtype} tensor to {target} overflows to non-finite values")
-    with np.errstate(over="ignore", invalid="ignore"):
-        return value.astype(target, copy=False)
-
-
-def _check_rank_zero(caller: str) -> None:
-    """Prevent concurrent multi-rank writes into the same output directory."""
-    if not ttnn.distributed_context_is_initialized():
-        return
-    size = int(ttnn.distributed_context_get_size())
-    if size > 1 and int(ttnn.distributed_context_get_rank()) != 0:
-        rank = int(ttnn.distributed_context_get_rank())
-        raise RuntimeError(
-            f"{caller} writes from rank 0 only (called on rank {rank} of {size}); "
-            "guard the call with `if rank == 0:` or run offline in a single process"
-        )
 
 
 def _natural_key(name: str) -> tuple[tuple[int, int | str], ...]:
@@ -314,47 +215,6 @@ def _prepare_config_json(
     if serialized != json.dumps(original, indent=2, sort_keys=True, allow_nan=False) + "\n":
         return serialized
     return None
-
-
-def _validate_out_dir(out_path: Path) -> Path:
-    """Validate that *out_path* and every traversed component is a directory (or not yet created) and return its
-    resolved path. Rejects regular files, dangling symlinks, dangling-symlink ancestors, and ``file/..`` paths."""
-    anchor = Path(out_path.anchor) if out_path.is_absolute() else Path.cwd().resolve()
-    parts = out_path.parts[1:] if out_path.is_absolute() else out_path.parts
-    cur = anchor
-    for part in parts:
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
-                raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
-            if cur.is_symlink():
-                cur = cur.resolve()
-            cur = cur.parent
-            continue
-        cur = cur / part
-        if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
-            raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
-        if cur.is_symlink():
-            cur = cur.resolve()
-    resolved = out_path.resolve()
-    if (resolved.exists() or resolved.is_symlink()) and not resolved.is_dir():
-        raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
-    return resolved
-
-
-def _choose_staging_parent(resolved_out: Path) -> Path:
-    """Prefer a sibling directory on the same filesystem so a hard kill never pollutes *out_dir*, falling back to
-    staging inside *out_dir* when *out_dir* is a mountpoint on another filesystem or its parent is not writable."""
-    parent = resolved_out.parent
-    if resolved_out.is_dir():
-        try:
-            same_fs = os.stat(resolved_out).st_dev == os.stat(parent).st_dev
-        except OSError:
-            same_fs = False
-        if not same_fs or not os.access(parent, os.W_OK | os.X_OK):
-            return resolved_out
-    return parent
 
 
 def _detach_views_if_needed(
@@ -472,20 +332,7 @@ def _write(
             source_dir / "config.json", written, resolved_patch, warn_stacklevel=warn_stacklevel
         )
 
-    staging_parent = _choose_staging_parent(resolved_out)
-    created_parents: list[Path] = []
-    probe = staging_parent
-    while not probe.exists():
-        created_parents.append(probe)
-        if probe.parent == probe:
-            break
-        probe = probe.parent
-
-    staging_path: Path | None = None
-    keep_staging = False
-    try:
-        staging_parent.mkdir(parents=True, exist_ok=True)
-        staging_path = Path(tempfile.mkdtemp(dir=staging_parent, prefix=f".hf_export_{resolved_out.name}_"))
+    def _stage_hf(staging_path: Path) -> None:
         remaining_shards = dict(split.filename_to_tensors)
         pending: dict[str, np.ndarray] = {}
         rule_buffers: dict[int, dict[str, np.ndarray]] = {}
@@ -549,77 +396,15 @@ def _write(
                 else:
                     shutil.copyfile(source_dir / file_name, staging_path / file_name)
 
-        created_out = not resolved_out.exists()
-        resolved_out.mkdir(parents=True, exist_ok=True)
-        if created_out:
-            created_parents.insert(0, resolved_out)
-        staged_files = list(staging_path.iterdir())
-        new_names = {staged_file.name for staged_file in staged_files}
-        backup_path = staging_path / ".backup"
-        backup_path.mkdir()
-        backed_up: list[tuple[Path, Path]] = []
-        installed: list[Path] = []
-        try:
-            for staged_file in staged_files:
-                target = resolved_out / staged_file.name
-                if target.exists() or target.is_symlink():
-                    backup = backup_path / staged_file.name
-                    backed_up.append((backup, target))
-                    os.replace(target, backup)
-                else:
-                    installed.append(target)
-                os.replace(staged_file, target)
-            for path in stale:
-                if path.name not in new_names and (path.exists() or path.is_symlink()):
-                    backup = backup_path / path.name
-                    backed_up.append((backup, path))
-                    os.replace(path, backup)
-        except BaseException as install_err:
-            try:
-                for target in reversed(installed):
-                    target.unlink(missing_ok=True)
-                for backup, target in reversed(backed_up):
-                    if backup.exists() or backup.is_symlink():
-                        os.replace(backup, target)
-            except BaseException as restore_err:
-                keep_staging = True
-                msg = (
-                    f"export install failed ({install_err!r}) and rollback failed ({restore_err!r}); "
-                    f"prior files are preserved in {backup_path}"
-                )
-                if not isinstance(restore_err, Exception):
-                    warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel - 1)
-                    raise
-                if not isinstance(install_err, Exception):
-                    warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel - 1)
-                    raise install_err from restore_err
-                raise RuntimeError(msg) from restore_err
-            raise
-    except BaseException:
-        if staging_path is not None and not keep_staging:
-            path_to_clean, staging_path = staging_path, None
-            shutil.rmtree(path_to_clean, ignore_errors=True)
-        for parent in created_parents:
-            try:
-                parent.rmdir()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                break
-        raise
-    finally:
-        if staging_path is not None and not keep_staging:
-            try:
-                shutil.rmtree(staging_path)
-            except OSError as err:
-                # On NFS, a reader holding a replaced shard open causes `.backup` unlink to leave `.nfs...`
-                # files; the new export is already installed, so warn instead of failing the completed export.
-                warnings.warn(
-                    f"export succeeded, but could not remove staging directory {staging_path}: {err}",
-                    RuntimeWarning,
-                    stacklevel=warn_stacklevel - 1,
-                )
-    return out_path if out_path.is_dir() else resolved_out
+    return _staged_install(
+        out_path,
+        resolved_out,
+        _stage_hf,
+        prefix=".hf_export_",
+        label="export",
+        stale=stale,
+        warn_stacklevel=warn_stacklevel,
+    )
 
 
 def write(
