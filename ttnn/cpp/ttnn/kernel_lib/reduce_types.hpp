@@ -73,7 +73,7 @@ enum class ReduceAlgorithm : std::uint8_t { Native = 0, TileSum = 1 };
 /**
  * Whether ReduceAlgorithm::TileSum collapses the summed tile within the tile. Skip is for inputs already collapsed
  * along the reduce dim, e.g. per-core REDUCE_ROW partials. Scaling and post_reduce_op still run; an SFPU
- * post_reduce_op must call its own init. Skip requires ReduceAlgorithm::TileSum, SUM/AVG and ReducePartialMode::None.
+ * post_reduce_op must call its own init. Skip requires ReduceAlgorithm::TileSum, SUM/AVG and no partial edge.
  */
 enum class ReduceWithinTile : std::uint8_t { Collapse = 0, Skip = 1 };
 
@@ -99,31 +99,6 @@ enum class AccumulateReloadMode : std::uint8_t {
     // not available on Quasar.
     CopySeedSfpuAdd = 2,
 };
-
-/**
- * Treatment of a non-tile-aligned reduction edge, applied to the last reduce-dim tile of each reduce() call.
- * REDUCE_ROW/REDUCE_COL on the FPU paths only. Auxiliary CB layout from auxiliary_tile_offset:
- *   ReduceAlgorithm::Native + Scaler: [full scaler, partial scaler]
- *   ReduceAlgorithm::TileSum + Mask: [mask, zero]
- *   ReduceAlgorithm::TileSum + None: [zero]
- */
-enum class ReducePartialMode : std::uint8_t {
-    None = 0,
-    // ReduceAlgorithm::Native scales the last tile with the partial scaler; a zero scaler also excludes MAX inputs.
-    // On Blackhole, MAX + REDUCE_ROW applies scaler face 0 to every data face (tt-metal #60736), so padded face
-    // columns are not masked for that combination.
-    Scaler = 1,
-    // ReduceAlgorithm::TileSum masks the last tile before folding it into DST.
-    Mask = 2,
-};
-
-/** The partial_mode a reduce() call with a non-tile-aligned reduce edge needs under the given algorithm. */
-constexpr ReducePartialMode reduce_partial_mode(ReduceAlgorithm algorithm, bool has_partial) {
-    if (!has_partial) {
-        return ReducePartialMode::None;
-    }
-    return algorithm == ReduceAlgorithm::TileSum ? ReducePartialMode::Mask : ReducePartialMode::Scaler;
-}
 
 /**
  * Auxiliary tiles dataflow_kernel_lib::prepare_reduce_auxiliary_tiles pushes for one reduce() call, under either

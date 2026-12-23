@@ -68,7 +68,7 @@ struct ReduceInputBlockShape {
  */
 struct AccumulationConfig {
     std::uint32_t cb_accumulator = 0;
-    std::uint32_t dst_index = 0;
+    std::uint32_t dst_index = 0;  // ReduceAlgorithm::Native only; TileSum requires 0.
     void* accumulator = nullptr;
     void (*accumulator_wait_front)(void*, std::uint32_t) = nullptr;
     void (*accumulator_pop_front)(void*, std::uint32_t) = nullptr;
@@ -87,7 +87,7 @@ struct AccumulationConfig {
 
 /**
  * Accumulates across reduce() calls through cb_accumulator, one tile per output in output order.
- * Iteration 0 starts fresh; later iterations reload the accumulator first. A partial mode applies per call,
+ * Iteration 0 starts fresh; later iterations reload the accumulator first. has_partial applies per call,
  * so pass it only on the call holding the short tile. MAX + REDUCE_SCALAR, and MAX + REDUCE_ROW on Quasar,
  * are rejected.
  *
@@ -208,8 +208,12 @@ inline constexpr bool is_post_reduce_op_v = is_post_reduce_op<T>::value;
  * @param accumulate NoAccumulation or Accumulate.
  * @param post_reduce_op Called with each output's DST index before packing. With Accumulate, Native calls it on every
  *        call and TileSum only on at_last.
- * @param partial_mode Non-tile-aligned reduce edge; not for REDUCE_SCALAR or the SFPU paths.
- * @param output_group REDUCE_COL only: output columns held in DEST together; 0 selects the DEST limit.
+ * @param has_partial The last reduce-dim tile of this call is only partly valid. Native scales that tile with the
+ *        partial scaler and TileSum masks it, so the auxiliary CB must hold the matching tiles; see
+ *        reduce_auxiliary_tile_count(). Not for REDUCE_SCALAR, the SFPU paths, Native on Quasar, or Native
+ *        MAX + REDUCE_ROW on Blackhole.
+ * @param output_group REDUCE_COL only: output columns held in DEST together; 0 selects the DEST limit. Streamed
+ *        TileSum requires 1 unless the input is one column wide.
  * @param auxiliary_tile_offset First auxiliary tile of this call.
  *
  * @example
@@ -248,7 +252,7 @@ ALWI void reduce(
     ReduceInputMemoryLayout input_memory_layout = ReduceInputMemoryLayout::contiguous(),
     AccumulateT accumulate = AccumulateT{},
     PostReduceOp post_reduce_op = PostReduceOp{},
-    ReducePartialMode partial_mode = ReducePartialMode::None,
+    bool has_partial = false,
     std::uint32_t output_group = 0,
     std::uint32_t auxiliary_tile_offset = 0);
 
@@ -272,7 +276,7 @@ KERNEL_LIB_ID_ONLY_HELPER ALWI void reduce(
     ReduceInputMemoryLayout input_memory_layout = ReduceInputMemoryLayout::contiguous(),
     AccumulateT accumulate = AccumulateT{},
     PostReduceOp post_reduce_op = PostReduceOp{},
-    ReducePartialMode partial_mode = ReducePartialMode::None,
+    bool has_partial = false,
     std::uint32_t output_group = 0,
     std::uint32_t auxiliary_tile_offset = 0) {
     DataflowBuffer input_dfb(input_dfb_id);
@@ -297,7 +301,7 @@ KERNEL_LIB_ID_ONLY_HELPER ALWI void reduce(
             input_memory_layout,
             accumulate,
             post_reduce_op,
-            partial_mode,
+            has_partial,
             output_group,
             auxiliary_tile_offset);
     };

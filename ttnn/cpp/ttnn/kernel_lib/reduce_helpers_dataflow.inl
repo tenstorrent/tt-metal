@@ -389,6 +389,12 @@ FORCE_INLINE void prepare_reduce_auxiliary_tiles(DFB& dfb, float scale) {
             "The Quasar reduce LLK applies face 0 of the scaler to every face, so a partial Native scaler would also "
             "admit the same lanes of the next face. Use ReduceAlgorithm::TileSum or a tile-aligned reduction");
 #endif
+#ifdef ARCH_BLACKHOLE
+        static_assert(
+            !has_partial || pool_type != PoolType::MAX || reduce_dim != ReduceDim::REDUCE_ROW,
+            "The Blackhole MAX + REDUCE_ROW reduce applies face 0 of the scaler to every face, so a partial scaler "
+            "does not exclude padded columns. Fill the padding with -inf and use a tile-aligned reduction");
+#endif
         float scaler = scale;
         if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
             ASSERT(scale >= 0.0f);

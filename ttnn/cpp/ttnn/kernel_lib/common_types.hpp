@@ -6,6 +6,8 @@
 
 #include <cstdint>
 
+#include "api/compute/common_globals.h"
+
 /** Types shared by the kernel library helpers. */
 
 namespace compute_kernel_lib {
