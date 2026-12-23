@@ -130,6 +130,9 @@ void bind_fused_lightning_select_kv(nb::module_& mod) {
                 ``[32, 32]`` interleaved-pair rotation.
             indexer_q_lora_rank, indexer_key_col, indexer_rope_dim (int), indexer_q_eps, indexer_k_eps (float):
                 the fused indexer's sizes and epsilons.
+            picks_output (Optional[ttnn.Tensor]): ``[num_cores, 1, Sq, 4 + k]`` UINT32 ROW_MAJOR HEIGHT_SHARDED L1
+                tensor on the query's grid, filled on every core with each query row's
+                {keys selected, 3 unused words, the keys in ascending order}: ``gather_picked_kv_rows``'s ``picks``.
 
         Returns:
             List[ttnn.Tensor]: ``[kv_rows, scores]``, plus ``[candidate_blocks, pool_count]`` in
@@ -184,7 +187,40 @@ void bind_fused_lightning_select_kv(nb::module_& mod) {
         nb::arg("indexer_key_col") = 0,
         nb::arg("indexer_rope_dim") = 0,
         nb::arg("indexer_q_eps") = 1e-6F,
-        nb::arg("indexer_k_eps") = 1e-6F);
+        nb::arg("indexer_k_eps") = 1e-6F,
+        nb::arg("picks_output") = std::nullopt);
+
+    ttnn::bind_function<"gather_picked_kv_rows", "ttnn.experimental.deepseek.">(
+        mod,
+        R"doc(
+        Gathers the rows a ``fused_lightning_select_kv`` call picked (its ``picks_output``) from another cache with
+        the same logical rows: a layer that reuses an earlier layer's selection, without scoring or selecting again.
+
+        Query row j's picks go, in ascending key order, to rows ``[output_row_offset + j * output_row_stride, ...)``
+        of ``output_tensor``, exactly where the select would put them. The picks are split evenly over the picks'
+        cores, and a row picked by several query rows is read once.
+
+        Args:
+            picks (ttnn.Tensor): ``[num_cores, 1, Sq, 4 + k]`` UINT32 ROW_MAJOR HEIGHT_SHARDED in L1.
+            kv_cache (ttnn.Tensor): ``[num_blocks, 1, block_size, Dh]`` ROW_MAJOR interleaved.
+            page_table_tensor (ttnn.Tensor): ``[1, max_blocks]`` INT32 ROW_MAJOR interleaved.
+            output_tensor (ttnn.Tensor): ``[1, 1, rows, Dh]`` ROW_MAJOR interleaved, the cache's dtype.
+
+        Keyword Args:
+            output_row_offset (int): output row of query row 0's first pick.
+            output_row_stride (Optional[int]): output rows between consecutive query rows' picks, default ``k``.
+
+        Returns:
+            ttnn.Tensor: ``output_tensor``.
+        )doc",
+        &ttnn::experimental::deepseek::gather_picked_kv_rows,
+        nb::arg("picks"),
+        nb::arg("kv_cache"),
+        nb::arg("page_table_tensor"),
+        nb::arg("output_tensor"),
+        nb::kw_only(),
+        nb::arg("output_row_offset") = 0,
+        nb::arg("output_row_stride") = std::nullopt);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::fused_lightning_select_kv::detail

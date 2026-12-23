@@ -94,6 +94,9 @@ FLASH_MQA_K_CHUNK = 64
 # GLM_FLASH_MQA_RM_KV=0: the verify step tilizes the selected rows in an op of its own before flash_mqa_decode
 FLASH_MQA_RM_KV = os.environ.get("GLM_FLASH_MQA_RM_KV", "1") not in ("0", "", "false")
 FLASH_MQA_S_BLOCKS = 8
+# The verify step's shared layers gather the rows their indexer layer picked (its select leaves the picks in L1, 16 KB a
+# core at 2 tokens) instead of scoring and selecting the same keys again. GLM53_REUSE_PICKS=0: every layer selects.
+REUSE_PICKS = os.environ.get("GLM53_REUSE_PICKS", "1") not in ("0", "", "false")
 # The value up-projection as one wide matmul (flash_mqa path): o_lat [h rows, kv_lora] @ [kv_lora, h * v] (every head's
 # W_uv side by side) on 64 cores, then each row keeps its own head's columns and the rows are summed into the [1, h * v]
 # row o_proj reads (~19 vs ~40 us for the batched per-head matmul on 8 cores and its permutes / reshape, TP8).
@@ -380,22 +383,24 @@ class IndexerState:
         # the verify step's (T tokens, the select op's Sq = T rows): [cores, 1, T, hi] / [cores, T * hi, 1, di],
         # written in place by the fused qkv_decode (see verify_buffers)
         self.w_buf_v = self.q_buf_v = None
+        self.picks_v = None  # and the keys its select picked, [cores, 1, T, 4 + topk] uint32 (REUSE_PICKS)
+        self.topk = cfg.index_topk
         self.export_row = False
         self.flat: Optional[ttnn.Tensor] = None  # this step's flat row (export_row only), bf16 RM [1,1,1,width] L1
 
     def verify_buffers(self, tokens: int) -> None:
-        """The verify step's head-weight / query replicas (T rows each): one pair per stage (``ctx``), which every
+        """The verify step's head-weight / query replicas (T rows each) and picks: one set per stage (``ctx``), which every
         indexer layer writes in turn. They are only read by the layer itself and the shared layers up to the next
-        indexer layer (``claim_verify`` / ``check_verify``), and a pair per layer (8 KB x T on every core) fills L1."""
+        indexer layer (``claim_verify`` / ``check_verify``), and a set per layer (16 KB x T on every core) fills L1."""
         if self.w_buf_v is not None:
             return
         hi, di = self.heads, self.dim
         shared = self.ctx.__dict__.setdefault("verify_replicas", {})
         if tokens in shared:
-            self.w_buf_v, self.q_buf_v = shared[tokens]
+            self.w_buf_v, self.q_buf_v, self.picks_v = shared[tokens]
             return
 
-        def replica(shape):
+        def replica(shape, dtype=ttnn.bfloat16):
             mem = ttnn.create_sharded_memory_config(
                 (shape[1] * shape[2], shape[3]),
                 core_grid=self.all_cores,
@@ -405,7 +410,7 @@ class IndexerState:
             )
             return ttnn.from_torch(
                 torch.zeros(shape),
-                dtype=ttnn.bfloat16,
+                dtype=dtype,
                 layout=RM,
                 device=self.ctx.device,
                 memory_config=mem,
@@ -414,7 +419,9 @@ class IndexerState:
 
         self.w_buf_v = replica((self.n_cores, 1, tokens, hi))
         self.q_buf_v = replica((self.n_cores, tokens * hi, 1, di))
-        shared[tokens] = (self.w_buf_v, self.q_buf_v)
+        if REUSE_PICKS:
+            self.picks_v = replica((self.n_cores, 1, tokens, 4 + self.topk), ttnn.uint32)
+        shared[tokens] = (self.w_buf_v, self.q_buf_v, self.picks_v)
 
     def claim_verify(self) -> None:
         """This state's layer is about to write the stage's verify replicas."""
@@ -929,7 +936,7 @@ class GLM53MLADecode:
            index keys written at ``pos + t``, the MQA query ``[1, 1, T * h, 576]`` (row t * h + j: token t's head j),
            the indexer's head weights / query of both tokens into the select op's ``Sq = T`` replicas.
         2. ``fused_lightning_select_kv`` with Sq = T: row t's top-k over keys ``<= pos + t`` into rows
-           ``[t * topk, (t + 1) * topk)``.
+           ``[t * topk, (t + 1) * topk)``. A shared layer gathers its source's picks there (``gather_picked_kv_rows``).
         3. ``flash_mqa_decode`` token rows (``num_rows = T``, S = T): each token over its own selected rows ->
            ``[1, h, T, kv_lora]`` in [T, 32] tiles.
         4. W_uv per head (batched matmul_decode) -> ``[1, h, T, vd]``, the ``[1, 1, T, h * vd]`` row (the same tiles),
@@ -982,19 +989,25 @@ class GLM53MLADecode:
         )
         assert s.q_buf_v is not None, "the indexer source layer has not been built for verify"
         s.check_verify()
-        ttnn.experimental.deepseek.fused_lightning_select_kv(
-            s.q_buf_v,
-            s.key_cache,
-            s.w_buf_v,
-            self.kv_pool,
-            self.page_table,
-            step.cur_pos,
-            self.topk,
-            valid_length_tensor=step.valid,
-            num_keys_tensor=step.num_keys,
-            output_tensor=self.selected_v,
-            output_row_stride=self.topk,
-        )
+        if s.picks_v is not None and not self.own_indexer:
+            ttnn.experimental.deepseek.gather_picked_kv_rows(
+                s.picks_v, self.kv_pool, self.page_table, self.selected_v, output_row_stride=self.topk
+            )
+        else:
+            ttnn.experimental.deepseek.fused_lightning_select_kv(
+                s.q_buf_v,
+                s.key_cache,
+                s.w_buf_v,
+                self.kv_pool,
+                self.page_table,
+                step.cur_pos,
+                self.topk,
+                valid_length_tensor=step.valid,
+                num_keys_tensor=step.num_keys,
+                output_tensor=self.selected_v,
+                output_row_stride=self.topk,
+                picks_output=s.picks_v,
+            )
         # [1, 1, T * topk, kv_lora + rope]: the select's ROW_MAJOR rows, which flash_mqa_decode tilizes as it reads them
         kv = self.selected_v if FLASH_MQA_RM_KV else ttnn.to_layout(self.selected_v, TL)
         o_lat = ttnn.experimental.deepseek.flash_mqa_decode(

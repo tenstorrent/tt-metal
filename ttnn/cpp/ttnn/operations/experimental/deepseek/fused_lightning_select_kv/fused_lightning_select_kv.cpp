@@ -5,6 +5,7 @@
 #include "fused_lightning_select_kv.hpp"
 
 #include "device/fused_lightning_select_kv_device_operation.hpp"
+#include "device/gather_picked_kv_rows_device_operation.hpp"
 
 namespace ttnn::experimental::deepseek {
 
@@ -45,7 +46,8 @@ std::vector<Tensor> fused_lightning_select_kv(
     uint32_t indexer_key_col,
     uint32_t indexer_rope_dim,
     float indexer_q_eps,
-    float indexer_k_eps) {
+    float indexer_k_eps,
+    const std::optional<Tensor>& picks_output) {
     return ttnn::prim::fused_lightning_select_kv(
         query,
         key_cache,
@@ -83,7 +85,19 @@ std::vector<Tensor> fused_lightning_select_kv(
         indexer_key_col,
         indexer_rope_dim,
         indexer_q_eps,
-        indexer_k_eps);
+        indexer_k_eps,
+        picks_output);
+}
+
+Tensor gather_picked_kv_rows(
+    const Tensor& picks,
+    const Tensor& kv_cache,
+    const Tensor& page_table_tensor,
+    const Tensor& output_tensor,
+    uint32_t output_row_offset,
+    std::optional<uint32_t> output_row_stride) {
+    return ttnn::prim::gather_picked_kv_rows(
+        picks, kv_cache, page_table_tensor, output_tensor, output_row_offset, output_row_stride);
 }
 
 }  // namespace ttnn::experimental::deepseek
