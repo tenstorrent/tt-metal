@@ -222,7 +222,9 @@ CaseResult run_case(const Case& c) {
         "composite",
         device,
         [&]() { (void)composite_forward(in.gate, in.up); },
-        [&]() { (void)ttml::metal::swiglu_elemwise_bw(in.gate, in.up, in.dL_dh, in.preallocated_dgate); }));
+        [&]() {
+            (void)ttml::metal::swiglu_elemwise_bw(in.gate, in.up, in.dL_dh, /*activation=*/{}, in.preallocated_dgate);
+        }));
 
     result.arms.push_back(run_arm(
         "packed",
