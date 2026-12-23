@@ -483,6 +483,27 @@ void FusedLightningSelectKvDeviceOperation::validate_on_program_cache_miss(
         require_int32_rm_interleaved(row_mask, ttnn::Shape({1, num_masks}), "row_mask_table");
     }
 
+    if (tensor_args.picks_output.has_value()) {
+        TT_FATAL(
+            !is_candidate_source && args.num_parts == 1,
+            "fused_lightning_select_kv: picks_output is for the plain select (no candidate source, num_parts == 1)");
+        TT_FATAL(args.k % 4 == 0, "fused_lightning_select_kv: picks_output needs k {} to be a multiple of 4", args.k);
+        const auto& picks = tensor_args.picks_output.value();
+        TT_FATAL(
+            picks.storage_type() == StorageType::DEVICE && picks.dtype() == DataType::UINT32 &&
+                picks.layout() == Layout::ROW_MAJOR &&
+                picks.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                picks.buffer()->buffer_type() == BufferType::L1 &&
+                picks.memory_config().shard_spec()->grid == query_shard.grid &&
+                picks.memory_config().shard_spec()->shape[0] == num_queries &&
+                picks.memory_config().shard_spec()->shape[1] == kPicksHeaderWords + args.k,
+            "fused_lightning_select_kv: picks_output must be UINT32 ROW_MAJOR HEIGHT_SHARDED in L1 on the query's grid "
+            "with [{}, {}] shards, got {}",
+            num_queries,
+            kPicksHeaderWords + args.k,
+            picks.memory_config());
+    }
+
     // ---- the fused DSA indexer ----
     const bool fused = tensor_args.indexer_qkv_row.has_value();
     const int given = static_cast<int>(tensor_args.indexer_qkv_row.has_value()) +
@@ -671,7 +692,8 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
     uint32_t indexer_key_col,
     uint32_t indexer_rope_dim,
     float indexer_q_eps,
-    float indexer_k_eps) {
+    float indexer_k_eps,
+    const std::optional<ttnn::Tensor>& picks_output) {
     using OperationType =
         ttnn::operations::experimental::deepseek::fused_lightning_select_kv::FusedLightningSelectKvDeviceOperation;
 
@@ -728,6 +750,7 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
         .indexer_cos = indexer_cos,
         .indexer_sin = indexer_sin,
         .indexer_trans = indexer_trans,
+        .picks_output = picks_output,
     };
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }

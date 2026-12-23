@@ -21,10 +21,10 @@
 #include "ckernel.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "experimental/kernel_args.h"
+#include "api/tensor/local_tensor_accessor.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/gather_kv_rows.hpp"
 #ifdef FUSED_INDEXER
-#include "api/tensor/local_tensor_accessor.h"
 #include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/indexer_prologue_writer.hpp"
 #endif
 
@@ -1104,6 +1104,19 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* rows = sel + sel_rows_word;
     volatile tt_l1_ptr uint32_t* masks = rows + sel_max_rows;
     uint32_t num_rows = 0;
+#ifdef PICKS_OUTPUT
+    // Every core's picks shard: per query row, picks_row_words words {keys selected, pad x3, the keys in
+    // ascending order}. This core lists its runs in its own shard, at the offsets they have in core 0's.
+    constexpr uint32_t picks_row_words = get_arg(args::picks_row_words);
+    constexpr uint32_t kPicksKeysWord = 4;
+    const LocalTensorAccessor<uint32_t> picks_shard(tensor::picks);
+    const uint32_t picks_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&picks_shard[0]));
+    volatile tt_l1_ptr uint32_t* picks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(picks_addr);
+    uint32_t next_pick[num_queries];
+    for (uint32_t row = 0; row < num_queries; ++row) {
+        next_pick[row] = row * picks_row_words + kPicksKeysWord + key_shares[row].output_offset;
+    }
+#endif
     {
         DeviceZoneScopedN("SEL-LIST");
         uint32_t scan_end = 0;
@@ -1125,6 +1138,11 @@ void kernel_main() {
 #endif
                 masks[num_rows] = mask;
                 ++num_rows;
+#ifdef PICKS_OUTPUT
+                for (uint32_t m = mask; m != 0; m &= m - 1) {
+                    picks[next_pick[__builtin_ctz(m)]++] = first_local_key + i;
+                }
+#endif
             }
         }
     }
@@ -1144,11 +1162,66 @@ void kernel_main() {
     (void)ckernel::load_blocking(&sel[0]);
     sel_dfb.push_back(1);
 
+#ifdef PICKS_OUTPUT
+    // hist_arrived is back at zero: core 0 consumed the last counts before the allocation.
+    if (core_index != 0 && is_active) {
+        DeviceZoneScopedN("SEL-PICKS");
+        for (uint32_t row = 0; row < num_queries; ++row) {
+            const uint32_t count = key_shares[row].num_contribute;
+            if (count == 0) {
+                continue;
+            }
+            const uint32_t first = next_pick[row] - count;
+            (void)ckernel::load_blocking(&picks[next_pick[row] - 1]);
+            const uint32_t addr = picks_addr + first * sizeof(uint32_t);
+            noc.async_write(
+                UnicastEndpoint{},
+                UnicastEndpoint{},
+                count * sizeof(uint32_t),
+                {.addr = addr},
+                {.noc_x = coord_x, .noc_y = coord_y, .addr = addr});
+        }
+        noc.async_write_barrier();
+        hist_arrived.up(noc, coord_x, coord_y, 1);
+        noc.async_atomic_barrier();
+    }
+#endif
+
     {
         DeviceZoneScopedN("SEL-GATHER-WR");
         gather_selected_kv_rows<kv_stage_rows, num_queries>(
             noc, kv_cache, output, kv_wr_dfb, rows, masks, num_rows / 2, num_rows, out_pages);
     }
+
+#ifdef PICKS_OUTPUT
+    // Core 0 has every run by now or soon: it multicasts the whole lists into every core's shard.
+    if (core_index == 0) {
+        DeviceZoneScopedN("SEL-PICKS-MCAST");
+        if (num_active > 1) {
+            hist_arrived.wait(num_active - 1);
+            hist_arrived.set(0);
+        }
+        for (uint32_t row = 0; row < num_queries; ++row) {
+            volatile tt_l1_ptr uint32_t* hdr = select + kSelectRowsWord + row * kSelectHeaderWords;
+            picks[row * picks_row_words] = hdr[kHdrAbove] + hdr[kHdrNeeded];
+            (void)ckernel::load_blocking(&picks[row * picks_row_words]);
+        }
+        if (num_mcast_dests > 0) {
+            noc.async_write_multicast(
+                UnicastEndpoint{},
+                MulticastEndpoint{},
+                num_queries * picks_row_words * sizeof(uint32_t),
+                num_mcast_dests,
+                {.addr = picks_addr},
+                {.noc_x_start = mcast_x_start,
+                 .noc_y_start = mcast_y_start,
+                 .noc_x_end = mcast_x_end,
+                 .noc_y_end = mcast_y_end,
+                 .addr = picks_addr});
+            noc.async_write_barrier();
+        }
+    }
+#endif
 #endif
 
 #ifdef CANDIDATE_SOURCE

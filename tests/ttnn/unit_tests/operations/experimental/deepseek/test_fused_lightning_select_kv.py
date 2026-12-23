@@ -1288,6 +1288,25 @@ GLM53_INDEX_TOPK = 2048
 GLM53_KVPE_DIM = 576
 
 
+def _picks_buffer(device, num_queries: int, k: int) -> ttnn.Tensor:
+    """A select's ``picks_output``: ``[num_cores, 1, Sq, 4 + k]`` UINT32, one replica per core of the full grid."""
+    grid = _full_grid(device)
+    mem = ttnn.create_sharded_memory_config(
+        (num_queries, 4 + k),
+        core_grid=grid,
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    return ttnn.from_torch(
+        torch.zeros(grid.num_cores(), 1, num_queries, 4 + k, dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=mem,
+    )
+
+
 @pytest.mark.parametrize("num_keys", [4093, 16384, 65531], ids=["4k", "16k", "64k"])
 def test_glm53_select_kv(device, num_keys) -> None:
     """Scores match ``sum_h ReLU(q_h . k_t) * w_h`` and at least 95% of the 2048 gathered KVPE rows are rows of torch's
@@ -1330,3 +1349,53 @@ def test_glm53_select_kv(device, num_keys) -> None:
             matched += 1
     logger.info(f"GLM-5.3 select @ {num_keys} keys: scores {message}, {matched}/{k} rows in the reference top-{k}")
     assert matched / k >= 0.95, f"only {matched}/{k} gathered rows are in the reference top-{k}"
+
+
+@pytest.mark.parametrize(
+    "num_queries, num_keys, spacing",
+    [(1, 4093, 1), (2, 300, 1), (2, 1025, 1), (2, 2050, 1), (2, 8000, 1), (2, 16384, 1), (4, 8000, 1), (8, 5000, 97)],
+    ids=["sq1", "sq2_300", "sq2_1k", "sq2_2k", "sq2_8k", "sq2_16k", "sq4_8k", "sq8_spread"],
+)
+def test_gather_picked_rows_matches_select(device, num_queries, num_keys, spacing) -> None:
+    """A select's ``picks_output`` drives ``gather_picked_kv_rows`` on another cache to exactly the rows the same select
+    gathers from it, at the same places, leaving the other output rows alone. The select's own rows do not change."""
+    torch.manual_seed(0)
+    heads, dim, block, k = GLM53_INDEX_HEADS, GLM53_INDEX_HEAD_DIM, 64, GLM53_INDEX_TOPK
+    length = -(-num_keys // block) * block
+    kv_cache, page_table = _paged_inputs(1, length, block, V4_KV_HEADS, GLM53_KVPE_DIM, seed=6)
+    other_cache = torch.randn(kv_cache.shape).to(torch.bfloat16)
+    keys = [num_keys - (num_queries - 1 - j) * spacing for j in range(num_queries)]
+    query = _replicated_rm_hs(torch.randn(1, num_queries * heads, 1, dim), device)
+    weights = _replicated_rm_hs(torch.randn(1, 1, num_queries, heads) * (dim * heads) ** -0.5, device)
+    key_tt = _tile(torch.randn(page_table.numel(), 1, block, dim), device)
+    table_tt = _rm(page_table, device, ttnn.int32)
+    num_keys_tt = _rm(torch.tensor(keys, dtype=torch.int32), device, ttnn.int32)
+    pos_tt = _rm(torch.tensor([n - 1 for n in keys], dtype=torch.int32), device, ttnn.int32)
+    prior = torch.randn(1, 1, num_queries * k, GLM53_KVPE_DIM).to(torch.bfloat16)
+    picks = _picks_buffer(device, num_queries, k)
+
+    def select(cache, **kwargs):
+        out = _rm(prior, device, ttnn.bfloat16)
+        ttnn.experimental.deepseek.fused_lightning_select_kv(
+            query, key_tt, weights, cache, table_tt, pos_tt, k, num_keys_tensor=num_keys_tt, output_tensor=out, **kwargs
+        )
+        return ttnn.to_torch(out)
+
+    kv_tt, other_tt = _rm(kv_cache, device, ttnn.bfloat16), _rm(other_cache, device, ttnn.bfloat16)
+    assert torch.equal(select(kv_tt, picks_output=picks), select(kv_tt)), "picks_output changed the select's rows"
+
+    lists = ttnn.to_torch(picks).to(torch.int64)  # [cores, 1, Sq, 4 + k]
+    for j, n in enumerate(keys):
+        count = min(k, n)
+        assert (lists[:, 0, j, 0] == count).all(), f"row {j}: {lists[:, 0, j, 0].unique().tolist()} picks, not {count}"
+        row = lists[:, 0, j, 4 : 4 + count]
+        assert (row == row[:1]).all(), f"row {j}: the cores' lists differ"
+        assert (row[0].diff() > 0).all() and row[0, -1] < n, f"row {j}: the picks are not ascending keys below {n}"
+
+    expected = select(other_tt)
+    for _ in range(2):  # the second from the program cache
+        out = _rm(prior, device, ttnn.bfloat16)
+        ttnn.experimental.deepseek.gather_picked_kv_rows(picks, other_tt, table_tt, out)
+        got = ttnn.to_torch(out)
+        differ = (got != expected).any(dim=-1).reshape(-1).nonzero().reshape(-1)
+        assert differ.numel() == 0, f"{differ.numel()} rows differ, first {differ[:8].tolist()}"

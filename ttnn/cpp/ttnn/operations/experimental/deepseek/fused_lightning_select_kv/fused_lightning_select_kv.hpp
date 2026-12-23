@@ -109,6 +109,9 @@ namespace ttnn::experimental::deepseek {
 //                    [q_lora, Hi * D] TILE (q_a_layernorm's weight folded in); ``k_norm`` [32, 2D] TILE row 0
 //                    [weight | bias]; ``cos`` / ``sin`` [32, rope] TILE row 0; ``trans`` the [32, 32] pair rotation.
 //   indexer_q_lora_rank, indexer_key_col, indexer_rope_dim, indexer_q_eps, indexer_k_eps: their sizes and epsilons.
+//   picks_output:    optional ``[num_cores, 1, Sq, 4 + k]`` UINT32 ROW_MAJOR HEIGHT_SHARDED L1 tensor on the query's
+//                    grid (the plain select, k a multiple of 4): every core's shard gets, per query row,
+//                    {keys selected, 3 unused words, the keys in ascending order}, for ``gather_picked_kv_rows``.
 //   kv_page_table:   optional ``[num_sessions, max_blocks]`` INT32 ``kv_cache`` page table. With
 //                    ``row_table`` and ``new_kv_row``, ``new_kv_row_index`` is a logical row mapped
 //                    through its ``page_table_row_tensor`` row instead of a ``kv_cache`` row.
@@ -165,6 +168,26 @@ std::vector<Tensor> fused_lightning_select_kv(
     uint32_t indexer_key_col = 0,
     uint32_t indexer_rope_dim = 0,
     float indexer_q_eps = 1e-6F,
-    float indexer_k_eps = 1e-6F);
+    float indexer_k_eps = 1e-6F,
+    const std::optional<Tensor>& picks_output = std::nullopt);
+
+// Gathers the rows a ``fused_lightning_select_kv`` call picked (its ``picks_output``) from another cache with the same
+// logical rows: a layer that reuses an earlier layer's selection. Query row j's picks go, in ascending key order, to
+// rows ``[output_row_offset + j * output_row_stride, ...)`` of ``output_tensor``, as the select writes its own; rows
+// past the picks are left untouched. The picks are split evenly over the picks' cores, and a row picked by several
+// query rows is read once.
+//
+//   picks:             ``[num_cores, 1, Sq, 4 + k]`` UINT32 ROW_MAJOR HEIGHT_SHARDED in L1, one replica per core.
+//   kv_cache:          ``[num_blocks, 1, block_size, Dh]`` ROW_MAJOR interleaved.
+//   page_table_tensor: ``[1, max_blocks]`` INT32 ROW_MAJOR interleaved, ``kv_cache``'s.
+//   output_tensor:     ``[1, 1, rows, Dh]`` ROW_MAJOR interleaved, ``kv_cache``'s dtype. Returned.
+//   output_row_stride: default ``k``.
+Tensor gather_picked_kv_rows(
+    const Tensor& picks,
+    const Tensor& kv_cache,
+    const Tensor& page_table_tensor,
+    const Tensor& output_tensor,
+    uint32_t output_row_offset = 0,
+    std::optional<uint32_t> output_row_stride = std::nullopt);
 
 }  // namespace ttnn::experimental::deepseek

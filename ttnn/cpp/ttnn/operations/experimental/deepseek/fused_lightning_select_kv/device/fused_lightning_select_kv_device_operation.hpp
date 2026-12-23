@@ -20,6 +20,8 @@ namespace ttnn::operations::experimental::deepseek::fused_lightning_select_kv {
 // The kernels track which query rows selected a key in one uint32 mask.
 inline constexpr uint32_t kMaxQueryRows = 32;
 inline constexpr uint32_t kMaxNewKvRows = 32;
+// A picks row: {keys selected, pad x3, then up to k keys in ascending order}.
+inline constexpr uint32_t kPicksHeaderWords = 4;
 
 struct FusedLightningSelectKvDeviceOperation {
     struct operation_attributes_t {
@@ -94,6 +96,9 @@ struct FusedLightningSelectKvDeviceOperation {
         std::optional<Tensor> indexer_cos;
         std::optional<Tensor> indexer_sin;
         std::optional<Tensor> indexer_trans;
+        // ``[num_cores, 1, Sq, 4 + k]`` UINT32, a replica per core of the query's grid: the keys each query row
+        // selected, for ``gather_picked_kv_rows`` to gather the same rows of another cache.
+        std::optional<Tensor> picks_output;
     };
 
     // [0] selected kv rows, ``[Sq, Hkv, k, Dh]`` (with num_parts > 1: the local candidates, one page per
@@ -159,6 +164,7 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
     uint32_t indexer_key_col = 0,
     uint32_t indexer_rope_dim = 0,
     float indexer_q_eps = 1e-6F,
-    float indexer_k_eps = 1e-6F);
+    float indexer_k_eps = 1e-6F,
+    const std::optional<ttnn::Tensor>& picks_output = std::nullopt);
 
 }  // namespace ttnn::prim

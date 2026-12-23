@@ -82,6 +82,7 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
     const bool has_page_table_row = tensor_args.page_table_row_tensor.has_value();
     const bool has_kv_page_table = tensor_args.kv_page_table.has_value();
     const bool has_row_mask = tensor_args.row_mask_table.has_value();
+    const bool has_picks = tensor_args.picks_output.has_value();
     const uint32_t page_block_size = tensor_args.key_cache.logical_shape()[-2];
     const uint32_t chunks_per_block = page_block_size / tt::constants::TILE_HEIGHT;
 
@@ -135,6 +136,7 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
     const TensorParamName KV_PAGE_TABLE{"kv_page_table"};
     const DFBSpecName ROW_TBL_DFB{"row_tbl"};
     const TensorParamName ROW_MASK{"row_mask"};
+    const TensorParamName PICKS{"picks"};
     const DFBSpecName ROW_MASK_DFB{"row_mask_l1"};
 
     const KernelSpecName READER{"reader"};
@@ -420,6 +422,12 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
     if (is_candidate_source) {
         writer_compiler_options.defines.emplace("CANDIDATE_SOURCE", "1");
     }
+    if (has_picks) {
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = PICKS, .spec = tensor_args.picks_output->tensor_spec()});
+        writer_tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = PICKS, .accessor_name = "picks"});
+        writer_compiler_options.defines.emplace("PICKS_OUTPUT", "1");
+    }
     if (is_partial) {
         const uint32_t cand_bytes = num_queries * cand_page_words * static_cast<uint32_t>(sizeof(uint32_t));
         kv_wr_rows = std::max(kv_wr_rows, tt::round_up(tt::div_up(cand_bytes, kv_page_bytes), 2u));
@@ -640,7 +648,8 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
              {"cand_page_words", cand_page_words},
              {"max_ties", max_ties},
              {"alloc_row_words", alloc_row_words},
-             {"row_mask_group", row_mask_group}},
+             {"row_mask_group", row_mask_group},
+             {"picks_row_words", kPicksHeaderWords + args.k}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"core_index", "num_cores"},
              .common_runtime_arg_names =
@@ -1058,6 +1067,9 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
     }
     if (has_row_mask) {
         run_args.tensor_args.emplace(ROW_MASK, std::cref(tensor_args.row_mask_table->mesh_tensor()));
+    }
+    if (has_picks) {
+        run_args.tensor_args.emplace(PICKS, std::cref(tensor_args.picks_output->mesh_tensor()));
     }
     if (fused) {
         run_args.tensor_args.emplace(IX_ROW, std::cref(tensor_args.indexer_qkv_row->mesh_tensor()));
