@@ -340,6 +340,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53_mtp_kv_share.json",
             "glm53_mtp_kv_share_packed.json",
             "glm54.json",
+            "glm54_packed.json",
             "mistral_large_4_4x4.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
@@ -1300,6 +1301,40 @@ class MultirankPccHarnessTests(unittest.TestCase):
         _, glm_records = self.run_harness("glm53", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])
         glm = self.one_record(glm_records, "summary")["args"]
         self.assertEqual(probes, glm[glm.index("--probe-chunks") + 1])
+
+    def test_glm54_continuous(self):
+        for config, hosts in (("sc1", self.SC4_HOSTS[:1]), ("sc4", self.SC4_HOSTS)):
+            for args in ([], ["--variant", "packed"]):
+                with self.subTest(config=config, args=args):
+                    result, records = self.run_harness(
+                        "glm54",
+                        config=config,
+                        hosts=hosts,
+                        args=args,
+                        extra_env={
+                            "PREFILL_PRODUCER_NUM_USERS": "2",
+                            "PREFILL_PRODUCER_MAX_REQUESTS": "3",
+                            "TEST_READY_RANKS": str(len(hosts)),
+                            "TEST_DISCOVERY_RANKS": str(len(hosts)),
+                        },
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    runner = self.one_record(records, "runner")["env"]
+                    producer = self.one_record(records, "producer")["env"]
+                    self.assertEqual(producer["PREFILL_NUM_USERS"], "2")
+                    self.assertEqual(producer["PREFILL_PRODUCER_MAX_REQUESTS"], "3")
+                    self.assertEqual(producer["PREFILL_PRODUCER_DRAIN_ACKS"], "1")
+                    self.assertEqual(producer["PREFILL_PRODUCER_MANIFEST"], runner["PREFILL_MANIFEST"])
+                    self.assertTrue(runner["PREFILL_MANIFEST"].endswith("glm54_packed.json" if args else "glm54.json"))
+                    for env in (runner, producer):
+                        self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+
+    def test_glm54_refuses_excess_slots(self):
+        result, _ = self.run_harness(
+            "glm54", args=["--variant", "packed"], extra_env={"PREFILL_PRODUCER_NUM_USERS": "3"}
+        )
+        self.assertIn("producer users exceed resident slots", result.stderr)
+        self.assertEqual(result.returncode, 2)
 
     def test_glm54_sc4_is_a_perf_only_run_of_four_8x4_stages_with_mtp(self):
         result, records = self.run_harness("glm54")

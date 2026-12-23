@@ -132,6 +132,7 @@ RUNNER_ENV=""
 GATE_STAGE_HOSTS=""
 PRODUCER_ENV=""
 PRODUCER_USERS="${PREFILL_PRODUCER_NUM_USERS:-1}"
+PRODUCER_REQUESTS=1
 TCP_INTERFACE="${PREFILL_TCP_INTERFACE:-ens5f0np0}"
 # Non-zero for a pipeline-parallel model: the rank count its binding fixes. Set in the case block.
 PP_RANKS=0
@@ -263,6 +264,13 @@ case "${MODEL}" in
     # looped model builds no KV chunk table. The prompt is the GLM-5.3 CI golden's 1M tokens.
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm54_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/glm54.json"
+    [ "${VARIANT}" = _packed ] && MANIFEST="${MANIFEST_DIR}/glm54_packed.json"
+    TAIL_GOLDEN=1
+    # Keep the single-request benchmark by default. For matched refill workloads set
+    # PREFILL_PRODUCER_NUM_USERS=2 PREFILL_PRODUCER_MAX_REQUESTS=3 at either width.
+    PRODUCER_REQUESTS="${PREFILL_PRODUCER_MAX_REQUESTS:-1}"
+    [[ "${PRODUCER_REQUESTS}" =~ ^[1-9][0-9]*$ && "${PRODUCER_USERS}" =~ ^[1-9][0-9]*$ ]] ||
+      { echo "GLM-5.4 needs positive request and user counts" >&2; exit 2; }
     PERF_ONLY=1
     READY_RANKS=4
     MTP_ENV=""
@@ -273,6 +281,10 @@ case "${MODEL}" in
     # PREFILL_D2D_TIMING=0 in the leg's cmd turns it off, e.g. to rule it out of a failure.
     RUNNER_ENV="${MTP_ENV} export PREFILL_D2D_TIMING=${PREFILL_D2D_TIMING:-1};"
     PRODUCER_ENV="${MTP_ENV} export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
+    PRODUCER_ENV+=" export PREFILL_PRODUCER_INTERLEAVE=round_robin;"
+    if [ -z "${VARIANT}" ]; then
+      PRODUCER_ENV+=" export PREFILL_PRODUCER_MAX_REQUESTS=${PRODUCER_REQUESTS};"
+    fi
     REQUEST_LEN=1044480
     # G1 limits capacity. Keep some margin below its previous single-stage limit of 35 slots.
     # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time
@@ -294,6 +306,7 @@ case "${MODEL}" in
       # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-5}"
+      [ "${VARIANT}" = _packed ] && SC1_NUM_USERS=$(manifest_env PREFILL_NUM_USERS)
     fi
     ;;
   kimi_k3)
@@ -465,7 +478,7 @@ if [ -n "${VARIANT}" ]; then
   # A windowed (tail) golden rejects a length cap, so a model whose golden is the 1M tail (GLM-5.3, every variant)
   # takes none.
   [ "${TAIL_GOLDEN}" = 1 ] || PRODUCER_ENV+=" export PREFILL_PCC_GOLDEN_LEN=${GOLDEN_LEN};"
-  PRODUCER_ENV+=" export PREFILL_PRODUCER_MAX_REQUESTS=1; export PREFILL_PRODUCER_MULTI_TURN_PROB=0;"
+  PRODUCER_ENV+=" export PREFILL_PRODUCER_MAX_REQUESTS=${PRODUCER_REQUESTS}; export PREFILL_PRODUCER_MULTI_TURN_PROB=0;"
   EXPECTED_TPS=""
   # Every variant is gated on its own baseline (perf_baselines.json <model>/<config><variant>, e.g. sc1_packed or
   # sc4_rr_mtp_kv_share), and must measure something even before it has one.
@@ -533,6 +546,10 @@ fi
 if [ -n "${PREFILL_NUM_USERS:-}" ]; then
   NUM_USERS=${PREFILL_NUM_USERS}
   RUNNER_OVERRIDES="${RUNNER_OVERRIDES} export PREFILL_NUM_USERS=${NUM_USERS};"
+fi
+if [ "${MODEL}" = glm54 ] && [ "${PRODUCER_USERS}" -gt "${NUM_USERS}" ]; then
+  echo "GLM-5.4 producer users exceed resident slots (${PRODUCER_USERS} > ${NUM_USERS})" >&2
+  exit 2
 fi
 # tt-run does not forward PREFILL_*: pass a cache-format override to every rank.
 if [ -n "${PREFILL_SCALED_FP8_KV_CACHE:-}" ]; then
