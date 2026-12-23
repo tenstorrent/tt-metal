@@ -756,7 +756,7 @@ Client::Client(
     std::vector<uint32_t> banks,
     IssuePath issue_path,
     MpfeWeights mpfe_weights,
-    std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)> device_page) :
+    const std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)>& device_page) :
     cluster_(&cluster),
     chip_(chip),
     banks_(std::move(banks)),
