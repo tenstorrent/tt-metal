@@ -16,7 +16,7 @@ from models.demos.common.prefill.adapter import PrefillRunParams
 from models.demos.common.prefill.runners.runner_utils import MTP_L1_SMALL_EXTRA_BYTES, MTP_PAD_TOKEN_ID, num_mtp_tokens
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import loop_schedule
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
-from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import check
+from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import Bar, check
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.golden import open_reference, products
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.score import MTP, TRUNK
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import rotate_index_keys
@@ -369,3 +369,59 @@ def test_glm54_mtp_readback(mesh_device, device_params):
         assert torch.count_nonzero(rows[:1]) == 0
         got = rows[1:].view(torch.float8_e4m3fn) if rm else rows[1:]
         assert torch.equal(got.float(), data[0, 0, :-1].float())
+
+
+def test_glm54_mtp_warm_seed(mesh_device, device_params):
+    """Read the physical warm prefix independently of the following forward, including the ring wrap."""
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
+
+    config = SimpleNamespace(
+        num_hidden_layers=1,
+        indexer_types=["full"],
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        index_head_dim=128,
+        loop_first_layer=0,
+        loop_last_layer=0,
+        loop_window_size=128,
+    )
+    prefix = 10 * CHUNK
+    kwargs = dict(
+        mesh_device=mesh_device,
+        seq_len=prefix + 2 * CHUNK + ring_rows(CHUNK),
+        mesh_shape=list(MESH),
+        sp_axis=0,
+        tp_axis=1,
+        num_users=SLOTS,
+        bank_aligned=False,
+        num_kvpe_cache_layers=2,
+    )
+    caches = SimpleNamespace(
+        kvpe=init_mla_kv_cache(cache_format=MlaKvCacheFormat.SCALED_FP8, hf_config=config, **kwargs),
+        index=init_kvpe_cache(kvpe_cache_head_dim=128, dtype=ttnn.bfloat8_b, **kwargs),
+    )
+
+    class Seed:
+        identity = {"retain_prefix": True}
+        labels = ["L0.kv", "L0.index", "L0.window", "mtp.kv", "mtp.index"]
+        manifest = {"products": labels}
+
+        def field(self, label, start, end):
+            width = 128 if label.endswith("index") else 576
+            row = torch.arange(start, end, dtype=torch.int32)[:, None]
+            col = torch.arange(width, dtype=torch.int32)
+            return (((row * 17 + col + self.labels.index(label) * 7) % 31) - 15).double()
+
+    ref = Seed()
+    _seed(ref, config, mesh_device, caches, prefix)
+    for name in ref.labels:
+        start = prefix - (127 if name.endswith("window") else CHUNK + 1)
+        actual = output_check.read_glm54_cache(
+            caches, mesh_device, config, slot=0, slots=SLOTS, chunk=CHUNK, sp_axis=0, name=name, start=start, end=prefix
+        )
+        expected = ref.field(name, start, prefix)
+        metrics, errors = check(name, expected, actual, Bar(pcc=0.999, nrmse=0.04, gain=0.02))
+        print(name, metrics)
+        assert not errors, errors
