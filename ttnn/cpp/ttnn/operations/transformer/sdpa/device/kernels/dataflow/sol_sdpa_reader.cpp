@@ -99,9 +99,11 @@ SOL_SDPA_HOT void generate_key_bias_tile(const Noc& noc, uint32_t dst_addr, uint
 }
 
 // Route one resident slot g from cb_proxy_scores row 0 (active_t tiles).
+// Uses 32-bit L1 loads (2 BF16 scores per load) and skips len==0 checks on full chunks.
 SOL_SDPA_HOT bool route_slot_from_proxy(
     uint32_t proxy_base_addr,
     uint32_t active_blocks,
+    bool all_full,
     const uint8_t* chunk_len,
     const uint8_t* chunk_forced_k,
     bool slot_live_q,
@@ -127,6 +129,22 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
     uint32_t local_total = 0u;
 
     if (slot_force_all) {
+        if (all_full) {
+            const uint32_t full_words = active_blocks >> 5;
+            for (uint32_t w = 0; w < full_words; ++w) {
+                slot_bits[w] = 0xFFFFFFFFu;
+                union_bits[w] = 0xFFFFFFFFu;
+            }
+            const uint32_t rem_b = active_blocks & 31u;
+            if (rem_b != 0u) {
+                const uint32_t m = (1u << rem_b) - 1u;
+                slot_bits[full_words] = m;
+                union_bits[full_words] |= m;
+            }
+            kept_cells += active_blocks;
+            total_cells += active_blocks;
+            return false;
+        }
         for (uint32_t t = 0; t < active_blocks; ++t) {
             if (chunk_len[t] == 0u) {
                 continue;
@@ -143,48 +161,60 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
         return false;
     }
 
-    const uint32_t active_t = (active_blocks + 31u) >> 5;
-    for (uint32_t ti = 0; ti < active_t; ++ti) {
-        const uint32_t t_base = ti << 5;
-        const uint32_t rem = active_blocks - t_base;
-        const uint32_t cols = rem < 32u ? rem : 32u;
-        const volatile tt_l1_ptr uint16_t* tile_ptr =
-            reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(proxy_base_addr + ti * kBf16TileBytes);
-        uint32_t bits_w = 0u;
-
-        const uint32_t c_half = cols < 16u ? cols : 16u;
-        for (uint32_t col = 0; col < c_half; ++col) {
-            const uint32_t t = t_base + col;
-            if (chunk_len[t] == 0u) {
-                continue;
-            }
-            ++local_total;
-            bool is_exact = (chunk_forced_k[t] != 0u) || (t >= band_lo && t <= band_hi);
-            if (!is_exact && !tau_is_nan) {
-                const uint32_t score_bits = static_cast<uint32_t>(tile_ptr[col]) << 16;
-                if (!f32_bits_is_nan(score_bits) && f32_bits_to_ordered(score_bits) > tau_ord) {
-                    is_exact = true;
+    const auto eval_half = [&](const volatile tt_l1_ptr uint32_t* ptr32,
+                               uint32_t t_base,
+                               uint32_t col_lo,
+                               uint32_t col_hi,
+                               uint32_t& bits_w) {
+        const uint32_t pairs = (col_hi - col_lo) >> 1;
+        for (uint32_t p = 0; p < pairs; ++p) {
+            const uint32_t word = ptr32[p];
+            const uint32_t col0 = col_lo + (p << 1);
+            const uint32_t t0 = t_base + col0;
+            if (all_full || chunk_len[t0] != 0u) {
+                ++local_total;
+                bool is_exact = (chunk_forced_k[t0] != 0u) || (t0 >= band_lo && t0 <= band_hi);
+                if (!is_exact && !tau_is_nan) {
+                    const uint32_t sb0 = word << 16;
+                    if (!f32_bits_is_nan(sb0) && f32_bits_to_ordered(sb0) > tau_ord) {
+                        is_exact = true;
+                    }
+                }
+                if (is_exact) {
+                    bits_w |= (1u << col0);
+                    ++local_kept;
+                } else {
+                    has_approx = true;
                 }
             }
-            if (is_exact) {
-                bits_w |= (1u << col);
-                ++local_kept;
-            } else {
-                has_approx = true;
+            const uint32_t col1 = col0 + 1u;
+            const uint32_t t1 = t0 + 1u;
+            if (all_full || chunk_len[t1] != 0u) {
+                ++local_total;
+                bool is_exact = (chunk_forced_k[t1] != 0u) || (t1 >= band_lo && t1 <= band_hi);
+                if (!is_exact && !tau_is_nan) {
+                    const uint32_t sb1 = word & 0xFFFF0000u;
+                    if (!f32_bits_is_nan(sb1) && f32_bits_to_ordered(sb1) > tau_ord) {
+                        is_exact = true;
+                    }
+                }
+                if (is_exact) {
+                    bits_w |= (1u << col1);
+                    ++local_kept;
+                } else {
+                    has_approx = true;
+                }
             }
         }
-        if (cols > 16u) {
-            const volatile tt_l1_ptr uint16_t* face1_ptr = tile_ptr + 256u;
-            for (uint32_t col = 16u; col < cols; ++col) {
-                const uint32_t t = t_base + col;
-                if (chunk_len[t] == 0u) {
-                    continue;
-                }
+        if (((col_hi - col_lo) & 1u) != 0u) {
+            const uint32_t col = col_hi - 1u;
+            const uint32_t t = t_base + col;
+            if (all_full || chunk_len[t] != 0u) {
                 ++local_total;
                 bool is_exact = (chunk_forced_k[t] != 0u) || (t >= band_lo && t <= band_hi);
                 if (!is_exact && !tau_is_nan) {
-                    const uint32_t score_bits = static_cast<uint32_t>(face1_ptr[col - 16u]) << 16;
-                    if (!f32_bits_is_nan(score_bits) && f32_bits_to_ordered(score_bits) > tau_ord) {
+                    const uint32_t sb = (ptr32[pairs] & 0xFFFFu) << 16;
+                    if (!f32_bits_is_nan(sb) && f32_bits_to_ordered(sb) > tau_ord) {
                         is_exact = true;
                     }
                 }
@@ -195,6 +225,22 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
                     has_approx = true;
                 }
             }
+        }
+    };
+
+    const uint32_t active_t = (active_blocks + 31u) >> 5;
+    for (uint32_t ti = 0; ti < active_t; ++ti) {
+        const uint32_t t_base = ti << 5;
+        const uint32_t rem = active_blocks - t_base;
+        const uint32_t cols = rem < 32u ? rem : 32u;
+        const volatile tt_l1_ptr uint32_t* tile_ptr32 =
+            reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(proxy_base_addr + ti * kBf16TileBytes);
+        uint32_t bits_w = 0u;
+
+        const uint32_t c_half = cols < 16u ? cols : 16u;
+        eval_half(tile_ptr32, t_base, 0u, c_half, bits_w);
+        if (cols > 16u) {
+            eval_half(tile_ptr32 + kFaceWords, t_base, 16u, cols, bits_w);
         }
         slot_bits[ti] = bits_w;
         union_bits[ti] |= bits_w;
@@ -209,6 +255,7 @@ SOL_SDPA_HOT void write_pooled_bias_row0(
     uint32_t dst_addr,
     uint32_t active_t,
     uint32_t active_blocks,
+    bool all_full,
     const uint16_t* chunk_len_bias,
     const uint32_t (&slot_bits)[4],
     uint32_t neg_bf16) {
@@ -217,16 +264,31 @@ SOL_SDPA_HOT void write_pooled_bias_row0(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
         const uint32_t bits_w = slot_bits[ti];
         const uint32_t base_t = ti * 32u;
-        for (uint32_t w = 0; w < 2 * kFaceRowWords; ++w) {
-            const uint32_t c0 = 2u * w;
-            const uint32_t c1 = c0 + 1u;
-            const uint32_t t0 = base_t + c0;
-            const uint32_t t1 = base_t + c1;
-            const uint32_t lo =
-                (t0 >= active_blocks || ((bits_w >> c0) & 1u) != 0u) ? neg_bf16 : static_cast<uint32_t>(chunk_len_bias[t0]);
-            const uint32_t hi =
-                (t1 >= active_blocks || ((bits_w >> c1) & 1u) != 0u) ? neg_bf16 : static_cast<uint32_t>(chunk_len_bias[t1]);
-            tile[w < kFaceRowWords ? w : (kFaceWords + w - kFaceRowWords)] = lo | (hi << 16);
+        if (all_full && base_t + 32u <= active_blocks) {
+            for (uint32_t w = 0; w < kFaceRowWords; ++w) {
+                const uint32_t c0 = 2u * w;
+                const uint32_t lo0 = ((bits_w >> c0) & 1u) ? neg_bf16 : 0u;
+                const uint32_t hi0 = ((bits_w >> (c0 + 1u)) & 1u) ? neg_bf16 : 0u;
+                tile[w] = lo0 | (hi0 << 16);
+                const uint32_t c2 = 16u + c0;
+                const uint32_t lo1 = ((bits_w >> c2) & 1u) ? neg_bf16 : 0u;
+                const uint32_t hi1 = ((bits_w >> (c2 + 1u)) & 1u) ? neg_bf16 : 0u;
+                tile[kFaceWords + w] = lo1 | (hi1 << 16);
+            }
+        } else {
+            for (uint32_t w = 0; w < 2 * kFaceRowWords; ++w) {
+                const uint32_t c0 = 2u * w;
+                const uint32_t c1 = c0 + 1u;
+                const uint32_t t0 = base_t + c0;
+                const uint32_t t1 = base_t + c1;
+                const uint32_t lo = (t0 >= active_blocks || ((bits_w >> c0) & 1u) != 0u)
+                                        ? neg_bf16
+                                        : (all_full ? 0u : static_cast<uint32_t>(chunk_len_bias[t0]));
+                const uint32_t hi = (t1 >= active_blocks || ((bits_w >> c1) & 1u) != 0u)
+                                        ? neg_bf16
+                                        : (all_full ? 0u : static_cast<uint32_t>(chunk_len_bias[t1]));
+                tile[w < kFaceRowWords ? w : (kFaceWords + w - kFaceRowWords)] = lo | (hi << 16);
+            }
         }
     }
     if (active_t > 0u) {
@@ -235,6 +297,50 @@ SOL_SDPA_HOT void write_pooled_bias_row0(
             dst_addr + (active_t - 1u) * kBf16TileBytes + (kFaceWords + kFaceRowWords - 1u) * sizeof(uint32_t));
     }
 }
+
+struct McastSender {
+    uint32_t seg0_x0, seg0_y0, seg0_x1, seg0_y1, seg0_ndests;
+    uint32_t seg1_x0, seg1_y0, seg1_x1, seg1_y1, seg1_ndests;
+    uint32_t valid_sem_id, recv_sem_id;
+
+    __attribute__((noinline)) void send(const Noc& noc, uint32_t l1_addr, uint32_t size_bytes) const {
+        Semaphore<> valid_sem(valid_sem_id);
+        Semaphore<> recv_sem(recv_sem_id);
+        if (seg0_ndests > 0u) {
+            noc.async_write_multicast(
+                CoreLocalMem<uint32_t>(l1_addr),
+                MulticastEndpoint{},
+                size_bytes,
+                seg0_ndests,
+                {},
+                {.noc_x_start = seg0_x0,
+                 .noc_y_start = seg0_y0,
+                 .noc_x_end = seg0_x1,
+                 .noc_y_end = seg0_y1,
+                 .addr = l1_addr},
+                /*linked=*/true);
+            valid_sem.relay_multicast(
+                noc, recv_sem, seg0_x0, seg0_y0, seg0_x1, seg0_y1, seg0_ndests, /*linked=*/false);
+        }
+        if (seg1_ndests > 0u) {
+            noc.async_write_multicast(
+                CoreLocalMem<uint32_t>(l1_addr),
+                MulticastEndpoint{},
+                size_bytes,
+                seg1_ndests,
+                {},
+                {.noc_x_start = seg1_x0,
+                 .noc_y_start = seg1_y0,
+                 .noc_x_end = seg1_x1,
+                 .noc_y_end = seg1_y1,
+                 .addr = l1_addr},
+                /*linked=*/true);
+            valid_sem.relay_multicast(
+                noc, recv_sem, seg1_x0, seg1_y0, seg1_x1, seg1_y1, seg1_ndests, /*linked=*/false);
+        }
+        noc.async_writes_flushed();
+    }
+};
 
 }  // namespace sol_reader_detail
 
@@ -355,20 +461,16 @@ void kernel_main() {
     const uint32_t q_start = get_arg_val<uint32_t>(argidx++);
     const uint32_t q_stride = get_arg_val<uint32_t>(argidx++);
     const uint32_t waves_per_pass = get_arg_val<uint32_t>(argidx++);
-    const bool mcast_enabled = get_arg_val<uint32_t>(argidx++) != 0u;
-    const bool mcast_is_leader = get_arg_val<uint32_t>(argidx++) != 0u;
-    const uint32_t mcast_leader_x = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_leader_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg0_x0 = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg0_y0 = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg0_x1 = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg0_y1 = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg0_ndests = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg1_x0 = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg1_y0 = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg1_x1 = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg1_y1 = get_arg_val<uint32_t>(argidx++);
-    const uint32_t mcast_seg1_ndests = get_arg_val<uint32_t>(argidx++);
+    const uint32_t mc_meta = get_arg_val<uint32_t>(argidx++);
+    const uint32_t mc_leader = get_arg_val<uint32_t>(argidx++);
+    const uint32_t mc_seg0 = get_arg_val<uint32_t>(argidx++);
+    const uint32_t mc_seg1 = get_arg_val<uint32_t>(argidx++);
+    const bool mcast_enabled = (mc_meta & 1u) != 0u;
+    const bool mcast_is_leader = ((mc_meta >> 1u) & 1u) != 0u;
+    const uint32_t mcast_n_followers = (mc_meta >> 2u) & 0x3Fu;
+    const uint32_t mcast_local_idx = (mc_meta >> 8u) & 0x3Fu;
+    const uint32_t mcast_leader_x = mc_leader & 0xFFu;
+    const uint32_t mcast_leader_y = (mc_leader >> 8u) & 0xFFu;
 
     RingSDPAOpReceiver fused_op_receiver;
     if constexpr (ring_size > 1) {
@@ -385,56 +487,20 @@ void kernel_main() {
 
     Semaphore<> mcast_ack_sem(mcast_ack_sem_id);
     Semaphore<> mcast_recv_sem(mcast_recv_sem_id);
-    Semaphore<> mcast_valid_sem(mcast_valid_sem_id);
 
-    const auto mcast_to_followers = [&](uint32_t l1_addr, uint32_t size_bytes) {
-        if (mcast_seg0_ndests > 0u) {
-            noc.async_write_multicast(
-                CoreLocalMem<uint32_t>(l1_addr),
-                MulticastEndpoint{},
-                size_bytes,
-                mcast_seg0_ndests,
-                {},
-                {.noc_x_start = mcast_seg0_x0,
-                 .noc_y_start = mcast_seg0_y0,
-                 .noc_x_end = mcast_seg0_x1,
-                 .noc_y_end = mcast_seg0_y1,
-                 .addr = l1_addr},
-                /*linked=*/true);
-            mcast_valid_sem.relay_multicast(
-                noc,
-                mcast_recv_sem,
-                mcast_seg0_x0,
-                mcast_seg0_y0,
-                mcast_seg0_x1,
-                mcast_seg0_y1,
-                mcast_seg0_ndests,
-                /*linked=*/false);
-        }
-        if (mcast_seg1_ndests > 0u) {
-            noc.async_write_multicast(
-                CoreLocalMem<uint32_t>(l1_addr),
-                MulticastEndpoint{},
-                size_bytes,
-                mcast_seg1_ndests,
-                {},
-                {.noc_x_start = mcast_seg1_x0,
-                 .noc_y_start = mcast_seg1_y0,
-                 .noc_x_end = mcast_seg1_x1,
-                 .noc_y_end = mcast_seg1_y1,
-                 .addr = l1_addr},
-                /*linked=*/true);
-            mcast_valid_sem.relay_multicast(
-                noc,
-                mcast_recv_sem,
-                mcast_seg1_x0,
-                mcast_seg1_y0,
-                mcast_seg1_x1,
-                mcast_seg1_y1,
-                mcast_seg1_ndests,
-                /*linked=*/false);
-        }
-        noc.async_writes_flushed();
+    const McastSender mcast_sender{
+        .seg0_x0 = mc_seg0 & 0xFFu,
+        .seg0_y0 = (mc_seg0 >> 8u) & 0xFFu,
+        .seg0_x1 = (mc_seg0 >> 16u) & 0xFFu,
+        .seg0_y1 = (mc_seg0 >> 24u) & 0xFFu,
+        .seg0_ndests = (mc_meta >> 16u) & 0xFFu,
+        .seg1_x0 = mc_seg1 & 0xFFu,
+        .seg1_y0 = (mc_seg1 >> 8u) & 0xFFu,
+        .seg1_x1 = (mc_seg1 >> 16u) & 0xFFu,
+        .seg1_y1 = (mc_seg1 >> 24u) & 0xFFu,
+        .seg1_ndests = (mc_meta >> 24u) & 0xFFu,
+        .valid_sem_id = mcast_valid_sem_id,
+        .recv_sem_id = mcast_recv_sem_id,
     };
 
     // Resolve live logical_n (from DRAM tensor if provided) and publish to Compute via cb_meta.
@@ -623,55 +689,87 @@ void kernel_main() {
                     const uint32_t active_blocks = rem_blocks < kC ? rem_blocks : kC;
                     const uint32_t active_t = (active_blocks + 31u) / 32u;
 
-                    // 1. Push KC[ring_id, pc] (transposed) into cb_kt_in, then issue VC async reads
-                    //    and overlap chunk_len / chunk_forced_k precomputation behind VC DRAM latency.
+                    // 1. Push KC[ring_id, pc] (transposed) into cb_kt_in; on leader, push to own compute
+                    //    immediately and prefetch VC DRAM reads behind KC multicast + chunk metadata precompute.
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
                     const uint32_t t_kv_c = read_clk();
 #endif
                     const uint32_t p_row0 = pooled_shard_row0 + pc * C_t;
                     const Slice pk_slice(0, h, p_row0, p_row0 + active_t, 0, DHt);
                     const Slice pv_slice(0, h + pooled_v_head_offset, p_row0, p_row0 + active_t, 0, DHt);
+                    CircularBuffer cb_kt(cb_kt_in);
+                    CircularBuffer cb_v(cb_v_in);
+                    bool vc_prefetched = false;
+                    uint32_t v_addr_cb = 0u;
                     {
-                        CircularBuffer cb_kt(cb_kt_in);
                         cb_kt.reserve_back(kKvSlotTiles);
                         const uint32_t kt_addr = cb_kt.get_write_ptr();
                         if (!mcast_enabled || mcast_is_leader) {
                             fetch_block(
                                 pooled_k_generator, pk_slice, pooled_total_Nt, cb_kt_in, kt_addr, k_tile_bytes, true);
+                            cb_kt.push_back(kKvSlotTiles);
                             if (mcast_enabled) {
-                                mcast_ack_sem.wait(q_stride - 1u);
+                                if (cb_v.pages_reservable_at_back(kKvSlotTiles)) {
+                                    cb_v.reserve_back(kKvSlotTiles);
+                                    v_addr_cb = cb_v.get_write_ptr();
+                                    pooled_v_generator.issue_reads(
+                                        pv_slice,
+                                        pooled_total_Nt,
+                                        cb_v_in,
+                                        v_addr_cb,
+                                        DHt * v_tile_bytes,
+                                        v_tile_bytes,
+                                        0);
+                                    noc.write_zeros_l1_barrier();
+                                    vc_prefetched = true;
+                                }
+                                mcast_ack_sem.wait(mcast_n_followers);
                                 mcast_ack_sem.set(0u);
-                                mcast_to_followers(kt_addr, active_t * DHt * k_tile_bytes);
+                                mcast_sender.send(noc, kt_addr, active_t * DHt * k_tile_bytes);
                             }
                         } else {
                             mcast_ack_sem.up(noc, mcast_leader_x, mcast_leader_y, 1u);
                             mcast_recv_sem.wait(1u);
                             mcast_recv_sem.set(0u);
+                            cb_kt.push_back(kKvSlotTiles);
                         }
-                        cb_kt.push_back(kKvSlotTiles);
                     }
                     uint8_t chunk_len[kC];
                     uint16_t chunk_len_bias[kC];
                     uint8_t chunk_forced_k[kC];
                     const uint32_t shard_tok_base = ring_id * shard_tokens;
                     const uint32_t chunk_global_blk0 = ring_id * nb + blk_start;
+                    const bool chunk_all_full =
+                        (active_blocks > 0u) &&
+                        (sparse_blocks::geometric_len<kBlockTokens>(
+                             shard_tokens, logical_n, nb, ring_id, blk_start + active_blocks - 1u) == kBlockTokens);
                     {
-                        CircularBuffer cb_v(cb_v_in);
-                        cb_v.reserve_back(kKvSlotTiles);
-                        const uint32_t v_addr_cb = cb_v.get_write_ptr();
                         if (!mcast_enabled || mcast_is_leader) {
-                            pooled_v_generator.issue_reads(
-                                pv_slice, pooled_total_Nt, cb_v_in, v_addr_cb, DHt * v_tile_bytes, v_tile_bytes, 0);
+                            if (!vc_prefetched) {
+                                cb_v.reserve_back(kKvSlotTiles);
+                                v_addr_cb = cb_v.get_write_ptr();
+                                pooled_v_generator.issue_reads(
+                                    pv_slice,
+                                    pooled_total_Nt,
+                                    cb_v_in,
+                                    v_addr_cb,
+                                    DHt * v_tile_bytes,
+                                    v_tile_bytes,
+                                    0);
+                            }
                         } else {
+                            cb_v.reserve_back(kKvSlotTiles);
                             mcast_ack_sem.up(noc, mcast_leader_x, mcast_leader_y, 1u);
                         }
                         // Precompute per-block length, pooled bias, and K-side forced-exact flags while VC is in flight.
                         for (uint32_t t = 0; t < active_blocks; ++t) {
                             const uint32_t kb = blk_start + t;
                             const uint32_t len_t =
-                                sparse_blocks::geometric_len<kBlockTokens>(shard_tokens, logical_n, nb, ring_id, kb);
+                                chunk_all_full
+                                    ? kBlockTokens
+                                    : sparse_blocks::geometric_len<kBlockTokens>(shard_tokens, logical_n, nb, ring_id, kb);
                             chunk_len[t] = static_cast<uint8_t>(len_t);
-                            chunk_len_bias[t] = bias_lut[len_t];
+                            chunk_len_bias[t] = chunk_all_full ? 0u : bias_lut[len_t];
                             bool fk = block_overlaps_sink(shard_tok_base + kb * kBlockTokens, len_t);
                             if constexpr (has_exact_block_mask) {
                                 fk = fk || (exact_mask_l1[ring_id * nb_pad + kb] != 0u);
@@ -681,16 +779,17 @@ void kernel_main() {
                         if (!mcast_enabled || mcast_is_leader) {
                             noc.async_read_barrier();
                             noc.write_zeros_l1_barrier();
+                            cb_v.push_back(kKvSlotTiles);
                             if (mcast_enabled) {
-                                mcast_ack_sem.wait(q_stride - 1u);
+                                mcast_ack_sem.wait(mcast_n_followers);
                                 mcast_ack_sem.set(0u);
-                                mcast_to_followers(v_addr_cb, active_t * DHt * v_tile_bytes);
+                                mcast_sender.send(noc, v_addr_cb, active_t * DHt * v_tile_bytes);
                             }
                         } else {
                             mcast_recv_sem.wait(1u);
                             mcast_recv_sem.set(0u);
+                            cb_v.push_back(kKvSlotTiles);
                         }
-                        cb_v.push_back(kKvSlotTiles);
                     }
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
                     prof_kc_vc += static_cast<uint32_t>(read_clk() - t_kv_c);
@@ -731,6 +830,7 @@ void kernel_main() {
                             const bool has_approx = route_slot_from_proxy(
                                 cb_ps.get_read_ptr(),
                                 active_blocks,
+                                chunk_all_full,
                                 chunk_len,
                                 chunk_forced_k,
                                 slot_live_q[g],
@@ -749,15 +849,15 @@ void kernel_main() {
                             }
                         }
 
-                        // 2a-bis. On the last sub-group, all n_res slots have been routed: perform head-group
+                        // 2a-bis. On the last sub-group, all n_res slots have been routed: perform sub-group
                         // exact-union all-reduce (16 bytes) so leader & followers stream identical exact batches.
                         if (is_last_pg && mcast_enabled) {
                             CoreLocalMem<volatile uint32_t> u_mem(mcast_union_addr);
                             if (mcast_is_leader) {
-                                mcast_ack_sem.wait(q_stride - 1u);
+                                mcast_ack_sem.wait(mcast_n_followers);
                                 mcast_ack_sem.set(0u);
                                 invalidate_l1_cache();
-                                for (uint32_t fg = 1u; fg < q_stride; ++fg) {
+                                for (uint32_t fg = 1u; fg <= mcast_n_followers; ++fg) {
                                     for (uint32_t w = 0; w < 4u; ++w) {
                                         union_exact_bits[w] |= u_mem[fg * 4u + w];
                                     }
@@ -767,7 +867,7 @@ void kernel_main() {
                                 }
                                 const uint32_t u_flush = u_mem[3];
                                 (void)u_flush;
-                                mcast_to_followers(mcast_union_addr, 16u);
+                                mcast_sender.send(noc, mcast_union_addr, 16u);
                             } else {
                                 for (uint32_t w = 0; w < 4u; ++w) {
                                     u_mem[w] = union_exact_bits[w];
@@ -781,7 +881,7 @@ void kernel_main() {
                                     {},
                                     {.noc_x = mcast_leader_x,
                                      .noc_y = mcast_leader_y,
-                                     .addr = mcast_union_addr + q_start * 16u});
+                                     .addr = mcast_union_addr + mcast_local_idx * 16u});
                                 noc.async_writes_flushed();
                                 mcast_ack_sem.up(noc, mcast_leader_x, mcast_leader_y, 1u);
                                 mcast_recv_sem.wait(1u);
@@ -827,6 +927,7 @@ void kernel_main() {
                                     cb_pb.get_write_ptr(),
                                     active_t,
                                     active_blocks,
+                                    chunk_all_full,
                                     chunk_len_bias,
                                     slot_exact_bits[pg0 + lg],
                                     neg_bf16);
@@ -872,8 +973,71 @@ void kernel_main() {
                     const uint32_t local_h_base = local_kv_shape.id_of(0, h, 0, 0);
                     const uint32_t gathered_h_base = gathered_kv_shape.id_of(0, h, 0, 0);
 
+                    const auto launch_k_reads = [&](const ExactBatchPlan& bpl, uint32_t dst_base) {
+                        const uint32_t d_stride = bpl.batch_tiles * k_tile_bytes;
+                        const auto issue_k = [&](const auto& k_reader, uint32_t h_base) {
+                            for (uint32_t j = 0; j < bpl.nb_blk; ++j) {
+                                const uint32_t kb = blk_start + static_cast<uint32_t>(bpl.batch_t[j]);
+                                const uint32_t src_row0 = kv_shard_row0 + kb * kBlockTiles;
+                                const uint32_t bt = static_cast<uint32_t>(bpl.blk_tiles[j]);
+                                uint32_t col = static_cast<uint32_t>(bpl.blk_col0[j]);
+                                uint32_t tile_base = h_base + src_row0 * DHt;
+                                for (uint32_t r = 0; r < bt; ++r, ++col, tile_base += DHt) {
+                                    uint32_t dst_addr = dst_base + col * k_tile_bytes;
+                                    for (uint32_t d = 0; d < DHt; ++d, dst_addr += d_stride) {
+                                        noc.async_read(
+                                            k_reader,
+                                            CoreLocalMem<uint32_t>(dst_addr),
+                                            k_tile_bytes,
+                                            {.page_id = tile_base + d},
+                                            {});
+                                    }
+                                }
+                            }
+                        };
+                        if constexpr (ring_size == 1) {
+                            issue_k(local_k_reader, local_h_base);
+                        } else if (source_is_local) {
+                            issue_k(local_k_reader, local_h_base);
+                        } else {
+                            issue_k(gathered_k_reader, gathered_h_base);
+                        }
+                    };
+
+                    const auto launch_v_reads = [&](const ExactBatchPlan& bpl, uint32_t dst_base) {
+                        const auto issue_v = [&](const auto& v_reader, uint32_t h_base) {
+                            for (uint32_t j = 0; j < bpl.nb_blk; ++j) {
+                                const uint32_t kb = blk_start + static_cast<uint32_t>(bpl.batch_t[j]);
+                                const uint32_t src_row0 = kv_shard_row0 + kb * kBlockTiles;
+                                const uint32_t bt = static_cast<uint32_t>(bpl.blk_tiles[j]);
+                                uint32_t dst_addr =
+                                    dst_base + static_cast<uint32_t>(bpl.blk_col0[j]) * DHt * v_tile_bytes;
+                                uint32_t tile_base = h_base + src_row0 * DHt;
+                                for (uint32_t r = 0; r < bt; ++r, tile_base += DHt) {
+                                    for (uint32_t d = 0; d < DHt; ++d, dst_addr += v_tile_bytes) {
+                                        noc.async_read(
+                                            v_reader,
+                                            CoreLocalMem<uint32_t>(dst_addr),
+                                            v_tile_bytes,
+                                            {.page_id = tile_base + d},
+                                            {});
+                                    }
+                                }
+                            }
+                        };
+                        if constexpr (ring_size == 1) {
+                            issue_v(local_v_reader, local_h_base);
+                        } else if (source_is_local) {
+                            issue_v(local_v_reader, local_h_base);
+                        } else {
+                            issue_v(gathered_v_reader, gathered_h_base);
+                        }
+                    };
+
                     uint32_t pidx = 0u;
                     prepare_batch(plans[0]);
+                    bool k_prefetched = false;
+                    uint32_t kt_base = 0u;
                     while (plans[pidx].nb_blk > 0u) {
                         const ExactBatchPlan& pl = plans[pidx];
                         const uint32_t next_pidx = pidx ^ 1u;
@@ -881,139 +1045,124 @@ void kernel_main() {
                         ++prof_batches;
                         prof_blocks += pl.nb_blk;
 #endif
+                        bool v_prefetched = false;
+                        uint32_t v_base = 0u;
 
                         // Fetch K (transposed tile order [d * batch_tiles + col]) into cb_kt_in.
+                        // On leader: push to own compute immediately, then prefetch V DRAM reads while waiting
+                        // for follower acks and multicasting K.
                         {
-                            CircularBuffer cb_kt(cb_kt_in);
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
                             const uint32_t t_rk = read_clk();
 #endif
-                            cb_kt.reserve_back(kKvSlotTiles);
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                            const uint32_t t_fk = read_clk();
-                            prof_res_k += static_cast<uint32_t>(t_fk - t_rk);
-#endif
-                            const uint32_t kt_base = cb_kt.get_write_ptr();
                             if (!mcast_enabled || mcast_is_leader) {
-                                const uint32_t d_stride = pl.batch_tiles * k_tile_bytes;
-                                const auto issue_k_reads = [&](const auto& k_reader, uint32_t h_base) {
-                                    for (uint32_t j = 0; j < pl.nb_blk; ++j) {
-                                        const uint32_t kb = blk_start + static_cast<uint32_t>(pl.batch_t[j]);
-                                        const uint32_t src_row0 = kv_shard_row0 + kb * kBlockTiles;
-                                        const uint32_t bt = static_cast<uint32_t>(pl.blk_tiles[j]);
-                                        uint32_t col = static_cast<uint32_t>(pl.blk_col0[j]);
-                                        uint32_t tile_base = h_base + src_row0 * DHt;
-                                        for (uint32_t r = 0; r < bt; ++r, ++col, tile_base += DHt) {
-                                            uint32_t dst_addr = kt_base + col * k_tile_bytes;
-                                            for (uint32_t d = 0; d < DHt; ++d, dst_addr += d_stride) {
-                                                noc.async_read(
-                                                    k_reader,
-                                                    CoreLocalMem<uint32_t>(dst_addr),
-                                                    k_tile_bytes,
-                                                    {.page_id = tile_base + d},
-                                                    {});
-                                            }
-                                        }
-                                    }
-                                };
-                                if constexpr (ring_size == 1) {
-                                    issue_k_reads(local_k_reader, local_h_base);
-                                } else {
-                                    if (source_is_local) {
-                                        issue_k_reads(local_k_reader, local_h_base);
-                                    } else {
-                                        issue_k_reads(gathered_k_reader, gathered_h_base);
-                                    }
+                                if (!k_prefetched) {
+                                    cb_kt.reserve_back(kKvSlotTiles);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                                    const uint32_t t_fk0 = read_clk();
+                                    prof_res_k += static_cast<uint32_t>(t_fk0 - t_rk);
+#endif
+                                    kt_base = cb_kt.get_write_ptr();
+                                    launch_k_reads(pl, kt_base);
                                 }
+                                k_prefetched = false;
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                                const uint32_t t_fk = read_clk();
+#endif
                                 noc.async_read_barrier();
+                                cb_kt.push_back(kKvSlotTiles);
                                 if (mcast_enabled) {
-                                    mcast_ack_sem.wait(q_stride - 1u);
+                                    if (cb_v.pages_reservable_at_back(kKvSlotTiles)) {
+                                        cb_v.reserve_back(kKvSlotTiles);
+                                        v_base = cb_v.get_write_ptr();
+                                        launch_v_reads(pl, v_base);
+                                        v_prefetched = true;
+                                    }
+                                    mcast_ack_sem.wait(mcast_n_followers);
                                     mcast_ack_sem.set(0u);
-                                    mcast_to_followers(kt_base, pl.batch_tiles * DHt * k_tile_bytes);
+                                    mcast_sender.send(noc, kt_base, pl.batch_tiles * DHt * k_tile_bytes);
                                 }
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                                prof_fetch_k += static_cast<uint32_t>(read_clk() - t_fk);
+#endif
                             } else {
+                                cb_kt.reserve_back(kKvSlotTiles);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                                const uint32_t t_fk = read_clk();
+                                prof_res_k += static_cast<uint32_t>(t_fk - t_rk);
+#endif
                                 mcast_ack_sem.up(noc, mcast_leader_x, mcast_leader_y, 1u);
                                 mcast_recv_sem.wait(1u);
                                 mcast_recv_sem.set(0u);
-                            }
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                            prof_fetch_k += static_cast<uint32_t>(read_clk() - t_fk);
+                                prof_fetch_k += static_cast<uint32_t>(read_clk() - t_fk);
 #endif
-                            cb_kt.push_back(kKvSlotTiles);
+                                cb_kt.push_back(kKvSlotTiles);
+                            }
                         }
 
-                        // Fetch V ([col * DHt + d]) into cb_v_in, hiding next-batch prep behind V DRAM reads.
+                        // Fetch V ([col * DHt + d]) into cb_v_in, hiding next-batch prep behind V DRAM reads,
+                        // and on leader prefetching next batch's K behind V multicast when cb_kt has space.
                         {
-                            CircularBuffer cb_v(cb_v_in);
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
                             const uint32_t t_rv = read_clk();
 #endif
-                            cb_v.reserve_back(kKvSlotTiles);
-#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                            const uint32_t t_fv = read_clk();
-                            prof_res_v += static_cast<uint32_t>(t_fv - t_rv);
-#endif
-                            const uint32_t v_base = cb_v.get_write_ptr();
                             if (!mcast_enabled || mcast_is_leader) {
-                                const auto issue_v_reads = [&](const auto& v_reader, uint32_t h_base) {
-                                    for (uint32_t j = 0; j < pl.nb_blk; ++j) {
-                                        const uint32_t kb = blk_start + static_cast<uint32_t>(pl.batch_t[j]);
-                                        const uint32_t src_row0 = kv_shard_row0 + kb * kBlockTiles;
-                                        const uint32_t bt = static_cast<uint32_t>(pl.blk_tiles[j]);
-                                        uint32_t dst_addr =
-                                            v_base + static_cast<uint32_t>(pl.blk_col0[j]) * DHt * v_tile_bytes;
-                                        uint32_t tile_base = h_base + src_row0 * DHt;
-                                        for (uint32_t r = 0; r < bt; ++r, tile_base += DHt) {
-                                            for (uint32_t d = 0; d < DHt; ++d, dst_addr += v_tile_bytes) {
-                                                noc.async_read(
-                                                    v_reader,
-                                                    CoreLocalMem<uint32_t>(dst_addr),
-                                                    v_tile_bytes,
-                                                    {.page_id = tile_base + d},
-                                                    {});
-                                            }
-                                        }
-                                    }
-                                };
-                                if constexpr (ring_size == 1) {
-                                    issue_v_reads(local_v_reader, local_h_base);
-                                } else {
-                                    if (source_is_local) {
-                                        issue_v_reads(local_v_reader, local_h_base);
-                                    } else {
-                                        issue_v_reads(gathered_v_reader, gathered_h_base);
-                                    }
+                                if (!v_prefetched) {
+                                    cb_v.reserve_back(kKvSlotTiles);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                                    const uint32_t t_fv0 = read_clk();
+                                    prof_res_v += static_cast<uint32_t>(t_fv0 - t_rv);
+#endif
+                                    v_base = cb_v.get_write_ptr();
+                                    launch_v_reads(pl, v_base);
                                 }
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                                const uint32_t t_fv = read_clk();
+#endif
                                 // Overlap next batch metadata computation while V reads are in flight.
                                 prepare_batch(plans[next_pidx]);
                                 noc.async_read_barrier();
+                                cb_v.push_back(kKvSlotTiles);
                                 if (mcast_enabled) {
-                                    mcast_ack_sem.wait(q_stride - 1u);
+                                    if (plans[next_pidx].nb_blk > 0u && pl.n_bias == 0u &&
+                                        cb_kt.pages_reservable_at_back(kKvSlotTiles)) {
+                                        cb_kt.reserve_back(kKvSlotTiles);
+                                        kt_base = cb_kt.get_write_ptr();
+                                        launch_k_reads(plans[next_pidx], kt_base);
+                                        k_prefetched = true;
+                                    }
+                                    mcast_ack_sem.wait(mcast_n_followers);
                                     mcast_ack_sem.set(0u);
-                                    mcast_to_followers(v_base, pl.batch_tiles * DHt * v_tile_bytes);
+                                    mcast_sender.send(noc, v_base, pl.batch_tiles * DHt * v_tile_bytes);
                                 }
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                                prof_fetch_v += static_cast<uint32_t>(read_clk() - t_fv);
+#endif
                             } else {
+                                cb_v.reserve_back(kKvSlotTiles);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                                const uint32_t t_fv = read_clk();
+                                prof_res_v += static_cast<uint32_t>(t_fv - t_rv);
+#endif
                                 mcast_ack_sem.up(noc, mcast_leader_x, mcast_leader_y, 1u);
                                 prepare_batch(plans[next_pidx]);
                                 mcast_recv_sem.wait(1u);
                                 mcast_recv_sem.set(0u);
-                            }
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
-                            prof_fetch_v += static_cast<uint32_t>(read_clk() - t_fv);
+                                prof_fetch_v += static_cast<uint32_t>(read_clk() - t_fv);
 #endif
-                            cb_v.push_back(kKvSlotTiles);
+                                cb_v.push_back(kKvSlotTiles);
+                            }
                         }
 
-                        // Generate key-bias tiles for any partial-tile tail block in this batch.
+                        // Generate key-bias tile for the partial-tile tail block (at most one per sequence).
                         if (pl.n_bias > 0u) {
                             CircularBuffer cb_kb(cb_key_bias);
-                            cb_kb.reserve_back(kMaxExactBlocks);
-                            const uint32_t kb_base = cb_kb.get_write_ptr();
-                            for (uint32_t e = 0; e < pl.n_bias; ++e) {
-                                generate_key_bias_tile(noc, kb_base + e * kBf16TileBytes, pl.bias_real_cols[e], neg_bf16);
-                            }
+                            cb_kb.reserve_back(1u);
+                            generate_key_bias_tile(noc, cb_kb.get_write_ptr(), pl.bias_real_cols[0], neg_bf16);
                             noc.async_read_barrier();
-                            cb_kb.push_back(kMaxExactBlocks);
+                            cb_kb.push_back(1u);
                         }
 
                         pidx = next_pidx;
