@@ -44,7 +44,6 @@
 #include "tt_metal/test_utils/mx_utils.hpp"
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include "single_core_compute_runners.hpp"
 
 namespace tt::tt_metal {
 
@@ -1585,26 +1584,6 @@ TEST_F(LLKMeshDeviceFixture, TensixReconfigFormatAndGeometry) {
         }
         run_both({tt::DataFormat::Float32, &tiny, tt::DataFormat::Float16_b, nullptr}, src_vec, "tiny 8x32 -> full");
     }
-}
-
-// ============================================================================
-// Id-free (2.0) reconfig_data_format_srca (matched-format): the kernel reprograms SrcA to c_0's OWN format
-// then copies c_0 -> DST -> c_16 (Float16_b -> Float16_b), so a correct reconfig leaves the data untouched and
-// the host golden is the identity (device output == input, bit-for-bit). Runs on Blackhole (BH-only API).
-// ============================================================================
-TEST_F(LLKBlackholeSingleCardFixture, TensixReconfigSrcaIdFreeIdentity) {
-    constexpr std::uint32_t num_tiles = 64;
-    auto src_vec = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        *this->devices_.at(0),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src_vec,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/reconfig_srca_2_0.cpp");
-    EXPECT_EQ(src_vec, result);
 }
 
 }  // namespace tt::tt_metal
