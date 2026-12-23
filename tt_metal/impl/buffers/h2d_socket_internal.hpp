@@ -87,4 +87,16 @@ inline std::unique_ptr<distributed::H2DSocket> create_h2d_socket_for_dram_recv(
         mesh_device, recv_core, fifo_size, config_l1_local_addr, data_l1_local_addr, dram_l1_noc_offset);
 }
 
+// Friend access struct: lets internal callers query the core type of an H2DSocket's receiver core
+// without exposing it on the public H2DSocket surface.
+struct H2DSocketEndpointAccess {
+    static bool is_on_tensix_core(const distributed::H2DSocket& socket);
+};
+
+// True when the receiver core is a Tensix core; false when it is a DRAM core or an L2CPU tile, whose coordinates can
+// equal those of a Tensix core.
+inline bool has_tensix_endpoint(const distributed::H2DSocket& socket) {
+    return H2DSocketEndpointAccess::is_on_tensix_core(socket);
+}
+
 }  // namespace tt::tt_metal::experimental::detail

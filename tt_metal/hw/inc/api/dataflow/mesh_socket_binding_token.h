@@ -14,11 +14,13 @@ SocketSenderInterface create_sender_socket_interface(const MeshSocketBindingToke
 SocketReceiverInterface create_receiver_socket_interface(const MeshSocketBindingToken& token);
 
 // A codegen-emitted handle for a Metal 2.0 kernel's MeshSocket binding
-// (KernelAdvancedOptions::MeshSocketBinding).
+// (KernelAdvancedOptions::MeshSocketBinding). The bound socket is a MeshSocket, an H2DSocket or a D2HSocket.
 // The user never constructs this type; they build the socket interface of the bound endpoint from the generated
 // token, with the function that matches the endpoint:
-//   SocketSenderInterface sender = create_sender_socket_interface(mesh_socket::out);
-//   SocketReceiverInterface receiver = create_receiver_socket_interface(mesh_socket::in);
+//   For a sender MeshSocket or a D2HSocket:
+//     SocketSenderInterface sender = create_sender_socket_interface(mesh_socket::out);
+//   For a receiver MeshSocket or an H2DSocket:
+//     SocketReceiverInterface receiver = create_receiver_socket_interface(mesh_socket::in);
 class MeshSocketBindingToken {
 public:
     explicit constexpr MeshSocketBindingToken(uint32_t crta_word) noexcept : crta_word_(crta_word) {}

@@ -762,7 +762,7 @@ public:
     const distributed::MeshDevice* get_global_semaphore_parameter_device(const std::string& name) const;
     std::vector<std::string> get_registered_global_semaphore_parameter_names() const;
     // Metal 2.0: MeshSocketParameters, with the mesh and the device range the program was built for (a bound
-    // MeshSocket must live on that mesh and have an endpoint core on each device of the range).
+    // socket must live on that mesh and have an endpoint core on each device of the range).
     // A MeshSocketParameter as the Program was built for it.
     struct RegisteredMeshSocketParameter {
         const distributed::MeshDevice* device = nullptr;
