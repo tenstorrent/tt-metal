@@ -24,11 +24,12 @@ void kernel_main() {
 
     constexpr uint32_t cb_id_in0 = get_compile_time_arg_val(0);
     constexpr uint32_t num_readers = get_compile_time_arg_val(1);
-    constexpr auto src_args = TensorAccessorArgs<2>();
-    uint32_t test_id = get_compile_time_arg_val(src_args.next_compile_time_args_offset());
+    constexpr bool is_dram = get_compile_time_arg_val(2) != 0;
+    constexpr uint32_t page_size = get_compile_time_arg_val(3);
+    constexpr uint32_t test_id = get_compile_time_arg_val(4);
 
     constexpr uint32_t tile_bytes = get_tile_size(cb_id_in0);
-    const auto s = TensorAccessor(src_args, src_addr);
+    const auto s = TensorAccessor(tensor_accessor::make_interleaved_dspec<is_dram>(), src_addr, page_size);
 
     constexpr uint32_t barrier_threshold = get_barrier_read_threshold<tile_bytes, num_readers>();
 
