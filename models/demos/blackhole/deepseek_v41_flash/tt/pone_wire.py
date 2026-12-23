@@ -2006,13 +2006,18 @@ class PoneBackend:
     #  captured as their "+s<cap>" keys; the boot warm builds their programs before rel7's captures)
     SHORT_REQUESTS = (40,)
 
-    def _warm_pieces(self, user, ids, start, n, want_logits, halos, park_warm=False):
+    def _warm_pieces(self, user, ids, start, n, want_logits, halos, park_warm=False, one_chunk=False):
         """a junk request's chunks [start, n) at its ONE size (begun by the caller): the APC's halo path as ApcBackend._one runs it (a tap armed
         at the tip inside the final chunk, the carry rows at every 512-grid chunk end and at the tap, freed), the park / unpark warm once.
         -> park_warm left"""
         cs = int(self.req[int(user)].size or self.csize)  # (the request's ONE size: the 1024 lane's for a short one)
         lo = int(start)
         ends = piece_ends(n, self.R, start=lo, chunk=cs) if self.decoder else range(lo + cs, n + cs, cs)
+        if one_chunk and n - lo <= cs:
+            # (DSV41_PH_HIT_PAIRS: a served hit whose suffix fits one chunk is ONE final piece [h, n) (pone_driver.plan_chunks splits only a
+            # piece longer than a chunk), also above R: its key is the served one (zone_p@q with the decoder windows and the tip's pin), not
+            # the tail split's two pieces)
+            ends = [n]
         for hi in ends:
             hi = min(hi, n)
             # (the APC's halo path as ApcBackend._one runs it: a tap armed at the tip inside the final chunk, the carry rows at every chunk end
@@ -2223,7 +2228,15 @@ class PoneBackend:
                     w = wins.get(int(L))
                     if w is not None and hasattr(w, "skip"):
                         w.skip(0, h)
-            self._warm_pieces(user, ids, h, n, k % 2 == 1, halos)
+            self._warm_pieces(
+                user,
+                ids,
+                h,
+                n,
+                k % 2 == 1,
+                halos,
+                one_chunk=bool(extra) or stat == "main_hits" and hasattr(self, "_ph_extra_idx"),
+            )
             self.first([user], False)
             m.release_user(user)
             getattr(m, "tap_n", {}).pop(int(user), None)
