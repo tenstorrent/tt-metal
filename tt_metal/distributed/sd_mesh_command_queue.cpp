@@ -519,7 +519,7 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
         struct Launch {
             const MeshCoordinateRange* coord_range;
             Program* program;
-            const PerDeviceRuntimeArgs* per_device;
+            const PerDeviceRuntimeArgs* per_device_runtime_args;
         };
         std::vector<Launch> launches;
         std::vector<uint32_t> device_ids;
@@ -533,8 +533,9 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
             }
         }
         launch_thread_pool_->parallel_for(device_ids, [&](size_t i) {
+            const Launch& launch = launches[i];
             dispatch_program(
-                *launches[i].coord_range, *launches[i].program, blocking, launches[i].per_device, kernel_config_buffer);
+                *launch.coord_range, *launch.program, blocking, launch.per_device_runtime_args, kernel_config_buffer);
         });
     } else {
         // Single device: sequential launch
