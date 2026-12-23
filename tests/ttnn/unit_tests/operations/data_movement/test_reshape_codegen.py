@@ -4,6 +4,9 @@
 #
 # Reshape codegen: routing, bit-exactness of the program, edge shapes, sub_core_grids and program-cache keys.
 
+import math
+import re
+
 import pytest
 import torch
 
@@ -616,3 +619,66 @@ def test_explicit_pad_value_on_padded_output_runs_native(device, expect_error, c
     in_padding[:h, :w] = False
     assert in_padding.any()
     assert (padded[:, in_padding] == pad_value).all()
+
+
+# Row-major splits of fewer input pages than cores, where one input page feeds several cores: non-aligned and coalesced
+# output sticks, several input pages, and an odd number of pieces per page.
+_FEW_PAGE_SPLITS = [
+    ("one_page_to_column", [1, 4096], [4096, 1], ttnn.bfloat16),
+    ("one_page_to_column_fp32", [1, 4096], [4096, 1], ttnn.float32),
+    ("batched_nonaligned", [4, 1024], [4096, 1], ttnn.bfloat16),
+    ("odd_piece_count", [3, 990], [495, 6], ttnn.bfloat16),
+    ("one_output_stick_per_piece", [1, 4096], [8, 512], ttnn.bfloat16),
+    ("coalesced", [1, 4096], [128, 32], ttnn.bfloat16),
+    ("coalesced_batched", [2, 3, 2048], [6, 64, 32], ttnn.float32),
+]
+
+
+def _rm_cores(x, out_shape, out_mem=_DRAM):
+    """Cores the row-major stick program runs on, read from the launch plan in the captured operation arguments."""
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        ttnn.reshape(x, out_shape, memory_config=out_mem)
+    finally:
+        graph = ttnn.graph.end_graph_capture()
+    # WorkCounts(units, num_cores, units_group1, units_group2); the stick plan's split is the only one in the plan.
+    counts = set(re.findall(r"WorkCounts\((\d+), (\d+), \d+, \d+\)", str(graph)))
+    assert len(counts) == 1, f"expected one row-major work split, found {counts}"
+    return int(counts.pop()[1])
+
+
+@pytest.mark.parametrize("mem", [_DRAM, _L1], ids=["dram", "l1"])
+@pytest.mark.parametrize("case,in_shape,out_shape,dtype", _FEW_PAGE_SPLITS, ids=[c[0] for c in _FEW_PAGE_SPLITS])
+def test_reshape_codegen_rm_few_input_pages(device, case, in_shape, out_shape, dtype, mem):
+    _check_bit_exact(device, in_shape, out_shape, dtype, ttnn.ROW_MAJOR_LAYOUT, mem, mem)
+    grid = device.compute_with_storage_grid_size()
+    pages = math.prod(in_shape[:-1])
+    x = _to_device(device, _make(in_shape, dtype), dtype, ttnn.ROW_MAJOR_LAYOUT, mem)
+    cores = _rm_cores(x, out_shape)
+    assert pages < cores <= grid.x * grid.y, f"{pages} input pages ran on {cores} cores"
+
+
+def test_reshape_codegen_rm_few_input_pages_dram_to_l1(device):
+    # 16 B output sticks are coalesced in L1 but finer than the DRAM read alignment (64 B on Blackhole, 32 B
+    # on Wormhole), which bounds the pieces of the 1 KiB page.
+    in_shape, out_shape = [1, 512], [64, 8]
+    _check_bit_exact(device, in_shape, out_shape, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, _DRAM, _L1)
+    x = _to_device(device, _make(in_shape, ttnn.bfloat16), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, _DRAM)
+    assert 1 < _rm_cores(x, out_shape, _L1) <= 1024 // 32
+
+
+def test_reshape_codegen_rm_two_output_sticks_per_page_stays_on_one_core(device):
+    x = _to_device(device, _make([1, 64], ttnn.bfloat16), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, _DRAM)
+    assert _rm_cores(x, [2, 32]) == 1
+
+
+@pytest.mark.parametrize("case,in_shape,out_shape,dtype", _FEW_PAGE_SPLITS, ids=[c[0] for c in _FEW_PAGE_SPLITS])
+def test_reshape_codegen_rm_few_input_pages_cache_hit(device, case, in_shape, out_shape, dtype):
+    _check_cache_hit_new_addresses(device, in_shape, out_shape, dtype, ttnn.ROW_MAJOR_LAYOUT)
+
+
+@pytest.mark.parametrize(
+    "in_shape,out_shape", [(c[2], c[1]) for c in _FEW_PAGE_SPLITS], ids=[c[0] for c in _FEW_PAGE_SPLITS]
+)
+def test_reshape_codegen_rm_few_output_pages(device, in_shape, out_shape):
+    _check_bit_exact(device, in_shape, out_shape, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, _DRAM, _DRAM)

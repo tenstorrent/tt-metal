@@ -25,12 +25,14 @@ FORCE_INLINE void drain_halfword_stores(uint32_t last_addr, uint16_t value) {
 
 void kernel_main() {
     constexpr uint32_t stick_bytes = get_arg(args::stick_bytes);
+    // Above 1, a stick is one of this many equal pieces of an input page, and stick indices count pieces.
+    constexpr uint32_t chunks_per_stick = get_arg(args::chunks_per_stick);
     constexpr uint32_t aligned_page_size = get_arg(args::aligned_page_size);
     // Sticks the non-aligned path gathers per NOC barrier.
     constexpr uint32_t NABATCH = get_arg(args::nonaligned_batch);
     // Pitch of the repacked new-stick entries in the output DFB.
     constexpr uint32_t cb_page_bytes = get_arg(args::cb_page_bytes);
-    // Slack each scratch slot carries beyond the aligned page: one NOC read-alignment unit, a power of two.
+    // Slack each scratch slot carries beyond the bytes read: one NOC read-alignment unit, a power of two.
     constexpr uint32_t READ_ALIGNMENT = get_arg(args::read_alignment);
 
     const uint32_t num_reads = get_arg(args::num_reads);
@@ -50,7 +52,11 @@ void kernel_main() {
             uint32_t l1_offset = 0;
             for (uint32_t i = 0; i < sticks_per_read; ++i) {
                 noc.async_read(
-                    s, cb, stick_bytes, {.page_id = i_stick, .offset_bytes = 0}, {.offset_bytes = l1_offset});
+                    s,
+                    cb,
+                    stick_bytes,
+                    {.page_id = i_stick / chunks_per_stick, .offset_bytes = (i_stick % chunks_per_stick) * stick_bytes},
+                    {.offset_bytes = l1_offset});
                 l1_offset += stick_bytes;
                 i_stick++;
             }
@@ -82,13 +88,13 @@ void kernel_main() {
         // A NOC read requires source and local-L1 destination addresses to have
         // equal residues modulo the architecture's read alignment (64B on BH,
         // 32B on WH). Keep one alignment margin per slot and shift only the
-        // L1 destination, so the source transaction stays exactly one physical
+        // L1 destination, so the source transaction stays within one physical
         // page and never crosses a page or allocation boundary.
         static_assert((READ_ALIGNMENT & (READ_ALIGNMENT - 1)) == 0);
         constexpr uint32_t READ_ALIGNMENT_MASK = READ_ALIGNMENT - 1;
         constexpr uintptr_t WORD_MASK = sizeof(uint64_t) - 1;
-        const uint32_t read_size = aligned_page_size;
-        const uint32_t scratch_slot_size = aligned_page_size + READ_ALIGNMENT;
+        const uint32_t read_size = chunks_per_stick == 1 ? aligned_page_size : stick_bytes;
+        const uint32_t scratch_slot_size = read_size + READ_ALIGNMENT;
 
         if (split) {
             // old > new: each old stick produces ratio new sticks.
@@ -98,14 +104,16 @@ void kernel_main() {
                 uint32_t batch = (remaining < NABATCH) ? remaining : NABATCH;
                 uint32_t byte_offsets[NABATCH];
                 for (uint32_t b = 0; b < batch; ++b) {
-                    uint64_t noc_addr = s.get_noc_addr(i_stick + b, 0, noc.get_noc_id());
+                    const uint32_t page_id = (i_stick + b) / chunks_per_stick;
+                    const uint32_t page_offset = ((i_stick + b) % chunks_per_stick) * stick_bytes;
+                    uint64_t noc_addr = s.get_noc_addr(page_id, page_offset, noc.get_noc_id());
                     uint32_t scratch_slot = scratch_addr + b * scratch_slot_size;
                     byte_offsets[b] = (noc_addr - scratch_slot) & READ_ALIGNMENT_MASK;
                     noc.async_read(
                         s,
                         cb_scratch,
                         read_size,
-                        {.page_id = i_stick + b, .offset_bytes = 0},
+                        {.page_id = page_id, .offset_bytes = page_offset},
                         {.offset_bytes = b * scratch_slot_size + byte_offsets[b]});
                 }
                 noc.async_read_barrier();

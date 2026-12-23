@@ -319,13 +319,31 @@ std::optional<RmPlan> rm_geometry(
     plan.split_by_old = plan.old_stick > plan.new_stick;
     plan.split_nonaligned = plan.split_by_old && !plan.can_coalesce;
 
-    const uint64_t split_sticks = plan.split_by_old ? num_old_sticks : num_new_sticks;
+    // With fewer input pages than cores, cut each into runs of whole output sticks to put more cores to work. Two
+    // output sticks per page do not repay the second core. A coalesced read lands straight in the CB, so there a run
+    // must also keep the input alignment.
+    if (plan.split_by_old && plan.ratio > 2 && num_old_sticks < grid_cores && plan.new_stick <= kRmMaxCutStick) {
+        const uint32_t max_chunks = std::min(plan.ratio, static_cast<uint32_t>(grid_cores / num_old_sticks));
+        for (uint32_t chunks = max_chunks; chunks > 1; --chunks) {
+            if (plan.ratio % chunks == 0 &&
+                (!plan.can_coalesce || (plan.old_stick / chunks) % input.buffer()->alignment() == 0)) {
+                plan.chunks_per_stick = chunks;
+                plan.old_stick /= chunks;
+                plan.ratio /= chunks;
+                break;
+            }
+        }
+    }
+
+    const uint64_t split_sticks = plan.split_by_old ? num_old_sticks * plan.chunks_per_stick : num_new_sticks;
     plan.split = count_units(grid_cores, static_cast<uint32_t>(split_sticks));
 
     const uint32_t l1_alignment =
         tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment();
     plan.cb_page = plan.can_coalesce ? plan.new_stick : tt::round_up(plan.new_stick, l1_alignment);
-    plan.scratch_bytes = plan.can_coalesce ? 0 : kRmScratchSticks * (plan.old_aligned + kRmScratchSlackBytes);
+    const uint32_t read_bytes =
+        plan.chunks_per_stick == 1 ? plan.old_aligned : tt::round_up(plan.old_stick, l1_alignment);
+    plan.scratch_bytes = plan.can_coalesce ? 0 : kRmScratchSticks * (read_bytes + kRmScratchSlackBytes);
     return plan;
 }
 

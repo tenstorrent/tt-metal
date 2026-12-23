@@ -181,6 +181,7 @@ ProgramArtifacts build_rm(const rcg::RmPlan& p, const Tensor& input, Tensor& out
         .compile_time_args =
             {
                 {"stick_bytes", p.old_stick},
+                {"chunks_per_stick", p.chunks_per_stick},
                 {"aligned_page_size", p.old_aligned},
                 {"nonaligned_batch", rcg::kRmScratchSticks},
                 {"cb_page_bytes", p.cb_page},

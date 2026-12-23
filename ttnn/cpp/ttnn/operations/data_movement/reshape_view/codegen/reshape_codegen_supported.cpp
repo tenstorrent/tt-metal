@@ -257,7 +257,7 @@ bool native_rm_fits_l1(
 
 // Wormhole thresholds, fitted from the same forced sweeps run on Wormhole. Its DRAM reads stay transaction-bound up to
 // 2 KB pieces, its L1 merges lose to native from 1 KB, and a single-kernel split with at most one source stick per
-// core leaves the codegen pipeline unfilled, so native wins from 20 B.
+// core loses to native from 20 B when codegen runs one core per source stick, the split the sweep used.
 constexpr uint32_t kWhMinDramMergePiece = 2048;
 constexpr uint32_t kWhMinL1MergePiece = 1024;
 constexpr uint32_t kWhMinUnderfilledSplitPiece = 20;
