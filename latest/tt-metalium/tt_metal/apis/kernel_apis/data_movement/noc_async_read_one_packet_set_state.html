@@ -311,6 +311,7 @@
 </dt>
 <dd>
 <p>Sets the stateful registers for an asynchronous read for a single packet with size &lt;= NOC_MAX_BURST_SIZE (i.e. maximum packet size). Refer to <em>noc_async_read_set_state</em> for more details.</p>
+<p>If src_noc_addr is PCIe-routed, call <em>noc_async_read_clear_pcie_state</em> after the last read of the batch. On architectures that encode PCIe routing in the NOC address, NOC_TARG_ADDR_MID stays set otherwise, and would misroute the next ordinary read on read_cmd_buf.</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
