@@ -190,7 +190,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     _llk_math_wait_for_dest_available_();
                 }
-                // Datacopy and binary share math's bank0 instruction buffer.
+                // Datacopy and binary share math's bank0 instruction buffer; each init runs its ALU config first.
+                const DataFormat math_format = static_cast<DataFormat>(formats.math);
+                _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
                 _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(
                     num_faces * TEST_FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
                 // Only the tiles phase 2 reuses: all input tiles would overrun a SyncHalf section.
@@ -210,6 +212,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // both ALU sources, as the metal init (llk_math_eltwise_binary_init) and the reduce API do; the binary init below takes the per-operand
                     // formats. Float16 and Float32 are their own Dest source format.
                     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(dest_src_format, dest_src_format);
+                }
+                else
+                {
+                    // add/mul/sub_init's ALU config, before the binary init. In a 32-bit Dest the hw configure above runs it with the Dest source format.
+                    _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(init_math_format, init_math_format);
                 }
                 _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(src_a_format, src_b_format, tensor_shape);
                 for (int block = 0; block < num_blocks; block++)
