@@ -814,7 +814,6 @@ class DistributedGroupNorm(Module):
         self.core_grid = core_grid or ttnn.CoreGrid(x=8, y=8)
 
         self.channel_devices = tuple(mesh_device.shape)[mesh_axis] if mesh_axis is not None else 1
-        # An axis of width 1 has nothing to gather.
         self.cluster_axes = [axis for axis in cluster_axes if tuple(mesh_device.shape)[axis] > 1]
         assert num_groups % self.channel_devices == 0, "num_groups must be divisible by channel mesh width"
 
