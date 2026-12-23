@@ -1025,9 +1025,11 @@ class Mol1Pipeline:
             release_atom_index_cache(diff_index_cache)
 
         coords_all = torch.cat(all_sample_coords, dim=0)
+        warm_steps = step_times[2:] if len(step_times) > 2 else step_times
         timing_info = {
             "cache_prep_s": t_cache_done - t_start,
             "mean_wave_step_ms": (sum(step_times) / max(1, len(step_times))) * 1000.0,
+            "steady_state_step_ms": (sum(warm_steps) / max(1, len(warm_steps))) * 1000.0,
             "diffusion_total_s": time.perf_counter() - t_start,
             "dp_size": dp_size,
             "traced": trace_id is not None,

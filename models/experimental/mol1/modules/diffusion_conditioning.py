@@ -235,7 +235,10 @@ class TTDiffusionConditioning(Module):
         FP32 tensor is never materialized in DRAM.
         """
         if row_chunk_size is None:
-            return self._process_pair_slab(relp_feature, z_trunk)
+            if len(z_trunk.shape) >= 3 and int(z_trunk.shape[-3]) > 640:
+                row_chunk_size = 256
+            else:
+                return self._process_pair_slab(relp_feature, z_trunk)
 
         if isinstance(row_chunk_size, bool) or int(row_chunk_size) <= 0:
             raise ValueError(f"row_chunk_size must be a positive integer or None, got {row_chunk_size!r}")
