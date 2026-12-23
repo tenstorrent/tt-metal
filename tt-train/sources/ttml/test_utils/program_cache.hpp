@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <string>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -103,6 +104,20 @@ inline ttnn::Tensor filled_on_device_in_tiles(
             ttnn::DRAM_MEMORY_CONFIG));
     return ttnn::Tensor::from_vector(
         std::vector<float>(tensor_shape.volume(), value), spec, &ttml::autograd::ctx().get_device());
+}
+
+// A bf16 TILE tensor of `shape` whose padded shape is `padded_shape`, which may hold more tiles than `shape` needs:
+// the spec ttnn::tilize_with_val_padding gives its output. Its values are not set.
+inline ttnn::Tensor on_device_padded_to(const std::vector<uint32_t>& shape, const std::vector<uint32_t>& padded_shape) {
+    const ttnn::Shape tensor_shape(shape);
+    const auto layout = tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+        ttnn::DataType::BFLOAT16,
+        tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+        ttnn::DRAM_MEMORY_CONFIG,
+        tensor_shape,
+        ttnn::Shape(padded_shape));
+    return ttnn::create_device_tensor(
+        tt::tt_metal::TensorSpec(tensor_shape, layout), &ttml::autograd::ctx().get_device());
 }
 
 // A later launch's tensor must not share a buffer with an earlier one's, or a hit that kept the old address would pass.
