@@ -33,7 +33,8 @@ from models.demos.deepseek_v3_d_p.tt.kda.config import KIMI_K3_PROJECTION_DTYPE
 from models.demos.deepseek_v3_d_p.tt.kda.weights import current_cache_globs as kda_current_cache_globs
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout import checkpoint_cache_key
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
-from models.demos.deepseek_v3_d_p.utils.checkpoint import load_tensors
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import gate_bias_cache_name, gate_bias_centered
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import FastCacheChecker
 
 # What each TT module reads out of a layer's state dict. Kept here rather than inline so the map
@@ -279,10 +280,47 @@ def layer_is_stale(
     )
 
 
-def layer_is_cached(
-    root: Path | None, layer_idx: int, model_cfg: type = KimiK3Config, *, listing: FastCacheChecker | None = None
+def _ttmoe_only_cache_globs(layer_idx: int, model_cfg: type) -> tuple[str, ...]:
+    """One glob per tensorbin TtMoe loads and the MoE block neither writes nor reads: the router, the shared expert and
+    the latent projections (what TtMoe.check_cache_complete asks for besides the routed experts)."""
+    if layer_idx < model_cfg.NUM_DENSE_LAYERS:
+        return ()
+    prefix = f"layer_{layer_idx}"
+    return (
+        f"{prefix}.gate.weight*.tensorbin",
+        f"{prefix}.gate.{gate_bias_cache_name(gate_bias_centered(model_cfg))}_dtype*.tensorbin",
+        *(f"{prefix}.shared_expert.{proj}*.tensorbin" for proj in ("gate_proj", "up_proj", "down_proj")),
+        *(f"{prefix}.latent_proj.{proj}*.tensorbin" for proj in ("down_proj", "up_proj")),
+        *([f"{prefix}.latent_proj.norm_weight*.tensorbin"] if model_cfg.LATENT_MOE_USE_NORM else []),
+    )
+
+
+def _lacks_ttmoe_files(
+    root: Path | None, layer_idx: int, model_cfg: type, moe_impl: str | None, listing: FastCacheChecker | None
 ) -> bool:
-    return _marker_exists(root, layer_idx) and not layer_is_stale(root, layer_idx, model_cfg, listing=listing)
+    """A marked layer asked for with TtMoe that the MoE block built: the marker does not record which MoE wrote it, and
+    TtMoe would load `torch.empty` placeholders for the files the block does not write. `moe_impl` None is the model's
+    default, as for the build."""
+    if moe_block_enabled(model_cfg, moe_impl) or not _marker_exists(root, layer_idx):
+        return False
+    listing = listing if listing is not None else FastCacheChecker(root)
+    return not all(listing.pattern_exists(glob, "K3 TtMoe") for glob in _ttmoe_only_cache_globs(layer_idx, model_cfg))
+
+
+def layer_is_cached(
+    root: Path | None,
+    layer_idx: int,
+    model_cfg: type = KimiK3Config,
+    *,
+    listing: FastCacheChecker | None = None,
+    moe_impl: str | None = None,
+) -> bool:
+    """Whether the layer can be built from the cache alone with this MoE (tt/moe_impl.py; None: the model's default)."""
+    return (
+        _marker_exists(root, layer_idx)
+        and not layer_is_stale(root, layer_idx, model_cfg, listing=listing)
+        and not _lacks_ttmoe_files(root, layer_idx, model_cfg, moe_impl, listing)
+    )
 
 
 def mark_layer_cached(root: Path | None, layer_idx: int) -> None:
@@ -298,18 +336,22 @@ def load_layer_state_dict_cached(
     *,
     model_cfg: type = KimiK3Config,
     num_routed_experts: int | None = None,
+    moe_impl: str | None = None,
 ) -> dict:
-    """This layer's weights, or an empty dict when its cache is already complete.
+    """This layer's weights, or an empty dict when its cache is already complete for `moe_impl`, the MoE the layer will
+    be built with (None: the model's default).
 
     An empty dict is the whole mechanism: every component reads its weights with
     `state_dict.get(...)`, and each falls back to its tensorbins when the entry is missing and a
     `weight_cache_path` is set. Nothing in the stack needed changing for this.
     """
     listing = FastCacheChecker(root) if root is not None else None  # lazy: lists only for a marked layer
-    if layer_is_cached(root, layer_idx, model_cfg, listing=listing):
+    if layer_is_cached(root, layer_idx, model_cfg, listing=listing, moe_impl=moe_impl):
         logger.info(f"layer {layer_idx}: cache hit, not opening the checkpoint")
         return {}
-    if layer_is_stale(root, layer_idx, model_cfg, listing=listing):
+    if _lacks_ttmoe_files(root, layer_idx, model_cfg, moe_impl, listing):
+        logger.info(f"layer {layer_idx}: built by the MoE block, without TtMoe's own files; reading the whole layer")
+    elif layer_is_stale(root, layer_idx, model_cfg, listing=listing):
         # Rebuild only the attention weights; every other component still loads from its tensorbins.
         logger.info(f"layer {layer_idx}: cache hit, rebuilding its attention weights")
         return load_attention_weights(checkpoint_dir, layer_idx, model_cfg=model_cfg)

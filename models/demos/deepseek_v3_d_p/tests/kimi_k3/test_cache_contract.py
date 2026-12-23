@@ -242,6 +242,73 @@ def test_stale_k31_attention_layer_loads_only_its_attention_weights(monkeypatch,
     assert requested["indexer.k_norm_bias.weight"] == f"model.layers.{_MLA_LAYER}.self_attn.indexer.k_norm.bias"
 
 
+# --- Which MoE built the layer --------------------------------------------------------------
+#
+# A marker does not record it, and the MoE block writes only the routed experts: TtMoe on such a layer would load
+# `torch.empty` placeholders for its router, shared expert and latent projections.
+
+
+def _write_ttmoe_cache(root, layer_idx):
+    """The files TtMoe writes besides the routed experts; returns their names."""
+    stems = ["gate.weight", "gate.e_score_correction_bias", "latent_proj.norm_weight"]
+    stems += [f"shared_expert.{proj}" for proj in ("gate_proj", "up_proj", "down_proj")]
+    stems += [f"latent_proj.{proj}" for proj in ("down_proj", "up_proj")]
+    names = [f"layer_{layer_idx}.{stem}_dtype_BFLOAT8_B_layout_TILE.tensorbin" for stem in stems]
+    for name in names:
+        (root / name).touch()
+    return names
+
+
+@pytest.mark.parametrize("moe_impl, cached", [("ttmoe", False), ("block", True), (None, True)])
+def test_block_built_layer_is_cached_for_the_block_only(tmp_path, moe_impl, cached):
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    assert layer_is_cached(tmp_path, _MLA_LAYER, moe_impl=moe_impl) is cached
+    preflight = dict(first_layer_idx=_MLA_LAYER, num_layers=1, model_cfg=KimiK3Config)
+    assert TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight, moe_impl=moe_impl) is cached
+
+
+def test_ttmoe_needs_each_of_its_own_files(tmp_path):
+    """The layer is TtMoe's with every file and not without any one, exactly as TtMoe's own component checks say."""
+    from models.demos.deepseek_v3_d_p.tt.moe.tt_latent_proj import TtLatentMoeProjections
+    from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import TtMoEGatePrefill
+    from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import TtSharedExpert
+    from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
+
+    prefix = f"layer_{_MLA_LAYER}"
+
+    def components():
+        init_checker(tmp_path)
+        return (
+            TtMoEGatePrefill.check_cache_complete(tmp_path, f"{prefix}.gate")
+            and TtSharedExpert.check_cache_complete(tmp_path, f"{prefix}.shared_expert")
+            and TtLatentMoeProjections.check_cache_complete(tmp_path, f"{prefix}.latent_proj")
+        )
+
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    names = _write_ttmoe_cache(tmp_path, _MLA_LAYER)
+    assert components() and layer_is_cached(tmp_path, _MLA_LAYER, moe_impl="ttmoe")
+    for name in names:
+        (tmp_path / name).unlink()
+        assert not components(), name
+        assert not layer_is_cached(tmp_path, _MLA_LAYER, moe_impl="ttmoe"), name
+        (tmp_path / name).touch()
+
+
+def test_ttmoe_reads_a_block_built_layer_from_the_checkpoint(monkeypatch, tmp_path):
+    """The whole layer, also when its attention files are stale; the block still takes it from the cache."""
+    monkeypatch.setattr(kimi_k3_weights, "load_layer_state_dict", lambda *a, **k: {"gate_weights": "gate"})
+    monkeypatch.setattr(kimi_k3_weights, "load_routed_expert_weights", lambda *a, **k: "experts")
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    whole = {"gate_weights": "gate", "routed_expert_weights": "experts"}
+    load = lambda cfg, impl: load_layer_state_dict_cached(  # noqa: E731
+        tmp_path, _MLA_LAYER, tmp_path, model_cfg=cfg, moe_impl=impl
+    )
+    assert load(KimiK3Config, None) == {}
+    assert load(KimiK3Config, "ttmoe") == whole
+    assert layer_is_stale(tmp_path, _MLA_LAYER, KimiK31Config)
+    assert load(KimiK31Config, "ttmoe") == whole
+
+
 # --- One directory listing per check ---------------------------------------------------------
 #
 # The preflight answers from one FastCacheChecker listing instead of a Path.glob per tensorbin per layer (a full

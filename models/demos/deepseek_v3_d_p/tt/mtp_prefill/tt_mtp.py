@@ -361,10 +361,12 @@ class TtMTPModule(LightweightModule):
         model_cfg: type | None = None,
         kv_only: bool = False,
         owns_indexer: bool = True,
+        moe_impl: Optional[str] = None,
     ) -> bool:
         """Whether the module's cache is present: fused MTP + block + shared_head.norm, or with ``kv_only`` what a
         KV-only build loads (fused MTP, attn_norm, the MLA KV branch). When the layer ``owns_indexer``, also its
-        indexer: every file, or the key side only for ``kv_only``."""
+        indexer: every file, or the key side only for ``kv_only``. ``moe_impl``: the MoE the block will be built with
+        (None: the model's default)."""
         if not TtFusedMTP.check_cache_complete(cache_path, cache_name_prefix):
             return False
         if kv_only:
@@ -375,7 +377,12 @@ class TtMTPModule(LightweightModule):
             block_ok = TtDistributedRmsNorm.check_cache_complete(
                 cache_path, f"{cache_name_prefix}.shared_head_norm"
             ) and TtPrefillBlock.check_cache_complete(
-                cache_path, layer_idx, is_dense=False, experts_per_chip=experts_per_chip, model_cfg=model_cfg
+                cache_path,
+                layer_idx,
+                is_dense=False,
+                experts_per_chip=experts_per_chip,
+                model_cfg=model_cfg,
+                moe_impl=moe_impl,
             )
         if not block_ok:
             return False
