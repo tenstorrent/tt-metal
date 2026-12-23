@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "ckernel_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_add_top_row.h"
@@ -98,6 +100,9 @@
 #include "llk_sfpu/ckernel_sfpu_relu.h"
 #include "llk_sfpu/ckernel_sfpu_remainder.h"
 #include "llk_sfpu/ckernel_sfpu_rounding_ops.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/round.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_rpow.h"
 #include "llk_sfpu/ckernel_sfpu_rsqrt.h"
 #include "llk_sfpu/ckernel_sfpu_rsub_int32.h"
@@ -193,6 +198,26 @@ namespace test_utils
 {
 using namespace ckernel;
 using namespace ckernel::sfpu;
+
+#ifdef ARCH_BLACKHOLE
+/**
+ * Calls @p functor with the Dest region a harness call of (vector_mode, ITERATIONS) covers, for operations that run
+ * through an llk::sfpu operation class: 32 iterations are one whole tile, fewer are one face and @p vector_mode
+ * picks the faces.
+ */
+template <int ITERATIONS, typename Functor>
+__attribute__((always_inline)) inline void with_harness_shape(const VectorMode vector_mode, Functor&& functor)
+{
+    if constexpr (ITERATIONS == 32)
+    {
+        functor(std::integral_constant<ckernel::TensorShape, ckernel::DEFAULT_TENSOR_SHAPE> {});
+    }
+    else
+    {
+        llk::sfpu::detail::with_legacy_shape<ITERATIONS>(vector_mode, std::forward<Functor>(functor));
+    }
+}
+#endif
 
 // lerp kernel selector, set by the LERP_FAST_INTERPOLATE test parameter.
 #ifdef LERP_FAST_INTERPOLATE
@@ -1182,7 +1207,14 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::round)
     {
+#ifdef ARCH_BLACKHOLE
+        with_harness_shape<ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::Round::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index, 0 /* decimals */); });
+#else
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, _calculate_round_, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, 0 /* decimals */);
+#endif
     }
     else if constexpr (OPERATION == SfpuType::ceil)
     {
