@@ -309,11 +309,20 @@ sfpi_inline void _binary_div_fp32_row_(
 // One row of calculate_sfpu_binary_div for a 16-bit Dest: result = in0 / in1 rounded to bf16, not yet stored. The
 // row's store is issued by the next row, or by the caller after the last row.
 //
-// The reciprocal is sfpu_reciprocal_iter<2>, written out here with the same instructions on the same operands, so
-// that other instructions of the row can go between its dependent SFPMADs (see _binary_div_fp32_row_): the store
-// of the row before behind t, the load of in0 behind y1, and the t < 0 check behind the first SFPMAD of the second
-// Newton-Raphson step. That SFPMAD is issued for every lane instead of only under t < 0: it writes a temporary
-// that only the conditional SFPMAD behind it reads, so no result changes.
+// The reciprocal is sfpu_reciprocal_iter<2>, written out here so that other instructions of the row can go
+// between its dependent SFPMADs (see _binary_div_fp32_row_, which writes out sfpu_reciprocal_iter<1, true>): the
+// store of the row before behind t, the load of in0 behind y1, and the t < 0 check behind the first SFPMAD of the
+// second Newton-Raphson step. That SFPMAD is issued for every lane instead of only under t < 0: it writes a
+// temporary that only the conditional SFPMAD behind it reads, so no result changes.
+// The first Newton-Raphson step is the helper's. The second one has its negation in the first multiply-add
+// instead of the second (P0 is vConstFloatPrgm0 = 2.0):
+//   here:   neg_t2 = P0 - in1 * y1;   y = y1 * neg_t2 + neg_zero
+//   helper: t = x * y1 - P0;          y = y1 * -t - 0.0f
+// Both give the same bits. SFPMAD rounds the magnitude of its sum once, to nearest even, so negating the product
+// and the addend negates the result exactly unless the sum is exactly zero. In the lanes where t < 0, in1 * y is
+// in [0, 2), so in1 * y1 = in1 * y * (2 - in1 * y) is at most 1 up to rounding and never 2: the sum is not zero
+// there, and the other lanes do not take y from this step. sfpi 8.7.0 emits the helper's second step as the same
+// two SFPMADs (negated VA in the first, no negation in the second).
 // The store steps Dest to this row through ADDR_MOD_6 (dest += 2), which replaces the dst_reg++ of each row; in1
 // is loaded before it, from one row ahead, and in0 after it.
 // neg_zero is the -0.0 addend of the Newton-Raphson steps. FIRST_ROW loads it, behind the first SFPMAD, and it
@@ -359,6 +368,8 @@ sfpi_inline void _binary_div_bf16_row_(
 template <bool APPROXIMATION_MODE, BinaryOp BINOP, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_binary_div(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    static_assert(
+        ITERATIONS >= 1, "calculate_sfpu_binary_div handles the first row and the last store outside the loop");
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
     const std::uint32_t off_in0 = dst_index_in0 * dst_tile_size_sfpi;
@@ -368,15 +379,15 @@ inline void calculate_sfpu_binary_div(
     // result after the loop.
     sfpi::vFloat result;
     if constexpr (is_fp32_dest_acc_en) {
-        _binary_div_fp32_row_<true>(off_in0, off_in1, off_out, result);
+        _binary_div_fp32_row_<true /*FIRST_ROW*/>(off_in0, off_in1, off_out, result);
         for (int d = 1; d < ITERATIONS; d++) {
-            _binary_div_fp32_row_<false>(off_in0, off_in1, off_out, result);
+            _binary_div_fp32_row_<false /*FIRST_ROW*/>(off_in0, off_in1, off_out, result);
         }
     } else {
         sfpi::vFloat neg_zero;
-        _binary_div_bf16_row_<true>(off_in0, off_in1, off_out, result, neg_zero);
+        _binary_div_bf16_row_<true /*FIRST_ROW*/>(off_in0, off_in1, off_out, result, neg_zero);
         for (int d = 1; d < ITERATIONS; d++) {
-            _binary_div_bf16_row_<false>(off_in0, off_in1, off_out, result, neg_zero);
+            _binary_div_bf16_row_<false /*FIRST_ROW*/>(off_in0, off_in1, off_out, result, neg_zero);
         }
     }
     sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = result;
