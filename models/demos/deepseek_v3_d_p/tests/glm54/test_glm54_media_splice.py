@@ -7,7 +7,8 @@ a request's three chunks, with three images of random bf16 rows stored as the me
 position 0, one straddles the two SP chips' halves of the second chunk, and the last crosses into the third, so two
 forwards splice it; the request ends with it, so the third chunk is partial. The hidden state the layers get must equal
 the host embedding with the image rows written over the image positions (HF's masked_scatter), bit for bit, and serving
-must compile no program that compile() did not."""
+must compile no program that compile() did not. With MTP, the MTP union must still hold the token embeddings after the
+layers ran, including the second chunk's lookahead, which falls on two images."""
 
 import numpy as np
 import pytest
@@ -16,7 +17,7 @@ import torch
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.prefill_chunk import MediaRef
-from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
+from models.demos.common.prefill.runners.runner_utils import MTP_PAD_TOKEN_ID, SP_AXIS, TP_AXIS, num_mtp_tokens
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import synthetic_gates
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, model_fabric_payload
@@ -24,6 +25,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54_weights import GLM54ReducedConfig,
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
+from models.demos.deepseek_v3_d_p.tt.mtp_prefill.device_windows import MTPUnionEmbedding
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
@@ -56,7 +58,7 @@ class _Store:
         pass
 
 
-def _runtime(mesh_device, device_params, config, state_dict, reader):
+def _runtime(mesh_device, device_params, config, state_dict, reader, mtp_levels):
     rs = pass_schedule(config).rank_slice(0, 1)  # G0: layer 0, the prelude's dense layer with a full indexer
     rt_config = TtGlm54RuntimeConfig(
         num_layers=rs.num_layers,
@@ -78,6 +80,7 @@ def _runtime(mesh_device, device_params, config, state_dict, reader):
         first_layer_idx=0,
         is_first_rank=True,
         is_last_rank=False,
+        mtp_levels=mtp_levels,
         loop_passes=rs.loop_passes,
         loop_gates=synthetic_gates(config.hidden_size, config.loop_count, seed=0),
     )
@@ -119,8 +122,9 @@ def _runtime(mesh_device, device_params, config, state_dict, reader):
     ],
     indirect=True,
 )
+@pytest.mark.parametrize("mtp_levels", [0, 1], ids=["trunk", "mtp1"])
 @pytest.mark.timeout(900)
-def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
+def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch, mtp_levels):
     if not is_blackhole():
         pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
     config = glm54_reduced_config(SEQ)
@@ -133,7 +137,7 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
         media_format.embeddings(values[key], hidden)[:] = rows[key].view(torch.int16).numpy().view(np.uint16)
 
     state_dict = glm_random_transformer_state_dict(config, GLM54ReducedConfig, 1, seed=0)
-    rt, caches = _runtime(mesh_device, device_params, config, state_dict, _Store(values))
+    rt, caches = _runtime(mesh_device, device_params, config, state_dict, _Store(values), mtp_levels)
     programs = mesh_device.num_program_cache_entries()
 
     refs = [
@@ -147,24 +151,37 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
     for ref in refs:
         ids[ref.start_pos : ref.end_pos] = IMAGE_TOKEN_ID
         want[ref.start_pos : ref.end_pos] = rows[ref.media_key].float()  # HF: masked_scatter(image_mask, image_embeds)
+    n_mtp = num_mtp_tokens(mtp_levels)
+    mtp_ids = torch.cat([ids[:END], torch.full((3 * CHUNK + n_mtp - END,), MTP_PAD_TOKEN_ID)])
 
-    got = []
-    forward = TtPrefillTransformer.forward
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(-2, -1), mesh_shape=(SP, 4))
+
+    def rows_of(t):
+        h = ttnn.to_torch(t, mesh_composer=composer)
+        return h.reshape(-1, h.shape[-1]).float()
+
+    got, unions, mtp_rows = [], [], []
+    forward, from_ids = TtPrefillTransformer.forward, MTPUnionEmbedding.from_ids
 
     def tap(self, token_ids, *args, input_is_embedded=False, **kwargs):
         if input_is_embedded:
-            composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(-2, -1), mesh_shape=(SP, 4))
-            h = ttnn.to_torch(token_ids, mesh_composer=composer)
-            got.append(h.reshape(-1, h.shape[-1]).float())
-        return forward(self, token_ids, *args, input_is_embedded=input_is_embedded, **kwargs)
+            got.append(rows_of(token_ids))
+        out = forward(self, token_ids, *args, input_is_embedded=input_is_embedded, **kwargs)
+        if unions:
+            mtp_rows.append([rows_of(part) for part in unions.pop().parts])
+        return out
 
     monkeypatch.setattr(TtPrefillTransformer, "forward", tap)
+    monkeypatch.setattr(MTPUnionEmbedding, "from_ids", lambda *a, **kw: unions.append(from_ids(*a, **kw)) or unions[-1])
     try:
         for start in (0, CHUNK, 2 * CHUNK):
             end = min(start + CHUNK, END)
             chunk_refs = [r for r in refs if r.start_pos < end and r.end_pos > start]
             chunk_ids = ids[start : start + CHUNK].tolist()
-            rt.prefill_chunk(rt.make_chunk_input(chunk_ids), caches, 0, start, end, media_refs=chunk_refs)
+            mtp = {}
+            if mtp_levels:
+                mtp["mtp_tokens"] = rt.make_mtp_tokens_input(mtp_ids[start : start + CHUNK + n_mtp].tolist())
+            rt.prefill_chunk(rt.make_chunk_input(chunk_ids), caches, 0, start, end, media_refs=chunk_refs, **mtp)
         ttnn.synchronize_device(mesh_device)
         served = mesh_device.num_program_cache_entries()
     finally:
@@ -176,3 +193,13 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
     assert torch.equal(got[1], want[CHUNK : 2 * CHUNK]), "second chunk: the straddling image, the last image's head"
     assert torch.equal(got[2], want[2 * CHUNK :]), "partial last chunk: the last image's tail, then pad"
     assert served == programs, "serving compiled a program that compile() did not"
+    if not mtp_levels:
+        return
+    embed = state_dict["embed_weight"].float()
+    assert len(mtp_rows) == 3
+    for start, (trunk, lookahead) in zip((0, CHUNK, 2 * CHUNK), mtp_rows):
+        assert torch.equal(trunk, embed[ids[start : start + CHUNK]]), f"chunk at {start}: MTP trunk"
+        for c in range(SP):
+            pos = start + (c + 1) * (CHUNK // SP)  # chip c's first lookahead slot (prepare_prefill_mtp_tokens)
+            if pos < END:
+                assert torch.equal(lookahead[c * n_mtp], embed[ids[pos]]), f"chunk at {start}: chip {c}'s lookahead"

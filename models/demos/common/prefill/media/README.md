@@ -136,10 +136,13 @@ D2H and indices records keep their sizes.
   ranks. Use one 2,560-token chunk per forward with tracing and D2H layer acknowledgments enabled. The first rank
   splices the image rows before the attention reads that feed the drafter. Only the H2D record carries the refs.
   The D2D metadata and layer acknowledgments keep the same layout as text.
-- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with `PREFILL_MTP_LEVELS > 0`,
-  above what one H2D socket page holds, and with a first stage on more than one host (`PREFILL_STAGE_HOSTS`).
-  Traced media requires `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1`. DFlash requires a traced, single-chunk
-  forward.
+- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, above what one H2D socket page
+  holds, and with a first stage on more than one host (`PREFILL_STAGE_HOSTS`). Traced media requires
+  `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1`. DFlash requires a traced, single-chunk forward.
+- **MTP.** With `PREFILL_MTP_LEVELS > 0` (GLM-5.4 is the only model with both today) the MTP layer takes the token
+  embeddings at the media positions: its union is built from the token ids (on a pipeline's last rank, from the ids
+  the first rank forwards). Every first rank's input is then the union's trunk, already embedded, so the splice must
+  write a new tensor: on a single rank the MTP layer reads that trunk after the layers.
 
 ## Integration steps
 

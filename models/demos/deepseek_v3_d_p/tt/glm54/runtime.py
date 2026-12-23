@@ -10,8 +10,9 @@ its model's (``TtGlm54Transformer.loop_index_sets``). Traced, both sides use per
 its captured forward fills, and G2's inbound buffers, which the D2D drain fills (``claim_persistent_extras``). Eager,
 G1 returns fresh handoff buffers per chunk and G2 takes the received segments as ``prefill_chunk(loop_handoff=...)``.
 
-Media: the first rank of an eager, MTP-free runtime takes the chunk's ``media_refs`` and its model splices their image
-rows, read from ``media_embedding_reader`` (which ``release_trace`` closes), over the token embeddings.
+Media: the first rank of an eager runtime takes the chunk's ``media_refs`` and its model splices their image rows, read
+from ``media_embedding_reader`` (which ``release_trace`` closes), over the token embeddings. With MTP, the MTP layer
+still takes the image positions' token embeddings: the splice leaves the MTP union's rows as they are.
 """
 
 from __future__ import annotations
@@ -150,7 +151,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         """Compile the splice for one chunk, on zero rows (its shapes are fixed by the chunk, not by the refs): serving
         then compiles nothing for media, and the store need not be reachable yet."""
         cfg = self.config
-        if self.media_embedding_reader is None or not cfg.is_first_rank or cfg.use_trace or cfg.mtp_levels:
+        if self.media_embedding_reader is None or not cfg.is_first_rank or cfg.use_trace:
             return
         n = cfg.chunk_size // cfg.sp_factor
         self.model.warm_media([MediaRef(0, 0, n, stub_media_key(n, 0))], cfg.chunk_size)
@@ -164,8 +165,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
             raise ValueError("media refs need a media_embedding_reader")
         if cfg.use_trace:
             raise ValueError("GLM-5.4 splices media eagerly only; a traced runtime takes no media refs")
-        if cfg.mtp_levels:
-            raise ValueError("media refs with MTP are not supported (PREFILL_MTP_LEVELS > 0)")
 
     def set_layer_completion_sink(self, sink) -> None:
         super().set_layer_completion_sink(sink)
