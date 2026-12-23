@@ -130,6 +130,9 @@ def test_fused_name_lint_ignores_fsdp_rows_and_warns_for_tp_rows():
         assert len(caught) == 1 and "declares no fused_segments" in str(caught[0].message)
         _lint_fusion(key, tp_split(tp_rows, None, 4), {"fused": (2, (("q", 64), ("k", 32), ("v", 32)))})
         assert len(caught) == 1, "a declared fused weight is fine"
+        _lint_fusion(key, (4,), {})
+        _lint_fusion(key, (1, 4), {})
+        assert len(caught) == 1, "a tensor of rank below 3 has no dim 2 to lint"
 
 
 def test_fused_name_lint_matches_whole_name_parts():

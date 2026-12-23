@@ -224,7 +224,7 @@ def _lint_fusion(key: str, split: tuple[int, ...], declaration: dict) -> None:
     already in canonical order, so an FSDP-only model's fused-looking weights are fine."""
     if "fused" in declaration:
         return
-    shards = split[2]
+    shards = split[2] if len(split) > 2 else 1  # a tensor of rank below 3 has no dim 2
     if shards <= 1:
         return
     if is_fused_name(key):
