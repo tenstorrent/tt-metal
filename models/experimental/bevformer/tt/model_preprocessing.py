@@ -241,7 +241,7 @@ def _dcn_parameters(conv, bn):
     }
 
 
-def _resnet_preprocessor(model, resnet, tt_kwargs):
+def _resnet_preprocessor(model, resnet, tt_kwargs, device):
     """``preprocess_model_parameters``' hook for ``resnet``, given TTResNet's ``tt_kwargs``; the hook
     sees every submodule and answers for ``resnet`` only."""
     if model is not resnet:
@@ -256,7 +256,7 @@ def _resnet_preprocessor(model, resnet, tt_kwargs):
     # The stem conv reads convert_to_hwc's pixels, their channels padded to the L1 alignment;
     # zero weights on the padding keep it the reference conv.
     weight, bias = fold_batch_norm2d_into_conv2d(model.conv1, model.bn1)
-    padding = TTResNet.stem_hwc_channels(weight.shape[1]) - weight.shape[1]
+    padding = TTResNet.stem_hwc_channels(device, weight.shape[1]) - weight.shape[1]
     weight = torch.nn.functional.pad(weight, (0, 0, 0, 0, 0, padding))
     parameters = {"conv1": _conv_parameters(weight, bias, None, ttnn.float32)}
     for layer_idx in range(1, 5):
@@ -283,7 +283,7 @@ def _resnet_preprocessor(model, resnet, tt_kwargs):
     return {"res_model": parameters}
 
 
-def create_resnet_parameters(model, input_tensor, tt_kwargs=None):
+def create_resnet_parameters(model, input_tensor, device, tt_kwargs=None):
     """Preprocess backbone weights and record per-conv shapes from one reference forward, for
     ``TTResNet`` with ``tt_kwargs``, ``model_config.tt_resnet_kwargs()`` by default, which the
     result carries: which 1x1 convs run as matmuls decides their weights' layout.
@@ -295,7 +295,7 @@ def create_resnet_parameters(model, input_tensor, tt_kwargs=None):
     conv_args = infer_ttnn_module_args(model=model, run_model=lambda model: model(input_tensor), device=None)
     parameters = preprocess_model_parameters(
         initialize_model=lambda: model,
-        custom_preprocessor=lambda module, name: _resnet_preprocessor(module, model, tt_kwargs),
+        custom_preprocessor=lambda module, name: _resnet_preprocessor(module, model, tt_kwargs, device),
     )
     parameters.conv_args = conv_args
     parameters.tt_kwargs = tt_kwargs
@@ -506,7 +506,7 @@ def create_bevformer_parameters(model, img, device, dtype=WEIGHT_DTYPE):
     recorded = []
     hook = model.img_backbone.register_forward_hook(lambda _module, _inputs, outputs: recorded.append(outputs))
     try:
-        backbone = create_resnet_parameters(model.img_backbone, images, tt_resnet_kwargs(reduced_grid(device)))
+        backbone = create_resnet_parameters(model.img_backbone, images, device, tt_resnet_kwargs(reduced_grid(device)))
     finally:
         hook.remove()
     features = [feature.as_subclass(torch.Tensor) for feature in recorded[-1]]

@@ -33,7 +33,7 @@ K_FACES = DEFAULT_TILE_R_DIM // K_FACE_DIM
 
 
 @lru_cache(maxsize=None)
-def _face_order_permutation() -> Tuple[torch.Tensor, torch.Tensor]:
+def face_order_permutation() -> Tuple[torch.Tensor, torch.Tensor]:
     """``(to_logical, to_face_order)``, each the inverse of the other.
 
     Built from an ``arange``, not the data. The helpers cast to the
@@ -51,14 +51,14 @@ def _face_order_permutation() -> Tuple[torch.Tensor, torch.Tensor]:
 
 
 @lru_cache(maxsize=None)
-def _k_face_indices(k_face: int) -> Tuple[torch.Tensor, torch.Tensor]:
+def k_face_indices(k_face: int) -> Tuple[torch.Tensor, torch.Tensor]:
     """Flat indices of the slice each operand contributes to one MVMUL.
 
     ``(srcB columns, srcA rows)``, read straight from the face-ordered
     register. Slicing per K face touches half the datums that permuting the
     whole tile would.
     """
-    to_logical, _ = _face_order_permutation()
+    to_logical, _ = face_order_permutation()
     rows = to_logical.reshape(TILE_DIM, TILE_DIM)
     lo = k_face * K_FACE_DIM
     hi = lo + K_FACE_DIM
@@ -191,9 +191,9 @@ class MatmulGolden(Golden):
         A src register holds its tile face-ordered, so ``reshape(32, 32)`` is
         not the logical matrix: row 0 is logical row 0 columns 0-15 then
         logical row 1 columns 0-15. The leading entries line up, which is why
-        the wrong answer looks plausible. `index` carries both the
-        rearrangement and the window, and converts nothing, so an integer
-        register stays integer.
+        the wrong answer looks plausible. `index` comes from
+        :func:`k_face_indices` and carries both the rearrangement and the
+        window, converting nothing, so an integer register stays integer.
         """
         # Against the full tile, not datums_per_tile(**geometry). The product
         # is 32x32 whatever geometry says, so a partial-face tile fails here
@@ -217,7 +217,7 @@ class MatmulGolden(Golden):
         before :func:`..storage.to_dest_storage` could saturate it, turning a
         clamp into a sign flip.
         """
-        _, to_face_order = _face_order_permutation()
+        _, to_face_order = face_order_permutation()
         return matrix.reshape(-1)[to_face_order]
 
     def _product(
@@ -235,7 +235,7 @@ class MatmulGolden(Golden):
         picks the 16-wide slice of the inner dimension: columns of SrcB, rows
         of SrcA.
         """
-        b_index, a_index = _k_face_indices(k_face)
+        b_index, a_index = k_face_indices(k_face)
         product = self.blocks.fpu_sum_of_products(
             self._face_slice(srcB, b_index, geometry),
             self._face_slice(srcA, a_index, geometry),

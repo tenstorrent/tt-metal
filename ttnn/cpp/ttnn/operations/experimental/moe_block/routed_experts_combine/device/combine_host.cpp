@@ -15,14 +15,16 @@
 namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 
 RowSlot row_slot(uint32_t W) {
+    TT_FATAL(W > 0, "routed_experts_combine: row width must be positive");
     RowSlot p;
     p.row_bytes = W * 2;
     p.row_tiles = (p.row_bytes + kTile - 1) / kTile;
+    p.rows_per_tile = p.row_bytes < kTile && kTile % p.row_bytes == 0 ? kTile / p.row_bytes : 1;
     p.slot_bytes = align64(align64(p.row_bytes) + 32);
     return p;
 }
 
-StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source) {
+StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source, uint32_t row_headers) {
     const uint32_t AP = (A + 3) / 4 * 4;
     const uint32_t rw = align64(4ull * N * AP);
     StateLayout s;
@@ -42,14 +44,14 @@ StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source) {
     s.misc_words_offset = s.counts_offset + 512;
     s.row_headers_offset = s.misc_words_offset + kMiscBytes;
     s.rings_offset = align64(
-        s.row_headers_offset + N * kNumHeaders * kHeaderStride + kNumHeaders * 4 * AP * (1 + grants_per_source));
+        s.row_headers_offset + N * row_headers * kHeaderStride + row_headers * 4 * AP * (1 + grants_per_source));
     return s;
 }
 
-uint32_t acc_cb_bytes(uint32_t S, uint32_t A, uint32_t NT, uint32_t rows, uint32_t tab) {
-    const uint32_t max_tokens_per_accumulator = (S + A - 1) / A;
+uint32_t acc_cb_bytes(uint32_t S, uint32_t A, const RowSlot& rs, uint32_t rows, uint32_t tab) {
+    const uint32_t max_tokens_per_accumulator = (S + A - 1) / A, NT = rs.row_tiles;
     return align64(tab) + align64(rows * NT * kTile) + align64(rows * 32) +
-           align64(max_tokens_per_accumulator * NT * 4096) + align64(2 * NT * kTile) + align64(rows * kTile) +
+           align64(rs.sums_tiles(max_tokens_per_accumulator) * 4096) + align64(2 * NT * kTile) + align64(rows * kTile) +
            align64(kFinishedCbPages * 32) + align64(32);  // (+ CB_FINISHED, CB_SYNC: combine_program.hpp)
 }
 
@@ -64,15 +66,16 @@ CombineLayout combine_l1_layout(
     uint32_t depth,
     uint32_t local_ring_slots_reserved,
     bool shared_landing,
-    uint32_t pool_slots) {
+    uint32_t pool_slots,
+    uint32_t row_headers) {
     const auto pc = row_slot(W);
     const int64_t slot_bytes = pc.slot_bytes;
-    const int64_t state_bytes = state_layout(N, A, shared_landing ? kGrants : 0).rings_offset;
+    const int64_t state_bytes = state_layout(N, A, shared_landing ? kGrants : 0, row_headers).rings_offset;
     const uint32_t max_tokens_per_accumulator = (S + A - 1) / A;
     CombineLayout out;
     out.slot_bytes = pc.slot_bytes;
-    out.accumulator_fp32_bytes = max_tokens_per_accumulator * pc.row_tiles * 4096;
-    out.accumulator_cb_bytes = acc_cb_bytes(S, A, pc.row_tiles, pool_slots > 0 ? kPoolRows : 2);
+    out.accumulator_fp32_bytes = pc.sums_tiles(max_tokens_per_accumulator) * 4096;
+    out.accumulator_cb_bytes = acc_cb_bytes(S, A, pc, pool_slots > 0 ? kPoolRows : 2);
     out.state_bytes = static_cast<uint32_t>(state_bytes);
     const int64_t arena = arena_bytes;
     int64_t accumulator_cb_bytes = out.accumulator_cb_bytes;
@@ -99,7 +102,7 @@ CombineLayout combine_l1_layout(
         std::min<int64_t>({static_cast<int64_t>(depth) * (N - 1), fit, landing_slots_cap});
     if (shared_landing && landing_on_flat_expert_cores) {  // (CB_TAB holds the pool's owners / free list: sized by it)
         out.accumulator_cb_bytes = acc_cb_bytes(
-            S, A, pc.row_tiles, kPoolRows, acc_tab_bytes(true, static_cast<uint32_t>(landing_slots_per_accumulator)));
+            S, A, pc, kPoolRows, acc_tab_bytes(true, static_cast<uint32_t>(landing_slots_per_accumulator)));
         accumulator_cb_bytes = out.accumulator_cb_bytes;
     }
     out.landing_slots_per_accumulator = static_cast<int32_t>(landing_slots_per_accumulator);
@@ -161,7 +164,8 @@ CombineAuto combine_auto(
     uint32_t a_max,
     std::optional<CombineMode> mode,
     CombineLanding landing,
-    uint32_t pool_slots) {
+    uint32_t pool_slots,
+    uint32_t row_headers) {
     const bool shared_landing = landing_shared(landing);
     if (!landing_on_flat(landing)) {
         pool_slots = 0;
@@ -207,7 +211,8 @@ CombineAuto combine_auto(
                     depth,
                     local_reserve,
                     shared_landing,
-                    pool_slots);
+                    pool_slots,
+                    row_headers);
                 if (!lay.fits) {
                     last = lay;
                     continue;
@@ -265,7 +270,7 @@ std::tuple<uint32_t, bool, uint32_t, uint32_t, uint32_t, uint32_t> combine_choic
 
 CreditPolicy credit_policy(
     uint32_t N, uint32_t landing_slots_per_source, bool shared_landing, std::optional<uint32_t> batch) {
-    // A source chip gets its landing-slot credits back (and idle snapshots go out) every b consumed rows:
+    // Batch b pending credits per source snapshot, including any initial grants.
     // - > 16 chips (a Galaxy): 8, or 6 us old - with 31 sources the snapshots' own traffic counts;
     // - 16 chips (a Galaxy's 4x4 sub-torus) with landing rings (each source its own receive slots): 4 - with the ports
     //   spread over the core columns (port_placement.cpp) the rows drain fast enough that a batch of 8 holds the

@@ -47,11 +47,17 @@ def _skip_if_l1_overflow(config, mesh_device):
             pytest.skip("Global attention head_dim=512 overflows L1 on single device for large models")
 
 
-def _setup_attention(mesh_device, layer_idx, create_kv_cache=False, max_seq_len=128):
-    """Create HF reference and TT attention module for a given mesh."""
+def _setup_attention(mesh_device, layer_idx, create_kv_cache=False, max_seq_len=128, k_norm_seed=None):
+    """Create HF reference and TT attention module for a given mesh. ``k_norm_seed``: a k_norm weight uniform in
+    [0.5, 1.5) per dim (``cached_hf_build`` hands out a private copy of the reference layer), so K != V on the
+    unrotated dims of a K=V-tied global layer (K from V folds that weight into q)."""
     hf_text_config = TestFactory.create_hf_text_config()
     hf_layer = TestFactory.create_hf_reference_layer(hf_text_config, layer_idx)
     hf_attn = hf_layer.self_attn
+    if k_norm_seed is not None:
+        with torch.no_grad():
+            w = hf_attn.k_norm.weight
+            w.copy_(0.5 + torch.rand(w.shape, generator=torch.Generator().manual_seed(k_norm_seed)))
     config = Gemma4AttentionConfig(TestFactory.create_hf_config(), layer_idx)
 
     state_dict = {k: v.clone() for k, v in hf_attn.state_dict().items() if not k.startswith("v_norm")}
@@ -944,7 +950,12 @@ def test_chunked_prefill_matches_one_shot(layer_type, mesh_device, device_params
         kv_replicated=probe.num_key_value_heads < tp,
     )
     group_parts = group_parts if is_blackhole() else 0
-    _, hf_attn, config, tt_attn, mesh_config = _setup_attention(mesh_device, layer_idx, max_seq_len=max_seq_len)
+    # the group-split decode check takes K from V on a K=V-tied layer: a non-unit k_norm weight makes its q scale
+    # fold a real w_k
+    k_norm_seed = 7 if group_parts and probe.use_kv_tying else None
+    _, hf_attn, config, tt_attn, mesh_config = _setup_attention(
+        mesh_device, layer_idx, max_seq_len=max_seq_len, k_norm_seed=k_norm_seed
+    )
     _skip_if_l1_overflow(config, mesh_device)
     cos_tt, sin_tt = TestFactory.create_tt_rope_cache(mesh_device, hf_text_config, max_seq_len, layer_idx)
 
@@ -1014,17 +1025,23 @@ def _check_group_split_decode(
     tt_attn, hf_attn, mesh_config, hf_text_config, layer_idx, prompt, page_table, max_seq_len, parts, mp
 ):
     """One decode step at the prompt's length over ``tt_attn``'s prefilled paged cache, on a copy of the layer built
-    with GEMMA4_SDPA_GROUP_SPLIT=1 (the group copies), with the knob on and off: the two outputs at PCC >= 0.999, the
+    with GEMMA4_SDPA_GROUP_SPLIT=1 (the group copies) and GEMMA4_SDPA_K_FROM_V=1 (the group view of a K=V-tied layer
+    takes K from V, as the 12B / 26B-A4B Galaxy engines do; an untied one, the E4B's, keeps the full K read), with
+    the knob on and off: the two outputs at PCC >= 0.999, the
     group split no further from HF (the prompt and the token through ``hf_attn``) than the 4-head path (1e-3), and the
-    on step must have run the group-split ``sdpa_decode_lse`` (a refused call falls back to the stock op silently).
+    on step must have run the group-split ``sdpa_decode_lse`` with the view's ``k_tiles`` (a refused call falls back
+    to the stock op silently). A tied layer's k_norm weight is not 1 (``_setup_attention(k_norm_seed=...)``): the
+    prefill writes K = V * w_k on the unrotated dims and the on step reads them from V with q * w_k.
 
     The copy's q_norm weight is head_dim ** -0.5 (q.k ~ N(0, 1), a trained layer's softmax temperature; K and V, and
     so the prefilled cache, do not depend on it): the random layer's unit weight puts q.k at N(0, head_dim), a near
     one-hot softmax over 2049 keys where the bf16-dest score rounding alone parts each path from HF to PCC 0.992..0.994
     and the two paths from each other to 0.990 (12B (1, 4), 2026-11-18; with the copy's weight: 0.99944 / 0.99954 vs
-    HF and 0.99964 between them)."""
+    HF and 0.99964 between them; 2026-12-08 with K from V and the non-unit k_norm weight: on / off 0.99955 / 0.99949
+    vs HF and 0.99963 between them)."""
     from models.demos.gemma4.custom_ops.sdpa_decode_lse import SdpaDecodeLse
-    from models.demos.gemma4.tt.sdpa_pair_split import GROUP_SPLIT_ENV
+    from models.demos.gemma4.tt.mesh_orientation import SDPA_K_FROM_V_ENV
+    from models.demos.gemma4.tt.sdpa_pair_split import GROUP_SPLIT_ENV, k_from_v_tiles
 
     mesh_device, config = tt_attn.mesh_device, tt_attn.config
     pos = int(prompt.shape[-2])
@@ -1032,6 +1049,7 @@ def _check_group_split_decode(
         hf_attn.q_norm.weight.mul_(float(config.head_dim) ** -0.5)
     state_dict = {k: v.clone() for k, v in hf_attn.state_dict().items() if not k.startswith("v_norm")}
     mp.setenv(GROUP_SPLIT_ENV, "1")  # the group copies are built with the layer when the knob is on
+    mp.setenv(SDPA_K_FROM_V_ENV, "1")  # and take K from V (the group view's K tiles + q scale, weights build)
     tt_dec = Gemma4Attention(
         mesh_device=mesh_device,
         config=config,
@@ -1045,6 +1063,15 @@ def _check_group_split_decode(
     )
     tt_dec.kv_cache = tt_attn.kv_cache
     assert tt_dec.weights.group is not None, "GEMMA4_SDPA_GROUP_SPLIT=1 at build: the layer has no group copies"
+    # K from V only where K = V * w_k: the K=V-tied global layers
+    want_tiles = k_from_v_tiles(config.head_dim, float(config.partial_rotary_factor)) if config.use_kv_tying else None
+    assert tt_dec.weights.group.k_tiles == want_tiles, (config.use_kv_tying, tt_dec.weights.group.k_tiles)
+    if config.use_kv_tying:
+        assert want_tiles is not None, f"no whole K tiles for partial_rotary_factor {config.partial_rotary_factor}"
+        assert tt_dec.weights.group.k_from_v_q_scale is not None, "GEMMA4_SDPA_K_FROM_V=1 at build: no group q scale"
+        q_scale = tt_dec.weights.group.k_from_v_q_scale
+        q_scale = ttnn.to_torch(ttnn.get_device_tensors(q_scale)[0]).float().reshape(-1)
+        assert (q_scale != 1).any(), "the q scale is 1 on every dim: the check would not see the w_k fold"
     rep = ttnn.ReplicateTensorToMesh(mesh_device)
     x = torch.randn(1, 1, 1, config.hidden_size, dtype=torch.bfloat16)
     with torch.no_grad():
@@ -1065,7 +1092,7 @@ def _check_group_split_decode(
     op = SdpaDecodeLse.op
 
     def counted(*args, **kwargs):
-        split_calls.append(int(kwargs.get("split_parts", 2)))
+        split_calls.append((int(kwargs.get("split_parts", 2)), kwargs.get("k_tiles")))
         return op(*args, **kwargs)
 
     mp.setattr(SdpaDecodeLse, "op", staticmethod(counted))
@@ -1094,7 +1121,7 @@ def _check_group_split_decode(
         )
         outs[knob] = _from_device(out, mesh_device)[:, :, :1].float()
         out.deallocate(True)
-        assert split_calls[calls_before:] == ([parts] if knob == "1" else []), (knob, split_calls)
+        assert split_calls[calls_before:] == ([(parts, want_tiles)] if knob == "1" else []), (knob, split_calls)
     passing, pcc = compare_tensors(outs["1"], outs["0"], pcc_threshold=0.999)
     pcc_on, pcc_off = (float(compare_tensors(outs[k], ref, pcc_threshold=0.0)[1]) for k in ("1", "0"))
     logger.info(

@@ -152,6 +152,8 @@ def open_device(model_kind: str, device_config: DeviceConfig, num_command_queues
     Llama leaves an already-set fabric config alone: in a 2-rank job both ranks
     pin it before opening devices, and setting it again on one rank deadlocks.
     """
+    if device_config.enable_cp:
+        raise NotImplementedError("Context parallelism is supported by examples/train/train.py only")
     if model_kind == "llama":
         if device_config.total_devices() > 1 and ttnn.get_fabric_config() == ttnn.FabricConfig.DISABLED:
             ttml.core.distributed.enable_fabric(device_config.total_devices())
@@ -196,8 +198,10 @@ def _build_llama(
         logging.info("Loading ttml checkpoint: %s", checkpoint_path)
         load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
     else:
+        from .remote_rollout.weight_bridge import TTML_RANK
+
         logging.info("Loading HuggingFace weights from: %s", hf_path)
-        logging.info("%s", load_from_safetensors(tt_model, hf_path))
+        logging.info("%s", load_from_safetensors(tt_model, hf_path, ranks=[TTML_RANK]))
 
     return tt_model, tokenizer
 

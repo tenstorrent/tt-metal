@@ -13,9 +13,8 @@
 //  - consumes cb_inj from combine_port_reader; credits / grants from accumulator_reader; zero gate (wait_released)
 // Note: with accumulators_on_ports this RISC also runs the port's L1 hand-off and the accumulator's output writes
 
-// Combine port writer: injects this port's rows (one fabric connection, multi-hop 2D unicasts
-// straight into the home accumulator's landing ring), returns credits of the rows its chip's accumulators consumed
-// from the sources whose first hop back is this port, and forwards those sources their rings' layouts for the call.
+// One fabric connection injects the port's rows directly into home accumulators' slots. The port forwards layouts
+// and credit snapshots to sources whose return path starts here. Credits include initial grants and released slots.
 //
 // What it sends over the fabric (formats with examples in combine_formats.hpp):
 //
@@ -23,7 +22,7 @@
 //   -----------------+-------------------------------------+------------------------------------------------------
 //   row              | home accumulator's landing slot     | row_bytes of bf16 row + 32 B trailer (header word,
 //                    |                                     | gate weight, arrival flags)
-//   credit snapshot  | source port's CRED[me] (rings)      | AP words: per accumulator, rows consumed so far
+//   credit snapshot  | source port's CRED[me] (rings)      | AP words, cumulative credits per accumulator
 //                    | source port's grant_snapshots_offset[me] (shared)     | AP grant counts, then AP x
 //                    grants_per_source grant words
 //   ring layouts     | source port's LAYR[me] (rings)      | AP ring layout words (tag | first slot | depth)
@@ -70,14 +69,17 @@ constexpr uint32_t CRED = get_named_compile_time_arg_val(combine_names::kCredits
                    LAYR = get_named_compile_time_arg_val(combine_names::kRingLayoutsReceivedOffset),
                    LAYO = get_named_compile_time_arg_val(combine_names::kRingLayoutsToForwardOffset),
                    U0 = get_named_compile_time_arg_val(combine_names::kRowsSentAtCallStartOffset);
-// rows consumed from a source before its credits go back
+// Number of pending credits that triggers a snapshot to a source.
 constexpr uint32_t CRED_THR = get_named_compile_time_arg_val(combine_names::kReturnCreditsAfterRows);
 // (idle: CRED_IDLE rows, or CRED_AGE cycles old)
 constexpr uint32_t CRED_IDLE = get_named_compile_time_arg_val(combine_names::kIdleSnapshotRows),
                    CRED_AGE = get_named_compile_time_arg_val(combine_names::kIdleSnapshotAgeCycles);
-constexpr uint32_t LASTPB = row_bytes;  // the row's 32 B trailer (one fabric packet a row)
+constexpr uint32_t LASTPB = row_bytes;  // the row's 32 B trailer (sent with its last fabric packet)
 // rotating row headers: flush (and pop the sent pages) every NH
 constexpr uint32_t NH = get_named_compile_time_arg_val(combine_names::kRowHeaderCount);
+// split rows: fabric packets a row (2 when the payload holds only half a row + the trailer; the last carries it)
+constexpr uint32_t row_pieces = get_named_compile_time_arg_val(combine_names::kRowPieces);
+static_assert(row_pieces >= 1 && row_pieces <= NH, "a row's headers");
 constexpr uint32_t HSZ = get_named_compile_time_arg_val(combine_names::kRowHeaderStride);
 static_assert(sizeof(PACKET_HEADER_TYPE) <= HSZ, "header stride");
 constexpr uint32_t HW = sizeof(PACKET_HEADER_TYPE) / 4;
@@ -120,6 +122,7 @@ constexpr bool landing_on_flat_expert_cores = combine_options::landing_on_flat_e
 constexpr bool accumulators_on_ports = combine_options::accumulators_on_ports;
 constexpr uint32_t cb_out = get_named_compile_time_arg_val(combine_names::kOutputCb);
 constexpr uint32_t NT_ = get_named_compile_time_arg_val(combine_names::kRowTiles);
+constexpr uint32_t rows_per_tile_ = get_named_compile_time_arg_val(combine_names::kRowsPerTile);
 // each finished row's accumulator-local token index, in the order the rows come out of cb_out
 constexpr uint32_t cb_finished = get_named_compile_time_arg_val(combine_names::kFinishedCb);
 constexpr auto o_args =
@@ -229,7 +232,7 @@ void kernel_main() {
         const auto hcg = TensorAccessor(hc_args, hc_addr, HBLK + 64);
         volatile tt_l1_ptr uint32_t* kw =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + MISC) + combine_formats::kMiscHeaderCacheKey;
-        const uint32_t key = 0x48C00000u ^ (me << 8) ^ (lnk << 16) ^ N;
+        const uint32_t key = 0x48C00000u ^ (me << 8) ^ (lnk << 16) ^ N ^ (NH << 25);  // (NH: row_header_count)
         noc_async_read(hcg.get_noc_addr(hc_page, HBLK), reinterpret_cast<uint32_t>(kw), 64);
         noc_async_read_barrier();
         invalidate_l1_cache();
@@ -285,30 +288,50 @@ void kernel_main() {
     const uint32_t hbase =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + MISC)[combine_formats::kMiscPortHandoffBase];
     uint32_t hgranted = 0, hpushed = 0, wr_i = 0;
+    // the injection ring's pages popped this call (flush); with the accumulators on the ports this RISC also pushes
+    // them (the hand-off), so the ring's occupancy is known here: the grants and the window scan count instead of
+    // reading the CB's registers once a page every loop turn (most of a heavy port's hand-off time; it binds with split
+    // rows)
+    // When this RISC owns both ends, hpushed already publishes complete
+    // rows and popped tracks the space reclaimed after the write flush.
+    // Keep the CB allocation and skip-ahead order, with no cross-RISC
+    // notification. A separate producer still uses the hardware CB.
+    constexpr bool local_ring = accumulators_on_ports;
+    uint32_t front = 0;
+    if constexpr (local_ring) {
+        front = get_read_ptr(cb_inj);
+    }
+    uint32_t popped = 0;
+    const uint32_t ring_pages = get_local_cb_interface(cb_inj).fifo_num_pages;
     // the hand-off receiver's step (as combine_port_reader): grant ring slots, push rows every writer has landed
     auto hand_off = [&]() {
         if (!accumulators_on_ports || hpushed >= n_inj) {
             return;
         }
         const uint32_t want = hpushed + hQ < n_inj ? hpushed + hQ : n_inj;
-        uint32_t g = hgranted;
-        while (g < want && cb_pages_reservable_at_back(cb_inj, g - hpushed + 1)) {
-            ++g;
-        }
+        // (room for rows up to g: g - hpushed + 1 pages reservable <=> g < popped + ring_pages)
+        uint32_t g = popped + ring_pages < want ? popped + ring_pages : want;
+        g = g > hgranted ? g : hgranted;
         if (g > hgranted && (g - hgranted >= 8 || g == want)) {
             for (uint32_t w = 0; w < hW; ++w) {
                 noc_semaphore_inc(get_noc_addr(hwx[w], hwy[w], hwords + 4 * hdid), g - hgranted);
             }
             hgranted = g;
         }
-        uint32_t m = 0xFFFFFFFF;
-        for (uint32_t w = 0; w < hW; ++w) {
+        // push the granted rows every writer has landed; the scan stops at the first writer that has not landed the
+        // next one (nothing to push this turn), and there is none while nothing granted is waiting
+        uint32_t m = hgranted;
+        for (uint32_t w = 0; w < hW && m > hpushed; ++w) {
             const uint32_t v = hland[w] - hbase;
             m = v < m ? v : m;
         }
-        while (hpushed < m && hpushed < hgranted) {
-            cb_push_back(cb_inj, 1);
-            ++hpushed;
+        if constexpr (local_ring) {
+            hpushed = m;
+        } else {
+            while (hpushed < m) {
+                cb_push_back(cb_inj, 1);
+                ++hpushed;
+            }
         }
     };
     // the accumulator writer's step (as accumulator_writer): one finished token row to the output
@@ -316,7 +339,10 @@ void kernel_main() {
         if (accumulators_on_ports && wr_i < n_tok && cb_pages_available_at_front(cb_finished, 1) &&
             cb_pages_available_at_front(cb_out, NT_)) {
             const uint32_t token = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_finished));
-            noc_async_write(get_read_ptr(cb_out), ob.get_noc_addr(token * A + acc_me), row_bytes);
+            noc_async_write(
+                get_read_ptr(cb_out) + (token % rows_per_tile_) * row_bytes,
+                ob.get_noc_addr(token * A + acc_me),
+                row_bytes);
             noc_async_writes_flushed();
             cb_pop_front(cb_out, NT_);
             cb_pop_front(cb_finished, 1);
@@ -346,15 +372,15 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* used = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + USED);
     volatile tt_l1_ptr uint32_t* ret = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + RET);
     volatile tt_l1_ptr uint32_t* misc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + MISC);
-    volatile tt_l1_ptr uint32_t* rtot = misc + MRTOT;    // rows consumed per source chip (accumulators increment)
-    volatile tt_l1_ptr uint32_t* rdone = misc + MRDONE;  // rows covered by the last snapshot sent per source chip
+    volatile tt_l1_ptr uint32_t* rtot = misc + MRTOT;    // credits issued per source chip
+    volatile tt_l1_ptr uint32_t* rdone = misc + MRDONE;  // credits in the last snapshot per source chip
     const uint32_t ret0 = misc[combine_formats::kMiscReturned];
     uint32_t returned = ret0;
     // the landing pools' rings this call (layout words: tag << 24 | base << 12 | depth, tag = this call's 1..255): a
     // home's accumulators carve their pools by this call's demand and publish each source's ring to the home port that
     // returns that source's credits (LAYO), which forwards them to the source's port (LAYR). A row waits for its ring's
-    // layout; its slot is base + (rows sent on the ring this call) % depth. Rings are empty at a call's start (every
-    // call drains), so the cumulative credit counts still hold: room = depth + cred - used.
+    // layout. Its slot is base + (rows sent on the ring this call) % depth. The first snapshot can include grants
+    // for initially free slots. Exclude those slots from the implicit allowance so room = implicit + cred - used.
     volatile tt_l1_ptr uint32_t* lay_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + LAYR);
     volatile tt_l1_ptr uint32_t* lay_o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + LAYO);
     volatile tt_l1_ptr uint32_t* u0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + U0);
@@ -383,15 +409,29 @@ void kernel_main() {
 
     auto flush = [&]() {
         noc_async_writes_flushed();
-        while (sentm & 1u) {
-            cb_pop_front(cb_inj, 1);
-            sentm >>= 1;
+        if constexpr (local_ring) {
+            if (sentm & 1u) {
+                // Reclaim just the contiguous prefix. At most one wrap is
+                // possible since those rows were all granted on this ring.
+                const uint32_t n = sentm == 0xffffffffu ? WIN : static_cast<uint32_t>(__builtin_ctz(~sentm));
+                sentm = n == WIN ? 0u : sentm >> n;
+                popped += n;
+                front += n * ISLOT;
+                if (front >= get_local_cb_interface(cb_inj).fifo_limit) {
+                    front -= get_local_cb_interface(cb_inj).fifo_size;
+                }
+            }
+        } else {
+            while (sentm & 1u) {
+                cb_pop_front(cb_inj, 1);
+                sentm >>= 1;
+                ++popped;
+            }
         }
         unflushed = 0;
     };
-    // credits: a snapshot of the cumulative consumed counts of source s's rings (one per accumulator) written over
-    // s's credit array for my chip: one small packet returns any number of rows (idle sends: at least CRED_IDLE rows,
-    // or rows waiting CRED_AGE cycles - fewer, fuller snapshots)
+    // Send one snapshot of cumulative credits across the source's rings. On idle turns wait for CRED_IDLE
+    // pending credits or send after CRED_AGE cycles.
     uint32_t tfirst[N];
     for (uint32_t s = 0; s < N; ++s) {
         tfirst[s] = 0;
@@ -445,10 +485,12 @@ void kernel_main() {
                 st[o] = v;
                 cov += v;
             }
-            if constexpr (shared_landing) {
-                if (cov == rdone[s]) {
-                    continue;  // (no grant validated yet: later)
-                }
+            // Per-ring credits and their source total arrive via separate atomics.
+            // A snapshot can include the last credit before rtot catches up. Never
+            // resend that snapshot after the peer can already have finished draining.
+            // For shared landing, wait until at least one more grant id is valid.
+            if (cov == rdone[s]) {
+                continue;
             }
             auto* h = hdr_at(s, rot);
             h->to_noc_unicast_write(
@@ -534,7 +576,9 @@ void kernel_main() {
             if (combine_formats::ring_layout_tag(lw) != tag) {
                 return false;
             }
-            if (dep + cred[ci] - u < 1) {
+            constexpr uint32_t early = combine_options::early_ring_credits;
+            const uint32_t implicit = dep > early ? dep - early : 0;
+            if (implicit + cred[ci] - u < 1) {
                 return false;
             }
             dst = combine_formats::ring_layout_first_slot(lw) + (u - u0[ci]) % dep;  // (my ring's slot)
@@ -545,38 +589,48 @@ void kernel_main() {
         } else {
             dn = get_noc_addr(accumulator_x(home, o), accumulator_y(home, o), area + RINGS + dst * SLOT);
         }
-        constexpr uint32_t pb = row_bytes + 32;
-        auto* h = hdr_at(home, sent % NH);
-        h->to_noc_unicast_write(NocUnicastCommandHeader{dn}, pb);
-        conn.wait_for_empty_write_slot();
-        conn.send_current_slot_non_blocking(src, pb, reinterpret_cast<uint32_t>(h));
-        ++sent;
-        ++unflushed;
+        constexpr uint32_t piece_bytes = row_bytes / row_pieces;
+        for (uint32_t p = 0; p < row_pieces; ++p) {  // (the caller left room for all its headers: never a flush in
+                                                     // here - it would shift the skip-ahead mask under the caller)
+            const uint32_t packet_bytes = piece_bytes + (p + 1 == row_pieces ? 32 : 0);
+            auto* h = hdr_at(home, sent % NH);
+            h->to_noc_unicast_write(NocUnicastCommandHeader{dn + p * piece_bytes}, packet_bytes);
+            conn.wait_for_empty_write_slot();
+            conn.send_current_slot_non_blocking(src + p * piece_bytes, packet_bytes, reinterpret_cast<uint32_t>(h));
+            ++sent;
+            ++unflushed;
+        }
         used[ci] = u + 1;
         return true;
     };
 
+    // Poll pending credits every kCreditPollTurns iterations and on idle turns. Polling every turn cost ~130 us
+    // on a busy GLM-5.3 port (4x4 [RING,RING], 10240 tokens) for the same packets.
+    constexpr uint32_t kCreditPollTurns = 8;
+    uint32_t turn = 0;
     while (inj_done < n_inj || returned - ret0 < n_ret || acc_on_ports_more() || lay_pend) {
         bool did = false;
         invalidate_l1_cache();
         hand_off();
         write_out();
-        const uint32_t tot = any_ret();
-        const bool pending = tot != returned;
+        const bool credit_turn = ++turn % kCreditPollTurns == 0;
+        bool pending = credit_turn && any_ret() != returned;
         if (pending && unflushed < NH) {
             give_back(false);
         }
         if (lay_pend) {
             send_layouts();
         }
-        for (uint32_t j = 0; j < WIN && unflushed < NH && inj_done < n_inj; ++j) {
+        // (from the window's first unsent row; the ring's complete rows: hpushed - popped when this RISC pushes them)
+        const uint32_t j0 = sentm == 0xFFFFFFFFu ? WIN : static_cast<uint32_t>(__builtin_ctz(~sentm));
+        for (uint32_t j = j0; j < WIN && unflushed + row_pieces <= NH && inj_done < n_inj; ++j) {
             if (sentm >> j & 1u) {
                 continue;
             }
-            if (!cb_pages_available_at_front(cb_inj, j + 1)) {
+            if (accumulators_on_ports ? j >= hpushed - popped : !cb_pages_available_at_front(cb_inj, j + 1)) {
                 break;
             }
-            uint32_t src = get_read_ptr(cb_inj) + j * ISLOT;
+            uint32_t src = (local_ring ? front : get_read_ptr(cb_inj)) + j * ISLOT;
             const uint32_t ilim = get_local_cb_interface(cb_inj).fifo_limit;
             if (src >= ilim) {
                 src -= get_local_cb_interface(cb_inj).fifo_size;
@@ -587,9 +641,12 @@ void kernel_main() {
                 did = true;
             }
         }
-        if (unflushed >= NH || (!did && unflushed)) {
+        if (unflushed + row_pieces > NH || (!did && unflushed)) {
             flush();
             did = true;
+        }
+        if (!did && !credit_turn) {
+            pending = any_ret() != returned;
         }
         if (!did && pending) {
             give_back(true);
@@ -601,9 +658,8 @@ void kernel_main() {
         misc[combine_formats::kMiscPortHandoffBase] = hbase + n_inj;
         noc_async_write_barrier();
     }
-    // drain: every row this port injected is consumed (its credit snapshot landed), so nothing of this call reaches
-    // this core after the program ends (the arena is per call: its L1 is another op's after this)
-    // (shared: every grant snapshot addressed to this port landed - each row used a grant, so the counts reach used)
+    // Wait for the final credit or grant snapshot before this port's L1 is reused. Each injected row accounts
+    // for one credit over the full call. With early credits the receiver can still be consuming its last rows.
     for (bool open_ = true; open_;) {
         invalidate_l1_cache();
         open_ = false;

@@ -116,20 +116,6 @@ void kernel_main() {
         get_compile_time_arg_val(padding_cfg_args.next_compile_time_args_offset());
 #endif
 
-#ifdef FP8_SCALED
-    // Per-token fp8 scales accessor + CB id + aligned page size, appended AFTER padding_config so the
-    // chained compile-arg offsets stay consistent. Only set on the fp8 row-major path.
-#ifdef HAS_PADDING_CONFIG
-    constexpr uint32_t scales_args_offset = padding_cfg_args.next_compile_time_args_offset() + 1;
-#else
-    constexpr uint32_t scales_args_offset = dispatch_table_args.next_compile_time_args_offset();
-#endif
-    constexpr auto scales_args = TensorAccessorArgs<scales_args_offset>();
-    constexpr uint32_t cb_scales_id = get_compile_time_arg_val(scales_args.next_compile_time_args_offset());
-    constexpr uint32_t aligned_scales_page_size =
-        get_compile_time_arg_val(scales_args.next_compile_time_args_offset() + 1);
-#endif
-
     constexpr uint32_t tiles_per_row = hidden_size / 32;
     constexpr uint32_t num_tile_blocks = tiles_per_row / block_ct_dim;
 
@@ -165,15 +151,8 @@ void kernel_main() {
     // padding_config base address appended after the 12 base runtime args.
     uint32_t padding_config_address = get_arg_val<uint32_t>(rt_idx++);
 #endif
-#ifdef FP8_SCALED
-    // scales base address appended after padding_config.
-    uint32_t scales_tensor_address = get_arg_val<uint32_t>(rt_idx++);
-#endif
 
     const auto input_addr_gen = TensorAccessor(input_args, input_tensor_address, aligned_input_page_size);
-#ifdef FP8_SCALED
-    const auto scales_addr_gen = TensorAccessor(scales_args, scales_tensor_address, aligned_scales_page_size);
-#endif
     const auto indices_addr_gen = TensorAccessor(indices_args, indices_tensor_address, aligned_indices_page_size);
     const auto offsets_addr_gen = TensorAccessor(offsets_args, offsets_tensor_address);
     const auto dispatch_table_addr_gen = TensorAccessor(dispatch_table_args, dispatch_table_tensor_address);
@@ -277,21 +256,8 @@ void kernel_main() {
         for (uint32_t t = 0; t < batch_count; t++) {
             noc_async_read_page(batch_start + t, indices_addr_gen, indices_base + t * aligned_indices_page_size);
         }
-#ifdef FP8_SCALED
-        // Read this batch's per-token fp8 scale rows into the scales CB, indexed by token_t parallel
-        // to the payload, so the writer can copy them into the metadata tail. Same batch granularity
-        // and double-buffering as c_0 so reader/writer stay in lockstep.
-        cb_reserve_back(cb_scales_id, read_batch_size);
-        uint32_t scales_base = get_write_ptr(cb_scales_id);
-        for (uint32_t t = 0; t < batch_count; t++) {
-            noc_async_read_page(batch_start + t, scales_addr_gen, scales_base + t * aligned_scales_page_size);
-        }
-#endif
         noc_async_read_barrier();
         cb_push_back(cb_input_id, read_batch_size);
-#ifdef FP8_SCALED
-        cb_push_back(cb_scales_id, read_batch_size);
-#endif
 #else
         uint32_t tile_base_page = batch_idx * tiles_per_row;
 

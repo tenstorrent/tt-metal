@@ -36,8 +36,8 @@ from models.demos.common.prefill.long_context_accuracy.windowed_errors import (
     Window,
     WindowedErrors,
     gain,
-    golden_floor,
     nrmse,
+    nrmse_floor,
     quantile,
     rms_err,
     rms_ref,
@@ -131,7 +131,7 @@ class MoeScorer:
         """The tiers (module docstring); ``carried_state`` is unused (no state)."""
         series = self.series
         sums = series.column("sums")
-        of = measure(golden_floor(sums[:, SUM_YY].sqrt()))
+        of = measure(nrmse_floor(sums[:, SUM_YY].sqrt()))
         windows = series.windows(self.window, of)
         whole = series.whole(of)
         span = {k: whole.pop(k) for k in ("start", "end", "rows")}

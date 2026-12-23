@@ -118,6 +118,9 @@ std::vector<std::optional<Tensor>> moreh_linear_backward(
     const std::optional<ttnn::MemoryConfig>& weight_grad_memory_config,
     const std::optional<ttnn::MemoryConfig>& bias_grad_memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    ttnn::operations::check_tensor_on_device(output_grad, "moreh_linear_backward", "output_grad");
+    ttnn::operations::check_tensor_on_device(input, "moreh_linear_backward", "input");
+    ttnn::operations::check_tensor_on_device(weight, "moreh_linear_backward", "weight");
     DeviceComputeKernelConfig compute_kernel = compute_kernel_config.value_or(init_device_compute_kernel_config(
         output_grad.device()->arch(), std::nullopt, tt::tt_metal::MathFidelity::HiFi4, true, false, false));
 

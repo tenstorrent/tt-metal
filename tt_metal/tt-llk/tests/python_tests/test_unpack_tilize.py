@@ -6,7 +6,7 @@ import pytest
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.data_format_inference import effective_dest_acc
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     ELEMENTS_PER_FACE,
     FACES_PER_TILE,
@@ -33,14 +33,113 @@ from helpers.test_variant_parameters import (
     NUM_TILES_IN_BLOCK,
     TEST_FACE_DIMS,
     TILE_COUNT,
+    UNPACK_TILIZE_REINIT_PER_BLOCK,
     generate_input_dim,
 )
-from helpers.tile_constants import get_tile_params
+from helpers.tile_constants import MAX_FACE_R_DIM, get_tile_params
 from helpers.utils import passed_test, result_tensor
 
-# Tile shapes the unpack_tilize tests sweep: full 32x32 tiles and two-face 16x32 tiles. Shared with
-# the perf module so the two sweeps stay aligned.
-UNPACK_TILIZE_TILE_DIMENSIONS = [[32, 32], [16, 32]]
+# Tile shapes the unpack_tilize tests sweep: full 32x32 tiles, two-face 16x32 tiles and the
+# two-face 8x32 tiny tile (8-row faces). Shared with the perf module so the two sweeps stay aligned.
+UNPACK_TILIZE_TILE_DIMENSIONS = [[32, 32], [16, 32], [8, 32]]
+
+
+def unpack_tilize_input_dimensions(max_rt_dim, max_ct_dim):
+    """Every [rows, cols] in elements from 1x1 up to max_rt_dim x max_ct_dim tiles."""
+    return [
+        [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]]
+        for rt_dim in range(1, max_rt_dim + 1)
+        for ct_dim in range(1, max_ct_dim + 1)
+    ]
+
+
+def unpack_tilize_one_row_tiny_tile_dimensions(input_dimensions):
+    """Tile shapes for one input: every shape for a single tile row, no 8x32 tile otherwise.
+
+    The perf float and Float32 lossless sweeps are a documented subset: they sweep the 8x32 tiny tile
+    only at one tile row, the [8, N*32] shape of the tiny-tile tilize call sites.
+    """
+    if input_dimensions[0] == TILE_DIMENSIONS[0]:
+        return UNPACK_TILIZE_TILE_DIMENSIONS
+    return [dims for dims in UNPACK_TILIZE_TILE_DIMENSIONS if dims[0] >= MAX_FACE_R_DIM]
+
+
+# Tiles in one half of a 32-bit Dest.
+_HALF_32BIT_DEST_TILES = max_dest_tiles(DestAccumulation.Yes, DestSync.Half)
+
+# Input shapes of the 32-bit Dest families (Float32 lossless, Int32, Int8): every grid up to 2x2
+# tiles, plus the Nx1 and 1xN shapes that fill one half of a 32-bit Dest. Shared with the perf module.
+UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS = unpack_tilize_input_dimensions(2, 2) + [
+    [_HALF_32BIT_DEST_TILES * TILE_DIMENSIONS[0], TILE_DIMENSIONS[1]],
+    [TILE_DIMENSIONS[0], _HALF_32BIT_DEST_TILES * TILE_DIMENSIONS[1]],
+]
+
+# Float32 lossless tilizes straight into Dest; the pack then converts to the output format.
+UNPACK_TILIZE_FLOAT32_LOSSLESS_FORMATS = [
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b),
+]
+
+# The 32-bit Dest shapes plus the rest of the rt/ct grid over 1, 2, 4 and 8 tiles. Past one half
+# of a 32-bit Dest the kernel tilizes into Dest in several blocks.
+_UNPACK_TILIZE_FLOAT32_LOSSLESS_GRID = [1, 2, 4, 8]
+UNPACK_TILIZE_FLOAT32_LOSSLESS_INPUT_DIMENSIONS = (
+    UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS
+    + [
+        dims
+        for rt_dim in _UNPACK_TILIZE_FLOAT32_LOSSLESS_GRID
+        for ct_dim in _UNPACK_TILIZE_FLOAT32_LOSSLESS_GRID
+        if (dims := [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]])
+        not in UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS
+    ]
+)
+
+# Per-block reinit (tilize_init / tilize_block / tilize_uninit around every block row): the
+# float formats of the row-major tilize call sites, up to 4 block rows of 1, 4 and 8 tiles.
+UNPACK_TILIZE_REINIT_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+]
+UNPACK_TILIZE_REINIT_INPUT_DIMENSIONS = [
+    [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]]
+    for rt_dim in range(1, 5)
+    for ct_dim in (1, 4, 8)
+]
+
+# Int32 tilizes straight into Dest at either Dest width.
+UNPACK_TILIZE_INT_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
+
+
+def unpack_tilize_float_dest_acc(formats):
+    """Dest widths swept for a float input: both, except No only for the Bfp8_b input the test rejects.
+
+    A Float32 input here unpacks to SrcA (Tf32 at dest_acc=Yes) and math datacopies it into Dest.
+    That differs from test_unpack_tilize_float32_lossless, which unpacks Float32 straight to Dest.
+    """
+    if formats.input_format == DataFormat.Bfp8_b:
+        return [DestAccumulation.No]
+    return [DestAccumulation.No, DestAccumulation.Yes]
+
+
+# Float32 mantissa bits the unpacker drops when it writes Float32 to SrcA as Tf32 (23 -> 10).
+_TF32_DROPPED_MANTISSA_BITS = 13
+
+
+def _truncate_to_tf32(tensor):
+    """Float32 values as the unpacker leaves them in SrcA: the low 13 mantissa bits cleared."""
+    bits = tensor.to(torch.float32).view(torch.int32)
+    return (bits & -(1 << _TF32_DROPPED_MANTISSA_BITS)).view(torch.float32)
+
+
+def _is_tf32_src_path(formats, dest_acc, unpack_to_dest):
+    """Float32 -> Float32 through SrcA at a 32-bit Dest: Tf32 precision kept end to end."""
+    return (
+        formats.input_format == DataFormat.Float32
+        and formats.output_format == DataFormat.Float32
+        and dest_acc == DestAccumulation.Yes
+        and not unpack_to_dest
+    )
 
 
 def _get_block_config(formats, dest_acc, unpack_to_dest, tile_count):
@@ -69,10 +168,12 @@ def _get_block_config(formats, dest_acc, unpack_to_dest, tile_count):
             DataFormat.Fp8_e4m3,
         ]
     ),
+    dest_acc=unpack_tilize_float_dest_acc,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
 )
 def test_unpack_tilize_float(
     formats,
+    dest_acc,
     tile_dimensions,
 ):
     if (
@@ -89,52 +190,91 @@ def test_unpack_tilize_float(
     if formats.output_format == DataFormat.Bfp8_b and tile_dimensions != [32, 32]:
         pytest.skip("Bfp8_b output format only works with 32x32 tiles (num_faces=4)")
 
-    unpack_tilize(formats, tile_dimensions=tile_dimensions)
+    unpack_tilize(formats, dest_acc=dest_acc, tile_dimensions=tile_dimensions)
 
 
 @parametrize(
-    formats=input_output_formats([DataFormat.Float32], same=True),
+    formats=UNPACK_TILIZE_FLOAT32_LOSSLESS_FORMATS,
     dest_acc=[DestAccumulation.Yes],
+    input_dimensions=UNPACK_TILIZE_FLOAT32_LOSSLESS_INPUT_DIMENSIONS,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
 )
 def test_unpack_tilize_float32_lossless(
     formats,
     dest_acc,
+    input_dimensions,
     tile_dimensions,
 ):
+    if formats.output_format == DataFormat.Bfp8_b and tile_dimensions != [32, 32]:
+        pytest.skip("Bfp8_b output format only works with 32x32 tiles (num_faces=4)")
     unpack_tilize(
         formats,
         unpack_to_dest=True,
-        validate_lossless=True,
+        # Dest holds the Float32 input exactly; a narrower output is rounded by the pack.
+        validate_lossless=formats.output_format == DataFormat.Float32,
         dest_acc=dest_acc,
         tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
+    )
+
+
+@parametrize(
+    formats=UNPACK_TILIZE_REINIT_FORMATS,
+    dest_acc=unpack_tilize_float_dest_acc,
+    input_dimensions=UNPACK_TILIZE_REINIT_INPUT_DIMENSIONS,
+)
+def test_unpack_tilize_reinit_per_block(
+    formats,
+    dest_acc,
+    input_dimensions,
+):
+    unpack_tilize(
+        formats,
+        dest_acc=dest_acc,
+        input_dimensions=input_dimensions,
+        reinit_per_block=True,
     )
 
 
 @parametrize(
     formats=input_output_formats([DataFormat.Int32]),
+    dest_acc=UNPACK_TILIZE_INT_DEST_ACC,
+    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
 )
 def test_unpack_tilize_int(
     formats,
+    dest_acc,
+    input_dimensions,
     tile_dimensions,
 ):
-    unpack_tilize(formats, unpack_to_dest=True, tile_dimensions=tile_dimensions)
+    unpack_tilize(
+        formats,
+        unpack_to_dest=True,
+        dest_acc=dest_acc,
+        tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
+    )
 
 
 @parametrize(
     formats=input_output_formats([DataFormat.Int8]),
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
 )
 def test_unpack_tilize_int8(
     formats,
+    dest_acc,
+    input_dimensions,
     tile_dimensions,
 ):
     unpack_tilize(
         formats,
         unpack_to_dest=False,
-        dest_acc=DestAccumulation.Yes,
+        dest_acc=dest_acc,
         tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
     )
 
 
@@ -153,6 +293,7 @@ def unpack_tilize(
     dest_acc=None,
     tile_dimensions=None,
     input_dimensions=None,
+    reinit_per_block=False,
     *,
     is_perf=False,
     perf_report=None,
@@ -160,15 +301,25 @@ def unpack_tilize(
     loop_factor=1,
 ):
     input_dimensions = input_dimensions or [64, 64]
-    # 32x32 is four faces; 16x32 is two (face_r_dim stays 16). num_faces follows the tile shape.
+    # 32x32 is four faces; 16x32 and 8x32 are two. num_faces and face_r_dim follow the tile shape.
     tile_dimensions = list(tile_dimensions or [32, 32])
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
-    assert face_r_dim == 16, "unpack_tilize runs full-face tiles only"
     num_faces = num_faces_r_dim * num_faces_c_dim
+    # A 16x32 tile keeps the 32x32 layout: the kernel tilizes the top 16 rows of every 32-row band
+    # and the result keeps 32x32 tile slots. A tiny tile (face_r_dim < 16) is dense, as the
+    # tiny-tile tilize call sites use it: input_dimensions counts 32-row tile rows and each one
+    # becomes a single tile row of tile_dimensions[0] rows.
+    dense_tiles = face_r_dim < MAX_FACE_R_DIM
+    if dense_tiles:
+        input_dimensions = [
+            input_dimensions[0] // TILE_DIMENSIONS[0] * tile_dimensions[0],
+            input_dimensions[1],
+        ]
+    layout_tile_dimensions = tile_dimensions if dense_tiles else TILE_DIMENSIONS
     if is_perf:
         src_A = src_B = None
         tile_cnt_A = tile_cnt_B = (input_dimensions[0] * input_dimensions[1]) // (
-            TILE_DIMENSIONS[0] * TILE_DIMENSIONS[1]
+            layout_tile_dimensions[0] * layout_tile_dimensions[1]
         )
         golden_tensor = None
     else:
@@ -177,10 +328,15 @@ def unpack_tilize(
             input_dimensions_A=input_dimensions,
             stimuli_format_B=formats.input_format,
             input_dimensions_B=input_dimensions,
+            **({"tile_dimensions": tile_dimensions} if dense_tiles else {}),
         )
         generate_golden = get_golden_generator(TilizeGolden)
         golden_tensor = generate_golden(
-            src_A, input_dimensions, formats.output_format, num_faces=num_faces
+            src_A,
+            input_dimensions,
+            formats.output_format,
+            num_faces=num_faces,
+            tile_dimensions=tile_dimensions if dense_tiles else None,
         )
 
     num_blocks, num_tiles_in_block = _get_block_config(
@@ -203,10 +359,16 @@ def unpack_tilize(
             TILE_COUNT(tile_cnt_A),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
+            UNPACK_TILIZE_REINIT_PER_BLOCK(reinit_per_block),
+            # A template, not a runtime: the kernel inits fold face_r_dim at compile time.
+            TEST_FACE_DIMS(face_r_dim=face_r_dim),
         ],
         "runtimes": [
-            generate_input_dim(input_dimensions, input_dimensions),
-            TEST_FACE_DIMS(face_r_dim=face_r_dim),
+            generate_input_dim(
+                input_dimensions,
+                input_dimensions,
+                tile_dimensions=tuple(layout_tile_dimensions),
+            ),
             NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
             NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
         ],
@@ -219,6 +381,16 @@ def unpack_tilize(
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
             tile_count_res=tile_cnt_A,
+            **(
+                {
+                    "num_faces": num_faces,
+                    "face_r_dim": face_r_dim,
+                    "tile_dimensions": tile_dimensions,
+                    "use_dense_tile_dimensions": True,
+                }
+                if dense_tiles
+                else {}
+            ),
         ),
         "unpack_to_dest": unpack_to_dest,
         **({"dest_acc": dest_acc} if dest_acc is not None else {}),
@@ -254,7 +426,20 @@ def unpack_tilize(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
-    if validate_lossless:
+    if _is_tf32_src_path(formats, dest_acc, unpack_to_dest):
+        # The shared Float32 tolerance (rtol 0.05) also passes a bf16 result, so check the
+        # Tf32 truncation bit for bit: SrcA keeps 10 mantissa bits and the datacopy into a
+        # 32-bit Dest and the Float32 pack are exact.
+        tf32_golden = _truncate_to_tf32(golden_tensor)
+        res_float32 = res_tensor.to(torch.float32)
+        mismatches = (res_float32 != tf32_golden).sum().item()
+        assert mismatches == 0, (
+            f"Float32 tilize through SrcA does not match the Tf32-truncated golden: "
+            f"{mismatches} elements differ.\n"
+            f"Expected (Tf32 golden): {tf32_golden[:10]}\n"
+            f"Got (result): {res_float32[:10]}"
+        )
+    elif validate_lossless:
         # Lossless validation
         diff = golden_tensor - res_tensor
         abs_diff = diff.abs()

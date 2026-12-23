@@ -15,6 +15,9 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <enchantum/enchantum.hpp>
+
 namespace ttnn {
 
 ttnn::Tensor roll(
@@ -54,6 +57,29 @@ ttnn::Tensor roll(
 
         int shift_size = input_tensor.logical_shape()[dim];
         adjusted_shifts[i] = ((shift % shift_size) + shift_size) % shift_size;
+    }
+
+    // A block-float (BFLOAT8_B or BFLOAT4_B) roll keeps its dtype and values only when it moves whole tiles in the
+    // last two dims. A dim whose shift is a multiple of its size moves nothing, so it needs no check.
+    if (is_block_float(input_tensor.dtype())) {
+        for (size_t i = 0; i < shifts.size(); ++i) {
+            const int dim = input_dims[i] < 0 ? input_dims[i] + num_dims : input_dims[i];
+            if (dim < num_dims - 2 || adjusted_shifts[i] == 0) {
+                continue;
+            }
+            const int tile_dim = static_cast<int>(
+                dim == num_dims - 1 ? tt::constants::TILE_WIDTH : tt::constants::TILE_HEIGHT);
+            const int dim_size = static_cast<int>(size[dim]);
+            TT_FATAL(
+                dim_size % tile_dim == 0 && adjusted_shifts[i] % tile_dim == 0,
+                "Roll of a {} tensor needs each rolled dimension among the last two to have a size and a shift "
+                "that are multiples of {}; got size {} and shift {} for dimension {}",
+                enchantum::to_string(input_tensor.dtype()),
+                tile_dim,
+                dim_size,
+                shifts[i],
+                input_dims[i]);
+        }
     }
 
     const ttsl::SmallVector<int> stride_vector(num_dims, 1);
@@ -188,6 +214,11 @@ ttnn::Tensor roll(
 }
 
 ttnn::Tensor roll(const ttnn::Tensor& input_tensor, const int shift, const std::optional<MemoryConfig>& memory_config) {
+    // Rolling the flattened tensor moves values across tile rows, which a block-float tensor can't keep.
+    TT_FATAL(
+        !is_block_float(input_tensor.dtype()),
+        "Roll of a {0} tensor needs dim; roll without dim does not support {0}",
+        enchantum::to_string(input_tensor.dtype()));
     // The flatten reshape to [1, total_elements] does not preserve sharding.
     TT_FATAL(
         !input_tensor.is_sharded(),
