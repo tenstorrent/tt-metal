@@ -17926,6 +17926,68 @@ failures. The probe is not in the offline harness (it needs a live device), so t
 moved. -Werror sandbox build OK. Device (TTOP p04t03): test_io_die_columns passes on each of the 4 dies
 (`--device-id 0..3`); test_automatmul_io 631 pass / 1 skip plain and under FABRIC_BIT=1. No kernel changed, so no race.
 
+### 2.117 Planning time on the Galaxy host: the closed-form chains without per-call containers, the planner's threads (PLAN2, 2026-12-23)
+
+Branch `tcheda/automatmul-plan2`. Trigger (REL5 307016, bh-glx-110-a08u14, head 21ae5595c04, one fresh process per cell):
+first-call `plan_ns` rm_q27_qkvg_p128 139 ms, rm_m256 115 ms, attention 78.9, INT B at one thread 97.8; TTOP QB2 hosts
+~50 ms on the same suites. Tools: `scratchpad/plan2/` (HANDOFF.md). [M] measured, [D] derived.
+
+**Where the time went [M].**
+- Not the nob pass: the hook 2D_NOB=1 moves rm_q27 / rm_m256 by < 5 % offline (rm_q27's pick is BANDS). Not the column
+  probe: `probe_geometry` runs in weight preparation; `plan_ns` spans `plan_entry` only (the allocator's CB room and
+  `plan_call` / `l1s_choice`).
+- The host: the Galaxy hosts' AMD EPYC 9354P runs the planner 1.6-2x slower than the laptop (std::map / std::set /
+  std::function heavy code, glibc malloc). ttop-sandbox has the same CPU and reproduces the device numbers with the
+  offline harness (head rm_q27 152 / device 139 ms, rm_m256 132 / 115, rm_dt_up 70 / 69.5, rm_il_head 75 / 64.7).
+- The 75 W contour: a BANDS estimate's clock solve needs more passes (rm_q27 Galaxy 277 Sim runs over 44 estimates, 6.3 a
+  piece, QB2 156 / 37 = 4.2), each Sim pass ~0.25 ms, 80 % of the call. Cold first fills of per-thread memos were the
+  rest of the 1D calls (rm_il_head: 46 ms cold, 12 ms on a warm process).
+
+**Changes, all exact (every pick and price bit-identical; the searches run on the calling thread in their own order,
+other threads only compute pure prices, bounds and memo values ahead) [D, M].**
+- `Sim::closed` (cost_bands_sim.cpp): the forward rounds' routes and their link crossings are clock-free and cached on the
+  plan (`FwdPre`: per route and link, the other routes holding it, in routes order); the link loads add the same terms in
+  the same order. The hottest line before was a std::set lookup per link per route per round per clock pass. Members by
+  index, candidate windows as a sorted vector (the std::set's order), the pass-0 / pass-1 memos as vectors, A / ce_at
+  as member functions of a local context (no std::function).
+- `plan_pool.hpp` (header only): the planner's worker pool, process-wide and kept (its workers' thread-local memos stay
+  warm; a forked child makes its own), `plan_threads()` = env AMM_PLAN_THREADS (1: the calling thread only) else half
+  the cores, at most 8; the caller's thread-local scopes (fabric bit, clock model, BANDS scope) set on each worker;
+  `par_for`, `par_tasks`, and `Ahead<R>`: a branch and bound's prices computed ahead in bound order. The walk takes each
+  price it needs from Ahead (a worker's, or computed on the spot; while a worker holds one, the caller prices the next
+  free candidate); workers stop at the first bound >= (least price seen) x tie, which is never above the walk's best, so
+  a stop only leaves work to the walk.
+- Users: the BANDS walk (planner.cpp, estimate_plan per job); cost1d::choose (every candidate's lower bound by par_for,
+  in a layout-interleaved order; the estimates through Ahead; `lb_above` stays on the walk); cost1d::candidates (the
+  slice layouts filled ahead); plan2d_kw (the strips and the natural-order search take the same bound and nothing from
+  each other: both at once); ccl plan_2d_multi (its per-(args, ibw) searches on the pool instead of threads started per
+  call: the same count, jobs and choice).
+- Shared memos: cost1d's `Memo` is process-wide with compute-once slots (the first thread to miss a key computes it,
+  the others wait; a failure is not kept); il_load / il_tail_frac / il_fifo_cap / the layout's il readers likewise
+  (il_load's memo is never cleared, as before: callers keep references). cost_bands' `RuleMemo::by_cap` under a mutex
+  (the walk's threads share a plan's rate memo, built by lower_bound on the calling thread).
+- Tried, not kept: building cost2d's ChunkStates for every split ahead on the pool (slower: cost2d's thread-local caches
+  go cold on each worker). cost2d's own search stays single-threaded.
+
+**Planning time, before -> after [M].** Laptop (pharn, one fresh process per call, 3 reps, medians, Galaxy 75 W
+contour): rm_q27_qkvg_p128 82.3 -> 26.5 ms, rm_m256 70.1 -> 26.1, rm_il_head_m32 48.0 -> 15.7, rm_dt_up_m1024 35.0 ->
+30.0; INT A q27_inproj_p128 49.7 -> 31.9, q27_qkvg_p128 48.0 -> 30.5, q27_down_p256 46.9 -> 26.9; the 2D-bound cells
+unchanged (q27_gateup_p4k 33 / 33); attention 25 / 25.6. ttop-sandbox (the Galaxy host's CPU, 8-core quota shared with
+other builds, so noisy): rm cells max 148.8 -> 58.2 ms (rm_q27 148.8 -> 32.8, rm_m256 129 -> 40, rm_dt_up 68.3 -> 58.2,
+rm_il_head 71.6 -> 18.9); INT A cells max 89.7 -> 76.5 (q27_inproj_p128 prep 89.7 -> 55.4; the max is now the 2D-bound
+q27_gateup_p4k, 74.5 / 76.5, unchanged); 332 row-major set max 150 -> 133 ms (glx l70_ff2_p4k in place, 2D).
+Galaxy fused AG (krn_audit_tern2 PLANMS, laptop, fresh process per call): max 68.6 -> 64.0 ms (l70_ff2 S4096). Device: Galaxy job 307578 (both trees, the REL5 suites) and TTOP QB2 sanity: pending.
+
+**Open (section 4 PLAN2-1).** What is left is cost2d's single-threaded search (2D-bound calls, the AG split path): on
+the Galaxy host about 55-75 ms cold for q27_gateup_p4k / l70_ff2 class calls and the row-major l70_ff2_p4k in place
+~130 ms (an offline-set call, not in the device suites).
+
+**Gates (land.sh head 21ae5595c04 vs f578c16be42; scratchpad/plan2/intg/land_p2g.out).** 332 / 498 tiled and row-major:
+0 picks or prices changed (SIG with %a prices), determinism 0, and the same at AMM_PLAN_THREADS=1 and 3; accuracy 551
+identical (raw -0.010 / 0.067); krn 830 fabric off / on diff 0, 0 exposed; kspl / ks2 / natw clean; LINT_RM ok; f2g / tor
+/ ccl off / on / vi2 / cov 0 structural and price differences; collective picks 0 differences, default vs one thread 0;
+device-JIT gate (kjit) 4633 + 965 + 4 classes compiled, device_fail_runs 0 on both trees (host refusals 104 on both). -Werror sandbox build f578c16be42 OK (0 automatmul warnings), staged relocatable.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -18617,6 +18679,12 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
 
 ## 4. Open questions and known gaps
 
+- **PLAN2-1 (planning time, cost2d's search on the Galaxy host).** After §2.117 the slowest cold first calls are the
+  2D-bound ones: cost2d's branch and bound runs on one thread (its thread-local caches make a split across threads
+  slower) and costs ~1.6-2x the laptop on the Galaxy hosts' EPYC 9354P: q27_gateup_p4k ~55-75 ms, the fused AG's split
+  path at S 4096 (l70_ff2) ~60 ms on the laptop, the offline set's row-major l70_ff2_p4k in place ~130 ms. Next levers:
+  cost2d's per-entry bound work (ChunkState construction, grid_cfgs / lb_cfg, R1Conc::sup_c called ~290 k times a call)
+  without changing a value.
 - **PLAN1-1 (planning time, collectives at one thread).** With AMM_PLAN_THREADS=1, 15 of c_int2's 334 collective calls
   plan in over 100 ms on the laptop (max ~136 ms; the S 8192 flux_o / wan_o all-gathers), the same on the head; with the
   default threads (half the cores) they are 45-88 ms. Cause: plan_2d_multi runs one unbounded cost2d::plan per (args,
