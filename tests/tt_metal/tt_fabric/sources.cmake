@@ -68,6 +68,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_physical_node_id.cpp
     fabric_router/test_physical_system_descriptor_diff.cpp
     fabric_router/test_link_health.cpp
+    graph/test_inter_domain_record.cpp
     graph/test_logical_graph_lowering.cpp
     graph/test_graph_fabric_mock_compile.cpp
     inter_domain/test_domain_protocol.cpp
