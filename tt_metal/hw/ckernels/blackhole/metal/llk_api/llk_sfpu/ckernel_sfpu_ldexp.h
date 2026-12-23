@@ -15,8 +15,8 @@
 namespace ckernel::sfpu {
 
 // A float32's exponent bias, and the biased exponent of inf and NaN.
-constexpr int FP32_EXPONENT_BIAS = 127;
-constexpr int FP32_EXPONENT_INF_NAN = 255;
+constexpr int LDEXP_FP32_EXPONENT_BIAS = 127;
+constexpr int LDEXP_FP32_EXPONENT_INF_NAN = 255;
 
 // ldexp(a, b) = a * 2^b, without forming 2^b on its own. 2^b alone leaves the float range for b < -126 and
 // b >= 128 although a * 2^b can still be a normal value (a = max bfloat16, b = -127.5 gives 1.4).
@@ -35,7 +35,7 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
     const sfpi::vFloat t = b_clamped + ROUND_TO_INT;
     const sfpi::vFloat f = b_clamped - (t - ROUND_TO_INT);
     const sfpi::vInt ea = sfpi::exexp(a, sfpi::ExponentMode::Biased);
-    const sfpi::vFloat m = sfpi::setexp(a, FP32_EXPONENT_BIAS);
+    const sfpi::vFloat m = sfpi::setexp(a, LDEXP_FP32_EXPONENT_BIAS);
 
     sfpi::vFloat r = 0x1.41cp-13f;
     r = r * f + 0x1.5f4p-10f;
@@ -53,10 +53,10 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
     // exponent and n back.
     sfpi::vInt e = sfpi::exexp(result);
     v_if(ea == 0) { result = sfpi::copysgn(sfpi::vFloat(0.0f), a); }
-    v_elseif(ea == FP32_EXPONENT_INF_NAN) { result = a; }
+    v_elseif(ea == LDEXP_FP32_EXPONENT_INF_NAN) { result = a; }
     v_else {
         e += shift;
-        v_if(e >= FP32_EXPONENT_INF_NAN) { result = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), result); }
+        v_if(e >= LDEXP_FP32_EXPONENT_INF_NAN) { result = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), result); }
         v_elseif(e < 1) { result = sfpi::copysgn(sfpi::vFloat(0.0f), result); }
         v_else { result = sfpi::setexp(result, e); }
         v_endif;
@@ -65,7 +65,7 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
 
     // b = +inf scales by inf and b = -inf by 0, so 0 * 2^inf and inf * 2^-inf are NaN; a NaN b stays NaN. A product
     // with 0 comes back as +0, so a's sign is put back.
-    v_if(sfpi::exexp(b, sfpi::ExponentMode::Biased) == FP32_EXPONENT_INF_NAN) {
+    v_if(sfpi::exexp(b, sfpi::ExponentMode::Biased) == LDEXP_FP32_EXPONENT_INF_NAN) {
         sfpi::vFloat scale = b;
         v_if(b == -std::numeric_limits<float>::infinity()) { scale = 0.0f; }
         v_endif;
@@ -89,7 +89,7 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
     // bfloat16 b below -252 is -253, for which that is 1/2 = 2^(w - 1), or clamped to -253.5, for which 1/4 leaves
     // a * 2^-254, subnormal for any finite a and flushed by the multiplies. A factor of 0 there would make an inf a
     // NaN, which Blackhole does not store back as the signed inf.
-    const auto [s, xlog2] = sfpi::min_max(sfpi::clamp(b, -253.5f, 254.0f) * 0.5f + static_cast<float>(FP32_EXPONENT_BIAS), sfpi::vFloat(1.0f));
+    const auto [s, xlog2] = sfpi::min_max(sfpi::clamp(b, -253.5f, 254.0f) * 0.5f + static_cast<float>(LDEXP_FP32_EXPONENT_BIAS), sfpi::vFloat(1.0f));
     const sfpi::vInt z = _float_to_int32_for_exp_21f_(xlog2);
     const sfpi::vInt exponential_part = sfpi::exexp(sfpi::as<sfpi::vFloat>(z), sfpi::ExponentMode::Biased);
     sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(sfpi::exman(sfpi::as<sfpi::vFloat>(z)), sfpi::RoundMode::Nearest);
