@@ -24,7 +24,8 @@ template <
     std::uint32_t full_ct_dim = block_ct_dim,
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
-    bool dense = false>
+    bool dense = false,
+    bool unpack_to_dest = false>
 inline void llk_pack_untilize_init_impl(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -49,7 +50,7 @@ inline void llk_pack_untilize_init_impl(
         StateDiscard<bool>(false /* diagonal: WH-only */),
         StateDiscard<bool>(dense)));
 
-    _llk_pack_untilize_init_<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, dense>(
+    _llk_pack_untilize_init_<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, dense, unpack_to_dest>(
         pack_src_format, pack_dst_format, face_r_dim, num_faces);
 }
 
@@ -59,7 +60,8 @@ template <
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     std::uint32_t tile_dst_ct_offset = 0,
-    bool dense = false>
+    bool dense = false,
+    bool unpack_to_dest = false>
 inline void llk_pack_untilize_impl(
     const std::uint32_t block_rt_dim,
     const std::uint32_t base_addr,
@@ -99,17 +101,18 @@ inline void llk_pack_untilize_impl(
         StateDiscard<std::uint32_t>(tile_dst_rt_offset)));
 
     for (std::uint32_t block_rt = 0; block_rt < block_rt_dim; block_rt++) {
-        _llk_pack_untilize_<block_ct_dim, full_ct_dim, narrow_row, tile_dst_ct_offset, dense>(
+        _llk_pack_untilize_<block_ct_dim, full_ct_dim, narrow_row, tile_dst_ct_offset, dense, unpack_to_dest>(
             pack_tile_addr, num_faces, block_rt * block_ct_dim + tile_dst_rt_offset);
 
         pack_tile_addr += page_stride;
     }
 }
 
+template <bool unpack_to_dest = false>
 inline void llk_pack_untilize_uninit_impl(const std::uint32_t pack_src_format) {
     SAN_HOOK(uninit<OperationPackUntilize>(StateVal<Operand<Exu::Pack>::InputFormat>(pack_src_format)));
 
-    _llk_pack_untilize_uninit_(pack_src_format);
+    _llk_pack_untilize_uninit_<unpack_to_dest>(pack_src_format);
 }
 
 /**
@@ -125,6 +128,7 @@ inline void llk_pack_untilize_uninit_impl(const std::uint32_t pack_src_format) {
  * @tparam narrow_row     Whether the input rows are narrow.
  * @tparam row_num_datums Number of datums per row.
  * @tparam dense          Pack two 2-face tiles into a single 4-face region.
+ * @tparam unpack_to_dest True when unpack unpacks directly into Dest.
  * @param  output         Output circular buffer / operand index.
  */
 template <
@@ -133,14 +137,15 @@ template <
     bool diagonal = false /* unused */,
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
-    bool dense = false>
+    bool dense = false,
+    bool unpack_to_dest = false>
 inline void llk_pack_untilize_init(std::uint32_t output) {
     static_assert(diagonal == false, "Diagonal is only supported on WH");
     const std::uint32_t output_id = get_output_id(output);
     const std::uint32_t face_r_dim = get_output_face_r_dim(output_id);
     const std::uint32_t num_faces = get_output_num_faces(output_id);
 
-    llk_pack_untilize_init_impl<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, dense>(
+    llk_pack_untilize_init_impl<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, dense, unpack_to_dest>(
         pack_src_format[output_id], pack_dst_format[output_id], face_r_dim, num_faces);
 }
 
@@ -148,11 +153,13 @@ inline void llk_pack_untilize_init(std::uint32_t output) {
  * Tear down the packer untilize configuration so a subsequent operation can
  * reprogram the packer. The source format is read from the output CB metadata.
  *
+ * @tparam unpack_to_dest True when unpack unpacks directly into Dest.
  * @param output Output circular buffer / operand index.
  */
+template <bool unpack_to_dest = false>
 inline void llk_pack_untilize_uninit(std::uint32_t output) {
     const std::uint32_t output_id = get_output_id(output);
-    llk_pack_untilize_uninit_impl(pack_src_format[output_id]);
+    llk_pack_untilize_uninit_impl<unpack_to_dest>(pack_src_format[output_id]);
 }
 
 /**
@@ -169,6 +176,7 @@ inline void llk_pack_untilize_uninit(std::uint32_t output) {
  * @tparam row_num_datums     Number of datums per row (unused on Blackhole).
  * @tparam tile_dst_ct_offset Compile-time column offset of the tile in the destination register.
  * @tparam dense              Pack two 2-face tiles into a single 4-face region.
+ * @tparam unpack_to_dest     True when unpack unpacks directly into Dest.
  * @param  block_rt_dim       Height of the block in tiles (number of rows to pack).
  * @param  output             Output circular buffer / operand index.
  * @param  block_c_index      Block column index (used when full_ct_dim > block_ct_dim).
@@ -181,7 +189,8 @@ template <
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM /* unused */,
     std::uint32_t tile_dst_ct_offset = 0,
-    bool dense = false>
+    bool dense = false,
+    bool unpack_to_dest = false>
 inline void llk_pack_untilize(
     std::uint32_t block_rt_dim,
     std::uint32_t output,
@@ -192,7 +201,7 @@ inline void llk_pack_untilize(
     const std::uint32_t face_r_dim = get_output_face_r_dim(output_id);
     const std::uint32_t num_faces = get_output_num_faces(output_id);
 
-    llk_pack_untilize_impl<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, tile_dst_ct_offset, dense>(
+    llk_pack_untilize_impl<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, tile_dst_ct_offset, dense, unpack_to_dest>(
         block_rt_dim,
         get_local_cb_interface(output_id).fifo_wr_ptr - 1,
         pack_src_format[output_id],
