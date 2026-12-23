@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -82,7 +83,7 @@ constexpr uint32_t compute_2d_pkt_hdr_route_buffer_size(uint32_t required_bytes)
 
 // Which packet header a run uses, as FabricContext chose it: the routing mode, and the template argument of that mode's
 // header. A 1D run uses LowLatencyPacketHeaderT<extension_words>, and a 2D run uses
-// HybridMeshPacketHeaderT<route_buffer_size>. The field for the other mode is ignored.
+// HybridMeshPacketHeaderT<route_buffer_size>. An all-to-all run uses AllToAllPacketHeader without a template argument.
 struct PacketHeaderConfig {
     bool is_2d = false;
     bool is_all_to_all = false;
@@ -90,7 +91,7 @@ struct PacketHeaderConfig {
     uint32_t route_buffer_size = 0;  // 2D
 
     // Whether this config and other name the same header type: the same routing mode, and the same template argument
-    // for that mode. The other mode's field isn't compared, since neither config uses it.
+    // for that mode, if any. Fields for inactive modes are ignored.
     constexpr bool picks_same_header(const PacketHeaderConfig& other) const {
         if (is_all_to_all != other.is_all_to_all) {
             return false;
@@ -105,33 +106,56 @@ struct PacketHeaderConfig {
     }
 };
 
-// Calls f once for every packet header type fabric can choose, passing in the header type as well as the corresponding
-// PacketHeaderConfig.
-template <typename F>
+namespace detail {
+
+// A header type and the configuration that selects it for a run.
+template <typename Header>
+struct PacketHeaderType {
+    using type = Header;
+    PacketHeaderConfig config;
+};
+
+inline constexpr auto ROUTER_RING_BUFFER_PACKET_HEADER_TYPES =
+    []<std::size_t... I, std::size_t... J>(std::index_sequence<I...>, std::index_sequence<J...>) {
+        return std::tuple{
+            PacketHeaderType<LowLatencyPacketHeaderT<PKT_HDR_1D_EXTENSION_WORDS[I]>>{
+                {.is_2d = false, .extension_words = PKT_HDR_1D_EXTENSION_WORDS[I]}}...,
+            PacketHeaderType<HybridMeshPacketHeaderT<PKT_HDR_2D_ROUTE_BUFFER_SIZES[J]>>{
+                {.is_2d = true, .route_buffer_size = static_cast<uint32_t>(PKT_HDR_2D_ROUTE_BUFFER_SIZES[J])}}...};
+    }(std::make_index_sequence<PKT_HDR_1D_EXTENSION_WORDS.size()>{},
+      std::make_index_sequence<PKT_HDR_2D_ROUTE_BUFFER_SIZES.size()>{});
+
+inline constexpr auto PACKET_HEADER_TYPES = std::tuple_cat(
+    ROUTER_RING_BUFFER_PACKET_HEADER_TYPES,
+    std::tuple{PacketHeaderType<AllToAllPacketHeader>{{.is_all_to_all = true}}});
+
+}  // namespace detail
+
+// Calls f once for each entry in Headers, passing in the header type and its PacketHeaderConfig. By default Headers
+// contains every packet header type fabric can choose.
+template <const auto& Headers = detail::PACKET_HEADER_TYPES, typename F>
 constexpr void for_each_packet_header_type(const F& f) {
-    [&]<std::size_t... I>(std::index_sequence<I...>) {
-        (f(std::type_identity<LowLatencyPacketHeaderT<PKT_HDR_1D_EXTENSION_WORDS[I]>>{},
-           PacketHeaderConfig{.is_2d = false, .extension_words = PKT_HDR_1D_EXTENSION_WORDS[I]}),
-         ...);
-    }(std::make_index_sequence<PKT_HDR_1D_EXTENSION_WORDS.size()>{});
-    [&]<std::size_t... I>(std::index_sequence<I...>) {
-        (f(std::type_identity<HybridMeshPacketHeaderT<PKT_HDR_2D_ROUTE_BUFFER_SIZES[I]>>{},
-           PacketHeaderConfig{
-               .is_2d = true, .route_buffer_size = static_cast<uint32_t>(PKT_HDR_2D_ROUTE_BUFFER_SIZES[I])}),
-         ...);
-    }(std::make_index_sequence<PKT_HDR_2D_ROUTE_BUFFER_SIZES.size()>{});
-    f(std::type_identity<AllToAllPacketHeader>{}, PacketHeaderConfig{.is_all_to_all = true});
+    std::apply(
+        [&]<typename... Entries>(const Entries&... entries) {
+            (static_cast<void>(f(std::type_identity<typename Entries::type>{}, PacketHeaderConfig(entries.config))),
+             ...);
+        },
+        Headers);
 }
 
-// Finds the appropriate packet header type based on config, calls f with the header type, and returns what f returns.
-template <typename F>
+// Finds the header type in Headers selected by config, calls f with that type, and returns what f returns.
+// Headers must be nonempty, and f must return the same type for each entry. Throws if none matches.
+// By default Headers contains every packet header type fabric can choose.
+template <const auto& Headers = detail::PACKET_HEADER_TYPES, typename F>
 auto visit_packet_header_type(const PacketHeaderConfig& config, const F& f) {
+    using Entries = std::remove_cvref_t<decltype(Headers)>;
+    using FirstHeader = typename std::tuple_element_t<0, Entries>::type;
     // Dummy call to f just to figure out what type f returns
-    using Result = decltype(f(std::type_identity<LowLatencyPacketHeaderT<PKT_HDR_1D_EXTENSION_WORDS[0]>>{}));
+    using Result = decltype(f(std::type_identity<FirstHeader>{}));
 
     // Empty until the loop reaches the header config picks
     std::optional<Result> result;
-    for_each_packet_header_type([&](auto type, const PacketHeaderConfig& candidate) {
+    for_each_packet_header_type<Headers>([&](auto type, const PacketHeaderConfig& candidate) {
         static_assert(
             std::is_same_v<decltype(f(type)), Result>, "f must return the same type for every packet header type");
         if (!result.has_value() && config.picks_same_header(candidate)) {

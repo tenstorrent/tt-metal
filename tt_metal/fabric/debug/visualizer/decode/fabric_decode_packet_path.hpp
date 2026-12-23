@@ -152,11 +152,6 @@ std::vector<PathNode> trace_header_path(
     return trace_2d_path(split_2d_route_maps(route_buffer, get_router_mesh(slot.rank.facts, slot.router_ref)), slot);
 }
 
-// An all-to-all header has no route, so its path is empty.
-inline std::vector<PathNode> trace_header_path(const AllToAllPacketHeader& /*header*/, const SlotLocation& /*slot*/) {
-    return {};
-}
-
 // Whether a packet was ever written to a slot: routers zero every header at startup, so a slot no packet reached is
 // all zero.
 template <typename Header>

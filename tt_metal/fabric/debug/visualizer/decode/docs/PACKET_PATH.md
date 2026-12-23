@@ -36,7 +36,7 @@ Built once per rank from `ManifestFacts` (`RankContext`) to supply geometric loo
 
 ### Path Tracing (`analyze_header_slots`, `trace_header_path`)
 
-For every ring buffer with a full capture read, `analyze_header_slots` traces every written slot into a parent-linked list of `PathNode`s — a linear chain in 1D and 2D unicast, or a breadth-first tree in 2D multicast. An all-to-all header has no route, so its path is empty. Each node is either a **`Hop`** (where a router evaluates the route, carrying chip, optional local router/VC, map read, action, and `delivers` flag) or a **`Stop`** (where a branch terminates before any router reads it):
+For every ring buffer with a full capture read, `analyze_header_slots` traces every written slot into a parent-linked list of `PathNode`s — a linear chain in 1D and 2D unicast, or a breadth-first tree in 2D multicast. Each node is either a **`Hop`** (where a router evaluates the route, carrying chip, optional local router/VC, map read, action, and `delivers` flag) or a **`Stop`** (where a branch terminates before any router reads it):
 
 - **Starting node:** A **receiver** slot starts at its own router on the slot's VC. A **sender** slot starts by following the router's link to the far-end receiver on the same VC (or immediately emits a `leaves_mesh` stop if the link is intermesh).
 - **Following links:** Planar steps advance through `MeshGeometry::find_next_chip` onto the opposite facing; if the next chip belongs to another rank, `router` and `vc` become null while the geometric walk continues across the mesh. Z hops follow the local Z router's manifest peer (stopping with `unknown_chip` if that Z router is off-rank or unpeered, or `leaves_mesh` if intermesh). Once a hop has no local router, downstream VCs remain null; otherwise each child inherits the parent receiver's `forwards_on_vc`.
@@ -65,6 +65,6 @@ For every ring buffer with a full capture read, `analyze_header_slots` traces ev
 
 ## Extending This Layer
 
-- **New parameterized 1D or 2D header type:** Register it in `manifest::PacketHeaderTypes` ([`manifest/docs/MODEL.md`](../../manifest/docs/MODEL.md)); the templated `Interpreter` and `trace_header_path` overloads handle any `LowLatencyPacketHeaderT<N>` or `HybridMeshPacketHeaderT<N>` automatically.
+- **New parameterized 1D or 2D header type:** Add its configuration in `packet_header_types.hpp` ([`manifest/docs/MODEL.md`](../../manifest/docs/MODEL.md)). The templated `Interpreter` and `trace_header_path` overloads handle any `LowLatencyPacketHeaderT<N>` or `HybridMeshPacketHeaderT<N>` automatically.
 - **New `NocSendType`:** Add a command struct to `NocCommand` (`fabric_decode_packet_header.hpp`) and handle it in `decode_noc_command`.
 - **New `Routing2DCodec::ActionBit`:** Caught at compile time by `trace_2d_path`'s `static_assert`; update 2D hop expansion accordingly.

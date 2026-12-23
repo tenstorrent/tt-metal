@@ -42,9 +42,9 @@
 //
 // A list of entries; an entry is a run of sub-blocks (rows_per_sub_block token rows each, an expert's last one short)
 // of one local expert. An entry's gate/up weights come from a load: one expert's gate/up weights, streamed into one
-// region of the gate/up cores' weight ring and freed after the load's last use. Without pinning every expert with
-// tokens is one entry and one load, most sub-blocks first (ties: local expert order): the call's tail is the last
-// expert's compute once its weights have landed, so the expert with the fewest sub-blocks goes last. The example:
+// region of the gate/up cores' weight ring and freed after the load's last use. The initial order has one entry
+// and one load per active expert, sorted by decreasing sub-block count with ties in local expert order.
+// The shortest run goes last to minimize compute after the last weight load. For the example above:
 //
 //   entry | expert | first row | tokens | sub-blocks | load | load's last use
 //   ------+--------+-----------+--------+------------+------+----------------
@@ -56,20 +56,19 @@
 //
 // ---- Pinning (pin_chunk_sub_blocks != 0) ----
 //
-// With a skewed routing one hot expert holds most of the tokens and the others a few each. An expert of a few rows is
-// bound by its weight stream: it has little compute to hide its weight reads behind, while the hot expert's compute
-// leaves the weight stream idle. Pinning slices the hot expert into chunks and interleaves the cold experts between
-// them, so each cold expert's weights stream in while a hot chunk computes:
+// A short run has little compute to hide its own weight reads. Interleave short runs with chunks of a
+// long run so the short runs' weights arrive while the long run computes. Here H is one sub-block of
+// the hot expert, and c1..c3 are short runs on three other experts.
 //
 //   plain:   H H H H H H | c1 | c2 | c3      (c1..c3 each wait for their weights, nothing to overlap them with)
 //   pinned:  H H | c1 | H H | c2 | H H | c3  (c1's weights stream in while the first H chunk computes, and so on)
 //
-// The hot expert's gate/up weights are one load that stays in its ring region over all its chunks (pinned there);
-// the cold experts' loads cycle through the other regions. Experts too large to be weight-bound go after the last
-// chunk. Down weights are not pinned: each chunk reads the hot expert's down weights again, unless
-// down_weights_per_load. Pinning applies only when the hot expert has at least pin_min_ratio times the other experts'
-// mean sub-blocks (below that the re-reads cost more than the overlap saves), and is dropped when the ring regions
-// cannot be assigned (below).
+// Keep the hot expert's gate/up weights in one region across all its chunks. Short runs reuse the other
+// region. If down weights also stay resident, a second long run can take over that region after the last
+// short load of the first run. Otherwise, down rereads its weights for each chunk.
+//
+// On eligible layouts, a schedule with no splits can still alternate long and short loads. It keeps
+// the shortest run last and needs no pinned weights.
 //
 // ---- Ring regions ----
 //
@@ -188,31 +187,38 @@ inline bool assign_ring_regions(ExpertSchedule& schedule) {
     return true;
 }
 
-// Pinning (see above): the hot expert in chunks, the cold experts between them. Leaves the plain order when pinning
-// does not apply.
+// Split up to two long runs, one at a time. Each intervening cold expert uses the other
+// ring region. Keep the plain order if the ring cannot accommodate this schedule.
 inline void pin_hot_expert(ExpertSchedule& schedule) {
     if constexpr (flat_options::pin_chunk_sub_blocks == 0) {
         return;
     }
     // (1 when off: the code below is compiled either way)
     constexpr uint32_t chunk_sub_blocks = flat_options::pin_chunk_sub_blocks ? flat_options::pin_chunk_sub_blocks : 1;
-    // an expert of at most this many sub-blocks is weight-bound: worth hiding under a hot chunk
-    constexpr uint32_t kColdSubBlocks = 2;
     if (schedule.entries < 2 || schedule.entries > flat_options::max_experts) {
         return;
     }
-    uint32_t hot = 0;
-    for (uint32_t entry = 1; entry < schedule.entries; ++entry) {
-        hot = schedule.sub_blocks[entry] > schedule.sub_blocks[hot] ? entry : hot;
-    }
+    // build_schedule already sorted by descending sub-blocks and counted them.
+    // Uniform inputs can skip the entire pinning path in constant time.
+    constexpr uint32_t hot = 0;
     const uint32_t hot_sub_blocks = schedule.sub_blocks[hot];
+    uint32_t cold_limit = 2;
     if constexpr (flat_options::pin_min_ratio > 0) {
-        uint32_t others = 0;
-        for (uint32_t entry = 0; entry < schedule.entries; ++entry) {
-            others += entry == hot ? 0 : schedule.sub_blocks[entry];
-        }
-        if (hot_sub_blocks * (schedule.entries - 1) < flat_options::pin_min_ratio * others) {
+        const uint32_t rest = schedule.total_sub_blocks - hot_sub_blocks;
+        const uint32_t peers = schedule.entries - 1;
+        // A split pays off at lower skew when both projections reuse the weights.
+        constexpr uint32_t relaxed = (flat_options::pin_min_ratio + 1) / 2;
+        constexpr uint32_t rows = flat_options::rows_per_sub_block;
+        const bool reuse = flat_options::down_weights_per_load && hot_sub_blocks * rows >= 512;
+        const uint32_t ratio = reuse ? relaxed : flat_options::pin_min_ratio;
+        if (hot_sub_blocks * peers < ratio * rest) {
             return;
+        }
+        // At 64 rows per block, allow three-block loads to cover a long tail.
+        if constexpr (rows == 64 && flat_options::down_weights_per_load && chunk_sub_blocks == 1) {
+            if (rest >= 5 * peers) {
+                cold_limit = 3;
+            }
         }
     }
     // the other experts in their new order: the cold ones first (they go between the hot chunks), then the larger ones
@@ -220,7 +226,7 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
     uint32_t cold = 0, other_count = 0;
     for (uint32_t pass = 0; pass < 2; ++pass) {
         for (uint32_t entry = 0; entry < schedule.entries; ++entry) {
-            if (entry != hot && (schedule.sub_blocks[entry] <= kColdSubBlocks) == (pass == 0)) {
+            if (entry != hot && (schedule.sub_blocks[entry] <= cold_limit) == (pass == 0)) {
                 others[other_count++] = entry;
                 cold += pass == 0;
             }
@@ -245,7 +251,7 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
         plain.expert[entry] = schedule.expert[entry];
     }
     constexpr uint32_t rows_per_sub_block = flat_options::rows_per_sub_block;
-    uint32_t placed = 0, hot_done = 0, next_other = 0;
+    uint32_t placed = 0, next_other = 0;
     auto put =
         [&](uint32_t source, uint32_t first_row, uint32_t tokens, uint32_t sub_blocks, uint32_t load, bool last_use) {
             schedule.expert[placed] = plain.expert[source];
@@ -256,30 +262,62 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
             schedule.last_use[placed] = last_use;
             ++placed;
         };
-    // the hot expert is load 0; other expert i (in the new order) is load 1 + i
-    auto put_other = [&](uint32_t i) {
-        const uint32_t source = others[i];
-        put(source, plain.first_row[source], plain.tokens[source], plain.sub_blocks[source], 1 + i, true);
+    // With two resident slots the hot expert uses one and each cold expert uses the other.
+    // If a second long run would be left at the end, give it a share of the cold loads.
+    // The second long run can prefetch into the last cold load's region. Its first
+    // cold load then reuses the first long run's region after that run retires.
+    uint32_t next_load = 0;
+    auto emit = [&](uint32_t source) {
+        schedule.load_expert[next_load] = plain.expert[source];
+        put(source, plain.first_row[source], plain.tokens[source], plain.sub_blocks[source], next_load++, true);
     };
-    for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
-        const uint32_t sub_blocks = hot_sub_blocks / chunks + (chunk < hot_sub_blocks % chunks ? 1 : 0);
-        const uint32_t tokens_left = plain.tokens[hot] - hot_done * rows_per_sub_block;
-        const uint32_t tokens =
-            tokens_left < sub_blocks * rows_per_sub_block ? tokens_left : sub_blocks * rows_per_sub_block;
-        put(hot, plain.first_row[hot] + hot_done * rows_per_sub_block, tokens, sub_blocks, 0, chunk + 1 == chunks);
-        hot_done += sub_blocks;
-        if (next_other < other_count) {
-            put_other(next_other++);
+    auto interleave = [&](uint32_t source, uint32_t groups, bool balance) {
+        const uint32_t load = next_load++;
+        schedule.load_expert[load] = plain.expert[source];
+        const uint32_t blocks = plain.sub_blocks[source];
+        uint32_t done = 0;
+        for (uint32_t group = 0; group < groups; ++group) {
+            // Evenly space rounding remainders across a pair of runs. Preserve the old
+            // front-loaded order when only one expert is split.
+            const uint32_t count = balance ? ((group + 1) * blocks + groups / 2) / groups - done
+                                           : blocks / groups + (group < blocks % groups ? 1 : 0);
+            const uint32_t left = plain.tokens[source] - done * rows_per_sub_block;
+            const uint32_t n = left < count * rows_per_sub_block ? left : count * rows_per_sub_block;
+            put(source, plain.first_row[source] + done * rows_per_sub_block, n, count, load, group + 1 == groups);
+            done += count;
+            if (group + 1 < groups) {
+                emit(others[next_other++]);
+            }
         }
+    };
+    uint32_t tail = cold;
+    if (chunk_sub_blocks == 1 && flat_options::down_weights_per_load && cold >= 2 && cold < other_count &&
+        plain.sub_blocks[others[cold]] >= 4) {
+        // Shortest cold runs first. Each intervening load adds at most one entry,
+        // so total entries stay below 2 * local_experts.
+        for (uint32_t j = 0; j < cold / 2; ++j) {
+            const uint8_t t = others[j];
+            others[j] = others[cold - 1 - j];
+            others[cold - 1 - j] = t;
+        }
+        const uint32_t second = others[tail++];
+        const uint32_t second_blocks = plain.sub_blocks[second];
+        const uint32_t total = hot_sub_blocks + second_blocks;
+        uint32_t share = (cold * second_blocks + total / 2) / total;
+        share = share < second_blocks ? share : second_blocks - 1;
+        const uint32_t first = cold - share < hot_sub_blocks ? cold - share : hot_sub_blocks - 1;
+        interleave(hot, first + 1, true);
+        interleave(second, share + 1, true);
+    } else {
+        interleave(hot, chunks, false);
     }
-    while (next_other < other_count) {
-        put_other(next_other++);
+    while (next_other < cold) {
+        emit(others[next_other++]);
+    }
+    while (tail < other_count) {
+        emit(others[tail++]);
     }
     schedule.entries = placed;
-    schedule.load_expert[0] = plain.expert[hot];
-    for (uint32_t i = 0; i < other_count; ++i) {
-        schedule.load_expert[1 + i] = plain.expert[others[i]];
-    }
     if (!assign_ring_regions(schedule)) {  // back to the plain order
         schedule.entries = plain.entries;
         for (uint32_t entry = 0; entry < plain.entries; ++entry) {
@@ -360,13 +398,46 @@ inline void load_schedule(ExpertSchedule& schedule, uint32_t args, uint32_t scra
     const uint32_t row_read_bytes = dram_aligned(row_bytes);
     // the ids after the counts row (host: schedule_scratch_bytes holds both, each rounded up)
     const uint32_t ids_l1 = scratch + row_read_bytes;
-    const auto counts_reader = TensorAccessor(flat_acc::counts, counts_address, row_bytes);
-    const auto regions_reader = TensorAccessor(flat_acc::regions, regions_address, row_bytes);
-    const auto ids_reader = TensorAccessor(flat_acc::ids, ids_address, ids_bytes);
-    noc_async_read(counts_reader.get_noc_addr(0), scratch, row_read_bytes);
-    noc_async_read(regions_reader.get_noc_addr(0), scratch + buffer_bytes, row_read_bytes);
-    noc_async_read(ids_reader.get_noc_addr(0), ids_l1, dram_aligned(ids_bytes));
-    noc_async_read_barrier();
+    const uint32_t ids_read_bytes = dram_aligned(ids_bytes);
+    if constexpr (flat_options::is_schedule_leader != 0) {
+        // Leader (x feeder 0, NCRISC on NOC0): reads schedule from DRAM once, then notifies all worker cores.
+        const auto counts_reader = TensorAccessor(flat_acc::counts, counts_address, row_bytes);
+        const auto regions_reader = TensorAccessor(flat_acc::regions, regions_address, row_bytes);
+        const auto ids_reader = TensorAccessor(flat_acc::ids, ids_address, ids_bytes);
+        noc_async_read(counts_reader.get_noc_addr(0), scratch, row_read_bytes);
+        noc_async_read(regions_reader.get_noc_addr(0), scratch + buffer_bytes, row_read_bytes);
+        noc_async_read(ids_reader.get_noc_addr(0), ids_l1, ids_read_bytes);
+        noc_async_read_barrier();
+        // Other workers can start weight traffic as soon as they see SCHED_READY.
+        // Keep this notification unicast too, so a NoC 0 multicast cannot overlap those reads.
+        const uint32_t ready_sem_addr = get_semaphore(flat_options::schedule_ready_sem);
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_sem_addr), 1);
+        const uint32_t num_recipients = get_common_arg_val<uint32_t>(0);
+        for (uint32_t i = 0; i < num_recipients; ++i) {
+            const uint32_t recipient_xy = get_common_arg_val<uint32_t>(i + 1);
+            noc_semaphore_inc(get_noc_addr(recipient_xy >> 16, recipient_xy & 0xFFFF, ready_sem_addr), 1);
+        }
+        noc_async_atomic_barrier();
+    } else {
+        // Non-leader cores wait for leader signal and pull the schedule from leader L1 (NCRISC scratch in CB 7).
+        volatile tt_l1_ptr uint32_t* schedule_ready =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(flat_options::schedule_ready_sem));
+        while (*schedule_ready == 0) {
+            invalidate_l1_cache();
+        }
+        invalidate_l1_cache();
+        constexpr uint32_t leader_xy = flat_options::schedule_leader_xy;
+        const uint32_t leader_scratch = schedule_scratch(ScratchOwner::Ncrisc);
+        noc_async_read(
+            get_noc_addr(leader_xy >> 16, leader_xy & 0xFFFF, leader_scratch),
+            scratch,
+            row_read_bytes + ids_read_bytes);
+        noc_async_read(
+            get_noc_addr(leader_xy >> 16, leader_xy & 0xFFFF, leader_scratch + buffer_bytes),
+            scratch + buffer_bytes,
+            row_read_bytes);
+        noc_async_read_barrier();
+    }
     volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     volatile tt_l1_ptr uint32_t* regions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + buffer_bytes);
     volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1);
@@ -378,6 +449,29 @@ inline void load_schedule(ExpertSchedule& schedule, uint32_t args, uint32_t scra
         [&](uint32_t expert) { return counts[ids[expert]]; },
         [&](uint32_t expert) { return regions[ids[expert]]; });
     pin_hot_expert(schedule);
+    if constexpr (get_named_compile_time_arg_val("alternate_unpinned_loads") != 0) {
+        // Alternate long and short loads only on long schedules with enough compute per load.
+        // These cutoffs separate the measured 4x4 GLM and Kimi 10K calls from the 2.5K and 5K calls.
+        // Leave split runs intact. Unsplit loads retire in order, so only their payload moves.
+        // Keep the shortest load at the tail.
+        constexpr uint32_t kMinSubBlocks = 64;
+        constexpr uint32_t kMinSubBlocksPerLoad = 3;
+        if (schedule.entries == schedule.loads && schedule.entries > 2 && schedule.total_sub_blocks >= kMinSubBlocks &&
+            schedule.total_sub_blocks >= kMinSubBlocksPerLoad * schedule.loads) {
+            for (uint32_t a = 1, b = schedule.entries - 2; a < b; a += 2, b -= 2) {
+                auto exchange = [&](auto& field) {
+                    const auto temp = field[a];
+                    field[a] = field[b];
+                    field[b] = temp;
+                };
+                exchange(schedule.tokens);
+                exchange(schedule.first_row);
+                exchange(schedule.expert);
+                exchange(schedule.load_expert);
+                exchange(schedule.sub_blocks);
+            }
+        }
+    }
     assign_ring_regions(schedule);  // (the plain order: always assignable)
 }
 

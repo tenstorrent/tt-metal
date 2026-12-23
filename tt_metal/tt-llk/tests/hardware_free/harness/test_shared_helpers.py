@@ -5,8 +5,11 @@
 import numpy as np
 import pytest
 import torch
+from helpers import constraints
+from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
+    get_valid_dest_accumulation_modes_unpack_to_dest,
     is_valid_quasar_dest_mode_conversion,
 )
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -27,15 +30,56 @@ def test_fp32_bits(value, bits):
 @pytest.mark.parametrize(
     "in_fmt, out_fmt",
     [
-        (DataFormat.Float32, DataFormat.Float32),
-        (DataFormat.Float32, DataFormat.Float16_b),
         (DataFormat.Int32, DataFormat.Int32),
         (DataFormat.UInt32, DataFormat.UInt8),
     ],
 )
-def test_get_valid_dest_accumulation_modes_32bit_input(in_fmt, out_fmt):
+def test_get_valid_dest_accumulation_modes_32bit_int_input(in_fmt, out_fmt):
     formats = InputOutputFormat(in_fmt, out_fmt)
     assert get_valid_dest_accumulation_modes(formats) == [DestAccumulation.Yes]
+
+
+@pytest.mark.parametrize(
+    "arch, out_fmt, modes",
+    [
+        (
+            ChipArchitecture.WORMHOLE,
+            DataFormat.Float16_b,
+            [DestAccumulation.No, DestAccumulation.Yes],
+        ),
+        (
+            ChipArchitecture.WORMHOLE,
+            DataFormat.Float32,
+            [DestAccumulation.No, DestAccumulation.Yes],
+        ),
+        (
+            ChipArchitecture.BLACKHOLE,
+            DataFormat.Float16,
+            [DestAccumulation.No, DestAccumulation.Yes],
+        ),
+        (
+            ChipArchitecture.QUASAR,
+            DataFormat.Float16_b,
+            [DestAccumulation.No, DestAccumulation.Yes],
+        ),
+        (ChipArchitecture.QUASAR, DataFormat.Float32, [DestAccumulation.Yes]),
+    ],
+)
+def test_get_valid_dest_accumulation_modes_float32_input(
+    monkeypatch, arch, out_fmt, modes
+):
+    # The unpacker converts Float32 to a 16-bit Src format, so a 16-bit Dest is valid.
+    # Quasar still needs a 32-bit Dest for a 32-bit output.
+    monkeypatch.setattr(constraints, "get_chip_architecture", lambda: arch)
+    formats = InputOutputFormat(DataFormat.Float32, out_fmt)
+    assert get_valid_dest_accumulation_modes(formats) == modes
+
+
+def test_get_valid_dest_accumulation_modes_unpack_to_dest_float32_input():
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b)
+    assert get_valid_dest_accumulation_modes_unpack_to_dest(formats) == [
+        DestAccumulation.Yes
+    ]
 
 
 def test_quasar_dest_sync_modes():

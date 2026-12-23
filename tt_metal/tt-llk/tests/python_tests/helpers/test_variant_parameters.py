@@ -225,8 +225,9 @@ class SFPU_BCAST_DIM(TemplateParameter):
     ``quasar/eltwise_binary_sfpu_quasar_test.cpp``.
 
     Distinct from :class:`BROADCAST_TYPE`, which selects unpack-A broadcast on
-    the pairing kernel. ``None_`` is unused by the 3-tile kernel; pairing and
-    add_top_row pass it so every binary-SFPU variant emits the same CSV column.
+    the pairing kernel. ``None_`` is unused by the bcast kernel (whose 3 to 5 tile
+    layout follows ``SFPU_BCAST_NORMALIZE``); pairing and add_top_row pass it so every
+    binary-SFPU variant emits the same CSV column.
     """
 
     sfpu_bcast_dim: BroadcastType = BroadcastType.None_

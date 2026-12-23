@@ -131,7 +131,7 @@ export interface FabricSettings {
     host_rank: number | null;
 }
 
-export type FabricConfig = "disabled" | "fabric_1d_neighbor_exchange" | "fabric_1d" | "fabric_1d_ring" | "fabric_2d" | "fabric_2d_torus_x" | "fabric_2d_torus_y" | "fabric_2d_torus_xy" | "custom" | "mgd_default" | "fabric_all_to_all";
+export type FabricConfig = "disabled" | "fabric_1d_neighbor_exchange" | "fabric_1d" | "fabric_1d_ring" | "fabric_2d" | "fabric_2d_torus_x" | "fabric_2d_torus_y" | "fabric_2d_torus_xy" | "custom" | "mgd_default";
 
 export type FabricReliabilityMode = "strict_system_health_setup_mode" | "relaxed_system_health_setup_mode" | "dynamic_reconfiguration_setup_mode";
 
@@ -145,7 +145,7 @@ export interface FabricRouterConfig {
     max_packet_payload_size_bytes: number | null;
 }
 
-export type Topology = "neighborexchange" | "linear" | "ring" | "mesh" | "torus" | "alltoall";
+export type Topology = "neighborexchange" | "linear" | "ring" | "mesh" | "torus";
 
 export interface L1Range {
     address: number;
@@ -262,7 +262,7 @@ export interface LocalChip {
     routers: Router[];
 }
 
-export type ZPortRole = "none" | "intermesh_boundary" | "express_chord";
+export type ZPortRole = "none" | "boundary" | "express_chord";
 
 export interface LocalSync {
     master: string;

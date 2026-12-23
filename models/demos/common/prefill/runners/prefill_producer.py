@@ -449,10 +449,10 @@ def _completion_layers_per_chunk(kv_table) -> int:
 
 
 def _completion_layer_bound(chunk_layers: int) -> int:
-    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash). A looped
-    model's later passes ack under ids past its layers (pass_schedule.loop_ack_id), which the axis also covers."""
-    bound = NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
-    return bound if PASS_SCHEDULE is None else max(bound, PASS_SCHEDULE.ack_id_bound)
+    """A shortened run still labels MTP after the full pass schedule. Count only the records it sends."""
+    extras = chunk_layers - NUM_ACK_LAYERS
+    base = len(PASS_SCHEDULE) if extras and PASS_SCHEDULE is not None else NUM_LAYERS
+    return base + extras
 
 
 def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
