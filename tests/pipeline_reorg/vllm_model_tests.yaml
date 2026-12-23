@@ -330,6 +330,26 @@
 
 # ── Qwen 3.8 ───────────────────────────────────────────────────────
 
+- name: "Qwen3.6-35B-A3B"
+  model: Qwen/Qwen3.6-35B-A3B
+  coherence-test: true
+  server-timeout: 45
+  benchmark-timeout: 10
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 268435456, "l1_small_size": 24576}'
+  additional-server-args: "--max_num_seqs 1 --async-scheduling"
+  default-chat-template-kwargs: '{"enable_thinking": false}'
+  extra-env: "TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.6-35B-A3B"
+  multimodal: true
+  skus:
+    bh_quietbox_2:
+      timeout: 70
+      tier: 1
+  owner_id: U08FBKRKTB8
+  team: models
+  budget_type: vllm
+
 - name: "Qwen3.8-27B (multimodal B=1)"
   model: Qwen/Qwen3.8-27B
   coherence-test: true
