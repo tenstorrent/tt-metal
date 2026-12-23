@@ -26,11 +26,14 @@ struct TilizeCase {
 
 std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
     const TilizeCase& c = info.param;
+    const char* format = "_fp16b";
+    if (c.fp32_l1) {
+        format = "_fp32in";
+    } else if (c.fp32) {
+        format = "_fp32";
+    }
     return std::string(c.untilize ? "untilize" : "tilize") + "_b" + std::to_string(c.block) +
-           (c.untilize ? "_f" + std::to_string(c.full) : "") +
-           (c.fp32_l1 ? "_fp32in"
-            : c.fp32  ? "_fp32"
-                      : "_fp16b") +
+           (c.untilize ? "_f" + std::to_string(c.full) : "") + format +
            (c.entry > 1 ? "_e" + std::to_string(c.entry) : "");
 }
 
