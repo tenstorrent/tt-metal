@@ -314,7 +314,7 @@ All of them run `memory_efficient` (gradient checkpointing).
 
 ## Bringing up a model
 
-A bring-up makes a model ttml.training trains, and a training server offers, from a package of its own. It delivers,
+A bring-up makes a model ttml.jobs trains, and a training server offers, from a package of its own. It delivers,
 registered from its plug-in (see [Plug-ins](#plug-ins)):
 
 1. **The model** on ttml modules: per-projection LoRA on fused layers (so adapters map to HF names), tensor-parallel

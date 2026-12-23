@@ -6,7 +6,7 @@
 
 A bring-up delivers, from a package outside ttml: the model on ttml modules, its HF translation
 (``ttml.models.register_hf_model``: the config, the model, the layout, the tensor-parallel check), presets for the
-hardware and methods it trains on (``ttml.training.register_preset``), and any components of its own (a model or
+hardware and methods it trains on (``ttml.jobs.register_preset``), and any components of its own (a model or
 dataset provider, a loss, an optimizer), all registered from its plug-in. ``check_bringup`` checks them on a
 checkpoint of the model, and reports each check:
 
@@ -20,7 +20,7 @@ checkpoint of the model, and reports each check:
   into it; and with that adapter, its logits match ``peft``'s on the ``transformers`` model (when ``peft`` is
   installed). The ``transformers`` model is held in float32 in host memory: 4 bytes a parameter.
 
-    python -m ttml.training.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model [--device]
+    python -m ttml.jobs.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model [--device]
 
 A bring-up's own CI then runs each of its presets at its limits on its hardware, as
 ``tests/e2e/test_training_presets.py`` does for the built-in ones.
@@ -352,7 +352,7 @@ def report(checks: Sequence[Check]) -> str:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m ttml.training.bringup", description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(prog="python -m ttml.jobs.bringup", description=__doc__.split("\n\n")[0])
     parser.add_argument("hf_dir", help="a HuggingFace checkpoint of the model")
     parser.add_argument(
         "--model-name", default=None, help="the name its presets cover (by default hf_dir: covered by hf_config)"
