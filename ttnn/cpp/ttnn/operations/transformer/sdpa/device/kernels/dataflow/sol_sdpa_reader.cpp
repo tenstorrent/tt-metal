@@ -409,6 +409,7 @@ void kernel_main() {
     constexpr uint32_t mcast_ack_sem_id = get_named_compile_time_arg_val("mcast_ack_sem_id");
     constexpr uint32_t mcast_recv_sem_id = get_named_compile_time_arg_val("mcast_recv_sem_id");
     constexpr uint32_t mcast_valid_sem_id = get_named_compile_time_arg_val("mcast_valid_sem_id");
+    constexpr bool use_direct_passes = get_named_compile_time_arg_val("use_direct_passes") == 1;
 
     constexpr uint32_t kC = C_t * 32;
     constexpr uint32_t num_pooled_chunks = (nb + kC - 1u) / kC;
@@ -462,15 +463,26 @@ void kernel_main() {
     // Per-core runtime args.
     uint32_t argidx = 0;
     const uint32_t core_idx = get_arg_val<uint32_t>(argidx++);
-    const uint32_t head_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t head_stride = get_arg_val<uint32_t>(argidx++);
-    const uint32_t q_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t q_stride = get_arg_val<uint32_t>(argidx++);
-    const uint32_t waves_per_pass = get_arg_val<uint32_t>(argidx++);
     const uint32_t mc_meta = get_arg_val<uint32_t>(argidx++);
     const uint32_t mc_leader = get_arg_val<uint32_t>(argidx++);
     const uint32_t mc_seg0 = get_arg_val<uint32_t>(argidx++);
     const uint32_t mc_seg1 = get_arg_val<uint32_t>(argidx++);
+    uint32_t total_passes = 0u;
+    uint32_t direct_rt_base = 0u;
+    [[maybe_unused]] uint32_t fb_head_start = NH;
+    [[maybe_unused]] uint32_t fb_head_stride = 1u;
+    [[maybe_unused]] uint32_t fb_q_start = 0u;
+    [[maybe_unused]] uint32_t fb_q_stride = 1u;
+    if constexpr (use_direct_passes) {
+        total_passes = get_arg_val<uint32_t>(argidx++);
+        direct_rt_base = argidx;
+        argidx += 2u * total_passes;
+    } else {
+        fb_head_start = get_arg_val<uint32_t>(argidx++);
+        fb_head_stride = get_arg_val<uint32_t>(argidx++);
+        fb_q_start = get_arg_val<uint32_t>(argidx++);
+        fb_q_stride = get_arg_val<uint32_t>(argidx++);
+    }
     const bool mcast_enabled = (mc_meta & 1u) != 0u;
     const bool mcast_is_leader = ((mc_meta >> 1u) & 1u) != 0u;
     const uint32_t mcast_n_followers = (mc_meta >> 2u) & 0x3Fu;
@@ -600,8 +612,16 @@ void kernel_main() {
     const volatile tt_l1_ptr uint32_t* thresh_bits_l1 =
         reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(thresh_l1_addr);
 
-    const uint32_t n_passes = sol_work::compute_head_n_passes(nb, q_stride, resident_slots);
-    const uint32_t q_count = sol_work::compute_core_total_q(nb, q_start, q_stride, n_passes, waves_per_pass);
+    [[maybe_unused]] uint32_t fb_n_passes = 0u;
+    [[maybe_unused]] uint32_t fb_q_count = 0u;
+    if constexpr (!use_direct_passes) {
+        fb_n_passes = sol_work::compute_head_n_passes(nb, fb_q_stride, resident_slots);
+        fb_q_count = sol_work::compute_core_total_q(nb, fb_q_start, fb_q_stride);
+        if (fb_q_count > 0u && fb_head_start < NH) {
+            const uint32_t n_heads = 1u + (NH - 1u - fb_head_start) / fb_head_stride;
+            total_passes = n_heads * fb_n_passes;
+        }
+    }
 
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
     auto read_clk = []() -> uint32_t {
@@ -611,24 +631,36 @@ void kernel_main() {
              prof_fetch_v = 0, prof_batches = 0, prof_blocks = 0;
 #endif
 
-    for (uint32_t h = head_start; h < NH; h += head_stride) {
-        if (q_count == 0u) {
+    uint32_t loaded_h = 0xFFFFFFFFu;
+    [[maybe_unused]] uint32_t fb_h = fb_head_start;
+    [[maybe_unused]] uint32_t fb_pass = 0u;
+    for (uint32_t pidx_outer = 0; pidx_outer < total_passes; ++pidx_outer) {
+        uint32_t h = 0u;
+        uint16_t pass_qbs[kMaxResidentSlots];
+        uint32_t n_res = 0u;
+        if constexpr (use_direct_passes) {
+            const uint32_t w0 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer);
+            const uint32_t w1 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer + 1u);
+            n_res = sol_work::build_pass_qbs_direct(w0, w1, h, pass_qbs);
+        } else {
+            h = fb_h;
+            n_res = sol_work::build_pass_qbs_cyclic(fb_q_count, fb_q_start, fb_q_stride, fb_n_passes, fb_pass, pass_qbs);
+            if (++fb_pass == fb_n_passes) {
+                fb_pass = 0u;
+                fb_h += fb_head_stride;
+            }
+        }
+        if (n_res == 0u) {
             continue;
         }
-
-        // Load head h's thresholds page ([nb_pad] float32 raw dot-product units) once per head.
-        noc.async_read(
-            thresholds_reader, CoreLocalMem<uint32_t>(thresh_l1_addr), thresholds_page_bytes, {.page_id = h}, {});
-        noc.async_read_barrier();
-        invalidate_l1_cache();
-
-        for (uint32_t pass = 0; pass < n_passes; ++pass) {
-            uint16_t pass_qbs[kMaxResidentSlots];
-            const uint32_t n_res =
-                sol_work::build_pass_qbs(nb, q_start, q_stride, n_passes, waves_per_pass, pass, pass_qbs);
-            if (n_res == 0u) {
-                continue;
-            }
+        if (h != loaded_h) {
+            // Load head h's thresholds page ([nb_pad] float32 raw dot-product units) whenever head changes.
+            noc.async_read(
+                thresholds_reader, CoreLocalMem<uint32_t>(thresh_l1_addr), thresholds_page_bytes, {.page_id = h}, {});
+            noc.async_read_barrier();
+            invalidate_l1_cache();
+            loaded_h = h;
+        }
 
             // Precompute per-slot Q metadata and load Q blocks into cb_q_in once for this pass.
             uint32_t slot_q_global_blk[kMaxResidentSlots];
@@ -1148,7 +1180,6 @@ void kernel_main() {
                 }
             }
             ring_arrived_all = true;
-        }
     }
 
     // Write per-core {kept_cells, total_cells} to density_stats row core_idx if requested.
