@@ -56,7 +56,9 @@ set(TTNN_OP_EXPERIMENTAL_CCL_SRCS
     matmul_reduce_scatter_async/device/matmul_reduce_scatter_async_program_factory.cpp
     reduce_scatter_minimal_async/reduce_scatter_minimal_async.cpp
     reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_op_device_operation.cpp
+    reduce_scatter_minimal_async/device/reduce_scatter_line_program_factory.cpp
     reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp
+    reduce_scatter_minimal_async/device/reduce_scatter_ring_program_factory.cpp
     reduce_scatter_minimal_direct/reduce_scatter_minimal_direct.cpp
     matmul_reduce_scatter_prefill/matmul_reduce_scatter_prefill.cpp
     matmul_reduce_scatter_prefill/device/matmul_reduce_scatter_prefill_device_operation.cpp

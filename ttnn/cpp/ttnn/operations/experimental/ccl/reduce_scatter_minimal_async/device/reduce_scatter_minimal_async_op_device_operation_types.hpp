@@ -24,11 +24,8 @@ namespace ttnn::experimental::prim {
 // Kernel indices of the reduce-scatter reader and writer inside a ProgramDescriptor. A Program built from the
 // descriptor uses the same indices as kernel handles, which is how cache-hit overrides find the common args.
 struct ReduceScatterDescriptorArtifacts {
-    static constexpr size_t no_kernel = static_cast<size_t>(-1);
     size_t reader_kernel_index = 0;
     size_t writer_kernel_index = 0;
-    // Set by the line builder; the ring builder leaves it unset.
-    size_t reduce_kernel_index = no_kernel;
 };
 
 struct ReduceScatterMinimalAsyncParams {
@@ -50,6 +47,11 @@ struct ReduceScatterMinimalAsyncParams {
 
     std::optional<ttnn::MeshShape> mesh_shape;
     std::vector<tt::tt_fabric::FabricNodeId> fabric_nodes;
+
+    // The barrier the kernels run at startup, or null: persistent buffers need none.
+    const GlobalSemaphore* startup_barrier_semaphore() const {
+        return barrier_semaphore.has_value() && !using_persistent_buffers ? &*barrier_semaphore : nullptr;
+    }
 
     // Compile-time attributes drive the default program-cache reflection hash and the canonical key. The semaphore
     // and barrier addresses are deliberately left out (only the barrier's presence is keyed): callers cycle them, so
