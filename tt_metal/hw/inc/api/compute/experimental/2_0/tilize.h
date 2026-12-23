@@ -94,6 +94,13 @@ ALWI void tilize_block(
     std::uint32_t output_tile_index = 0) {
     static_assert(is_legal_tile_shape(InShape), "tilize_block: illegal input tile shape.");
     static_assert(is_legal_tile_shape(OutShape), "tilize_block: illegal output tile shape.");
+    // The input is row-major: when input_tile_index + block is the width tilize_init set up, the block reads the first
+    // input_tile_index + block tile-sized chunks of in.
+    UNPACK(({
+        LLK_ASSERT(
+            check_memory_access(in, TileOffset{0}, input_tile_index + block) != AccessValidity::Invalid,
+            "tilize_block: in tiles fail the operand's bounds check");
+    }));
     // Unpack the whole block into srcA first (mirrors llk_unpack_tilize_block), then drain via math+pack.
     for (std::uint32_t t = 0; t < block; t++) {
         UNPACK((llk_unpack_tilize<LLKOperand<InFormat, InShape>::descriptor, is_fp32_dest_acc_en>(

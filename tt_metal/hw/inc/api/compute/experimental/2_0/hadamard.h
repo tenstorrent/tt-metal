@@ -38,7 +38,7 @@ ALWI void hadamard_h128_init(
         LLK_ASSERT(
             get_operand_src_format(get_operand_id(in_cb_id)) == static_cast<std::uint32_t>(FH),
             "Hadamard H128 unpack requires the input format to match h16");
-        llk_unpack_hadamard_h128_init<h16_descriptor>(h16.l1_address);
+        llk_unpack_hadamard_h128_init<h16_descriptor>(experimental::detail::tile_address(h16, 0));
     }));
 
     MATH((llk_math_pack_sync_init<fp32_dest_acc_en>()));
@@ -69,7 +69,7 @@ ALWI void hadamard_h128_init_short(
         LLK_ASSERT(
             get_operand_src_format(get_operand_id(in_cb_id)) == static_cast<std::uint32_t>(FH),
             "Hadamard H128 unpack requires the input format to match h16");
-        llk_unpack_hadamard_h128_init<h16_descriptor>(h16.l1_address);
+        llk_unpack_hadamard_h128_init<h16_descriptor>(experimental::detail::tile_address(h16, 0));
     }));
     MATH((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
     pack_reconfig_data_format<true, fp32_dest_acc_en>(out_cb_id);

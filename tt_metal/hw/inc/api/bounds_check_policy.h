@@ -9,8 +9,8 @@
 /**
  * @brief The bounds check of a LocalTensorAccessor or a Scratchpad.
  *
- * Pass it to the constructor. It applies to every access through the object: element access, scoped_lock() and NoC
- * transfers.
+ * Pass it to the constructor. It applies to every access through the object: element access, scoped_lock(), NoC
+ * transfers, and the LLK operands that operand() makes.
  * @code
  *   LocalTensorAccessor<uint32_t> in(tensor::in);                            // BoundsCheckPolicy::Default
  *   LocalTensorAccessor<uint32_t> out(tensor::out, BoundsCheckPolicy::Off);  // no bounds check

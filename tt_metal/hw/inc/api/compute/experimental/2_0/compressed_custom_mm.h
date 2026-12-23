@@ -85,6 +85,12 @@ ALWI void compressed_custom_mm_block(
     SAN_HOOK(unsupported());
     static_assert(experimental::is_legal_tile_shape(S0), "Illegal activation tile shape");
     static_assert(experimental::is_legal_tile_shape(S1), "Illegal weight tile shape");
+    // The block reads kt_dim consecutive tiles of in0. in1 is not checked: its compressed tiles vary in size.
+    UNPACK(({
+        LLK_ASSERT(
+            check_memory_access(in0, TileOffset{0}, kt_dim) != AccessValidity::Invalid,
+            "compressed_custom_mm_block: in0 tiles fail the operand's bounds check");
+    }));
     UNPACK((_llk_unpack_AB_compressed_custom_mm_(in1.l1_address, in0.l1_address, base_address_meta, kt_dim, ct_dim)));
     MATH((llk_math_compressed_custom_mm_impl<layout>(base_address_meta, dst_index, kt_dim, ct_dim)));
 }
@@ -98,6 +104,7 @@ ALWI void compressed_custom_mm_block(
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1) {
     SAN_HOOK(unsupported());
+    // in1 is not checked: its compressed tiles vary in size.
     UNPACK(({
         const auto in0_id = get_operand_id(in0_cb_id);
         _llk_unpack_AB_compressed_custom_mm_(

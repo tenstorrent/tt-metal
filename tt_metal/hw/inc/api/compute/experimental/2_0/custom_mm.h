@@ -254,6 +254,15 @@ ALWI void custom_mm_block(
     static_assert(experimental::is_legal_tile_shape(S1), "Illegal weight tile shape");
     constexpr std::uint32_t in0_tile_size = experimental::tile_stride_words(F0, S0);
     constexpr std::uint32_t in1_tile_size = experimental::tile_stride_words(F1, S1);
+    // The block reads kt_dim * ct_dim consecutive tiles of in1 and kt_dim consecutive tiles of in0.
+    UNPACK(({
+        LLK_ASSERT(
+            check_memory_access(in1, TileOffset{in1_tile_index}, kt_dim * ct_dim) != AccessValidity::Invalid,
+            "custom_mm_block: in1 tiles fail the operand's bounds check");
+        LLK_ASSERT(
+            check_memory_access(in0, TileOffset{in0_tile_index}, kt_dim) != AccessValidity::Invalid,
+            "custom_mm_block: in0 tiles fail the operand's bounds check");
+    }));
     UNPACK((_llk_unpack_AB_custom_mm_<read_transposed>(
         in1.l1_address, in0.l1_address, in1_tile_index, in0_tile_index, in1_tile_size, in0_tile_size, kt_dim, ct_dim)));
     MATH((llk_math_custom_mm<layout, finalize, experimental::LLKOperand<F0, S0>::descriptor>(
@@ -277,6 +286,10 @@ ALWI void custom_mm_block(
     SAN_HOOK(unsupported());
     constexpr std::uint32_t in1_tile_size = experimental::tile_stride_words(F1, S1);
     UNPACK(({
+        // The block reads kt_dim * ct_dim consecutive tiles of in1.
+        LLK_ASSERT(
+            check_memory_access(in1, TileOffset{in1_tile_index}, kt_dim * ct_dim) != AccessValidity::Invalid,
+            "custom_mm_block: in1 tiles fail the operand's bounds check");
         const auto in0_id = get_operand_id(in0_cb_id);
         const auto& in0 = get_local_cb_interface(in0_id);
         _llk_unpack_AB_custom_mm_<read_transposed>(
