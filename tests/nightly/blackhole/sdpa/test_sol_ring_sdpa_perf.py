@@ -143,7 +143,7 @@ def _sol_compute_config(arch, *, lofi: bool):
     else:
         fp32_acc = not lofi
     approx_env = os.environ.get("SOL_PERF_EXP_APPROX")
-    exp_approx = (approx_env == "1") if approx_env is not None else False
+    exp_approx = (approx_env == "1") if approx_env is not None else lofi
     ckc = ttnn.init_device_compute_kernel_config(
         arch,
         math_fidelity=ttnn.MathFidelity.LoFi if lofi else ttnn.MathFidelity.HiFi2,

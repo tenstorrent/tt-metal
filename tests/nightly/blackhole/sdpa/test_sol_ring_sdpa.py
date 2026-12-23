@@ -138,13 +138,13 @@ class SolRingCase:
             compute_with_storage_grid_size=rt.sdpa_compute_grid,
             q_chunk_size=BLOCK_SIZE,
             k_chunk_size=k_chunk,
-            exp_approx_mode=False,
+            exp_approx_mode=lofi,
             matmul_math_fidelity=ttnn.MathFidelity.LoFi if lofi else None,
         )
         self.compute_kernel_config = ttnn.init_device_compute_kernel_config(
             dev.arch(),
             math_fidelity=ttnn.MathFidelity.LoFi if lofi else ttnn.MathFidelity.HiFi2,
-            math_approx_mode=False,
+            math_approx_mode=lofi,
             fp32_dest_acc_en=not lofi,
             packer_l1_acc=False,
         )

@@ -313,8 +313,9 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.kt_in = tile_cb(2u * kv_slot_tiles, k_tile_size, k_df);
         l.v_in = tile_cb(2u * kv_slot_tiles, v_tile_size, v_df);
         l.qkt_im = tile_cb(qk_cap, bf16_tile_size, bf16_df);
-        // Compact output accumulator to BF16 (saves 16 KB/slot); keep sum_in in FP32 to prevent BF16 swallowing bias.
-        l.prev_out = tile_cb(out_cap, bf16_tile_size, bf16_df);
+        // Keep prev_out and sum_in in FP32 so long-sequence (5s/10s/15s) L1-acc stays well below RMSE<=0.01
+        // (while dynamic Step 1+3 sub-grouping fits 16 resident slots -> 1 pass at 5s, 2 passes at 15s).
+        l.prev_out = tile_cb(out_cap, state_tile_size, state_df);
         l.sum_in = tile_cb(stats_cap, state_tile_size, state_df);
         l.max_in = tile_cb(stats_cap, bf16_tile_size, bf16_df);
         l.max_scratch = tile_cb(group_stats_cap, bf16_tile_size, bf16_df);

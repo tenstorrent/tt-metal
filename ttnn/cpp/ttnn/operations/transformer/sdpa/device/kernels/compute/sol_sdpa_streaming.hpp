@@ -376,6 +376,7 @@ template <
     uint32_t cb_sum_in,
     uint32_t cb_prev_out>
 static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, kMaxMembers>& st, const bool final) {
+    bool pv_pack_fmt = false;
     if (st.uu > 0) {
         tile_regs_commit();
         tile_regs_wait();
@@ -451,7 +452,6 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
             if (acc_on) {
                 PACK((llk_pack_reconfig_l1_acc(0)));
             }
-            sdpa_maybe_pack_reconfig_data_format<cb_sum_in, cb_qkt_im>();
         }
 
 #if EXP_APPROX_MODE
@@ -465,8 +465,14 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         st.uu_tiles = 0;
         st.batch_completes = false;
         ++st.batch_idx;
+
+        if (st.s6_next < st.n_done && (final || static_cast<uint32_t>(st.cbatch[st.s6_next]) + 1u < st.batch_idx)) {
+            sdpa_maybe_pack_reconfig_data_format<cb_sum_in, cb_prev_out>();
+            pv_pack_fmt = true;
+        } else {
+            sdpa_maybe_pack_reconfig_data_format<cb_sum_in, cb_qkt_im>();
+        }
     }
-    bool pv_pack_fmt = false;
     while (st.s6_next < st.n_done && (final || static_cast<uint32_t>(st.cbatch[st.s6_next]) + 1u < st.batch_idx)) {
         const uint32_t g = st.s6_next;
         if (!pv_pack_fmt) {

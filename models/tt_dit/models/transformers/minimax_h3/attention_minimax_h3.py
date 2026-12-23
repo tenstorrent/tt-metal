@@ -327,7 +327,7 @@ class MiniMaxH3Attention(Module):
         self._sol_compute_kernel_config_lofi = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
             math_fidelity=ttnn.MathFidelity.LoFi,
-            math_approx_mode=False,
+            math_approx_mode=True,
             fp32_dest_acc_en=False,
             packer_l1_acc=False,
         )
@@ -839,7 +839,7 @@ class MiniMaxH3Attention(Module):
             compute_with_storage_grid_size=ttnn.CoreCoord(*worker_grid),
             q_chunk_size=SOL_BLOCK,
             k_chunk_size=cfg.k_chunk_for(rows),
-            exp_approx_mode=False,
+            exp_approx_mode=cfg.low_precision,
             matmul_math_fidelity=ttnn.MathFidelity.LoFi if cfg.low_precision else None,
         )
         compute_kernel_config = (
