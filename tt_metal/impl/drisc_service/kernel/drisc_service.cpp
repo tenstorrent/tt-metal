@@ -561,8 +561,7 @@ __attribute__((noinline, optimize("Os"))) void service_boot() {
     for (uint32_t i = 0; i < abi::BANK_ENDPOINTS; i++) {
         bank_noc_xy_addr[i] = command_block->header.bank_noc_xy_addr[i];
     }
-    // Read-check managed MPFE ports (free-tile seat only); resets to 0 if left non-zero by a prior crash.
-    mpfe_boot_check();
+    mpfe_boot_reset();
     command_block->header.build.magic = build_block.magic;
     command_block->header.build.abi_version = build_block.abi_version;
     command_block->header.state = abi::SERVICE_RUNNING;
