@@ -363,16 +363,18 @@
 
     mpirun --bind-to none --pernode --tag-output bash -lc '
       set -eo pipefail
+      rc=0
       export OMP_NUM_THREADS=$(nproc)
       T=models/demos/deepseek_v3_d_p/tests
       # (the block perf gate, test_moe_block_perf, runs in the MoE perf leg below, on the 14 kW pool its baselines are cut on)
-      python3 -m pytest $T/moe_block/test_moe_block_models.py -k "kimi_k3-8x4-5120 and not weka and not eager and not test_moe_block_perf" -vvv --tb=short
-      python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_skew -k "(dsv41_flash-8x4-5120 or mistral_large_4-8x4-5120 or minimax_m4-8x4-5120) and not real" -vvv --tb=short -rs | tee /tmp/moe_skew_8x4.out
-      grep -qE "(^|[^0-9])3 passed" /tmp/moe_skew_8x4.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/moe_skew_8x4.out
-      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 4 $T/moe_block/test_moe_block_models.py::test_moe_block_skew -k "(glm53-xy4 and packed) or kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800)"
+      python3 -m pytest $T/moe_block/test_moe_block_models.py -k "kimi_k3-8x4-5120 and not weka and not eager and not test_moe_block_perf" -vvv --tb=short || rc=1
+      python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_skew -k "(dsv41_flash-8x4-5120 or mistral_large_4-8x4-5120 or minimax_m4-8x4-5120) and not real" -vvv --tb=short -rs | tee /tmp/moe_skew_8x4.out || rc=1
+      grep -qE "(^|[^0-9])3 passed" /tmp/moe_skew_8x4.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/moe_skew_8x4.out || rc=1
+      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 4 $T/moe_block/test_moe_block_models.py::test_moe_block_skew -k "(glm53-xy4 and packed) or kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800)" || rc=1
+      exit $rc
     '
   test_type: moe_block_tests
-  test_tags: [kimi_k3, kimi_k3_1, glm_5_3, mistral_large_4, moe]
+  test_tags: [gu_unpack_ci, kimi_k3, kimi_k3_1, glm_5_3, mistral_large_4, moe]
   test_group: module
   skus:
     bh_sc1:
@@ -1495,6 +1497,7 @@
 - name: "(GLM-5.3-744B) MTP KV share disaggregated prefill 8x[4,4] [RING,RING] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 1 + batch 4, SC4"
   cmd: |
     set -euo pipefail
+    rc=0
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
     if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
@@ -1504,13 +1507,14 @@
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 90 * 60 ))  # the bh_sc4 timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     echo "===== [1/2] (GLM-5.3-744B) MTP KV share 8x[4,4] [RING,RING] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 1 ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share || rc=1
     echo "===== [2/2] (GLM-5.3-744B) MTP KV share 8x[4,4] [RING,RING] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 4 (packed) ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share_packed || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share_packed || rc=1
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
+    if [ "$rc" -ne 0 ]; then exit "$rc"; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
-  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc4_perf]
+  test_tags: [gu_unpack_ci, glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc4_perf]
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -1604,6 +1608,7 @@
 - name: "(GLM-5.3-744B) MTP KV share disaggregated prefill 2x[4,4] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 1 + batch 4, SC1"
   cmd: |
     set -euo pipefail
+    rc=0
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
     if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
@@ -1613,13 +1618,14 @@
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 100 * 60 ))  # the bh_sc1_high_power timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     echo "===== [1/2] (GLM-5.3-744B) MTP KV share 2x[4,4] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 1 ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1_4x4 --variant mtp_kv_share || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1_4x4 --variant mtp_kv_share || rc=1
     echo "===== [2/2] (GLM-5.3-744B) MTP KV share 2x[4,4] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 4 (packed) ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1_4x4 --variant mtp_kv_share_packed || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1_4x4 --variant mtp_kv_share_packed || rc=1
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
+    if [ "$rc" -ne 0 ]; then exit "$rc"; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
-  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc1_runner]
+  test_tags: [gu_unpack_ci, glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc1_runner]
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
@@ -1758,9 +1764,10 @@
 # [1/2] acks through the completion router; [2/2] runs the same request packed, as the SC1 L24 leg does: four
 # 2,560-token chunks per forward (kimi_k3_1_packed.json), traced with D2H acks from each stage leader's chips, against
 # the same golden. Each is gated at every probe on kimi_k3_1/sc4_rr{,_packed}.
-- name: "(Kimi-K3.1) disaggregated prefill 8x[4,4] [RING,RING] KV accuracy 8k@2.5k + perf 1M@2.5k, SC4"
+- name: "(Kimi-K3) disaggregated prefill 8x[4,4] KV accuracy 55k@2.5k + perf 1M@2.5k, SC4"
   cmd: |
     set -euo pipefail
+    rc=0
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
     if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
@@ -1770,23 +1777,18 @@
     export TABLE_WAIT_SECS=2400 PREFILL_STALL_SECS=600
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 120 * 60 ))  # the bh_sc4 timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
-    echo "===== [1/3] (Kimi-K3.1) [RING,RING] prefill KV accuracy 8k@2.5k + perf 1M@2.5k, one chunk per forward ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr || exit $?
-    echo "===== [2/3] (Kimi-K3.1) [RING,RING] packed prefill KV accuracy 8k@2.5k + perf 1M@2.5k, four chunks per forward ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant packed || exit $?
-    echo "===== [3/3] (Kimi-K3.1) [RING,RING] DFlash2 prefill KV accuracy 8k@2.5k + perf 1M@2.5k, one chunk per forward ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant dflash || exit $?
+    echo "===== [1/2] (Kimi-K3) prefill KV accuracy 55k@2.5k + perf 1M@2.5k, one chunk per forward ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3 sc4 || rc=1
+    echo "===== [2/2] (Kimi-K3) packed prefill KV accuracy 55k@2.5k + perf 1M@2.5k, four chunks per forward ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3 sc4 --variant packed || rc=1
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
-    echo "===== all three runs passed ====="
-  test_type: k31_prefill_runner_93l
-  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed, dflash]
+    if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+    echo "===== both runs passed ====="
+  test_type: k3_prefill_runner_93l
+  test_tags: [gu_unpack_ci, kimi_k3, k3_runner, runner, kv_cache, k3_packed]
   test_group: disagg_prefill
   skus:
     bh_sc4:
-      # On tray halves [1/3] took ~12 min warm, packed [2/3] about as long, and DFlash2 [3/3] ~14 min warm
-      # (plus cold drafter weight cache on miss); 120 leaves room for all three runs including a cold Weka cache
-      # of the verifier and drafter weights (all three read the TP-axis-0 cache).
-      # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 90 (GLM-5.3) + 62 (K3) + 120 (K3.1) = 272 of 380.
       timeout: 120
       tier: 1
       release_ready: false
@@ -1796,13 +1798,14 @@
   sp_config: sc4
 
 
-# Kimi-K3 and Kimi-K3.1, run as the GLM-5.3 SC1 job above: 93 layers do not fit one Galaxy, so the two stages are sc4's first two (12 layers each, depth
+# Kimi-K3 and Kimi-K3, run as the GLM-5.3 SC1 job above: 93 layers do not fit one Galaxy, so the two stages are sc4's first two (12 layers each, depth
 # 24); 24 layers are no baseline for 93. K3 PCCs the first 55k of its golden (the rest of the trace is unreliable),
 # batch 1 at its manifest's 127 slots, batch 4 at kimi_k3_packed.json's 110 (stages 5-6 of the full SC4 pipeline fit
 # about 118 with four chunks a forward; 110 keeps about 1 GiB a chip of margin there).
 - name: "(Kimi-K3-2.8T) disaggregated prefill L24 2x[4,4] KV accuracy 55k@2.5k + perf 1M@2.5k, batch 1 + batch 4, SC1"
   cmd: |
     set -euo pipefail
+    rc=0
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
     if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
@@ -1812,13 +1815,14 @@
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 ))  # the bh_sc1_high_power timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     echo "===== [1/2] (Kimi-K3-2.8T) L24 2x[4,4] KV accuracy 55k@2.5k + perf 1M@2.5k, batch 1 ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3 sc1 || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3 sc1 || rc=1
     echo "===== [2/2] (Kimi-K3-2.8T) L24 2x[4,4] KV accuracy 55k@2.5k + perf 1M@2.5k, batch 4 (packed) ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3 sc1 --variant packed || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3 sc1 --variant packed || rc=1
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
+    if [ "$rc" -ne 0 ]; then exit "$rc"; fi
     echo "===== both runs passed ====="
   test_type: k3_prefill_runner_24l
-  test_tags: [kimi_k3, k3_runner, runner, kv_cache, k3_packed]
+  test_tags: [gu_unpack_ci, kimi_k3, k3_runner, runner, kv_cache, k3_packed]
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
