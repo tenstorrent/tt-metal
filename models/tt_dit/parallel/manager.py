@@ -171,7 +171,7 @@ class CCLManager:
         return_output_buffer: bool = True,
         return_intermediate: bool = True,
         device_synchronize: bool = True,
-        rows: int | None = None,
+        override_shape_rows: int | None = None,
     ):
         """
         Get or create ping pong buffers for reduce scatter operations.
@@ -183,7 +183,7 @@ class CCLManager:
             mesh_axis: Mesh axis for parallelization
             return_output_buffer: True/False
             return_intermediate: True/False
-            rows: Rows to allocate the intermediate with along the row dim (-2)
+            override_shape_rows: Rows to allocate the intermediate with along the row dim (-2)
                 instead of `shape`'s, so varying row counts up to it share one
                 pair. Only the line topology's tiled intermediate takes a larger
                 buffer, and the output must match the input's rows, so it needs
@@ -196,15 +196,21 @@ class CCLManager:
         shape = tuple(shape)
         dim = self.get_dim(dim, shape)
         topology = self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER)
-        if rows is not None:
+        if override_shape_rows is not None:
             row_dim = len(shape) - 2
-            assert topology == ttnn.Topology.Linear, "rows= needs the line topology's tiled intermediate"
-            assert not return_output_buffer, "rows= sizes the intermediate only; the output must match the input"
-            assert dim != row_dim, f"rows={rows} sizes the row dim, which is the scatter dim {dim} of {shape}"
-            assert shape[row_dim] <= rows, f"{shape} has more rows than the pair's capacity {rows}"
-            shape = (*shape[:row_dim], rows, *shape[row_dim + 1 :])
+            assert topology == ttnn.Topology.Linear, "override_shape_rows= needs the line topology's tiled intermediate"
+            assert (
+                not return_output_buffer
+            ), "override_shape_rows= sizes the intermediate only; the output must match the input"
+            assert (
+                dim != row_dim
+            ), f"override_shape_rows={override_shape_rows} sizes the row dim, which is the scatter dim {dim} of {shape}"
+            assert (
+                shape[row_dim] <= override_shape_rows
+            ), f"{shape} has more rows than the pair's capacity {override_shape_rows}"
+            shape = (*shape[:row_dim], override_shape_rows, *shape[row_dim + 1 :])
         cache_key = (shape, dim, mesh_axis, return_output_buffer, return_intermediate, topology)
-        if rows is not None:
+        if override_shape_rows is not None:
             cache_key = ("rs_rows", *cache_key)
 
         # Create buffers if not cached
@@ -1068,7 +1074,9 @@ class CCLManager:
             and rows is not None
             and self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Linear
         ):
-            intermediate, _ = self.get_rs_ping_pong_buffer(shape, dim, mesh_axis, return_output_buffer=False, rows=rows)
+            intermediate, _ = self.get_rs_ping_pong_buffer(
+                shape, dim, mesh_axis, return_output_buffer=False, override_shape_rows=rows
+            )
             persistent_output_buffers = [intermediate]
         elif use_persistent_buffer:
             persistent_output_buffers = self.get_rs_ping_pong_buffer(shape, dim, mesh_axis)
