@@ -402,8 +402,8 @@ def test_every_operation_has_a_spec_matching_its_pipeline():
 
 @pytest.mark.parametrize("not_a_spec", [Op.Matmul, MathFidelity.LoFi, "Matmul"])
 def test_get_golden_refuses_anything_but_a_spec(not_a_spec):
-    """The bare enum was the old call shape. It has to fail, not build a
-    pipeline with default arguments."""
+    """A bare `Op`, or anything else that is not a spec, has to fail, not
+    build a pipeline with default arguments."""
     with pytest.raises(  # allow-pytest.raises: host-only test
         TypeError, match="get_golden takes one of"
     ):  # allow-pytest.raises: host-only test
