@@ -159,8 +159,19 @@ inline void dfb_implicit_advance(const LocalDFBInterface& intf, DFBImplicitProgr
     if (progress.pos == intf.num_entries_per_txn_id) {
         progress.pos = 0;
         progress.loop++;
+        progress.implicit_batch = 1;
         progress.txn_idx = (progress.txn_idx + 1u == intf.num_txn_ids) ? 0 : progress.txn_idx + 1u;
     }
+}
+
+// Explicit push_back / pop_front on an implicit-sync side: tell DM0 not to top this DM up at kernel exit. Mixing
+// with implicit-sync ops on one side is refused: the two credit at different times, so no top-up is right.
+inline void dfb_mark_explicit_credits(const LocalDFBInterface& intf, DFBImplicitProgress& progress) {
+    if (intf.num_txn_ids == 0) {
+        return;
+    }
+    ASSERT(progress.loop == 0 && progress.pos == 0 && progress.share_pos == 0 && progress.implicit_batch == 0);
+    progress.explicit_credits = 1;
 }
 
 // Wait until every counter has room for (producer) or holds (consumer) per_tc tiles.
@@ -199,7 +210,8 @@ inline void dfb_dm_implicit_wait(const LocalDFBInterface& intf, uint8_t slot, ui
         while (static_cast<uint32_t>(static_cast<uint16_t>(mine - overlay::fast_llk_intf_read_acked(tid, cid))) + need >
                capacity);
     } else {
-        while (static_cast<uint16_t>(overlay::fast_llk_intf_read_posted(tid, cid) - mine) < need);
+        while (static_cast<uint16_t>(overlay::fast_llk_intf_read_posted(tid, cid) - mine) < need) {
+        }
     }
 }
 
@@ -420,7 +432,8 @@ inline void DataflowBuffer<Pap, Cap>::reserve_back_impl(uint16_t num_entries) {
     } else {
         uint8_t tensix_id = dfb::get_tensix_id(packed_tc);
         ASSERT(overlay::fast_llk_intf_get_capacity(tensix_id, tc_id) >= num_entries);
-        while (overlay::fast_llk_intf_get_free_space(tensix_id, tc_id) < num_entries);
+        while (overlay::fast_llk_intf_get_free_space(tensix_id, tc_id) < num_entries) {
+        }
     }
 #endif
     WAYPOINT("RBD");
@@ -462,6 +475,7 @@ inline void DataflowBuffer<Pap, Cap>::push_back_impl(uint16_t num_entries) {
         overlay::fast_llk_intf_inc_posted(tensix_id, tc_id, num_entries);
         dfb_dm_advance_slot(local_dfb_interface_, num_entries);
     }
+    dfb_mark_explicit_credits(local_dfb_interface_, implicit_progress());
 #endif
 #endif
 }
@@ -495,7 +509,8 @@ inline void DataflowBuffer<Pap, Cap>::wait_front_impl(uint16_t num_entries) {
     } else {
         uint8_t tensix_id = dfb::get_tensix_id(packed_tc);
         ASSERT(overlay::fast_llk_intf_get_capacity(tensix_id, tc_id) >= num_entries);
-        while (overlay::fast_llk_intf_get_occupancy(tensix_id, tc_id) < num_entries);
+        while (overlay::fast_llk_intf_get_occupancy(tensix_id, tc_id) < num_entries) {
+        }
     }
 #endif
     WAYPOINT("WFD");
@@ -532,6 +547,7 @@ inline void DataflowBuffer<Pap, Cap>::pop_front_impl(uint16_t num_entries) {
         overlay::fast_llk_intf_inc_acked(tensix_id, tc_id, num_entries);
         dfb_dm_advance_slot(local_dfb_interface_, num_entries);
     }
+    dfb_mark_explicit_credits(local_dfb_interface_, implicit_progress());
 #endif
 #endif
 }
@@ -829,6 +845,8 @@ inline uint32_t DataflowBuffer<Pap, Cap>::prepare_implicit_read(uint32_t num_til
     uint8_t tensix_id = dfb::get_tensix_id(packed_tc);
     uint8_t tc_id = dfb::get_counter_id(packed_tc);
     const DFBImplicitProgress& progress = implicit_progress();
+    // This DM already credited the side with explicit push_back / pop_front.
+    ASSERT(progress.explicit_credits == 0);
     const uint16_t per_tc = local_dfb_interface_.num_entries_per_txn_id_per_tc;
     const uint32_t txn_id = local_dfb_interface_.txn_ids[progress.txn_idx];
     WAYPOINT("PIRW");
@@ -893,6 +911,8 @@ inline uint32_t DataflowBuffer<Pap, Cap>::prepare_implicit_write(uint32_t num_ti
     uint8_t tensix_id = dfb::get_tensix_id(packed_tc);
     uint8_t tc_id = dfb::get_counter_id(packed_tc);
     const DFBImplicitProgress& progress = implicit_progress();
+    // This DM already credited the side with explicit push_back / pop_front.
+    ASSERT(progress.explicit_credits == 0);
     const uint16_t per_tc = local_dfb_interface_.num_entries_per_txn_id_per_tc;
     const uint32_t txn_id = local_dfb_interface_.txn_ids[progress.txn_idx];
     WAYPOINT("PIWW");
@@ -951,7 +971,8 @@ Noc::async_read(
     const uint32_t share = dst.get_producer_share();
     auto issue = [&](uint32_t txn_id, uint32_t l1_addr, uint32_t bytes, uint32_t page_offset, uint32_t byte_offset) {
         noc_async_read_set_trid(txn_id, noc_id_);
-        while (noc_available_transactions(noc_id_, txn_id) < ((NOC_MAX_TRANSACTION_ID_COUNT + 1) / 2));
+        while (noc_available_transactions(noc_id_, txn_id) < ((NOC_MAX_TRANSACTION_ID_COUNT + 1) / 2)) {
+        }
         auto args = src_args;
         if constexpr (dfb::noc_args_have_page_id_v<decltype(args)>) {
             args.page_id += page_offset;
