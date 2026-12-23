@@ -1,6 +1,7 @@
-# DFB repair loop
+# Quasar loop
 
-Runs every Quasar DataflowBuffer (DFB) test on the ttsim simulator and, when tests fail, lets an AI agent (the GitHub
+Runs Quasar tests from several tt-metal test programs (DataflowBuffer, data movement, dispatch, debug tools and
+more) on the ttsim simulator and, when tests fail, lets an AI agent (the GitHub
 Copilot CLI with Claude Opus 5.5) try to fix them. A fix is kept only if it makes the failing tests pass on a clean copy
 of main without making any other test worse. Verified fixes can be opened as draft PRs; what the AI cannot fix gets flaged with notes.
 
@@ -11,7 +12,7 @@ weaken tests or push anything, and the code that judges its fixes is out of its 
 
 ```mermaid
 flowchart LR
-    Test["Build main and run<br/>every DFB test on ttsim"] --> Group["Group the failures<br/>by their error"]
+    Test["Build main and run<br/>the Quasar tests on ttsim"] --> Group["Group the failures<br/>by their error"]
     Group --> New{"New<br/>failure?"}
     New -->|No| Summary["Summary"]
     New -->|Yes| Mode{"Mode?"}
@@ -44,19 +45,19 @@ Only `smoke`, `repair` and `pr` use Copilot AI credits. Each AI try is capped at
 
 ```mermaid
 flowchart LR
-    Night["Every night<br/>at 07:00 UTC"] --> Switch{"DFB_REPAIR_NIGHTLY<br/>on?"}
+    Night["Every night<br/>at 07:00 UTC"] --> Switch{"QUASAR_LOOP_NIGHTLY<br/>on?"}
     Switch -->|No| Skip["Skipped:<br/>nothing runs"]
-    Switch -->|Yes| NightMode["Runs in the mode set by<br/>DFB_REPAIR_MODE"]
+    Switch -->|Yes| NightMode["Runs in the mode set by<br/>QUASAR_LOOP_MODE"]
     Button["Run workflow button<br/>in the Actions tab"] --> ButtonMode["Runs in the mode picked<br/>from the drop-down"]
 ```
 
 | How it starts | When | Mode |
 |---|---|---|
-| Nightly | 07:00 UTC, only while `DFB_REPAIR_NIGHTLY` is `on` (or `true`) | `DFB_REPAIR_MODE`, or `report` if it is unset |
-| By hand | Actions tab > *[internal] DFB repair loop* > **Run workflow** | picked from the drop-down (default `report`) |
-| On its own PR (testing only, until it merges) | each push, or adding a label | `smoke`; `repair` while the PR has the `dfb-repair-test` label; one `pr` run, which opens real draft PRs, each time the `dfb-repair-pr-mode` label is added |
+| Nightly | 07:00 UTC, only while `QUASAR_LOOP_NIGHTLY` is `on` (or `true`) | `QUASAR_LOOP_MODE`, or `report` if it is unset |
+| By hand | Actions tab > *[internal] Quasar loop* > **Run workflow** | picked from the drop-down (default `report`) |
+| On its own PR (testing only, until it merges) | each push, or adding a label | `smoke`; `repair` while the PR has the `quasar-loop-test` label; one `pr` run, which opens real draft PRs, each time the `quasar-loop-pr-mode` label is added |
 
-Nightly and manual runs only exist once the workflow is on main. Until `DFB_REPAIR_NIGHTLY` is set, nothing runs
+Nightly and manual runs only exist once the workflow is on main. Until `QUASAR_LOOP_NIGHTLY` is set, nothing runs
 at night.
 
 ## Switches
@@ -66,9 +67,9 @@ starts.
 
 | Variable | Values | What it does |
 |---|---|---|
-| `DFB_REPAIR_NIGHTLY` | `on` (or `true`); anything else, or unset, is off | Turns the nightly run on or off. Off by default. Manual runs work either way. |
-| `DFB_REPAIR_MODE` | `report` (default), `repair` or `pr` | The nightly run's mode. Manual runs use the drop-down instead. |
-| `DFB_REPAIR_HANDLED` | failure group ids | Failures people are fixing themselves; the AI leaves them alone. |
+| `QUASAR_LOOP_NIGHTLY` | `on` (or `true`); anything else, or unset, is off | Turns the nightly run on or off. Off by default. Manual runs work either way. |
+| `QUASAR_LOOP_MODE` | `report` (default), `repair` or `pr` | The nightly run's mode. Manual runs use the drop-down instead. |
+| `QUASAR_LOOP_HANDLED` | failure group ids | Failures people are fixing themselves; the AI leaves them alone. |
 
 A group id is the 10-character id in the first column of the summary's failure table, for example `cd1e94030d`.
 
@@ -78,9 +79,9 @@ To mark a failure as a known issue Add it to `known_failures` in [repair_budget.
 
 - **The run's Summary page** on GitHub: a one-line summary, test counts, a table of the failure groups, and under
   Fixes one part per group: the problem, its status and links, the change (when small) and the PR text to copy.
-- **The artifact `dfb-repair-run-<run id>`**: logs, the AI's attempts, saved fixes and handoff notes, kept for 14 days.
-- **Draft PRs** (pr mode): titled `[DFB repair bot][Bug fix] ...` or `[DFB repair bot][Test Only] ...`, in tt-metal's
-  PR template, from branches named `dfb-repair-bot/<date>-<group id>`.
+- **The artifact `quasar-loop-run-<run id>`**: logs, the AI's attempts, saved fixes and handoff notes, kept for 14 days.
+- **Draft PRs** (pr mode): titled `[Quasar loop bot][Bug fix] ...` or `[Quasar loop bot][Test Only] ...`, in tt-metal's
+  PR template, from branches named `quasar-loop-bot/<date>-<group id>`.
 
 The loop's job turns red only when the run could not judge the tests (the build, the simulator or the AI service
 failed). Failing tests alone keep it green; they are listed in the summary.
@@ -92,11 +93,14 @@ failed). Failing tests alone keep it green; they are listed in the summary.
 <summary><b>One run, step by step</b></summary>
 
 1. **Refresh.** Reset the bot's own checkout to `origin/main`, then apply any carried branches (fixes not merged yet).
-2. **Build** `unit_tests_api` and install the ttsim release pinned in `tt_metal/ttsim-version`, the same way CI does.
-3. **Test.** Run every DFB test, 16 at a time: about 590 device tests, one process per test, and about 290 host-only
-   `CPU_` tests together in one process. That takes about 2 minutes on a 32-core machine with the loop's files on
-   local disk, and about 10 minutes on a network filesystem. Each failure runs once more on its own, so one-off flakes
-   are reported as flaky instead of failing. Tests that skip in slow dispatch because they need fast dispatch then run in fast dispatch, with interim Tensix dispatch cores (ttsim v1.17.0 or later).
+2. **Build** the test programs listed under `suite.programs` in `repair_budget.yaml` and install the ttsim release
+   pinned in `tt_metal/ttsim-version`, the same way CI does.
+3. **Test.** Run the suite, 16 at a time: about 2,600 device tests from 9 test programs, one process per test in its
+   own working folder, and about 400 host-only `CPU_` tests together, one process per program. Each failure runs once
+   more on its own, so one-off flakes are reported as flaky instead of failing. Tests that skip because they need
+   another setting then run again with it (`suite.reruns`): fast dispatch on Quasar's dispatch engines (two command
+   queues for the multi-queue tests), the watcher, or ttsim's NoC address translation tables (ATT). All of it takes 45
+   to 65 minutes on a 64-thread machine, depending on its load, with the loop's files on a network filesystem.
 4. **Group** the failures by signature: the failing check plus its message, without line numbers, so a group keeps its
    identity when code moves. Groups listed in `known_failures` (an open issue or a fix in flight) and simulator gaps
    are reported but never given to the agent.
@@ -107,7 +111,8 @@ failed). Failing tests alone keep it green; they are listed in the summary.
    problem). When the agent cannot work at all (no login, no access, no credits, an outage), the night stops its
    repairs and reports "the agent was not reachable", and the failures are tried again the next night.
 6. **Verify.** The loop applies the saved patch to a clean tree, rebuilds, reruns the failing tests, then reruns the
-   whole suite. The fix counts only if the failing tests pass and no other test got worse.
+   whole suite. The fix counts only if the failing tests pass and no other test got worse. The time kept for that
+   check is the night's own suite time, at least `budget.final_suite_reserve_minutes`.
 7. **Publish** (pr mode). Push each verified fix to `<prefix>/<date>-<group>` and open a draft PR. Without GitHub CLI
    login, the branch is pushed and the summary links to GitHub's PR form, where you choose "Create draft pull
    request". Before publishing, a fix that was verified with carried commits is rebuilt and retested on plain main. A
@@ -160,7 +165,7 @@ failed). Failing tests alone keep it green; they are listed in the summary.
   points to the branch's open PR, or else to the branch with links to open a PR from it or to delete it. When its
   branch is deleted while the tests still fail, the agent tries again. A group that comes back after its fix was
   merged starts fresh. People can take a group over or ask for a fresh try (`handled/` and `retry/` markers, or in CI
-  the `DFB_REPAIR_HANDLED` variable and the `retry` input).
+  the `QUASAR_LOOP_HANDLED` variable and the `retry` input).
 
 </details>
 

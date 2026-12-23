@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""DFB repair loop: one nightly run.
+"""Quasar loop: one nightly run.
 
-Refreshes the bot-only tt-metal checkout to origin/<base> plus the carried branches, builds unit_tests_api, runs every
-Quasar DFB test on the ttsim simulator (one process per test, several in parallel), and groups the failures.
+Refreshes the bot-only tt-metal checkout to origin/<base> plus the carried branches, builds the test programs listed in
+repair_budget.yaml, runs their Quasar tests on the ttsim simulator (one process per test, several in parallel), and
+groups the failures.
 
 Modes:
   report  build, test and report; no model calls.
@@ -71,7 +72,7 @@ COPILOT_DOWN_RX = re.compile(
 COPILOT_DOWN_TYPES = ("authentication", "authorization", "quota", "rate_limit")  # session.error types of an outage
 ERROR_LINE_RX = re.compile(
     r"error|TT_FATAL|TT_THROW|Failure|Expected|Which is|Value of|Actual|critical|Unimplemented|Unpredictable|"
-    r"assert|abort|Segmentation|terminate|exception",
+    r"Unsupported|assert|abort|Segmentation|terminate|exception",
     re.I,
 )
 COMPILE_RX = re.compile(
@@ -81,7 +82,11 @@ LINK_RX = re.compile(
     r"\b(?:ld|collect2)[\w.-]*: (?:error: )?([^\n]*(?:overflowed|undefined reference|cannot find|"
     r"multiple definition|relocation truncated)[^\n]*)"
 )
-SIM_RX = re.compile(r"\b(Unimplemented\w*|UnpredictableValue\w*|NotImplemented\w*)\b\W*([^\n]{0,100})")
+# ttsim refusing something it does not model. A plain ebreak ("rv64_ecall_ebreak: inst=...") is a firmware trap, not one.
+SIM_RX = re.compile(
+    r"\b(Unimplemented\w*|UnpredictableValue\w*|NotImplemented\w*|UnsupportedFunctionality)\b"
+    r"(?!\W*rv64_ecall_ebreak: inst=)\W*([^\n]{0,100})"
+)
 FATAL_RX = re.compile(r"TT_(FATAL|THROW) @ (?:\S*/)?([\w.+-]+):(\d+): ([^\n]+)")
 EXPECT_RX = re.compile(r"^(?:\S*/)?([\w.+-]+\.(?:cpp|hpp|h)):(\d+): Failure\s*$", re.M)
 CRITICAL_RX = re.compile(r"\| critical \|[^|\n]*\| ([^\n]+)")
@@ -506,10 +511,12 @@ def version_at_least(version: str, minimum: str) -> bool:
 
 
 class Loop:
-    fd_tests: frozenset = frozenset()  # the tests that run in fast dispatch, chosen from tonight's baseline
-    fd_chosen = False  # the baseline has chosen them, and the set stays the same all night
-    fd_note = ""  # why the fast-dispatch pass is off, when it is
-    fd_unjudged: frozenset = frozenset()  # tests that need fast dispatch when the pass did not run: not judged tonight
+    rerun_of: dict = {}  # test -> its suite.reruns entry: the tests that run with another setting, from the baseline
+    reruns_chosen = False  # the baseline has chosen them, and they stay the same all night
+    rerun_notes: dict = {}  # rerun name -> why it is off tonight, when it is
+    rerun_unjudged: frozenset = frozenset()  # tests a rerun that is off would have run: not judged tonight
+    test_prog: dict = {}  # test -> the program (suite.programs) it runs from, for every test of every program
+    suite_minutes = 0.0  # how long tonight's baseline suite took
 
     def __init__(self, args):
         self.args = args
@@ -527,13 +534,15 @@ class Loop:
         self.live_tool = live_tool
         self.tool_bytes = {p: p.read_bytes() for p in self.tool_dir.rglob("*") if p.is_file()}
         self.cfg = yaml.safe_load((self.tool_dir / "repair_budget.yaml").read_text())
-        for var, section, key in (("DFB_PUSH_URL", "pr", "push_url"), ("DFB_BRANCH_PREFIX", "pr", "branch_prefix")):
+        for var, section, key in (
+            ("QUASAR_LOOP_PUSH_URL", "pr", "push_url"),
+            ("QUASAR_LOOP_BRANCH_PREFIX", "pr", "branch_prefix"),
+        ):
             if os.environ.get(var):  # CI overrides
                 self.cfg[section][key] = os.environ[var]
         self.mode = args.mode
         self.checkout = Path(args.checkout).resolve() if args.checkout else self.root / "tt-metal"
-        self.bin = self.root / "bin" / "dfbloop_api_suite"  # a name the emulator runners' patterns never match
-        self.marker = f"DFB_LOOP_CHILD={self.run_dir.name}"  # every child carries it, so leftovers can be found
+        self.marker = f"QUASAR_LOOP_CHILD={self.run_dir.name}"  # every child carries it, so leftovers can be found
         self.t0 = time.time()
         self.deadline = self.t0 + 60 * float(args.deadline_minutes or self.cfg["budget"]["deadline_minutes"])
         self._log = open(self.run_dir / "orchestrator.log", "a", buffering=1)
@@ -554,6 +563,7 @@ class Loop:
         self.baseline: dict[str, Result] = {}
         self.hard: dict[str, Result] = {}
         self.flaky: list[str] = []
+        self.retried: dict[str, Result] = {}  # each flaky test's retry, which passed or skipped
         self.groups: list[Group] = []
         self.current_gids: set[str] = set()
         self.outbox_done = False  # open_prs wrote the outbox; otherwise run() clears it, so nothing unchecked goes out
@@ -580,6 +590,11 @@ class Loop:
     def minutes_left(self) -> float:
         return (self.deadline - time.time()) / 60
 
+    def reserve_minutes(self) -> float:
+        """Time kept for a fix's full-suite check: budget.final_suite_reserve_minutes, or tonight's baseline suite
+        time and a tenth more when that is longer."""
+        return max(float(self.cfg["budget"]["final_suite_reserve_minutes"]), 1.1 * self.suite_minutes)
+
     def env(self, cache: Path | None = None, model: bool = False, github: bool = False) -> dict:
         """A child's environment. The model credential goes only to the agent, GitHub tokens only to gh."""
         drop = (
@@ -589,7 +604,7 @@ class Loop:
             "ARCH_NAME",
             "TT_MESH_",
             "TT_VISIBLE_DEVICES",
-            "DFB_",
+            "QUASAR_LOOP_",
             "ACTIONS_",
             "GITHUB_",
             "RUNNER_",
@@ -893,7 +908,7 @@ class Loop:
         self.git("submodule", "update", "-q", "--init", "--recursive", timeout=3600)
         self.target_sha = self.git("rev-parse", "HEAD")[1]
         # Pushes go only through pr.push_url, so a stray `git push` in the checkout fails.
-        self.git("remote", "set-url", "--push", "origin", "push-disabled-by-dfb-loop")
+        self.git("remote", "set-url", "--push", "origin", "push-disabled-by-quasar-loop")
         self.save_git_files()
 
     def drop_carry(self, branch: str, why: str) -> None:
@@ -942,23 +957,27 @@ class Loop:
         }
 
     def write_loop_env(self) -> None:
-        """Shell file the agent's run_test.sh sources, so it runs tests exactly like the loop does."""
+        """Shell file the agent's run_test.sh sources, so it runs tests exactly like the loop does, and the test map it
+        reads: one line per test with its program and, for a rerun test, the rerun's name, unset and env ("-": none)."""
         also = (self.marker.split("=")[0], "OMPI_MCA_btl_sm_backing_directory", "TMPDIR")
         lines = [
             f"export {k}={json.dumps(v)}"
             for k, v in sorted(self.env(Path("/unused")).items())
             if (k.startswith("TT_METAL_") and k != "TT_METAL_CACHE") or k in also
         ]
+        rows = []
+        for t, prog in sorted(self.test_prog.items()):
+            rr = self.rerun_of.get(t) or {}
+            unset = " ".join(str(k) for k in rr.get("unset") or [])
+            env = " ".join(f"{k}={v}" for k, v in sorted((rr.get("env") or {}).items()))
+            rows.append(
+                "\t".join((t, str(self.bin_of(prog)), self.rerun_name(rr) if rr else "-", unset or "-", env or "-"))
+            )
+        (self.run_dir / "tests.tsv").write_text("".join(r + "\n" for r in rows))
         lines += [
-            f"export DFB_BIN={json.dumps(str(self.bin))}",
-            f"export DFB_TEST_TIMEOUT={int(self.cfg['suite']['test_timeout_seconds'])}",
+            f"export QUASAR_LOOP_TEST_MAP={json.dumps(str(self.run_dir / 'tests.tsv'))}",
+            f"export QUASAR_LOOP_TEST_TIMEOUT={int(self.cfg['suite']['test_timeout_seconds'])}",
         ]
-        if self.fd_tests:  # run_test.sh runs these with slow dispatch unset and these settings
-            fd_env = " ".join(f"{k}={v}" for k, v in sorted((self.fd_cfg().get("env") or {}).items()))
-            lines += [
-                f"export DFB_FD_TESTS={json.dumps(' '.join(sorted(self.fd_tests)))}",
-                f"export DFB_FD_ENV={json.dumps(fd_env)}",
-            ]
         (self.run_dir / "loop_env.sh").write_text("\n".join(lines) + "\n")
 
     def configure(self, log_path: Path, fresh: bool = False) -> bool:
@@ -979,9 +998,11 @@ class Loop:
         bdir = self.checkout / b["dir"]
         limit = 60 * float(b["timeout_minutes"])
 
+        targets = list(dict.fromkeys(t for p in self.cfg["suite"]["programs"] for t in self.targets_of(p["program"])))
+
         def make() -> bool:
             rc, _ = self.sh(
-                ["timeout", "-k", "60", str(int(limit)), "cmake", "--build", str(bdir), "--target", b["target"]],
+                ["timeout", "-k", "60", str(int(limit)), "cmake", "--build", str(bdir), "--target", *targets],
                 out=log_path,
                 timeout=limit + 120,
             )
@@ -1007,26 +1028,41 @@ class Loop:
             stamp.unlink()
         shutil.rmtree(self.checkout / "runtime" / "sfpi", ignore_errors=True)
 
+    def targets_of(self, prog: str) -> list[str]:
+        """The CMake targets a test program of suite.programs needs: its own, then its extra_targets."""
+        p = next((p for p in self.cfg["suite"]["programs"] if p["program"] == prog), {})
+        return [str(p.get("target") or Path(prog).name), *map(str, p.get("extra_targets") or [])]
+
+    def bin_of(self, prog: str) -> Path:
+        """The link the loop runs a test program through, named so the emulator runners' process patterns never
+        match it."""
+        return self.root / "bin" / ("qloop-" + re.sub(r"\W", "-", re.sub(r"^unit_tests_", "", prog)))
+
     def ensure_bin(self) -> None:
-        target = self.checkout / self.cfg["build"]["dir"] / "test" / "tt_metal" / self.cfg["build"]["target"]
-        if not target.exists():
-            raise Infra(f"the test binary is missing after the build: {target}")
-        self.bin.parent.mkdir(parents=True, exist_ok=True)
-        if self.bin.is_symlink() or self.bin.exists():
-            self.bin.unlink()
-        self.bin.symlink_to(target)
+        for p in self.cfg["suite"]["programs"]:
+            target = self.checkout / self.cfg["build"]["dir"] / "test" / "tt_metal" / p["program"]
+            if not target.exists():
+                raise Infra(f"a test program is missing after the build: {target}")
+            link = self.bin_of(p["program"])
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to(target)
 
     # ----- manifest and test runs ------------------------------------------------------------------------------------
 
-    def make_manifest(self) -> None:
-        s = self.cfg["suite"]
+    def list_tests(self, prog: str) -> list[str]:
+        """Every test name of a program, from --gtest_list_tests."""
+        work = self.run_dir / "cache" / "list"
+        work.mkdir(parents=True, exist_ok=True)
         rc, out = self.sh(
-            ["timeout", "-k", "10", "300", str(self.bin), "--gtest_list_tests"],
-            env=self.env(self.run_dir / "cache" / "list"),
+            ["timeout", "-k", "10", "300", str(self.bin_of(prog)), "--gtest_list_tests"],
+            cwd=work,
+            env=self.env(work),
             timeout=360,
         )
         if rc != 0:
-            raise Infra(f"--gtest_list_tests failed (rc={rc}): {out.strip()[-500:]}")
+            raise Infra(f"{prog} --gtest_list_tests failed (rc={rc}): {out.strip()[-500:]}")
         names, suite = [], None
         for line in out.splitlines():
             if not line.strip():
@@ -1036,34 +1072,56 @@ class Loop:
                 suite = cand if re.fullmatch(r"[\w/]+\.", cand) else None
             elif suite:
                 names.append(suite + line.split("#")[0].strip())
-        rx = re.compile(s["name_regex"])
-        extra = set(s.get("extra_tests") or [])
-        patterns = s.get("exclude") or []
+        return names
 
-        def wanted(t: str) -> bool:
-            if "DISABLED_" in t:  # gtest's own rule: disabled tests do not run
-                return False
-            return bool(rx.search(t) or t in extra) and not any(fnmatch.fnmatchcase(t, p) for p in patterns)
-
-        chosen = [t for t in names if wanted(t)]
-        host = [t for t in chosen if t.split(".", 1)[1].startswith("CPU_")] if s.get("host_tests", True) else []
-        device = [t for t in chosen if not t.split(".", 1)[1].startswith("CPU_")]
+    def make_manifest(self) -> None:
+        device, host, owner, chosen_in, programs, missing = [], [], {}, {}, {}, {}
+        for p in self.cfg["suite"]["programs"]:
+            prog = p["program"]
+            names = self.list_tests(prog)
+            rx = re.compile(str(p.get("name_regex") or r"(?!)"))
+            listed = set(p.get("tests") or [])
+            patterns = p.get("exclude") or []
+            chosen = [
+                t
+                for t in names
+                if "DISABLED_" not in t  # gtest's own rule: disabled tests do not run
+                and (rx.search(t) or t in listed)
+                and not any(fnmatch.fnmatchcase(t, x) for x in patterns)
+            ]
+            for t in chosen:  # results, groups and the state know a test by its name alone
+                if t in chosen_in:
+                    raise Infra(f"test {t} is chosen in both {chosen_in[t]} and {prog}; exclude it from one of them")
+                chosen_in[t] = prog
+            for t in names:  # run_test.sh also runs tests outside the suite, such as a failing test's neighbours
+                owner.setdefault(t, prog)
+            cpu = [t for t in chosen if t.split(".", 1)[1].startswith("CPU_")]
+            h = cpu if p.get("host_tests", True) else []
+            d = [t for t in chosen if t not in cpu]
+            device += d
+            host += h
+            programs[prog] = {"tests_in_program": len(names), "device": len(d), "host": len(h)}
+            if listed - set(names):
+                missing[prog] = sorted(listed - set(names))
+            self.log(f"manifest: {prog}: {len(d)} device tests, {len(h)} host tests (of {len(names)})")
+        self.test_prog = owner | chosen_in
         self.manifest = {
             "count": len(device) + len(host),
             "device": device,
             "host": host,
-            "missing_extra_tests": sorted(extra - set(names)),
-            "binary_tests": len(names),
+            "programs": programs,
+            "missing_listed_tests": missing,
         }
         write_json(self.run_dir / "manifest.json", self.manifest)
-        if self.manifest["missing_extra_tests"]:
+        self.write_loop_env()
+        if missing:
             self.notes.append(
-                f"{len(self.manifest['missing_extra_tests'])} configured extra tests are no longer in "
-                f"the binary (renamed or removed): see manifest.json"
+                f"{sum(map(len, missing.values()))} tests listed in repair_budget.yaml are no longer in their "
+                f"programs (renamed or removed): see manifest.json"
             )
         if not device:
-            raise Infra("the manifest has no device tests (test binary or name filter problem)")
-        self.log(f"manifest: {len(device)} device tests, {len(host)} host tests (of {len(names)} in the binary)")
+            raise Infra("the manifest has no device tests (test program or name filter problem)")
+        self.log(f"manifest: {len(device)} device tests, {len(host)} host tests in {len(programs)} programs")
 
     def result_of(self, test: str, text: str, rc: int, seconds: float, log: str) -> Result:
         v = parse_verdict(text, test, rc)
@@ -1088,10 +1146,17 @@ class Loop:
             try:
                 log = out_dir / (safe_name(test) + ".log")
                 log.unlink(missing_ok=True)
+                work = cache_root / f"cwd{w}"  # a fresh working folder for the files a test writes (watcher, DPRINT)
+                shutil.rmtree(work, ignore_errors=True)
+                work.mkdir(parents=True, exist_ok=True)
+                env = self.test_env(test, cache_root / f"w{w}")
+                env["TT_METAL_LOGS_PATH"] = str(work)
+                binary = self.bin_of(self.test_prog[test])
                 t1 = time.time()
                 rc, _ = self.sh(
-                    ["timeout", "-k", "30", str(limit), str(self.bin), f"--gtest_filter={test}"],
-                    env=self.test_env(test, cache_root / f"w{w}"),
+                    ["timeout", "-k", "30", str(limit), str(binary), f"--gtest_filter={test}"],
+                    cwd=work,
+                    env=env,
                     timeout=limit + 120,
                     out=log,
                 )
@@ -1112,78 +1177,110 @@ class Loop:
         return results
 
     def run_host_tests(self, tests, out_dir: Path, cache_root: Path) -> dict[str, Result]:
-        """Host-only CPU_ tests run together in one process; any it did not finish run again one by one."""
+        """Host-only CPU_ tests run together, one process per program; any a process did not finish run again one by
+        one."""
         if not tests:
             return {}
-        if time.time() > self.deadline:
-            return {t: Result(t, "NORESULT", 0, 0.0, "", NOT_RUN, NOT_RUN) for t in tests}
         out_dir.mkdir(parents=True, exist_ok=True)
-        log = out_dir / "host_tests.log"
-        log.unlink(missing_ok=True)
         limit = int(self.cfg["suite"]["host_timeout_seconds"])
-        self.sh(
-            ["timeout", "-k", "30", str(limit), str(self.bin), "--gtest_filter=" + ":".join(tests)],
-            env=self.env(cache_root / "host"),
-            timeout=limit + 120,
-            out=log,
-        )
-        text = read_text(log, 50_000_000)
-        results, unfinished = {}, []
+        by_prog: dict[str, list[str]] = {}
         for t in tests:
-            sec = test_section(text, t)
-            v = parse_verdict(sec, t, 0) if sec else "NORESULT"
-            if v in ("PASS", "SKIP", "FAIL"):
-                results[t] = self.result_of(t, sec, 0, 0.0, str(log))
-            else:
-                unfinished.append(t)
+            by_prog.setdefault(self.test_prog[t], []).append(t)
+        results, unfinished = {}, []
+        for prog, group in by_prog.items():
+            if time.time() > self.deadline:
+                results.update({t: Result(t, "NORESULT", 0, 0.0, "", NOT_RUN, NOT_RUN) for t in group})
+                continue
+            name = self.bin_of(prog).name
+            log = out_dir / f"host_tests-{name}.log"
+            log.unlink(missing_ok=True)
+            work = cache_root / f"host-cwd-{name}"
+            work.mkdir(parents=True, exist_ok=True)
+            env = self.env(cache_root / f"host-{name}")
+            env["TT_METAL_LOGS_PATH"] = str(work)
+            self.sh(
+                ["timeout", "-k", "30", str(limit), str(self.bin_of(prog)), "--gtest_filter=" + ":".join(group)],
+                cwd=work,
+                env=env,
+                timeout=limit + 120,
+                out=log,
+            )
+            text = read_text(log, 50_000_000)
+            for t in group:
+                sec = test_section(text, t)
+                v = parse_verdict(sec, t, 0) if sec else "NORESULT"
+                if v in ("PASS", "SKIP", "FAIL"):
+                    results[t] = self.result_of(t, sec, 0, 0.0, str(log))
+                else:
+                    unfinished.append(t)
         if unfinished:
             results.update(
                 self.run_tests(unfinished, out_dir / "solo", cache_root / "host-solo", 8, "host tests (one by one)")
             )
         return results
 
-    def fd_cfg(self) -> dict:
-        return self.cfg["suite"].get("fast_dispatch") or {}
-
     def test_env(self, test: str, cache: Path) -> dict:
-        """A test's environment: slow dispatch, or fast dispatch (slow dispatch unset) for the tests that need it."""
+        """A test's environment: slow dispatch, or for a rerun test its rerun's settings (suite.reruns)."""
         env = self.env(cache)
-        if test in self.fd_tests:
-            env.pop("TT_METAL_SLOW_DISPATCH_MODE", None)
-            env.update({k: str(v) for k, v in (self.fd_cfg().get("env") or {}).items()})
+        rr = self.rerun_of.get(test)
+        if rr:
+            for k in rr.get("unset") or []:
+                env.pop(str(k), None)
+            env.update({str(k): str(v) for k, v in (rr.get("env") or {}).items()})
         return env
 
     def run_suite(self, out_dir: Path, label: str) -> dict[str, Result]:
         cache = self.run_dir / "cache" / f"{out_dir.parent.name}-{out_dir.name}"
         res = self.run_tests(self.manifest["device"], out_dir, cache, int(self.cfg["suite"]["workers"]), label)
-        if not self.fd_chosen:  # tonight's baseline
-            self.fd_chosen = True
-            self.fast_dispatch_pass(res, out_dir / "fast_dispatch", cache, label)
+        if not self.reruns_chosen:  # tonight's baseline
+            self.reruns_chosen = True
+            self.rerun_pass(res, out_dir / "reruns", cache, label)
         res.update(self.run_host_tests(self.manifest["host"], out_dir / "host", cache))
         shutil.rmtree(cache, ignore_errors=True)
         return res
 
-    def fast_dispatch_pass(self, res: dict[str, Result], out_dir: Path, cache: Path, label: str) -> None:
-        """Tests that skipped in slow dispatch because they need fast dispatch run once more in fast dispatch, and that
-        result replaces the skip. Chosen once, from tonight's baseline; later suites run the same tests that way."""
-        fd = self.fd_cfg()
-        rx = re.compile(str(fd.get("skip_regex") or r"(?!)"))
-        want = sorted(t for t, r in res.items() if r.verdict == "SKIP" and rx.search(read_text(r.log, 1_000_000)))
-        if not fd.get("enabled") or not want:
-            self.fd_unjudged = frozenset(want)
+    @staticmethod
+    def rerun_name(rr: dict) -> str:
+        """A rerun's name (suite.reruns), which also marks its tests in reports."""
+        return str(rr.get("name") or "another setting")
+
+    def rerun_pass(self, res: dict[str, Result], out_dir: Path, cache: Path, label: str) -> None:
+        """Tests that skipped because they need another setting (suite.reruns) run once more with it, and that result
+        replaces the skip. The first rerun whose skip_regex matches a test's log takes the test. Chosen once, from
+        tonight's baseline; later suites run the same tests that way."""
+        reruns = self.cfg["suite"].get("reruns") or []
+        rxs = [re.compile(str(rr.get("skip_regex") or r"(?!)")) for rr in reruns]
+        picked: list[list[str]] = [[] for _ in reruns]
+        for t, r in sorted(res.items()):
+            if r.verdict == "SKIP":
+                text = read_text(r.log, 1_000_000)
+                i = next((i for i, rx in enumerate(rxs) if rx.search(text)), None)
+                if i is not None:
+                    picked[i].append(t)
+        chosen, unjudged, notes = {}, set(), {}
+        for rr, want in zip(reruns, picked):
+            if not want:
+                continue
+            name, least = self.rerun_name(rr), str(rr.get("min_sim_version") or "")
+            if rr.get("enabled") is False:
+                unjudged.update(want)  # their groups from earlier nights are not judged tonight
+                notes[name] = "off (enabled: false in repair_budget.yaml)"
+            elif least and not version_at_least(self.sim_version, least):
+                unjudged.update(want)
+                notes[name] = f"off: it needs ttsim {least} or later, and this run has {self.sim_version}"
+            else:
+                chosen.update((t, rr) for t in want)
+        self.rerun_of, self.rerun_unjudged, self.rerun_notes = chosen, frozenset(unjudged), notes
+        if not chosen:
             return
-        if not version_at_least(self.sim_version, str(fd.get("min_sim_version", ""))):
-            self.fd_unjudged = frozenset(want)  # their groups from earlier nights are not judged tonight
-            self.fd_note = (
-                f"off: it needs ttsim {fd.get('min_sim_version')} or later, and this run has {self.sim_version}"
-            )
-            return
-        self.fd_tests = frozenset(want)
-        fast = self.run_tests(want, out_dir, cache, int(self.cfg["suite"]["workers"]), f"{label}, fast dispatch")
-        res.update(fast)  # a test the deadline stopped counts as not run
-        self.write_loop_env()  # the agent's run_test.sh runs them in fast dispatch too
-        ran = sum(1 for r in fast.values() if r.signature != NOT_RUN)
-        self.log(f"fast dispatch: {ran} of the {len(want)} tests that need it ran in fast dispatch")
+        again = self.run_tests(sorted(chosen), out_dir, cache, int(self.cfg["suite"]["workers"]), f"{label}, reruns")
+        res.update(again)  # a test the deadline stopped counts as not run
+        self.write_loop_env()  # the agent's run_test.sh runs them the same way
+        for rr in reruns:
+            tests = [t for t, x in chosen.items() if x is rr]
+            if tests:
+                ran = sum(1 for t in tests if again[t].signature != NOT_RUN)
+                self.log(f"rerun {self.rerun_name(rr)}: {ran} of the {len(tests)} tests that need it ran again")
 
     # ----- classification --------------------------------------------------------------------------------------------
 
@@ -1214,6 +1311,7 @@ class Loop:
                 rr = retry[r.test]
                 if rr.verdict in OK_VERDICTS:
                     self.flaky.append(r.test)
+                    self.retried[r.test] = rr
                 else:
                     self.hard[r.test] = rr if rr.verdict != "NORESULT" else r
         if self.hard:
@@ -1280,7 +1378,7 @@ class Loop:
         token = os.environ.get("COPILOT_GITHUB_TOKEN", "")
         error = None
         for auth in ([f"Bearer {token}"] if token else []) + [""]:
-            headers = {"Accept": "application/vnd.github+json", "User-Agent": "dfb-repair-loop"}
+            headers = {"Accept": "application/vnd.github+json", "User-Agent": "quasar-loop"}
             if auth:
                 headers["Authorization"] = auth
             req = urllib.request.Request(f"https://api.github.com/repos/{repo}/pulls?{query}", headers=headers)
@@ -1383,7 +1481,7 @@ class Loop:
     def repair(self) -> None:
         r = self.cfg["repair"]
         days = float(r["rehandoff_days"])
-        reserve = float(self.cfg["budget"]["final_suite_reserve_minutes"])
+        reserve = self.reserve_minutes()
         candidates = []
         for g in self.groups:
             if g.kind == "known":
@@ -1397,8 +1495,8 @@ class Loop:
         candidates.sort(key=lambda g: (g.seen_before, -len(g.tests)))
         groups = self.state.setdefault("groups", {})
         handled_dir, retry_dir = self.root / "handled", self.root / "retry"
-        handled = set(re.findall(r"[0-9a-f]{10}", os.environ.get("DFB_HANDLED", "")))  # CI: a repository variable
-        retry = set(re.findall(r"[0-9a-f]{10}", os.environ.get("DFB_RETRY", "")))  # CI: a manual run's input
+        handled = set(re.findall(r"[0-9a-f]{10}", os.environ.get("QUASAR_LOOP_HANDLED", "")))  # CI: a repo variable
+        retry = set(re.findall(r"[0-9a-f]{10}", os.environ.get("QUASAR_LOOP_RETRY", "")))  # CI: a manual run's input
         if not self.args.state and self.mode != "report" and retry_dir.is_dir():  # nightly markers, used up here
             for m in sorted(retry_dir.iterdir()):
                 retry.add(m.name)
@@ -1432,7 +1530,7 @@ class Loop:
                 mine |= more
             hit = sorted(x for x in mine if x in handled or (handled_dir / x).exists())
             if hit:
-                where = f"{handled_dir}/{hit[0]}" if (handled_dir / hit[0]).exists() else "DFB_REPAIR_HANDLED"
+                where = f"{handled_dir}/{hit[0]}" if (handled_dir / hit[0]).exists() else "QUASAR_LOOP_HANDLED"
                 earlier = "" if hit[0] == g.gid else f", an earlier id of this group"
                 g.status, g.held = f"a person is handling it ({where}{earlier}); not attempted", True
                 continue
@@ -1533,7 +1631,7 @@ class Loop:
     # ----- the agent: Claude Code or the GitHub Copilot CLI ----------------------------------------------------------
 
     def copilot(self) -> bool:
-        return (os.environ.get("DFB_AGENT") or self.cfg["repair"].get("agent") or "claude") == "copilot"
+        return (os.environ.get("QUASAR_LOOP_AGENT") or self.cfg["repair"].get("agent") or "claude") == "copilot"
 
     def model_keys(self) -> tuple:
         """The selected agent's own credentials; the other agent's never reach it."""
@@ -1565,7 +1663,7 @@ class Loop:
 
     def copilot_command(self, adir: Path, minutes: int) -> list[str]:
         c = self.cfg["repair"]["copilot"]
-        exe = self.loop_path(os.environ.get("DFB_COPILOT_BIN") or c["bin"])
+        exe = self.loop_path(os.environ.get("QUASAR_LOOP_COPILOT_BIN") or c["bin"])
         prompt = read_text(adir / "prompt.md").replace("\0", "")
         if len(prompt.encode()) > 100_000:  # one argument holds at most 128 KiB
             prompt = f"Read {adir / 'prompt.md'} and follow it exactly."
@@ -1594,7 +1692,7 @@ class Loop:
         if self.copilot():
             return self.copilot_command(adir, minutes)
         r = self.cfg["repair"]
-        claude = os.environ.get("DFB_CLAUDE_BIN") or r["claude"]
+        claude = os.environ.get("QUASAR_LOOP_CLAUDE_BIN") or r["claude"]
         if "/" in claude and not Path(claude).is_absolute():  # a bare name is found on PATH; a relative path is
             claude = str(self.root / claude)  # relative to the loop root
         # Only the listed tools exist for the agent, and the user's own Claude Code settings (permissions, hooks, plugins,
@@ -1676,7 +1774,7 @@ class Loop:
         finally:
             reader.close()
             if proc.poll() is None:
-                kill_marked(f"DFB_ATTEMPT_DIR={adir}")
+                kill_marked(f"QUASAR_LOOP_ATTEMPT_DIR={adir}")
                 try:
                     proc.wait(timeout=30)
                 except subprocess.TimeoutExpired:
@@ -1798,9 +1896,9 @@ class Loop:
         env = self.env(adir / "cache-agent", model=True)
         env.update(
             HOME=str(ahome),
-            DFB_LOOP_ENV=str(self.run_dir / "loop_env.sh"),
-            DFB_ATTEMPT_DIR=str(adir),
-            DFB_RUN_TEST=str(self.tool_dir / "run_test.sh"),
+            QUASAR_LOOP_ENV=str(self.run_dir / "loop_env.sh"),
+            QUASAR_LOOP_ATTEMPT_DIR=str(adir),
+            QUASAR_LOOP_RUN_TEST=str(self.tool_dir / "run_test.sh"),
         )
         if self.copilot():
             # A fresh Copilot home with only the bot's login copied in: nothing an earlier session stored or left there
@@ -1816,8 +1914,8 @@ class Loop:
         # The agent's git can neither push to nor fetch from GitHub. Without fetching, a search through old file
         # contents (git log -S, blame) fails at once instead of downloading the clone's missing history for hours.
         urls = ("git@github.com:", "ssh://git@github.com/", "https://github.com/")
-        rules = [("url.push-disabled-by-dfb-loop/.pushInsteadOf", u) for u in urls]
-        rules += [("url.fetch-disabled-by-dfb-loop/.insteadOf", u) for u in urls]
+        rules = [("url.push-disabled-by-quasar-loop/.pushInsteadOf", u) for u in urls]
+        rules += [("url.fetch-disabled-by-quasar-loop/.insteadOf", u) for u in urls]
         env["GIT_CONFIG_COUNT"] = str(len(rules))
         for i, (k, v) in enumerate(rules):
             env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
@@ -1825,7 +1923,7 @@ class Loop:
 
     def attempt(self, g: Group, n: int) -> dict:
         r = self.cfg["repair"]
-        reserve = float(self.cfg["budget"]["final_suite_reserve_minutes"])
+        reserve = self.reserve_minutes()
         adir = self.run_dir / "attempts" / g.gid / str(n)
         adir.mkdir(parents=True, exist_ok=True)
         info = {"attempt": n, "dir": str(adir), "outcome": "", "reason": ""}
@@ -1862,7 +1960,8 @@ class Loop:
             open(adir / "agent.err", "wb") as err,
         ):
             rc = self.run_agent(adir, minutes, env, stdin, out, err)
-        kill_marked(f"DFB_ATTEMPT_DIR={adir}")  # the agent runs each command in its own session; find leftovers anyway
+        # the agent runs each command in its own session; find leftovers anyway
+        kill_marked(f"QUASAR_LOOP_ATTEMPT_DIR={adir}")
         self.kill_others()
         self.clear_git_locks()
         self.restore_git_files()
@@ -1957,7 +2056,7 @@ class Loop:
 
     def verify(self, g: Group, adir: Path) -> tuple[str, str, dict | None]:
         """Rerun the failing tests and then the whole suite on the current build. (outcome, reason, full results)."""
-        reserve = float(self.cfg["budget"]["final_suite_reserve_minutes"])
+        reserve = self.reserve_minutes()
         focused = self.run_tests(g.tests, adir / "focused", adir / "cache-focused", min(8, len(g.tests)), "focused")
         if any(x.signature == NOT_RUN for x in focused.values()):
             return "out_of_time", "the run's deadline came before the failing tests could be rerun", None
@@ -2035,7 +2134,7 @@ class Loop:
             before = self.baseline.get(t)
             if before is None or t in self.hard or now.signature == NOT_RUN:
                 return False
-            was = "PASS" if t in self.flaky else before.verdict
+            was = self.retried[t].verdict if t in self.retried else before.verdict
             return (was == "PASS" and now.verdict != "PASS") or (was == "SKIP" and now.verdict not in OK_VERDICTS)
 
         cand = [t for t, x in full.items() if worse(t, x)]
@@ -2179,7 +2278,7 @@ class Loop:
             "carried": "; ".join(self.carried) or "none",
             "signature": g.signature,
             "n_tests": str(len(g.tests)),
-            "tests": "\n".join(f"- `{t}`" + (" (fast dispatch)" if t in self.fd_tests else "") for t in g.tests[:40])
+            "tests": "\n".join(f"- `{t}`{self.mark(t)}" for t in g.tests[:40])
             + (f"\n- ... and {len(g.tests) - 40} more" if len(g.tests) > 40 else ""),
             "excerpts": "\n\n".join(self.excerpt(t) for t in g.tests[:3]),
             "previous_attempts": prev,
@@ -2191,7 +2290,10 @@ class Loop:
             "attempt": str(n),
             "attempts_per_group": str(r["attempts_per_group"]),
             "build_dir": self.cfg["build"]["dir"],
-            "build_target": self.cfg["build"]["target"],
+            "build_target": self.targets_for(g.tests),
+            "reruns": "\n".join(
+                f"- \"({self.rerun_name(x)})\": {x.get('describe', '')}" for x in self.cfg["suite"].get("reruns") or []
+            ),
             "loop_root": str(self.root),
         }
         text = (self.tool_dir / "prompt_template.md").read_text()
@@ -2214,22 +2316,22 @@ class Loop:
             if public
             else f"TTSIM={self.sim_dir}"
         )
-        fd_env = " ".join(
-            ["TT_METAL_SIMULATOR_HOME=$TTSIM", "TT_METAL_SIMULATOR=$TTSIM/libttsim.so"]
-            + [
-                f"{k}={v}"
-                for k, v in sorted(((s.get("env") or {}) | (self.fd_cfg().get("env") or {})).items())
-                if k != "TT_METAL_SLOW_DISPATCH_MODE"  # fast dispatch: slow dispatch unset
-            ]
-        )
+
+        def rerun_env(rr: dict) -> str:  # its settings, then env -u for what it unsets
+            unset = [str(k) for k in rr.get("unset") or []]
+            both = (s.get("env") or {}) | (rr.get("env") or {})
+            words = ["TT_METAL_SIMULATOR_HOME=$TTSIM", "TT_METAL_SIMULATOR=$TTSIM/libttsim.so"]
+            words += [f"{k}={v}" for k, v in sorted(both.items()) if k not in unset]
+            return " ".join(words + (["env", *(f"-u {k}" for k in unset)] if unset else []))
+
         tests_on = f"cmake -B {b['dir']} -DTT_METAL_BUILD_TESTS=ON"  # a checkout that was built without tests
         return [
             first,
             f"if [ -f {b['dir']}/CMakeCache.txt ]; then {tests_on}; else {configure}; fi",
-            f"cmake --build {b['dir']} --target {b['target']}",
+            f"cmake --build {b['dir']} --target {self.targets_for(tests)}",
         ] + [
-            f"{fd_env + ' env -u TT_METAL_SLOW_DISPATCH_MODE' if t in self.fd_tests else env} "
-            f"./{b['dir']}/test/tt_metal/{b['target']} --gtest_filter='{t}'"
+            f"{rerun_env(self.rerun_of[t]) if t in self.rerun_of else env} "
+            f"./{b['dir']}/test/tt_metal/{self.test_prog.get(t, '?')} --gtest_filter='{t}'"
             for t in tests
         ]
 
@@ -2248,7 +2350,7 @@ class Loop:
         if notes_for and not notes_for.startswith(("-", "*")):  # one more bullet after the loop's own
             notes_for = "- " + " ".join(notes_for.split())
         base, sha = self.cfg["target"].get("base", "main"), self.base_sha[:11]
-        shown = ", ".join(f"`{t}`" + (" (fast dispatch)" if t in self.fd_tests else "") for t in g.tests[:5]) + (
+        shown = ", ".join(f"`{t}`{self.mark(t)}" for t in g.tests[:5]) + (
             f" and {len(g.tests) - 5} more" if len(g.tests) > 5 else ""
         )
         if len(g.tests) == 1:
@@ -2262,11 +2364,12 @@ class Loop:
         if full:
             c = Counter(x.verdict for x in full.values())
             bad = sum(v for k, v in c.items() if k not in OK_VERDICTS)
-            fd = f" ({len(self.fd_tests)} of them in fast dispatch)" if self.fd_tests else ""
+            rr = Counter(self.rerun_name(self.rerun_of[t]) for t in full if t in self.rerun_of)
+            also = ", ".join(f"{k} {n}" for k, n in rr.items())
+            also = f" (of them, rerun with another setting: {also})" if also else ""
             verification.append(
-                f"All {len(full)} DFB tests on ttsim {self.sim_version}{fd}: {c['PASS']} pass, {c['SKIP']} skip"
-                + (f", {bad} fail" if bad else "")
-                + ", none got worse."
+                f"All {len(full)} tests of the loop's suite on ttsim {self.sim_version}{also}: {c['PASS']} pass, "
+                f"{c['SKIP']} skip" + (f", {bad} fail" if bad else "") + ", none got worse."
             )
         else:
             verification.append(f"Not fully verified: {why}.")
@@ -2277,14 +2380,14 @@ class Loop:
                 f"{self.cfg['pr']['title_prefix']}[{category}] "
                 + (
                     " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", title).split())
-                    or "Fix DFB test failure: " + g.signature[:60]
+                    or "Fix Quasar test failure: " + g.signature[:60]
                 )
             )[:120],
             "category": category,
             "problem": problem,
             "summary": summary or "(The agent wrote no summary.)",
             "notes": notes_for,
-            "by": f"Opened by the DFB repair loop ({self.agent_label()}, unattended) and checked on the ttsim "
+            "by": f"Opened by the Quasar loop ({self.agent_label()}, unattended) and checked on the ttsim "
             "simulator only. Please review it before marking it ready.",
             "verification": [sanitize(v) for v in verification],
         }
@@ -2620,12 +2723,12 @@ class Loop:
                 if gid in current or st.get("resolved_at"):
                     continue
                 tests = set(st.get("tests") or [])
-                fd = tests & self.fd_tests
-                # Not judged tonight: its fast-dispatch tests did not run (the pass was off), or they all failed some
-                # other way (fast dispatch did not start). It stays open, on those tests only.
+                rt = tests & set(self.rerun_of)
+                # Not judged tonight: its rerun tests did not run (their rerun was off), or they all failed some other
+                # way (the rerun's setting did not start). It stays open, on those tests only.
                 fam = sig_family(st.get("signature", ""))
-                hidden = bool(fd) and all(t in self.hard and sig_family(self.hard[t].signature) != fam for t in fd)
-                keep = (tests & self.fd_unjudged) or (fd if hidden else set())
+                hidden = bool(rt) and all(t in self.hard and sig_family(self.hard[t].signature) != fam for t in rt)
+                keep = (tests & self.rerun_unjudged) or (rt if hidden else set())
                 if keep:
                     st["tests"] = sorted(keep)
                 else:
@@ -2828,26 +2931,39 @@ class Loop:
             out += [f"Its full notes: `handoff/{g.gid}.md` in {run} (on GitHub, that run's artifact).", ""]
         return out
 
-    def fast_dispatch_row(self) -> list[str]:
-        """The report's line on the fast-dispatch pass: how its tests did, or why it is off."""
-        if not self.fd_tests:
-            return [f"| Fast dispatch | {md_cell(agent_md(self.fd_note, 600))} |"] if self.fd_note else []
-        res = dict(self.baseline) | self.hard
-        c = Counter("not run" if t not in res or res[t].signature == NOT_RUN else res[t].verdict for t in self.fd_tests)
-        bad = sum(v for k, v in c.items() if k not in (*OK_VERDICTS, "not run"))
-        text = f"The {len(self.fd_tests)} tests that need it run in fast dispatch: {c['PASS']} pass, {bad} fail, "
-        text += f"{c['SKIP']} skip" + (f", {c['not run']} not run (the run stopped first)" if c["not run"] else "")
-        return [f"| Fast dispatch | {md_cell(text)} |"]
+    def rerun_rows(self) -> list[str]:
+        """The report's line on each rerun: how its tests did, or why it is off."""
+        res, rows = dict(self.baseline) | self.retried | self.hard, []
+        for rr in self.cfg["suite"].get("reruns") or []:
+            name, tests = self.rerun_name(rr), [t for t, x in self.rerun_of.items() if x is rr]
+            if not tests:
+                if self.rerun_notes.get(name):
+                    rows.append(f"| Rerun: {md_cell(name)} | {md_cell(agent_md(self.rerun_notes[name], 600))} |")
+                continue
+            c = Counter("not run" if t not in res or res[t].signature == NOT_RUN else res[t].verdict for t in tests)
+            bad = sum(v for k, v in c.items() if k not in (*OK_VERDICTS, "not run"))
+            text = f"The {len(tests)} tests that need it ran again {rr.get('describe', '')}: {c['PASS']} pass, "
+            text += f"{bad} fail, {c['SKIP']} skip" + (
+                f", {c['not run']} not run (the run stopped first)" if c["not run"] else ""
+            )
+            rows.append(f"| Rerun: {md_cell(name)} | {md_cell(text)} |")
+        return rows
 
     def mark(self, test: str) -> str:
-        return " (fast dispatch)" if test in self.fd_tests else ""
+        """A rerun test's mark in reports: its rerun's name."""
+        return f" ({self.rerun_name(self.rerun_of[test])})" if test in self.rerun_of else ""
+
+    def targets_for(self, tests) -> str:
+        """The CMake targets of the programs these tests run from, with their extra_targets."""
+        progs = dict.fromkeys(self.test_prog[t] for t in tests if t in self.test_prog)
+        return " ".join(dict.fromkeys(x for p in progs for x in self.targets_of(p)))
 
     def summary_markdown(self, headline: str, counts: Counter, n_fail: int, minutes: int) -> str:
         """summary.md: the headline and facts, a table of the failure groups, and one part per group under Fixes."""
         base = self.cfg["target"].get("base", "main")
         not_run = sum(1 for r in (dict(self.baseline) | self.hard).values() if r.signature == NOT_RUN)
         lines = [
-            f"# DFB repair loop: {local_time()} ({self.mode} mode)",
+            f"# Quasar loop: {local_time()} ({self.mode} mode)",
             "",
             f"**{headline}**",
             "",
@@ -2856,16 +2972,17 @@ class Loop:
             f"| Tested | `{self.args.ref or 'origin/' + base}` {self.base_sha[:11]}"
             + (f" + carried: {md_cell('; '.join(self.carried))}" if self.carried else "")
             + f" (`{self.target_sha[:11]}`) |",
-            f"| Simulator | ttsim {self.sim_version or '?'}, Quasar, slow dispatch"
-            + (" (fast dispatch for the tests that need it)" if self.fd_tests else "")
-            + ", no watcher |",
+            f"| Simulator | ttsim {self.sim_version or '?'}, Quasar, slow dispatch, no watcher"
+            + ("; the tests that need another setting ran again with it (Rerun rows)" if self.rerun_of else "")
+            + " |",
             f"| Tests | {sum(counts.values()) - not_run}{f' of {sum(counts.values())}' if not_run else ''} run "
-            f"({len(self.manifest['device'])} device, {len(self.manifest['host'])} host): {counts['PASS']} pass, "
+            f"({len(self.manifest['device'])} device, {len(self.manifest['host'])} host, from "
+            f"{len(self.manifest.get('programs') or {})} test programs): {counts['PASS']} pass, "
             f"{n_fail} fail, {counts['SKIP']} skip, "
             f"{len(self.flaky)} flaky"
             + (f"; {not_run} not run (the run's time limit was reached)" if not_run else "")
             + " |",
-            *self.fast_dispatch_row(),
+            *self.rerun_rows(),
             f"| Time | {minutes} min ({', '.join(f'{k} {v}' for k, v in self.phases.items())}) |",
             f"| Agent | {self.agent_label()}: {self.attempts_used} attempt(s), "
             + (
@@ -2908,6 +3025,7 @@ class Loop:
 
     def finish(self, error: str) -> int:
         res = dict(self.baseline)
+        res.update(self.retried)
         res.update(self.hard)
         counts = Counter(r.verdict for r in res.values())
         not_run = sum(1 for r in res.values() if r.signature == NOT_RUN)  # stopped by the time limit, not failures
@@ -2916,7 +3034,7 @@ class Loop:
         if error:
             headline, code = f"INFRASTRUCTURE PROBLEM: {error[:300]}", EXIT_INFRA
         elif not self.groups:
-            headline, code = f"GREEN: every DFB test{' that ran' if not_run else ''} passes or skips", EXIT_GREEN
+            headline, code = f"GREEN: every test{' that ran' if not_run else ''} passes or skips", EXIT_GREEN
         elif not unknown:
             headline, code = f"NO NEW FAILURES: {len(self.groups)} known issue group(s)", EXIT_GREEN
         else:  # a fix stays a fix waiting until it is on main, the same on the night it is made and later
@@ -2970,7 +3088,13 @@ class Loop:
             "notes": self.notes,
             "canary": bool(self.args.state),
             "dry_run": bool(self.args.publish_dry_run),
-            "fast_dispatch": {"tests": sorted(self.fd_tests), "note": self.fd_note},
+            "reruns": {
+                self.rerun_name(rr): {
+                    "tests": sorted(t for t, x in self.rerun_of.items() if x is rr),
+                    "note": self.rerun_notes.get(self.rerun_name(rr), ""),
+                }
+                for rr in self.cfg["suite"].get("reruns") or []
+            },
             "groups": [
                 {
                     "gid": g.gid,
@@ -2992,7 +3116,7 @@ class Loop:
             summary_md = self.summary_markdown(headline, counts, n_fail, minutes)
         except Exception as e:  # noqa: BLE001 - the report must still say what happened
             self.log(traceback.format_exc())
-            summary_md = f"# DFB repair loop: {local_time()} ({self.mode} mode)\n\n**{headline}**\n\n"
+            summary_md = f"# Quasar loop: {local_time()} ({self.mode} mode)\n\n**{headline}**\n\n"
             summary_md += f"The rest of this report could not be written: {type(e).__name__}.\n"
         (self.run_dir / "summary.md").write_text(summary_md)
         if not self.args.state:  # a canary or test run with its own state file leaves the nightly status alone
@@ -3022,7 +3146,7 @@ class Loop:
         signal.signal(signal.SIGTERM, self.on_sigterm)
         error = ""
         try:
-            self.log(f"DFB repair loop: mode {self.mode}, run dir {self.run_dir}")
+            self.log(f"Quasar loop: mode {self.mode}, run dir {self.run_dir}")
             t = time.time()
             self.prepare_checkout()
             self.phase("checkout", t)
@@ -3048,6 +3172,7 @@ class Loop:
             self.make_manifest()
             t = time.time()
             self.baseline = self.run_suite(self.run_dir / "baseline", "baseline suite")
+            self.suite_minutes = (time.time() - t) / 60
             self.classify()
             self.phase("suite", t)
             t = time.time()
@@ -3103,7 +3228,7 @@ def check_patch(args) -> int:
     loop = Loop.__new__(Loop)
     loop.args, loop.cfg = args, yaml.safe_load((tool / "repair_budget.yaml").read_text())
     loop.checkout = loop.root = loop.run_dir = Path(args.checkout or ".").resolve()
-    loop.marker, loop.target_sha = "DFB_LOOP_CHILD=check-patch", args.base
+    loop.marker, loop.target_sha = "QUASAR_LOOP_CHILD=check-patch", args.base
     problems, review = loop.check_guards(read_text(args.check_patch))
     for p in problems + review:
         print(p)
@@ -3137,7 +3262,7 @@ def agent_check(args) -> int:
             open(adir / "agent.err", "wb") as err,
         ):
             rc = loop.run_agent(adir, 5, env, stdin, out, err)
-        kill_marked(f"DFB_ATTEMPT_DIR={adir}")
+        kill_marked(f"QUASAR_LOOP_ATTEMPT_DIR={adir}")
         rep = loop.agent_report(adir)
         ok = "OK" in rep["said"]
         cost = f"{rep['ai_credits']:.2f} AI credits" if loop.copilot() else f"${rep['cost_usd']:.4f}"
