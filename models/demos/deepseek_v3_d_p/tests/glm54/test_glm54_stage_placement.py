@@ -103,7 +103,7 @@ def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL"])
-def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, env):
+def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, expect_error, env):
     import json
     from types import SimpleNamespace
 
@@ -111,6 +111,8 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, env
     from safetensors.torch import save_file
 
     import models.demos.deepseek_v3_d_p.tt.runners.adapters.mla as mla_adapter
+    from models.demos.common.prefill.runners.runner_utils import resolve_trace_dir
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
     from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
 
     monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
@@ -151,8 +153,20 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, env
         assert torch.all(gate["norm_weight"] == 1)
         assert torch.equal(gate["proj_weight"], tensors[f"loop_region_gate_1_{i}.weight"])
         assert torch.equal(gate["proj_bias"], tensors[f"loop_region_gate_1_{i}.bias"])
-    leaf = adapter.weight_cache_path((8, 4))
-    assert leaf == tmp_path / "cache" / "glm_5_4_bh_32dev" / "8x4"
+    assert adapter.test_prefill_trace_default is None
+    with expect_error(ValueError, "PREFILL_TRACE_DIR"):
+        resolve_trace_dir(adapter.prefill_trace_default)
+    leaf = tmp_path / "cache" / "glm_5_4_bh_32dev" / "8x4"
+    with expect_error(FileNotFoundError, "No published GLM-5.4 cache"):
+        adapter.weight_cache_path((8, 4))
+    assert not leaf.exists()
+    leaf.mkdir(parents=True)
+    (leaf / "source.json").write_text(json.dumps(GLM54Checkpoint(tmp_path).generation()))
+    assert adapter.weight_cache_path((8, 4)) == leaf
+    tensors["loop_region_gate_1_0.bias"] += 1
+    save_file(tensors, str(tmp_path / "gates.safetensors"))
+    with expect_error(ValueError, "checkpoint"):
+        adapter.weight_cache_path((8, 4))
     runtime = TtGlm54Runtime.__new__(TtGlm54Runtime)
     runtime.hf_config = config
     runtime.config = SimpleNamespace(weight_cache_path=leaf)

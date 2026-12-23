@@ -59,6 +59,9 @@ class GLM54Adapter(GLM53Adapter):
             self.weight_cache_model = self.name
             self.hf_model_default = self._release_path
             self.env_var = "GLM54_HF_MODEL"
+            # A release accuracy run supplies its own trace via PREFILL_TRACE_DIR.
+            self.prefill_trace_default = ""
+            self.test_prefill_trace_default = None
             self.hf_repo_id = "zai-org/GLM-5.4"
             self.ttnn_cache_env = "TT_GLM54_PREFILL_TTNN_CACHE"
             self.ttnn_cache_default = os.environ.get(
@@ -74,6 +77,18 @@ class GLM54Adapter(GLM53Adapter):
         from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
 
         return GLM54Checkpoint(self._release_path)
+
+    def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0) -> Path | None:
+        if not self._release_path:
+            return super().weight_cache_path(mesh_shape, sp_axis)
+
+        cache = self._weight_cache_directory(mesh_shape, sp_axis)
+        if cache is None or not (cache / "source.json").is_file():
+            raise FileNotFoundError(
+                f"No published GLM-5.4 cache at {cache}. Run prepare_glm_5_4_cache with this checkpoint and cache root."
+            )
+        self._checkpoint.assert_generation(json.loads((cache / "source.json").read_text()))
+        return cache
 
     def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
         if self._release_path:
