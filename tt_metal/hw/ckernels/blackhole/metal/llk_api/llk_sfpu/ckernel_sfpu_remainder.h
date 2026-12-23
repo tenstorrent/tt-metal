@@ -93,9 +93,12 @@ sfpi_inline void _remainder_zero_at_divisor_(sfpi::vFloat& v, const sfpi::vFloat
 // (_remainder_zero_at_divisor_), and it is not stored yet: the next row, or the caller after the last row, finishes
 // and stores it. s is |value| and recip_val is |1 / value|.
 //
-// The quotient val / value is computed once. A copy of it is truncated in place: kept where its exponent is 23 or
-// more, set to zero where the exponent is negative, and with its fraction bits shifted out and back in between;
-// the untruncated quotient is what the truncated one is compared with.
+// The quotient val / value is computed once and truncated in place: it is kept where its exponent is 23 or more,
+// set to zero where the exponent is negative, and has its fraction bits shifted out and back in between.
+// Nothing follows the truncation to step the quotient down. The quotient is |val| * |1 / value|, so it is +0,
+// positive, +inf or the NaN 0x7fc00000 and never has its sign bit set; truncated, it is +0, the same word, or that
+// word with low mantissa bits cleared, which is never above the untruncated word in the order the float compare
+// uses on Blackhole.
 //
 // An instruction that reads an SFPMUL/SFPADD/SFPMAD result in the very next cycle is held for one cycle; one that
 // does not read it uses the cycle. So the end of the row before is interleaved with the start of this row: the
@@ -115,12 +118,11 @@ sfpi_inline void _remainder_row_(sfpi::vFloat& v, const sfpi::vFloat& s, const s
     }
     sfpi::vFloat v_abs = sfpi::abs(val);
 
-    sfpi::vFloat exact_quotient = v_abs * recip_val;
+    sfpi::vFloat quotient = v_abs * recip_val;
     if constexpr (!FIRST_ROW) {
         sfpi::dst_reg[0].mode(ADDR_MOD_6) = v;
     }
-    sfpi::vInt exp = sfpi::exexp(exact_quotient);
-    sfpi::vFloat quotient = exact_quotient;
+    sfpi::vInt exp = sfpi::exexp(quotient);
     v_if(exp < 0) { quotient = 0.0f; }
     // Since fp32 has 23 mantissa bits, the LSB represents the fractional part when exp < 23.
     // We effectively round off the fractional bits to zero by right shifting using (exp - 23) and then left
@@ -131,8 +133,6 @@ sfpi_inline void _remainder_row_(sfpi::vFloat& v, const sfpi::vFloat& s, const s
     }
     v_endif;
 
-    v_if(quotient > exact_quotient) { quotient = quotient - 1; }
-    v_endif;
     // The magnitude gets a register of its own (the one named here, or wherever the compiler moves it): left to
     // itself the compiler computes it in the register that v has in every row, and then needs two more copies and
     // a held cycle to get the sign of value under it.
@@ -157,16 +157,17 @@ sfpi_inline void _remainder_row_(sfpi::vFloat& v, const sfpi::vFloat& s, const s
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_remainder() {
+    static_assert(ITERATIONS >= 1, "calculate_remainder() handles the first row and the last store outside the loop");
     // SFPU microcode
     sfpi::vFloat s = sfpi::abs(sfpi::vConstFloatPrgm0);
     sfpi::vFloat recip_val = sfpi::abs(sfpi::vConstFloatPrgm1);
 
     // Rows are rotated: row d is finished and stored while row d + 1 starts, and the last row after the loop.
     sfpi::vFloat v;
-    _remainder_row_<true>(v, s, recip_val);
+    _remainder_row_<true /*FIRST_ROW*/>(v, s, recip_val);
 #pragma GCC unroll 0
     for (int d = 1; d < ITERATIONS; d++) {
-        _remainder_row_<false>(v, s, recip_val);
+        _remainder_row_<false /*FIRST_ROW*/>(v, s, recip_val);
     }
     sfpi::vFloat distance = sfpi::abs(v) - s;
     _remainder_zero_at_divisor_(v, distance);
