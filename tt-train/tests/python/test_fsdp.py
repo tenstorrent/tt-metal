@@ -1297,6 +1297,42 @@ class TestFSDPFusedLinear:
         for name in expected:
             assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
 
+    def test_repeated_calls_with_a_direct_read_run_both_backwards_on_the_whole_weight(self):
+        input_np = self._make_input(64, seed=1)
+        rng = np.random.default_rng(7)
+        weight_np = rng.standard_normal((1, 1, 64, 64)).astype(np.float32) * 0.1
+
+        def grads(fused_linear: bool) -> Dict[str, np.ndarray]:
+            model = _DirectWeightReader(64, 64)
+            _set_param_replicated(model.fc.weight.tensor, weight_np)
+            model.train()
+            ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
+            ttml.ops.unary.mean(model(self._forward(model, input_np))).backward(False)
+            out = {}
+            for name, t in model.named_parameters():
+                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
+            ttml.autograd.AutoContext.get_instance().reset_graph()
+            assert model.fc.weight.peek_tensor().shape()[2] == 64 // self.mesh.axis_size("fsdp")
+            return out
+
+        expected = grads(fused_linear=False)
+        actual = grads(fused_linear=True)
+        assert set(actual) == set(expected)
+        for name in expected:
+            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
+
+    def test_direct_read_of_a_nested_wrappers_fused_weight_is_rejected_before_gathering(self, expect_error):
+        input_np = self._make_input(64, seed=1)
+        model = _DirectWeightReader(64, 128)
+        model.train()
+        ttml.fsdp.fully_shard(model.fc, fused_linear=True)
+        ttml.fsdp.fully_shard(model, fused_linear=True)
+
+        with expect_error(RuntimeError, "outside its owning"):
+            self._forward(model, input_np)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+        assert model.fc.weight.peek_tensor().shape()[2] == 128 // self.mesh.axis_size("fsdp")
+
     def test_fp32_gradient_reduction_reaches_the_fused_weights(self):
         input_np = self._make_input(64, seed=1)
 

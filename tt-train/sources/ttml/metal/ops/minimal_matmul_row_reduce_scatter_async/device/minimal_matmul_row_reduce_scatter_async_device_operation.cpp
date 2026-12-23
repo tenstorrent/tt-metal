@@ -242,20 +242,38 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
         x_shape.rank(),
         w_shape.rank(),
         buffer_shape.rank());
-    // The input's dims before its last two are batch entries. They stack along its rows as stored: along M, or along
-    // K with transpose_a, where K of one entry must then be whole tiles.
-    uint32_t entries = 1;
-    for (int i = 0; i < static_cast<int>(x_shape.rank()) - 2; ++i) {
-        entries *= x_shape[i];
+    // Leading dims before the last two stack along rows as stored: along M, or along K (transpose_a for input,
+    // !transpose_b for weight). Per-entry K must be whole tiles unless both operands share the same K batch layout.
+    auto batch_entries = [](const ttnn::Shape& shape) {
+        uint32_t n = 1;
+        for (int i = 0; i < static_cast<int>(shape.rank()) - 2; ++i) {
+            n *= shape[i];
+        }
+        return n;
+    };
+    const uint32_t entries = batch_entries(x_shape);
+    const uint32_t w_entries = batch_entries(w_shape);
+    const bool matched_k_batches =
+        attrs.transpose_a && !attrs.transpose_b && entries == w_entries && x_shape[-2] == w_shape[-2];
+    if (!matched_k_batches) {
+        TT_FATAL(
+            !attrs.transpose_a || entries == 1 || x_shape[-2] % TILE_HEIGHT == 0,
+            "{}: with transpose_a the input's batch entries stack along K, so K of one entry ({}) must be a multiple "
+            "of {}",
+            kOp,
+            x_shape[-2],
+            TILE_HEIGHT);
     }
-    TT_FATAL(
-        !attrs.transpose_a || entries == 1 || x_shape[-2] % TILE_HEIGHT == 0,
-        "{}: with transpose_a the input's batch entries stack along K, so K of one entry ({}) must be a multiple of "
-        "{}",
-        kOp,
-        x_shape[-2],
-        TILE_HEIGHT);
-    check_leading_dims_are_one(w_shape, "weight");
+    if (attrs.transpose_b) {
+        check_leading_dims_are_one(w_shape, "weight");
+    } else if (!matched_k_batches) {
+        TT_FATAL(
+            w_entries == 1 || w_shape[-2] % TILE_HEIGHT == 0,
+            "{}: the weight's batch entries stack along K, so K of one entry ({}) must be a multiple of {}",
+            kOp,
+            w_shape[-2],
+            TILE_HEIGHT);
+    }
     check_leading_dims_are_one(buffer_shape, "persistent_buffer");
     // The factory takes the tile counts from the padded shapes.
     check_tile_padding(x, kOp, "input");
@@ -264,15 +282,15 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
 
     // The first operand is stored [M, K], or [K, M] with transpose_a; the second [K, N], or [N, K] with transpose_b.
     const int n_dim = attrs.transpose_b ? -2 : -1;
-    const int k_dim = attrs.transpose_b ? -1 : -2;
     const uint32_t M = x_shape[attrs.transpose_a ? -1 : -2];
     const uint32_t K = attrs.transpose_a ? entries * x_shape[-2] : x_shape[-1];
+    const uint32_t K_w = attrs.transpose_b ? w_shape[-1] : w_entries * w_shape[-2];
     const uint32_t N = w_shape[n_dim];
     TT_FATAL(
-        K == w_shape[k_dim],
+        K == K_w,
         "inner dimensions must match: input K={} vs weight K={} (transpose_a={}, transpose_b={})",
         K,
-        w_shape[k_dim],
+        K_w,
         attrs.transpose_a,
         attrs.transpose_b);
     TT_FATAL(M > 0 && K > 0 && N > 0, "Matmul dims must be positive, got M={}, K={}, N={}.", M, K, N);

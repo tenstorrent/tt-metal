@@ -164,19 +164,10 @@ void sharded_weight_linear_backward(
     const auto& stripe_shape = stripe.logical_shape();
     const uint32_t in_features = tensor_value.logical_shape()[-1];
     const uint32_t out_features = out_grad.logical_shape()[-1];
-    const auto rows = static_cast<uint32_t>(tensor_value.logical_volume() / in_features);
-    std::optional<ttnn::Tensor> cached_flat_grad;
-    const auto flat_grad = [&]() -> const ttnn::Tensor& {
-        if (!cached_flat_grad.has_value()) {
-            cached_flat_grad = ttnn::reshape(out_grad, ttnn::Shape({rows, out_features}));
-        }
-        return *cached_flat_grad;
-    };
 
     if (tensor->get_requires_grad()) {
-        auto tensor_grad =
-            ttnn_fixed::distributed::all_gather_matmul(out_grad, stripe, cluster_axis, dim, /* transpose_b */ false);
-        tensor->add_grad(ttnn::reshape(tensor_grad, tensor_value.logical_shape()));
+        tensor->add_grad(
+            ttnn_fixed::distributed::all_gather_matmul(out_grad, stripe, cluster_axis, dim, /* transpose_b */ false));
     }
 
     if (weight->get_requires_grad()) {
@@ -188,22 +179,18 @@ void sharded_weight_linear_backward(
         const uint32_t other_features = dim == -2 ? in_features : out_features;
         ttnn::Tensor weight_grad;
         if (ttnn_fixed::distributed::supports_matmul_reduce_scatter(scattered_features, other_features, cluster_axis)) {
-            auto grad_rows = ttnn::reshape(out_grad, ttnn::Shape({1U, 1U, rows, out_features}));
-            auto tensor_rows = ttnn::reshape(tensor_value, ttnn::Shape({1U, 1U, rows, in_features}));
-            if (rows % tt::constants::TILE_HEIGHT != 0U) {
-                grad_rows = ttnn::fill_implicit_tile_padding(grad_rows, 0.0F);
-                tensor_rows = ttnn::fill_implicit_tile_padding(tensor_rows, 0.0F);
-            }
+            const bool zero_pad = tensor_value.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0U;
+            const auto d_out = zero_pad ? ttnn::fill_implicit_tile_padding(out_grad, 0.0F) : out_grad;
+            const auto x_in = zero_pad ? ttnn::fill_implicit_tile_padding(tensor_value, 0.0F) : tensor_value;
             if (dim == -2) {
-                weight_grad = ttnn_fixed::distributed::matmul_reduce_scatter(grad_rows, tensor_rows, cluster_axis);
+                weight_grad = ttnn_fixed::distributed::matmul_reduce_scatter(d_out, x_in, cluster_axis);
             } else {
-                weight_grad = ttnn::transpose(
-                    ttnn_fixed::distributed::matmul_reduce_scatter(tensor_rows, grad_rows, cluster_axis), -2, -1);
+                weight_grad =
+                    ttnn::transpose(ttnn_fixed::distributed::matmul_reduce_scatter(x_in, d_out, cluster_axis), -2, -1);
             }
-            weight_grad = ttnn::reshape(weight_grad, stripe_shape);
         } else {
             auto whole_weight_grad = ttnn_fixed::matmul(
-                flat_grad(), flatten_rows(tensor_value), /* transpose_a */ true, /* transpose_b */ false);
+                flatten_rows(out_grad), flatten_rows(tensor_value), /* transpose_a */ true, /* transpose_b */ false);
             ttnn::Shape whole_shape(stripe_shape);
             whole_shape[dim] = whole_shape[dim] * ring_size;
             whole_weight_grad = ttnn::reshape(whole_weight_grad, whole_shape);
@@ -216,7 +203,7 @@ void sharded_weight_linear_backward(
     }
 
     if (bias && bias->get_requires_grad()) {
-        add_bias_grad(bias, flat_grad());
+        add_bias_grad(bias, flatten_rows(out_grad));
     }
 }
 
