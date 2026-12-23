@@ -118,7 +118,6 @@ FORCE_INLINE void start_transaction(
     t.stream_fan = 0u;
     t.scatter_idx = 0u;
     t.krow_rows = 0u;
-    t.krow_row_idx = 0u;
     const bool local = abi::command_kind(carve.cmd) == abi::CMD_LOCAL;
     t.dma_read_pending = local || dma_readable(src, payload_bytes);
     t.noc_read_pending = !t.dma_read_pending;
@@ -353,7 +352,7 @@ FORCE_INLINE void issue_writes(
             txn_ring.mark_write_issued();
             continue;
         }
-        if (txn_ring.write_issued_bytes() == 0 && t.scatter_idx == 0 && t.krow_row_idx == 0 &&
+        if (txn_ring.write_issued_bytes() == 0 && t.scatter_idx == 0 &&
             clients[t.client_slot].state == SLOT_DETACHING) {
             t.stream_recv = 0xFFu;
             t.stream_fan = 0u;
