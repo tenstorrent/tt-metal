@@ -20,6 +20,7 @@ from helpers.golden_generators import (
     ReduceGapoolGolden,
     ReduceGolden,
     get_golden_generator,
+    truncate_to_bfloat16,
 )
 from helpers.llk_params import (
     DestAccumulation,
@@ -265,8 +266,15 @@ def test_reduce_quasar(
     if not is_perf:
         if pool_type == ReducePool.Max:
             generate_golden = get_golden_generator(ReduceGolden)
+            golden_src_A = src_A
+            if (
+                formats.input_format == DataFormat.Float32
+                and dest_acc == DestAccumulation.No
+            ):
+                # A 16-bit Dest truncates the Float32 datum; the golden would round it.
+                golden_src_A = truncate_to_bfloat16(src_A)
             golden_tensor = generate_golden(
-                src_A,
+                golden_src_A,
                 reduce_dim,
                 pool_type,
                 formats.output_format,
