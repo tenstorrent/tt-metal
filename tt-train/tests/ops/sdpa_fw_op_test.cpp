@@ -2460,6 +2460,47 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference) {
     }
 }
 
+TEST_F(SDPAForwardTest, SDPAForwardTest_PTruncatedBeforeRowSum_UnbiasedOutput) {
+    // The P @ V matmul reads P through SrcA/SrcB as Tf32, so the kernel truncates P to Tf32 before it both packs P and
+    // sums its row: O is then divided by the sum of exactly the weights the matmul used. Without that truncation the
+    // sum is taken over the full fp32 P and every row of O comes out small by about 2^-12 on average. The long-row
+    // fp64 test's bounds are far looser than that, so this checks the mean O / O_ref on a short row, where the per-step
+    // drift is negligible. Measured on Blackhole p150 (S = 256..8192, V in [0, 1], 2 seeds): within +-0.007% with the
+    // truncation, -0.028% to -0.041% without it.
+    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
+    using namespace ttml;
+    constexpr std::size_t S = 1024U, D = 128U;
+    constexpr double kMeanRatioTol = 1.5e-4;  // 0.015%
+    auto* device = &autograd::ctx().get_device();
+    for (const uint32_t seed : {11U, 21U}) {
+        const std::array<std::size_t, 4> shape{1U, 1U, S, D};
+        const xt::xarray<float> q = round_to_bf16(test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed));
+        const xt::xarray<float> k =
+            round_to_bf16(test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed + 1U));
+        // V in [0, 1]: O is a weighted mean of positive values, so a scale error on the weights shows in the mean.
+        const xt::xarray<float> v = round_to_bf16(test_utils::make_uniform_xarray<float>(shape, 0.0F, 1.0F, seed + 2U));
+        const xt::xarray<float> out_ref = sdpa_single_head_fp64(q, k, v).first;
+        auto result = metal::sdpa_fw(
+            core::from_xtensor(q, device),
+            core::from_xtensor(k, device),
+            core::from_xtensor(v, device),
+            metal::AttentionMaskType::None,
+            std::nullopt,
+            0.0F,
+            /*return_intermediates=*/false);
+        const xt::xarray<float> out = core::to_xtensor(result[0].value());
+        // Averaged over S * D outputs, the bf16 rounding of O (RNE, unbiased) leaves well under 0.001% in the mean.
+        double ratio_sum = 0.0;
+        for (std::size_t i = 0; i < S; ++i) {
+            for (std::size_t t = 0; t < D; ++t) {
+                ratio_sum += static_cast<double>(out(0, 0, i, t)) / out_ref(0, 0, i, t);
+            }
+        }
+        const double mean_ratio = ratio_sum / static_cast<double>(S * D);
+        EXPECT_NEAR(mean_ratio, 1.0, kMeanRatioTol) << "mean O / O_ref at seed " << seed;
+    }
+}
+
 TEST_F(SDPAForwardTest, SDPAForwardTest_HoistedExpInit_MultiTilePasses) {
     // apply_exp_inplace_and_find_exp_sum and update_exp_max_diffs set the scaled exp's state once per call
     // (Blackhole: the scale in LREG12/13) and reuse it for every exp of a DST pass, across
