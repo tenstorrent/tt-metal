@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -229,7 +230,7 @@ public:
         std::vector<uint32_t> banks,
         IssuePath issue_path = IssuePath::Window,
         MpfeWeights mpfe_weights = {},
-        std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)> device_page = {});
+        const std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)>& device_page = {});
     ~Client();
 
     Client(const Client&) = delete;

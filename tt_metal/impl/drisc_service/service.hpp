@@ -48,7 +48,7 @@ struct Seat {
     // NoC1-endpoint, NoC0-endpoint tile). Only the free-tile seat writes MC registers (SYSIP-400); the
     // NoC1-endpoint-tile seat carries {0, 0, 0}.
     std::array<uint8_t, num_mpfe_ports> mpfe_ports{};
-    uint64_t bank_size;  // NoC-addressable bytes of the bank (dram_view_size)
+    uint64_t bank_size;                                          // NoC-addressable bytes of the bank (dram_view_size)
     std::array<uint16_t, abi::BANK_ENDPOINTS> bank_noc_xy_addr;  // every endpoint of the bank, TRANSLATED
     uint32_t bank_endpoint;  // the bank's endpoint for `noc`, packed as abi::noc_xy() packs it
 };
@@ -142,7 +142,8 @@ public:
     // abi::MPFE_STATUS_* words [0..2] from L1 over PCIe.
     std::array<uint32_t, num_mpfe_ports> mpfe_status() const;
 
-    // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error messages.
+    // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error
+    // messages.
     std::string describe_state() const;
 
     // `endpoint` as this seat's commands name it: through the tile's endpoint for the seat's NoC.

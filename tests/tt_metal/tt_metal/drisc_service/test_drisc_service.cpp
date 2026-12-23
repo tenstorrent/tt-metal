@@ -1155,27 +1155,15 @@ TEST_F(DriscService, RejectsBadArguments) {
     EXPECT_THROW(client.emplace(device().umd, chip_id, std::vector<uint32_t>{0, device().num_banks()}), std::exception);
     EXPECT_THROW(
         client.emplace(
-            device().umd,
-            chip_id,
-            std::vector<uint32_t>{0},
-            IssuePath::Window,
-            MpfeWeights{max_mpfe_weight + 1, 0, 0}),
+            device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Window, MpfeWeights{max_mpfe_weight + 1, 0, 0}),
         std::exception);
     EXPECT_THROW(
         client.emplace(
-            device().umd,
-            chip_id,
-            std::vector<uint32_t>{0},
-            IssuePath::Window,
-            MpfeWeights{0, max_mpfe_weight + 1, 0}),
+            device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Window, MpfeWeights{0, max_mpfe_weight + 1, 0}),
         std::exception);
     EXPECT_THROW(
         client.emplace(
-            device().umd,
-            chip_id,
-            std::vector<uint32_t>{0},
-            IssuePath::Window,
-            MpfeWeights{0, 0, max_mpfe_weight + 1}),
+            device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Window, MpfeWeights{0, 0, max_mpfe_weight + 1}),
         std::exception);
     EXPECT_FALSE(client.has_value());
     EXPECT_EQ(states(), before) << "a refused client changed a seat's state";
@@ -1685,8 +1673,8 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     // {3, 2, 4} on those two banks. The earliest client that set a weight owns the seat's weights; a {0, 0, 0} client
     // never does.
     const uint32_t mirrored_bank = last_bank();
-    const std::vector<uint32_t> second_banks = (mirrored_bank != 0) ? std::vector<uint32_t>{0, mirrored_bank}
-                                                                    : std::vector<uint32_t>{0};
+    const std::vector<uint32_t> second_banks =
+        (mirrored_bank != 0) ? std::vector<uint32_t>{0, mirrored_bank} : std::vector<uint32_t>{0};
     std::optional<Client> unweighted;
     unweighted.emplace(device().umd, chip_id, second_banks, IssuePath::Window, MpfeWeights{0, 0, 0});
     std::optional<Client> first;
