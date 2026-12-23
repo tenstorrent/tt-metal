@@ -1419,6 +1419,25 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     runner["PREFILL_LAYER_COMPLETION_RING"], f"/tt_prefill_layer_completion_ring_{service_id}"
                 )
 
+    def test_glm54_single_chunk_has_no_negative_probe(self):
+        result, records = self.run_harness(
+            "glm54",
+            config="sc1",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={
+                "TEST_READY_RANKS": "1",
+                "TEST_DISCOVERY_RANKS": "1",
+                "PREFILL_GLM54_GOLDEN_ID": "absent",
+                "GLM54_HF_MODEL": "/release",
+                "PREFILL_GLM54_ROWS": "5120",
+            },
+        )
+        self.assertNotEqual(result.returncode, 0)
+        args = self.one_record(records, "summary")["args"]
+        probes = args[args.index("--probe-chunks") + 1].split(",")
+        self.assertEqual(probes[0], "0")
+        self.assertTrue(all(int(i) >= 0 for i in probes))
+
     def test_glm54_short_reference_requires_an_actual_verdict(self):
         result, records = self.run_harness(
             "glm54",

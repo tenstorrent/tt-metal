@@ -600,7 +600,7 @@ SC4_CHUNKS=$((SC4_REQUEST_LEN / CHUNK_SIZE))
 # one config yields the same chunk twice, and the summary drops chunks past a short window.
 PROBE_CHUNKS="${PROBE_CHUNKS:-$(printf '%s\n' 0 "$((50000 / CHUNK_SIZE))" "$((100000 / CHUNK_SIZE))" \
   "$((256000 / CHUNK_SIZE))" "$((SC1_CHUNKS / 2 - 1))" "$((SC1_CHUNKS - 1))" "$((SC4_CHUNKS / 2 - 1))" \
-  "$((SC4_CHUNKS - 1))" | sort -n -u | paste -sd, -)}"
+  "$((SC4_CHUNKS - 1))" | awk '$1 >= 0' | sort -n -u | paste -sd, -)}"
 
 
 mkdir -p "${PIPELINE_DIR}"
