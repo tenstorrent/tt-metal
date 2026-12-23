@@ -43,19 +43,12 @@ UpsampleOperation::program_factory_t UpsampleOperation::select_program_factory(
 }
 
 ttsl::hash::hash_t UpsampleOperation::compute_program_hash(const operation_attributes_t& args, const Tensor& input) {
-    const auto full_hash = [&] {
-        auto without_flag = args;
-        without_flag.runtime_shape = false;
-        return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<UpsampleOperation>, without_flag, input);
-    };
-    if (!upsample_interleaved_is_shape_free(args, input)) {
-        return full_hash();
+    if (!args.runtime_shape) {
+        return ttsl::hash::hash_objects_with_default_seed(ttsl::hash::type_hash<UpsampleOperation>, args, input);
     }
+    TT_ASSERT(upsample_interleaved_is_shape_free(args, input));
     const auto factory = select_program_factory(args, input);
-    if (!std::holds_alternative<UpsampleMultiCoreInterleavedProgramFactory>(factory)) {
-        return full_hash();
-    }
+    TT_ASSERT(std::holds_alternative<UpsampleMultiCoreInterleavedProgramFactory>(factory));
     const auto grid = input.device()->compute_with_storage_grid_size();
     const uint32_t num_rows = ttnn::operations::common::folded_rows(input);
     const uint32_t rows_key = num_rows > grid.x * grid.y ? 0 : num_rows;
@@ -191,16 +184,21 @@ ttnn::Tensor upsample(
     const DeviceComputeKernelConfig& compute_kernel_config,
     const std::optional<ttnn::operations::sliding_window::SlidingWindowConfig>& sliding_window_config,
     bool runtime_shape) {
-    return ttnn::device_operation::launch<UpsampleOperation>(
-        UpsampleParams{
-            .scale_factor_h = scale_factor_h,
-            .scale_factor_w = scale_factor_w,
-            .mode = mode,
-            .output_mem_config = output_mem_config,
-            .compute_kernel_config = compute_kernel_config,
-            .sliding_window_config = sliding_window_config,
-            .runtime_shape = runtime_shape},
-        input_tensor);
+    UpsampleParams params{
+        .scale_factor_h = scale_factor_h,
+        .scale_factor_w = scale_factor_w,
+        .mode = mode,
+        .output_mem_config = output_mem_config,
+        .compute_kernel_config = compute_kernel_config,
+        .sliding_window_config = sliding_window_config,
+        .runtime_shape = runtime_shape};
+    // The flag takes effect only where the call can run shape-free on the interleaved factory.
+    // Elsewhere it is cleared, so such a call shares the program and cache entry of the same call
+    // without it.
+    params.runtime_shape = upsample_interleaved_is_shape_free(params, input_tensor) &&
+                           std::holds_alternative<UpsampleMultiCoreInterleavedProgramFactory>(
+                               UpsampleOperation::select_program_factory(params, input_tensor));
+    return ttnn::device_operation::launch<UpsampleOperation>(params, input_tensor);
 }
 
 }  // namespace ttnn::prim
