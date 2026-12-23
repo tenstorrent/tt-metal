@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Shared host side of the Quasar 2.0 compute API op tests (datacopy here; later ops add theirs): one compute kernel
+// Shared host side of the Quasar 2.0 compute API op tests (datacopy, eltwise binary): one compute kernel
 // fed by one DRAM reader per input DFB and drained by one DRAM writer per output DFB, all 1 producer x 1 consumer,
-// Float16_b 32x32 tiles (Float32 with ProgramIo::fp32_l1).
+// Float16_b 32x32 tiles (Float32 with ProgramIo::fp32_l1; per-input FPU operand formats with ProgramIo::in_formats).
 // Outputs are pre-filled with a sentinel so a skipped section shows as a wrong tile. ProgramIo::threads / pattern /
 // readers / writers set multi-thread DFB topologies. It also drives the Blackhole 2.0 datacopy suite
 // (test_compute_api_2_0_datacopy.cpp).
@@ -36,6 +36,7 @@
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include "impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "tt_metal/test_utils/mx_utils.hpp"
 
 namespace tt::tt_metal::compute_api_2_0 {
 
@@ -69,6 +70,52 @@ inline Tiles random_tiles(std::uint32_t num_tiles, std::uint32_t seed) {
     return t;
 }
 
+// A random operand in L1 format fmt (Float16_b, Float32, or MX), and the values the device reads from it.
+struct Operand {
+    Tiles l1;                 // uint16 halves of the L1 tile bytes
+    std::vector<float> vals;  // TILE_ELEMS per tile, as stored in fmt
+};
+
+inline Operand random_operand(tt::DataFormat fmt, std::uint32_t num_tiles, std::uint32_t seed) {
+    Operand o;
+    if (fmt == tt::DataFormat::Float16_b) {
+        o.l1 = random_tiles(num_tiles, seed);
+        for (auto v : o.l1) {
+            o.vals.push_back(bf16_to_float(v));
+        }
+        return o;
+    }
+    std::mt19937 gen(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    o.vals.resize(num_tiles * TILE_ELEMS);
+    for (auto& v : o.vals) {
+        v = dist(gen);
+    }
+    std::vector<std::uint32_t> words(o.vals.size());
+    if (fmt == tt::DataFormat::Float32) {
+        std::memcpy(words.data(), o.vals.data(), 4 * words.size());
+    } else {  // MX: tile-major [scales | elements]
+        words = tt::test_utils::pack_as_mx_tiles(fmt, ttsl::make_const_span(o.vals), /*row_major_input=*/false);
+        o.vals = tt::test_utils::mx_to_floats(fmt, words);
+    }
+    for (auto w : words) {
+        o.l1.push_back(w & 0xFFFF);
+        o.l1.push_back(w >> 16);
+    }
+    return o;
+}
+
+// Test-name suffix of an operand format (empty for the default Float16_b).
+inline std::string fmt_suffix(tt::DataFormat f) {
+    switch (f) {
+        case tt::DataFormat::MxFp8P: return "_mxfp8p";
+        case tt::DataFormat::MxFp8R: return "_mxfp8r";
+        case tt::DataFormat::MxInt8: return "_mxint8";
+        case tt::DataFormat::Float32: return "_f32in";
+        default: return "";
+    }
+}
+
 // Element (row, col) of a 32x32 tile stored as four 16x16 row-major faces.
 inline std::uint32_t tile_elem(std::uint32_t r, std::uint32_t c) {
     return ((r / 16) * 2 + (c / 16)) * 256 + (r % 16) * 16 + (c % 16);
@@ -98,9 +145,10 @@ struct ProgramIo {
     DFBAccessPattern out_pattern = DFBAccessPattern::STRIDED;
     DFBAccessPattern reader_pattern = DFBAccessPattern::STRIDED;
     DFBAccessPattern writer_pattern = DFBAccessPattern::STRIDED;
-    std::uint32_t entry_tiles = 1;    // tiles per entry of every DFB (a DM call moves whole entries)
-    std::uint32_t mid_depth = 0;      // > 0: entries of the compute self-loop DFB `mid`
-    std::uint32_t scratch_tiles = 0;  // > 0: tiles of the compute Scratchpad `pad`
+    std::uint32_t entry_tiles = 1;           // tiles per entry of every DFB (a DM call moves whole entries)
+    std::uint32_t mid_depth = 0;             // > 0: entries of the compute self-loop DFB `mid`
+    std::uint32_t scratch_tiles = 0;         // > 0: tiles of the compute Scratchpad `pad`
+    std::vector<tt::DataFormat> in_formats;  // FPU operand L1 format of in<i> (overrides the above; Float32 -> Src)
 };
 
 // Builds and runs one program, returns one tile stream per output DFB.
@@ -108,6 +156,9 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
     auto& cq = mesh_device.mesh_command_queue();
     const NodeCoord node{0, 0};
     auto in_format = [&](std::size_t i) {
+        if (i < io.in_formats.size()) {
+            return io.in_formats[i];
+        }
         return io.fp32_l1 || ((io.fp32_in_mask >> i) & 1) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     };
     const tt::DataFormat out_format = io.fp32_l1 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
@@ -151,9 +202,11 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
     std::vector<KernelSpecName> names;
     ComputeHardwareConfig hw{.enable_32_bit_dest = io.fp32_dest, .double_buffer_dest = !io.full_sync};
     for (std::size_t i = 0; i < io.inputs.size(); ++i) {
-        // A Float32 DFB at a 32-bit Dest must name its unpack mode; the 2.0 copy unpacks it to Dest (COPY<Src>).
+        // A Float32 DFB at a 32-bit Dest must name its unpack mode: the 2.0 copy unpacks it to Dest (COPY<Src>), an
+        // FPU operand (in_formats) to Src.
         if (in_format(i) == tt::DataFormat::Float32 && !io.lta) {
-            hw.unpack_modes[DFBSpecName{"in" + std::to_string(i)}] = UnpackMode::UnpackToDest;
+            hw.unpack_modes[DFBSpecName{"in" + std::to_string(i)}] =
+                i < io.in_formats.size() ? UnpackMode::UnpackToSrc : UnpackMode::UnpackToDest;
         }
     }
     KernelSpec compute{
@@ -300,7 +353,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
     }
 
     ProgramSpec spec{
-        .name = "quasar_2_0_op",
+        .name = "compute_api_2_0_op",
         .kernels = kernels,
         .dataflow_buffers = dfbs,
         .scratchpads = scratchpads,

@@ -34,8 +34,8 @@ PERF_TILE_DIMENSIONS = CORE_TILE_DIMENSION_LISTS + [
 
 
 def perf_dest_acc_modes(formats):
-    # WH/BH-only: Float32 -> Float16_b also runs with a 16-bit Dest. Quasar needs
-    # dest_acc=Yes for 32-bit input, so only the Yes row pairs with Quasar.
+    # reduce_dest_acc_modes forces dest_acc=Yes for any 32-bit input. Float32 ->
+    # Float16_b also runs with a 16-bit Dest on WH/BH, so add the No row back.
     if (
         formats.input_format == DataFormat.Float32
         and formats.output_format == DataFormat.Float16_b

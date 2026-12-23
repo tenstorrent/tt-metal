@@ -81,8 +81,12 @@ ttnn::Tensor ones_like(const ttnn::Tensor& tensor) {
     return ttnn::moreh_full_like(tensor, 1.F, tensor.dtype(), tensor.layout(), tensor.memory_config());
 }
 
+ttnn::Tensor as_dtype(const ttnn::Tensor& tensor, ttnn::DataType dtype) {
+    return tensor.dtype() == dtype ? tensor : ttnn::typecast(tensor, dtype);
+}
+
 ttnn::Tensor as_fp32(const ttnn::Tensor& tensor) {
-    return tensor.dtype() == ttnn::DataType::FLOAT32 ? tensor : ttnn::typecast(tensor, ttnn::DataType::FLOAT32);
+    return as_dtype(tensor, ttnn::DataType::FLOAT32);
 }
 
 ttnn::Tensor empty(
