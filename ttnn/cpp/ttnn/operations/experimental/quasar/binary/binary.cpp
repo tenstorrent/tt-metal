@@ -5,6 +5,7 @@
 
 #include "binary.hpp"
 #include <variant>
+#include <enchantum/enchantum.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
@@ -107,18 +108,22 @@
             sub_device_id);                                                                                   \
     }
 
-#define TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(NAME, OP_TYPE)                                                       \
-    Tensor NAME(                                                                                                    \
-        operations::unary::ScalarVariant lhs,                                                                       \
-        const Tensor& rhs,                                                                                          \
-        const std::optional<const DataType>& dtype,                                                                 \
-        const std::optional<MemoryConfig>& memory_config,                                                           \
-        const std::optional<Tensor>& output) {                                                                      \
-        const std::optional<Tensor> rhs_cast =                                                                      \
-            rhs.dtype() == DataType::UINT8 ? ttnn::typecast(rhs, DataType::UINT16) : std::optional<Tensor>{};       \
-        const Tensor& b = rhs_cast.has_value() ? *rhs_cast : rhs;                                                   \
-        return operations::experimental::quasar::binary::relational_binary<                                         \
-            operations::experimental::quasar::binary::BinaryOpType::OP_TYPE>(lhs, b, dtype, memory_config, output); \
+// Scalar-first compares use the unary integer kernels, which accept INT32 and UINT32 only.
+// Tensor-tensor and tensor-scalar uint8 compares still cast to uint16 and run through binary_ng.
+#define TTNN_BINARY_OP_FLOAT_TENSOR_UINT8_IMPL(NAME, OP_TYPE)                                                         \
+    Tensor NAME(                                                                                                      \
+        operations::unary::ScalarVariant lhs,                                                                         \
+        const Tensor& rhs,                                                                                            \
+        const std::optional<const DataType>& dtype,                                                                   \
+        const std::optional<MemoryConfig>& memory_config,                                                             \
+        const std::optional<Tensor>& output) {                                                                        \
+        TT_FATAL(                                                                                                     \
+            rhs.dtype() != DataType::UINT8 && rhs.dtype() != DataType::UINT16,                                        \
+            "Scalar-first {} does not support {}. The compare accepts INT32 and UINT32.",                             \
+            #NAME,                                                                                                    \
+            enchantum::to_string(rhs.dtype()));                                                                       \
+        return operations::experimental::quasar::binary::relational_binary<                                           \
+            operations::experimental::quasar::binary::BinaryOpType::OP_TYPE>(lhs, rhs, dtype, memory_config, output); \
     }
 
 #define TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(NAME, OP_TYPE)                                 \

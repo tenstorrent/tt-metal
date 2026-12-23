@@ -318,10 +318,11 @@ TEST_F(RelationalUnaryFloatScalarFixture, ScalarFirstIntegerScalarKeepsItsValue)
             auto expected_tensor = make_int_tensor(*device_, dtype, 32, 32, expected);
             TT_FATAL(
                 int_tensors_match(dtype, ttnn::from_device(expected_tensor), ttnn::from_device(output)),
-                "{} {}(scalar, {})",
+                "{} {}(scalar, {}) expected {}",
                 api,
                 op,
-                tensor_value);
+                tensor_value,
+                expected);
         };
         match(ge_op(scalar, input), expect_ge, "ge");
         match(le_op(scalar, input), expect_le, "le");
