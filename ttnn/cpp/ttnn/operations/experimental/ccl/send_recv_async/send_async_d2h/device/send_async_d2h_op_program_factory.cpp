@@ -2,120 +2,106 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "send_async_d2h_op_device_operation.hpp"
+#include "send_async_d2h_op_program_factory.hpp"
 
 #include <cstdint>
-#include <optional>
+#include <functional>
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/experimental/metal2_host_api/mesh_socket_parameter.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-
-using namespace tt::constants;
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::experimental::prim {
 
 namespace {
 
-// Returns the single MeshCoreCoord backing the D2H socket. Validation in the device
-// operation guarantees that the socket has exactly one active core.
-inline tt::tt_metal::distributed::MeshCoreCoord get_d2h_active_core(
-    const tt::tt_metal::distributed::D2HSocket& d2h_socket) {
-    const auto active_cores = d2h_socket.get_active_cores();
-    TT_FATAL(
-        active_cores.size() == 1,
-        "send_async_d2h: expected D2HSocket to have exactly one active core, found {}",
-        active_cores.size());
-    return active_cores.front();
+namespace CMAKE_UNIQUE_NAMESPACE {
+
+using tt::tt_metal::TensorParamName;
+using tt::tt_metal::distributed::D2HSocket;
+using tt::tt_metal::experimental::MeshSocketParamName;
+
+const TensorParamName INPUT{"input"};
+const MeshSocketParamName SOCKET{"socket"};
+
+// The run args that change between two calls with the same program hash.
+tt::tt_metal::ProgramRunArgs rebind_run_args(const D2HSocket& d2h_socket, const Tensor& input_tensor) {
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(INPUT, input_tensor.mesh_tensor());
+    run_args.advanced_options.mesh_socket_args.emplace(SOCKET, std::cref(d2h_socket));
+    return run_args;
 }
+
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor SendAsyncD2HDeviceOperation::create_descriptor(
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& /*tensor_return_value*/,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    using namespace tt::tt_metal;
-
-    TT_FATAL(
-        mesh_dispatch_coordinate.has_value(),
-        "send_async_d2h: the program factory requires a per-device mesh dispatch coordinate");
+ttnn::device_operation::MeshWorkloadArtifacts SendAsyncD2HProgramFactory::create_mesh_workload_artifacts(
+    const SendAsyncD2HParams& operation_attributes,
+    const Tensor& tensor_args,
+    std::vector<Tensor>& /*tensor_return_value*/,
+    const ttnn::MeshCoordinateRangeSet& /*tensor_coords*/) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+    using tt::tt_metal::KernelSpec;
+    using tt::tt_metal::KernelSpecName;
+    using tt::tt_metal::ScratchpadBinding;
+    using tt::tt_metal::ScratchpadSpec;
+    using tt::tt_metal::ScratchpadSpecName;
+    using tt::tt_metal::TensorBinding;
+    using tt::tt_metal::TensorParameter;
+    using tt::tt_metal::WorkUnitSpec;
 
     const auto& d2h_socket = *operation_attributes.d2h_socket;
     const auto& input_tensor = tensor_args;
+    // Validation requires exactly one active core, on a device that the input tensor lives on.
+    const auto active_core = d2h_socket.get_active_cores().front();
+    const KernelSpecName READER{"reader"};
+    const ScratchpadSpecName SCRATCH{"scratch"};
 
-    // The D2H socket lives on exactly one mesh coordinate; only that coordinate gets a program.
-    // Validation requires that coordinate to be part of the input tensor's coordinate set.
-    // The active core (device and core coordinate) is part of the program hash.
-    const auto active_core = get_d2h_active_core(d2h_socket);
-    if (*mesh_dispatch_coordinate != active_core.device_coord) {
-        return ProgramDescriptor{};
-    }
-    const auto sender_core_coord = active_core.core_coord;
+    const uint32_t input_page_size = input_tensor.mesh_buffer().aligned_page_size();
+    const uint32_t num_pages = input_tensor.mesh_buffer().num_pages();
 
-    auto* input_buffer = input_tensor.buffer();
-    TT_FATAL(input_buffer != nullptr, "send_async_d2h: input tensor buffer is null");
-
-    const uint32_t input_page_size = input_buffer->aligned_page_size();
-    const uint32_t num_pages = input_buffer->num_pages();
-
-    const auto sender_core_range_set = CoreRangeSet({CoreRange(sender_core_coord, sender_core_coord)});
-
-    ProgramDescriptor desc;
-
-    // Single-page L1 scratch CB used to stage each tensor page between the local NOC read
-    // from the tensor and the PCIe NOC write to host pinned memory. We never consume from
-    // the CB - we just grab its base address as a stable L1 staging region.
-    constexpr uint8_t scratch_cb_index = tt::CBIndex::c_0;
-    const auto data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = input_page_size,
-        .core_ranges = sender_core_range_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = scratch_cb_index,
-            .data_format = data_format,
-            .page_size = input_page_size,
-        }}},
-    });
-
-    const auto input_accessor_args = tt::tt_metal::TensorAccessorArgs(*input_buffer);
-    auto input_accessor_compile_time_args = input_accessor_args.get_compile_time_args();
-
-    // The socket config buffer address is a compile-time arg and part of the program hash
-    // (see compute_program_hash), so it is structural and never needs patching on a cache hit.
-    std::vector<uint32_t> reader_compile_args = {
-        d2h_socket.get_config_buffer_address(),   // send_socket_config_addr
-        input_page_size,                          // page_size
-        static_cast<uint32_t>(scratch_cb_index),  // scratch_cb_id
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/send_async_d2h/device/kernels/"
+            "d2h_sender_reader.cpp",
+        .scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = SCRATCH, .accessor_name = "scratch"}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
+        .compile_time_args = {{"page_size", input_page_size}, {"num_pages", num_pages}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    reader_compile_args.insert(
-        reader_compile_args.end(), input_accessor_compile_time_args.begin(), input_accessor_compile_time_args.end());
+    reader.advanced_options.mesh_socket_bindings.push_back(
+        {.mesh_socket_parameter_name = SOCKET, .accessor_name = "to_host"});
 
-    KernelDescriptor reader;
-    reader.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/send_async_d2h/device/kernels/"
-        "d2h_sender_reader.cpp";
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = sender_core_range_set;
-    reader.compile_time_args = std::move(reader_compile_args);
-    reader.named_compile_time_args = {{"scratch_cb_id", scratch_cb_index}};
-    reader.config = ReaderConfigDescriptor{};
+    tt::tt_metal::ProgramSpec spec{
+        .name = "send_async_d2h",
+        .kernels = {std::move(reader)},
+        // Stages one page between the read from the tensor and the PCIe write to host memory.
+        .scratchpads = {ScratchpadSpec{.unique_id = SCRATCH, .size_per_node = input_page_size}},
+        .tensor_parameters = {TensorParameter{.unique_id = INPUT, .spec = input_tensor.tensor_spec()}},
+        .work_units = {WorkUnitSpec{.name = "sender", .kernels = {READER}, .target_nodes = active_core.core_coord}},
+    };
+    spec.advanced_options.mesh_socket_parameters.push_back({.unique_id = SOCKET});
 
-    // The input address is a Buffer* binding patched by the framework on every cache hit;
-    // num_pages derives from the tensor spec, which is in the hash.
-    reader.emplace_runtime_args(
-        sender_core_coord,
-        {
-            input_buffer,  // input_base_addr
-            num_pages,     // num_pages
-        });
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    artifacts.programs.push_back({
+        .range = ttnn::MeshCoordinateRange(active_core.device_coord),
+        .spec = std::move(spec),
+        .run_params = rebind_run_args(d2h_socket, input_tensor),
+    });
+    return artifacts;
+}
 
-    desc.kernels.push_back(std::move(reader));
-    return desc;
+tt::tt_metal::ProgramRunArgs SendAsyncD2HProgramFactory::override_runtime_arguments(
+    const SendAsyncD2HParams& operation_attributes,
+    const Tensor& tensor_args,
+    std::vector<Tensor>& /*tensor_return_value*/,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    return CMAKE_UNIQUE_NAMESPACE::rebind_run_args(*operation_attributes.d2h_socket, tensor_args);
 }
 
 }  // namespace ttnn::experimental::prim

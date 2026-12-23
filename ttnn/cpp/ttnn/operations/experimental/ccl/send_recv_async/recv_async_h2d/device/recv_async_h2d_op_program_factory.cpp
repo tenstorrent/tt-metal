@@ -2,104 +2,103 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "recv_async_h2d_op_device_operation.hpp"
+#include "recv_async_h2d_op_program_factory.hpp"
 
 #include <cstdint>
-#include <optional>
+#include <functional>
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/experimental/metal2_host_api/mesh_socket_parameter.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-
-using namespace tt::constants;
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::experimental::prim {
 
 namespace {
 
-// Returns the single MeshCoreCoord backing the H2D socket. Validation in the device
-// operation guarantees that the socket has exactly one active core.
-inline tt::tt_metal::distributed::MeshCoreCoord get_h2d_active_core(
-    const tt::tt_metal::distributed::H2DSocket& h2d_socket) {
-    const auto active_cores = h2d_socket.get_active_cores();
-    TT_FATAL(
-        active_cores.size() == 1,
-        "recv_async_h2d: expected H2DSocket to have exactly one active core, found {}",
-        active_cores.size());
-    return active_cores.front();
+namespace CMAKE_UNIQUE_NAMESPACE {
+
+using tt::tt_metal::TensorParamName;
+using tt::tt_metal::distributed::H2DSocket;
+using tt::tt_metal::experimental::MeshSocketParamName;
+
+const TensorParamName OUTPUT{"output"};
+const MeshSocketParamName SOCKET{"socket"};
+
+// The run args that change between two calls with the same program hash.
+tt::tt_metal::ProgramRunArgs rebind_run_args(const H2DSocket& h2d_socket, const Tensor& output_tensor) {
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(OUTPUT, output_tensor.mesh_tensor());
+    run_args.advanced_options.mesh_socket_args.emplace(SOCKET, std::cref(h2d_socket));
+    return run_args;
 }
+
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor RecvAsyncH2DDeviceOperation::create_descriptor(
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& /*tensor_return_value*/,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    using namespace tt::tt_metal;
-
-    TT_FATAL(
-        mesh_dispatch_coordinate.has_value(),
-        "recv_async_h2d: the program factory requires a per-device mesh dispatch coordinate");
+ttnn::device_operation::MeshWorkloadArtifacts RecvAsyncH2DProgramFactory::create_mesh_workload_artifacts(
+    const RecvAsyncH2DParams& operation_attributes,
+    const Tensor& tensor_args,
+    std::vector<Tensor>& /*tensor_return_value*/,
+    const ttnn::MeshCoordinateRangeSet& /*tensor_coords*/) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+    using tt::tt_metal::KernelSpec;
+    using tt::tt_metal::KernelSpecName;
+    using tt::tt_metal::TensorBinding;
+    using tt::tt_metal::TensorParameter;
+    using tt::tt_metal::WorkUnitSpec;
 
     const auto& h2d_socket = *operation_attributes.h2d_socket;
     const auto& output_tensor = tensor_args;
+    // Validation requires exactly one active core, on a device that the output tensor lives on.
+    const auto active_core = h2d_socket.get_active_cores().front();
+    const KernelSpecName WRITER{"writer"};
 
-    // The H2D socket lives on exactly one mesh coordinate; only that coordinate gets a program.
-    // Validation requires that coordinate to be part of the output tensor's coordinate set.
-    // The active core (device and core coordinate) is part of the program hash.
-    const auto active_core = get_h2d_active_core(h2d_socket);
-    if (*mesh_dispatch_coordinate != active_core.device_coord) {
-        return ProgramDescriptor{};
-    }
-    const auto receiver_core_coord = active_core.core_coord;
+    const uint32_t output_page_size = output_tensor.mesh_buffer().aligned_page_size();
+    const uint32_t num_pages = output_tensor.mesh_buffer().num_pages();
 
-    auto* output_buffer = output_tensor.buffer();
-    TT_FATAL(output_buffer != nullptr, "recv_async_h2d: output tensor buffer is null");
-
-    const uint32_t output_page_size = output_buffer->aligned_page_size();
-    const uint32_t num_pages = output_buffer->num_pages();
-    const bool pull_from_host = h2d_socket.get_h2d_mode() == tt::tt_metal::distributed::H2DMode::DEVICE_PULL;
-
-    const auto receiver_core_range_set = CoreRangeSet({CoreRange(receiver_core_coord, receiver_core_coord)});
-
-    const auto output_accessor_args = tt::tt_metal::TensorAccessorArgs(*output_buffer);
-    auto output_accessor_compile_time_args = output_accessor_args.get_compile_time_args();
-
-    // The socket config buffer address is a compile-time arg and part of the program hash
-    // (see compute_program_hash), so it is structural and never needs patching on a cache hit.
-    std::vector<uint32_t> writer_compile_args = {
-        h2d_socket.get_config_buffer_address(),  // recv_socket_config_addr
-        output_page_size,                        // page_size
-        static_cast<uint32_t>(pull_from_host),   // pull_from_host
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/recv_async_h2d/device/kernels/"
+            "h2d_receiver_writer.cpp",
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .compile_time_args =
+            {{"page_size", output_page_size},
+             {"num_pages", num_pages},
+             {"pull_from_host",
+              static_cast<uint32_t>(h2d_socket.get_h2d_mode() == tt::tt_metal::distributed::H2DMode::DEVICE_PULL)}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
-    writer_compile_args.insert(
-        writer_compile_args.end(), output_accessor_compile_time_args.begin(), output_accessor_compile_time_args.end());
+    writer.advanced_options.mesh_socket_bindings.push_back(
+        {.mesh_socket_parameter_name = SOCKET, .accessor_name = "from_host"});
 
-    KernelDescriptor writer;
-    writer.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/recv_async_h2d/device/kernels/"
-        "h2d_receiver_writer.cpp";
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = receiver_core_range_set;
-    writer.compile_time_args = std::move(writer_compile_args);
-    writer.config = WriterConfigDescriptor{};
+    tt::tt_metal::ProgramSpec spec{
+        .name = "recv_async_h2d",
+        .kernels = {std::move(writer)},
+        .tensor_parameters = {TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()}},
+        .work_units = {WorkUnitSpec{.name = "receiver", .kernels = {WRITER}, .target_nodes = active_core.core_coord}},
+    };
+    spec.advanced_options.mesh_socket_parameters.push_back({.unique_id = SOCKET});
 
-    // The output address is a Buffer* binding patched by the framework on every cache hit;
-    // num_pages derives from the tensor spec, which is in the hash.
-    writer.emplace_runtime_args(
-        receiver_core_coord,
-        {
-            output_buffer,  // output_base_addr
-            num_pages,      // num_pages
-        });
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    artifacts.programs.push_back({
+        .range = ttnn::MeshCoordinateRange(active_core.device_coord),
+        .spec = std::move(spec),
+        .run_params = rebind_run_args(h2d_socket, output_tensor),
+    });
+    return artifacts;
+}
 
-    ProgramDescriptor desc;
-    desc.kernels.push_back(std::move(writer));
-    return desc;
+tt::tt_metal::ProgramRunArgs RecvAsyncH2DProgramFactory::override_runtime_arguments(
+    const RecvAsyncH2DParams& operation_attributes,
+    const Tensor& tensor_args,
+    std::vector<Tensor>& /*tensor_return_value*/,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    return CMAKE_UNIQUE_NAMESPACE::rebind_run_args(*operation_attributes.h2d_socket, tensor_args);
 }
 
 }  // namespace ttnn::experimental::prim
