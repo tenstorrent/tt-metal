@@ -84,6 +84,7 @@ Use of profiler requires additional setup. Follow instructions [here](./docs/PRO
 # Contributing
 * Create a new branch.
 * Make your changes and commit them.
-* Add new tests and run existing ones
+* Add new tests and run existing ones. Test each behaviour once, in C++ or in Python; see
+  [Where a test goes](docs/TTML_ONBOARDING.md#where-a-test-goes).
 * Open a pull request (PR).
 * Ensure the PR is approved by at least one code owner before merging.

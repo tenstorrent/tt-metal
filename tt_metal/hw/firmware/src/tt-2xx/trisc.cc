@@ -112,12 +112,15 @@ namespace ckernel {
 thread_local std::uint32_t cfg_state_id __attribute__((used)) = 0;
 thread_local std::uint32_t op_info_offset __attribute__((used)) = 0;
 namespace trisc {
-// Flip between 0 and 1 to keep dest pointer between kernel calls
-thread_local std::uint32_t dest_register_offset __attribute__((used)) = 0;
+// Dest register offset (0, 256 or 512), kept between kernel calls to keep the dest pointer
+thread_local std::uint16_t dest_register_offset __attribute__((used)) = 0;
 // Tile-shape index (log2 Dest rows per tile) of the last math init; read on the per-tile Dest addressing path
 // instead of the TILE_SHAPE_IDX GPR. thread_local per TRISC (tt-llk#1678). Declared extern thread_local in
 // ckernel_trisc_common.h.
-thread_local std::uint32_t dest_tile_shape_idx __attribute__((used)) = 0;
+thread_local std::uint16_t dest_tile_shape_idx __attribute__((used)) = 0;
+// Replay window of the last no-MOP matmul init, read by every no-MOP matmul block call. thread_local per TRISC
+// (tt-llk#1678). Declared extern thread_local in ckernel_trisc_common.h.
+thread_local std::uint32_t matmul_no_mop_replay_window __attribute__((used)) = 0;
 }  // namespace trisc
 namespace pack {
 // Dest bank cleared by the dvalid pack section-done; thread_local per pack TRISC (tt-llk#1678).
@@ -258,6 +261,12 @@ FORCE_INLINE void dfb_clear_packer_remapper_window(
 
 extern "C" std::uint32_t _start1() {
     configure_csr();
+    // Max out the memory access timeout (CSR_TIMEOUT_COUNT). When it fires, the waiting load reads 0 and the
+    // stores behind it are dropped, so a compute thread that waits long for its producer computes garbage.
+    // How long a thread waits depends on the whole program, so no shorter limit is safe. The CSR goes back
+    // to 65536 on every core reset, so set it at boot.
+    constexpr std::uint32_t CSR_TIMEOUT_COUNT = 0xBD0;
+    asm volatile("csrw %0, %1" : : "i"(CSR_TIMEOUT_COUNT), "r"(0xFFFFFFFFu));
     // Raw read: hw_thread_idx has not been filled yet, and do_thread_crt1() below zeroes the .tbss
     // it lives in, so caching it any earlier would just be discarded.
     std::uint32_t hartid = internal_::read_hw_thread_idx();

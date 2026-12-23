@@ -2,14 +2,26 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from helpers.llk_params import PERF_LOOP_FACTOR_QUASAR, PERF_RUN_TYPES_QUASAR
+from helpers.format_config import DataFormat
+from helpers.llk_params import (
+    PERF_LOOP_FACTOR_QUASAR,
+    PERF_RUN_TYPES_QUASAR,
+    PerfRunType,
+    ReducePool,
+)
 from helpers.param_config import flat_axes, parametrize
+from helpers.perf.core import PerfReport
+from helpers.perf.schema import LOOP_FACTOR_COLUMN, MARKER, TILE_CNT_COLUMN
 from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
     PERF_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS,
     UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES,
+    UNPACK_REDUCE_COL_TILIZEA_STRIDED_REINIT_PER_BLOCK,
 )
 from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
     test_unpack_reduce_col_tilizeA_strided_quasar as run_unpack_reduce_col_tilizeA_strided,
+)
+from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
+    unpack_reduce_col_tilizeA_strided_math_fidelity,
 )
 
 
@@ -20,6 +32,8 @@ from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
         UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES,
         PERF_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS,
     ),
+    math_fidelity=unpack_reduce_col_tilizeA_strided_math_fidelity,
+    reinit_per_block=UNPACK_REDUCE_COL_TILIZEA_STRIDED_REINIT_PER_BLOCK,
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -32,6 +46,8 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar(
     input_dimensions,
     pool_type,
     tile_dimensions,
+    math_fidelity,
+    reinit_per_block,
     run_types,
     loop_factor,
     is_perf,
@@ -43,8 +59,91 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar(
         input_dimensions,
         pool_type,
         tile_dimensions,
+        math_fidelity,
+        reinit_per_block,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
         perf_report=perf_report,
     )
+
+
+# MATH_ISOLATE unpacks no data in its tile loop (it only sets dvalid), so its SrcB scaler is loaded once in INIT. These ids
+# run MATH_ISOLATE alone, with no L1_TO_L1 or UNPACK_ISOLATE launch before it, to cover a run that cannot lean on an earlier
+# launch's SrcB. They report into a throwaway PerfReport, so no perf sweep records these cells and the module's report
+# keeps one column schema. One Max combination per input format keeps the run short.
+MATH_ISOLATE_ALONE_COMBINATIONS = [
+    combination
+    for fmt in (DataFormat.Float16_b, DataFormat.Float32)
+    for combination in [
+        next(
+            c
+            for c in PERF_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS
+            if c[0].input_format == fmt
+            and c[0].output_format == fmt
+            and c[4] == ReducePool.Max
+        )
+    ]
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES,
+        MATH_ISOLATE_ALONE_COMBINATIONS,
+    ),
+    run_types=[[PerfRunType.MATH_ISOLATE]],
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
+    is_perf=[True],
+)
+def test_perf_unpack_reduce_col_tilizeA_strided_quasar_math_isolate_alone(
+    formats,
+    dest_acc,
+    dest_sync,
+    input_dimensions,
+    pool_type,
+    tile_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    report = PerfReport()
+    run_unpack_reduce_col_tilizeA_strided(
+        formats,
+        dest_acc,
+        dest_sync,
+        input_dimensions,
+        pool_type,
+        tile_dimensions,
+        unpack_reduce_col_tilizeA_strided_math_fidelity(pool_type, formats),
+        False,  # reinit_per_block
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=report,
+    )
+
+    # The report never leaves this test, so check here what the run measured. MATH_ISOLATE alone: its INIT zone
+    # (which holds the SrcB scaler load) and its TILE_LOOP zone are each present once with a cycle count above
+    # zero, TILE_LOOP carries the loop factor and tile count that were requested, and no other run type was
+    # measured.
+    frame = report.frame()
+    mean_columns = [c for c in frame.columns if c.startswith("mean(")]
+    assert mean_columns and all(
+        c.startswith("mean(MATH_ISOLATE") for c in mean_columns
+    ), f"only MATH_ISOLATE should have been measured, got {mean_columns}"
+    cycles_column = "mean(MATH_ISOLATE)"
+    assert (
+        cycles_column in frame.columns
+    ), f"no {cycles_column} in {list(frame.columns)}"
+    for zone in ("INIT", "TILE_LOOP"):
+        rows = frame[frame[MARKER] == zone]
+        assert len(rows) == 1, f"expected one {zone} row, got {len(rows)}"
+        assert rows[cycles_column].iloc[0] > 0, f"{zone} cycle count is not above zero"
+    tile_loop = frame[frame[MARKER] == "TILE_LOOP"]
+    expected_tiles = (input_dimensions[0] // tile_dimensions[0]) * (
+        input_dimensions[1] // tile_dimensions[1]
+    )
+    assert tile_loop[LOOP_FACTOR_COLUMN].iloc[0] == loop_factor
+    assert tile_loop[TILE_CNT_COLUMN].iloc[0] == expected_tiles

@@ -94,6 +94,11 @@ struct DataflowBufferImpl {
 
     // Flag to track if TC/remapper allocation has been finalized
     bool configs_finalized = false;
+    // Chosen at finalize based on the tensors the DM kernels bind.
+    uint8_t block_banks = 1;  // number of DRAM banks (1 = page order)
+    // An implicit-sync BLOCKED DM side that moves a block one entry per NoC transaction, on a ring in page order.
+    bool producer_entry_transfers = false;
+    bool consumer_entry_transfers = false;
     // Flag to track if this DFB uses remapper (set during finalization)
     bool use_remapper = false;
     // Signals who programs the remapper pairs on device
@@ -178,6 +183,9 @@ void verify_dfb_global_header_participation(
 void verify_dfb_hart_blobs(
     std::span<const uint8_t> config_bytes, const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core);
 
+// DFB_TRISC_ROLE_* bits for this config: which TRISC consumes and which produces the DFB (Quasar).
+uint8_t tensix_trisc_mask_for(const DataflowBufferConfig& config);
+
 // Packed Quasar config size for [prefix | DM1 blobs | DM0 blobs | layouts], including L1 transfer padding.
 uint32_t compute_dfb_config_serialized_size(
     const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core);
@@ -191,14 +199,25 @@ uint32_t dm1_remapper_blob_core_size(const std::vector<std::shared_ptr<DataflowB
 std::vector<uint8_t> serialize_dm1_remapper_core_blob(
     const CoreCoord& core, const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core);
 
+// A word of a serialized per-core DFB config that holds `address >> shift`, where address lies in the L1 buffer of DFB
+// dfb_id.
+struct DfbConfigAddressWord {
+    uint32_t dfb_id;
+    uint32_t byte_offset;
+    uint32_t address;
+    uint8_t shift;
+};
+
 // Packs the architecture-specific per-core DFB config into caller-owned storage.
 // WH/BH uses a sparse, device-slot-indexed format table; Quasar uses
 // [header | offset table | DM1 blobs | DM0 blobs | per-DFB layouts].
-// Returns the number of bytes to transfer.
+// Returns the number of bytes to transfer. If address_words is set, appends every word of the config that holds an
+// address in a DFB's buffer.
 size_t serialize_dfb_config_for_core(
     const CoreCoord& core,
     const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core,
-    std::span<uint8_t> out);
+    std::span<uint8_t> out,
+    std::vector<DfbConfigAddressWord>* address_words = nullptr);
 
 class TileCounterAllocator {
 public:

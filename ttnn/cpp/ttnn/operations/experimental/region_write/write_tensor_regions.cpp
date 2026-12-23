@@ -10,7 +10,6 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 
 #include <internal/graph_function_abort.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
@@ -29,8 +28,6 @@ void write_tensor_regions(
         "ttnn::experimental::region_write::write_tensor_regions", device_tensor, blocking, cq_id);
     TT_FATAL(is_device_tensor(device_tensor), "write_tensor_regions needs a device tensor");
     TT_FATAL(!device_tensor.is_sharded(), "write_tensor_regions supports interleaved buffers only");
-    // Slow dispatch offsets the source pointer by the region again; each write's data starts at its region.
-    TT_FATAL(std::getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr, "write_tensor_regions needs fast dispatch");
 
     auto& mesh_buffer = const_cast<MeshBuffer&>(device_tensor.mesh_buffer());
     const auto coords = device_tensor.device_storage().get_coords();

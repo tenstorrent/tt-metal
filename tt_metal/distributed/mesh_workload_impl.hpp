@@ -134,11 +134,14 @@ const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolve_per_device_runtime
 // A copy of the fields and their current values (trace nodes and command lists keep the values of their capture).
 std::shared_ptr<const PerDeviceRuntimeArgs> snapshot_per_device_runtime_args(
     const PerDeviceRuntimeArgs& per_device_args);
-// The patches for the device at `coord_index`: each field's value on that device, or the sequence's own words.
+// The patches for the device at `coord_index`: each field's value on that device, or the sequence's own words. With
+// `committed`, the values as of the last commit (MeshWorkloadImpl::per_device_runtime_args): setting the same values
+// again doesn't rewrite them.
 void per_device_runtime_args_patches(
     const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved,
     uint32_t coord_index,
-    std::vector<RtaPatch>& patches);
+    std::vector<RtaPatch>& patches,
+    bool committed = false);
 
 class MeshCommandQueue;
 class FDMeshCommandQueue;
@@ -307,8 +310,11 @@ public:
     // one they were set for. Every enqueue / capture path reads them through this, which first brings them up to
     // date: applies the program's pending drops (Metal 2.0 Program::set_program_run_args /
     // Program::update_program_run_args), removes fields no device has a value of, and bumps values_version only if the
-    // values differ from the last commit.
-    const PerDeviceRuntimeArgs* per_device_runtime_args(const MeshCoordinateRange& program_range);
+    // values differ from the last commit. With `commit_changed_devices_only` (for fan-out, whose workers read the
+    // committed values), the commit writes only the devices whose values changed; otherwise it copies them whole, which
+    // costs less on one thread.
+    const PerDeviceRuntimeArgs* per_device_runtime_args(
+        const MeshCoordinateRange& program_range, bool commit_changed_devices_only = false);
     // Applies the pending drops of the program at `program_range` to its per-device args (Metal 2.0 programs).
     void apply_per_device_run_arg_drops(const MeshCoordinateRange& program_range);
 

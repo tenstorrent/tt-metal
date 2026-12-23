@@ -48,17 +48,22 @@ void validate_fast_and_approximate_mode(
 bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false) {
     using enum BinaryOpType;
     using enum DataType;
+    // The FPU reads a float32 operand through a source register with 10 mantissa bits. When the other operand is a
+    // narrower float, the SFPU keeps the float32 operand exact.
+    const bool mixed_fp32 = binary::dtype_policy::is_mixed_float_pair(a, b) && (a == FLOAT32 || b == FLOAT32);
     switch (val) {
         case RSUB:
-            return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
+            return !fast_and_approximate_mode || mixed_fp32 ||
+                   (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
         case ADD:
         case SUB:
-            return !fast_and_approximate_mode ||
+            return !fast_and_approximate_mode || mixed_fp32 ||
                    (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
         case LOGICAL_AND:
         case LOGICAL_OR:
-        case LOGICAL_XOR:
-        case SQUARED_DIFFERENCE: return a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16);
+        case LOGICAL_XOR: return a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16);
+        case SQUARED_DIFFERENCE:
+            return mixed_fp32 || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
         case MUL:
             return !fast_and_approximate_mode ||
                    (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
@@ -79,7 +84,8 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
         case GT:
         case LT:
         case GE:
-        case LE: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == INT32 || a == UINT16 || a == UINT32);
+        case LE:
+            return mixed_fp32 || (a == b && (a == FLOAT32 || a == BFLOAT16 || a == INT32 || a == UINT16 || a == UINT32));
         case LCM:
         case GCD: return (a == INT32 && b == INT32);
         case LEFT_SHIFT:
@@ -301,6 +307,19 @@ std::optional<tt::tt_metal::Shape> sharded_tensor_shape_in_pages(const Tensor& t
     }
     return sharded_tensor_shape_in_pages(tensor.tensor_spec());
 }
+// A preallocated output's alignment, when it is not the default for the output's dtype, page config and memory
+// config. Such an output (e.g. one tilize_with_val_padding padded past its tile) pads its shape differently from an
+// output the op allocates, which compute_output_specs always gives the default alignment, so it needs its own
+// program. A default alignment keys nothing, so in-place and out-of-place calls still share one.
+std::optional<tt::tt_metal::Alignment> nondefault_output_alignment(const std::optional<Tensor>& output) {
+    if (!output.has_value()) {
+        return std::nullopt;
+    }
+    const auto& layout = output->tensor_spec().tensor_layout();
+    const auto default_alignment =
+        TensorLayout(layout.get_data_type(), layout.get_page_config(), layout.get_memory_config()).get_alignment();
+    return layout.get_alignment() == default_alignment ? std::nullopt : std::optional{layout.get_alignment()};
+}
 }  // namespace
 
 ttsl::hash::hash_t BinaryNgDeviceOperation::tensor_args_t::to_hash() const {
@@ -317,7 +336,8 @@ ttsl::hash::hash_t BinaryNgDeviceOperation::tensor_args_t::to_hash() const {
         sharded_tensor_shape_in_pages(input_tensor_a),
         input_tensor_b.has_value() ? sharded_tensor_shape_in_pages(*input_tensor_b) : std::nullopt,
         // Output dtype can change the program (fp32 DEST). Falls back to a's dtype so in-place calls still share.
-        output_tensor.has_value() ? output_tensor->dtype() : input_tensor_a.dtype());
+        output_tensor.has_value() ? output_tensor->dtype() : input_tensor_a.dtype(),
+        nondefault_output_alignment(output_tensor));
 }
 
 void BinaryNgDeviceOperation::validate_on_program_cache_miss(
@@ -739,6 +759,57 @@ Tensor unshard_incompatible_l1_input(const Tensor& input, const MemoryConfig& ou
     return ttnn::to_memory_config(input, MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
 }
 
+bool needs_rm_interleaved_detour(
+    const Tensor& a,
+    const Tensor* b,
+    const MemoryConfig& mem_config,
+    const ttnn::Shape& output_shape,
+    DataType output_dtype,
+    const std::optional<Tensor>& output_tensor) {
+    if (a.layout() != Layout::ROW_MAJOR || (b != nullptr && b->layout() != Layout::ROW_MAJOR) ||
+        !operations::binary_ng::any_memory_config_sharded(
+            {&a.memory_config(), b != nullptr ? &b->memory_config() : nullptr, &mem_config})) {
+        return false;
+    }
+    const auto b_spec = b != nullptr ? std::optional<TensorSpec>(b->tensor_spec()) : std::nullopt;
+    if (operations::binary_ng::is_native_L1_sharding(a.tensor_spec(), b_spec, mem_config)) {
+        return false;
+    }
+    // Detour only helps when a sharded operand or a sub-row-paged output can be moved; an unaligned
+    // full-row case with interleaved operands would re-enter here, so leave it to the direct path.
+    const bool output_pages_by_row =
+        !mem_config.is_sharded() || mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+    const bool any_operand_sharded =
+        a.memory_config().is_sharded() || (b != nullptr && b->memory_config().is_sharded());
+    if (output_pages_by_row && !any_operand_sharded) {
+        return false;
+    }
+    const auto c_spec =
+        output_tensor.has_value()
+            ? output_tensor->tensor_spec()
+            : TensorSpec(output_shape, TensorLayout(output_dtype, PageConfig(Layout::ROW_MAJOR), mem_config));
+    const auto split =
+        operations::binary_ng::get_rm_row_split(a.tensor_spec(), b_spec.has_value() ? &*b_spec : nullptr, c_spec);
+    return split.units_per_row > 1 && !split.supported;
+}
+
+Tensor to_interleaved(const Tensor& t) {
+    return t.is_sharded() ? ttnn::to_memory_config(
+                                t, MemoryConfig(TensorMemoryLayout::INTERLEAVED, t.memory_config().buffer_type()))
+                          : t;
+}
+
+bool pages_by_row(const MemoryConfig& mem_config) {
+    return !mem_config.is_sharded() || mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+}
+
+Tensor reshard_into(
+    const Tensor& interleaved, const MemoryConfig& mem_config, const std::optional<Tensor>& output_tensor) {
+    if (output_tensor.has_value()) {
+        return ttnn::interleaved_to_sharded(interleaved, mem_config, std::nullopt, std::nullopt, output_tensor);
+    }
+    return ttnn::to_memory_config(interleaved, mem_config);
+}
 }  // namespace
 
 ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t binary_ng(
@@ -901,6 +972,35 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
         }
     }
 
+    if (needs_rm_interleaved_detour(
+            input_tensor_a,
+            &input_tensor_b,
+            mem_config_actual,
+            operations::binary_ng::compute_broadcasted_output(
+                input_tensor_a.logical_shape(), input_tensor_b.logical_shape()),
+            output_tensor.has_value() ? output_tensor->dtype() : output_dtype.value_or(input_tensor_a.dtype()),
+            output_tensor)) {
+        const bool direct = pages_by_row(mem_config_actual);
+        auto interleaved = binary_ng(
+            to_interleaved(input_tensor_a),
+            to_interleaved(input_tensor_b),
+            binary_op_type,
+            output_dtype,
+            direct ? mem_config_actual : MemoryConfig(TensorMemoryLayout::INTERLEAVED, mem_config_actual.buffer_type()),
+            direct ? output_tensor : std::nullopt,
+            fast_and_approximate_mode,
+            lhs_activations,
+            rhs_activations,
+            post_activations,
+            scalar_value,
+            sub_core_grids,
+            sub_device_id,
+            rtol,
+            atol,
+            equal_nan);
+        return direct ? interleaved : reshard_into(interleaved, mem_config_actual, output_tensor);
+    }
+
     const bool native_l1_sharding = ttnn::operations::binary_ng::is_native_L1_sharding(
         input_tensor_a.tensor_spec(), &input_tensor_b.tensor_spec(), mem_config_actual);
     Tensor tensor_a = unshard_incompatible_l1_input(input_tensor_a, mem_config_actual, native_l1_sharding);
@@ -1019,6 +1119,44 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     auto output_layout = output_tensor ? output_tensor->layout() : Layout::TILE;
     if (!output_tensor.has_value() && input_tensor_a.layout() == Layout::ROW_MAJOR) {
         output_layout = Layout::ROW_MAJOR;
+    }
+
+    if (input_tensor_a.layout() == Layout::ROW_MAJOR) {
+        auto sharded_mem_config = mem_config_actual;
+        if (mem_config_actual.is_sharded() && !mem_config_actual.shard_spec().has_value() &&
+            !mem_config_actual.nd_shard_spec().has_value()) {
+            sharded_mem_config = MemoryConfig(
+                mem_config_actual.memory_layout(),
+                mem_config_actual.buffer_type(),
+                operations::binary_ng::utils::generate_shard_spec_specless(
+                    input_tensor_a, input_tensor_a.padded_shape(), mem_config_actual.memory_layout(), output_layout));
+        }
+        if (needs_rm_interleaved_detour(
+                input_tensor_a,
+                nullptr,
+                sharded_mem_config,
+                input_tensor_a.logical_shape(),
+                output_tensor.has_value() ? output_tensor->dtype() : output_dtype.value_or(dtype_a),
+                output_tensor)) {
+            const bool direct = pages_by_row(sharded_mem_config);
+            auto interleaved = binary_ng(
+                to_interleaved(input_tensor_a),
+                scalar,
+                binary_op_type,
+                output_dtype,
+                direct ? mem_config_actual
+                       : MemoryConfig(TensorMemoryLayout::INTERLEAVED, mem_config_actual.buffer_type()),
+                direct ? output_tensor : std::nullopt,
+                fast_and_approximate_mode,
+                lhs_activations,
+                rhs_activations,
+                post_activations,
+                std::nullopt,
+                sub_core_grids,
+                sub_device_id,
+                scalar_is_lhs);
+            return direct ? interleaved : reshard_into(interleaved, sharded_mem_config, output_tensor);
+        }
     }
 
     auto operation_attributes = OperationType::operation_attributes_t{

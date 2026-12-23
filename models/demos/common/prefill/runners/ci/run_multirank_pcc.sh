@@ -22,9 +22,11 @@ RUN_NAME="${MODEL}${VARIANT}"
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
 # _rr configs [RING,RING] 4x4 stages. GLM-5.4's production placement is sc4: one 8x4 stage per galaxy, four of them.
-# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank.
+# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank. Mistral-Large-4 runs only as two 4x4 stages on one
+# galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy, sc1_4x4_perf times a 1M request.
 case "${MODEL}" in
-  mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
+  gptoss120b|minimax_m3) MODEL_CONFIGS="sc1" ;;
+  mistral_large_4)     MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
@@ -146,6 +148,9 @@ PP_CACHE_CHECKPOINT=""
 EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
 MTP_PCC_THRESHOLD=""
 DFLASH_PCC_THRESHOLD=""
+EXPECTED_MEDIA_REFS=""
+# A leg's per-layer KV PCC and NRMSE bars (runners/kv_error_bars.py); empty: the KV caches are gated on one PCC floor.
+KV_ERROR_BARS=""
 TABLE_WAIT_DEFAULT=3600
 VARIANT_MAX_SEQ_LEN=""
 MTP=0
@@ -173,19 +178,8 @@ case "${MODEL}" in
   llama31)
     source "${TT_METAL_HOME}/models/demos/llama_3p1_8b_d_p/scripts/ci/runner_config.sh"
     ;;
-  kimi27)
-    export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/prefill_runner_kv}"
-    MANIFEST="${MANIFEST_DIR}/kimi27.json"
-    PRODUCER_ENV="export PREFILL_TRACE_DIR=/mnt/weka/model-cache/stable/deepseek-prefill-cache/golden/structured_traces/vllm-kimi-k27-codedebug-256000-last5120;"
-    REQUEST_LEN=256000
-    if [ "${VARIANT}" = _dflash ]; then
-      DFLASH=1
-      MANIFEST="${MANIFEST_DIR}/kimi27_dflash.json"
-      VARIANT_MAX_SEQ_LEN=286720
-      DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
-      PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
-      TABLE_WAIT_DEFAULT=7200
-    fi
+  minimax_m3)
+    source "${TT_METAL_HOME}/models/demos/minimax_m3/scripts/ci/runner_config.sh"
     ;;
   glm53)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm53_prefill_runner_kv}"
@@ -279,6 +273,13 @@ case "${MODEL}" in
     # PREFILL_D2D_TIMING=0 in the leg's cmd turns it off, e.g. to rule it out of a failure.
     RUNNER_ENV="${MTP_ENV} export PREFILL_D2D_TIMING=${PREFILL_D2D_TIMING:-1};"
     PRODUCER_ENV="${MTP_ENV} export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
+    for key in GLM54_HF_MODEL PREFILL_HF_MODEL TT_GLM54_PREFILL_TTNN_CACHE PREFILL_TTNN_CACHE; do
+      if [[ -v "$key" ]]; then
+        assignment=" export ${key}=$(printf '%q' "${!key}");"
+        RUNNER_ENV+="$assignment"
+        PRODUCER_ENV+="$assignment"
+      fi
+    done
     REQUEST_LEN=1044480
     # G1 limits capacity. Keep some margin below its previous single-stage limit of 35 slots.
     # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time
@@ -358,12 +359,34 @@ case "${MODEL}" in
         *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_packed.json"
+    elif [ "${VARIANT}" = _dflash ]; then
+      # Only the ring/ring layout has a measured DFlash2 baseline. Keep sc4 available for calibration.
+      case "${CONFIG}" in
+        sc4_rr) ;;
+        sc4)
+          if [ "${PREFILL_REQUIRE_BASELINE:-1}" = 1 ]; then
+            echo "sc4_dflash has no baseline. Use sc4_rr or set PREFILL_REQUIRE_BASELINE=0 for calibration." >&2
+            exit 2
+          fi ;;
+        *) echo "${MODEL} --variant dflash runs the 4x4 SC4 configs (sc4, sc4_rr) only" >&2; exit 2 ;;
+      esac
+      DFLASH=1
+      MANIFEST="${MANIFEST_DIR}/kimi_k3_1_dflash.json"
+      DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
+      PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
+      # Keep the captured prompt's final window in a spare slot through the 1M timing run.
+      PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=8192;"
     fi
     SC1_NUM_LAYERS=24
     # The checkpoint keys the weight cache, so the runner gets the one the pre-launch check keys (tt-run does not
     # forward a caller's PREFILL_HF_MODEL to remote ranks).
     K31_CHECKPOINT="${PREFILL_HF_MODEL:-/mnt/weka/model-weights/llm/moonshotai/Kimi-K3.1-Pro-dequantized}"
     RUNNER_ENV="export PREFILL_HF_MODEL=$(printf %q "${K31_CHECKPOINT}"); export LOGURU_LEVEL=ERROR;"
+    if [ "${DFLASH}" = 1 ]; then
+      K31_DFLASH_CHECKPOINT="${DFLASH_HF_MODEL:-$(manifest_env DFLASH_HF_MODEL)}"
+      RUNNER_ENV+=" export DFLASH_HF_MODEL=$(printf %q "${K31_DFLASH_CHECKPOINT}");"
+      PRODUCER_ENV+=" export DFLASH_HF_MODEL=$(printf %q "${K31_DFLASH_CHECKPOINT}");"
+    fi
     # The cache root is the adapter's ttnn_cache_default and the checkpoint its hf_model_default.
     kimi_layout "${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Cache/Kimi-K3.1-Cache-prefill}" \
       kimi_k3_1 79 "${K31_CHECKPOINT}"
@@ -375,24 +398,59 @@ case "${MODEL}" in
     # returns before reading the metrics, and a leg that measured nothing would pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     ;;
-  mistral4)
-    export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral4_pp4_kv}"
-    MANIFEST="${MANIFEST_DIR}/mistral4.json"
-    # Pre-generated 4-rank binding on one host, not tt-run discovery. Everything below keys off
-    # PP_RANKS, so the next pipeline-parallel model sets only that.
-    PP_RANKS=4
-    # Validates the entire 36-layer golden, including positions >8192.
-    REQUEST_LEN=${GOLDEN_LEN}
-    MISTRAL_MODEL="${PREFILL_HF_MODEL:-/mnt/models/blaze/mistralai/Mistral-Small-4-119B-2603}"
-    MISTRAL_CACHE="${PREFILL_TTNN_CACHE:-/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/CI}"
-    MISTRAL_GOLDEN="${PREFILL_TRACE_DIR:-/mnt/models/blaze/mistralai/Mistral-Small-4-Cache/golden/mistral4_56320_36L}"
-    # torus_y, not the runner's 2d_torus_xy default: a [8,1] stage wraps only the SP axis, and a Ring
-    # collective on an unwrapped axis hangs at bring-up.
-    RUNNER_ENV="export PREFILL_HF_MODEL='${MISTRAL_MODEL}'; export PREFILL_TTNN_CACHE='${MISTRAL_CACHE}'; \
-        export PREFILL_FABRIC_MODE=2d_torus_y; \
-        export PREFILL_USE_TRACE=1; export PREFILL_LAYER_ACK_D2H=1; \
-        export TT_METAL_OPERATION_TIMEOUT_SECONDS=0;"
-    PRODUCER_ENV="export PREFILL_TRACE_DIR='${MISTRAL_GOLDEN}'; export PREFILL_SP=8; export PREFILL_TP=1;"
+  mistral_large_4)
+    # All 72 layers as two 4x4 stages, one per tray half of one galaxy (the only binding the adapter accepts), bound
+    # by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on mesh axis 0,
+    # 2560-token chunks, five slots, and the cut, layers [0, 35) and [35, 72) (its PREFILL_PP_LAYER_COUNTS, the only split
+    # the adapter accepts). The golden is the adapter's prefill_trace_default, the serving
+    # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
+    export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
+    MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
+    # Five slots were measured with scaled FP8 only. Keep the BF16 fallback at one unless explicitly overridden.
+    if [ "${PREFILL_SCALED_FP8_KV_CACHE:-1}" = 0 ]; then
+      SC1_NUM_USERS=${PREFILL_NUM_USERS:-1}
+    else
+      SC1_NUM_USERS=${PREFILL_NUM_USERS:-$(manifest_env PREFILL_NUM_USERS)}
+    fi
+    CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
+    PP_4X4_HOSTS=1
+    PP_RANKS=2
+    ML4_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/prefill}"
+    PP_CACHE_DIR="${ML4_CACHE}/mistral_large_4_bh_16dev/4x4"
+    RUNNER_ENV="export PREFILL_TTNN_CACHE='${ML4_CACHE}';"
+    if [ "${CONFIG}" = sc1_4x4_perf ]; then
+      # Perf only, as GLM-5.4's legs: a 1,044,480-token request of real text and real weights, timed at the probes
+      # GLM-5.3's sc1_4x4 gates (the same request length and 2560-token chunks) and gated two-sided on
+      # perf_baselines.json mistral_large_4/sc1_4x4_perf at @1020k. No golden and no KV check: the request is
+      # GLM-5.3's 1M CI text re-tokenized for this model (ml4-glm53-1m-text-perf/README.md); the producer reads only
+      # its token ids. Its evidence goes to its own directory, so the accuracy launch's in the same job is kept.
+      # The 14 kW targets use the @1020k measurements from CI run 49318010048, job 151866344558
+      # (408 x 2560 tokens, 35 + 37 layers, auto overlap, full-layer dispatch from 163840).
+      EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}_${CONFIG}"
+      PERF_ONLY=1
+      READY_RANKS=2
+      REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
+      PRODUCER_ENV="export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/golden_traces/ml4-glm53-1m-text-perf;"
+      REQUEST_LEN=1044480
+    else
+      # Min KVPE PCC (one 130 W Galaxy, 2026-12-10): 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's nope half; error
+      # grows with depth); two runs on another 130 W Galaxy (2026-12-09, at a split whose per-layer KV is bit-identical)
+      # read the same minima with bit-identical KV dumps. So no run-to-run or host spread was seen at 4 digits; 0.97
+      # leaves ~0.01 below rank 1's minimum for one.
+      PCC_THRESHOLD=0.97
+      # PCC cannot see a scale error, and one floor for all 72 layers is set by the deepest: each layer's halves are also
+      # held to their own PCC and NRMSE, measured on clean runs of this leg.
+      KV_ERROR_BARS="${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/kv_error_bars/mistral_large_4_sc1_4x4.json"
+      # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
+      REQUEST_LEN=7680
+    fi
+    # The bf16 row-major KV fallback, PREFILL_SCALED_FP8_KV_CACHE=0 (forwarded to every rank below): supported, not
+    # validated. No CI leg runs it and no bars are committed; a host test keeps the switch working (the KV table
+    # publishes the bf16 cache as stored, 32 x 1152 B = 36,864 B chunks: test_kv_chunk_table.py::
+    # test_mistral_large_4_table_publishes_72_kv_rows_as_stored[bf16-fallback]). When the fallback is needed,
+    # use PREFILL_SCALED_FP8_KV_CACHE=0 for one slot. The scaled-FP8 bars still apply. A
+    # breach fails the gate, and says only that bf16 reads worse than scaled FP8 on that layer. Every layer's measured
+    # PCC and NRMSE land in <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way.
     ;;
   *)
     echo "unknown model key '${MODEL}'" >&2
@@ -421,13 +479,18 @@ if [ -n "${VARIANT}" ]; then
   PERF_CONFIG="${CONFIG}${VARIANT}"
   REQUIRE_TPS=1
 fi
-# Kimi-K3's, Kimi-K3.1's and GLM-5.3's legs are all perf legs: one with no baseline fails (after reporting what it
-# measured, so the baseline can be taken from that run) rather than pass ungated.
-case "${MODEL}" in
-  kimi_k3|kimi_k3_1|glm53) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+# Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs and Mistral-Large-4's perf leg are perf legs: one with no baseline fails (after
+# reporting what it measured, so the baseline can be taken from that run) rather than pass ungated. Mistral-Large-4's
+# sc1_4x4 checks accuracy only.
+case "${MODEL}/${CONFIG}" in
+  kimi_k3/*|kimi_k3_1/*|glm53/*|mistral_large_4/sc1_4x4_perf) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
+if [ -n "${KV_ERROR_BARS}" ]; then
+  [ -f "${KV_ERROR_BARS}" ] || { echo "no KV error bars for ${MODEL}/${CONFIG} at ${KV_ERROR_BARS}" >&2; exit 2; }
+  PRODUCER_ENV+=" export PREFILL_KV_ERROR_BARS='${KV_ERROR_BARS}';"
+fi
 
 # Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack segment
 # and the H2D descriptor afresh under fixed names, after removing a prior run's; CI containers share a host's /dev/shm,
@@ -681,32 +744,6 @@ if [ "${PP_4X4_HOSTS}" -ne 0 ]; then
   # Each producer rank reads its own stage's map (device_map_r<rank>.json); none can reach the others.
   RUNNER_ENV+=" export PREFILL_MIGRATION_DEVICE_MAP_PATH='${MR_DIR}/device_map.json';"
   PRODUCER_ENV+=" export PREFILL_MIGRATION_DEVICE_MAP_PATH='${MR_DIR}/device_map.json';"
-elif [ "${PP_RANKS}" -ne 0 ]; then
-  # The CI controller has no chips: probe the allocated worker, and never reuse the template's
-  # device IDs, since column enumeration is host-specific.
-  [ -n "${RESOLVED_HOSTS}" ] && [[ "${RESOLVED_HOSTS}" != *,* ]] || {
-    echo "mistral4 PP4 requires exactly one Galaxy host in ${TTRUN_DIR}/hostfile" >&2; exit 2;
-  }
-  HOSTS="${RESOLVED_HOSTS}:${PP_RANKS}"
-  EXPECTED_RANKS=${PP_RANKS}
-  BINDING="${MR_DIR}/mistral4_pp4_binding.yaml"
-  "${MPIRUN}" -np 1 --host "${RESOLVED_HOSTS}:1" --bind-to none --allow-run-as-root \
-    bash -lc "set -e; cd '${TT_METAL_HOME}'; \
-      test -r '${MISTRAL_MODEL}/config.json' || { echo 'Mistral checkpoint missing: ${MISTRAL_MODEL}' >&2; exit 1; }; \
-      test -d '${MISTRAL_CACHE}/mistral_small_4_bh_8dev/8x1' || { echo 'Stage the PP4 8dev/8x1 weight cache under ${MISTRAL_CACHE} (or set PREFILL_TTNN_CACHE)' >&2; exit 1; }; \
-      for layer in {0..35}; do \
-        test -r '${MISTRAL_GOLDEN}/kv_cache/layer_'\${layer}'.safetensors' || { echo \"Missing golden KV layer \${layer} in ${MISTRAL_GOLDEN}\" >&2; exit 1; }; \
-      done; \
-      export PYTHONPATH='${TT_METAL_HOME}'; \
-      export TT_METAL_OPERATION_TIMEOUT_SECONDS=0; \
-      export TT_MESH_GRAPH_DESC_PATH='${TT_METAL_HOME}/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto'; \
-      exec python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --out '${BINDING}'"
-  TTRUN_ARGS=(--rank-binding "${BINDING}")
-  RUNNER_PLACEMENT="--host ${HOSTS} --map-by slot"
-  # Each producer reads its own stage's nine layers; merging the four maps would read the whole
-  # galaxy four times.
-  RUNNER_ENV+=" export PREFILL_MIGRATION_DEVICE_MAP_PATH='${MR_DIR}/device_map.json';"
-  PRODUCER_ENV+=" export PREFILL_MIGRATION_DEVICE_MAP_PATH='${MR_DIR}/device_map.json';"
 else
   TTRUN_ARGS=(--force-rediscovery --mesh-graph-descriptor "${MGD}" --hosts "${RESOLVED_HOSTS}")
   RUNNER_PLACEMENT=""
@@ -842,25 +879,23 @@ runner_ready || {
 }
 echo "[$(date -u +%FT%TZ)] runner ready after ~${WAITED}s"
 
-# A PP binding already fixed the rank count and host; only discovery has to parse them back out.
-if [ "${PP_RANKS}" -eq 0 ] || [ "${PP_4X4_HOSTS}" -ne 0 ]; then
-  RANKFILE=$(ls -t "${TTRUN_CWD}"/generated/ttrun/*/rankfile 2>/dev/null | head -1)
-  [ -f "${RANKFILE}" ] || { echo "tt-run rankfile not found under ${TTRUN_CWD}/generated/ttrun/*/rankfile"; exit 1; }
-  RANK_HOSTS=$(awk '/^rank[[:space:]]+[0-9]+=/ {n=$2; sub(/=.*/,"",n); h=$2; sub(/^[0-9]+=/,"",h); print n" "h}' "${RANKFILE}" | sort -n | awk '{print $2}')
-  # One --host entry per host with its rank count, in first-rank order.
-  HOSTS=$(printf '%s\n' "${RANK_HOSTS}" | awk 'NF && !($1 in n) {order[++k]=$1} NF {n[$1]++} END {for (i=1;i<=k;i++) printf "%s%s:%d", (i>1?",":""), order[i], n[order[i]]}')
-  [ -n "${HOSTS}" ] || { echo "failed to parse producer host order from ${RANKFILE}"; exit 1; }
-  echo "producer host order from tt-run discovery: ${HOSTS}"
-  EXPECTED_RANKS=$(printf '%s\n' "${RANK_HOSTS}" | grep -c .)
-  if [ "${PP_RANKS}" -ne 0 ] && [ "${EXPECTED_RANKS}" -ne "${PP_RANKS}" ]; then
-    echo "tt-run discovery bound ${EXPECTED_RANKS} ranks; ${MODEL}/${CONFIG} needs ${PP_RANKS}"; exit 1
-  fi
-  if [ "${READY_RANKS}" -ne 0 ] && [ "${EXPECTED_RANKS}" -ne "${READY_RANKS}" ]; then
-    echo "tt-run discovery bound ${EXPECTED_RANKS} ranks; ${MODEL}/${CONFIG} is ${READY_RANKS} stages"; exit 1
-  fi
-  # The binding tt-run solved, kept with the run's evidence.
-  BINDING="${RANKFILE%/*}/rank_bindings.yaml"
+# Derive producer host order and rank counts from the binding selected by tt-run.
+RANKFILE=$(ls -t "${TTRUN_CWD}"/generated/ttrun/*/rankfile 2>/dev/null | head -1)
+[ -f "${RANKFILE}" ] || { echo "tt-run rankfile not found under ${TTRUN_CWD}/generated/ttrun/*/rankfile"; exit 1; }
+RANK_HOSTS=$(awk '/^rank[[:space:]]+[0-9]+=/ {n=$2; sub(/=.*/,"",n); h=$2; sub(/^[0-9]+=/,"",h); print n" "h}' "${RANKFILE}" | sort -n | awk '{print $2}')
+# One --host entry per host with its rank count, in first-rank order.
+HOSTS=$(printf '%s\n' "${RANK_HOSTS}" | awk 'NF && !($1 in n) {order[++k]=$1} NF {n[$1]++} END {for (i=1;i<=k;i++) printf "%s%s:%d", (i>1?",":""), order[i], n[order[i]]}')
+[ -n "${HOSTS}" ] || { echo "failed to parse producer host order from ${RANKFILE}"; exit 1; }
+echo "producer host order from tt-run discovery: ${HOSTS}"
+EXPECTED_RANKS=$(printf '%s\n' "${RANK_HOSTS}" | grep -c .)
+if [ "${PP_RANKS}" -ne 0 ] && [ "${EXPECTED_RANKS}" -ne "${PP_RANKS}" ]; then
+  echo "tt-run discovery bound ${EXPECTED_RANKS} ranks; ${MODEL}/${CONFIG} needs ${PP_RANKS}"; exit 1
 fi
+if [ "${READY_RANKS}" -ne 0 ] && [ "${EXPECTED_RANKS}" -ne "${READY_RANKS}" ]; then
+  echo "tt-run discovery bound ${EXPECTED_RANKS} ranks; ${MODEL}/${CONFIG} is ${READY_RANKS} stages"; exit 1
+fi
+# The binding tt-run solved, kept with the run's evidence.
+BINDING="${RANKFILE%/*}/rank_bindings.yaml"
 
 PRODUCER_PLACEMENT=(-np "${EXPECTED_RANKS}" --map-by slot)
 PRODUCER_CHECK_ENV="export PREFILL_PRODUCER_CHECK_PCC=1;"
@@ -901,7 +936,7 @@ if not dflash:
 PY
   "${MPIRUN}" -np 1 --host "${HOSTS%%,*}" --bind-to none --tag-output --allow-run-as-root \
     -x PATH -x LD_LIBRARY_PATH \
-    bash -lc "cd '${TT_METAL_HOME}'; export PYTHONPATH='${TT_METAL_HOME}'; exec python3 '${CHECK_PY}' '${TABLE_PATH}'"
+    bash -lc "cd '${TT_METAL_HOME}'; export PYTHONPATH=${CHILD_PYTHONPATH}; exec python3 '${CHECK_PY}' '${TABLE_PATH}'"
 fi
 
 if [ -f "${CRASH_FLAG}" ]; then
@@ -1001,7 +1036,7 @@ if [ "${PROD_RC}" -ne 0 ] && [ -f "${CRASH_FLAG}" ]; then
   exit 1
 fi
 
-if [ "${DFLASH}" = 1 ] && [ "${PROD_RC}" -eq 0 ] && ! grep -q "min_dflash_pcc=" "${PRODUCER_LOG}"; then
+if [ "${DFLASH}" = 1 ] && [ -n "${DFLASH_PCC_THRESHOLD}" ] && [ "${PROD_RC}" -eq 0 ] && ! grep -q "min_dflash_pcc=" "${PRODUCER_LOG}"; then
   echo "no rank reported a drafter KV PCC: the dflash caches were never checked" >&2
   exit 1
 fi
@@ -1017,6 +1052,14 @@ if [ "${PROD_RC}" -eq 0 ]; then
     echo "runner did not shut down within 120 seconds" >&2
     RUNNER_RC=124
   fi
+fi
+
+MEDIA_GATE_RC=0
+if [ -n "${EXPECTED_MEDIA_REFS}" ] && [ "${PROD_RC}" -eq 0 ]; then
+  SPLICED_REFS=$( (grep -rhoE 'splicing [0-9]+ media ref' "${RANKLOGS}" || true) | awk '{n += $2} END {print n + 0}')
+  MEDIA_GATE=PASS
+  [ "${SPLICED_REFS}" -eq "${EXPECTED_MEDIA_REFS}" ] || { MEDIA_GATE=FAIL; MEDIA_GATE_RC=1; }
+  echo "MEDIA GATE ${MEDIA_GATE}: the runner spliced ${SPLICED_REFS} media refs, expected ${EXPECTED_MEDIA_REFS}" | tee -a "${GATE_LOG}"
 fi
 
 PERF_GATE_RC=0
@@ -1053,7 +1096,7 @@ if [ "${PERF_ONLY}" = 1 ]; then
   python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
     --ranklogs "${RANKLOGS}" --output-check "$((EXPECTED_RANKS - 1))" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 else
-python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" "${KV_ERROR_BARS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 import glob, json, math, os, sys
 
 pcc_dir, expected, threshold = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
@@ -1061,6 +1104,10 @@ expected_slots = int(sys.argv[4])
 mtp_threshold = float(sys.argv[5]) if sys.argv[5] else None
 # Hosts per stage (PREFILL_STAGE_HOSTS's form); one each when empty. Its last entry is how many ranks run the last stage.
 stage_hosts = [int(h) for h in sys.argv[6].split(",")] if len(sys.argv) > 6 and sys.argv[6] else [1] * expected
+# The leg's KV error bar file, if it has one: every rank must have scored against it, and together every layer in it.
+kv_bars = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else None
+kv_bar_layers = {int(layer) for layer in json.load(open(kv_bars))["layers"]} if kv_bars else set()
+kv_gated_layers = set()
 
 
 def floor(cache):
@@ -1089,10 +1136,19 @@ for f in files:
     def unusable(s, lo):
         return not isinstance(s, (int, float)) or isinstance(s, bool) or not math.isfinite(s) or not lo <= s <= 1
 
+    kv = v.get("kv_error_bars")
+    kv = kv if isinstance(kv, dict) else {}
+    kv_gated_layers.update(kv.get("layers") or [])
+    # Ahead of "ok": a breach also clears ok, and the reason should name the breach.
+    kv_clauses = (
+        (kv.get("file") == kv_bars, f"kv_error_bars does not echo {kv_bars}"),
+        (not kv.get("failures"), f"KV error bars breached: {kv.get('failures')}"),
+    ) if kv_bars else ()
     # A verdict is trusted only if it says so AND proves it did the work. Checked as a list so the
     # log names the clause that tripped -- "unvalidated" and "below threshold" need different fixes.
     reason = next(
         (m for ok, m in (
+            *kv_clauses,
             (v.get("ok") is True, "ok is not literally true"),
             (v.get("rank") == int(name[4:-5]), "rank field does not match the filename"),
             (v.get("slots_checked") == expected_slots, f"slots_checked is not the {expected_slots} slots fed"),
@@ -1122,10 +1178,15 @@ if mtp_threshold is not None:
             print(f"PCC GATE FAIL: expected mtp caches on exactly the last stage's ranks {last_stage}, found {mtp_ranks}",
                   file=sys.stderr)
             bad += 1
+if kv_bars and kv_gated_layers != kv_bar_layers:
+    print(f"PCC GATE FAIL: the ranks scored KV error bars on layers {sorted(kv_gated_layers)}, {kv_bars} holds "
+          f"{sorted(kv_bar_layers)}", file=sys.stderr)
+    bad += 1
 if bad:
     print(f"PCC GATE FAIL: {bad}/{len(files)} rank(s) below threshold or unvalidated", file=sys.stderr)
     sys.exit(1)
-print(f"PCC GATE PASS: {len(files)}/{expected} ranks ok, all caches >= threshold")
+print(f"PCC GATE PASS: {len(files)}/{expected} ranks ok, all caches >= threshold"
+      + (f", KV error bars met on {len(kv_gated_layers)} layers" if kv_bars else ""))
 PY
 fi
 
@@ -1138,6 +1199,9 @@ if [ "${RUNNER_RC}" -ne 0 ]; then
 fi
 if [ "${PCC_GATE_RC}" -ne 0 ]; then
   exit "${PCC_GATE_RC}"
+fi
+if [ "${MEDIA_GATE_RC}" -ne 0 ]; then
+  exit "${MEDIA_GATE_RC}"
 fi
 if [ "${PERF_GATE_RC}" -ne 0 ]; then
   # A job running several launches sets PREFILL_PERF_MISSES to a file it checks after the last one: a launch whose

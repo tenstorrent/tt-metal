@@ -174,6 +174,8 @@ AddressableCoreType get_core_type(uint8_t noc_id, uint8_t x, uint8_t y, bool& is
 }
 
 // TODO(PGK): remove soft reset when fw is downloaded at init
+// A register access must be exactly 4 B: on Quasar-based chips a NOC register read wider than 8 B returns the first
+// 8 B repeated, and a wider write drops the rest (AIHWE-8572).
 inline bool debug_valid_reg_addr(
     uint64_t addr, uint64_t len, AddressableCoreType core_type = AddressableCoreType::TENSIX) {
     uint32_t num_streams;
@@ -714,7 +716,7 @@ void debug_sanitize_noc_and_worker_addr(
     uint32_t alignment_mask = debug_sanitize_noc_addr(noc_id, noc_addr, worker_addr, len, multicast, dir, check_linked);
 
 #if defined(ARCH_QUASAR)
-    // Quasar-only: a NOC read whose destination is a local register can strand the response and stall L1
+    // AIHWE-6384: a NOC read whose destination is a local register can strand the response and stall L1
     // writes; reads must land in L1. Every register map sits at or above TT_LOCAL_TENSIX_REG_MAP_BASE_ADDR.
     if (dir == DEBUG_SANITIZE_NOC_READ && worker_addr + len > TT_LOCAL_TENSIX_REG_MAP_BASE_ADDR) {
         debug_sanitize_post_addr_and_hang(

@@ -12,7 +12,7 @@ UBB port map (``galaxy.UBB_ETH_PORTS``):
   that went away between the reads;
 * error counters rising between the reads (uncorrected FEC, CRC) and links that
   retrained during the check;
-* built-in links (board traces, linking boards) that are not linked, a fault on
+* built-in links (board traces, cable cartridges (CC)) that are not linked, a fault on
   any Galaxy, and QSFP ports with only part of their lanes linked.
 
 The QSFP cabling is described, never judged: it differs from host to host, and a
@@ -38,10 +38,22 @@ from pathlib import Path
 from typing import Sequence
 
 from .common import emit_result, emit_running, log, run_with_timeout, write_command_log
-from .galaxy import EXPECTED_CHIP_COUNT, QSFP_PORT_IDS, UBB_ETH_PORT_OF, UBB_ETH_PORTS, format_bdf, parse_bdf_physical
-from .model import FAIL, PASS, SKIP, WARN, Check, Phase
+from .galaxy import (
+    EXPECTED_CHIP_COUNT,
+    QSFP_PORT_IDS,
+    UBB_ETH_PORT_OF,
+    UBB_ETH_PORTS,
+    format_bdf,
+    format_link_end,
+    format_port,
+    name_chips,
+    parse_bdf_physical,
+)
+from .model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase, setup_error
+from .naming import blamed, link_end
 
 TRIAGE_SCRIPT = "tools/triage/triage.py"
+ETH_STATUS = "eth_status_"  # prefix of every check this module emits
 TRIAGE_REQUIREMENTS = "tools/triage/requirements.txt"
 
 # What triage imports beyond the standard library. tools/triage/requirements.txt
@@ -80,7 +92,7 @@ TT_PCI_VENDOR = "0x1e52"
 PCI_COMMAND_MEMORY = 0x2  # Command register bit: memory space decoding on
 
 # What a built-in port is, for the operator deciding what to reseat. Every
-# non-QSFP port that is not a trace is a linking board.
+# non-QSFP port that is not a trace is a cable cartridge (CC), board.cpp's LINKING_BOARD.
 BUILTIN_KIND = {"TRACE": "on-board trace, nothing to reseat"}
 
 # Names for the QSFP cabling found, keyed by the ports linked on all 4 UBBs.
@@ -100,10 +112,10 @@ QSFP_CABLINGS: dict[tuple[int, ...], str] = {
 }
 
 TOPOLOGY_CHECKS = (
-    "eth_status_builtin_links",
-    "eth_status_cable_lanes",
-    "eth_status_cable_trays_alike",
-    "eth_status_cabling",
+    f"{ETH_STATUS}builtin_links",
+    f"{ETH_STATUS}cable_lanes",
+    f"{ETH_STATUS}cable_trays_alike",
+    f"{ETH_STATUS}cabling",
 )
 
 # Rows of the summary's WORST LINKS table, kept in eth_status_fec_uncorrected's data.
@@ -177,11 +189,12 @@ def pcie_gate_check(functions: list[PcieFunction]) -> Check:
         "expected": EXPECTED_CHIP_COUNT,
         "dropped": [{"bdf": f.bdf, "vendor": f"0x{f.vendor:04x}", "command": f"0x{f.command:04x}"} for f in dropped],
         "unverified": [f.bdf for f in unverified],
+        "blamed_chips": blamed(f.bdf for f in dropped + unverified),
     }
     unread = f"{len(unverified)} more could not be checked: {_listing([format_bdf(f.bdf) for f in unverified])}"
     if not functions:
         return Check(
-            name="eth_status_pcie_gate",
+            name=f"{ETH_STATUS}pcie_gate",
             status=SKIP,
             details="no Tenstorrent PCI function under /sys/bus/pci/devices; nothing to read",
             data=data,
@@ -195,7 +208,7 @@ def pcie_gate_check(functions: list[PcieFunction]) -> Check:
         ]
         data["findings"] = _findings(FAIL, [f"{item} on PCIe: do NOT reset, report it" for item in listing])
         return Check(
-            name="eth_status_pcie_gate",
+            name=f"{ETH_STATUS}pcie_gate",
             status=FAIL,
             details=(
                 f"{len(dropped)} of {len(functions)} chip(s) dropped off PCIe: {_listing(listing)}"
@@ -212,7 +225,7 @@ def pcie_gate_check(functions: list[PcieFunction]) -> Check:
             [f"{item}: PCI config space unreadable, so whether it is safe to open is not known" for item in listing],
         )
         return Check(
-            name="eth_status_pcie_gate",
+            name=f"{ETH_STATUS}pcie_gate",
             status=WARN,
             details=(
                 f"PCI config space of {len(unverified)} of {len(functions)} chip(s) could not be read: "
@@ -224,7 +237,7 @@ def pcie_gate_check(functions: list[PcieFunction]) -> Check:
     details = f"{len(functions)}/{EXPECTED_CHIP_COUNT} chips on PCIe, all answering with memory decoding on"
     if len(functions) < EXPECTED_CHIP_COUNT:
         details += "; the links to a missing chip cannot come up, so which links are there is not judged"
-    return Check(name="eth_status_pcie_gate", status=PASS, details=details, data=data, ip="pcie")
+    return Check(name=f"{ETH_STATUS}pcie_gate", status=PASS, details=details, data=data, ip="pcie")
 
 
 def sysfs_chip_bdfs(sys_root: Path = Path("/sys")) -> dict[int, str]:
@@ -234,13 +247,18 @@ def sysfs_chip_bdfs(sys_root: Path = Path("/sys")) -> dict[int, str]:
     numbers the chips 0, 1, 2 ... in /dev/tenstorrent order, skipping the gaps a
     missing chip leaves.
     """
+    return {chip: bdf for chip, (_, bdf) in enumerate(sorted(dev_bdfs(sys_root).items()))}
+
+
+def dev_bdfs(sys_root: Path = Path("/sys")) -> dict[int, str]:
+    """/dev/tenstorrent number (tt-umd's PCIe ID, with gaps for missing chips) -> PCI address."""
     nodes: dict[int, str] = {}
     for p in (sys_root / "class" / "tenstorrent").glob("tenstorrent!*"):
         try:
             nodes[int(p.name.rsplit("!", 1)[1])] = (p / "device").resolve().name
         except (ValueError, OSError):
             continue
-    return {chip: bdf for chip, (_, bdf) in enumerate(sorted(nodes.items()))}
+    return nodes
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -387,61 +405,77 @@ def _ubbs(trays: Sequence[int]) -> str:
     return ", ".join(f"UBB{t}" for t in sorted(trays))
 
 
-def _port_name(ptype: str, pid: int) -> str:
-    return f"{'QSFP' if ptype == 'QSFP_DD' else ptype} P{pid}"
-
-
 def _where(dev: int, channel: int | None, chip_bdfs: dict[int, str]) -> str:
-    """'UBB2/U6 ch4 (TRACE P9, dev 13)', or 'dev 13 ch4' when the chip's place is not known."""
-    ch = "" if channel is None else f" ch{channel}"
-    pos = parse_bdf_physical(chip_bdfs.get(dev, ""))
-    if pos is None:
-        return f"dev {dev}{ch}"
-    tray, asic = pos
-    port = UBB_ETH_PORT_OF.get((asic, channel)) if channel is not None else None
-    return f"UBB{tray}/U{asic}{ch} ({f'{_port_name(*port)}, ' if port else ''}dev {dev})"
+    """'0000:46:00.0 (UBB2/U6) ch4, QSFP-DD port 5', or 'dev 13 ch4' when the chip's BDF is not known."""
+    bdf = chip_bdfs.get(dev)
+    if bdf is None:
+        return f"dev {dev}" + ("" if channel is None else f" ch{channel}")
+    return format_bdf(bdf) if channel is None else format_link_end(bdf, channel)
+
+
+def name_parts(check: Check) -> Check:
+    """Name the chips a check's findings point at in ``check.parts``, so the
+    verdict and the CSV can say which chip to look at."""
+    check.parts = name_chips(f["text"] for f in check.data.get("findings", []))
+    return check
 
 
 def _link_state_checks(
-    now: dict[tuple[int, str], EthLink], before: dict[tuple[int, str], EthLink] | None, where
+    now: dict[tuple[int, str], EthLink], before: dict[tuple[int, str], EthLink] | None, where, ends, hard
 ) -> list[Check]:
+    """*where* names a link in words, *ends* gives the ``link_ends`` entries of a list of links, *hard* says whether a
+    link down is a FAIL (in-box, or cabled by the descriptor) rather than a WARN (a QSFP cable or off-host channel)."""
     live = [l for l in now.values() if not l.idle]
-    down: list[str] = []
+    down: list[tuple[EthLink, str]] = []
     if before is not None:
-        down += [f"{where(before[k])}: gone between the reads" for k in sorted(before.keys() - now.keys())]
+        down += [(before[k], f"{where(before[k])}: gone between the reads") for k in sorted(before.keys() - now.keys())]
     for k in sorted(now):
         l = now[k]
         if "unreadable" in (l.port.lower(), (l.link or "").lower()):
-            down.append(f"{where(l)}: eth core unreadable")
+            down.append((l, f"{where(l)}: eth core unreadable"))
         elif l.idle:
             continue
         elif l.link is not None:
             if l.link.lower() != "up":
-                down.append(f"{where(l)}: link down")
+                down.append((l, f"{where(l)}: link down"))
         else:
             reasons = (["port down"] if l.port.lower() == "down" else []) + (
                 ["RX link down"] if (l.rx or "up").lower() != "up" else []
             )
             if reasons:
-                down.append(f"{where(l)}: {', '.join(reasons)}")
+                down.append((l, f"{where(l)}: {', '.join(reasons)}"))
     chips = len({l.dev for l in live})
+    down_ends, findings = ends([l for l, _ in down]), [
+        {"status": FAIL if hard(l) else WARN, "text": t} for l, t in down
+    ]
+    down = [t for _, t in down]
+    soft = sum(f["status"] == WARN for f in findings)
     links_down = Check(
-        name="eth_status_links_down",
-        status=FAIL if down else PASS,
+        name=f"{ETH_STATUS}links_down",
+        status=FAIL if len(down) > soft else WARN if down else PASS,
         details=(
-            f"{len(down)} of {len(live)} link(s) down or unreadable: {_listing(down)}"
+            f"{len(down)} of {len(live)} link(s) down or unreadable"
+            + (f" ({soft} on QSFP cables or off-host channels no cabling descriptor names: WARN)" if soft else "")
+            + f": {_listing(down)}"
             if down
             else f"{len(live)}/{len(live)} links up on {chips} chips"
             + (", none lost between the reads" if before is not None else "")
         ),
-        data={"links": len(live), "chips": chips, "down": down, "findings": _findings(FAIL, down)},
+        data={
+            "links": len(live),
+            "chips": chips,
+            "down": down,
+            "findings": findings,
+            "link_ends": down_ends,
+        },
         ip="eth",
     )
 
-    stopped = [where(l) for l in now.values() if (l.heartbeat or "").lower() == "down"]
+    dead = [l for l in now.values() if (l.heartbeat or "").lower() == "down"]
+    stopped = [where(l) for l in dead]
     beating = sum(1 for l in now.values() if l.heartbeat is not None)
     heartbeat = Check(
-        name="eth_status_heartbeat",
+        name=f"{ETH_STATUS}heartbeat",
         status=FAIL if stopped else PASS if beating else SKIP,
         details=(
             f"{len(stopped)} eth core(s) stopped, heartbeat not moving: {_listing(stopped)}"
@@ -453,20 +487,22 @@ def _link_state_checks(
         data={
             "stopped": stopped,
             "findings": _findings(FAIL, [f"{w}: heartbeat not moving, the eth core has stopped" for w in stopped]),
+            "link_ends": ends(dead),
         },
         ip="eth",
     )
 
-    odd = [f"{where(l)}: port {l.port}" for l in now.values() if l.port in ODD_PORT_STATES]
+    oddly = [l for l in now.values() if l.port in ODD_PORT_STATES]
+    odd = [f"{where(l)}: port {l.port}" for l in oddly]
     port_state = Check(
-        name="eth_status_port_state",
+        name=f"{ETH_STATUS}port_state",
         status=WARN if odd else PASS,
         details=(
             f"{len(odd)} port(s) in a state that cannot be judged: {_listing(odd)}"
             if odd
             else f"no port {', '.join(sorted(ODD_PORT_STATES))}"
         ),
-        data={"odd": odd, "findings": _findings(WARN, odd)},
+        data={"odd": odd, "findings": _findings(WARN, odd), "link_ends": ends(oddly)},
         ip="eth",
     )
     return [links_down, heartbeat, port_state]
@@ -585,7 +621,7 @@ def _counter_checks(
             if many
             else f"one read only, no rate: max {max(totals):,} since the last reset"
         ) + reset_note
-    checks.append(Check(name="eth_status_fec_uncorrected", status=status, details=details, data=data, ip="eth"))
+    checks.append(Check(name=f"{ETH_STATUS}fec_uncorrected", status=status, details=details, data=data, ip="eth"))
 
     crc = {k: r[1] for k, r in rates.items() if r[1] is not None}
     rising = [(k, v) for k, v in sorted(crc.items(), key=lambda kv: -kv[1]) if v >= CRC_WARN_PER_S]
@@ -604,7 +640,7 @@ def _counter_checks(
         ) + reset_note
     checks.append(
         Check(
-            name="eth_status_crc_errors",
+            name=f"{ETH_STATUS}crc_errors",
             status=status,
             details=details,
             data={
@@ -648,7 +684,7 @@ def _counter_checks(
         ) + f", none with >= {RETRAIN_WARN_TOTAL} since the last reset"
     checks.append(
         Check(
-            name="eth_status_retrains",
+            name=f"{ETH_STATUS}retrains",
             status=status,
             details=details,
             data={"during": flap, "since_reset": since_reset, "findings": retrain_findings},
@@ -667,7 +703,7 @@ def _counter_checks(
         )
     checks.append(
         Check(
-            name="eth_status_err_stat",
+            name=f"{ETH_STATUS}err_stat",
             status=status,
             details=details,
             data={
@@ -682,7 +718,9 @@ def _counter_checks(
     return checks
 
 
-def _topology_checks(now: dict[tuple[int, str], EthLink], chip_bdfs: dict[int, str], chips_on_pcie: int) -> list[Check]:
+def _topology_checks(
+    now: dict[tuple[int, str], EthLink], chip_bdfs: dict[int, str], chips_on_pcie: int, cabled: frozenset | None = None
+) -> list[Check]:
     live = [l for l in now.values() if not l.idle]
     slot: dict[tuple[int, int], int] = {}
     for dev, bdf in chip_bdfs.items():
@@ -707,27 +745,37 @@ def _topology_checks(now: dict[tuple[int, str], EthLink], chip_bdfs: dict[int, s
     builtin_off: list[str] = []
     builtin_findings: list[str] = []
     half: list[str] = []
-    half_findings: list[str] = []
+    half_findings: list[dict] = []
+    missing: list[str] = []
     qsfp_lanes: dict[int, dict[int, int]] = {}
     bi_have = bi_total = 0
     for (ptype, pid), lanes in sorted(UBB_ETH_PORTS.items()):
         for tray in range(1, 5):
             off = [(asic, ch) for asic, ch in lanes if (slot[tray, asic], ch) not in linked]
             lanes_txt = ", ".join(f"U{asic} ch{ch}" for asic, ch in off)
-            port = f"UBB{tray} {_port_name(ptype, pid)}"
+            port = f"UBB{tray} {format_port(ptype, pid)}"
             if ptype == "QSFP_DD":
                 qsfp_lanes.setdefault(pid, {})[tray] = len(lanes) - len(off)
+                hard = any(_cabled(cabled, tray, asic, ch) for asic, ch in off)
                 if 0 < len(off) < len(lanes):
                     have = f"{len(lanes) - len(off)} of {len(lanes)} lanes"
                     half.append(f"{port}: {have} ({lanes_txt} not)")
                     half_findings.append(
-                        f"{port}: only {have} linked ({lanes_txt} not), the cable is there and part of it is dead"
+                        {
+                            "status": FAIL if hard else WARN,
+                            "text": f"{port}: only {have} linked ({lanes_txt} not), the cable is there and part of it "
+                            "is dead",
+                        }
+                    )
+                elif off and hard:  # no lane up, but the descriptor cables the port: a cable missing or dead
+                    missing.append(
+                        f"{port}: no lane linked, the cabling descriptor cables it: the cable is missing or dead"
                     )
             else:
                 bi_total += len(lanes)
                 bi_have += len(lanes) - len(off)
                 if off:
-                    kind = BUILTIN_KIND.get(ptype, "linking board")
+                    kind = BUILTIN_KIND.get(ptype, "cable cartridge (CC)")
                     builtin_off.append(f"{port}: {lanes_txt} ({kind})")
                     builtin_findings.append(f"{port}: {lanes_txt} not linked ({kind})")
 
@@ -737,7 +785,7 @@ def _topology_checks(now: dict[tuple[int, str], EthLink], chip_bdfs: dict[int, s
         full = [t for t, k in qsfp_lanes[pid].items() if k == n]
         none = [t for t, k in qsfp_lanes[pid].items() if k == 0]
         if full and none:
-            uneven.append(f"QSFP P{pid}: linked on {_ubbs(full)}, not on {_ubbs(none)}")
+            uneven.append(f"{format_port('QSFP_DD', pid)}: linked on {_ubbs(full)}, not on {_ubbs(none)}")
     even = tuple(p for p in QSFP_PORT_IDS if all(k == len(UBB_ETH_PORTS["QSFP_DD", p]) for k in qsfp_lanes[p].values()))
 
     on_cables = sum(sum(per_tray.values()) for per_tray in qsfp_lanes.values())
@@ -758,15 +806,29 @@ def _topology_checks(now: dict[tuple[int, str], EthLink], chip_bdfs: dict[int, s
     if unnamed:
         counts += f" + {len(unnamed)} on channels with no port name ({_listing(unnamed, 4)})"
 
+    half_cabled = any(f["status"] == FAIL for f in half_findings)
+    lanes_off = (
+        [
+            f"{len(half)} QSFP port(s) with only part of their lanes linked: the cable is there and part of it is dead"
+            + ("" if half_cabled else " (no cabling descriptor cables those lanes: WARN)")
+            + f": {_listing(half)}"
+        ]
+        if half
+        else []
+    )
+    if missing:
+        lanes_off.append(
+            f"{len(missing)} QSFP port(s) the cabling descriptor cables with no lane linked: {_listing(missing)}"
+        )
     return [
         Check(
-            name="eth_status_builtin_links",
+            name=f"{ETH_STATUS}builtin_links",
             status=FAIL if builtin_off else PASS,
             details=(
                 f"{bi_total - bi_have} of {bi_total} built-in links not linked, a fault on any Galaxy: "
                 f"{_listing(builtin_off)}"
                 if builtin_off
-                else f"{bi_have}/{bi_total} built-in links linked (board traces and linking boards, 4 UBBs)"
+                else f"{bi_have}/{bi_total} built-in links linked (board traces and cable cartridges (CC), 4 UBBs)"
             ),
             data={
                 "linked": bi_have,
@@ -777,22 +839,18 @@ def _topology_checks(now: dict[tuple[int, str], EthLink], chip_bdfs: dict[int, s
             ip="eth",
         ),
         Check(
-            name="eth_status_cable_lanes",
-            status=FAIL if half else PASS,
-            details=(
-                f"{len(half)} QSFP port(s) with only part of their lanes linked: the cable is there and "
-                f"part of it is dead: {_listing(half)}"
-                if half
-                else "no QSFP port linked in part"
-            ),
+            name=f"{ETH_STATUS}cable_lanes",
+            status=FAIL if half_cabled or missing else WARN if half else PASS,
+            details="; ".join(lanes_off) or "no QSFP port linked in part",
             data={
                 "partial": half,
-                "findings": _findings(FAIL, half_findings),
+                "cabled_unlinked": missing,
+                "findings": half_findings + _findings(FAIL, missing),
             },
             ip="eth",
         ),
         Check(
-            name="eth_status_cable_trays_alike",
+            name=f"{ETH_STATUS}cable_trays_alike",
             status=WARN if uneven else PASS,
             details=(
                 f"{len(uneven)} QSFP port(s) linked on some UBBs and not on the others; UBBs are normally "
@@ -810,7 +868,7 @@ def _topology_checks(now: dict[tuple[int, str], EthLink], chip_bdfs: dict[int, s
             ip="eth",
         ),
         Check(
-            name="eth_status_cabling",
+            name=f"{ETH_STATUS}cabling",
             status=PASS,
             details=f"{shape}. {counts}",
             data={
@@ -831,25 +889,47 @@ def _topology_checks(now: dict[tuple[int, str], EthLink], chip_bdfs: dict[int, s
     ]
 
 
+def _cabled(cabled: frozenset | None, tray: int, asic: int, channel: int) -> bool:
+    """Whether the cabling descriptor (links.load_cabling's set of lane pairs) cables this lane."""
+    return cabled is not None and any((tray, asic, channel) in pair for pair in cabled)
+
+
 def judge_eth_status(
     first: dict[tuple[int, str], EthLink],
     second: dict[tuple[int, str], EthLink] | None,
     interval_s: float | None,
     chip_bdfs: dict[int, str],
     chips_on_pcie: int,
+    cabled: frozenset | None = None,
 ) -> list[Check]:
-    """The ETH checks from one or two reads. Pure: no hardware, so stored reads are judged the same."""
+    """The ETH checks from one or two reads. Pure: no hardware, so stored reads are judged the same.
+
+    A link down on a board trace or cable cartridge (CC) is a FAIL. One on a QSFP-DD cage or a channel with no port name
+    (off-host) is a WARN: valid cablings differ by deployment, so only *cabled* (the lanes a cabling descriptor
+    cables, see links.load_cabling) makes it a FAIL."""
     now = second or first
     before = first if second else None
 
     def where(l: EthLink) -> str:
         return _where(l.dev, l.channel, chip_bdfs)
 
-    return (
-        _link_state_checks(now, before, where)
+    def ends(links: list[EthLink]) -> list[dict]:
+        return [
+            {"a": link_end(chip_bdfs[l.dev], l.channel)} for l in links if l.dev in chip_bdfs and l.channel is not None
+        ]
+
+    def hard(l: EthLink) -> bool:
+        if l.dev not in chip_bdfs or l.channel is None:
+            return True  # not placed: judged as before
+        e = link_end(chip_bdfs[l.dev], l.channel)
+        return bool(e["port"]) and not e["port"].startswith("QSFP") or _cabled(cabled, e["tray"], e["asic"], l.channel)
+
+    checks = (
+        _link_state_checks(now, before, where, ends, hard)
         + _counter_checks(now, before, interval_s, where)
-        + _topology_checks(now, chip_bdfs, chips_on_pcie)
+        + _topology_checks(now, chip_bdfs, chips_on_pcie, cabled)
     )
+    return [name_parts(c) for c in checks]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -939,19 +1019,22 @@ def run_eth_status(
     *,
     sys_root: Path = Path("/sys"),
     interval_s: float = ETH_STATUS_INTERVAL_S,
+    descriptor: Path | None = None,
 ) -> None:
     """Read every on-host ETH link twice and judge the two reads.
 
-    * **SKIP** — no reading taken: triage is not in this checkout or cannot
-      import its requirements, no chip is on PCIe, or one has dropped off it
-      (``eth_status_pcie_gate`` then FAILs and says which).
-    * **WARN** on ``eth_status_read`` — triage ran but listed no eth core, or
-      only the first read did. Lost coverage, not a statement about the links.
+    * **SKIP** — no reading taken: no chip is on PCIe, or one has dropped off
+      it (``eth_status_pcie_gate`` then FAILs and says which). With triage not
+      in this checkout the SKIP is a setup error and the phase is WARN.
+    * **WARN** on ``eth_status_read`` — triage cannot import its requirements,
+      listed no eth core, or only the first read did. Lost coverage, not a
+      statement about the links; the passing PCIe gate beside it never makes
+      the phase a PASS.
     * Every other check is a finding about the links; see judge_eth_status.
     """
     script = tt_metal / TRIAGE_SCRIPT
     if not script.is_file():
-        phase.add(Check(name="eth_status_read", status=SKIP, details=f"not present: {script}", ip="other"))
+        phase.add(setup_error(f"{ETH_STATUS}read", f"links not read: triage is not in this tree ({TRIAGE_SCRIPT})"))
         return
     python = resolve_triage_python(tt_metal)
     # Never created: see triage_command. Without it triage would load
@@ -968,18 +1051,18 @@ def run_eth_status(
         for name, _ in reads:
             print(f"  {name:30} (dry-run)")
         plan = f" ; sleep {interval_s:.0f} ; ".join(shlex.join(cmd) for cmd in commands)
-        phase.add(Check(name="eth_status_read", status=SKIP, details=f"(dry) {plan}", ip="other"))
+        phase.add(Check(name=f"{ETH_STATUS}read", status=SKIP, details=f"(dry) {plan}", ip="other"))
         return
 
     functions = read_pcie_functions(sys_root)
-    gate = pcie_gate_check(functions)
+    gate = name_parts(pcie_gate_check(functions))
     phase.add(gate)
     if gate.status != PASS:
         reason = {
             FAIL: "a chip dropped off PCIe",
             WARN: "the PCIe state of a chip could not be read",
         }.get(gate.status, "no chip on PCIe")
-        phase.add(Check(name="eth_status_read", status=SKIP, details=f"links not read: {reason}", ip="other"))
+        phase.add(Check(name=f"{ETH_STATUS}read", status=SKIP, details=f"links not read: {reason}", ip="other"))
         return
 
     try:
@@ -990,10 +1073,11 @@ def run_eth_status(
         reason = next((ln.strip() for ln in reversed(err.splitlines()) if ln.strip()), f"rc={rc}")
         phase.add(
             Check(
-                name="eth_status_read",
-                status=SKIP,
-                details=f"triage cannot run under {python}: {reason[:200]}. Install {TRIAGE_REQUIREMENTS} "
+                name=f"{ETH_STATUS}read",
+                status=WARN,
+                details=f"links not read: triage cannot run under {python}: {reason[:200]}. Install {TRIAGE_REQUIREMENTS} "
                 f"(create_venv.sh does)",
+                data={SETUP_ERROR: f"links not read: triage cannot run under {python}"},
                 ip="other",
             )
         )
@@ -1040,7 +1124,7 @@ def run_eth_status(
         timed = f" (timed out after {ETH_STATUS_READ_TIMEOUT_S}s)" if first.timed_out else ""
         phase.add(
             Check(
-                name="eth_status_read",
+                name=f"{ETH_STATUS}read",
                 status=WARN,
                 details=f"rc={first.rc} but triage listed no eth core{timed}: {_tail(first)} log={first.log_path}",
                 data=data,
@@ -1056,6 +1140,10 @@ def run_eth_status(
         data["chips_mapped_by"] = "/dev/tenstorrent order"
     data["chip_bdfs"] = {str(k): v for k, v in sorted(chip_bdfs.items())}
 
+    from .links import load_cabling  # here: links pulls in the busbar stage
+
+    cabled, data["cabling"] = load_cabling(descriptor)
+
     if second is None:
         status = WARN
         details = f"second read listed no eth core, judged on the first alone: {_tail(done[-1])}"
@@ -1063,7 +1151,9 @@ def run_eth_status(
         status = PASS
         details = f"2 reads {interval:.0f}s apart, {len(first.links)} and {len(second.links)} eth cores"
     details += f"; chips placed by {data['chips_mapped_by']}; logs={logs_dir}/eth_status_read_*.csv"
-    phase.add(Check(name="eth_status_read", status=status, details=details, data=data, ip="other"))
+    phase.add(Check(name=f"{ETH_STATUS}read", status=status, details=details, data=data, ip="other"))
 
-    for c in judge_eth_status(first.links, second.links if second else None, interval, chip_bdfs, len(functions)):
+    for c in judge_eth_status(
+        first.links, second.links if second else None, interval, chip_bdfs, len(functions), cabled
+    ):
         phase.add(c)

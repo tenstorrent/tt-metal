@@ -3,9 +3,11 @@
 
 import pytest
 import torch
-from helpers.constraints import is_valid_quasar_unpack_to_dest
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.data_transfer_blocks.data_transfer_blocks import (
+    QuasarDataTransferBlocks,
+)
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
     TILE_DIM,
@@ -13,6 +15,7 @@ from helpers.golden_generators import (
     get_golden_generator,
 )
 from helpers.llk_params import (
+    DestAccumulation,
     MathOperation,
     PerfRunType,
     ReducePool,
@@ -20,8 +23,21 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.logger import logger
-from helpers.param_config import DEST_DEPTH_BLOCK_COUNTS, parametrize, runtime
+from helpers.param_config import (
+    DEST_DEPTH_BLOCK_COUNTS,
+    QuasarSfpuVariant,
+    _resolve_quasar_direct_sfpu_variant,
+    _resolve_quasar_fpu_sfpu_variant,
+    parametrize,
+    runtime,
+)
 from helpers.perf.core import create_test_or_perf_config
+from helpers.reduce_prod import (
+    PROD_DIMENSIONS,
+    PROD_STIMULI,
+    check_prod_result,
+    generate_prod_stimuli,
+)
 from helpers.sfpu_domains import specials_safe
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
@@ -77,6 +93,9 @@ _FLOAT_FORMAT_EPS = {
     DataFormat.Float16: 2.0**-11,
     DataFormat.Float32: 2.0**-24,
 }
+
+# The heavyweight golden's data-transfer blocks for Quasar: they model what each unpack does to a datum.
+_QUASAR_BLOCKS = QuasarDataTransferBlocks()
 
 
 def get_max_tiles(formats: InputOutputFormat) -> int:
@@ -227,6 +246,47 @@ def get_reduce_tolerance(
     return max(0.05, atol), None
 
 
+def get_reduce_variant(
+    formats: InputOutputFormat, dest_acc: DestAccumulation
+) -> QuasarSfpuVariant:
+    """The route into Dest, picked as the host test (test_sfpu_reduce.cpp) picks it.
+
+    The host sets UnpackToDestEn for Int32 only. Floats go through SrcA and the FPU datacopy, which
+    narrows Float32 to Tf32 on the way; Int32 unpacks straight to Dest.
+    """
+    if formats.input_format.is_integer():
+        variant = _resolve_quasar_direct_sfpu_variant(
+            formats, dest_acc, DataFormat.Int32
+        )
+    else:
+        dest_format = (
+            DataFormat.Float32
+            if dest_acc == DestAccumulation.Yes
+            else formats.input_format
+        )
+        variant = _resolve_quasar_fpu_sfpu_variant(formats, dest_acc, dest_format)
+    assert (
+        variant is not None
+    ), f"{formats.input_format.name} at dest_acc={dest_acc.name} has no legal route into Dest"
+    return variant
+
+
+def srca_operand(src: torch.Tensor, variant: QuasarSfpuVariant) -> torch.Tensor:
+    """What the SFPU sees: a Float32 operand keeps 10 mantissa bits in a Src register (Tf32).
+
+    The narrowing is the heavyweight golden's L1 -> SrcA transfer. The other operands pass through:
+    Float16_b has fewer mantissa bits than a Src register, so nothing to narrow, and the golden
+    returns it as float32: casting its +NaN (0x7FC0) back to bfloat16 gives 0xFFFF. Int32 unpacks
+    to Dest, never into a Src register, and the golden's packer clips INT32_MIN (pack_int32).
+    """
+    if variant.unpack_to_dest or variant.formats.input_format != DataFormat.Float32:
+        return src
+    l1_image = _QUASAR_BLOCKS.pack_to_l1(src.flatten(), DataFormat.Float32)
+    return _QUASAR_BLOCKS.l1_to_srcA(
+        l1_image, DataFormat.Float32, dest_acc=variant.dest_acc == DestAccumulation.Yes
+    ).reshape(src.shape)
+
+
 def _reduce_test_config_kwargs(
     formats,
     mathop,
@@ -238,7 +298,12 @@ def _reduce_test_config_kwargs(
     dest_acc,
     loop_factor=1,
 ):
-    """Kernel configuration shared by the sweep and, through _run_reduce_block, every edge guard."""
+    """Kernel configuration shared by the sweep, the scalar PROD test and, through _run_reduce_block, every
+    edge guard.
+
+    The caller applies get_reduce_variant(...).apply_formats to the configuration it builds.
+    """
+    unpack_to_dest = get_reduce_variant(formats, dest_acc).unpack_to_dest
     return {
         "test_name": "sources/quasar/sfpu_reduce_quasar_test.cpp",
         "formats": formats,
@@ -246,9 +311,9 @@ def _reduce_test_config_kwargs(
             LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop, pool_type=pool_type),
             generate_input_dim(input_dimensions, input_dimensions),
-            # SFPU-only op: operands reach Dest through unpack-to-dest, with no FPU
-            # datacopy staging them via SrcA.
-            UNPACKER_ENGINE_SEL(UnpackerEngine.UnpDest),
+            UNPACKER_ENGINE_SEL(
+                UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
+            ),
             DEST_SYNC(),
         ],
         "runtimes": [
@@ -271,7 +336,7 @@ def _reduce_test_config_kwargs(
             twos_complement=formats.input_format == DataFormat.Int32,
         ),
         "dest_acc": dest_acc,
-        "unpack_to_dest": True,
+        "unpack_to_dest": unpack_to_dest,
         "compile_time_formats": True,
     }
 
@@ -307,16 +372,10 @@ def test_sfpu_reduce_quasar(
     The kernel writes only the axis it collapses and leaves the rest of the tile holding leftovers,
     so the assert compares just that axis - which is what a reduce's consumers read.
     """
-    # Not an axis: the unpack-to-dest engine cannot widen, so a 32-bit format needs a 32-bit Dest
-    # and a 16-bit format a 16-bit one - one legal value per format. Nothing is lost by a narrow
-    # Dest: the SFPU still folds in fp32 lanes and stores once per output element, so it only
-    # rounds what the packer would have rounded anyway.
+    # Not an axis: one Dest width per format, as the host test's defaults. Int32 must unpack to Dest,
+    # so its width is forced; floats go through SrcA and the datacopy, so theirs is a choice.
     dest_acc = dest_acc_for(formats.input_format)
-    # Checked against the harness's own rule, so a format whose legal width does not follow from
-    # is_32_bit() fails here rather than on device.
-    assert is_valid_quasar_unpack_to_dest(
-        formats.input_format, formats.input_format, dest_acc
-    ), f"{formats.input_format.name} at dest_acc={dest_acc.name} is not a legal unpack-to-dest pairing"
+    variant = get_reduce_variant(formats, dest_acc)
 
     min_value, max_value = input_bounds
     torch_format = format_dict[formats.input_format]
@@ -355,7 +414,9 @@ def test_sfpu_reduce_quasar(
 
     src_A = tilize_block(src_A, dst_dim, stimuli_format=formats.input_format).flatten()
     # Golden runs on the untilized view - torch knows nothing about tilization.
-    src_A_untilized = untilize_block(src_A, formats.input_format, dst_dim)
+    src_A_untilized = srca_operand(
+        untilize_block(src_A, formats.input_format, dst_dim), variant
+    )
 
     # The padded rows must not reach the golden.
     golden_input = src_A_untilized
@@ -390,6 +451,7 @@ def test_sfpu_reduce_quasar(
             loop_factor,
         ),
     )
+    variant.apply_formats(configuration.formats_config)
 
     if is_perf:
         configuration.run(perf_report)
@@ -444,7 +506,11 @@ def _run_reduce_block(mathop, pool_type, values, formats):
     )
 
     src_A = tilize_block(src_A, dst_dim, stimuli_format=formats.input_format).flatten()
-    src_A_untilized = untilize_block(src_A, formats.input_format, dst_dim)
+    variant = get_reduce_variant(formats, dest_acc)
+    # Golden sees what the SFPU sees, as in the sweep (Float32 narrows to Tf32 on the SrcA route).
+    src_A_untilized = srca_operand(
+        untilize_block(src_A, formats.input_format, dst_dim), variant
+    )
     src_B = torch.zeros_like(src_A)
 
     golden_tensor = get_golden_generator(UnarySFPUGolden)(
@@ -471,6 +537,7 @@ def _run_reduce_block(mathop, pool_type, values, formats):
             dest_acc,
         ),
     )
+    variant.apply_formats(configuration.formats_config)
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
@@ -654,7 +721,8 @@ def test_float_reduce_specials(mathop, pool_type, edge_class, formats):
     swaps on a NaN, so only a NaN in the fold's first position reaches the output. nan_not_first
     is the class that tells the second apart from the total order.
 
-    dest_acc follows the format, the one legal unpack-to-dest width, and both cells carry specials.
+    dest_acc follows the format (a 32-bit Dest for Float32, a 16-bit Dest for Float16_b); both formats
+    reach Dest through SrcA (see get_reduce_variant), and both cells carry specials.
     """
     dest_acc = dest_acc_for(formats.input_format)
     assert specials_safe(formats.input_format, formats.output_format, dest_acc), (
@@ -670,3 +738,49 @@ def test_float_reduce_specials(mathop, pool_type, edge_class, formats):
     assert passed_test(
         golden_slice, res_slice, formats.output_format, custom_atol=0, custom_rtol=0
     ), f"{pool_type} {mathop} on the '{edge_class}' class disagreed with the golden"
+
+
+# Scalar PROD (REDUCE_SCALAR) multiplies each tile's 1024 values onto its element [0][0]. Floats only.
+PROD_FORMATS = [
+    InputOutputFormat(fmt, fmt)
+    for fmt in (DataFormat.Float32, DataFormat.Float16_b, DataFormat.Float16)
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=PROD_FORMATS,
+    stimulus=runtime(PROD_STIMULI),
+    dimension_combinations=PROD_DIMENSIONS,
+)
+def test_sfpu_reduce_prod_quasar(formats, stimulus, dimension_combinations):
+    """Scalar PROD on Quasar: each tile's product lands in its element [0][0] (see prod_result_bounds)."""
+    dest_acc = dest_acc_for(formats.input_format)
+    variant = get_reduce_variant(formats, dest_acc)
+    input_dimensions = dimension_combinations
+    tile_cnt = input_dimensions[0] * input_dimensions[1] // ELEMENTS_PER_TILE
+
+    src_A = generate_prod_stimuli(stimulus, tile_cnt).to(
+        format_dict[formats.input_format]
+    )
+    src_B = torch.zeros_like(src_A)
+
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=(PerfRunType.L1_TO_L1,),
+        test_config_kwargs=_reduce_test_config_kwargs(
+            formats,
+            MathOperation.ReduceScalar,
+            ReducePool.Prod,
+            input_dimensions,
+            tile_cnt,
+            src_A,
+            src_B,
+            dest_acc,
+        ),
+    )
+    variant.apply_formats(configuration.formats_config)
+    res_from_L1 = configuration.run().result
+    check_prod_result(
+        res_from_L1, srca_operand(src_A, variant), tile_cnt, stimulus, formats, dest_acc
+    )

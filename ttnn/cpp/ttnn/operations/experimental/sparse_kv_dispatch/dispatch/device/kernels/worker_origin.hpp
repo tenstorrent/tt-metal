@@ -15,7 +15,7 @@
 #include <cstdint>
 
 #include "dispatch_common.hpp"
-#include "../../../common/kernels/sparse_kv_plan_constants.hpp"
+#include "ttnn/operations/experimental/sparse_kv_dispatch/common/kernels/sparse_kv_plan_constants.hpp"
 
 constexpr uint32_t kRoutingTriscs = 3;
 constexpr uint32_t kDataMovementRiscs = 2;

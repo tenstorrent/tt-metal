@@ -1109,13 +1109,13 @@ Both pybind11 and nanobind follow these rules (nanobind tends to enforce them mo
 1. **Bind types before functions**: Classes/enums must be registered before any `def(...)` that references them.
 2. **Define shared submodules exactly once**: All `def_submodule(...)` calls should live in the module entrypoint, then individual components attach to those submodules.
 
-**Example from codebase**: The comment block in `ttnn/cpp/ttnn-{pybind,nanobind}/__init__.cpp` describes this explicitly.
+**Example from codebase**: The comment block in `ttnn/cpp/ttnn-nanobind/__init__.cpp` describes this explicitly.
 
 ---
 
 ## Migration Checklist
 
-When creating `*_nanobind.cpp` from `*_pybind.cpp`:
+The in-tree pybind11-to-nanobind migration is complete (no `*_pybind.cpp` files remain). Use this checklist when porting out-of-tree pybind11 binding code to nanobind:
 
 - [ ] **Headers**
   - Replace `#include <pybind11/pybind11.h>` with `#include <nanobind/nanobind.h>`

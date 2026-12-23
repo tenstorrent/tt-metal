@@ -15,7 +15,7 @@ namespace tt::tt_fabric::graph {
 
 namespace {
 
-bool is_z_boundary(const Port& p) { return is_z_boundary_router(*p.direction, p.capability); }
+bool is_z_intermesh(const Port& p) { return is_z_intermesh_router(*p.direction, p.capability); }
 
 class StockWiringRules : public WiringRules {
 public:
@@ -45,11 +45,16 @@ public:
         if (vc == 2 && options_.vc_config.vc2_forwards) {
             return port.capability == EdgeCapability::INTERDOMAIN || vc2_direction(port).has_value();
         }
-        return vc != 2 || !is_z_boundary(port);
+        return vc != 2 || !is_z_intermesh(port);
     }
 
     bool has_worker(const Port&, uint32_t vc) const override {
         return vc == 0 || (vc == 2 && !options_.vc_config.vc2_forwards);
+    }
+
+    // every router with a VC0 worker, the perimeter's included: a service on an exit chip sends out of its domain
+    bool has_host_rdma(const Port& port) const override {
+        return options_.vc_config.requires_host_rdma && carries(port, 0) && has_worker(port, 0);
     }
 
     // a perimeter router's VC0 only sends, into the peer's VC2

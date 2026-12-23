@@ -23,16 +23,24 @@ template <int ITERATIONS, std::uint32_t ROW_OFFSET>
 inline void _csa_index_remap_()
 {
     using namespace sfpi;
+    // The four masks are bound here and held in LREGs across the loop. Inside it each one is an
+    // SFPLOADI on every iteration, which on a 32-iteration pass over a tile is four of the body's
+    // instructions spent re-materializing constants.
+    const vInt local_row_low_mask  = CSA_LOCAL_ROW_LOW_MASK;
+    const vInt bank_device_mask    = CSA_BANK_DEVICE_MASK;
+    const vInt local_row_high_mask = CSA_LOCAL_ROW_HIGH_MASK;
+    const vInt output_bank_mask    = CSA_OUTPUT_BANK_MASK;
+
     for (int d = 0; d < ITERATIONS; ++d)
     {
         // Input: [device:3 | bank:3 | bank-local row:14].
         // Convert the distributed 256-row chunks into a global compressed
         // position, add the window offset, then encode [bank | row-in-bank].
         vInt packed = dst_reg[0];
-        vInt cpos   = (packed & CSA_LOCAL_ROW_LOW_MASK) | ((packed >> CSA_BANK_DEVICE_SHIFT) & CSA_BANK_DEVICE_MASK) |
-                    ((packed & CSA_LOCAL_ROW_HIGH_MASK) << CSA_LOCAL_ROW_HIGH_SHIFT);
+        vInt cpos   = (packed & local_row_low_mask) | ((packed >> CSA_BANK_DEVICE_SHIFT) & bank_device_mask) |
+                    ((packed & local_row_high_mask) << CSA_LOCAL_ROW_HIGH_SHIFT);
         vInt row   = cpos + static_cast<int>(ROW_OFFSET);
-        dst_reg[0] = ((row & CSA_OUTPUT_BANK_MASK) << CSA_OUTPUT_BANK_SHIFT) | (row >> CSA_OUTPUT_ROW_SHIFT);
+        dst_reg[0] = ((row & output_bank_mask) << CSA_OUTPUT_BANK_SHIFT) | (row >> CSA_OUTPUT_ROW_SHIFT);
         dst_reg++;
     }
 }

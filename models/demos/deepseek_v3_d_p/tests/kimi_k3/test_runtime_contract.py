@@ -121,6 +121,7 @@ def _bare_transformer():
     """A TtKimiK3Transformer without __init__ (no device): only what forward reads before device work."""
     model = object.__new__(TtKimiK3Transformer)
     model.media_refs_hook, model.is_balanced = None, False
+    model.moe_is_block = False
     return model
 
 
@@ -132,6 +133,16 @@ def test_forward_rejects_media_off_the_first_rank(expect_error):
     model.padding_side = "right"
     with expect_error(ValueError, "first rank"):
         model.forward(object(), media_refs=(object(),))
+
+
+def test_forward_rejects_traced_media(expect_error):
+    model = _bare_transformer()
+    model.is_first_rank = True
+    model.has_indexer = False
+    model.schedule = SimpleNamespace(num_mla_layers=0)
+    model.padding_side = "right"
+    with expect_error(ValueError, "takes no media refs"):
+        model.forward(object(), metadata=(object(), object(), object()), media_refs=(object(),))
 
 
 def test_forward_packed_rejects_traced_media(expect_error):
@@ -591,6 +602,7 @@ def _k31_stub(forward_chunks=2, has_indexer=True, num_mla_layers=1):
     return Stub(
         media_refs_hook=None,
         is_balanced=False,
+        moe_is_block=False,
         forward_chunks=forward_chunks,
         has_indexer=has_indexer,
         schedule=SimpleNamespace(num_mla_layers=num_mla_layers),

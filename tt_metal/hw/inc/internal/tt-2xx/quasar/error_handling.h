@@ -74,7 +74,8 @@ enum class TriscRiscErrors : uint32_t {
     // Instruction buffer sat idle for DBG_IBUFFER_TIMEOUT cycles. Opt-in: nothing is counted
     // unless DBG_IBUFFER_CNT_EN is set, so this stays quiet on a normal run.
     TTI_BUFFER_HANG = 22,
-    // A read went out and nothing answered within CSR_TIMEOUT_COUNT cycles (65536 after reset).
+    // A read went out and nothing answered within CSR_TIMEOUT_COUNT cycles (65536 after reset;
+    // TRISC firmware sets 0xFFFFFFFF at boot, so about 4 s at 1 GHz there).
     // Look at the target rather than the core: a bad NOC address, a core that isn't running,
     // unmapped L1. Beware that the load still completes, with zero data, so the kernel carries
     // on with a bogus value and whatever breaks next is a knock-on. Nothing to do with

@@ -19,7 +19,6 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
-#include "ttnn/operations/experimental/quasar/deepseek_prefill/chip_position/chip_position_table.hpp"
 #include "ttnn/operations/experimental/transformer/rotary_embedding_llama/device/rotary_embedding_llama_metal2_common.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -208,7 +207,7 @@ void validate_runtime_args(
         cos_shard_Ht);
 }
 
-// The reader's chip table entry for `coord`: SP index | query-subshard index << 16.
+// The reader's packed rank for `coord`: SP index | query-subshard index << 16.
 uint32_t chip_entry(
     const RotaryEmbeddingIndexedDeviceOperation::operation_attributes_t& args,
     const RotaryEmbeddingIndexedDeviceOperation::tensor_args_t& tensor_args,
@@ -220,8 +219,29 @@ uint32_t chip_entry(
         args.seq_subshard_axis.has_value()
             ? ::ttnn::ccl::get_linearized_index_from_physical_coord(tensor_args.input, coord, args.seq_subshard_axis)
             : 0;
-    TT_FATAL(sp_coord <= 0xFFFF && subshard_coord <= 0xFFFF, "mesh coordinate {} does not fit the chip table", coord);
+    TT_FATAL(sp_coord <= 0xFFFF && subshard_coord <= 0xFFFF, "mesh coordinate {} does not fit the packed rank", coord);
     return sp_coord | (subshard_coord << 16);
+}
+
+ProgramRunArgs rank_args(uint32_t rank) {
+    KernelRunArgs reader{.kernel = READER};
+    reader.common_runtime_arg_values = {{"chip_rank", rank}};
+    ProgramRunArgs values;
+    values.kernel_run_args = {std::move(reader)};
+    return values;
+}
+
+std::vector<ttnn::device_operation::DeviceRunArgs> device_ranks(
+    const RotaryEmbeddingIndexedDeviceOperation::operation_attributes_t& args,
+    const RotaryEmbeddingIndexedDeviceOperation::tensor_args_t& tensor_args,
+    const ttnn::MeshCoordinateRange& range) {
+    std::vector<ttnn::device_operation::DeviceRunArgs> ranks;
+    for (const auto& coord : range) {
+        if (coord != range.start_coord()) {
+            ranks.push_back({coord, rank_args(chip_entry(args, tensor_args, coord))});
+        }
+    }
+    return ranks;
 }
 
 }  // namespace
@@ -379,8 +399,7 @@ ttsl::hash::hash_t RotaryEmbeddingIndexedDeviceOperation::compute_program_hash(
     // its dtype, shape and layout all follow the input.
     //
     // Only kv_actual_global is excluded: it is a reader runtime arg patched on cache hits, so successive
-    // chunks reuse one cached program. Per-chip programs are keyed by coordinate (the mesh adapter adds
-    // them); a whole-mesh chip table by the coordinate -> fabric chip mapping hashed below.
+    // chunks reuse one cached program.
     auto hash = tt::tt_metal::operation::hash_operation<RotaryEmbeddingIndexedDeviceOperation>(
         tensor_args.metadata.has_value(),
         tensor_args.concat_prefix.has_value(),
@@ -403,8 +422,6 @@ ttsl::hash::hash_t RotaryEmbeddingIndexedDeviceOperation::compute_program_hash(
         // metadata is an optional TensorParameter, compared just as strictly when it is present.
         hash = ttsl::hash::hash_objects(hash, tensor_args.metadata->tensor_spec());
     }
-    hash = ttsl::hash::hash_objects(
-        hash, chip_mapping_hash(*tensor_args.input.device(), tensor_args.input.device_storage().get_coords()));
     return hash;
 }
 
@@ -413,8 +430,7 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_program_artif
     const operation_attributes_t& args,
     const ttnn::MeshCoordinate& coord,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& output,
-    const std::optional<std::vector<uint32_t>>& chip_table) {
+    tensor_return_value_t& output) {
     const auto& input = tensor_args.input.mesh_tensor();
     const auto& cos = tensor_args.cos.mesh_tensor();
     const auto& sin = tensor_args.sin.mesh_tensor();
@@ -452,13 +468,8 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_program_artif
     // Flag for whether or not sin/cos vary per head. If false, they will be broadcasted across heads.
     const bool freq_per_head = cos.padded_shape()[1] == n_heads;
 
-    // sp_factor is the mesh extent along the cluster axis; this chip's index along it comes from the chip table
-    // (whole mesh, or only `coord`'s entry).
     const auto& mesh_view = mesh_device->get_view();
     const uint32_t sp_factor = axis_extent(mesh_view, args.cluster_axis);
-    const bool chip_lookup = chip_table.has_value();
-    const std::vector<uint32_t> reader_chip_table =
-        chip_table.value_or(std::vector<uint32_t>{chip_entry(args, tensor_args, coord)});
 
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(mesh_device->arch(), args.compute_kernel_config);
@@ -628,8 +639,9 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_program_artif
 
     KernelSpec::RuntimeArgSchema reader_schema{
         .runtime_arg_names = {"batch_start", "batch_end", "seq_t_start", "seq_t_end", "head_start", "head_end"}};
+    reader_schema.common_runtime_arg_names = {"chip_rank"};
     if (!has_metadata) {
-        reader_schema.common_runtime_arg_names = {"kv_actual_global"};
+        reader_schema.common_runtime_arg_names.push_back("kv_actual_global");
     }
 
     KernelSpec reader_spec{
@@ -655,8 +667,6 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_program_artif
              {"prefix_Wt", prefix_head_dim_t}},
         .runtime_arg_schema = reader_schema,
         .hw_config = create_reader_datamovement_config()};
-    reader_spec.compile_time_args.emplace("chip_lookup", static_cast<uint32_t>(chip_lookup));
-    reader_spec.compile_time_array_args.emplace("chip_table", reader_chip_table);
 
     // ------------------------------------------------------------------ indexed writer + reused llama compute
     TT_FATAL(
@@ -781,8 +791,9 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_program_artif
     KernelRunArgs reader_run{.kernel = READER};
     KernelRunArgs writer_run{.kernel = WRITER};
     KernelRunArgs compute_run{.kernel = COMPUTE};
+    reader_run.common_runtime_arg_values = {{"chip_rank", chip_entry(args, tensor_args, coord)}};
     if (!has_metadata) {
-        reader_run.common_runtime_arg_values = {{"kv_actual_global", args.kv_actual_global}};
+        reader_run.common_runtime_arg_values.emplace("kv_actual_global", args.kv_actual_global);
     }
     for (uint32_t i = 0; i < cores.size(); ++i) {
         const auto& a = per_core_args[i];
@@ -847,44 +858,25 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_mesh_workload
     tensor_return_value_t& output,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
     ttnn::device_operation::MeshWorkloadArtifacts artifacts;
-    const auto add_program = [&](const ttnn::MeshCoordinateRange& range,
-                                 const std::optional<std::vector<uint32_t>>& chip_table) {
-        auto program = create_program_artifacts_at(args, range.start_coord(), tensor_args, output, chip_table);
+    for (const auto& range : tensor_coords.ranges()) {
+        auto program = create_program_artifacts_at(args, range.start_coord(), tensor_args, output);
         artifacts.programs.push_back({
             .range = range,
             .spec = std::move(program.spec),
             .run_params = std::move(program.run_params),
+            .per_device_run_params = device_ranks(args, tensor_args, range),
         });
-    };
-    // With a whole-mesh chip table the program does not depend on the coordinate: one program per range.
-    const auto chip_table =
-        chip_lookup_table(*tensor_args.input.device(), tensor_coords.coords(), [&](const ttnn::MeshCoordinate& coord) {
-            return chip_entry(args, tensor_args, coord);
-        });
-    if (chip_table.has_value()) {
-        for (const auto& range : tensor_coords.ranges()) {
-            add_program(range, chip_table);
-        }
-        return artifacts;
-    }
-    for (const auto& coord : tensor_coords.coords()) {
-        add_program(ttnn::MeshCoordinateRange(coord), std::nullopt);
     }
     return artifacts;
 }
 
-ProgramRunArgs RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::override_runtime_arguments(
+ttnn::device_operation::RangeRunArgs
+RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::override_runtime_arguments(
     const operation_attributes_t& args,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output,
-    const ttnn::MeshCoordinateRange& /*range*/) {
-    // kv_actual_global is not hashed and can change per chunk; per-core RTAs and the chip table are stable
-    // (same shapes / same coordinates), so a cache hit only refreshes tensor addresses and, on the scalar
-    // path, the kv_actual_global common arg. The metadata path advances the value on-device (the reader
-    // re-reads element [0]), so only its tensor address needs refreshing. has_metadata is hashed, so it
-    // matches the cached program on every hit -- read it straight from tensor_args. The run args are
-    // coordinate-independent, so every range gets the same args.
-    ProgramRunArgs run_args;
+    const ttnn::MeshCoordinateRange& range) {
+    auto run_args = rank_args(chip_entry(args, tensor_args, range.start_coord()));
     run_args.tensor_args = {
         {INPUT_PARAM, TensorArgument{tensor_args.input.mesh_tensor()}},
         {COS_PARAM, TensorArgument{tensor_args.cos.mesh_tensor()}},
@@ -894,16 +886,14 @@ ProgramRunArgs RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::overr
     if (tensor_args.metadata.has_value()) {
         run_args.tensor_args.emplace(METADATA_PARAM, TensorArgument{tensor_args.metadata->mesh_tensor()});
     } else {
-        KernelRunArgs reader_run{.kernel = READER};
-        reader_run.common_runtime_arg_values = {{"kv_actual_global", args.kv_actual_global}};
-        run_args.kernel_run_args = {reader_run};
+        run_args.kernel_run_args.front().common_runtime_arg_values.emplace("kv_actual_global", args.kv_actual_global);
     }
     run_args.tensor_args.emplace(
         CONCAT_PREFIX_PARAM,
         TensorArgument{
             tensor_args.concat_prefix.has_value() ? tensor_args.concat_prefix->mesh_tensor()
                                                   : tensor_args.input.mesh_tensor()});
-    return run_args;
+    return {std::move(run_args), device_ranks(args, tensor_args, range)};
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::rotary_embedding_indexed

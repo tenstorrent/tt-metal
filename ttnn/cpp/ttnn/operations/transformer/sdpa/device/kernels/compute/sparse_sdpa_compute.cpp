@@ -100,11 +100,13 @@ void sparse_salad_correct(uint32_t in, uint32_t sum, uint32_t corr, uint32_t out
     }
 }
 
+// The online update and both split-K terms share one implementation. Keep the queue
+// ids and accumulation mode as arguments so the compiler does not duplicate the tile loops.
 // One online-softmax rescale term for a group of query rows: corr = exp((in_max - new_max) * scale) in corr's first
 // column, then out (+)= in * corr and out_sum (+)= in_sum * corr, L1-accumulating when `accumulate`. corr is reserved,
 // pushed and popped here. Re-inits the PACK-thread exp at unit scale (sub_exp_first_col_blocks applies the scale).
 template <uint32_t rows, uint32_t cols, uint32_t pack_width, uint32_t scale_fp32>
-void rescale_term(
+__attribute__((noinline, noclone)) void rescale_term(
     uint32_t in_max,
     uint32_t new_max,
     uint32_t corr,
@@ -118,14 +120,14 @@ void rescale_term(
     exp_packthread_tile_init<EXP_APPROX_MODE>();
     corr_cb.reserve_back(rows);
     sub_exp_first_col_blocks<false, scale_fp32>(in_max, new_max, corr, group, rows);
-    corr_cb.push_back(rows);
+    sdpa_cb_push_back_out_of_line(corr, rows);
     // The products pack adjacent output columns: full Default packer init (earlier pack-width changes reprogram only
     // the MOP, and the untilize and single-tile packs change its geometry).
     PACK((llk_pack_init<ckernel::PackMode::Default, false, false, false>(out, pack_width)));
     pack_reconfig_l1_acc(accumulate);
     sparse_salad_correct<rows, cols, pack_width>(in, in_sum, corr, out, out_sum, group);
     pack_reconfig_l1_acc(0);
-    corr_cb.pop_front(rows);
+    sdpa_cb_pop_front_out_of_line(corr, rows);
 }
 
 // Make in-place PACK writes to a held CB visible to the next UNPACK read (after the in-place mask/sub_exp
@@ -238,16 +240,12 @@ template <uint32_t head_dim_t, uint32_t dst_size, uint32_t col_identity_cb, uint
 __attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb, uint32_t cur_out_cb, uint32_t sbh) {
     // Pack untilize needs equal column blocks: the largest divisor of head_dim_t that DEST holds.
     constexpr uint32_t batch = column_batch_width(head_dim_t, dst_size);
-    // The caller's last ops vary; later rows switch between this function's own operands.
-    reconfig_data_format(col_identity_cb, cur_sum_cb);  // matmul: in1 -> srcA, in0 -> srcB
-    pack_reconfig_data_format(scratch_cb);
+    // The caller leaves both sources and the packer in the intermediate format. As in normalize_row_streaming,
+    // use scratch_cb for the format of the runtime-selected sum and output buffers.
     for (uint32_t s = 0; s < sbh; s++) {
         // 1/sum (first column) -> scratch_cb.
+        sdpa_maybe_reconfig_data_format<scratch_cb, col_identity_cb, scratch_cb, scratch_cb>();
         matmul_block_init(cur_sum_cb, col_identity_cb, 0, 1, 1, 1);
-        if (s > 0) {
-            reconfig_data_format(cur_out_cb, col_identity_cb, scratch_cb, cur_sum_cb);
-            pack_reconfig_data_format(out_rm_cb, scratch_cb);
-        }
         configure_single_tile_pack(scratch_cb);
         CircularBuffer(col_identity_cb).wait_front(1);
         CircularBuffer(cur_sum_cb).wait_front(1);
@@ -260,13 +258,13 @@ __attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb
         tile_regs_wait();
         pack_tile(0, scratch_cb);
         tile_regs_release();
-        CircularBuffer(scratch_cb).push_back(1);
-        CircularBuffer(cur_sum_cb).pop_front(1);
+        sdpa_cb_push_back_out_of_line(scratch_cb, 1);
+        sdpa_cb_pop_front_out_of_line(cur_sum_cb, 1);
 
         // out * bcast_cols(1/sum), untilized from DEST into this tile row of out_rm_cb.
-        reconfig_data_format(col_identity_cb, cur_out_cb, cur_sum_cb, scratch_cb);
+        sdpa_maybe_reconfig_data_format<col_identity_cb, scratch_cb, scratch_cb, scratch_cb>();
         mul_bcast_cols_init(cur_out_cb, scratch_cb);
-        pack_reconfig_data_format(scratch_cb, out_rm_cb);
+        sdpa_maybe_pack_reconfig_data_format<scratch_cb, out_rm_cb>();
         pack_untilize_dest_init<batch, head_dim_t>(out_rm_cb);
         CircularBuffer(cur_out_cb).wait_front(head_dim_t);
         CircularBuffer(scratch_cb).wait_front(1);
@@ -282,11 +280,11 @@ __attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb
             tile_regs_release();
         }
         pack_untilize_uninit(out_rm_cb);
-        CircularBuffer(out_rm_cb).push_back(head_dim_t);
-        CircularBuffer(scratch_cb).pop_front(1);
-        CircularBuffer(cur_out_cb).pop_front(head_dim_t);
+        sdpa_maybe_pack_reconfig_data_format<out_rm_cb, scratch_cb>();
+        sdpa_cb_push_back_out_of_line(out_rm_cb, head_dim_t);
+        sdpa_cb_pop_front_out_of_line(scratch_cb, 1);
+        sdpa_cb_pop_front_out_of_line(cur_out_cb, head_dim_t);
     }
-    pack_reconfig_data_format(out_rm_cb, scratch_cb);
 }
 
 ALWI void swap_cb(CircularBuffer& a, CircularBuffer& b) {
@@ -320,7 +318,7 @@ ALWI void tilize_packed_field() {
                        get_local_cb_interface(owner_cb).fifo_rd_ptr + slab * slab_units + field_offset_16b;);
         }
         tilize_block(input_cb, field_ct_dim, output_cb);
-        out.push_back(field_ct_dim);
+        sdpa_cb_push_back_out_of_line(output_cb, field_ct_dim);
     }
     if constexpr (owner_cb != input_cb) {
         UNPACK(get_local_cb_interface(input_cb).fifo_rd_ptr = get_local_cb_interface(owner_cb).fifo_rd_ptr;);
@@ -376,23 +374,22 @@ __attribute__((cold, noinline)) bool merge_split_tail(
     CircularBuffer merge_ctrl(cb_merge_ctrl);
     merge_ctrl.wait_front(1);
     const uint32_t partial = ckernel::read_tile_value(cb_merge_ctrl, 0, 0);
-    merge_ctrl.pop_front(1);
+    sdpa_cb_pop_front_out_of_line(cb_merge_ctrl, 1);
     if (partial != sparse_sdpa::SPLIT_PARTIAL_VALID) {
         return false;
     }
-    CircularBuffer recv_out(cb_recv_out), recv_max(cb_recv_max), recv_sum(cb_recv_sum);
+    CircularBuffer recv_max(cb_recv_max);
     // max_prev / out_prev / sum_prev are empty here (consumed by this chunk, or never filled).
     recv_max.wait_front(Sqt);
     max_cur.wait_front(Sqt);
-    // The last chunk left both sources and the packer on BF16 intermediates (as cb_qk_im).
-    reconfig_data_format_srca(cb_qk_im, cb_recv_max);
-    pack_reconfig_data_format(cb_qk_im, max_prev.get_cb_id());
+    // cb_qk_im represents the format of the runtime-selected max, sum and output buffers.
+    sdpa_maybe_reconfig_data_format<cb_qk_im, cb_recv_max, cb_qk_im, cb_qk_im>();
     pack_reconfig_l1_acc(0);
     configure_single_tile_pack(max_prev.get_cb_id());
     max_block_sfpi(max_cur.get_cb_id(), cb_recv_max, max_prev.get_cb_id(), Sqt);
     out_prev.reserve_back(Sqt * vDHt);
     sum_prev.reserve_back(Sqt);
-    reconfig_data_format(cb_recv_max, out_cur.get_cb_id(), cb_qk_im, cb_corr);
+    sdpa_maybe_reconfig_data_format<cb_recv_max, cb_qk_im, cb_qk_im, cb_corr>();
     rescale_term<qsb, vDHt, max_pack_width, scale_fp32>(
         max_cur.get_cb_id(),
         max_prev.get_cb_id(),
@@ -414,16 +411,25 @@ __attribute__((cold, noinline)) bool merge_split_tail(
         sum_prev.get_cb_id(),
         0,
         /*accumulate=*/true);
-    out_prev.push_back(Sqt * vDHt);
-    sum_prev.push_back(Sqt);
-    out_cur.pop_front(Sqt * vDHt);
-    sum_cur.pop_front(Sqt);
-    recv_out.pop_front(Sqt * vDHt);
-    recv_max.pop_front(Sqt);
-    recv_sum.pop_front(Sqt);
-    max_prev.pop_front(Sqt);
+    sdpa_cb_push_back_out_of_line(out_prev.get_cb_id(), Sqt * vDHt);
+    sdpa_cb_push_back_out_of_line(sum_prev.get_cb_id(), Sqt);
+    sdpa_cb_pop_front_out_of_line(out_cur.get_cb_id(), Sqt * vDHt);
+    sdpa_cb_pop_front_out_of_line(sum_cur.get_cb_id(), Sqt);
+    sdpa_cb_pop_front_out_of_line(cb_recv_out, Sqt * vDHt);
+    sdpa_cb_pop_front_out_of_line(cb_recv_max, Sqt);
+    sdpa_cb_pop_front_out_of_line(cb_recv_sum, Sqt);
+    sdpa_cb_pop_front_out_of_line(max_prev.get_cb_id(), Sqt);
     pack_to_unpack_sync();  // merged packs must be visible to normalize's unpack
     return true;
+}
+
+template <uint32_t scores, uint32_t... buffers>
+constexpr bool same_intermediate_format() {
+#ifdef TRISC_PACK
+    return ((pack_dst_format[scores] == pack_dst_format[buffers]) && ...);
+#else
+    return (!sdpa_unpack_format_changed<scores, buffers>() && ...);
+#endif
 }
 
 void kernel_main() {
@@ -475,6 +481,19 @@ void kernel_main() {
     constexpr uint32_t cb_recv_sum = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECV_SUM);
     constexpr uint32_t cb_merge_ctrl = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_MERGE_CTRL);
 
+    // Split-K and normalization select the ping-pong buffers at runtime but check their formats at compile time.
+    static_assert(
+        same_intermediate_format<
+            cb_qk_im,
+            cb_max_a,
+            cb_max_b,
+            cb_sum_a,
+            cb_sum_b,
+            cb_out_a,
+            cb_out_b,
+            cb_recip_scratch>(),
+        "Sparse SDPA max, sum, output and reciprocal buffers must share the score tile format");
+
     constexpr uint32_t qsb =
         get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::QUERY_SUBBLOCK);  // query tile-rows per DST group
     constexpr uint32_t packed_row_bytes = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::PACKED_ROW_BYTES);
@@ -485,6 +504,7 @@ void kernel_main() {
     constexpr uint32_t k_chunk_keys = Skt * tt::constants::TILE_WIDTH;
     // Scaled KV: cb_k_in holds only the latent (= V) columns; RoPE lives in cb_k_rope_tile.
     constexpr uint32_t rope_DHt = DHt - vDHt;
+    constexpr uint32_t last_k_cb = scaled_kv ? cb_k_rope_tile : cb_k_in;
     constexpr uint32_t k_in_row_tiles = scaled_kv ? vDHt : DHt;
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
     // sub_exp packs qsb*sbw tiles into DST: full Skt width when one group fits, else one key-tile column at a time.
@@ -499,7 +519,7 @@ void kernel_main() {
 
     // CB wrappers for the fixed (non-ping-pong) buffers' lifecycle verbs.
     CircularBuffer q_in_cb(cb_q_in), k_in_cb(cb_k_in), qk_cb(cb_qk_im), scale_cb(cb_scale), ctrl_cb(cb_ctrl);
-    CircularBuffer mask_part_cb(cb_mask_part), k_rm_cb(cb_k_rm), scale_bcast_cb(cb_k_scale_bcast);
+    CircularBuffer k_rm_cb(cb_k_rm), scale_bcast_cb(cb_k_scale_bcast);
     CircularBuffer rope_tile_cb(cb_k_rope_tile);
 
     const uint32_t tok_count = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::TOK_COUNT);
@@ -525,7 +545,7 @@ void kernel_main() {
             ckernel::read_tile_value(cb_ctrl, /*tile=*/0, /*element_offset=*/sparse_sdpa::control_message::CHUNK_BASE);
         const uint32_t seg_kind =
             ckernel::read_tile_value(cb_ctrl, /*tile=*/0, /*element_offset=*/sparse_sdpa::control_message::SEG_KIND);
-        ctrl_cb.pop_front(1);
+        sdpa_cb_pop_front_out_of_line(cb_ctrl, 1);
         // Whole-token active chunk count: the boundary mask lives on the token's last active chunk.
         const uint32_t token_chunks = (num_valid_keys + k_chunk_keys - 1) / k_chunk_keys;
         if (num_active_chunks == 0) {  // empty split-K HEAD: nothing to compute or send
@@ -582,7 +602,7 @@ void kernel_main() {
                             scale_blocks,
                             tiles_per_scale_block,
                             vDHt>(row_tile, dq_slab_group);
-                        scale_bcast_cb.pop_front(dq_slab_group * scale_blocks);
+                        sdpa_cb_pop_front_out_of_line(cb_k_scale_bcast, dq_slab_group * scale_blocks);
                     } else {
                         static_assert(fused_dequant || dq_slab_group == 1, "two-pass dequant consumes one slab");
                         tilize_packed_field<
@@ -626,9 +646,9 @@ void kernel_main() {
                         rope_DHt,
                         rope_offset_16b,
                         dq_slab_group>();
-                    k_rm_cb.pop_front(dq_slab_group * tt::constants::TILE_HEIGHT);
+                    sdpa_cb_pop_front_out_of_line(cb_k_rm, dq_slab_group * tt::constants::TILE_HEIGHT);
                 }
-                k_in_cb.push_back(Skt * k_in_row_tiles);
+                sdpa_cb_push_back_out_of_line(cb_k_in, Skt * k_in_row_tiles);
             } else {
                 // tilize K rows -> [Skt, DHt] (waits on reader cb_k_rm -> absorbs the K-read stall)
                 compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
@@ -641,7 +661,7 @@ void kernel_main() {
             // K tilize also leaves the packer on its last output: cb_k_in (bfp8 for fp8 K), or the BF16 RoPE tiles for
             // scaled KV. Restore bf16 once per chunk for the downstream packs (cb_qk_im/max/sum/out share its
             // geometry); configure_pack_width in the qg loop refreshes only the MOP.
-            pack_reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im);
+            sdpa_maybe_pack_reconfig_data_format<last_k_cb, cb_qk_im>();
 
             const bool is_first = (chunk == 0);
             const bool is_last = (chunk == num_active_chunks - 1);
@@ -682,7 +702,7 @@ void kernel_main() {
                     // later group follows the previous group's BF16 intermediates.
                     if constexpr (q_groups > 1) {
                         if (qg > 0) {
-                            reconfig_data_format(cb_qk_im, cb_k_in, cb_qk_im, cb_q_in);
+                            sdpa_maybe_reconfig_data_format<cb_qk_im, cb_k_in, cb_qk_im, cb_q_in>();
                         }
                     }
                     if constexpr (scaled_kv) {
@@ -718,7 +738,7 @@ void kernel_main() {
                 {
                     // QK left srcA on K (its RoPE tiles for scaled KV), srcB on Q. The mask/reduce/sub_exp read
                     // cb_qk_im (srcA) + bf16 scalers (srcB); restore both to bf16.
-                    reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im, cb_q_in, cb_scale);
+                    sdpa_maybe_reconfig_data_format<last_k_cb, cb_qk_im, cb_q_in, cb_scale>();
                     if (has_mask) {
                         qk_cb.wait_front((qg + 1) * qsb * KT_stride);  // band visible before the in-place mask
                         // Same mask for every query row of this group. cb_mask_part stays until popped after the group
@@ -741,7 +761,7 @@ void kernel_main() {
                         /*do_eltwise_max=*/!is_first,
                         qsb,
                         Skt);
-                    max_cur.push_back(qsb);
+                    sdpa_cb_push_back_out_of_line(max_cur.get_cb_id(), qsb);
 
                     // sub_exp in place: cb_qk_im = exp((cb_qk_im - max)*scale); partial row-sum -> sum_cur (L1-acc).
                     if constexpr (q_groups == 1) {
@@ -768,7 +788,7 @@ void kernel_main() {
                     qk_cb.wait_front((qg + 1) * qsb * KT_stride);
                     // out[q,vd]=Σprobs·K, V = the latent feature cols. PV reads V into srcA and
                     // probs (cb_qk_im) into srcB (operands swap); set srcA=cb_k_in, srcB=cb_qk_im.
-                    reconfig_data_format(cb_qk_im, cb_k_in, cb_scale, cb_qk_im);
+                    sdpa_maybe_reconfig_data_format<cb_qk_im, cb_k_in, cb_scale, cb_qk_im>();
                     mm_no_mop_init_short_fidelity<k_fidelity>(
                         cb_qk_im, cb_k_in, /*transpose=*/false, pv_cols, pv_rows, Skt);
                     configure_row_pack_width(out_cur.get_cb_id(), pv_cols);
@@ -795,7 +815,8 @@ void kernel_main() {
                     // Flush PV's HELD out_cur packs (push_back deferred to after the group loop) so SALAD's
                     // L1-accumulate (!is_first) reads them; normalize reads post-push_back, so it is covered.
                     pack_to_unpack_sync();
-                    reconfig_data_format_srca(cb_k_in, cb_qk_im);  // PV left srcA in cb_k_in's format; restore bf16
+                    // PV left srcA in cb_k_in's format. Restore the intermediate format before SALAD.
+                    sdpa_maybe_reconfig_data_format<cb_k_in, cb_qk_im, cb_qk_im, cb_qk_im>();
                 }
 
                 // ===== SALAD flash combine (skip on the first chunk) =====
@@ -812,35 +833,36 @@ void kernel_main() {
                         sum_cur.get_cb_id(),
                         qg,
                         /*accumulate=*/true);
-                    out_prev.pop_front(qsb * vDHt);  // this band's prev.out consumed into cur
+                    // This band consumed the previous output.
+                    sdpa_cb_pop_front_out_of_line(out_prev.get_cb_id(), qsb * vDHt);
                 }
             }  // query groups
 
             // Pop cb_mask_part once: every group bcast-added the same straddling-tile mask.
             if (has_part_mask) {
-                mask_part_cb.pop_front(1);
+                sdpa_cb_pop_front_out_of_line(cb_mask_part, 1);
             }
             // prev max/sum consumed into cur (out_prev popped per band above).
             if (!is_first) {
-                max_prev.pop_front(Sqt);
-                sum_prev.pop_front(Sqt);
+                sdpa_cb_pop_front_out_of_line(max_prev.get_cb_id(), Sqt);
+                sdpa_cb_pop_front_out_of_line(sum_prev.get_cb_id(), Sqt);
             }
 
             // Publish cur.sum / cur.out (running state for the next chunk, or the final result).
-            sum_cur.push_back(Sqt);
-            out_cur.push_back(Sqt * vDHt);
+            sdpa_cb_push_back_out_of_line(sum_cur.get_cb_id(), Sqt);
+            sdpa_cb_push_back_out_of_line(out_cur.get_cb_id(), Sqt * vDHt);
 
             if (is_last && split_head) {
                 // split-K HEAD: the writer sends the unnormalized state from these buffers to core i-1 (which merges
                 // it). Pop them only after its ack, so the next segment cannot overwrite them first.
                 CircularBuffer head_ready(cb_head_ready), head_ack(cb_head_ack);
                 head_ready.reserve_back(1);
-                head_ready.push_back(1);
+                sdpa_cb_push_back_out_of_line(cb_head_ready, 1);
                 head_ack.wait_front(1);
-                head_ack.pop_front(1);
-                out_cur.pop_front(Sqt * vDHt);
-                sum_cur.pop_front(Sqt);
-                max_cur.pop_front(Sqt);
+                sdpa_cb_pop_front_out_of_line(cb_head_ack, 1);
+                sdpa_cb_pop_front_out_of_line(out_cur.get_cb_id(), Sqt * vDHt);
+                sdpa_cb_pop_front_out_of_line(sum_cur.get_cb_id(), Sqt);
+                sdpa_cb_pop_front_out_of_line(max_cur.get_cb_id(), Sqt);
             } else if (is_last) {
                 // Finalize: row-sum (matmul vs col-identity) -> recip -> out *= 1/sum -> row-major cb_out_rm (with an
                 // attention sink: -> cb_out_im, untilized at the end of the token).
@@ -878,14 +900,14 @@ void kernel_main() {
                     normalize_rows_untilize<vDHt, dst_size, cb_col_identity, cb_recip_scratch, cb_out_rm>(
                         fin_sum, fin_out, Sqt);
                 }
-                max_cur.pop_front(Sqt);  // running max no longer needed
+                sdpa_cb_pop_front_out_of_line(max_cur.get_cb_id(), Sqt);  // running max no longer needed
             }
 
             // Release the held cb_qk_im rows + this chunk's K (consumed by QK and PV).
-            qk_cb.pop_front(Sqt * KT_stride);
-            k_in_cb.pop_front(Skt * k_in_row_tiles);
+            sdpa_cb_pop_front_out_of_line(cb_qk_im, Sqt * KT_stride);
+            sdpa_cb_pop_front_out_of_line(cb_k_in, Skt * k_in_row_tiles);
             if constexpr (scaled_kv) {
-                rope_tile_cb.pop_front(Skt * rope_DHt);
+                sdpa_cb_pop_front_out_of_line(cb_k_rope_tile, Skt * rope_DHt);
             }
 
             swap_cb(max_prev, max_cur);  // prev <-> cur for the next chunk
@@ -893,7 +915,8 @@ void kernel_main() {
             swap_cb(out_prev, out_cur);
         }
 
-        q_in_cb.pop_front(Sqt * DHt);  // Q reused across all chunks; drop it so >1 token/core stays clean
+        // All chunks have consumed Q for this token.
+        sdpa_cb_pop_front_out_of_line(cb_q_in, Sqt * DHt);
 
         // Only the attention-sink normalization produces tiled output.
         if constexpr (use_attention_sink) {

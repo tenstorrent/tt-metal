@@ -66,7 +66,7 @@ sfpi_inline sfpi::vFloat _moe_gate_softplus_(const sfpi::vFloat x) {
     sfpi::vInt new_exp = sfpi::exexp(p, sfpi::ExponentMode::Biased) - k;
     sfpi::vFloat e = 0.0f;
     v_if(new_exp > 0) { e = sfpi::setexp(p, new_exp); }
-    v_endif;
+    v_endif
 
     // f = e * g(e)
     sfpi::vFloat g = e * MOE_GATE_LOG1P_C6 + MOE_GATE_LOG1P_C5;
@@ -100,13 +100,13 @@ sfpi_inline sfpi::vFloat _moe_gate_sqrt_(const sfpi::vFloat x) {
     sfpi::vFloat half_xy = 0.5f * xy;
     // If x == inf, skip to avoid y = inf - inf = nan; y is already inf.
     v_if(sfpi::as<sfpi::vInt>(x) < infinity_bits) { y = one_minus_xyy * half_xy + xy; }
-    v_endif;
+    v_endif
 
     // sqrt(+/-0) = +/-0: return x, because the refinement cannot produce a signed zero. The shift drops the sign so
     // -0.0 and +0.0 test alike.
     v_if((sfpi::as<sfpi::vInt>(x) << 1) == 0) { y = x; }
     v_elseif(x < 0.0f) { y = std::numeric_limits<float>::quiet_NaN(); }
-    v_endif;
+    v_endif
 
     return y;
 }

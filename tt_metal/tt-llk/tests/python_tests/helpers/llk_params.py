@@ -82,6 +82,8 @@ class MathOperation(Enum):
     # Whole-tile column-wise cumulative sum; not element-wise, so its golden works on the
     # tilized tensor rather than per datum.
     Cumsum = OpSpec("cumsum", MathOpType.SFPU_UNARY)
+    # Whole-tile column-wise cumulative product, the cumsum tile walk over a multiply chain.
+    Cumprod = OpSpec("cumprod", MathOpType.SFPU_UNARY)
     Dropout = OpSpec("dropout", MathOpType.SFPU_UNARY)
     Elu = OpSpec("elu", MathOpType.SFPU_UNARY)
     # Whole-tile column-wise EMA; its golden works on the tilized tensor.
@@ -267,6 +269,8 @@ class MathOperation(Enum):
     SfpuElwRightShift = OpSpec("RSHFT", MathOpType.SFPU_BINARY)
     SfpuElwsub = OpSpec("SUB", MathOpType.SFPU_BINARY)
     SfpuXlogy = OpSpec("XLOGY", MathOpType.SFPU_BINARY)
+    SfpuNextafter = OpSpec("NEXTAFTER", MathOpType.SFPU_BINARY)
+    SfpuNextafterBf16 = OpSpec("NEXTAFTER_BF16", MathOpType.SFPU_BINARY)
     SfpuAddTopRow = OpSpec("ADD_TOP_ROW", MathOpType.SFPU_BINARY)
     SfpuElwdiv = OpSpec("DIV", MathOpType.SFPU_BINARY)
     SfpuElwrsub = OpSpec("RSUB", MathOpType.SFPU_BINARY)
@@ -458,6 +462,7 @@ class ReducePool(Enum):
     Min = "MIN"
     Sum = "SUM"
     Average = "AVG"
+    Prod = "PROD"
 
     @property
     def cpp_enum_value(self):
@@ -521,6 +526,15 @@ class PackReconfig(Enum):
     Relu = "Relu"
 
 
+class PackBlockMethod(Enum):
+    """How the tiny-tile block test packs one DEST block to L1 (Blackhole only)."""
+
+    BlockContiguous = "BlockContiguous"
+    # Two calls per block with no re-init: the first tile, then the other n - 1 (odd counts, varying num_tiles).
+    BlockContiguousSplit = "BlockContiguousSplit"
+    PerTile = "PerTile"
+
+
 class PackerReluType(Enum):
     """
     Relu activation function types for packer operations.
@@ -581,6 +595,7 @@ class SfpuImpl(Enum):
 
     Sfpi = "Sfpi"
     LoadMacro = "LoadMacro"
+    Tti = "Tti"
 
 
 class DstRoundingMode(Enum):
@@ -935,6 +950,12 @@ class SdpaOp(Enum):
     ExpPoly = 3  # calculate_exponential_first_column<false, scale>
     Softplus = 4  # calculate_softplus_first_column
     Correction = 5  # calculate_fused_max_sub_exp_add_tile
+    # calculate_exponential_polynomial<true, 4, degree, ...>, called directly. One member per
+    # degree, so the degree rides in sdpa_op rather than in a CSV column of its own.
+    ExpPolyDeg1 = 6
+    ExpPolyDeg2 = 7
+    ExpPolyDeg3 = 8
+    ExpPolyDeg4 = 9
 
 
 class SdpaFwOp(Enum):

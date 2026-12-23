@@ -6,6 +6,8 @@
 # in either direction) every case here takes the MULTI_CORE path, and the overlapping cases run on a single core;
 # on a wider grid the overlapping cases take the MULTI_CORE_OVERLAP path instead.
 
+import math
+
 import pytest
 import torch
 import ttnn
@@ -103,14 +105,28 @@ def _l1_input_at_bottom_of_l1(device, free_below=False, input_shape=None):
         return ttnn.from_torch(data, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=L1)
 
     # L1 buffers are allocated top-down: fill L1 with big fillers, then fill what is left with input-sized ones, then
-    # free the lowest filler (or two) and put the input there.
+    # free the lowest filler (or two) and put the input there. Each fill stops on the allocator's out-of-memory error
+    # and fails if L1 holds more fillers than it has room for.
+    l1_free = ttnn.get_max_worker_l1_unreserved_size(device)
+    alignment = ttnn.get_l1_alignment(device)
     fillers = []
-    for shape in (big_shape, input_shape):
-        while True:
-            try:
-                fillers.append(l1_tensor(torch.zeros(shape, dtype=torch.bfloat16)))
-            except RuntimeError:
-                break
+    try:
+        for shape in (big_shape, input_shape):
+            page_bytes = -(-2 * shape[-1] // alignment) * alignment
+            bytes_per_bank = -(-math.prod(shape[:-1]) // (grid.x * grid.y)) * page_bytes
+            for _ in range(l1_free // bytes_per_bank + 2):
+                try:
+                    fillers.append(l1_tensor(torch.zeros(shape, dtype=torch.bfloat16)))
+                except RuntimeError as e:
+                    assert "Out of Memory" in str(e), e
+                    break
+            else:
+                pytest.fail(f"L1 never filled with {shape} fillers")
+    except BaseException:
+        # Free L1 so a failed fill doesn't break the later tests on the shared device.
+        for t in fillers:
+            ttnn.deallocate(t)
+        raise
     assert fillers, "could not allocate any L1"
     ttnn.deallocate(fillers.pop())
     if free_below:

@@ -55,8 +55,11 @@ class PluginLayout:
         self.group_names = [tuple(f"model.layers.{i}.linear_attn" for i in g) for g in self.gdn_groups]
 
     @classmethod
-    def for_model(cls, model, num_blocks, block_size=None, kv_bf8=False):
-        from models.demos.blackhole.qwen36.tt.kv_cache_spec import GdnDims
+    def for_model(cls, model, num_blocks, block_size=None, kv_bf8=None):
+        from models.demos.blackhole.qwen36.tt.kv_cache_spec import GdnDims, kv_cache_bf8_enabled
+
+        if kv_bf8 is None:  # follow the model's real cache dtype (QWEN_SDPA_BF8, default on), as the plugin does
+            kv_bf8 = kv_cache_bf8_enabled()
 
         a = model.args
         dims = GdnDims(nk=a.gdn_nk_tp, nv=a.gdn_nv_tp, dk=a.gdn_dk, dv=a.gdn_dv, kconv=a.gdn_conv_kernel_size)

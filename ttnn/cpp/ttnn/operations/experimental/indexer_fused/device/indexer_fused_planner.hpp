@@ -42,7 +42,7 @@ using ::indexer_fused::kRopeTiles;
 using ::indexer_fused::kTileDim;
 using ::indexer_fused::kTileRowTiles;
 static_assert(kTileDim == tt::constants::TILE_HEIGHT && kTileDim == tt::constants::TILE_WIDTH);
-constexpr uint32_t kQGridX = 8;     // Q rectangle width, at logical (0, 1)
+constexpr uint32_t kQGridX = 8;  // Q rectangle width, at logical (0, 1)
 constexpr uint32_t kQGridYMax = 8;
 constexpr uint32_t kMaxMatmulCores = 110;  // Blackhole matmul di/dt cap: Q cores + A cells
 static_assert(kQGridX * kQGridYMax < kMaxMatmulCores);
@@ -88,6 +88,7 @@ struct PlanInputs {
     uint32_t num_links;
     CallDtypes dtypes;
     bool rope;
+    bool ssmax;
 };
 
 // The values solved against free L1; they go into the attributes and the key. row_blocks: the call runs its rows in

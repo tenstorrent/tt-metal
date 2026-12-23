@@ -117,20 +117,26 @@ def unrotate_cache_layer(cache_slot: torch.Tensor, positions: torch.Tensor, tota
     return nat[:total_len]
 
 
-def cache_half_pccs(golden: torch.Tensor, dev: torch.Tensor, split: int, pe_interleave: bool) -> tuple[float, float]:
-    """PCC the two halves of a [N, head_dim] cache block vs golden, returning (pcc_first, pcc_second). The
-    first `split` columns compare directly; the rest compare directly unless `pe_interleave`, where the
-    golden's HF half-split RoPE is re-based to the device Meta interleave. This is the single home for the
-    cache-compare convention: KVPE = [nope | pe] (split=kv_lora, pe_interleave=True); indexer-K =
-    [rope | nope] (split=index_head_dim//2, pe_interleave=False -- GLM indexer RoPE is natively interleaved)."""
-    from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
-    _, pcc_first = comp_pcc(golden[:, :split], dev[:, :split])
+def cache_halves(
+    golden: torch.Tensor, dev: torch.Tensor, split: int, pe_interleave: bool
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """The two (golden, device) halves of a [N, head_dim] cache block, in the device's basis. The first `split`
+    columns compare directly; the rest compare directly unless `pe_interleave`, where the golden's HF half-split
+    RoPE is re-based to the device Meta interleave. This is the single home for the cache-compare convention:
+    KVPE = [nope | pe] (split=kv_lora, pe_interleave=True); indexer-K = [rope | nope] (split=index_head_dim//2,
+    pe_interleave=False -- GLM indexer RoPE is natively interleaved)."""
     ref_second = golden[:, split:]
     if pe_interleave:
         ref_second = interleave_pe(ref_second)
-    _, pcc_second = comp_pcc(ref_second, dev[:, split:])
-    return pcc_first, pcc_second
+    return (golden[:, :split], dev[:, :split]), (ref_second, dev[:, split:])
+
+
+def cache_half_pccs(golden: torch.Tensor, dev: torch.Tensor, split: int, pe_interleave: bool) -> tuple[float, float]:
+    """PCC of the two `cache_halves` of a [N, head_dim] cache block vs golden: (pcc_first, pcc_second)."""
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
+
+    first, second = cache_halves(golden, dev, split, pe_interleave)
+    return comp_pcc(*first)[1], comp_pcc(*second)[1]
 
 
 def print_buffers(device, name, buffer_type):
@@ -416,8 +422,8 @@ def _dequantize_pack_quantized_state_dict(
 def is_per_tensor_fp8(quantization_config: Any) -> bool:
     """True for fp8 checkpoints scaled per tensor rather than per [128,128] block.
 
-    Signature is ``quant_method == "fp8"`` with **no** ``weight_block_size`` (Mistral Small 4 ships
-    `null`). The block-wise dequantizer cannot express this: it asserts
+    The signature is ``quant_method == "fp8"`` with no ``weight_block_size``.
+    The block-wise dequantizer cannot express this because it asserts
     ``tensor.ndim == inv_scale.ndim`` and a block shape of matching rank, and per-tensor scales are
     rank-0 scalars (dense) or ``[E, 1, 1]`` (stacked experts).
     """
@@ -431,7 +437,7 @@ def is_per_tensor_fp8(quantization_config: Any) -> bool:
 def _scale_to(tensor: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """``(tensor * scale).to(dtype)``, without promoting the whole tensor to fp32 at once.
 
-    A stacked-expert weight is huge -- Mistral's ``mlp.experts.gate_up_proj`` is
+    A stacked-expert weight is huge -- a ``mlp.experts.gate_up_proj`` is
     [128, 4096, 4096] = 2.1G elements -- so the one-expression form costs ~21 GB of transient
     host RAM (8.6 fp32 input + 8.6 fp32 product + 4.3 bf16 output) for a single tensor, on a
     box that loads these layer by layer precisely to stay within RAM. When the scale has one
@@ -495,7 +501,7 @@ def dequantize_state_dict(
 ) -> dict[str, torch.Tensor]:
     """Dequantize an HF (sub-)state_dict for the d_p pipeline.
 
-    Three schemes are in play: compressed-tensors pack-quantized INT4, Mistral Small 4's
+    Three schemes are in play: compressed-tensors pack-quantized INT4,
     per-tensor fp8, and DeepSeek's block-wise fp8 (delegated unchanged to the shared deepseek_v3
     dequantizer).
     """

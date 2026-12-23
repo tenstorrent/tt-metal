@@ -298,6 +298,25 @@ def encode_references(
     )
 
 
+def reference_condition_spec(
+    references: Sequence[MiniMaxH3PreparedReference],
+) -> list[tuple[str, int, tuple[int, int, int] | None]]:
+    """The conditioning blocks as ``(modality, rows, grid)`` in packed order, the blocks of
+    :func:`split_condition_blocks`. A video reference's frames carry their ``(t, h, w)`` token grid (VSA tiles them
+    as a region); every other block carries None. Only valid after :func:`encode_references`.
+    """
+    spec: list[tuple[str, int, tuple[int, int, int] | None]] = []
+    for reference in references:
+        if reference.has_audio:
+            spec.append(("audio", reference.num_audio_rows, None))
+        if reference.kind != "audio":
+            grid = None
+            if reference.kind == "video":
+                grid = (reference.num_latent_frames, reference.latent_height // 2, reference.latent_width // 2)
+            spec.append(("video", reference.num_video_rows, grid))
+    return spec
+
+
 def reference_condition_shapes(
     references: Sequence[MiniMaxH3PreparedReference],
 ) -> tuple[tuple[int, int, int], ...]:

@@ -25,17 +25,32 @@ from __future__ import annotations
 import json
 import os
 import zlib
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass
 from math import prod
+from typing import Any
 
-import ml_dtypes
 import numpy as np
 import ttnn
 
+from ttml.common.utils import (
+    BF16_DTYPE as _BF16_DTYPE,
+    FLOAT_INPUT_DTYPES as _FLOAT_INPUT_DTYPES,
+    NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
+    STORED_FLOAT_DTYPES as _FLOAT_DTYPES,
+    classify_canonical_shape as _classify_canonical_shape,
+    iter_bounded_chunks as _iter_bounded_chunks,
+    native_dtype,
+    range_fits_dtype,
+    validate_names as _validate_common_names,
+)
+
 from ._boxes import Box
-from ._coordinator import checked_payload, current_group, state_hash
+from ._coordinator import Group, checked_payload, current_group, state_hash
 from ._errors import (
     CheckpointError,
+    CheckpointFatalError,
     DtypeMismatchError,
     IncompleteCheckpointError,
     LayoutError,
@@ -53,7 +68,8 @@ from ._load import (
     _shares_mesh,
     check_chunk_crc,
 )
-from ._planner import _checked_groups, check_chunk_coverage
+from ._planner import TensorInfo, _checked_groups, check_chunk_coverage
+from ._ranks import context_rank_and_size
 from ._safetensors import pread_all
 from ._state_dict import (
     LOGICAL_DTYPES,
@@ -65,26 +81,80 @@ from ._state_dict import (
     check_fsdp_resharded,
     check_label_unchanged,
     collect_model,
+    collect_model_names,
     is_fused_name,
     local_coords,
     logical_bytes,
     mesh_device,
+    mesh_holding,
     reshard_fsdp_modules,
 )
 from ._topology import Chunk, chunk_boxes
 
-_BF16_DTYPE = np.dtype(ml_dtypes.bfloat16)
-_BF16_RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
-_FLOAT_DTYPES = frozenset({"BF16", "F32"})
-_FLOAT_INPUT_DTYPES = frozenset({_BF16_DTYPE, np.dtype(np.float16), np.dtype(np.float32)})
+_CHUNK_BLOCK_ELEMS = 1024 * 1024  # 1M elements (bounded temporary for F16/BF16 scan & non-contiguous CRC)
 _VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
-_ASSIGN_WORDING = _PartialFailureWording(
-    op="assign_canonical",
-    placed_items="parameters were updated",
-    partly="the model is partly updated",
-    retry="assign again or discard it",
-    verb="assigning",
-)
+_MODEL_ROLES = frozenset({"param", "buffer"})
+
+
+def _require_non_empty_str(value: Any, *, what: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be str, got {type(value).__name__}")
+    if not value.strip():
+        raise ValueError(f"{what} must be a non-empty string")
+    return value
+
+
+@dataclass(frozen=True)
+class AssignWording:
+    """Validated user-facing wording for :func:`assign_canonical_stream` phase names and partial-failure advice."""
+
+    op: str = "assign_canonical"
+    item_noun: str = "parameters"
+    past_verb: str = "updated"
+    partly: str = "the model is partly updated"
+    retry: str = "assign again or discard it"
+    verb: str = "assigning"
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.op, what="AssignWording.op")
+        _require_non_empty_str(self.item_noun, what="AssignWording.item_noun")
+        _require_non_empty_str(self.past_verb, what="AssignWording.past_verb")
+        _require_non_empty_str(self.partly, what="AssignWording.partly")
+        _require_non_empty_str(self.retry, what="AssignWording.retry")
+        _require_non_empty_str(self.verb, what="AssignWording.verb")
+
+
+_DEFAULT_ASSIGN_WORDING = AssignWording()
+
+
+def _partial_failure_wording(wording: AssignWording) -> _PartialFailureWording:
+    return _PartialFailureWording(
+        op=wording.op,
+        placed_items=f"{wording.item_noun} were {wording.past_verb}",
+        partly=wording.partly,
+        retry=wording.retry,
+        verb=wording.verb,
+    )
+
+
+def _resolve_group(ranks: Sequence[int] | None, *, preserve_single_errors: bool) -> Group:
+    """Resolve the coordinator :class:`Group` for *ranks* via :func:`current_group`.
+
+    On a single-rank context with ``preserve_single_errors=True``, unwraps ``TypeError``/``ValueError`` from invalid
+    ``ranks`` so single-process callers of ``assign_canonical_stream`` / ``hf.load`` see the raw validation error.
+    """
+    try:
+        return current_group(ranks)
+    except CheckpointFatalError:
+        raise
+    except CheckpointError as err:
+        if (
+            preserve_single_errors
+            and isinstance(err.__cause__, (TypeError, ValueError))
+            and context_rank_and_size()[1] == 1
+        ):
+            raise err.__cause__ from None
+        raise
 
 
 class _DefaultRole:
@@ -95,34 +165,76 @@ class _DefaultRole:
 _DEFAULT_ROLE = _DefaultRole()
 
 
-def _validate_names(names: Iterable[str] | None) -> set[str] | None:
+def _validate_roles(
+    roles: Iterable[str] | None,
+    *,
+    label: str = "role names",
+) -> frozenset[str]:
+    if roles is None:
+        return _MODEL_ROLES
+    if isinstance(roles, _NON_SEQ_ITERABLES) or not isinstance(roles, Iterable):
+        raise TypeError(f"roles must be an iterable of {label} or None, got {type(roles).__name__}")
+    validated: set[str] = set()
+    for role in roles:
+        if not isinstance(role, str) or role not in _MODEL_ROLES:
+            raise ValueError(f"roles elements must be in {sorted(_MODEL_ROLES)}, got {role!r}")
+        validated.add(role)
+    if not validated:
+        raise ValueError("roles must be non-empty or None")
+    return frozenset(validated)
+
+
+def _validate_names(names: Iterable[str] | None, *, preserve_order: bool = False) -> list[str] | None:
     if names is None:
         return None
-    if isinstance(names, (str, bytes, bytearray)):
-        raise TypeError(f"names must be an iterable of parameter names, not {type(names).__name__}")
-    result: set[str] = set()
-    for name in names:
-        if not isinstance(name, str):
-            raise TypeError(f"names must contain only str parameter names, not {type(name).__name__}")
-        result.add(name)
-    return result
+    return list(
+        _validate_common_names(
+            names,
+            source="names",
+            allow_empty=True,
+            deduplicate=True,
+            reject_unordered_set=preserve_order,
+            reject_non_seq=False,
+        )
+    )
+
+
+def inspect_model(model, *, roles: Iterable[str] | None = ("param",)) -> dict[str, TensorInfo]:
+    """Return ``{fqn: TensorInfo}`` for every tensor of the live ``model`` matching ``roles`` (``"param"`` and/or
+    ``"buffer"``), without reading any tensor bytes.
+
+    The live counterpart of :func:`read_index`'s ``entries``, except returned keys omit the leading ``"model/"`` prefix
+    that ``entries`` keeps (each value's ``TensorInfo.key`` retains it). Pure read (any subset of ranks may call it);
+    refuses still-gathered FSDP modules (``CheckpointError``) so callers can validate shapes, dtypes, and layouts before
+    streaming parameters."""
+    allowed = _validate_roles(roles)
+    check_fsdp_resharded(model)
+    return {live.key[len(MODEL_PREFIX) :]: live.info for live in collect_model(model) if live.info.role in allowed}
 
 
 def _select(
     items: list[tuple[str, tuple[str, ...]]],
     prefix: str,
-    wanted: set[str] | None,
+    wanted: list[str] | None,
+    *,
+    preserve_order: bool = False,
 ) -> tuple[list[tuple[str, list[str]]], list[str]]:
     """Resolve ``wanted`` names (without ``prefix``, including tied aliases from ``live_keys``) against ``items``
-    (``[(primary_key, live_keys), ...]``). Returns ``(selected, missing)`` where ``selected`` preserves the order of
-    ``items`` and pairs each matched primary key with the requested names that map to it."""
+    (``[(primary_key, live_keys), ...]``). Returns ``(selected, missing)`` where ``selected`` pairs each matched primary
+    key with the requested names that map to it. By default ``selected`` preserves ``items`` order with requested names
+    sorted per key (deterministic across ranks even when the caller passed a ``set``); pass ``preserve_order=True`` to
+    preserve ``wanted``'s order instead."""
     if wanted is None:
         return [(key, [key[len(prefix) :]]) for key, _ in items], []
     name_to_key = alias_map(((key, live_keys, key) for key, live_keys in items), prefix)
-    missing = sorted(wanted - set(name_to_key))
+    missing = sorted(set(wanted) - set(name_to_key))
     if missing:
         return [], missing
     requested_for: dict[str, list[str]] = {}
+    if preserve_order:
+        for name in wanted:
+            requested_for.setdefault(name_to_key[name], []).append(name)
+        return list(requested_for.items()), []
     for name in sorted(wanted):
         requested_for.setdefault(name_to_key[name], []).append(name)
     return [(key, requested_for[key]) for key, _ in items if key in requested_for], []
@@ -130,10 +242,13 @@ def _select(
 
 def _yield_aliases(names: list[str], canonical: np.ndarray) -> Iterator[tuple[str, np.ndarray]]:
     """Yield ``(name, array)`` for each requested name, copying every entry before the last so callers can edit
-    yielded arrays in place without allocating an extra copy when only one name is requested."""
+    yielded arrays in place without allocating an extra copy when only one name is requested. Drops this frame's
+    reference to the last array before yielding so the caller can release it before the next parameter is read."""
+    box = [canonical]
+    del canonical
     last = len(names) - 1
     for index, name in enumerate(names):
-        yield (name, canonical if index == last else canonical.copy())
+        yield (name, box.pop() if index == last else box[0].copy())
 
 
 def to_canonical(device: np.ndarray, transform, canonical_shape) -> np.ndarray:
@@ -214,21 +329,13 @@ def _read_live(live: LiveTensor, chunks: list[Chunk]) -> np.ndarray:
     return _as_result(out, info.dtype)
 
 
-def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[tuple[str, np.ndarray]]:
-    """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order.
-
-    ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those (any tied alias
-    recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once and yielding
-    independent copies when multiple aliases are requested so callers can edit yielded arrays in place). Each parameter
-    is read to the host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models where this
-    rank holds every parameter whole all work and a replicated weight is read once; then its declared layout puts it in
-    canonical order. One parameter is held on the host at a time. Buffers are not parameters and are skipped. This is a
-    pure read (any subset of ranks may call it); FSDP modules left gathered must be resharded on every rank first."""
-    wanted = _validate_names(names)
-    check_fsdp_resharded(model)
-    params = [live for live in collect_model(model) if live.info.role == "param"]
+def _canonical_parameters_from_live(
+    params: list[LiveTensor], wanted: list[str] | None = None, *, preserve_order: bool = False
+) -> Iterator[tuple[str, np.ndarray]]:
     by_key = {live.key: live for live in params}
-    selected_keys, missing = _select([(live.key, live.info.live_keys) for live in params], MODEL_PREFIX, wanted)
+    selected_keys, missing = _select(
+        [(live.key, live.info.live_keys) for live in params], MODEL_PREFIX, wanted, preserve_order=preserve_order
+    )
     if missing:
         raise MissingKeyError(f"the model has no parameters named {missing}")
     selected = [(by_key[key], req_names) for key, req_names in selected_keys]
@@ -237,8 +344,35 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     local = set(local_coords())
     planned = [(live, req_names, _local_chunks(live, local)) for live, req_names in selected]
     for live, req_names, chunks in planned:
-        canonical = to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape)
-        yield from _yield_aliases(req_names, canonical)
+        yield from _yield_aliases(
+            req_names, to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape)
+        )
+
+
+def canonical_parameters(
+    model,
+    names: Iterable[str] | None = None,
+    *,
+    roles: Iterable[str] | None = ("param",),
+    preserve_order: bool = False,
+) -> Iterator[tuple[str, np.ndarray]]:
+    """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order (or
+    ``names`` order when ``preserve_order=True``; when multiple aliases of the same tied parameter are requested, they
+    are yielded together at the first requested alias's position so the weight is read once).
+
+    ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those (any tied alias
+    recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once and yielding
+    independent copies when multiple aliases are requested so callers can edit yielded arrays in place). Each parameter
+    is read to the host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models where this
+    rank holds every parameter whole all work and a replicated weight is read once; then its declared layout puts it in
+    canonical order. One parameter is held on the host at a time. By default ``roles=("param",)`` skips buffers; pass
+    ``roles=("param", "buffer")`` to include mapped buffers. This is a pure read (any subset of ranks may call it);
+    FSDP modules left gathered must be resharded on every rank first."""
+    allowed = _validate_roles(roles)
+    wanted = _validate_names(names, preserve_order=preserve_order)
+    check_fsdp_resharded(model)
+    live = [lt for lt in collect_model(model) if lt.info.role in allowed]
+    return _canonical_parameters_from_live(live, wanted, preserve_order=preserve_order)
 
 
 def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray:
@@ -267,35 +401,36 @@ def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray
     return out
 
 
-def _bf16_range(arr: np.ndarray) -> tuple[np.float32, np.float32]:
-    """Min and max of a non-empty bfloat16 array via float32 blocks, short-circuiting on NaN/Inf.
-
-    NumPy's min/max on ``ml_dtypes.bfloat16`` is unvectorised; widening to float32 is exact and keeps the temporary
-    bounded to ``_BF16_RANGE_BLOCK`` elements.
-    """
-    flat = arr.ravel(order="K") if (arr.flags.c_contiguous or arr.flags.f_contiguous) else arr.flat
-    lo = hi = None
-    for s in range(0, arr.size, _BF16_RANGE_BLOCK):
-        blk = flat[s : s + _BF16_RANGE_BLOCK].astype(np.float32)
-        blo, bhi = blk.min(), blk.max()
-        if not (np.isfinite(blo) and np.isfinite(bhi)):
-            return blo, bhi
-        if lo is None or blo < lo:
-            lo = blo
-        if hi is None or bhi > hi:
-            hi = bhi
-    assert lo is not None and hi is not None
-    return lo, hi
+_F16_EXP_MASK = 0x7C00
+_BF16_EXP_MASK = 0x7F80
 
 
-def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str) -> None:
+def _has_nonfinite_u16(arr: np.ndarray, exp_mask: int) -> bool:
+    """Fast NaN/Inf check for 16-bit floats (float16 ``0x7C00``, bfloat16 ``0x7F80``) via uint16 exponent-all-ones
+    test in bounded blocks, without widening to float32. Handles big-endian and strided views cleanly."""
+    u16 = np.dtype(np.uint16).newbyteorder(arr.dtype.byteorder)
+    raw = arr.view(u16)
+    mask = np.uint16(exp_mask)
+    if raw.flags.c_contiguous or raw.flags.f_contiguous:
+        flat = raw.ravel(order="K")
+        for s in range(0, raw.size, _CHUNK_BLOCK_ELEMS):
+            if np.any((flat[s : s + _CHUNK_BLOCK_ELEMS] & mask) == mask):
+                return True
+        return False
+    for chunk in _iter_bounded_chunks(raw, _CHUNK_BLOCK_ELEMS):
+        if np.any((chunk & mask) == mask):
+            return True
+    return False
+
+
+def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str, *, op_name: str = "assign_canonical") -> None:
     """Validate that ``arr`` can convert to the logical numpy dtype of ``target_dtype`` without silent overflow,
     non-finite values, or lossy cross-kind / float64 downcasts, without allocating a converted copy."""
     if target_dtype not in LOGICAL_DTYPES:
         supported = ", ".join(sorted(LOGICAL_DTYPES))
-        raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {target_dtype}")
+        raise DtypeMismatchError(f"{name}: {op_name} supports {supported} parameters, not {target_dtype}")
     target = np.dtype(LOGICAL_DTYPES[target_dtype])
-    native = arr.dtype if arr.dtype.byteorder in ("=", "|") else arr.dtype.newbyteorder("=")
+    native = native_dtype(arr.dtype)
     if target_dtype in _FLOAT_DTYPES:
         if native not in _FLOAT_INPUT_DTYPES:
             if np.issubdtype(native, np.floating):
@@ -305,13 +440,20 @@ def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str) -> None:
                 )
             raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {target_dtype}")
         if arr.size > 0:
+            # Finite float16 (max 65504) and bfloat16 both fit BF16 and F32, so only non-finites need checking.
+            if native == np.dtype(np.float16):
+                if _has_nonfinite_u16(arr, _F16_EXP_MASK):
+                    raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
+                return
+            if native == _BF16_DTYPE:
+                if _has_nonfinite_u16(arr, _BF16_EXP_MASK):
+                    raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
+                return
             with np.errstate(over="ignore", invalid="ignore"):
-                lo, hi = _bf16_range(arr) if native == _BF16_DTYPE else (arr.min(), arr.max())
+                lo, hi = arr.min(), arr.max()
                 if not (np.isfinite(lo) and np.isfinite(hi)):
                     raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
-                if native != target and not (
-                    np.isfinite(np.asarray(lo).astype(target)) and np.isfinite(np.asarray(hi).astype(target))
-                ):
+                if native != target and not range_fits_dtype(lo, hi, target):
                     raise DtypeMismatchError(
                         f"{name}: converting {arr.dtype} array to {target_dtype} overflows to non-finite values"
                     )
@@ -327,149 +469,603 @@ def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str) -> None:
             )
 
 
-def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
+def _extract_local_shards(
+    lt: LiveTensor, array: np.ndarray, local: set[tuple[int, ...]]
+) -> dict[tuple[int, ...], np.ndarray]:
+    """Cast canonical *array* to *lt*'s logical dtype, map to global device layout, and slice this rank's shards."""
+    info = lt.info
+    typed = array.astype(LOGICAL_DTYPES[info.dtype], copy=False)
+    global_array = from_canonical(typed, info.transform, info.global_shape)
+    del typed
+    carrier = _carrier(info.key, info.dtype)
+    local_chunks: list[Chunk] = []
+    seen_groups: set[tuple[int, ...]] = set()
+    for chunk in chunk_boxes(info.label, info.local_shape):
+        if chunk.mesh_coord in local and chunk.group not in seen_groups:
+            seen_groups.add(chunk.group)
+            local_chunks.append(chunk)
+    # Detach slices only when this rank holds a strict subset of shards so global_array can be freed before _place;
+    # when every shard is local, copying all shards would peak at 2x host RAM for zero benefit.
+    local_elems = sum(chunk.box.volume for chunk in local_chunks)
+    detach_slices = local_elems < global_array.size
+    shards: dict[tuple[int, ...], np.ndarray] = {}
+    for chunk in local_chunks:
+        part = global_array[chunk.box.slices()]
+        if detach_slices and part.size < global_array.size:
+            part = np.require(np.array(part, order="C", copy=True), requirements=["C", "A"])
+        else:
+            part = np.require(part, requirements=["C", "A"])
+        shards[chunk.group] = part.view(carrier)
+    return shards
+
+
+def _check_canonical_shape_compat(
+    name: str,
+    shape: tuple[int, ...],
+    canonical_shape: tuple[int, ...],
+    *,
+    allow_row_padding: bool = False,
+) -> bool:
+    """Validate *shape* against *canonical_shape* without inspecting or copying array data.
+
+    Returns ``False`` when *shape* reshapes directly into *canonical_shape* (omitted leading unit dims or 3-D stacked
+    interior unit dims), and ``True`` when trailing rows must be zero-padded up to *canonical_shape*.
+    """
+    match = _classify_canonical_shape(shape, canonical_shape, allow_row_padding=allow_row_padding)
+    if match == "mismatch":
+        raise ShapeMismatchError(f"{name}: a {list(shape)} array for a canonical {list(canonical_shape)}")
+    return match == "pad_rows"
+
+
+def _reshape_canonical_array(
+    name: str,
+    arr: np.ndarray,
+    canonical_shape: tuple[int, ...],
+    *,
+    allow_row_padding: bool = False,
+    dtype: Any = None,
+    needs_pad: bool | None = None,
+) -> np.ndarray:
+    """Validate *arr* against *canonical_shape* (supporting omitted leading unit dims, 3-D stacked interior unit dims,
+    and optional zero row-padding) and return an array of exact shape *canonical_shape* (and *dtype* when given)."""
+    if needs_pad is None:
+        needs_pad = _check_canonical_shape_compat(name, arr.shape, canonical_shape, allow_row_padding=allow_row_padding)
+    if not needs_pad:
+        typed = arr.astype(dtype, copy=False) if dtype is not None else arr
+        return typed.reshape(canonical_shape)
+    # Preallocate the padded target directly so dtype conversion + zero-padding allocate one target-sized buffer.
+    out_dtype = arr.dtype if dtype is None else dtype
+    out = np.zeros(canonical_shape, dtype=out_dtype)
+    squeezed = arr.reshape(arr.shape[-2:])
+    out.reshape(canonical_shape[-2:])[: squeezed.shape[0], :] = squeezed
+    return out
+
+
+def _array_bytes_crc(arr: np.ndarray, crc: int = 0) -> int:
+    """CRC32 of *arr*'s C-order bytes in bounded blocks (handles ``ml_dtypes.bfloat16`` and non-contiguous views)."""
+    if arr.size == 0 or arr.dtype.hasobject:
+        return crc
+    if arr.flags.c_contiguous:
+        return zlib.crc32(arr.reshape(-1).view(np.uint8), crc)
+    for chunk in _iter_bounded_chunks(arr, _CHUNK_BLOCK_ELEMS):
+        crc = zlib.crc32(np.ascontiguousarray(chunk).reshape(-1).view(np.uint8), crc)
+    return crc
+
+
+def _update_array_crc(crc: int, name: str, arr: np.ndarray) -> int:
+    """Fold ``(name, shape, dtype, raw bytes)`` into running *crc* without duplicating large arrays."""
+    crc = zlib.crc32(name.encode("utf-8"), crc)
+    crc = zlib.crc32(f":{arr.shape}:{arr.dtype}:".encode("utf-8"), crc)
+    return _array_bytes_crc(arr, crc)
+
+
+def _run_phase(
+    group,
+    name: str,
+    fn: Callable[[], Any],
+    note: Callable[[], str | None] | None = None,
+    *,
+    preserve_single_errors: bool = True,
+) -> Any:
+    """Coordinate *fn* across ranks under ``tt-run``; optionally preserve single-process exception types at size 1."""
+    return fn() if (preserve_single_errors and group.size == 1) else group.phase(name, fn, note=note)
+
+
+def _place_canonical_entries(
+    fsdp_states: list[Any],
+    entries: Iterable[tuple[str, LiveTensor, np.ndarray]],
+    *,
+    total: int,
+    group: Any,
+    wording: AssignWording,
+    phase_name: str,
+    preserve_single_errors: bool = False,
+    validate_and_reshape: Callable[[str, LiveTensor, np.ndarray], np.ndarray] | None = None,
+    on_complete: Callable[[list[str]], None] | None = None,
+    drain_when_empty: bool = False,
+) -> list[str]:
+    """Clear FSDP cached shards and place each ``(name, live_tensor, canonical_array)`` onto this rank's devices."""
+    placed: list[str] = []
+    local: set[tuple[int, ...]] = set()
+    partial_wording = _partial_failure_wording(wording)
+
+    def placed_note() -> str | None:
+        if not placed:
+            return None
+        return (
+            f"rank {group.rank} had {wording.past_verb} {len(placed)} of {total} {wording.item_noun}, so "
+            f"{_partly_restored_advice(_shares_mesh(local, mesh_device()), wording=partial_wording)}"
+        )
+
+    def place() -> None:
+        if not total:
+            if drain_when_empty:
+                for _ in entries:
+                    pass
+            return
+        for state in fsdp_states:
+            state._cached_shards.clear()
+            if hasattr(state, "drop_unfinished_backward"):
+                state.drop_unfinished_backward()
+        device = mesh_device()
+        local.update(local_coords())
+        shared_mesh = _shares_mesh(local, device)
+        current_name = "<stream>"
+        placing = False
+        try:
+            for name, lt, array in entries:
+                current_name = name
+                placing = False
+                if validate_and_reshape is not None:
+                    array = validate_and_reshape(name, lt, array)
+                shards = _extract_local_shards(lt, array, local)
+                del array
+                placing = True
+                _place(lt, shards, device, local)
+                del shards
+                placed.append(name)
+                check_label_unchanged(lt, "after set_value")
+                placing = False
+                current_name = f"the entry after {name}"
+            if on_complete is not None:
+                placing = False
+                current_name = "the end of the stream"
+                on_complete(placed)
+        except Exception as err:
+            _raise_partly_restored(
+                err,
+                current_name,
+                placed,
+                total,
+                shared_mesh,
+                placing,
+                wording=partial_wording,
+            )
+
+    _run_phase(group, phase_name, place, note=placed_note, preserve_single_errors=preserve_single_errors)
+    return placed
+
+
+def model_parameter_aliases(model, *, include_buffers: bool = False) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Return ``(param_names, name_to_primary)`` for *model* without resharding FSDP or reading device buffers.
+
+    ``param_names`` lists ``role == "param"`` FQNs in ``model.parameters()`` order; ``name_to_primary`` resolves every
+    primary name and tied alias (plus buffers when ``include_buffers=True``) to its primary FQN. Raises
+    ``LazyParameterError`` if any parameter is unmaterialized.
+    """
+    return collect_model_names(model, include_buffers=include_buffers)
+
+
+@dataclass(frozen=True)
+class RankAgreement:
+    """Multi-rank agreement payload checked via ``group.agree`` before FSDP resharding.
+
+    *what* describes what the ranks agree on in error messages, *state* is a JSON-serializable structure hashed across
+    ranks (validated even on single-process runs), and *shown* is the human-readable summary printed on disagreement.
+    """
+
+    what: str
+    state: Any
+    shown: Any = None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.what, what="RankAgreement.what")
+
+
+@dataclass(frozen=True)
+class CanonicalAssignPlan:
+    """Validated plan returned by a streaming loader's ``prepare`` callback for :func:`assign_canonical_stream`.
+
+    * ``target_names``: ordered, unique parameter/buffer names (primary FQNs or tied aliases) that ``stream`` will yield.
+    * ``stream``: zero-argument callable yielding ``(name, canonical_array)`` pairs one at a time.
+    * ``validate_model``: optional callback invoked with ``{primary_fqn: TensorInfo}`` after FSDP resharding and
+      unknown-name checks, and before clearing ``_cached_shards`` or writing any parameter.
+    * ``allow_row_padding``: parameter names permitted to be zero-padded along rows up to their canonical shape.
+    * ``agreement``: optional :class:`RankAgreement` verified across ranks before any FSDP reshard.
+    """
+
+    target_names: Iterable[str]
+    stream: Callable[[], Iterable[tuple[str, np.ndarray]]]
+    validate_model: Callable[[Mapping[str, TensorInfo]], None] | None = None
+    allow_row_padding: Iterable[str] = ()
+    agreement: RankAgreement | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "target_names",
+            _validate_common_names(
+                self.target_names,
+                source="CanonicalAssignPlan.target_names",
+                reject_duplicates=True,
+                reject_unordered_set=True,
+            ),
+        )
+        if not callable(self.stream):
+            raise TypeError(f"CanonicalAssignPlan.stream must be callable, got {type(self.stream).__name__}")
+        if self.validate_model is not None and not callable(self.validate_model):
+            raise TypeError(
+                f"CanonicalAssignPlan.validate_model must be callable or None, got {type(self.validate_model).__name__}"
+            )
+        object.__setattr__(
+            self,
+            "allow_row_padding",
+            _validate_common_names(
+                self.allow_row_padding,
+                source="CanonicalAssignPlan.allow_row_padding",
+                deduplicate=True,
+            ),
+        )
+        if self.agreement is not None and not isinstance(self.agreement, RankAgreement):
+            raise TypeError(
+                f"CanonicalAssignPlan.agreement must be a RankAgreement or None, got {type(self.agreement).__name__}"
+            )
+
+
+def _assign_canonical_stream(
+    model,
+    prepare: Callable[[ExitStack], CanonicalAssignPlan],
+    *,
+    roles: Iterable[str] | None,
+    wording: AssignWording | None,
+    ranks: Sequence[int] | None,
+    streaming: bool,
+    group: Group | None = None,
+) -> tuple[str, ...]:
+    resolved_group = _resolve_group(ranks, preserve_single_errors=streaming) if group is None else group
+    initial_op = wording.op if isinstance(wording, AssignWording) else "assign_canonical"
+
+    def check_arguments():
+        if wording is not None:
+            if not isinstance(wording, AssignWording):
+                raise TypeError(f"wording must be an AssignWording or None, got {type(wording).__name__}")
+            resolved_wording = wording
+        else:
+            resolved_wording = _DEFAULT_ASSIGN_WORDING
+        allowed_roles = _validate_roles(roles, label="model role names")
+        holding = mesh_holding() if resolved_group.subset else None
+        return resolved_wording, allowed_roles, holding
+
+    checked_args: tuple[AssignWording, frozenset[str]] | None = None
+    if resolved_group.subset:
+        resolved_wording, allowed_roles, holding = _run_phase(
+            resolved_group,
+            f"checking the arguments for {initial_op}",
+            check_arguments,
+            preserve_single_errors=streaming,
+        )
+        resolved_group.require_whole_meshes(holding)
+        checked_args = (resolved_wording, allowed_roles)
+
+    with ExitStack() as stack:
+
+        def prepare_and_check():
+            if checked_args is not None:
+                res_wording, roles_set = checked_args
+            else:
+                res_wording, roles_set, _ = check_arguments()
+            plan = prepare(stack)
+            if not isinstance(plan, CanonicalAssignPlan):
+                raise TypeError(f"prepare must return a CanonicalAssignPlan, got {type(plan).__name__}")
+            agree_hash = state_hash(plan.agreement.state) if plan.agreement is not None else None
+            return res_wording, roles_set, plan, agree_hash
+
+        resolved_wording, allowed_roles, plan, agree_hash = _run_phase(
+            resolved_group,
+            f"preparing {initial_op}",
+            prepare_and_check,
+            preserve_single_errors=streaming,
+        )
+        val_phase = f"validating the model for {resolved_wording.op}"
+        plc_phase = f"placing weights for {resolved_wording.op}"
+
+        if resolved_group.size > 1:
+            roles_mode = (sorted(allowed_roles), plan.agreement is not None, plan.validate_model is not None)
+            resolved_group.agree(
+                f"the roles and agreement mode for {resolved_wording.op}",
+                state_hash(roles_mode),
+                shown=roles_mode,
+            )
+            if plan.agreement is not None:
+                assert agree_hash is not None
+                resolved_group.agree(plan.agreement.what, agree_hash, shown=plan.agreement.shown)
+            targets_and_pad = (list(plan.target_names), sorted(plan.allow_row_padding))
+            resolved_group.agree(
+                f"the target names and row-padding options for {resolved_wording.op}",
+                state_hash(targets_and_pad),
+                shown=targets_and_pad,
+            )
+
+        def collect_and_validate():
+            fsdp_states = reshard_fsdp_modules(model)
+            live_tensors = [lt for lt in collect_model(model) if lt.info.role in allowed_roles]
+            by_name = alias_map(((lt.key, lt.info.live_keys, lt) for lt in live_tensors), MODEL_PREFIX)
+            infos = {lt.key[len(MODEL_PREFIX) :]: lt.info for lt in live_tensors}
+
+            target_live: dict[str, LiveTensor] = {}
+            seen_keys: dict[str, str] = {}
+            for name in plan.target_names:
+                lt = by_name.get(name)
+                if lt is None:
+                    continue
+                if lt.key in seen_keys:
+                    raise CheckpointError(
+                        f"{name} and {seen_keys[lt.key]} name the same tied parameter ({lt.key}); pass only one of them"
+                    )
+                seen_keys[lt.key] = name
+                primary = lt.key[len(MODEL_PREFIX) :]
+                check_canonical_fusion(lt.key, lt.info.transform, lt.info.tp_split, fused_name=lt.fused_name)
+                target_live[primary] = lt
+
+            pad_primaries: set[str] = set()
+            matched_pad: set[str] = set()
+            for name in plan.allow_row_padding:
+                lt = by_name.get(name)
+                if lt is None:
+                    continue
+                primary = lt.key[len(MODEL_PREFIX) :]
+                if primary not in target_live:
+                    raise ValueError(f"{name}: allow_row_padding names a parameter not in target_names")
+                pad_primaries.add(primary)
+                matched_pad.add(name)
+
+            matched_bytes = (
+                checked_payload(
+                    json.dumps({"targets": sorted(seen_keys.values()), "pad": sorted(matched_pad)}).encode(),
+                    "this rank's matched keys",
+                )
+                if resolved_group.size > 1
+                else b""
+            )
+            return fsdp_states, infos, by_name, target_live, pad_primaries, matched_bytes
+
+        fsdp_states, infos, by_name, target_live, pad_primaries, matched_bytes = _run_phase(
+            resolved_group, val_phase, collect_and_validate, preserve_single_errors=streaming
+        )
+
+        if resolved_group.size > 1:
+            gathered = resolved_group.gather(matched_bytes)
+
+            def judge() -> bytes | None:
+                if not resolved_group.is_coordinator:
+                    return None
+                union_targets: set[str] = set()
+                union_pad: set[str] = set()
+                for part in gathered:
+                    decoded = json.loads(part.decode("utf-8"))
+                    union_targets.update(decoded["targets"])
+                    union_pad.update(decoded["pad"])
+                unknown_targets = sorted(set(plan.target_names) - union_targets)
+                unknown_pad = sorted(set(plan.allow_row_padding) - union_pad)
+                if unknown_pad and not unknown_targets:
+                    raise ValueError(f"allow_row_padding names parameters the model does not have: {unknown_pad}")
+                return checked_payload(json.dumps(unknown_targets).encode(), "the unexpected keys")
+
+            unknown_targets = json.loads(
+                resolved_group.broadcast(resolved_group.phase("judging the unexpected keys", judge))
+            )
+            unknown_pad: list[str] = []
+        else:
+            unknown_targets = sorted(name for name in plan.target_names if name not in by_name)
+            unknown_pad = sorted(name for name in plan.allow_row_padding if name not in by_name)
+        if unknown_targets:
+            raise UnexpectedKeyError(f"the model has no parameters named {unknown_targets}")
+        if unknown_pad:
+            raise ValueError(f"allow_row_padding names parameters the model does not have: {unknown_pad}")
+
+        if plan.validate_model is not None:
+            _run_phase(
+                resolved_group,
+                val_phase,
+                lambda: plan.validate_model(infos),
+                preserve_single_errors=streaming,
+            )
+
+        declared_targets = frozenset(plan.target_names)
+        expected_targets = plan.target_names
+        stream_index = 0
+        seen_placed: set[str] = set()
+        stream_crc = [0]
+        check_stream_crc = resolved_group.size > 1 and streaming
+
+        def resolved_stream() -> Iterator[tuple[str, LiveTensor, np.ndarray]]:
+            nonlocal stream_index
+            it = iter(plan.stream())
+            while True:
+                try:
+                    raw_name, raw_array = next(it)
+                except StopIteration:
+                    return
+                if not isinstance(raw_name, str) or raw_name not in declared_targets:
+                    del raw_array
+                    raise UnexpectedKeyError(f"{raw_name}: not declared in target_names")
+                if check_stream_crc:
+                    stream_crc[0] = _update_array_crc(stream_crc[0], raw_name, np.asarray(raw_array))
+                lt = by_name.get(raw_name)
+                if lt is not None:
+                    primary = lt.key[len(MODEL_PREFIX) :]
+                    if primary in seen_placed:
+                        del raw_array
+                        raise CheckpointError(f"{raw_name}: parameter ({primary}) yielded twice")
+                if streaming:
+                    if stream_index >= len(expected_targets) or raw_name != expected_targets[stream_index]:
+                        expected = expected_targets[stream_index] if stream_index < len(expected_targets) else "<end>"
+                        del raw_array
+                        raise CheckpointError(f"{raw_name}: yielded out of target_names order (expected {expected})")
+                    stream_index += 1
+                if lt is None:
+                    del raw_array
+                    continue
+                seen_placed.add(primary)
+                # Drop this frame's reference to raw_array before yielding so _place_canonical_entries can free it.
+                box = [raw_array]
+                del raw_array
+                yield primary, lt, box.pop()
+
+        def validate_and_reshape(primary: str, lt: LiveTensor, raw_array: np.ndarray) -> np.ndarray:
+            info = lt.info
+            arr = np.asarray(raw_array)
+            pad = primary in pad_primaries
+            needs_pad = _check_canonical_shape_compat(primary, arr.shape, info.canonical_shape, allow_row_padding=pad)
+            _check_assign_dtype(primary, arr, info.dtype, op_name=resolved_wording.op)
+            return _reshape_canonical_array(
+                primary, arr, info.canonical_shape, dtype=LOGICAL_DTYPES[info.dtype], needs_pad=needs_pad
+            )
+
+        def check_complete(placed_names: list[str]) -> None:
+            if missing := sorted(set(target_live) - set(placed_names)):
+                raise MissingKeyError(f"{resolved_wording.op}: stream ended without yielding {missing}")
+
+        placed = _place_canonical_entries(
+            fsdp_states,
+            resolved_stream(),
+            total=len(target_live),
+            group=resolved_group,
+            wording=resolved_wording,
+            phase_name=plc_phase,
+            preserve_single_errors=streaming,
+            validate_and_reshape=validate_and_reshape if streaming else None,
+            on_complete=check_complete,
+            drain_when_empty=streaming,
+        )
+        if check_stream_crc:
+            # 31-bit non-negative CRC, matching crc31.
+            resolved_group.agree(
+                f"the streamed tensor contents for {resolved_wording.op} "
+                "(weights were already placed on disagreeing ranks; reload or restart)",
+                stream_crc[0] & 0x7FFFFFFF,
+            )
+    return tuple(placed)
+
+
+def assign_canonical_stream(
+    model,
+    prepare: Callable[[ExitStack], CanonicalAssignPlan],
+    *,
+    roles: Iterable[str] | None = ("param",),
+    wording: AssignWording | None = None,
+    ranks: Sequence[int] | None = None,
+) -> tuple[str, ...]:
+    """Stream canonical arrays into *model* with upfront validation, single FSDP reshard, per-parameter placement,
+    partial-failure advice, and multi-rank ``tt-run`` coordination.
+
+    *prepare* receives an :class:`ExitStack` (closed on return or error) and runs **before** any FSDP reshard so
+    format-level validation (file existence, headers, shapes, tied weights) leaves the live model untouched on failure.
+    ``roles`` selects which model tensor roles are matched (``"param"``, ``"buffer"``, or ``None`` for both). Pass
+    *wording* (:class:`AssignWording`) to customize user-facing phase names and partial-failure advice.
+
+    Collective under ``tt-run``: every listed rank (every rank of the context when *ranks* is ``None``) must call
+    ``assign_canonical_stream`` with matching plan/agreement inputs (e.g. ``ranks=[0]`` when only rank 0 owns a whole
+    mesh). When running with more than one rank, streamed
+    tensor contents are verified across ranks via a running CRC32 after placement, and any non-``CheckpointError``
+    exception raised in *prepare*, *validate_model*, or placement (such as ``TypeError``, ``ValueError``,
+    ``FileNotFoundError``, ``RuntimeError``, or ``OSError``) is wrapped in ``CheckpointError`` on every rank (preserving
+    the original exception as ``__cause__`` on failing ranks). On a single process (or single-rank ``ranks=[r]``),
+    exceptions raised before any parameter is placed propagate directly, while failures after at least one parameter has
+    been placed wrap into ``CheckpointError`` to carry partial-update advice.
+    """
+    return _assign_canonical_stream(
+        model,
+        prepare,
+        roles=roles,
+        wording=wording,
+        ranks=ranks,
+        streaming=True,
+    )
+
+
+def assign_canonical(model, arrays: Mapping[str, np.ndarray], *, ranks: Sequence[int] | None = None) -> None:
     """Write canonical ``arrays`` (``{name: array}``, names as ``model.parameters()`` gives them, or any tied alias
     recorded in ``live_keys``) into the live ``model``: the inverse of ``canonical_parameters``. Each array is laid out
     for its parameter's parallelism (a fused weight's segments interleaved per TP shard, a padded vocab with zero
     padding rows) and distributed as the parameter is, every device getting its own piece. Lower-rank arrays with
-    omitted leading size-1 dimensions (e.g. ``(out, in)`` for a ``[1, 1, out, in]`` weight) are reshaped to the
-    parameter's canonical shape. Supports every checkpointable parameter dtype (``NUMPY_CARRIERS``): floating
-    parameters (``BF16``, ``F32``) accept ``bfloat16``, ``float16`` and ``float32`` arrays and refuse ``float64``
-    downcasts, integer/bool arrays, non-finite inputs, and conversions that overflow to non-finite values; integer
-    parameters accept integer arrays whose values fit in the target range. Every array is checked before any parameter
-    is written, so each rank holds every array, whole, in host memory until the call returns; to bound that for a full
-    model, assign the parameters in batches (each call is a collective).
+    omitted leading size-1 dimensions (e.g. ``(out, in)`` for a ``[1, 1, out, in]`` weight) and 3-D stacked arrays
+    ``(D, rows, cols)`` for ``(D, 1, ..., rows, cols)`` parameters are reshaped to the parameter's canonical shape.
+    Supports every checkpointable parameter dtype (``NUMPY_CARRIERS``): floating parameters (``BF16``, ``F32``) accept
+    ``bfloat16``, ``float16`` and ``float32`` arrays and refuse ``float64`` downcasts, integer/bool arrays, non-finite
+    inputs, and conversions that overflow to non-finite values; integer parameters accept integer arrays whose values
+    fit in the target range. Every array is checked before any parameter is written, so each rank holds every array,
+    whole, in host memory until the call returns; to bound that for a full model, assign the parameters in batches
+    (each call is a collective).
 
-    Collective under ``tt-run``: every rank must call ``assign_canonical`` with the same ``(name, shape, dtype)``
-    arrays and equal values in the same order; ranks agree on a hash of that list (including a CRC32 of each array's
-    bytes when running with more than one rank) before any FSDP reshard or device write. Unknown names are judged over
-    the union of ranks (supporting multi-mesh and pipeline worlds where ranks hold different parameters), and each rank
-    places only the parameters it holds."""
-    group = current_group()
+    Collective under ``tt-run``: every listed rank (every rank of the context when *ranks* is ``None``) must call
+    ``assign_canonical`` with the same ``(name, shape, dtype)`` arrays and equal values in the same order (e.g.
+    ``ranks=[0]``); the listed ranks agree on a
+    hash of that list (including a CRC32 of each array's bytes when running with more than one rank) before any FSDP
+    reshard or device write. Unknown names are judged over the union of ranks (supporting multi-mesh and pipeline worlds
+    where ranks hold different parameters), and each rank places only the parameters it holds."""
+    group = current_group(ranks)
+    converted: dict[str, np.ndarray] = {}
+    canonical: dict[str, np.ndarray] = {}
 
-    def check_arrays() -> tuple[dict[str, np.ndarray], list[tuple], int]:
-        converted: dict[str, np.ndarray] = {}
+    def prepare(_stack: ExitStack) -> CanonicalAssignPlan:
+        if not isinstance(arrays, Mapping):
+            raise TypeError(f"arrays must be a mapping of parameter names to arrays, got {type(arrays).__name__}")
         signature: list[tuple] = []
         for name, array in arrays.items():
             if not isinstance(name, str):
                 raise TypeError(f"parameter names must be str, not {type(name).__name__}")
             arr = np.asarray(array)
             converted[name] = arr
-            # Bytes through a uint8 view: ml_dtypes' bfloat16 has no buffer protocol.
-            crc = (
-                zlib.crc32(np.ascontiguousarray(arr).reshape(-1).view(np.uint8))
-                if group.size > 1 and not arr.dtype.hasobject
-                else 0
-            )
+            crc = _array_bytes_crc(arr) if group.size > 1 else 0
             signature.append((name, arr.shape, str(arr.dtype), crc))
-        return converted, signature, state_hash(signature)
+        if "" in converted:
+            raise UnexpectedKeyError("the model has no parameters named ['']")
 
-    converted, signature, sig_hash = group.phase("checking the arrays", check_arrays)
-    group.agree(
-        "the arrays to assign (names, shapes, dtypes and values, in order)",
-        sig_hash,
-        shown=signature,
-    )
+        def validate_arrays(infos: Mapping[str, TensorInfo]) -> None:
+            by_alias = alias_map(
+                ((f"{MODEL_PREFIX}{primary}", info.live_keys, primary) for primary, info in infos.items()),
+                MODEL_PREFIX,
+            )
+            for name, arr in converted.items():
+                primary = by_alias.get(name)
+                if primary is None:
+                    continue
+                info = infos[primary]
+                canonical_arr = _reshape_canonical_array(name, arr, info.canonical_shape)
+                _check_assign_dtype(name, arr, info.dtype)
+                canonical[name] = canonical_arr
 
-    def collect_and_validate():
-        fsdp_states = reshard_fsdp_modules(model)
-        by_name = alias_map(
-            ((lt.key, lt.info.live_keys, lt) for lt in collect_model(model) if lt.info.role == "param"),
-            MODEL_PREFIX,
-        )
-        live: dict[str, LiveTensor] = {}
-        canonical: dict[str, np.ndarray] = {}
-        seen_keys: dict[str, str] = {}
-        for name, arr in converted.items():
-            lt = by_name.get(name)
-            if lt is None:
-                continue
-            if lt.key in seen_keys:
-                raise CheckpointError(
-                    f"{name} and {seen_keys[lt.key]} name the same tied parameter ({lt.key}); pass only one of them"
-                )
-            seen_keys[lt.key] = name
-            info = lt.info
-            check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
-            if (
-                arr.ndim > len(info.canonical_shape)
-                or (1,) * (len(info.canonical_shape) - arr.ndim) + arr.shape != info.canonical_shape
-            ):
-                raise ShapeMismatchError(
-                    f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}"
-                )
-            _check_assign_dtype(name, arr, info.dtype)
-            live[name] = lt
-            canonical[name] = arr.reshape(info.canonical_shape)
-        matched = checked_payload(json.dumps(sorted(canonical)).encode(), "this rank's matched keys")
-        return fsdp_states, live, canonical, matched
-
-    fsdp_states, live, canonical, matched_bytes = group.phase(
-        "validating the arrays against the model", collect_and_validate
-    )
-    gathered = group.gather(matched_bytes)
-
-    def judge() -> bytes | None:
-        if not group.is_coordinator:
-            return None
-        union_held = {name for part in gathered for name in json.loads(part.decode("utf-8"))}
-        unknown = sorted(set(converted) - union_held)
-        return checked_payload(json.dumps(unknown).encode(), "the unexpected keys")
-
-    unknown = json.loads(group.broadcast(group.phase("judging the unexpected keys", judge)))
-    if unknown:
-        raise UnexpectedKeyError(f"the model has no parameters named {unknown}")
-
-    placed: list[str] = []
-    local: set[tuple[int, ...]] = set()
-    total = len(canonical)
-
-    def placed_note() -> str | None:
-        if not placed:
-            return None
-        return (
-            f"rank {group.rank} had updated {len(placed)} of {total} parameters, so "
-            f"{_partly_restored_advice(_shares_mesh(local, mesh_device()), wording=_ASSIGN_WORDING)}"
+        return CanonicalAssignPlan(
+            target_names=tuple(converted),
+            stream=lambda: canonical.items(),
+            validate_model=validate_arrays,
+            agreement=RankAgreement(
+                what="the arrays to assign (names, shapes, dtypes and values, in order)",
+                state=signature,
+                shown=signature,
+            ),
         )
 
-    def place() -> None:
-        if not canonical:
-            return
-        for state in fsdp_states:
-            state._cached_shards.clear()
-        device = mesh_device()
-        local.update(local_coords())
-        shared_mesh = _shares_mesh(local, device)
-        for name, array in canonical.items():
-            lt = live[name]
-            info = lt.info
-            placing = False
-            try:
-                typed = array.astype(LOGICAL_DTYPES[info.dtype], copy=False)
-                global_array = from_canonical(typed, info.transform, info.global_shape)
-                carrier = _carrier(info.key, info.dtype)
-                shards: dict[tuple[int, ...], np.ndarray] = {}
-                for chunk in chunk_boxes(info.label, info.local_shape):
-                    if chunk.mesh_coord in local and chunk.group not in shards:
-                        shards[chunk.group] = np.require(
-                            global_array[chunk.box.slices()], requirements=["C", "A"]
-                        ).view(carrier)
-                placing = True
-                _place(lt, shards, device, local)
-                placed.append(name)
-                check_label_unchanged(lt, "after set_value")
-            except Exception as err:
-                _raise_partly_restored(
-                    err,
-                    name,
-                    placed,
-                    total,
-                    shared_mesh,
-                    placing,
-                    wording=_ASSIGN_WORDING,
-                )
-
-    group.phase("placing the parameters", place, note=placed_note)
+    _assign_canonical_stream(
+        model,
+        prepare,
+        roles=("param",),
+        wording=_DEFAULT_ASSIGN_WORDING,
+        ranks=None,
+        streaming=False,
+        group=group,
+    )
 
 
 def _read_chunks(ckpt_dir: str, index: Index, entry: Entry, files: dict[int, tuple[int, int, str]]) -> np.ndarray:
@@ -492,32 +1088,21 @@ def _read_chunks(ckpt_dir: str, index: Index, entry: Entry, files: dict[int, tup
     return _as_result(out, entry.dtype)
 
 
-def iter_canonical(
+def _iter_canonical_from_index(
     ckpt_dir: str,
+    index: Index,
+    *,
     prefix: str = MODEL_PREFIX,
     role: str | None | _DefaultRole = _DEFAULT_ROLE,
-    names: Iterable[str] | None = None,
+    wanted: list[str] | None = None,
+    preserve_order: bool = False,
 ) -> Iterator[tuple[str, np.ndarray]]:
-    """``(key without prefix, canonical array)`` for every entry whose key starts with ``prefix`` and matches ``role``,
-    in sorted key order, read on the host with no device. When ``role`` is omitted, it defaults to ``"param"`` for
-    ``model/`` prefixes (skipping buffers and optimizer state) and ``None`` for other prefixes (such as
-    ``"optimizer/"``), except when ``names`` is given, in which case named keys are looked up across every role.
-    Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``, ``"buffer"`` or
-    ``"optimizer_state"`` filters to that role (including when ``names`` is given). ``names`` (keys without the prefix,
-    including tied aliases recorded in ``live_keys``, reading the entry once and yielding independent copies when
-    multiple aliases are requested) keeps only those; naming one the checkpoint lacks raises ``MissingKeyError`` before
-    anything is read. The index is read once; each entry's bytes are read only when it is reached, and entries left out
-    are never read. One array is held at a time."""
     if role is _DEFAULT_ROLE:
         # Named keys are looked up in every role; the default role only trims a full listing.
         default_role = "param" if prefix.startswith(MODEL_PREFIX) else None
-        effective_role: str | None = None if names is not None else default_role
+        effective_role: str | None = None if wanted is not None else default_role
     else:
-        if role is not None and (not isinstance(role, str) or role not in _VALID_ROLES):
-            raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
         effective_role = role
-    wanted = _validate_names(names)
-    index = read_index(ckpt_dir)
     keys = [
         key
         for key in sorted(index.entries)
@@ -527,7 +1112,9 @@ def iter_canonical(
             or (wanted is not None and any(alias.startswith(prefix) for alias in index.entries[key].live_keys))
         )
     ]
-    selected, missing = _select([(key, index.entries[key].live_keys) for key in keys], prefix, wanted)
+    selected, missing = _select(
+        [(key, index.entries[key].live_keys) for key in keys], prefix, wanted, preserve_order=preserve_order
+    )
     if missing:
         of_role = f" of role {effective_role!r}" if effective_role is not None else ""
         raise MissingKeyError(f"the checkpoint has no {prefix!r} entries{of_role} named {missing}")
@@ -540,10 +1127,42 @@ def iter_canonical(
     try:
         for key, req_names in selected:
             entry = index.entries[key]
-            canonical = to_canonical(
-                _read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape
+            yield from _yield_aliases(
+                req_names,
+                to_canonical(_read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape),
             )
-            yield from _yield_aliases(req_names, canonical)
     finally:
         for fd, _, _ in files.values():
             os.close(fd)
+
+
+def iter_canonical(
+    ckpt_dir: str,
+    prefix: str = MODEL_PREFIX,
+    role: str | None | _DefaultRole = _DEFAULT_ROLE,
+    names: Iterable[str] | None = None,
+    *,
+    preserve_order: bool = False,
+    index: Index | None = None,
+) -> Iterator[tuple[str, np.ndarray]]:
+    """``(key without prefix, canonical array)`` for every entry whose key starts with ``prefix`` and matches ``role``,
+    in sorted key order (or ``names`` order when ``preserve_order=True``; when multiple aliases of the same tied
+    parameter are requested, they are yielded together at the first requested alias's position so the entry is read
+    once), read on the host with no device. When
+    ``role`` is omitted, it defaults to ``"param"`` for ``model/`` prefixes (skipping buffers and optimizer state) and
+    ``None`` for other prefixes (such as ``"optimizer/"``), except when ``names`` is given, in which case named keys
+    are looked up across every role. Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``,
+    ``"buffer"`` or ``"optimizer_state"`` filters to that role (including when ``names`` is given). ``names`` (keys
+    without the prefix, including tied aliases recorded in ``live_keys``, reading the entry once and yielding
+    independent copies when multiple aliases are requested) keeps only those; naming one the checkpoint lacks raises
+    ``MissingKeyError`` before anything is read. Pass a pre-read *index* to avoid reading ``index.json`` twice. Each
+    entry's bytes are read only when it is reached, and entries left out are never read. One array is held at a time."""
+    if role is not _DEFAULT_ROLE and role is not None and (not isinstance(role, str) or role not in _VALID_ROLES):
+        raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
+    if index is not None and not isinstance(index, Index):
+        raise TypeError(f"index must be an Index or None, got {type(index).__name__}")
+    wanted = _validate_names(names, preserve_order=preserve_order)
+    resolved_index = read_index(ckpt_dir) if index is None else index
+    return _iter_canonical_from_index(
+        ckpt_dir, resolved_index, prefix=prefix, role=role, wanted=wanted, preserve_order=preserve_order
+    )

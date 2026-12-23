@@ -3,8 +3,9 @@
 
 """Which MoE a prefill block builds: TtMoe or the MoE block's C++ ops (ttnn.experimental.moe_block).
 
-The model's adapter decides (PrefillModelAdapter.moe_impl, "ttmoe" by default); a caller's ``moe_impl`` ("block" /
-"ttmoe"), else $MOE_IMPL, overrides it. Everything the block needs of a model comes through its adapter: its dims
+The adapter selects the implementation. MOE_IMPL cannot switch block adapters to TtMoe.
+Cache builders and synthetic tests can explicitly request moe_impl="ttmoe".
+Everything the block needs of a model comes through its adapter: its dims
 from the adapter's model_config (moe_block_dims), the non-routed weights from moe_block_nonrouted_weights, the routed
 experts from the TtMoe tensorbin cache (moe_block_routed_cache, else the caller's cache_path) and the persistent words'
 slab from moe_block_words_slab. Nothing here names a model.
@@ -58,9 +59,12 @@ def moe_block_words_slab(model=None) -> int:
 
 def moe_impl_of(model=None, moe_impl: Optional[str] = None) -> str:
     """ "block" or "ttmoe" for a model (its adapter, or its config class)."""
-    choice = moe_impl or os.environ.get("MOE_IMPL")
+    choice = moe_impl
     if not choice:
-        choice = getattr(model_adapter(model), "moe_impl", None) or TTMOE
+        default = getattr(model_adapter(model), "moe_impl", None) or TTMOE
+        choice = os.environ.get("MOE_IMPL") or default
+        if default == BLOCK and choice == TTMOE:
+            raise ValueError("This model runs on the MoE block only. Unset MOE_IMPL=ttmoe.")
     assert choice in (
         BLOCK,
         TTMOE,
@@ -68,6 +72,10 @@ def moe_impl_of(model=None, moe_impl: Optional[str] = None) -> str:
     return choice
 
 
+# (softmax: the scores are softmax(logits) over every expert, the top-k of them renormalized - Mistral Large 4's router,
+# which has no score correction bias. The block's exp is unshifted: exact while a token's top-k logits stay inside
+# fp32 exp's range, (-87.3, 88.7). Measured on Mistral Large 4 over both vLLM golden traces (8192 rows each, all 71 MoE
+# layers): logits within [-8.5, 11.0], every token's top-1 logit at least 0.01)
 _SCORE_FUNCS = {"sigmoid": "Sigmoid", "sqrtsoftplus": "SqrtSoftplus", "softmax": "Softmax"}
 
 
@@ -90,7 +98,7 @@ def _expert_activation(cfg, name: str):
 def moe_block_dims(model):
     """(MoEModelDims, the routed experts' activation name) of a model (its adapter, or a config class), all from the
     config's fields: NUM_ROUTED_EXPERTS, NUM_EXPERTS_PER_TOKEN, EMB_SIZE, MOE_INTERMEDIATE_SIZE; the router's SCORE_FUNC
-    (default sigmoid) and ROUTE_SCALE; the shared expert's SHARED_EXPERT_INTERMEDIATE_SIZE (default
+    (sigmoid by default, sqrtsoftplus or softmax) and ROUTE_SCALE; the shared expert's SHARED_EXPERT_INTERMEDIATE_SIZE (default
     MOE_INTERMEDIATE_SIZE x NUM_SHARED_EXPERTS); ROUTED_EXPERT_ACTIVATION / SHARED_EXPERT_ACTIVATION (default silu, with
     their parameters); a latent MoE's ROUTED_EXPERT_HIDDEN_SIZE and LATENT_MOE_USE_NORM."""
     cfg = model_config_of(model)

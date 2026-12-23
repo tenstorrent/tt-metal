@@ -13,7 +13,7 @@ from tt_py_test_utils_common.perf.benchmarking_utils import BenchmarkProfiler
 from tracy import signpost
 
 from tests.ttnn.utils_for_testing import assert_equal, assert_allclose, assert_with_pcc, assert_with_ulp
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
@@ -446,11 +446,6 @@ def test_deepseek_v3_mla_tilize_trace_mode(
       - INTERLEAVED: no sharding
       - WIDTH_SHARDED: width-wise sharding configuration as defined by the test's shard_spec
     """
-    # Both variants are failing in CI:
-    #   interleaved  — TT_FATAL: trace buffers (4112384B) exceed trace_region_size (1671168B)
-    #   width_sharded — TT_FATAL: not on_dispatch_core (program.cpp:146)
-    # Tracked in: https://github.com/tenstorrent/tt-metal/issues/50679
-    pytest.skip(f"Skipping {memory_config_type} variant: known CI failure — #50679")
     torch.manual_seed(2003)
 
     # Create random tensor for input
@@ -466,11 +461,12 @@ def test_deepseek_v3_mla_tilize_trace_mode(
 
     # Configure memory config based on type
     if memory_config_type == "width_sharded":
-        # WIDTH_SHARDED: grid=[{x:1,y:0}-{x:4,y:1}], shape=[32, 2048], ROW_MAJOR
-        # Avoid column 0 which contains dispatch cores when dispatch_core_axis=COL
-        # 8 cores (4x2 grid), each processes 16384/8 = 2048 width
+        # WIDTH_SHARDED, ROW_MAJOR. Core grids are derived from the device (row-wise from the
+        # compute grid) so harvested devices (e.g. BH p100/p150 with COL dispatch) work too.
+        # Input: 8 cores, each processes 16384/8 = 2048 width -> shard [32, 2048]
+        grid_size = device.compute_with_storage_grid_size()
         shard_spec = ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(1, 0), ttnn.CoreCoord(4, 1))}),
+            ttnn.num_cores_to_corerangeset(8, grid_size, row_wise=True),
             [32, 2048],
             ttnn.ShardOrientation.ROW_MAJOR,
         )
@@ -479,8 +475,9 @@ def test_deepseek_v3_mla_tilize_trace_mode(
             ttnn.BufferType.L1,
             shard_spec,
         )
+        # Output: 16 cores, each 1024 wide -> shard [32, 1024]
         shard_spec = ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 1))}),
+            ttnn.num_cores_to_corerangeset(16, grid_size, row_wise=True),
             [32, 1024],
             ttnn.ShardOrientation.ROW_MAJOR,
         )

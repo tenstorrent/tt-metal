@@ -82,12 +82,12 @@ def owner_positions(
     return owned[keep], sp_row * rows_per_sp_row + pos[keep]
 
 
-def moe_routing(ffn, block, rows: int) -> torch.Tensor:
-    """The routing of the MoE block's last call as checkpoint expert ids ``[rows, 16]`` int64 in the chunk's token
-    order.
+def moe_routing(ffn, block, rows: int, *, top_k: int = MOE_TOP_K, num_experts: int = MOE_NUM_EXPERTS) -> torch.Tensor:
+    """The routing of the MoE block's last call as checkpoint expert ids ``[rows, top_k]`` int64 in the chunk's token
+    order (``top_k`` and ``num_experts`` default to K3.1's 16 of 896).
 
-    ``block.last_head.routing_rows`` holds, on each chip, its owner rows: per token 16 expert ids (block order) then
-    16 bf16 weights as uint16 words (``router_common.hpp routing_rows``). The chip at SP row r, TP column p
+    ``block.last_head.routing_rows`` holds, on each chip, its owner rows: per token top_k expert ids (block order) then
+    top_k bf16 weights as uint16 words (``router_common.hpp routing_rows``). The chip at SP row r, TP column p
     (``shard_grid``) is the block's chip (r, p); ``owner_positions`` places its owner rows in the chunk. Block expert b
     is checkpoint expert ``block_order_perm[b]``."""
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import block_order_perm
@@ -98,16 +98,16 @@ def moe_routing(ffn, block, rows: int) -> torch.Tensor:
     sp, tp = (R, C) if sp_axis == 0 else (C, R)
     chunk = block.resources.config.chunk_tokens
     assert block.splits == 1, f"the routing rows hold the last of {block.splits} splits only"
-    words = torch.full((chunk, 2 * MOE_TOP_K), -1, dtype=torch.int64)
+    words = torch.full((chunk, 2 * top_k), -1, dtype=torch.int64)
     for r, row in enumerate(shard_grid(mesh, block.last_head.routing_rows, sp_axis)):
         for p, shard in enumerate(row):
             owned, pos = owner_positions(
                 r, p, rows_per_sp_row=chunk // sp, pad_rows=block.pad_rows, row_blocks=block.row_blocks, tp=tp
             )
-            words[pos] = (shard.to(torch.int64).reshape(-1, 2 * MOE_TOP_K) & 0xFFFF)[owned]
+            words[pos] = (shard.to(torch.int64).reshape(-1, 2 * top_k) & 0xFFFF)[owned]
     assert (words[:rows] >= 0).all(), "a chunk row no chip's routing rows hold"
-    perm = block_order_perm(mesh, MOE_NUM_EXPERTS // (R * C), sp_axis)
-    return perm[words[:rows, :MOE_TOP_K]]
+    perm = block_order_perm(mesh, num_experts // (R * C), sp_axis)
+    return perm[words[:rows, :top_k]]
 
 
 class KimiK31MoeBlock:

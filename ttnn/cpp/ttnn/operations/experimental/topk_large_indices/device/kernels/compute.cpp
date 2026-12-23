@@ -6,10 +6,9 @@
 // build time from the physical width. Compiling both behind a runtime branch does not fit: under watcher and
 // assert builds this kernel comes close to the kernel config buffer it shares with the reader and the writer.
 //
-// Outlining shared code enlarges this kernel rather than shrinking it: the topk_xl MOP and replay-buffer
-// programming folds constants hard at each call site, so one generic copy is bigger than several specialised
-// ones. Delete a path with a compile-time argument instead. The exception is arm_untilize_pack, out of line in
-// two-level programs: every call site passes the same constants, so one copy folds them as well.
+// Keep the sort and replay programming specialized so the LLK can fold its constants.
+// The staged and single-level paths share the same survivor transfers and final index
+// conversion. Keep one copy of those operations in the two-level program.
 
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
@@ -372,52 +371,18 @@ FORCE_INLINE void reduce_segmented_row(
     }
 }
 
-// The partner's unfused survivor lands as raw 32-bit words (values and indices) and merges into ours.
-template <uint32_t K>
-FORCE_INLINE void merge_landed_survivor(CircularBuffer& landing, uint32_t input_cb) {
-    constexpr uint32_t survivor_tiles = 2 * tiles_per_sequence<K>;
-    // The receiver always merges into slot zero and always ends descending: it writes the row itself.
-    constexpr uint32_t survivor_slot = 0;
-    const uint32_t landing_cb = landing.get_cb_id();
-    const uint32_t incoming_slot = survivor_slot + survivor_tiles;
-
-    landing.wait_front(survivor_tiles);
-    reconfig_data_format_srca(landing_cb);
-    copy_init(landing_cb);
-    for (uint32_t tile = 0; tile < survivor_tiles; ++tile) {
-        copy_tile(landing_cb, tile, incoming_slot + tile);
+// A join restores a contiguous sequence of DEST tiles from the landing or accumulator CB.
+__attribute__((noinline, noclone)) void load_survivor(uint32_t cb, uint32_t slot, uint32_t tiles) {
+    copy_init(cb);
+    for (uint32_t tile = 0; tile < tiles; ++tile) {
+        copy_tile(cb, tile, slot + tile);
     }
-    landing.pop_front(survivor_tiles);
-    // The integer landing format leaves the FPU in int math; the rebuild transposes need the float path.
-    reconfig_data_format_srca(input_cb);
-
-    topk_xl_init<K, false>();
-    topk_xl_merge<K, false>(survivor_slot);
-    topk_xl_rebuild<K, false>(survivor_slot, false);
 }
 
-// The fused join: both halves arrive fused ([bf16 value | u16 stamp], row-global stamps), so the fused compare
-// orders equal values by stamp exactly as one core reducing the whole row does. The unfused merge above compares
-// values only, which returned tied keys of a split row in a different order (#63408). Only a row of at most 32
-// chunks has unique stamps; the receiver then decodes the joined survivor once.
+// Both the staged join and the last split row put the two halves in the same DEST slots.
 template <uint32_t K>
-FORCE_INLINE void merge_landed_fused_survivor(CircularBuffer& landing, uint32_t input_cb) {
-    constexpr uint32_t survivor_tiles = 2 * tiles_per_sequence<K>;
+__attribute__((noinline)) void merge_fused_halves() {
     constexpr uint32_t survivor_slot = 0;
-    // A fused survivor is one sequence, so its merge operand sits one sequence away.
-    constexpr uint32_t incoming_slot = survivor_slot + tiles_per_sequence<K>;
-    const uint32_t landing_cb = landing.get_cb_id();
-
-    // The hand-off is sized for an unfused survivor; a fused one fills only its first sequence.
-    landing.wait_front(survivor_tiles);
-    reconfig_data_format_srca(landing_cb);
-    copy_init(landing_cb);
-    for (uint32_t tile = 0; tile < tiles_per_sequence<K>; ++tile) {
-        copy_tile(landing_cb, tile, incoming_slot + tile);
-    }
-    landing.pop_front(survivor_tiles);
-    reconfig_data_format_srca(input_cb);
-
     topk_xl_init<K, true>();
     topk_xl_merge<K, true>(survivor_slot);
     topk_xl_rebuild<K, true>(survivor_slot, false);
@@ -425,8 +390,36 @@ FORCE_INLINE void merge_landed_fused_survivor(CircularBuffer& landing, uint32_t 
     topk_xl_separate_indices_row_major_global<K>(survivor_slot);
 }
 
+// The hand-off reserves two sequences even when the survivor is fused. Fused
+// stamps are unique for rows up to 32 chunks and preserve the single-core tie
+// order (#63408). Longer rows carry separate value and global index tiles.
 template <uint32_t K>
-FORCE_INLINE void materialize_index_rank_order(uint32_t dst, uint32_t indices_cb) {
+FORCE_INLINE void merge_landed_survivor(CircularBuffer& landing, uint32_t input_cb, bool fused) {
+    constexpr uint32_t survivor_tiles = 2 * tiles_per_sequence<K>;
+    const uint32_t tiles = fused ? tiles_per_sequence<K> : survivor_tiles;
+    const uint32_t landing_cb = landing.get_cb_id();
+
+    landing.wait_front(survivor_tiles);
+    reconfig_data_format_srca(landing_cb);
+    // Our survivor starts at slot zero. Its partner goes immediately after it.
+    load_survivor(landing_cb, tiles, tiles);
+    landing.pop_front(survivor_tiles);
+    // Restore float math for the rebuild transposes after the integer unpack.
+    reconfig_data_format_srca(input_cb);
+
+    if (fused) {
+        merge_fused_halves<K>();
+    } else {
+        topk_xl_init<K, false>();
+        topk_xl_merge<K, false>(0);
+        topk_xl_rebuild<K, false>(0, false);
+    }
+}
+
+template <uint32_t K>
+__attribute__((noinline)) void finish_indices(uint32_t indices_cb) {
+    constexpr uint32_t dst = 0;
+    mark_neginf_indices<K>(dst);
     transpose_dest_init<true, false>(indices_cb);
     for (uint32_t tile = 0; tile < tiles_per_sequence<K>; ++tile) {
         transpose_dest<true, false>(dst + tiles_per_sequence<K> + tile);
@@ -434,8 +427,7 @@ FORCE_INLINE void materialize_index_rank_order(uint32_t dst, uint32_t indices_cb
 }
 
 // A row split across MATH and PACK (the tt-llk split scheduler; kernel_main says from how many chunks); it ends with
-// the -inf indices marked and the index tiles transposed, as mark_neginf_indices and materialize_index_rank_order
-// leave a row.
+// the -inf indices marked and the index tiles transposed, as finish_indices does.
 // The fused stamp carries the chunk id in five bits, so this body is only valid within one segment.
 template <uint32_t K>
 FORCE_INLINE void reduce_split_row(
@@ -536,8 +528,7 @@ FORCE_INLINE void reduce_split_segmented_row(
     }
     // A survivor that leaves this core is packed raw by the caller, so it skips the index epilogue.
     if (emit_indices) {
-        mark_neginf_indices<K>(accumulator_slot);
-        materialize_index_rank_order<K>(accumulator_slot, indices_cb);
+        finish_indices<K>(indices_cb);
     }
 }
 
@@ -669,21 +660,20 @@ void kernel_main() {
     }
 
     CircularBuffer input(input_cb);
-    CircularBuffer indices(indices_cb);
     CircularBuffer landing(landing_cb);
-    CircularBuffer send(send_cb);
-    // The survivor in DEST, raw to the send CB, so the partner (or this core's own join) unpacks it straight back.
-    const auto pack_survivor = [&]() {
-        send.reserve_back(survivor_tiles);
-        pack_untilize_uninit(send_cb);
-        pack_reconfig_data_format(send_cb);
-        for (uint32_t tile = 0; tile < survivor_tiles; ++tile) {
-            pack_tile(final_survivor + tile, send_cb);
+    // The sender and the parked half use the same raw DEST layout.
+    const auto pack_survivor = [](uint32_t cb, uint32_t tiles) __attribute__((noinline, noclone)) {
+        CircularBuffer output(cb);
+        output.reserve_back(tiles);
+        pack_untilize_uninit(cb);
+        pack_reconfig_data_format(cb);
+        for (uint32_t tile = 0; tile < tiles; ++tile) {
+            pack_tile(final_survivor + tile, cb);
         }
-        send.push_back(survivor_tiles);
+        output.push_back(tiles);
     };
-    // A row's indices, untilized from DEST.
-    const auto pack_indices = [&]() {
+    const auto pack_indices = []() __attribute__((noinline)) {
+        CircularBuffer indices(indices_cb);
         indices.reserve_back(1);
         pack_untilize_dest<tiles_per_sequence<K>, tiles_per_sequence<K>>(
             indices_cb, 1, 0, final_survivor + tiles_per_sequence<K>);
@@ -697,16 +687,18 @@ void kernel_main() {
     constexpr bool segmented_split = split_segments && long_rows;
     // Shorter rows run on one thread: the set-up costs more than the overlap saves.
     constexpr uint32_t min_split_chunks = K == 2048 ? 2 : 3;
+    static_assert(!tl_args::two_level || min_split_chunks == 2, "the two-level fallback handles exactly one chunk");
     static_assert(!tl_args::two_level || segmented_split, "a two-level program's rows are long: segmented split body");
 
     const uint32_t num_whole_rows = has_split ? num_rows - 1 : num_rows;
     uint32_t first_row = 0;
-    // A split-row half runs on the split body like a whole row, when it starts on a 32-chunk block; the body keeps one
-    // call site. As the loop's last item its survivor stays in DEST for the split-row path.
+    // A two-level program uses the split body for every multi-chunk half, including the
+    // single-level fallback below the cutover. half_bounds aligns multi-block rows and
+    // sfpu_segment stamps a mid-block start for rows that fit in one block.
     bool half_done = false;
     if constexpr (split_whole_rows) {
         const bool half_in_split = segmented_split && has_split && split_num_chunks >= min_split_chunks &&
-                                   (split_first_chunk & fused_chunk_id_mask) == 0;
+                                   (tl_args::two_level || (split_first_chunk & fused_chunk_id_mask) == 0);
         // A two-level core runs the reader's items (see topk_two_level::item_maxima) until its end item, each on this
         // loop's split body, read from input_cb. One call site keeps a single copy of the body in the binary.
         const uint32_t items = two_level_mode ? 0xFFFFFFFFu : num_whole_rows + (half_in_split ? 1 : 0);
@@ -807,17 +799,10 @@ void kernel_main() {
                         tile_regs_wait();
                         const bool maxima_half = item == topk_two_level::item_maxima_half;
                         if (second_half || maxima_half) {
-                            pack_survivor();
+                            pack_survivor(send_cb, survivor_tiles);
                         }
                         if (!second_half || maxima_half) {
-                            CircularBuffer acc(acc_cb);
-                            acc.reserve_back(tiles_per_sequence<K>);
-                            pack_untilize_uninit(acc_cb);
-                            pack_reconfig_data_format(acc_cb);
-                            for (uint32_t tile = 0; tile < tiles_per_sequence<K>; ++tile) {
-                                pack_tile(final_survivor + tile, acc_cb);
-                            }
-                            acc.push_back(tiles_per_sequence<K>);
+                            pack_survivor(acc_cb, tiles_per_sequence<K>);
                         }
                         tile_regs_release();
                         arm_untilize_pack<K>(indices_cb);
@@ -844,26 +829,15 @@ void kernel_main() {
                     landing.wait_front(survivor_tiles);
                     acc.wait_front(tiles_per_sequence<K>);
                     reconfig_data_format_srca(input_cb, landing_cb);
-                    copy_init(landing_cb);
-                    for (uint32_t tile = 0; tile < tiles_per_sequence<K>; ++tile) {
-                        copy_tile(landing_cb, tile, landed_slot + tile);
-                    }
+                    load_survivor(landing_cb, landed_slot, tiles_per_sequence<K>);
                     reconfig_data_format_srca(landing_cb, acc_cb);
-                    copy_init(acc_cb);
-                    for (uint32_t tile = 0; tile < tiles_per_sequence<K>; ++tile) {
-                        copy_tile(acc_cb, tile, parked_slot + tile);
-                    }
+                    load_survivor(acc_cb, parked_slot, tiles_per_sequence<K>);
                     landing.pop_front(survivor_tiles);
                     acc.pop_front(tiles_per_sequence<K>);
                     // The integer formats leave the FPU in int math; the rebuild transposes need the float path.
                     reconfig_data_format_srca(acc_cb, input_cb);
-                    topk_xl_init<K, true>();
-                    topk_xl_merge<K, true>(final_survivor);
-                    topk_xl_rebuild<K, true>(final_survivor, false);
-                    topk_xl_separate_indices_row_major_global_init();
-                    topk_xl_separate_indices_row_major_global<K>(final_survivor);
-                    mark_neginf_indices<K>(final_survivor);
-                    materialize_index_rank_order<K>(final_survivor, indices_cb);
+                    merge_fused_halves<K>();
+                    finish_indices<K>(indices_cb);
                     tile_regs_commit();
                     tile_regs_wait();
                     pack_indices();
@@ -910,6 +884,17 @@ void kernel_main() {
         }
         if (half_on_both_threads) {
             // Nothing more to reduce.
+        } else if constexpr (tl_args::two_level) {
+            // Only a single chunk can reach this fallback. Do not instantiate a second
+            // segmented reduction just to sort it. A half may start in a later block.
+            ASSERT(row_chunks == 1);
+            sort_fused_chunk<K, true>(input, 0, row_tail, false, first_chunk & fused_chunk_id_mask);
+            topk_xl_rebuild<K, true>(0, row_sends);
+            if (!fused_join) {
+                topk_xl_separate_indices_row_major_global_init();
+                topk_xl_separate_indices_row_major_global_base<K>(
+                    0, (first_chunk / max_fused_chunks) * (max_fused_chunks * K));
+            }
         } else if constexpr (body_mode == ComputeBodyMode::FusedSegmented) {
             reduce_segmented_row<K>(input, first_chunk, row_chunks, row_tail, row_sends, fused_join);
         } else if constexpr (body_mode == ComputeBodyMode::FusedEndToEnd) {
@@ -921,21 +906,16 @@ void kernel_main() {
         }
 
         if (row_receives) {
-            if (fused_join) {
-                merge_landed_fused_survivor<K>(landing, input_cb);
-            } else {
-                merge_landed_survivor<K>(landing, input_cb);
-            }
+            merge_landed_survivor<K>(landing, input_cb, fused_join);
         }
 
         if (row_sends) {
             tile_regs_commit();
             tile_regs_wait();
 
-            pack_survivor();
+            pack_survivor(send_cb, survivor_tiles);
         } else {
-            mark_neginf_indices<K>(final_survivor);
-            materialize_index_rank_order<K>(final_survivor, indices_cb);
+            finish_indices<K>(indices_cb);
 
             tile_regs_commit();
             tile_regs_wait();

@@ -228,10 +228,10 @@ FSDP splits the model state across `axis_size` ranks, then "unshards"
                         ┌───────────────────────────────────┐
                         │  backward_pre (autograd callback) │
                         │   - re-gather m_value             │
-                        │   - if m_grad initialized (i.e.   │
-                        │     carry-over from a previous    │
-                        │     micro-batch backward),        │
-                        │     all-gather it too             │
+                        │   - if m_grad initialized (the    │
+                        │     shard a previous micro-batch  │
+                        │     left), set it aside and       │
+                        │     drop m_grad                   │
                         └───────────────────────────────────┘
                                        │
                           module's internal backward closures run
@@ -246,7 +246,8 @@ FSDP splits the model state across `axis_size` ranks, then "unshards"
                         │   - reduce_scatter(m_grad),       │
                         │     deallocate gathered grad      │
                         │   - mean over axis_size           │
-                        │   - m_grad  = local-shard grad    │
+                        │   - m_grad  = local-shard grad,   │
+                        │     plus the set-aside shard      │
                         └───────────────────────────────────┘
                                        │
                             optimizer.step() runs against shards
@@ -308,11 +309,46 @@ as the sequence-parallel norms over `"tp"`.
 
 ## Gradient accumulation
 
-`fully_shard` supports `gradient_accumulation_steps > 1`. The
-`backward_pre` hook auto-detects accumulation by checking
-`is_grad_initialized()`; if it is, it gathers gradients.
-Note: if `gradient_accumulation_steps == 1`, gradients are destroyed at the end of the step,
-and created lazily in the backward pass. This removes the need for gradient all-gathering.
+`fully_shard` supports `gradient_accumulation_steps > 1`. The gradient
+summed over the micro-batches stays sharded the whole time, as in
+PyTorch's FSDP2:
+
+- `backward_pre` finds the mean shard the previous micro-batch's
+  `backward_post` left (`is_grad_initialized()`), sets it aside and drops
+  the gradient, so the module's backward builds a new full-size one.
+- `backward_post` reduce-scatters the new gradient as usual and adds its
+  mean to the set-aside shard with `add_grad`, which sums in fp32 when the
+  shard is fp32 or `precision.reduce_dtype` is `float32` (see
+  [fp32 gradient accumulation](MIXED_PRECISION.md#fp32-gradient-accumulation)).
+- A parameter that a micro-batch's backward doesn't reach keeps its shard.
+
+So no collective is spent on the accumulated gradient, and no device holds
+it at full size. The math is the same as adding the micro-batches'
+gradients before one reduce-scatter; the additions run in another order,
+so the results differ in the last bits.
+
+With `gradient_accumulation_steps == 1` the optimizer's `zero_grad()`
+drops the gradients at the end of each step, so there is nothing to set
+aside.
+
+## Gradient checkpointing (memory-efficient runner)
+
+With `runner_type: memory_efficient`, each block's forward runs twice:
+once without gradients, keeping only the block's input, and again inside
+the backward, to rebuild the activations the block's backward needs.
+Both forwards all-gather the block's weights. The block's backward follows
+the second forward at once, so the wrapped forward keeps the weights it
+gathered for it, and `backward_pre` finds them gathered. Each weight is
+all-gathered twice per micro-batch, as without checkpointing, instead of
+three times. The backward would gather the weights anyway, so with one FSDP
+unit per checkpointed block, as `train.py` and the GRPO trainer wrap
+models, this costs no memory. Units nested inside one checkpointed block
+stay gathered together from the recompute until each one's backward.
+
+The wrapped forward tells the second run by
+`AutoContext.is_backward_in_progress()`, which is true while
+`Tensor.backward()` runs, a backward started inside it included: a forward
+run with gradients enabled while a backward is in progress is a recompute.
 
 ---
 
@@ -388,8 +424,9 @@ In this layout:
   HSDP and TP: it adds up each sharded gradient's sum of squares over
   the mesh axes its parameter is sharded on and counts a replicated
   gradient once. Call it after `ttml.sync_gradients`, as `SFTTrainer`
-  and `GRPOTrainer` do, so that replicated gradients already match. It
-  refuses a mesh with devices on other hosts for now.
+  and `GRPOTrainer` do, so that replicated gradients already match. On a
+  mesh with devices on other hosts it takes only replicated gradients
+  (DDP across hosts) for now.
 - **Parameters with no usable or divisible shard dim** (e.g. a `[1, 1, 1, 1]`
   scalar) stay replicated, with a warning.
 
@@ -411,12 +448,6 @@ In this layout:
 
 These are known to be incomplete pieces of the FSDP prototype, in
 roughly the order I'd tackle them:
-
-- [ ] **Remove extra AG in FSDP with `RunnerType.MemoryEfficient`.**
-  The memory-efficient block runner re-runs the block forward inside backward (gradient
-  checkpointing). FSDP's hook placement makes it so that we all-gather and reshard weights on the second
-  forward, and then immediately all-gather and reshard on the backward, which is quite foolish since
-  we could just keep weights from the second forward AG.
 
 - [ ] **Add prefetching / CCL-compute overlap.** The hook architecture is
   designed for this — each FSDPState already knows its neighbors via

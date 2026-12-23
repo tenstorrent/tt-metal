@@ -31,7 +31,7 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 ROPE_HEAD_DIM = 64
 
 
-# With fabric up the op runs one program for the mesh, else one per chip; both must match.
+# The per-device rank must produce the same result with and without fabric.
 _TRACE_REGION = {"trace_region_size": 2 * 1024 * 1024}
 
 

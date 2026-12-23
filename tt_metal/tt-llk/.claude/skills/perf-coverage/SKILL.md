@@ -56,7 +56,9 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
   because the schema gate derives columns through it. A functional-only
   Quasar module follows the same rule, and its functions take the name of the
   WH/BH family they drive (`test_reduce_block_max_row_quasar.py` became
-  `test_reduce_block_max_quasar.py` with `test_reduce_block_max_runtime_quasar`).
+  `test_reduce_block_max_quasar.py` with `test_reduce_block_max_runtime_quasar`,
+  so its later perf twin `perf_reduce_block_max_quasar.py` paired with
+  `perf_reduce_block_max.py` without a rename).
 - Name a new Quasar-only function (no WH/BH ISA path) with a trailing
   `_quasar`, not an infix: `test_perf_reduce_mxfp4_2x_gapool_quasar`
   normalizes to `reduce_mxfp4_2x_gapool`, and the cross-arch comparer reports

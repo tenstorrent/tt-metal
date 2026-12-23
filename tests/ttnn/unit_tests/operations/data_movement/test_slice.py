@@ -10,7 +10,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -1518,6 +1518,24 @@ def test_slice_tensor_args_upper_dim_offset(input_shape, dim, start, end, device
     ttnn_output_tensor = ttnn.to_torch(ttnn_output)
 
     assert_equal(torch_output_tensor, ttnn_output_tensor)
+
+
+def test_slice_tensor_args_l1_index_tensors(device):
+    # Both index tensors in L1: the reader must read only their num_dims values, since a read sized to
+    # an input tile runs past the end of a small L1 buffer (and of L1 when the buffer sits at the top
+    # of a bank). The simulator flags such a read; silicon tolerates it silently.
+    input_shape = [1, 1, 64, 64]
+    start, end = [0, 0, 32, 0], [1, 1, 64, 64]
+    # Distinct row-major values so a wrong tile-page offset is an exact mismatch.
+    torch_input = offset_increment_tensor(input_shape, dtype=torch.float32)
+
+    ttnn_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, dtype=ttnn.float32, device=device)
+    ttnn_start_tensor = ttnn.from_torch(torch.tensor(start), device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+    ttnn_end_tensor = ttnn.from_torch(torch.tensor(end), device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    ttnn_output = ttnn.slice(ttnn_tensor, ttnn_start_tensor, ttnn_end_tensor, slice_dim=2, num_devices=2)
+
+    assert_equal(torch_input[:, :, 32:64, :], ttnn.to_torch(ttnn_output))
 
 
 @pytest.mark.parametrize(

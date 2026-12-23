@@ -70,10 +70,13 @@ tt::tt_metal::TensorSpec Conv2dDeviceOperation::compute_output_specs(
     // K-accumulate). The factory's split_program_tilize_only correctly refuses them; emitting the [M,full_K]
     // tilized shape here for block-sharded created a spec-vs-fused-Program-A mismatch -> TILE_COUNTERS. Keep
     // this HEIGHT_SHARDED-only; block-sharded falls back to the fused conv.
+    // full_inner_dim is part of the gate because only a single-K-block conv runs Program A: it must match the
+    // factory's split_program_tilize_only and conv2d.cpp's split_program_active, or the op returns the [M, full_K]
+    // tilized width for a conv that ran fused (or Program B never runs).
     const auto& in_mem = tensor_args.a.memory_config();
     if (((std::getenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM") != nullptr) ||
          (std::getenv("TT_METAL_QSR_CONV_UNPACK_TILIZE") != nullptr)) &&
-        in_mem.is_sharded() && in_mem.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
+        args.full_inner_dim && in_mem.is_sharded() && in_mem.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
         const uint32_t m_ntiles = args.parallelization_config.per_core_out_matrix_height_ntile;
         // FULL im2col K, in tiles = the PREPARED weights' K-height (b.padded_shape()[2] / TILE_HEIGHT). This is
         // EXACTLY what the factory uses for full_k_ntiles (weight_matrix_height / TILE_HEIGHT), so the output

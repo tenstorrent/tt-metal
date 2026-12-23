@@ -46,10 +46,16 @@ constexpr int OP_EXP_ACCURATE = 2; // calculate_exponential_first_column<true,  
 constexpr int OP_EXP_POLY     = 3; // calculate_exponential_first_column<false, EXP_SCALE_BF16>
 constexpr int OP_SOFTPLUS     = 4; // calculate_softplus_first_column
 constexpr int OP_CORRECTION   = 5; // calculate_fused_max_sub_exp_add_tile
+constexpr int OP_EXP_POLY_DEG1 = 6; // calculate_exponential_polynomial<true, 4, 1, ...>; DEG2..DEG4 follow as 7..9
+constexpr int OP_EXP_POLY_DEG4 = 9;
 
-static_assert(SDPA_OP >= OP_RECIP_ITER && SDPA_OP <= OP_CORRECTION, "unhandled SDPA_OP");
+static_assert(SDPA_OP >= OP_RECIP_ITER && SDPA_OP <= OP_EXP_POLY_DEG4, "unhandled SDPA_OP");
 
-constexpr bool SDPA_OP_IS_EXP = (SDPA_OP == OP_EXP_ACCURATE || SDPA_OP == OP_EXP_POLY);
+constexpr bool SDPA_OP_IS_EXP_POLY_DEG = (SDPA_OP >= OP_EXP_POLY_DEG1 && SDPA_OP <= OP_EXP_POLY_DEG4);
+constexpr int EXP_POLY_DEGREE          = SDPA_OP_IS_EXP_POLY_DEG ? SDPA_OP - OP_EXP_POLY_DEG1 + 1 : 0;
+
+constexpr bool SDPA_OP_IS_EXP      = (SDPA_OP == OP_EXP_ACCURATE || SDPA_OP == OP_EXP_POLY || SDPA_OP_IS_EXP_POLY_DEG);
+constexpr bool SDPA_OP_IS_EXP_POLY = (SDPA_OP == OP_EXP_POLY || SDPA_OP_IS_EXP_POLY_DEG);
 
 // Derived from the op rather than passed in, so the tile count cannot disagree with the body.
 // Only the correction body works on more than one tile.
@@ -100,12 +106,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE && unpack_to_dest)
         {
             // Stand in for direct unpack: service math's mailbox/semaphore handshake without moving data.
-            for (std::uint32_t tile = 0; tile < LOOP_FACTOR * NUM_DST_TILES; ++tile)
-            {
-                (void)mailbox_read(ThreadId::MathThreadId);
-                wait_for_dest_available();
-                t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-            }
+            _perf_unpack_to_dest_handshakes(LOOP_FACTOR * NUM_DST_TILES);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -158,7 +159,7 @@ inline void sdpa_op_init()
     }
     else if constexpr (SDPA_OP_IS_EXP || SDPA_OP == OP_CORRECTION)
     {
-        sfpu::exp_init<SDPA_OP != OP_EXP_POLY /* APPROXIMATION_MODE */, 0x3F800000 /* scale, unused here */, true /* CLAMP_NEGATIVE */, is_fp32_dest_acc_en>();
+        sfpu::exp_init<!SDPA_OP_IS_EXP_POLY /* APPROXIMATION_MODE */, 0x3F800000 /* scale, unused here */, true /* CLAMP_NEGATIVE */, is_fp32_dest_acc_en>();
     }
     else
     {
@@ -182,6 +183,19 @@ inline void sdpa_op(const std::uint32_t dst_index)
     {
         _llk_math_eltwise_unary_sfpu_params_(
             sfpu::calculate_exponential_first_column<false /* SDPA_EXP_APPROX_MODE */, EXP_SCALE_BF16, is_fp32_dest_acc_en>, dst_index, VectorMode::C);
+    }
+    else if constexpr (SDPA_OP_IS_EXP_POLY_DEG)
+    {
+        // The polynomial body on its own, at a degree the first-column wrapper may not pick.
+        _llk_math_eltwise_unary_sfpu_params_(
+            sfpu::calculate_exponential_polynomial<
+                true /* SCALE_EN */,
+                4 /* ITERATIONS, half a face at stride 2 */,
+                EXP_POLY_DEGREE,
+                is_fp32_dest_acc_en,
+                EXP_SCALE_BF16>,
+            dst_index,
+            VectorMode::C);
     }
     else if constexpr (SDPA_OP == OP_SOFTPLUS)
     {

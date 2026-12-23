@@ -36,6 +36,7 @@ from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
+    COPY_BLOCK,
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
@@ -50,7 +51,11 @@ from helpers.test_variant_parameters import (
     UNPACKER_ENGINE_SEL,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -207,12 +212,46 @@ DATACOPY_INT_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
     tile_sizes=[(32, 32)],
 )
 
+# One-face Nx16 tiles take one 8-row Dest slot each; several tiles per run catch a wrong
+# per-tile Dest stride from the second tile on.
+DATACOPY_NX16_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
+    input_output_formats([DataFormat.Float16_b]),
+    tile_sizes=TINY_NX16_TILE_SIZES,
+)
+
 # 4 and 8 full Dest sections per run, so math/pack hand Dest over 3 and 7 times.
 DATACOPY_DEST_DEPTH_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
     input_output_formats([DataFormat.Float16_b]),
     tile_sizes=[(32, 32)],
     dimensions_fn=generate_dest_depth_input_dimensions,
 )
+
+
+def generate_block_input_dimensions(dest_acc, dest_sync, tile_shape):
+    """Reduced sizes plus the multi-section Dest-depth sizes, so one block and several blocks both run."""
+    reduced = generate_reduced_input_dimensions(dest_acc, dest_sync, tile_shape)
+    return reduced + [
+        dims
+        for dims in generate_dest_depth_input_dimensions(
+            dest_acc, dest_sync, tile_shape
+        )
+        if dims not in reduced
+    ]
+
+
+# Production copy_block is A2D only, so the block node has no B2D ids.
+DATACOPY_BLOCK_COMBINATIONS = [
+    combination
+    for combination in generate_eltwise_unary_datacopy_combinations(
+        [
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+        ],
+        tile_sizes=[(32, 32)],
+        dimensions_fn=generate_block_input_dimensions,
+    )
+    if combination[DATACOPY_FLAT_NAMES.index("data_copy_type")] == DataCopyType.A2D
+]
 
 
 @pytest.mark.quasar
@@ -234,6 +273,7 @@ def test_eltwise_unary_datacopy_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    copy_block=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -283,6 +323,7 @@ def test_eltwise_unary_datacopy_quasar(
                 else UnpackerEngine.UnpA
             ),
             DEST_SYNC(dest_sync),
+            COPY_BLOCK(copy_block),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -386,4 +427,58 @@ def test_eltwise_unary_datacopy_dest_depth_quasar(
         tile_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(DATACOPY_FLAT_NAMES, DATACOPY_NX16_COMBINATIONS),
+)
+def test_eltwise_unary_datacopy_nx16_quasar(
+    formats,
+    dest_acc,
+    data_copy_type,
+    input_dimensions,
+    dest_sync,
+    dest_index,
+    tile_dimensions,
+):
+    """Functional-only regression for the Nx16 Dest tile stride."""
+    test_eltwise_unary_datacopy_quasar(
+        formats,
+        dest_acc,
+        data_copy_type,
+        input_dimensions,
+        dest_sync,
+        dest_index,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(DATACOPY_FLAT_NAMES, DATACOPY_BLOCK_COMBINATIONS),
+)
+def test_eltwise_unary_datacopy_block_quasar(
+    formats,
+    dest_acc,
+    data_copy_type,
+    input_dimensions,
+    dest_sync,
+    dest_index,
+    tile_dimensions,
+):
+    test_eltwise_unary_datacopy_quasar(
+        formats,
+        dest_acc,
+        data_copy_type,
+        input_dimensions,
+        dest_sync,
+        dest_index,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        copy_block=True,
     )

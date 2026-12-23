@@ -129,6 +129,7 @@ struct FabricRouterDiagnosticBufferMap {
     BufferRegion perf_telemetry;
     BufferRegion code_profiling;
     BufferRegion channel_trimming_capture;
+    BufferRegion channel_progress_log;
 };
 
 struct FabricEriscDatamoverConfig {
@@ -225,6 +226,9 @@ struct FabricEriscDatamoverConfig {
 
     size_t datapath_usage_l1_address = 0;
     size_t datapath_usage_buffer_size = 0;
+
+    // The channel progress log block base addr. 0 when the log is off.
+    size_t channel_progress_log_l1_address = 0;
 
     /** Returns a consolidated view of all diagnostic buffer locations in this config's L1 layout. */
     FabricRouterDiagnosticBufferMap get_telemetry_and_metadata_buffer_map() const;
@@ -454,6 +458,7 @@ public:
         const FabricEriscDatamoverConfig& config,
         eth_chan_directions direction,
         std::vector<bool>&& sender_channel_injection_flags,
+        bool deadlock_avoidance,
         bool build_in_worker_connection_mode = false,
         bool has_tensix_extension = false,
         std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc =
@@ -462,7 +467,8 @@ public:
             std::nullopt,
         std::optional<ChannelTrimmingOverrides> channel_trimming_overrides = std::nullopt,
         std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info = std::nullopt,
-        const RouterGraphInputs* graph_inputs = nullptr);
+        const RouterGraphInputs* graph_inputs = nullptr,
+        std::optional<uint32_t> host_rdma_channel = std::nullopt);
 
     // fabric_context must outlive the returned builder.
     static FabricEriscDatamoverBuilder build(
@@ -475,6 +481,7 @@ public:
         const FabricNodeId& peer_fabric_node_id,
         const FabricEriscDatamoverConfig& config,
         std::vector<bool>&& sender_channel_injection_flags,
+        bool deadlock_avoidance,
         bool build_in_worker_connection_mode = false,
         eth_chan_directions direction = eth_chan_directions::EAST,
         bool has_tensix_extension = false,
@@ -484,7 +491,8 @@ public:
             std::nullopt,
         std::optional<ChannelTrimmingOverrides> channel_trimming_overrides = std::nullopt,
         std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info = std::nullopt,
-        const RouterGraphInputs* graph_inputs = nullptr);
+        const RouterGraphInputs* graph_inputs = nullptr,
+        std::optional<uint32_t> host_rdma_channel = std::nullopt);
 
     [[nodiscard]] SenderWorkerAdapterSpec build_connection_to_worker_channel() const;
     // Overload that accepts VC, absolute channel ID, and VC-relative channel ID
@@ -603,9 +611,6 @@ public:
     std::array<size_t, builder_config::num_max_sender_channels> sender_channels_connection_semaphore_id = {};
     std::array<size_t, builder_config::num_max_sender_channels> sender_channels_buffer_index_semaphore_id = {};
 
-    std::array<size_t, builder_config::num_max_sender_channels>
-        downstream_vcs_sender_channel_buffer_index_semaphore_id = {};
-
     mutable std::array<bool, builder_config::num_max_sender_channels>
         sender_channel_connection_liveness_check_disable_array = {};
 
@@ -615,6 +620,10 @@ public:
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc_ = std::nullopt;
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_receiver_channels_per_vc_ = std::nullopt;
     std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info_ = std::nullopt;
+    // This router's host_rdma sender channel (its VC0 index), as its shape names it (RouterVcShape::host_rdma_channel)
+    std::optional<uint32_t> host_rdma_channel_;
+    // FabricContext::router_needs_deadlock_avoidance, as the caller asked it; trimming may still turn it off
+    bool deadlock_avoidance_ = false;
     bool inter_domain_ = false;
     bool on_domain_edge_ = false;
     std::optional<Vc2DomainInputs> vc2_domain_;

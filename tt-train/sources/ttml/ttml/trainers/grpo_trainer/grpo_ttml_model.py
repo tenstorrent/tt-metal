@@ -60,14 +60,27 @@ _SUPPORTED_KINDS = ("llama", "qwen3")
 CHECKPOINT_FILE = "checkpoint.pkl"
 
 
+# HF repos not published by the model's author, pinned to a commit: their tokenizers load with trust_remote_code=True,
+# so an unpinned repo would run whatever code is pushed to it.
+PINNED_REVISIONS = {
+    "unsloth/Llama-3.2-1B-Instruct": "5a8abab4a5d6f164389b1079fb721cfab8d7126c",
+}
+
+
 def _download_hf_repo(model_source: str) -> str:
     """Download the safetensors / config / tokenizer files of HF repo ``model_source``; return the local path."""
     from huggingface_hub import snapshot_download
 
     return snapshot_download(
         repo_id=model_source,
+        revision=PINNED_REVISIONS.get(model_source),
         allow_patterns=["*.safetensors", "*.json", "*.model", "*.txt"],
     )
+
+
+def resolve_model_source(model_source: str) -> str:
+    """Return ``model_source`` if it is a local directory, else download the HF repo (at its pin, if any)."""
+    return model_source if os.path.isdir(model_source) else _download_hf_repo(model_source)
 
 
 def _reject_old_checkpoint_format(model_source: str) -> None:
@@ -90,7 +103,7 @@ def load_hf_state_dict(model_source: str) -> dict:
     """Return a HuggingFace float state-dict for ``model_source``."""
     from transformers import AutoModelForCausalLM
 
-    path = model_source if os.path.isdir(model_source) else _download_hf_repo(model_source)
+    path = resolve_model_source(model_source)
     hf_model, loading_info = AutoModelForCausalLM.from_pretrained(
         path, torch_dtype=torch.float32, trust_remote_code=True, output_loading_info=True
     )
@@ -175,7 +188,7 @@ def _build_llama(
     autograd_ctx = ttml.autograd.AutoContext.get_instance()
 
     tokenizer = AutoTokenizer.from_pretrained(model_source)
-    hf_path = model_source if os.path.isdir(model_source) else _download_hf_repo(model_source)
+    hf_path = resolve_model_source(model_source)
     llama_cfg = LlamaConfig.from_hf(
         hf_path,
         max_position_embeddings=tf_config.max_sequence_length,
@@ -198,8 +211,10 @@ def _build_llama(
         logging.info("Loading ttml checkpoint: %s", checkpoint_path)
         load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
     else:
+        from .remote_rollout.weight_bridge import TTML_RANK
+
         logging.info("Loading HuggingFace weights from: %s", hf_path)
-        logging.info("%s", load_from_safetensors(tt_model, hf_path))
+        logging.info("%s", load_from_safetensors(tt_model, hf_path, ranks=[TTML_RANK]))
 
     return tt_model, tokenizer
 

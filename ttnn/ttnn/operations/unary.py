@@ -1192,6 +1192,10 @@ def _get_unary_chain_torch_op(op_type):
 def _golden_function_unary_chain(input_tensor, ops_chain, *args, **kwargs):
     output = input_tensor
     for op in ops_chain:
+        if isinstance(op, (tuple, list)):
+            op = ttnn.UnaryWithParam(*op)
+        elif isinstance(op, ttnn.UnaryOpType):
+            op = ttnn.UnaryWithParam(op)
         torch_op, takes_param = _get_unary_chain_torch_op(op.op_type)
         params = list(op.params) if takes_param else []
         output = torch_op(output, *params)

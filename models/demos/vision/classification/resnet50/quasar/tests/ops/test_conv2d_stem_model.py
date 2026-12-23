@@ -74,7 +74,14 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
         ),
     ],
 )
-def test_quasar_conv2d_stem_model(mesh_device, batch_size):
+# The model runs the stem with TT_METAL_QSR_CONV_SPLIT_PROGRAM set. On WH the 4x4 stem (full K = 8 tiles) keeps
+# the fused conv even then, so the split case checks that the op's output width follows the fused path.
+@pytest.mark.parametrize("split_program", [False, True], ids=["fused", "split_env"])
+def test_quasar_conv2d_stem_model(mesh_device, batch_size, split_program, monkeypatch):
+    if split_program:
+        monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")
+    else:
+        monkeypatch.delenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", raising=False)
     device = mesh_device
     torch.manual_seed(0)
 

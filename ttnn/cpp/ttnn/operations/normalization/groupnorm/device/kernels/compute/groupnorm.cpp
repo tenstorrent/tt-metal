@@ -205,8 +205,10 @@ void kernel_main() {
     constexpr std::uint32_t last_row_tile = block_h - 1;
 
     constexpr std::uint32_t block_w_minus_one = block_w - 1;
-    constexpr std::uint32_t block_w_minus_two = block_w - 2;
     constexpr std::uint32_t tile_w_minux_group_size = tile_width - num_cols_per_group;
+    // Rebuild group_size; the host sent group_row_offset = group_size - (block_w - 1) * tile_width (may be negative).
+    constexpr std::uint32_t full_group_size = (block_w_minus_one * tile_width) + group_row_offset;
+    constexpr std::uint32_t full_tiles_per_group = full_group_size / tile_width;
 
     // dst regs
     constexpr std::uint32_t dst0 = 0;
@@ -283,7 +285,8 @@ void kernel_main() {
     std::uint32_t index_subblock_w_offset = 0;
     std::uint32_t index_h_offset = 0;
     bool apply_gamma_beta[block_w];
-    constexpr std::uint32_t data_per_core_N_per_group = (per_core_N * tile_width / group);
+    // Logical channels per group; per_core_N * tile_width / group would count the C tile padding.
+    constexpr std::uint32_t data_per_core_N_per_group = get_named_compile_time_arg_val("num_channels_per_group");
 
     constexpr int dfb_outgamma_id = do_beta ? dfb_in_id : dfb_out0_id;
     constexpr int dfb_inbeta_id = do_gamma ? dfb_outgamma_id : dfb_reread_write_out_id;
@@ -975,8 +978,9 @@ void kernel_main() {
                         index_block_w += 1;
                     }
 
-                    const bool is_past_end_of_group =
-                        (((w + index_g_offset) + 1) * tile_width) > ((g + 1) * data_per_core_N_per_group);
+                    // The last group completes every tile it touches, including the C tile padding.
+                    const bool is_past_end_of_group = (g + 1 < group) && ((((w + index_g_offset) + 1) * tile_width) >
+                                                                          ((g + 1) * data_per_core_N_per_group));
                     apply_gamma_beta[w] = !is_past_end_of_group;
                 }
                 dfb_xmm.pop_front(static_cast<uint16_t>(out_block_hw_normal));
@@ -1106,12 +1110,12 @@ void kernel_main() {
                     row_offset += num_cols_per_group;
                 }
             } else {
-                if (row_offset > tile_width) {
-                    index_g_offset += block_w_minus_one;
+                if (row_offset >= tile_width) {
+                    index_g_offset += full_tiles_per_group + 1;
                     row_offset = row_offset - tile_w_minux_group_size;
                 } else {
                     row_offset += num_cols_per_group;
-                    index_g_offset += block_w_minus_two;
+                    index_g_offset += full_tiles_per_group;
                 }
             }
 #ifdef MEAN_OUT

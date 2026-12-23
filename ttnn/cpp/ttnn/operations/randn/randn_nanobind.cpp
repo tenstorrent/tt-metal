@@ -28,7 +28,7 @@ void bind_randn_operation(nb::module_& mod) {
             layout (ttnn.Layout, optional): The layout of the tensor. Defaults to `ttnn.TILE_LAYOUT`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `ttnn.DRAM_MEMORY_CONFIG`.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): Configuration for the compute kernel. Defaults to `None`.
-            seed (int, optional): An optional seed to initialize the random number generator for reproducible results. Defaults to `None`.
+            seed (int, optional): An optional seed to initialize the random number generator for reproducible results. Each value is a function of the seed and the element's position, so a seed reproduces the same tensor whatever the core grid. `None` draws a fresh random seed. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
