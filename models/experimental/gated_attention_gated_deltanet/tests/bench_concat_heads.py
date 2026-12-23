@@ -81,7 +81,7 @@ def bench_single_config(device, seq_len, batch_size, warmup=3, iterations=10):
     base_times = []
     for _ in range(iterations):
         t0 = time.perf_counter()
-        out_base = gated_attention_forward_ttnn(**ttnn_params_base)
+        out_base, _, _ = gated_attention_forward_ttnn(**ttnn_params_base)
         ttnn.synchronize_device(device)
         base_times.append(time.perf_counter() - t0)
 
@@ -102,7 +102,7 @@ def bench_single_config(device, seq_len, batch_size, warmup=3, iterations=10):
     opt_times = []
     for _ in range(iterations):
         t0 = time.perf_counter()
-        out_opt = gated_attention_forward_ttnn(**ttnn_params_opt)
+        out_opt, _, _ = gated_attention_forward_ttnn(**ttnn_params_opt)
         ttnn.synchronize_device(device)
         opt_times.append(time.perf_counter() - t0)
 
