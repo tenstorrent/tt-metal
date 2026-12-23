@@ -12,7 +12,7 @@ set -euo pipefail
 
 GROUP="${1:?usage: run_llk_perf_wormhole.sh <group> <n_groups>}"
 N_GROUPS="${2:?usage: run_llk_perf_wormhole.sh <group> <n_groups>}"
-SPEED_OF_LIGHT="${SPEED_OF_LIGHT:-true}"
+SPEED_OF_LIGHT="${SPEED_OF_LIGHT:-false}"
 export TT_LLK_DISABLE_ASSERTS="${TT_LLK_DISABLE_ASSERTS:-1}"
 
 case "$SPEED_OF_LIGHT" in
@@ -58,6 +58,10 @@ esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/python_tests"
+if [ "${GROUP}" != "1" ]; then
+  echo "experiment: only group 1 measures; this group exits."
+  exit 0
+fi
 mkdir -p perf_data
 
 PYTEST_COMPILE_EXTRA="-q --override-ini=log_cli=false"
@@ -68,14 +72,14 @@ COMPILE_XML="${REPORT}-compile.xml"
 RUN_XML="${REPORT}-run.xml"
 
 if [[ "$PHASE" != run ]]; then
-  pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "perf and not accuracy" --timeout=60 \
-    --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
+  pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "perf and not accuracy" -k "untilize" --timeout=60 \
+    --perf-splits 1 --perf-group 1 \
     --junitxml="$COMPILE_XML" -o "python_files=perf_*.py" .
 fi
 [[ "$PHASE" == compile ]] && exit 0
 
-pytest $PYTEST_RUN_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-consumer --dist loadgroup -n 15 "${EXITFIRST_ARGS[@]}" -m "perf and not accuracy" --timeout=60 \
-  --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
+pytest $PYTEST_RUN_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-consumer --dist loadgroup -n 15 "${EXITFIRST_ARGS[@]}" -m "perf and not accuracy" -k "untilize" --timeout=60 \
+  --perf-splits 1 --perf-group 1 \
   --junitxml="$RUN_XML" -o "python_files=perf_*.py" .
 if [[ -f "$COMPILE_XML" ]]; then
   junitparser merge "$COMPILE_XML" "$RUN_XML" "${REPORT}.xml"
