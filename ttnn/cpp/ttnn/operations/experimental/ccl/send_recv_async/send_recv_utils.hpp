@@ -24,6 +24,10 @@ uint32_t handshake_page_size(uint32_t max_alignment);
 tt::tt_metal::IDevice* resolve_target_device(
     const Tensor& tensor, const std::optional<ttnn::MeshCoordinate>& coord, const std::string& op_name);
 
+// The connections of `mesh_socket` whose local endpoint core is on the device at `coord`, in socket order.
+std::vector<tt::tt_metal::distributed::SocketConnection> get_connections_at(
+    const tt::tt_metal::distributed::MeshSocket& mesh_socket, const ttnn::MeshCoordinate& coord);
+
 uint32_t socket_max_alignment(const ttnn::Tensor& tensor, const tt::tt_metal::distributed::MeshSocket& mesh_socket);
 
 void validate_fifo_size(
