@@ -100,3 +100,32 @@ def test_glm_router_and_shared_expert(tmp_path, monkeypatch):
         "up": 2,
         "down": 3,
     }
+
+
+def test_glm54_mxfp8_scales_are_biased_exponents_per_row_and_32_columns(tmp_path):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
+
+    key = "model.language_model.layers.0.self_attn.q_a_proj.weight"
+    # The first element and scale are from the published GLM-5.4 checkpoint.
+    payload = torch.ones(2, 64)
+    payload[0, 0] = -288
+    write_shards(
+        tmp_path,
+        {
+            "weights": {key: payload.to(torch.float8_e4m3fn)},
+            "scales": {key + "_scale_inv": torch.tensor([[112, 127], [128, 126]], dtype=torch.uint8)},
+        },
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "glm_loop",
+                "text_config": {},
+                "quantization_config": {"quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [1, 32]},
+            }
+        )
+    )
+    weight = GLM54Checkpoint(tmp_path).tensors({"w": key})["w"]
+    assert weight.dtype == torch.bfloat16
+    assert weight[0, [0, 31, 32]].tolist() == [-0.0087890625, 2**-15, 1.0]
+    assert weight[1, [0, 31, 32]].tolist() == [2.0, 2.0, 0.5]
