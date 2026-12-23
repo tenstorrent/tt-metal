@@ -86,6 +86,11 @@ struct MoEComputeParams {
     // on every call.
     uint64_t guest_id = 0;
 
+    // MOE_COMPUTE_PAIR (env, read when the op is called; 0 = off): the factory's pair mode. Keyed in the program hash
+    // only when on, so the stock hash is unchanged. (MZ_FLAGS / MOE_COMPUTE_WSLOTS / MOE_COMPUTE_FULLSYNC are still
+    // env-only and unhashed: toggling them inside one process reuses cached programs.)
+    uint32_t pair_key = 0;
+
     // Same value as combine_params->axis (single source of truth when combine_params is set).
     // ComputeOnly path returns nullopt; Full-path call-sites must unwrap with .value().
     std::optional<uint32_t> cluster_axis() const {
@@ -115,6 +120,9 @@ struct MoEComputeParams {
         }
         if (guest_id != 0) {
             attrs.emplace_back("guest_id", guest_id);
+        }
+        if (pair_key != 0) {
+            attrs.emplace_back("pair_key", pair_key);
         }
         return attrs;
     }

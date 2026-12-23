@@ -809,7 +809,11 @@ std::vector<ttnn::Tensor> moe_compute(
         .activation_limit = activation_limit,
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
-        .guest_id = experimental::prim::take_pending_guest()};
+        .guest_id = experimental::prim::take_pending_guest(),
+        .pair_key = [] {
+            const char* v = std::getenv("MOE_COMPUTE_PAIR");
+            return (v == nullptr || *v == '\0') ? 0u : static_cast<uint32_t>(std::atoi(v));
+        }()};
     TT_FATAL(
         attributes.guest_id == 0 || attributes.path == experimental::prim::MoEComputePath::FullCcl,
         "moe_compute: a guest program runs only on the FullCcl path");
