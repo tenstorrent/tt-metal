@@ -112,20 +112,8 @@ HANG_APP_EXPECTED_RESULTS = {
         "callstacks": {
             "device_to_check": 0,
             "location_to_check": "0,0",  # Only check this core location
-            "cores_to_check": {
-                "trisc0": {
-                    "file": "add_2_tiles_hang.cpp",
-                    "line": 46,
-                },
-                "trisc1": {
-                    "file": "add_2_tiles_hang.cpp",
-                    "line": 46,
-                },
-                "trisc2": {
-                    "file": "add_2_tiles_hang.cpp",
-                    "line": 46,
-                },
-            },
+            # Every compute core there stops on the kernel's ebreak: trisc0-2, and trisc3 on Quasar
+            "compute_cores_stop_at": {"file": "add_2_tiles_hang.cpp", "line": 46},
         },
     },
     HANG_APP_TTNN_ADD_INTEGERS: {
@@ -138,20 +126,8 @@ HANG_APP_EXPECTED_RESULTS = {
         "callstacks": {
             "device_to_check": 0,
             "location_to_check": "0,0",
-            "cores_to_check": {
-                "trisc0": {
-                    "file": "add_2_tiles_hang.cpp",
-                    "line": 46,
-                },
-                "trisc1": {
-                    "file": "add_2_tiles_hang.cpp",
-                    "line": 46,
-                },
-                "trisc2": {
-                    "file": "add_2_tiles_hang.cpp",
-                    "line": 46,
-                },
-            },
+            # Every compute core there stops on the kernel's ebreak: trisc0-2, and trisc3 on Quasar
+            "compute_cores_stop_at": {"file": "add_2_tiles_hang.cpp", "line": 46},
         },
         "running_operations": {
             "expected_op_name_contains": "AddIntegersHang",
@@ -167,20 +143,8 @@ HANG_APP_EXPECTED_RESULTS = {
         "callstacks": {
             "device_to_check": 0,
             "location_to_check": "0,0",
-            "cores_to_check": {
-                "trisc0": {
-                    "file": "add_2_tiles_hang.cpp",
-                    "line": 43,
-                },
-                "trisc1": {
-                    "file": "add_2_tiles_hang.cpp",
-                    "line": 43,
-                },
-                "trisc2": {
-                    "file": "add_2_tiles_hang.cpp",
-                    "line": 43,
-                },
-            },
+            # Every compute core there stops on the kernel's ebreak: trisc0-2, and trisc3 on Quasar
+            "compute_cores_stop_at": {"file": "add_2_tiles_hang.cpp", "line": 43},
         },
     },
 }
@@ -251,25 +215,45 @@ def compute_risc_names(location: OnChipCoordinate, neo_id: int | None) -> set[st
     }
 
 
+def compute_cores_by_neo(location: OnChipCoordinate) -> dict:
+    """The block's compute cores (TRISCs), grouped by NEO; outside Quasar there is one group, under None."""
+    cores: dict = {}
+    for risc_debug in location.device.get_block(location).all_riscs:
+        if risc_debug.risc_location.risc_name.startswith("trisc"):
+            cores.setdefault(risc_debug.risc_location.neo_id, []).append(risc_debug)
+    return cores
+
+
+def is_halted(risc_debug) -> bool:
+    try:
+        return risc_debug.is_halted()
+    except Exception:
+        return False
+
+
 def hang_is_in_place(context: Context, expected_results: dict) -> bool:
+    """Whether every compute core of one NEO (of the tile, outside Quasar) has halted on the kernel's ebreak."""
     expected = expected_results.get("callstacks")
     if not expected:
         return True
 
     location_str = expected.get("location_to_check")
-    wanted = len(expected.get("cores_to_check", {})) or 1
     for device in context.devices.values():
         location = OnChipCoordinate.create(location_str, device)
-        halted = 0
-        for risc_debug in location.device.get_block(location).all_riscs:
-            try:
-                if risc_debug.is_halted():
-                    halted += 1
-            except Exception:
-                continue
-        if halted >= wanted:
+        if any(all(is_halted(core) for core in cores) for cores in compute_cores_by_neo(location).values()):
             return True
     return False
+
+
+def assert_callstack_stops_at(core: str, callstack_with_message, file: str, line: int) -> None:
+    """Assert that a callstack shows file:line, where a compute core stops on the kernel's ebreak."""
+    callstack = callstack_with_message.callstack
+    assert len(callstack) > 0, f"{core}: Callstack is empty ({callstack_with_message.message})"
+    lines = [entry.file_info.line for entry in callstack if entry.file_info and entry.file_info.file.endswith(file)]
+    assert line in lines, (
+        f"{core}: Expected {file} at line {line}, found it at lines {lines}. "
+        f"Callstack: {[(entry.file_info.file, entry.file_info.line) if entry.file_info else None for entry in callstack]}"
+    )
 
 
 def fail_if_cards_are_visible() -> None:
@@ -1107,39 +1091,28 @@ class TestTriage:
             result = self.run_triage_script("dump_aggregated_callstacks.py")
             assert result is not None, "Expected non-None result from dump_aggregated_callstacks.py"
 
-            # If we have valid kernel names, validate against expected results
-            valid_rows = [row for row in result if row.kernel_name is not None]
-            if len(valid_rows) > 0:
-                expected = self.expected_results.get("lightweight_asserts")
-                if expected and expected.get("kernel_name"):
-                    expected_kernel_name = expected["kernel_name"]
-                    expected_file = expected.get("first_callstack_file")
+            kernel_name = self.expected_results.get("lightweight_asserts", {}).get("kernel_name")
+            expected = self.expected_results.get("callstacks")
+            if not kernel_name or not expected:
+                return
 
-                    # Find aggregated row(s) with the expected kernel
-                    matching_rows = [row for row in valid_rows if row.kernel_name == expected_kernel_name]
-                    if len(matching_rows) > 0:
-                        row = matching_rows[0]
-
-                        # An aggregated row groups cores across locations, so it names a risc but no
-                        # single core to look up. Assert what is left and is still true everywhere:
-                        # the cores that stop on the kernel's ebreak are the compute ones.
-                        if expected.get("compute_cores_hang"):
-                            assert row.risc_name.startswith(
-                                "trisc"
-                            ), f"Expected a compute core to have hung, got '{row.risc_name}'"
-
-                        # Validate callstack if expected
-                        if expected_file and row.callstack:
-                            callstack = row.callstack.callstack
-                            assert len(callstack) > 0, "Expected non-empty callstack in aggregated row"
-                            matching_entries = [
-                                e for e in callstack if e.file_info and e.file_info.file.endswith(expected_file)
-                            ]
-                            assert len(matching_entries) > 0, (
-                                f"Expected file '{expected_file}' not found in aggregated callstack. "
-                                f"Callstack files: {[e.file_info.file if e.file_info else None for e in callstack]}"
-                            )
-
+            # An aggregated row groups cores across locations, so it names a risc but no single core. It shows only
+            # cores stopped inside their kernel, so every compute core, which stops on the kernel's ebreak, must have
+            # a row of the kernel, and every such row must show the ebreak's line.
+            location = OnChipCoordinate.create(
+                expected["location_to_check"], self.exalens_context.devices[expected["device_to_check"]]
+            )
+            risc_names = {
+                core.risc_location.risc_name for cores in compute_cores_by_neo(location).values() for core in cores
+            }
+            rows = [row for row in result if row.kernel_name == kernel_name]
+            row_risc_names = sorted(row.risc_name for row in rows)
+            assert (
+                set(row_risc_names) == risc_names
+            ), f"Expected rows of {kernel_name} for {risc_names}, got {row_risc_names}"
+            stop = expected["compute_cores_stop_at"]
+            for row in rows:
+                assert_callstack_stops_at(row.risc_name, row.callstack, stop["file"], stop["line"])
         finally:
             os.environ.pop("TT_TRIAGE_ENABLE_AGGREGATED_CALLSTACKS", None)
 
@@ -1147,9 +1120,12 @@ class TestTriage:
     # and it affects other tests in the same test class, so we move it to be run last.
     def test_dump_callstacks(self):
         semaphores = self.run_triage_script("dump_semaphores.py")
+        # The default view looks up each core's PC alone; --full-callstack walks its stack through ttexalens
+        default_view = self.run_triage_script("dump_callstacks.py")
         result = self.run_triage_script("dump_callstacks.py", argv=["--full-callstack"])
 
-        assert result is not None, "Expected non-None result from dump_callstacks.py"
+        assert default_view is not None, "Expected non-None result from dump_callstacks.py"
+        assert result is not None, "Expected non-None result from dump_callstacks.py --full-callstack"
 
         # Get expected results from configuration
         expected = self.expected_results.get("callstacks")
@@ -1157,28 +1133,25 @@ class TestTriage:
             # No expected results configured, just do basic validation
             return
 
-        # Validate expected cores
-        cores_to_check = expected.get("cores_to_check", {})
-        location_to_check = expected.get("location_to_check")
-        device_to_check = expected.get("device_to_check")
+        location = OnChipCoordinate.create(
+            expected["location_to_check"], self.exalens_context.devices[expected["device_to_check"]]
+        )
+        stop = expected["compute_cores_stop_at"]
 
-        # Filter results to only the expected cores and location
-        filtered_results = result
-        if location_to_check and device_to_check is not None:
-            device = result[0].device_description.device  # Get device from first result
-            expected_coord = OnChipCoordinate.create(location_to_check, device)
-            filtered_results = [
-                check
-                for check in result
-                if check.location == expected_coord and check.device_description.device.id == device_to_check
-            ]
+        # Every compute core stops on the kernel's ebreak, and both views must show its line
+        for check in self.compute_core_rows(default_view, location):
+            assert check.result is not None, f"{check.risc_name}: Expected non-None result in the default view"
+            assert not hasattr(check.result, "frame_locals"), f"{check.risc_name}: Expected the default view"
+            assert_callstack_stops_at(
+                f"{check.risc_name} (default view)",
+                check.result.kernel_callstack_with_message,
+                stop["file"],
+                stop["line"],
+            )
 
-        results_by_risc = {check.risc_name: check for check in filtered_results if check.risc_name in cores_to_check}
-
-        for risc_name, expected_data in cores_to_check.items():
-            assert risc_name in results_by_risc, f"Expected {risc_name} in results, got {list(results_by_risc.keys())}"
-
-            check = results_by_risc[risc_name]
+        filtered_results = [check for check in result if check.location == location]
+        for check in self.compute_core_rows(result, location):
+            risc_name = check.risc_name
             assert check.result is not None, f"Expected non-None result for {risc_name}"
             assert hasattr(check.result, "frame_locals"), f"{risc_name}: Expected a Locals column with --full-callstack"
 
@@ -1202,28 +1175,7 @@ class TestTriage:
                     shown >= count
                 ), f"{risc_name}: local '{name}' has a value in {count} frame(s) but is shown {shown} time(s)"
 
-            # Verify callstack contains expected file and line
-            expected_file = expected_data.get("file")
-            expected_line = expected_data.get("line")
-            if expected_file:
-                # Search through callstack to find the expected file/line
-                matching_entries = [
-                    entry for entry in callstack if entry.file_info and entry.file_info.file.endswith(expected_file)
-                ]
-                assert len(matching_entries) > 0, (
-                    f"{risc_name}: Expected file '{expected_file}' not found in callstack. "
-                    f"Callstack files: {[entry.file_info.file if entry.file_info else None for entry in callstack]}"
-                )
-
-                if expected_line is not None:
-                    # Find entry with matching file and line
-                    matching_entry = next(
-                        (entry for entry in matching_entries if entry.file_info.line == expected_line), None
-                    )
-                    assert matching_entry is not None, (
-                        f"{risc_name}: Expected file '{expected_file}' at line {expected_line} not found. "
-                        f"Found {expected_file} at lines: {[entry.file_info.line for entry in matching_entries]}"
-                    )
+            assert_callstack_stops_at(risc_name, callstack_with_message, stop["file"], stop["line"])
 
         def names_and_values(kernel_args):
             return [(arg.name, arg.value) for arg in kernel_args]
@@ -1250,6 +1202,19 @@ class TestTriage:
         assert reader.runtime_args == []
         assert [arg.name for arg in reader.common_runtime_args] == ["tensor::in0", "tensor::in1"]
         assert (compute.compile_time_args, compute.runtime_args, compute.common_runtime_args) == ([], [], [])
+
+    def compute_core_rows(self, result: list, location: OnChipCoordinate) -> list:
+        """The rows of the compute cores at location, after checking there is one for each core of the NEO that ran
+        the compute kernel: trisc0-2, and trisc3 on Quasar, where a tile has four NEOs."""
+        rows = [check for check in result if check.location == location and check.risc_name.startswith("trisc")]
+        neo_ids = {check.neo_id for check in rows}
+        assert len(neo_ids) == 1, f"Expected one NEO to have run the compute kernel, got {neo_ids}"
+        expected_risc_names = compute_risc_names(location, next(iter(neo_ids)))
+        risc_names = sorted(check.risc_name for check in rows)
+        assert risc_names == sorted(
+            expected_risc_names
+        ), f"Expected a row for each of {sorted(expected_risc_names)}, got {risc_names}"
+        return rows
 
     def skip_unless_circular_buffers(self, result) -> None:
         """Skip where dump_circular_buffers has nothing to read: it covers Gen1 circular buffers only.
