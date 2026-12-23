@@ -314,22 +314,10 @@ class TtMoEBlockFfn:
         frozen = lambda v: tuple(frozen(x) for x in v) if isinstance(v, (list, tuple)) else v  # noqa: E731
         return tuple((k, frozen(flat.get(k))) for k in cls._ROUTED_PACKING)
 
-    def _routed_layout(self, block) -> dict:
-        """The flat plan (as_dict) the block's routed experts are laid out for."""
-        R, C = tuple(self.mesh.shape)
-        N, E = R * C, self.dims.num_experts
-        kw = block.expert_kw
-        return moe_block_utils.flat_routed_expert_plan(
-            self.mesh,
-            self.dims.routed_width,
-            self.dims.routed_expert_hidden_dim,
-            E // N,
-            E,
-            kw["max_tokens_per_expert"],
-            weights_bf8=False,
-            pin=1,
-            layout=kw["layout"],
-        ).as_dict()
+    @staticmethod
+    def _routed_layout(block) -> dict:
+        """Use the streaming plan already fitted to the combine arena, including its weight layout."""
+        return block.plan.flat_plan.as_dict()
 
     def _packing(self, block) -> tuple:
         """(head key, routed key): what this layer's prepared weights' layouts depend on, for the block. The chunk picks
