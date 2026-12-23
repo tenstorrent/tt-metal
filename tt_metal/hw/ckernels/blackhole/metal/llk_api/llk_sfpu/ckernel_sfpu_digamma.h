@@ -98,6 +98,21 @@ sfpi_inline void digamma_horner_two_rows_(
 }
 
 /**
+ * @brief The segments of DIGAMMA_LUT after the first, for one row: piecewise_rational_unroll_segment from
+ *        segment 1 on, which replaces numer and denom in the lanes where x lies in a later segment.
+ * @param x: the row's argument.
+ * @param numer, denom: the row's numerator and denominator from the first segment; updated in place.
+ */
+sfpi_inline void digamma_further_segments_(sfpi::vFloat x, sfpi::vFloat& numer, sfpi::vFloat& denom) {
+    piecewise_rational_unroll_segment<
+        1 /*SEG*/,
+        DIGAMMA_NUM_DEGREE,
+        DIGAMMA_DEN_DEGREE,
+        DIGAMMA_NUM_SEGMENTS,
+        DIGAMMA_LUT_SIZE>(DIGAMMA_LUT, x, numer, denom);
+}
+
+/**
  * @brief Large-x asymptotic (Bernoulli series), replacing result where x > 102.
  *
  * Above the LUT fit range the rational extrapolates poorly (issue #45520: "behaves bad for x>1000"); the
@@ -111,7 +126,7 @@ sfpi_inline void digamma_horner_two_rows_(
  * @param x: the row's input.
  * @param result: the rational's result for the row; overwritten in the lanes with x > 102.
  * @note Reads 1/12 from vConstFloatPrgm1 and 1/120 from vConstFloatPrgm2 (see DIGAMMA_BERNOULLI_*), and
- *       vConstFloatPrgm0 = 2.0 through sfpu_reciprocal_iter.
+ *       vConstFloatPrgm0 = 2.0 through sfpu_reciprocal_iter; digamma_init programs all three.
  */
 sfpi_inline void digamma_large_x_(sfpi::vFloat x, sfpi::vFloat& result) {
     v_if(x > 102.0f) {
@@ -132,26 +147,26 @@ sfpi_inline void digamma_large_x_(sfpi::vFloat x, sfpi::vFloat& result) {
 }
 
 /**
- * @brief digamma(x) for ITERATIONS dest rows: the piecewise rational of DIGAMMA_LUT (fit on [0.01, 102]),
- *        and the asymptotic series where x > 102.
+ * @brief digamma(x) for ITERATIONS SFPU rows: the piecewise rational of DIGAMMA_LUT (fit on [0.01, 102]),
+ *        and the asymptotic series where x > 102. An SFPU row is one SFPLOAD/SFPSTORE vector, which is two
+ *        Dest rows; "row" below means an SFPU row.
  *        Two rows per trip. The first segment's numerators and denominators are evaluated for both rows
  *        together (see digamma_horner_two_rows_); further segments, the reciprocal and the large-x arm run
- *        row by row. x is not kept across the reciprocal: each row reads it again from dest for its large-x
+ *        row by row. x is not kept across the reciprocal: each row reads it again from Dest for its large-x
  *        arm, which leaves the LREGs for the other row's result.
- * @tparam ITERATIONS: Dest rows to process; must be even.
- * @note The body programs vConstFloatPrgm1-2 itself (the two Bernoulli constants of the large-x arm); an op
- *       that relies on these registers must re-run its init after digamma. vConstFloatPrgm0 stays the 2.0
- *       that digamma_init loads for the reciprocal. Both stores go through ADDR_MOD_6 (dest += 2, one sfpi
- *       row, the Blackhole SFPU invariant), which advances dest two rows per trip.
+ * @tparam ITERATIONS: SFPU rows to process (8 per face, 32 per tile); must be even.
+ * @note digamma_init must have run before this, with no other op's init in between that programs
+ *       vConstFloatPrgm0-2: the body reads 2.0 for the reciprocal from vConstFloatPrgm0 and the two Bernoulli
+ *       constants of the large-x arm from vConstFloatPrgm1-2, and programs none of them itself. An op that
+ *       relies on these registers must re-run its init after digamma_init.
+ *       Both stores go through ADDR_MOD_6 (dest += 2: one SFPU row, two Dest rows; the Blackhole SFPU
+ *       invariant), so a trip advances Dest by two SFPU rows, which is four Dest rows.
  */
 // is_fp32_dest_acc_en is unused here: digamma_tile passes it on every arch, and Quasar picks its coefficients with it.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_digamma() {
     constexpr int ROWS_PER_TRIP = 2;
     static_assert(ITERATIONS % ROWS_PER_TRIP == 0, "calculate_digamma processes two rows per trip");
-
-    sfpi::vConstFloatPrgm1 = DIGAMMA_BERNOULLI_1_12;
-    sfpi::vConstFloatPrgm2 = DIGAMMA_BERNOULLI_1_120;
 
     // Not unrolled: the two-row body is longer than the 32 replay slots, so it could not be replayed as a whole.
 #pragma GCC unroll 0
@@ -164,23 +179,13 @@ inline void calculate_digamma() {
         digamma_horner_two_rows_<DIGAMMA_DEN_DEGREE>(&DIGAMMA_LUT[DIGAMMA_DEN_OFFSET], x0, x1, q0, q1);
         // Further segments replace numerator and denominator where x is in their range, row by row.
         if constexpr (DIGAMMA_NUM_SEGMENTS > 1) {
-            piecewise_rational_unroll_segment<
-                1,
-                DIGAMMA_NUM_DEGREE,
-                DIGAMMA_DEN_DEGREE,
-                DIGAMMA_NUM_SEGMENTS,
-                DIGAMMA_LUT_SIZE>(DIGAMMA_LUT, x0, n0, q0);
+            digamma_further_segments_(x0, n0, q0);
         }
         sfpi::vFloat r0 = n0 * sfpu_reciprocal<false>(q0);
         if constexpr (DIGAMMA_NUM_SEGMENTS > 1) {
             // Row 1's x was not kept across row 0's segments (they need its LREG): read it again.
             x1 = sfpi::dst_reg[1];
-            piecewise_rational_unroll_segment<
-                1,
-                DIGAMMA_NUM_DEGREE,
-                DIGAMMA_DEN_DEGREE,
-                DIGAMMA_NUM_SEGMENTS,
-                DIGAMMA_LUT_SIZE>(DIGAMMA_LUT, x1, n1, q1);
+            digamma_further_segments_(x1, n1, q1);
         }
         sfpi::vFloat r1 = n1 * sfpu_reciprocal<false>(q1);
 
@@ -196,8 +201,11 @@ template <bool APPROXIMATION_MODE>
 void digamma_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     // sfpu_reciprocal_init programs vConstFloatPrgm0 = 2.0 for the reciprocal's Newton steps.
-    // calculate_digamma programs vConstFloatPrgm1/2 itself.
     sfpu_reciprocal_init();
+    // The two Bernoulli constants of the large-x arm (digamma_large_x_). They are programmed here, once per
+    // init, and not in calculate_digamma, which digamma_tile runs once per face.
+    sfpi::vConstFloatPrgm1 = DIGAMMA_BERNOULLI_1_12;
+    sfpi::vConstFloatPrgm2 = DIGAMMA_BERNOULLI_1_120;
 }
 
 }  // namespace ckernel::sfpu
