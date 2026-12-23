@@ -365,7 +365,7 @@ TEST_F(ProgramPreparationSlowDispatchTest, CompileThrowsWhenAProgramDoesNotCompi
     if (coords.size() < 2) {
         GTEST_SKIP() << "Needs two local devices";
     }
-    const MeshCoordinate broken = coords.front();
+    const MeshCoordinate& broken = coords.front();
     MeshWorkload workload = one_program_per_device(broken);
     EXPECT_ANY_THROW(experimental::program_preparation::compile(*mesh_device_, workload));
     for (auto& [range, program] : workload.get_programs()) {
