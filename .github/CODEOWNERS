@@ -788,6 +788,7 @@ ttnn/ttnn/_experimental/layer_completion.py @bzhangTT @yeongyunTT
 # Bindings and tests for the prefetcher and global circular buffers.
 ttnn/cpp/ttnn-nanobind/global_circular_buffer.* @nsextonTT @jbaumanTT @abhullar-tt
 ttnn/cpp/ttnn-nanobind/prefetcher_pipe.* @nsextonTT @jbaumanTT @abhullar-tt
+ttnn/cpp/ttnn-nanobind/drisc_service.* @nsextonTT @tenstorrent/metalium-runtime-performance
 tests/ttnn/unit_tests/base_functionality/*prefetcher* @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
 tests/ttnn/unit_tests/base_functionality/test_global_circular_buffer.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
 # The prefetcher and global circular buffer code itself: owned by the people who build it.
