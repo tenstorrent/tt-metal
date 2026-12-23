@@ -16,7 +16,8 @@ resume, ``train()``, error hooks, cleanup). Everything specific to a training me
 - ``prepare(config, dataset=...)`` runs all pre-device checks and returns a :class:`PreparedRun` (both ``mesh`` and
   ``model_provider`` are optional so fused trainers or custom-mesh strategies need no fake shims);
 - ``build_trainer(prepared, built, callbacks)`` builds the trainer on the open device;
-- ``cleanup(trainer)`` (optional method) tears down strategy-owned resources during ``TrainingJob.cleanup()``.
+- ``cleanup(trainer: Optional[Any])`` (optional method) tears down strategy-owned resources during
+  ``TrainingJob.cleanup()`` (``trainer`` may be ``None`` if ``setup`` failed before ``build_trainer``).
 """
 
 from __future__ import annotations

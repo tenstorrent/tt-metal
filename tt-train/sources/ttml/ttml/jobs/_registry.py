@@ -12,7 +12,7 @@ before downloading models or opening a device.
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable, Generic, Optional, TypeVar
+from typing import Any, Callable, Generic, Mapping, Optional, TypeVar
 
 from pydantic import BaseModel
 
@@ -66,11 +66,20 @@ class Registry(Generic[Factory]):
         """The Pydantic ``Options`` model declared by *name*'s factory, or ``None``."""
         factory = self.get(name)
         schema = getattr(factory, "Options", None)
-        return schema if isinstance(schema, type) and issubclass(schema, BaseModel) else None
+        if schema is None:
+            return None
+        if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
+            raise TypeError(
+                f"{self.kind} {name!r} defines Options={schema!r}, expected a pydantic BaseModel subclass or None"
+            )
+        return schema
 
     def validate_options(self, name: str, options: Any, where: str) -> None:
-        """Verify *name* is registered and check *options* against its ``Options`` schema when declared."""
-        if (schema := self.options_schema(name)) is not None:
+        """Verify *name* is registered, *options* is a mapping, and *options* matches its ``Options`` schema."""
+        schema = self.options_schema(name)
+        if not isinstance(options, Mapping):
+            raise ValueError(f"{where} must be a mapping, got {options!r}")
+        if schema is not None:
             read_block(schema, options, where)
 
     def __contains__(self, name: object) -> bool:

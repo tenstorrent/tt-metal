@@ -108,11 +108,6 @@ def model_provider_names() -> list[str]:
     return _MODEL_PROVIDERS.names()
 
 
-def check_model_provider(name: str) -> None:
-    """Refuse an unregistered model provider name before downloading models or opening a device."""
-    _MODEL_PROVIDERS.get(name)
-
-
 def check_model_options(settings: ModelSettings, where: str = "training_config.sft_config.model.options") -> None:
     """Verify ``settings.provider`` is registered and check ``settings.options`` against its ``Options`` schema."""
     _MODEL_PROVIDERS.validate_options(settings.provider, settings.options, where)

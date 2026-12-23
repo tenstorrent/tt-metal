@@ -55,7 +55,8 @@ def read_block(block: type[B], raw: Any, where: str) -> B:
             problem = f"{where}.{field}" if field else where
             problem += f": {issue['msg'].removeprefix('Value error, ')}"
             if issue["type"] == "extra_forbidden" and len(issue["loc"]) == 1:
-                problem += f" (it takes {', '.join(block.model_fields)})"
+                allowed = ", ".join(block.model_fields)
+                problem += f" (it takes {allowed})" if allowed else " (it takes no fields)"
             problems.append(problem)
         raise ValueError("\n".join(problems)) from None
 

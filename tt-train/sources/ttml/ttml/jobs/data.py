@@ -59,11 +59,6 @@ def dataset_provider_names() -> list[str]:
     return _DATASET_PROVIDERS.names()
 
 
-def check_dataset_provider(name: str) -> None:
-    """Refuse an unregistered dataset provider name before downloading models or opening a device."""
-    _DATASET_PROVIDERS.get(name)
-
-
 def check_dataset_options(settings: DataSettings, where: str = DATA_OPTIONS) -> None:
     """Before anything is downloaded: verify ``settings.provider`` is registered and check ``settings.options``
     against its ``Options`` Pydantic schema when declared."""

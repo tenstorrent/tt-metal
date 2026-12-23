@@ -57,6 +57,7 @@ class TrainingJob:
         self.config: Any = None
         self.strategy: Any = None
         self.trainer: Any = None
+        self._cleanup_trainer: Any = None
         self.built: Any = None  # the BuiltModel (or None for strategies that build inside build_trainer)
         self.tokenizer: Any = None
         self.total_steps: Optional[int] = None
@@ -116,6 +117,7 @@ class TrainingJob:
             if prepared.checkpoints is not None:
                 prepared.checkpoints.built = self.built
         trainer = prepared.strategy.build_trainer(prepared, self.built, self.callbacks)
+        self._cleanup_trainer = trainer
         if prepared.resume_path is not None:
             resumed = trainer.load_checkpoint(prepared.resume_path)
             step = getattr(trainer, "step", resumed)
@@ -146,12 +148,18 @@ class TrainingJob:
     def cleanup(self) -> None:
         """Free the run and close the device. Safe to call more than once, and after a failure anywhere in ``setup``
         or ``train``; the callbacks are kept for the next run."""
-        strategy, trainer, mesh, mesh_open = self.strategy, self.trainer, self._mesh, self._mesh_open
-        if strategy is not None and callable(cleanup_fn := getattr(strategy, "cleanup", None)):
-            try:
-                cleanup_fn(trainer)
-            except Exception:  # noqa: BLE001 -- always finish resetting and closing the mesh
-                logger.exception("%s.cleanup failed", type(strategy).__name__)
+        strategy = self.strategy
+        trainer = self._cleanup_trainer if self._cleanup_trainer is not None else self.trainer
+        mesh, mesh_open = self._mesh, self._mesh_open
+        if strategy is not None:
+            cleanup_fn = getattr(strategy, "cleanup", None)
+            if callable(cleanup_fn):
+                try:
+                    cleanup_fn(trainer)
+                except Exception:  # noqa: BLE001 -- always finish resetting and closing the mesh
+                    logger.exception("%s.cleanup failed", type(strategy).__name__)
+            cleanup_fn = None
+        strategy = trainer = None
         if mesh_open:
             try:
                 ttml.autograd.AutoContext.get_instance().reset_graph()

@@ -263,12 +263,14 @@ class Checkpoints:
         else:
             model_base = getattr(model, "base_model", None)
             self.base_model = model_base if (model_base is not None or fmt == "peft") else provider_name
-        if fmt in ("peft", "hf"):
+        if fmt == "peft":
             if self.base_model is None:
                 raise ValueError(
-                    f"checkpoint.format {fmt!r} needs checkpoint.base_model_name_or_path "
+                    "checkpoint.format 'peft' needs checkpoint.base_model_name_or_path "
                     "(or a model provider with base_model)"
                 )
+            validate_non_empty_str(self.base_model, name="checkpoint.base_model_name_or_path")
+        elif self.base_model is not None:
             validate_non_empty_str(self.base_model, name="checkpoint.base_model_name_or_path")
         self.built: Optional["BuiltModel"] = None
         self.losses = _RunLosses()
