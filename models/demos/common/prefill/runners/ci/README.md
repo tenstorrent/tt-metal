@@ -82,3 +82,26 @@ exactly the last stage's ranks (ranks 10 and 11 here).
   which is mostly weight loading at idle clock. Firmware refreshes its telemetry about every 100 ms.
 - Firmware, UMD and KMD versions, the resolved split (the summary's `run:` line), the slot count, and the run-to-run
   spread (repeat at least one launch: it was about 0.3% on TTFT at 1M).
+
+## GLM-5.4 continuous prefill
+
+Use the same launch environment as above. GLM-5.4 uses GLM-5.3's weight caches, synthetic loop gates, one MTP level and four decode completion IDs. Its performance launcher checks that outputs are finite and requires completion records. Use the reduced GLM-5.4 stage and MTP tests for numerical comparisons.
+
+| Configuration | Stages | Chunk tokens | Layer execution counts |
+|---|---:|---:|---|
+| `glm54 sc1` | 1 × 8×4 | 5,120 | 106 |
+| `glm54 sc4` | 4 × 8×4 | 5,120 | 26, 28, 28, 24 |
+| `glm54 sc4_4x4` | 8 × 4×4 | 2,560 | 14, 12, 28, 28, 8, 8, 4, 4 |
+
+The 4×4 layout uses two tray halves per host. Stages 2 and 3 each execute all of layers 26–53 (zero-based) on the same host. The first sends its KV and seven top-k sets to the second. Every request goes forward once through the stages.
+
+To measure refill with two slots and three requests, use a fresh summary directory for each launch. Run the same workload without `--variant packed` for one position per forward. The default benchmark submits one request. A single long prompt can supply both positions, so the packed switch alone does not exercise refill.
+
+```bash
+export PREFILL_NUM_USERS=2
+export PREFILL_PRODUCER_NUM_USERS=2
+export PREFILL_PRODUCER_MAX_REQUESTS=3
+bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc4_4x4 --variant packed
+```
+
+The producer admits fresh prompts and reuses a slot only after all outstanding chunks retire. `REQUEST_LATENCY_MS` reports admission to final completion. `PRE_DRAIN` counts valid tokens between complete forward retirements before the last submission. It excludes the first retiring forward and is omitted when no interval is available. Use these metrics for mixed lengths, since the standard CI throughput probes assume full chunks. Compare performance and capacity only after checking accuracy with the same prompts and model configuration.

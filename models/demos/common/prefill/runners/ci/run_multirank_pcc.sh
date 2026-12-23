@@ -21,7 +21,7 @@ RUN_NAME="${MODEL}${VARIANT}"
 # Kimi-K3's and Kimi-K3.1's sc4 and sc1 are 4x4 stages, two per galaxy (their manifests' layout); their _8x4
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
-# _rr configs [RING,RING] 4x4 stages. GLM-5.4's production placement is sc4: one 8x4 stage per galaxy, four of them.
+# _rr configs [RING,RING] 4x4 stages. GLM-5.4 uses four 8x4 stages on sc4 or eight 4x4 stages on sc4_4x4.
 # Its sc1 runs all 106 layer passes on one 8x4 stage, one rank. Mistral-Large-4 runs only as two 4x4 stages on one
 # galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy, sc1_4x4_perf times a 1M request.
 case "${MODEL}" in

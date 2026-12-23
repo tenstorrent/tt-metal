@@ -1274,11 +1274,12 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     # The MTP variants keep their manifest's slots.
                     self.assertNotIn("PREFILL_NUM_USERS", runner)
 
-    def test_only_kimi_k3s_have_the_8x4_configs_and_only_glm53_the_4x4_configs(self):
+    def test_kimi_and_glm_reject_redundant_layout_suffixes(self):
         for model, config in (
             ("kimi_k3", "sc4_4x4"),
             ("kimi_k3_1", "sc4_4x4"),
             ("glm53", "sc4_8x4"),
+            ("glm54", "sc4_8x4"),
         ):
             with self.subTest(model=model, config=config):
                 result, records = self.run_harness(model, config=config)
