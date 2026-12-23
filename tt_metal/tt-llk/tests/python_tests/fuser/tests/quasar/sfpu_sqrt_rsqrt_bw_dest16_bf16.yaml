@@ -40,7 +40,7 @@ operands:
   - name: "sfpu_out"
     dims: [32, 32]
     format: Float16_b
-    atol: 1.0e-6
+    atol: 0.0  # relative check only: an atol would excuse a rounding error on every result below it
     rtol: 0.003  # below one bf16 step (2^-8 relative): the kernels match the bf16-rounded golden bit for bit
 
 operations:
