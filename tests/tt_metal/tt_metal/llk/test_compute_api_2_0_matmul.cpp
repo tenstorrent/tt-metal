@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quasar 2.0 compute API matmul over the Dest-sync cases S1-S13 (Phase 1 matrix; S9, S1 under LLK asserts, is a build
+// 2.0 compute API matmul over the Dest-sync cases S1-S13 (Phase 1 matrix; S9, S1 under LLK asserts, is a build
 // flag, not a case): SyncHalf/SyncFull x 16/32-bit Dest. Blocks are ct x rt = 2x2, 4x2 or 2x8 (rt > ct) by Dest
 // capacity. S6 switches unpack-to-dest copy <-> matmul mid-kernel; S10 accumulates kt = 4 inside a full-capacity block;
 // S11 copies a tile, then matmul accumulates on it in the same section (copy, FPU, PACK). fp32mix (S6, S11, 32-bit
@@ -13,6 +13,10 @@
 // the S10 block, and MxFp8P / Float32 in0 against Float16_b in1 on S1, at 16- and 32-bit Dest. The readers stream each
 // section's operand tiles in consumption order. Checked per element against a host reference; outputs start as a
 // sentinel. Test names: <S>_<sync>_<dest>[_<in1 format>][_in0<in0 format>].
+// Quasar2_0 runs every case. Blackhole2_0 runs the SyncHalf cases and S2 at SyncFull, minus what Blackhole does not
+// take: a second output (S7: a third data movement kernel on the core), MX operands, a Float32 FPU operand at a 32-bit
+// Dest (bh_fpu_operand), and fp32mix (on Blackhole a copy from a buffer of another format needs
+// reconfig_data_format_srca, which this kernel does not call).
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -68,6 +72,18 @@ std::vector<MatmulCase> matmul_cases() {
     return cases;
 }
 
+// The cases Blackhole runs (see the header comment).
+std::vector<MatmulCase> bh_matmul_cases() {
+    std::vector<MatmulCase> cases;
+    for (const MatmulCase& c : matmul_cases()) {
+        if (c.s != 7 && !c.mix && bh_fpu_operand(c.fmt, c.fp32) && bh_fpu_operand(c.fmt0, c.fp32) &&
+            (!c.full_sync || c.s == 2)) {
+            cases.push_back(c);
+        }
+    }
+    return cases;
+}
+
 // out += a x b (b^T when tb) for one 32x32 tile pair.
 void tile_matmul(
     std::vector<float>& out,
@@ -89,11 +105,7 @@ void tile_matmul(
     }
 }
 
-class Quasar2_0Matmul : public LLKQuasarMeshDeviceSingleCardFixture,
-                        public ::testing::WithParamInterface<MatmulCase> {};
-
-TEST_P(Quasar2_0Matmul, Run) {
-    const MatmulCase& c = GetParam();
+void run_matmul_case(distributed::MeshDevice& device, const MatmulCase& c) {
     const std::uint32_t cap = dest_capacity(c.full_sync, c.fp32);
     // ct x rt = capacity: 2x2 (4), 4x2 (8), 2x8 (16; rt > ct, in0 stepped by kt and strided Dest).
     const std::uint32_t blk_ct = cap == 8 ? 4 : 2, blk_rt = cap / blk_ct;
@@ -271,14 +283,25 @@ TEST_P(Quasar2_0Matmul, Run) {
             io.out_tiles.push_back(w.size() / TILE_ELEMS);
             io.out_depth.push_back(2 * (block ? ct * rt : tps));
         }
-        const std::vector<Tiles> outs = run_program(*this->devices_.at(0), io);
+        const std::vector<Tiles> outs = run_program(device, io);
         for (std::size_t p = 0; p < want.size(); ++p) {
             EXPECT_TRUE(tiles_close(outs[p], want[p], 0.05f, 0.15f)) << "run " << run << " output " << p;
         }
     }
 }
 
+class Quasar2_0Matmul : public LLKQuasarMeshDeviceSingleCardFixture,
+                        public ::testing::WithParamInterface<MatmulCase> {};
+
+TEST_P(Quasar2_0Matmul, Run) { run_matmul_case(*this->devices_.at(0), GetParam()); }
+
 INSTANTIATE_TEST_SUITE_P(Quasar2_0, Quasar2_0Matmul, ::testing::ValuesIn(matmul_cases()), matmul_case_name);
+
+class Blackhole2_0Matmul : public LLKBlackholeSingleCardFixture, public ::testing::WithParamInterface<MatmulCase> {};
+
+TEST_P(Blackhole2_0Matmul, Run) { run_matmul_case(*this->devices_.at(0), GetParam()); }
+
+INSTANTIATE_TEST_SUITE_P(Blackhole2_0, Blackhole2_0Matmul, ::testing::ValuesIn(bh_matmul_cases()), matmul_case_name);
 
 }  // namespace
 }  // namespace tt::tt_metal
