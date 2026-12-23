@@ -4,14 +4,13 @@
 
 """The checks a model bring-up runs on its package before a training server offers its model.
 
-A bring-up delivers, from a package outside ttml: the model on ttml modules, its HF translation
-(``ttml.models.register_hf_model``: the config, the model, the layout, the tensor-parallel check), presets for the
-hardware and methods it trains on (``ttml.jobs.register_preset``), and any components of its own (a model or
-dataset provider, a loss, an optimizer), all registered from its plug-in. ``check_bringup`` checks them on a
-checkpoint of the model, and reports each check:
+A bring-up delivers, from a package outside ttml: the model on ttml modules, its declarative HF translation
+(``@classmethod def hf_spec(...) -> HfSpec`` on the model class), presets for the hardware and methods it trains on
+(``ttml.jobs.register_preset``), and any components of its own (a model or dataset provider, a loss, an optimizer), all
+registered from its plug-in. ``check_bringup`` checks them on a checkpoint of the model, and reports each check:
 
-- with no device: the plug-ins load; ``check_hf`` takes the checkpoint (its config, every tensor the layout names with
-  the shape the config implies, the LoRA targets); every tensor of the checkpoint is read by the layout (one that
+- with no device: the plug-ins load; ``check_hf`` takes the checkpoint (its config, every tensor the ``hf_spec`` names
+  with the shape the config implies, the LoRA targets); every tensor of the checkpoint is read by the spec (one that
   isn't would be dropped from every export); the tensor-parallel split of each preset that uses one; and each preset
   that covers the model applies to a job, and covers the checkpoint itself when it has an ``hf_config``;
 - on a device (``on_device=True``): the model builds with every parameter loaded; its logits match ``transformers``'
@@ -106,7 +105,8 @@ def check_bringup(
     cover (by default *hf_dir*, which a preset covers by its ``hf_config``). Returns every check; ``ok`` is False for a
     failed one, None for one that didn't apply. ``on_device`` adds the checks that build the model on a one-device
     mesh."""
-    from ttml.models import HfLora, check_hf
+    from ttml.models import check_hf
+    from ttml.modules import LoraConfig
     from ttml.parallel import TPStrategy
 
     from .presets import apply_preset, presets
@@ -120,7 +120,10 @@ def check_bringup(
 
     def checkpoint() -> str:
         spec = check_hf(
-            hf_dir, max_sequence_length=max_sequence_length, lora=HfLora(tuple(lora_targets)), model_type=model_type
+            hf_dir,
+            max_sequence_length=max_sequence_length,
+            lora=LoraConfig(target_modules=list(lora_targets)),
+            model_type=model_type,
         )
         spec_holder["spec"] = spec
         return f"model_type {spec.model_type}, {len(spec.hf_spec.ttml_names)} parameters, LoRA on {list(lora_targets)}"
@@ -210,7 +213,8 @@ def _device_checks(
     from ttml.distributed_checkpointing import assign_canonical, canonical_parameters
     from ttml.formats import hf
     from ttml.formats.peft import export_peft, load_peft
-    from ttml.models import HfLora, from_hf
+    from ttml.models import from_hf
+    from ttml.modules import LoraConfig
 
     checks: list[Check] = []
     # The transformers model both logits checks compare with: loaded once, in float32 on the host.
@@ -286,7 +290,7 @@ def _device_checks(
             def peft_round_trip() -> str:
                 from safetensors.numpy import load_file
 
-                lora = HfLora(tuple(lora_targets), rank=4, alpha=8)
+                lora = LoraConfig(rank=4, alpha=8, target_modules=list(lora_targets))
                 adapted = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
                 # Adapters that move the logits clearly, so that peft's logits tell a wrong mapping: A ~ N(0, 1/in) and
                 # B ~ N(0, 1/(4 rank)), which keep the scale of what they take.
