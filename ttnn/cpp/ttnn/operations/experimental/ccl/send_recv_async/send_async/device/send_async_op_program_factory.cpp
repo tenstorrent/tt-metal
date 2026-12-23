@@ -7,142 +7,109 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
-#include <set>
+#include <functional>
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt-metalium/utils/math.hpp>
-#include <internal/mesh_device.hpp>
-#include "ttnn/operations/experimental/ccl/send_recv_async/send_recv_utils.hpp"
+#include <fmt/format.h>
 
-using namespace tt::constants;
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/experimental/metal2_host_api/mesh_socket_parameter.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <internal/mesh_device.hpp>
+#include "ttnn/operations/ccl/common/host/moe_utils.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/experimental/ccl/send_recv_async/send_recv_utils.hpp"
 
 namespace ttnn::experimental::prim {
 
 namespace {
 
-// The socket connections whose sender core sits on `target_device`, in socket-connection order.
-// create_descriptor and override_runtime_arguments both walk this so the per-core runtime-arg
-// ordering they assume stays identical.
-struct SendAsyncConnections {
-    std::vector<CoreCoord> sender_core_coords;
-    std::vector<CoreCoord> receiver_core_coords;
-    std::vector<tt::tt_fabric::FabricNodeId> sender_fabric_node_ids;
-    std::vector<tt::tt_fabric::FabricNodeId> receiver_fabric_node_ids;
-    std::vector<size_t> connection_indices;
-};
+namespace CMAKE_UNIQUE_NAMESPACE {
 
-SendAsyncConnections collect_send_async_connections(
-    const tt::tt_metal::distributed::MeshSocket& mesh_socket,
-    const Tensor& input_tensor,
-    tt::tt_metal::IDevice* target_device) {
-    const auto* socket_mesh_device = mesh_socket.get_config_buffer()->device();
-    const auto& socket_connection_config = mesh_socket.get_config().socket_connection_config;
+using tt::tt_metal::TensorParamName;
+using tt::tt_metal::distributed::MeshSocket;
+using tt::tt_metal::distributed::SocketConnection;
+using tt::tt_metal::experimental::MeshSocketParamName;
 
-    SendAsyncConnections connections;
-    connections.sender_core_coords.reserve(socket_connection_config.size());
-    connections.receiver_core_coords.reserve(socket_connection_config.size());
-    connections.sender_fabric_node_ids.reserve(socket_connection_config.size());
-    connections.receiver_fabric_node_ids.reserve(socket_connection_config.size());
-    connections.connection_indices.reserve(socket_connection_config.size());
+const TensorParamName INPUT{"input"};
+const MeshSocketParamName SOCKET{"socket"};
 
-    for (size_t conn_idx = 0; conn_idx < socket_connection_config.size(); ++conn_idx) {
-        const auto& connection = socket_connection_config[conn_idx];
-        if (tt::tt_metal::internal::get_device(*socket_mesh_device, connection.sender_core.device_coord)->id() ==
-            target_device->id()) {
-            connections.sender_core_coords.push_back(connection.sender_core.core_coord);
-            connections.receiver_core_coords.push_back(connection.receiver_core.core_coord);
-            connections.sender_fabric_node_ids.push_back(
-                input_tensor.device()->get_fabric_node_id(connection.sender_core.device_coord));
-            connections.receiver_fabric_node_ids.push_back(mesh_socket.get_fabric_node_id(
-                tt::tt_metal::distributed::SocketEndpoint::RECEIVER, connection.receiver_core.device_coord));
-            connections.connection_indices.push_back(conn_idx);
-        }
-    }
-    return connections;
+// The run args that change between two calls with the same program hash.
+tt::tt_metal::ProgramRunArgs rebind_run_args(const MeshSocket& mesh_socket, const Tensor& input_tensor) {
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(INPUT, input_tensor.mesh_tensor());
+    run_args.advanced_options.mesh_socket_args.emplace(SOCKET, std::cref(mesh_socket));
+    return run_args;
 }
 
-// Descriptor kernel indices, fixed by the push order at the end of create_descriptor.
-constexpr uint32_t send_async_reader_kernel_index = 0;
-constexpr uint32_t send_async_writer_kernel_index = 1;
+// `connections` are the socket connections whose sender core is on the device at `coord`, in socket order.
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
+    const MeshSocket& mesh_socket,
+    const Tensor& input_tensor,
+    const ttnn::MeshCoordinate& coord,
+    const std::vector<SocketConnection>& connections) {
+    using tt::tt_metal::AddRuntimeArgsForNode;
+    using tt::tt_metal::CoreRange;
+    using tt::tt_metal::CoreRangeSet;
+    using tt::tt_metal::DataflowBufferSpec;
+    using tt::tt_metal::DFBBinding;
+    using tt::tt_metal::DFBEndpointType;
+    using tt::tt_metal::DFBSpecName;
+    using tt::tt_metal::KernelRunArgs;
+    using tt::tt_metal::KernelSpec;
+    using tt::tt_metal::KernelSpecName;
+    using tt::tt_metal::NodeCoord;
+    using tt::tt_metal::Table;
+    using tt::tt_metal::TensorBinding;
+    using tt::tt_metal::TensorParameter;
+    using tt::tt_metal::WorkUnitSpec;
+    using tt::tt_metal::distributed::SocketEndpoint;
+    using tt::tt_metal::experimental::FabricConnectionsSpecName;
 
-// Runtime-arg slots re-applied by override_runtime_arguments.
-constexpr uint32_t send_async_reader_input_addr_arg_index = 0;
-constexpr uint32_t send_async_writer_socket_config_addr_arg_index = 0;
+    const KernelSpecName READER{"reader"};
+    const DFBSpecName DATA{"data"};
 
-}  // namespace
+    auto* mesh_device = input_tensor.device();
+    auto* target_device = tt::tt_metal::internal::get_device(*mesh_device, coord);
+    const auto& socket_mem_config = mesh_socket.get_config().socket_mem_config;
+    const auto& input_mesh_buffer = input_tensor.mesh_buffer();
 
-tt::tt_metal::ProgramDescriptor SendAsyncProgramFactory::create_descriptor(
-    const SendAsyncParams& operation_attributes,
-    const Tensor& tensor_args,
-    std::vector<Tensor>& /*tensor_return_value*/,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    using namespace tt::tt_metal;
+    const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(coord);
+    const auto receiver_fabric_node_id = [&](const SocketConnection& connection) {
+        return mesh_socket.get_fabric_node_id(SocketEndpoint::RECEIVER, connection.receiver_core.device_coord);
+    };
 
-    const auto& mesh_socket = operation_attributes.mesh_socket;
-    const auto& input_tensor = tensor_args;
-    IDevice* target_device =
-        ttnn::send_recv_utils::resolve_target_device(input_tensor, mesh_dispatch_coordinate, "send_async");
-    const auto* socket_mesh_device = mesh_socket.get_config_buffer()->device();
-    const auto& socket_connection_config = mesh_socket.get_config().socket_connection_config;
+    const uint32_t num_cores = connections.size();
+    const uint32_t num_available_links =
+        tt::tt_fabric::get_forwarding_link_indices(
+            *mesh_device, receiver_fabric_node_id(connections.front()), sender_fabric_node_id)
+            .size();
+    TT_FATAL(
+        num_cores <= num_available_links,
+        "Cannot create {} receiver-sender pairs with only {} available fabric links between devices. "
+        "Reduce the number of cores per device.",
+        num_cores,
+        num_available_links);
 
-    auto connections = collect_send_async_connections(mesh_socket, input_tensor, target_device);
-    const auto& sender_core_coords = connections.sender_core_coords;
-    const auto& receiver_core_coords = connections.receiver_core_coords;
-    const auto& sender_fabric_node_ids = connections.sender_fabric_node_ids;
-    const auto& receiver_fabric_node_ids = connections.receiver_fabric_node_ids;
-    const auto& connection_indices = connections.connection_indices;
+    const uint32_t max_alignment = std::max<uint32_t>(
+        target_device->allocator()->get_alignment(socket_mem_config.socket_storage_type),
+        input_mesh_buffer.alignment());
+    const uint32_t input_page_size = input_mesh_buffer.aligned_page_size();
+    const uint32_t socket_aligned_page_size = tt::align(input_page_size, max_alignment);
+    const uint32_t total_num_pages = input_mesh_buffer.num_pages();
 
-    uint32_t num_cores = sender_core_coords.size();
-    // This device holds no sender core of the socket, so it has no work. An empty descriptor tells
-    // the framework to skip this coordinate.
-    if (num_cores == 0) {
-        return ProgramDescriptor{};
-    }
+    const uint32_t pages_per_core = total_num_pages / num_cores;
+    const uint32_t remainder_pages = total_num_pages % num_cores;
 
-    // cores must not exceed available fabric links
-    {
-        const auto& receiver_fabric_node_id = receiver_fabric_node_ids[0];
-        const auto& sender_fabric_node_id = sender_fabric_node_ids[0];
-        auto available_link_indices = tt::tt_fabric::get_forwarding_link_indices(
-            *socket_mesh_device, receiver_fabric_node_id, sender_fabric_node_id);
-        uint32_t num_available_links = available_link_indices.size();
-
-        TT_FATAL(
-            num_cores <= num_available_links,
-            "Cannot create {} receiver-sender pairs with only {} available fabric links between devices. "
-            "Reduce the number of cores per device. "
-            "Available links: {}, Requested pairs: {}",
-            num_cores,
-            num_available_links,
-            num_available_links,
-            num_cores);
-    }
-
-    auto* input_buffer = input_tensor.buffer();
-    TT_FATAL(input_buffer != nullptr, "send_async: input tensor buffer is null");
-
-    auto max_alignment = std::max(
-        target_device->allocator()->get_alignment(mesh_socket.get_config().socket_mem_config.socket_storage_type),
-        input_buffer->alignment());
-    auto input_page_size = input_buffer->aligned_page_size();
-    auto socket_aligned_page_size = tt::align(input_page_size, max_alignment);
-    auto total_num_pages = input_buffer->num_pages();
-
-    uint32_t pages_per_core = total_num_pages / num_cores;
-    uint32_t remainder_pages = total_num_pages % num_cores;
-
-    auto fabric_max_payload_size = tt::round_down(
+    const uint32_t fabric_max_payload_size = tt::round_down(
         std::min(
-            tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(),
-            static_cast<size_t>(mesh_socket.get_config().socket_mem_config.fifo_size)),
+            tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(), static_cast<size_t>(socket_mem_config.fifo_size)),
         max_alignment);
-    auto num_pages_per_packet = fabric_max_payload_size / socket_aligned_page_size;
+    const uint32_t num_pages_per_packet = fabric_max_payload_size / socket_aligned_page_size;
 
     uint32_t num_whole_packets_per_page = 0, partial_packet_size = 0, socket_block_size = 0;
     if (num_pages_per_packet > 0) {
@@ -153,195 +120,185 @@ tt::tt_metal::ProgramDescriptor SendAsyncProgramFactory::create_descriptor(
         socket_block_size = socket_aligned_page_size;
     }
 
-    tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
+    const bool socket_storage_in_dram = socket_mem_config.socket_storage_type == tt::tt_metal::BufferType::DRAM;
 
-    std::set<CoreRange> sender_core_ranges;
-    for (const auto& core : sender_core_coords) {
-        sender_core_ranges.insert(CoreRange(core));
-    }
-    CoreRangeSet sender_core_range_set(sender_core_ranges);
-
-    ProgramDescriptor desc;
-
-    constexpr uint8_t src0_cb_index = tt::CBIndex::c_0;
-    uint32_t cb_num_pages = 2;
-    uint32_t cb_page_size = fabric_max_payload_size;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = cb_num_pages * cb_page_size,
-        .core_ranges = sender_core_range_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = src0_cb_index,
-            .data_format = df,
-            .page_size = cb_page_size,
-        }}},
-    });
-
-    constexpr uint8_t packet_header_cb_index = tt::CBIndex::c_1;
-    uint32_t packet_header_cb_num_pages = 2;  // One for data, one for sync
-    uint32_t packet_header_cb_page_size = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = packet_header_cb_num_pages * packet_header_cb_page_size,
-        .core_ranges = sender_core_range_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = packet_header_cb_index,
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = packet_header_cb_page_size,
-        }}},
-    });
-
-    bool socket_storage_in_dram =
-        mesh_socket.get_config().socket_mem_config.socket_storage_type == tt::tt_metal::BufferType::DRAM;
-    const uint32_t socket_config_addr = mesh_socket.get_config_buffer()->address();
-
-    const auto input_accessor_args = tt::tt_metal::TensorAccessorArgs(*input_buffer);
-    auto compile_time_args = input_accessor_args.get_compile_time_args();
-    std::vector<uint32_t> reader_compile_args = {
-        src0_cb_index,               // cb0_id
-        input_page_size,             // input_page_size
-        socket_aligned_page_size,    // socket_page_size
-        num_pages_per_packet,        // num_pages_per_packet
-        num_whole_packets_per_page,  // num_whole_packets_per_page
-        partial_packet_size,         // partial_packet_size
-        fabric_max_payload_size,     // fabric_max_payload_size
-    };
-    reader_compile_args.insert(reader_compile_args.end(), compile_time_args.begin(), compile_time_args.end());
-
-    KernelDescriptor reader;
-    reader.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/send_async/device/kernels/sender_reader.cpp";
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = sender_core_range_set;
-    reader.compile_time_args = std::move(reader_compile_args);
-    reader.named_compile_time_args = {{"cb0_id", src0_cb_index}};
-    reader.config = ReaderConfigDescriptor{};
-
-    std::vector<uint32_t> writer_compile_args = {
-        src0_cb_index,               // cb0_id
-        packet_header_cb_index,      // fabric_packet_header_cb_id
-        socket_block_size,           // socket_block_size
-        socket_aligned_page_size,    // socket_page_size
-        num_pages_per_packet,        // num_pages_per_packet
-        num_whole_packets_per_page,  // num_whole_packets_per_page
-        partial_packet_size,         // partial_packet_size
-        fabric_max_payload_size,     // whole_packet_size (fabric_max_payload_size)
-        socket_storage_in_dram,      // is_dram
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/send_async/device/kernels/sender_reader.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = DATA, .accessor_name = "data", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
+        .compile_time_args =
+            {{"input_page_size", input_page_size},
+             {"socket_page_size", socket_aligned_page_size},
+             {"num_pages_per_packet", num_pages_per_packet},
+             {"num_whole_packets_per_page", num_whole_packets_per_page},
+             {"partial_packet_size", partial_packet_size},
+             {"whole_packet_size", fabric_max_payload_size}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"num_pages", "page_start_offset", "num_whole_packets", "num_pages_remainder"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
-    KernelDescriptor writer;
-    writer.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/send_async/device/kernels/sender_writer.cpp";
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = sender_core_range_set;
-    writer.compile_time_args = std::move(writer_compile_args);
-    writer.named_compile_time_args = {
-        {"cb0_id", src0_cb_index},
-        {"fabric_packet_header_cb_id", packet_header_cb_index},
+    const KernelSpec writer{
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/send_async/device/kernels/sender_writer.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = DATA, .accessor_name = "data", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .compile_time_args =
+            {{"socket_block_size", socket_block_size},
+             {"socket_page_size", socket_aligned_page_size},
+             {"num_pages_per_packet", num_pages_per_packet},
+             {"num_whole_packets_per_page", num_whole_packets_per_page},
+             {"partial_packet_size", partial_packet_size},
+             {"whole_packet_size", fabric_max_payload_size},
+             {"socket_storage_in_dram", static_cast<uint32_t>(socket_storage_in_dram)}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"bank_id", "num_pages", "num_whole_packets", "num_pages_remainder"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
-    writer.config = WriterConfigDescriptor{};
 
+    tt::tt_metal::ProgramSpec spec{
+        .name = "send_async",
+        .kernels = {std::move(reader)},
+        .dataflow_buffers = {DataflowBufferSpec{
+            .unique_id = DATA,
+            .entry_size = fabric_max_payload_size,
+            .num_entries = 2,
+            .data_format_metadata = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype()),
+        }},
+        .tensor_parameters = {TensorParameter{.unique_id = INPUT, .spec = input_tensor.tensor_spec()}},
+    };
+    spec.advanced_options.mesh_socket_parameters.push_back({.unique_id = SOCKET});
+    auto run_args = rebind_run_args(mesh_socket, input_tensor);
+
+    // A fabric connection binding has one target for all the nodes of its kernel, so the cores that send to one device
+    // share a writer: writer i sends to receiver_nodes[i].
+    std::vector<tt::tt_fabric::FabricNodeId> receiver_nodes;
+    std::vector<KernelRunArgs> writer_run_args;
+    std::vector<Table<NodeCoord, uint32_t>> writer_links;
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    uint32_t page_start_offset = 0;
     for (uint32_t core_idx = 0; core_idx < num_cores; ++core_idx) {
-        const auto& sender_core_coord = sender_core_coords[core_idx];
-        const auto& receiver_core_coord = receiver_core_coords[core_idx];
-        uint32_t pages_for_this_core = pages_per_core + (core_idx < remainder_pages ? 1 : 0);
+        const auto& connection = connections[core_idx];
+        const auto& sender_core = connection.sender_core.core_coord;
+        const uint32_t pages_for_this_core = pages_per_core + (core_idx < remainder_pages ? 1 : 0);
 
-        uint32_t page_start_offset = (core_idx * pages_per_core) + std::min(core_idx, remainder_pages);
         uint32_t num_whole_packets = 0, num_pages_remainder = 0;
         if (num_pages_per_packet > 0) {
             num_whole_packets = pages_for_this_core / num_pages_per_packet;
             num_pages_remainder = pages_for_this_core % num_pages_per_packet;
         }
-        reader.emplace_runtime_args(
-            sender_core_coord,
-            {
-                input_buffer,         // input_base_addr
-                pages_for_this_core,  // num_pages
-                page_start_offset,    // page_start_offset
-                num_whole_packets,    // num_whole_packets
-                num_pages_remainder,  // num_pages_remainder
-            });
 
         // TODO #24995: These parameters should be derived from the expected tensor/socket configuration
         uint32_t bank_id = 0;
         if (!socket_storage_in_dram) {
-            const auto& connection = socket_connection_config[connection_indices[core_idx]];
             auto* receiver_device =
-                tt::tt_metal::internal::get_device(*socket_mesh_device, connection.receiver_core.device_coord);
+                tt::tt_metal::internal::get_device(*mesh_device, connection.receiver_core.device_coord);
             bank_id = receiver_device->allocator()->get_bank_ids_from_logical_core(
-                mesh_socket.get_config().socket_mem_config.socket_storage_type, receiver_core_coord)[0];
+                socket_mem_config.socket_storage_type, connection.receiver_core.core_coord)[0];
         } else {
             // Assign DRAM banks in round-robin for each receiver core
-            auto num_dram_banks = target_device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
-            bank_id = core_idx % num_dram_banks;
+            bank_id = core_idx % target_device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
         }
 
-        const auto& sender_fabric_node_id = sender_fabric_node_ids[core_idx];
-        const auto& receiver_fabric_node_id = receiver_fabric_node_ids[core_idx];
-        auto link_indices = tt::tt_fabric::get_forwarding_link_indices(
-            *socket_mesh_device, sender_fabric_node_id, receiver_fabric_node_id);
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            sender_core,
+            {{"num_pages", pages_for_this_core},
+             {"page_start_offset", page_start_offset},
+             {"num_whole_packets", num_whole_packets},
+             {"num_pages_remainder", num_pages_remainder}});
 
-        uint32_t selected_link_index = link_indices[core_idx % link_indices.size()];
-        std::vector<uint32_t> fabric_connection_rt_args;
-        tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-            *socket_mesh_device,
-            sender_fabric_node_id,
-            receiver_fabric_node_id,
-            selected_link_index,
-            desc,
-            sender_core_coord,
-            fabric_connection_rt_args);
+        const auto receiver_node = receiver_fabric_node_id(connection);
+        const auto link_indices =
+            tt::tt_fabric::get_forwarding_link_indices(*mesh_device, sender_fabric_node_id, receiver_node);
+        TT_FATAL(!link_indices.empty(), "No fabric links from {} to {}", sender_fabric_node_id, receiver_node);
 
-        // The socket config buffer is not tensor-backed and its address is not in the program hash, so
-        // it cannot be a Buffer* binding; override_runtime_arguments re-applies it on every cache hit.
-        KernelDescriptor::RTArgList writer_rt_args;
-        writer_rt_args.push_back(socket_config_addr);   // smuggled-rta-ok: re-applied via override_runtime_arguments
-        writer_rt_args.push_back(bank_id);              // bank_id
-        writer_rt_args.push_back(pages_for_this_core);  // num_pages
-        writer_rt_args.push_back(page_start_offset);    // page_start_offset
-        writer_rt_args.push_back(num_whole_packets);    // num_whole_packets
-        writer_rt_args.push_back(num_pages_remainder);  // num_pages_remainder
-        writer_rt_args.append(fabric_connection_rt_args);
-        writer.emplace_runtime_args(sender_core_coord, writer_rt_args);
+        const size_t writer_idx = std::ranges::find(receiver_nodes, receiver_node) - receiver_nodes.begin();
+        if (writer_idx == receiver_nodes.size()) {
+            receiver_nodes.push_back(receiver_node);
+            writer_run_args.push_back({.kernel = KernelSpecName{fmt::format("writer_{}", writer_idx)}});
+            writer_links.emplace_back();
+        }
+        writer_links[writer_idx].emplace(sender_core, link_indices[core_idx % link_indices.size()]);
+        AddRuntimeArgsForNode(
+            writer_run_args[writer_idx].runtime_arg_values,
+            sender_core,
+            {{"bank_id", bank_id},
+             {"num_pages", pages_for_this_core},
+             {"num_whole_packets", num_whole_packets},
+             {"num_pages_remainder", num_pages_remainder}});
+
+        page_start_offset += pages_for_this_core;
     }
 
-    TT_FATAL(desc.kernels.size() == send_async_reader_kernel_index, "send_async: reader kernel index mismatch");
-    desc.kernels.push_back(std::move(reader));
-    TT_FATAL(desc.kernels.size() == send_async_writer_kernel_index, "send_async: writer kernel index mismatch");
-    desc.kernels.push_back(std::move(writer));
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
 
-    return desc;
+    for (size_t i = 0; i < receiver_nodes.size(); ++i) {
+        const auto& writer_name = writer_run_args[i].kernel;
+        const FabricConnectionsSpecName route{fmt::format("to_receiver_{}", i)};
+        std::vector<CoreRange> writer_cores;
+        for (const auto& [core, _] : writer_links[i]) {
+            writer_cores.emplace_back(core);
+        }
+
+        KernelSpec& receiver_writer = spec.kernels.emplace_back(writer);
+        receiver_writer.unique_id = writer_name;
+        receiver_writer.advanced_options.mesh_socket_bindings.push_back(
+            {.mesh_socket_parameter_name = SOCKET, .accessor_name = "to_receiver"});
+        receiver_writer.advanced_options.fabric_connection_bindings.push_back(
+            {.fabric_connections_spec_name = route, .accessor_name = "to_receiver"});
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = fmt::format("sender_{}", i),
+            .kernels = {READER, writer_name},
+            .target_nodes = CoreRangeSet(writer_cores),
+        });
+        spec.advanced_options.fabric_connections.push_back({
+            .unique_id = route,
+            .targets = ttnn::operations::ccl::common::get_fabric_targets(
+                *mesh_device, sender_fabric_node_id, {receiver_nodes[i]}),
+            .links = std::move(writer_links[i]),
+        });
+        run_args.kernel_run_args.push_back(std::move(writer_run_args[i]));
+    }
+
+    return {
+        .range = ttnn::MeshCoordinateRange(coord),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
-void SendAsyncProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+}  // namespace CMAKE_UNIQUE_NAMESPACE
+
+}  // namespace
+
+ttnn::device_operation::MeshWorkloadArtifacts SendAsyncProgramFactory::create_mesh_workload_artifacts(
     const SendAsyncParams& operation_attributes,
     const Tensor& tensor_args,
     std::vector<Tensor>& /*tensor_return_value*/,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
     const auto& mesh_socket = operation_attributes.mesh_socket;
-    const auto& input_tensor = tensor_args;
-    tt::tt_metal::IDevice* target_device =
-        ttnn::send_recv_utils::resolve_target_device(input_tensor, mesh_dispatch_coordinate, "send_async");
-
-    const auto* input_buffer = &input_tensor.mesh_buffer();
-    TT_FATAL(input_buffer != nullptr, "send_async: input tensor buffer is null");
-
-    // Everything else in the runtime args (page counts, offsets, bank ids, fabric connection
-    // trailers) derives from the tensor spec and socket topology, both of which are in the program
-    // hash, so on a cache hit only these two base addresses can have moved. The socket config
-    // address is outside the hash (see SendAsyncDeviceOperation::compute_program_hash).
-    const uint32_t input_base_addr = input_buffer->address();
-    const uint32_t socket_config_addr = mesh_socket.get_config_buffer()->address();
-
-    for (const auto& sender_core_coord :
-         collect_send_async_connections(mesh_socket, input_tensor, target_device).sender_core_coords) {
-        tt::tt_metal::GetRuntimeArgs(
-            program, send_async_reader_kernel_index, sender_core_coord)[send_async_reader_input_addr_arg_index] =
-            input_base_addr;
-        tt::tt_metal::GetRuntimeArgs(
-            program,
-            send_async_writer_kernel_index,
-            sender_core_coord)[send_async_writer_socket_config_addr_arg_index] = socket_config_addr;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    for (const auto& coord : tensor_coords.coords()) {
+        const auto connections = ttnn::send_recv_utils::get_connections_at(mesh_socket, coord);
+        if (!connections.empty()) {
+            artifacts.programs.push_back(
+                CMAKE_UNIQUE_NAMESPACE::build_program_at(mesh_socket, tensor_args, coord, connections));
+        }
     }
+    return artifacts;
+}
+
+tt::tt_metal::ProgramRunArgs SendAsyncProgramFactory::override_runtime_arguments(
+    const SendAsyncParams& operation_attributes,
+    const Tensor& tensor_args,
+    std::vector<Tensor>& /*tensor_return_value*/,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    return CMAKE_UNIQUE_NAMESPACE::rebind_run_args(operation_attributes.mesh_socket, tensor_args);
 }
 
 }  // namespace ttnn::experimental::prim

@@ -4,37 +4,32 @@
 
 #pragma once
 
-#include <optional>
+#include <vector>
 
-#include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "recv_async_op_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct RecvAsyncProgramFactory {
-    // Per-coord program build. `mesh_dispatch_coordinate` is required: only the devices holding a
-    // receiver core of the socket get a program, and their core sets and fabric routes differ, so the
-    // descriptor is derived per coordinate. Coordinates with no receiver core yield an empty
-    // descriptor, which the framework skips.
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    // One program per device that holds a receiver core of the socket: the core sets and fabric routes differ per
+    // device.
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const RecvAsyncParams& operation_attributes,
         const Tensor& tensor_args,
         std::vector<Tensor>& tensor_return_value,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    // Re-applies the per-dispatch state on a program-cache hit. The socket config buffer is not
-    // reachable from the op's tensors and its address is not part of the program hash, so it cannot
-    // ride the framework's Buffer* binding fast path; this op therefore owns re-applying both it and
-    // the output tensor address.
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    // The program hash covers the socket's config, not which socket it is: every cache hit rebinds the socket and the
+    // tensor.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const RecvAsyncParams& operation_attributes,
         const Tensor& tensor_args,
         std::vector<Tensor>& tensor_return_value,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+        const ttnn::MeshCoordinateRange& range);
 };
 
 }  // namespace ttnn::experimental::prim
