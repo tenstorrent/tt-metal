@@ -67,8 +67,9 @@ FORCE_INLINE uint64_t packed_worker_address(uint32_t packed_xy, uint32_t local_a
     // The packed word is a host coordinate ((y << NOC_ADDR_NODE_ID_BITS) | x, as
     // in the L1 bank table, go messages and CQ state). resolve_host_coordinate
     // adds the map's frame offset before looking it up in the endpoint tables.
-    // DRAM banks do not come through here: bank_address<true> maps a logical
-    // bank straight to its selector.
+    // A DRAM bank's own address does not come through here (bank_address<true>
+    // maps a logical bank straight to its selector); a DRAM lane tile named by
+    // coordinate does, and resolves to that lane's row in the DRAM table.
     const uint32_t x = packed_xy & ((1u << NOC_ADDR_NODE_ID_BITS) - 1);
     const uint32_t y = (packed_xy >> NOC_ADDR_NODE_ID_BITS) & ((1u << NOC_ADDR_NODE_ID_BITS) - 1);
     const noc_att::ResolvedTile tile = noc_att::resolve_host_coordinate(ACTIVE_ATT_MAP, x, y);
