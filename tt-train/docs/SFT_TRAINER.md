@@ -395,7 +395,7 @@ directory of your own (`ttml.jobs` keeps the state in `ckpt-step-<N>/state`).
 ```python
 from ttml.trainers import DcpCheckpointing
 
-io = DcpCheckpointing(header={"model": model_name}, trainable_only=True, keep_last=2)  # LoRA: adapters only
+io = DcpCheckpointing(header={"model": model_name}, trainable_only=True)  # LoRA: adapters only
 trainer = SFTTrainer(..., config=SFTConfig(save_interval=100, checkpoint_dir="runs/a"),
                      checkpoint_saver=io.saver, checkpoint_loader=io.loader)
 if (latest := io.latest("runs/a")) is not None:
