@@ -45,11 +45,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
-        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-            data_in_srcb ? startup_scaler_format : startup_data_format, data_in_srcb ? startup_data_format : startup_scaler_format);
+        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(startup_data_format, startup_scaler_format);
     }
     {
         START_PERF_MEASURE("INIT")
+        if constexpr (data_in_srcb)
+        {
+            // Row SUM/AVG swaps the operands: reduce_init requires reconfig_data_format(icb_scaler, icb) first.
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, is_fp32_dest_acc_en>(
+                formats.unpack_B_src, static_cast<std::uint32_t>(startup_scaler_format));
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, is_fp32_dest_acc_en>(formats.unpack_A_src, static_cast<std::uint32_t>(startup_data_format));
+        }
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape_A, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
