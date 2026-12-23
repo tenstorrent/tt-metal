@@ -3725,7 +3725,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_topk_xl_quasar": "perf_topk_xl_quasar"},
     },
     "perf_transpose_dest_quasar": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -3761,6 +3761,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "output_num_blocks",
             "output_num_tiles_in_block",
             "tile_cnt",
+            "transpose_block",
             "unpack_to_dest",
             "unpacker_engine_sel",
         ],
@@ -3768,6 +3769,8 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {
             "perf_transpose_dest_quasar": "perf_transpose_dest_quasar"
         },
+        # A baseline without the column ran every config as one transpose_tile per tile.
+        "column_defaults": {"transpose_block": False},
     },
     "perf_unary_broadcast_quasar": {
         "version": 5,

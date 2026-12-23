@@ -395,6 +395,34 @@ def test_a_baseline_without_a_defaulted_column_matches_its_default(tmp_path):
     assert len(result["new_points"]) == 2 and not result["missing_points"]
 
 
+def _transpose_block_csv(tmp_path, name, blocks, tile_loop=_TILE_LOOP):
+    # perf_transpose_dest_quasar declares column_defaults {transpose_block: False}.
+    path = tmp_path / name / "perf_transpose_dest_quasar.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    columns = {"marker": ["TILE_LOOP"] * max(len(blocks), 1)}
+    if blocks:
+        columns["transpose_block"] = blocks
+    columns["mean(L1_TO_L1)"] = [tile_loop] * max(len(blocks), 1)
+    pd.DataFrame(columns).to_csv(path, index=False)
+    return str(path)
+
+
+def test_a_version_6_transpose_dest_baseline_matches_the_tile_form(tmp_path):
+    # A v6 baseline has no transpose_block column: its points ran one transpose_tile per tile.
+    baseline = [_transpose_block_csv(tmp_path, "b", [])]
+    current = [
+        _transpose_block_csv(tmp_path, "c", [False, True], tile_loop=_TILE_LOOP * 1.5)
+    ]
+
+    result = compare_runs(current, baseline)
+
+    # The tile form is compared (and regressed); only the block form is new.
+    assert [dict(r["config"])["transpose_block"] for r in result["regressions"]] == [
+        False
+    ]
+    assert len(result["new_points"]) == 1 and not result["missing_points"]
+
+
 def test_a_column_default_only_applies_to_its_own_test(tmp_path):
     baseline = [_vector_mode_csv(tmp_path, "b", [], module="perf_x")]
     current = [
