@@ -17,11 +17,9 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 import ttnn
 import ttml
-from tests.ttnn.utils_for_testing import assert_numeric_metrics
 
 # conftest.py puts this directory on sys.path (pytest.ini uses --import-mode=importlib).
 from chunk_gated_delta_rule_reference import (  # noqa: E402
@@ -29,13 +27,14 @@ from chunk_gated_delta_rule_reference import (  # noqa: E402
     QWEN_TP4_SHAPE,
     STRONG_GATE,
     WEAK_GATE,
+    build_inputs,
     reference_forward,
 )
+from tensor_helpers import TORCH_DTYPE, check_close, device, from_torch  # noqa: E402, F401
 
 pytestmark = pytest.mark.requires_device
 
 OUT_NAMES = ("o", "final_state", "h", "v_new", "A")
-TORCH_DTYPE = {ttnn.float32: torch.float32, ttnn.bfloat16: torch.bfloat16}
 
 # Relative RMS (Frobenius) bound per output, 2-3x the error measured on Blackhole (o ~2.7e-3, A ~4e-4 at the Qwen3.8
 # TP4 shape). Rounding a saved tensor to bf16 stays inside these bounds (h and v_new carry ~2e-3 of their own error, A
@@ -86,46 +85,21 @@ CASES = [
 ]
 
 
-@pytest.fixture(scope="module")
-def device():
-    return ttml.autograd.AutoContext.get_instance().get_device()
-
-
 def _build_inputs(shape, with_h0, seed=42, gate_scale=WEAK_GATE, aligned_keys=False):
-    """Seeded inputs; q/k/v rounded to bf16, q/k L2-normalized along K (the caller's contract)."""
-    B, T, HK, HV, K, V = shape
     gen = torch.Generator().manual_seed(seed)
-    rn = lambda *s: torch.randn(*s, generator=gen, dtype=torch.float64)
-    l2 = lambda x: x / x.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    bf = lambda x: x.to(torch.bfloat16).double()
-    q, k = l2(rn(B, T, HK, K)), l2(rn(B, T, HK, K))
-    if aligned_keys:
-        base = l2(rn(B, 1, HK, K))
-        q, k = l2(base + 0.05 * rn(B, T, HK, K)), l2(base + 0.05 * rn(B, T, HK, K))
-    return {
-        "q": bf(q),
-        "k": bf(k),
-        "v": bf(rn(B, T, HV, V)),
-        "g": F.logsigmoid(rn(B, T, HV)) * gate_scale,
-        "beta": torch.rand(B, T, HV, generator=gen, dtype=torch.float64),
-        "h0": rn(B, HV, K, V) * 0.1 if with_h0 else None,
-    }
-
-
-def _tt(t, device, dtype, layout=ttnn.TILE_LAYOUT):
-    return ttnn.from_torch(t.to(TORCH_DTYPE[dtype]), dtype=dtype, layout=layout, device=device)
+    return build_inputs(shape, gen, with_h0=with_h0, gate_scale=gate_scale, aligned_keys=aligned_keys)
 
 
 def _upload(x, shape, gate_dtype, device):
     B, T, HK, HV, K, V = shape
     flat = lambda t: t.reshape(B, 1, T, -1)
     return {
-        "q": _tt(flat(x["q"]), device, ttnn.bfloat16),
-        "k": _tt(flat(x["k"]), device, ttnn.bfloat16),
-        "v": _tt(flat(x["v"]), device, ttnn.bfloat16),
-        "g": _tt(flat(x["g"]), device, gate_dtype),
-        "beta": _tt(flat(x["beta"]), device, gate_dtype),
-        "initial_state": None if x["h0"] is None else _tt(x["h0"], device, ttnn.float32),
+        "q": from_torch(flat(x["q"]), device, ttnn.bfloat16),
+        "k": from_torch(flat(x["k"]), device, ttnn.bfloat16),
+        "v": from_torch(flat(x["v"]), device, ttnn.bfloat16),
+        "g": from_torch(flat(x["g"]), device, gate_dtype),
+        "beta": from_torch(flat(x["beta"]), device, gate_dtype),
+        "initial_state": from_torch(x["h0"], device, ttnn.float32),
     }
 
 
@@ -182,19 +156,7 @@ def test_vs_reference(case, device):
     above = torch.arange(chunk)[None, :] > (torch.arange(T) % chunk)[:, None]
     assert torch.count_nonzero(got[4][:, above]) == 0, "A has non-zeros above the diagonal"
     for name, g, e in zip(OUT_NAMES, got, _reference(x, chunk, case["gate_dtype"], case["scale"])):
-        _check_close(name, e, g, case["rms_max"][name])
-
-
-def _check_close(name, expected, actual, rms_max):
-    passed, message = assert_numeric_metrics(
-        expected,
-        actual,
-        pcc_threshold=PCC_MIN,
-        frobenius_threshold=rms_max,
-        check_allclose=False,
-        assert_on_fail=False,
-    )
-    assert passed, f"{name}: {message}"
+        check_close(name, e, g, PCC_MIN, case["rms_max"][name])
 
 
 def test_error_does_not_grow_along_the_scan(device):
@@ -253,8 +215,8 @@ def _check_without_intermediates(case, output_dtype, device):
     assert tuple(outs[0].shape) == (B * HV, 1, T, V) and tuple(outs[1].shape) == (B, HV, K, V)
     assert outs[0].dtype == output_dtype and outs[1].dtype == ttnn.float32
     exp = _reference(x, chunk, case["gate_dtype"], case["scale"])
-    _check_close("o", exp[0], ttnn.to_torch(outs[0]).double().reshape(B * HV, T, V), case["rms_max"]["o"])
-    _check_close("final_state", exp[1], ttnn.to_torch(outs[1]).double(), case["rms_max"]["final_state"])
+    check_close("o", exp[0], ttnn.to_torch(outs[0]).double().reshape(B * HV, T, V), PCC_MIN, case["rms_max"]["o"])
+    check_close("final_state", exp[1], ttnn.to_torch(outs[1]).double(), PCC_MIN, case["rms_max"]["final_state"])
 
 
 @pytest.mark.parametrize("case,output_dtype", NO_INTERMEDIATES_CASES)
@@ -278,11 +240,11 @@ def _rejection_inputs(device):
 
 
 def _bf16(device, shape, layout=ttnn.TILE_LAYOUT):
-    return _tt(torch.zeros(shape), device, ttnn.bfloat16, layout)
+    return from_torch(torch.zeros(shape), device, ttnn.bfloat16, layout)
 
 
 def _f32(device, shape):
-    return _tt(torch.zeros(shape), device, ttnn.float32)
+    return from_torch(torch.zeros(shape), device, ttnn.float32)
 
 
 REJECTIONS = [

@@ -644,6 +644,9 @@ class TtPrefillTransformer(LightweightModule):
             ttnn.deallocate(kv_record)
         return h, indexer_indices
 
+    def _mtp_ack_base(self) -> int:
+        return self.first_layer_idx + self.mtp_predictor.first_cache_slot
+
     def forward(
         self,
         token_ids: ttnn.Tensor,
@@ -868,7 +871,7 @@ class TtPrefillTransformer(LightweightModule):
                 d2h_service=d2h_service,
                 metadata_msg=metadata_msg,
                 on_layer_complete=on_layer_complete,
-                layer_ack_base=self.first_layer_idx + self.mtp_predictor.first_cache_slot,
+                layer_ack_base=self._mtp_ack_base(),
             )
         elif mtp_union is not None:
             assert actual_start is not None, (
@@ -891,7 +894,7 @@ class TtPrefillTransformer(LightweightModule):
                 d2h_service=d2h_service,
                 metadata_msg=metadata_msg,
                 on_layer_complete=on_layer_complete,
-                layer_ack_base=self.first_layer_idx + self.mtp_predictor.first_cache_slot,
+                layer_ack_base=self._mtp_ack_base(),
             )
             if on_mtp_complete is not None:
                 on_mtp_complete(mtp_out, mtp_generated)
@@ -1323,7 +1326,7 @@ class TtPrefillTransformer(LightweightModule):
                 rope_tensors,
                 kvpe_cache,
                 chunks=chunks,
-                layer_ack_base=self.first_layer_idx + self.mtp_predictor.first_cache_slot,
+                layer_ack_base=self._mtp_ack_base(),
                 **fwd_kwargs,
             )
             for t in {id(t): t for t in (*out.x, *out.out, *out.out_head_normed) if t is not None}.values():
@@ -1392,7 +1395,7 @@ class TtPrefillTransformer(LightweightModule):
                 rope_tensors,
                 kvpe_cache,
                 chunks=None,
-                layer_ack_base=self.first_layer_idx + self.mtp_predictor.first_cache_slot,
+                layer_ack_base=self._mtp_ack_base(),
                 **fwd_kwargs,
             )
             for t in {id(t): t for t in (*out.x, *out.out, *out.out_head_normed) if t is not None}.values():
