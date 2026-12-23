@@ -306,6 +306,19 @@ struct McastSender {
     __attribute__((noinline)) void send(const Noc& noc, uint32_t l1_addr, uint32_t size_bytes) const {
         Semaphore<> valid_sem(valid_sem_id);
         Semaphore<> recv_sem(recv_sem_id);
+        if (seg0_ndests == 1u && seg1_ndests == 0u) {
+            // Fast 1-follower unicast path: both payload and relay_unicast traverse NOC_UNICAST_WRITE_VC
+            // in strict FIFO order without multicast VC locking.
+            noc.async_write(
+                CoreLocalMem<uint32_t>(l1_addr),
+                UnicastEndpoint{},
+                size_bytes,
+                {},
+                {.noc_x = seg0_x0, .noc_y = seg0_y0, .addr = l1_addr});
+            valid_sem.relay_unicast(noc, recv_sem, seg0_x0, seg0_y0);
+            noc.async_writes_flushed();
+            return;
+        }
         if (seg0_ndests > 0u) {
             noc.async_write_multicast(
                 CoreLocalMem<uint32_t>(l1_addr),
