@@ -18,7 +18,6 @@
 #endif
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/dataflow/circular_buffer.h"
 
 #ifdef ARCH_BLACKHOLE
@@ -283,6 +282,83 @@ static __attribute__((noinline, noclone)) void sol_s1_flush(SolStepState<kDst, k
     st.uu_tiles = 0;
 }
 
+// Pack-thread 21-bit accurate exp_21f on Blackhole (15 instrs/iter on FP32 DEST, 16 on BF16 DEST).
+// Programs LREG12 = scale / ln(2), LREG13 = c2, LREG14 = 127.0f (exact) or 133.0f (approx: exact * 2^6 = * 64),
+// hoists polynomial coefficients LREG6/LREG7, and records the per-vector body once into TRISC2 replay slots 0..15.
+template <uint32_t scale_fp32>
+ALWI void sol_exp_21f_packthread_init(const bool apply_col_bias) {
+    PACK({
+        ckernel::sfpu::_init_sfpu_config_reg();
+        ckernel::math::reset_counters(p_setrwc::SET_ABD_F);
+        constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
+        constexpr float kLog2eScaled = kScale * 1.4426950408889634f;
+        constexpr uint32_t kLog2eBits = __builtin_bit_cast(uint32_t, kLog2eScaled);
+        // LREG12 = scale / ln(2) in full FP32
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, kLog2eBits & 0xFFFFu);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, kLog2eBits >> 16);
+        TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
+        // LREG13 = c2 = 4.791750143340323e-15f (0x27aca418)
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0x27ac);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0xa418);
+        TTI_SFPCONFIG(0, p_sfpu::LREG13, 0);
+        // LREG14 = exponent bias: 127.0f (0x42fe) for exact, 133.0f (0x4305 = 127 + 6) for exact * 64 on approx.
+        if (apply_col_bias) {
+            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0x4305);
+        } else {
+            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0x42fe);
+        }
+        TTI_SFPCONFIG(0, p_sfpu::LREG14, 0);
+        // Polynomial coefficients: LREG6 = c1 (7.83963549e-8f), LREG7 = c0 (1.0017248f)
+        TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, 0x33a8);
+        TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, 0x5ada);
+        TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATA, 0x3c02);
+
+        constexpr int kBodyLen = DST_ACCUM_MODE ? 15 : 16;
+        ckernel::load_replay_buf(0, kBodyLen, [] {
+            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LREG14, p_sfpu::LREG3, 0);
+            TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x437f);
+            TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG3, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+            TTI_SFPEXEXP(0, p_sfpu::LREG3, p_sfpu::LREG1, 0);
+            TTI_SFPEXMAN(0, p_sfpu::LREG3, p_sfpu::LREG0, 0);
+            TTI_SFPSHFT(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+            TTI_SFPEXMAN(0, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPEXMAN_MOD1_PAD9);
+            TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG1, 0);
+            TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG6, p_sfpu::LREG2, 0);
+            TTI_SFPGT(0, p_sfpu::LCONST_0, p_sfpu::LREG3, 8);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG1, 0);
+            TTI_SFPAND(p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LREG0, 1);
+            TTI_SFPSETEXP(0, p_sfpu::LREG1, p_sfpu::LREG0, 2);
+            if constexpr (!DST_ACCUM_MODE) {
+                TTI_SFP_STOCH_RND(
+                    sfpi::SFPSTOCHRND_RND_EVEN,
+                    0,
+                    p_sfpu::LCONST_0,
+                    p_sfpu::LREG0,
+                    p_sfpu::LREG0,
+                    sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            }
+            TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+        });
+        TTI_SFPNOP;
+    });
+}
+
+ALWI void sol_exp_21f_packthread_tile(const uint32_t idst) {
+    PACK({
+        constexpr int kBodyLen = DST_ACCUM_MODE ? 15 : 16;
+        _llk_math_eltwise_unary_sfpu_params_(
+            []() {
+#pragma GCC unroll 8
+                for (int d = 0; d < 32; ++d) {
+                    TTI_REPLAY(0, kBodyLen, 0, 0);
+                }
+            },
+            idst,
+            VectorMode::None);
+    });
+}
+
 template <
     uint32_t Sq_chunk_t,
     uint32_t DHt,
@@ -309,16 +385,8 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
         PACK((llk_pack_relu_config(ReluConfig::none())));
 #else
-        if constexpr (DST_ACCUM_MODE) {
-            constexpr uint16_t scale_bf16_rne =
-                static_cast<uint16_t>((scale_fp32 + 0x7FFFu + ((scale_fp32 >> 16) & 1u)) >> 16);
-            for (uint32_t i = 0; i < st.uu_tiles; ++i) {
-                exp_packthread_tile<false, true, InputClamping::None, 8>(i, VectorMode::RC, scale_bf16_rne);
-            }
-        } else {
-            for (uint32_t i = 0; i < st.uu_tiles; ++i) {
-                exp_packthread_tile<false, false, InputClamping::None, 8>(i, VectorMode::RC);
-            }
+        for (uint32_t i = 0; i < st.uu_tiles; ++i) {
+            sol_exp_21f_packthread_tile(i);
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
@@ -509,12 +577,11 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     bool rescale = false;
 
     // ---- S2: row max over each member's W[g] columns, merged with stored max -> cb_max_scratch ----
+    // cb_max_in holds unshifted running maxima for both exact and approx branches; the approx branch's
+    // +ln(64) weight is applied as an exact +6 exponent bias inside S5 exp (zero BF16 ULP loss).
     {
         CircularBuffer(cb_max_scratch).reserve_back(kStatsCap);
         configure_single_tile_pack(cb_max_scratch);
-        constexpr float kLogBlockOverScale = 4.1588830833596715f / kScale;
-        constexpr uint32_t kLogBlockOverScaleBits = __builtin_bit_cast(uint32_t, kLogBlockOverScale);
-        constexpr uint32_t kNegLogBlockOverScaleBits = __builtin_bit_cast(uint32_t, -kLogBlockOverScale);
         uint32_t last_w = 0;
         for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
             const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
@@ -537,20 +604,6 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                         copy_tile(cb_max_in, slots[g0 + gg] * Sq_chunk_t + r, gg * Sq_chunk_t + r);
                     }
                 }
-                if (apply_col_bias) {
-                    // Convert stored unified max m_eff -> unshifted S_tilde units (m_eff - ln(64)/scale) in FP32
-                    // before merging with unshifted S_tilde row max.
-                    binop_with_scalar_tile_init();
-                    for (uint32_t gg = 0; gg < n_g; ++gg) {
-                        if (!slot_init(g0 + gg)) {
-                            continue;
-                        }
-                        for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                            add_unary_tile(gg * Sq_chunk_t + r, kNegLogBlockOverScaleBits, VectorMode::C);
-                        }
-                    }
-                    MATH(TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU));
-                }
             }
             for (uint32_t gg = 0; gg < n_g; ++gg) {
                 const uint32_t w = W[g0 + gg];
@@ -564,15 +617,6 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                 for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
                     reduce_block_max_row_runtime(
                         cb_qkt_im, cb_identity_scale_in, sidx(g0 + gg, r, 0), gg * Sq_chunk_t + r, false, false);
-                }
-            }
-            if (apply_col_bias) {
-                // Shift merged max back to unified m_eff units (+ln(64)/scale) in FP32.
-                binop_with_scalar_tile_init();
-                for (uint32_t gg = 0; gg < n_g; ++gg) {
-                    for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                        add_unary_tile(gg * Sq_chunk_t + r, kLogBlockOverScaleBits, VectorMode::C);
-                    }
                 }
             }
             tile_regs_commit();
@@ -744,41 +788,6 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     }
 
     // ---- S5 + S6: interleaved pack-thread exp + P@V ----
-    if (apply_col_bias) {
-        // Compute m_for_approx = cb_max_in - ln(64)/scale in FP32 into cb_max_scratch so S5 subtracts
-        // O(1) values directly from unshifted S_tilde (zero BF16 mantissa loss from +ln(64)/scale).
-        constexpr float kNegLogBlockOverScale = -4.1588830833596715f / kScale;
-        constexpr uint32_t kNegLogBlockOverScaleBits = __builtin_bit_cast(uint32_t, kNegLogBlockOverScale);
-        configure_single_tile_pack(cb_max_scratch);
-        for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
-            const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
-            tile_regs_acquire();
-            copy_init(cb_max_in);
-            for (uint32_t gg = 0; gg < n_g; ++gg) {
-                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                    copy_tile(cb_max_in, slots[g0 + gg] * Sq_chunk_t + r, gg * Sq_chunk_t + r);
-                }
-            }
-            binop_with_scalar_tile_init();
-            for (uint32_t gg = 0; gg < n_g; ++gg) {
-                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                    add_unary_tile(gg * Sq_chunk_t + r, kNegLogBlockOverScaleBits, VectorMode::C);
-                }
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t gg = 0; gg < n_g; ++gg) {
-                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                    sdpa_pack_tile_ooo(gg * Sq_chunk_t + r, cb_max_scratch, slots[g0 + gg] * Sq_chunk_t + r);
-                }
-            }
-            tile_regs_release();
-        }
-        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
-    }
-
     SolStepState<kDst, kMaxResidentSlots> st{};
     st.slots = slots;
     st.run_cols = run_cols;
@@ -792,28 +801,25 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 #if EXP_APPROX_MODE
     exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
     PACK({
-        constexpr uint32_t kExpOctaves = 28;
-        constexpr float exp_c = 32500.818359375f - 256.0f * kExpOctaves;
-        constexpr uint32_t exp_c_bits = __builtin_bit_cast(uint32_t, exp_c);
-        TTI_SFPLOADI(0, 0xA, exp_c_bits & 0xFFFF);
-        TTI_SFPLOADI(0, 0x8, exp_c_bits >> 16);
+        // Exact * 64 (= 2^6) on approx branch by shifting Schraudolph octave bias 28 -> 22.
+        constexpr uint32_t kExpOctavesExact = 28;
+        constexpr uint32_t kExpOctavesApprox = 22;
+        constexpr float exp_c_exact = 32500.818359375f - 256.0f * kExpOctavesExact;
+        constexpr float exp_c_approx = 32500.818359375f - 256.0f * kExpOctavesApprox;
+        constexpr uint32_t exp_c_exact_bits = __builtin_bit_cast(uint32_t, exp_c_exact);
+        constexpr uint32_t exp_c_approx_bits = __builtin_bit_cast(uint32_t, exp_c_approx);
+        if (apply_col_bias) {
+            TTI_SFPLOADI(0, 0xA, exp_c_approx_bits & 0xFFFF);
+            TTI_SFPLOADI(0, 0x8, exp_c_approx_bits >> 16);
+        } else {
+            TTI_SFPLOADI(0, 0xA, exp_c_exact_bits & 0xFFFF);
+            TTI_SFPLOADI(0, 0x8, exp_c_exact_bits >> 16);
+        }
         TTI_SFPCONFIG(0, 13, 0);
     })
 #else
-    exp_packthread_tile_init<false, scale_fp32, InputClamping::None>();
-    if constexpr (!DST_ACCUM_MODE) {
-        PACK({
-            // Program LREG12 = scale * (1 / ln2) in full FP32 so exact exp_21f_bf16 computes exp(val * scale)
-            // directly on the pack thread with <1 BF16 ULP accuracy.
-            constexpr float log2e_scaled = kScale * 1.4426950408889634f;
-            constexpr uint32_t log2e_bits = __builtin_bit_cast(uint32_t, log2e_scaled);
-            TTI_SFPLOADI(0, 0xA, log2e_bits & 0xFFFF);
-            TTI_SFPLOADI(0, 0x8, log2e_bits >> 16);
-            TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
-        })
-    }
+    sol_exp_21f_packthread_init<scale_fp32>(apply_col_bias);
 #endif
-    const uint32_t cb_max_s5 = apply_col_bias ? cb_max_scratch : cb_max_in;
     CircularBuffer(cb_sum_identity).wait_front(1);
     {
         constexpr auto s5_flush = sol_s5_flush<
@@ -840,7 +846,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
                         st.mm_fmt = false;
                     }
-                    sub_bcast_cols_init_short_custom(cb_qkt_im, cb_max_s5, cw);
+                    sub_bcast_cols_init_short_custom(cb_qkt_im, cb_max_in, cw);
                     st.init_cw = cw;
                     st.pv_stride = 0;
                 }
@@ -849,7 +855,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                 }
                 for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
                     sub_tiles_bcast_cols_custom(
-                        cb_qkt_im, cb_max_s5, sidx(g, r, c0), slots[g] * Sq_chunk_t + r, st.uu_tiles + r * cw, cw);
+                        cb_qkt_im, cb_max_in, sidx(g, r, c0), slots[g] * Sq_chunk_t + r, st.uu_tiles + r * cw, cw);
                 }
                 st.unit_g[st.uu] = static_cast<uint8_t>(g);
                 st.unit_c0[st.uu] = static_cast<uint8_t>(c0);
