@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
@@ -659,6 +660,7 @@ std::vector<std::string> ring_from(const LogicalGraph& g, const std::string& rou
         }
         std::rotate(members.begin(), at, members.end());
         std::vector<std::string> ids;
+        ids.reserve(members.size());
         for (const auto member : members) {
             ids.push_back(g.routers[member].id);
         }
@@ -1101,20 +1103,59 @@ TEST(FabricGraphValidation, ExpressRingEntries) {
     }
 }
 
-// 32x4 has two rings per column, and some turns between them are wired but on no route. Those carry no bubble check, so
-// the validator has to tell them from a missing one.
+// Every turn some route takes along `axis` of mesh 0: the chip, where the route comes in and where it goes out.
+using Turn = std::tuple<ChipId, RoutingDirection, RoutingDirection>;
+std::set<Turn> turns_on_routes(const MeshGraph& mesh_graph, int axis) {
+    const MeshId mesh{0};
+    const auto rows = derive_axis_topology(mesh_graph, mesh, axis);
+    const int lines = mesh_graph.get_mesh_shape(mesh)[1 - axis];
+    std::set<Turn> turns;
+    for (int line = 0; line < lines; ++line) {
+        const auto direction = [&](int from, int to) {
+            return axis_edge_direction(mesh_graph, mesh, axis, line, from, to).value();
+        };
+        for (int src = 0; src < rows.axis_len; ++src) {
+            for (int dst = 0; dst < rows.axis_len; ++dst) {
+                for (int prev = src, at = src; at != dst;) {
+                    const int next = rows.next_row(at, dst);
+                    if (at != src) {
+                        const auto coord = axis == 0 ? MeshCoordinate(at, line) : MeshCoordinate(line, at);
+                        turns.emplace(
+                            mesh_graph.coordinate_to_chip(mesh, coord), direction(at, prev), direction(at, next));
+                    }
+                    prev = std::exchange(at, next);
+                }
+            }
+        }
+    }
+    return turns;
+}
+
+// A 32-long axis has two rings per line, and some turns between them are wired but on no route. Those carry no bubble
+// check, so the validator has to tell them from a missing one.
 TEST(FabricGraphValidation, ExpressTurnsOnNoRouteNeedNoCheck) {
     const auto on_no_route = [](const ChannelGraph& cg) {
         return std::ranges::count_if(cg.logical.channels, [](const LogicalChannel& ch) { return ch.on_no_route; });
     };
     EXPECT_EQ(on_no_route(express_channels(express_mesh_graph("express_links_8x4"))), 0);
-    auto cg = express_channels(express_mesh_graph("express_links_32x4"));
-    const auto n = on_no_route(cg);
-    ASSERT_GT(n, 0);
-    for (auto& ch : cg.logical.channels) {
-        ch.on_no_route = false;
+    for (const auto& [name, axis] : std::vector<std::pair<std::string, ExpressAxis>>{
+             {"express_links_32x4", ExpressAxis::Y}, {"express_links_4x32", ExpressAxis::X}}) {
+        SCOPED_TRACE(name);
+        const auto mesh_graph = express_mesh_graph(name);
+        auto cg = express_channels(mesh_graph, axis);
+        const auto n = on_no_route(cg);
+        ASSERT_GT(n, 0);
+        const auto routed = turns_on_routes(mesh_graph, axis == ExpressAxis::Y ? 0 : 1);
+        for (auto& ch : cg.logical.channels) {
+            if (ch.on_no_route) {
+                const auto& port = cg.logical.routers[ch.router].port;
+                EXPECT_FALSE(routed.contains({port.node.chip_id, **ch.from, *port.direction}))
+                    << cg.logical.routers[ch.router].id << " from " << channel_name(ch);
+            }
+            ch.on_no_route = false;
+        }
+        EXPECT_EQ(bubble_flow_control_problems(cg.logical, cg.enters_ring, kProtectedVcs).size(), n);
     }
-    EXPECT_EQ(bubble_flow_control_problems(cg.logical, cg.enters_ring, kProtectedVcs).size(), n);
 }
 
 // fake live eth channels: direction d, plane p on chip c is channel 4 * d + p
