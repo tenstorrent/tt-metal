@@ -46,6 +46,9 @@ def check_noc_status(
     location = risc_debug.risc_location.location
 
     dispatcher_core_data = dispatcher_data.get_cached_core_data(risc_debug.risc_location)
+    # erisc1 loads its counts from the hardware only when a kernel starts on it; until then they stay 0.
+    if risc_name == "erisc1" and dispatcher_core_data.risc_enabled_by_kernel is False:
+        return
 
     fw_elf_path = dispatcher_core_data.firmware_path
     fw_elf = elfs_cache[fw_elf_path]
@@ -123,8 +126,7 @@ def check_noc_status(
 
 def run(args, context: Context):
     BLOCK_TYPES_TO_CHECK = ["tensix", "idle_eth"]
-    # erisc1 is not checked as its own counts stay 0, erisc0 handles the main traffic.
-    RISC_CORES_TO_CHECK = ["brisc", "erisc", "erisc0"]
+    RISC_CORES_TO_CHECK = ["brisc", "erisc", "erisc0", "erisc1"]
     # Dictionary of corresponding variables and registers to check
     VAR_TO_REG_MAP = {
         "noc_reads_num_issued": "NIU_MST_RD_RESP_RECEIVED",

@@ -12,11 +12,13 @@ Description:
     and NoC that has any:
       * Requests Not Started: request slots, of the NIU's four, that hold a request the NIU has not started.
       * Requests Not Sent: requests the NIU started that never left the tile.
-      * Read Responses, Write Acks and Atomic Responses Missing: requests sent minus responses received.
+      * Read Responses Missing: read requests sent minus read responses received.
       * Unrequested Read Responses: read responses received beyond the read requests sent.
 
     The script reads hardware registers of the tile's NIU only and compares them with each other.
     check_noc_status checks something else: hardware counters against the firmware's own counts.
+    Write acks and atomic responses are left to it: a multicast gets one per destination, and only the
+    firmware knows how many destinations it had.
 
     Everything is read twice and used only if it did not move, so only an idle NoC is reported.
 
@@ -43,13 +45,12 @@ STARTED_AND_SENT = (
     ("atomic", "NIU_MST_NONPOSTED_ATOMIC_STARTED", "NIU_MST_NONPOSTED_ATOMIC_SENT"),
     ("posted write", "NIU_MST_POSTED_WR_REQ_STARTED", "NIU_MST_POSTED_WR_REQ_SENT"),
 )
-# Kind of response, the NIU counter of the requests sent and the counter of their responses. A posted write has none.
-SENT_AND_RESPONSES = (
-    ("read responses", "NIU_MST_RD_REQ_SENT", "NIU_MST_RD_RESP_RECEIVED"),
-    ("write acks", "NIU_MST_NONPOSTED_WR_REQ_SENT", "NIU_MST_WR_ACK_RECEIVED"),
-    ("atomic responses", "NIU_MST_NONPOSTED_ATOMIC_SENT", "NIU_MST_ATOMIC_RESP_RECEIVED"),
+# Reads have no multicast, so every read request sent gets one response.
+READ_REQUESTS_SENT = "NIU_MST_RD_REQ_SENT"
+READ_RESPONSES_RECEIVED = "NIU_MST_RD_RESP_RECEIVED"
+REGISTERS = sorted(
+    {name for _, *names in STARTED_AND_SENT for name in names} | {READ_RESPONSES_RECEIVED, *REQUEST_SLOTS}
 )
-REGISTERS = sorted({name for _, *names in STARTED_AND_SENT + SENT_AND_RESPONSES for name in names} | set(REQUEST_SLOTS))
 # The counters are 32 bits wide and wrap around.
 COUNTER_RANGE = 1 << 32
 
@@ -60,8 +61,6 @@ class NocResponsesRow:
     requests_not_started: int = triage_field("Requests Not Started")
     requests_not_sent: int = triage_field("Requests Not Sent")
     read_responses_missing: int = triage_field("Read Responses Missing")
-    write_acks_missing: int = triage_field("Write Acks Missing")
-    atomic_responses_missing: int = triage_field("Atomic Responses Missing")
     unrequested_read_responses: int = triage_field("Unrequested Read Responses")
 
 
@@ -77,7 +76,7 @@ def difference(minuend: int, subtrahend: int) -> int:
 def check_noc(location: OnChipCoordinate, noc_id: NocId) -> NocResponsesRow | None:
     values = read_registers(location, noc_id)
     values_again = read_registers(location, noc_id)
-    row = NocResponsesRow(noc_id.value, 0, 0, 0, 0, 0, 0)
+    row = NocResponsesRow(noc_id.value, 0, 0, 0, 0)
     problems: list[str] = []
 
     # A busy NIU reuses its request slots all the time, so they are looked at only if nothing on this NoC moved.
@@ -94,21 +93,14 @@ def check_noc(location: OnChipCoordinate, noc_id: NocId) -> NocResponsesRow | No
             row.requests_not_sent += not_sent
             problems.append(f"{kind} requests not sent: {not_sent} ({values[started]} started, {values[sent]} sent)")
 
-    for kind, sent, responses in SENT_AND_RESPONSES:
-        if (values[sent], values[responses]) != (values_again[sent], values_again[responses]):
-            continue  # requests of this kind are in flight
-        missing = difference(values[sent], values[responses])
-        counts = f"({values[sent]} sent, {values[responses]} received)"
+    requests, responses = values[READ_REQUESTS_SENT], values[READ_RESPONSES_RECEIVED]
+    if (requests, responses) == (values_again[READ_REQUESTS_SENT], values_again[READ_RESPONSES_RECEIVED]):
+        missing = difference(requests, responses)
+        counts = f"({requests} sent, {responses} received)"
         if missing > 0:
-            problems.append(f"{kind} missing: {missing} {counts}")
-            if kind == "read responses":
-                row.read_responses_missing = missing
-            elif kind == "write acks":
-                row.write_acks_missing = missing
-            else:
-                row.atomic_responses_missing = missing
-        elif missing < 0 and kind == "read responses":
-            # More write acks or atomic responses than requests is what a multicast gives. Reads have no multicast.
+            row.read_responses_missing = missing
+            problems.append(f"read responses missing: {missing} {counts}")
+        elif missing < 0:
             row.unrequested_read_responses = -missing
             problems.append(f"unrequested read responses: {-missing} {counts}")
 
