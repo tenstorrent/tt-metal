@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -42,7 +43,8 @@ struct MemoryOwnerScope {
     uint64_t scope_id;
 };
 thread_local std::vector<MemoryOwnerScope> memory_owner_stack;
-thread_local uint64_t next_memory_owner_scope_id = 1;
+// Process-wide: a scope id popped on another thread must not match a scope that thread opened itself.
+std::atomic<uint64_t> next_memory_owner_scope_id{1};
 
 enum class CloseResult { Closed, Interleaved, NotOpen };
 
@@ -127,7 +129,7 @@ uint64_t push_memory_owner(std::string_view owner) {
         }
         owner_id = it->second;
     }
-    const uint64_t scope_id = next_memory_owner_scope_id++;
+    const uint64_t scope_id = next_memory_owner_scope_id.fetch_add(1, std::memory_order_relaxed);
     memory_owner_stack.push_back({owner_id, scope_id});
     return scope_id;
 }

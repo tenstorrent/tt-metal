@@ -132,19 +132,42 @@ def test_memory_owner_scopes_that_interleave_raise():
 
 
 def test_memory_owner_scope_from_another_thread_raises():
-    scope_id = ttnn._ttnn.device.push_memory_owner("model_a")
-    errors = []
+    """Popping a scope on another thread raises, even while that thread has a scope of its own open.
 
-    def pop_elsewhere():
+    Each scope opens on a new thread, so ids counted per thread would both be 1 and the pop would close the
+    other thread's own scope instead of raising.
+    """
+    a_opened = threading.Event()
+    b_done = threading.Event()
+    results = {}
+
+    def thread_a():
+        results["a_scope"] = ttnn._ttnn.device.push_memory_owner("model_a")
+        a_opened.set()
+        b_done.wait()
+        results["a_owner"] = ttnn.experimental_current_memory_owner()
+        ttnn._ttnn.device.pop_memory_owner(results["a_scope"])
+
+    def thread_b():
         try:
-            ttnn._ttnn.device.pop_memory_owner(scope_id)
-        except RuntimeError as error:
-            errors.append(str(error))
+            a_opened.wait()
+            b_scope = ttnn._ttnn.device.push_memory_owner("model_b")
+            try:
+                ttnn._ttnn.device.pop_memory_owner(results["a_scope"])
+            except RuntimeError as error:
+                results["error"] = str(error)
+            results["b_owner"] = ttnn.experimental_current_memory_owner()
+            ttnn._ttnn.device.pop_memory_owner(b_scope)
+        finally:
+            b_done.set()
 
-    worker = threading.Thread(target=pop_elsewhere)
-    worker.start()
-    worker.join()
-    assert errors and "is not open on this thread" in errors[0]
-    assert ttnn.experimental_current_memory_owner() == "model_a"
-    ttnn._ttnn.device.pop_memory_owner(scope_id)
-    assert ttnn.experimental_current_memory_owner() == ""
+    workers = [threading.Thread(target=thread_a), threading.Thread(target=thread_b)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+
+    assert "error" in results and "is not open on this thread" in results["error"]
+    # Neither thread's own scope was closed by the other's pop.
+    assert results["b_owner"] == "model_b"
+    assert results["a_owner"] == "model_a"

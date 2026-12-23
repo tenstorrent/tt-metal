@@ -27,10 +27,12 @@ namespace tt::tt_metal::experimental {
 // span anything that lets other code on the same thread open its own scope in between (an asyncio await, a coroutine
 // suspension): buffers allocated meanwhile would go to the wrong owner.
 
-// Opens a scope that attributes this thread's allocations to `owner`. Returns the scope's id for pop_memory_owner.
+// Opens a scope that attributes this thread's allocations to `owner`. Returns the scope's id, unique in the process,
+// for pop_memory_owner.
 std::uint64_t push_memory_owner(std::string_view owner);
 // Closes the scope, restoring the owner that was set when it opened. Throws if the scopes on this thread interleaved:
-// when another scope opened after this one is still open (it is closed too), or when this one is no longer open.
+// when another scope opened after this one is still open (it is closed too), or when this one is not open on this
+// thread (it already closed, or another thread opened it).
 void pop_memory_owner(std::uint64_t scope_id);
 std::string current_memory_owner();
 
