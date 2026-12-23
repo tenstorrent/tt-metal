@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.3 MTP4 and MTP7 chunked prefill through the real ``TtPrefillTransformer``.
+"""GLM-5.3 MTP1, MTP4 and MTP7 chunked prefill through the real ``TtPrefillTransformer``.
 
 Drives the production device path and gates every level against a teacher-forced CPU reference.
 :data:`SCHEDULE_AXIS` chooses how the request is cut up.
@@ -83,6 +83,7 @@ SCHEDULE_AXIS = {
     "provided-half": lambda k: _one_turn(TOTAL + k // 2),
     "provided-none": lambda k: _one_turn(TOTAL),
     "partial": lambda k: _one_turn(2 * CHUNK + PARTIAL_TAIL),
+    "single-row": lambda k: _one_turn(2 * CHUNK + 1),
     "multiturn": lambda k: [(0, MT_PREFIX), (MT_PREFIX, MT_PREFIX + MT_TURN2)],
     "multiturn-split": lambda k: _resumed_turn(MT_SPLIT_PREFIX, MT_SPLIT_PREFIX + CHUNK + MT_TURN2),
     "multiturn-split-end": lambda k: _resumed_turn(MT_SPLIT_PREFIX, MT_SPLIT - 2),
@@ -325,8 +326,17 @@ _MESH_PARAMS = [
 )
 @pytest.mark.parametrize("num_layers", [1, 78], ids=["layers1", "layers78"])
 @pytest.mark.parametrize("skip_pcc", [False, True], ids=["pcc", "nopcc"])
-@pytest.mark.parametrize("mtp_levels", MTP_LEVEL_AXIS, ids=[f"mtp{k}" for k in MTP_LEVEL_AXIS])
-@pytest.mark.parametrize("schedule", list(SCHEDULE_AXIS), ids=list(SCHEDULE_AXIS))
+# At K=1 half the lookahead rounds to zero and duplicates provided-none. Exercise a
+# one-row final chunk instead. Keep every existing K=4 and K=7 schedule and item ID.
+@pytest.mark.parametrize(
+    "schedule,mtp_levels",
+    [
+        pytest.param(schedule, k, id=f"{schedule}-mtp{k}")
+        for schedule in SCHEDULE_AXIS
+        for k in MTP_LEVEL_AXIS
+        if schedule != ("provided-half" if k == 1 else "single-row")
+    ],
+)
 @pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
 @pytest.mark.parametrize("use_pretrained", [True], ids=["pretrained"], indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
@@ -349,7 +359,7 @@ def test_mtp_transformer_chunks(
     skip_pcc,
     monkeypatch,
 ):
-    """GLM-5.3 MTP4/MTP7 chunked prefill end to end: every window, every level, exact ids.
+    """GLM-5.3 MTP1/MTP4/MTP7 chunked prefill end to end: every window, every level, exact ids.
 
     Four claims, most-local first: the stream the socket delivers, every level's output against the
     teacher-forced reference, row 0 and the split-chip rows of every window, and the last chunk's generated tokens.
