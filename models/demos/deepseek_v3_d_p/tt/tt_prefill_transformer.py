@@ -12,7 +12,6 @@ Equivalent to the reference Transformer class (models/demos/deepseek_v3/referenc
 but targeting the TT prefill path with SP+TP parallelism.
 """
 
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -358,10 +357,7 @@ class TtPrefillTransformer(LightweightModule):
                 use_fused=(
                     use_fused_rmsnorm
                     if use_fused_rmsnorm is not None
-                    else getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
-                    and is_blackhole()
-                    and is_chunked
-                    and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
+                    else getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False) and is_blackhole() and is_chunked
                 ),
             )
             if build_tail

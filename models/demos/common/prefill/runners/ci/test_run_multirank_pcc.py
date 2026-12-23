@@ -869,7 +869,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"manifests/{manifest}"))
                 self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
                 self.assertEqual(runner["PREFILL_FABRIC_MODE"], "2d_torus_xy")
-                self.assertEqual(runner["PREFILL_FUSED_RMSNORM"], "0")
                 self.assertNotIn("PREFILL_LAYER_ACK_D2H", runner)
                 self.assert_kimi_4x4_cache_check(result, records, "kimi_k3_1")
                 producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
