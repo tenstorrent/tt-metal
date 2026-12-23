@@ -197,6 +197,7 @@ struct SolCbLayout {
     uint32_t route_plan = 0;
     uint32_t thresholds = 0;
     uint32_t meta = 0;
+    uint32_t mcast_union = 0;
     uint32_t exact_mask = std::numeric_limits<uint32_t>::max();
 };
 
@@ -297,6 +298,11 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
 
     const uint32_t kv_slot_tiles = kSolMaxExactTiles * DHt;
     const uint32_t q_block_tiles = kSolBlockTiles * DHt;
+    uint32_t max_g_size = 1u;
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        max_g_size = std::max(max_g_size, assignments[c].q_stride);
+    }
+    const uint32_t mcast_union_bytes = tt::round_up(max_g_size * 16u, 64u);
 
     const auto lay_out_cbs = [&](uint32_t slots, uint32_t kv_buf_mult, const auto& alloc) -> SolCbLayout {
         const auto tile_cb = [&](uint32_t num_tiles, uint32_t tile_bytes, tt::DataFormat fmt) {
@@ -330,6 +336,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         l.route_plan = alloc(route_plan_bytes, 1u, tt::DataFormat::UInt32);
         l.thresholds = alloc(thresholds_cb_bytes, 1u, tt::DataFormat::UInt32);
         l.meta = alloc(64u, 1u, tt::DataFormat::UInt32);
+        l.mcast_union = alloc(mcast_union_bytes, 1u, tt::DataFormat::UInt32);
         if (has_exact_block_mask) {
             l.exact_mask = alloc(exact_mask_cb_bytes, 1u, tt::DataFormat::UInt32);
         }
@@ -476,6 +483,29 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
             (ag.topology == ttnn::ccl::Topology::Ring) && (ag.ring_size % 2 == 0) && (ag.ring_size > 2);
     }
 
+    // Head-group K/V NoC multicast semaphores (ack on leader, recv on followers, valid=1 constant).
+    const uint32_t mcast_ack_sem_id = static_cast<uint32_t>(desc.semaphores.size());
+    desc.semaphores.push_back(SemaphoreDescriptor{
+        .id = mcast_ack_sem_id,
+        .core_type = tt::CoreType::WORKER,
+        .core_ranges = core_grid_set,
+        .initial_value = 0,
+    });
+    const uint32_t mcast_recv_sem_id = static_cast<uint32_t>(desc.semaphores.size());
+    desc.semaphores.push_back(SemaphoreDescriptor{
+        .id = mcast_recv_sem_id,
+        .core_type = tt::CoreType::WORKER,
+        .core_ranges = core_grid_set,
+        .initial_value = 0,
+    });
+    const uint32_t mcast_valid_sem_id = static_cast<uint32_t>(desc.semaphores.size());
+    desc.semaphores.push_back(SemaphoreDescriptor{
+        .id = mcast_valid_sem_id,
+        .core_type = tt::CoreType::WORKER,
+        .core_ranges = core_grid_set,
+        .initial_value = 1,
+    });
+
     // Identity scalar (1.0f in bf16) and pooled bias table (ln(len)/scale in bf16, -30000 for len 0).
     const bfloat16 bfloat_identity_scalar(1.0f);
     const uint32_t packed_identity_scalar =
@@ -590,7 +620,11 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"cb_route_plan", cbs.route_plan},
         {"cb_thresholds", cbs.thresholds},
         {"cb_meta", cbs.meta},
+        {"cb_mcast_union", cbs.mcast_union},
         {"cb_exact_mask", has_exact_block_mask ? cbs.exact_mask : cbs.meta},
+        {"mcast_ack_sem_id", mcast_ack_sem_id},
+        {"mcast_recv_sem_id", mcast_recv_sem_id},
+        {"mcast_valid_sem_id", mcast_valid_sem_id},
     };
 
     // Kernel defines (matching sdpa_streaming_common.hpp expectations).
@@ -685,6 +719,86 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         compute_kernel.emplace_common_runtime_args(compute_common);
     }
 
+    // Compute head-group K/V NoC multicast rectangles (up to 2 horizontal segments of follower cores).
+    struct McastCoreConfig {
+        uint32_t enabled = 0;
+        uint32_t is_leader = 0;
+        uint32_t leader_x = 0;
+        uint32_t leader_y = 0;
+        uint32_t seg_x0[2] = {0, 0};
+        uint32_t seg_y0[2] = {0, 0};
+        uint32_t seg_x1[2] = {0, 0};
+        uint32_t seg_y1[2] = {0, 0};
+        uint32_t seg_ndests[2] = {0, 0};
+    };
+    std::vector<McastCoreConfig> mcast_cfgs(num_cores);
+    if (num_cores >= NH && nb > 0u) {
+        uint32_t c0 = 0;
+        while (c0 < num_cores) {
+            const uint32_t g_size = assignments[c0].q_stride;
+            if (g_size >= 2u && c0 + g_size <= num_cores) {
+                const uint32_t n_passes = sol_work::compute_head_n_passes(nb, g_size, resident_slots);
+                bool ok = (n_passes > 0u);
+                for (uint32_t g = 0; g < g_size && ok; ++g) {
+                    for (uint32_t p = 0; p < n_passes; ++p) {
+                        if (sol_work::compute_pass_q_count(nb, g, g_size, n_passes, 1u, p) == 0u) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                // Group follower cores c = c0 + 1 .. c0 + g_size - 1 into horizontal contiguous segments.
+                struct Seg {
+                    CoreCoord p0;
+                    CoreCoord p1;
+                    uint32_t n = 0;
+                };
+                std::vector<Seg> segs;
+                if (ok) {
+                    uint32_t f = c0 + 1u;
+                    while (f < c0 + g_size) {
+                        const uint32_t row_y = f / grid_size.x;
+                        const uint32_t x_lo = f % grid_size.x;
+                        uint32_t f_end = f;
+                        while (f_end + 1u < c0 + g_size && (f_end + 1u) / grid_size.x == row_y) {
+                            ++f_end;
+                        }
+                        const uint32_t x_hi = f_end % grid_size.x;
+                        const CoreCoord p0 = mesh_device->worker_core_from_logical_core({x_lo, row_y});
+                        const CoreCoord p1 = mesh_device->worker_core_from_logical_core({x_hi, row_y});
+                        if (p0.x > p1.x || p0.y != p1.y) {
+                            ok = false;
+                            break;
+                        }
+                        segs.push_back(Seg{p0, p1, x_hi - x_lo + 1u});
+                        f = f_end + 1u;
+                    }
+                }
+                if (ok && !segs.empty() && segs.size() <= 2u) {
+                    const CoreCoord leader_phys =
+                        mesh_device->worker_core_from_logical_core({c0 % grid_size.x, c0 / grid_size.x});
+                    for (uint32_t g = 0; g < g_size; ++g) {
+                        auto& mc = mcast_cfgs[c0 + g];
+                        mc.enabled = 1u;
+                        mc.is_leader = (g == 0u) ? 1u : 0u;
+                        mc.leader_x = static_cast<uint32_t>(leader_phys.x);
+                        mc.leader_y = static_cast<uint32_t>(leader_phys.y);
+                        if (g == 0u) {
+                            for (size_t s = 0; s < segs.size(); ++s) {
+                                mc.seg_x0[s] = static_cast<uint32_t>(segs[s].p0.x);
+                                mc.seg_y0[s] = static_cast<uint32_t>(segs[s].p0.y);
+                                mc.seg_x1[s] = static_cast<uint32_t>(segs[s].p1.x);
+                                mc.seg_y1[s] = static_cast<uint32_t>(segs[s].p1.y);
+                                mc.seg_ndests[s] = segs[s].n;
+                            }
+                        }
+                    }
+                }
+            }
+            c0 += std::max(1u, g_size);
+        }
+    }
+
     // Per-core runtime args.
     std::vector<uint32_t> reader_signaler_args;
     if (ring_size > 1) {
@@ -693,6 +807,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     for (uint32_t c = 0; c < num_cores; ++c) {
         const CoreCoord core = {c % grid_size.x, c / grid_size.x};
         const auto& a = assignments[c];
+        const auto& mc = mcast_cfgs[c];
 
         KernelDescriptor::RTArgList r_args;
         r_args.push_back(c);
@@ -701,6 +816,20 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         r_args.push_back(a.q_start);
         r_args.push_back(a.q_stride);
         r_args.push_back(a.waves_per_pass);
+        r_args.push_back(mc.enabled);
+        r_args.push_back(mc.is_leader);
+        r_args.push_back(mc.leader_x);
+        r_args.push_back(mc.leader_y);
+        r_args.push_back(mc.seg_x0[0]);
+        r_args.push_back(mc.seg_y0[0]);
+        r_args.push_back(mc.seg_x1[0]);
+        r_args.push_back(mc.seg_y1[0]);
+        r_args.push_back(mc.seg_ndests[0]);
+        r_args.push_back(mc.seg_x0[1]);
+        r_args.push_back(mc.seg_y0[1]);
+        r_args.push_back(mc.seg_x1[1]);
+        r_args.push_back(mc.seg_y1[1]);
+        r_args.push_back(mc.seg_ndests[1]);
         if (ring_size > 1) {
             r_args.append(reader_signaler_args);
         }
