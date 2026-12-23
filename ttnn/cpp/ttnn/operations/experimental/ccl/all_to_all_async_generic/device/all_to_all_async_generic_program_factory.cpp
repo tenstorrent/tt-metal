@@ -1070,8 +1070,6 @@ tt::tt_metal::ProgramDescriptor build_all_to_all_async_generic_program_descripto
     {
         tt::tt_metal::KernelDescriptor::RTArgList reader_common_args;
         reader_common_args.push_back(tensor_args.input_tensor.mesh_tensor());
-        // This chip's values are runtime args, so the programs of all chips differ only in runtime-arg values (one
-        // program per range, see merge_per_device_programs).
         reader_common_args.push_back(device_index);
         desc.kernels[sender_reader_kernel_id].emplace_common_runtime_args(reader_common_args);
     }
@@ -1199,9 +1197,9 @@ tt::tt_metal::ProgramDescriptor build_all_to_all_async_generic_program_descripto
                 {.flow_control_sem_id = flow_control_sem_id, .teardown_sem_id = teardown_sem_id},
                 sender_writer_rt_args);
         } else if (is_fabric_2d) {
-            // Open one routed connection for every physical first-hop direction used by this stream. Logical axes can
-            // fold through the physical mesh, so neither the logical sign nor a single link index identifies all valid
-            // sender planes. The manager tags each connection by physical direction for the kernel's route lookup.
+            // Open one routed connection for every physical first-hop direction used by this stream, all on one link
+            // that every direction can forward on. The manager tags each connection by physical direction for the
+            // kernel's route lookup.
             std::array<Fabric2DConnectionInfo, num_cardinal_fabric_directions> connection_infos;
             if (is_remote_sender) {
                 for (const int32_t device_offset : device_offsets[sender_stream]) {
@@ -1209,20 +1207,29 @@ tt::tt_metal::ProgramDescriptor build_all_to_all_async_generic_program_descripto
                 }
             }
             std::vector<tt::tt_fabric::FabricNodeId> connection_nodes;
-            std::vector<uint32_t> connection_links;
-            const uint32_t requested_link = link;
+            std::vector<uint32_t> stream_links;
             for (const auto& info : connection_infos) {
                 if (!info.representative_node.has_value()) {
                     continue;
                 }
-                TT_FATAL(
-                    requested_link < info.common_links.size(),
-                    "All-to-all link {} is unavailable for Fabric2D direction with {} common link(s)",
-                    requested_link,
-                    info.common_links.size());
+                if (connection_nodes.empty()) {
+                    stream_links = info.common_links;
+                } else {
+                    std::erase_if(stream_links, [&](uint32_t stream_link) {
+                        return std::find(info.common_links.begin(), info.common_links.end(), stream_link) ==
+                               info.common_links.end();
+                    });
+                }
                 connection_nodes.push_back(*info.representative_node);
-                connection_links.push_back(info.common_links[requested_link]);
             }
+            TT_FATAL(
+                connection_nodes.empty() || link < stream_links.size(),
+                "All-to-all link {} is unavailable: the Fabric2D directions of stream {} have {} common link(s)",
+                link,
+                sender_stream,
+                stream_links.size());
+            const std::vector<uint32_t> connection_links(
+                connection_nodes.size(), connection_nodes.empty() ? 0 : stream_links[link]);
             sender_writer_rt_args.push_back(static_cast<uint32_t>(connection_nodes.size()));
             tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
                 *device,
