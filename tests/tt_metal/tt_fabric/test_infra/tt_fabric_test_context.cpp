@@ -379,12 +379,9 @@ void TestContext::profile_results(const TestConfig& config) {
     const auto& latest_results = bandwidth_profiler_->get_latest_results();
     for (const auto& result : latest_results) {
         bandwidth_results_manager_->add_result(config, result);
+        bandwidth_results_manager_->append_to_csv(config, result);
     }
     bandwidth_results_manager_->add_summary(config, bandwidth_profiler_->get_latest_summary());
-
-    if (!latest_results.empty()) {
-        bandwidth_results_manager_->append_to_csv(config, latest_results.back());
-    }
 }
 
 void TestContext::generate_bandwidth_summary() {
