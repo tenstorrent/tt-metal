@@ -408,14 +408,14 @@ void kernel_main() {
         if constexpr (ring_size > 1) {
             return TensorAccessor(gathered_k_args, gathered_k_addr);
         } else {
-            return 0u;
+            return local_k_reader;
         }
     }();
     [[maybe_unused]] const auto gathered_v_reader = [&]() {
         if constexpr (ring_size > 1) {
             return TensorAccessor(gathered_v_args, gathered_v_addr);
         } else {
-            return 0u;
+            return local_v_reader;
         }
     }();
     const StaticTensorTileShape<1, NH, q_local_padded_Nt, DHt> local_kv_shape;
