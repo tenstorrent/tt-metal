@@ -376,11 +376,11 @@ run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-des
 run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="StreamAssignmentTest.*"
 run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="MasterRouterSelectionTest.*"
 # The allocator picks its buffer slot table by the arch the HAL reports, so run it once per arch.
-run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/wormhole/t3k_cluster_desc/t3k_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricStaticSizedChannelsAllocatorTest.*"
-run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/p100_cluster_desc/p100_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricStaticSizedChannelsAllocatorTest.*"
+run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/wormhole/t3k_cluster_desc/t3k_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricStaticSizedChannelsAllocatorTest.*:PeerReceiversBySenderVcTest.*"
+run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/p100_cluster_desc/p100_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricStaticSizedChannelsAllocatorTest.*:PeerReceiversBySenderVcTest.*"
 run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricSlotAllocatorTest.*:FabricTridAllocatorTest.*"
 # Per-router channel layouts and the fabric graph (host-only; the mock builds are in fabric-builder).
-run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="RouterChannelLayoutsTest.*:FabricLaunchGateTest.*:FabricGraph*"
+run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="RouterChannelLayoutsTest.*:FabricLaunchGateTest.*:FabricChannel*:FabricGraph*"
 # Multi-host pre-router-sync barrier (host-only).
 run_test mpirun --mca btl self,tcp -np 4 --allow-run-as-root --oversubscribe ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricHostSyncTest.*"
 
@@ -1267,6 +1267,14 @@ fi # teardown-sanity-ttmetal
 if run_group "fabric-builder"; then
 
 run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_qb2_p300_cluster_desc/bh_qb2_p300_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="RouterLayoutMockTest.*:*GraphFabricMock*:*GraphFabricHostRdma*"
+# each router's own channel sizes with VC2 workers: their connections name the channels the routers run
+run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_qb2_p300_cluster_desc/bh_qb2_p300_cluster_desc.yaml TT_METAL_ENABLE_FABRIC_VC2=1 ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="GraphFabricMockTest.Vc2WorkerConnectionIsTheLayouts"
+# two Galaxies joined on Z, with VC2: a Z router has one receiver fewer than its neighbours. Stock, then per-router.
+for stock in 1 0; do
+    env_=(TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_ENABLE_FABRIC_VC2=1)
+    if [ "$stock" = 1 ]; then env_+=(TT_FABRIC_GRAPH_STOCK=1); fi
+    run_test env "${env_[@]}" tt-run --mesh-graph-descriptor "${MGD_CUSTOM}/dual_bh_galaxy_experimental_mesh_graph_descriptor.textproto" --mock-cluster-rank-binding "${DUAL_BH_GALAXY_EXPERIMENTAL_CLUSTER_DESC_MAPPING}" --mpi-args "--allow-run-as-root --oversubscribe" "${TT_RUN_FLAGS[@]}" ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="BaseFabricConfigs/GraphFabricMockCompile.BuildsRoutersOnEveryChip/FABRIC_2D"
+done
 # the graph's deadlock checks on an express torus (chords 2 <-> 5 on an 8x4 Galaxy): no kernels compiled, a second or so
 run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_galaxy_xyz_cluster_desc/bh_galaxy_xyz_cluster_desc.yaml TT_MESH_GRAPH_DESC_PATH=tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_8x4_mesh_graph_descriptor.textproto ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="GraphFabricMockTest.TorusRingsAreChecked"
 

@@ -110,6 +110,11 @@ public:
     // Returns true if tensix is enabled (MUX or UDM mode)
     bool is_tensix_enabled() const { return fabric_tensix_config_ != tt::tt_fabric::FabricTensixConfig::DISABLED; }
 
+    // Whether each router sizes its channel buffers from the channels its own wiring gives it, instead of taking the
+    // fabric-wide layout: the graph builder's Blackhole builds. Tensix fabrics keep the stock builder, and channel
+    // trimming (a capture, a profile or an override) names channels by their fabric-wide position.
+    bool sizes_channels_per_router() const;
+
     // ============ Packet Specs ============
     size_t get_fabric_packet_header_size_bytes() const { return packet_header_size_bytes_; }
     size_t get_fabric_max_payload_size_bytes() const { return max_payload_size_bytes_; }

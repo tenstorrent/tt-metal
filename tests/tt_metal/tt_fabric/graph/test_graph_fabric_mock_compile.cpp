@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <optional>
 #include <utility>
@@ -36,7 +37,10 @@
 #include "tt_metal/fabric/graph/fabric_wiring_rules.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
+#include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/graph/graph_fabric_build_session.hpp"
+#include "tt_metal/fabric/fabric_vc2_connection.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 
 namespace tt::tt_fabric::graph {
@@ -65,6 +69,84 @@ protected:
     bool was_graph_ = false;
 };
 
+struct BuiltRouter {
+    FabricNodeId node;
+    chan_id_t chan = 0;
+    const RouterChannelLayout* layout = nullptr;
+    std::string name() const { return fmt::format("{} channel {}", node, chan); }
+};
+
+// Every router the launch built on the mesh's chips, perimeter and VC2-only ones included
+std::vector<BuiltRouter> built_routers(const tt::tt_metal::distributed::MeshDevice& mesh) {
+    auto& context = tt::tt_metal::MetalContext::instance();
+    const auto& control_plane = context.get_control_plane();
+    const auto& builder = control_plane.get_fabric_context().get_builder_context();
+    std::vector<BuiltRouter> out;
+    for (const auto id : mesh.get_device_ids()) {
+        const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(id);
+        const auto channels = context.get_cluster().get_soc_desc(id).get_num_eth_channels();
+        for (chan_id_t chan = 0; chan < channels; ++chan) {
+            if (const auto* layout = builder.find_router_channel_layout(node, chan)) {
+                out.push_back({node, chan, layout});
+            }
+        }
+    }
+    return out;
+}
+
+// Every built router's layout as text
+std::vector<std::string> snapshot(const tt::tt_metal::distributed::MeshDevice& mesh) {
+    std::vector<std::string> out;
+    for (const auto& r : built_routers(mesh)) {
+        for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+            for (const auto* bank : {&r.layout->senders[vc], &r.layout->receivers[vc]}) {
+                for (const auto& c : *bank) {
+                    out.push_back(fmt::format(
+                        "{} vc{} {} base {:#x} slots {} register {}",
+                        r.name(),
+                        vc,
+                        bank == &r.layout->senders[vc] ? "sender" : "receiver",
+                        c.base_address,
+                        c.num_slots,
+                        c.credit_register));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The fabric being built sizes its channels per router; call after SetFabricConfig
+bool sizes_channels_per_router() {
+    return tt::tt_metal::MetalContext::instance().get_control_plane().get_fabric_context().sizes_channels_per_router();
+}
+
+// Opens the whole mock system as `set_fabric` sets the fabric up, records the snapshot, and closes it again.
+std::vector<std::string> build_and_snapshot(const std::function<void()>& set_fabric) {
+    set_fabric();
+    using namespace tt::tt_metal::distributed;
+    auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
+    auto lines = snapshot(*mesh);
+    mesh->close();
+    SetFabricConfig(FabricConfig::DISABLED);
+    return lines;
+}
+
+// Two builds of one fabric lay out every router identically.
+void expect_builds_repeat(const std::function<void()>& set_fabric) {
+    set_fabric();
+    if (!sizes_channels_per_router()) {
+        GTEST_SKIP() << "the stock allocator sizes this fabric's channels";
+    }
+    const auto first = build_and_snapshot(set_fabric);
+    const auto second = build_and_snapshot(set_fabric);
+    ASSERT_FALSE(first.empty());
+    ASSERT_EQ(first.size(), second.size());
+    for (size_t i = 0; i < first.size(); ++i) {
+        ASSERT_EQ(first[i], second[i]) << "line " << i;
+    }
+}
+
 class GraphFabricMockCompile : public GraphFabricMockTest, public ::testing::WithParamInterface<FabricConfig> {};
 
 TEST_P(GraphFabricMockCompile, BuildsRoutersOnEveryChip) {
@@ -79,6 +161,34 @@ TEST_P(GraphFabricMockCompile, BuildsRoutersOnEveryChip) {
     }
     mesh->close();
 }
+
+// An 8 KB maximum payload: fewer slots than the default payload gives.
+class GraphFabricMock8KbPayload : public GraphFabricMockTest, public ::testing::WithParamInterface<FabricConfig> {};
+
+TEST_P(GraphFabricMock8KbPayload, BuildsRoutersOnEveryChip) {
+    using namespace tt::tt_metal::distributed;
+    SetFabricConfig(
+        GetParam(),
+        FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+        std::nullopt,
+        FabricTensixConfig::DISABLED,
+        FabricUDMMode::DISABLED,
+        FabricManagerMode::DEFAULT,
+        FabricRouterConfig{.max_packet_payload_size_bytes = 8192});
+    auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
+    auto& fabric_context = tt::tt_metal::MetalContext::instance().get_control_plane().get_fabric_context();
+    EXPECT_EQ(fabric_context.get_fabric_max_payload_size_bytes(), 8192u);
+    for (const auto id : mesh->get_device_ids()) {
+        EXPECT_GT(fabric_context.get_builder_context().get_num_fabric_initialized_routers(id), 0u) << "chip " << id;
+    }
+    mesh->close();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Kb8,
+    GraphFabricMock8KbPayload,
+    ::testing::Values(FabricConfig::FABRIC_1D, FabricConfig::FABRIC_2D),
+    [](const auto& info) { return std::string(enchantum::to_string(info.param)); });
 
 // Tensix mux and UDM fabrics aren't in the graph yet: the session falls back to the stock builder.
 TEST_F(GraphFabricMockTest, TensixFabricsUseStockBuilder) {
@@ -155,6 +265,239 @@ INSTANTIATE_TEST_SUITE_P(
         FabricConfig::FABRIC_2D_TORUS_XY),
     [](const auto& info) { return std::string(enchantum::to_string(info.param)); });
 
+TEST_F(GraphFabricMockTest, BuildsRepeat) {
+    expect_builds_repeat([] { SetFabricConfig(FabricConfig::FABRIC_2D); });
+}
+
+// On Blackhole every fabric the graph builds has its channels sized per router, but for the ones whose channels are
+// trimmed: the trimming files name stock channel positions, so those keep the stock layouts.
+TEST_F(GraphFabricMockTest, TrimmedFabricsKeepStockLayouts) {
+    using namespace tt::tt_metal::distributed;
+    auto& context = tt::tt_metal::MetalContext::instance();
+    const bool blackhole = context.hal().get_arch() == tt::ARCH::BLACKHOLE;
+    if (!context.rtoptions().get_fabric_graph_builder()) {
+        GTEST_SKIP() << "the graph builder is off";
+    }
+    for (const bool capture : {false, true}) {
+        context.rtoptions().set_enable_channel_trimming_capture(capture);
+        SetFabricConfig(FabricConfig::FABRIC_2D);
+        auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
+        const auto& builder = context.get_control_plane().get_fabric_context().get_builder_context();
+        EXPECT_EQ(sizes_channels_per_router(), blackhole && !capture) << "capture " << capture;
+        for (const auto id : mesh->get_device_ids()) {
+            EXPECT_GT(builder.get_num_fabric_initialized_routers(id), 0u) << "chip " << id;
+        }
+        mesh->close();
+        SetFabricConfig(FabricConfig::DISABLED);
+    }
+    context.rtoptions().set_enable_channel_trimming_capture(false);
+}
+
+// The worker tables a launch would write hold each router's worker channel as its layout has it. Mock: computed, never
+// written.
+TEST_F(GraphFabricMockTest, WorkerTablesAreTheLayouts) {
+    SetFabricConfig(FabricConfig::FABRIC_2D);
+    using namespace tt::tt_metal::distributed;
+    auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    const auto& builder = control_plane.get_fabric_context().get_builder_context();
+    size_t entries = 0;
+    for (const auto& tables : control_plane.compute_worker_connection_tables()) {
+        for (uint32_t chan = 0; chan < tensix_fabric_connections_l1_info_t::MAX_FABRIC_ENDPOINTS; ++chan) {
+            if (((tables.worker.valid_connections_mask >> chan) & 1u) == 0) {
+                continue;
+            }
+            const auto& layout = builder.get_router_channel_layout(tables.node, chan);
+            ASSERT_TRUE(layout.worker_sender.has_value()) << tables.node << " channel " << chan;
+            const auto& worker = layout.senders[0].at(*layout.worker_sender);
+            const auto& info = tables.worker.read_only[chan];
+            EXPECT_EQ(info.worker_free_slots_stream_id, worker.credit_register) << tables.node << " channel " << chan;
+            EXPECT_EQ(info.edm_buffer_base_addr, worker.base_address) << tables.node << " channel " << chan;
+            EXPECT_EQ(info.num_buffers_per_channel, worker.num_slots) << tables.node << " channel " << chan;
+            ++entries;
+        }
+    }
+    EXPECT_GT(entries, 0u);
+    mesh->close();
+}
+
+// A fabric mux rings into its router's worker channel by a compile-time depth (tt_fabric_mux.cpp
+// NUM_EDM_BUFFERS, compile-time arg 13, WorkerToFabricEdmSenderImpl's EDM_NUM_BUFFER_SLOTS) when it is non-zero, and by
+// the depth its connection gives at run time (the worker table's) when it is 0. So a non-zero depth must be every
+// router's worker-channel depth, the one the worker table gives. Worker and relay mux.
+TEST_F(GraphFabricMockTest, MuxRingsByItsRoutersWorkerDepth) {
+    SetFabricConfig(FabricConfig::FABRIC_2D);
+    using namespace tt::tt_metal::distributed;
+    auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    const auto& builder = control_plane.get_fabric_context().get_builder_context();
+    const auto& hal = tt::tt_metal::MetalContext::instance().hal();
+    const tt::tt_fabric::FabricMuxConfig mux(
+        *mesh,
+        1,
+        1,
+        8,
+        8,
+        builder.get_fabric_router_config().channel_buffer_size_bytes,
+        hal.get_dev_addr(
+            tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED));
+    constexpr size_t kNumEdmBuffersArg = 13;  // tt_fabric_mux.cpp: NUM_EDM_BUFFERS = get_compile_time_arg_val(13)
+    const auto worker_ct = mux.get_fabric_mux_compile_time_args();
+    const auto relay_ct = mux.get_fabric_mux_compile_time_args_for_relay_mux();
+    ASSERT_GT(worker_ct.size(), kNumEdmBuffersArg);
+    ASSERT_GT(relay_ct.size(), kNumEdmBuffersArg);
+    std::map<uint32_t, size_t> router_depths;
+    for (const auto& tables : control_plane.compute_worker_connection_tables()) {
+        for (uint32_t chan = 0; chan < tensix_fabric_connections_l1_info_t::MAX_FABRIC_ENDPOINTS; ++chan) {
+            if (((tables.worker.valid_connections_mask >> chan) & 1u) != 0) {
+                ++router_depths[tables.worker.read_only[chan].num_buffers_per_channel];
+            }
+        }
+    }
+    std::string depths;
+    for (const auto& [d, n] : router_depths) {
+        depths += fmt::format(" {} slots: {} routers;", d, n);
+    }
+    EXPECT_FALSE(router_depths.empty());
+    for (const auto& [name, ct] : {std::pair{"worker mux", worker_ct}, std::pair{"relay mux", relay_ct}}) {
+        const uint32_t depth = ct[kNumEdmBuffersArg];
+        size_t mismatched = 0;
+        if (depth != 0) {
+            for (const auto& [d, n] : router_depths) {
+                mismatched += d == depth ? 0 : n;
+            }
+        }
+        std::cout << name << " compile-time router depth " << depth << (depth == 0 ? " (taken at run time)" : "")
+                  << "; worker channels:" << depths << " mismatched " << mismatched << std::endl;
+        EXPECT_EQ(mismatched, 0u) << name << ": its compile-time depth is not its router's worker-channel depth";
+    }
+    mesh->close();
+}
+
+// A VC2 worker's connection (append_fabric_vc2_connection_rt_args) must name its router's VC2 worker
+// channel as the router's kernel runs it: its layout's base and slots, the bookkeeping words of its channel index, and
+// a free-slots register that is the one the VC2 worker adapter writes (connection_interface
+// vc2_sender_free_slots_stream_id). Every router with a VC2 worker, every link; needs TT_METAL_ENABLE_FABRIC_VC2=1.
+TEST_F(GraphFabricMockTest, Vc2WorkerConnectionIsTheLayouts) {
+    SetFabricConfig(FabricConfig::FABRIC_2D);
+    if (!sizes_channels_per_router()) {
+        GTEST_SKIP() << "the stock allocator sizes this fabric's channels";
+    }
+    if (!tt::tt_metal::MetalContext::instance()
+             .get_control_plane()
+             .get_fabric_context()
+             .get_builder_context()
+             .requires_vc2()) {
+        GTEST_SKIP() << "needs TT_METAL_ENABLE_FABRIC_VC2=1";
+    }
+    using namespace tt::tt_metal::distributed;
+    auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    const auto& fabric_context = control_plane.get_fabric_context();
+    const auto& builder = fabric_context.get_builder_context();
+    const auto& config = builder.get_fabric_router_config();
+    constexpr uint32_t kVc2WorkerRegister = 30;  // fabric_connection_interface.hpp vc2_sender_free_slots_stream_id
+    size_t checked = 0, without_vc2 = 0;
+    std::map<std::string, size_t> wrong;
+    for (const auto id : mesh->get_device_ids()) {
+        const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(id);
+        for (const auto dir : {RoutingDirection::N, RoutingDirection::E, RoutingDirection::S, RoutingDirection::W}) {
+            const auto neighbors = control_plane.get_chip_neighbors(node, dir);
+            const auto mesh_neighbors = neighbors.find(node.mesh_id);
+            if (mesh_neighbors == neighbors.end() || mesh_neighbors->second.empty()) {
+                continue;
+            }
+            const FabricNodeId dst(node.mesh_id, mesh_neighbors->second.front());
+            const auto chans = control_plane.get_active_fabric_eth_channels_in_direction(node, dir);
+            for (uint32_t link = 0; link < chans.size(); ++link) {
+                const auto& layout = builder.get_router_channel_layout(node, chans[link]);
+                const auto& vc2 = layout.senders[2];
+                if (vc2.empty()) {
+                    ++without_vc2;
+                    continue;
+                }
+                const size_t channel = layout.senders[0].size() + layout.senders[1].size();
+                auto program = tt::tt_metal::CreateProgram(*mesh);
+                std::vector<uint32_t> args;
+                append_fabric_vc2_connection_rt_args(fabric_context, node, dst, link, program, {0, 0}, args);
+                ASSERT_GE(args.size(), 7u);
+                // append_worker_to_fabric_edm_sender_rt_args: direction, noc xy, base, slots, l1 sem, handshake, info
+                const auto check = [&](const char* field, uint32_t got, uint32_t want) {
+                    if (got != want) {
+                        ++wrong[field];
+                        if (wrong[field] == 1) {
+                            std::cout << node << " channel " << int(chans[link]) << " " << field << ": connection "
+                                      << got << ", layout " << want << std::endl;
+                        }
+                    }
+                };
+                check("base", args[2], vc2[0].base_address);
+                check("slots", args[3], vc2[0].num_slots);
+                check(
+                    "flow-control semaphore",
+                    args[4],
+                    config.sender_channels_local_flow_control_semaphore_address.at(channel));
+                check("handshake", args[5], config.sender_channels_connection_semaphore_address.at(channel));
+                check("connection info", args[6], config.sender_channels_worker_conn_info_base_address.at(channel));
+                check("free-slots register (layout vs the adapter's)", kVc2WorkerRegister, vc2[0].credit_register);
+                ++checked;
+            }
+        }
+    }
+    std::cout << "VC2 worker connections checked: " << checked << " (routers without a VC2 worker: " << without_vc2
+              << ")";
+    for (const auto& [field, n] : wrong) {
+        std::cout << "; " << field << " wrong on " << n;
+    }
+    std::cout << std::endl;
+    EXPECT_GT(checked, 0u);
+    EXPECT_TRUE(wrong.empty());
+    mesh->close();
+}
+
+// An Ethernet-core worker's connection (the non-Tensix branch of append_fabric_connection_rt_args) names the same
+// channel of the same router as the Tensix workers' table.
+TEST_F(GraphFabricMockTest, EthCoreWorkerConnectionIsTheTensixOne) {
+    SetFabricConfig(FabricConfig::FABRIC_2D);
+    using namespace tt::tt_metal::distributed;
+    auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    const auto& fabric_context = control_plane.get_fabric_context();
+    size_t checked = 0;
+    for (const auto id : mesh->get_device_ids()) {
+        const auto src = control_plane.get_fabric_node_id_from_physical_chip_id(id);
+        for (const auto dir : {RoutingDirection::N, RoutingDirection::E, RoutingDirection::S, RoutingDirection::W}) {
+            const auto neighbors = control_plane.get_chip_neighbors(src, dir);
+            const auto it = neighbors.find(src.mesh_id);
+            if (it == neighbors.end() || it->second.empty()) {
+                continue;
+            }
+            const auto chan = control_plane.get_active_fabric_eth_channels_in_direction(src, dir).at(0);
+            auto program = tt::tt_metal::CreateProgram(*mesh);
+            std::vector<uint32_t> args;
+            append_fabric_connection_rt_args(
+                fabric_context,
+                src,
+                FabricNodeId(src.mesh_id, it->second.front()),
+                0,
+                program,
+                {0, 0},
+                args,
+                CoreType::ETH);
+            ASSERT_GE(args.size(), 7u);
+            // append_worker_to_fabric_edm_sender_rt_args: direction, noc xy, base, slots, l1 sem, handshake, info
+            const auto want = control_plane.get_worker_connection_info(src, chan);
+            EXPECT_EQ(args[2], want.edm_buffer_base_addr) << src << " channel " << int(chan);
+            EXPECT_EQ(args[3], want.num_buffers_per_channel) << src << " channel " << int(chan);
+            EXPECT_EQ(args[5], want.edm_connection_handshake_addr) << src << " channel " << int(chan);
+            EXPECT_EQ(args[6], want.edm_worker_location_info_addr) << src << " channel " << int(chan);
+            ++checked;
+        }
+    }
+    EXPECT_GT(checked, 0u);
+    mesh->close();
+}
+
 // One router's published layout: each channel's (base address, slots) per VC, and its host_rdma channel.
 struct LayoutView {
     std::array<std::vector<std::pair<uint32_t, uint32_t>>, builder_config::MAX_NUM_VCS> senders;
@@ -208,13 +551,16 @@ protected:
     void TearDown() override {
         if (!IsSkipped()) {
             tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_host_rdma(false);
+            tt::tt_metal::MetalContext::instance().rtoptions().set_enable_channel_trimming_capture(false);
         }
         GraphFabricMockTest::TearDown();
     }
 };
 
-// With host RDMA on, the graph builder lays out every router as the stock builder does, host_rdma channel included.
+// Where the graph builder keeps the stock layouts (channel trimming), host RDMA routers are laid out as the stock
+// builder does, host_rdma channel included.
 TEST_P(GraphFabricHostRdma, MatchesStockBuilder) {
+    tt::tt_metal::MetalContext::instance().rtoptions().set_enable_channel_trimming_capture(true);
     const auto stock = host_rdma_layouts(GetParam(), /*graph=*/false);
     const auto graph = host_rdma_layouts(GetParam(), /*graph=*/true);
     ASSERT_FALSE(stock.empty());
@@ -233,6 +579,37 @@ INSTANTIATE_TEST_SUITE_P(
     GraphFabricHostRdma,
     ::testing::Values(FabricConfig::FABRIC_2D, FabricConfig::FABRIC_2D_TORUS_XY),
     [](const auto& info) { return std::string(enchantum::to_string(info.param)); });
+
+// The control plane hands out each router's host RDMA channel as its layout has it, and refuses a router without one.
+TEST_F(GraphFabricMockTest, HostRdmaConnectionIsTheLayouts) {
+    auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
+    rtoptions.set_enable_fabric_host_rdma(true);
+    SetFabricConfig(FabricConfig::FABRIC_2D);
+    if (!sizes_channels_per_router()) {
+        rtoptions.set_enable_fabric_host_rdma(false);
+        GTEST_SKIP() << "the stock allocator sizes this fabric's channels";
+    }
+    using namespace tt::tt_metal::distributed;
+    auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    size_t with = 0;
+    for (const auto& r : built_routers(*mesh)) {
+        if (!r.layout->host_rdma_sender.has_value()) {
+            EXPECT_ANY_THROW(control_plane.get_host_rdma_connection_info(r.node, r.chan)) << r.name();
+            continue;
+        }
+        EXPECT_NE(r.layout->host_rdma_sender, r.layout->worker_sender) << r.name();
+        const auto& want = r.layout->senders[0].at(*r.layout->host_rdma_sender);
+        const auto info = control_plane.get_host_rdma_connection_info(r.node, r.chan);
+        EXPECT_EQ(info.edm_buffer_base_addr, want.base_address) << r.name();
+        EXPECT_EQ(info.num_buffers_per_channel, want.num_slots) << r.name();
+        EXPECT_EQ(info.worker_free_slots_stream_id, want.credit_register) << r.name();
+        ++with;
+    }
+    EXPECT_GT(with, 0u);
+    mesh->close();
+    rtoptions.set_enable_fabric_host_rdma(false);
+}
 
 class GraphFabricInterDomain : public ::testing::Test {
 protected:
@@ -333,14 +710,33 @@ TEST_F(GraphFabricInterDomain, PerimeterLeavesTheDomain) {
         }
         z_routers += port.direction == RoutingDirection::Z;
         const auto md = internal::get_inter_domain_metadata(port, 1);
+        // with channels sized per router a link-down port's router relays and has no VC2 receiver to connect to
+        if (sizes_channels_per_router() && !port.link_trained) {
+            EXPECT_EQ(md.vc2_receiver_channel_slots, 0u) << port.node << " chan " << int(port.eth_chan);
+            continue;
+        }
+        const auto& layout = control_plane.get_fabric_context().get_builder_context().get_router_channel_layout(
+            port.node, port.eth_chan);
         EXPECT_NE(md.vc2_receiver_channel_addr, 0u) << port.node << " chan " << int(port.eth_chan);
-        EXPECT_GT(md.vc2_receiver_channel_slots, 0u);
+        EXPECT_EQ(md.vc2_receiver_channel_slots, layout.receivers[2].at(0).num_slots);
+        EXPECT_EQ(md.vc2_receiver_register, layout.receivers[2].at(0).credit_register);
+        EXPECT_TRUE(layout.worker_sender.has_value()) << "no channel for the domain's outward writer";
     }
     std::cout << z_routers << " inter-domain routers on Z" << std::endl;
     mesh->close();
 }
 
-// With host RDMA on, a perimeter router has a host_rdma channel, VC0's last, unless it relays a down link or takes a
+TEST_F(GraphFabricInterDomain, BuildsRepeat) {
+    const char* planes = std::getenv("TT_FABRIC_ROUTING_PLANES");
+    expect_builds_repeat([&] {
+        SetFabricConfig(
+            FabricConfig::FABRIC_2D,
+            FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
+            planes ? std::optional<uint8_t>(static_cast<uint8_t>(std::stoul(planes))) : std::nullopt);
+    });
+}
+
+// With host RDMA on, a perimeter router has a host_rdma channel unless it relays a down link or takes a
 // relay or a split (its relay sender takes that place). The control plane hands out its connection, facing the port's
 // direction, and refuses one for a router without the channel.
 TEST_F(GraphFabricInterDomain, HostRdmaChannels) {
@@ -361,7 +757,14 @@ TEST_F(GraphFabricInterDomain, HostRdmaChannels) {
         }
         if (layout.host_rdma_sender.has_value()) {
             ++with;
-            EXPECT_EQ(*layout.host_rdma_sender + 1, layout.senders[0].size())
+            // a channel of its own beside the worker's (0): last in the stock layouts, second in per-router ones
+            ASSERT_LT(*layout.host_rdma_sender, layout.senders[0].size())
+                << port.node << " chan " << int(port.eth_chan);
+            EXPECT_EQ(*layout.host_rdma_sender, sizes_channels_per_router() ? 1u : layout.senders[0].size() - 1)
+                << port.node << " chan " << int(port.eth_chan);
+            EXPECT_EQ(
+                control_plane.get_host_rdma_connection_info(port.node, port.eth_chan).edm_buffer_base_addr,
+                layout.senders[0][*layout.host_rdma_sender].base_address)
                 << port.node << " chan " << int(port.eth_chan);
             EXPECT_EQ(
                 control_plane.get_host_rdma_connection_info(port.node, port.eth_chan).edm_direction,

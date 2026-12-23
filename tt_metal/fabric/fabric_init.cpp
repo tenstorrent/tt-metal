@@ -83,6 +83,17 @@ void check_fabric_launch_headers(const std::vector<RouterChannelLayouts::LaunchH
     }
     TT_FATAL(failed.empty(), "fabric launch: rank {} failed the phase-1 build (see its log)", failed);
     TT_FATAL(!mismatch, "fabric launch: ranks disagree on the launch:{}", launches);
+    // The two ends of a link must number its registers and receivers the same way.
+    std::string modes;
+    size_t per_router = 0;
+    for (size_t rank = 0; rank < headers.size(); ++rank) {
+        per_router += headers[rank].per_router != 0;
+        modes += fmt::format(" rank {}: {};", rank, headers[rank].per_router != 0 ? "per router" : "stock");
+    }
+    TT_FATAL(
+        per_router == 0 || per_router == headers.size(),
+        "fabric launch: every rank must size its routers' channels the same way:{}",
+        modes);
 }
 
 namespace {
@@ -119,7 +130,8 @@ void exchange_fabric_router_channel_layouts(tt::tt_metal::MetalEnvImpl& env_impl
     auto& builder = env_impl.get_control_plane().get_fabric_context().get_builder_context();
     RouterChannelLayouts::LaunchHeader header{
         .status = phase1_error ? 1u : 0u,
-        .fabric_config = static_cast<uint32_t>(env_impl.get_fabric_config()),};
+        .fabric_config = static_cast<uint32_t>(env_impl.get_fabric_config()),
+        .per_router = env_impl.get_control_plane().get_fabric_context().sizes_channels_per_router() ? 1u : 0u};
     const auto& context = env_impl.full_world_distributed_context();
     if (phase1_error) {
         if (*context.size() == 1) {

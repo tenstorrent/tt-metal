@@ -208,15 +208,25 @@ FabricMuxConfig::FabricMuxConfig(
             fabric_router_config.channel_allocator.get())) {
         fabric_router_channel_num_buffers_ = static_channel_allocator->get_sender_channel_number_of_slots(0);
     }
+    // Where each router sizes its own channels, this config, shared by muxes on many routers, cannot know the depth of
+    // the router a mux connects to. The mux then takes it from its connection at run time, as a plain worker does:
+    // compile-time depth 0. Asked of the fabric, not of the built layouts, because a relay mux can be configured first.
+    router_depth_from_connection_ = fabric_context.sizes_channels_per_router();
     connect_via_tensix_ = fabric_context.is_tensix_enabled();
     if (connect_via_tensix_ && builder_context.has_tensix_config()) {
         fabric_tensix_channel_num_buffers_ = builder_context.get_tensix_config().get_num_buffers_per_channel();
     }
 }
 
+size_t FabricMuxConfig::router_endpoint_compile_time_depth() const {
+    return router_depth_from_connection_ ? 0 : fabric_router_channel_num_buffers_;
+}
+
 std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_compile_time_main_args(
     size_t fabric_endpoint_channel_num_buffers, bool wait_for_fabric_endpoint_ready) const {
-    TT_FATAL(fabric_endpoint_channel_num_buffers > 0, "fabric_endpoint_channel_num_buffers must be larger than 0");
+    TT_FATAL(
+        fabric_endpoint_channel_num_buffers > 0 || router_depth_from_connection_,
+        "fabric_endpoint_channel_num_buffers must be larger than 0 (0 only for a router's depth taken at run time)");
     TT_FATAL(fabric_endpoint_status_address_ != 0, "fabric_endpoint_status_address_ must not be invalid address 0");
     return std::vector<uint32_t>{
         num_full_size_channels_,
@@ -250,7 +260,7 @@ std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_compile_time_args() const 
             fabric_router_channel_num_buffers_ > 0, "Channel allocator must be a FabricStaticSizedChannelsAllocator.");
     }
     auto ct_args = get_fabric_mux_compile_time_main_args(
-        connect_via_tensix_ ? fabric_tensix_channel_num_buffers_ : fabric_router_channel_num_buffers_,
+        connect_via_tensix_ ? fabric_tensix_channel_num_buffers_ : router_endpoint_compile_time_depth(),
         /*wait_for_fabric_endpoint_ready=*/false);
     append_default_stream_ids_to_ct_args(ct_args);
     return ct_args;
@@ -260,7 +270,7 @@ std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_compile_time_args_for_rela
     TT_FATAL(fabric_router_channel_num_buffers_ > 0, "Channel allocator must be a FabricStaticSizedChannelsAllocator.");
     // The relay mux waits for the fabric router to be ready before connecting.
     auto ct_args = get_fabric_mux_compile_time_main_args(
-        fabric_router_channel_num_buffers_, /*wait_for_fabric_endpoint_ready=*/true);
+        router_endpoint_compile_time_depth(), /*wait_for_fabric_endpoint_ready=*/true);
     append_default_stream_ids_to_ct_args(ct_args);
     return ct_args;
 }

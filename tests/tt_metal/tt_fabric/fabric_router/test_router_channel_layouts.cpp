@@ -185,6 +185,17 @@ TEST(FabricLaunchGateTest, GenerationMismatch) {
     EXPECT_ANY_THROW(check_fabric_launch_headers({{5, 0, 3, 2}, {5, 0, 3, 1}}));
 }
 
+// the two ends of a link number their channels one way: every rank sizes them per router, or none does
+TEST(FabricLaunchGateTest, EveryRankSizesChannelsTheSameWay) {
+    const auto header = [](uint32_t per_router) {
+        return Header{.num_records = 5, .fabric_config = 3, .launch_generation = 2, .per_router = per_router};
+    };
+    EXPECT_NO_THROW(check_fabric_launch_headers({header(1), header(1)}));
+    EXPECT_NO_THROW(check_fabric_launch_headers({header(0), header(0)}));
+    EXPECT_ANY_THROW(check_fabric_launch_headers({header(1), header(0)}));
+    EXPECT_ANY_THROW(check_fabric_launch_headers({header(0), header(1)}));
+}
+
 // each fabric counts its own launches
 TEST(FabricLaunchGateTest, GenerationPerFabric) {
     const auto& world = *tt::tt_metal::distributed::multihost::DistributedContext::get_current_world();
