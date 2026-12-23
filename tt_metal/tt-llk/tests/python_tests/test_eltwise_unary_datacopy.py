@@ -360,16 +360,17 @@ def _unary_datacopy_config(
         run_types=run_types,
         test_config_kwargs=test_config_kwargs,
     )
-    return configuration, golden_tensor, check_zero_flush
+    # With specials, the copy must keep every input bit pattern, which a tolerance check can't see.
+    expected_bits = src_A.to(torch.float32).view(torch.int32) if specials else None
+    return configuration, golden_tensor, check_zero_flush, expected_bits
 
 
-def _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, formats):
+def _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, expected_bits, formats):
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
-    if specials:
-        expected_bits = src_A.to(torch.float32).view(torch.int32)
+    if expected_bits is not None:
         assert torch.equal(
             res_tensor.to(torch.float32).view(torch.int32), expected_bits
         )
@@ -395,7 +396,7 @@ def _run_unary_datacopy_test(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
-    configuration, golden_tensor, check_zero_flush = _unary_datacopy_config(
+    configuration, golden_tensor, check_zero_flush, expected_bits = _unary_datacopy_config(
         formats,
         dest_acc,
         dest_sync,
@@ -409,7 +410,7 @@ def _run_unary_datacopy_test(
         configuration.run(perf_report)
         return
 
-    _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, formats)
+    _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, expected_bits, formats)
 
 
 @parametrize(**DATACOPY_SWEEP)
@@ -500,7 +501,7 @@ def test_eltwise_unary_datacopy_after_math_isolate_mock(perf_report):
         input_dimensions,
     )
     # One tile of one face: the unpack mock gives SrcA and SrcB to math once
-    mock, _, _ = _unary_datacopy_config(
+    mock, *_ = _unary_datacopy_config(
         bf16,
         DestAccumulation.Yes,
         dest_sync,
