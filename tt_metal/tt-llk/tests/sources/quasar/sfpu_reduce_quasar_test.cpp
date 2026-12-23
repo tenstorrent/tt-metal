@@ -84,14 +84,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         ZONE_SCOPED("HW_STARTUP")
         // The SrcA route configures both unpackers, as compute_kernel_hw_startup does; Int32 unpacks to Dest.
-        if constexpr (!unpack_to_dest)
+        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+            static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+        if constexpr (unpack_to_dest)
         {
-            _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-                static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
-        }
-        else
-        {
-            _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
             _llk_unpack_dest_init_();
         }
     }
