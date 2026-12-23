@@ -2723,15 +2723,19 @@ def test_eltwise_binary_sfpu_mul_int_sm_shift23_quasar(
     )
 
 
-# The tests above run the named kernels (calculate_*), float ADD excepted. These are the same tests, with the same
-# cases, built with SFPU_OP_TYPES: every op that has an op type runs through it. The tests with no twin run ops or
-# routes that have no op type (a broadcast, Int32 MAX / MIN, SUB / RSUB with NearestEven, ADD_TOP_ROW, the 8-bit
-# quant ops), or are SFPU_COMPUTE_API_KERNELS tests.
+# The tests above run the named kernels (calculate_*), float ADD excepted. These are the same tests built with
+# SFPU_OP_TYPES, which runs every op through its op type and never through a named kernel: a case whose op has no
+# op type does not build, so a twin leaves such cases out (keep=). The tests with no twin run ops or routes that
+# have no op type (a broadcast, Int32 MAX / MIN, SUB / RSUB with NearestEven, ADD_TOP_ROW, the 8-bit quant ops), or
+# are SFPU_COMPUTE_API_KERNELS tests.
+# COPY_DEST has no op type.
 test_eltwise_binary_sfpu_int_op_types_quasar = op_types_twin(
-    test_eltwise_binary_sfpu_int_quasar
+    test_eltwise_binary_sfpu_int_quasar,
+    keep=lambda mathop, **_: mathop != MathOperation.SfpuCopyDest,
 )
 test_eltwise_binary_sfpu_float_op_types_quasar = op_types_twin(
-    test_eltwise_binary_sfpu_float_quasar
+    test_eltwise_binary_sfpu_float_quasar,
+    keep=lambda mathop, **_: mathop != MathOperation.SfpuCopyDest,
 )
 test_eltwise_binary_sfpu_logsigmoid_op_types_quasar = op_types_twin(
     test_eltwise_binary_sfpu_logsigmoid_quasar

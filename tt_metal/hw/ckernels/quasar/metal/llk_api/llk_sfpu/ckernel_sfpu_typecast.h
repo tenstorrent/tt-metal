@@ -77,10 +77,14 @@ inline constexpr bool _typecast_is_word_int8_() {
     return EN_32BIT_DEST && _typecast_is_int8_<FMT>();
 }
 
-// SFPSTORE layout of a typecast result: I32 for the whole-word 8-bit result, else the layout of FMT.
+// SFPSTORE layout of a typecast result: I32 for the whole-word 8-bit result, F32 for a bf16 result in a 32-bit
+// register (the packer reads it as fp32; the bf16 store mode writes wrong values there past the first tile), else
+// the layout of FMT.
 template <DataFormat FMT, bool EN_32BIT_DEST>
 inline constexpr sfpi::DataLayout _typecast_result_layout_() {
-    return _typecast_is_word_int8_<FMT, EN_32BIT_DEST>() ? sfpi::DataLayout::I32 : _typecast_layout_<FMT>();
+    return _typecast_is_word_int8_<FMT, EN_32BIT_DEST>()   ? sfpi::DataLayout::I32
+           : EN_32BIT_DEST && FMT == DataFormat::Float16_b ? sfpi::DataLayout::F32
+                                                           : _typecast_layout_<FMT>();
 }
 
 // SFPI vector type the result layout of FMT stores.
@@ -313,7 +317,8 @@ sfpi_inline _typecast_result_t_<DST_FMT, EN_32BIT_DEST> _typecast_convert_(_type
 }
 
 // Typecast math policy. SIGN_MAGNITUDE_FORMAT: an Int32 endpoint is sign-magnitude (SrcS, or Dest after the FPU).
-// EN_32BIT_DEST: the register is 32-bit, so an 8-bit result is a whole word (_typecast_is_word_int8_).
+// EN_32BIT_DEST: the register is 32-bit, so an 8-bit result is a whole word (_typecast_is_word_int8_) and a bf16
+// result is stored as fp32 (_typecast_result_layout_).
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool SIGN_MAGNITUDE_FORMAT = false, bool EN_32BIT_DEST = false>
 struct TypecastMath {
     using value_type = _typecast_value_t_<SRC_FMT>;
@@ -463,7 +468,7 @@ inline constexpr DataFormat _typecast_format_() {
 // Math of op::Typecast<TO> on Dest and SrcS: from the format of LAYOUT to the format of TO, stored with TO. SM32 on
 // either end marks every Int32 end sign-magnitude, so there is no math between I32 and SM32 (it would be a raw
 // copy). A 32-bit input layout (F32, I32, SM32) says the register is 32-bit: TO = SM8 / U8 is then stored as a
-// whole I32 word (out_is_word).
+// whole I32 word (out_is_word) and TO = F16b, rounded to bf16, as F32.
 template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
 struct math_for<op::Typecast<TO>, LAYOUT> {
     static constexpr DataFormat src_format = _typecast_format_<LAYOUT>();
@@ -479,9 +484,12 @@ struct math_for<op::Typecast<TO>, LAYOUT> {
             src_format,
             dst_format,
             LAYOUT == sfpi::DataLayout::SM32 || TO == sfpi::DataLayout::SM32,
-            _typecast_is_word_int8_<dst_format, is_32bit>()>>;
+            is_32bit>>;
     static constexpr bool out_is_word = _typecast_is_word_int8_<dst_format, is_32bit>();
-    static constexpr sfpi::DataLayout out_layout = out_is_word ? sfpi::DataLayout::I32 : TO;
+    static constexpr sfpi::DataLayout out_layout = out_is_word ? sfpi::DataLayout::I32
+                                                   : is_32bit && dst_format == DataFormat::Float16_b
+                                                       ? sfpi::DataLayout::F32
+                                                       : TO;
 };
 
 /** @brief Dest typecast op type for two's-complement Int32, on an ADDR_MOD_6 row loop. */
@@ -539,12 +547,9 @@ struct SfpuDestOp<
         // fp32. The bf16 load and store modes read and write wrong values there past the first tile.
         constexpr sfpi::DataLayout in_layout =
             EN_32BIT_DEST && SRC_FMT == DataFormat::Float16_b ? sfpi::DataLayout::F32 : _typecast_layout_<SRC_FMT>();
-        constexpr sfpi::DataLayout out_layout = EN_32BIT_DEST && DST_FMT == DataFormat::Float16_b
-                                                    ? sfpi::DataLayout::F32
-                                                    : _typecast_result_layout_<DST_FMT, EN_32BIT_DEST>();
         using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<in_layout, _typecast_value_t_<SRC_FMT>>>;
         using Output =
-            SfpuOperand<SfpuReg::Dest, SfpiFormat<out_layout, _typecast_result_t_<DST_FMT, EN_32BIT_DEST>, ADDR_MOD_6>>;
+            SfpuOperand<SfpuReg::Dest, SfpiFormat<OUT_LAYOUT, _typecast_result_t_<DST_FMT, EN_32BIT_DEST>, ADDR_MOD_6>>;
         // One row per pass; the ADDR_MOD_6 store also advances Dest, so the loop issues no increment.
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {

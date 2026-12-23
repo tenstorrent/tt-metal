@@ -809,8 +809,8 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
 
 @dataclass
 class SFPU_OP_TYPES(TemplateParameter):
-    """Quasar: run every op that has an op type through it, with an explicit layout, not through its named kernel
-    (``calculate_*``). Never together with SFPU_COMPUTE_API_KERNELS.
+    """Quasar: run every op through its op type, with an explicit layout, not through its named kernel
+    (``calculate_*``). An op with no op type does not build. Never together with SFPU_COMPUTE_API_KERNELS.
 
     A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_COMPUTE_API_KERNELS.
     """
@@ -825,10 +825,10 @@ class SFPU_OP_TYPES(TemplateParameter):
 
 @dataclass
 class SFPU_UNARY_SIGN_MAGNITUDE(TemplateParameter):
-    """Quasar unary harness, with SFPU_OP_TYPES: the Int32 op types run on a sign-magnitude Dest (SM32), and
-    the comparisons with zero or a scalar run through their Int32 op types. ``zero_comp_casts`` picks, of the
-    two op types that compare a sign-magnitude Int32 with zero, the one that casts to two's complement first
-    (op::CompIntZero) over the one that reads the sign-magnitude word (op::ZeroComp).
+    """Quasar unary harness, with SFPU_OP_TYPES: the Int32 op types run on a sign-magnitude Dest (SM32).
+    ``zero_comp_casts`` picks, of the two op types that compare a sign-magnitude Int32 with zero, the one that
+    casts to two's complement first (op::CompIntZero) over the one that reads the sign-magnitude word
+    (op::ZeroComp).
 
     Macros because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_OP_TYPES.
     """

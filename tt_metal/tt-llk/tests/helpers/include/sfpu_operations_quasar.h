@@ -219,8 +219,9 @@ inline constexpr bool kComputeApiKernels = false;
 #endif
 
 // SFPU_OP_TYPES sends every op that has an op tag (the *_op_tag maps below) through its Dest op type with an explicit
-// layout, in the init step and in the call; an op with no op type keeps its named kernel. Not to be defined together
-// with SFPU_COMPUTE_API_KERNELS.
+// layout, in the init step and in the call. It never runs a named kernel in place of an op type: an op with no op tag
+// does not build, and an op on a Dest family its op type does not serve stops at an LLK_ASSERT. Not to be defined
+// together with SFPU_COMPUTE_API_KERNELS.
 #ifdef SFPU_OP_TYPES
 inline constexpr bool kOpTypes = true;
 #else
@@ -229,8 +230,8 @@ inline constexpr bool kOpTypes = false;
 static_assert(!(kOpTypes && kComputeApiKernels), "SFPU_OP_TYPES and SFPU_COMPUTE_API_KERNELS select different kernels for one op: define at most one");
 
 // SFPU_UNARY_SIGN_MAGNITUDE (with SFPU_OP_TYPES) runs the Int32 op types of the unary dispatch on a sign-magnitude Dest
-// (SM32), and gives the comparisons an Int32 op type (@ref unary_i32_op_tag). SFPU_UNARY_ZERO_COMP_CASTS picks, of the
-// two op types that compare a sign-magnitude Int32 with zero, the one that casts to two's complement first.
+// (SM32). SFPU_UNARY_ZERO_COMP_CASTS picks, of the two op types that compare a sign-magnitude Int32 with zero, the one
+// that casts to two's complement first.
 #ifdef SFPU_UNARY_SIGN_MAGNITUDE
 inline constexpr bool kUnarySignMagnitude = true;
 #else
@@ -245,8 +246,19 @@ static_assert(kOpTypes || !kUnarySignMagnitude, "SFPU_UNARY_SIGN_MAGNITUDE picks
 static_assert(
     kUnarySignMagnitude || !kUnaryZeroCompCasts, "SFPU_UNARY_ZERO_COMP_CASTS picks a sign-magnitude op type: define it with SFPU_UNARY_SIGN_MAGNITUDE");
 
-// Layout the Int32 op types of the unary dispatch run on.
-inline constexpr sfpi::DataLayout kUnaryInt32Layout = kUnarySignMagnitude ? sfpi::DataLayout::SM32 : sfpi::DataLayout::I32;
+// SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE runs unary_max_int32 / unary_min_int32 on a sign-magnitude Dest.
+#ifdef SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE
+inline constexpr bool kUnaryMaxMinSignMagnitude = true;
+#else
+inline constexpr bool kUnaryMaxMinSignMagnitude = false;
+#endif
+
+/** @brief Layout the Int32 op type of a unary op runs on. */
+template <SfpuType OPERATION>
+inline constexpr sfpi::DataLayout unary_i32_op_layout =
+    kUnarySignMagnitude || (kUnaryMaxMinSignMagnitude && (OPERATION == SfpuType::unary_max_int32 || OPERATION == SfpuType::unary_min_int32))
+        ? sfpi::DataLayout::SM32
+        : sfpi::DataLayout::I32;
 
 // Threshold of the float relu_min / relu_max dispatch.
 inline constexpr std::uint32_t kReluThresholdBits = 0x40A00000u; // 5.0f
@@ -256,6 +268,14 @@ inline constexpr std::uint32_t kReluThresholdBits = 0x40A00000u; // 5.0f
 inline constexpr std::uint32_t kUnaryMaxMinFloatScalar = SFPU_UNARY_MAX_MIN_SCALAR;
 #else
 inline constexpr std::uint32_t kUnaryMaxMinFloatScalar = 0x00000000; // 0.0 (fp32)
+#endif
+
+// Scalar of the unary_max_int32 / unary_min_int32 dispatch, a two's-complement int32; the default matches
+// UnarySFPUGolden INT_MAXMIN_SCALAR.
+#ifdef SFPU_UNARY_MAX_MIN_SCALAR
+inline constexpr std::uint32_t kUnaryMaxMinInt32Scalar = SFPU_UNARY_MAX_MIN_SCALAR;
+#else
+inline constexpr std::uint32_t kUnaryMaxMinInt32Scalar = 1000;
 #endif
 
 // Mirrored by EMA_ALPHA_BITS / EMA_BETA_BITS in helpers/sfpu_dispatch_constants.py.
@@ -740,10 +760,10 @@ constexpr auto unary_float_op_tag()
 }
 
 /**
- * @brief Op tag of a unary op on an Int32 Dest, which runs on @ref kUnaryInt32Layout; no_op_tag when it has none.
+ * @brief Op tag of a unary op on an Int32 Dest, which runs on @ref unary_i32_op_layout; no_op_tag when it has none.
  *
- * The comparisons have one on a sign-magnitude Dest only. On a two's-complement Dest the comparisons with zero keep
- * calculate_comp_int, and the comparisons with a scalar have no Int32 dispatch.
+ * The comparisons with a scalar have no named Int32 kernel in @ref call_unary_sfpu_operation_quasar: on an Int32 Dest
+ * they run in an SFPU_OP_TYPES build only.
  */
 template <SfpuType OPERATION>
 constexpr auto unary_i32_op_tag()
@@ -793,15 +813,23 @@ constexpr auto unary_i32_op_tag()
     {
         return op::RsubScalarInt {};
     }
-    else if constexpr (kUnarySignMagnitude && kUnaryZeroCompCasts && is_zero_comp_op(OPERATION))
+    else if constexpr (OPERATION == SfpuType::unary_max_int32)
+    {
+        return op::UnaryMax {};
+    }
+    else if constexpr (OPERATION == SfpuType::unary_min_int32)
+    {
+        return op::UnaryMin {};
+    }
+    else if constexpr (kUnaryZeroCompCasts && is_zero_comp_op(OPERATION))
     {
         return op::CompIntZero<OPERATION> {};
     }
-    else if constexpr (kUnarySignMagnitude && is_zero_comp_op(OPERATION))
+    else if constexpr (is_zero_comp_op(OPERATION))
     {
         return op::ZeroComp<OPERATION> {};
     }
-    else if constexpr (kUnarySignMagnitude && is_unary_scalar_comp_op(OPERATION))
+    else if constexpr (is_unary_scalar_comp_op(OPERATION))
     {
         return op::CompUnaryInt<OPERATION> {};
     }
@@ -975,7 +1003,7 @@ inline constexpr std::int32_t kUnaryCompInt32Scalar = -1000;
 
 /**
  * @brief Run-time values the dispatch passes to the Int32 op type of a unary op: those of @ref unary_op_values, except
- *        for the comparisons with a scalar, whose value there is a float.
+ *        for the comparisons with a scalar, whose value there is a float, and for unary_max_int32 / unary_min_int32.
  */
 template <SfpuType OPERATION>
 constexpr auto unary_i32_op_values()
@@ -983,6 +1011,10 @@ constexpr auto unary_i32_op_values()
     if constexpr (is_unary_scalar_comp_op(OPERATION))
     {
         return std::make_tuple(static_cast<std::uint32_t>(kUnaryCompInt32Scalar));
+    }
+    else if constexpr (OPERATION == SfpuType::unary_max_int32 || OPERATION == SfpuType::unary_min_int32)
+    {
+        return std::make_tuple(kUnaryMaxMinInt32Scalar);
     }
     else
     {
@@ -1011,7 +1043,7 @@ inline void init_unary_dest_op_type()
     }
     if constexpr (is_op_tag<Int32Tag>)
     {
-        ckernel::sfpu::dest_op_t<Int32Tag, kUnaryInt32Layout>::init_op();
+        ckernel::sfpu::dest_op_t<Int32Tag, unary_i32_op_layout<OPERATION>>::init_op();
     }
 }
 
@@ -1051,7 +1083,7 @@ inline void run_dest_float_op(const DataFormat family, const RunArgs... run_args
  * @param dst_index Destination tile index operated on.
  * @param sfpu_format Dest family.
  * @param fill_const_value Constant written by fill; other operations ignore it.
- * @return false when the op, or the op on this Dest family, has no op type here; the caller then runs the named kernel.
+ * @return false when the op, or the op on this Dest family, has no op type here.
  * @note Must be preceded by @ref init_unary_sfpu_operation_quasar for the same op.
  */
 template <
@@ -1077,7 +1109,7 @@ inline bool run_unary_dest_op_type(const std::uint32_t dst_index, const DataForm
             // Negated on a sign-magnitude Dest: only a negative value has a word there that differs from its two's-complement one.
             const std::uint32_t value =
                 kUnarySignMagnitude ? static_cast<std::uint32_t>(-static_cast<std::int32_t>(fill_const_value)) : static_cast<std::uint32_t>(fill_const_value);
-            ckernel::sfpu::dest_op_t<Int32Tag, kUnaryInt32Layout, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
+            ckernel::sfpu::dest_op_t<Int32Tag, unary_i32_op_layout<OPERATION>, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
                 dst_index, vector_mode, value);
         }
         else
@@ -1105,7 +1137,7 @@ inline bool run_unary_dest_op_type(const std::uint32_t dst_index, const DataForm
                 std::apply(
                     [&](const auto... values)
                     {
-                        ckernel::sfpu::dest_op_t<Int32Tag, kUnaryInt32Layout, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
+                        ckernel::sfpu::dest_op_t<Int32Tag, unary_i32_op_layout<OPERATION>, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
                             dst_index, vector_mode, values...);
                     },
                     unary_i32_op_values<OPERATION>());
@@ -1127,6 +1159,13 @@ inline bool run_unary_dest_op_type(const std::uint32_t dst_index, const DataForm
         }
         return false;
     }
+}
+
+// Ops @ref call_unary_sfpu_operation_quasar itself runs through their Dest op type, in every build but an
+// SFPU_COMPUTE_API_KERNELS one.
+constexpr bool unary_call_names_op_type(const SfpuType op)
+{
+    return op == SfpuType::exponential || op == SfpuType::square;
 }
 
 // Ops whose init below is the Compute API's whole *_tile_init, which runs _llk_math_eltwise_sfpu_init_ itself.
@@ -1718,6 +1757,14 @@ void call_unary_sfpu_operation_quasar(
         if (run_unary_dest_op_type<OPERATION, DST_SYNC, is_fp32_dest_acc_en, APPROX, ITERATIONS, TILE_SHAPE, vector_mode>(
                 dst_index, sfpu_format, fill_const_value))
         {
+            return;
+        }
+        if constexpr (!unary_call_names_op_type(OPERATION))
+        {
+            static_assert(
+                is_op_tag<decltype(unary_float_op_tag<OPERATION, APPROX>())> || is_op_tag<decltype(unary_i32_op_tag<OPERATION>())>,
+                "SFPU_OP_TYPES: this op has no op type, the build would run its named kernel");
+            LLK_ASSERT(false, "SFPU_OP_TYPES: the op has no op type on this Dest family");
             return;
         }
     }
@@ -2862,10 +2909,9 @@ constexpr auto binary_float_op_tag()
 }
 
 /**
- * @brief Op tag of a binary op on an Int32 Dest; no_op_tag when it has none. Int32 max / min keep their named
- *        kernels, and so do Int32 fmod / remainder on a two's-complement Dest: only a sign-magnitude Dest, which
- *        those kernels do not read, takes their op type. The quant family has two input layouts and its own tags,
- *        @ref quant_op_tag.
+ * @brief Op tag of a binary op on an Int32 Dest; no_op_tag when it has none. Int32 max / min have none here:
+ *        op::BinaryMax / op::BinaryMin take a float or a sign-magnitude (SM32) layout, not I32. The quant family has
+ *        two input layouts and its own tags, @ref quant_op_tag.
  *
  * @tparam OP The binary op.
  * @tparam SIGN_MAGNITUDE_FORMAT Int32 Dest holds SMAG32.
@@ -2930,11 +2976,11 @@ constexpr auto binary_int32_op_tag()
     {
         return op::DivInt32Floor {};
     }
-    else if constexpr (OP == BinaryOp::FMOD_INT32 && SIGN_MAGNITUDE_FORMAT)
+    else if constexpr (OP == BinaryOp::FMOD_INT32)
     {
         return op::BinaryFmod {};
     }
-    else if constexpr (OP == BinaryOp::REMAINDER_INT32 && SIGN_MAGNITUDE_FORMAT)
+    else if constexpr (OP == BinaryOp::REMAINDER_INT32)
     {
         return op::BinaryRemainder {};
     }
@@ -3042,7 +3088,7 @@ inline void init_binary_dest_op_type([[maybe_unused]] const std::uint32_t zero_p
  * @tparam vector_mode Faces to process.
  * @param src0_tile,src1_tile,dst_tile Operand / result tile indices.
  * @param math_format Dest family.
- * @return false when the op, or the op on this Dest family, has no op type here; the caller then runs the named kernel.
+ * @return false when the op, or the op on this Dest family, has no op type here.
  * @note Must be preceded by @ref init_binary_sfpu_operation_quasar for the same op.
  */
 template <
@@ -3088,7 +3134,7 @@ inline bool run_binary_dest_op_type(const std::uint32_t src0_tile, const std::ui
     }
     if constexpr (is_op_tag<FloatTag>)
     {
-        // Int32 max / min keep calculate_binary_max_min.
+        // Int32 max / min have no op type here, see binary_int32_op_tag.
         if (quasar_binary_op_is_max_min(OP) && is_int32)
         {
             return false;
@@ -3427,7 +3473,18 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
         {
             return;
         }
+        // ADD names its op type itself, below.
+        if constexpr (OP != BinaryOp::ADD)
+        {
+            static_assert(
+                is_op_tag<decltype(binary_float_op_tag<OP, APPROXIMATION_MODE, dst_rounding_mode>())> ||
+                    is_op_tag<decltype(binary_int32_op_tag<OP, SIGN_MAGNITUDE_FORMAT>())>,
+                "SFPU_OP_TYPES: this op has no op type, the build would run its named kernel");
+            LLK_ASSERT(false, "SFPU_OP_TYPES: the op has no op type on this Dest family");
+            return;
+        }
     }
+    static_assert(!kOpTypes || BCAST_TYPE == BroadcastType::NONE, "SFPU_OP_TYPES: the broadcast kernels have no op type");
     if constexpr (BCAST_TYPE != BroadcastType::NONE)
     {
         static_assert(TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32, "binary_bcast requires 32x32 tiles");

@@ -4866,9 +4866,10 @@ def test_dropout_reseed_quasar(dropout_variant):
     )
 
 
-# The tests above run the named kernels (calculate_*), exp and square excepted. These are the same tests, with the
-# same cases, built with SFPU_OP_TYPES: every op that has an op type runs through it. The tests with no twin run ops
-# that have no op type, or are the SFPU_COMPUTE_API_KERNELS test.
+# The tests above run the named kernels (calculate_*), exp and square excepted. These are the same tests built with
+# SFPU_OP_TYPES, which runs every op through its op type and never through a named kernel: a case whose op has no
+# op type on its Dest family does not build or stops at an LLK_ASSERT, so a twin leaves such cases out (keep=).
+# The tests with no twin run ops that have no op type, or are the SFPU_COMPUTE_API_KERNELS test.
 test_eltwise_unary_sfpu_dest_depth_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_dest_depth_quasar
 )
@@ -4876,20 +4877,28 @@ test_eltwise_unary_sfpu_op_types_quasar = op_types_twin(test_eltwise_unary_sfpu_
 test_eltwise_unary_sfpu_tail_iterations_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_tail_iterations_quasar
 )
+# The comparisons with zero have an op type on a float and on an Int32 Dest, signbit on a float Dest.
 test_eltwise_unary_sfpu_comp_op_types_quasar = op_types_twin(
-    test_eltwise_unary_sfpu_comp_quasar
+    test_eltwise_unary_sfpu_comp_quasar,
+    keep=lambda mathop, formats, **_: mathop in COMP_OPS
+    and formats.input_format == DataFormat.Int32,
 )
 test_eltwise_unary_sfpu_int32_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_int32_quasar
 )
+# Dropout, cumsum and ema have no op type.
 test_eltwise_unary_sfpu_qsr_extra_op_types_quasar = op_types_twin(
-    test_eltwise_unary_sfpu_qsr_extra_quasar
+    test_eltwise_unary_sfpu_qsr_extra_quasar,
+    keep=lambda mathop, **_: mathop
+    not in (MathOperation.Dropout, MathOperation.Cumsum, MathOperation.Ema),
 )
 test_unary_max_min_scalar_op_types_quasar = op_types_twin(
     test_unary_max_min_scalar_quasar
 )
+# Relu, relu_min, relu_max and clamp have a float op type only.
 test_eltwise_unary_sfpu_int32_twos_complement_op_types_quasar = op_types_twin(
-    test_eltwise_unary_sfpu_int32_twos_complement_quasar
+    test_eltwise_unary_sfpu_int32_twos_complement_quasar,
+    keep=lambda int32_case, **_: int32_case.mathop in [MathOperation.Neg, *COMP_OPS],
 )
 test_eltwise_unary_sfpu_heaviside_edges_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_heaviside_edges_quasar
@@ -4906,8 +4915,10 @@ test_eltwise_unary_sfpu_inverse_trig_edges_op_types_quasar = op_types_twin(
 test_eltwise_unary_sfpu_sigmoid_edges_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_sigmoid_edges_quasar
 )
+# Signbit has an op type on a float Dest.
 test_eltwise_unary_sfpu_signbit_fpu_route_op_types_quasar = op_types_twin(
-    test_eltwise_unary_sfpu_signbit_fpu_route_quasar
+    test_eltwise_unary_sfpu_signbit_fpu_route_quasar,
+    keep=lambda format_variant, **_: not format_variant.formats.input_format.is_integer(),
 )
 test_eltwise_unary_sfpu_overwrite_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_overwrite_quasar
@@ -4916,13 +4927,21 @@ test_eltwise_unary_sfpu_overwrite_op_types_quasar = op_types_twin(
 
 # Int32 op types on a sign-magnitude Dest (SM32). Op types only: the named kernels the dispatch calls for these
 # ops take a two's-complement Dest. Functional only, with no perf pair.
-# The fill value and the comparand of the comparisons with a scalar that sfpu_operations_quasar.h passes on a
-# sign-magnitude Dest (the negated fill default, kUnaryCompInt32Scalar). Negative: positive values have one
-# word in both encodings.
+# The fill value sfpu_operations_quasar.h passes on a sign-magnitude Dest (the negated fill default) and the
+# comparand it passes to the Int32 comparisons with a scalar (kUnaryCompInt32Scalar). Negative: positive
+# values have one word in both encodings.
 _SM32_FILL_VALUE = -5
-_SM32_COMP_SCALAR = -1000
+_INT32_COMP_SCALAR = -1000
 # The value whose sign-magnitude word is the two's-complement word of the comparand.
-_SM32_COMP_SCALAR_WORD_ALIAS = -(_SM32_COMP_SCALAR & _INT32_MAX)
+_SM32_COMP_SCALAR_WORD_ALIAS = -(_INT32_COMP_SCALAR & _INT32_MAX)
+_INT32_SCALAR_COMP_REFERENCES = (
+    ("gt", MathOperation.UnaryGt, lambda x: int(x > _INT32_COMP_SCALAR)),
+    ("lt", MathOperation.UnaryLt, lambda x: int(x < _INT32_COMP_SCALAR)),
+    ("ge", MathOperation.UnaryGe, lambda x: int(x >= _INT32_COMP_SCALAR)),
+    ("le", MathOperation.UnaryLe, lambda x: int(x <= _INT32_COMP_SCALAR)),
+    ("eq", MathOperation.UnaryEq, lambda x: int(x == _INT32_COMP_SCALAR)),
+    ("ne", MathOperation.UnaryNe, lambda x: int(x != _INT32_COMP_SCALAR)),
+)
 _SM32_RANDOM_LANES = 128
 
 
@@ -4953,7 +4972,7 @@ def _sm32_case(
 
 def _int32_sign_magnitude_cases() -> List[Int32TwosComplementCase]:
     scalar = UNARY_BITWISE_SCALAR
-    comparand = _SM32_COMP_SCALAR
+    comparand = _INT32_COMP_SCALAR
     cases = [
         _sm32_case("abs", MathOperation.AbsInt32, abs, 0, 123456789, -123456789),
         _sm32_case("fill", MathOperation.Fill, lambda x: _SM32_FILL_VALUE, 0),
@@ -4967,14 +4986,7 @@ def _int32_sign_magnitude_cases() -> List[Int32TwosComplementCase]:
         ("xor", MathOperation.UnaryBitwiseXor, lambda x: x ^ scalar),
     ):
         cases.append(_sm32_case(name, mathop, reference, 0, scalar, -scalar))
-    for name, mathop, reference in (
-        ("gt", MathOperation.UnaryGt, lambda x: int(x > comparand)),
-        ("lt", MathOperation.UnaryLt, lambda x: int(x < comparand)),
-        ("ge", MathOperation.UnaryGe, lambda x: int(x >= comparand)),
-        ("le", MathOperation.UnaryLe, lambda x: int(x <= comparand)),
-        ("eq", MathOperation.UnaryEq, lambda x: int(x == comparand)),
-        ("ne", MathOperation.UnaryNe, lambda x: int(x != comparand)),
-    ):
+    for name, mathop, reference in _INT32_SCALAR_COMP_REFERENCES:
         cases.append(
             _sm32_case(
                 name,
@@ -5016,6 +5028,43 @@ def test_eltwise_unary_sfpu_int32_sign_magnitude_op_types_quasar(
     int32_case, input_dimensions
 ):
     """Int32 abs, fill, bitwise and comparison op types on a sign-magnitude Int32 Dest."""
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    with op_types():
+        run_eltwise_unary_sfpu_quasar(
+            formats,
+            DestAccumulation.Yes,
+            int32_case.mathop,
+            ApproximationMode.No,
+            input_dimensions,
+            DestSync.Half,
+            int32_case=int32_case,
+        )
+
+
+# The Int32 comparisons with a scalar on a two's-complement Dest (op::CompUnaryInt on I32). Op types only: the
+# dispatch calls no named kernel for them on an Int32 Dest. Functional only, with no perf pair.
+def _int32_scalar_comp_cases() -> List[Int32TwosComplementCase]:
+    return [
+        Int32TwosComplementCase(
+            name,
+            mathop,
+            _int32_straddle(_INT32_COMP_SCALAR, -_INT32_COMP_SCALAR, 0),
+            reference,
+            plant_int_min=True,
+        )
+        for name, mathop, reference in _INT32_SCALAR_COMP_REFERENCES
+    ]
+
+
+@pytest.mark.quasar
+@parametrize(
+    int32_case=_int32_scalar_comp_cases(),
+    input_dimensions=runtime([[64, 64]]),
+)
+def test_eltwise_unary_sfpu_int32_scalar_comp_op_types_quasar(
+    int32_case, input_dimensions
+):
+    """Int32 comparison-with-a-scalar op types on a two's-complement Int32 Dest."""
     formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
     with op_types():
         run_eltwise_unary_sfpu_quasar(
