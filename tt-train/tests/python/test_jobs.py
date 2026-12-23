@@ -1153,6 +1153,10 @@ def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, p
             trainer_ref_box.append(weakref.ref(tr))
             return tr
 
+        def cleanup(self, trainer):
+            super().cleanup(trainer)
+            raise RuntimeError("cleanup boom must not pin trainer frame in LogRecord.exc_info")
+
     register_strategy(FailResumeStrategy())
     events.clear()
     job2 = TrainingJob()

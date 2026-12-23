@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import traceback
 from typing import Any, Mapping, Optional, Sequence
 
 import ttml
@@ -79,7 +80,7 @@ class TrainingJob:
                 try:
                     getattr(cb, hook)(*args)
                 except Exception:  # noqa: BLE001 -- the original failure is what the caller must see
-                    logger.exception("%s.%s failed", type(cb).__name__, hook)
+                    logger.error("%s.%s failed\n%s", type(cb).__name__, hook, traceback.format_exc().rstrip())
 
     # ── setup ──
 
@@ -157,7 +158,7 @@ class TrainingJob:
                 try:
                     cleanup_fn(trainer)
                 except Exception:  # noqa: BLE001 -- always finish resetting and closing the mesh
-                    logger.exception("%s.cleanup failed", type(strategy).__name__)
+                    logger.error("%s.cleanup failed\n%s", type(strategy).__name__, traceback.format_exc().rstrip())
             cleanup_fn = None
         strategy = trainer = None
         if mesh_open:
