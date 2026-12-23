@@ -30,7 +30,7 @@ from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     Flux3KleinRequest,
     reference_bucket,
 )
-from ....utils.test import ring_params_8k
+from ....utils.test import preset_row
 
 _FILLER = [
     "a",
@@ -91,15 +91,20 @@ def _reference(side: int) -> Image.Image:
 
 
 @pytest.mark.timeout(5400)
-@pytest.mark.parametrize("device_params", [{**ring_params_8k, "l1_small_size": 65536}], indirect=True)
-@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"),
+    [preset_row(Flux3KleinPipeline, (4, 8), id="mesh_device0-device_params0")],
+    indirect=["mesh_device", "device_params"],
+)
 @pytest.mark.parametrize("model", ["distilled"])
 @pytest.mark.parametrize("sizes", [(1024,), SIZES], ids=["1024", "all_sizes"])
-def test_serving(*, mesh_device: ttnn.MeshDevice, model: str, sizes: tuple[int, ...]) -> None:
+def test_serving(*, mesh_device: ttnn.MeshDevice, pipeline_config: dict, model: str, sizes: tuple[int, ...]) -> None:
     out = Path("flux3_klein_serving")
     out.mkdir(parents=True, exist_ok=True)
 
-    pipeline = Flux3KleinPipeline.create(mesh_device, models=(model,))
+    pipeline = Flux3KleinPipeline.create_pipeline(
+        mesh_device=mesh_device, pipeline_config=pipeline_config, models=(model,)
+    )
 
     def attended_rows(prompt: str) -> int:
         return pipeline._prompt_encoder.tokenize(prompt, MAX_TEXT_LENGTH)[2]

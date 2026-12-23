@@ -40,6 +40,8 @@ from ...utils import cache, tensor
 from ...utils.dbcache import DBCacheConfig
 from ...utils.dbcache_runner import DBCache
 from ...utils.tracing import Tracer
+from ..events import PipelineEventCallback
+from ..pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 from .dbcache_flux3_klein import Flux3KleinCachedBranch, dbcache_diff_mask
 from .packing import (
     DOWNSAMPLING_RATIO,
@@ -93,6 +95,20 @@ TRACE_REGION_BYTES = 1 << 30
 # The size from which a mesh's pipeline frees the CCL pairs of other layouts, because the pairs of every layout no
 # longer fit in DRAM together. Smaller sizes and other meshes keep all pairs.
 _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE = {(4, 2): 4096, (2, 2): 2048}
+
+# The constructor's parallel settings per mesh shape: SP8 x TP4, DP4's (4, 2) group and DP8's (2, 2) group. A None
+# topology lets each axis pick Ring where the fabric wraps it.
+_PRESETS: dict[tuple[int, ...], dict] = {
+    (4, 8): dict(sp_axis=1, tp_axis=0, topology=None, num_links=2),
+    (4, 2): dict(sp_axis=0, tp_axis=1, topology=None, num_links=2),
+    (2, 2): dict(sp_axis=0, tp_axis=1, topology=ttnn.Topology.Linear, num_links=2),
+}
+
+
+def _preset(mesh_shape: tuple[int, ...]) -> dict:
+    if tuple(mesh_shape) not in _PRESETS:
+        raise ValueError(f"Flux3KleinPipeline has no preset for a {tuple(mesh_shape)} mesh")
+    return _PRESETS[tuple(mesh_shape)]
 
 
 @dataclass(frozen=True)
@@ -230,7 +246,40 @@ def image_to_uint8(image: ttnn.Tensor) -> ttnn.Tensor:
     return ttnn.typecast(x, ttnn.uint8)
 
 
-class Flux3KleinPipeline:
+class Flux3KleinPipeline(PipelineAPIMixin):
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        return {**_preset(mesh_shape), **overrides}
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        topology = _preset(mesh_shape)["topology"] or ttnn.Topology.Ring
+        router = ttnn.FabricRouterConfig()
+        router.max_packet_payload_size_bytes = 8192
+        params = {"l1_small_size": 65536, "fabric_router_config": router, **fabric_params(mesh_shape, topology)}
+        return with_device_overrides(params, overrides)
+
+    @classmethod
+    def create_pipeline(
+        cls, *, mesh_device: ttnn.MeshDevice, pipeline_config: dict | None = None, **kwargs
+    ) -> Flux3KleinPipeline:
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
+        return cls.create(mesh_device, **pipeline_config, **kwargs)
+
+    def run_single_prompt(
+        self,
+        *,
+        prompt: str,
+        negative_prompt: str | None = None,
+        num_inference_steps: int,
+        seed: int = 0,
+        on_event: PipelineEventCallback | None = None,
+    ) -> Flux3KleinResult:
+        if negative_prompt is not None:
+            raise ValueError("Flux3KleinPipeline takes no negative prompt")
+        return self.generate(Flux3KleinRequest(prompt, seed=seed, steps=num_inference_steps))
+
     def __init__(
         self,
         mesh_device: ttnn.MeshDevice,

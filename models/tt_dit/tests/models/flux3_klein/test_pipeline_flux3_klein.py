@@ -22,7 +22,7 @@ from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     Flux3KleinRequest,
     _transformer_state_key,
 )
-from ....utils.test import line_params_8k, ring_params_8k
+from ....utils.test import preset_row
 
 PROMPT = "A man in a red jacket walks a golden retriever along a snowy forest path at sunrise, photorealistic"
 # A traced image vs the eager one where they are not bit-identical
@@ -78,12 +78,17 @@ def test_traced_request_releases_the_traces_before_a_new_rope(expect_error, rope
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("device_params", [{**ring_params_8k, "l1_small_size": 65536}], indirect=True)
-@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"),
+    [preset_row(Flux3KleinPipeline, (4, 8), id="mesh_device0-device_params0")],
+    indirect=["mesh_device", "device_params"],
+)
 @pytest.mark.parametrize("model", ["distilled"])
 @pytest.mark.parametrize("dbcache", [False, True], ids=["no_cache", "dbcache"])
-def test_pipeline(*, mesh_device: ttnn.MeshDevice, model: str, dbcache: bool) -> None:
-    pipeline = Flux3KleinPipeline.create(mesh_device, models=(model,))
+def test_pipeline(*, mesh_device: ttnn.MeshDevice, pipeline_config: dict, model: str, dbcache: bool) -> None:
+    pipeline = Flux3KleinPipeline.create_pipeline(
+        mesh_device=mesh_device, pipeline_config=pipeline_config, models=(model,)
+    )
     pipeline.warmup()
 
     reference = Image.new("RGB", (1024, 1024), (90, 120, 160))
@@ -106,35 +111,33 @@ def test_pipeline(*, mesh_device: ttnn.MeshDevice, model: str, dbcache: bool) ->
     pipeline.close()
 
 
-_TRACED = {"l1_small_size": 65536, "trace_region_size": TRACE_REGION_BYTES}
+_TRACED = {"trace_region_size": TRACE_REGION_BYTES}
 
 
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params", "sp_axis", "tp_axis", "topology", "sp_ring", "fused_proj_out"),
+    ("mesh_device", "device_params", "pipeline_config", "sp_ring", "fused_proj_out"),
     [
-        ((4, 8), {**ring_params_8k, **_TRACED}, 1, 0, None, True, True),
-        ((4, 2), {**ring_params_8k, **_TRACED}, 0, 1, None, True, False),
-        ((2, 2), {**line_params_8k, **_TRACED}, 0, 1, ttnn.Topology.Linear, False, False),
+        preset_row(Flux3KleinPipeline, (4, 8), id="sp8_tp4", device=_TRACED, extra=(True, True)),
+        preset_row(Flux3KleinPipeline, (4, 2), id="sp4_tp2", device=_TRACED, extra=(True, False)),
+        preset_row(Flux3KleinPipeline, (2, 2), id="sp2_tp2", device=_TRACED, extra=(False, False)),
     ],
     indirect=["mesh_device", "device_params"],
-    ids=["sp8_tp4", "sp4_tp2", "sp2_tp2"],
 )
 def test_traced_request_matches_eager(
     *,
     mesh_device: ttnn.MeshDevice,
-    sp_axis: int,
-    tp_axis: int,
-    topology: ttnn.Topology | None,
+    pipeline_config: dict,
     sp_ring: bool,
     fused_proj_out: bool,
 ) -> None:
     """A text-only distilled 1024 request: traced, its image matches the eager one, and its second request replays with
     no new programs. Each case first checks it runs its group's CCL path."""
+    sp_axis = pipeline_config["sp_axis"]
     wraps = ttnn.get_axis_topology(mesh_device, ttnn.get_fabric_config(mesh_device), sp_axis) == ttnn.Topology.Ring
     if tuple(mesh_device.shape) == (4, 2) and not wraps:
         pytest.skip("a fixture (4, 2) block does not close the 4-chip ring; DP4 groups do via their PCIe ids")
-    pipeline = Flux3KleinPipeline.create(mesh_device, sp_axis=sp_axis, tp_axis=tp_axis, topology=topology, trace=True)
+    pipeline = Flux3KleinPipeline.create_pipeline(mesh_device=mesh_device, pipeline_config=pipeline_config, trace=True)
     try:
         ring = ttnn.Topology.Ring if sp_ring else ttnn.Topology.Linear
         assert pipeline._ccl.get_topology(sp_axis) == ring, f"SP axis {sp_axis} is not {ring}"
@@ -162,12 +165,17 @@ def test_traced_request_matches_eager(
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
-@pytest.mark.parametrize("device_params", [{**ring_params_8k, **_TRACED}], indirect=True)
-def test_traced_prompts_sharing_a_text_bucket_match_eager(*, mesh_device: ttnn.MeshDevice) -> None:
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"),
+    [preset_row(Flux3KleinPipeline, (4, 8), id="device_params0-mesh_device0", device=_TRACED)],
+    indirect=["mesh_device", "device_params"],
+)
+def test_traced_prompts_sharing_a_text_bucket_match_eager(
+    *, mesh_device: ttnn.MeshDevice, pipeline_config: dict
+) -> None:
     """Two prompts with one attended text length (so one step trace) but different real lengths (so different RoPE):
     the second prompt's RoPE is allocated with no trace captured, and its replayed image matches its eager one."""
-    pipeline = Flux3KleinPipeline.create(mesh_device, sp_axis=1, tp_axis=0, trace=True)
+    pipeline = Flux3KleinPipeline.create_pipeline(mesh_device=mesh_device, pipeline_config=pipeline_config, trace=True)
     try:
         other = PROMPT + ", wide shot"
         (_, mask, valid), (_, other_mask, other_valid) = (pipeline._prompt_encoder.tokenize(p) for p in (PROMPT, other))
