@@ -659,17 +659,25 @@ TEST_F(SoftmaxBackwardOpTest, SoftmaxBackward_RejectsMismatchedTensors) {
     const auto wrong_dtype =
         make_preallocated_output(y, ttnn::DRAM_MEMORY_CONFIG, std::nullopt, ttnn::DataType::FLOAT32);
     const auto fp32_grad = ttnn::typecast(inputs.grad, ttnn::DataType::FLOAT32);
+    // The kernel walks softmax_output's tile grid, so a tensor padded past whole tiles would get its tiles misplaced.
+    const auto padded = ttml::test_utils::on_device_padded_to({1U, 2U, 32U, 64U}, {1U, 2U, 32U, 96U});
     for (const int32_t dim : {3, 1}) {
         SCOPED_TRACE("dim=" + std::to_string(dim));
         expect_error_containing(
             [&] { (void)ttml::metal::softmax_backward(y, inputs.grad, dim, std::nullopt, wrong_shape); },
             "does not match softmax_output shape");
         expect_error_containing(
+            [&] { (void)ttml::metal::softmax_backward(y, inputs.grad, dim, std::nullopt, padded); },
+            "preallocated_output padded shape");
+        expect_error_containing(
             [&] { (void)ttml::metal::softmax_backward(y, inputs.grad, dim, std::nullopt, wrong_dtype); },
             "preallocated_output has unsupported dtype");
         expect_error_containing(
             [&] { (void)ttml::metal::softmax_backward(y, fp32_grad, dim); }, "must have the same dtype");
     }
+    expect_error_containing(
+        [&] { (void)ttml::metal::softmax_backward(padded, inputs.grad, 3); }, "softmax_output padded shape");
+    expect_error_containing([&] { (void)ttml::metal::softmax_backward(y, padded, 3); }, "upstream_grad padded shape");
     const auto bfp4 = ttnn::typecast(y, ttnn::DataType::BFLOAT4_B);
     expect_error_containing(
         [&] { (void)ttml::metal::softmax_backward(bfp4, bfp4, 3); }, "supports BFLOAT16, FLOAT32 and BFLOAT8_B");
