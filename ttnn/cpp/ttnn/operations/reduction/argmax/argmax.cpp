@@ -49,6 +49,16 @@ bool should_use_nc_path(const Tensor& input, const std::optional<int>& dim, cons
     return true;
 }
 
+// A ROW_MAJOR input whose padded shape differs from its logical shape, reduced along a dim other than the last.
+bool is_padded_row_major_off_last_dim(const Tensor& input, const std::optional<int>& dim) {
+    if (!dim.has_value() || input.layout() != Layout::ROW_MAJOR || input.padded_shape() == input.logical_shape()) {
+        return false;
+    }
+    const auto rank = static_cast<int32_t>(input.logical_shape().rank());
+    const int32_t normalized_dim = dim.value() < 0 ? dim.value() + rank : dim.value();
+    return normalized_dim >= 0 && normalized_dim < rank - 1;
+}
+
 // Run the register-based argmax (see should_use_nc_path). Returns a ROW_MAJOR UINT32
 // tensor with the user-visible logical output shape.
 Tensor run_argmax_nc(
@@ -232,9 +242,30 @@ Tensor argmax(
         return preallocated_tensor;
     }
 
+    // A ROW_MAJOR input that carries padding (ttnn.untilize can keep a tile's) cannot be reduced as it is stored
+    // off the last dim: the padding would be reduced as data. It is tilized first, as every ROW_MAJOR input was
+    // before the NC path read rows directly. The tilize takes BFLOAT16 through SrcA, so on this path a BFLOAT16
+    // NaN is still ranked as an infinity of its sign.
+    if (is_padded_row_major_off_last_dim(input_tensor, dim)) {
+        return argmax(
+            ttnn::to_layout(input_tensor, Layout::TILE),
+            dim,
+            keepdim,
+            sub_core_grids,
+            output_memory_config,
+            std::move(optional_output_tensor),
+            enable_secondary_dm);
+    }
+
     // Register-based NC path: any non-HW dim of a TILE input, any dim but the last of a ROW_MAJOR
     // input. Uses DST accumulation (similar to fast_reduce_nc). Supports sub_core_grids.
     if (should_use_nc_path(input_tensor, dim, output_memory_config)) {
+        // The in-place write below does not go through ttnn::copy, which is where a preallocated output on
+        // another device would otherwise be refused: its address would be handed to a program on the input's
+        // device.
+        TT_FATAL(
+            !optional_output_tensor.has_value() || optional_output_tensor->device() == input_tensor.device(),
+            "argmax: the preallocated output tensor must be on the same device as the input");
         // For a ROW_MAJOR input the device op can fill a preallocated output whose pages match the
         // result's directly. Anything else goes through a copy.
         const bool write_in_place =

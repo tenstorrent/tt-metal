@@ -13,6 +13,7 @@
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -70,11 +71,10 @@ struct RowMajorTiling {
     uint32_t row_stride_elems = 0;
 };
 
-// The widest NOC alignment of a page transfer: Blackhole DRAM reads (Wormhole: 32, L1: 16).
-constexpr uint32_t ROW_MAJOR_NOC_ALIGNMENT_BYTES = 64;
-
+// `noc_alignment_bytes` is the wider of the input's and the output's buffer alignments on this device.
 template <typename ShapeT>
-RowMajorTiling compute_row_major_tiling(const ShapeT& shape, int32_t dim, uint32_t element_bytes) {
+RowMajorTiling compute_row_major_tiling(
+    const ShapeT& shape, int32_t dim, uint32_t element_bytes, uint32_t noc_alignment_bytes) {
     const int32_t rank = static_cast<int32_t>(shape.rank());
     RowMajorTiling tiling;
     tiling.width = shape[rank - 1];
@@ -87,7 +87,7 @@ RowMajorTiling compute_row_major_tiling(const ShapeT& shape, int32_t dim, uint32
         tiling.outer_size *= shape[i];
     }
     tiling.row_stride_elems =
-        tt::round_up(std::min<uint32_t>(tiling.width, TILE_HW), ROW_MAJOR_NOC_ALIGNMENT_BYTES / element_bytes);
+        tt::round_up(std::min<uint32_t>(tiling.width, TILE_HW), noc_alignment_bytes / element_bytes);
     if (tiling.width <= TILE_HW) {
         tiling.rows_per_tile = TILE_HW / tiling.row_stride_elems;
         tiling.segments_per_row = 1;
@@ -116,8 +116,11 @@ ttnn::device_operation::ProgramArtifacts ArgMaxNCProgramFactory::create_program_
 
     // A ROW_MAJOR input is read as stored and its result written as stored: see RowMajorTiling.
     const bool row_major = input.layout() == Layout::ROW_MAJOR;
+    const uint32_t noc_alignment_bytes =
+        std::max<uint32_t>(tensor_args.input.mesh_buffer().alignment(), tensor_return_value.mesh_buffer().alignment());
     const RowMajorTiling tiling =
-        row_major ? compute_row_major_tiling(input_shape, normalized_dim, input.element_size()) : RowMajorTiling{};
+        row_major ? compute_row_major_tiling(input_shape, normalized_dim, input.element_size(), noc_alignment_bytes)
+                  : RowMajorTiling{};
 
     const auto [inner_tile_size, reduce_tile_size] =
         row_major ? std::pair<uint32_t, uint32_t>{0, 0} : extract_nc_strides(input_shape, normalized_dim);

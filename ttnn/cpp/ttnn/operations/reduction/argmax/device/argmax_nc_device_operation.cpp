@@ -14,8 +14,10 @@ namespace ttnn::prim {
 bool is_page_compatible_row_major_output(const Tensor& input, int32_t dim, bool keepdim, const Tensor& output) {
     const auto expected_shape = ttnn::Shape(get_output_shape(input, dim, keepdim));
     const auto& actual_shape = output.logical_shape();
-    return actual_shape.rank() > 0 && actual_shape.volume() == expected_shape.volume() &&
-           actual_shape[-1] == expected_shape[-1];
+    // The writer fills the output's pages in order, one per result row, so the output may not carry padding:
+    // padded rows between the logical ones would shift every row after them.
+    return output.padded_shape() == actual_shape && actual_shape.rank() > 0 &&
+           actual_shape.volume() == expected_shape.volume() && actual_shape[-1] == expected_shape[-1];
 }
 
 void ArgMaxNCDeviceOperation::validate_on_program_cache_miss(
@@ -50,6 +52,14 @@ void ArgMaxNCDeviceOperation::validate_on_program_cache_miss(
     const auto& input_shape = input.padded_shape();
     const int32_t rank = static_cast<int32_t>(input_shape.rank());
     TT_FATAL(rank >= 2, "argmax_nc: input rank must be >= 2, got {}", rank);
+    // A ROW_MAJOR input is reduced row against row as it is stored, and the result is written with the logical
+    // extents, so padding (ttnn.untilize can keep a tile's) would be reduced as data. ttnn.argmax tilizes such an
+    // input first.
+    TT_FATAL(
+        !row_major || input_shape == input.logical_shape(),
+        "argmax_nc: a ROW_MAJOR input must not be padded (logical shape {}, padded shape {})",
+        input.logical_shape(),
+        input_shape);
 
     const int32_t normalized_dim = normalize_dim(args.dim, rank);
     // A TILE input is reduced tile against tile, so the dim must lie outside the tile (non-HW). A
