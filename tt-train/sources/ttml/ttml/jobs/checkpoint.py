@@ -29,9 +29,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import validate_non_empty_str
+from ttml.common.utils import tt_metal_version, validate_non_empty_str
 from ttml.trainers import DcpCheckpointing, TrainerCallback
-from ttml.trainers.utils import tt_metal_version
 
 if TYPE_CHECKING:
     from .model import BuiltModel, LoraSettings, ModelProvider

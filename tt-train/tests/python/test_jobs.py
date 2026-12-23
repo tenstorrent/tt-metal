@@ -54,16 +54,6 @@ def _no_open_device(release_metal_env):
 
 
 @pytest.fixture(autouse=True)
-def _reset_graph_after_device_test(request):
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        try:
-            ttml.autograd.AutoContext.get_instance().reset_graph()
-        except Exception:  # noqa: BLE001 -- no device open after cleanup()
-            pass
-
-
-@pytest.fixture(autouse=True)
 def _isolate_plugin_env(monkeypatch):
     """Ambient $TTML_JOBS_PLUGINS must never pollute unit tests."""
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
