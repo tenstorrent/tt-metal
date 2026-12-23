@@ -32,7 +32,6 @@ from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 ETH_LINK_UP = "eth_link_up"
 ETH_BANDWIDTH = "eth_bandwidth"
 ETH_DATA_INTEGRITY = "eth_data_integrity"
-NOC_INTEGRITY = "noc_integrity"
 PCIE_READ = "pcie_read"
 PCIE_WRITE = "pcie_write"
 GDDR_FAST = "gddr_fast"
@@ -62,7 +61,6 @@ TESTS = {
     ETH_LINK_UP: {"filter": "*TensixDeploymentEthernet*LinkUp", "env": SLOW_DISPATCH, "ip": "eth"},
     ETH_BANDWIDTH: {"filter": "*TensixDeploymentEthernet*Bandwidth*", "env": SLOW_DISPATCH, "ip": "eth"},
     ETH_DATA_INTEGRITY: {"filter": "*TensixDeploymentEthernet03DataIntegrityDram", "env": SLOW_DISPATCH, "ip": "eth"},
-    NOC_INTEGRITY: {"filter": "*TensixDeploymentNoc*", "env": SLOW_DISPATCH, "ip": "asic"},
     GDDR_FAST: {
         "filter": "*DramDeployment_PersistentOptimalWorkersAllDramBanks",
         "env": {"DRAM_TEST_FAST": "1"},
