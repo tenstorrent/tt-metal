@@ -23,6 +23,8 @@ struct TypecastParams {
     const std::optional<tt::tt_metal::Layout> output_layout = std::nullopt;
     // A row-major program serves every row count of the same row width and
     // rank, and a hit rewrites its per-core args (see typecast_rm_chunked_is_shape_free).
+    // ttnn::prim::typecast clears the flag where it has no effect, so a set flag means
+    // the call runs shape-free.
     bool runtime_rows = false;
 };
 
