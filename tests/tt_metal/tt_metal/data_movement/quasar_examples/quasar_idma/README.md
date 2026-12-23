@@ -8,7 +8,7 @@ Two example kernels demonstrating the Quasar IDMA engine for local L1-to-L1 copi
 
 Linear copy of `num_elements × elem_size` bytes from `src` to `dst` in a single IDMA transaction using direct address registers (no addrgen).
 
-**Parameters:** `src_base`, `dst_base` (compile-time args)
+**Parameters:** `src_base`, `dst_base` (compile-time args); `target_thread_id`, `marker_addr` (runtime args: only that thread runs, and it writes its DM number to `marker_addr`)
 
 **Sequence:**
 1. Configure `cmdbuf_0` for IDMA copy (`idma_setup_as_copy_cmdbuf_0`)
@@ -24,7 +24,7 @@ Linear copy of `num_elements × elem_size` bytes from `src` to `dst` in a single
 
 Strided read of `num_elements` elements from `src` (every `src_stride` bytes) into a linear `dst`. One IDMA transaction per element, driven by the address generator inner loop.
 
-**Parameters:** `src_base`, `dst_base` (compile-time args)
+**Parameters:** `src_base`, `dst_base` (compile-time args); `target_thread_id`, `marker_addr` (runtime args: only that thread runs, and it writes its DM number to `marker_addr`)
 
 **Fixed constants:**
 | Symbol | Value | Meaning |

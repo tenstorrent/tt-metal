@@ -1360,6 +1360,13 @@ tests:
       row) so the comparison in the directory README is like-for-like. Correctness only;
       every shape is checked datum for datum.
 
+  928:
+    name: "Quasar Cache Write Every DM"
+    directory: "quasar_cache_perf"
+    comment: |
+      The cache-write test (912) at 8 B and 2048 B in all four modes, run on each
+      user DM (DM2-DM7) in turn. Kept apart from 912 so its sweep stays one DM.
+
 
   1012:
     name: "1D Matmul Test 1012 - 2x2 K=2 Subblock K Sweep"

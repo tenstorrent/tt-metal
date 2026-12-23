@@ -105,20 +105,15 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, SingleDmL1Write) {
     ASSERT_EQ(outputs[0], value) << "Got the value " << std::hex << outputs[0] << " instead of " << value;
 }
 
-// First check for the full-grid tests: confirm the grid is 8x4 (32 nodes), then host-write and
-// read back L1 on every node from origin {0,0}. Proves the grid size and that every node's L1 is
-// reachable, printing which node failed if any.
+// First check for the full-grid tests: print the grid size, then host-write and read back L1 on
+// every node in the grid from origin {0,0}. Proves that every node's L1 is reachable, printing
+// which node failed if any.
 TEST_F(QuasarMeshDeviceSingleCardFixture, GridProbeStep0) {
     auto mesh_device = devices_[0];
 
     const auto grid = mesh_device->compute_with_storage_grid_size();
     std::cout << "[STEP0] compute_with_storage_grid_size = " << grid.x << " x " << grid.y
               << "  (nodes=" << (grid.x * grid.y) << ")" << std::endl;
-
-    // Skip on the smaller 1x3/2x3 configs; this suite targets the 8x4 Quasar grid.
-    if (grid.x != 8u || grid.y != 4u) {
-        GTEST_SKIP() << "grid-test suite targets the 8x4 Quasar sim config (got " << grid.x << "x" << grid.y << ")";
-    }
 
     const uint32_t num_nodes = grid.x * grid.y;
     const CoreRangeSet shard_grid(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
@@ -156,21 +151,15 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GridProbeStep0) {
     std::cout << "[STEP0] per-node L1 MeshBuffer write/read: ok=" << ok << " fail=" << fail << " total=" << num_nodes
               << std::endl;
     EXPECT_EQ(fail, 0u);
-    EXPECT_EQ(grid.x, 8u) << "expected 8-wide grid";
-    EXPECT_EQ(grid.y, 4u) << "expected 4-tall grid";
 }
 
-// Full-grid DM->L1 smoke test. Run one kernel on all 32 nodes at once (target_nodes spans
-// {0,0}..{7,3}), giving each node a runtime arg that writes a value unique to that node. Read
+// Full-grid DM->L1 smoke test. Run one kernel on every node in the grid at once (target_nodes spans
+// {0,0}..{grid.x-1,grid.y-1}), giving each node a runtime arg that writes a value unique to that node. Read
 // every node back and print a PASS/FAIL grid map. Checks that the kernel and per-node runtime
 // args fan out correctly across the whole grid.
 TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridDmL1Write_L1a) {
     auto mesh_device = devices_[0];
     const auto grid = mesh_device->compute_with_storage_grid_size();
-    // Skip on the smaller 1x3/2x3 configs; this suite targets the 8x4 Quasar grid.
-    if (grid.x != 8u || grid.y != 4u) {
-        GTEST_SKIP() << "full-grid test targets the 8x4 Quasar sim config (got " << grid.x << "x" << grid.y << ")";
-    }
 
     const uint32_t address = MetalContext::instance().hal().get_dev_addr(
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
@@ -197,7 +186,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridDmL1Write_L1a) {
         .hw_config = DataMovementHardwareConfig{},
     };
 
-    // Fan the SAME kernel to ALL 32 nodes.
+    // Fan the SAME kernel to every node in the grid.
     const NodeRange all_nodes(NodeCoord{0, 0}, NodeCoord{grid.x - 1, grid.y - 1});
     WorkUnitSpec main_wu{.name = "main", .kernels = {DM_KERNEL}, .target_nodes = all_nodes};
     ProgramSpec spec{.name = "full_grid_l1a", .kernels = {dm_kernel_spec}, .work_units = {main_wu}};
@@ -245,16 +234,12 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridDmL1Write_L1a) {
     EXPECT_EQ(fail, 0u);
 }
 
-// Full-grid compute smoke test. Run the known-good risc_math compute kernel on all 32 nodes;
+// Full-grid compute smoke test. Run the known-good risc_math compute kernel on every node in the grid;
 // every node must produce the same fixed 16-value output. Exercises the compute pipeline
 // (unpack/math/pack) across the whole grid.
 TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridCompute_L1c) {
     auto mesh_device = devices_[0];
     const auto grid = mesh_device->compute_with_storage_grid_size();
-    // Skip on the smaller 1x3/2x3 configs; this suite targets the 8x4 Quasar grid.
-    if (grid.x != 8u || grid.y != 4u) {
-        GTEST_SKIP() << "full-grid test targets the 8x4 Quasar sim config (got " << grid.x << "x" << grid.y << ")";
-    }
 
     const uint32_t l1_address = MetalContext::instance().hal().get_dev_addr(
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
@@ -328,13 +313,14 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, FullGridCompute_L1c) {
 
 // Grid NoC multicast fan-out. One source node (logical {0,0}) multicasts a value to the same L1
 // address on every node in the full-grid rectangle, exercising the NoC multicast path. Host
-// pre-seeds a sentinel on every node and reads all 32 back, printing a PASS/FAIL grid map: a
+// pre-seeds a sentinel on every node and reads every node back, printing a PASS/FAIL grid map: a
 // dropped row or column shows up as a node that never updated.
 TEST_F(QuasarMeshDeviceSingleCardFixture, GridMulticastFanOut) {
     auto mesh_device = devices_[0];
     const auto grid = mesh_device->compute_with_storage_grid_size();
-    if (grid.x != 8u || grid.y != 4u) {
-        GTEST_SKIP() << "full-grid test targets the 8x4 Quasar sim config (got " << grid.x << "x" << grid.y << ")";
+    // Multicast needs a destination other than the source.
+    if (grid.x * grid.y < 2) {
+        GTEST_SKIP() << "multicast needs at least 2 nodes (got " << grid.x << "x" << grid.y << ")";
     }
 
     const uint32_t address = MetalContext::instance().hal().get_dev_addr(
@@ -350,7 +336,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GridMulticastFanOut) {
         }
     }
 
-    // Source at logical {0,0}; multicast rectangle = physical coords spanning the whole 8x4 grid.
+    // Source at logical {0,0}; multicast rectangle = physical coords spanning the whole grid.
     const NodeCoord src_node{0, 0};
     const CoreCoord p_lo = mesh_device->worker_core_from_logical_core(NodeCoord{0, 0});
     const CoreCoord p_hi = mesh_device->worker_core_from_logical_core(NodeCoord{grid.x - 1, grid.y - 1});
