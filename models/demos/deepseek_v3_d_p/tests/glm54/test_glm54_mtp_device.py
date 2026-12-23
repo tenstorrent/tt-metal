@@ -318,3 +318,54 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
     finally:
         rt.release_trace()
         rt.model.release_sub_device_managers()
+
+
+def test_glm54_mtp_readback(mesh_device, device_params):
+    """A production-stride slab larger than L1. Write recognizable rows into a nonzero slot."""
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
+
+    mesh = mesh_device
+    common = dict(
+        mesh_device=mesh,
+        seq_len=6 * CHUNK,
+        mesh_shape=list(MESH),
+        sp_axis=0,
+        tp_axis=1,
+        num_users=SLOTS,
+        bank_aligned=False,
+    )
+    kv = init_mla_kv_cache(
+        cache_format=MlaKvCacheFormat.SCALED_FP8,
+        hf_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
+        num_kvpe_cache_layers=79,
+        **common,
+    )
+    index = init_kvpe_cache(kvpe_cache_head_dim=128, num_kvpe_cache_layers=22, dtype=ttnn.bfloat8_b, **common)
+    slot = output_check._scalar(mesh, 2)
+    start = output_check._scalar(mesh, CHUNK)
+    mapper = ttnn.create_mesh_mapper(
+        mesh, ttnn.MeshMapperConfig(placements=[ttnn.PlacementShard(2), ttnn.PlacementReplicate()])
+    )
+    for storage, stride in ((kv.storage, 79), (index, 22)):
+        width = storage.shape[-1]
+        data = (
+            (torch.arange(CHUNK).reshape(1, 1, CHUNK, 1) % 13 + 1)
+            .expand(1, 1, CHUNK, width)
+            .to(torch.bfloat16)
+            .contiguous()
+        )
+        rm = storage.layout == ttnn.ROW_MAJOR_LAYOUT
+        source = ttnn.from_torch(
+            data, device=mesh, layout=storage.layout, dtype=ttnn.bfloat16 if rm else storage.dtype, mesh_mapper=mapper
+        )
+        update = ttnn.typecast(source, storage.dtype) if rm else source
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            storage, update, slot, start, layer_idx=stride - 1, num_layers=stride, cluster_axis=0, tp_axis=1
+        )
+        rows = output_check._striped_interval(storage, mesh, 3 * stride - 1, CHUNK - 1, 2 * CHUNK - 1, CHUNK, 0)
+        assert rows.shape == (CHUNK, width)
+        assert torch.count_nonzero(rows[:1]) == 0
+        got = rows[1:].view(torch.float8_e4m3fn) if rm else rows[1:]
+        assert torch.equal(got.float(), data[0, 0, :-1].float())

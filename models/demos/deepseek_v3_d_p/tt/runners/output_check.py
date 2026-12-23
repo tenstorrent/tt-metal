@@ -137,7 +137,33 @@ def _striped_interval(storage, mesh, plane: int, start: int, end: int, chunk: in
     rows = chunk // stripes
     blocks = []
     for i in range(start // chunk, (end - 1) // chunk + 1):
-        sliced = ttnn.slice(storage, [plane, 0, i * rows, 0], [plane + 1, 1, (i + 1) * rows, storage.shape[-1]])
+        if storage.layout == ttnn.ROW_MAJOR_LAYOUT:
+            # A generic row-major slice can materialize the entire ND-sharded cache in L1.
+            # The plane already includes the request slot. Treat the planes as one slab.
+            slot_t, start_t = _scalar(mesh, 0), _scalar(mesh, i * chunk)
+            try:
+                sliced = ttnn.experimental.deepseek_prefill.read_padded_kv_cache(
+                    storage,
+                    slot_t,
+                    start_t,
+                    first_layer=plane,
+                    num_read_layers=1,
+                    num_layers=storage.shape[0],
+                    chunk_size_global=chunk,
+                    cluster_axis=sp_axis,
+                    tp_axis=1 - sp_axis,
+                )
+            finally:
+                ttnn.deallocate(slot_t)
+                ttnn.deallocate(start_t)
+        else:
+            # The BFP8_B index cache is tiled. Bounds span only complete tiles.
+            sliced = ttnn.slice(
+                storage,
+                [plane, 0, i * rows, 0],
+                [plane + 1, 1, (i + 1) * rows, storage.shape[-1]],
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         try:
             host = striped_cache_to_host(sliced, mesh, sp_axis)[0]
             blocks.append(host[max(start - i * chunk, 0) : min(end - i * chunk, chunk)])
@@ -188,7 +214,7 @@ def read_glm54_cache(
 
     def rows(lo, hi):
         raw = _striped_interval(kv.storage, mesh, plane, lo, hi, chunk, sp_axis)
-        return kv.unpack_host(raw).double()
+        return _decode(kv, raw).double()
 
     if kind == "kv":
         return rows(start, end)
