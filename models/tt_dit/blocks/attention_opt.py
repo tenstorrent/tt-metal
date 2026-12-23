@@ -43,9 +43,7 @@ _FLUX2_MATMUL_CORE_GRIDS: dict[tuple[int, int, int], tuple[int, int]] = {
 
 
 def total_sequence_length_tensor(count: int, mesh_device: ttnn.MeshDevice, *, on_host: bool = False) -> ttnn.Tensor:
-    """Return the token count as the one-element uint32 tensor, replicated on
-    the mesh, that the ring SDPA reads at run time. With ``on_host``, return it
-    on the host, for use as a trace input."""
+    """The token count as the one-element uint32 tensor that the ring SDPA reads at run time."""
     return from_torch(
         torch.tensor([count], dtype=torch.int64).reshape(1, 1, 1, 1),
         device=mesh_device,
@@ -337,17 +335,9 @@ class Attention(Module):
     def _ring_sdpa_dynamic(
         self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, logical_n: ttnn.Tensor
     ) -> ttnn.Tensor:
-        """Run ring SDPA without a joint stream, with the token count given at
-        run time.
-
-        `dynamic_local_n` leaves the rows per device out of the program, so one
-        program serves every token count up to `row_capacity` rows per device.
-        `logical_n` is the token count as a one-element uint32 device tensor
-        (`total_sequence_length_tensor`). Its masks cover only the global tail,
-        so the rows per device must be whole tiles, all real but the tail of the
-        last device. The program config and the gather buffers are the same for
-        every token count.
-        """
+        """`logical_n` is the token count as a one-element uint32 device tensor.
+        The masks cover only the end of the whole sequence, so only the last
+        device may hold padding rows, at its end."""
         sp_axis = self.parallel_config.sequence_parallel.mesh_axis
         capacity = self.row_capacity * self.parallel_config.sequence_parallel.factor
         grid = self.get_ring_sdpa_core_grid(-1)
@@ -592,11 +582,8 @@ class Attention(Module):
         Ring callers pass spatial/prompt fractured on TP (fused AG+matmul inside);
         on Linear the projections gather fractured input. addcmul_*_residual+gate fuse the
         out projection's residual+gate when both are provided. With
-        `row_capacity`, `total_sequence_length` holds the attended token count
-        (sequence_1_length, plus sequence_2_length with a prompt projection) as a
-        `total_sequence_length_tensor`, for the ring SDPA that takes the token
-        count at run time; without it, that SDPA builds one for this call, so a
-        traced caller must pass it.
+        `row_capacity`, a traced caller must pass `total_sequence_length`, the
+        attended token count.
         """
 
         assert len(sequence_1.shape) == 3
@@ -708,10 +695,9 @@ class Attention(Module):
         def _whole_tiles(*tensors: ttnn.Tensor) -> bool:
             return all(t.shape[2] == t.padded_shape[2] for t in tensors)
 
-        # A replicated prompt, folded here or concatenated by the single blocks,
-        # would repeat its keys on every device.
-        # A tensor sequence_1_length (a caller's own run-time length) takes the
-        # sequence-parallel path below.
+        # A prompt not split over SP (shard_prompt=False) would repeat its keys
+        # on every device. A tensor sequence_1_length (a caller's own run-time
+        # length) takes the sequence-parallel path below.
         dynamic_sdpa = (
             runtime_rows
             and not isinstance(sequence_1_length, ttnn.Tensor)
@@ -721,15 +707,18 @@ class Attention(Module):
         )
 
         if dynamic_sdpa and total_sequence_length is None:
+            # total_sequence_length holds the attended token count
+            # (sequence_1_length, plus sequence_2_length with a prompt
+            # projection) for the ring SDPA that takes the token count at run
+            # time. Without it, one is built for this call, so a traced caller
+            # must pass it.
             count = sequence_1_length + sequence_2_length if has_prompt else sequence_1_length
             total_sequence_length = total_sequence_length_tensor(count, self.mesh_device)
 
         if dynamic_sdpa and has_prompt:
             # Attention is the same for any order of the keys, so the prompt
             # shard is folded in front of each device's spatial shard; with
-            # whole tiles per device, nothing needs masking. runtime_rows
-            # keeps one concat and one slice program for every spatial row
-            # count.
+            # whole tiles per device, nothing needs masking.
             prompt_rows = add_q.shape[2]
             out = self._ring_sdpa_dynamic(
                 ttnn.concat([add_q, q], dim=2, runtime_rows=True),
