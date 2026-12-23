@@ -34,7 +34,9 @@
 #include <tt-umd/system_memory/sysmem_buffer.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd-workload/cluster.hpp>
+#include <tt-umd/driver_atomics.hpp>
 
+#include "hostdev/remote_dfb_config_layout.h"
 #include "impl/drisc_service/drisc_core.hpp"
 #include "impl/drisc_service/kernel/l1_layout.hpp"
 #include "impl/drisc_service/service.hpp"
@@ -411,6 +413,301 @@ void launch(Device& device, const Seat& seat, abi::L1CommandBlock block) {
     core.write_l1(abi::L1CommandBlockLayout::base_addr, &block, sizeof(block));
     core.start();
 }
+
+// A pipe from one seat to rings in the L1 of `receivers` Tensix cores, on a Client attached with a device control page.
+// The test plays both ends: it issues CMD_STREAMs as an on-device issuer would, and consumes the rings as the
+// receivers would, checking every block before returning its credits.
+class StreamPipe {
+public:
+    static constexpr uint64_t l1_base = MEM_L1_SIZE / 2;
+    static constexpr uint64_t page_addr = l1_base;  // control page, on receiver 0
+    static constexpr uint64_t sent_addr = l1_base + abi::CONTROL_PAGE_SIZE;
+    static constexpr uint64_t ring_addr = sent_addr + abi::CONTROL_PAGE_SIZE;
+    static constexpr uint32_t dram_bank = 0;
+    static constexpr uint32_t dram_region = 4;  // past the regions Exercisers use
+    static constexpr uint32_t credit_bytes = 16;
+
+    enum class Layout { contig, streaming, krow, krow_gaps };
+    struct Stream {
+        Layout layout;
+        uint32_t block_bytes;
+        uint32_t blocks;
+        uint32_t row_bytes = 0;  // KRowMajor: one receiver's part of a row
+    };
+
+    // `num_receivers` is what the config page says; at most 8 rings exist.
+    StreamPipe(Device& device, uint32_t noc, uint32_t num_receivers, uint32_t ring_bytes, uint8_t stream_opts = 0) :
+        device_(device),
+        core_(device.core(device.seats(dram_bank)[noc])),
+        ring_bytes_(ring_bytes),
+        stream_opts_(stream_opts),
+        tensix_(device.soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED)),
+        receivers_(std::min(num_receivers, abi::STREAM_MAX_RECV)) {
+        const abi::ControlPage empty_page{};
+        device_.umd.write_to_device(&empty_page, sizeof(empty_page), chip_id, tensix_[0], page_addr);
+        client_.emplace(
+            device_.umd,
+            chip_id,
+            std::vector<uint32_t>{dram_bank},
+            IssuePath::Shared,
+            MpfeWeights{},
+            [&](uint32_t /*bank*/, uint32_t seat_noc) -> std::optional<DeviceControlPage> {
+                if (seat_noc != noc) {
+                    return std::nullopt;
+                }
+                return DeviceControlPage{page_addr, abi::noc_xy(tensix_[0].x, tensix_[0].y)};
+            });
+        seat_ = client_->seat(dram_bank, noc).device_seat();
+
+        std::vector<uint32_t> config(config_bytes / sizeof(uint32_t), 0);
+        config[REMOTE_DFB_CFG_IS_SENDER] = 1;
+        config[REMOTE_DFB_CFG_NUM_RECEIVERS] = num_receivers;
+        config[REMOTE_DFB_CFG_FIFO_START] = ring_addr;
+        config[REMOTE_DFB_CFG_FIFO_SIZE] = ring_bytes;
+        config[PREFETCHER_PIPE_CFG_FIFO_PTR_CHECKPOINT] = ring_addr;
+        config[PREFETCHER_PIPE_CFG_NOC_XY_OFFSET] = xy_offset;
+        config[PREFETCHER_PIPE_CFG_PAGES_SENT_OFFSET] = local_sent_offset;
+        config[PREFETCHER_PIPE_CFG_PAGES_ACKED_OFFSET] = acked_offset;
+        config[PREFETCHER_PIPE_CFG_PEER_COUNTER_OFFSET] = static_cast<uint32_t>(sent_addr) - config_addr;
+        for (uint32_t r = 0; r < num_receivers; r++) {
+            config[xy_offset / sizeof(uint32_t) + 2 * r] = tensix_[r].x;
+            config[xy_offset / sizeof(uint32_t) + 2 * r + 1] = tensix_[r].y;
+        }
+        core_.write_l1(config_addr, config.data(), config_bytes);
+        const std::vector<uint32_t> no_credits(abi::STREAM_MAX_RECV * credit_bytes / sizeof(uint32_t), 0);
+        const std::vector<uint32_t> poison(ring_bytes / sizeof(uint32_t), 0xDEADBEEF);
+        for (uint32_t r = 0; r < receivers_.size(); r++) {
+            device_.umd.write_to_device(
+                no_credits.data(), no_credits.size() * sizeof(uint32_t), chip_id, tensix_[r], sent_addr);
+            device_.umd.write_to_device(poison.data(), ring_bytes, chip_id, tensix_[r], ring_addr);
+        }
+    }
+
+    // Seeds DRAM for `stream`, issues it, and queues the blocks each receiver must see.
+    void issue(const Stream& stream) {
+        const auto count = static_cast<uint32_t>(receivers_.size());
+        const bool krow = stream.layout == Layout::krow || stream.layout == Layout::krow_gaps;
+        // krow_gaps leaves a hole after each row, which keeps the kernel off its contiguous-row path.
+        const uint32_t row_stride = (count + (stream.layout == Layout::krow_gaps ? 1 : 0)) * stream.row_bytes;
+        const uint32_t rows = krow ? stream.block_bytes / stream.row_bytes : 0;
+        const uint32_t slab_bytes = stream.blocks * stream.block_bytes;
+        const uint32_t dram_bytes = krow ? stream.blocks * rows * row_stride : count * slab_bytes;
+        const uint64_t dram_addr = next_dram_;
+        next_dram_ += dram_bytes;
+        TT_FATAL(next_dram_ <= dram_test_offset + (dram_region + 1) * region_size, "the stream region is full");
+        const uint64_t nonce = next_nonce();
+        std::vector<uint32_t> words(dram_bytes / sizeof(uint32_t));
+        fill_pattern(words.data(), dram_bytes, nonce, dram_bank, dram_addr);
+        device_.write_dram(dram_bank, dram_addr, words.data(), dram_bytes);
+
+        abi::StreamDesc desc{};
+        desc.dram_src_base = device_.bank_offset(dram_bank) + dram_addr;
+        desc.dram_recv_stride = krow ? row_stride : slab_bytes;
+        desc.dram_layer_blocks = config_addr;
+        desc.recv_sent_l1_addr = stream.row_bytes;
+        desc.block_bytes = stream.block_bytes;
+        desc.total_blocks = stream.blocks;
+        desc.pipe_flags = abi::STREAM_PIPE_ENABLE;
+        if (krow) {
+            desc.pipe_flags |= abi::STREAM_PIPE_KROW;
+        }
+        if (stream.layout == Layout::streaming) {
+            desc.pipe_flags |= abi::STREAM_PIPE_STREAMING;
+        }
+        const uint32_t usable = ring_bytes_ - ring_bytes_ % stream.block_bytes;
+        for (uint32_t r = 0; r < count; r++) {
+            Receiver& receiver = receivers_[r];
+            // The sender first moves its write pointer to a block boundary, and pays for the skipped bytes in credits.
+            uint32_t aligned = (receiver.wr + stream.block_bytes - 1) / stream.block_bytes * stream.block_bytes;
+            uint32_t skipped = aligned - receiver.wr;
+            if (aligned >= usable) {
+                aligned = 0;
+                skipped = ring_bytes_ - receiver.wr;
+            }
+            if (stream.block_bytes != applied_block_bytes_ && skipped != 0) {
+                receiver.wr = aligned;
+                receiver.expected.push_back({skipped / credit_bytes, 0, {}});
+            }
+            const uint32_t rotation = stream.layout == Layout::streaming ? (r + 1) % stream.blocks : 0;
+            desc.recv_noc_xy[r] = static_cast<uint16_t>(rotation);
+            for (uint32_t b = 0; b < stream.blocks; b++) {
+                Block block{stream.block_bytes / credit_bytes, receiver.wr, {}};
+                const uint32_t dram_block = (rotation + b) % stream.blocks;
+                if (krow) {
+                    for (uint32_t row = 0; row < rows; row++) {
+                        const auto first =
+                            words.begin() + ((b * rows + row) * row_stride + r * stream.row_bytes) / sizeof(uint32_t);
+                        block.words.insert(block.words.end(), first, first + stream.row_bytes / sizeof(uint32_t));
+                    }
+                } else {
+                    const auto first =
+                        words.begin() + (r * slab_bytes + dram_block * stream.block_bytes) / sizeof(uint32_t);
+                    block.words.assign(first, first + stream.block_bytes / sizeof(uint32_t));
+                }
+                receiver.wr += stream.block_bytes;
+                if (receiver.wr == usable) {
+                    receiver.wr = 0;
+                    block.units += (ring_bytes_ - usable) / credit_bytes;
+                }
+                receiver.expected.push_back(std::move(block));
+            }
+        }
+        applied_block_bytes_ = stream.block_bytes;
+        issue(desc);
+    }
+
+    // Completes once every receiver has returned every credit it was sent.
+    void issue_drain() {
+        abi::StreamDesc desc{};
+        desc.dram_layer_blocks = config_addr;
+        desc.pipe_flags = abi::STREAM_PIPE_ENABLE | abi::STREAM_PIPE_DRAIN;
+        issue(desc);
+    }
+
+    void issue(abi::StreamDesc desc) {
+        TT_FATAL(issued_ - done_count() < l1::STREAM_DESC_SLOTS, "every descriptor slot is in use");
+        desc.stream_opts = stream_opts_;
+        const uint32_t desc_addr = l1::stream_desc_addr(seat_.slot, issued_ % l1::STREAM_DESC_SLOTS);
+        core_.write_l1(desc_addr, &desc, sizeof(desc));
+        const abi::KernelCommand command{
+            .src_addr = desc_addr,
+            .dst_addr = 0,
+            .size = sizeof(desc),
+            .src_noc_xy_addr = 0,
+            .dst_noc_xy_addr = static_cast<uint16_t>(abi::CMD_STREAM << abi::CMD_KIND_SHIFT)};
+        core_.write_l1(
+            seat_.command_queue_addr + (issued_ % abi::CLIENT_QUEUE_CAPACITY) * sizeof(command),
+            &command,
+            sizeof(command));
+        tt_driver_atomics::sfence();
+        core_.write_l1_u32(seat_.doorbell_addr, ++issued_);
+    }
+
+    // One pass over the receivers: checks each block whose credits have arrived and, if `ack`, returns its credits.
+    // Returns the first mismatch, or empty.
+    std::string consume(bool ack = true) {
+        for (uint32_t r = 0; r < receivers_.size(); r++) {
+            Receiver& receiver = receivers_[r];
+            const uint32_t sent_units = sent(r);
+            while (receiver.next < receiver.expected.size()) {
+                const Block& block = receiver.expected[receiver.next];
+                if (sent_units - receiver.received < block.units) {
+                    break;
+                }
+                std::vector<uint32_t> landed(block.words.size());
+                if (!landed.empty()) {
+                    device_.umd.read_from_device(
+                        landed.data(),
+                        chip_id,
+                        tensix_[r],
+                        ring_addr + block.ring_offset,
+                        landed.size() * sizeof(uint32_t));
+                }
+                const auto [got, want] = std::mismatch(landed.begin(), landed.end(), block.words.begin());
+                if (got != landed.end()) {
+                    return fmt::format(
+                        "receiver {} item {} at ring {:#x}: byte {:#x} is {:#x}, expected {:#x}",
+                        r,
+                        receiver.next,
+                        block.ring_offset,
+                        (got - landed.begin()) * sizeof(uint32_t),
+                        *got,
+                        *want);
+                }
+                receiver.received += block.units;
+                receiver.next++;
+                if (ack) {
+                    core_.write_l1_u32(config_addr + acked_offset + r * credit_bytes, receiver.received);
+                }
+            }
+        }
+        return {};
+    }
+
+    // Consumes until every issued command has completed, then checks no receiver was sent too much or too little.
+    std::string finish() {
+        std::string problem;
+        const bool done = wait_until(drain_timeout, [&] {
+            problem = consume();
+            return !problem.empty() || (done_count() == issued_ && all_consumed());
+        });
+        if (!problem.empty()) {
+            return problem;
+        }
+        if (!done) {
+            return fmt::format("done_count {} of {}: {}", done_count(), issued_, describe_state());
+        }
+        for (uint32_t r = 0; r < receivers_.size(); r++) {
+            if (sent(r) != receivers_[r].received) {
+                return fmt::format("receiver {} was sent {} units, expected {}", r, sent(r), receivers_[r].received);
+            }
+        }
+        return {};
+    }
+
+    uint32_t done_count() const {
+        abi::ControlPage page{};
+        device_.umd.read_from_device(&page, chip_id, tensix_[0], page_addr, sizeof(page));
+        return page.done_count;
+    }
+    uint32_t sent(uint32_t r) const {
+        uint32_t units = 0;
+        device_.umd.read_from_device(&units, chip_id, tensix_[r], sent_addr + r * credit_bytes, sizeof(units));
+        return units;
+    }
+    uint32_t refused() const { return core_.read_l1_u32(abi::L1CommandBlockLayout::stream_refused_addr); }
+    uint32_t slot() const { return seat_.slot; }
+    std::string describe_state() { return client_->seat(dram_bank, seat_.noc).describe_state(); }
+    void detach() { client_.reset(); }
+
+    static constexpr uint32_t config_addr = l1::TP_SENDER_STATE_START;
+
+private:
+    // Config page: header, receiver coords, then the sent and acked counters, each with room for 16 receivers.
+    static constexpr uint32_t xy_offset = 64;
+    static constexpr uint32_t local_sent_offset = 256;
+    static constexpr uint32_t acked_offset = 512;
+    static constexpr uint32_t config_bytes = 768;
+    static_assert(config_bytes <= l1::TP_SENDER_STATE_SIZE);
+    static_assert(PREFETCHER_PIPE_CONFIG_HEADER_WORDS * sizeof(uint32_t) <= xy_offset);
+
+    // A credit the receiver must see, and the block it publishes; no words for a skipped stretch of the ring.
+    struct Block {
+        uint32_t units;
+        uint32_t ring_offset;
+        std::vector<uint32_t> words;
+    };
+    struct Receiver {
+        uint32_t wr = 0;        // ring offset of the next block issued
+        uint32_t received = 0;  // units
+        size_t next = 0;        // in `expected`
+        std::vector<Block> expected;
+    };
+
+    bool all_consumed() const {
+        return std::all_of(
+            receivers_.begin(), receivers_.end(), [](const Receiver& r) { return r.next == r.expected.size(); });
+    }
+
+    Device& device_;
+    DriscCore core_;
+    uint32_t ring_bytes_;
+    uint8_t stream_opts_;
+    std::vector<tt::umd::CoreCoord> tensix_;
+    std::vector<Receiver> receivers_;
+    std::optional<Client> client_;
+    internal::drisc_service::DeviceSeat seat_;
+    uint32_t issued_ = 0;
+    uint32_t applied_block_bytes_ = 0;
+    uint64_t next_dram_ = dram_test_offset + dram_region * region_size;
+};
+
+// The ways a stream leaves a bank: each seat over its own NoC, and the free-tile seat over NoC0.
+struct StreamRoute {
+    uint32_t noc;
+    uint8_t stream_opts;
+};
+constexpr std::array<StreamRoute, 3> stream_routes = {{{0, 0}, {1, 0}, {1, abi::STREAM_OPT_NOC0}}};
 
 // ---- Tests ---------------------------------------------------------------------------------------------------------
 
@@ -1524,62 +1821,7 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     expect_mpfe(st1[2], bank0_seats[1].mpfe_ports[2], 0, "clean post-STOPPED b0 port2");
 }
 
-// Hole #1 proof: stale DRISC L1 CMD_STREAM receiver ACK words are zeroed on attach in both launch() and join() paths
-// (including reusing a previously detached slot) without perturbing other live slots.
-TEST_F(DriscService, StreamAckZeroedOnLaunchAndJoin) {
-    const auto seats = device().seats(0);
-    const std::array<DriscCore, 2> cores = {device().core(seats[0]), device().core(seats[1])};
-
-    // Poison all slots x all receivers on both seats while kernels are stopped.
-    for (uint32_t noc = 0; noc < 2; ++noc) {
-        for (uint32_t s = 0; s < abi::MAX_CLIENTS; ++s) {
-            for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
-                cores[noc].write_l1_u32(l1::stream_ack_addr(s, r), 0x02000100u + (s << 8) + r);
-            }
-        }
-    }
-
-    // 1. launch() path -> slot 0 must be zeroed on both seats; slot 1 still holds poison.
-    std::optional<Client> c0;
-    c0.emplace(device().umd, chip_id, std::vector<uint32_t>{0});
-    for (uint32_t noc = 0; noc < 2; ++noc) {
-        const uint32_t s0 = c0->seat(0, noc).device_seat().slot;
-        EXPECT_EQ(s0, 0u);
-        for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
-            EXPECT_EQ(cores[noc].read_l1_u32(l1::stream_ack_addr(s0, r)), 0u) << "launch noc=" << noc << " r=" << r;
-            EXPECT_EQ(cores[noc].read_l1_u32(l1::stream_ack_addr(1u, r)), 0x02000200u + r)
-                << "untouched slot1 noc=" << noc << " r=" << r;
-        }
-    }
-
-    // 2. join() path -> slot 1 must be zeroed on attach while c0 is running.
-    Client c1(device().umd, chip_id, std::vector<uint32_t>{0});
-    for (uint32_t noc = 0; noc < 2; ++noc) {
-        const uint32_t s1 = c1.seat(0, noc).device_seat().slot;
-        EXPECT_EQ(s1, 1u);
-        for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
-            EXPECT_EQ(cores[noc].read_l1_u32(l1::stream_ack_addr(s1, r)), 0u) << "join noc=" << noc << " r=" << r;
-        }
-    }
-
-    // 3. Reusing a previously detached slot with stale high-watermark ACKs (0x7FFFFFFF) -> zeroed on re-attach.
-    for (uint32_t noc = 0; noc < 2; ++noc) {
-        for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
-            cores[noc].write_l1_u32(l1::stream_ack_addr(0u, r), 0x7FFFFFFFu);
-        }
-    }
-    c0.reset();
-    Client c2(device().umd, chip_id, std::vector<uint32_t>{0});
-    for (uint32_t noc = 0; noc < 2; ++noc) {
-        const uint32_t s2 = c2.seat(0, noc).device_seat().slot;
-        EXPECT_EQ(s2, 0u);
-        for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
-            EXPECT_EQ(cores[noc].read_l1_u32(l1::stream_ack_addr(s2, r)), 0u) << "reattach noc=" << noc << " r=" << r;
-        }
-    }
-}
-
-// A seat attached with a device control page refuses host issues: the device owns its queue and doorbell.
+// A seat attached with a device control page refuses host issues and drains: the device owns its queue and doorbell.
 TEST_F(DriscService, DevicePageSeatRefusesHostIssue) {
     const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
     constexpr uint64_t page_addr = MEM_L1_SIZE / 2;
@@ -1598,7 +1840,210 @@ TEST_F(DriscService, DevicePageSeatRefusesHostIssue) {
         EXPECT_ANY_THROW(std::ignore = seat.issue(copy)) << "noc=" << noc;
         EXPECT_ANY_THROW(std::ignore = seat.issue_batch(std::span<const Copy>(&copy, 1))) << "noc=" << noc;
         EXPECT_EQ(seat.in_flight(), 0u) << "noc=" << noc;
+        EXPECT_ANY_THROW(seat.drain(drain_timeout)) << "noc=" << noc;
     }
+    EXPECT_ANY_THROW(client.drain(drain_timeout));
+}
+
+// Every layout reaches 1 and 8 receivers intact, through rings that hold a few blocks and wrap many times. The ring is
+// not a whole number of blocks, and the second stream changes the block size, so both kinds of skipped credit occur.
+TEST_F(DriscService, StreamsReachEveryReceiver) {
+    using Layout = StreamPipe::Layout;
+    struct Case {
+        const char* name;
+        uint32_t ring_bytes;
+        std::array<StreamPipe::Stream, 2> streams;
+    };
+    const std::array<Case, 6> cases = {{
+        {"contig", 20 * 1024 + 64, {{{Layout::contig, 4096, 40}, {Layout::contig, 6144, 20}}}},
+        {"contig, block split into chunks",
+         100 * 1024,
+         {{{Layout::contig, 40 * 1024, 7}, {Layout::contig, 48 * 1024, 5}}}},
+        {"streaming", 20 * 1024 + 64, {{{Layout::streaming, 4096, 40}, {Layout::streaming, 6144, 20}}}},
+        {"row-major", 20 * 1024 + 64, {{{Layout::krow, 4096, 40, 1024}, {Layout::krow, 6144, 20, 512}}}},
+        {"row-major, row split across chunks",
+         100 * 1024,
+         {{{Layout::krow, 32 * 1024, 7, 8192}, {Layout::krow, 24 * 1024, 7, 8192}}}},
+        {"row-major with gaps", 20 * 1024 + 64, {{{Layout::krow_gaps, 4096, 40, 1024}, {Layout::krow, 6144, 20, 512}}}},
+    }};
+    for (const StreamRoute& route : stream_routes) {
+        for (const uint32_t receivers : {1u, abi::STREAM_MAX_RECV}) {
+            for (const Case& c : cases) {
+                SCOPED_TRACE(fmt::format(
+                    "{}, {} receivers, NoC{} seat, opts {}", c.name, receivers, route.noc, route.stream_opts));
+                StreamPipe pipe(device(), route.noc, receivers, c.ring_bytes, route.stream_opts);
+                for (const StreamPipe::Stream& stream : c.streams) {
+                    pipe.issue(stream);
+                }
+                pipe.issue_drain();
+                const std::string problem = pipe.finish();
+                EXPECT_TRUE(problem.empty()) << problem;
+            }
+        }
+    }
+    expect_all_stopped({StreamPipe::dram_bank});
+}
+
+// A stream sends no more than its receivers have room for, and completes only once it has sent everything.
+TEST_F(DriscService, StreamWaitsForCredits) {
+    constexpr uint32_t block_bytes = 4096;
+    constexpr uint32_t ring_blocks = 4;
+    for (const StreamRoute& route : stream_routes) {
+        for (const StreamPipe::Layout layout : {StreamPipe::Layout::contig, StreamPipe::Layout::krow}) {
+            SCOPED_TRACE(fmt::format("NoC{} seat, opts {}, layout {}", route.noc, route.stream_opts, int(layout)));
+            StreamPipe pipe(device(), route.noc, abi::STREAM_MAX_RECV, ring_blocks * block_bytes, route.stream_opts);
+            pipe.issue({layout, block_bytes, 3 * ring_blocks, 1024});
+            std::this_thread::sleep_for(scan_wait);
+            for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; r++) {
+                EXPECT_EQ(pipe.sent(r), ring_blocks * block_bytes / StreamPipe::credit_bytes) << "receiver " << r;
+            }
+            EXPECT_EQ(pipe.done_count(), 0u);
+            const std::string problem = pipe.finish();
+            EXPECT_TRUE(problem.empty()) << problem;
+        }
+    }
+}
+
+// A stream and another client's copies share a seat: both keep every byte, and copies finish while the stream is
+// blocked on its receivers.
+TEST_F(DriscService, StreamSharesSeatWithCopies) {
+    for (const StreamRoute& route : stream_routes) {
+        for (const StreamPipe::Layout layout : {StreamPipe::Layout::contig, StreamPipe::Layout::krow}) {
+            SCOPED_TRACE(fmt::format("NoC{} seat, opts {}, layout {}", route.noc, route.stream_opts, int(layout)));
+            std::optional<Client> client;
+            attach(client, {StreamPipe::dram_bank});
+            Exerciser copies(device(), *client, 0, 0x57EA + route.noc);
+            StreamPipe pipe(device(), route.noc, abi::STREAM_MAX_RECV, 36 * 1024, route.stream_opts);
+            pipe.issue({layout, 8192, 60, 1024});
+            for (uint32_t round = 0; round < 12; round++) {
+                copies.start_random(StreamPipe::dram_bank, route.noc);
+                const std::string stream_problem = pipe.consume();
+                ASSERT_TRUE(stream_problem.empty()) << "round " << round << ": " << stream_problem;
+                const std::string copy_problem = copies.finish();
+                ASSERT_TRUE(copy_problem.empty()) << "round " << round << ": " << copy_problem;
+            }
+            const std::string problem = pipe.finish();
+            EXPECT_TRUE(problem.empty()) << problem;
+        }
+    }
+    expect_all_stopped({StreamPipe::dram_bank});
+}
+
+// A client that detaches mid-stream frees its slot, nothing reaches the receivers afterwards, another client of the
+// seat is unaffected, and a new stream works on the reused slot.
+TEST_F(DriscService, DetachMidStream) {
+    for (const StreamRoute& route : stream_routes) {
+        for (const StreamPipe::Layout layout : {StreamPipe::Layout::contig, StreamPipe::Layout::krow}) {
+            SCOPED_TRACE(fmt::format("NoC{} seat, opts {}, layout {}", route.noc, route.stream_opts, int(layout)));
+            std::optional<Client> client;
+            attach(client, {StreamPipe::dram_bank});
+            Exerciser copies(device(), *client, 0, 0xDE7A + route.noc);
+            uint32_t slot = 0;
+            {
+                StreamPipe pipe(device(), route.noc, abi::STREAM_MAX_RECV, 36 * 1024, route.stream_opts);
+                slot = pipe.slot();
+                pipe.issue({layout, 8192, 200, 1024});
+                for (uint32_t pass = 0; pass < 3; pass++) {
+                    const std::string problem = pipe.consume();
+                    ASSERT_TRUE(problem.empty()) << problem;
+                }
+                ASSERT_EQ(pipe.done_count(), 0u) << "the stream finished before the detach";
+                pipe.detach();
+                std::array<uint32_t, abi::STREAM_MAX_RECV> sent{};
+                for (uint32_t r = 0; r < sent.size(); r++) {
+                    sent[r] = pipe.sent(r);
+                }
+                std::this_thread::sleep_for(scan_wait);
+                for (uint32_t r = 0; r < sent.size(); r++) {
+                    EXPECT_EQ(pipe.sent(r), sent[r]) << "receiver " << r << " got credits after the slot was freed";
+                }
+            }
+            const std::string copy_problem = copies.round(StreamPipe::dram_bank, route.noc, Op::d2h, 8, false);
+            EXPECT_TRUE(copy_problem.empty()) << copy_problem;
+            StreamPipe pipe(device(), route.noc, abi::STREAM_MAX_RECV, 36 * 1024, route.stream_opts);
+            EXPECT_EQ(pipe.slot(), slot);
+            pipe.issue({layout, 8192, 12, 1024});
+            const std::string problem = pipe.finish();
+            EXPECT_TRUE(problem.empty()) << problem;
+        }
+    }
+    expect_all_stopped({StreamPipe::dram_bank});
+}
+
+// The kernel refuses a malformed stream: it says why, sends nothing, keeps serving another client of the seat, and
+// frees the slot at detach.
+TEST_F(DriscService, MalformedStreamIsRefused) {
+    constexpr uint32_t ring_bytes = 16 * 1024;
+    abi::StreamDesc good{};
+    good.dram_src_base = device().bank_offset(StreamPipe::dram_bank) + dram_test_offset;
+    good.dram_recv_stride = 4096;
+    good.dram_layer_blocks = StreamPipe::config_addr;
+    good.block_bytes = 4096;
+    good.total_blocks = 2;
+    good.pipe_flags = abi::STREAM_PIPE_ENABLE;
+    const auto with = [&](auto&& change) {
+        abi::StreamDesc desc = good;
+        change(desc);
+        return desc;
+    };
+    const auto krow = [&](uint32_t row_bytes) {
+        return with([&](abi::StreamDesc& d) {
+            d.pipe_flags |= abi::STREAM_PIPE_KROW;
+            d.recv_sent_l1_addr = row_bytes;
+        });
+    };
+    struct Case {
+        const char* name;
+        uint32_t receivers;
+        abi::StreamDesc desc;
+        abi::StreamRefusal reason;
+    };
+    const std::vector<Case> cases = {
+        {"no flags", 1, with([](abi::StreamDesc& d) { d.pipe_flags = 0; }), abi::STREAM_REFUSED_FLAGS},
+        {"no receivers", 0, good, abi::STREAM_REFUSED_RECEIVERS},
+        {"nine receivers", abi::STREAM_MAX_RECV + 1, good, abi::STREAM_REFUSED_RECEIVERS},
+        {"drain of nine receivers",
+         abi::STREAM_MAX_RECV + 1,
+         with([](abi::StreamDesc& d) { d.pipe_flags |= abi::STREAM_PIPE_DRAIN; }),
+         abi::STREAM_REFUSED_RECEIVERS},
+        {"block larger than the ring",
+         1,
+         with([](abi::StreamDesc& d) { d.block_bytes = ring_bytes + 4096; }),
+         abi::STREAM_REFUSED_BLOCK_BYTES},
+        {"unaligned block",
+         1,
+         with([](abi::StreamDesc& d) { d.block_bytes = 4096 + 8; }),
+         abi::STREAM_REFUSED_BLOCK_BYTES},
+        {"too many blocks",
+         1,
+         with([](abi::StreamDesc& d) { d.total_blocks = abi::STREAM_MAX_BLOCKS + 1; }),
+         abi::STREAM_REFUSED_BLOCK_COUNT},
+        {"no row bytes", 1, krow(0), abi::STREAM_REFUSED_ROW_BYTES},
+        {"rows do not fill the block", 1, krow(3072), abi::STREAM_REFUSED_ROW_BYTES},
+        // Last: without the check this one hangs the kernel.
+        {"empty block", 1, with([](abi::StreamDesc& d) { d.block_bytes = 0; }), abi::STREAM_REFUSED_BLOCK_BYTES},
+    };
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
+        for (const Case& c : cases) {
+            SCOPED_TRACE(fmt::format("{}, NoC{} seat", c.name, noc));
+            std::optional<Client> client;
+            attach(client, {StreamPipe::dram_bank});
+            Exerciser copies(device(), *client, 0, 0xBAD + noc);
+            StreamPipe pipe(device(), noc, c.receivers, ring_bytes);
+            EXPECT_EQ(pipe.refused(), 0u);
+            pipe.issue(c.desc);
+            const uint32_t expected = (pipe.slot() << abi::STREAM_REFUSED_SLOT_SHIFT) | c.reason;
+            EXPECT_TRUE(wait_until(scan_wait, [&] { return pipe.refused() == expected; }))
+                << "stream_refused " << pipe.refused() << ", expected " << expected;
+            for (uint32_t r = 0; r < std::min(c.receivers, abi::STREAM_MAX_RECV); r++) {
+                EXPECT_EQ(pipe.sent(r), 0u) << "receiver " << r;
+            }
+            EXPECT_EQ(pipe.done_count(), 0u);
+            const std::string problem = copies.round(StreamPipe::dram_bank, noc, Op::d2h, 8, false);
+            ASSERT_TRUE(problem.empty()) << problem;
+        }
+    }
+    expect_all_stopped({StreamPipe::dram_bank});
 }
 
 // Tensix-driven seats: start, stop, discard and long lists.

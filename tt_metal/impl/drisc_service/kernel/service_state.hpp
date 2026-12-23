@@ -14,9 +14,9 @@
 #include "l1_layout.hpp"
 #include "transaction.hpp"
 
-// Each in-flight transaction uses its ring index as its NIU transaction ID. Control-page publishes get the last ID, and
-// batch window pulls share the ones between, so none aliases a transaction's completion counter.
-constexpr uint32_t PUBLISH_TRID = NOC_MAX_TRANSACTION_ID;
+// Each in-flight transaction uses its ring index as its NIU transaction ID. Control-page publishes and stream credits
+// share the last ID (PUBLISH_TRID), and batch window pulls the ones between, so none aliases a transaction's completion
+// counter.
 constexpr uint32_t PULL_TRIDS_MASK = ((1u << PUBLISH_TRID) - 1) & ~((1u << MAX_INFLIGHT_TRANSACTIONS) - 1);
 static_assert(__builtin_popcount(PULL_TRIDS_MASK) == abi::PULL_TRIDS);
 
