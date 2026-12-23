@@ -121,7 +121,46 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    if constexpr (unpack_to_dest)
+                    if constexpr (unpack_to_dest && TRANSPOSE_BLOCK)
+                    {
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                            if (tiles_in_block >= 3)
+                            {
+                                constexpr std::uint32_t kChunk = 2;
+                                for (std::uint32_t c = 0; c < tiles_in_block; c += kChunk)
+                                {
+                                    const std::uint32_t chunk = (tiles_in_block - c < kChunk) ? (tiles_in_block - c) : kChunk;
+                                    _llk_unpack_unary_operand_to_dest_block_(block * tiles_in_block + c /*l1_tile_idx*/, c /*dst_tile_idx*/, chunk);
+                                    TTI_STALLWAIT(p_stall::STALL_UNPACK, 0, 0, p_stall::UNPACK0);
+                                    for (std::uint32_t j = 0; j < chunk; ++j)
+                                    {
+                                        _llk_unpack_set_srcB_dummy_valid_();
+                                    }
+                                }
+                                _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                            }
+                            else
+                            {
+                                _llk_unpack_unary_operand_to_dest_block_(block * tiles_in_block /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tiles_in_block);
+                                _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                                for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                                {
+                                    _llk_unpack_set_srcB_dummy_valid_();
+                                }
+                            }
+                        }
+                        else
+                        {
+                            _llk_unpack_unary_operand_to_dest_block_(block * tiles_in_block /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tiles_in_block);
+                            for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                            {
+                                _llk_unpack_set_srcB_dummy_valid_();
+                            }
+                        }
+                    }
+                    else if constexpr (unpack_to_dest)
                     {
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                         {
@@ -161,7 +200,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         }
                     }
 
-                    if constexpr (!((unpack_to_dest && MATH_TRANSPOSE_FACES && PERF_RUN_TYPE != PerfRunType::L1_TO_L1) ||
+                    if constexpr (!((unpack_to_dest && TRANSPOSE_BLOCK) || (unpack_to_dest && MATH_TRANSPOSE_FACES && PERF_RUN_TYPE != PerfRunType::L1_TO_L1) ||
                                     (!unpack_to_dest && ckernel::math::ELTWISE_MATH_ROWS == 8)))
                     {
                         // After datacopy consumes SrcA and clears its dvalid, provide
@@ -223,6 +262,26 @@ inline void run_datacopy_transpose_loop(
                         _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, true>(math_format, math_format);
                     }
                     _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
+                }
+            }
+            else if constexpr (sync_dest && unpack_to_dest && TRANSPOSE_BLOCK)
+            {
+                _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                if (tiles_in_block >= 3)
+                {
+                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    {
+                        _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
+                    }
+                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                }
+                else
+                {
+                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    {
+                        _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
+                    }
                 }
             }
             else

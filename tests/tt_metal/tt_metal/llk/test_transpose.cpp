@@ -66,6 +66,11 @@ struct TransposeConfig {
     bool dst_full_sync_en = false;
     bool unpack_to_dest = false;
     bool reconfig_srca = false;
+    // Nonzero: the compute kernel calls transpose_block on blocks of this many tiles, written at DST tile
+    // block_start_idst, instead of transpose_tile per tile. The tile count of the shape must be a multiple of
+    // block_start_idst + block_ntiles.
+    std::uint32_t block_ntiles = 0;
+    std::uint32_t block_start_idst = 0;
 };
 
 // Tiled dimensions derived from a 4-D NCHW tensor shape, with shared validation.
@@ -265,6 +270,10 @@ void run_single_core_transpose(distributed::MeshDevice& mesh_device, const Trans
     if (test_config.reconfig_srca) {
         compute_defines.emplace("RECONFIG_SRCA", "1");
     }
+    if (test_config.block_ntiles > 0) {
+        compute_defines.emplace("BLOCK_NTILES", std::to_string(test_config.block_ntiles));
+        compute_defines.emplace("BLOCK_START_IDST", std::to_string(test_config.block_start_idst));
+    }
 
     const char* compute_kernel_path = test_config.transpose_dest
                                           ? "tests/tt_metal/tt_metal/test_kernels/compute/transpose_wh_dest.cpp"
@@ -427,6 +436,35 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHDestFloat32) {
             .unpack_to_dest = true,
         };
         unit_tests::compute::transpose::run_single_core_transpose(this->device(), test_config);
+    }
+}
+
+// transpose_block from the compute API on a 32-bit Dest operand that unpacks to Dest: exercises both a 3-tile
+// block starting at nonzero input/Dest tile 1 (one transpose_tile at DST 0 plus one 3-tile transpose_block) and
+// a 4-tile block (two 2-tile chunks) across two Dest sections in both SyncHalf and SyncFull.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeBlock32BitDest) {
+    for (const tt::DataFormat data_format : {tt::DataFormat::Float32, tt::DataFormat::Int32}) {
+        for (const bool dst_full_sync_en : {false, true}) {
+            for (const std::pair<std::uint32_t, std::uint32_t> block_cfg : {std::pair{3u, 1u}, std::pair{4u, 0u}}) {
+                SCOPED_TRACE(
+                    (data_format == tt::DataFormat::Float32 ? "Float32 " : "Int32 ") +
+                    std::string(dst_full_sync_en ? "SyncFull " : "SyncHalf ") + "block_ntiles=" +
+                    std::to_string(block_cfg.first) + " start_idst=" + std::to_string(block_cfg.second));
+                unit_tests::compute::transpose::TransposeConfig test_config = {
+                    .short_init = false,
+                    .transpose_dest = false,
+                    .single_tile_size = constants::TILE_HW * sizeof(std::uint32_t),
+                    .shape = {1, 1, 64, 128},
+                    .transpose_type = unit_tests::compute::transpose::TransposeType::WH,
+                    .data_format = data_format,
+                    .dst_full_sync_en = dst_full_sync_en,
+                    .unpack_to_dest = true,
+                    .block_ntiles = block_cfg.first,
+                    .block_start_idst = block_cfg.second,
+                };
+                unit_tests::compute::transpose::run_single_core_transpose(this->device(), test_config);
+            }
+        }
     }
 }
 
