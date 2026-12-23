@@ -52,7 +52,7 @@ struct Factory {
         for (const auto& define : internal::get_fabric_kernel_defines(mesh)) {
             k.defines.push_back(define);
         }
-        for (auto x : {&t.workspace, &t.history, &t.slot}) {
+        for (const auto* x : {&t.workspace, &t.history, &t.slot}) {
             TensorAccessorArgs(x->mesh_tensor()).append_to(k.compile_time_args);
         }
         const uint32_t stride = t.workspace.buffer()->aligned_page_size();
@@ -74,7 +74,7 @@ struct Factory {
             .format_descriptors = {
                 {CBFormatDescriptor{.buffer_index = 0, .data_format = tt::DataFormat::RawUInt8, .page_size = 64}}}});
         KernelDescriptor::RTArgList common;
-        for (auto x : {&t.workspace, &t.history, &t.slot, &t.start, &t.end}) {
+        for (const auto* x : {&t.workspace, &t.history, &t.slot, &t.start, &t.end}) {
             common.push_back(x->buffer());
         }
         common.push_back(p.layer);
@@ -148,7 +148,7 @@ struct Factory {
         for (auto& [range, program] : cached.workload.get_programs()) {
             auto& args = GetCommonRuntimeArgs(program, 0);
             size_t i = 0;
-            for (auto x : {&t.workspace, &t.history, &t.slot, &t.start, &t.end}) {
+            for (const auto* x : {&t.workspace, &t.history, &t.slot, &t.start, &t.end}) {
                 args[i++] = x->buffer()->address();
             }
             args[i++] = p.layer;
@@ -188,12 +188,12 @@ struct Operation {
             p.semaphore && p.semaphore->device() == mesh && std::get<0>(p.semaphore->attribute_values()).contains(core),
             "Expected a persistent history semaphore on core (0,0)");
         std::vector<const Buffer*> buffers;
-        for (auto x : {&t.workspace, &t.history, &t.slot, &t.start, &t.end}) {
+        for (const auto* x : {&t.workspace, &t.history, &t.slot, &t.start, &t.end}) {
             const auto* b = x->buffer();
             TT_FATAL(
                 x->device() == mesh && b && b->buffer_type() == BufferType::DRAM && x->layout() == Layout::ROW_MAJOR,
                 "Expected row-major DRAM tensors on the same mesh");
-            for (auto* other : buffers) {
+            for (const auto* other : buffers) {
                 TT_FATAL(
                     b->address() + b->aligned_size_per_bank() <= other->address() ||
                         other->address() + other->aligned_size_per_bank() <= b->address(),
@@ -237,6 +237,8 @@ struct Operation {
     static void validate_on_program_cache_miss(const Params& p, const Inputs& t) {
         validate_on_program_cache_hit(p, t);
         const auto& mesh = *t.workspace.device();
+        // The gather polls a raw semaphore address. Quasar needs an uncached alias for fabric writes.
+        TT_FATAL(mesh.arch() != tt::ARCH::QUASAR, "transfer_sliding_window_kv_cache is not supported on Quasar");
         const uint32_t chips = mesh.shape().mesh_size();
         TT_FATAL(
             mesh.shape().dims() == 2 && (chips == 32 || (mesh.shape()[0] == 4 && mesh.shape()[1] == 4)) &&

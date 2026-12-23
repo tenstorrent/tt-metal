@@ -19,6 +19,7 @@ void bind_transfer_sliding_window_kv_cache(nb::module_& mod) {
     ttnn::bind_function<"transfer_sliding_window_kv_cache", "ttnn.experimental.">(
         mod,
         "Transfer a 128-row KV history between its owner and a striped workspace on a 4x4 or 32-chip mesh. "
+        "Quasar is unsupported. "
         "SAVE_RESTORE saves layer and restores layer + 1. RESTORE clears the selected history at start zero. All peers "
         "must provide identical slot, start and exclusive end metadata and serialize calls "
         "using a dedicated persistent gather semaphore initialized to zero.",
