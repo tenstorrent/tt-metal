@@ -22,6 +22,7 @@
 //   accumulator_table_cb                   | CB of the accumulator's plan scratch (CB_TAB)
 //   accumulator_cb / output_cb             | CBs of the sums (int32 with the snap, else fp32) and of the bf16 rows
 //   row_bytes / row_tiles                  | bytes of a bf16 row / its tiles (flat 2 KB)
+//   rows_per_tile                          | tokens a sums tile: 2048 / row_bytes for a narrow row, else 1
 //   landing_slot_bytes                     | bytes of a landing slot (a row + its 32 B trailer, 64 B aligned)
 //   injection_slot_bytes                   | the same in the injection ring
 //   landing_slots_per_accumulator          | landing pool slots at each accumulator (carved per call)
@@ -32,7 +33,7 @@
 //   credits_received_offset, rows_sent_offset, credits_to_return_offset, misc_words_offset, row_headers_offset,
 //   rings_offset, ring_layouts_received_offset, ring_layouts_to_forward_offset, rows_sent_at_call_start_offset:
 //                                          | the state layout (combine_state_layout)
-//   return_credits_after_rows              | rows consumed from a source before its credits go back
+//   return_credits_after_rows              | pending credits that trigger a snapshot to the source
 //   idle_snapshot_rows / _age_cycles       | idle: credits go back after that many rows, or when the last snapshot is
 //                                          |   that many cycles old
 //   barrier_call_slot                      | the RISC's call-count slot of the zero gate's barrier
@@ -52,6 +53,7 @@ namespace combine_names {
 // ---- the combine's options (combine_options.hpp) ----
 inline constexpr const char* kAccumulatorsOnPorts = "accumulators_on_ports";
 inline constexpr const char* kPerChipAccumulatorTable = "per_chip_accumulator_table";
+inline constexpr const char* kEarlyRingCredits = "early_ring_credits";
 inline constexpr const char* kSharedLanding = "shared_landing";
 inline constexpr const char* kSharedLandingGrantsPerSource = "shared_landing_grants_per_source";
 inline constexpr const char* kSharedLandingGrantIdsOffset = "shared_landing_grant_ids_offset";
@@ -77,6 +79,7 @@ inline constexpr const char* kSyncCb = "sync_cb";
 // ---- shapes ----
 inline constexpr const char* kRowBytes = "row_bytes";
 inline constexpr const char* kRowTiles = "row_tiles";
+inline constexpr const char* kRowsPerTile = "rows_per_tile";
 // the router's top-k: the rows every real token gets, and so the rows after which an accumulator writes a token out
 inline constexpr const char* kTopK = "top_k";
 inline constexpr const char* kLandingSlotBytes = "landing_slot_bytes";
