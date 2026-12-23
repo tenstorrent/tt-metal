@@ -210,11 +210,11 @@ Two things to get right:
   supposed to be cheap; a shared-filesystem cache adds latency. Ranks on the same host may
   share that directory.
 
-With `tt_run`/`ttrun.py`, `TT_METAL_HOME` and `TT_METAL_CACHE` are forwarded to ranks, and
+With `tt-run`/`ttrun.py`, `TT_METAL_HOME` and `TT_METAL_CACHE` are forwarded to ranks, and
 the JIT server variables can be passed the same way:
 
 ```bash
-tt_run --rank-binding ranks.yaml \
+tt-run --rank-binding ranks.yaml \
   env TT_METAL_JIT_SERVER_ENABLE=1 \
       TT_METAL_JIT_SERVER_ENDPOINTS="$ENDPOINTS" \
       pytest -svv tests/...
