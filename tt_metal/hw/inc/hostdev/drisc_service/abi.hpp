@@ -16,7 +16,7 @@
 namespace tt::tt_metal::internal::drisc_service::abi {
 
 // Bump on any change to this file that the kernel and the host must agree on.
-inline constexpr uint32_t ABI_VERSION = 14;
+inline constexpr uint32_t ABI_VERSION = 15;
 
 // GDDR6 MC MPFE round-robin weight: 0 = hardware default, 1..7 = extra round-robin slots.
 // Only the bank's free-tile seat accesses MC registers (SYSIP-400 single-writer rule). It manages the MPFE ports of
@@ -90,8 +90,9 @@ static_assert(sizeof(KernelCommand) == 24);
 // addresses are byte offsets within that bank, its coords are unused, and its size must be a multiple of
 // LOCAL_SIZE_ALIGN. A batch may carry CMD_SINGLE and CMD_LOCAL entries.
 //
-// The kernel checks none of this. A command of size 0, or a batch that is empty, holds more than BATCH_MAX_COMMANDS
-// entries or holds a CMD_BATCH, is undefined: an empty batch stalls the client's slot for good.
+// The kernel checks none of this, and only the shape of a CMD_STREAM (StreamRefusal). A command of size 0, or a batch
+// that is empty, holds more than BATCH_MAX_COMMANDS entries or holds a CMD_BATCH, is undefined: an empty batch stalls
+// the client's slot for good.
 enum CommandKind : uint16_t {
     CMD_SINGLE = 0,
     CMD_BATCH = 1,
@@ -110,6 +111,19 @@ inline constexpr uint8_t STREAM_PIPE_DRAIN = 1u << 3;      // Drain pipe config_
 inline constexpr uint8_t STREAM_PIPE_WAIT_SIG = 1u << 4;   // Wait signal slot at recv_sent_l1_addr >= block_bytes
 
 inline constexpr uint8_t STREAM_OPT_NOC0 = 1u << 0;  // Route CMD_STREAM writes & SENT atomics via NIU0 (NOC0)
+
+// Why the kernel refused a CMD_STREAM. A refused stream moves nothing and never completes, so it stalls its own slot
+// until the client detaches; other slots keep running. DRAM addresses, strides and rotations are not checked.
+enum StreamRefusal : uint32_t {
+    STREAM_ACCEPTED = 0,
+    STREAM_REFUSED_FLAGS = 1,        // pipe_flags is 0
+    STREAM_REFUSED_RECEIVERS = 2,    // the pipe has no receiver, or more than STREAM_MAX_RECV
+    STREAM_REFUSED_BLOCK_BYTES = 3,  // block_bytes is 0, not a multiple of LOCAL_SIZE_ALIGN, or larger than the ring
+    STREAM_REFUSED_BLOCK_COUNT = 4,  // total_blocks is above STREAM_MAX_BLOCKS
+    STREAM_REFUSED_ROW_BYTES = 5,    // KRowMajor: row bytes are 0, unaligned, or do not divide block_bytes
+};
+inline constexpr uint32_t STREAM_REFUSED_SLOT_SHIFT = 8;
+inline constexpr uint32_t STREAM_MAX_BLOCKS = 0xFFFF;
 
 struct StreamDesc {
     uint64_t dram_src_base;                 // bank-local GDDR base offset
@@ -236,6 +250,8 @@ struct ServiceHeader {
     uint8_t mpfe_ports[MPFE_NUM_PORTS];
     // Kernel: MPFE_STATUS_* per port [0..2] on the free-tile seat; zero on seats with mpfe_ports == {0, 0, 0}.
     uint32_t mpfe_status[MPFE_NUM_PORTS];
+    // Kernel: the last CMD_STREAM it refused, as slot << STREAM_REFUSED_SLOT_SHIFT | StreamRefusal; 0 = none.
+    uint32_t stream_refused;
 };
 static_assert(offsetof(ServiceHeader, bank_size) == 24);
 static_assert(offsetof(ServiceHeader, noc2axi_niu_mask) == 38);
@@ -297,6 +313,8 @@ struct L1CommandBlockLayout {
         return base_addr + offsetof(L1CommandBlock, header) + offsetof(ServiceHeader, mpfe_status) +
                idx * sizeof(uint32_t);
     }
+    static constexpr uint32_t stream_refused_addr =
+        base_addr + offsetof(L1CommandBlock, header) + offsetof(ServiceHeader, stream_refused);
     static constexpr uint32_t slot_addr(uint32_t slot) {
         return base_addr + offsetof(L1CommandBlock, slots) + slot * sizeof(ClientSlot);
     }
