@@ -8,39 +8,21 @@ Usage:
     check_l1_ecc
 
 Description:
-    L1 memory error counts of the Blackhole Tensix tiles, one row per tile that has any. L1 is stored
-    as 16-byte words with an error correcting code: a single-bit error is corrected when the word is
-    read, a double-bit error is only detected, so it is uncorrected.
+    L1 memory error counts of the Blackhole Tensix tiles, one row per tile that has any. An uncorrected
+    (double-bit) error fails the check: wrong data was read from L1. Corrected (single-bit) errors are
+    shown and are not a failure.
 
-    The counts come from the tile's ECC_STATUS debug register. What that register shows depends on the
-    view selected in ECC_CTRL. Metal's firmware arms its L1 ECC halt at startup (the default on
-    Blackhole, off with TT_METAL_DISABLE_L1_ECC_HALT) and leaves the view with the L1 counts selected:
-    a double-bit count, a flag when that count wrapped, and a single-bit count. The firmware zeroes the
-    counts when it arms the halt and again whenever its handler dismisses a false error from the L1
-    rows that have no memory (3072 and up), so they cover the time since the last of those. This
-    script never selects a view, because that is a write to a register the firmware's interrupt
-    handler also writes. While a view without the counts is selected it reports no counts. The handler
-    selects such a view for a moment whenever it dismisses a false error, and clears the counts as it
-    leaves, so ECC_STATUS is read twice and the counts are used only if both reads agree.
+    The counts are read from ECC_STATUS, in the view the firmware leaves selected in ECC_CTRL when it
+    arms its L1 ECC halt. The script never selects a view itself. ECC_STATUS is read twice and used only
+    if both reads agree, because the firmware's handler selects another view for a moment when it
+    dismisses a false error.
 
-    The halt record is the BRISC firmware's l1_ecc_halt_slot variable. A firmware built without the
-    halt has no such variable: off Blackhole, or with the halt disabled, as it always is on a
-    simulator. The script then reports nothing and does not read the ECC registers. The view numbers
-    and the fields of both registers are read from the same ELF (hostdev/l1_ecc_halt_constants.h), so
-    the script needs a workload that Inspector knows.
+    A tile that the handler halted is reported as a failure. It is recognised by the reason in the
+    firmware's halt record (l1_ecc_halt_slot), and its counts and the place of the error come from that
+    record.
 
-    An uncorrected error fails the check: wrong data was read from L1. Corrected errors are shown and
-    are not a failure. Their count can include false errors from the rows without memory, so one count
-    on one tile is weak evidence and the same tile counting again in the next run is strong evidence
-    that its L1 is marginal.
-
-    With the halt armed, an uncorrected error interrupts BRISC. Its handler writes a halt record to L1
-    (a reason, the counts, and the bank and row of the error), stops the tile's NCRISC and stays in the
-    handler until the next device open, which zeroes the record. The script recognises a halted tile
-    as the host does, by the reason in that record, and reports it as a failure. The handler leaves a
-    view without the counts selected, so the counts and the place of the error are taken from the
-    record. A reason this script does not know is reported as a halt too. The L1 address in Halt
-    assumes the default L1 bank interleave, as the host's own message does.
+    A firmware built without the halt (off Blackhole, with TT_METAL_DISABLE_L1_ECC_HALT, or on a
+    simulator) has no halt record. The script then reports nothing and reads no ECC register.
 
 Owner:
     onenezicTT
