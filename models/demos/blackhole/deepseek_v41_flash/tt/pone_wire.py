@@ -2102,6 +2102,19 @@ class PoneBackend:
         cap = int(os.environ.get("DSV41_PFOPT_HIT_MAX", "0"))
         maxp = int(self.p.runtime.config.max_seq_len)
         period = c * PTS.RING // math.gcd(c, PTS.RING)
+        if ph_hit_budget_on():
+            # (DSV41_PH_HIT_BUDGET: every class x suffix pair in served-benefit order; _warm_hit_list stops at the budget. The > R pairs restore
+            # part A only (DSV41_PFINT_HIT_NOB_SUFFIX's rule, the key the served > R hits ask); they are the extras of the A/B switch
+            # DSV41_PH_KEYS_BASE_ONLY (the release plan captures <= R pairs only))
+            lo_h0 = (2 * (PD.lane_max() if PD.lane_on() else 0)) // 512 * 512 + 512
+            first = {}
+            for h in range(lo_h0, lo_h0 + period + 1, 512):
+                first.setdefault((h % c, h % PTS.RING if h % c else -1), h)
+            pairs = ph_budget_pairs(first, lambda h, n: n <= maxp and self._request_size(h, n) == c)
+            self._ph_extra_idx = {k for k, p in enumerate(pairs) if p[2] > 2688}
+            self._ph_nob = {p[2] for p in pairs if p[2] > 2688}
+            self._ph_budget = True
+            return [(h, n) for h, n, _ in pairs]
         hp = [v.strip() for v in os.environ.get("DSV41_PH_HIT_PAIRS", "").split(",") if v.strip()]
         if hp:
             # (lane rf-phost lever c, default off: the (start class, suffix) pairs to capture, in this order (served frequency of the eager
@@ -2185,11 +2198,28 @@ class PoneBackend:
         # whose APC record has no part B: its zone then starts at n - R, not at h, and its chunk replays the key with the decoder layers'
         # windows masked, which the part-B junk requests never capture
         nob = {int(v) for v in os.environ.get("DSV41_PFINT_HIT_NOB_SUFFIX", "").split(",") if v.strip()}
+        budget = stat == "main_hits" and getattr(self, "_ph_budget", False)
+        if budget:  # (DSV41_PH_HIT_BUDGET: the > R pairs part A only, as served)
+            nob |= set(getattr(self, "_ph_nob", ()))
+        b_margin = float(os.environ.get("DSV41_PH_DRAM_MARGIN", "66"))
+        b_key = float(os.environ.get("DSV41_PH_KEY_MIB", "1.9"))
+        b_cap = float(os.environ.get("DSV41_PH_HIT_MAX_MIB", "0"))
+        b_dram0, b_why, b_keys0 = (
+            self._dram_free_mib(),
+            None,
+            len(getattr(getattr(self.p.runtime, "ptraces", None), "traces", {}) or {}),
+        )
         mib0 = self._trace_mib()
         ran = 0
         extra = getattr(self, "_ph_extra_idx", set()) if stat == "main_hits" else set()
         ts_ = getattr(self.p.runtime, "ptraces", None)
         for k, (h, n) in enumerate(hits):
+            if budget and getattr(self.p.runtime, "ptrace_capture", False):
+                b_why = ph_budget_stop(self._trace_free_mib(), self._dram_free_mib(), b_key, free_min or 0.0, b_margin,
+                                       self._trace_mib() - mib0, b_cap)  # fmt: skip
+                if b_why is not None:
+                    self.log(f"pone wire: {label}: hit budget stop before pair {k} of {len(hits)} ({h} x {n}): {b_why}")
+                    break
             keys0 = set(ts_.traces) if (k in extra and ts_ is not None) else None
             mibk = self._trace_mib()
             if free_min is not None and self._trace_free_mib() < free_min:
@@ -2249,9 +2279,24 @@ class PoneBackend:
                     f"pone wire: {label}: extra pair {h} x {n}: {len(new)} keys, {self._trace_mib() - mibk:.2f} MiB/bank"
                 )
         mib1 = self._trace_mib()
+        if budget and getattr(self.p.runtime, "ptrace_capture", False):
+            nk = len(getattr(getattr(self.p.runtime, "ptraces", None), "traces", {}) or {}) - b_keys0
+            self.log(
+                f"pone wire: hit budget: captured {ran} of {len(hits)} pairs ({nk} keys, extras {len([x for x in extra if x < ran])}), skipped "
+                f"{len(hits) - ran} ({b_why or 'none'}); trace region {mib1 - mib0:.1f} MiB/bank used, free {self._trace_free_mib():.1f}; DRAM free "
+                f"{b_dram0:.1f} -> {self._dram_free_mib():.1f} MiB/bank (margin {b_margin}, cap {b_cap or 'none'})"
+            )
         self.stats[stat] = dict(requests=ran, trace_mib_bank=(mib0, mib1))
         self.log(f"pone wire: {label} {ran} (h x n {hits[:ran]}); trace region {mib0:.1f} -> {mib1:.1f} MiB/bank")
         return ran
+
+    def _dram_free_mib(self):
+        """the DRAM's free MiB a bank (inf where it cannot be read)"""
+        try:
+            tt = self.tt
+            return float(tt.get_memory_view(self.md, tt.BufferType.DRAM).total_bytes_free_per_bank) / 2**20
+        except Exception:  # noqa: BLE001
+            return float("inf")
 
     def _trace_free_mib(self):
         """the trace region's free MiB a DRAM bank (inf where it cannot be read: no stop)"""
@@ -2335,6 +2380,15 @@ class PoneBackend:
                 self._trace_b_requests()
             )  # (perf-trace's c7 list: the 5120 finals incl. +pin, the lane's r0 / r64 keys)
             sizes += self._lane_requests()  # (the 1024 lane's zone / zone_p_cold keys, each request one lane chunk)
+        if ph_hit_budget_on() and self._dram_free_mib() < float(os.environ.get("DSV41_PH_DRAM_MARGIN", "66")):
+            # (DSV41_PH_HIT_BUDGET: below the capture pass's measured transient the pass would run out of DRAM (c16: 59.2 MiB/bank free, OOM in its
+            # first request): no P chunk trace this boot, loudly; P runs eager, the server still comes up)
+            self.log(
+                f"pone wire: WARNING: DRAM free {self._dram_free_mib():.1f} < DSV41_PH_DRAM_MARGIN "
+                f"{os.environ.get('DSV41_PH_DRAM_MARGIN', '66')} MiB/bank: P's chunk traces skipped (lower the trace region)"
+            )
+            pt.freeze()
+            return None
         rt.ptrace_capture = True
         p0 = self.stats.get("parks", 0)
         # (PONE_WIRE_CAPTURE_RESUME=1, default off until its device check: the capture's junk request parks / unparks so the resumed class
@@ -2602,6 +2656,102 @@ class PoneBackend:
         finally:
             self.engram = eng
         return time.perf_counter() - t0
+
+
+# ---- DSV41_PH_HIT_BUDGET (lane rf-phost, default off): the main size's hit-final traces captured by DRAM budget, in served-benefit order ----------
+# The demand share of each hit final's (start class q = h % 5120, ring r = h % 192 (-1 for q = 0), suffix class) among the AgentX hit finals:
+# 2000 = a suffix <= R with the decoder windows restored (part B record), 3300 = a suffix > R whose hit restores part A only (decoder windows
+# masked: the key the served > R hits ask). Source: DSV41_PH_TL timelines of served AgentX runs, B=8 r2_b8 and B=16 r3_b16 (every asked key,
+# traced or not), the two B's shares averaged. A pair's benefit is its share x (eager - traced wall), the same saving for every pair, and every
+# pair costs the same trace region (~1.73 MiB/bank with its +fin [M c16e]): the order is the share's.
+PH_HIT_PRIOR = {
+    (0, -1, 2000): 0.0805,
+    (0, -1, 3300): 0.0496,
+    (4096, 64, 2000): 0.0368,
+    (4096, 0, 2000): 0.0358,
+    (3072, 64, 2000): 0.0341,
+    (1024, 128, 2000): 0.0304,
+    (512, 128, 2000): 0.0301,
+    (2560, 128, 2000): 0.0280,
+    (3072, 128, 2000): 0.0257,
+    (4608, 0, 3300): 0.0243,
+    (3072, 128, 3300): 0.0243,
+    (4608, 64, 2000): 0.0236,
+    (3072, 0, 2000): 0.0207,
+    (1536, 0, 2000): 0.0198,
+    (4096, 128, 2000): 0.0195,
+    (2048, 64, 2000): 0.0189,
+    (4608, 0, 2000): 0.0186,
+    (512, 64, 2000): 0.0183,
+    (4608, 64, 3300): 0.0180,
+    (2560, 0, 2000): 0.0176,
+    (3072, 0, 3300): 0.0175,
+    (1536, 64, 2000): 0.0174,
+    (4096, 64, 3300): 0.0173,
+    (2048, 0, 2000): 0.0172,
+    (2048, 0, 3300): 0.0168,
+    (512, 64, 3300): 0.0168,
+    (3584, 64, 3300): 0.0164,
+    (1024, 0, 2000): 0.0159,
+    (1536, 64, 3300): 0.0153,
+    (3584, 0, 2000): 0.0147,
+    (2560, 64, 2000): 0.0147,
+    (1536, 128, 2000): 0.0143,
+    (2560, 128, 3300): 0.0143,
+    (2048, 128, 3300): 0.0136,
+    (3584, 64, 2000): 0.0133,
+    (2560, 0, 3300): 0.0129,
+    (2048, 128, 2000): 0.0126,
+    (512, 0, 2000): 0.0106,
+    (512, 0, 3300): 0.0106,
+    (3584, 0, 3300): 0.0104,
+    (3584, 128, 2000): 0.0104,
+    (2560, 64, 3300): 0.0104,
+    (3584, 128, 3300): 0.0103,
+    (1536, 128, 3300): 0.0102,
+    (1024, 64, 3300): 0.0101,
+    (2048, 64, 3300): 0.0096,
+    (1024, 0, 3300): 0.0096,
+    (4608, 128, 3300): 0.0094,
+    (3072, 64, 3300): 0.0091,
+    (1536, 0, 3300): 0.0075,
+    (1024, 64, 2000): 0.0074,
+    (4096, 0, 3300): 0.0073,
+    (4096, 128, 3300): 0.0067,
+    (4608, 128, 2000): 0.0059,
+    (1024, 128, 3300): 0.0057,
+    (512, 128, 3300): 0.0034,
+}
+
+
+def ph_hit_budget_on() -> bool:
+    return os.environ.get("DSV41_PH_HIT_BUDGET", "0") == "1"
+
+
+def ph_budget_pairs(first, fits, prior=None, suffixes=(2000, 3300)):
+    """the hit requests [(h, n, suffix)] of every class in ``first`` ({(q, r): its first h of the scan}) and suffix, highest prior first (ties:
+    scan order, the smaller suffix first); ``fits(h, n)``: the pair runs at the main size and fits P's slot"""
+    prior = PH_HIT_PRIOR if prior is None else prior
+    order = []
+    for k, (cls, h) in enumerate(first.items()):
+        for j, sx in enumerate(suffixes):
+            if fits(h, h + sx):
+                order.append((-float(prior.get((int(cls[0]), int(cls[1]), int(sx)), 0.0)), k, j, int(h), int(sx)))
+    order.sort()
+    return [(h, h + sx, sx) for _, _, _, h, sx in order]
+
+
+def ph_budget_stop(trace_free, dram_free, key_mib, free_min, margin, used, cap):
+    """why the next hit pair is not captured (None: capture it): the trace region would fall below ``free_min`` after a pair of ``key_mib``,
+    the DRAM free is below the capture pass's transient ``margin`` (MiB a bank), or the pairs would pass the ``cap`` (MiB a bank, 0 = none)
+    """
+    if float(trace_free) - float(key_mib) < float(free_min):
+        return f"trace region free {float(trace_free):.1f} - {float(key_mib):.2f} < {float(free_min):.1f} MiB/bank"
+    if float(dram_free) < float(margin):
+        return f"DRAM free {float(dram_free):.1f} < margin {float(margin):.1f} MiB/bank"
+    if float(cap) > 0 and float(used) + float(key_mib) > float(cap):
+        return f"cap {float(cap):.1f} MiB/bank reached ({float(used):.1f} used)"
+    return None
 
 
 def apc_halo_send_mode() -> str:
