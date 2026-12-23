@@ -2,13 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quasar 2.0 eltwise binary: in0 (A), in1 (B) -> add / sub / mul -> Dest -> pack -> out0, using only the id-free
-// 2.0 compute API (explicit Dest sections; the ops take Dest inside them).
+// 2.0 eltwise binary (Quasar and Blackhole): in0 (A), in1 (B) -> add / sub / mul -> Dest -> pack -> out0, using only
+// the id-free 2.0 compute API (explicit Dest sections; the ops take Dest inside them).
 //
 // Compile-time args: num_tiles, tiles_per_section (every section is one *_block<T, 1>; no tails, so num_tiles must
 // divide evenly), op (0 add, 1 sub, 2 mul; broadcast, tiles_per_section 1: 3 sub COL, 4 mul COL, 5 mul ROW,
-// 6 unary ROW, 7 unary COL), mode: 0 = one run, 6 = client switch (copy of A for 3
-// sections, binary 5, copy 3), 7 = two DFB sets (A op B -> out0 then B op A -> out1, num_tiles / 2 each).
+// 6 unary ROW, 7 unary COL, 8 mul SCALAR; 9, Blackhole, tiles_per_section 1: add with Dest reuse, Dest = copy of A,
+// then Dest + B), mode: 0 = one run, 6 = client switch (copy of A for 3 sections, binary 5, copy 3), 7 = two DFB sets
+// (A op B -> out0 then B op A -> out1, num_tiles / 2 each), tile: 1 = the tile forms (add / sub / mul_tiles,
+// any_tiles_bcast and pack_tile per tile, and on Blackhole the one-operand inits) instead of the block forms.
 
 #include <cstdint>
 
@@ -27,57 +29,99 @@ namespace ex = ckernel::experimental;
 
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
 constexpr std::uint32_t OP = get_arg(args::op);
-static_assert(OP < 3 || TPS == 1, "broadcast ops run one tile per section");
+constexpr bool TILE = get_arg(args::tile) != 0;
+static_assert(OP < 3 || TPS == 1, "broadcast and Dest-reuse ops run one tile per section");
+constexpr EltwiseBinaryType BIN =
+    OP == 0 ? EltwiseBinaryType::ELWADD : (OP == 1 || OP == 3 ? EltwiseBinaryType::ELWSUB : EltwiseBinaryType::ELWMUL);
+constexpr BroadcastType BCAST =
+    OP == 8 ? BroadcastType::SCALAR : (OP == 5 || OP == 6 ? BroadcastType::ROW : BroadcastType::COL);  // OP >= 3
+
+template <typename A, typename B>
+void binary_init(A a, [[maybe_unused]] B b) {
+    if constexpr (OP == 6 || OP == 7) {
+        ex::unary_bcast_init<BCAST>(a);
+    } else if constexpr (OP == 9) {
+        // Dest reuse: inited per tile, after the copy that seeds Dest.
+    }
+#ifndef ARCH_QUASAR  // the one-operand inits are Blackhole-only: Quasar needs operand B at init
+    else if constexpr (TILE && OP == 0) {
+        ex::add_init(a);
+    } else if constexpr (TILE && OP == 1) {
+        ex::sub_init(a);
+    } else if constexpr (TILE && OP == 2) {
+        ex::mul_init(a);
+    } else if constexpr (TILE) {
+        ex::bcast_init<BIN, BCAST>(a);
+    }
+#endif
+    else if constexpr (OP == 0) {
+        ex::add_init(a, b);
+    } else if constexpr (OP == 1) {
+        ex::sub_init(a, b);
+    } else if constexpr (OP == 2) {
+        ex::mul_init(a, b);
+    } else {
+        ex::bcast_init<BIN, BCAST>(a, b);
+    }
+}
+
+// One Dest section: TPS tiles of A op B into Dest[0 .. TPS).
+template <typename A, typename B>
+void binary_op(A a, [[maybe_unused]] B b) {
+    if constexpr (OP == 6 || OP == 7) {
+        ex::unary_bcast_tile<BCAST>(a, 0);
+    } else if constexpr (OP == 9) {
+#ifndef ARCH_QUASAR
+        ex::copy_src_to_dest_init(a);
+        ex::copy_src_to_dest_block<1, 1>(a, 0);
+        ex::add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(b);
+        ex::add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(b, 0, 0);
+#endif
+    } else if constexpr (TILE) {
+        for (std::uint32_t i = 0; i < TPS; ++i) {
+            if constexpr (OP == 0) {
+                ex::add_tiles(a, b, i, i, i);
+            } else if constexpr (OP == 1) {
+                ex::sub_tiles(a, b, i, i, i);
+            } else if constexpr (OP == 2) {
+                ex::mul_tiles(a, b, i, i, i);
+            } else {
+                ex::any_tiles_bcast<BIN, BCAST>(a, b, i, i, i);
+            }
+        }
+    } else if constexpr (OP == 0) {
+        ex::add_block<TPS, 1>(a, b, 0, 0);
+    } else if constexpr (OP == 1) {
+        ex::sub_block<TPS, 1>(a, b, 0, 0);
+    } else if constexpr (OP == 2) {
+        ex::mul_block<TPS, 1>(a, b, 0, 0);
+    } else if constexpr (OP == 3) {
+        ex::sub_tiles_bcast<BCAST>(a, b, 0, 0, 0);
+    } else {
+        ex::mul_tiles_bcast<BCAST>(a, b, 0, 0, 0);
+    }
+}
 
 template <std::uint32_t NumTiles, typename A, typename B, typename Out, typename Dfb>
 void binary_sections(Dfb& a, Dfb& b, Dfb& out) {
     static_assert(NumTiles % TPS == 0, "no tails: tiles_per_section must divide the tile count");
-    auto init = [&] {
-        if constexpr (OP == 0) {
-            ex::add_init(a.template front<A>(), b.template front<B>());
-        } else if constexpr (OP == 1) {
-            ex::sub_init(a.template front<A>(), b.template front<B>());
-        } else if constexpr (OP == 2) {
-            ex::mul_init(a.template front<A>(), b.template front<B>());
-        } else if constexpr (OP == 3) {
-            ex::bcast_init<EltwiseBinaryType::ELWSUB, BroadcastType::COL>(a.template front<A>(), b.template front<B>());
-        } else if constexpr (OP == 4) {
-            ex::bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL>(a.template front<A>(), b.template front<B>());
-        } else if constexpr (OP == 5) {
-            ex::bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::ROW>(a.template front<A>(), b.template front<B>());
-        } else if constexpr (OP == 6) {
-            ex::unary_bcast_init<BroadcastType::ROW>(a.template front<A>());
-        } else {
-            ex::unary_bcast_init<BroadcastType::COL>(a.template front<A>());
-        }
-        ex::pack_init(out.template back<Out>());
-    };
-    init();
+    binary_init(a.template front<A>(), b.template front<B>());
+    ex::pack_init(out.template back<Out>());
     for (std::uint32_t done = 0; done < NumTiles; done += TPS) {
         a.wait_front(TPS);
         b.wait_front(TPS);
         out.reserve_back(TPS);
         ckernel::tile_regs_acquire();
-        if constexpr (OP == 3) {
-            ex::sub_tiles_bcast<BroadcastType::COL>(a.template front<A>(), b.template front<B>(), 0, 0, 0);
-        } else if constexpr (OP == 4) {
-            ex::mul_tiles_bcast<BroadcastType::COL>(a.template front<A>(), b.template front<B>(), 0, 0, 0);
-        } else if constexpr (OP == 5) {
-            ex::mul_tiles_bcast<BroadcastType::ROW>(a.template front<A>(), b.template front<B>(), 0, 0, 0);
-        } else if constexpr (OP == 6) {
-            ex::unary_bcast_tile<BroadcastType::ROW>(a.template front<A>(), 0);
-        } else if constexpr (OP == 7) {
-            ex::unary_bcast_tile<BroadcastType::COL>(a.template front<A>(), 0);
-        } else if constexpr (OP == 0) {
-            ex::add_block<TPS, 1>(a.template front<A>(), b.template front<B>(), 0, 0);
-        } else if constexpr (OP == 1) {
-            ex::sub_block<TPS, 1>(a.template front<A>(), b.template front<B>(), 0, 0);
-        } else {
-            ex::mul_block<TPS, 1>(a.template front<A>(), b.template front<B>(), 0, 0);
-        }
+        binary_op(a.template front<A>(), b.template front<B>());
         ckernel::tile_regs_commit();
         ckernel::tile_regs_wait();
-        ex::pack_block<TPS, 1>(out.template back<Out>(), 0);
+        if constexpr (TILE) {
+            for (std::uint32_t i = 0; i < TPS; ++i) {
+                ex::pack_tile(out.template back<Out>(), i, i);
+            }
+        } else {
+            ex::pack_block<TPS, 1>(out.template back<Out>(), 0);
+        }
         ckernel::tile_regs_release();
         out.push_back(TPS);
         a.pop_front(TPS);

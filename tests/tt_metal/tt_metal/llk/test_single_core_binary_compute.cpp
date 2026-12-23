@@ -41,7 +41,6 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include "single_core_compute_runners.hpp"
 
 namespace tt::tt_metal {
 
@@ -1417,83 +1416,5 @@ INSTANTIATE_TEST_SUITE_P(
         const std::string name = fmt::format("{}", info.param);
         return name.substr(name.rfind(':') + 1);
     });
-
-// ============================================================================
-// Id-free (2.0) eltwise binary ADD family, validated against a C++ host golden (elementwise A + B in
-// bfloat16), not a legacy kernel. Covers plain add, blocked add (blocks of 4), and dest-reuse add (seed
-// DST with A then fold B in). All Float16_b, tolerance is_close(rtol=0.0155). Runs on Blackhole (BH-only API).
-// ============================================================================
-namespace {
-// Host golden: elementwise A + B for two packed Float16_b tile vectors.
-std::vector<std::uint32_t> host_binary_add_golden(
-    const std::vector<std::uint32_t>& src0, const std::vector<std::uint32_t>& src1) {
-    auto a = tt::test_utils::unpack_vector<bfloat16, std::uint32_t>(src0);
-    auto b = tt::test_utils::unpack_vector<bfloat16, std::uint32_t>(src1);
-    TT_FATAL(a.size() == b.size(), "host_binary_add_golden: operand size mismatch");
-    std::vector<bfloat16> out(a.size());
-    for (size_t i = 0; i < a.size(); ++i) {
-        out[i] = bfloat16(static_cast<float>(a[i]) + static_cast<float>(b[i]));
-    }
-    return tt::test_utils::pack_vector<std::uint32_t, bfloat16>(out);
-}
-
-void expect_binary_add_matches_golden(
-    const std::vector<std::uint32_t>& result,
-    const std::vector<std::uint32_t>& src0,
-    const std::vector<std::uint32_t>& src1) {
-    auto golden = host_binary_add_golden(src0, src1);
-    EXPECT_EQ(golden.size(), result.size());
-    bool close = tt::test_utils::is_close_packed_vectors<bfloat16, std::uint32_t>(
-        result, golden, [](const bfloat16& a, const bfloat16& b) { return tt::test_utils::is_close(a, b, 0.0155f); });
-    EXPECT_TRUE(close);
-}
-}  // namespace
-
-TEST_F(LLKBlackholeSingleCardFixture, TensixBinaryAddIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 64;
-    auto src0 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto src1 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/7, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_binary(
-        *this->devices_.at(0),
-        src0,
-        src1,
-        num_tiles,
-        "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_binary_add_idfree.cpp");
-    expect_binary_add_matches_golden(result, src0, src1);
-}
-
-TEST_F(LLKBlackholeSingleCardFixture, TensixBinaryAddBlockIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 64;  // multiple of the 4-tile block
-    auto src0 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto src1 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/7, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_binary(
-        *this->devices_.at(0),
-        src0,
-        src1,
-        num_tiles,
-        "tests/tt_metal/tt_metal/test_kernels/compute/binary_add_block_2_0.cpp",
-        /*compute_defines=*/{},
-        /*cb_depth_tiles=*/num_tiles);
-    expect_binary_add_matches_golden(result, src0, src1);
-}
-
-TEST_F(LLKBlackholeSingleCardFixture, TensixBinaryReuseDestIdFreeGolden) {
-    constexpr std::uint32_t num_tiles = 64;
-    auto src0 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto src1 = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/7, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_binary(
-        *this->devices_.at(0),
-        src0,
-        src1,
-        num_tiles,
-        "tests/tt_metal/tt_metal/test_kernels/compute/binary_reuse_dest_2_0.cpp");
-    expect_binary_add_matches_golden(result, src0, src1);
-}
 
 }  // namespace tt::tt_metal

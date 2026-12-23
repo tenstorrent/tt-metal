@@ -2,11 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quasar 2.0 compute API eltwise binary (add / sub / mul) over the Dest-sync cases S1-S8 (Phase 1 matrix):
+// 2.0 compute API eltwise binary (add / sub / mul) over the Dest-sync cases S1-S8 (Phase 1 matrix):
 // SyncHalf/SyncFull x 16/32-bit Dest. S6 switches SrcA datacopy (copy_src_to_dest) <-> add mid-kernel. Checked per
 // element against a host reference (rtol/atol 0.02); outputs start as a sentinel. Formats (S1 add and mul): both
 // operands in MxFp8P / MxFp8R / Float32, at 16- and 32-bit Dest. S1 add Float32 -> Float32 at 32-bit Dest checks
-// Tf32 Src precision (atol 2.5e-3; a bf16 Src misses it). Test names: <S>_<op>_<sync>_<dest>[_<format>][_f32out].
+// Tf32 Src precision (atol 2.5e-3; a bf16 Src misses it). _tile: S2 through the tile forms (add / sub / mul_tiles and
+// pack_tile per tile; on Blackhole after the one-operand add / sub / mul_init(a)).
+// Test names: <S>_<op>_<sync>_<dest>[_<format>][_f32out][_tile].
+// Quasar2_0 runs every case. Blackhole2_0 runs the SyncHalf cases and S2 at SyncFull (all three ops on S1 and S2, add
+// on the rest), minus what Blackhole does not take: a second output (S7: a third data movement kernel on the core), MX
+// operands, and a Float32 FPU operand at a 32-bit Dest (bh_fpu_operand). Blackhole only: add_reuse_dest (S1 with
+// Dest = copy of A, then add_reuse_dest_tiles<DEST_TO_SRCA>(B)).
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -17,19 +23,21 @@ using namespace compute_api_2_0;
 
 struct BinaryCase {
     std::uint32_t s;   // sync case S1..S8
-    std::uint32_t op;  // 0 add, 1 sub, 2 mul
+    std::uint32_t op;  // 0 add, 1 sub, 2 mul, 3 add with Dest reuse (Blackhole)
     bool full_sync;
     bool fp32;
     tt::DataFormat fmt = tt::DataFormat::Float16_b;  // A and B L1 format
     bool f32_out = false;                            // Float32 output (fp32 Dest only), tight tolerance
+    bool tile = false;                               // the tile forms instead of the block forms
 };
 
-constexpr const char* OP_NAMES[] = {"add", "sub", "mul"};
+constexpr const char* OP_NAMES[] = {"add", "sub", "mul", "add_reuse_dest"};
+constexpr std::uint32_t KERNEL_OPS[] = {0, 1, 2, 9};  // op in eltwise_binary_compute_api_2_0.cpp
 
 std::string binary_case_name(const ::testing::TestParamInfo<BinaryCase>& info) {
     const BinaryCase& c = info.param;
     return "S" + std::to_string(c.s) + "_" + (c.s == 6 ? "chain" : OP_NAMES[c.op]) + (c.full_sync ? "_full" : "_half") +
-           (c.fp32 ? "_fp32" : "_fp16b") + fmt_suffix(c.fmt) + (c.f32_out ? "_f32out" : "");
+           (c.fp32 ? "_fp32" : "_fp16b") + fmt_suffix(c.fmt) + (c.f32_out ? "_f32out" : "") + (c.tile ? "_tile" : "");
 }
 
 std::vector<BinaryCase> binary_cases() {
@@ -55,22 +63,33 @@ std::vector<BinaryCase> binary_cases() {
         }
     }
     cases.push_back({1, 0, false, true, tt::DataFormat::Float32, true});
+    for (std::uint32_t op = 0; op < 3; ++op) {
+        cases.push_back({.s = 2, .op = op, .full_sync = false, .fp32 = false, .tile = true});
+    }
+    return cases;
+}
+
+// The cases Blackhole runs (see the header comment).
+std::vector<BinaryCase> bh_binary_cases() {
+    std::vector<BinaryCase> cases;
+    for (const BinaryCase& c : binary_cases()) {
+        if (c.s != 7 && bh_fpu_operand(c.fmt, c.fp32) && (!c.full_sync || c.s == 2) && (c.op == 0 || c.s <= 2)) {
+            cases.push_back(c);
+        }
+    }
+    cases.push_back({1, 3, false, false});
     return cases;
 }
 
 float binary_ref(std::uint32_t op, float a, float b) {
     switch (op) {
-        case 0: return a + b;
         case 1: return a - b;
-        default: return a * b;
+        case 2: return a * b;
+        default: return a + b;  // add, add with Dest reuse
     }
 }
 
-class Quasar2_0EltwiseBinary : public LLKQuasarMeshDeviceSingleCardFixture,
-                               public ::testing::WithParamInterface<BinaryCase> {};
-
-TEST_P(Quasar2_0EltwiseBinary, Run) {
-    const BinaryCase& c = GetParam();
+void run_binary_case(distributed::MeshDevice& device, const BinaryCase& c) {
     const std::uint32_t cap = dest_capacity(c.full_sync, c.fp32);
     std::uint32_t tps = 1, n = 32, mode = 0;
     switch (c.s) {
@@ -109,7 +128,8 @@ TEST_P(Quasar2_0EltwiseBinary, Run) {
         io.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_binary_compute_api_2_0.cpp";
         io.fp32_dest = c.fp32;
         io.full_sync = c.full_sync;
-        io.ct_args = {{"num_tiles", n}, {"tiles_per_section", tps}, {"op", c.op}, {"mode", mode}};
+        io.ct_args = {
+            {"num_tiles", n}, {"tiles_per_section", tps}, {"op", KERNEL_OPS[c.op]}, {"mode", mode}, {"tile", c.tile}};
         const Operand oa = random_operand(c.fmt, n, 1000 + 100 * c.s + 10 * run + c.op);
         const Operand ob = random_operand(c.fmt, b_tiles, 2000 + 100 * c.s + run);
         io.inputs = {oa.l1, ob.l1};
@@ -148,7 +168,7 @@ TEST_P(Quasar2_0EltwiseBinary, Run) {
             io.out_tiles.push_back(w.size() / TILE_ELEMS);
             io.out_depth.push_back(2 * tps);
         }
-        const std::vector<Tiles> outs = run_program(*this->devices_.at(0), io);
+        const std::vector<Tiles> outs = run_program(device, io);
         if (c.f32_out) {
             // Float32 out: (lo, hi) halves. Tf32 inputs in [-1, 1) are off by < 2^-10 each; bf16 by up to 2^-7.
             const Tiles& got = outs[0];
@@ -167,29 +187,44 @@ TEST_P(Quasar2_0EltwiseBinary, Run) {
     }
 }
 
+class Quasar2_0EltwiseBinary : public LLKQuasarMeshDeviceSingleCardFixture,
+                               public ::testing::WithParamInterface<BinaryCase> {};
+
+TEST_P(Quasar2_0EltwiseBinary, Run) { run_binary_case(*this->devices_.at(0), GetParam()); }
+
 INSTANTIATE_TEST_SUITE_P(Quasar2_0, Quasar2_0EltwiseBinary, ::testing::ValuesIn(binary_cases()), binary_case_name);
 
+class Blackhole2_0EltwiseBinary : public LLKBlackholeSingleCardFixture,
+                                  public ::testing::WithParamInterface<BinaryCase> {};
+
+TEST_P(Blackhole2_0EltwiseBinary, Run) { run_binary_case(*this->devices_.at(0), GetParam()); }
+
+INSTANTIATE_TEST_SUITE_P(
+    Blackhole2_0, Blackhole2_0EltwiseBinary, ::testing::ValuesIn(bh_binary_cases()), binary_case_name);
+
 // Broadcast (bcast.h), SyncHalf, one tile per section, 16-bit Dest (and unary ROW / COL, mul COL at 32-bit Dest). op: 3
-// sub COL, 4 mul COL, 5 mul ROW (binary: A op B[r][0] / B[0][c]); 6 unary ROW, 7 unary COL (A[0][c] / A[r][0]; in1 is
-// consumed but unused). Formats: mul COL on MxFp8P, unary ROW on Float32 (both inputs in that format).
-constexpr const char* BCAST_NAMES[] = {"sub_col", "mul_col", "mul_row", "unary_row", "unary_col"};
+// sub COL, 4 mul COL, 5 mul ROW, 8 mul SCALAR (binary: A op B[r][0] / B[0][c] / B[0][0]); 6 unary ROW, 7 unary COL
+// (A[0][c] / A[r][0]; in1 is consumed but unused; Float16_b is checked bit-exact). Formats: mul COL on MxFp8P, unary
+// ROW on Float32 (both inputs in that format). _tile: mul COL / ROW / SCALAR through any_tiles_bcast and pack_tile (on
+// Blackhole after the one-operand bcast_init(a)). Blackhole2_0 runs every case but the MX one and Float32 at a 32-bit
+// Dest.
+constexpr const char* BCAST_NAMES[] = {"sub_col", "mul_col", "mul_row", "unary_row", "unary_col", "mul_scalar"};
 
 struct BcastCase {
     std::uint32_t op;
     tt::DataFormat fmt = tt::DataFormat::Float16_b;
     bool fp32 = false;  // 32-bit Dest
+    bool tile = false;  // the tile forms
 };
 
-class Quasar2_0Bcast : public LLKQuasarMeshDeviceSingleCardFixture, public ::testing::WithParamInterface<BcastCase> {};
-
-TEST_P(Quasar2_0Bcast, Run) {
-    const std::uint32_t op = GetParam().op;
-    const tt::DataFormat fmt = GetParam().fmt;
+void run_bcast_case(distributed::MeshDevice& device, const BcastCase& bc) {
+    const std::uint32_t op = bc.op;
+    const tt::DataFormat fmt = bc.fmt;
     const std::uint32_t n = 8;
     ProgramIo io;
     io.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_binary_compute_api_2_0.cpp";
-    io.ct_args = {{"num_tiles", n}, {"tiles_per_section", 1}, {"op", op}, {"mode", 0}};
-    io.fp32_dest = GetParam().fp32;
+    io.ct_args = {{"num_tiles", n}, {"tiles_per_section", 1}, {"op", op}, {"mode", 0}, {"tile", bc.tile}};
+    io.fp32_dest = bc.fp32;
     const Operand oa = random_operand(fmt, n, 3000 + op);
     const Operand ob = random_operand(fmt, n, 4000 + op);
     io.inputs = {oa.l1, ob.l1};
@@ -213,7 +248,8 @@ TEST_P(Quasar2_0Bcast, Run) {
                     case 4: v = x * at(b, r, 0); break;
                     case 5: v = x * at(b, 0, c); break;
                     case 6: v = at(a, 0, c); break;
-                    default: v = at(a, r, 0); break;
+                    case 7: v = at(a, r, 0); break;
+                    default: v = x * at(b, 0, 0); break;
                 }
                 w[t * TILE_ELEMS + tile_elem(r, c)] = v;
             }
@@ -221,13 +257,19 @@ TEST_P(Quasar2_0Bcast, Run) {
     }
     io.out_tiles = {n};
     io.out_depth = {2};
-    const std::vector<Tiles> outs = run_program(*this->devices_.at(0), io);
+    const std::vector<Tiles> outs = run_program(device, io);
+    if ((op == 6 || op == 7) && fmt == tt::DataFormat::Float16_b) {
+        Tiles want(w.size());
+        std::transform(w.begin(), w.end(), want.begin(), float_to_bf16);  // a copy: exact
+        EXPECT_TRUE(tiles_equal(outs[0], want));
+        return;
+    }
     EXPECT_TRUE(tiles_close(outs[0], w, 0.02f, 0.02f));
 }
 
 std::vector<BcastCase> bcast_cases() {
     std::vector<BcastCase> cases;
-    for (std::uint32_t op = 3; op < 8; ++op) {
+    for (std::uint32_t op = 3; op <= 8; ++op) {
         cases.push_back({op});
     }
     cases.push_back({4, tt::DataFormat::MxFp8P});
@@ -235,14 +277,38 @@ std::vector<BcastCase> bcast_cases() {
     for (std::uint32_t op : {4u, 6u, 7u}) {
         cases.push_back({op, tt::DataFormat::Float16_b, true});
     }
+    for (std::uint32_t op : {4u, 5u, 8u}) {
+        cases.push_back({.op = op, .tile = true});
+    }
     return cases;
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    Quasar2_0, Quasar2_0Bcast, ::testing::ValuesIn(bcast_cases()), [](const ::testing::TestParamInfo<BcastCase>& info) {
-        return std::string(BCAST_NAMES[info.param.op - 3]) + fmt_suffix(info.param.fmt) +
-               (info.param.fp32 ? "_fp32" : "");
-    });
+std::vector<BcastCase> bh_bcast_cases() {
+    std::vector<BcastCase> cases;
+    for (const BcastCase& c : bcast_cases()) {
+        if (bh_fpu_operand(c.fmt, c.fp32)) {
+            cases.push_back(c);
+        }
+    }
+    return cases;
+}
+
+std::string bcast_case_name(const ::testing::TestParamInfo<BcastCase>& info) {
+    return std::string(BCAST_NAMES[info.param.op - 3]) + fmt_suffix(info.param.fmt) + (info.param.fp32 ? "_fp32" : "") +
+           (info.param.tile ? "_tile" : "");
+}
+
+class Quasar2_0Bcast : public LLKQuasarMeshDeviceSingleCardFixture, public ::testing::WithParamInterface<BcastCase> {};
+
+TEST_P(Quasar2_0Bcast, Run) { run_bcast_case(*this->devices_.at(0), GetParam()); }
+
+INSTANTIATE_TEST_SUITE_P(Quasar2_0, Quasar2_0Bcast, ::testing::ValuesIn(bcast_cases()), bcast_case_name);
+
+class Blackhole2_0Bcast : public LLKBlackholeSingleCardFixture, public ::testing::WithParamInterface<BcastCase> {};
+
+TEST_P(Blackhole2_0Bcast, Run) { run_bcast_case(*this->devices_.at(0), GetParam()); }
+
+INSTANTIATE_TEST_SUITE_P(Blackhole2_0, Blackhole2_0Bcast, ::testing::ValuesIn(bh_bcast_cases()), bcast_case_name);
 
 }  // namespace
 }  // namespace tt::tt_metal
