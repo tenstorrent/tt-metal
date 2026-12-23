@@ -984,14 +984,25 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
     assert ttml.jobs.register_loss is importlib.import_module("ttml.jobs.strategies.sft").register_loss
     assert ttml.jobs.loss_names is importlib.import_module("ttml.jobs.strategies.sft").loss_names
 
-    # Built-in cross_entropy validates empty options pre-device; custom component Options validate pre-device too.
+    # Built-in cross_entropy validates empty options pre-device with clean "(it takes no fields)" phrasing.
     bad_ce = _config()
     _sft(bad_ce)["loss"] = {"type": "cross_entropy", "options": {"bogus": 1}}
     _refused_before_a_device_opens(
-        bad_ce, ValueError, r"loss\.options\.bogus: Extra inputs are not permitted", expect_error
+        bad_ce, ValueError, r"loss\.options\.bogus: Extra inputs are not permitted \(it takes no fields\)", expect_error
     )
 
-    # Checkpoints defensive guards: peft needs lora and non-None base_model; save requires built; _RunLosses handles dicts.
+    # Registry fails closed on non-BaseModel Options and non-Mapping options.
+    def bad_opt_factory():
+        return None
+
+    bad_opt_factory.Options = dict  # type: ignore[attr-defined]
+    reg.register("bad_opt", bad_opt_factory)
+    with expect_error(TypeError, "expected a pydantic BaseModel subclass"):
+        reg.options_schema("bad_opt")
+    with expect_error(ValueError, "must be a mapping"):
+        reg.validate_options("w", "not-a-mapping", "cfg.options")
+
+    # Checkpoints defensive guards: peft needs lora & base_model, hf allows base_model=None, tt rejects blank base_model.
     from ttml.jobs.checkpoint import Checkpoints, _RunLosses, resume_identity
     from ttml.jobs.strategies import get_strategy
 
@@ -1012,6 +1023,11 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
             lora=peft_cfg.model.lora,
             provider_name="my_store",
         )
+    hf_cfg = read_config(_config(out="out", lora=False, fmt="hf"))
+    assert Checkpoints(hf_cfg.checkpoint, resume_identity(hf_cfg), no_base_hf).base_model is None
+    tt_cfg = read_config(_config(out="out", fmt="tt"))
+    with expect_error(ValueError, "non-empty string"):
+        Checkpoints(tt_cfg.checkpoint, resume_identity(tt_cfg), SimpleNamespace(exports_hf=False, base_model="   "))
     valid_hf = SimpleNamespace(exports_hf=True, base_model="org/base")
     unbuilt = Checkpoints(peft_cfg.checkpoint, resume_identity(peft_cfg), valid_hf, lora=peft_cfg.model.lora)
     with expect_error(RuntimeError, r"Checkpoints\.built must be set"):
@@ -1067,7 +1083,7 @@ def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, p
             return FusedTrainer()
 
         def cleanup(self, trainer):
-            events.append(f"strategy_cleanup:{trainer.model}")
+            events.append(f"strategy_cleanup:{trainer.model if trainer is not None else None}")
 
     register_strategy(FusedStrategy())
     assert "fused_sft" in strategy_names() and "fused_sft_config" in strategy_config_keys()
@@ -1107,7 +1123,49 @@ def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, p
         "strategy_cleanup:fused_model_and_loss",
     ]
 
-    # Standalone read_config() auto-loads plug-in strategies via $TTML_JOBS_PLUGINS.
+    # Verify trainer is freed BEFORE mesh.close() runs, and failed load_checkpoint still passes trainer to cleanup().
+    import weakref
+
+    trainer_alive_at_close: list[bool] = []
+    trainer_ref_box: list[weakref.ref] = []
+
+    class TrackingMesh:
+        def open(self):
+            events.append("open_tracking_mesh")
+
+        def close(self):
+            trainer_alive_at_close.append(trainer_ref_box[0]() is not None)
+            events.append("close_tracking_mesh")
+
+    class FailResumeStrategy(FusedStrategy):
+        name = "fail_resume_sft"
+        config_key = "fail_resume_config"
+
+        def prepare(self, config, *, dataset=None):
+            return PreparedRun(strategy=self, config=config, seed=0, mesh=TrackingMesh(), resume_path="/bad/ckpt")
+
+        def build_trainer(self, prepared, built, callbacks):
+            class FailingResumeTrainer(FusedTrainer):
+                def load_checkpoint(self, path):
+                    raise RuntimeError("corrupt fused state")
+
+            tr = FailingResumeTrainer()
+            trainer_ref_box.append(weakref.ref(tr))
+            return tr
+
+    register_strategy(FailResumeStrategy())
+    events.clear()
+    job2 = TrainingJob()
+    try:
+        with expect_error(RuntimeError, "corrupt fused state"):
+            job2.setup({"training_config": {"fail_resume_config": {}}})
+        assert job2.trainer is None
+    finally:
+        job2.cleanup()
+    assert trainer_alive_at_close == [False], "trainer must be GC'd before mesh.close() runs"
+    assert events == ["open_tracking_mesh", "strategy_cleanup:fused_model_and_loss", "close_tracking_mesh"]
+
+    # Standalone read_config() auto-loads plug-in strategies via $TTML_JOBS_PLUGINS, but not on empty training_config.
     plug = plugin(
         "from types import SimpleNamespace\n"
         "from ttml.jobs import register_strategy\n"
@@ -1121,6 +1179,10 @@ def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, p
         "    def build_trainer(self, p, b, cb): raise AssertionError\n"
         "register_strategy(AutoStrat())\n"
     )
+    broken_plug = plugin("raise ImportError('broken')\n")
+    monkeypatch.setenv("TTML_JOBS_PLUGINS", broken_plug)
+    with expect_error(ValueError, "training_config has no strategy block"):
+        read_config({"training_config": {}})
     monkeypatch.setenv("TTML_JOBS_PLUGINS", plug)
     assert read_config({"training_config": {"auto_strat_config": {}}}).strategy == "auto_strat"
 

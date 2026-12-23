@@ -429,7 +429,7 @@ def read_config(yaml_config: Mapping[str, Any]) -> Any:
     _check_top_level_keys(yaml_config)
     block = training_block(yaml_config)
     strategy = strategy_for_block(block)
-    if strategy is None:
+    if strategy is None and block:
         load_plugins()
         strategy = strategy_for_block(block)
     if strategy is not None:
