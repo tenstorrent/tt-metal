@@ -214,7 +214,8 @@ constexpr std::uint32_t REPLAY_BANK_SWITCH_SLOT = 31;
  * quant family 0 to 18 (requant 6 to 14, dequant 15 to 18). A schedule that replays from the low slots loses them to the init of such an SFPU op that follows
  * its own init, and the op it follows loses its body to the init of the schedule. The broadcast schedules sit at the top of the bank instead, ending below the
  * bank switch slot, so a flow with one init per op and a tile loop of multiply then SFPU op keeps both. The longest one is the scalar schedule of a full tile
- * (15 slots, 16 to 30), which still overlaps dequant (15 to 18) and the long bodies of lcm and the other integer ops; those need the schedule's init after theirs.
+ * (15 slots, 16 to 30), which still overlaps dequant (15 to 18) and the long bodies of lcm and the other integer ops; those need the schedule's init after
+ * theirs.
  *
  * @tparam LEN: Slots the schedule records, at most the slots below the bank switch slot
  */
@@ -606,7 +607,7 @@ inline void _llk_math_eltwise_binary_reuse_dest_move_free_mop_config_(const cker
 {
     static_assert(
         ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWADD || ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWSUB, "move-free reuse is ELWADD/ELWSUB only");
-    constexpr std::uint32_t EN_DST_ACC = 1;
+    constexpr std::uint32_t EN_DST_ACC      = 1;
     const std::uint32_t row_groups_per_face = padded_face_rows(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
     LLK_ASSERT(row_groups_per_face > 0, "Eltwise binary must consume at least one group of rows");
     const std::uint32_t acc_op     = eltwise_binary_func<ELTWISE_BINARY_TYPE, p_elwise::CLR_NONE, p_elwise::SRCB_NO_BCAST, ADDR_MOD_0>(EN_DST_ACC);
@@ -855,9 +856,6 @@ inline void _llk_math_eltwise_binary_init_(
     {
         addr_mod_t {}.set(ADDR_MOD_3);
     }
-
-    // Each dest tile uses its total face rows, but takes at least one full face.
-    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();
