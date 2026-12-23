@@ -753,9 +753,12 @@ class Qwen38TTNNPLELanesState:
 
     def validate(self) -> None:
         lanes = require_lane_count(self.lanes, label="PLE lanes", error_type=RuntimeError)
+        stored = require_lane_count(self.stored_lanes, label="PLE stored lanes", error_type=RuntimeError)
+        if stored < lanes:
+            raise RuntimeError(f"PLE lanes state stores {stored} lanes, fewer than its {lanes} lanes")
         if len(self.conv) != CONV_STATE_LENGTH:
             raise RuntimeError(f"PLE lanes conv state holds {len(self.conv)} slots, expected {CONV_STATE_LENGTH}")
-        expected = _lanes_residual_shape(lanes)
+        expected = _lanes_residual_shape(stored)
         for index, tensor in enumerate((*self.conv, self.zero_conv)):
             if _shape(tensor) != expected or tensor.dtype != ttnn.bfloat16:
                 raise RuntimeError(
@@ -767,6 +770,7 @@ class Qwen38TTNNPLELanesState:
         self.token_contexts = _validate_lane_contexts(self.token_contexts, lanes, label="PLE lanes token contexts")
 
     def reset_inplace(self) -> None:
+        self._refuse_view("reset_inplace")
         self.validate()
         for index, tensor in enumerate(self.conv):
             _copy_inplace(self.zero_conv, tensor, label=f"PLE lanes conv[{index}] reset")
@@ -776,6 +780,7 @@ class Qwen38TTNNPLELanesState:
         """Zero lane ``lane`` of every slot (a keep-mask multiply, the other lanes x 1.0) and clear its context, no
         address change.  Eager host upload: a lifecycle op between steps, never traced."""
 
+        self._refuse_view("reset_lane_inplace")
         self.validate()
         if isinstance(lane, bool) or type(lane) is not int or not 0 <= lane < self.lanes:
             raise ValueError(f"PLE lane must be an int in [0,{self.lanes}), got {lane!r}")
@@ -792,7 +797,8 @@ class Qwen38TTNNPLELanesState:
         )
         try:
             for index, slot in enumerate(self.conv):
-                kept = ttnn.multiply(slot, keep_lanes, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                # A select (not slot * keep) keeps NaN/Inf in the admitted lane's old rows out of its new state; bit-identical for finite values.
+                kept = ttnn.where(keep_lanes, slot, 0.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                 _copy_inplace(kept, slot, label=f"PLE lane {lane} conv[{index}] reset")
                 _deallocate(kept)
         finally:
@@ -802,6 +808,7 @@ class Qwen38TTNNPLELanesState:
         self.token_contexts = tuple(contexts)
 
     def deallocate(self) -> None:
+        self._refuse_view("deallocate")
         _deallocate(*self.conv, self.zero_conv)
 
 
@@ -1206,34 +1213,33 @@ class Qwen38ResidentPLELookup:
         return self._read_rows(hashed), tuple(lane_contexts)
 
     def lookup_lanes(
-        self, tokens: Sequence[int], contexts: Sequence[tuple[int, int] | None]
+        self,
+        tokens: Sequence[int],
+        contexts: Sequence[tuple[int, int] | None],
+        proofs: list | None = None,
+        vectorized: bool = False,
     ) -> tuple[bytearray, tuple[tuple[int, int], ...]]:
         """One batched step: lane u's sixteen rows hashed from ``(tokens[u], contexts[u])``, every lane's rows
-        advised and read in one pass (one payload of ``lanes x 5,120`` B, lane-major), and the next contexts."""
+        read in one pass (one payload of ``lanes x 5,120`` B, lane-major), and the next contexts."""
 
         if len(tokens) != len(contexts) or not tokens:
             raise ValueError(
                 f"PLE lane lookup needs one context per token: got {len(tokens)} tokens, {len(contexts)} contexts"
             )
-        ids: list[int] = []
-        next_contexts = []
         for lane, (token_id, context) in enumerate(zip(tokens, contexts)):
             for value in (token_id, *(() if context is None else context)):
                 if isinstance(value, bool) or type(value) is not int or not 0 <= value < self.vocab_size:
                     raise ValueError(
                         f"PLE lane {lane} tokens must be exact integers in [0,{self.vocab_size}), got {value!r}"
                     )
-            lane_ids, next_context = ngram_token_ids_decode_step(
-                token_id,
-                context,
-                eos_token_id=self.eos_token_id,
-                multipliers=self.multipliers,
-                head_vocab_sizes=self.head_vocab_sizes,
-                head_offsets=self.head_offsets,
-            )
-            ids.extend(lane_ids)
-            next_contexts.append(next_context)
-        return self._read_rows(ids), tuple(next_contexts)
+        np_ids, np_next = self._hash_lanes_np(tokens, contexts)
+        if proofs is None and not vectorized:
+            payload = self._gather_mmap(np_ids)
+        else:
+            # the proofs are left in ``proofs`` for the caller's ``prove_deferred`` (the payload is not to be trusted before)
+            payload = self._gather_mmap(np_ids, proofs, vectorized=vectorized)
+        nxt = tuple(map(tuple, np_next.tolist()))
+        return payload, nxt
 
     def close(self) -> None:
         self._closed = True
@@ -2152,16 +2158,25 @@ class Qwen38TTNNPLE:
         return Qwen38TTNNPLELanesState.allocate(self.mesh_device, self.mesh_contract, lanes=lanes)
 
     def host_lanes(
-        self, tokens: Sequence[int], contexts: Sequence[tuple[int, int] | None]
+        self,
+        tokens: Sequence[int],
+        contexts: Sequence[tuple[int, int] | None],
+        proofs: list | None = None,
+        vectorized: bool = False,
     ) -> tuple[torch.Tensor, tuple[tuple[int, int], ...]]:
         """The n-gram rows of lane u's ``tokens[u]`` under ``contexts[u]`` as BF16 ``[1,1,lanes,2560]`` and the next
         context per lane.  Same hash, bytes and row order as the 1-row decode step, lane by lane."""
 
         lanes = require_lane_count(len(tokens), label="PLE lanes token count")
+        extra = {} if proofs is None and not vectorized else {"proofs": proofs, "vectorized": vectorized}
         payload, next_contexts = self.resident_lookup.lookup_lanes(
-            [int(token) for token in tokens], _validate_lane_contexts(contexts, lanes, label="PLE lanes contexts")
+            [int(token) for token in tokens],
+            _validate_lane_contexts(contexts, lanes, label="PLE lanes contexts"),
+            **extra,
         )
-        host = torch.frombuffer(bytearray(payload), dtype=torch.bfloat16).reshape(1, 1, lanes, EMBEDDING_WIDTH)
+        if not isinstance(payload, bytearray):  # the lookup's own bytearray is writable: no second copy
+            payload = bytearray(payload)
+        host = torch.frombuffer(payload, dtype=torch.bfloat16).reshape(1, 1, lanes, EMBEDDING_WIDTH)
         return host, next_contexts
 
     def prepare_lanes_input(
@@ -2210,6 +2225,8 @@ class Qwen38TTNNPLE:
 
         if self._fused_forward_prepared_lanes is not None:
             return self._fused_forward_prepared_lanes(residual_lanes, prepared, lanes_state)
+        if lanes_state.is_view:
+            raise ValueError("the composed PLE lanes step does not take a bucket view")
         lanes_state.validate()
         lanes = lanes_state.lanes
         self._validate_rows_residual(residual_lanes, lanes, label="PLE lanes residual input")

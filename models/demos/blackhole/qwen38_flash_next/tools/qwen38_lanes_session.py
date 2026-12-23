@@ -18,6 +18,7 @@ referee chain and the lanes stay bitwise alike.
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
@@ -596,6 +597,12 @@ class Qwen38LanesSession:
             "rows": self.rows,
             "moe_rows": None if self.verify is None else self.verify.moe_rows,
             "traces": 0 if self.traces is None else 3,
+            "buckets": list(self.buckets),
+            "dropped_widths": list(self.dropped_widths),
+            "contexts": list(self.contexts),
+            "context_sets": [f"w{w}_c{c}" for w, c in sorted(self.context_sets)],
+            "dropped_contexts": [f"w{w}_c{c}" for w, c in self.dropped_contexts],
+            "dram_growth_bytes_per_bank_by_width": self.growth_by_width(),
             "capture_ms": dict(self.capture_ms),
             "warmup_ms": dict(self.warmup_ms),
             "program_cache_entries": dict(self.program_cache_entries),

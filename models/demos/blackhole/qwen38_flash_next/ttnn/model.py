@@ -3467,6 +3467,9 @@ class Qwen38TTNNTextModel:
 
     def release_lane_state(self, state: Qwen38TTNNTextModelLaneState) -> None:
         self._validate_lane_state(state)
+        self._require_parent_lane_state(state, "release_lane_state")
+        self._ple_validated_lanes.pop(id(state), None)
+        self._lane_ple_hosts.pop(id(state), None)
         actions = [
             (
                 f"target layer {index} lane state",
@@ -3492,6 +3495,7 @@ class Qwen38TTNNTextModel:
         0), the token row zeroed."""
 
         self._validate_lane_state(state)
+        self._require_parent_lane_state(state, "reset_lane_state_inplace")
         try:
             state.position.reset(positions, shifts)
             for layer, layer_state in zip(self.layers, state.layers):
@@ -3769,29 +3773,42 @@ class Qwen38TTNNTextModel:
             return False
 
     def write_lane_ple_rows(
-        self, state: Qwen38TTNNTextModelLaneState, tokens: Sequence[int], contexts
+        self,
+        state: Qwen38TTNNTextModelLaneState,
+        tokens: Sequence[int],
+        contexts,
+        keep: list | None = None,
+        proofs: list | None = None,
     ) -> tuple[tuple[int, int], ...]:
         """Host write of the PLE rows (outside any trace): lane u's ``tokens[u]`` looked up under ``contexts[u]``
         in one batched read into the persistent rows.  Returns the next context per lane; the caller keeps them
-        (the body's PLE state is pinned context-free)."""
+        (the body's PLE state is pinned context-free).  ``keep`` collects the host tensor of the upload (it must outlive
+        a replay enqueued without blocking)."""
 
-        lanes = self._validate_lane_state(state)
+        self._require_healthy()
+        validated = self._ple_validated_lanes.get(id(state))
+        if validated is not None and validated[0] is state:
+            lanes = validated[1]
+        else:
+            lanes = self._validate_lane_state(state)
+            self._ple_validated_lanes[id(state)] = (state, lanes)
         ple = self.layers[PLE_CHECKPOINT_LAYER].ple
         if ple is None:
             raise RuntimeError("checkpoint layer 1 PLE owner is unavailable")
         tokens = [int(token) for token in tokens]
         if len(tokens) != lanes:
             raise ValueError(f"lane PLE rows need one token per lane: got {len(tokens)}, expected {lanes}")
-        rows, next_contexts = ple.host_lanes(tokens, contexts)
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(
-                rows.contiguous(),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
-            ),
-            state.ple_rows.embedding_rows,
-        )
+        own = (
+            [] if proofs is None else proofs
+        )  # the caller proves after the replay enqueue; else here, inline-equivalent
+        rows, next_contexts = ple.host_lanes(tokens, contexts, proofs=own, vectorized=True)
+        host = self._lane_ple_host_tensor(state, rows, keep)
+        ttnn.copy_host_to_device_tensor(host, state.ple_rows.embedding_rows)
+        entry = self._lane_ple_hosts.get(id(state))
+        if entry is not None and entry[2] is host:
+            entry[3] = True  # the persistent buffer is not to be rewritten until a fence
+        if proofs is None:
+            self.prove_lane_ple_reads(own)
         return next_contexts
 
     def _embed_residual_lanes_from_device_token(self, state: Qwen38TTNNTextModelLaneState):

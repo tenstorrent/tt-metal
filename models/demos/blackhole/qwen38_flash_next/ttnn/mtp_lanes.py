@@ -3378,7 +3378,9 @@ class Qwen38MTPLaneImage:
     ``[0, kv_rows)`` on device d; ``compressed[i][d]`` its whole compressed cache; ``recurrent[j][d]`` GDN layer j's
     ``[H, 128, 128]`` fp32; ``gdn_history[j][d]`` its three FIR rows; ``raw_history[i][d]`` QSA layer i's three raw
     history rows; ``alignment_*`` the MTP layer's; ``ple_history[d]`` the nine slots ``[9, 4, 640]``), the position,
-    the PLE n-gram context and the accept count the lane parks with."""
+    the PLE n-gram context and the accept count the lane parks with.  An image of a lane on shared pools holds no KV
+    and no compressed rows (``kv``, ``compressed``, ``alignment_kv``, ``alignment_compressed`` empty, ``kv_rows`` 0):
+    the blocks stay in the pools under the request's page-table row."""
 
     position: int
     kv_rows: int
@@ -3389,8 +3391,8 @@ class Qwen38MTPLaneImage:
     recurrent: list[list[torch.Tensor]]
     gdn_history: list[list[torch.Tensor]]
     raw_history: list[list[torch.Tensor]]
-    alignment_kv: list[torch.Tensor]
-    alignment_compressed: list[torch.Tensor]
+    alignment_kv: list[torch.Tensor] | None
+    alignment_compressed: list[torch.Tensor] | None
     alignment_raw_history: list[torch.Tensor]
     ple_history: list[torch.Tensor]
     rope_shift: int = 0  # the lane's rotary shift (mrope; 0 for text)
@@ -3409,10 +3411,10 @@ class Qwen38MTPLaneImage:
         def update(shard: torch.Tensor) -> None:
             digest.update(shard.contiguous().view(torch.uint8).numpy().tobytes())
 
-        for shards in (*self.kv, self.alignment_kv):
+        for shards in (*self.kv, *(() if self.alignment_kv is None else (self.alignment_kv,))):
             for shard in shards:
                 update(shard[:, :, : self.position])
-        for shards in (*self.compressed, self.alignment_compressed):
+        for shards in (*self.compressed, *(() if self.alignment_compressed is None else (self.alignment_compressed,))):
             for shard in shards:
                 update(shard[:, :, :blocks])
         for family in (
@@ -3483,14 +3485,17 @@ def evict_lane(
     """Lane ``lane``'s image to the host (outside any trace, between passes, after the host commit of the last pass
     the lane ran): its KV prefix rows, compressed caches, recurrent states, FIR / raw / PLE history rows, position,
     n-gram context and ``accepted`` (the accept count the lane parks with: -1 for a lane whose last pass is already
-    committed).  The device state is left as it is."""
+    committed).  The device state is left as it is.  On shared pools the image holds no KV and no compressed rows (the
+    pools keep them; the caller keeps the request's blocks)."""
 
     _validate_lane_verify_state(model, verify)
+    _require_parent(verify, "evict_lane")
     if isinstance(lane, bool) or type(lane) is not int or not 0 <= lane < verify.lanes:
         raise ValueError(f"lane must be an int in [0, {verify.lanes}), got {lane!r}")
     context = model.allocated_context
     position = int(verify.positions.positions[lane])
-    kv_rows = kv_image_rows(position, context)
+    shared = lane_verify_paged(verify)
+    kv_rows = 0 if shared else kv_image_rows(position, context)
     width = 2 * qsa_module.HEAD_DIM
     history_rows = gdn_module.CONV_HISTORY_ROWS
 
@@ -3510,15 +3515,21 @@ def evict_lane(
         ple_context=ple_state.token_contexts[lane],
         accepted=int(accepted),
         rope_shift=int(verify.positions.shifts[lane]),
-        kv=[kv_rows_of(s.attention_state) for s in qsa_layers],
-        compressed=[_read_shards(_lane_slice(s.attention_state.compressed_index_cache, 0, lane)) for s in qsa_layers],
+        kv=[] if shared else [kv_rows_of(s.attention_state) for s in qsa_layers],
+        compressed=(
+            []
+            if shared
+            else [_read_shards(_lane_slice(s.attention_state.compressed_index_cache, 0, lane)) for s in qsa_layers]
+        ),
         recurrent=[_read_shards(_lane_slice(s.attention_state.recurrent, 0, lane)) for s in gdn_layers],
         gdn_history=[
             _read_shards(_lane_slice(s.attention_rows.history, 1, lane, rows=history_rows)) for s in gdn_layers
         ],
         raw_history=[raw_history_of(s.attention_rows) for s in qsa_layers],
-        alignment_kv=kv_rows_of(alignment.attention_state),
-        alignment_compressed=_read_shards(_lane_slice(alignment.attention_state.compressed_index_cache, 0, lane)),
+        alignment_kv=None if shared else kv_rows_of(alignment.attention_state),
+        alignment_compressed=(
+            None if shared else _read_shards(_lane_slice(alignment.attention_state.compressed_index_cache, 0, lane))
+        ),
         alignment_raw_history=raw_history_of(alignment.attention_rows),
         ple_history=_read_shards(_lane_slice(ple_state.history, 0, lane)),
     )
@@ -3530,9 +3541,14 @@ def readmit_lane(
 ) -> None:
     """``image`` into lane ``lane`` (outside any trace, between passes): every family through the import's landing
     forms, then the lane's position and n-gram context.  The caller writes the accept count (``image.accepted``, -1
-    for a seeded lane), the active mask and the lane's next tokens before the next pass."""
+    for a seeded lane), the active mask and the lane's next tokens before the next pass.
+
+    On shared pools (``lane_verify_paged``) the image holds no KV or compressed rows and none is landed: the pools
+    keep them.  The caller must write the lane's page-table row (:func:`write_lane_page_table`: the request's blocks;
+    the row is all zeros while the lane is parked or released) before the next pass."""
 
     _validate_lane_verify_state(model, verify)
+    _require_parent(verify, "readmit_lane")
     if isinstance(lane, bool) or type(lane) is not int or not 0 <= lane < verify.lanes:
         raise ValueError(f"lane must be an int in [0, {verify.lanes}), got {lane!r}")
     if not isinstance(image, Qwen38MTPLaneImage):
@@ -3540,6 +3556,11 @@ def readmit_lane(
     mesh, context = model.mesh_device, model.allocated_context
     lanes = verify.lanes
     chunk = kv_scratch_rows(context)
+    shared = lane_verify_paged(verify)
+    if shared and (image.kv or image.compressed or image.alignment_kv is not None or image.kv_rows):
+        raise ValueError("an image carrying KV or compressed rows cannot be re-admitted into lanes on shared pools")
+    if not shared and image.alignment_kv is None:
+        raise ValueError("an image without KV rows cannot be re-admitted into flat lanes")
     if image.kv_rows % chunk or image.kv_rows > context:
         raise ValueError(f"image KV rows {image.kv_rows} are not whole {chunk}-row chunks of the {context}-row lane")
     width = 2 * qsa_module.HEAD_DIM
@@ -3568,10 +3589,11 @@ def readmit_lane(
     qsa_layers, gdn_layers = _qsa_lane_layers(verify), _gdn_lane_layers(verify)
     for index, layer_state in enumerate(qsa_layers):
         state = layer_state.attention_state
-        land_kv(state, image.kv[index])
-        part = _upload_shards(mesh, image.compressed[index], bf16, tile, None)
-        _fill_lane(state.compressed_index_cache, part, lane, label=f"lane {lane} image compressed {index}")
-        _deallocate(part)
+        if not shared:
+            land_kv(state, image.kv[index])
+            part = _upload_shards(mesh, image.compressed[index], bf16, tile, None)
+            _fill_lane(state.compressed_index_cache, part, lane, label=f"lane {lane} image compressed {index}")
+            _deallocate(part)
         land_rows(
             layer_state.attention_rows.raw_history,
             image.raw_history[index],
@@ -3601,12 +3623,16 @@ def readmit_lane(
             f"lane {lane} image FIR history {index}",
         )
     alignment = verify.alignment.layer_state
-    land_kv(alignment.attention_state, image.alignment_kv)
-    part = _upload_shards(mesh, image.alignment_compressed, bf16, tile, None)
-    _fill_lane(
-        alignment.attention_state.compressed_index_cache, part, lane, label=f"lane {lane} image alignment compressed"
-    )
-    _deallocate(part)
+    if not shared:
+        land_kv(alignment.attention_state, image.alignment_kv)
+        part = _upload_shards(mesh, image.alignment_compressed, bf16, tile, None)
+        _fill_lane(
+            alignment.attention_state.compressed_index_cache,
+            part,
+            lane,
+            label=f"lane {lane} image alignment compressed",
+        )
+        _deallocate(part)
     land_rows(
         alignment.attention_rows.raw_history,
         image.alignment_raw_history,

@@ -571,8 +571,8 @@ def normalize_lanes(x, gathered_stats, weight, lanes: int):
                 (
                     [
                         gr._stream(gathered_stats, 1, STATS_TILES, u * STATS_TILES, 1, 0, STATS_TILES),
-                        gr._stream(x, 1, LOCAL_TILES, u * LOCAL_TILES, 1, 0, 4),
-                        gr._stream(weight, 1, LOCAL_TILES, 0, 1, 0, 4),
+                        gr._stream(x, 1, LOCAL_TILES, u * LOCAL_TILES, 1, 0, NORM_BLOCK),
+                        gr._stream(weight, 1, LOCAL_TILES, 0, 1, 0, NORM_BLOCK),
                     ],
                     [gr.AVG_SCALER_BITS, gr._bits(EPS)],
                 ),
@@ -580,9 +580,9 @@ def normalize_lanes(x, gathered_stats, weight, lanes: int):
             for u, c in enumerate(cores)
         ],
     )
-    compute = fp.compute_kernel(NORM_COMPUTE, core_set, [LOCAL_TILES, STATS_TILES, 4, 16], fp32_dest=True)
+    compute = fp.compute_kernel(NORM_COMPUTE, core_set, [LOCAL_TILES, STATS_TILES, NORM_BLOCK, 16], fp32_dest=True)
     writer = gr._writer(
-        core_set, [(out, 16)], [(c, [(LOCAL_TILES, u * LOCAL_TILES, 1, 4)]) for u, c in enumerate(cores)]
+        core_set, [(out, 16)], [(c, [(LOCAL_TILES, u * LOCAL_TILES, 1, NORM_BLOCK)]) for u, c in enumerate(cores)]
     )
     return fp.run_program([x, gathered_stats, weight, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 
@@ -644,19 +644,17 @@ def conv_lanes(state_rows, normalized, taps, gated, lanes: int, *, mac_form: int
 
     if len(state_rows) != CONV_STATE_LENGTH or len(taps) != CONV_TAPS:
         raise ValueError("PLE conv takes nine state rows and four taps")
-    for label, t in (
-        ("normalized", normalized),
-        ("gated", gated),
-        *((f"state row {i}", r) for i, r in enumerate(state_rows)),
-    ):
+    for label, t in (("normalized", normalized), ("gated", gated)):
         _expect_lanes(t, lanes, LOCAL_HIDDEN, BF16, f"PLE lanes conv {label}")
+    for i, r in enumerate(state_rows):
+        _expect_lane_state(r, lanes, LOCAL_HIDDEN, BF16, f"PLE lanes conv state row {i}")
     for i, w in enumerate(taps):
         _expect(w, (1, 1, BRANCHES, LOCAL_HIDDEN), BF16, f"PLE conv tap {i}")
     mesh = normalized.device()
     out = fp.allocate((1, lanes, BRANCHES, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     grid = mesh.compute_with_storage_grid_size()
     tiles = lanes * LOCAL_TILES
-    per_core = next(T for T in (1, 2, 4, 5, 10, 20) if tiles // T <= grid.x * grid.y)
+    per_core = next(T for T in (1, 2, 4, 5, 10, 20) if LOCAL_TILES % T == 0 and tiles // T <= grid.x * grid.y)
     work = fp.split_work(tiles // per_core, mesh)  # one block of per_core consecutive tiles per core
     cores = fp.core_rectangle(work, mesh)
     inputs = [state_rows[0], state_rows[3], state_rows[6], normalized, *taps, gated]
@@ -679,6 +677,7 @@ def conv_lanes(state_rows, normalized, taps, gated, lanes: int, *, mac_form: int
             )
             for w in work
         ],
+        defines=CONV_DEFINES,
     )
     compute = fp.compute_kernel(CONV_COMPUTE, cores, [per_core, int(mac_form), 0, 0], fp32_dest=False)
     writer = fp.writer_kernel(
@@ -686,6 +685,7 @@ def conv_lanes(state_rows, normalized, taps, gated, lanes: int, *, mac_form: int
         cores,
         [per_core, 0] + fp.accessor_args(out) + fp.accessor_args(out),
         [(w.core, [out.buffer_address(), w.start * per_core, out.buffer_address()]) for w in work],
+        defines=CONV_DEFINES,
     )
     io = list(inputs) + others + [out]  # each buffer once
     fp.run_program(io, fp.program_descriptor([reader, compute, writer], cbs=cbs))

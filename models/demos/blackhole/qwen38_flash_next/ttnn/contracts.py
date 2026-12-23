@@ -822,6 +822,8 @@ class Qwen38TTNNDevicePositionRow:
 
     @property
     def residue(self) -> int:
+        if self.residue_free:
+            raise RuntimeError("a residue-free position row has no shared residue")
         return self.positions[0] % GDN_RESIDUE_CLASSES
 
     def validate(self) -> None:
@@ -857,7 +859,7 @@ class Qwen38TTNNDevicePositionRow:
         """Rewrite every active lane (a new batch); the lanes must share one residue.  ``shifts`` are the lanes'
         rotary shifts (None: text, all 0)."""
 
-        self.positions = self._lane_positions(positions, lanes=self.lanes)
+        self.positions = self._lane_positions(positions, lanes=self.lanes, residue_free=self.residue_free)
         self.shifts = self._lane_shifts(shifts, self.positions, lanes=self.lanes)
         self._write_mirror()
 
@@ -871,7 +873,7 @@ class Qwen38TTNNDevicePositionRow:
         value = _exact_integer(position, label="admitted position", error_type=ValueError)
         if not 0 <= value < UINT32_LIMIT:
             raise ValueError(f"admitted position must be in [0,{UINT32_LIMIT}), got {value}")
-        wait = admission_wait_steps(self.residue, value)
+        wait = 0 if self.residue_free else admission_wait_steps(self.residue, value)
         if wait:
             raise ValueError(
                 f"lane {lane} admission at position {value} has residue {value % GDN_RESIDUE_CLASSES}, expected the "
