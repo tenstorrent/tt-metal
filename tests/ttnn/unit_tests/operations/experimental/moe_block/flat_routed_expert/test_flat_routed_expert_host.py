@@ -179,3 +179,15 @@ def test_flat_layout_options():
     b = moe_block_utils.FlatLayoutOptions(arena_bytes=40960, x_bf16=True, h_bf16=True)
     assert (b.x_bf16, b.h_bf16) == (True, True) and list(b.key()) == [40960, 1, 1]
     assert b != a and b == weights_py.flat_layout(a, x_bf16=True, h_bf16=True)
+
+
+def test_routed_fidelity_follows_the_weights():
+    """The MoE block's routed expert fidelity: LoFi for bfp4 weights, HiFi2 for bfp8, unless the caller names one."""
+    d = moe_block_utils.MoEDtypes()
+    assert d.routed_fidelity is None and d.resolved_routed_fidelity == ttnn.MathFidelity.LoFi
+    d.routed_weights = ttnn.bfloat8_b
+    assert d.resolved_routed_fidelity == ttnn.MathFidelity.HiFi2
+    d.routed_fidelity = ttnn.MathFidelity.LoFi
+    assert d.resolved_routed_fidelity == ttnn.MathFidelity.LoFi
+    d.routed_fidelity = None
+    assert d.resolved_routed_fidelity == ttnn.MathFidelity.HiFi2

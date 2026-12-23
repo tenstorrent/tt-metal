@@ -17,6 +17,11 @@ Each switch defaults to the model variant (on for MiniMax-M3.1, off for MiniMax-
 var (0 or 1). Off is ttnn's default config (None):
   * M3_PRECISE_MATMULS: the matmul config above, plus a bf16 o_proj input instead of a bf8 cast;
   * M3_PRECISE_NORMS: fp32 RMSNorm statistics.
+
+The MoE block's experts take any fidelity (LoFi, HiFi2, HiFi3 or HiFi4) from two more variables:
+  * M3_EXPERT_FIDELITY: the routed experts'; unset: LoFi for bf4 weights, HiFi2 for bf8 (the block's default);
+  * M3_SHARED_EXPERT_FIDELITY: the shared expert's; unset: HiFi3 with M3_PRECISE_MATMULS, else HiFi2 (the block's
+    default). It accumulates in fp32 either way.
 """
 
 import functools
@@ -27,6 +32,12 @@ from models.demos.minimax_m3.utils.model_variant import checkpoint_dir_env, sele
 
 PRECISE_MATMULS_ENV = "M3_PRECISE_MATMULS"
 PRECISE_NORMS_ENV = "M3_PRECISE_NORMS"
+EXPERT_FIDELITY_ENV = "M3_EXPERT_FIDELITY"
+SHARED_EXPERT_FIDELITY_ENV = "M3_SHARED_EXPERT_FIDELITY"
+_FIDELITIES = {
+    f.name.lower(): f
+    for f in (ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4)
+}
 
 
 @functools.lru_cache(maxsize=None)
@@ -51,6 +62,24 @@ def precise_matmuls():
 
 def precise_norms():
     return _switch(PRECISE_NORMS_ENV)
+
+
+def _fidelity(var):
+    value = os.getenv(var, "").strip()
+    if value and value.lower() not in _FIDELITIES:
+        raise ValueError(f"{var} must be LoFi, HiFi2, HiFi3 or HiFi4 (got {value!r})")
+    return _FIDELITIES[value.lower()] if value else None
+
+
+def routed_expert_fidelity():
+    """The routed experts' ttnn.MathFidelity; None: the MoE block picks it by the weights' dtype."""
+    return _fidelity(EXPERT_FIDELITY_ENV)
+
+
+def shared_expert_fidelity():
+    """The shared expert's ttnn.MathFidelity; None: the MoE block's default."""
+    fidelity = _fidelity(SHARED_EXPERT_FIDELITY_ENV)
+    return ttnn.MathFidelity.HiFi3 if fidelity is None and precise_matmuls() else fidelity
 
 
 @functools.lru_cache(maxsize=None)

@@ -17,12 +17,16 @@ import ttnn
 from models.demos.minimax_m3.tt import dense_mlp, layer, rms_norm
 from models.demos.minimax_m3.tt.attention import msa, operations
 from models.demos.minimax_m3.tt.compute_configs import (
+    EXPERT_FIDELITY_ENV,
     PRECISE_MATMULS_ENV,
     PRECISE_NORMS_ENV,
+    SHARED_EXPERT_FIDELITY_ENV,
     matmul_compute_config,
     precise_matmuls,
     precise_norms,
     rms_norm_compute_config,
+    routed_expert_fidelity,
+    shared_expert_fidelity,
 )
 from models.demos.minimax_m3.utils.model_variant import load_config
 
@@ -98,6 +102,24 @@ def test_switches_default_to_the_variant(monkeypatch, expect_error, tmp_path):
     monkeypatch.setenv(PRECISE_MATMULS_ENV, "on")
     with expect_error(ValueError, "must be 0 or 1"):
         precise_matmuls()
+
+
+def test_expert_fidelities(monkeypatch, expect_error):
+    """Any fidelity by name; unset: the shared expert follows M3_PRECISE_MATMULS, the routed experts the block."""
+    for var in (EXPERT_FIDELITY_ENV, SHARED_EXPERT_FIDELITY_ENV):
+        monkeypatch.delenv(var, raising=False)
+    for precise, shared in (("1", ttnn.MathFidelity.HiFi3), ("0", None)):
+        monkeypatch.setenv(PRECISE_MATMULS_ENV, precise)
+        assert (routed_expert_fidelity(), shared_expert_fidelity()) == (None, shared)
+        for name in ("LoFi", "HiFi2", "HiFi3", "HiFi4"):
+            monkeypatch.setenv(EXPERT_FIDELITY_ENV, name)
+            monkeypatch.setenv(SHARED_EXPERT_FIDELITY_ENV, name.lower())
+            assert routed_expert_fidelity() == shared_expert_fidelity() == getattr(ttnn.MathFidelity, name)
+        monkeypatch.delenv(EXPERT_FIDELITY_ENV)
+        monkeypatch.delenv(SHARED_EXPERT_FIDELITY_ENV)
+    monkeypatch.setenv(EXPERT_FIDELITY_ENV, "HiFi5")
+    with expect_error(ValueError, "must be LoFi"):
+        routed_expert_fidelity()
 
 
 @pytest.mark.parametrize("arch", [BH, WH], ids=["bh", "wh"])

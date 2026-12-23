@@ -96,12 +96,18 @@ class MoEBlockFfnOptions:
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
     sp_axis: the mesh axis SP runs on (1: the 4x4 tray-half stage, SP on the axis-1 ring, TP on the axis-0 line); the
-        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis)."""
+        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis).
+    routed_weights_dtype: the routed experts' weights, bfloat4_b or bfloat8_b; None: bfloat4_b.
+    routed_fidelity: the routed experts' matmul fidelity (any ttnn.MathFidelity); None: LoFi for bfloat4_b weights,
+        HiFi2 for bfloat8_b.
+    shared_fidelity: the shared expert's (any ttnn.MathFidelity); None: the MoEDtypes default (HiFi2)."""
 
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
     routed_weights_dtype: Optional[ttnn.DataType] = None
+    routed_fidelity: Optional[ttnn.MathFidelity] = None
+    shared_fidelity: Optional[ttnn.MathFidelity] = None
 
 
 @dataclass
@@ -277,6 +283,10 @@ class TtMoEBlockFfn:
             dtypes = moe_block_utils.MoEDtypes()
             if opts.routed_weights_dtype is not None:
                 dtypes.routed_weights = opts.routed_weights_dtype
+            if opts.routed_fidelity is not None:
+                dtypes.routed_fidelity = opts.routed_fidelity
+            if opts.shared_fidelity is not None:
+                dtypes.shared_fidelity = opts.shared_fidelity
             t0 = time.time()
             res = moe_block_utils.MoEBlockResources(self.mesh, self.dims, cfg, dtypes)
             block = MoEBlock(

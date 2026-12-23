@@ -23,6 +23,7 @@ from models.demos.minimax_m3.utils.checkpoint import (
 )
 from models.demos.minimax_m3.utils.substate import substate
 
+from .compute_configs import routed_expert_fidelity, shared_expert_fidelity
 from .residual import use_sharded_residual
 
 
@@ -104,6 +105,8 @@ class MLP:
         use_ep_moe=True,
         ep_seq_len_per_chip=1024,
         overlap_shared_expert=False,
+        expert_fidelity=None,  # ttnn.MathFidelity of the routed experts (None: compute_configs.routed_expert_fidelity)
+        shared_fidelity=None,  # ... of the shared expert (None: compute_configs.shared_expert_fidelity)
     ):
         del ccl_manager, dtype, ep_seq_len_per_chip, overlap_shared_expert
         self.mesh_device = mesh_device
@@ -136,7 +139,12 @@ class MLP:
             hf_config=hf_config,
             cache_path=routed_cache,
             state_dict=block_sd,
-            options=MoEBlockFfnOptions(sp_axis=sp_axis, routed_weights_dtype=expert_weight_dtype),
+            options=MoEBlockFfnOptions(
+                sp_axis=sp_axis,
+                routed_weights_dtype=expert_weight_dtype,
+                routed_fidelity=expert_fidelity if expert_fidelity is not None else routed_expert_fidelity(),
+                shared_fidelity=shared_fidelity if shared_fidelity is not None else shared_expert_fidelity(),
+            ),
             # MiniMax per-layer cache dirs (model.layers.{L}/mlp/experts_ep) store files prefixed with layer_0.*
             cache_layer_idx=0,
         )

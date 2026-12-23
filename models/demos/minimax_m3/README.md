@@ -144,8 +144,12 @@ default, and set either way with `=1` / `=0`:
   fp32 accumulation, and o_proj takes the bf16 attention output instead of a bf8 cast.
 - `M3_PRECISE_NORMS`: every RMSNorm computes its statistics in fp32.
 
-Off, they run ttnn's default configs. The residual adds are bf16 either way. The routed experts keep their kernels'
-own configs (`unified_routed_expert_moe` is fixed at LoFi with bf16 accumulation).
+Off, they run ttnn's default configs, and the shared expert HiFi2. The residual adds are bf16 either way.
+
+The MoE block's experts also take any of `LoFi`, `HiFi2`, `HiFi3`, `HiFi4`:
+
+- `M3_EXPERT_FIDELITY`: the routed experts (default: LoFi with `EXPERT_DTYPE=bf4`, HiFi2 with `bf8`).
+- `M3_SHARED_EXPERT_FIDELITY`: the shared expert (default: HiFi3 with `M3_PRECISE_MATMULS`, else HiFi2).
 
 ### MiniMax-M3.1 and quantized checkpoints (MXFP8 / NVFP4)
 
