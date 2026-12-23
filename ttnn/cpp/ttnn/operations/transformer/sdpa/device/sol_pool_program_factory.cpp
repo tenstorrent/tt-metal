@@ -29,7 +29,7 @@ constexpr uint32_t kComputeKernelIndex = 2;
 // Reader common runtime arg indices: 0 q_in, 1 k_in, 2 v_in, 3 shard_idx, 4 logical_n (or logical_n_tensor addr).
 constexpr uint32_t kReaderLogicalNCommonArgIdx = 4;
 
-constexpr uint32_t kRowsPerBatch = 4;
+constexpr uint32_t kRowsPerBatch = 8;
 constexpr uint32_t kBatchesInCb = 3;
 
 constexpr uint32_t kCbData = 0;
