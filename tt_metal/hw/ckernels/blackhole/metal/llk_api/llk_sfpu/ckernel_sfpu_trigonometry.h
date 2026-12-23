@@ -176,6 +176,11 @@ inline void calculate_tangent() {
     }
 }
 
+// 1.5 * 2^23 and its negation, used by calculate_sine and calculate_cosine to round to the nearest integer: adding
+// the first to a float leaves the rounded integer in the mantissa bits, adding the second turns it back into a float.
+inline constexpr float TRIG_ROUNDING_BIAS = 0x1.8p23f;
+inline constexpr float TRIG_NEG_ROUNDING_BIAS = -TRIG_ROUNDING_BIAS;
+
 // Four-stage Cody-Waite reduction for two rows at once: a = v + j * (P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1).
 // P0 is representable as bf16 and P1 as fp16: one SFPLOADI each, shared by both rows.
 sfpi_inline void _sfpu_cody_waite_x2_(
@@ -285,8 +290,6 @@ inline void calculate_sine() {
     const float P0 = -0x1.92p+1f;   // representable as bf16
     const float P1 = -0x1.fbp-11f;  // representable as fp16
 
-    const float NEG_ROUNDING_BIAS = -0x1.8p23f;
-
     sfpi::vFloat c_top = SinPoly::TOP<is_fp32_dest_acc_en>;
 
     for (int d = 0; d < ITERATIONS / 2; d++) {
@@ -295,7 +298,7 @@ inline void calculate_sine() {
 
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
         // See tenstorrent/tt-metal#67160.
-        sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
+        sfpi::vFloat rounding_bias = sfpi::sFloat16b(TRIG_ROUNDING_BIAS);
         sfpi::vFloat inv_pi = sfpi::vConstFloatPrgm2;
 
         // Compute j = round(v / PI).
@@ -310,8 +313,8 @@ inline void calculate_sine() {
         sfpi::vInt q0 = sfpi::as<sfpi::vInt>(j0) << 31;
         sfpi::vInt q1 = sfpi::as<sfpi::vInt>(j1) << 31;
         // Shift mantissa bits back; j is now round(v / PI) in fp32.
-        j0 = j0 + NEG_ROUNDING_BIAS;
-        j1 = j1 + NEG_ROUNDING_BIAS;
+        j0 = j0 + TRIG_NEG_ROUNDING_BIAS;
+        j1 = j1 + TRIG_NEG_ROUNDING_BIAS;
 
         // Four-stage Cody-Waite reduction; a = v + j * -PI.
         sfpi::vFloat a0, a1;
@@ -337,9 +340,6 @@ inline void calculate_cosine() {
     const float P0 = -0x1.92p+0f;   // representable as bf16
     const float P1 = -0x1.fbp-12f;  // representable as fp16
 
-    const float ROUNDING_BIAS = 12582912.0f;
-    const float NEG_ROUNDING_BIAS = -12582912.0f;
-
     sfpi::vFloat c_top = SinPoly::TOP<is_fp32_dest_acc_en>;
 
     for (int d = 0; d < ITERATIONS / 2; d++) {
@@ -352,20 +352,20 @@ inline void calculate_cosine() {
         sfpi::vFloat neg_one = -1.0f;
 
         // Start from j = v * (1 / PI) + 0.5; after bias-round and 2*j - 1, j is an odd quadrant index.
-        // ROUNDING_BIAS shifts mantissa bits to perform round-to-nearest.
+        // TRIG_ROUNDING_BIAS shifts mantissa bits to perform round-to-nearest.
         sfpi::vFloat j0 = __builtin_rvtt_sfpmad(v0.get(), inv_pi.get(), half.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
         sfpi::vFloat j1 = __builtin_rvtt_sfpmad(v1.get(), inv_pi.get(), half.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
 
-        j0 = j0 + ROUNDING_BIAS;
-        j1 = j1 + ROUNDING_BIAS;
+        j0 = j0 + TRIG_ROUNDING_BIAS;
+        j1 = j1 + TRIG_ROUNDING_BIAS;
 
         // At this point, the mantissa bits of j contain the rounded integer.
         // Its LSB tracks quadrant parity for sign selection: move it to bit 31 (one SFPSHFT that copies and shifts).
         sfpi::vInt q0 = sfpi::as<sfpi::vInt>(j0) << 31;
         sfpi::vInt q1 = sfpi::as<sfpi::vInt>(j1) << 31;
 
-        j0 = j0 + NEG_ROUNDING_BIAS;
-        j1 = j1 + NEG_ROUNDING_BIAS;
+        j0 = j0 + TRIG_NEG_ROUNDING_BIAS;
+        j1 = j1 + TRIG_NEG_ROUNDING_BIAS;
 
         sfpi::vFloat two = sfpi::sFloat16b(2.0f);
         j0 = __builtin_rvtt_sfpmad(j0.get(), two.get(), neg_one.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
