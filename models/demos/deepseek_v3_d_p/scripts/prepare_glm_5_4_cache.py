@@ -25,17 +25,6 @@ from pathlib import Path
 from loguru import logger
 
 
-def source_generation(checkpoint: Path) -> dict:
-    """Identify the generation of every input used by a local, resumable conversion."""
-    index = checkpoint / "model.safetensors.index.json"
-    files = {"config.json", index.name, *json.loads(index.read_text())["weight_map"].values()}
-    generations = {}
-    for name in sorted(files):
-        stat = (checkpoint / name).stat()
-        generations[name] = [stat.st_ino, stat.st_size, stat.st_ctime_ns]
-    return {"version": 1, "checkpoint": str(checkpoint.resolve()), "files": generations}
-
-
 def build_part(work: Path, name: str, writer: Callable[[Path], None]) -> None:
     """Commit a complete component directory so a retry can reuse it."""
     target = work / name
@@ -96,7 +85,7 @@ def build(checkpoint_dir: Path, cache_root: Path) -> Path:
                 raise ValueError("GLM-5.4 SC4 stages require a mock 32-chip Blackhole Galaxy")
             work = destination.parent / ("." + destination.name + ".incomplete")
             work.mkdir(exist_ok=True)
-            generation = source_generation(checkpoint_dir)
+            generation = checkpoint.generation()
             identity = work / "source.json"
             if identity.exists():
                 if json.loads(identity.read_text()) != generation:
@@ -135,7 +124,7 @@ def build(checkpoint_dir: Path, cache_root: Path) -> Path:
 
                 build_part(work, f"layer_{idx}", write_layer)
 
-            if generation != source_generation(checkpoint_dir):
+            if generation != checkpoint.generation():
                 raise ValueError("Checkpoint changed during conversion; use a new cache root")
             # Hard links assemble the runtime's flat layout without duplicating the weight data.
             with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".publish-") as temporary:

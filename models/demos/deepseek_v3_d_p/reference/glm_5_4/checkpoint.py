@@ -26,6 +26,16 @@ class GLM54Checkpoint:
         self.quantization_config = quant
         self.keys = checkpoint_keys(self.path)
 
+    def generation(self) -> dict:
+        """Identify the generation of every input used by a local, resumable conversion."""
+        index = self.path / "model.safetensors.index.json"
+        files = {"config.json", index.name, *json.loads(index.read_text())["weight_map"].values()}
+        generations = {}
+        for name in sorted(files):
+            stat = (self.path / name).stat()
+            generations[name] = [stat.st_ino, stat.st_size, stat.st_ctime_ns]
+        return {"version": 1, "checkpoint": str(self.path.resolve()), "files": generations}
+
     def tensors(self, names: dict[str, str], *, dtype: torch.dtype | None = None) -> dict[str, torch.Tensor]:
         """Read each requested tensor together with its scale, preserving unquantized dtypes by default."""
         scales = {
