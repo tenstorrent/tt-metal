@@ -270,7 +270,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     constexpr auto compute_cb_2_l = tt::CBIndex::c_3;
     constexpr auto compute_cb_2_s = tt::CBIndex::c_4;
     constexpr auto compute_cb_2_m = tt::CBIndex::c_5;
-    constexpr auto packet_header_cb_id = tt::CBIndex::c_6;
     constexpr auto packet_cb_id = tt::CBIndex::c_7;
     constexpr auto intermediate_cb_l = tt::CBIndex::c_8;
     constexpr auto intermediate_cb_s = tt::CBIndex::c_9;
@@ -281,7 +280,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     constexpr auto cb_exp_max_diff_2 = tt::CBIndex::c_14;
     constexpr auto cb_exp_max_diff = tt::CBIndex::c_15;
     constexpr auto cb_m_temp = tt::CBIndex::c_16;
-    constexpr auto packet_header_cb_id_2 = tt::CBIndex::c_17;
     constexpr auto packet_cb_id_2 = tt::CBIndex::c_18;
     constexpr auto cb_s_temp = tt::CBIndex::c_19;
     constexpr auto cb_s1_temp = tt::CBIndex::c_20;
@@ -303,12 +301,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         aligned_input_page_size_bytes,
         fabric_max_payload_size_bytes);
 
-    constexpr uint32_t num_packet_headers = 4;
-    const uint32_t packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
-    add_cb(packet_header_cb_id, num_packet_headers, packet_header_size_bytes, tt::DataFormat::RawUInt32);
     add_cb(packet_cb_id, 2, total_pkt_size, input_dataformat);
     if (is_root2_device) {
-        add_cb(packet_header_cb_id_2, num_packet_headers, packet_header_size_bytes, tt::DataFormat::RawUInt32);
         add_cb(packet_cb_id_2, 1, total_pkt_size, input_dataformat);
     }
     if (is_root_device) {
@@ -388,14 +382,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         reader_ct_args = {input_num_tiles, input_page_size_bytes, packet_cb_id};
         set_kernel(reader_kernel, "sender_reader_kernel.cpp", reader_ct_args, tt::tt_metal::ReaderConfigDescriptor{});
 
-        writer_ct_args = {
-            0,
-            packet_header_cb_id,
-            packet_cb_id,
-            l1_alignment,
-            input_num_tiles,
-            input_page_size_bytes,
-            packet_size_bytes};
+        writer_ct_args = {0, packet_cb_id, l1_alignment, input_num_tiles, input_page_size_bytes, packet_size_bytes};
         writer_ct_args[0] = writer_ct_args.size();
 
         fabric_mux_ct_args(
@@ -410,7 +397,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     else if (is_root_device) {
         reader_ct_args = {
             0,
-            packet_header_cb_id,
             packet_cb_id,
             compute_cb_2_l,
             compute_cb_2_s,
@@ -439,7 +425,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     } else if (is_root2_device) {
         reader_ct_args = {
             0,
-            packet_header_cb_id,
             packet_cb_id,
             compute_cb_l,
             compute_cb_s,
@@ -467,7 +452,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
             compute_out_cb_l,
             compute_out_cb_s,
             compute_out_cb_m,
-            packet_header_cb_id_2,
             packet_cb_id_2,
             l1_alignment,
             input_num_tiles,
