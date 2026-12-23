@@ -12,6 +12,7 @@
 #include <map>
 #include <string>
 
+#include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 
 #include "ttnn/operations/compute_throttle_utils.hpp"
@@ -218,7 +219,8 @@ ttnn::device_operation::ProgramArtifacts MatmulUnifiedProgramFactory::create_pro
     // interleaved operand's pages itself (1) and a sharded one's through its accessor (2).
     std::array<uint32_t, 4> dram_lane_b_xy{};
     const uint32_t num_dram_banks = device.num_dram_channels();
-    const bool dram_lanes = device.arch() == tt::ARCH::QUASAR && device.num_dram_bank_endpoints() > 1 &&
+    const bool dram_lanes = device.arch() == tt::ARCH::QUASAR &&
+                            tt::tt_metal::experimental::Device::num_dram_bank_endpoints(device) > 1 &&
                             num_dram_banks <= dram_lane_b_xy.size();
     for (uint32_t bank = 0; dram_lanes && bank < num_dram_banks; ++bank) {
         const CoreCoord lane_b = device.virtual_core_from_logical_core(CoreCoord{bank, 1}, CoreType::DRAM);

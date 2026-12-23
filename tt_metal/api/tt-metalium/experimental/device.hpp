@@ -62,4 +62,9 @@ CoreAtNocHops get_closest_worker_to_eth_core(const IDevice& device, const CoreCo
 // This API is experimental and may evolve into a stable Device API in the future
 CoreCoord worker_core_from_logical_core(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord, const CoreCoord& logical_core);
+
+// Returns the number of NoC endpoints (subchannels) that reach each DRAM bank; logical DRAM core {bank, i} for i below
+// this is one. Throws if the mesh has no local device or its local devices differ.
+// This API is experimental and may evolve into a stable Device API in the future
+uint32_t num_dram_bank_endpoints(const distributed::MeshDevice& mesh_device);
 }  // namespace tt::tt_metal::experimental::Device
