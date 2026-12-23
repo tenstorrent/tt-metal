@@ -114,9 +114,7 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
                 input_tensor,
                 compute_output_specs(operation_attributes, input_tensor).padded_shape());
         }
-        auto without_flag = operation_attributes;
-        without_flag.runtime_rows = false;
-        return ttsl::hash::hash_objects_with_default_seed(without_flag, input_tensor, block_fit);
+        return ttnn::operations::common::full_hash_without_runtime_rows(operation_attributes, input_tensor, block_fit);
     };
     if (!tilize_with_val_padding_interleaved_is_shape_free(operation_attributes, input_tensor)) {
         return full_hash();

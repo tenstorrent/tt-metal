@@ -138,10 +138,7 @@ UntilizeWithUnpaddingDeviceOperation::program_factory_t UntilizeWithUnpaddingDev
 ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const Tensor& input) {
     const auto full_hash = [&] {
-        auto without_flag = operation_attributes;
-        without_flag.runtime_rows = false;
-        return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<UntilizeWithUnpaddingDeviceOperation>, without_flag, input);
+        return ttnn::operations::common::full_hash_without_runtime_rows(operation_attributes, input);
     };
     if (!untilize_with_unpadding_interleaved_is_shape_free(operation_attributes, input)) {
         return full_hash();
