@@ -5,6 +5,7 @@
 #include "graph_fabric_build_session.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <set>
@@ -118,12 +119,13 @@ SizedRouters size_routers(
     throw_if_any("channel layout", problems);
     log_info(
         tt::LogFabric,
-        "fabric graph: {} routers sized per router, {} slots of {} B each; {}; {}",
+        "fabric graph: {} routers sized per router, {} slots of {} B each; {}; {}{}",
         routers.size(),
         budget.slots(),
         budget.slot_bytes,
         describe_targets(conditions),
-        describe_shortfall(allocated));
+        describe_shortfall(allocated),
+        std::getenv("TT_FDP_STOP_AT_TARGET") != nullptr ? "; stops at the targets" : "");
     return routers;
 }
 

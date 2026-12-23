@@ -5,6 +5,7 @@
 #include "channel_allocator.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <numeric>
 
 #include <fmt/format.h>
@@ -29,6 +30,9 @@ uint32_t used(const std::vector<AllocatedChannel>& channels) {
 // The most slots a channel gets. A ring's receiver stops at its target: a sender entering the ring uses no more of it
 // (bubble_flow_control_injection_max_far_receiver_occupancy), and past 16 slots its transaction IDs are shared.
 uint32_t most_slots(const AllocatedChannel& c) {
+    if (std::getenv("TT_FDP_STOP_AT_TARGET") != nullptr) {
+        return c.target;
+    }
     if (!receives(c)) {
         return kMaxChannelSlots;
     }
