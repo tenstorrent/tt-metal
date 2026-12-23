@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_converter.h"
@@ -13,14 +14,16 @@
 
 namespace ckernel::sfpu {
 
+// _calculate_fill_, _calculate_fill_int_ and _calculate_fill_bitcast_ store through ADDR_MOD_6 (dest += 2, set by the
+// hw configure): the store itself advances Dest by one row pair, so the row loop has no counter instruction. The value
+// register is loaded once per call. (The _fill_rows_ kernels further down store to absolute Dest rows instead.)
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_(const float value) {
     // SFPU microcode
     sfpi::vFloat fill_val = value;
 
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::dst_reg[0] = fill_val;
-        sfpi::dst_reg++;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = fill_val;
     }
 }
 
@@ -31,15 +34,13 @@ inline void _calculate_fill_int_(const std::uint32_t value) {
         // Materialize the 32-bit immediate once, outside the loop
         sfpi::vInt fill_val = value;
         for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = fill_val;
-            sfpi::dst_reg++;
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) = fill_val;
         }
     } else if constexpr (INSTRUCTION_MODE == InstrModLoadStore::UINT16) {
         // Materialize the 16-bit immediate once, outside the loop
         sfpi::vUInt fill_val = static_cast<std::uint16_t>(value & 0xFFFF);
         for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>() = fill_val;
-            sfpi::dst_reg++;
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>(ADDR_MOD_6) = fill_val;
         }
     } else {
         static_assert(false, "INSTRUCTION_MODE must be one of: INT32, UINT16.");
@@ -52,8 +53,7 @@ inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
     sfpi::vFloat fill_val = Converter::as_float(value_bit_mask);
 
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::dst_reg[0] = fill_val;
-        sfpi::dst_reg++;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = fill_val;
     }
 }
 
