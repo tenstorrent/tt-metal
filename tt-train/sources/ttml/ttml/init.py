@@ -35,6 +35,8 @@ In-place variants (uniform_, normal_, constant_, zeros_, ones_, xavier_uniform_,
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Literal
 
 import numpy as np
@@ -64,6 +66,26 @@ _FanMode = Literal["fan_in", "fan_out"]
 # seeding np.random alone has no effect, mirroring how torch.manual_seed is
 # isolated from numpy.
 _rng: np.random.Generator = np.random.default_rng()
+_local_rng: ContextVar[np.random.Generator | None] = ContextVar("ttml_init_rng", default=None)
+
+
+def _next_seed() -> int:
+    """Consume one seed per model, independent of the number of local layers."""
+    return int(_rng.integers(0, 2**63, dtype=np.uint64))
+
+
+@contextmanager
+def _use_rng(rng: np.random.Generator):
+    token = _local_rng.set(rng)
+    try:
+        yield
+    finally:
+        _local_rng.reset(token)
+
+
+def _init_stream(seed: int, index: int):
+    """Give a model component the same random stream wherever it is constructed."""
+    return _use_rng(np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(index,))))
 
 
 def manual_seed(seed: int) -> None:
@@ -177,13 +199,17 @@ def _maybe_lazy(shape, init_fn, mapper=None):
     if is_lazy_init_enabled():
         from ttml.modules.parameter import TensorMetadata
 
+        # Materialization runs after the component's construction scope has exited.
+        # Unscoped lazy tensors keep using the global RNG at materialization time.
+        if (rng := _local_rng.get()) is not None:
+            init_fn = _use_rng(rng)(init_fn)
         return TensorMetadata(shape=shape_tuple, init_fn=init_fn, mapper=mapper)
     return init_fn(shape_tuple, mapper)
 
 
 def _uniform_materialize(shape, a, b, mapper=None):
     """Host NumPy uniform then device tensor (matches eager path on main)."""
-    data = _rng.uniform(low=a, high=b, size=tuple(shape)).astype(np.float32)
+    data = (_local_rng.get() or _rng).uniform(low=a, high=b, size=tuple(shape)).astype(np.float32)
     return ttml.autograd.Tensor.from_numpy(data, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
 
 
@@ -201,7 +227,7 @@ def uniform(a: float = 0.0, b: float = 1.0):
 
 def _normal_materialize(shape, mean, std, mapper=None):
     """Host NumPy normal then device tensor (matches eager path on main)."""
-    data = _rng.normal(loc=mean, scale=std, size=tuple(shape)).astype(np.float32)
+    data = (_local_rng.get() or _rng).normal(loc=mean, scale=std, size=tuple(shape)).astype(np.float32)
     return ttml.autograd.Tensor.from_numpy(data, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
 
 
