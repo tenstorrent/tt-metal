@@ -113,7 +113,7 @@ def test_nlp_create_qkv_heads_boltz_program_cache(device):
 
 @pytest.mark.timeout(120)
 def test_nlp_create_qkv_heads_boltz_transpose_k_float32(device):
-    """The K transpose of a FLOAT32 input must keep more than bfloat16 precision."""
+    """The K transpose of a FLOAT32 input only moves values, so K must come back bit-exact."""
     torch.manual_seed(1234)
     seq_len, n_heads, head_dim = 64, 4, 32
     qkvg = torch.randn([1, seq_len, seq_len, n_heads * head_dim * 3])
@@ -131,5 +131,4 @@ def test_nlp_create_qkv_heads_boltz_transpose_k_float32(device):
     k = ttnn.to_torch(k_ttnn)
     ref_k = ref_k.reshape(k.shape)
 
-    # The transpose passes through Dst: Tf32 keeps relative error within 2**-10, Float16_b would reach 2**-8.
-    torch.testing.assert_close(k, ref_k, rtol=2**-9, atol=0)
+    assert torch.equal(k, ref_k)
