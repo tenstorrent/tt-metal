@@ -284,6 +284,11 @@ TEST(HostTensorSpecPreservation, PadAlignsRanksOnTrailingDims) {
     const auto vector = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{40});
     CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(pad(vector, Shape{64}, Shape{3}, -1.0f), 1, 40, 0, 3);
 
+    // Output of lower rank than the input.
+    const auto batched = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{1, 1, 8, 8});
+    CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(pad(batched, Shape{16, 16}, Shape{4, 3}, -1.0f), 8, 8, 4, 3);
+    CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(pad(batched, Shape{16, 16}, Shape{0, 0, 4, 3}, -1.0f), 8, 8, 4, 3);
+
     // An empty input copies nothing, so any start is accepted.
     const auto empty = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{0, 40});
     EXPECT_EQ(pad(empty, Shape{0, 64}, Shape{5, 0}, 0.0f).padded_shape(), Shape({0, 64}));
