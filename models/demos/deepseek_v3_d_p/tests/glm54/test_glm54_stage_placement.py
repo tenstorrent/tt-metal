@@ -291,6 +291,7 @@ def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
     model.is_first_rank, model.is_last_rank = False, True
     model.is_chunked, model.indexed_rope = True, object()
     model.padding_side, model.norm = "right", None
+    model.media_refs_hook = None
     model._run_layers = lambda *args, **kwargs: (object(), None)
     acks = []
 
