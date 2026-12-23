@@ -174,7 +174,8 @@ inline uint32_t special_mult(uint32_t a, uint32_t special_b) {
         return a * TILE_WORD_32_BIT;
     }
 
-    while (true);
+    while (true) {
+    }
     return 0;
 }
 
@@ -314,7 +315,8 @@ inline void flush_l2_cache_full() {
 inline void invalidate_l2_cache(uint32_t hartid) {
     volatile uint64_t* inv_reg = (volatile uint64_t*)L2_FULL_INVALIDATE_ADDR;
     *inv_reg = (uint64_t)(1 << hartid);
-    while (*inv_reg != 0);  // Wait for HW to complete and clear
+    while (*inv_reg != 0) {  // Wait for HW to complete and clear
+    }
 }
 
 // -----------------------------------------------------------------------------
