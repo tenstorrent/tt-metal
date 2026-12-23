@@ -791,10 +791,14 @@ ALWI void reload_accumulator_if_needed(
 }
 
 // SFPU MAX/MIN cannot seed DST with the reloaded accumulator: the masked pack left zeros outside
-// the reduced lane, and those zeros win the element-wise fold. Fold it in after the intra-tile reduce.
+// the reduced lane, and those zeros win the element-wise fold. SFPU SUM cannot either: the row reduce
+// only writes column 0, the REDUCE_ROW pack mask keeps column 16 of the input as well, and reducing the
+// reloaded partial again re-adds that column on every later chunk (#58695). Fold the accumulator in after
+// the intra-tile reduce instead, where only the reduced lane is meaningful in both operands.
 template <PoolType reduce_type, typename AccumulateT, bool is_sfpu>
 inline constexpr bool sfpu_defers_accumulator =
-    is_sfpu && is_accumulate_v<AccumulateT> && (reduce_type == PoolType::MAX || reduce_type == PoolType::MIN);
+    is_sfpu && is_accumulate_v<AccumulateT> &&
+    (reduce_type == PoolType::MAX || reduce_type == PoolType::MIN || reduce_type == PoolType::SUM);
 
 template <PoolType reduce_type, DataFormat reduce_format, typename AccumulateT>
 ALWI void fold_deferred_accumulator(
@@ -808,7 +812,9 @@ ALWI void fold_deferred_accumulator(
     detail::sfpu_reduce_fold_init<reduce_type, reduce_format>();
     for (uint32_t k = 0; k < count; ++k) {
         copy_tile(accumulate.config.cb_accumulator, k, work_dst);
-        if constexpr (reduce_type == PoolType::MIN) {
+        if constexpr (reduce_type == PoolType::SUM) {
+            detail::sfpu_reduce_sum_fold_tile<reduce_format>(dst_base + k, work_dst, dst_base + k);
+        } else if constexpr (reduce_type == PoolType::MIN) {
             detail::sfpu_reduce_min_fold_tile<reduce_format>(dst_base + k, work_dst, dst_base + k);
         } else {
             detail::sfpu_reduce_max_fold_tile<reduce_format>(dst_base + k, work_dst, dst_base + k);

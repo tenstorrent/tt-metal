@@ -309,17 +309,15 @@ Tensor prod_result_computation_WH_B0(
     }
     output_buffer[0] = result;
     auto output = Tensor(
-                      tt::tt_metal::HostBuffer(std::move(output_buffer)),
-                      tt::tt_metal::TensorSpec(
-                          ttnn::Shape({}),
-                          ttnn::detail::legacy_tensor_layout_from_padded_shape(
-                              data_type,
-                              PageConfig(Layout::ROW_MAJOR),
-                              MemoryConfig{},
-                              /*logical_shape=*/ttnn::Shape({}),
-                              /*padded_shape=*/ttnn::Shape({tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH}))))
-
-                      .to_layout(layout);
+        tt::tt_metal::HostBuffer(std::move(output_buffer)),
+        tt::tt_metal::TensorSpec(
+            ttnn::Shape({}),
+            ttnn::detail::legacy_tensor_layout_from_padded_shape(
+                data_type,
+                PageConfig(layout),
+                MemoryConfig{},
+                /*logical_shape=*/ttnn::Shape({}),
+                /*padded_shape=*/ttnn::Shape({tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH}))));
     if (device != nullptr) {
         output = output.to_device(device, output_mem_config);
     }

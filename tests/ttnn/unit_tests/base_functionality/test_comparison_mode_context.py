@@ -1444,6 +1444,20 @@ def test_group_norm_without_optional_arguments_in_comparison_mode(device):
 
 
 @pytest.mark.requires_fast_runtime_mode_off
+def test_group_norm_default_epsilon_in_comparison_mode(device):
+    if device.core_grid.y == 7:
+        pytest.skip("the interleaved group_norm grid is not supported on this device")
+    torch_input = torch.randn((1, 1, 256, 32, 32), dtype=torch.bfloat16)
+    torch_input[..., ::2, :] *= 1e-3
+    input_tensor = _to_device(torch_input.reshape(1, 1, 256, 1024), device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    with comparison_mode():
+        output_tensor = ttnn.group_norm(input_tensor, num_groups=32, inplace=False)
+
+    assert isinstance(output_tensor, ttnn.Tensor)
+
+
+@pytest.mark.requires_fast_runtime_mode_off
 @pytest.mark.parametrize(
     "operation", [ttnn.scale_mask_softmax, ttnn.scale_mask_softmax_in_place], ids=["out_of_place", "in_place"]
 )
@@ -1594,6 +1608,30 @@ def test_matmul_batched_weights_with_output_dtype_in_comparison_mode(device):
         device.reset_sub_device_stall_group()
         device.clear_loaded_sub_device_manager()
         device.remove_sub_device_manager(sub_device_manager)
+
+
+@pytest.mark.requires_fast_runtime_mode_off
+def test_linear_in0_column_offset_in_comparison_mode(device):
+    torch.manual_seed(0)
+    wide = torch.randn((1, 64, 192), dtype=torch.bfloat16)
+    weight = (torch.randn((64, 64)) * 0.1).to(torch.bfloat16)
+    program_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(2, 2),
+        in0_block_w=1,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        per_core_M=1,
+        per_core_N=1,
+        transpose_mcast=False,
+        fuse_batch=True,
+    )
+
+    with comparison_mode():
+        output_tensor = ttnn.linear(
+            _to_device(wide, device), _to_device(weight, device), program_config=program_config, in0_column_offset=64
+        )
+
+    assert isinstance(output_tensor, ttnn.Tensor)
 
 
 def _indexed_sparse_matmul_kwargs(device, num_experts):

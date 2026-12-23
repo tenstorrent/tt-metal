@@ -1287,7 +1287,7 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
                     CoreCoord mcast_first_end = device->worker_core_from_logical_core(mcast_group_first.back());
 
                     if (reader_noc == NOC::NOC_1) {
-                        std::swap(mcast_start, mcast_end);
+                        std::swap(mcast_first_start, mcast_first_end);
                     }
                     mcast_first_start_x = mcast_first_start.x;
                     mcast_first_start_y = mcast_first_start.y;
@@ -1305,7 +1305,7 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
                     CoreCoord mcast_last_end = device->worker_core_from_logical_core(mcast_group_last.back());
 
                     if (reader_noc == NOC::NOC_1) {
-                        std::swap(mcast_start, mcast_end);
+                        std::swap(mcast_last_start, mcast_last_end);
                     }
                     mcast_last_start_x = mcast_last_start.x;
                     mcast_last_start_y = mcast_last_start.y;

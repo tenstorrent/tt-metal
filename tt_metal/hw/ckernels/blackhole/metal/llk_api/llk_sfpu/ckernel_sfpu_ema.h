@@ -166,6 +166,21 @@ sfpi_inline void _load_alpha_beta_(std::uint32_t alpha, std::uint32_t beta) {
 sfpi_inline void _clear_previous_output_() { TTI_SFPLOADI(ckernel::p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATB, 0); }
 
 /**
+ * @brief Seeds the previous EMA output (LREG4) with the first input row of the tile in dst 0.
+ *
+ * Invoked on the first tile of each sequence so that out_0 = input_0, as documented for ttnn.ema,
+ * instead of starting from 0. The SFPTRANSP bracketing matches _calculate_ema_tile_, so LREG4 holds
+ * the value in the same orientation that the EMA step uses.
+ */
+sfpi_inline void _seed_previous_output_() {
+    TTI_SFPTRANSP(0, 0, 0, 0);
+    _ema_load_current_input_<0, 0>();
+    TTI_SFPTRANSP(0, 0, 0, 0);
+
+    TTI_SFPMOV(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG4, 0);
+}
+
+/**
  * @brief Calculates the Exponential Moving Average (EMA) for the input tile in dst 0.
  *
  * Executes the EMA update for all input fragments in the tile in dst 0.

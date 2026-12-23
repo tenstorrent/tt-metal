@@ -776,3 +776,13 @@ def test_accumulation_empty_input_honors_dtype(device, op, shape, torch_dtype, t
     assert output.dtype == ttnn.float32
     assert list(output.shape) == shape
     assert_equal(torch_input.float(), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cumprod"])
+@pytest.mark.parametrize("dtype", [ttnn.uint16, ttnn.uint8])
+def test_accumulation_rejects_uint16_and_uint8(device, op, dtype, expect_error):
+    input_tensor = ttnn.from_torch(
+        torch.ones((32, 32), dtype=torch.int32), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "do not support"):
+        getattr(ttnn, op)(input_tensor, dim=-1)
