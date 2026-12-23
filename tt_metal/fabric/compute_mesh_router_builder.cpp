@@ -606,7 +606,9 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         // 110 ns per link crossed. Errors are then only detected (bad FCS) and recovered by the TX queue's resend,
         // so the resend timeout drops from the firmware's 40000 cycles (~30 us) to 4000: it must exceed the
         // keepalive above plus the link's ack round trip (up to ~1500 cycles on Galaxy links with retimers).
-        if (fabric_context.get_rtoptions().get_fabric_eth_fec_decoder_bypass()) {
+        // Not on ttsim, which doesn't model the resend timeout register (ETH_TXQ offset 0x48).
+        if (fabric_context.get_rtoptions().get_fabric_eth_fec_decoder_bypass() &&
+            fabric_context.get_rtoptions().get_target_device() != tt::TargetDevice::Simulator) {
             constexpr uint32_t k_BlackholeEthTxqResendTimeout = 4000;
             edm_builder->set_eth_fec_decoder_bypass(true, k_BlackholeEthTxqResendTimeout);
         }
