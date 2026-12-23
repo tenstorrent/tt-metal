@@ -33,9 +33,7 @@ def bytes_to_mb(bytes_val: float) -> float:
     return bytes_val / (1024 * 1024)
 
 
-def extract_number_of_parameters(
-    content: str, start_pos: int, floor_pos: int = 0
-) -> Optional[int]:
+def extract_number_of_parameters(content: str, start_pos: int, floor_pos: int = 0) -> Optional[int]:
     """Extract number of parameters from the logs.
 
     Supports both the legacy "Total parameters: N" line and the current training-header
@@ -46,17 +44,13 @@ def extract_number_of_parameters(
     search_start = max(floor_pos, start_pos - 1000)
     for text in (content[search_start:start_pos], content[floor_pos:]):
         text = text.replace(",", "")
-        match = re.search(r"Total parameters:\s*(\d+)", text) or re.search(
-            r"\bparams\s+(\d+)", text
-        )
+        match = re.search(r"Total parameters:\s*(\d+)", text) or re.search(r"\bparams\s+(\d+)", text)
         if match:
             return int(match.group(1))
     return None
 
 
-def extract_available_device_memory_mb(
-    content: str, start_pos: int, floor_pos: int = 0
-) -> Optional[float]:
+def extract_available_device_memory_mb(content: str, start_pos: int, floor_pos: int = 0) -> Optional[float]:
     """Extract the available device memory from the logs.
 
     Supports both the legacy "Available Device Memory: N MB" line and the current
@@ -66,9 +60,9 @@ def extract_available_device_memory_mb(
     search_start = max(floor_pos, start_pos - 1000)
     for text in (content[search_start:start_pos], content[floor_pos:]):
         text = text.replace(",", "")
-        match = re.search(
-            r"Available Device Memory:\s+([\d.]+)\s*MB", text
-        ) or re.search(r"\bmemory\s+([\d.]+)\s*MB", text)
+        match = re.search(r"Available Device Memory:\s+([\d.]+)\s*MB", text) or re.search(
+            r"\bmemory\s+([\d.]+)\s*MB", text
+        )
         if match:
             return float(match.group(1))
     return None
@@ -204,9 +198,7 @@ def create_peak_memory_visualization(
     # Calculate common y-axis limit (max of all peaks and device memory)
     max_y = 0
     for name, breakdown in summaries_data:
-        max_y = max(
-            max_y, breakdown.get("total", 0.0), breakdown.get("device_memory", 0.0)
-        )
+        max_y = max(max_y, breakdown.get("total", 0.0), breakdown.get("device_memory", 0.0))
     common_y_limit = max_y * 1.1
 
     for idx, (name, breakdown) in enumerate(summaries_data):
@@ -396,9 +388,7 @@ def analyze_memory_summary(
         if gradients_size_bytes is not None:
             gradients_expected_mb = bytes_to_mb(gradients_size_bytes)
             print(f"  Expected (input):     {gradients_expected_mb:,.2f} MB")
-            diff_pct = calculate_percentage_diff(
-                gradients_actual_mb, gradients_expected_mb
-            )
+            diff_pct = calculate_percentage_diff(gradients_actual_mb, gradients_expected_mb)
             print(f"  Difference:           {diff_pct:+.2f}%")
 
     # Peak DRAM usage
@@ -417,18 +407,14 @@ def analyze_memory_summary(
         if use_actual_sizes:
             # Use actual measured values from logs
             model_mb = metrics.get("MODEL_CREATION", {}).get("segment_change", 0.0)
-            optimizer_mb = metrics.get("OPTIMIZER_CREATION", {}).get(
-                "segment_change", 0.0
-            )
+            optimizer_mb = metrics.get("OPTIMIZER_CREATION", {}).get("segment_change", 0.0)
         else:
             # Use theoretical values
             model_mb = bytes_to_mb(model_size_bytes) if model_size_bytes else 0.0
             optimizer_mb = bytes_to_mb(optimizer_size_bytes)
 
         activations_mb = metrics.get("FORWARD_PASS", {}).get("segment_change", 0.0)
-        gradients_overhead_mb = metrics.get("BACKWARD_PASS", {}).get(
-            "segment_peak", 0.0
-        )
+        gradients_overhead_mb = metrics.get("BACKWARD_PASS", {}).get("segment_peak", 0.0)
 
         # Calculate "other" as the difference
         accounted_mb = model_mb + optimizer_mb + activations_mb + gradients_overhead_mb
@@ -495,9 +481,7 @@ def main(raw_args=None):
         help="Use actual measured values from logs for model/optimizer sizes in visualization instead of theoretical values",
     )
 
-    parser.add_argument(
-        "--title", type=str, help="Optional title for the visualization"
-    )
+    parser.add_argument("--title", type=str, help="Optional title for the visualization")
 
     parser.add_argument(
         "--output",
@@ -536,9 +520,7 @@ def main(raw_args=None):
                 break
 
     if model_size_bytes is None:
-        raise ValueError(
-            "Error: Model size not provided and could not be extracted from logs"
-        )
+        raise ValueError("Error: Model size not provided and could not be extracted from logs")
 
     # Determine available device DRAM
     device_memory_bytes = args.device_memory
@@ -550,39 +532,23 @@ def main(raw_args=None):
             if device_memory is not None:
                 # device_memory arg is in bytes, so match that
                 device_memory_bytes = device_memory * (1024 * 1024)
-                print(
-                    f"Available device memory, calculated from logs: {device_memory:.2f} MB"
-                )
+                print(f"Available device memory, calculated from logs: {device_memory:.2f} MB")
                 break
 
     if device_memory_bytes is None:
-        raise ValueError(
-            "Error: Device memory not provided and could not be extracted from logs"
-        )
+        raise ValueError("Error: Device memory not provided and could not be extracted from logs")
 
     # Analyze each summary with the sizes and device memory of its own log
     visualization_data = []
     for name, metrics, num_params, device_memory in summaries:
-        summary_model_size = (
-            num_params * 2
-            if args.model_size is None and num_params
-            else model_size_bytes
-        )
+        summary_model_size = num_params * 2 if args.model_size is None and num_params else model_size_bytes
         summary_device_memory = device_memory_bytes
         if args.device_memory is None and device_memory is not None:
             summary_device_memory = device_memory * (1024 * 1024)
 
         # Optimizer size defaults to 2 * model_size (bf16), gradients size to model_size
-        optimizer_size_bytes = (
-            args.optimizer_size
-            if args.optimizer_size is not None
-            else 2 * summary_model_size
-        )
-        gradients_size_bytes = (
-            args.gradients_size
-            if args.gradients_size is not None
-            else summary_model_size
-        )
+        optimizer_size_bytes = args.optimizer_size if args.optimizer_size is not None else 2 * summary_model_size
+        gradients_size_bytes = args.gradients_size if args.gradients_size is not None else summary_model_size
 
         breakdown = analyze_memory_summary(
             name,
@@ -609,9 +575,7 @@ def main(raw_args=None):
                 file=sys.stderr,
             )
         elif visualization_data:
-            create_peak_memory_visualization(
-                visualization_data, title=args.title, output_file=args.output
-            )
+            create_peak_memory_visualization(visualization_data, title=args.title, output_file=args.output)
 
     return breakdown if breakdown else None
 

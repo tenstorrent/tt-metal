@@ -20,16 +20,11 @@ Overall DRAM Peak: 350.00 MB, Final DRAM Usage: 350.00 MB
 
 
 def header(params, memory_mb):
-    return (
-        f"params  {params:,}\nmemory  {memory_mb:,} MB\n" + "Step: 1, Loss: 1.0\n" * 80
-    )
+    return f"params  {params:,}\nmemory  {memory_mb:,} MB\n" + "Step: 1, Loss: 1.0\n" * 80
 
 
 def read_headers(content):
-    return [
-        (params, memory)
-        for _, _, params, memory in analyze_memory.find_memory_summaries(content)
-    ]
+    return [(params, memory) for _, _, params, memory in analyze_memory.find_memory_summaries(content)]
 
 
 def test_concatenated_logs_use_their_own_header(tmp_path, capsys):
@@ -47,10 +42,7 @@ def test_concatenated_logs_use_their_own_header(tmp_path, capsys):
 
 
 def test_later_summary_of_the_same_log_keeps_its_header():
-    assert read_headers(header(1000, 12288) + SUMMARY + SUMMARY) == [
-        (1000, 12288.0),
-        (1000, 12288.0),
-    ]
+    assert read_headers(header(1000, 12288) + SUMMARY + SUMMARY) == [(1000, 12288.0), (1000, 12288.0)]
 
 
 def test_header_flushed_after_the_summary_is_still_found():
