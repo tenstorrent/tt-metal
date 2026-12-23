@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Sequence
 
+from . import telemetry_record
 from .common import emit_result, emit_running, log
 from .galaxy import format_link_end, name_chips
 from .hooks import capture
@@ -348,6 +349,7 @@ def run_pytest_test(
         return
 
     emit_running(name)
+    telemetry_record.mark("test", name, edge="start")
 
     result_path.unlink(missing_ok=True)
     t0 = time.time()
@@ -380,6 +382,7 @@ def run_pytest_test(
     # Nothing passed (rc=5: 0 collected; rc=4: conftest import failed): graded not run.
     details = f"target={target} rc={rc} dur={dt:.1f}s " f"passed={passed} failed={failed} log={log_path}"
     status, details = grade(rc, passed, failed, log_path, details)
+    telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
     suffix = f"({dt:.1f}s)"
     if failed:
         suffix += f"  passed={passed} failed={failed}"
@@ -500,6 +503,7 @@ def run_didt_runner(
         return
 
     emit_running(name)
+    telemetry_record.mark("test", name, edge="start")
     t0 = time.time()
     timed_out = False
     with log_path.open("w") as logf:
@@ -538,6 +542,7 @@ def run_didt_runner(
         note += f" timeout after {spec['timeout_s']} s"
     did_not_run = not timed_out and failed == 0 and bool(note or passed == 0)
     status = SKIP if did_not_run else PASS if rc == 0 and not note and failed == 0 and passed > 0 else FAIL
+    telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
     suffix = f"({dt:.1f}s)"
     if status != PASS:
         suffix += f"  passed={passed} failed={failed}{note}"
@@ -665,6 +670,7 @@ def run_tests(
             continue
 
         emit_running(name)
+        telemetry_record.mark("test", name, edge="start", filter=filt)
 
         t0 = time.time()
         passed = 0
@@ -713,6 +719,7 @@ def run_tests(
             f"filter={filt} rc={rc} dur={dt:.1f}s passed={passed} failed={failed} skipped={skipped} log={log_path}"
         )
         status, details = grade(rc, passed, failed, log_path, details)
+        telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
         suffix = f"({dt:.1f}s)"
         if status != PASS:
             suffix += f"  passed={passed} failed={failed} skipped={skipped}"
@@ -769,6 +776,7 @@ def run_bench(
         return
 
     emit_running(name)
+    telemetry_record.mark("test", name, edge="start")
     out_path.unlink(missing_ok=True)
     t0 = time.time()
     with log_path.open("w") as logf:
@@ -788,6 +796,7 @@ def run_bench(
         r["name"]: round(r["dev_bw"] / 1e9, 2) for r in runs if r.get("dev_bw")
     }  # the chip's kernels' rate, bytes/s
     status = PASS if rc == 0 and runs and not errors else FAIL
+    telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
     data.update(rc=rc, duration_s=dt, result_file=str(out_path), gbps=gbps, errors=errors)
     rate = ", ".join(f"{v} GB/s" for v in gbps.values()) or "no result"
     emit_result(name, status, suffix=f"({dt:.1f}s)  chip 0: {rate}")
