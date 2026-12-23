@@ -48,10 +48,12 @@ root = Path(os.environ["TEST_ROOT"])
 def record(kind):
     # Named by the host-wide monotonic clock, so the test reads the records back in the order they were written.
     prefix = f"{time.monotonic_ns():020d}-"
-    with tempfile.NamedTemporaryFile(mode="w", prefix=prefix, suffix=".json", dir=root / "records", delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", prefix=prefix, dir=root / "records", delete=False) as f:
         selected_env = {key: value for key, value in os.environ.items()
                         if key.startswith(("PREFILL_", "DFLASH_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
         json.dump({"kind": kind, "args": args, "env": selected_env}, f)
+    # Deadline cleanup can kill a stub mid-write. Publish only closed records.
+    os.rename(f.name, f.name + ".json")
 
 def shell_command():
     index = args.index("bash")
@@ -267,8 +269,10 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
     if os.environ.get("PREFILL_DFLASH_PCC"):
         print("[producer] kv_cache_pcc_complete min_dflash_pcc=0.98", flush=True)
     (root / "producer_done").touch()
-elif args and args[0].endswith("summarize_ci_run.py") and ("--ready-ranks" in args or "--output-check" in args):
-    # The launcher's readiness check and the perf-only output gate run the real lookup.
+elif args and args[0].endswith("summarize_ci_run.py") and any(
+    flag in args for flag in ("--ready-ranks", "--output-check", "--probe-windows")
+):
+    # Run the real schedule, readiness and output checks.
     os.execv(os.environ["TEST_REAL_PYTHON"], [os.environ["TEST_REAL_PYTHON"], *args])
 elif args and args[0].endswith("summarize_ci_run.py"):
     record("summary")
@@ -1300,6 +1304,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         _, glm_records = self.run_harness("glm53", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])
         glm = self.one_record(glm_records, "summary")["args"]
         self.assertEqual(probes, glm[glm.index("--probe-chunks") + 1])
+        self.assertEqual(probes, "0,19,39,100,203,407")
 
     def test_glm54_sc4_is_a_perf_only_run_of_four_8x4_stages_with_mtp(self):
         result, records = self.run_harness("glm54")

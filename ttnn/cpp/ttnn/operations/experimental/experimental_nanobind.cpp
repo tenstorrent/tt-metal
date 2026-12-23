@@ -87,6 +87,7 @@
 #include "ttnn/operations/experimental/gdn/gdn_nanobind.hpp"
 #include "ttnn/operations/experimental/ccl/moe_gpt/moe_gpt_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/dispatch/dispatch_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/engram_lookup/engram_lookup_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/combine/combine_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/compressor_state_exchange/compressor_state_exchange_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/csa_compressor/csa_compressor_nanobind.hpp"
@@ -111,6 +112,7 @@
 #include "ttnn/operations/experimental/deepseek_prefill/insert/insert_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/moe_grouped_topk/moe_grouped_topk_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/moe_hash_gate/moe_hash_gate_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/flash_cache/flash_cache_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/update_padded_kv_cache/update_padded_kv_cache_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/zero_padded_kv_cache/zero_padded_kv_cache_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/rotary_embedding_indexed/rotary_embedding_indexed_nanobind.hpp"
@@ -185,6 +187,7 @@ void py_module(nb::module_& mod) {
     bind_all_to_all_matmul(mod);
     high_bw_all_gather::detail::bind_experimental_high_bw_all_gather_operation(mod);
     sparse_kv_dispatch::detail::bind_experimental_sparse_kv_dispatch_operations(mod);
+    deepseek_prefill::detail::bind_engram_lookup(mod);
     deepseek_prefill::offset_cumsum::detail::bind_experimental_offset_cumsum_operation(mod);
     deepseek_prefill::detail::bind_outbound_socket_service_sync(mod);
     deepseek_prefill::mhc_split_sinkhorn::detail::bind_experimental_mhc_split_sinkhorn_operation(mod);
@@ -255,6 +258,7 @@ void py_module(nb::module_& mod) {
     deepseek_prefill::detail::bind_moe_fused_swiglu(mod);
     deepseek_prefill::detail::bind_extract(mod);
     deepseek_prefill::detail::bind_insert(mod);
+    deepseek_prefill::detail::bind_flash_cache(mod);
     deepseek_prefill::detail::bind_update_padded_kv_cache(mod);
     deepseek_prefill::detail::bind_zero_padded_kv_cache(mod);
     deepseek_prefill::detail::bind_rotary_embedding_indexed(mod);

@@ -577,12 +577,10 @@ REAL_CHUNKS=$((REQUEST_LEN / CHUNK_SIZE))
 
 SC1_CHUNKS=$((SC1_REQUEST_LEN / CHUNK_SIZE))
 SC4_CHUNKS=$((SC4_REQUEST_LEN / CHUNK_SIZE))
-# Start, ~50k, ~100k, ~255k, and the midpoint + tail of each config's window. Deduped: a model with
-# one config yields the same chunk twice, and the summary drops chunks past a short window.
-PROBE_CHUNKS="${PROBE_CHUNKS:-$(printf '%s\n' 0 "$((50000 / CHUNK_SIZE))" "$((100000 / CHUNK_SIZE))" \
-  "$((256000 / CHUNK_SIZE))" "$((SC1_CHUNKS / 2 - 1))" "$((SC1_CHUNKS - 1))" "$((SC4_CHUNKS / 2 - 1))" \
-  "$((SC4_CHUNKS - 1))" | sort -n -u | paste -sd, -)}"
-
+if [ -z "${PROBE_CHUNKS:-}" ]; then
+  PROBE_CHUNKS=$(python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
+    --chunk-size "${CHUNK_SIZE}" --probe-windows "${SC1_CHUNKS}" "${SC4_CHUNKS}")
+fi
 
 mkdir -p "${PIPELINE_DIR}"
 TTRUN_DIR="${TTRUN_DIR:-/etc/ttop}"

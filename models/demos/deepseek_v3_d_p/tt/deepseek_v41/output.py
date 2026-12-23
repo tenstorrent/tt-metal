@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+import torch
+
+import ttnn
+from models.common.lightweightmodule import LightweightModule
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
+
+# Flash SP32 has five 32-row tiles per chip. WO-A keeps its eight groups separate
+# on an 11 x 5 multicast grid. WO-B multicasts all five tile rows to 80 cores.
+_WO_A_160 = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+    compute_with_storage_grid_size=(11, 10),
+    in0_block_w=16,
+    out_subblock_h=1,
+    out_subblock_w=3,
+    per_core_M=1,
+    per_core_N=3,
+    transpose_mcast=False,
+    fuse_batch=False,
+)
+_WO_B_160 = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+    compute_with_storage_grid_size=(11, 10),
+    in0_block_w=4,
+    out_subblock_h=1,
+    out_subblock_w=2,
+    per_core_M=5,
+    per_core_N=2,
+    fuse_batch=False,
+    mcast_in0=True,
+)
+
+
+class TtV41Output(LightweightModule):
+    """Local Flash attention output with decoded checkpoint matrices in [out, in] order."""
+
+    def __init__(self, device: ttnn.MeshDevice, *, wo_a: torch.Tensor, wo_b: torch.Tensor, o_groups: int) -> None:
+        if (
+            wo_a.ndim != 2
+            or wo_b.ndim != 2
+            or not wo_a.numel()
+            or not wo_b.numel()
+            or o_groups <= 0
+            or wo_a.shape[0] % o_groups
+            or wo_a.shape[1] % 512
+            or wo_a.shape[0] != wo_b.shape[1]
+        ):
+            raise ValueError("Expected wo_a [groups * rank, heads_per_group * 512] and wo_b [hidden, groups * rank]")
+        self.groups = o_groups
+        self.heads = o_groups * (wo_a.shape[1] // 512)
+
+        self.wo_a = upload_projection(device, wo_a.unflatten(0, (o_groups, -1))[None])
+        self.wo_b = upload_projection(device, wo_b)
+        self.compute = projection_compute_config()
+
+    def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> ttnn.Tensor:
+        """Project [1, heads, tokens, 512] SDPA output to [1, 1, tokens, hidden]."""
+        if len(x.shape) != 4 or tuple(x.shape)[:2] != (1, self.heads) or x.shape[-1] != 512 or x.dtype != ttnn.bfloat16:
+            raise ValueError(f"Expected BF16 [1, {self.heads}, tokens, 512] SDPA output")
+        rows = x.shape[2]
+        tuned = rows == 160 and tuple(self.wo_a.shape) == (1, 8, 4096, 1024) and tuple(self.wo_b.shape) == (8192, 5120)
+        # Treat each WO-A group as a batch so only heads within a group are joined.
+        heads = ttnn.reshape(rope.inverse(x), (self.groups, self.heads // self.groups, rows, 512))
+        grouped = ttnn.reshape(ttnn.experimental.nlp_concat_heads(heads), (1, self.groups, rows, self.wo_a.shape[-2]))
+        latent = ttnn.matmul(
+            grouped, self.wo_a, program_config=_WO_A_160 if tuned else None, compute_kernel_config=self.compute
+        )
+        merged = ttnn.experimental.nlp_concat_heads(latent)
+        return ttnn.matmul(
+            merged, self.wo_b, program_config=_WO_B_160 if tuned else None, compute_kernel_config=self.compute
+        )

@@ -267,6 +267,10 @@ inline bool rotation_exact_sp_geometry(const operation_attributes_t& args) {
 // (row, col) and rotates over mesh_rows slabs of mesh_cols * chunk_local. 1 everywhere else. The metadata
 // path folds this into the reader's geometry split, so host and device regroup identically.
 inline uint32_t query_geometry_split(const operation_attributes_t& args) {
+    // Paired keys use linear query ownership across all tensor ranks.
+    if (args.key_compression_ratio == 2) {
+        return 1u;
+    }
     if (!args.has_fused_ring() || !args.fused_ring->full_mesh) {
         return 1u;
     }
@@ -332,7 +336,14 @@ inline CausalGeometryTiles device_causal_geometry(
         device_index,
         sp);
     return causal_geometry_tiles(
-        args.chunk_start_idx, has_bc, rotation_exact, sp, chunk_local, device_index, tp_index, Sq);
+        args.chunk_start_idx,
+        has_bc && args.key_compression_ratio != 2,
+        rotation_exact,
+        sp,
+        chunk_local,
+        device_index,
+        tp_index,
+        Sq);
 }
 
 // This device's linearized SP-ring index; 0 on a single device (no coordinate lookup needed).

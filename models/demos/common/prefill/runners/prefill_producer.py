@@ -2172,8 +2172,10 @@ def main() -> None:
     cfg.slot_lengths = slot_lengths
 
     retire_clock = _ChunkRetireClock()
+    first_push = None
 
     def push_forward(pushes: list) -> float:
+        nonlocal first_push
         for p in pushes:
             logger.info(
                 f"[producer] push slot={p.slot_id} cidx={p.chunk_idx} start={p.actual_start} end={p.actual_end}"
@@ -2181,6 +2183,8 @@ def main() -> None:
         for p in pushes:
             retire_clock.on_push((p.slot_id, p.actual_start, p.actual_end))
         push_start = time.perf_counter()
+        if first_push is None and not retire_clock.warmup:
+            first_push = push_start
         _push(service, payload_bytes, *_forward_payload(pushes, lambda slot_id: pools_by_trace[slot_traces[slot_id]]))
         return (time.perf_counter() - push_start) * 1000.0
 
@@ -2215,6 +2219,9 @@ def main() -> None:
         if drain is not None:
             drain.stop()
 
+    if first_push is not None:
+        # Same clock as CHUNK_RETIRE, including payload construction and H2D for the first measured push.
+        logger.info(f"[producer] first_push={first_push:.6f}")
     sorted_ms = sorted(stats.push_ms)
     total_tokens = stats.total_chunks * CHUNK_SIZE
     packing = ""

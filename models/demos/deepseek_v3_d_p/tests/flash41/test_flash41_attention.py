@@ -1,0 +1,289 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Layer 0 over a full dynamic window, including chip and history boundaries."""
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+import torch
+from safetensors import safe_open
+
+import ttnn
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
+from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload, gather_rows, read_shards
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import FlashAttention
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.output import TtV41Output
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import declared_seq_shard_factor
+
+
+def test_output_projection_weights():
+    wo_a = torch.linspace(-1, 1, 64 * 512).reshape(64, 512)
+    wo_b = torch.linspace(-1, 1, 96 * 64).reshape(96, 64)
+    output = TtV41Output(None, wo_a=wo_a, wo_b=wo_b, o_groups=2)
+    grouped = wo_a.reshape(1, 2, 32, 512).transpose(-2, -1)
+    for weight, expected in ((output.wo_a, grouped), (output.wo_b, wo_b.T)):
+        assert weight.dtype == ttnn.bfloat16 and weight.layout == ttnn.TILE_LAYOUT
+        assert torch.equal(ttnn.to_torch(weight), expected.bfloat16())
+    assert isinstance(output.compute, ttnn.types.BlackholeComputeKernelConfig)
+    assert output.compute.math_fidelity == ttnn.MathFidelity.HiFi4
+    assert not output.compute.math_approx_mode
+    assert output.compute.fp32_dest_acc_en
+    assert not output.compute.packer_l1_acc
+
+
+def test_grouped_inverse_output(device):
+    """Read both ends of every head through WO-A and an identity WO-B."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
+
+    def upload(x):
+        return ttnn.from_torch(x, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    # Alternate identity and quarter turns so row order and inverse direction matter.
+    sin = (torch.arange(160) % 2).float().reshape(1, 1, 160, 1).expand(1, 1, 160, 64)
+    rope = TtV41RoPE(upload(torch.cat([1 - sin, sin], dim=-1)), upload(get_rot_transformation_mat()))
+    x = (torch.arange(4 * 160 * 512) % 251 + 1).reshape(1, 4, 160, 512).bfloat16()
+    pick = torch.cat([torch.arange(16), torch.arange(496, 512)])
+    projection = torch.eye(1024)[torch.cat([pick, 512 + pick])]
+    op = TtV41Output(device, wo_a=projection.repeat(2, 1), wo_b=torch.eye(128), o_groups=2)
+    actual = ttnn.to_torch(op(upload(x), rope))
+
+    want = x[..., pick]
+    want[:, :, 1::2, 16::2] = x[:, :, 1::2, 497::2]
+    want[:, :, 1::2, 17::2] = -x[:, :, 1::2, 496::2]
+    assert torch.equal(actual, want.transpose(1, 2).reshape(1, 1, 160, 128))
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(l1_small_size=24576, trace_region_size=128 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_layer_zero_attention(mesh_device):
+    if not os.getenv("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Requires Flash checkpoint and native last chunk")
+    weights = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
+    weights.verify_revision()
+    d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
+    tokens = torch.tensor(json.loads((d.parent / "metadata.json").read_text())["token_ids"])
+    assert len(tokens) == 56320 and d.name == "chunk_10"
+    mesh = mesh_device
+    storage = SlotStorage(mesh, 2, len(tokens))
+    stage = FlashInput(storage)
+    embedding = ttnn.from_torch(
+        weights.load("embed.weight")["embed.weight"], device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
+    )
+    angle = FlashAngles(mesh, len(tokens), theta=10000)
+    op = FlashAttention(mesh, weights, 0, storage)
+    start = 51200
+    cache = torch.zeros((1, 1, 2 * DEPTH, 512), dtype=torch.bfloat16)
+    with safe_open(d.parent / "kv_cache" / "layer_0_at_51200.safetensors", framework="pt") as f:
+        previous = f.get_tensor("window_kv_cache_layer_0").reshape(128, 512)
+        cache[0, 0, torch.arange(start - 128, start) % DEPTH] = previous.bfloat16()
+    ttnn.copy_host_to_device_tensor(
+        ttnn.from_torch(cache, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), op.window.cache
+    )
+
+    def request(slot, lo, hi):
+        return build_payload(mesh, PrefillChunk(slot, lo, hi), 0, prompt=tokens, capacity=len(tokens))[:2]
+
+    ids, meta = [ttnn.to_device(t, mesh) for t in request(0, start, len(tokens))]
+
+    def forward():
+        local, positions, _ = stage(ids, meta)
+        x = ttnn.embedding(local, embedding, layout=ttnn.TILE_LAYOUT)
+        return op(ttnn.unsqueeze_to_4D(x), angle(positions), meta)
+
+    for _ in range(2):
+        forward()
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        out = forward()
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    try:
+        for slot, lo, hi in ((1, 0, 5120), (1, 32, 241), (0, start, len(tokens))):
+            for src, dst in zip(request(slot, lo, hi), (ids, meta), strict=True):
+                ttnn.copy_host_to_device_tensor(src, dst)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            indices = read_shards(op.window.indices).reshape(5120, 128)
+            positions = torch.arange(lo, hi // 64 * 64)[:, None]
+            cols = torch.arange(128)[None, :]
+            first = (positions - 127).clamp(min=0)
+            expected = (first + cols) % DEPTH + slot * DEPTH
+            expected[first + cols > positions] = 2**32 - 1
+            assert torch.equal(indices[: len(positions)], expected)
+            padding = indices[len(positions) :]
+            assert (padding[:, 0] == slot * DEPTH + lo % DEPTH).all()
+            assert (padding[:, 1:] == 2**32 - 1).all()
+        with safe_open(d / "layer_00.safetensors", framework="pt") as f:
+            gold = f.get_tensor("attn_out").float()
+            got = gather_rows(out).float()
+            assert torch.isfinite(got).all()
+            pcc = torch.corrcoef(torch.stack((got.flatten(), gold.flatten())))[0, 1]
+            relative = (gold - got).norm() / gold.norm()
+            print(f"Layer zero attention PCC {pcc.item()} relative L2 {relative.item()}")
+            assert pcc >= 0.99 and relative <= 0.15
+    finally:
+        ttnn.release_trace(mesh, trace)
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(l1_small_size=24576, trace_region_size=256 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_sparse_owner_and_consumer(mesh_device):
+    """Use the saved prefix only. Layer 3 must read the current layer 2 selection and pair history."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import HistoryScratch, PairSource
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
+    from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
+
+    if not os.environ.get("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Requires Flash checkpoint and final chunk at 51200")
+    weights = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
+    weights.verify_revision()
+    d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
+    config = weights.text
+    start, end = 51200, 56320
+    assert d.name == "chunk_10"
+    roles = weights.roles
+    assert roles[3].topk_source == 2
+    mesh = mesh_device
+    served = ServedCache(mesh, 2, 27 * 5120)  # Enable two-level dispatch above 65536 pairs.
+    storage = served.bind(mesh)
+    scratch = HistoryScratch(storage, dispatch_from=start)
+    source = PairSource(mesh, weights, roles[2], config, served, scratch)
+    angles = FlashAngles(mesh, end, theta=config["compress_rope_theta"], scaling=config["rope_scaling"])
+    pos = torch.arange(start, end).reshape(1, -1)
+    positions = ttnn.from_torch(pos, dtype=ttnn.uint32, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+    meta = ttnn.from_torch(
+        torch.tensor([0, start, end]).reshape(1, 1, 1, 3),
+        dtype=ttnn.uint32,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+    def seed(destination, indices, prefix):
+        host = torch.zeros(tuple(destination.shape), dtype=torch.bfloat16)
+        host[0, 0, indices] = prefix.bfloat16()
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(host, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), destination
+        )
+
+    cache = d.parent / "kv_cache"
+
+    def seed_history(destination, prefix):
+        # Split the natural prefix into 32-pair stripes, then concatenate each chip's stripes.
+        width = destination.shape[-1]
+        host = torch.zeros(32, 2, 1, source.history.stride, width, dtype=torch.bfloat16)
+        stripes = prefix.reshape(-1, 32, 32, width).transpose(0, 1).reshape(32, -1, width)
+        host[:, 0, 0, : stripes.shape[1]] = stripes
+        mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(host.flatten(0, 1), mesh_mapper=mapper), destination)
+
+    prefix = slice(0, start // 2)
+    with safe_open(cache / "layer_2.safetensors", framework="pt") as f:
+        seed_history(source.history.kv, f.get_slice("compress_kv_cache_layer_2")[prefix])
+        seed_history(source.history.keys, f.get_slice("index_k_cache_layer_2")[prefix])
+
+    calls = []
+    for layer in (2, 3):
+        op = FlashAttention(mesh, weights, layer, storage, pairs=source, owner=layer == 2)
+        with safe_open(cache / f"layer_{layer}_at_51200.safetensors", framework="pt") as f:
+            seed(
+                op.window.cache,
+                torch.arange(start - 128, start) % DEPTH,
+                f.get_tensor(f"window_kv_cache_layer_{layer}"),
+            )
+        with safe_open(d / f"layer_{layer:02}.safetensors", framework="pt") as f:
+            x = ttnn.from_torch(
+                f.get_tensor("attn_in").reshape(1, 1, 5120, -1),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
+            )
+            calls.append((op, x, f.get_tensor("attn_out").float()))
+            if layer == 2:
+                gold = f.get_tensor("topk").long().sort(dim=-1).values
+
+    def forward():
+        rope = angles(positions)
+        return [op(x, rope, meta, angles=angles, positions=positions) for op, x, _ in calls]
+
+    # Only preallocated outputs can outlive both capture regions.
+    outputs = forward()
+
+    def run():
+        for src, dst in zip(forward(), outputs, strict=True):
+            ttnn.copy(src, dst)
+
+    def addresses():
+        return tuple(
+            t.buffer_address() for t in (source.selected, scratch.absolute, scratch.compact, scratch.dispatch_max)
+        )
+
+    persistent = addresses()
+    for use_dispatch in (False, True):
+        scratch.dispatching = use_dispatch
+        run()
+        assert declared_seq_shard_factor(source.history.scratch.kv_shard) == 32
+        assert declared_seq_shard_factor(source.history.active_keys) == 32
+    eager_dispatch = [gather_rows(y).float() for y in outputs]
+    gather, dispatch = CapturedCall(mesh), CapturedCall(mesh)
+    try:
+        scratch.dispatching = False
+        gather.capture(run)
+        scratch.dispatching = True
+        before = scratch.planner.builds, scratch.planner.dispatches["ALL"]
+        dispatch.capture(run)
+        assert scratch.planner.builds == before[0] + 1
+        assert scratch.planner.dispatches["ALL"] == before[1] + 1
+        gather.replay()
+        selected = read_shards(source.selected).reshape(5120, 640)
+        assert torch.equal(selected[:, :128], (pos.T - 127 + torch.arange(128)) % DEPTH)
+        ids = selected[:, 128:].contiguous() - 2 * DEPTH
+        stride = source.history.stride
+        assert (ids >= 0).all() and (ids < 32 * stride).all()
+        # Invert the chip-major gather before comparing absolute winners.
+        local = ids % stride
+        ids = (local // 32 * 32 + ids // stride) * 32 + local % 32
+        assert (ids < ((pos.T + 1) // 2)).all()
+        assert (ids.diff(dim=-1) > 0).all()
+        ranks = torch.searchsorted(gold, ids).clamp_max(511)
+        overlap = (gold.gather(1, ranks) == ids).float().mean()
+        print(f"[SC1] layer 2 selected pair overlap {overlap.item()}", flush=True)
+        # Gate the attention output. Two close candidates can exchange ranks at the cutoff.
+        actual = [gather_rows(y).float() for y in outputs]
+        assert all(torch.equal(a, b) for a, b in zip(actual, eager_dispatch, strict=True))
+        for i, (got, (_, _, want)) in enumerate(zip(actual, calls, strict=True)):
+            error = (got - want).norm() / want.norm()
+            pcc = torch.corrcoef(torch.stack((got.flatten(), want.flatten())))[0, 1]
+            print(f"[SC1] layer {i+2} sparse attention PCC {pcc.item()} relative L2 {error.item()}", flush=True)
+            assert pcc >= 0.99 and error <= 0.15
+        # Both traces stay live as in serving. Replay the earlier capture
+        # after dispatch to catch any retained per-plan scratch allocations.
+        for program in (dispatch, gather, dispatch):
+            program.replay()
+            assert addresses() == persistent
+            if program is dispatch:
+                assert torch.equal(read_shards(scratch.absolute).reshape(5120, 512), ids)
+            else:
+                assert torch.equal(read_shards(source.selected).reshape_as(selected), selected)
+            for got, y in zip(actual, outputs, strict=True):
+                assert torch.equal(got, gather_rows(y).float())
+        counts = [shard.unique().numel() for shard in ids.reshape(32, -1)]
+        print(f"[SC1] layer 2 start={start} distinct_rows={counts} landed_B={sum(counts) * 1024}", flush=True)
+    finally:
+        dispatch.release()
+        gather.release()

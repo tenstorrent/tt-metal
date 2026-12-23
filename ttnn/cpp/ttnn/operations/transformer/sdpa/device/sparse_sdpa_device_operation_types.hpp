@@ -28,6 +28,7 @@ struct SparseSDPAParams {
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt;
     bool has_block_cyclic() const { return block_cyclic.has_value(); }
     bool has_scaled_kv() const { return kv_format == transformer::SparseKVFormat::SCALED_FP8; }
+    bool stage_history = false;
     // Worker cores: sub_core_grids, or all cores of the first subdevice.
     tt::tt_metal::CoreRangeSet worker_core_grid;
     // Output placement: interleaved, in DRAM (default) or L1.
@@ -41,6 +42,9 @@ struct SparseSDPAInputs {
     Tensor indices;  // [1, 1, S, TOPK] uint32 ROW_MAJOR  (0xFFFFFFFF = masked)
     // [1, 1, 1, H] ROW_MAJOR BF16; scaled like QK.
     std::optional<Tensor> attention_sink;
+    std::optional<Tensor> history;  // When present, kv holds the window at the start of the logical row range.
+
+    uint32_t kv_rows() const { return kv.logical_shape()[2] + (history ? history->logical_shape()[2] : 0u); }
 };
 
 }  // namespace ttnn::prim

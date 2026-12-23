@@ -38,6 +38,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.moe.routed_cache import bfp4_tile_name, routed_expert_stems
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import (
     flat_face_map,
     flat_weights_module,
@@ -180,7 +181,7 @@ def _cached_tensorbin(cache, name: str) -> Path:
     bfp4 TILE name first (one stat), else a lookup in the directory's listing - a K3 layer reads 168 of them from a
     directory of tens of thousands of entries, which a glob a file lists in full each time."""
     cache = Path(cache)
-    direct = cache / f"{name}_dtype_BFLOAT4_B_layout_TILE.tensorbin"
+    direct = cache / bfp4_tile_name(name)
     if direct.is_file():
         return direct
     for refresh in (False, True):
@@ -204,8 +205,8 @@ def device_sources(mesh, layer_idx: int, epc: int, cache, experts=None):
     local experts to load (default all epc), s counted from the first."""
     srcs = []
     for le in range(epc) if experts is None else experts:
-        for proj in ("gate", "up", "down"):
-            path = _cached_tensorbin(cache, f"layer_{layer_idx}.routed_expert.local_{le}_{proj}")
+        for stem in routed_expert_stems(f"layer_{layer_idx}.routed_expert", le):
+            path = _cached_tensorbin(cache, stem)
             assert "BFLOAT4_B" in path.name, f"flat_gather copies bfp4 faces: {path.name}"
             # (straight to the device, as TtMoe loads its cache - no host tensor of all 32 chips in Python)
             t = ttnn.load_tensor(str(path), device=mesh)

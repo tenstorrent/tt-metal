@@ -63,3 +63,30 @@ def test_routed_expert_check_cache_complete_is_dtype_aware(tmp_path):
     assert not TtRoutedExpert.check_cache_complete(
         tmp_path, prefix, experts_per_chip, ttnn.bfloat8_b
     ), "a missing projection at the requested dtype must read as incomplete"
+
+
+def test_routed_block_sources_preserve_order_and_fallback(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import device_sources
+
+    prefix = "layer_3.routed_expert"
+    expected = []
+    for slot in (2, 0):
+        for proj in ("gate", "up", "down"):
+            stem = f"{prefix}.local_{slot}_{proj}"
+            legacy = tmp_path / f"{stem}_dtype_BFLOAT4_B_layout_LEGACY.tensorbin"
+            legacy.touch()
+            if slot == 2:
+                _touch_expert_bin(tmp_path, prefix, slot, proj, ttnn.bfloat4_b)
+                expected.append(tmp_path / f"{stem}_dtype_BFLOAT4_B_layout_TILE.tensorbin")
+            else:
+                expected.append(legacy)
+
+    def load(path, *, device):
+        return SimpleNamespace(path=Path(path), memory_config=lambda: ttnn.DRAM_MEMORY_CONFIG)
+
+    monkeypatch.setattr(ttnn, "load_tensor", load)
+    sources = device_sources(None, 3, 3, tmp_path, experts=[2, 0])
+    assert [source.path for source in sources] == expected

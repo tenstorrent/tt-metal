@@ -2,7 +2,8 @@
   "margin": {
     "throughput_tok_s": 0.015,
     "ttft_s": 0.015,
-    "chunk_time_ms": 0.1
+    "chunk_time_ms": 0.1,
+    "ttfs_ms": 0.1
   },
   "baselines": {
     "glm53": {

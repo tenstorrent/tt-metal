@@ -232,6 +232,18 @@ def test_first_rank_decodes_media_refs_from_the_metadata_bytes(monkeypatch, expe
         runner._decode_metadata(bytes(raw), with_media=True)
 
 
+@pytest.mark.parametrize("width", [1, 2])
+def test_runtime_can_stage_its_own_chunk_acks(monkeypatch, width):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", width)
+    sockets = runner.SocketBuffers(metadata=None)
+    sockets.metadata = "received record"
+    runtime = SimpleNamespace()
+    assert runner._ack_metadata(runtime, sockets, {}, d2h_service=object()) == "received record"
+    runtime.stages_chunk_metadata = True
+    assert runner._ack_metadata(runtime, sockets, {}, d2h_service=object()) is None
+
+
 def test_only_the_first_rank_acks_with_a_chunks_only_record(monkeypatch):
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
     sockets = runner.SocketBuffers(metadata=None)

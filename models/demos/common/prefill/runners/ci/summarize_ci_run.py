@@ -16,6 +16,7 @@ _CHUNK_RETIRE = re.compile(
     r"\[producer\] CHUNK_RETIRE slot=(\d+) start=(\d+) end=(\d+) first=([\d.]+) retire=([\d.]+) warmup=([01])"
     r"(?: acks=(\d+))?(?: layers=(\S+))?"
 )
+_FIRST_PUSH = re.compile(r"\[producer\] first_push=(\S*)")
 # One entry of a CHUNK_RETIRE line's layers= field: layers [a, b) acked t ms after the chunk's first ack.
 _LAYER_ACK = re.compile(r"(\d+)-(\d+)@([\d.]+)")
 # A runner rank's start-up line: its pipeline stage (when logged) and the layers [lo, hi) that stage owns. A stage can
@@ -198,17 +199,103 @@ def _json_safe(value):
     return value
 
 
+class Retirement(NamedTuple):
+    """One CHUNK_RETIRE in log order. Layer spans carry absolute producer-clock seconds."""
+
+    slot: int
+    start: int
+    end: int
+    first: float
+    retire: float
+    warmup: bool
+    acks: int
+    layers: list[tuple[int, int, float]]
+
+    def span(self):
+        return self.first, self.retire, self.acks, self.layers
+
+
+class ProducerLog(NamedTuple):
+    records: list[Retirement]
+    first_push: float | None
+
+    @property
+    def ttfs_ms(self):
+        """First full chunk, including submission. Older logs have no measured push."""
+        if self.first_push is None:
+            return None
+        first = next(r for r in self.records if not r.warmup)
+        return (first.retire - self.first_push) * 1000
+
+
+def _matching_push(records, pushes):
+    # first_push carries no slot or interval. Only associate it with one contiguous measured request.
+    if len(pushes) != 1:
+        return None
+    try:
+        push = float(pushes[0])
+    except ValueError:
+        return None
+    first = None
+    end = 0
+    for r in records:
+        if r.warmup:
+            if first is not None or r.retire > push:
+                return None
+            continue
+        if first is None:
+            first = r
+            if not 0 <= push <= r.first <= r.retire or push == r.retire:
+                return None
+        if r.slot != first.slot or r.start != end or r.end <= r.start:
+            return None
+        end = r.end
+    return push if first is not None else None
+
+
+def parse_producer_log(path):
+    """Read a single producer stream once. Keep warmups and ACK order for model-specific checks."""
+    records, pushes = [], []
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            pushes.extend(_FIRST_PUSH.findall(line))
+            if not (m := _CHUNK_RETIRE.search(line)):
+                continue
+            slot, start, end, first, retire, warmup, acks, field = m.groups()
+            first = float(first)
+            layers = []
+            for entry in field.split(",") if field else ():
+                if not (ack := _LAYER_ACK.fullmatch(entry)):
+                    layers = []
+                    break
+                a, b, ms = ack.groups()
+                layers.append((int(a), int(b), first + float(ms) / 1000.0))
+            records.append(
+                Retirement(int(slot), int(start), int(end), first, float(retire), warmup == "1", int(acks or 0), layers)
+            )
+    return ProducerLog(records, _matching_push(records, pushes))
+
+
 def _spans_from_logs(root, real_chunks):
-    """(first ack, retire, acks, [(layer lo, layer hi, ack time)]) per measured chunk, on the producer clock."""
+    """Measured chunks in first-ACK order, including legacy logs without first_push."""
     spans = []
-    for line in _iter_lines(root):
-        m = _CHUNK_RETIRE.search(line)
-        if m and m.group(6) == "0":
-            first = float(m.group(4))
-            layers = [(int(a), int(b), first + float(t) / 1000.0) for a, b, t in _LAYER_ACK.findall(m.group(8) or "")]
-            spans.append((first, float(m.group(5)), int(m.group(7) or 0), layers))
+    for path in _log_files(root):
+        try:
+            spans.extend(r.span() for r in parse_producer_log(path).records if not r.warmup)
+        except OSError:
+            continue
     spans.sort()
     return spans[-real_chunks:] if real_chunks > 0 else spans
+
+
+def ci_probe_chunks(chunk_size: int, *windows: int) -> list[int]:
+    """Shared indices across CI configurations. Windows are counts of full chunks."""
+    if chunk_size <= 0 or not windows or min(windows) <= 0:
+        raise ValueError("Expected a positive chunk size and request windows in chunks")
+    probes = {offset // chunk_size for offset in (0, 50000, 100000, 256000)}
+    for count in windows:
+        probes.update((count // 2 - 1, count - 1))
+    return sorted(i for i in probes if 0 <= i < max(windows))
 
 
 def _probes(n, chunk_size, probe_chunks, offsets, *, skip_first_chunk=False):
@@ -605,6 +692,7 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
             continue
         window = f" (forwards {left + 1}-{right}, zero-based)" if cpf > 1 else ""
         out.append(f"  throughput {lbl:>14} (chunk {d:>3}): {tput:>12,.1f} tok/s{window}")
+        rec["chunk_index"][lbl] = d
         rec["throughput_tok_s"][lbl] = tput
 
     if cpf > 1 and not whole_chunk_acks:
@@ -714,7 +802,15 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ranklogs", required=True, help="mpirun --output-filename root (runner + producer)")
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--ranklogs", help="mpirun --output-filename root (runner + producer)")
+    source.add_argument(
+        "--probe-windows",
+        type=int,
+        nargs="+",
+        metavar="CHUNKS",
+        help="print the shared CI probe indices for these request lengths in chunks and exit",
+    )
     ap.add_argument("--real-chunks", type=int, default=0, help="chunks in the measured request (0 => all)")
     ap.add_argument("--chunk-size", type=int, default=0, help="tokens per chunk (0 => skip perf)")
     ap.add_argument("--pipeline-ranks", type=int, default=1, help="runner pipeline ranks (scaling ideal)")
@@ -745,6 +841,12 @@ def main():
         help="gate a perf-only leg: exit 0 only if runner rank RANK logged an ok output check (no other verdict)",
     )
     args = ap.parse_args()
+    if args.probe_windows:
+        try:
+            print(*ci_probe_chunks(args.chunk_size, *args.probe_windows), sep=",")
+        except ValueError as exc:
+            ap.error(str(exc))
+        return
     if args.output_check is not None:
         verdicts = output_check_verdicts(args.ranklogs)
         verdict = verdicts.get(args.output_check)

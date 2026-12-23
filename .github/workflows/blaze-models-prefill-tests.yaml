@@ -8,7 +8,7 @@ on:
       # or test_tag. validate-test-type joins the ticked ids into the comma-separated
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
-      # which is what the nightly schedule does.
+      # which is what the nightly schedule does, except the opt-in flash41_sc1 group.
       # workflow_dispatch allows at most 25 inputs; 23 are used.
       tests:
         type: string

@@ -641,7 +641,9 @@ ProgramDescriptor build_ring_program_descriptor(
         // the two disagree about the producer/consumer midpoint boundary this file's header calls out.
         // Withhold it on the deduped path so both paths gather the same rows.
         /*kv_actual_isl=*/
-        args.key_stripe_split > 1 ? std::optional<ttnn::Tensor>{} : tensors.chunk_start_idx_tensor,
+        args.key_compression_ratio == 2 ? tensors.valid_end_tensor
+        : args.key_stripe_split > 1     ? std::optional<ttnn::Tensor>{}
+                                        : tensors.chunk_start_idx_tensor,
         /*chunk_local_tiles=*/
         has_meta ? args.block_cyclic->chunk_local / tt::constants::TILE_HEIGHT : 0,
         /*kv_cache_num_layers=*/args.index_cache_num_layers,
@@ -649,7 +651,9 @@ ProgramDescriptor build_ring_program_descriptor(
         // This consumer uses midpoint/completion readiness rather than diametric split forwarding.
         /*split_forwarding_enabled=*/false,
         /*partial_readiness_enabled=*/partial_readiness_enabled,
-        rank_mapping);
+        rank_mapping,
+        /*balance=*/nullptr,
+        /*end_tokens_per_key=*/args.key_compression_ratio == 2 ? 2u : 0u);
 
     log_debug(
         tt::LogOp,

@@ -88,7 +88,13 @@ def get_cos_sin_matrix(hf_config, interleave: bool = True, num_positions: int | 
         inv_freq = inv_freq * alpha.exp()
 
     num_positions = num_positions if num_positions is not None else hf_config.max_seq_len
-    freqs = torch.outer(torch.arange(num_positions, dtype=torch.float32), inv_freq)  # [positions, dim // 2]
+    cos, sin = rotary_tables(inv_freq, num_positions, interleave=interleave)
+    return cos[None, None], sin[None, None]
+
+
+def rotary_tables(inv_freq: torch.Tensor, num_positions: int, *, interleave: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build unit-amplitude [positions, dim] tables from the model's FP32 inverse frequencies."""
+    freqs = torch.outer(torch.arange(num_positions, dtype=torch.float32), inv_freq)
     cos, sin = freqs.cos(), freqs.sin()
     if interleave:
         cos = torch.stack((cos, cos), dim=-1).flatten(-2)  # [t1,t1,t2,t2,..]
@@ -96,9 +102,6 @@ def get_cos_sin_matrix(hf_config, interleave: bool = True, num_positions: int | 
     else:
         cos = torch.cat((cos, cos), dim=-1)  # [t1,..,td//2, t1,..,td//2]
         sin = torch.cat((sin, sin), dim=-1)
-
-    cos = cos.unsqueeze(0).unsqueeze(0)  # [1, 1, max_seq_len, dim]
-    sin = sin.unsqueeze(0).unsqueeze(0)  # [1, 1, max_seq_len, dim]
 
     return cos, sin
 
