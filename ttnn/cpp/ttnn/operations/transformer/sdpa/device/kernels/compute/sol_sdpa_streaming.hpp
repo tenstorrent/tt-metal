@@ -34,6 +34,25 @@ namespace sol_sdpa_compute {
 
 constexpr uint32_t kMaxResidentSlots = 16;
 
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+struct SolComputeProf {
+    uint64_t step1 = 0;
+    uint64_t step3 = 0;
+    uint64_t wait_k = 0;
+    uint64_t s1 = 0;
+    uint64_t s2 = 0;
+    uint64_t s2b = 0;
+    uint64_t s3_s4 = 0;
+    uint64_t s5_s6 = 0;
+    uint64_t s6b = 0;
+    uint64_t subgrps = 0;
+};
+static SolComputeProf g_sol_cprof{};
+ALWI uint32_t sol_cprof_clk() {
+    return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+}
+#endif
+
 // Full-32x32 no-MOP matmul helpers: pass literal 32x32 tile dims so replay_buf_len=16 folds to a
 // compile-time immediate for TTI_REPLAY even when GCC outlines a call site on trisc1.
 template <MathFidelity math_fidelity>
@@ -566,6 +585,9 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 
     // ---- S2: row max over each member's W[g] columns, merged with stored max -> cb_max_scratch ----
     {
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+        const uint32_t t_s2 = sol_cprof_clk();
+#endif
         CircularBuffer(cb_max_scratch).reserve_back(kStatsCap);
         configure_single_tile_pack(cb_max_scratch);
         constexpr float kLogBlockOverScale = 4.1588830833596715f / kScale;
@@ -650,6 +672,10 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         CircularBuffer(cb_exp_max_diff).wait_front(kStatsCap);
 
         // ---- S2b: single-pass SFPU-reduced lazy-rescale growth check ----
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+        const uint32_t t_s2b = sol_cprof_clk();
+        g_sol_cprof.s2 += static_cast<uint32_t>(t_s2b - t_s2);
+#endif
         if (n_init > 0) {
 #ifdef ARCH_BLACKHOLE
             uint32_t n_batches = 0;
@@ -763,6 +789,10 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         }
 
         // ---- S3: compute alpha (if rescale) & update cb_max_in ----
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+        const uint32_t t_s3 = sol_cprof_clk();
+        g_sol_cprof.s2b += static_cast<uint32_t>(t_s3 - t_s2b);
+#endif
         if (rescale) {
             exp_packthread_tile_init<EXP_APPROX_MODE>();
         }
@@ -861,9 +891,15 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             sdpa_maybe_reconfig_data_format<cb_prev_out, cb_qkt_im, cb_exp_max_diff, cb_qkt_im>();
             sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_qkt_im>();
         }
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+        g_sol_cprof.s3_s4 += static_cast<uint32_t>(sol_cprof_clk() - t_s3);
+#endif
     }
 
     // ---- S5 + S6: interleaved pack-thread exp + P@V ----
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    const uint32_t t_s5 = sol_cprof_clk();
+#endif
     if (apply_col_bias) {
         // Compute m_for_approx = cb_max_in - ln(64)/scale in FP32 into cb_max_scratch so S5 subtracts
         // O(1) values directly from unshifted S_tilde (zero BF16 mantissa loss from +ln(64)/scale).
@@ -991,6 +1027,10 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     }
 
     // ---- S6b: row sums P @ I into Float32 cb_sum_in ----
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    const uint32_t t_s6b = sol_cprof_clk();
+    g_sol_cprof.s5_s6 += static_cast<uint32_t>(t_s6b - t_s5);
+#endif
     sdpa_maybe_reconfig_data_format<cb_v_in, cb_sum_identity, cb_qkt_im, cb_qkt_im>();
     sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_sum_in>();
     configure_single_tile_pack(cb_sum_in);
@@ -1036,6 +1076,9 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 
     CircularBuffer(cb_max_scratch).pop_front(kStatsCap);
     CircularBuffer(cb_exp_max_diff).pop_front(kStatsCap);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    g_sol_cprof.s6b += static_cast<uint32_t>(sol_cprof_clk() - t_s6b);
+#endif
 }
 
 // Step 4 exact batch group step: S1 (Q @ K^T) -> optional key_bias -> S2..S6b (sol_softmax_pv_from_qkt).
@@ -1085,6 +1128,10 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
     ASSERT(total <= kQkCap);
 
     CircularBuffer(cb_qkt_im).reserve_back(kQkCap);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    const uint32_t t_s1 = sol_cprof_clk();
+    ++g_sol_cprof.subgrps;
+#endif
     sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
 
     SolStepState<kDst, kMaxResidentSlots> st{};
@@ -1162,6 +1209,9 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
 
     cb_push_back_hold_wr_ptr(cb_qkt_im, kQkCap);
     CircularBuffer(cb_qkt_im).wait_front(kQkCap);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    g_sol_cprof.s1 += static_cast<uint32_t>(sol_cprof_clk() - t_s1);
+#endif
 
     sol_softmax_pv_from_qkt<
         Sq_chunk_t,
@@ -1234,6 +1284,9 @@ void sol_process_pooled_chunk(
     const uint32_t active_t = (active_blocks + 31u) / 32u;
 
     // ==================== STEP 1: Batched Proxy GEMM S_tilde[0..n_res-1] & proxy_scores[0..n_res-1] ====================
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    const uint32_t t_st1 = sol_cprof_clk();
+#endif
     CircularBuffer(cb_kt_in).wait_front(kKvSlotTiles);
     CircularBuffer(cb_qkt_im).reserve_back(kQkCap);
     cb_push_back_hold_wr_ptr(cb_qkt_im, kQkCap);
@@ -1295,6 +1348,10 @@ void sol_process_pooled_chunk(
     }
 
     // ==================== STEP 3: Approximate Softmax (REUSES S_tilde in cb_qkt_im!) ====================
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    const uint32_t t_st3 = sol_cprof_clk();
+    g_sol_cprof.step1 += static_cast<uint32_t>(t_st3 - t_st1);
+#endif
     CircularBuffer(cb_route_plan).wait_front(1);
     const volatile uint32_t* plan_l1 =
         reinterpret_cast<const volatile uint32_t*>(ckernel::get_tile_address(cb_route_plan, 0));
@@ -1387,6 +1444,9 @@ void sol_process_pooled_chunk(
         CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
     }
     CircularBuffer(cb_qkt_im).pop_front(kQkCap);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    g_sol_cprof.step3 += static_cast<uint32_t>(sol_cprof_clk() - t_st3);
+#endif
 
     // ==================== STEP 4: Exact K/V Inner Loop ====================
     uint32_t cur = 0;
@@ -1451,10 +1511,16 @@ void sol_process_pooled_chunk(
             ++n_group;
         }
 
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+        const uint32_t t_wk = sol_cprof_clk();
+#endif
         CircularBuffer(cb_kt_in).wait_front(kKvSlotTiles);
         if (n_bias > 0u) {
             CircularBuffer(cb_key_bias).wait_front(kMaxExactBlocks);
         }
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+        g_sol_cprof.wait_k += static_cast<uint32_t>(sol_cprof_clk() - t_wk);
+#endif
 
         if (n_group > 0u) {
             // Sort active members by width (stable insertion sort) so equal widths share MOP setup.

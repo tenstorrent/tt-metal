@@ -450,6 +450,14 @@ void kernel_main() {
     const uint32_t n_passes = sol_work::compute_head_n_passes(nb, q_stride, resident_slots);
     const uint32_t q_count = sol_work::compute_core_total_q(nb, q_start, q_stride, n_passes, waves_per_pass);
 
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    auto read_clk = []() -> uint32_t {
+        return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    };
+    uint64_t prof_ring_wait = 0, prof_kc_vc = 0, prof_route = 0, prof_res_k = 0, prof_fetch_k = 0, prof_res_v = 0,
+             prof_fetch_v = 0, prof_batches = 0, prof_blocks = 0;
+#endif
+
     for (uint32_t h = head_start; h < NH; h += head_stride) {
         if (q_count == 0u) {
             continue;
@@ -509,7 +517,13 @@ void kernel_main() {
                 uint32_t ring_id = 0u;
                 if constexpr (ring_size > 1) {
                     if (!ring_arrived_all) {
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                        const uint32_t t_rw = read_clk();
+#endif
                         ring_id = fused_op_receiver.get_next_ring_id_and_sync();
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                        prof_ring_wait += static_cast<uint32_t>(read_clk() - t_rw);
+#endif
                     } else {
                         ring_id = ring_seq_replay.get_next_ring_id([](uint32_t, uint32_t) {});
                     }
@@ -530,6 +544,9 @@ void kernel_main() {
 
                     // 1. Push KC[ring_id, pc] (transposed) into cb_kt_in, then issue VC async reads
                     //    and overlap chunk_len / chunk_forced_k precomputation behind VC DRAM latency.
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                    const uint32_t t_kv_c = read_clk();
+#endif
                     const uint32_t p_row0 = pooled_shard_row0 + pc * C_t;
                     const Slice p_slice(0, h, p_row0, p_row0 + active_t, 0, DHt);
                     {
@@ -566,6 +583,10 @@ void kernel_main() {
                         noc.write_zeros_l1_barrier();
                         cb_v.push_back(kKvSlotTiles);
                     }
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                    prof_kc_vc += static_cast<uint32_t>(read_clk() - t_kv_c);
+                    const uint32_t t_rt = read_clk();
+#endif
 
                     // 2a. Route every slot g from cb_proxy_scores (overlaps Compute's slot g+1 Proxy GEMM!).
                     uint32_t union_exact_bits[4] = {0u, 0u, 0u, 0u};
@@ -650,6 +671,9 @@ void kernel_main() {
                     }
 
                     // 2d. Immediately stream exact K/V batches (overlaps Compute Step 3 approx softmax!).
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                    prof_route += static_cast<uint32_t>(read_clk() - t_rt);
+#endif
                     struct ExactBatchPlan {
                         uint8_t batch_t[kMaxExactBlocks];
                         uint8_t blk_tiles[kMaxExactBlocks];
@@ -688,11 +712,22 @@ void kernel_main() {
                     while (plans[pidx].nb_blk > 0u) {
                         const ExactBatchPlan& pl = plans[pidx];
                         const uint32_t next_pidx = pidx ^ 1u;
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                        ++prof_batches;
+                        prof_blocks += pl.nb_blk;
+#endif
 
                         // Fetch K (transposed tile order [d * batch_tiles + col]) into cb_kt_in.
                         {
                             CircularBuffer cb_kt(cb_kt_in);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            const uint32_t t_rk = read_clk();
+#endif
                             cb_kt.reserve_back(kKvSlotTiles);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            const uint32_t t_fk = read_clk();
+                            prof_res_k += static_cast<uint32_t>(t_fk - t_rk);
+#endif
                             const uint32_t kt_base = cb_kt.get_write_ptr();
                             const uint32_t d_stride = pl.batch_tiles * k_tile_bytes;
                             const auto issue_k_reads = [&](const auto& k_reader, uint32_t h_base) {
@@ -725,13 +760,23 @@ void kernel_main() {
                                 }
                             }
                             noc.async_read_barrier();
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            prof_fetch_k += static_cast<uint32_t>(read_clk() - t_fk);
+#endif
                             cb_kt.push_back(kKvSlotTiles);
                         }
 
                         // Fetch V ([col * DHt + d]) into cb_v_in, hiding next-batch prep behind V DRAM reads.
                         {
                             CircularBuffer cb_v(cb_v_in);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            const uint32_t t_rv = read_clk();
+#endif
                             cb_v.reserve_back(kKvSlotTiles);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            const uint32_t t_fv = read_clk();
+                            prof_res_v += static_cast<uint32_t>(t_fv - t_rv);
+#endif
                             const uint32_t v_base = cb_v.get_write_ptr();
                             const auto issue_v_reads = [&](const auto& v_reader, uint32_t h_base) {
                                 for (uint32_t j = 0; j < pl.nb_blk; ++j) {
@@ -764,6 +809,9 @@ void kernel_main() {
                             // Overlap next batch metadata computation while V reads are in flight.
                             prepare_batch(plans[next_pidx]);
                             noc.async_read_barrier();
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+                            prof_fetch_v += static_cast<uint32_t>(read_clk() - t_fv);
+#endif
                             cb_v.push_back(kKvSlotTiles);
                         }
 
@@ -802,4 +850,15 @@ void kernel_main() {
             CoreLocalMem<uint32_t>(meta_addr), ds_writer, 2u * sizeof(uint32_t), {}, {.page_id = core_idx});
         noc.async_write_barrier();
     }
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    DeviceTimestampedData("R_RING_WAIT", prof_ring_wait);
+    DeviceTimestampedData("R_KC_VC", prof_kc_vc);
+    DeviceTimestampedData("R_ROUTE", prof_route);
+    DeviceTimestampedData("R_RES_K", prof_res_k);
+    DeviceTimestampedData("R_FETCH_K", prof_fetch_k);
+    DeviceTimestampedData("R_RES_V", prof_res_v);
+    DeviceTimestampedData("R_FETCH_V", prof_fetch_v);
+    DeviceTimestampedData("R_BATCHES", prof_batches);
+    DeviceTimestampedData("R_BLOCKS", prof_blocks);
+#endif
 }
