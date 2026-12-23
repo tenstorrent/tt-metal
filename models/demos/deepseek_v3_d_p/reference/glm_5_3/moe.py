@@ -18,6 +18,23 @@ from models.demos.deepseek_v3.reference.modeling_deepseek import MoEGate
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert
 
 
+def glm_router_bias(gate_weights: dict) -> torch.Tensor:
+    """Effective GLM-5.3 correction bias used by the CPU router and its cached results."""
+    # Match the device MoE's routing-bias precision. TtMoEGatePrefill stores e_score_correction_bias as bf16 (even in
+    # DEVICE_FP32, which only makes the *logits* fp32), and for GLM (MOE_GATE_BIAS_CENTERED) it stores
+    # bf16(bias - mean(bias)): GLM's real bias is ~34.5 with a ~±0.14 inter-expert spread, so uncentred bf16 would keep
+    # only a handful of values; centred it keeps ~1e-3 resolution. The MoE block (GLM-5.3's default MoE,
+    # tt/moe_impl.py) keeps the checkpoint's fp32. Top-k is shift-invariant, so centring changes no selection in exact
+    # arithmetic -- only the rounding, which is why the reference mirrors each device path's values exactly.
+    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
+
+    bias = gate_weights["e_score_correction_bias"].float()
+    if not moe_block_enabled(GLM53Config):
+        bias = (bias - bias.mean()).to(torch.bfloat16).float()
+    return bias
+
+
 def glm_moe_reference(
     hidden_states: torch.Tensor,
     *,
@@ -50,19 +67,7 @@ def glm_moe_reference(
         use_bitonic_sort=False,
     )
     gate.weight.data = gate_weights["weight"]
-    # Match the device MoE's routing-bias precision. TtMoEGatePrefill stores e_score_correction_bias as bf16 (even in
-    # DEVICE_FP32, which only makes the *logits* fp32), and for GLM (MOE_GATE_BIAS_CENTERED) it stores
-    # bf16(bias - mean(bias)): GLM's real bias is ~34.5 with a ~±0.14 inter-expert spread, so uncentred bf16 would keep
-    # only a handful of values; centred it keeps ~1e-3 resolution. The MoE block (GLM-5.3's default MoE,
-    # tt/moe_impl.py) keeps the checkpoint's fp32. Top-k is shift-invariant, so centring changes no selection in exact
-    # arithmetic -- only the rounding, which is why the reference mirrors each device path's values exactly.
-    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
-
-    bias = gate_weights["e_score_correction_bias"].float()
-    if not moe_block_enabled(GLM53Config):
-        bias = (bias - bias.mean()).to(torch.bfloat16).float()
-    gate.e_score_correction_bias.data = bias
+    gate.e_score_correction_bias.data = glm_router_bias(gate_weights)
     # MoEGate.forward expects [bsz, seq, hidden] (it unpacks 3 dims); it flattens internally and
     # returns topk_idx / topk_weight as [tokens, top_k].
     topk_idx, topk_weight = gate(hidden_states.float())

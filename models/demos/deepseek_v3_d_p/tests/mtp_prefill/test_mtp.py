@@ -23,6 +23,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.runners.runner_utils import MTP_PAD_TOKEN_ID, num_mtp_tokens
+from models.demos.deepseek_v3_d_p.reference.glm_5_3.moe import glm_router_bias
 from models.demos.deepseek_v3_d_p.reference.glm_5_3.mtp import (
     fused_mtp_reference,
     glm_mtp_module_reference,
@@ -846,7 +847,10 @@ def _multiturn_reference(
     """The stored reference when this checkpoint has one, else computed once per process: every level, and stored,
     when ``$TT_GLM53_MTP_REF_CACHE`` is writable. Either has at least ``levels`` levels, and levels 1..K of a longer
     run are the K-level run."""
-    key = (use_pretrained, layer_idx, index_share)
+    # The same checkpoint was used for uncentred BF16, centred BF16 and FP32 routing.
+    # Those produce different expert selections even with identical inputs and index IDs.
+    bias = tuple(glm_router_bias(layer_sd["gate_weights"]).tolist())
+    key = (use_pretrained, layer_idx, index_share, bias)
     ref = _MULTITURN_REFERENCES.get(key)
     if ref is not None and ref["x"].shape[0] >= levels:
         return ref
@@ -857,7 +861,13 @@ def _multiturn_reference(
     path = None
     if use_pretrained and root:
         path = stored_reference_path(
-            root, "glm53_mtp_multiturn_ref", glm53_checkpoint_path(), layer_idx, num_levels=MAX_LEVELS, **args
+            root,
+            "glm53_mtp_multiturn_ref",
+            glm53_checkpoint_path(),
+            layer_idx,
+            num_levels=MAX_LEVELS,
+            router_bias=bias,
+            **args,
         )
     if path is not None and path.exists():
         logger.info(f"[mtp multiturn] CPU reference stored at {path}")
@@ -1278,3 +1288,30 @@ def test_glm54_mtp_predictor_pcc(mesh_device, device_params, num_links, sp_axis,
         shared = run(4, True)
         for a, b in zip(single, shared):
             assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def test_glm53_multiturn_reference_tracks_router_bias(tmp_path, monkeypatch):
+    """Different effective router values must miss both the process cache and the saved file."""
+    from unittest.mock import Mock
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    for name in ("config.json", "model.safetensors.index.json"):
+        (checkpoint / name).write_text("{}")
+    monkeypatch.setenv("TT_GLM53_MTP_REF_CACHE", str(tmp_path))
+    monkeypatch.setattr(__name__ + ".glm53_checkpoint_path", lambda: str(checkpoint))
+    monkeypatch.setattr(__name__ + "._MULTITURN_REFERENCES", {})
+    compute = Mock(side_effect=[{"x": torch.full((MAX_LEVELS,), i)} for i in (1, 2)])
+    monkeypatch.setattr(__name__ + ".compute_predictor_reference", compute)
+    bias = torch.tensor([34.51, 34.52])
+
+    def value(effective):
+        layer = {"gate_weights": {"e_score_correction_bias": effective}}
+        return _multiturn_reference(None, {}, layer, True, 78, True, MAX_LEVELS)["x"][0].item()
+
+    assert value(bias.bfloat16().float()) == 1
+    assert value(bias) == 2
+    _MULTITURN_REFERENCES.clear()
+    assert value(bias.bfloat16().float()) == 1
+    assert value(bias) == 2
+    assert compute.call_count == 2
