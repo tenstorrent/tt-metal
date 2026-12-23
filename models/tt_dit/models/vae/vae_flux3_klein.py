@@ -2,9 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The FLUX.2 32-channel KL autoencoder on the FLUX 3 Klein mesh: Flux2VaeDecoder H-partitioned over one mesh
-axis and tensor-parallel over the other, Flux2VaeEncoder tensor-parallel and replicated. One instance of each
-serves every shape (a Conv2d keeps its prepared weights per input shape); their conv slicing is set per instance."""
+"""The FLUX.2 32-channel KL autoencoder on the FLUX 3 Klein mesh: Flux2VaeDecoder splits the image's rows over one
+mesh axis and its columns over the other, and so does the reference encoder. Neither splits channels: a channel split
+ends its convs in reduce-scatters, which build programs per image size. One instance of each serves every shape."""
 
 from __future__ import annotations
 
@@ -16,54 +16,125 @@ import torch
 
 import ttnn
 
-from ...layers.conv2d import configure_conv2d
+from ...layers.conv2d import Conv2d, configure_conv2d
+from ...layers.module import Module
 from ...parallel.config import Flux2VaeParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
+from .vae import VaeConv2d, flat_to_row_major, warm_zero_padding
 from .vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 
 SUBFOLDER = "vae"
-VAE_WEIGHTS = "diffusion_pytorch_model.safetensors"
+_VAE_WEIGHTS = "diffusion_pytorch_model.safetensors"
 SCALE = 8
 PATCH = 2
-LATENT_CHANNELS = 128
-BLOCK_OUT_CHANNELS = (128, 256, 512, 512)
-Z_CHANNELS = 32
-
-CONV_SLICES_PER_LEVEL = (
-    {(3, 128): 16, (128, 128): 16, (128, 3): 8, (256, 128): 16, (256, 256): 16},
-    {(128, 256): 8, (256, 256): 4, (512, 256): 16, (512, 512): 16},
-    {(256, 512): 8, (512, 512): 8},
-    {(512, 512): 4, (512, 64): 4, (32, 512): 1},
-)
-PARTITIONED_DECODER_CONVS_PER_LEVEL = (
-    ((256, 256), (256, 128), (128, 128), (128, 3)),
-    ((512, 512), (512, 256), (256, 256)),
-    ((512, 512),),
-    ((32, 512), (512, 512)),
-)
-
-
-def decoder_slice_params(sizes, h_factor: int) -> dict[tuple[int, int, int, int], int]:
-    """The decoder's conv slice table for square outputs of each size (the H-partitioned convs: 0, ttnn picks)."""
-    table = {}
-    for size in sizes:
-        h = w = size
-        for level, partitioned in zip(CONV_SLICES_PER_LEVEL, PARTITIONED_DECODER_CONVS_PER_LEVEL):
-            for (cin, cout), slices in level.items():
-                table.setdefault((h, w, cin, cout), min(slices, max(1, ttnn.core.divup(w, 32))))
-            if h_factor > 1:
-                for cin, cout in partitioned:
-                    table.setdefault((h // h_factor + 2, w, cin, cout), 0)
-            h, w = (h - 2) // 2 + 1, (w - 2) // 2 + 1
-    return table
-
+_LATENT_CHANNELS = 128
+_BLOCK_OUT_CHANNELS = (128, 256, 512, 512)
+_Z_CHANNELS = 32
+# References the pipeline's warm-up encodes (width, height): 4 MP reaches the mid-block SDPA's second program, rows that
+# do not split over the devices take the padded path, and the smallest reference (1 x 2 latent pixels per device at the
+# mid block) builds the programs its blocks take, which larger references do not
+WARMUP_REFERENCE_SIZES = ((2048, 2048), (1024, 1008), (64, 64))
 
 # Larger encoder GroupNorm blocks (e.g. 95 rows for a 1600x912 reference) collide with the pipeline's resident L1.
 GROUP_NORM_MAX_BLOCK_ROWS = 64
+# DRAM slice counts of decoder convs, by mesh shape and per-device input (h, w, in, out). Conv2d picks the slicing of
+# the other convs.
+_DECODER_SLICE_PARAMS = {mesh_shape: {(130, 258, 512, 512): 2} for mesh_shape in ((4, 8), (4, 2))}
+# Activation rows per core of decoder convs, by per-device input (h, w, in, out). The other convs take 64.
+_DECODER_CONV_ACT_BLOCK_H = {(130, 258, 512, 512): 128}
+# Decoder convs whose double-buffered program clashes with the resident DiT's L1
+_DECODER_SINGLE_BUFFER_CONVS = frozenset({(130, 258, 256, 128)})
+# Full-K weights plus the activation block a core can hold next to the resident DiT
+_CONV_FULL_K_L1_BYTES = 1_350_000
+# Per-device input pixels from which a conv whose full-K weights do not fit runs as output-channel slices that do
+_OUT_CHANNEL_SPLIT_MIN_PIXELS = 100_000
+
+
+def _full_k_fits(cin: int, cout: int) -> bool:
+    return 2 * 9 * cin * (cout + 64) <= _CONV_FULL_K_L1_BYTES
+
+
+def _out_channel_slices(cin: int, cout: int, pixels: int) -> int:
+    """Output-channel slices of a decoder conv: 1 where its full-K weights fit in L1 or its input has fewer than
+    _OUT_CHANNEL_SPLIT_MIN_PIXELS pixels, else the fewest slices (of at least 32 channels) whose weights fit, or 1
+    if none do."""
+    if _full_k_fits(cin, cout) or pixels < _OUT_CHANNEL_SPLIT_MIN_PIXELS:
+        return 1
+    return next((n for n in (2, 4, 8, 16) if cout % n == 0 and cout // n >= 32 and _full_k_fits(cin, cout // n)), 1)
+
+
+def _decoder_3x3_convs(modules) -> list[VaeConv2d]:
+    """Every VaeConv2d in `modules`' trees whose inner conv is a 3 x 3 Conv2d."""
+    convs = []
+    for module in modules:
+        if isinstance(module, VaeConv2d):
+            if isinstance(module.inner, Conv2d) and module.inner.kernel_size == (3, 3):
+                convs.append(module)
+        elif isinstance(module, Module):
+            convs.extend(_decoder_3x3_convs(child for _, child in module.named_children()))
+    return convs
+
+
+def _decoder_conv_params(
+    decoder: Flux2VaeDecoder, sizes
+) -> tuple[dict[tuple[int, int, int, int], dict], dict[tuple[int, int, int, int], int]]:
+    """Conv2dConfig fields and output-channel slices of the decoder's 3 x 3 convs at square outputs of each size, by
+    per-device input as Conv2d looks them up: 64 activation rows per core (_DECODER_CONV_ACT_BLOCK_H has the
+    exceptions), double-buffered activations and weights, and the full inner dimension height-sharded where a conv's
+    full-K weights fit in L1. Where they do not, large inputs run as output-channel slices whose weights fit, small
+    ones block-shard."""
+    configs, parts_by_shape = {}, {}
+    levels = decoder._conv_levels()
+    for size in sizes:
+        for level, modules in enumerate(levels):
+            side = size >> (len(levels) - 1 - level)
+            local_hw = (side // decoder._ctx.h_factor, side // decoder._ctx.w_factor)
+            for conv in _decoder_3x3_convs(modules):
+                cin, cout = conv.inner.in_channels, conv.inner.out_channels
+                local_h, local_w = conv.inner_input_hw(local_hw)
+                shape = (local_h, local_w, cin, cout)
+                parts = parts_by_shape[shape] = _out_channel_slices(cin, cout, local_h * local_w)
+                full_k = parts > 1 or _full_k_fits(cin, cout)
+                double_buffer = shape not in _DECODER_SINGLE_BUFFER_CONVS
+                configs[shape] = {
+                    "act_block_h_override": _DECODER_CONV_ACT_BLOCK_H.get(shape, 64),
+                    "enable_act_double_buffer": double_buffer,
+                    "enable_weights_double_buffer": double_buffer,
+                    "full_inner_dim": full_k,
+                    "shard_layout": (
+                        ttnn.TensorMemoryLayout.HEIGHT_SHARDED if full_k else ttnn.TensorMemoryLayout.BLOCK_SHARDED
+                    ),
+                }
+    return configs, {shape: parts for shape, parts in parts_by_shape.items() if parts > 1}
+
+
+class Flux3KleinVaeDecoder(Flux2VaeDecoder):
+    """Flux2VaeDecoder with conv2d's own slicing: Klein decodes only its served sizes, which the pipeline's warm-up
+    decodes, so the per-size programs are all built there."""
+
+    fixed_slice_hw_per_level = None
+
+
+class Flux3KleinVaeEncoder(Flux2VaeEncoder):
+    """Flux2VaeEncoder on an image extended below and to the right with zeros to split over the H and W axes:
+    its `padding_masks` keep the extension zero for every conv and out of the group norms' statistics, as
+    Flux2VaeDecoder's do."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        warm_zero_padding(self._ctx)
+
+    def padded_size(self, height: int, width: int) -> tuple[int, int]:
+        """(`height`, `width`) rounded up to whole latent rows and columns on every device."""
+        h, w = SCALE * self._ctx.h_factor, SCALE * self._ctx.w_factor
+        return -(-height // h) * h, -(-width // w) * w
 
 
 class Flux3KleinVae:
+    """The FLUX 3 Klein VAE: Flux2's decoder and encoder split over the image's rows and columns, loaded once and
+    serving every size."""
+
     def __init__(
         self,
         snapshot: str | os.PathLike,
@@ -73,21 +144,22 @@ class Flux3KleinVae:
         dit_ccl_manager: CCLManager,
         dit_sp_axis: int,
         sizes: tuple[int, ...],
-        tp_axis: int = 0,
         h_axis: int = 1,
+        w_axis: int = 0,
     ) -> None:
         self._snapshot = Path(snapshot)
         self._device = device
         self._ccl = ccl_manager
         self._dit_ccl = dit_ccl_manager
         self._dit_sp_axis = dit_sp_axis
-        self._h_axis = h_axis
-        model_name = f"flux3_klein_vae_{cache.checkpoint_id(self._snapshot / SUBFOLDER / VAE_WEIGHTS)}"
+        self.h_axis = h_axis
+        self.w_axis = w_axis
+        model_name = f"flux3_klein_vae_{cache.checkpoint_id(self._snapshot / SUBFOLDER / _VAE_WEIGHTS)}"
         mesh_shape = tuple(device.shape)
         common = {
-            "block_out_channels": BLOCK_OUT_CHANNELS,
+            "block_out_channels": _BLOCK_OUT_CHANNELS,
             "layers_per_block": 2,
-            "z_channels": Z_CHANNELS,
+            "z_channels": _Z_CHANNELS,
             "device": device,
             "ccl_manager": ccl_manager,
         }
@@ -113,64 +185,110 @@ class Flux3KleinVae:
             )
             return module
 
-        decoder_parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=tp_axis, h_axis=h_axis, w_axis=None)
-        self._decoder = Flux2VaeDecoder(
-            parallel_config=decoder_parallel, use_conv3d=False, local_query_attention=True, **common
-        )
+        parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=w_axis)
+        self._decoder = Flux3KleinVaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
+        conv_configs, conv_splits = _decoder_conv_params(self._decoder, sizes)
         configure_conv2d(
-            self._decoder, slice_params={mesh_shape: decoder_slice_params(sizes, int(device.shape[h_axis]))}
+            self._decoder,
+            slice_params=_DECODER_SLICE_PARAMS,
+            conv_config_params={mesh_shape: conv_configs},
+            out_channel_split_params={mesh_shape: conv_splits},
         )
-        load(self._decoder, decoder_parallel, SUBFOLDER)
+        # The decoder and the encoder cache under their own subfolders
+        load(self._decoder, parallel, "vae_decoder")
+        self._decoder.warm_sdpa((size, size) for size in sizes)
 
-        encoder_parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=tp_axis, h_axis=None, w_axis=None)
-        self._encoder = Flux2VaeEncoder(
-            parallel_config=encoder_parallel, group_norm_max_block_rows=GROUP_NORM_MAX_BLOCK_ROWS, **common
+        self._encoder = Flux3KleinVaeEncoder(
+            parallel_config=parallel, group_norm_max_block_rows=GROUP_NORM_MAX_BLOCK_ROWS, **common
         )
-        # ttnn picks the encoder's conv slicing (a reference can have any 16-px shape), not the shared table
-        configure_conv2d(self._encoder, slice_params={mesh_shape: {}}, replace=True)
-        load(self._encoder, encoder_parallel, "vae_encoder_main")
+        load(self._encoder, parallel, "vae_encoder")
 
-        state = state_dict()
-        self._bn_mean = state["bn.running_mean"].float()
-        self._bn_std = torch.sqrt(state["bn.running_var"].float() + torch_vae.config.batch_norm_eps)
+        # The latent normalization from the decoder's copy, so a cached load reads no torch weights
+        replicated = (None,)
+        self._bn_mean = tensor.to_torch(self._decoder.bn_running_mean.data, mesh_axes=replicated).float()
+        var = tensor.to_torch(self._decoder.bn_running_var.data, mesh_axes=replicated).float()
+        self._bn_std = torch.sqrt(var + self._decoder.bn_eps)
+        # The latent normalization undone on the device, on the fp32 latent state
+        self._bn_device = tuple(
+            tensor.from_torch(t.reshape(1, 1, -1), device=device, dtype=ttnn.float32, mesh_axes=[None] * 3)
+            for t in (self._bn_std, self._bn_mean)
+        )
 
     def decode(self, state: ttnn.Tensor, *, size: int) -> ttnn.Tensor:
-        """Decode the SP-sharded fp32 latent state of a size x size image to a replicated [1, size, size, 3] image."""
+        """Decode the SP-sharded fp32 latent state of a size x size image to a [1, size, size, 3] image with its rows
+        sharded over `h_axis` and its columns over `w_axis` (the decoder's fused GroupNorm takes a batch of 1)."""
         h = w = size // (SCALE * PATCH)
+        h_factor, w_factor = (int(self._device.shape[axis]) for axis in (self.h_axis, self.w_axis))
+        if h % h_factor or w * PATCH % w_factor:
+            raise ValueError(
+                f"the {h} x {w} latent patches of {size} do not split over the {h_factor} x {w_factor} devices"
+            )
         decoder = self._decoder
+        std, mean = self._bn_device
 
-        z = ttnn.typecast(state, ttnn.bfloat16)
+        unnormalized = ttnn.multiply(state, std)
+        ttnn.add_(unnormalized, mean)
+        z = ttnn.typecast(unnormalized, ttnn.bfloat16)
+        ttnn.deallocate(unnormalized)
         gathered = self._dit_ccl.all_gather(z, dim=1, mesh_axis=self._dit_sp_axis, use_hyperparams=True)
         ttnn.deallocate(z)
         rows = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(gathered)
         if rows.shape[1] != h * w:
-            sliced = ttnn.slice(rows, [0, 0, 0], [1, h * w, LATENT_CHANNELS])
+            sliced = ttnn.slice(rows, [0, 0, 0], [1, h * w, _LATENT_CHANNELS])
             ttnn.deallocate(rows)
             rows = sliced
-        parted = ttnn.mesh_partition(rows, dim=1, cluster_axis=self._h_axis, memory_config=rows.memory_config())
+        n = rows.shape[0]
+        parted = ttnn.mesh_partition(rows, dim=1, cluster_axis=self.h_axis, memory_config=rows.memory_config())
         ttnn.deallocate(rows)
-        z = decoder.preprocess_and_unpatchify(parted, height=size // SCALE, width=size // SCALE)
+        # Undo the 2x2 patchify: [n, (h / h_factor) * w, C * P * P] -> [n, H / h_factor, W, C], row major
+        local_h = parted.shape[1] // w
+        z = ttnn.permute(ttnn.reshape(parted, (n, local_h, w, -1, PATCH, PATCH)), (0, 1, 4, 2, 5, 3))
         ttnn.deallocate(parted)
+        unpatched = ttnn.reshape(z, (n, local_h * PATCH, w * PATCH, -1))
+        z = ttnn.mesh_partition(unpatched, dim=2, cluster_axis=self.w_axis, memory_config=unpatched.memory_config())
+        ttnn.deallocate(unpatched)
         out = decoder.forward(z, traced=False)
+        local_hw = decoder.output_hw((z.shape[1], z.shape[2]))
         ttnn.deallocate(z)
-        return out
+        image = flat_to_row_major(out, local_hw, runtime_shapes=decoder.runtime_shapes)
+        ttnn.deallocate(out)
+        return image
 
     def encode(self, image) -> torch.Tensor:
-        """`[h * w, 128]` bf16 latent tokens of a PIL image (sides multiples of 16): Flux2VaeEncoder gives the latent mean,
-        then the 2x2 patchify and the BatchNorm on the host, as pipeline_flux2.py does."""
-        x = torch.from_numpy(np.asarray(image)).float() / 127.5 - 1.0
-        x = tensor.from_torch(
-            x[None].contiguous(),
+        """Encodes a PIL image, whose sides are multiples of 16, into `[h * w, 128]` bf16 latent tokens.
+
+        The encoder gives the latent mean. The 2x2 patchify and the BatchNorm then run on the host, as in
+        pipeline_flux2.py.
+        """
+        width, height = image.size
+        if height % (SCALE * PATCH) or width % (SCALE * PATCH):
+            raise ValueError(f"reference sides must be multiples of {SCALE * PATCH}, got {width}x{height}")
+        encoder = self._encoder
+        padded_h, padded_w = encoder.padded_size(height, width)
+        x = torch.zeros(1, padded_h, padded_w, 3, dtype=torch.bfloat16)
+        x[0, :height, :width] = torch.from_numpy(np.asarray(image)).float() / 127.5 - 1.0
+        # Laid out on the host: from_torch onto the device would build programs per image size
+        host = tensor.from_torch(
+            x,
             device=self._device,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16,
-            mesh_axes=[None, None, None, None],
+            mesh_axes=[None, self.h_axis, self.w_axis, None],
+            on_host=True,
         )
-        out = self._encoder.forward(x)
+        x = ttnn.to_device(host, self._device)
+        masks = encoder.padding_masks(height=height, width=width)
+        out = encoder.forward(x, masks, encoder.padded_to_real_ratio(height=height, width=width))
+        local_hw = encoder.output_hw((x.shape[1], x.shape[2]))
         ttnn.deallocate(x)
-        mean = tensor.to_torch(out).float()
+        for mask in masks or ():
+            ttnn.deallocate(mask)
+        local = flat_to_row_major(out, local_hw, runtime_shapes=encoder.runtime_shapes)
         ttnn.deallocate(out)
+        mean = tensor.to_torch(local, mesh_axes=[None, self.h_axis, self.w_axis, None]).float()
+        ttnn.deallocate(local)
+        mean = mean[:, : height // SCALE, : width // SCALE]
         b, h, w, c = mean.shape
         tokens = (
             mean.reshape(b, h // PATCH, PATCH, w // PATCH, PATCH, c).permute(0, 1, 3, 5, 2, 4).flatten(3).flatten(1, 2)
@@ -178,5 +296,7 @@ class Flux3KleinVae:
         return ((tokens[0] - self._bn_mean) / self._bn_std).to(torch.bfloat16).contiguous()
 
     def deallocate_weights(self) -> None:
+        for t in self._bn_device:
+            ttnn.deallocate(t)
         self._decoder.deallocate_weights()
         self._encoder.deallocate_weights()

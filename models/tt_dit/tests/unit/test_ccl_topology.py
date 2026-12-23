@@ -29,6 +29,7 @@ def _manager(ring: list, shape: tuple = (4, 8), topology=None) -> CCLManager:
     manager.mesh_device, manager.topology = SimpleNamespace(shape=shape), topology
     manager._usable = lambda topology: list(ring) if topology is None else [topology] * len(ring)
     manager._topologies, manager._op_topologies = manager._usable(None), {}
+    manager._used_ping_pong_keys = set()
     return manager
 
 

@@ -11,7 +11,7 @@ import torch
 
 import ttnn
 
-from ...encoders.qwen3vl.model_qwen3vl import Qwen3VlContext, _MatmulRotateHalf, _rotate_half
+from ...encoders.qwen3vl.model_qwen3vl import Qwen3VlContext, Qwen3VlTextEncoder, _MatmulRotateHalf, _rotate_half
 from ...utils.tensor import bf16_tensor, to_torch
 
 HEAD_DIM = 128
@@ -37,9 +37,9 @@ def test_rotate_half_matmul(mesh_device: ttnn.MeshDevice, heads: int, programs: 
 
 
 def test_context_dynamic_length_needs_sp_and_capacity(expect_error) -> None:
-    with expect_error(ValueError, "dynamic_length"):
+    with expect_error(ValueError, "dynamic_length needs sequence parallelism"):
         Qwen3VlContext(device=None, tp_axis=0, ccl_manager=object(), dynamic_length=True)
-    with expect_error(ValueError, "dynamic_length"):
+    with expect_error(ValueError, "dynamic_length needs sequence parallelism"):
         Qwen3VlContext(device=None, tp_axis=0, ccl_manager=object(), sp_axis=1, dynamic_length=True)
 
 
@@ -58,3 +58,31 @@ def test_context_dynamic_length_is_blackhole_only(expect_error) -> None:
         Qwen3VlContext(
             device=wormhole, tp_axis=0, ccl_manager=object(), sp_axis=1, kv_gather_capacity=5120, dynamic_length=True
         )
+
+
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [
+        ("rank4_hidden_states", "rank4_hidden_states does not support dynamic_length"),
+        ("fused_rope", "fused_rope does not support dynamic_length"),
+    ],
+)
+def test_context_rank4_and_fused_rope_refuse_dynamic_length(expect_error, option: str, message: str) -> None:
+    blackhole = SimpleNamespace(arch=lambda: ttnn.device.Arch.BLACKHOLE)
+    with expect_error(ValueError, message):
+        Qwen3VlContext(
+            device=blackhole,
+            tp_axis=0,
+            ccl_manager=object(),
+            sp_axis=1,
+            kv_gather_capacity=5120,
+            dynamic_length=True,
+            **{option: True},
+        )
+
+
+def test_fused_rope_tables_take_batch_1(expect_error) -> None:
+    encoder = Qwen3VlTextEncoder.__new__(Qwen3VlTextEncoder)  # no device: the check runs before any table is built
+    encoder._fused_rope, encoder._head_dim = True, HEAD_DIM
+    with expect_error(ValueError, "fused_rope takes batch 1"):
+        encoder.create_rope_tensors(2, 128, None)
