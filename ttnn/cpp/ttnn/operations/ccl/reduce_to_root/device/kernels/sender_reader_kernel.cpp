@@ -2,49 +2,28 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 ///
+// Gathers this core's l, s and m tiles into the packet the sender writer ships.
 
-#include <stdint.h>
-#include "api/dataflow/dataflow_api.h"
+#include <cstdint>
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/dataflow/endpoints.h"
-#include "api/core_local_mem.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
+
 void kernel_main() {
-    constexpr uint32_t num_tiles_l = get_compile_time_arg_val(0);
-    constexpr uint32_t page_bytes = get_compile_time_arg_val(1);
-    constexpr uint32_t packet_cb_id = get_compile_time_arg_val(2);
-
-    const uint32_t src_addr_l = get_arg_val<uint32_t>(0);
-    const uint32_t src_addr_s = get_arg_val<uint32_t>(1);
-    const uint32_t src_addr_m = get_arg_val<uint32_t>(2);
-    const uint32_t core_noc_x = get_arg_val<uint32_t>(3);
-    const uint32_t core_noc_y = get_arg_val<uint32_t>(4);
-    constexpr uint32_t onetile = 1;
-
-    CircularBuffer packet_cb(packet_cb_id);
+    constexpr uint32_t page_bytes = get_arg(args::page_bytes);
+    constexpr uint32_t l_bytes = get_arg(args::num_l_tiles) * page_bytes;
 
     Noc noc;
+    DataflowBuffer packet_dfb(dfb::packet);
+    const LocalTensorAccessor<uint32_t> input_l(tensor::input_l);
+    const LocalTensorAccessor<uint32_t> input_s(tensor::input_s);
+    const LocalTensorAccessor<uint32_t> input_m(tensor::input_m);
 
-    packet_cb.reserve_back(1);
-    uint32_t l1_write_addr = packet_cb.get_write_ptr();
-    noc.async_read(
-        UnicastEndpoint{},
-        CoreLocalMem<uint32_t>(l1_write_addr),
-        num_tiles_l * page_bytes,
-        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = src_addr_l},
-        {});
-    noc.async_read(
-        UnicastEndpoint{},
-        CoreLocalMem<uint32_t>(l1_write_addr + num_tiles_l * page_bytes),
-        onetile * page_bytes,
-        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = src_addr_s},
-        {});
-    noc.async_read(
-        UnicastEndpoint{},
-        CoreLocalMem<uint32_t>(l1_write_addr + (num_tiles_l + onetile) * page_bytes),
-        onetile * page_bytes,
-        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = src_addr_m},
-        {});
+    packet_dfb.reserve_back(1);
+    noc.async_read(input_l, packet_dfb, l_bytes, {.offset_bytes = 0}, {.offset_bytes = 0});
+    noc.async_read(input_s, packet_dfb, page_bytes, {.offset_bytes = 0}, {.offset_bytes = l_bytes});
+    noc.async_read(input_m, packet_dfb, page_bytes, {.offset_bytes = 0}, {.offset_bytes = l_bytes + page_bytes});
     noc.async_read_barrier();
-    packet_cb.push_back(1);
+    packet_dfb.push_back(1);
 }
