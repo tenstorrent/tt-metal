@@ -67,11 +67,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
-    FABRIC_CONFIG,
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
     TP_SIZE,
     Qwen38MeshContract,
+    fabric_config,
     is_slab_rows,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
@@ -2071,8 +2071,9 @@ def open_partition_b_mesh(
         raise Qwen38ChatChainError(f"the mesh opens with 1 or 2 command queues, got {command_queues!r}")
     lane = f"{hardware_profile.host} partition-{hardware_profile.partition.upper()}"
     discovered = (int(ttnn.GetNumAvailableDevices()), int(ttnn.get_num_pcie_devices()), int(ttnn.get_num_devices()))
-    if discovered != (4, 4, 4):
-        raise Qwen38ChatChainError(f"{lane} visibility actual={discovered} expected=(4, 4, 4)")
+    expected_discovered = (TP_SIZE, TP_SIZE, TP_SIZE)
+    if discovered != expected_discovered:
+        raise Qwen38ChatChainError(f"{lane} visibility actual={discovered} expected={expected_discovered}")
     descriptor = ttnn._ttnn.multi_device.SystemMeshDescriptor()
     physical_shape = tuple(int(value) for value in descriptor.local_shape())
     if physical_shape != hardware_profile.system_mesh_local_shape or not bool(descriptor.all_local()):
@@ -2085,13 +2086,13 @@ def open_partition_b_mesh(
     route, route_nodes = hardware_profile.route, hardware_profile.route_nodes
     lock_proof = hardware_profiles.verify_inherited_locks(hardware_profile)
     marker("before-fabric-enable")
-    ttnn.set_fabric_config(**FABRIC_CONFIG)
+    ttnn.set_fabric_config(**fabric_config())
     mesh = None
     try:
         marker("before-mesh-open")
         mesh = ttnn.open_mesh_device(
             mesh_shape=ttnn.MeshShape(*physical_shape),
-            physical_device_ids=list(route),
+            **({"physical_device_ids": list(route)} if hardware_profile.derive_route else {}),
             l1_small_size=24576,
             trace_region_size=0,
             **({"num_command_queues": command_queues} if command_queues != 1 else {}),
