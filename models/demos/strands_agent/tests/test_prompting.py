@@ -11,7 +11,7 @@ import torch
 from transformers import AutoTokenizer
 
 from models.demos.blackhole.qwen36.tt.model import Qwen36Model
-from models.demos.strands_agent.tests.common import ids_sha256, load_example_state
+from models.demos.strands_agent.tests.common import CharTokenizer, ids_sha256, load_example_state
 from models.demos.strands_agent.tt.answers import build_answer
 from models.demos.strands_agent.tt.head import load_config
 from models.demos.strands_agent.tt.model import TRACED_P, plan_batches
@@ -49,6 +49,28 @@ def test_prompting_matches_reference():
                 cfg.ordinal_smoothing,
             )
             assert answer == ref["answer"], tag
+
+
+def test_strict_window_refuses_instead_of_cutting(expect_error):
+    tok = CharTokenizer()
+    questions = {"q": {"type": "noul", "instructions": "Is it raining?"}}
+    fits = encode_request(tok, "x" * 100, questions)[0]
+    window = len(fits.input_ids)
+    assert encode_request(tok, "x" * 100, questions, window, strict=True) == [fits]
+    assert len(encode_request(tok, "x" * 101, questions, window)[0].input_ids) == window  # default: cut
+    with expect_error(ValueError, f"prompt of {window + 1} tokens .* context window of {window} tokens"):
+        encode_request(tok, "x" * 101, questions, window, strict=True)
+
+
+def test_strict_window_keeps_a_long_question_whole(expect_error):
+    tok = CharTokenizer()
+    questions = {"q": {"type": "noul", "instructions": "word " * 100}}
+    full = encode_request(tok, "x", questions)[0]
+    window = len(full.input_ids)  # the question alone is above MAX_QUESTION_FRACTION of this window
+    assert encode_request(tok, "x", questions, window, strict=True) == [full]
+    assert encode_request(tok, "x", questions, window)[0].input_ids != full.input_ids  # default: cut
+    with expect_error(ValueError, "exceeds the context window"):
+        encode_request(tok, "x", questions, window - 1, strict=True)
 
 
 @pytest.mark.parametrize(

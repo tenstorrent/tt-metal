@@ -97,8 +97,8 @@ class Encoder:
             fut.result()
 
     def encode(self, state, questions):
-        """Runs in a pool thread; ValueError for a request the prompt cannot hold."""
-        return encode_request(self._tokenizer(), state, questions, self.max_length)
+        """Runs in a pool thread; ValueError for a request the prompt cannot hold, instead of cutting it."""
+        return encode_request(self._tokenizer(), state, questions, self.max_length, strict=True)
 
     def shutdown(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
