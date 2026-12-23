@@ -412,13 +412,12 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, num_passes));
     }
 
+    // Widen proxy_group_slots FIRST (using early-pop 1x KV buffering) so Step 1+3 runs in one batch and
+    // Step 4 gets full qk_cap without extra sub-groups; only upgrade to 2x KV buffering if it fits without
+    // shrinking proxy_group_slots or max_group_slots.
     const uint32_t min_pg = std::min(resident_slots, kSolMinProxyGroupSlots);
-    const uint32_t kv_buf_mult =
-        (cb_bytes_for_cfg(resident_slots, min_pg, min_pg, max_exact_blocks, 2u) <= usable_l1) ? 2u : 1u;
-
-    // Widen proxy_group_slots as far as remaining L1 allows (balanced across resident_slots).
     uint32_t fit_pg = resident_slots;
-    while (fit_pg > min_pg && cb_bytes_for_cfg(resident_slots, fit_pg, fit_pg, max_exact_blocks, kv_buf_mult) > usable_l1) {
+    while (fit_pg > min_pg && cb_bytes_for_cfg(resident_slots, fit_pg, fit_pg, max_exact_blocks, 1u) > usable_l1) {
         --fit_pg;
     }
     const uint32_t num_pg_groups = tt::div_up(resident_slots, fit_pg);
@@ -431,10 +430,14 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint32_t max_mg_candidate = std::min(resident_slots, qk_cap / kSolBlockTiles);
     uint32_t max_group_slots = max_mg_candidate;
     while (max_group_slots > proxy_group_slots &&
-           cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, kv_buf_mult) >
-               usable_l1) {
+           cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, 1u) > usable_l1) {
         --max_group_slots;
     }
+
+    const uint32_t kv_buf_mult =
+        (cb_bytes_for_cfg(resident_slots, proxy_group_slots, max_group_slots, max_exact_blocks, 2u) <= usable_l1)
+            ? 2u
+            : 1u;
 
     for (uint32_t c = 0; c < num_cores; ++c) {
         assignments[c].waves_per_pass = 1u;
