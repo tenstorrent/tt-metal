@@ -12,6 +12,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::operations::experimental::deepseek::flash_mqa_decode {
 
@@ -77,7 +78,10 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         ++num_tree_steps;
     }
 
-    const uint32_t kv_rows = kv.logical_shape()[2];
+    // With picks, kv is a paged cache and token j attends the keys of row j of the picks: at most k of them.
+    const bool has_picks = tensor_args.picks.has_value();
+    const uint32_t picks_row_words = has_picks ? tensor_args.picks->logical_shape()[-1] : 0;
+    const uint32_t kv_rows = has_picks ? num_tokens * (picks_row_words - kPicksHeaderWords) : kv.logical_shape()[2];
     const uint32_t ring_capacity = args.ring_rows ? args.ring_rows : kv_rows / num_tokens;
     const bool has_ring_offset = num_tokens == 1 && tensor_args.lengths.logical_shape()[-1] >= 3;
     const bool has_selected_first_row = num_tokens == 1 && tensor_args.lengths.logical_shape()[-1] >= 4;
@@ -96,14 +100,27 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
     const std::optional<TileDescriptor> tiny_desc{TileDescriptor{tiny_tile}};
     const std::optional<TileDescriptor> full_desc{TileDescriptor{full_tile}};
 
-    // Core (S-block b, token * num_head_groups + head group).
+    // Core group * num_s_blocks + b holds S-block b of group token * num_head_groups + head group: a grid row per
+    // group, or, with more S-blocks than the grid is wide, the groups one after another over the grid's rows.
+    const auto grid = device->compute_with_storage_grid_size();
+    const uint32_t row_cores = num_s_blocks <= grid.x ? num_s_blocks : grid.x;
+    const uint32_t num_groups = num_tokens * num_head_groups;
     std::vector<CoreCoord> cores;
-    for (uint32_t y = 0; y < num_tokens * num_head_groups; ++y) {
-        for (uint32_t b = 0; b < num_s_blocks; ++b) {
-            cores.emplace_back(b, y);
-        }
+    for (uint32_t i = 0; i < num_groups * num_s_blocks; ++i) {
+        cores.emplace_back(i % row_cores, i / row_cores);
     }
-    const CoreRangeSet all_cores(CoreRange({0, 0}, {num_s_blocks - 1, num_tokens * num_head_groups - 1}));
+    const uint32_t full_rows = cores.size() / row_cores;
+    std::vector<CoreRange> core_ranges{CoreRange({0, 0}, {row_cores - 1, full_rows - 1})};
+    if (cores.size() % row_cores != 0) {
+        core_ranges.emplace_back(CoreCoord(0, full_rows), cores.back());
+    }
+    // kv_rows: the cores that hold the rows, in the same order
+    const bool has_kv_rows = tensor_args.kv_rows.has_value();
+    if (has_kv_rows) {
+        cores = corerange_to_cores(tensor_args.kv_rows->memory_config().shard_spec()->grid, std::nullopt, true);
+    }
+    const CoreRangeSet all_cores =
+        has_kv_rows ? tensor_args.kv_rows->memory_config().shard_spec()->grid : CoreRangeSet(core_ranges);
 
     constexpr uint8_t cb_q_in = tt::CBIndex::c_0;
     constexpr uint8_t cb_k_in = tt::CBIndex::c_1;
@@ -123,6 +140,7 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
     constexpr uint8_t cb_cs = tt::CBIndex::c_15;
     constexpr uint8_t cb_cs_raw = tt::CBIndex::c_16;
     constexpr uint8_t cb_k_rm = tt::CBIndex::c_17;
+    constexpr uint8_t cb_page_table = tt::CBIndex::c_18;
 
     tt::tt_metal::ProgramDescriptor desc;
     const auto add_cb = [&](uint8_t index,
@@ -148,7 +166,11 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
     const uint32_t max_block_chunks = (ring_capacity / args.k_chunk_size + num_s_blocks - 1) / num_s_blocks;
     add_cb(cb_k_in, (kv_rm ? max_block_chunks : 2) * Sk_chunk_t * DHt, kv_df, k_tile_bytes, full_desc);
     if (kv_rm) {
-        add_cb(cb_k_rm, 2 * Sk_chunk_t * DHt, kv_df, k_tile_bytes, full_desc);  // 32 rows a tile row of pages
+        // 32 rows a tile row of pages; kv_rows: all of the core's chunks, in place
+        add_cb(cb_k_rm, (has_kv_rows ? max_block_chunks : 2) * Sk_chunk_t * DHt, kv_df, k_tile_bytes, full_desc);
+        if (has_kv_rows) {
+            desc.cbs.back().buffer = tensor_args.kv_rows->buffer();
+        }
     }
     add_cb(cb_mask, 2, bf16_df, tiny_tile_bytes, std::nullopt);
     add_cb(cb_ms_in, receive_slots, bf16_df, tiny_tile_bytes, tiny_desc);
@@ -174,6 +196,12 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         constexpr uint32_t cs_raw_chunk_bytes = 64;
         add_cb(cb_cs, rope_tiles, bf16_df, tiny_tile_bytes, tiny_desc);
         add_cb(cb_cs_raw, 4 * rope_tiles, bf16_df, cs_raw_chunk_bytes, std::nullopt);
+    }
+
+    const uint32_t page_table_bytes =
+        has_picks ? tensor_args.page_table->logical_shape()[-1] * static_cast<uint32_t>(sizeof(uint32_t)) : 0;
+    if (has_picks) {
+        add_cb(cb_page_table, 1, tt::DataFormat::UInt32, tt::round_up(page_table_bytes, 64u), std::nullopt);
     }
 
     desc.semaphores.push_back(SemaphoreDescriptor{
@@ -218,6 +246,16 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         {"cb_lengths_scratch", cb_reader_lengths},
         {"cb_cs", cb_cs},
         {"cb_cs_raw", cb_cs_raw},
+        {"has_picks", has_picks ? 1u : 0u},
+        {"has_kv_rows", has_kv_rows ? 1u : 0u},
+        {"picks_row_words", picks_row_words},
+        {"picks_header_words", kPicksHeaderWords},
+        {"kv_block_size", static_cast<uint32_t>(kv.logical_shape()[2])},
+        {"page_table_bytes", page_table_bytes},
+        {"cb_page_table", cb_page_table},
+        {"num_tokens", num_tokens},
+        {"vDHt", vDHt},
+        {"cb_out_rm", cb_out_rm},
     };
     TensorAccessorArgs(q.buffer()).append_to(reader_desc.compile_time_args);
     TensorAccessorArgs(kv.buffer()).append_to(reader_desc.compile_time_args);
@@ -225,6 +263,10 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
     TensorAccessorArgs(lengths.buffer()).append_to(reader_desc.compile_time_args);
     TensorAccessorArgs(cos_buffer).append_to(reader_desc.compile_time_args);
     TensorAccessorArgs(sin_buffer).append_to(reader_desc.compile_time_args);
+    Buffer* picks_buffer = has_picks ? tensor_args.picks->buffer() : nullptr;
+    Buffer* page_table_buffer = has_picks ? tensor_args.page_table->buffer() : nullptr;
+    TensorAccessorArgs(page_table_buffer).append_to(reader_desc.compile_time_args);
+    TensorAccessorArgs(output.buffer()).append_to(reader_desc.compile_time_args);
 
     KernelDescriptor writer_desc;
     writer_desc.kernel_source = kWriterKernelPath;
@@ -304,10 +346,12 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         {"cb_cs", cb_cs},
     };
 
-    for (const auto& core : cores) {
-        const uint32_t s_block = core.x;
-        const uint32_t token = core.y / num_head_groups;
-        const uint32_t head_group = core.y % num_head_groups;
+    for (uint32_t i = 0; i < cores.size(); ++i) {
+        const auto& core = cores[i];
+        const uint32_t s_block = i % num_s_blocks;
+        const uint32_t group = i / num_s_blocks;
+        const uint32_t token = group / num_head_groups;
+        const uint32_t head_group = group % num_head_groups;
         reader_desc.emplace_runtime_args(
             core,
             std::vector<std::variant<uint32_t, Buffer*>>{
@@ -323,7 +367,12 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
                 s_block,
                 head_group,
                 token,
-                token * ring_capacity / TILE_HEIGHT});
+                token * ring_capacity / TILE_HEIGHT,
+                picks_buffer != nullptr ? std::variant<uint32_t, Buffer*>{picks_buffer}
+                                        : std::variant<uint32_t, Buffer*>{0u},
+                page_table_buffer != nullptr ? std::variant<uint32_t, Buffer*>{page_table_buffer}
+                                             : std::variant<uint32_t, Buffer*>{0u},
+                output.buffer()});
 
         std::vector<std::variant<uint32_t, Buffer*>> writer_args{
             output.buffer(),
@@ -333,7 +382,7 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
             head_group,
             token};
         for (uint32_t b = 0; b < num_s_blocks; ++b) {
-            const auto noc = device->worker_core_from_logical_core(CoreCoord(b, core.y));
+            const auto noc = device->worker_core_from_logical_core(cores[group * num_s_blocks + b]);
             writer_args.emplace_back(static_cast<uint32_t>(noc.x));
             writer_args.emplace_back(static_cast<uint32_t>(noc.y));
         }

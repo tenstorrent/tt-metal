@@ -4,6 +4,7 @@
 
 #include "qkv_decode_device_operation.hpp"
 
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 
@@ -379,6 +380,50 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
                 *spec,
                 (*out)->tensor_spec());
         }
+    }
+
+    TT_FATAL(
+        t.mqa_picks.has_value() == t.mqa_rows.has_value() && t.mqa_page_table.has_value() == t.mqa_rows.has_value(),
+        "mla.qkv_decode: mqa_picks, mqa_page_table and mqa_rows go together");
+    if (t.mqa_rows.has_value()) {
+        const auto& rows = *t.mqa_rows;
+        const uint32_t head_dim = a.kv_lora_rank + a.rope_dim;
+        TT_FATAL(
+            a.num_tokens > 1 && !a.idx_key && a.mqa_s_blocks > 0,
+            "mla.qkv_decode: mqa_rows needs num_tokens > 1, mqa_s_blocks and no indexer key (its picks come later)");
+        TT_FATAL(
+            rows.layout() == Layout::ROW_MAJOR && rows.dtype() == DataType::BFLOAT16 &&
+                rows.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                rows.buffer()->buffer_type() == BufferType::L1 && rows.memory_config().shard_spec().has_value() &&
+                rows.memory_config().shard_spec()->shape[1] == head_dim &&
+                rows.memory_config().shard_spec()->grid.num_cores() % (a.num_tokens * a.mqa_s_blocks) == 0,
+            "mla.qkv_decode: mqa_rows must be bf16 ROW_MAJOR [rows, {}] HEIGHT_SHARDED in L1 on flash_mqa_decode's "
+            "cores ({} tokens x {} S-blocks x head groups), got {}",
+            head_dim,
+            a.num_tokens,
+            a.mqa_s_blocks,
+            rows.memory_config());
+        const auto& picks = *t.mqa_picks;
+        TT_FATAL(
+            picks.dtype() == DataType::UINT32 && picks.layout() == Layout::ROW_MAJOR &&
+                picks.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                picks.buffer()->buffer_type() == BufferType::L1 && picks.memory_config().shard_spec().has_value() &&
+                picks.memory_config().shard_spec()->shape[0] == a.num_tokens &&
+                picks.memory_config().shard_spec()->grid.contains(rows.memory_config().shard_spec()->grid),
+            "mla.qkv_decode: mqa_picks must be a UINT32 ROW_MAJOR L1 replica of {} rows on every core, got {}",
+            a.num_tokens,
+            picks.memory_config());
+        const uint32_t chunks = tt::div_up((picks.logical_shape()[-1] - 4) / 64, a.mqa_s_blocks);
+        TT_FATAL(
+            rows.memory_config().shard_spec()->shape[0] == chunks * 64,
+            "mla.qkv_decode: mqa_rows needs {} rows a core ({} chunks of 64), got {}",
+            chunks * 64,
+            chunks,
+            rows.memory_config().shard_spec()->shape[0]);
+        TT_FATAL(
+            t.mqa_page_table->dtype() == DataType::INT32 && t.mqa_page_table->layout() == Layout::ROW_MAJOR &&
+                !t.mqa_page_table->is_sharded(),
+            "mla.qkv_decode: mqa_page_table must be an interleaved INT32 ROW_MAJOR row");
     }
 
     const uint32_t q_tiles = (a.num_heads * a.qk_head_dim + a.idx_q_heads * a.idx_head_dim) / kTileDim;

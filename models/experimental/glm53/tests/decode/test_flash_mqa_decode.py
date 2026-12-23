@@ -199,3 +199,80 @@ def test_flash_mqa_decode_token_rows_time(stage, heads):
         f"(kv row-major: {traced_us(ctx.device, fn_rm):.1f} us), "
         f"one token {traced_us(ctx.device, fn1):.1f} us"
     )
+
+
+@pytest.mark.parametrize("heads", [8])
+@pytest.mark.parametrize("s_blocks", [8, 12, 16])
+@pytest.mark.parametrize("ns", [(1, 2), (70, 71), (1025, 1026), (2048, 2048)])
+def test_flash_mqa_decode_picks(stage, heads, s_blocks, ns):
+    """``picks`` / ``page_table``: every core reads its token's picked rows straight from the paged row-major cache,
+    through a page table that is not the identity. ``s_blocks`` past the grid's width runs a token's groups over
+    several core rows."""
+    ctx = TPContext(stage)
+    grid = ctx.device.compute_with_storage_grid_size()
+    n_cores, T = grid.x * grid.y, len(ns)
+    max_seq, block = 8192, 32
+    if s_blocks * T * (heads // 8) > n_cores:
+        pytest.skip("more S-blocks than the grid holds")
+    torch.manual_seed(ns[0])
+    q = torch.randn(T, heads, DK).bfloat16()
+    cache = torch.randn(max_seq, DK).bfloat16()
+    table = torch.randperm(max_seq // block)
+    keys = [torch.randperm(max_seq)[:n].sort().values for n in ns]
+    paged = torch.empty(max_seq // block, 1, block, DK, dtype=torch.bfloat16)
+    paged[table] = cache.reshape(-1, 1, block, DK)  # logical block b lives in physical block table[b]
+    picks = torch.zeros(1, 1, T, 4 + ROWS, dtype=torch.int64)
+    for t, k in enumerate(keys):
+        picks[0, 0, t, 0] = len(k)
+        picks[0, 0, t, 4 : 4 + len(k)] = k
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    up = lambda t, dtype, lay, mem=dram: ttnn.from_torch(
+        t, dtype=dtype, layout=lay, device=ctx.device, memory_config=mem, mesh_mapper=ctx.replicate()
+    )
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    replica = ttnn.create_sharded_memory_config(
+        (T, 4 + ROWS),
+        core_grid=cores,
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    rm = ttnn.ROW_MAJOR_LAYOUT
+    qt = up(q.reshape(1, 1, T * heads, DK), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    lengths = up(torch.tensor([[[[v for n in ns for v in (n, 0)]]]], dtype=torch.int32), ttnn.int32, rm)
+    ckc = ttnn.init_device_compute_kernel_config(
+        ctx.device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi3,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+
+    def mqa(kv, **extra):
+        out = ttnn.experimental.deepseek.flash_mqa_decode(
+            qt,
+            kv,
+            lengths,
+            scale=SCALE,
+            k_chunk_size=64,
+            num_s_blocks=s_blocks,
+            head_dim_v=DV,
+            num_rows=T,
+            memory_config=dram,
+            compute_kernel_config=ckc,
+            **extra,
+        )
+        return ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float().reshape(heads, T, DV).transpose(0, 1)
+
+    got = mqa(
+        up(paged, ttnn.bfloat16, rm),
+        picks=up(picks.repeat(n_cores, 1, 1, 1), ttnn.uint32, rm, replica),
+        page_table=up(table.reshape(1, -1).to(torch.int32), ttnn.int32, rm),
+    )
+    gathered = torch.zeros(T, ROWS, DK, dtype=torch.bfloat16)
+    for t, k in enumerate(keys):
+        gathered[t, : len(k)] = cache[k]
+    want = mqa(up(gathered.reshape(1, 1, T * ROWS, DK), ttnn.bfloat16, rm))
+    assert torch.equal(got, want), "the picked rows differ from the gathered ones"
+    for t, k in enumerate(keys):
+        assert pcc(got[t], reference(q[t], cache[k], len(k))) > 0.99

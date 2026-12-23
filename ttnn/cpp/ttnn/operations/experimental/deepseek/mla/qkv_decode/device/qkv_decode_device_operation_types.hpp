@@ -48,6 +48,7 @@ struct operation_attributes_t {
     // row t * heads + h is token t's head h; kv rows / indexer key rows go to cache_pos + t; idx_w_out holds [T, Hi]
     // and idx_q_replica [T * ring * idx_q_heads, D] (token-major) per core.
     uint32_t num_tokens{1};
+    uint32_t mqa_s_blocks{0};  // mqa_rows: flash_mqa_decode's num_s_blocks
 };
 
 struct tensor_args_t {
@@ -81,6 +82,10 @@ struct tensor_args_t {
     std::optional<Tensor> q_rope_out;
     // absorb: [1, 1, qk_head_dim - rope, heads * kv_lora] TILE DRAM, head h's W_uk at columns [h * kv_lora, ...)
     std::optional<Tensor> w_uk;
+    // The kv rows flash_mqa_decode attends next, fetched while this op runs: its picks, page table and kv_rows buffer.
+    std::optional<Tensor> mqa_picks;
+    std::optional<Tensor> mqa_page_table;
+    std::optional<Tensor> mqa_rows;
 };
 
 // {q [1, 1, 1, heads * qk_head_dim] (q_heads_tiled: q_nope; absorb: the MQA query), q_a [1, 1, 1, q_lora]}

@@ -154,22 +154,17 @@ void kernel_main() {
     cb_wait_front(cb_out_rm, out_chunk_tiles);
     uint32_t out_l1 = get_read_ptr(cb_out_rm);
     if constexpr (io_tile && num_tokens > 1) {
-        // Token rows: the output is [1, heads, num_tokens, vD] in (num_tokens, 32) tiles; head h's row of the
-        // [heads_per_core, 32] tile (its 32 B in each of the two faces) goes to row `token` of page h * vDHt + t.
-        constexpr uint32_t row_bytes = 16 * 2;
-        constexpr uint32_t in_face_bytes = heads_per_core * row_bytes;
-        constexpr uint32_t out_face_bytes = num_tokens * row_bytes;
-        const uint32_t first_head = head_group * heads_per_core;
-        for (uint32_t t = 0; t < out_chunk_tiles; ++t) {
-            for (uint32_t h = 0; h < heads_per_core; ++h) {
-                const uint32_t page = (first_head + h) * out_chunk_tiles + t;
-                const uint32_t src = out_l1 + h * row_bytes;
-                noc_async_write(src, out_writer.get_noc_addr(page, token * row_bytes), row_bytes);
-                noc_async_write(
-                    src + in_face_bytes, out_writer.get_noc_addr(page, out_face_bytes + token * row_bytes), row_bytes);
-            }
-            out_l1 += 2 * in_face_bytes;
-        }
+        // Token rows: this RISC writes the first half of the tiles, the reader's the rest (neither pops them)
+        flash_mqa_decode::write_token_rows<vDHt, heads_per_core, num_tokens>(
+            out_l1,
+            out_writer,
+            head_group * heads_per_core,
+            token,
+            0,
+            vDHt / 2,
+            [](uint32_t src, uint64_t dst, uint32_t bytes) { noc_async_write(src, dst, bytes); });
+        noc_async_write_barrier();
+        return;
     } else if constexpr (io_tile) {
         // Each [heads_per_core, 32] tile goes to this group's rows of the matching 32x32 output tile (faces 0 / 1 or
         // 2 / 3); the tile's other rows are not written.

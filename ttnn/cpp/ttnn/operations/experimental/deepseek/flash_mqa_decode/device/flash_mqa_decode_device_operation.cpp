@@ -8,6 +8,7 @@
 #include <cmath>
 #include <utility>
 
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -98,9 +99,71 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
             name,
             t.dtype());
     };
-    check_kv(kv, "kv");
+    const bool has_picks = tensor_args.picks.has_value();
     TT_FATAL(
-        kv.logical_shape()[2] % args.k_chunk_size == 0,
+        has_picks == tensor_args.page_table.has_value() && (!has_picks || (tokens && args.ring_rows == 0)),
+        "flash_mqa_decode: picks and page_table go together, with token rows and no ring_rows");
+    if (has_picks) {
+        const auto& picks = tensor_args.picks.value();
+        const auto& table = tensor_args.page_table.value();
+        const auto& kv_shape = kv.logical_shape();
+        const auto device_grid = q.device()->compute_with_storage_grid_size();
+        TT_FATAL(
+            kv.layout() == Layout::ROW_MAJOR && kv.dtype() == DataType::BFLOAT16 && !kv.is_sharded() &&
+                kv_shape.rank() == 4 && kv_shape[1] == 1 && kv_shape[3] == head_dim,
+            "flash_mqa_decode: with picks, kv must be the interleaved ROW_MAJOR bfloat16 cache [blocks, 1, block_size, "
+            "{}], got {}",
+            head_dim,
+            kv_shape);
+        TT_FATAL(
+            picks.storage_type() == StorageType::DEVICE && picks.dtype() == DataType::UINT32 &&
+                picks.layout() == Layout::ROW_MAJOR && picks.buffer()->buffer_type() == BufferType::L1 &&
+                picks.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED,
+            "flash_mqa_decode: picks must be fused_lightning_select_kv's picks_output (UINT32 ROW_MAJOR HEIGHT_SHARDED "
+            "in L1), got {}",
+            picks.memory_config());
+        const auto& shard = picks.memory_config().shard_spec().value();
+        TT_FATAL(
+            shard.grid == CoreRangeSet(CoreRange({0, 0}, {device_grid.x - 1, device_grid.y - 1})) &&
+                shard.shape[0] == rows && shard.shape[1] == picks.logical_shape()[-1] &&
+                shard.shape[1] > kPicksHeaderWords && (shard.shape[1] - kPicksHeaderWords) % args.k_chunk_size == 0,
+            "flash_mqa_decode: every core must hold one [{}, {} + k] replica of the picks, k a multiple of "
+            "k_chunk_size ({}), got {}",
+            rows,
+            kPicksHeaderWords,
+            args.k_chunk_size,
+            picks.memory_config());
+        TT_FATAL(
+            table.storage_type() == StorageType::DEVICE && table.dtype() == DataType::INT32 &&
+                table.layout() == Layout::ROW_MAJOR && !table.is_sharded() &&
+                table.logical_shape().volume() == table.logical_shape()[-1],
+            "flash_mqa_decode: page_table must be one interleaved INT32 ROW_MAJOR row, got {}",
+            table.logical_shape());
+        if (tensor_args.kv_rows.has_value()) {
+            const auto& ahead = *tensor_args.kv_rows;
+            const uint32_t chunks =
+                tt::div_up((shard.shape[1] - kPicksHeaderWords) / args.k_chunk_size, args.num_s_blocks);
+            const uint32_t n = q.logical_shape()[2] / kHeadsPerCore * args.num_s_blocks;
+            TT_FATAL(
+                ahead.layout() == Layout::ROW_MAJOR && ahead.dtype() == DataType::BFLOAT16 &&
+                    ahead.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                    ahead.buffer()->buffer_type() == BufferType::L1 && ahead.memory_config().shard_spec().has_value() &&
+                    ahead.memory_config().shard_spec()->grid.num_cores() == n &&
+                    ahead.memory_config().shard_spec()->shape[0] == chunks * args.k_chunk_size &&
+                    ahead.memory_config().shard_spec()->shape[1] == head_dim,
+                "flash_mqa_decode: kv_rows must be bf16 ROW_MAJOR HEIGHT_SHARDED in L1, [{}, {}] on each of {} cores, "
+                "got {}",
+                chunks * args.k_chunk_size,
+                head_dim,
+                n,
+                ahead.memory_config());
+        }
+    } else {
+        TT_FATAL(!tensor_args.kv_rows.has_value(), "flash_mqa_decode: kv_rows needs picks");
+        check_kv(kv, "kv");
+    }
+    TT_FATAL(
+        has_picks || kv.logical_shape()[2] % args.k_chunk_size == 0,
         "flash_mqa_decode: kv rows ({}) must be a multiple of k_chunk_size ({})",
         kv.logical_shape()[2],
         args.k_chunk_size);
@@ -111,7 +174,8 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
         args.k_chunk_size,
         kv.logical_shape()[2]);
     if (tokens) {
-        const uint32_t kv_rows = kv.logical_shape()[2];
+        const uint32_t kv_rows =
+            has_picks ? rows * (tensor_args.picks->logical_shape()[-1] - kPicksHeaderWords) : kv.logical_shape()[2];
         const uint32_t cap = args.ring_rows ? args.ring_rows : kv_rows / rows;
         TT_FATAL(
             cap > 0 && cap % args.k_chunk_size == 0 && rows * cap <= kv_rows,
@@ -252,7 +316,9 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
     auto* device = q.device();
     const auto grid = device->compute_with_storage_grid_size();
     TT_FATAL(
-        !tokens || (args.num_s_blocks <= grid.x && heads / kHeadsPerCore * rows <= grid.y),
+        !tokens ||
+            (args.num_s_blocks <= grid.x ? heads / kHeadsPerCore * rows <= grid.y
+                                         : args.num_s_blocks * (heads / kHeadsPerCore) * rows <= grid.x * grid.y),
         "flash_mqa_decode: {} S-blocks x {} head groups x {} token rows do not fit the {}x{} grid",
         args.num_s_blocks,
         heads / kHeadsPerCore,
@@ -265,7 +331,7 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
         args.row_groups,
         rows);
     TT_FATAL(
-        args.num_s_blocks <= grid.x && heads / kHeadsPerCore * args.row_groups <= grid.y,
+        tokens || (args.num_s_blocks <= grid.x && heads / kHeadsPerCore * args.row_groups <= grid.y),
         "flash_mqa_decode: {} S-blocks x {} head groups x {} row groups do not fit the {}x{} grid",
         args.num_s_blocks,
         heads / kHeadsPerCore,
@@ -342,7 +408,10 @@ ttnn::Tensor flash_mqa_decode(
     uint32_t num_rows,
     bool dense_selected,
     uint32_t row_groups,
-    uint32_t head_dim_v) {
+    uint32_t head_dim_v,
+    const std::optional<ttnn::Tensor>& picks,
+    const std::optional<ttnn::Tensor>& page_table,
+    const std::optional<ttnn::Tensor>& kv_rows) {
     using OperationType = ttnn::operations::experimental::deepseek::flash_mqa_decode::FlashMqaDecodeDeviceOperation;
     auto kernel_config_val = init_device_compute_kernel_config(
         q.device()->arch(),
@@ -407,6 +476,9 @@ ttnn::Tensor flash_mqa_decode(
         .cos = cos,
         .sin = sin,
         .new_kv = new_kv,
+        .picks = picks,
+        .page_table = page_table,
+        .kv_rows = kv_rows,
     };
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }

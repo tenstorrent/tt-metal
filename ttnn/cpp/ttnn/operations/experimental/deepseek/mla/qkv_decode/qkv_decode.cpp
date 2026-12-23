@@ -47,7 +47,11 @@ std::vector<ttnn::Tensor> qkv_decode(
     uint32_t cluster_axis,
     bool qkv_a_split,
     const std::optional<ttnn::Tensor>& w_uk,
-    uint32_t num_tokens) {
+    uint32_t num_tokens,
+    const std::optional<ttnn::Tensor>& mqa_picks,
+    const std::optional<ttnn::Tensor>& mqa_page_table,
+    const std::optional<ttnn::Tensor>& mqa_rows,
+    uint32_t mqa_s_blocks) {
     using namespace ttnn::operations::experimental::deepseek::mla::qkv_decode;
     return ttnn::prim::mla_qkv_decode(
         operation_attributes_t{
@@ -68,7 +72,8 @@ std::vector<ttnn::Tensor> qkv_decode(
             .qkv_a_split = qkv_a_split,
             .cluster_axis = cluster_axis,
             .absorb = w_uk.has_value(),
-            .num_tokens = num_tokens},
+            .num_tokens = num_tokens,
+            .mqa_s_blocks = mqa_s_blocks},
         tensor_args_t{
             .x = x,
             .w_qkv_a = precomputed_qkv_a ? std::nullopt : std::optional<ttnn::Tensor>(w_qkv_a),
@@ -87,7 +92,10 @@ std::vector<ttnn::Tensor> qkv_decode(
             .idx_q_replica = idx_q_replica,
             .q_nope_out = q_nope_out,
             .q_rope_out = q_rope_out,
-            .w_uk = w_uk});
+            .w_uk = w_uk,
+            .mqa_picks = mqa_picks,
+            .mqa_page_table = mqa_page_table,
+            .mqa_rows = mqa_rows});
 }
 
 }  // namespace ttnn::experimental::deepseek::mla
