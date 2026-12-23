@@ -1644,6 +1644,11 @@ class Qwen38TTNNGDNLaneRowsState:
             self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.HEAD_SHARDED, shard_dim=shard_dim)
 
     def deallocate(self) -> None:
+        if self.lane_alias:
+            raise RuntimeError(
+                "a GDN lane rows width view aliases the parent's buffers (a deallocate frees the parent); "
+                "release the parent state"
+            )
         _deallocate(self.history, self.qkv, self.qkv_lanes, self.q, self.k, self.v, self.beta, self.g)
         if self.scan_buffers is not None:
             self.scan_buffers.deallocate()
@@ -3727,7 +3732,9 @@ class Qwen38TTNNGDN:
         """
 
         rows = self._validate_lane_rows_state(rows_state, state)
-        full_hidden = self._all_gather_rows(hidden_rows, rows)
+        # The lanes' real rows are B * R of the tile (every lane's block), not the per-lane R: with R the live-row
+        # gather of the verify rows body would move lane 0's rows only and zero the other lanes' rows.
+        full_hidden = self._all_gather_rows(hidden_rows, rows_state.lanes * rows)
         # The body between the gather and the result, dispatched as ``forward_rows`` dispatches it: the verify-rows
         # fold's lanes form on a lane rows state that carries its buffers, else the lanes chain
         # (``_rows_body_lanes_chain``); QWEN38_FUSED_OFF=gdn_rows_scan restores the chain for both streams.

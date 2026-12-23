@@ -80,9 +80,9 @@ class Qwen38TPHarness:
     """One admitted mesh: the checkpoint with its placement and mesh contract, the host-device transfers in the
     model's tensor placements, and the provenance-bound builder for a layer with routed experts."""
 
-    def __init__(self, mesh_device, tmp_path: Path, checkpoint_root: Path) -> None:
+    def __init__(self, mesh_device, tmp_path: Path, checkpoint_dir: Path | None = None) -> None:
         self.mesh_device = mesh_device
-        self.checkpoint = Qwen38Checkpoint(checkpoint_root)
+        self.checkpoint = Qwen38Checkpoint(checkpoint_root() if checkpoint_dir is None else checkpoint_dir)
         self.config = self.checkpoint.config
         self.contract = Qwen38MeshContract(tuple(int(device_id) for device_id in mesh_device.get_device_ids()))
         self.placement = Qwen38Placement(self.config, mesh_shape=MESH_SHAPE, physical_ids=self.contract.physical_ids)
@@ -91,13 +91,13 @@ class Qwen38TPHarness:
         # The model's per-position RoPE uploader (ttnn/model.py Qwen38TTNNRoPE): cos/sin for the position, and at
         # positions 3 mod 4 the block-start pair QSA needs to close the four-token index block.
         self.rope = Qwen38TTNNRoPE(mesh_device, self.contract, self.config)
-        cache_root = os.environ.get("QWEN38_CACHE_ROOT")
+        cache_root = os.environ.get("QWEN38_CACHE_ROOT") or os.environ.get("TT_CACHE_PATH")
         self.caches = None if not cache_root else Path(cache_root) / "caches"
-        self.cache_label = os.environ.get("QWEN38_CACHE_LABEL") or f"c{RESIDENT_DEFAULT_QSA_CACHE_CAPACITY}-tests"
+        self.cache_label = os.environ.get("QWEN38_CACHE_LABEL") or f"c{RESIDENT_DEFAULT_QSA_CACHE_CAPACITY}-vllm"
         self.component_cache_root = tmp_path if self.caches is None else self.caches / self.cache_label / "components"
 
     def upload_sharded(self, host: torch.Tensor):
-        """``[1,B,R,2560]`` to the HIDDEN_SHARDED placement: each device its 640-column slice, BF16 DRAM tiles.
+        """``[1,B,R,2560]`` to the HIDDEN_SHARDED placement: each device its 2560 // TP_SIZE-column slice, BF16 DRAM tiles.
         Block activations are ``[1,1,R,2560]``; the layer's branch-major residual is ``[1,4,1,2560]``."""
 
         assert host.ndim == 4 and host.shape[0] == 1 and host.shape[3] == HIDDEN_SIZE, tuple(host.shape)
@@ -125,7 +125,7 @@ class Qwen38TPHarness:
         return tensor
 
     def download_sharded(self, tensor) -> torch.Tensor:
-        """The four device shards concatenated on the hidden axis, FP32."""
+        """The TP_SIZE device shards concatenated on the hidden axis, FP32."""
 
         return torch.cat([ttnn.to_torch(shard).to(torch.float32) for shard in ttnn.get_device_tensors(tensor)], dim=3)
 
@@ -137,14 +137,14 @@ class Qwen38TPHarness:
     def build_layer(self, layer_index: int):
         """The provenance-bound builder and one built backbone layer.
 
-        Skips when QWEN38_CACHE_ROOT is unset or the layer's BF4 record is not in the cache.  The builder is
+        Skips when no cache root is set or the layer's BF4 record is not in the cache.  The builder is
         ``construct_live_decode``'s, streamed instead of resident: the layer's experts are loaded for
         the call and released after it (the device component gate's configuration), so no preload of all 48 layers.
         """
 
         if self.caches is None:
             pytest.skip(
-                "QWEN38_CACHE_ROOT unset: the routed experts need the BF4 expert cache under caches/bf4-experts"
+                "QWEN38_CACHE_ROOT/TT_CACHE_PATH unset: the routed experts need the BF4 expert cache under caches/bf4-experts"
             )
         extension = Path(ttnn._ttnn.__file__).resolve()
         prepared = prepare_live_decode(

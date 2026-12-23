@@ -2994,10 +2994,20 @@ class Qwen38TTNNQSALaneVerifyConstants:
 
     @classmethod
     def build(
-        cls, mesh_device, mesh_contract: Qwen38MeshContract, *, lanes: int, rows: int, allocated_context: int
+        cls,
+        mesh_device,
+        mesh_contract: Qwen38MeshContract,
+        *,
+        lanes: int,
+        rows: int,
+        allocated_context: int,
+        storage_lanes: int | None = None,
+        paging: Qwen38LanePaging | None = None,
     ) -> "Qwen38TTNNQSALaneVerifyConstants":
         mesh_contract.validate_mesh(mesh_device)
-        host = qsa_lane_verify_constant_rows(lanes, rows, allocated_context)
+        if paging is not None:
+            paging.validate(allocated_context)
+        host = qsa_lane_verify_constant_rows(lanes, rows, allocated_context, storage_lanes, paged=paging is not None)
         uploaded: list[Any] = []
 
         def upload_uint32(name: str):
@@ -3020,6 +3030,18 @@ class Qwen38TTNNQSALaneVerifyConstants:
             return tensor
 
         try:
+            row_page_table = None
+            if paging is not None:
+                row_page_table = ttnn.from_torch(
+                    torch.zeros(1, 1, CHUNK_ROWS, paging.max_blocks, dtype=torch.int32),
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+                )
+                uploaded.append(row_page_table)
+                mesh_contract.validate_tensor(row_page_table, placement=TensorPlacement.REPLICATED)
             return cls(
                 lanes=lanes,
                 rows=rows,
@@ -3055,6 +3077,10 @@ class Qwen38TTNNQSALaneVerifyConstants:
                     fp32_dest_acc_en=True,
                     packer_l1_acc=False,
                 ),
+                storage_lanes=0 if storage_lanes is None or storage_lanes == lanes else int(storage_lanes),
+                paged=paging is not None,
+                page_size=0 if paging is None else paging.page_size,
+                row_page_table=row_page_table,
             )
         except BaseException:
             _deallocate(*uploaded)
@@ -3175,10 +3201,14 @@ def derive_qsa_lane_verify_inputs(
             f"QSA lane verify constants are {lane_verify.lanes} x {lane_verify.rows}, the verify constants have "
             f"{verify.rows} rows and the lane constants {lanes.lanes} lanes"
         )
-    if chunk.rows != CHUNK_ROWS or chunk.allocated_compressed_blocks != constants.allocated_compressed_blocks:
-        raise ValueError("QSA lane verify needs the 32-row chunk constants of the position constants' blocks")
+    # a context-width set's chunk constants are narrower than the position constants (only high27_mask is read here)
+    if chunk.rows != CHUNK_ROWS or chunk.allocated_compressed_blocks > constants.allocated_compressed_blocks:
+        raise ValueError("QSA lane verify needs 32-row chunk constants within the position constants' blocks")
     if lanes.allocated_context != lane_verify.allocated_context:
         raise ValueError("QSA lane and lane verify constants were built for different contexts")
+    paged = lanes.page_table is not None
+    if paged != lane_verify.paged:
+        raise ValueError("QSA lane verify: the lane constants and the verify constants must both be paged or both flat")
     dram = ttnn.DRAM_MEMORY_CONFIG
     u32 = ttnn.uint32
     count, blocks = lanes.lanes, chunk.allocated_compressed_blocks
@@ -3192,21 +3222,50 @@ def derive_qsa_lane_verify_inputs(
         # Per lane: the flat-cache rows of the current block (redirected to the scratch rows when inactive), the
         # next block, the current block's row lookup and the two compressed block indices.
         kv_block_start = ttnn.bitwise_and(position_row, constants.high27_mask, memory_config=dram)
-        own_rows = ttnn.add(kv_block_start, lanes.kv_offsets_row, memory_config=dram)
-        active_rows = ttnn.multiply(own_rows, active_row, memory_config=dram)
-        scratch_rows = ttnn.multiply(lane_verify.scratch_row, inactive_row, memory_config=dram)
-        row_start = ttnn.add(active_rows, scratch_rows, memory_config=dram)
-        row_start_next = ttnn.add(row_start, CACHE_WRITE_ROWS, memory_config=dram)
-        kv_row_start_lanes = tuple(
-            keep(ttnn.slice(row_start, (0, 0, 0, lane), (1, 1, 1, lane + 1), memory_config=dram))
-            for lane in range(count)
-        )
-        kv_row_start_next_lanes = tuple(
-            keep(ttnn.slice(row_start_next, (0, 0, 0, lane), (1, 1, 1, lane + 1), memory_config=dram))
-            for lane in (() if single_row else range(count))
-        )
-        starts = ttnn.slice(row_start, (0, 0, 0, 0), (1, 1, 1, count), memory_config=dram)
+        temporaries = [kv_block_start]
+        if paged:
+            # Shared pools: lane u's physical start of its current and of the next block through the lane page table
+            # (an inactive lane's start is 0 -> block 0); a 32-row block never crosses a page (page_size >= 128).
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_block
+
+            def page_starts(block_start):
+                return tuple(
+                    keep(start)
+                    for start in qsa_block.paged_lane_row_starts_composed(
+                        block_start, lanes.page_table, lanes.page_size, count, active_row=active_row
+                    )
+                )
+
+            kv_row_start_lanes = page_starts(kv_block_start)
+            if single_row:
+                kv_row_start_next_lanes = ()
+            else:
+                next_block_start = ttnn.add(kv_block_start, CACHE_WRITE_ROWS, memory_config=dram)
+                temporaries.append(next_block_start)
+                kv_row_start_next_lanes = page_starts(next_block_start)
+            if count == 1:
+                starts = kv_row_start_lanes[0]
+            else:
+                starts = ttnn.concat(list(kv_row_start_lanes), dim=3, memory_config=dram)
+                temporaries.append(starts)
+        else:
+            own_rows = ttnn.add(kv_block_start, lanes.kv_offsets_row, memory_config=dram)
+            active_rows = ttnn.multiply(own_rows, active_row, memory_config=dram)
+            scratch_rows = ttnn.multiply(lane_verify.scratch_row, inactive_row, memory_config=dram)
+            row_start = ttnn.add(active_rows, scratch_rows, memory_config=dram)
+            row_start_next = ttnn.add(row_start, CACHE_WRITE_ROWS, memory_config=dram)
+            kv_row_start_lanes = tuple(
+                keep(ttnn.slice(row_start, (0, 0, 0, lane), (1, 1, 1, lane + 1), memory_config=dram))
+                for lane in range(count)
+            )
+            kv_row_start_next_lanes = tuple(
+                keep(ttnn.slice(row_start_next, (0, 0, 0, lane), (1, 1, 1, lane + 1), memory_config=dram))
+                for lane in (() if single_row else range(count))
+            )
+            starts = ttnn.slice(row_start, (0, 0, 0, 0), (1, 1, 1, count), memory_config=dram)
+            temporaries += [own_rows, active_rows, scratch_rows, row_start_next, starts]
         repeated = ttnn.repeat_interleave(starts, repeats=CACHE_WRITE_ROWS, dim=3, memory_config=dram)
+        temporaries.append(repeated)
         kv_read_row = keep(ttnn.add(repeated, lane_verify.arange_per_lane, memory_config=dram))
         kv_read_indices = ttnn.reshape(kv_read_row, (1, 1, count * CACHE_WRITE_ROWS))
         block_index = ttnn.bitwise_right_shift(position_row, 2, memory_config=dram)
@@ -3216,7 +3275,7 @@ def derive_qsa_lane_verify_inputs(
             first = ttnn.slice(source, (0, 0, 0, 0), (1, 1, 1, count), memory_config=dram)
             block_index_i32.append(keep(ttnn.reshape(ttnn.typecast(first, ttnn.int32, memory_config=dram), (count,))))
             _deallocate(first)
-        _deallocate(kv_block_start, own_rows, active_rows, scratch_rows, row_start_next, starts, repeated, block_next)
+        _deallocate(*temporaries, block_next)
 
         # Per lane one-hots over the 32 rows (the lane derive's form): column u of ``arange32_tile op remainder`` kept
         # by the lane indicator, then the row sum; the pool one-hot goes on as the matmul row of the stack.
@@ -3291,6 +3350,11 @@ def derive_qsa_lane_verify_inputs(
         valid = ttnn.typecast(valid_bits, ttnn.bfloat16, memory_config=dram)
         invalid = ttnn.rsub(valid, 1.0, memory_config=dram)
         indexer_neg_mask = keep(ttnn.multiply(invalid, INDEXER_MASK_VALUE, memory_config=dram))
+        indexer_rs_mask = (
+            keep(ttnn.multiply(invalid, SLAB_SCORES_RS_MASK_VALUE, memory_config=dram))
+            if _verify_dtopk_width(blocks, TP_SIZE)
+            else None
+        )
         _deallocate(context_blocks, context_blocks_plus, complete_blocks_rows, valid_bits, valid, invalid)
         context_length = ttnn.add(positions, 1, memory_config=dram)
         complete_blocks = ttnn.bitwise_right_shift(context_length, 2, memory_config=dram)
@@ -3347,9 +3411,17 @@ def derive_qsa_lane_verify_inputs(
         stage_b_select=stage_b_select,
         pool_select=pool_select,
         single_row=single_row,
+        indexer_rs_mask=indexer_rs_mask,
     )
     for name, tensor, shape, dtype, layout in (
         ("indexer_neg_mask", indexer_neg_mask, (1, 1, MAX_LANES, blocks), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+        *(
+            ()
+            if indexer_rs_mask is None
+            else (
+                ("indexer_rs_mask", indexer_rs_mask, (1, 1, MAX_LANES, blocks), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+            )
+        ),
         ("row_keep_bits", row_keep_bits, (1, 1, MAX_LANES, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
         ("row_fill", row_fill, (1, 1, MAX_LANES, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
         *(
@@ -3394,6 +3466,7 @@ def emulate_qsa_lane_verify_inputs(
     rows: int,
     allocated_compressed_blocks: int,
     single_row: bool = False,
+    storage_lanes: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Torch reference of :func:`derive_qsa_lane_verify_inputs` (the tensor fields' names): row r's chunk fields
     are the 1-row derivation at ``P_{lane_of(r)} + draft_of(r)`` with lane_of(r)'s KV offset on its tail ids; the
@@ -3402,7 +3475,8 @@ def emulate_qsa_lane_verify_inputs(
     if len(positions) != lanes or len(active) != lanes:
         raise ValueError(f"lane verify emulation needs {lanes} positions and active flags")
     capacity = allocated_compressed_blocks * COMPRESS_RATIO
-    host = qsa_lane_verify_constant_rows(lanes, rows, capacity)
+    host = qsa_lane_verify_constant_rows(lanes, rows, capacity, storage_lanes)
+    scratch_start = (lanes if storage_lanes is None else storage_lanes) * capacity
     verify_host = qsa_verify_constant_rows(rows, allocated_compressed_blocks)
     lane_of = host["lane_of_row"].reshape(-1).tolist()
     draft_of = host["draft_of_row"].reshape(-1).tolist()
@@ -3438,7 +3512,7 @@ def emulate_qsa_lane_verify_inputs(
         pool_select[0, lane] = verify_host["pool_select_stack"][0, 0, position % COMPRESS_RATIO].reshape(
             CHUNK_ROWS, RAW_WINDOW_TILE_ROWS
         )
-        start = lane * capacity + (position & KV_BLOCK_START_MASK) if active[lane] else lanes * capacity
+        start = lane * capacity + (position & KV_BLOCK_START_MASK) if active[lane] else scratch_start
         kv_row_start.append(start)
         kv_row_start_next.append(start + CACHE_WRITE_ROWS)
     return {
@@ -7092,7 +7166,8 @@ class Qwen38TTNNQSA:
         are rewritten or never gathered), the raw-key ring the open block's raw keys out of the raw history
         (:func:`verify_handoff_ring_select_rows`).  The caches need nothing: the verify path wrote them by position.
         The cache read is the verify body's embedding lookup; every op here is shape-fixed, so one warm covers
-        every P."""
+        every P.  On paged pools the block start goes through the chain table's row 0 on device (the table has no host
+        copy), the same lookup the verify body's KV write uses."""
 
         self._validate_generic_state(state)
         self._validate_verify_state(verify_state)
@@ -7100,14 +7175,37 @@ class Qwen38TTNNQSA:
             raise ValueError(f"QSA verify hand-off needs a non-negative int position, got {position!r}")
         replicate = replicate_tensor_2d_mesh_mapper(self.mesh_device)
         block_start = position - position % CACHE_WRITE_ROWS
-        read_indices = ttnn.from_torch(
-            (torch.arange(CACHE_WRITE_ROWS, dtype=torch.int32) + block_start).reshape(1, 1, CACHE_WRITE_ROWS),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh_device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=replicate,
-        )
+        if self._generic_paged(state):
+            logical_start = ttnn.from_torch(
+                torch.full((1, 1, 1, 1), block_start, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=replicate,
+            )
+            physical_start, owned_start = self._physical_block_row_start(state, logical_start)
+            lane_rows = ttnn.from_torch(
+                torch.arange(CACHE_WRITE_ROWS, dtype=torch.int32).reshape(1, 1, 1, CACHE_WRITE_ROWS),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=replicate,
+            )
+            read_row = ttnn.add(lane_rows, physical_start, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            read_indices = ttnn.reshape(read_row, (1, 1, CACHE_WRITE_ROWS))
+            _deallocate(logical_start, lane_rows, *owned_start)
+        else:
+            read_row = None
+            read_indices = ttnn.from_torch(
+                (torch.arange(CACHE_WRITE_ROWS, dtype=torch.int32) + block_start).reshape(1, 1, CACHE_WRITE_ROWS),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=replicate,
+            )
         looked_up = ttnn.embedding(
             read_indices,
             state.packed_kv_cache,
@@ -7123,7 +7221,7 @@ class Qwen38TTNNQSA:
         staged = ttnn.copy(resident, state.kv_staging)
         if staged is not None and _tensor_key(staged) != _tensor_key(state.kv_staging):
             raise RuntimeError("QSA KV staging verify hand-off was not in place")
-        _deallocate(resident, read_indices)
+        _deallocate(resident, read_indices if read_row is None else read_row)
         ring_select = ttnn.from_torch(
             verify_handoff_ring_select_rows(position),
             dtype=ttnn.bfloat16,
@@ -8417,6 +8515,11 @@ class Qwen38TTNNQSA:
 
     def release_lane_verify_state(self, state: Qwen38TTNNQSALaneVerifyState) -> None:
         self._validate_lane_verify_state(state)
+        if state.lane_alias:
+            raise RuntimeError(
+                "a QSA lane verify state width view aliases the parent's buffers (a deallocate frees the parent); "
+                "release the parent state"
+            )
         _deallocate(state.raw_history, state.raw_rows)
         self._live_generic_epochs.remove(state.epoch)
 
@@ -8539,6 +8642,8 @@ class Qwen38TTNNQSA:
         _retag_tensor(rotated, reference=state.compressed_index_cache, shard_dim=None)
         self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.REPLICATED)
         _require_shape(rotated, (1, 1, CHUNK_ROWS, INDEX_HEAD_DIM), "rotated QSA lane verify index keys")
+        table, owned_table = self._lane_update_page_table(state, lane_constants, count)
+        table_kwargs = {} if table is None else {"page_table": table}
         for block, block_index in enumerate(inputs.block_index_i32):
             picked = ttnn.matmul(
                 lane_verify.pick_users[block], rotated, memory_config=dram, compute_kernel_config=self.compute_config
@@ -8552,12 +8657,12 @@ class Qwen38TTNNQSA:
             users_sharded = ttnn.to_memory_config(users, lane_constants.compressed_rows_memory_config)
             _deallocate(picked)
             result = ttnn.experimental.paged_update_cache(
-                state.compressed_index_cache, users_sharded, update_idxs_tensor=block_index
+                state.compressed_index_cache, users_sharded, update_idxs_tensor=block_index, **table_kwargs
             )
             if _tensor_key(result) != _tensor_key(state.compressed_index_cache):
                 raise RuntimeError("compressed QSA lane verify index update was not in place")
             _deallocate(users_sharded)
-        _deallocate(rotated)
+        _deallocate(rotated, owned_table)
 
     def _local_scores_lanes_verify(
         self,
@@ -8757,27 +8862,37 @@ class Qwen38TTNNQSA:
                 f"QSA lane verify: state {state.lanes}, verify state {lanes}, lane constants {lane_constants.lanes} "
                 f"and lane verify constants {lane_verify.lanes} lanes must agree"
             )
-        if inputs.lanes != lanes or state.kv_scratch_rows < 2 * CACHE_WRITE_ROWS:
+        if state.pools_shared:
+            # the pools have no scratch rows: inactive lanes write block 0 through the zero rows of the tables
+            if not lane_verify.paged or lane_verify.row_page_table is None:
+                raise ValueError("a QSA lane state on shared pools needs paged lane verify constants")
+            self._lane_index_paged(state, lane_constants)
+            if inputs.lanes != lanes:
+                raise ValueError(f"QSA lane verify inputs are for {inputs.lanes} lanes, the state has {lanes}")
+        elif lane_verify.paged:
+            raise ValueError("paged QSA lane verify constants need a lane state on shared pools")
+        elif inputs.lanes != lanes or state.kv_scratch_rows < 2 * CACHE_WRITE_ROWS:
             raise ValueError(
                 f"QSA lane verify inputs are for {inputs.lanes} lanes and the flat cache has {state.kv_scratch_rows} "
                 f"scratch rows; the redirect needs {2 * CACHE_WRITE_ROWS}"
             )
-        if constants.rows != CHUNK_ROWS or constants.allocated_compressed_blocks != self.allocated_compressed_blocks:
-            raise ValueError("QSA lane verify runs on the layer's 32-row chunk constants")
-        if (
-            lane_constants.allocated_context != self.allocated_context
-            or lane_verify.allocated_context != self.allocated_context
-        ):
-            raise ValueError("QSA lane constants were built for another context")
+        self._lane_verify_context(state, constants, lane_constants, lane_verify)
 
         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
         index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants)
         self._write_compressed_index_lanes_verify(
             state, verify_state, raw_key, block_start_cos, block_start_sin, inputs, lane_constants, lane_verify
         )
-        masked_scores = self._score_blocks_lanes_verify(index_query, state, inputs, lane_verify)
-        _deallocate(index_query)
-        sparse_indices = self._materialize_rows_lanes(masked_scores, inputs, constants, lane_verify)
+        width = _verify_dtopk_width(lane_verify.allocated_context // COMPRESS_RATIO, TP_SIZE)
+        if width and inputs.indexer_rs_mask is not None:
+            score_rows = self._local_scores_lanes_verify(index_query, state, lane_verify, lane_constants)
+            _deallocate(index_query)
+            block_ids = self._block_ids_lanes_verify_distributed(score_rows, inputs, width)
+            sparse_indices = self._materialize_rows_lanes(None, inputs, constants, lane_verify, block_ids=block_ids)
+        else:
+            masked_scores = self._score_blocks_lanes_verify(index_query, state, inputs, lane_verify, lane_constants)
+            _deallocate(index_query)
+            sparse_indices = self._materialize_rows_lanes(masked_scores, inputs, constants, lane_verify)
 
         query, gate, key, value = self._main_projection_rows(full_hidden, None, cos, sin, constants)
         self._write_packed_kv_lanes_verify(state, key, value, inputs)

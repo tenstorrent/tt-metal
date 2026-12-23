@@ -4,15 +4,14 @@
 // The lanes form of gdn_rows_scan's reader: one (value head, lane) item per core, the whole head
 // (block_tiles = head_tiles = 4), and the compute kernel unchanged (rows = the R rows of one lane). The verify tile is
 // lane-major (tile row lane * R + j is lane u's row j). It feeds the single form's inputs except that the state tiles
-// ([B, 12, 128, 128] fp32) and the FIR history tile ([1, B, 32, 2560] bf16) are lane u's, the masks and gate tiles are
-// tile rows lane * R + j, and lane u's first rows are patched with its own history rows after the assembly (lane 0
-// needs no patch).
-// FINITENESS RULE: every row of every assembled slot must hold a finite value. The compute masks a row's delta by
-// multiplication and NaN * 0 = NaN reaches all of S_new through k^T delta, so pad rows and other lanes' rows are
-// assembled from real projection / history rows, never left as stale L1.
-// Compile-time args: 0 rows (R, rows per lane), 1 block_tiles (= 4, the builder's vbt), 2 lanes (B); then
-// TensorAccessorArgs of projected, history, tap0..tap3, dtna, norm, state.  Runtime args: 0 projected, 1 history,
-// 2-5 taps, 6 dtna, 7 norm, 8 state addresses, 9 items, then (head, lane) pairs.
+// ([B, HEADS, 128, 128] fp32) and the FIR history tile ([1, B, 32, QKV_WIDTH] bf16) are lane u's, the masks and gate
+// tiles are tile rows lane * R + j, and lane u's first rows are patched with its own history rows after the assembly
+// (lane 0 needs no patch). FINITENESS RULE: every row of every assembled slot must hold a finite value. The compute
+// masks a row's delta by multiplication and NaN * 0 = NaN reaches all of S_new through k^T delta, so pad rows and other
+// lanes' rows are assembled from real projection / history rows, never left as stale L1. Compile-time args: 0 rows (R,
+// rows per lane), 1 block_tiles (= 4, the builder's vbt), 2 lanes (B); then TensorAccessorArgs of projected, history,
+// tap0..tap3, dtna, norm, state.  Runtime args: 0 projected, 1 history, 2-5 taps, 6 dtna, 7 norm, 8 state addresses, 9
+// items, then (head, lane) pairs.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -27,10 +26,13 @@ constexpr uint32_t cb_mask = 8, cb_scaler = 9, cb_gall = 13, cb_beta = 18, cb_de
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t lanes = get_compile_time_arg_val(2);
-constexpr uint32_t value_heads = 12, head_tiles = 4, qk_tiles = 2 * head_tiles, conv_tiles = qk_tiles + block_tiles;
+// SCAN_HEADS and the projection tile offsets come from gdn_rows_scan/__init__.py (48 // TP_SIZE value heads per device)
+constexpr uint32_t value_heads = SCAN_HEADS, head_tiles = 4, qk_tiles = 2 * head_tiles,
+                   conv_tiles = qk_tiles + block_tiles;
 constexpr uint32_t block_state_tiles = head_tiles * block_tiles, history_rows = 3;
-constexpr uint32_t k_tile0 = 16, v_tile0 = 32, z_tile0 = 80, a_tile = 128, b_tile = 129;
-constexpr uint32_t qkv_tiles = 80;  // column tiles of one lane's history tile row
+constexpr uint32_t k_tile0 = SCAN_K_TILE0, v_tile0 = SCAN_V_TILE0, z_tile0 = SCAN_Z_TILE0, a_tile = SCAN_A_TILE,
+                   b_tile = SCAN_B_TILE;
+constexpr uint32_t qkv_tiles = z_tile0;  // column tiles of one lane's history tile row (80 at TP=4, 40 at TP=8)
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096;
 constexpr uint32_t face_bytes = fused_rows::face_bytes, half_row_bytes = fused_rows::half_row_bytes, face_rows = 16;
 static_assert(block_tiles == head_tiles, "the lanes form runs the whole head on one core");
