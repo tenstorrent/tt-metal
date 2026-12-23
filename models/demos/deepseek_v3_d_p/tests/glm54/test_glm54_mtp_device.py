@@ -58,14 +58,15 @@ pytestmark = [
 ]
 
 
-def _prompt(n: int) -> torch.Tensor:
+def _prompt(n: int, *, held_out: bool) -> torch.Tensor:
     trace = Path(
         os.environ.get(
             "PREFILL_TRACE_DIR",
             "/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120",
         )
     )
-    ids = load_file(trace / "input/prompt_token_ids.safetensors")["prompt_token_ids"].flatten().long()[:n]
+    ids = load_file(trace / "input/prompt_token_ids.safetensors")["prompt_token_ids"].flatten().long()
+    ids = ids[-n:] if held_out else ids[:n]
     assert ids.numel() == n
     return ids
 
@@ -209,7 +210,15 @@ def _compare_chunk(ref, config, mesh, caches, start, end, mtp):
 
 @pytest.mark.parametrize(
     "case,traced",
-    [("replay", True), ("trunk", False), ("mid15k", False), ("mid15k", True), ("warm", False), ("warm", True)],
+    [
+        ("replay", True),
+        ("trunk", False),
+        ("heldout", True),
+        ("mid15k", False),
+        ("mid15k", True),
+        ("warm", False),
+        ("warm", True),
+    ],
 )
 def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch, tmp_path):
     assert os.environ.get("GLM54_HF_MODEL"), "release checkpoint required"
@@ -218,17 +227,17 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
     prefix = 51200 if case == "warm" else 0
     splits = MID15K if case == "mid15k" else (CHUNK,)
     n = prefix + sum(splits)
-    ids = _prompt(n)
+    ids = _prompt(n, held_out=case == "heldout")
     k = int(case != "trunk")
     adapter = GLM54Adapter()
     length = max(2 * CHUNK, n + CHUNK)
     config = adapter.config_builder(max_seq=length)
     cache_path = adapter.weight_cache_path(MESH)
     if case != "replay":
-        golden_id = os.environ[f"PREFILL_GLM54_GOLDEN_{n}"]
+        golden_id = os.environ["PREFILL_GLM54_HELDOUT_ID" if case == "heldout" else f"PREFILL_GLM54_GOLDEN_{n}"]
         source = json.loads((cache_path / "source.json").read_text())
         ref = open_reference(golden_id, config, source, ids)
-        if case != "trunk":
+        if case in ("mid15k", "warm"):
             assert ref.identity.get("hidden_rows") == n - prefix and ref.identity["retain_prefix"]
     params = PrefillRunParams(
         mesh_shape=MESH,
@@ -299,7 +308,8 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
             _run_chunk(rt, mesh, caches, sink, ids, 0, start, end)
             if not traced and k:
                 assert len(seen) == 106
-            _compare_chunk(ref, config, mesh, caches, start, end, k)
+            if case != "heldout":
+                _compare_chunk(ref, config, mesh, caches, start, end, k)
             start = end
         if k:
             monkeypatch.setenv("PREFILL_GLM54_GOLDEN_ID", golden_id)
