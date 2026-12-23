@@ -568,7 +568,7 @@ class Attention1D(LightweightModule):
             # its own sequence (device-verified: kernel probe C, pcc 0.9998, row0 independent). The
             # program config keys on the per-user seq len, not the folded length. Only the built-in selector
             # takes the batch; Attention1DConfig overrides keep f(seq_len, chunk_start_idx).
-            batch_arg = (batch_size,) if getattr(cfg.prefill_sdpa_prg_config, "takes_batch", False) else ()
+            batch_arg = (batch_size,) if getattr(cfg.prefill_sdpa_prg_config, "takes_batch", False) is True else ()
             attn_output = ttnn.experimental.quasar.transformer.scaled_dot_product_attention(
                 q_heads_sdpa,
                 k_heads_cache_dtype,
