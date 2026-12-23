@@ -42,8 +42,9 @@ def host_weights():
 
 
 @CHECKPOINT_SKIP
+@pytest.mark.parametrize("T", [8, 4])
 @pytest.mark.parametrize("n_ctx, written", [(37, 40), (2100, 2104)], ids=["short", "window"])
-def test_dflash2_drafter(column, host_weights, n_ctx, written) -> None:
+def test_dflash2_drafter(column, host_weights, n_ctx, written, T) -> None:
     from models.experimental.glm53.reference.dflash2 import DFlash2
     from models.experimental.glm53.tt.decode.dflash2 import ROWS, DFlash2Drafter
     from models.experimental.glm53.tt.decode.model import LM_HEAD_DTYPE
@@ -81,14 +82,14 @@ def test_dflash2_drafter(column, host_weights, n_ctx, written) -> None:
         mesh_mapper=ctx.shard(-1),
         cache_file_name=str(PP_CACHE / "model.lm_head.tp8d-1"),
     )
-    dr = DFlash2Drafter(ctx, cfg, w, dev_embed, dev_head, dev_head.shape[-1], PP_CACHE, max_seq=MAX_SEQ)
+    dr = DFlash2Drafter(ctx, cfg, w, dev_embed, dev_head, dev_head.shape[-1], PP_CACHE, max_seq=MAX_SEQ, step_rows=T)
     logger.info(f"drafter built in {time.perf_counter() - t0:.0f} s")
 
     f32 = lambda v: up(torch.tensor([[[[float(v)]]]]), ttnn.float32)  # noqa: E731
-    for p0 in range(0, written, ROWS):
+    for p0 in range(0, written, T):
         acc = None
         for i in range(n_taps):
-            part = dr.tap_partial(up(taps[p0 : p0 + ROWS, i].reshape(1, 1, ROWS, H)), i)
+            part = dr.tap_partial(up(taps[p0 : p0 + T, i].reshape(1, 1, T, H)), i)
             acc = part if acc is None else ttnn.add(acc, part)
         dr.write_context(acc, f32(p0))
 
@@ -97,7 +98,8 @@ def test_dflash2_drafter(column, host_weights, n_ctx, written) -> None:
     drafts = dr.select(hid, logits, b)
     got_hid = ctx.download(hid).float().reshape(ROWS, H)
     got_lg = ctx.download_sharded(logits, -1).float().reshape(ROWS, -1)[:, : logits_w.shape[-1]]
-    got_drafts = [int(v) for v in ctx.download(drafts).flatten()[: ROWS - 1]]
+    got_drafts = [int(v) for v in ctx.download(drafts).flatten()]
+    assert len(got_drafts) == T - 1
 
     for r in range(ROWS):
         logger.info(
@@ -121,10 +123,10 @@ def test_dflash2_drafter(column, host_weights, n_ctx, written) -> None:
     # the selector itself: the host's on the device's hidden states and logits picks the device's drafts
     own = ref.select(got_hid.to(torch.bfloat16), got_lg, bonus)
     logger.info(f"host selector on the device's block: {own}")
-    assert sum(a == b for a, b in zip(got_drafts, own)) >= ROWS - 2, f"drafts {got_drafts} vs {own}"
+    assert sum(a == b for a, b in zip(got_drafts, own)) >= T - 2, f"drafts {got_drafts} vs {own}"
     # the forward: near ties on random taps (the real taps are scored end to end by the acceptance)
     agree = sum(a == b for a, b in zip(got_drafts, drafts_w))
-    assert agree >= 3, f"drafts {got_drafts} vs {drafts_w}"
+    assert agree >= (T - 1) // 2, f"drafts {got_drafts} vs {drafts_w}"
 
 
 @pytest.mark.parametrize("t", [2, 8])

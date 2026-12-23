@@ -139,9 +139,9 @@ void kernel_main() {
         }
         cb_rbias.push_back(bias_tiles);
 
-        cb_rw.reserve_back(n_tiles * k_tiles);
         if constexpr (gate_in_dram) {
-            // cb_rw holds all n_tiles columns unwrapped, so piece q lands at base + q * piece_bytes. Piece q + 1
+            // cb_rw is a ring of `ring` pieces (at least two, unless all fit), so piece q lands at base + (q % ring) *
+            // piece_bytes, once compute has freed the piece there. Piece q + 1
             // is issued before piece q is waited on (by its own transaction id), so the reads stay back to back
             // while each landed piece goes to compute.
             constexpr uint32_t pieces_per_col = k_tiles / piece_tiles;
@@ -150,20 +150,23 @@ void kernel_main() {
             const auto gate_accessor = TensorAccessor(gate_args, gate_addr);
             ShardView gate(gate_accessor);
             const uint32_t base = cb_rw.get_write_ptr();
+            const uint32_t ring = get_local_cb_interface(cb_rw_id).fifo_num_pages / piece_tiles;
             const uint32_t pieces = n_tiles * pieces_per_col;
             auto issue_piece = [&](uint32_t q) {
                 noc.async_read<NocOptions::TXN_ID>(
                     gate,
-                    CoreLocalMem<uint32_t>(base + q * piece_bytes),
+                    CoreLocalMem<uint32_t>(base + (q % ring) * piece_bytes),
                     piece_bytes,
                     {.shard_id = slot + (q / pieces_per_col) * col_stride,
                      .offset_bytes = (q % pieces_per_col) * piece_bytes},
                     {.offset_bytes = 0},
                     {.trid = kPieceTrid[q % 2u]});
             };
+            cb_rw.reserve_back(piece_tiles);
             issue_piece(0);
             for (uint32_t q = 0; q < pieces; ++q) {
                 if (q + 1u < pieces) {
+                    cb_rw.reserve_back(2u * piece_tiles);  // piece q, not pushed yet, and q + 1
                     issue_piece(q + 1u);
                 }
                 noc.async_read_barrier<NocOptions::TXN_ID>({.trid = kPieceTrid[q % 2u]});
@@ -171,6 +174,7 @@ void kernel_main() {
             }
             noc_async_read_set_trid(0, noc.get_noc_id());
         } else {
+            cb_rw.reserve_back(n_tiles * k_tiles);
             cb_rw.push_back(n_tiles * k_tiles);
         }
 

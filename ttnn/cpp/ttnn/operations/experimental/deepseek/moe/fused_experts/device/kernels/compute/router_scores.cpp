@@ -17,7 +17,7 @@
 // Router compute kernel (runs on the router cores, the row below the expert grid).
 //
 // For each of this core's n_tiles gate tile columns n -- global column first_tile + n * col_stride,
-// resident in cb_rw as tiles [n * k_tiles, +k_tiles) -- score = sqrt(softplus(x @ W[:, col])) and
+// streamed through cb_rw in K order -- score = sqrt(softplus(x @ W[:, col])) and
 // ranking = score + bias[col]. The matmul is matmul_decode's custom_mm (LoFi, 16-bit DEST); scores sit
 // in dst n, rankings in dst n_tiles + n, and are packed to cb_rout as bf16 [scores..., rankings...].
 // Every tile is 1x32, so the SFPU ops only touch the first rows of faces 0 and 1 (VectorMode::R, two
@@ -86,17 +86,19 @@ void kernel_main() {
         in_cb.wait_front(k_tiles);
         {
             DeviceZoneScopedN("FE_R_MM");
-            // A DRAM gate arrives piece by piece (an L1 one all at once); only a column's last piece finalizes.
+            // A DRAM gate arrives piece by piece (an L1 one all at once), each piece freed for the reader's next one
+            // once multiplied; only a column's last piece finalizes.
             constexpr uint32_t pieces_per_col = k_tiles / piece_tiles;
             for (uint32_t n = 0; n < n_tiles; ++n) {
                 for (uint32_t p = 0; p < pieces_per_col; ++p) {
                     const uint32_t k0 = p * piece_tiles;
-                    w_cb.wait_front(n * k_tiles + k0 + piece_tiles);
+                    w_cb.wait_front(piece_tiles);
                     if (p + 1u == pieces_per_col) {
-                        custom_mm_block<layout, true>(cb_rin_id, cb_rw_id, k0, n * k_tiles + k0, n, piece_tiles, 1);
+                        custom_mm_block<layout, true>(cb_rin_id, cb_rw_id, k0, 0, n, piece_tiles, 1);
                     } else {
-                        custom_mm_block<layout, false>(cb_rin_id, cb_rw_id, k0, n * k_tiles + k0, n, piece_tiles, 1);
+                        custom_mm_block<layout, false>(cb_rin_id, cb_rw_id, k0, 0, n, piece_tiles, 1);
                     }
+                    w_cb.pop_front(piece_tiles);
                 }
             }
         }
@@ -160,7 +162,6 @@ void kernel_main() {
         out_cb.push_back(2u * n_tiles);
 
         bias_cb.pop_front(bias_tiles);
-        w_cb.pop_front(n_tiles * k_tiles);
         in_cb.pop_front(k_tiles);
     };
 

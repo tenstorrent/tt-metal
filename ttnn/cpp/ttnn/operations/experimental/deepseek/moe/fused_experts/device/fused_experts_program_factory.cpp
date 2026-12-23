@@ -1711,8 +1711,13 @@ ProgramDescriptor build_program_descriptor(
                 .buffer = input_buffer,
             });
         }
+        // A DRAM gate streams through a ring of one column (at least two pieces, see router_topk.cpp): both columns at
+        // once are 768 KB at D = 6144, more than a decode stage's resident L1 buffers leave.
+        const uint32_t router_w_tiles =
+            router_gate_in_dram ? std::min(router_max_tiles * k_tiles, std::max(k_tiles, 2u * router_piece_tiles))
+                                : router_max_tiles * k_tiles;
         desc.cbs.push_back(CBDescriptor{
-            .total_size = router_max_tiles * k_tiles * router_tile_bytes,
+            .total_size = router_w_tiles * router_tile_bytes,
             .core_ranges = router_cores,
             .format_descriptors = {{CBFormatDescriptor{
                 .buffer_index = cb_rw,

@@ -3,17 +3,18 @@
 """The DFlash 2 block drafter (``incoai/GLM-5.3-DFlash2``) on one TP stage, trace-safe (every position from device
 tensors): the host reference is :class:`models.experimental.glm53.reference.dflash2.DFlash2`.
 
-A block verify step of T = 8 rows at ``pos .. pos + 7`` (``model.B_*``) gives the drafter
+A block verify step of T rows (8, or fewer: ``step_rows``) at ``pos .. pos + T - 1`` (``model.B_*``) gives the drafter
 
-* ``acc`` [1, 1, 8, H]: the rows' taps already through ``fc`` -- ``sum_i tap_i @ fc_i`` over the target layers
+* ``acc`` [1, 1, T, H]: the rows' taps already through ``fc`` -- ``sum_i tap_i @ fc_i`` over the target layers
   ``dflash_config.target_layer_ids`` (each model stage adds its layers' terms, :meth:`DFlash2Drafter.tap_partial`);
 * ``bonus`` / ``next_pos``: the step's verdict, the next step's first token and its position (``pos + n + 1``).
 
-and :meth:`DFlash2Drafter.draft` returns the next step's 7 drafts:
+and :meth:`DFlash2Drafter.draft` returns the next step's T - 1 drafts (the drafter's block is always 8 rows; a shorter step
+takes the first T - 1 of its 7 drafts, which do not depend on the later ones):
 
 1. ``ctx``: ``hidden_norm(acc)`` -> per layer the context K (k_proj, per-head k_norm, RoPE at ``pos + r``) and V
-   rows written at ``pos .. pos + 7`` of one cache ``[max_seq, layers x (K | V)]`` (every layer in one update: a
-   one-hot ``[max_seq, 8]`` matmul and a select). Rows past the accepted ones sit at positions ``>= next_pos``: the
+   rows written at ``pos .. pos + T - 1`` of one cache ``[max_seq, layers x (K | V)]`` (every layer in one update: a
+   one-hot ``[max_seq, T]`` matmul and a select). Rows past the accepted ones sit at positions ``>= next_pos``: the
    block never reads them, and the next step rewrites them.
 2. ``block``: the rows ``[bonus, mask x 7]`` (the target's embedding) at ``next_pos ..``, 6 layers (two grouped 2-tap
    dynamic convs each, non-causal GQA attention over the context ``< next_pos`` within the 2048 window and the block),
@@ -121,10 +122,12 @@ class DFlash2Drafter:
         *,
         max_seq: int,
         w_dtype=None,
+        step_rows: int = ROWS,
     ):
         """``cfg`` the drafter's config.json, ``w`` its weights (HF names, host tensors; :meth:`load_weights`),
         ``embed`` the target's embedding [V, H] bf16 RM (replicated), ``lm_head`` the target's LM head [H, V / tp]
-        TILE (vocab-sharded: chip c holds ids ``c * vocab_offset_local ..``)."""
+        TILE (vocab-sharded: chip c holds ids ``c * vocab_offset_local ..``). ``step_rows``: the verify step's rows T.
+        """
         dc = cfg["dflash_config"]
         self.ctx, self.max_seq = ctx, max_seq
         w_dtype = w_dtype or W_DTYPE
@@ -137,6 +140,8 @@ class DFlash2Drafter:
         self.group, self.rank, self.top_k = dc["conv_group_size"], dc["selector_rank"], dc["selector_top_k"]
         self.K = dc["block_size"] - 1
         assert self.K + 1 == ROWS, f"block_size {dc['block_size']}: the drafter runs blocks of {ROWS}"
+        assert 2 <= step_rows <= ROWS, step_rows
+        self.T, self.keep = step_rows, step_rows - 1  # rows a verify step gives, drafts it takes
         self.window = cfg.get("sliding_window") if cfg.get("use_sliding_window") else None
         self.ng = self.H // self.group
         assert self.nkv == tp and self.nh % tp == 0, f"one KV head a chip: {self.nkv} KV heads over TP{tp}"
@@ -208,13 +213,14 @@ class DFlash2Drafter:
         self.cos_t, self.sin_t = (up(f(ang), layout=RM) for f in (torch.cos, torch.sin))
         f32 = lambda x: ctx.upload(x.float(), ttnn.float32, TL)
         self.iota_rows = f32(torch.arange(ROWS).reshape(1, 1, ROWS, 1))  # block row r
+        self.iota_ctx = f32(torch.arange(self.T).reshape(1, 1, self.T, 1))  # verify row r
         self.iota_q = f32((torch.arange(ROWS * self.hl) // self.hl).reshape(1, 1, -1, 1))  # q row r * hl + h -> r
         self.iota_keys = f32(torch.arange(max_seq).reshape(1, 1, 1, max_seq))  # cache row = position
         self.iota_seq = f32(torch.arange(max_seq).reshape(1, 1, max_seq, 1))
         self.iota_cand = f32(torch.arange(self.top_k).reshape(1, 1, 1, self.top_k))
-        # block row r's offset, a full tile wide (the rest never matches a cache row: the one-hot's K padding is 0)
+        # verify row r's offset, a full tile wide (the rest never matches a cache row: the one-hot's K padding is 0)
         self.iota_r32 = f32(
-            torch.cat([torch.arange(ROWS).float(), torch.full((TILE - ROWS,), -1.0e9)]).reshape(1, 1, 1, TILE)
+            torch.cat([torch.arange(self.T).float(), torch.full((TILE - self.T,), -1.0e9)]).reshape(1, 1, 1, TILE)
         )
         self.block_zero = up(torch.zeros(1, 1, ROWS * self.hl, ROWS))  # the block keys: always visible
         # each chip's first vocab id (fp32, per chip) for the topk's global ids
@@ -301,6 +307,14 @@ class DFlash2Drafter:
         r = x.shape[-2]
         return self._rms(ttnn.reshape(x, (1, 1, r * n_heads, self.hd)), gamma)
 
+    def _softmax(self, s):
+        """softmax over the last dim, from ops that stream their tiles: ``ttnn.softmax`` buffers whole rows of
+        ``max_seq + 8`` keys in L1 (~1.1 MB a core), which does not fit beside a model stage's layers."""
+        kw = dict(dim=3, keepdim=True, compute_kernel_config=self.hifi4, memory_config=DRAM)
+        s = ttnn.typecast(s, ttnn.float32)  # bf16 loses the small terms of a sum over thousands of keys
+        e = ttnn.exp(ttnn.sub(s, ttnn.max(s, **kw)), fast_and_approximate_mode=False)
+        return ttnn.typecast(ttnn.multiply(e, ttnn.reciprocal(ttnn.sum(e, **kw))), ttnn.bfloat16)
+
     # ------------------------------------------------------------------------------------------------ the taps
     def tap_partial(self, tap: ttnn.Tensor, i: int) -> ttnn.Tensor:
         """Tap ``i``'s term of ``fc``: ``tap`` [1, 1, 8, H] (the residual stream after target layer
@@ -314,18 +328,18 @@ class DFlash2Drafter:
 
     # ------------------------------------------------------------------------------------------------ the context
     def write_context(self, acc: ttnn.Tensor, pos: ttnn.Tensor) -> None:
-        """``acc`` [1, 1, 8, H] (``sum_i tap_partial``) of positions ``pos .. pos + 7`` (``pos`` fp32 [1, 1, 1, 1]) ->
+        """``acc`` [1, 1, T, H] (``sum_i tap_partial``) of positions ``pos .. pos + T - 1`` (``pos`` fp32 [1, 1, 1, 1]) ->
         every layer's context K / V rows there."""
         nrm = self._rms(acc, self.hidden_norm)
-        cs = self._rope_rows(self._pos_rows(pos, self.iota_rows))
+        cs = self._rope_rows(self._pos_rows(pos, self.iota_ctx))
         rows = []
         for lw in self.layers:
-            k = self._rope(self._heads_rms(self._mm(nrm, lw["k"]), 1, lw["k_norm"]), cs)  # [1, 1, 8, hd]
+            k = self._rope(self._heads_rms(self._mm(nrm, lw["k"]), 1, lw["k_norm"]), cs)  # [1, 1, T, hd]
             v = self._mm(nrm, lw["v"])
             rows += [k, v]
-        rows = ttnn.concat(rows, dim=3)  # [1, 1, 8, L * 2hd]
-        rows = ttnn.pad(rows, [(0, 0), (0, 0), (0, TILE - ROWS), (0, 0)], 0.0)  # K = 32 rows, the padding 0
-        # one-hot [max_seq, 32]: cache row p takes block row r when p == pos + r (columns 8.. never)
+        rows = ttnn.concat(rows, dim=3)  # [1, 1, T, L * 2hd]
+        rows = ttnn.pad(rows, [(0, 0), (0, 0), (0, TILE - self.T), (0, 0)], 0.0)  # K = 32 rows, the padding 0
+        # one-hot [max_seq, 32]: cache row p takes block row r when p == pos + r (columns T.. never)
         tgt = ttnn.add(self.iota_r32, pos)  # [1, 1, 1, 32]
         onehot = ttnn.typecast(ttnn.eq(self.iota_seq, tgt), ttnn.bfloat16)  # [1, 1, max_seq, 32]
         upd = self._mm(onehot, rows, self.hifi4)  # [1, 1, max_seq, L * 2hd]
@@ -367,7 +381,7 @@ class DFlash2Drafter:
             )
             s = ttnn.matmul(q, keys, transpose_b=True, compute_kernel_config=self.hifi4, memory_config=DRAM)
             s = ttnn.add(ttnn.multiply(s, self.scale), mask)
-            p = ttnn.softmax(s, dim=-1, numeric_stable=True, compute_kernel_config=self.hifi4)
+            p = self._softmax(s)
             att = ttnn.matmul(p, vals, compute_kernel_config=self.hifi4, memory_config=DRAM)  # [1, 1, 8 hl, hd]
             att = ttnn.reshape(att, (1, 1, ROWS, hl * hd))
             o = self._all_reduce(self._mm(att, lw["o"]))
@@ -385,7 +399,7 @@ class DFlash2Drafter:
 
     # ------------------------------------------------------------------------------------------------ the selector
     def select(self, hid: ttnn.Tensor, logits: ttnn.Tensor, bonus: ttnn.Tensor) -> ttnn.Tensor:
-        """The candidate selector -> the 7 drafts [1, 1, 1, 7] int32 RM."""
+        """The candidate selector -> the first ``keep`` drafts [1, 1, 1, keep] int32 RM."""
         ctx, k, kk = self.ctx, self.K, self.top_k
         lg = ttnn.slice(logits, (0, 0, 1, 0), (1, 1, ROWS, self.vocab_local))  # the mask rows [1, 1, 7, V / tp]
         val, idx = ttnn.topk(ttnn.to_layout(lg, TL), kk, dim=-1)
@@ -417,7 +431,7 @@ class DFlash2Drafter:
         # the bonus); its draft cand[s, j_s]
         drafts = []
         sel = None  # one-hot of j_{s-1} [1, 1, 1, kk]
-        for s in range(k):
+        for s in range(self.keep):
             sc = ttnn.slice(scores, (0, s, 0, 0), (1, s + 1, kk, kk))  # [1, 1, kk, kk]
             row = ttnn.slice(sc, (0, 0, 0, 0), (1, 1, 1, kk)) if sel is None else ttnn.matmul(
                 sel, sc, compute_kernel_config=self.hifi4, memory_config=DRAM)  # fmt: skip
@@ -429,8 +443,8 @@ class DFlash2Drafter:
 
     # --------------------------------------------------------------------------------------------------- one step
     def draft(self, acc: ttnn.Tensor, pos: ttnn.Tensor, bonus: ttnn.Tensor, next_pos: ttnn.Tensor) -> ttnn.Tensor:
-        """A block step's drafting: the context of its 8 rows (``acc`` at ``pos``), then the next step's block from
-        ``bonus`` at ``next_pos`` -> its 7 drafts [1, 1, 1, 7] int32 RM."""
+        """A block step's drafting: the context of its T rows (``acc`` at ``pos``), then the next step's block from
+        ``bonus`` at ``next_pos`` -> its T - 1 drafts [1, 1, 1, T - 1] int32 RM."""
         self.write_context(acc, pos)
         hid, logits = self.block(bonus, next_pos)
         return self.select(hid, logits, bonus)
