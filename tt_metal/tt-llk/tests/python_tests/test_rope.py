@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """
-SFPU RoPE test (Blackhole only). Covers experimental/ckernel_sfpu_rope.h.
+SFPU RoPE test (Blackhole and Wormhole). Covers experimental/ckernel_sfpu_rope.h.
 
 sfpu_rope_all_rows rotates complex pairs in Dest. Adjacent columns contain pairs:
     x'_even = cos*x_even - sin*x_odd
@@ -17,7 +17,7 @@ Strides:
 import math
 
 import torch
-from conftest import blackhole_only
+from conftest import skip_for_quasar
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
@@ -33,7 +33,7 @@ from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import ROPE, TILE_COUNT
 
-pytestmark = blackhole_only
+pytestmark = skip_for_quasar
 
 FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
 

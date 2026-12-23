@@ -7,15 +7,15 @@
 #include "api/compute/common.h"
 #include "sanitizer/api.h"
 
-// Blackhole-only: the SFPU rope LLK lives only in the Blackhole llk_lib.
-#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+// The SFPU rope LLK lives in the Blackhole and Wormhole llk_lib.
+#if defined(TRISC_MATH) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
 #include "sfpu/experimental/ckernel_sfpu_rope.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #endif
 
 namespace ckernel {
 
-#if defined(ARCH_BLACKHOLE)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 
 // Kept for callers that size DEST slots against the rope's tile geometry.
 constexpr std::uint32_t ROPE_SFPU_TILE_ROWS = 64;
@@ -115,6 +115,6 @@ ALWI void rope_sfpu_inplace_fused() {
     rope_sfpu_inplace_fused_rows<Ht, Wt, 0, T, (Ht * Wt) * T, T, false, tile_h, cos_sin_per_row>(0);
 }
 
-#endif  // ARCH_BLACKHOLE
+#endif  // ARCH_BLACKHOLE || ARCH_WORMHOLE
 
 }  // namespace ckernel

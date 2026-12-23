@@ -108,8 +108,18 @@ void run_fused_rope(distributed::MeshDevice& device, bool fp32_dest) {
 
 }  // namespace
 
-TEST_F(LLKBlackholeSingleCardFixture, FusedRopeBfloat16InputUsesFp32Dest) { run_fused_rope(*devices_.at(0), true); }
+TEST_F(LLKMeshDeviceSingleCardFixture, FusedRopeBfloat16InputUsesFp32Dest) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "rope_sfpu is not available on Quasar";
+    }
+    run_fused_rope(*devices_.at(0), true);
+}
 
-TEST_F(LLKBlackholeSingleCardFixture, FusedRopeBfloat16Compatibility) { run_fused_rope(*devices_.at(0), false); }
+TEST_F(LLKMeshDeviceSingleCardFixture, FusedRopeBfloat16Compatibility) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "rope_sfpu is not available on Quasar";
+    }
+    run_fused_rope(*devices_.at(0), false);
+}
 
 }  // namespace tt::tt_metal
