@@ -423,15 +423,20 @@ static bool has_tiles_past_default_grid(const ttnn::Tensor& tensor) {
     return tensor.padded_shape() != default_padded_shape;
 }
 
+// The rebuild goes through the default-tile tilize of an interleaved device tensor, so a sharded, host or tiny-tile
+// operand stays as it is.
+static bool can_rebuild_on_default_tile_grid(const ttnn::Tensor& tensor) {
+    return tensor.layout() == Layout::TILE && tensor.storage_type() == StorageType::DEVICE && !tensor.is_sharded() &&
+           tensor.tensor_spec().tile().get_height() == tt::constants::TILE_HEIGHT &&
+           tensor.tensor_spec().tile().get_width() == tt::constants::TILE_WIDTH;
+}
+
 // Matmul walks an interleaved TILE operand's tiles on the default tile grid of its logical shape and takes its
 // tile counts from the padded shape. An operand whose padded shape has whole tiles past that grid (e.g. from
 // tilize_with_val_padding) is returned rebuilt on it; nullopt means the operand can be used as is.
 static std::optional<ttnn::Tensor> rebuilt_on_default_tile_grid(
     const ttnn::Tensor& tensor, const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
-    // The rebuild goes through the default-tile tilize, so a tiny-tile operand stays as it is.
-    if (tensor.layout() != Layout::TILE || tensor.storage_type() != StorageType::DEVICE || tensor.is_sharded() ||
-        tensor.tensor_spec().tile().get_height() != tt::constants::TILE_HEIGHT ||
-        tensor.tensor_spec().tile().get_width() != tt::constants::TILE_WIDTH) {
+    if (!can_rebuild_on_default_tile_grid(tensor)) {
         return std::nullopt;
     }
     const auto& logical = tensor.logical_shape();
@@ -492,13 +497,14 @@ static ttnn::Tensor bound_matmul(
             input_tensor_b.logical_shape());
     }
 
-    // A sharded operand is used as is, so its peers keep their tile grids too: rebuilding only one side of the shared
-    // K (or N, for the bias) dim would leave the operands with different tile counts along it.
-    const auto sharded_with_tiles_past_default_grid = [](const ttnn::Tensor& tensor) {
-        return tensor.is_sharded() && has_tiles_past_default_grid(tensor);
+    // An operand that can't be rebuilt keeps its tile grid, so its peers keep theirs too: rebuilding only one side of
+    // the shared K (or N, for the bias) dim would leave the operands with different tile counts along it. An explicit
+    // program config is sized for the operands' padded shapes, so with one they are all used as given too.
+    const auto kept_past_default_grid = [](const ttnn::Tensor& tensor) {
+        return has_tiles_past_default_grid(tensor) && !can_rebuild_on_default_tile_grid(tensor);
     };
-    if (!sharded_with_tiles_past_default_grid(input_tensor_a) && !sharded_with_tiles_past_default_grid(input_tensor_b) &&
-        !(bias.has_value() && sharded_with_tiles_past_default_grid(*bias))) {
+    if (!parameters.program_config.has_value() && !kept_past_default_grid(input_tensor_a) &&
+        !kept_past_default_grid(input_tensor_b) && !(bias.has_value() && kept_past_default_grid(*bias))) {
         const auto a = rebuilt_on_default_tile_grid(input_tensor_a, parameters.sub_device_id);
         const auto b = rebuilt_on_default_tile_grid(input_tensor_b, parameters.sub_device_id);
         const auto c = bias.has_value() ? rebuilt_on_default_tile_grid(*bias, parameters.sub_device_id) : std::nullopt;

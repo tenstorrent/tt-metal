@@ -172,6 +172,48 @@ def test_matmul_sharded_a_and_b_with_matching_whole_padding_k_tiles(device):
     assert_with_pcc(torch_a.float() @ torch_b.float(), ttnn.to_torch(ttnn.matmul(a, b)).float(), 0.999)
 
 
+def _zero_padded(device, torch_tensor, padded_shape):
+    row_major = ttnn.from_torch(torch_tensor, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    return ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), 0.0)
+
+
+def test_matmul_tiny_tile_a_and_b_with_matching_whole_padding_k_tiles(device):
+    """A tiny-tile A is not rebuilt, so a B with the same extra zero K tile keeps it too."""
+    torch.manual_seed(0)
+    torch_a = torch.randn([32, 96]).bfloat16()
+    torch_b = torch.randn([96, 32]).bfloat16()
+    full_a = torch.nn.functional.pad(torch_a, (0, 32))
+    tiny = ttnn.Tile((16, 32))
+    a = ttnn.reshape(
+        ttnn.from_torch(full_a, layout=ttnn.TILE_LAYOUT, device=device, tile=tiny),
+        ttnn.Shape([32, 96]),
+        ttnn.Shape([32, 128]),
+    )
+    b = _zero_padded(device, torch_b, [128, 32])
+    assert list(a.padded_shape) == [32, 128] and list(b.padded_shape) == [128, 32]
+    assert_with_pcc(torch_a.float() @ torch_b.float(), ttnn.to_torch(ttnn.matmul(a, b)).float(), 0.999)
+
+
+def test_matmul_explicit_program_config_keeps_whole_padding_k_tiles(device):
+    """An explicit program config is sized for the padded K (in0_block_w = 4 tiles here), so the operands are used
+    as given rather than rebuilt onto 3 K tiles."""
+    torch.manual_seed(0)
+    torch_a = torch.randn([32, 96]).bfloat16()
+    torch_b = torch.randn([96, 32]).bfloat16()
+    a = _zero_padded(device, torch_a, [32, 128])
+    b = _zero_padded(device, torch_b, [128, 32])
+    program_config = ttnn.MatmulMultiCoreReuseProgramConfig(
+        compute_with_storage_grid_size=(1, 1),
+        in0_block_w=4,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        per_core_M=1,
+        per_core_N=1,
+    )
+    result = ttnn.to_torch(ttnn.matmul(a, b, program_config=program_config)).float()
+    assert_with_pcc(torch_a.float() @ torch_b.float(), result, 0.999)
+
+
 def test_matmul_rank_5_padded_middle_batch_dim_is_rejected(device, expect_error):
     """At rank > 4 the rebuild folds the batch dims into one, which needs the dims between the first and the last
     four unpadded; a padded middle batch dim is rejected with a matmul error."""
