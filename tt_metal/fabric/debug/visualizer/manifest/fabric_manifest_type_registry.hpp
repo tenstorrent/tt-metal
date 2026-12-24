@@ -5,9 +5,9 @@
 // The types a fabric manifest may name, and the one name each goes by.
 //
 // A type is registered if decode reads it out of captured bytes, either a region of L1, or a stream register's word.
-// The manifest names a type only through get_manifest_type_name<T>(), which refuses a type that isn't registered, so
-// the writer can't name a type decode can't read. Decode runs on the same build, maps each name back to its type
-// through this list, and rebuilds each value from its bytes.
+// The manifest names captured types through get_manifest_type_name<T>(), which refuses a type that isn't registered, so
+// the writer can't name a captured type decode can't read. Decode runs on the same build, maps each name back to its
+// type through this list, and rebuilds each value from its bytes.
 
 #pragma once
 
@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -55,30 +56,22 @@ template <typename... As, typename... Bs, typename... Rest>
 struct concat_type_lists<TypeList<As...>, TypeList<Bs...>, Rest...>
     : concat_type_lists<TypeList<As..., Bs...>, Rest...> {};
 
-// Generic packet header template definition.
-template <typename Indices1D, typename Indices2D>
-struct packet_header_type_list;
+// Projects a fabric header catalog to the corresponding list of header types.
+template <typename... Entries>
+constexpr TypeList<typename Entries::type...> packet_header_type_list(const std::tuple<Entries...>&) {
+    return {};
+}
 
-// Produces a TypeList of all the packet header types that fabric can pick for a run.
-// For example: if PKT_HDR_1D_EXTENSION_WORDS is {1, 2} and PKT_HDR_2D_ROUTE_BUFFER_SIZES is {3},
-// the type list would be
-// TypeList<LowLatencyPacketHeaderT<1>, LowLatencyPacketHeaderT<2>, HybridMeshPacketHeaderT<3>>.
-template <std::size_t... I, std::size_t... J>
-struct packet_header_type_list<std::index_sequence<I...>, std::index_sequence<J...>> {
-    using type = TypeList<
-        LowLatencyPacketHeaderT<PKT_HDR_1D_EXTENSION_WORDS[I]>...,
-        HybridMeshPacketHeaderT<PKT_HDR_2D_ROUTE_BUFFER_SIZES[J]>...>;
-};
+using AllPacketHeaderTypes = decltype(packet_header_type_list(tt_fabric::detail::PACKET_HEADER_TYPES));
 
 }  // namespace detail
 
-// Every header type fabric can pick for a run. Ring buffer slots start with a packet header, and are followed by their
-// payload (left as raw bytes).
-using PacketHeaderTypes = typename detail::packet_header_type_list<
-    std::make_index_sequence<PKT_HDR_1D_EXTENSION_WORDS.size()>,
-    std::make_index_sequence<PKT_HDR_2D_ROUTE_BUFFER_SIZES.size()>>::type;
+// Every header type stored in router ring buffer slots. Ring buffer slots start with a packet header, and are followed
+// by their payload (left as raw bytes).
+using PacketHeaderTypes =
+    decltype(detail::packet_header_type_list(tt_fabric::detail::ROUTER_RING_BUFFER_PACKET_HEADER_TYPES));
 
-// Every type a manifest may name. Edit this list to add one.
+// Every type a manifest may name for captured data.
 using RegisteredTypes = typename detail::concat_type_lists<
     TypeList<
         // Words: single words, the credit counter arrays, and the counts in stream registers.
@@ -145,6 +138,11 @@ constexpr bool is_named_in(std::string_view name, TypeList<Ts...> /*types*/) {
 // Whether `name` is a registered type's name, as a manifest read back names it.
 constexpr bool is_registered_type_name(std::string_view name) { return detail::is_named_in(name, RegisteredTypes{}); }
 
+// Whether `name` names a packet header type fabric can choose for a run.
+constexpr bool is_packet_header_type_name(std::string_view name) {
+    return detail::is_named_in(name, detail::AllPacketHeaderTypes{});
+}
+
 namespace detail {
 
 // Finds the type in `types` whose manifest name is `name`, and calls `on_type` once with it, as
@@ -193,15 +191,6 @@ consteval bool are_trivially_copyable(TypeList<Ts...> /*types*/) {
     return (std::is_trivially_copyable_v<Ts> && ...);
 }
 
-// PacketHeaderTypes repeats which template each routing mode uses, so check it against fabric's own list.
-consteval bool registers_every_packet_header() {
-    bool all_registered = true;
-    for_each_packet_header_type([&](auto type, const PacketHeaderConfig& /*config*/) {
-        all_registered = all_registered && is_registered_v<typename decltype(type)::type>;
-    });
-    return all_registered;
-}
-
 }  // namespace detail
 
 static_assert(
@@ -215,7 +204,10 @@ static_assert(
     detail::are_trivially_copyable(RegisteredTypes{}),
     "Decode rebuilds a registered type from its bytes, so every registered type must be trivially copyable");
 static_assert(
-    detail::registers_every_packet_header(),
-    "A packet header type fabric can pick isn't in PacketHeaderTypes, so ring buffer slots couldn't name it");
+    detail::are_names_unique(detail::AllPacketHeaderTypes{}), "Two packet header types have the same manifest name");
+static_assert(
+    detail::are_template_arguments_named(detail::AllPacketHeaderTypes{}),
+    "A packet header type's name lost a template argument that equals its default: name it next to "
+    "manifest_type_name's specializations");
 
 }  // namespace tt::tt_fabric::manifest
