@@ -12,10 +12,12 @@ torch, transformers and peft are imported outright: without them the leg fails i
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 import peft
+import pytest
 import torch
 import transformers
 
@@ -33,7 +35,14 @@ def _ttml_logits(model, ids: np.ndarray) -> np.ndarray:
     tokens = ttml.autograd.Tensor.from_numpy(
         ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
     )
-    logits = model(tokens, None).to_numpy(ttnn.DataType.FLOAT32)
+    was_training = getattr(model, "training", True)
+    model.eval()
+    try:
+        with ttml.common.utils.no_grad():
+            logits = model(tokens, None).to_numpy(ttnn.DataType.FLOAT32)
+    finally:
+        if was_training:
+            model.train()
     ttml.autograd.AutoContext.get_instance().reset_graph()
     return logits.reshape(SEQ, -1)
 
@@ -46,49 +55,49 @@ def _hf_logits(model_dir, ids, adapter_dir=None) -> np.ndarray:
         return model.eval()(torch.from_numpy(ids)).logits[0].numpy()
 
 
+@pytest.mark.timeout(900)
+@pytest.mark.requires_device
 def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
-    import yaml
-
-    from ttml.jobs.__main__ import main
+    from ttml.jobs import JobCallback, TrainingJob
+    from ttml.jobs.__main__ import load_config
     from ttml.jobs.model import resolve_hf_dir
-    from ttml.models import from_hf
-    from ttml.modules import LoraConfig
-    from ttml.formats.peft import load_peft
 
-    assert main([str(RECIPE), "--output-dir", str(tmp_path)]) == 0
-    recipe = yaml.safe_load(RECIPE.read_text())
-    training = recipe["training_config"]
-    every, steps = training["model_save_interval"], training["max_steps"]
-    states = [json.loads((tmp_path / f"ckpt-step-{s}" / "trainer_state.json").read_text()) for s in (every, steps)]
-    assert states[1]["val_loss"] < states[0]["val_loss"], "the validation loss falls"
-    adapter = tmp_path / f"ckpt-step-{steps}"
-    assert json.loads((adapter / "dataset_metadata.json").read_text()) == {"dataset_loader": "SST2"}
-
+    config = load_config(str(RECIPE), output_dir=str(tmp_path))
+    training = config["training_config"]
     model_dir = resolve_hf_dir(training["model_source"])
     tokenizer = transformers.AutoTokenizer.from_pretrained(model_dir)
     text = " ".join(f"Review: a {w} film\nOutput:" for w in ("fine", "dull", "moving", "tedious") * 8)
     ids = np.array([tokenizer(text)["input_ids"][:SEQ]])
-    lora = training["sft_config"]["lora"]
-    ttml.open_device_mesh((1, 1))
+
+    captured: dict[str, np.ndarray] = {}
+
+    class _CaptureLogits(JobCallback):
+        def on_train_begin(self, trainer):
+            captured["base"] = _ttml_logits(trainer.model, ids)  # lora_B starts at zero
+
+        def on_train_end(self, trainer):
+            captured["trained"] = _ttml_logits(trainer.model, ids)
+
+    job = TrainingJob([_CaptureLogits()])
     try:
-        built = from_hf(
-            model_dir,
-            max_sequence_length=SEQ,
-            lora=LoraConfig(
-                rank=lora["r"],
-                alpha=lora["alpha"],
-                target_modules=list(lora["target_modules"]),
-                lora_dropout=lora.get("dropout", 0.0),
-            ),
-        )
-        built.model.eval()
-        base = _ttml_logits(built.model, ids)  # lora_B starts at zero
-        load_peft(built.model, built.hf_spec, adapter, base_model_name_or_path=training["model_source"])
-        moved = _ttml_logits(built.model, ids) - base
+        job.setup(config)
+        job.train()
     finally:
-        ttml.close_device_mesh()
+        job.cleanup()
+
+    every, steps = training["model_save_interval"], training["max_steps"]
+    states = [json.loads((tmp_path / f"ckpt-step-{s}" / "trainer_state.json").read_text()) for s in (every, steps)]
+    assert all(s["val_loss"] is not None and math.isfinite(s["val_loss"]) for s in states), states
+    assert states[1]["val_loss"] < states[0]["val_loss"], "the validation loss falls"
+    adapter = tmp_path / f"ckpt-step-{steps}"
+    assert json.loads((adapter / "dataset_metadata.json").read_text()) == {"dataset_loader": "SST2"}
+
+    moved = captured["trained"] - captured["base"]
     hf_base = _hf_logits(model_dir, ids)
     expected = _hf_logits(model_dir, ids, adapter) - hf_base
     vocab = expected.shape[-1]
-    error = np.linalg.norm(moved[:, :vocab] - expected) / np.linalg.norm(expected)
+    assert np.isfinite(moved[:, :vocab]).all() and np.isfinite(expected).all()
+    denom = float(np.linalg.norm(expected))
+    assert denom > 0.0, "adapter produced zero logit delta in peft reference"
+    error = float(np.linalg.norm(moved[:, :vocab] - expected) / denom)
     assert error < MAX_DELTA_ERROR, f"the adapter's effect is {error:.1%} off the peft merge's"
