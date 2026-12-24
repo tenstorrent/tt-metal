@@ -30,6 +30,9 @@ namespace ex = ckernel::experimental;
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
 constexpr std::uint32_t OP = get_arg(args::op);
 constexpr bool TILE = get_arg(args::tile) != 0;
+#ifdef ARCH_QUASAR
+static_assert(OP != 9, "op 9 (Dest reuse) is Blackhole-only: its body is empty on Quasar");
+#endif
 // The unary broadcasts do not read in1, so they do not wait on or pop it: a wait needs an unpack before its pop.
 constexpr bool UNARY = OP == 6 || OP == 7;
 static_assert(OP < 3 || TPS == 1, "broadcast and Dest-reuse ops run one tile per section");
