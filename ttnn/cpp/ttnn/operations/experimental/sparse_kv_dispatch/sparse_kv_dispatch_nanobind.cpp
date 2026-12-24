@@ -77,6 +77,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     dispatch must use the same value.
                 max_rows: Cache rows covered, a multiple of ``stripe_chunk`` and of 512. The dispatch must use the
                     same value.
+                compact_offset: First page in the destination buffer. Shifts both the compact indices and
+                    the landing table, so independent plans can populate disjoint ranges of the same buffer.
                 chunk_start: Optional current chunk's first row, below ``max_rows``. Blocks before the one holding
                     it are the prefix (``SparseKvDispatchPart.PREFIX``), the rest ``REST``: that block isn't fully written
                     until this chunk's KV is. Without a chunk start, every row is in the prefix. A runtime arg: one
@@ -96,7 +98,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("stripe_chunk"),
         nb::arg("max_rows"),
         nb::arg("chunk_start") = nb::none(),
-        nb::arg("chunk_start_tensor") = nb::none());
+        nb::arg("chunk_start_tensor") = nb::none(),
+        nb::arg("compact_offset") = 0);
 
     ttnn::bind_function<"sparse_kv_dispatch", "ttnn.experimental.">(
         mod,
