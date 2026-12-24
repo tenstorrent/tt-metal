@@ -178,7 +178,7 @@ ALWI void pack_untilize_src_to_dest_block(
  * Id-free pack-untilize DEST init (PACK thread only). Use when the tiles to untilize are already resident in
  * DEST (placed by copy_tile/reduce_tile/etc.) -- UNPACK and MATH are not configured here, unlike
  * pack_untilize_init. Takes only the output LLKOperand; the packer register format is derived inside the LLK
- * from OUT. Pair with pack_untilize_dest_block / pack_untilize_uninit. Blackhole only.
+ * from OUT. Pair with pack_untilize_dest_block / pack_untilize_uninit.
  * Quasar: programs a Pack0 buffer descriptor at out's base, the packer input format (Float32 with a 32-bit Dest),
  * L1 accumulation off, and the untilize strides + MOP. out's base is the DFB ring base, so one init serves every
  * back() of the ring. Re-init when another op ran in between (Quasar rule). 32x32 tiles; formats as pack_init.
@@ -224,7 +224,7 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
 /**
  * Id-free pack-untilize of a block whose source is DEST (not an L1 operand). Packs (untilizes)
  * block_rt_dim tile-rows already in DEST (selected by tile_dst_ct_offset / tile_dst_rt_offset) out to the
- * row-major output at out.l1_address. Blackhole only.
+ * row-major output at out.l1_address.
  *
  * There is no input LLKOperand. The caller owns DEST synchronization (tile_regs_acquire/commit/wait/release).
  * Per-tile-row output stride is derived from the output descriptor (one tile's L1 size). Pair with
@@ -280,7 +280,7 @@ ALWI void pack_untilize_dest_block(
 // clang-format off
 /**
  * Id-free pack-untilize uninit. Restores the packer Z stride (via the output descriptor's register format)
- * and resets the packer to Default mode so a subsequent op can reprogram it. Blackhole only.
+ * and resets the packer to Default mode so a subsequent op can reprogram it.
  * Quasar: nothing to undo (every Quasar init programs the state it uses).
  *
  */

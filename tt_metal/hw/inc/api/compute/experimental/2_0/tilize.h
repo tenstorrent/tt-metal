@@ -30,7 +30,7 @@ namespace experimental {
  * Id-free tilize init. Takes an input and an output LLKOperand (data format + tile geometry as NTTPs,
  * deduced from the arguments) instead of CB ids; register formats are derived inside the LLK. Both operands
  * are required: the tilize pack init needs the input format as well as the output format/geometry. `block`
- * (template) is the tilize block width (ct_dim) the unpacker MOP is configured for. Blackhole only.
+ * (template) is the tilize block width (ct_dim) the unpacker MOP is configured for.
  * Quasar: unpack TRISC programs an Unp0 buffer descriptor at in's base and the unpack-tilize strides + MOP for a
  * row-major block `block` tiles wide (tiles go to SrcA); math TRISC programs the SrcA -> Dest datacopy; pack TRISC
  * programs a one-tile pack to out (as pack_init). in's / out's bases are the DFB ring bases, so one init serves every
@@ -66,7 +66,8 @@ ALWI void tilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, Ou
 /**
  * Id-free tilize of one block. Owns the block loop and self-syncs DEST per tile (no kernel tile_regs). Reads
  * from in.l1_address (unpack base; the LLK offsets by tile index inside) and writes the block's tiles
- * starting at out.l1_address. Requires both an input and output operand. Blackhole only.
+ * starting at out.l1_address. Requires both an input and output operand. `block` must equal the `block` of the
+ * tilize_init it pairs with (the init configures the unpacker for that width).
  *
  * Per-tile output stride is one tile's L1 size, derived at compile time from the output descriptor's format
  * and geometry -- this matches the shipping tilize factories' one-tile output CB page. input_tile_index and
@@ -122,7 +123,7 @@ ALWI void tilize_block(
 // clang-format off
 /**
  * Id-free tilize uninit. Restores the SrcA/tile config so a subsequent op can reprogram the unpacker, and
- * resets the packer to Default mode. Blackhole only.
+ * resets the packer to Default mode.
  * Quasar: nothing to undo (every Quasar init programs the state it uses).
  *
  */
