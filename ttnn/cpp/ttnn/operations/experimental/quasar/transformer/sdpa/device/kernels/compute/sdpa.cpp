@@ -19,6 +19,9 @@
 #ifndef ARCH_QUASAR
 // The streaming path is not built on Quasar (factory: use_streaming_compute=false). Missing there so far:
 // pack-thread exp (exp_packthread_tile), exp_tile_first_column and the T6 semaphore handshake, among others.
+// Until pack-thread exp exists there, a port falls back to what the ARCH_QUASAR branches in compute_common.hpp do:
+// a separate mul_unary_tile for the scale, the default ClampToNegative exp_tile, all inside acquire/commit,
+// which gives up the matmul overlap.
 // See the guarded streaming branch in kernel_main() below.
 #include "compute_streaming.hpp"
 #endif
