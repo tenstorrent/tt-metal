@@ -259,11 +259,11 @@ opens, naming every field that differs:
   `sft_config.lora` and `transformer_config.model_type`;
 - `training_config.precision` and the optimizer's structural fields (`type`, `amsgrad`, `kahan_summation`,
   `param_groups` modules, SGD momentum presence, and `MuonWithAdamW`'s `adamw_modules` / nested sub-optimizer flags);
-- the data and its order: `sft_config.data` (`provider`, `options`, `shuffle`), `training_config.batch_size` and
-  `seed`, and `transformer_config.max_sequence_length`.
+- the data and its order: `sft_config.data` (`provider`, `options`, `shuffle`), `training_config.batch_size`,
+  `gradient_accumulation_steps`, and `seed`, and `transformer_config.max_sequence_length`.
 
 Everything else may change on resume: the run's length, the validation and checkpoint cadence, the LR schedule, mutable
-optimizer hyperparameters (such as `lr` or `weight_decay`), the loss, accumulation, clipping, the runner, the mesh. A
+optimizer hyperparameters (such as `lr` or `weight_decay`), the loss, clipping, the runner, the mesh. A
 state at or past the run's last step is reported: the run has nothing left to train. `keep_last` deletes all but the
 newest checkpoints after each save.
 
