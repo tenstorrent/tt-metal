@@ -812,7 +812,10 @@ inline void noc_async_read_pcie(
 
 // clang-format off
 /**
- * Increments the number of issued reads counter. This is used to manually increment the number of issued reads counter.
+ * Adds \a num_issued_reads_inc to the issued-read count of \a noc. Call it after issuing reads with
+ * \a inc_num_issued = false (or \a skip_ptr_update = true), so that \a noc_async_read_barrier waits for them. On
+ * Wormhole and Blackhole, the watcher's end-of-kernel check compares against this count too. With Quasar NoC API v2
+ * (the default) or v3, \a noc_async_read_barrier does not use this count.
  *
  * Return value: None
  *
