@@ -8,7 +8,7 @@ Usage:
     check_noc_responses
 
 Description:
-    Requests a Blackhole Tensix or Ethernet tile issued on the NoC that did not complete, one row per tile
+    Requests a Tensix or Ethernet tile issued on the NoC that did not complete, one row per tile
     and NoC that has any:
       * Requests Not Started: request slots, of the NIU's four, that hold a request the NIU has not started.
       * Requests Not Sent: requests the NIU started that never left the tile.
@@ -109,9 +109,9 @@ def check_noc(location: OnChipCoordinate, noc_id: NocId) -> NocResponsesRow | No
 
 
 def check_noc_responses(location: OnChipCoordinate) -> list[NocResponsesRow] | None:
-    if not location.device.is_blackhole():
+    if not (location.device.is_wormhole() or location.device.is_blackhole()):
         return None
-    rows = [row for noc_id in (NocId.NOC0, NocId.NOC1) if (row := check_noc(location, noc_id)) is not None]
+    rows = [row for noc_id in location.device.available_nocs if (row := check_noc(location, noc_id)) is not None]
     return rows or None
 
 
