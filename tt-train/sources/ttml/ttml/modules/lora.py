@@ -13,7 +13,7 @@ import numpy as np
 import ttnn
 import ttml
 
-from ttml.common.utils import NON_SEQ_ITERABLES, validate_positive_int
+from ttml.common.utils import NON_SEQ_ITERABLES, is_positive_finite, validate_finite_float, validate_positive_int
 from ttml.parallel import mark_partial, partial_axes
 
 from .linear import (
@@ -112,8 +112,6 @@ class LoraConfig:
     target_blocks: dict[str, LoraBlocks] = field(default_factory=dict, kw_only=True)
 
     def __post_init__(self) -> None:
-        from ttml.common.utils import is_positive_finite, validate_finite_float, validate_positive_int
-
         self.rank = validate_positive_int(self.rank, what="LoraConfig.rank")
         if not is_positive_finite(self.alpha):
             raise ValueError(f"LoraConfig.alpha must be a finite positive number, got {self.alpha!r}")
