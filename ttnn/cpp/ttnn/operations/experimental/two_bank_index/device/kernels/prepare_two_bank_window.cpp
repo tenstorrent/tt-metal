@@ -30,6 +30,8 @@ void kernel_main() {
     const uint32_t end = *addr_to_l1_ptr(scratch + 64);
     const uint32_t shard = *addr_to_l1_ptr(scratch + 128);
     const uint32_t tp_offset = *addr_to_l1_ptr(scratch + 132);
+    ASSERT(start < end && end - start <= chunk);
+    ASSERT(shard < chunk && shard % local == 0 && tp_offset < local);
     const uint32_t rotation = start % chunk;
     if (first == 0) {
         *addr_to_l1_ptr(scratch) = rotation;
