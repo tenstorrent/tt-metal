@@ -45,9 +45,13 @@ inline void _llk_math_compressed_custom_mm_init_(const DataFormat src_a_format, 
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
  * @note Call @ref _llk_math_compressed_custom_mm_init_ before this function.
  * @note On the unpack thread, pair with @ref _llk_unpack_compressed_custom_mm_ with the same kt_dim and ct_dim.
+ * @note The Dest sync mode and width are not known here. A caller that knows them should assert that the output fits:
+ *       dst_index + ct_dim <= @ref get_dest_max_tiles, after the init.
  */
 inline void _llk_math_compressed_custom_mm_(const std::uint32_t dst_index, const std::uint32_t kt_dim, const std::uint32_t ct_dim)
 {
+    LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
+
     ckernel::math::_set_dst_write_addr_by_rows_(dst_index);
 
     for (std::uint32_t k = 0; k < kt_dim; k++)
