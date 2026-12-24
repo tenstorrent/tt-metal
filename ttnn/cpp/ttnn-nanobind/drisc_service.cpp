@@ -57,6 +57,10 @@ void py_module(nb::module_& mod) {
                 if (noc0_write_vcs && noc0_write_vcs->size() != banks.size()) {
                     throw nb::value_error("noc0_write_vcs takes one VC per bank");
                 }
+                const auto chips = mesh_device.get_device_ids();
+                if (std::ranges::find(chips, static_cast<tt::ChipId>(chip_id)) == chips.end()) {
+                    throw nb::value_error("chip_id is not one of the mesh's chips");
+                }
                 new (self) ds::Client(
                     ds::umd_cluster(mesh_device),
                     static_cast<tt::ChipId>(chip_id),

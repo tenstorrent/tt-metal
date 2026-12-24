@@ -9,13 +9,20 @@ TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0, which leaves the DRISCs to 
 """
 
 import gc
+import os
 
 import pytest
 import ttnn
 
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
-pytestmark = run_for_blackhole("the DRISC service is Blackhole-only")
+pytestmark = [
+    run_for_blackhole("the DRISC service is Blackhole-only"),
+    pytest.mark.skipif(
+        os.environ.get("TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES") != "0",
+        reason="metal may hold the DRISCs; set TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0",
+    ),
+]
 
 BANK = 0
 NOCS = (0, 1)
@@ -25,8 +32,6 @@ COMMAND_WORDS = 6
 
 
 def test_client_seats_and_commands(device, expect_error):
-    if ttnn.experimental.is_tensor_prefetcher_supported(device):
-        pytest.skip("metal holds the DRISCs; set TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0")
     ds = ttnn._ttnn.drisc_service
     assert (ds.PAGE_DONE_WORD, ds.PAGE_HOLDS_ACKED_WORD, ds.PAGE_RETIRED_WORD) == (0, 2, 3)
 
@@ -56,6 +61,9 @@ def test_client_seats_and_commands(device, expect_error):
     with expect_error(ValueError, "one VC per bank"):
         ds.Client(device, device.get_device_ids()[0], [BANK], lambda bank, noc: (pages, core.x, core.y), [])
 
+    other_chip = max(device.get_device_ids()) + 1
+    with expect_error(ValueError, "not one of the mesh's chips"):
+        ds.Client(device, other_chip, [BANK], lambda bank, noc: (pages, core.x, core.y))
     with expect_error(RuntimeError, "must be 16 B aligned"):
         ds.Client(device, device.get_device_ids()[0], [BANK], lambda bank, noc: (pages + 8, core.x, core.y))
 
