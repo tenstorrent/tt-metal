@@ -320,6 +320,13 @@ uses positions 54–81 for the second pass over layers 26–53. Each snapshot ex
 128 one-token rows in ring order (`position % 128`). A decoder that places these
 windows after the coda uses incompatible IDs even when the table dimensions match.
 
+A loopback byte check covers the state published for decode. To test SC4 prefill
+continuation, use the same chunk boundaries and a destination with the same
+pass-1 prefix already resident on G2. The G1-to-G2 handoff sends only the
+current chunk. Copying into a fresh slot leaves G2's private Bank A without
+the earlier prefix, so continuation can diverge even when every exported
+byte matches.
+
 For loopback migrations, both feed the **exit code**, alongside the source `check_pcc`: a driver run that
 migrates and exits 0 has verified the destination unless you passed `off`. Cross-endpoint verification is
 skipped as described below.
