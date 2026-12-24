@@ -16,7 +16,8 @@
 // in1 tile shape: [32, 32]
 // in1 tile format: MxInt8, MxInt4 or MxInt2, chosen per tile
 // rt_dim: 1
-// ct_dim: any integer from 1 to 16
+// ct_dim: any integer >= 1, as long as the ct_dim output tiles fit in one Dest section. An output tile takes
+//         16 Dest rows, so 32 of them fit a 16-bit Dest in SyncHalf mode.
 // kt_dim: any integer >= 1
 //
 // Weight stream in L1: the stored tiles in row-major (k, c) order, back to back, each at the size of its own format.
@@ -35,7 +36,7 @@ static_assert(static_cast<std::uint32_t>(DataFormat::Float32) == 0, "compressed_
  *
  * @param entry: Metadata word of the tile.
  */
-inline bool _llk_compressed_custom_mm_is_zero_tile_(const std::uint32_t entry)
+constexpr bool _llk_compressed_custom_mm_is_zero_tile_(const std::uint32_t entry)
 {
     return entry == 0;
 }
@@ -43,11 +44,11 @@ inline bool _llk_compressed_custom_mm_is_zero_tile_(const std::uint32_t entry)
 /**
  * @brief Returns true when compressed_custom_mm supports the Input0 tile shape: [{1, 2, 4, 8}, 32].
  *
+ * These are the shapes matmul takes next to a 32x32 Input1 tile that have at most MAX_FPU_ROWS rows.
+ *
  * @param src_b_shape: Input 0/SrcB tile shape.
  */
-inline bool _llk_compressed_custom_mm_is_valid_src_b_shape_(const ckernel::TensorShape src_b_shape)
+constexpr bool _llk_compressed_custom_mm_is_valid_src_b_shape_(const ckernel::TensorShape src_b_shape)
 {
-    const bool valid_rows = src_b_shape.face_r_dim == 1 || src_b_shape.face_r_dim == 2 || src_b_shape.face_r_dim == 4 || src_b_shape.face_r_dim == 8;
-    return valid_rows && src_b_shape.face_c_dim == ckernel::MAX_FACE_C_DIM && src_b_shape.num_faces_r_dim == 1 &&
-           src_b_shape.num_faces_c_dim == ckernel::MAX_NUM_FACES_C_DIM;
+    return ckernel::validate_matmul_tensor_shapes_(src_b_shape, ckernel::DEFAULT_TENSOR_SHAPE) && src_b_shape.face_r_dim <= ckernel::MAX_FPU_ROWS;
 }

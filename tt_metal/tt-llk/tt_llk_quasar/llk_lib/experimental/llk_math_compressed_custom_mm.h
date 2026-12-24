@@ -42,7 +42,7 @@ inline void _llk_math_compressed_custom_mm_init_(const DataFormat src_a_format, 
  *
  * @param dst_index: Tile index of the first output tile in the destination register.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
- * @param ct_dim: Number of tiles in the column dimension of Input 1, values = 1 - 16.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
  * @note Call @ref _llk_math_compressed_custom_mm_init_ before this function.
  * @note On the unpack thread, pair with @ref _llk_unpack_compressed_custom_mm_ with the same kt_dim and ct_dim.
  */
