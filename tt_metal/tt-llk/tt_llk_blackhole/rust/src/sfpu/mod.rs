@@ -34,6 +34,7 @@ pub mod gelu_tanh;
 pub mod hardshrink;
 pub mod hardtanh;
 pub mod heaviside;
+pub mod hyperbolic;
 pub mod identity;
 pub mod inverse_trigonometry;
 pub mod isinf_isnan;
