@@ -20,7 +20,6 @@ import numpy as np
 
 from ttml.common.utils import NON_SEQ_ITERABLES, validate_int_arg
 
-from ._block import read_block
 from ._registry import Registry
 
 Example = dict  # {"input_ids": [...], "labels": [...]}

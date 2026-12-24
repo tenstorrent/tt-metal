@@ -469,10 +469,22 @@ class Checkpoints:
             "tt_metal_version": tt_metal_version(),
         }
         directory.mkdir(parents=True, exist_ok=True)
+        meta_fn = getattr(self.dataset, "metadata", None)
+        raw_meta = meta_fn() if callable(meta_fn) else None
+        meta_path = directory / DATASET_METADATA
+        if raw_meta:
+            if not isinstance(raw_meta, Mapping):
+                raise ValueError(
+                    f"dataset provider metadata() must return a mapping or None, got {type(raw_meta).__name__}"
+                )
+            try:
+                checked_meta = dcp.check_json("dataset_metadata", dict(raw_meta))
+            except dcp.CheckpointError as error:
+                raise ValueError(f"dataset_metadata is not valid JSON: {error}") from error
+            _write_json_atomic(meta_path, checked_meta)
+        elif meta_path.is_symlink() or meta_path.is_file():
+            meta_path.unlink()
         _write_json_atomic(directory / TRAINER_STATE, state)
-        metadata = getattr(self.dataset, "metadata", None)
-        if callable(metadata) and (metadata := metadata()):
-            _write_json_atomic(directory / DATASET_METADATA, metadata)
         if settings.keep_last is not None:
             keep_resolved = directory.resolve()
             complete = [(s, p) for s, p in self.checkpoints() if self._is_complete_checkpoint(p)]
