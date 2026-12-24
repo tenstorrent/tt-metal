@@ -65,7 +65,12 @@ def _experts(seed=0):
 
 
 def _build(mesh, root, model_cfg=_Config, **kwargs):
-    state = {"attn_norm_weight": None, "ffn_norm_weight": None, "gate_weights": "gate", "shared_expert_weights": "shared"}
+    state = {
+        "attn_norm_weight": None,
+        "ffn_norm_weight": None,
+        "gate_weights": "gate",
+        "shared_expert_weights": "shared",
+    }
     state.update(kwargs.pop("state", {}))
     TtPrefillBlock.build_ttnn_cache(state, LAYER, root, mesh, SimpleNamespace(hidden_size=EMB), model_cfg, **kwargs)
 

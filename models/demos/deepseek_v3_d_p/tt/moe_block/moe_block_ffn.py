@@ -51,6 +51,7 @@ from models.demos.deepseek_v3_d_p.tt.moe_impl import (
     model_config_of,
     moe_block_dims,
     moe_block_words_slab,
+    validate_moe_block_capacity,
 )
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
@@ -299,7 +300,8 @@ class TtMoEBlockFfn:
       checks the cache at start-up and passes the missing experts in, or refuses to start.
 
     cache_path is a folder. Its files are named by layer_idx, or by cache_layer_idx_override for a model that names them
-    otherwise; options.routed_weights_dtype is their precision. build_ttnn_cache writes them without building a block."""
+    otherwise; options.routed_weights_dtype is their precision. build_ttnn_cache writes them without building a block.
+    """
 
     @staticmethod
     def build_ttnn_cache(
@@ -482,7 +484,6 @@ class TtMoEBlockFfn:
             lay.engine_rows,
             lay.row_tiles_per_core,
             lay.k_step_tiles,
-            self.dims.latent_dim is not None and lay.row_chunks > 1,
             str(block.dtypes.shared_weights),
         )
         return head, self._routed_key(self._routed_layout(block))

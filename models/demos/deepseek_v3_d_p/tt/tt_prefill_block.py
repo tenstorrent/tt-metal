@@ -209,7 +209,6 @@ class TtPrefillBlock(LightweightModule):
         shared_expert_activations_dtype=ttnn.bfloat16,
         shared_expert_weights_dtype=ttnn.bfloat8_b,
         kv_only: bool = False,
-        use_fused_rmsnorm: Optional[bool] = None,
         moe_impl: Optional[str] = None,
     ):
         """
