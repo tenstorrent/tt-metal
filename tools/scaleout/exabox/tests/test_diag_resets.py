@@ -221,6 +221,35 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual([c.status for c in phase.checks], [PASS])
         self.assertEqual(phase.status, PASS)
 
+    def _real_reset(self, body: str, timeout_s: float = 30) -> tuple[Phase, str]:
+        phase, smi = Phase(name="reset_loop"), script(self.aux / "tt-smi", body)
+        try:
+            with mock.patch.object(resets, "RESET_TIMEOUT_S", timeout_s), contextlib.redirect_stdout(io.StringIO()):
+                resets.reset_loop(
+                    smi, ("-glx_reset",), phase, dry_run=False, sys_root=self.root, logs_dir=self.aux / "logs"
+                )
+        except subprocess.TimeoutExpired:
+            pass
+        return phase, (self.aux / "logs" / "reset_1_glx_reset.log").read_text()
+
+    def test_the_log_holds_both_streams_and_the_exit_code(self):
+        phase, text = self._real_reset("echo out; echo err >&2; exit 3\n")
+        self.assertEqual((phase.checks[0].status, phase.checks[0].data["stdout_tail"]), (FAIL, "out\nerr\n"))
+        self.assertTrue(text.startswith(f"$ {self.aux}/tt-smi -glx_reset\nout\nerr\n\nrc=3  duration="), text)
+
+    def test_a_hung_reset_leaves_what_it_printed(self):
+        _, text = self._real_reset("echo resetting; exec sleep 20\n", timeout_s=1)
+        self.assertIn("resetting\n\nrc=none", text)
+
+    def test_the_log_is_written_while_the_reset_runs(self):
+        self._real_reset(f"echo resetting; cp {self.aux}/logs/*.log {self.aux}/seen\n")
+        self.assertIn("resetting", (self.aux / "seen").read_text())
+
+    def test_a_log_that_cannot_be_opened_does_not_stop_the_reset(self):
+        (self.aux / "logs").write_text("a file, not a dir")
+        phase = self._loop(("-glx_reset",), logs_dir=self.aux / "logs")
+        self.assertEqual(([c.status for c in phase.checks], len(self.calls)), ([PASS], 1))
+
     def _lose_then_return(self):
         """A reset hook for fake_run: the first reset drops tray 3, the next brings it back."""
         lost = []

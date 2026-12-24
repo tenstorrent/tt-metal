@@ -5,14 +5,16 @@
 """Phase 2 (pre-test reset stability loop) and phase 4 (post-test reset)."""
 from __future__ import annotations
 
+import os
 import shlex
+import subprocess
 import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Sequence
 
 from . import telemetry_record
-from .common import emit_result, emit_running, log, print_phase_summary, run, run_with_timeout, write_command_log
+from .common import emit_result, emit_running, log, print_phase_summary, run, run_with_timeout
 from .eth_status import read_pcie_functions
 from .galaxy import EXPECTED_BDFS, EXPECTED_CHIP_COUNT, format_bdf, parse_bdf_physical
 from .hooks import call_hook, capture
@@ -119,6 +121,36 @@ def reset_gate(cmd: str | None, tt_smi: str, flag: str) -> str:
     return "" if rc == 0 else f"reset gate: {last[-1] if last else f'rc {rc}'}"
 
 
+def _run_reset(cmd: list[str], log_path: Path | None, dry_run: bool) -> subprocess.CompletedProcess:
+    """Run one reset, its stdout and stderr written to *log_path* as they come: a reset that hangs or is cut leaves what
+    it printed. A log that cannot be opened is reported and the reset runs without it."""
+    # Unbuffered, or a killed tt-smi takes its last lines with it. A hung reset raises: the stage's crash, a FAIL.
+    kw = {"text": True, "timeout": RESET_TIMEOUT_S, "env": {**os.environ, "PYTHONUNBUFFERED": "1"}}
+    if log_path is None or dry_run:
+        return run(cmd, dry_run=dry_run, capture_output=True, **kw)
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        f = log_path.open("w+", errors="replace")
+    except OSError as e:
+        log(f"  could not write {log_path}: {e!r}")
+        return run(cmd, capture_output=True, **kw)
+    with f:
+        f.write(f"$ {shlex.join(cmd)}\n")
+        f.flush()
+        start, t0 = f.tell(), time.time()
+        rc = "none (cut or timed out)"
+        try:
+            cp = run(cmd, stdout=f, stderr=subprocess.STDOUT, **kw)
+            rc = cp.returncode
+            f.seek(start)
+            cp.stdout = f.read()
+        finally:
+            f.seek(0, os.SEEK_END)
+            f.write(f"\nrc={rc}  duration={time.time() - t0:.1f}s\n")
+    log(f"  log:  {log_path}")
+    return cp
+
+
 def reset_loop(
     tt_smi: str,
     plan: Sequence[str],
@@ -178,20 +210,10 @@ def reset_loop(
         emit_running(check_name)
         telemetry_record.mark("reset", check_name, edge="start", flag=flag)
         t0 = time.time()
-        cp = run(
-            root_cmd([tt_smi, flag])[0] or [tt_smi, flag],
-            dry_run=dry_run,
-            capture_output=True,
-            text=True,
-            timeout=RESET_TIMEOUT_S,  # a hung reset raises: the stage's crash, a FAIL
-        )
+        log_path = logs_dir / f"{check_name}.log" if logs_dir is not None else None
+        cp = _run_reset(root_cmd([tt_smi, flag])[0] or [tt_smi, flag], log_path, dry_run)
         dt = time.time() - t0
         telemetry_record.mark("reset", check_name, edge="end", flag=flag, rc=cp.returncode)
-
-        if logs_dir is not None and not dry_run:
-            log_path = logs_dir / f"{check_name}.log"
-            if write_command_log(log_path, f"{tt_smi} {flag}", cp.returncode, dt, cp.stdout, cp.stderr):
-                log(f"  log:  {log_path}")
 
         rescan_errors = [] if dry_run else rescan_root_ports(ports, sys_root)
         capture("reset", check_name, "done")
