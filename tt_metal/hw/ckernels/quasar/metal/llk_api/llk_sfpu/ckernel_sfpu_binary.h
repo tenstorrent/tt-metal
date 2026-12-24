@@ -363,7 +363,8 @@ inline void calculate_sfpu_binary_div(
  * @tparam APPROXIMATION_MODE: forwarded to the op-specific init
  * @tparam BINOP: selects which op's init to run
  */
-template <[[maybe_unused]] bool APPROXIMATION_MODE, BinaryOp BINOP>
+// is_fp32_dest_acc_en matches the WH/BH signature that api/compute/xlogy.h calls; Quasar ignores it.
+template <[[maybe_unused]] bool APPROXIMATION_MODE, BinaryOp BINOP, [[maybe_unused]] bool is_fp32_dest_acc_en = false>
 inline void sfpu_binary_init() {
     if constexpr (BINOP == BinaryOp::DIV) {
         // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so the Newton constant is
