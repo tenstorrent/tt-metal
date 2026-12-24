@@ -1143,7 +1143,8 @@ FORCE_INLINE void noc_async_write_with_state(
  * never write MID.
  *
  * On Blackhole, it waits for NOC_CMD_CTRL to be ready, nothing else, so no preceding barrier is required. On
- * Wormhole and Quasar, it does nothing.
+ * Wormhole and Quasar, it does nothing. It never waits for the writes themselves: before reusing their source
+ * buffers, call \a noc_async_writes_flushed (or \a noc_async_write_barrier).
  *
  * Return value: None
  *
