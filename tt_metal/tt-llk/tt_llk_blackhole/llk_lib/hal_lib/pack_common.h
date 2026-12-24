@@ -84,32 +84,43 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
     constexpr auto Ch1 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg1];
 
+    static constexpr cfg::Field Ch0YstrideLoByte {cfg::RegisterScope::State, 32, 12, 0, 16, 8, 1, 0};
+    static constexpr cfg::Field Ch0ZstrideHiByte {cfg::RegisterScope::State, 32, 13, 0, 8, 8, 1, 0};
+    static constexpr cfg::Field Ch0WstrideHiByte {cfg::RegisterScope::State, 32, 13, 0, 24, 8, 1, 0};
+
+    static_assert(Ch0YstrideLoByte.addr32(cfg::Sec::S0) == Ch0.Ystride.addr32(cfg::Sec::S0));
+    static_assert(Ch0YstrideLoByte.shamt(cfg::Sec::S0) == Ch0.Ystride.shamt(cfg::Sec::S0));
+    static_assert(Ch0ZstrideHiByte.addr32(cfg::Sec::S0) == Ch0.Zstride.addr32(cfg::Sec::S0));
+    static_assert(Ch0ZstrideHiByte.shamt(cfg::Sec::S0) == Ch0.Zstride.shamt(cfg::Sec::S0) + 8);
+    static_assert(Ch0WstrideHiByte.addr32(cfg::Sec::S0) == Ch0.Wstride.addr32(cfg::Sec::S0));
+    static_assert(Ch0WstrideHiByte.shamt(cfg::Sec::S0) == Ch0.Wstride.shamt(cfg::Sec::S0) + 8);
+    static_assert(FACE_C_DIM == 16 && FACE_R_DIM == 16 && TILE_NUM_FACES == 4, "single-byte stride slices assume 16x16 faces and 4 faces/tile");
+
     // datum_size_in_bytes() as a nibble lookup: with the ternary chain GCC specializes the SETDMAREGs below per datum
     // size and moves the Float32 case out of line, a cold-fetch detour in every hw-configure.
     const std::uint32_t x_stride = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
-    std::uint32_t y_stride = FACE_C_DIM * x_stride;
-    std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
+    const std::uint32_t y_stride_lo = x_stride << 4;
 
     // Untilize mode has 2 packer interfaces active, so z counter needs to jump by 2
     // faces, since z counter is only 1 bit (can't be programmed to inc by 2)
-    const std::uint32_t z_stride = ((pack_mode != PackMode::Default) && (tile_c_dim == TILE_C_DIM)) ? 2 * FACE_R_DIM * y_stride : FACE_R_DIM * y_stride;
+    const std::uint32_t z_stride_hi = ((pack_mode != PackMode::Default) && (tile_c_dim == TILE_C_DIM)) ? (x_stride << 1) : x_stride;
+    const std::uint32_t w_stride_hi = x_stride << 2;
 
-    // x-stride not used! The low half of the Y-stride word is a compile-time zero (compile-time form of the SETDMAREG).
-    hal::scalar::set_low<0 /*Value*/>(hal::gpr<p_gpr_pack::TMP0>());
-    hal::scalar::set_high(hal::gpr<p_gpr_pack::TMP0>(), place<Ch0.Ystride>(y_stride) >> 16);
-    hal::scalar::set(hal::gpr<p_gpr_pack::TMP1>(), place<Ch0.Zstride>(z_stride) | place<Ch0.Wstride>(w_stride));
-    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
+    // Zero all four stride registers (ADDR32 = 12..15) with pure-Tensix WRCFG from GPR ZERO.
+    // Eliminates SETDMAREG + STALLWAIT(Config, ScalarIdle) and leaves TMP0/TMP1 untouched.
     cfg::write<cfg::Access::TensixCfgUnit, Ch0.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr_pack::TMP0>());
+        hal::gpr<p_gpr::ZERO>());
     cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr_pack::TMP1>());
-    // Channel-1 (L1 output) strides are zero for every pack mode: output placement comes from
-    // L1_Dest_addr and the packer's write pointer. Only the fast-untilize strided pack sets a
-    // channel-1 (Y) stride, in its own init.
-    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
-    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
-    hal::nop::thread();
-    hal::nop::thread();
+        hal::gpr<p_gpr::ZERO>());
+    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr::ZERO>());
+    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr::ZERO>());
+
+    // Program non-zero stride bytes directly into words 12 and 13 via atomic RMWCIB.
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0YstrideLoByte, cfg::Sec::S0>(y_stride_lo);
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0ZstrideHiByte, cfg::Sec::S0>(z_stride_hi);
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0WstrideHiByte, cfg::Sec::S0>(w_stride_hi);
 }
 
 // Compile-time form of reconfigure_packer_l1_acc(pack_l1_acc); the only caller passes 0.
