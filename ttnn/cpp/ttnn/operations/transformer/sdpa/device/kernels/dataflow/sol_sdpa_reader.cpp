@@ -60,7 +60,7 @@ __attribute__((noinline)) Bf16Threshold make_bf16_threshold(uint32_t tau_bits) {
     return {0x8000u, limit, false, false};
 }
 
-__attribute__((noinline)) uint32_t range_mask_in_word(uint32_t lo, uint32_t hi, uint32_t w_base) {
+FORCE_INLINE uint32_t range_mask_in_word(uint32_t lo, uint32_t hi, uint32_t w_base) {
     if (lo > hi || hi < w_base || lo >= w_base + 32u) {
         return 0u;
     }
@@ -185,29 +185,64 @@ __attribute__((noinline)) void issue_v_reads_noinline(
     }
 }
 
-// Compact -Os fallback for negative tau (rare).
-__attribute__((noinline)) uint32_t score_proxy_tile_neg(const volatile tt_l1_ptr uint32_t* tile_ptr, uint32_t limit) {
-    uint32_t score_bits = 0u;
-    for (uint32_t half = 0u; half < 2u; ++half) {
-        const volatile tt_l1_ptr uint32_t* ptr = tile_ptr + (half ? kFaceWords : 0u);
-        uint32_t half_bits = 0u;
-        for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
-            const uint32_t w = ptr[i];
-            const uint32_t s0 = w & 0xFFFFu;
-            const uint32_t s1 = w >> 16;
-            const uint32_t p0 = static_cast<uint32_t>((s0 < 0x7F81u) | ((s0 - 0x8000u) < limit));
-            const uint32_t p1 = static_cast<uint32_t>((s1 < 0x7F81u) | ((s1 - 0x8000u) < limit));
-            half_bits |= (p0 | (p1 << 1)) << (2u * i);
+// Hot leaf -O2 scorer for the common case: live Q, non-forced, nonneg non-impossible threshold, no density stats.
+SOL_SDPA_HOT bool route_slot_fast_nonneg(
+    uint32_t proxy_base_addr,
+    uint32_t active_t,
+    const uint32_t (&chunk_valid_bits)[4],
+    const uint32_t (&chunk_forced_bits)[4],
+    uint32_t lo,
+    uint32_t limit,
+    uint32_t band_lo,
+    uint32_t band_hi,
+    uint32_t (&slot_bits)[4],
+    uint32_t (&union_bits)[4]) {
+    bool has_approx = false;
+    const bool has_band = (band_lo <= band_hi);
+    for (uint32_t ti = 0u; ti < active_t; ++ti) {
+        const uint32_t valid_w = chunk_valid_bits[ti];
+        uint32_t bits_w = 0u;
+        if (valid_w != 0u) {
+            uint32_t forced_w = chunk_forced_bits[ti];
+            if (has_band) {
+                forced_w |= range_mask_in_word(band_lo, band_hi, ti << 5);
+            }
+            forced_w &= valid_w;
+            bits_w = forced_w;
+            if (forced_w != valid_w) {
+                const volatile tt_l1_ptr uint32_t* tile_ptr =
+                    reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(proxy_base_addr + ti * kBf16TileBytes);
+                uint32_t score_bits = 0u;
+                for (uint32_t half = 0u; half < 2u; ++half) {
+                    const volatile tt_l1_ptr uint32_t* ptr = tile_ptr + (half ? kFaceWords : 0u);
+                    uint32_t half_bits = 0u;
+#pragma GCC unroll 8
+                    for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
+                        const uint32_t w = ptr[i];
+                        const uint32_t p0 = static_cast<uint32_t>(((w & 0xFFFFu) - lo) < limit);
+                        const uint32_t p1 = static_cast<uint32_t>(((w >> 16) - lo) < limit);
+                        half_bits |= (p0 << (2u * i)) | (p1 << (2u * i + 1u));
+                    }
+                    score_bits |= half_bits << (half ? 16u : 0u);
+                }
+                bits_w = (forced_w | score_bits) & valid_w;
+            }
+            if (bits_w != valid_w) {
+                has_approx = true;
+            }
         }
-        score_bits |= half_bits << (half ? 16u : 0u);
+        slot_bits[ti] = bits_w;
+        union_bits[ti] |= bits_w;
     }
-    return score_bits;
+    for (uint32_t ti = active_t; ti < 4u; ++ti) {
+        slot_bits[ti] = 0u;
+    }
+    return has_approx;
 }
 
-// Route one resident slot g from cb_proxy_scores row 0 (active_t tiles).
-// Hot nonneg 16-bit BF16 threshold loop runs inlined at -O2 with unroll-4 (full speed, ~300 B text).
+// Compact -Os fallback for force_all, negative/impossible tau, inactive Q, or density_stats tracking.
 template <bool kTrackDensity>
-SOL_SDPA_HOT bool route_slot_from_proxy(
+__attribute__((noinline)) bool route_slot_from_proxy(
     uint32_t proxy_base_addr,
     uint32_t active_t,
     const uint32_t (&chunk_valid_bits)[4],
@@ -222,6 +257,21 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
     uint32_t (&union_bits)[4],
     uint32_t& kept_cells,
     uint32_t& total_cells) {
+    if constexpr (!kTrackDensity) {
+        if (slot_live_q && !slot_force_all && thresh.nonneg && !thresh.impossible) {
+            return route_slot_fast_nonneg(
+                proxy_base_addr,
+                active_t,
+                chunk_valid_bits,
+                chunk_forced_bits,
+                thresh.lo,
+                thresh.limit,
+                band_lo,
+                band_hi,
+                slot_bits,
+                union_bits);
+        }
+    }
     slot_bits[0] = 0u;
     slot_bits[1] = 0u;
     slot_bits[2] = 0u;
@@ -229,13 +279,11 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
     if (!slot_live_q) {
         return false;
     }
-
     if constexpr (kTrackDensity) {
         total_cells += chunk_valid_count;
     }
-
     if (slot_force_all) {
-        for (uint32_t ti = 0; ti < active_t; ++ti) {
+        for (uint32_t ti = 0u; ti < active_t; ++ti) {
             const uint32_t vw = chunk_valid_bits[ti];
             slot_bits[ti] = vw;
             union_bits[ti] |= vw;
@@ -245,45 +293,55 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
         }
         return false;
     }
-
+    if constexpr (kTrackDensity) {
+        if (thresh.nonneg && !thresh.impossible) {
+            const bool has_approx = route_slot_fast_nonneg(
+                proxy_base_addr,
+                active_t,
+                chunk_valid_bits,
+                chunk_forced_bits,
+                thresh.lo,
+                thresh.limit,
+                band_lo,
+                band_hi,
+                slot_bits,
+                union_bits);
+            uint32_t lk = 0u;
+            for (uint32_t ti = 0u; ti < active_t; ++ti) {
+                lk += static_cast<uint32_t>(__builtin_popcount(slot_bits[ti]));
+            }
+            kept_cells += lk;
+            return has_approx;
+        }
+    }
     bool has_approx = false;
     uint32_t local_kept = 0u;
-    const uint32_t lo = thresh.lo;
-    const uint32_t limit = thresh.limit;
-    const bool nonneg = thresh.nonneg;
-    const bool impossible = thresh.impossible;
-
-    for (uint32_t ti = 0; ti < active_t; ++ti) {
+    for (uint32_t ti = 0u; ti < active_t; ++ti) {
         const uint32_t valid_w = chunk_valid_bits[ti];
         if (valid_w == 0u) {
             continue;
         }
         const uint32_t forced_w = (chunk_forced_bits[ti] | range_mask_in_word(band_lo, band_hi, ti << 5)) & valid_w;
         uint32_t bits_w = forced_w;
-
-        if (forced_w != valid_w && !impossible) {
+        if (forced_w != valid_w && !thresh.impossible) {
             const volatile tt_l1_ptr uint32_t* tile_ptr =
                 reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(proxy_base_addr + ti * kBf16TileBytes);
             uint32_t score_bits = 0u;
-            if (nonneg) {
-                for (uint32_t half = 0u; half < 2u; ++half) {
-                    const volatile tt_l1_ptr uint32_t* ptr = tile_ptr + (half ? kFaceWords : 0u);
-                    uint32_t half_bits = 0u;
-#pragma GCC unroll 4
-                    for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
-                        const uint32_t w = ptr[i];
-                        const uint32_t p0 = static_cast<uint32_t>(((w & 0xFFFFu) - lo) < limit);
-                        const uint32_t p1 = static_cast<uint32_t>(((w >> 16) - lo) < limit);
-                        half_bits |= (p0 << (2u * i)) | (p1 << (2u * i + 1u));
-                    }
-                    score_bits |= half_bits << (half ? 16u : 0u);
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                const volatile tt_l1_ptr uint32_t* ptr = tile_ptr + (half ? kFaceWords : 0u);
+                uint32_t half_bits = 0u;
+                for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
+                    const uint32_t w = ptr[i];
+                    const uint32_t s0 = w & 0xFFFFu;
+                    const uint32_t s1 = w >> 16;
+                    const uint32_t p0 = static_cast<uint32_t>((s0 < 0x7F81u) | ((s0 - 0x8000u) < thresh.limit));
+                    const uint32_t p1 = static_cast<uint32_t>((s1 < 0x7F81u) | ((s1 - 0x8000u) < thresh.limit));
+                    half_bits |= (p0 | (p1 << 1)) << (2u * i);
                 }
-            } else {
-                score_bits = score_proxy_tile_neg(tile_ptr, limit);
+                score_bits |= half_bits << (half ? 16u : 0u);
             }
             bits_w = (forced_w | score_bits) & valid_w;
         }
-
         slot_bits[ti] = bits_w;
         union_bits[ti] |= bits_w;
         if (bits_w != valid_w) {
@@ -312,13 +370,27 @@ SOL_SDPA_HOT void write_pooled_bias_row0_full(
         uint32_t m = slot_bits[ti] | ~chunk_valid_bits[ti];
         for (uint32_t half = 0u; half < 2u; ++half) {
             volatile tt_l1_ptr uint32_t* p = tile + (half ? kFaceWords : 0u);
-#pragma GCC unroll 4
+#pragma GCC unroll 8
             for (uint32_t w = 0u; w < kFaceRowWords; ++w) {
                 p[w] = lut[m & 3u];
                 m >>= 2;
             }
         }
     }
+}
+
+__attribute__((noinline)) bool block_overlaps_sink_fn(
+    uint32_t tok_start, uint32_t len, uint32_t num_sinks, const uint32_t* sink_start, const uint32_t* sink_stop) {
+    if (len == 0u || num_sinks == 0u) {
+        return false;
+    }
+    const uint32_t tok_end = tok_start + len;
+    for (uint32_t s = 0u; s < num_sinks; ++s) {
+        if (tok_start < sink_stop[s] && tok_end > sink_start[s]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Reserve, write row-0 pooled bias tiles, and push to cb_pooled_bias (single outlined call site in -Os).
@@ -422,6 +494,88 @@ struct McastSender {
         noc.async_writes_flushed();
     }
 };
+
+__attribute__((noinline)) void mcast_union_allreduce(
+    const Noc& noc,
+    const McastSender& mcast_sender,
+    uint32_t mcast_union_addr,
+    bool mcast_is_leader,
+    uint32_t mcast_n_followers,
+    uint32_t mcast_local_idx,
+    uint32_t mcast_leader_x,
+    uint32_t mcast_leader_y,
+    uint32_t ack_sem_id,
+    uint32_t recv_sem_id,
+    uint32_t (&union_exact_bits)[4]) {
+    Semaphore<> mcast_ack_sem(ack_sem_id);
+    Semaphore<> mcast_recv_sem(recv_sem_id);
+    CoreLocalMem<volatile uint32_t> u_mem(mcast_union_addr);
+    if (mcast_is_leader) {
+        mcast_ack_sem.wait(mcast_n_followers);
+        mcast_ack_sem.set(0u);
+        invalidate_l1_cache();
+        for (uint32_t fg = 1u; fg <= mcast_n_followers; ++fg) {
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                union_exact_bits[w] |= u_mem[fg * 4u + w];
+            }
+        }
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            u_mem[w] = union_exact_bits[w];
+        }
+        const uint32_t u_flush = u_mem[3];
+        (void)u_flush;
+        mcast_sender.send(noc, mcast_union_addr, 16u);
+    } else {
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            u_mem[w] = union_exact_bits[w];
+        }
+        const uint32_t u_flush = u_mem[3];
+        (void)u_flush;
+        noc.async_write(
+            CoreLocalMem<uint32_t>(mcast_union_addr),
+            UnicastEndpoint{},
+            16u,
+            {},
+            {.noc_x = mcast_leader_x, .noc_y = mcast_leader_y, .addr = mcast_union_addr + mcast_local_idx * 16u});
+        noc.async_writes_flushed();
+        mcast_ack_sem.up(noc, mcast_leader_x, mcast_leader_y, 1u);
+        mcast_recv_sem.wait(1u);
+        mcast_recv_sem.set(0u);
+        invalidate_l1_cache();
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            union_exact_bits[w] = u_mem[w];
+        }
+    }
+}
+
+__attribute__((noinline)) void publish_route_plan(
+    uint32_t cb_rp_id,
+    uint32_t sub_has_approx_mask,
+    bool is_last_pg,
+    uint32_t n_res,
+    const uint32_t (&union_exact_bits)[4],
+    const uint32_t (*slot_exact_bits)[4]) {
+    CircularBuffer cb_rp(cb_rp_id);
+    cb_rp.reserve_back(1);
+    CoreLocalMem<volatile uint32_t> plan(cb_rp.get_write_ptr());
+    plan[0] = sub_has_approx_mask;
+    if (is_last_pg) {
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            plan[1u + w] = union_exact_bits[w];
+        }
+        for (uint32_t g = 0u; g < n_res; ++g) {
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                plan[5u + g * 4u + w] = slot_exact_bits[g][w];
+            }
+        }
+        const uint32_t plan_flush = plan[4u + n_res * 4u];
+        (void)plan_flush;
+    } else {
+        const uint32_t plan_flush = plan[0];
+        (void)plan_flush;
+    }
+    cb_rp.push_back(1);
+}
 
 }  // namespace sol_reader_detail
 
@@ -655,16 +809,7 @@ void kernel_main() {
     const auto thresholds_reader = TensorAccessor(thresholds_args, thresholds_addr);
 
     const auto block_overlaps_sink = [&](uint32_t tok_start, uint32_t len) -> bool {
-        if (len == 0u || num_sinks == 0u) {
-            return false;
-        }
-        const uint32_t tok_end = tok_start + len;
-        for (uint32_t s = 0; s < num_sinks; ++s) {
-            if (tok_start < sink_stop[s] && tok_end > sink_start[s]) {
-                return true;
-            }
-        }
-        return false;
+        return block_overlaps_sink_fn(tok_start, len, num_sinks, sink_start, sink_stop);
     };
 
     uint32_t kept_cells = 0u;
@@ -889,7 +1034,6 @@ void kernel_main() {
                     uint32_t slot_exact_bits[kMaxResidentSlots][4];
 
                     CircularBuffer cb_ps(cb_proxy_scores);
-                    CircularBuffer cb_rp(cb_route_plan);
                     CircularBuffer cb_pb(cb_pooled_bias);
                     for (uint32_t pg0 = 0; pg0 < n_res; pg0 += proxy_group_slots) {
                         const uint32_t n_pg =
@@ -954,69 +1098,23 @@ void kernel_main() {
                         // 2a-bis. On the last sub-group, all n_res slots have been routed: perform sub-group
                         // exact-union all-reduce (16 bytes) so leader & followers stream identical exact batches.
                         if (is_last_pg && mcast_enabled) {
-                            CoreLocalMem<volatile uint32_t> u_mem(mcast_union_addr);
-                            if (mcast_is_leader) {
-                                mcast_ack_sem.wait(mcast_n_followers);
-                                mcast_ack_sem.set(0u);
-                                invalidate_l1_cache();
-                                for (uint32_t fg = 1u; fg <= mcast_n_followers; ++fg) {
-                                    for (uint32_t w = 0; w < 4u; ++w) {
-                                        union_exact_bits[w] |= u_mem[fg * 4u + w];
-                                    }
-                                }
-                                for (uint32_t w = 0; w < 4u; ++w) {
-                                    u_mem[w] = union_exact_bits[w];
-                                }
-                                const uint32_t u_flush = u_mem[3];
-                                (void)u_flush;
-                                mcast_sender.send(noc, mcast_union_addr, 16u);
-                            } else {
-                                for (uint32_t w = 0; w < 4u; ++w) {
-                                    u_mem[w] = union_exact_bits[w];
-                                }
-                                const uint32_t u_flush = u_mem[3];
-                                (void)u_flush;
-                                noc.async_write(
-                                    CoreLocalMem<uint32_t>(mcast_union_addr),
-                                    UnicastEndpoint{},
-                                    16u,
-                                    {},
-                                    {.noc_x = mcast_leader_x,
-                                     .noc_y = mcast_leader_y,
-                                     .addr = mcast_union_addr + mcast_local_idx * 16u});
-                                noc.async_writes_flushed();
-                                mcast_ack_sem.up(noc, mcast_leader_x, mcast_leader_y, 1u);
-                                mcast_recv_sem.wait(1u);
-                                mcast_recv_sem.set(0u);
-                                invalidate_l1_cache();
-                                for (uint32_t w = 0; w < 4u; ++w) {
-                                    union_exact_bits[w] = u_mem[w];
-                                }
-                            }
+                            mcast_union_allreduce(
+                                noc,
+                                mcast_sender,
+                                mcast_union_addr,
+                                mcast_is_leader,
+                                mcast_n_followers,
+                                mcast_local_idx,
+                                mcast_leader_x,
+                                mcast_leader_y,
+                                mcast_ack_sem_id,
+                                mcast_recv_sem_id,
+                                union_exact_bits);
                         }
 
                         // Publish sub-group approx mask (and full exact routing plan on the last sub-group).
-                        {
-                            cb_rp.reserve_back(1);
-                            CoreLocalMem<volatile uint32_t> plan(cb_rp.get_write_ptr());
-                            plan[0] = sub_has_approx_mask;
-                            if (is_last_pg) {
-                                for (uint32_t w = 0; w < 4; ++w) {
-                                    plan[1u + w] = union_exact_bits[w];
-                                }
-                                for (uint32_t g = 0; g < n_res; ++g) {
-                                    for (uint32_t w = 0; w < 4; ++w) {
-                                        plan[5u + g * 4u + w] = slot_exact_bits[g][w];
-                                    }
-                                }
-                                const uint32_t plan_flush = plan[4u + n_res * 4u];
-                                (void)plan_flush;
-                            } else {
-                                const uint32_t plan_flush = plan[0];
-                                (void)plan_flush;
-                            }
-                            cb_rp.push_back(1);
-                        }
+                        publish_route_plan(
+                            cb_route_plan, sub_has_approx_mask, is_last_pg, n_res, union_exact_bits, slot_exact_bits);
 
                         // Generate row-0 pooled bias tiles for any remaining approx slots in this sub-group.
                         const uint32_t pb_rem_mask = sub_has_approx_mask & ~pb_pushed_mask;

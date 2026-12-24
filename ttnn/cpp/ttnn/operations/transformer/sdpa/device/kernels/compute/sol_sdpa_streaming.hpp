@@ -1855,7 +1855,6 @@ void sol_process_pooled_chunk(
             const bool bias_blocked = configure_row_pack_width(cb_qkt_im, active_t);
             unary_bcast_init<BroadcastType::ROW>(cb_pooled_bias);
             PACK((llk_pack_reconfig_l1_acc(1)));
-            uint8_t ap_lg[proxy_group_slots];
             uint8_t ap_slots[proxy_group_slots];
             uint8_t ap_W[proxy_group_slots];
             uint16_t ap_off[proxy_group_slots];
@@ -1868,7 +1867,26 @@ void sol_process_pooled_chunk(
                 if (((sub_has_approx_mask >> lg) & 1u) == 0u) {
                     continue;
                 }
-                ap_lg[n_ap] = static_cast<uint8_t>(lg);
+                CircularBuffer(cb_pooled_bias).wait_front(C_t);
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < active_t; ++j) {
+                    unary_bcast<BroadcastType::ROW>(cb_pooled_bias, j, j);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                    const uint32_t out_base = (lg * Sq_chunk_t + r) * active_t;
+                    if (bias_blocked) {
+                        sdpa_pack_tile_ooo(0, cb_qkt_im, out_base);
+                    } else {
+                        for (uint32_t j = 0; j < active_t; ++j) {
+                            sdpa_pack_tile_ooo(j, cb_qkt_im, out_base + j);
+                        }
+                    }
+                }
+                tile_regs_release();
+                CircularBuffer(cb_pooled_bias).pop_front(C_t);
+
                 ap_slots[n_ap] = static_cast<uint8_t>(pg0 + lg);
                 ap_W[n_ap] = static_cast<uint8_t>(active_t);
                 ap_off[n_ap] = static_cast<uint16_t>(lg * Sq_chunk_t * active_t);
@@ -1876,37 +1894,6 @@ void sol_process_pooled_chunk(
                 ap_run_ws[n_ap * kRunStride] = static_cast<uint8_t>(active_t);
                 ap_n_runs[n_ap] = 1;
                 ++n_ap;
-            }
-
-            const uint32_t slot_batch = kDst / active_t;
-            for (uint32_t b0 = 0; b0 < n_ap; b0 += slot_batch) {
-                const uint32_t nb_b = (n_ap - b0 < slot_batch) ? (n_ap - b0) : slot_batch;
-                tile_regs_acquire();
-                for (uint32_t s = 0; s < nb_b; ++s) {
-                    const uint32_t dst_base = s * active_t;
-                    CircularBuffer(cb_pooled_bias).wait_front(C_t);
-                    for (uint32_t j = 0; j < active_t; ++j) {
-                        unary_bcast<BroadcastType::ROW>(cb_pooled_bias, j, dst_base + j);
-                    }
-                    CircularBuffer(cb_pooled_bias).pop_front(C_t);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t s = 0; s < nb_b; ++s) {
-                    const uint32_t lg = ap_lg[b0 + s];
-                    const uint32_t dst_base = s * active_t;
-                    for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                        const uint32_t out_base = (lg * Sq_chunk_t + r) * active_t;
-                        if (bias_blocked) {
-                            sdpa_pack_tile_ooo(dst_base, cb_qkt_im, out_base);
-                        } else {
-                            for (uint32_t j = 0; j < active_t; ++j) {
-                                sdpa_pack_tile_ooo(dst_base + j, cb_qkt_im, out_base + j);
-                            }
-                        }
-                    }
-                }
-                tile_regs_release();
             }
             end_mask_l1_accumulate();
             unary_bcast_uninit<BroadcastType::ROW>(cb_pooled_bias);
