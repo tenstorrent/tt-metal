@@ -7,7 +7,6 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
-from .bfp4 import rounded_index_rows
 from .compression import HistoryProjection
 from .index_query import TtV41IndexQuery
 from .ring_score import TWO_LEVEL_FROM_KEYS, RingScore
@@ -37,7 +36,7 @@ class HistoryScratch:
         self.prefix = uint32_buffer(mesh, 1, 1, 1, 1)
         self.rank_length = uint32_buffer(mesh, 1, 1, 1, 1)
         self.kv_shard = history_shard(mesh, 1, self.stride, KV_ROW_BYTES, ttnn.uint8)
-        self.key_shard = history_shard(mesh, 1, self.stride, 128, ttnn.bfloat16)
+        self.key_shard = history_shard(mesh, 1, self.stride, 128, ttnn.bfloat8_b)
         width = self.stride * 32
         self.dispatching = dispatch_from == 0
         self.kv_gather = (
@@ -162,23 +161,20 @@ class History:
     def active_kv(self):
         return self.scratch.compact if self.scratch.dispatching else self.scratch.kv_gather
 
-    def write(self, kv, keys, metadata):
+    def write(self, kv, e4m3, scales, metadata):
         # A 32-token resume shifts the first pair by 16 rows. Gather just the
         # incoming projections before routing by absolute pair ID on device.
-        def stage(gathered, dst, shard, bound, *, rank_bound=False):
-            ttnn.experimental.deepseek_prefill.stage_flash_history(
-                metadata, gathered, dst, shard, bound, self.capacity, rank_bound=rank_bound
-            )
-
-        # Publish the original rounded BF16 projection. Pack just these new
-        # rows for the private shards and both attention delivery routes.
-        stage(
+        ttnn.experimental.deepseek_prefill.stage_flash_history(
+            metadata,
             ttnn.experimental.deepseek_prefill.pack_flash_bfp4_rows(kv),
             self.kv,
             self.scratch.kv_shard,
             self.scratch.prefix,
+            self.capacity,
         )
-        stage(keys, self.keys, self.active_keys, self.scratch.rank_length, rank_bound=True)
+        ttnn.experimental.deepseek_prefill.stage_flash_index_keys(
+            metadata, e4m3, scales, self.keys, self.active_keys, self.scratch.rank_length, self.capacity
+        )
 
 
 def rank_pairs(
@@ -230,9 +226,7 @@ class PairSource:
         kv, keys = self.projection(norm, angles, positions)
         current = gather_projection(kv, 80, 512)
         e4m3, scale = self.served.history(self.layer, metadata, current, gather_projection(keys, 80, 128))
-        decoded = ttnn.experimental.deepseek_prefill.per_token_cast_back(e4m3, scale, output_dtype=ttnn.float32)
-        keys = rounded_index_rows(ttnn.to_layout(decoded, ttnn.TILE_LAYOUT), magnitude_bits=7)
-        self.history.write(current, ttnn.to_layout(keys, ttnn.ROW_MAJOR_LAYOUT), metadata)
+        self.history.write(current, e4m3, scale, metadata)
         q, weights = self.query(latent, norm, rope)
         scratch = self.history.scratch
         maxima = scratch.block_max

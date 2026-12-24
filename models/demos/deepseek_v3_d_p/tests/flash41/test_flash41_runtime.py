@@ -585,7 +585,7 @@ def test_private_slot_storage(monkeypatch, expect_error):
         private.update((history.kv, history.keys))
         assert history.scratch is workspace
         assert history.kv.shape == (2, 1, 160, 320) and history.kv.dtype == R.ttnn.uint8
-        assert history.keys.shape == (2, 1, 160, 128) and history.keys.dtype == R.ttnn.bfloat16
+        assert history.keys.shape == (2, 1, 160, 128) and history.keys.dtype == R.ttnn.bfloat8_b
     assert workspace.kv_shard.shape == (1, 1, 160, 320) and workspace.kv_shard.dtype == R.ttnn.uint8
     assert workspace.kv_gather.shape == (1, 1, 5120, 320) and workspace.kv_gather.dtype == R.ttnn.uint8
     scratch.update((workspace.kv_shard, workspace.key_shard, workspace.prefix, workspace.rank_length))

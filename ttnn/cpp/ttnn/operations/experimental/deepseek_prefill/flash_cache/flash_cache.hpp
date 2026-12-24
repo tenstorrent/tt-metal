@@ -33,6 +33,15 @@ Tensor update_flash_window(
     const Tensor& record, const Tensor& values, const Tensor& ring, std::optional<Tensor> indices);
 
 // One row-major shard per chip. The slot owns a stripe of 32 pairs in each 1024-pair slab.
+Tensor stage_flash_index_keys(
+    const Tensor& record,
+    const Tensor& values,
+    const Tensor& scales,
+    const Tensor& storage,
+    const Tensor& shard,
+    const Tensor& rank_length,
+    uint32_t capacity);
+
 Tensor stage_flash_history(
     const Tensor& record,
     const Tensor& values,

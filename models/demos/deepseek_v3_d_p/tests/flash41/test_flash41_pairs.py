@@ -115,7 +115,10 @@ def _check_pair_history(mesh, cache, dispatch):
         compact_ids = ttnn.empty_like(indices)
 
     def run():
-        cache.write(gather_projection(x, 80, 512), gather_projection(x[..., :128], 80, 128), meta)
+        keys, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
+            gather_projection(x[..., :128], 80, 128), round_scale_to_power_of_two=False
+        )
+        cache.write(gather_projection(x, 80, 512), keys, scales, meta)
         assert declared_seq_shard_factor(cache.scratch.kv_shard) == 32
         assert declared_seq_shard_factor(cache.active_keys) == 32
         select_pairs(meta, scores, ends, positions, cache.scratch.rank_length, indices, 2)
@@ -167,7 +170,15 @@ def _check_pair_history(mesh, cache, dispatch):
             # Each chip's stride past the last requested slab must stay untouched.
             ttnn.copy_host_to_device_tensor(poison, cache.active_kv)
             trace.replay()
-            expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n, :128]
+            from models.demos.deepseek_v3_d_p.tt.deepseek_v41.bfp4 import rounded_index_rows
+
+            keys, scale = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
+                ttnn.from_torch(values[..., :128].contiguous(), device=mesh), round_scale_to_power_of_two=False
+            )
+            decoded = ttnn.experimental.deepseek_prefill.per_token_cast_back(keys, scale, output_dtype=ttnn.float32)
+            rounded = rounded_index_rows(ttnn.to_layout(decoded, ttnn.TILE_LAYOUT), magnitude_bits=7)
+            rows = ttnn.to_torch(ttnn.get_device_tensors(ttnn.from_device(rounded))[0])
+            expected[slot, start // 2 : start // 2 + n] = rows[0, 0, :n]
             packed[slot, start // 2 : start // 2 + n] = encode_rows(values[0, 0, :n])
             for dst, active, target in ((cache.kv, cache.active_kv, packed), (cache.keys, cache.active_keys, expected)):
                 w = target.shape[-1]

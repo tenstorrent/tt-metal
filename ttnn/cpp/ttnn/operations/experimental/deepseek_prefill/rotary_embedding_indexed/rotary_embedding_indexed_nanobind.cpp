@@ -87,6 +87,7 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                     (default 1). For H heads of width D and packing P, shape is [B, H/P, S, P*D].
                 output_heads_per_group (int): same convention for output (default 1). Grouping
                     requires unpadded tiles, D divisible by 32, and no external prefix.
+                round_bfp4 (bool): nearest-even BFP4_B output for 128-channel Flash index heads.
                 pack_bfp8 (bool): pack grouped heads from BF16 into BFP8_B like typecast.
                     Blackhole only, with 512-channel heads and 64 rotary channels at the end.
 
@@ -112,6 +113,7 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                 const std::optional<tt::tt_metal::CoreRangeSet>&,
                 uint32_t,
                 uint32_t,
+                bool,
                 bool>(&rotary_embedding_indexed),
             nb::arg("input").noconvert(),
             nb::arg("cos").noconvert(),
@@ -129,7 +131,8 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
             nb::arg("sub_core_grids") = nb::none(),
             nb::arg("input_heads_per_group") = 1,
             nb::arg("output_heads_per_group") = 1,
-            nb::arg("pack_bfp8") = false),
+            nb::arg("pack_bfp8") = false,
+            nb::arg("round_bfp4") = false),
         // Metadata form (traceable).
         ttnn::overload_t(
             nb::overload_cast<
@@ -149,6 +152,7 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                 const std::optional<tt::tt_metal::CoreRangeSet>&,
                 uint32_t,
                 uint32_t,
+                bool,
                 bool>(&rotary_embedding_indexed),
             nb::arg("input").noconvert(),
             nb::arg("cos").noconvert(),
@@ -166,7 +170,8 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
             nb::arg("sub_core_grids") = nb::none(),
             nb::arg("input_heads_per_group") = 1,
             nb::arg("output_heads_per_group") = 1,
-            nb::arg("pack_bfp8") = false));
+            nb::arg("pack_bfp8") = false,
+            nb::arg("round_bfp4") = false));
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::rotary_embedding_indexed::detail

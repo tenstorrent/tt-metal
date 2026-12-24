@@ -20,10 +20,11 @@ class TtV41IndexQuery(LightweightModule):
 
         self.wq_b = upload_projection(device, wq_b, dtype=ttnn.bfloat8_b)
         self.weights_proj = upload_projection(device, weights_proj.float() * (128 * 32) ** -0.5)
+        self.direct_pack = device.arch() == ttnn.Arch.BLACKHOLE
         self.compute = projection_compute_config(ttnn.MathFidelity.HiFi2)
 
     def forward(self, latent: ttnn.Tensor, x: ttnn.Tensor, rope: TtV41RoPE) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """Return decoded BFP4 queries [1,32,S,128] and scaled BF16 weights [1,1,S,32]."""
+        """Return packed BFP4 queries [1,32,S,128] and scaled BF16 weights [1,1,S,32]."""
         if len(x.shape) != 4 or not x.shape[2]:
             raise ValueError("Expected a nonempty sequence of attention inputs")
         tokens = x.shape[2]
@@ -35,7 +36,10 @@ class TtV41IndexQuery(LightweightModule):
             ):
                 raise ValueError("Expected aligned tiled BFP8 query latent and BF16 attn_norm [1,1,tokens,width]")
         q = ttnn.matmul(latent, self.wq_b, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
-        q, _, _ = ttnn.experimental.nlp_create_qkv_heads(q, num_heads=32, num_kv_heads=0, transpose_k_heads=False)
-        queries = rounded_index_rows(rope.forward(q), magnitude_bits=3)
+        if self.direct_pack and tokens % 32 == 0:
+            queries = rope.forward(q, input_heads_per_group=32, round_bfp4=True)
+        else:
+            q, _, _ = ttnn.experimental.nlp_create_qkv_heads(q, num_heads=32, num_kv_heads=0, transpose_k_heads=False)
+            queries = ttnn.typecast(rounded_index_rows(rope.forward(q), magnitude_bits=3), ttnn.bfloat4_b)
         weights = ttnn.matmul(x, self.weights_proj, compute_kernel_config=self.compute)
-        return ttnn.typecast(queries, ttnn.bfloat4_b), weights
+        return queries, weights

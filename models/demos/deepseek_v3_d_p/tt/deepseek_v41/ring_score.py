@@ -20,9 +20,11 @@ class RingScore:
         self.program = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk_size, k_chunk_size=k_chunk_size)
 
     def __call__(self, q, keys, weights, metadata, *, block_max=None):
-        # History.write staged the served E4M3 values rounded onto BFP8. Stripes
-        # are whole tiles, so encoding before transport preserves those groups.
-        local = ttnn.to_layout(keys, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
+        local = (
+            keys
+            if keys.dtype == ttnn.bfloat8_b and keys.layout == ttnn.TILE_LAYOUT
+            else ttnn.to_layout(keys, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
+        )
         gathered = self.ccl.get_indexer_ring_k_buffer(local_k=local, sp_axis=None)
         start = ttnn.slice(metadata, [0, 0, 0, 1], [1, 1, 1, 2])
         end = ttnn.slice(metadata, [0, 0, 0, 2], [1, 1, 1, 3])

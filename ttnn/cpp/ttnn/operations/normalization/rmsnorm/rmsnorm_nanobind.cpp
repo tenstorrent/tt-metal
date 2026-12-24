@@ -50,6 +50,7 @@ void bind_normalization_rms_norm(nb::module_& mod) {
         Keyword args:
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             epsilon (float): 1e-12.
+            dtype (ttnn.DataType, optional): output data type. Defaults to the input dtype.
             weight (ttnn.Tensor, optional): Defaults to `None`.
             bias (ttnn.Tensor, optional): Defaults to `None`.
             residual_input_tensor (ttnn.Tensor, optional): Defaults to `None`.
@@ -105,7 +106,7 @@ void bind_normalization_rms_norm(nb::module_& mod) {
 
                * - dtype
                  - layout
-               * - BFLOAT16, FLOAT32, BFLOAT8_B (matching input)
+               * - BFLOAT16, FLOAT32, BFLOAT8_B (defaults to input dtype)
                  - TILE
 
         Memory Support:
@@ -134,7 +135,8 @@ void bind_normalization_rms_norm(nb::module_& mod) {
         nb::arg("residual_input_tensor") = nb::none(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("program_config") = nb::none(),
-        nb::arg("compute_kernel_config") = nb::none());
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("dtype") = nb::none());
 }
 
 }  // namespace ttnn::operations::normalization::detail
