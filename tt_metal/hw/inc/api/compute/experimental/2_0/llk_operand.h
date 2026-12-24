@@ -38,9 +38,10 @@ namespace experimental {
  * (stride_tiles). Tile i of the operand is entry_idx + i * stride_tiles. DataflowBuffer::front/back fill all three
  * (bd_base = ring base, so one init covers the whole ring); a raw L1 address is {addr, 0, 1}. entry_idx counts tiles,
  * not DFB entries: front/back scale the entry cursor by the tiles one entry holds (see tile_words).
- * A block form (an op over more than one tile) needs stride_tiles == 1 (LLK_ASSERT): a thread of a STRIDED ring shared
- * by several threads takes one tile per wait and pop with the tile forms. On an ALL ring the stride is 1 and a
- * multi-tile op reads one producer's region.
+ * A block form (an op over more than one tile) needs stride_tiles == 1 (LLK_ASSERT). On a STRIDED side shared by
+ * several threads (stride_tiles > 1) loop the tile forms over the tiles of each wait / reserve; the DFB fixes how many
+ * tiles one wait / reserve takes there (one, or this thread's share of the block when the other side is BLOCKED). On
+ * an ALL ring the stride is 1 and a multi-tile op reads one producer's region.
  *
  * | Param Type | Name         | Description                                             | Type        | Valid Range | Required |
  * |------------|--------------|---------------------------------------------------------|-------------|-------------|----------|
@@ -125,3 +126,15 @@ ALWI bool contiguous([[maybe_unused]] LLKOperand<Format, Shape> op) {
 
 }  // namespace experimental
 }  // namespace ckernel
+
+// Debug check at the start of an op (Quasar LLK-assert builds; no code on Blackhole or without asserts): operand `op`
+// is based where the last init programmed the buffer descriptor of `engine` (UNP0 / UNP1 on the UNPACK thread, PACK0 on
+// the PACK thread). Quasar addresses tiles relative to that base, so an op on another buffer without a re-init would
+// silently read or write the init's buffer.
+#ifdef ARCH_QUASAR
+#define LLK_CHECK_INIT_BASE(TRISC, engine, op)                                                                  \
+    TRISC((ckernel::experimental::llk_detail::tdma_guard_check_base<ckernel::experimental::llk_detail::engine>( \
+        (op).l1_address)))
+#else
+#define LLK_CHECK_INIT_BASE(TRISC, engine, op)
+#endif

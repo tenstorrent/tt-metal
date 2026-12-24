@@ -68,6 +68,8 @@ ALWI void binary_tile(
     static_assert(is_legal_tile_shape(SB), "binary op: illegal tile shape for operand B.");
     static_assert(
         bcast != BroadcastType::NONE || SA == SB, "binary op: operands A and B must have the same tile shape.");
+    LLK_CHECK_INIT_BASE(UNPACK, UNP0, a);
+    LLK_CHECK_INIT_BASE(UNPACK, UNP1, b);
     UNPACK((llk_unpack_AB<LLKOperand<FA, SA>::descriptor, bcast, static_cast<std::uint8_t>(FB)>(
         tile_address(a, itile0), tile_address(b, itile1), bcast_row_idx)));
     MATH((llk_math_eltwise_binary<
@@ -264,8 +266,8 @@ ALWI void mul_tiles(
 /**
  * Block add: Dest[start_idst + i] = A[start_itile0 + i] + B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with add_init.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
- * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
  * |------------|-----------------------------|------------------------------|------------|------------------------------|----------|
@@ -303,8 +305,8 @@ ALWI void add_block(
 /**
  * Block sub: Dest[start_idst + i] = A[start_itile0 + i] - B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with sub_init.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
- * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
  * |------------|-----------------------------|------------------------------|------------|------------------------------|----------|
@@ -342,8 +344,8 @@ ALWI void sub_block(
 /**
  * Block mul: Dest[start_idst + i] = A[start_itile0 + i] * B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with mul_init.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
- * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
  * |------------|-----------------------------|------------------------------|------------|------------------------------|----------|
