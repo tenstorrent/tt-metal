@@ -264,6 +264,8 @@ ALWI void mul_tiles(
 /**
  * Block add: Dest[start_idst + i] = A[start_itile0 + i] + B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with add_init.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
+ * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
  * |------------|-----------------------------|------------------------------|------------|------------------------------|----------|
@@ -289,6 +291,9 @@ ALWI void add_block(
     static_assert(is_legal_tile_shape(AShape), "add_block: illegal tile shape for operand A.");
     static_assert(AShape == BShape, "add_block: operands A and B must have the same tile shape.");
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "add_block: exceeds Dest");
+    LLK_ASSERT(
+        ct_dim * rt_dim == 1 || (detail::contiguous(a) && detail::contiguous(b)),
+        "add_block: contiguous operands only");
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
         add_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
@@ -298,6 +303,8 @@ ALWI void add_block(
 /**
  * Block sub: Dest[start_idst + i] = A[start_itile0 + i] - B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with sub_init.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
+ * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
  * |------------|-----------------------------|------------------------------|------------|------------------------------|----------|
@@ -323,6 +330,9 @@ ALWI void sub_block(
     static_assert(is_legal_tile_shape(AShape), "sub_block: illegal tile shape for operand A.");
     static_assert(AShape == BShape, "sub_block: operands A and B must have the same tile shape.");
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "sub_block: exceeds Dest");
+    LLK_ASSERT(
+        ct_dim * rt_dim == 1 || (detail::contiguous(a) && detail::contiguous(b)),
+        "sub_block: contiguous operands only");
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
         sub_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
@@ -332,6 +342,8 @@ ALWI void sub_block(
 /**
  * Block mul: Dest[start_idst + i] = A[start_itile0 + i] * B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with mul_init.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
+ * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
  * |------------|-----------------------------|------------------------------|------------|------------------------------|----------|
@@ -357,6 +369,9 @@ ALWI void mul_block(
     static_assert(is_legal_tile_shape(AShape), "mul_block: illegal tile shape for operand A.");
     static_assert(AShape == BShape, "mul_block: operands A and B must have the same tile shape.");
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "mul_block: exceeds Dest");
+    LLK_ASSERT(
+        ct_dim * rt_dim == 1 || (detail::contiguous(a) && detail::contiguous(b)),
+        "mul_block: contiguous operands only");
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
         mul_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
