@@ -47,7 +47,7 @@ coexist with `enable_tp` on a 2D mesh (see
 
 ### 2. Wrap the model before creating the optimizer
 
-In your training script (the nano_gpt example does this for you, gated on
+In your training script (`train.py` does this for you, gated on
 `device_config.enable_fsdp`):
 
 ```python
@@ -75,7 +75,7 @@ logits = model(input_tokens, mask)
 loss = ttml.ops.loss.cross_entropy_loss(logits, targets, reduce=ttml.ops.ReduceType.MEAN)
 loss.backward(False)
 
-ttml.sync_gradients(model.parameters())  # no-op on a pure-FSDP mesh
+ttml.sync_gradients(model.parameters())  # managed params are already reduce-scattered; averages only unsharded ones
 optimizer.step()
 ```
 
@@ -93,6 +93,9 @@ def fully_shard(
     shard_dim: Union[int, Literal["auto"]] = "auto",
     mesh_axis: str = "fsdp",
     reshard_after_forward: bool = True,
+    replicate: Sequence[str] = (),
+    *,
+    reduce_dtype: Optional[ttnn.DataType] = None,
 ) -> AbstractModuleBase
 ```
 
@@ -111,9 +114,11 @@ Wraps `module` in place and returns it. After the call:
 | Parameter | Default | Description |
 |---|---|---|
 | `module` | required | An `AbstractModuleBase` instance (block, root model, etc.). |
-| `shard_dim` | `"auto"` | Tensor dim to shard along, or `"auto"`. Auto picks `rank-2` (the typical "first matmul weight dim" for `[1, 1, O, I]` weights), falls back to `rank-1` if `rank-2` is already taken by another mesh axis (e.g. TP) or has size 1. Parameters whose chosen dim is not divisible by the FSDP axis size are skipped with a warning. |
+| `shard_dim` | `"auto"` | Tensor dim to shard along, or `"auto"`. Auto picks `rank-2` (the second-to-last dim, `O` in `[1, 1, O, I]` weights) or `rank-1` (the last dim), preferring whole-tile shards and skipping dims of size 1 or already taken by another mesh axis (e.g. TP). Parameters whose chosen dim is not divisible by the FSDP axis size are skipped with a warning. Parameters whose shards aren't whole tiles are still sharded, with one warning per shape, shard dim and axis size. |
 | `mesh_axis` | `"fsdp"` | Name of the mesh axis to shard across. Must exist on the mesh and have size > 1. Kept distinct from `"dp"` so a 2D mesh `("fsdp", "dp")` cleanly supports hybrid sharded data parallel later. |
 | `reshard_after_forward` | `True` | If `True`, weights are resharded between forward and backward to keep peak memory low; the backward-pre callback re-gathers just in time. If `False`, weights stay gathered between forward and backward — cheaper in CCL but uses more memory. |
+| `replicate` | `()` | Regex patterns of parameters to keep replicated instead of sharding, searched for (`re.search`) in each parameter's dotted name relative to `module`. See [Keeping parameters replicated](#keeping-parameters-replicated). |
+| `reduce_dtype` | `None` | The dtype the backward hook reduce-scatters gradients in: `ttnn.DataType.FLOAT32` sums and averages in fp32 and keeps the mean shard in fp32, so the next micro-batch adds to it in fp32. `None` takes `training_config.precision.reduce_dtype`, which `create_optimizer` stores, when the hook runs, as `ttml.sync_gradients` does. See [Gradient reduction in fp32](MIXED_PRECISION.md#gradient-reduction-in-fp32). |
 
 ### Recommended usage pattern (FSDP2-style root)
 
@@ -131,6 +136,58 @@ is what gives the canonical "one block gathered at a time" memory profile.
 
 You can wrap any other granularity (e.g. only every other block, or just
 the root), but per-block wrapping is the granularity we test against.
+
+### Keeping parameters replicated
+
+Some parameters are too small to shard into whole 32×32 tiles. Their
+`all_gather` and `reduce_scatter` then take ttnn's slow composite path on
+every step. Keeping them replicated skips those CCLs; their gradients are
+just all-reduced once per step.
+
+Each wrapper only examines the parameters it owns, so pass the same
+patterns to every `fully_shard` call, each per-block wrapper as well as the
+root. Passing them to the root alone can't reach parameters inside wrapped
+blocks:
+
+```python
+replicate = [r"(q|k)_norm\.weight$"]
+for block in model.blocks:
+    ttml.fsdp.fully_shard(block, replicate=replicate)
+ttml.fsdp.fully_shard(model, replicate=replicate)
+```
+
+Or set them in `device_config` for the
+[training example](/tt-train/sources/examples/train/train.py) and the
+[GRPO trainer's Qwen3 setup](/tt-train/sources/ttml/ttml/trainers/grpo_trainer/grpo_ttml_model.py):
+
+```yaml
+device_config:
+  enable_fsdp: true
+  mesh_shape: [32, 1]
+  fsdp_replicate_params: ["q_norm.weight", "k_norm.weight"]
+```
+
+A tied parameter is kept replicated if a pattern matches any of its names,
+and outer wrappers then leave it alone. A parameter already sharded on the
+FSDP axis (e.g. by a TP-style mapper) can't be kept replicated, so matching
+it raises.
+
+The run logs how many parameters were kept replicated and warns about
+patterns that matched nothing. `ttml.fsdp.replicated_parameters(model)`
+lists them.
+
+On Qwen3-0.6B at FSDP 8, replicating the q/k norms cut step time by 9%
+(278.6 → 253.3 ms).
+
+**Cost.** Every device holds the full parameter, its gradient and its
+optimizer state. For small parameters that's negligible: Qwen3-32B's 128
+q/k norms take ~4 MiB per device instead of ~1 MiB. Don't replicate large
+matrices or embeddings.
+
+**Gradient sync.** Each FSDP rank sees different data, so the training loop
+must average replicated gradients over the FSDP axis with
+`ttml.sync_gradients(model.parameters())`, which covers DDP, FSDP and HSDP.
+It skips sharded parameters, so one call covers the whole model. `SFTTrainer` and `GRPOTrainer` already do this.
 
 ---
 
@@ -171,10 +228,10 @@ FSDP splits the model state across `axis_size` ranks, then "unshards"
                         ┌───────────────────────────────────┐
                         │  backward_pre (autograd callback) │
                         │   - re-gather m_value             │
-                        │   - if m_grad initialized (i.e.   │
-                        │     carry-over from a previous    │
-                        │     micro-batch backward),        │
-                        │     all-gather it too             │
+                        │   - if m_grad initialized (the    │
+                        │     shard a previous micro-batch  │
+                        │     left), set it aside and       │
+                        │     drop m_grad                   │
                         └───────────────────────────────────┘
                                        │
                           module's internal backward closures run
@@ -182,12 +239,15 @@ FSDP splits the model state across `axis_size` ranks, then "unshards"
                                        ▼
                         ┌───────────────────────────────────┐
                         │  backward_post (autograd callback)│
-                        │   - reduce_scatter(m_grad)        │
+                        │   - m_value = local shard,        │
+                        │     deallocate gathered weight    │
+                        │   - cast m_grad to fp32 if the    │
+                        │     sum runs in fp32              │
+                        │   - reduce_scatter(m_grad),       │
+                        │     deallocate gathered grad      │
                         │   - mean over axis_size           │
-                        │   - m_value = local shard         │
-                        │   - m_grad  = local-shard grad    │
-                        │   - deallocate gathered weight    │
-                        │     and gathered grad             │
+                        │   - m_grad  = local-shard grad,   │
+                        │     plus the set-aside shard      │
                         └───────────────────────────────────┘
                                        │
                             optimizer.step() runs against shards
@@ -231,21 +291,64 @@ host-roundtrip:
 
 ### Gradient sync
 
-`ttml.sync_gradients(model.parameters(), axis_names=("dp",))` continues to
-work exactly like in DDP. For pure-FSDP runs (no `"dp"` axis on the mesh)
-it is a no-op: gradients have already been reduce-scattered in
-`backward_post`. For a hybrid mesh (`"fsdp"` and `"dp"`), each parameter
-is filtered per-axis: FSDP-sharded params skip the `"fsdp"` axis (already
-reduce-scattered) but still all-reduce on the `"dp"` axis (replicated
-across DP groups). The same call covers both cases, no rewrites needed.
+Call `ttml.sync_gradients(model.parameters())`, as `SFTTrainer` and
+`GRPOTrainer` do. Axes missing from the mesh are skipped, so the same call
+works for DDP, FSDP and HSDP. Each parameter is filtered per axis:
+
+- A parameter skips every axis its own label shards it on. That covers
+  FSDP-sharded parameters on `"fsdp"`, since `backward_post` already
+  reduce-scattered their gradients; under HSDP they still all-reduce over
+  `"dp"`. It also covers a parameter its model shards on `"dp"`, such as
+  MoE experts placed on that axis.
+- Replicated parameters (from `replicate=`, or ones that couldn't be
+  sharded) all-reduce over both axes.
+
+After the average, `sync_gradients` sums the gradients of parameters marked
+with `ttml.parallel.mark_partial` across the axes they are partial on, such
+as the sequence-parallel norms over `"tp"`.
 
 ## Gradient accumulation
 
-`fully_shard` supports `gradient_accumulation_steps > 1`. The
-`backward_pre` hook auto-detects accumulation by checking
-`is_grad_initialized()`; if it is, it gathers gradients.
-Note: if `gradient_accumulation_steps == 1`, gradients are destroyed at the end of the step,
-and created lazily in the backward pass. This removes the need for gradient all-gathering.
+`fully_shard` supports `gradient_accumulation_steps > 1`. The gradient
+summed over the micro-batches stays sharded the whole time, as in
+PyTorch's FSDP2:
+
+- `backward_pre` finds the mean shard the previous micro-batch's
+  `backward_post` left (`is_grad_initialized()`), sets it aside and drops
+  the gradient, so the module's backward builds a new full-size one.
+- `backward_post` reduce-scatters the new gradient as usual and adds its
+  mean to the set-aside shard with `add_grad`, which sums in fp32 when the
+  shard is fp32 or `precision.reduce_dtype` is `float32` (see
+  [fp32 gradient accumulation](MIXED_PRECISION.md#fp32-gradient-accumulation)).
+- A parameter that a micro-batch's backward doesn't reach keeps its shard.
+
+So no collective is spent on the accumulated gradient, and no device holds
+it at full size. The math is the same as adding the micro-batches'
+gradients before one reduce-scatter; the additions run in another order,
+so the results differ in the last bits.
+
+With `gradient_accumulation_steps == 1` the optimizer's `zero_grad()`
+drops the gradients at the end of each step, so there is nothing to set
+aside.
+
+## Gradient checkpointing (memory-efficient runner)
+
+With `runner_type: memory_efficient`, each block's forward runs twice:
+once without gradients, keeping only the block's input, and again inside
+the backward, to rebuild the activations the block's backward needs.
+Both forwards all-gather the block's weights. The block's backward follows
+the second forward at once, so the wrapped forward keeps the weights it
+gathered for it, and `backward_pre` finds them gathered. Each weight is
+all-gathered twice per micro-batch, as without checkpointing, instead of
+three times. The backward would gather the weights anyway, so with one FSDP
+unit per checkpointed block, as `train.py` and the GRPO trainer wrap
+models, this costs no memory. Units nested inside one checkpointed block
+stay gathered together from the recompute until each one's backward.
+
+The wrapped forward tells the second run by
+`AutoContext.is_backward_in_progress()`, which is true while
+`Tensor.backward()` runs, a backward started inside it included: a forward
+run with gradients enabled while a backward is in progress is a recompute.
 
 ---
 
@@ -296,7 +399,7 @@ In this layout:
 - During backward:
   - The FSDP backward-post hook reduce-scatters grads across the
     `"fsdp"` axis (size F) — same as pure FSDP.
-  - `ttml.sync_gradients(params, axis_names=("dp", "fsdp"))` then runs
+  - `ttml.sync_gradients(params)` then runs
     a per-param filter: FSDP-managed grads skip the `"fsdp"` axis
     (already reduce-scattered) but all-reduce across `"dp"` to average
     each shard over DP replicas. Any non-FSDP / replicated parameter
@@ -317,14 +420,15 @@ In this layout:
   elementwise; running it on a shard would produce a different result
   than running it on the full weight. The constructor errors out if any
   parameter is sharded.
-- **`clip_grad_norm`** raises under FSDP for the same reason it raises
-  under TP: the per-rank L2 norm isn't the global norm. A
-  sharding-aware clip is on the TODO list.
-- **Parameters on the chosen shard dim with size 1** (e.g. RMSNorm
-  `gamma` shaped `[1, 1, 1, F]` with `shard_dim` 2) are skipped
-  with a warning rather than sharded. They stay replicated. For the
-  small norm-style parameters this is the right behavior. If `shard_dim`
-  is set to `auto`, it will try to shard on dim 2, and then dim 3 before skipping.
+- **`clip_grad_norm`** gives the norm of the whole model under FSDP,
+  HSDP and TP: it adds up each sharded gradient's sum of squares over
+  the mesh axes its parameter is sharded on and counts a replicated
+  gradient once. Call it after `ttml.sync_gradients`, as `SFTTrainer`
+  and `GRPOTrainer` do, so that replicated gradients already match. On a
+  mesh with devices on other hosts it takes only replicated gradients
+  (DDP across hosts) for now.
+- **Parameters with no usable or divisible shard dim** (e.g. a `[1, 1, 1, 1]`
+  scalar) stay replicated, with a warning.
 
 ---
 
@@ -334,8 +438,9 @@ In this layout:
   wrapped module. Useful to manually inspect a parameter's full value
   outside the training loop.
 - **`ttml.fsdp.is_fsdp_managed(param.tensor)`** returns `True` for any
-  parameter `fully_shard` has touched. The marker is what
-  `sync_gradients` uses to decide which axes to skip per parameter.
+  parameter `fully_shard` has touched. `average_gradients`, and so
+  `sync_gradients`, doesn't read this marker: for each parameter it skips
+  the axes the value's topology label says it is sharded on.
 
 ---
 
@@ -343,12 +448,6 @@ In this layout:
 
 These are known to be incomplete pieces of the FSDP prototype, in
 roughly the order I'd tackle them:
-
-- [ ] **Remove extra AG in FSDP with `RunnerType.MemoryEfficient`.**
-  The memory-efficient block runner re-runs the block forward inside backward (gradient
-  checkpointing). FSDP's hook placement makes it so that we all-gather and reshard weights on the second
-  forward, and then immediately all-gather and reshard on the backward, which is quite foolish since
-  we could just keep weights from the second forward AG.
 
 - [ ] **Add prefetching / CCL-compute overlap.** The hook architecture is
   designed for this — each FSDPState already knows its neighbors via
@@ -359,10 +458,6 @@ roughly the order I'd tackle them:
       instead of issuing a fresh gather.
     - Symmetric on backward: `backward_pre` of block `i` triggers async
       gather for block `i-1`.
-
-- [ ] **Sharding-aware `clip_grad_norm`.** Square the per-rank shard
-  grads, all-reduce the squared-sums on the FSDP axis, take the global
-  sqrt, then scale per-rank shards by `min(1, max_norm / global_norm)`.
 
 - [ ] **Lazy init.** The
   current host-roundtrip path is correct but spends ~`num_devices * total_params`

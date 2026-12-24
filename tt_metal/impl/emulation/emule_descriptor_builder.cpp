@@ -7,6 +7,7 @@
 // silicon's extraction 1:1 so the POD carries exactly what silicon feeds. Every consumer
 // (program_model / kernel_defines / metal2_emit / device_map / cb_dfb_setup) reads this POD.
 
+#include <filesystem>
 #include "emule_descriptor_builder.hpp"
 
 #include <optional>
@@ -28,16 +29,27 @@
 #include "emule_device_map.hpp"              // NOC_NODE_ID_BITS
 #include "emule_tile_geometry.hpp"           // resolve_tile_geometry, ResolvedTileGeometry
 #include "host_sanitizers.hpp"               // emule_asan_enabled (host ASAN master switch)
+#include "jit_build/build_env_manager.hpp"   // BuildEnvManager (kernel build-env defines)
 #include "jit_build/jit_build_settings.hpp"  // NamedCTArgNamespaces, NamedRuntimeArgNamespaces
-#include <tt-metalium/kernel_types.hpp>      // DataMovementConfig/ComputeConfig, DataMovementProcessor
+#include "jit_build/genfiles.hpp"            // jit_build_genfiles_descriptors
+#include "jit_build/jit_build_options.hpp"   // JitBuildOptions
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <unistd.h>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>  // DataMovementConfig/ComputeConfig, DataMovementProcessor
 
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/face_geometry.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tile.hpp>
+#include <tt-metalium/mesh/allocator.hpp>  // Allocator: device->allocator() bank queries below
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/data_formats/face_geometry.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt_stl/assert.hpp>
+#include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>         // is_2d_fabric_config
-#include <tt-metalium/experimental/fabric/control_plane.hpp>  // get_fabric_node_id_from_physical_chip_id
+#include "tt_metal/fabric/control_plane.hpp"  // get_fabric_node_id_from_physical_chip_id
 
 namespace tt_emule {
 
@@ -80,6 +92,43 @@ ProcIdList compute_proc_ids_and_thread_count(
         out.proc_ids.push_back(static_cast<uint8_t>(kernel.get_kernel_processor_type(0)));
     }
     return out;
+}
+
+// The kernel's chlkc_descriptors.h as a silicon build generates it (Program::compile's prep_kernel), from its DFBs.
+// prep_kernel also applies set_cb_data_fmt_and_tile; a Quasar compute kernel has no legacy CBs, so that adds nothing.
+std::string generate_chlkc_descriptors(detail::ProgramImpl& impl, IDevice& device, Kernel& kernel) {
+    const auto& env = MetalContext::instance(impl.get_context_id())
+                          .build_env_manager()
+                          .get_device_build_env(device.build_id())
+                          .build_env;
+    JitBuildOptions options(env);
+    kernel.set_build_options(options);
+    impl.set_dfb_data_fmt_and_tile(kernel.logical_coreranges(), options);
+    // A directory of its own per call (mkdtemp): the same kernel compiled for two devices at once must not share,
+    // and then delete, one scratch path.
+    std::string dir = (std::filesystem::temp_directory_path() / "tt_emule_chlkc_XXXXXX").string();
+    TT_FATAL(
+        ::mkdtemp(dir.data()) != nullptr,
+        "emule: cannot create a scratch directory for kernel {}'s chlkc_descriptors.h: {}",
+        kernel.name(),
+        std::strerror(errno));
+    // Removes the directory however this returns, including when generation throws.
+    struct RemoveDir {
+        const std::string& dir;
+        ~RemoveDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+            if (ec) {
+                log_warning(tt::LogMetal, "emule: cannot remove scratch directory {}: {}", dir, ec.message());
+            }
+        }
+    } remove_dir{dir};
+    options.path = dir + "/";
+    jit_build_genfiles_descriptors(env, options);
+    std::ifstream in(options.path + "chlkc_descriptors.h");
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    TT_FATAL(!text.empty(), "emule: no chlkc_descriptors.h generated for kernel {}", kernel.name());
+    return text;
 }
 
 }  // namespace
@@ -188,7 +237,12 @@ static void fill_core_state(Program& program, EmuleProgramDescriptor& pd) {
                     continue;
                 }
                 CbDescriptor cd;
-                cd.address = cb->address();
+                // A compile (fast dispatch, or slow dispatch's eager compile) builds the descriptor before allocation;
+                // address_valid says so, and tt-emule refuses a launch from such a descriptor.
+                cd.address = cb->is_allocated() ? cb->address() : 0;
+#ifdef TT_EMULE_CB_DESCRIPTOR_HAS_ADDRESS_VALID
+                cd.address_valid = cb->is_allocated();
+#endif
                 cd.total_size = cb->size();
                 cd.globally_allocated = cb->globally_allocated();
                 cd.creation_index = cb_creation_index.at(cb.get());
@@ -262,26 +316,37 @@ static void fill_core_state(Program& program, EmuleProgramDescriptor& pd) {
 }
 
 EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device) {
-    (void)device;                 // kept for signature symmetry with build_soc_view; this half is program-only
     auto& impl = program.impl();  // non-const: get_kernels/get_kernel_groups/get_program_config_sizes
-    const auto& hw = MetalContext::instance().hal();
     auto& metal_context = MetalContext::instance(impl.get_context_id());
+    const auto& hw = metal_context.hal();
+    const tt::ARCH arch = metal_context.get_cluster().arch();
     const auto& rtoptions = MetalEnvAccessor(metal_context.get_env()).impl().get_rtoptions();
     std::string quasar_arch_include;
-    if (metal_context.get_cluster().arch() == tt::ARCH::QUASAR && !rtoptions.get_quasar_arch_variant().empty()) {
-        quasar_arch_include =
-            rtoptions.get_root_dir() + "tt_metal/tt-llk/tt_llk_quasar/arch/" + rtoptions.get_quasar_arch_variant();
+    if (arch == tt::ARCH::QUASAR) {
+        auto variant = metal_context.get_cluster().get_quasar_ip_variant();
+        const std::string lower_variant = [&]() {
+            std::string result = std::string(enchantum::to_string(variant));
+            std::transform(result.begin(), result.end(), result.begin(), ::tolower);
+            return result;
+        }();
+        const std::string dir = rtoptions.get_root_dir() + "tt_metal/tt-llk/tt_llk_quasar/arch/" + lower_variant;
+        if (std::filesystem::is_directory(dir)) {
+            quasar_arch_include = dir;
+        }
     }
 
     EmuleProgramDescriptor pd;
     pd.config.context_id = static_cast<uint32_t>(impl.get_context_id().get());
     pd.config.asan_enabled = tt::tt_metal::emule::emule_asan_enabled();
+    pd.config.build_env_defines =
+        metal_context.build_env_manager().get_device_build_env(device->build_id()).build_env.get_defines();
 
     // Per (programmable core type, logical core) -> the kernels placed there with resolved launch
     // offsets + unique RTA; stitched into each CoreDescriptor below. pct is part of the key because a
     // worker and an ethernet core can share a logical (x,y) and must not merge their kernels.
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::vector<CoreKernel>> core_kernels;
 
+    [[maybe_unused]] bool build_state_defines_copied = false;
     const uint32_t pct_count = hw.get_programmable_core_type_count();
     for (uint32_t pct = 0; pct < pct_count; ++pct) {
         pd.config.sem_offset.push_back(impl.get_program_config(pct).sem_offset);
@@ -318,6 +383,42 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
                 }
             });
             k.process_defines([&kd](const std::string& dk, const std::string& dv) { kd.defines[dk] = dv; });
+            // The defines jit_build adds to every kernel build from its build state. They are the same for every
+            // build state, so tt-emule gets them once and picks what it implements.
+            auto build_state_recipe = [&]() {
+                return metal_context.build_env_manager()
+                    .get_kernel_build_state(
+                        device->build_id(),
+                        hw.get_programmable_core_type_index(k.get_kernel_programmable_core_type()),
+                        enchantum::to_underlying(k.get_kernel_processor_class()),
+                        k.get_kernel_processor_type(0))
+                    .export_target_recipe(nullptr);
+            };
+#ifdef TT_EMULE_PROGRAM_CONFIG_HAS_BUILD_STATE_DEFINES
+            if (!build_state_defines_copied) {
+                for (const auto& flag : build_state_recipe().defines) {
+                    pd.config.build_state_defines += flag + " ";
+                }
+                build_state_defines_copied = true;
+            }
+#else
+            for (const auto& flag : build_state_recipe().defines) {
+                for (const std::string_view name : {"DISPATCH_MESSAGE_ADDR", "FDS_SIGNALLING"}) {
+                    const std::string prefix = "-D" + std::string(name);
+                    if (flag.starts_with(prefix) && (flag.size() == prefix.size() || flag[prefix.size()] == '=')) {
+                        kd.defines[std::string(name)] =
+                            flag.size() == prefix.size() ? "" : flag.substr(prefix.size() + 1);
+                    }
+                }
+            }
+#endif
+            if (!k.get_full_kernel_name().empty()) {
+                kd.elf_paths = k.elf_paths_by_processor_index(
+                    *device,
+                    metal_context.build_env_manager()
+                        .get_device_build_env(device->build_id())
+                        .build_env.get_out_kernel_root_path());
+            }
             if (!quasar_arch_include.empty()) {
                 kd.include_paths.insert(kd.include_paths.begin(), quasar_arch_include);
             }
@@ -332,22 +433,57 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
                     kd.fp32_dest_acc_en = cc->fp32_dest_acc_en;
                     kd.dst_full_sync_en = cc->dst_full_sync_en;
                     kd.math_fidelity = static_cast<uint32_t>(cc->math_fidelity);
+                    for (const auto m : cc->unpack_to_dest_mode) {
+                        kd.unpack_to_dest_mode.push_back(static_cast<uint8_t>(m));
+                    }
                 } else if (const auto* qc = std::get_if<experimental::quasar::QuasarComputeConfig>(&cfg)) {
                     // Quasar carries the same compute scalars on its own config type.
                     kd.has_compute_config = true;
                     kd.fp32_dest_acc_en = qc->fp32_dest_acc_en;
                     kd.dst_full_sync_en = qc->dst_full_sync_en;
                     kd.math_fidelity = static_cast<uint32_t>(qc->math_fidelity);
+                    for (const auto m : qc->unpack_to_dest_mode) {
+                        kd.unpack_to_dest_mode.push_back(static_cast<uint8_t>(m));
+                    }
                 }
             }
             {
-                // COMPILE_FOR_* selection index + the PROCESSOR_INDEX define value (collect_kernels).
+                // COMPILE_FOR_* selection index + the PROCESSOR_INDEX define value (collect_kernels). An ethernet
+                // kernel is data movement on its own core type (EthernetKernel is not a DataMovementKernel).
                 auto* dm_kernel = dynamic_cast<DataMovementKernel*>(&k);
-                kd.is_data_movement = (dm_kernel != nullptr);
+                auto* eth_kernel = dynamic_cast<EthernetKernel*>(&k);
+                auto* de_kernel = dynamic_cast<experimental::quasar::DispatchEngineKernel*>(&k);
+                kd.is_data_movement = (dm_kernel != nullptr || eth_kernel != nullptr || de_kernel != nullptr);
                 uint32_t proc_type_idx = 0;
-                if (!kd.is_compute && dm_kernel != nullptr &&
+                if (dm_kernel != nullptr &&
                     std::get<DataMovementConfig>(dm_kernel->config()).processor == DataMovementProcessor::RISCV_1) {
                     proc_type_idx = 1;
+                }
+                if (de_kernel != nullptr) {
+                    proc_type_idx = de_kernel->get_kernel_processor_type(0);
+                    kd.dm_processor = proc_type_idx;
+                }
+                if (eth_kernel != nullptr) {
+                    const auto processor = std::get<EthernetConfig>(eth_kernel->config()).processor;
+                    kd.dm_processor = static_cast<uint32_t>(processor);
+                    proc_type_idx = static_cast<uint32_t>(processor);
+                }
+                if (eth_kernel != nullptr || de_kernel != nullptr) {
+                    // Silicon's JIT takes an ethernet or dispatch-engine build's per-RISC macros (COMPILE_FOR_ERISC,
+                    // COMPILE_FOR_DISPATCH_ENGINE, ...) from HAL.
+                    for (const auto& define : hw.get_jit_build_query().defines(
+                             {false,
+                              k.get_kernel_programmable_core_type(),
+                              HalProcessorClassType::DM,
+                              proc_type_idx,
+                              rtoptions})) {
+                        const auto eq = define.find('=');
+                        const std::string name = define.substr(0, eq);
+                        if (name == "PROCESSOR_INDEX" || name == "PROGRAMMABLE_CORE_TYPE") {
+                            continue;  // collect_kernels sets these for every kernel
+                        }
+                        kd.defines[name] = eq == std::string::npos ? "1" : define.substr(eq + 1);
+                    }
                 }
                 kd.compile_processor_index = hw.get_processor_index(
                     k.get_kernel_programmable_core_type(), k.get_kernel_processor_class(), proc_type_idx);
@@ -359,46 +495,77 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
                 kd.proc_ids.assign(procs.proc_ids.begin(), procs.proc_ids.end());
                 kd.num_threads = procs.num_threads;
                 kd.is_quasar_compute = kd.is_compute && (qck != nullptr);
+                kd.rvv_enabled = k.get_rvv_enabled();
+            }
+            if (kd.is_quasar_compute) {
+                kd.chlkc_descriptors = generate_chlkc_descriptors(impl, *device, k);
             }
             // Metal 2.0 binding handles (mirror build_metal2_snapshot).
             kd.bindings.is_metal2 = k.is_metal2_kernel();
             kd.bindings.rta_names = k.get_runtime_arg_names();
             kd.bindings.crta_names = k.get_common_runtime_arg_names();
-            k.process_dataflow_buffer_binding_handles([&kd](
+            k.process_dataflow_buffer_binding_handles([&kd, arch](
                                                           const std::string& name,
                                                           uint16_t id,
                                                           bool is_relay,
                                                           uint8_t pipe,
-                                                          const std::optional<LLKMetadata>& llk) {
+                                                          const std::optional<LLKMetadata>& llk,
+                                                          uint8_t pap,
+                                                          uint8_t cap,
+                                                          uint8_t /*trisc_roles*/) {
                 kd.bindings.dfb.push_back(
-                    DfbBinding{name, id, is_relay, pipe, llk ? serialize_llk_metadata(*llk) : ""});
+                    DfbBinding{name, id, is_relay, pipe, llk ? serialize_llk_metadata(*llk, arch) : "", pap, cap});
             });
             k.process_semaphore_binding_handles(
                 [&kd](const std::string& name, uint16_t id, auto scope, uint32_t harts) {
                     kd.bindings.sem.push_back(
                         SemBinding{name, id, static_cast<tt_emule::SemScope>(static_cast<uint8_t>(scope)), harts});
                 });
-            k.process_tensor_binding_handles([&kd](
+            k.process_tensor_binding_handles([&kd, arch](
                                                  const std::string& name,
                                                  uint32_t cta_off,
-                                                 uint32_t addr_crta_off,
+                                                 bool is_per_node,
+                                                 uint32_t addr_offset,
                                                  uint32_t /*num_rt*/,
                                                  const LLKMetadata& llk) {
                 // num_rt needs no handling: crta_vararg_offset (below) already counts those words.
-                kd.bindings.tensor.push_back(TensorBinding{name, cta_off, addr_crta_off, serialize_llk_metadata(llk)});
+                kd.bindings.tensor.push_back(
+                    TensorBinding{name, cta_off, addr_offset, serialize_llk_metadata(llk, arch), is_per_node});
             });
             k.process_prefetcher_pipe_binding_handles([&kd](const std::string& name, uint8_t prefetcher_pipe_id) {
                 kd.bindings.prefetcher_pipe.push_back(PrefetcherPipeBinding{name, prefetcher_pipe_id});
             });
-            k.process_scratchpad_binding_handles([&kd](
+            k.process_scratchpad_binding_handles([&kd, arch](
                                                      const std::string& name,
                                                      uint32_t size_bytes,
                                                      uint32_t addr_crta_word,
                                                      const std::optional<LLKMetadata>& llk) {
                 kd.bindings.scratch.push_back(
-                    ScratchBinding{name, size_bytes, addr_crta_word, llk ? serialize_llk_metadata(*llk) : ""});
+                    ScratchBinding{name, size_bytes, addr_crta_word, llk ? serialize_llk_metadata(*llk, arch) : ""});
             });
+            k.process_global_semaphore_binding_handles([&kd](const std::string& name, uint32_t addr_crta_word) {
+                kd.bindings.global_sem.push_back(GlobalSemBinding{name, addr_crta_word});
+            });
+            k.process_fabric_connection_binding_handles(
+                [&kd](const std::string& name, uint32_t rta_word, uint32_t num_targets) {
+                    kd.bindings.fabric_connection.push_back(FabricConnectionBinding{name, rta_word, num_targets});
+                });
             kd.bindings.crta_vararg_offset = k.get_crta_layout().vararg_section_offset;
+            kd.bindings.rta_vararg_offset = k.get_rta_layout().vararg_section_offset;
+            {
+                const KernelArrayArgs& arrays = k.get_array_args();
+                for (const auto& a : arrays.runtime) {
+                    kd.bindings.array_args.runtime.push_back(ArrayArg{a.name, a.word_offset, a.size});
+                }
+                for (const auto& a : arrays.common_runtime) {
+                    kd.bindings.array_args.common_runtime.push_back(ArrayArg{a.name, a.word_offset, a.size});
+                }
+                kd.bindings.array_args.compile_time = arrays.compile_time;
+            }
+            k.process_tensor_binding_sequences([&kd](const std::string& name, const std::vector<std::string>& members) {
+                kd.bindings.tensor_sequences.push_back(TensorBindingSequence{name, members});
+            });
+            kd.bindings.compile_time_vararg_count = k.get_compile_time_vararg_count();
             for (const auto& r : k.core_range_set().ranges()) {
                 kd.core_ranges.push_back(
                     {static_cast<uint32_t>(r.start_coord.x),
@@ -453,6 +620,8 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
                             auto rta = kc.rta_offset()[processor_index];
                             ck.rta_offset = rta.rta_offset();
                             ck.crta_offset = rta.crta_offset();
+                            ck.remote_cb_offset = static_cast<uint16_t>(kc.remote_cb_offset());
+                            ck.min_remote_cb_start_index = static_cast<uint32_t>(kc.min_remote_cb_start_index());
                         }
                         const tt::tt_metal::CoreCoord lc(x, y);
                         if (k.cores_with_runtime_args().count(lc) != 0) {

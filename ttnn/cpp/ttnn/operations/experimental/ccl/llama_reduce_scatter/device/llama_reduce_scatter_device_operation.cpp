@@ -9,7 +9,8 @@
 #include "llama_reduce_scatter_device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include <tt-metalium/work_split.hpp>
+#include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
+#include <tt-metalium/utils/work_split.hpp>
 
 namespace ttnn::operations::experimental::ccl {
 
@@ -25,6 +26,7 @@ void LlamaReduceScatterDeviceOperation::validate_on_program_cache_miss(
         "ring_devices must be 4 or 2, got {}",
         attributes.ring_devices);
     TT_FATAL(attributes.cross_device_semaphore.has_value(), "Cross device semaphore is not present");
+    TT_FATAL(attributes.num_links > 0, "num_links must be greater than 0");
 
     TT_FATAL(input_tensor.shard_spec().has_value(), "input_tensor must have a shard spec");
     TT_FATAL(
@@ -114,6 +116,16 @@ LlamaReduceScatterDeviceOperation::tensor_return_value_t LlamaReduceScatterDevic
 
     auto tensor = create_device_tensor(output_spec, tensor_args.input_tensor.device());
     return tensor;
+}
+
+std::vector<tt::tt_metal::TensorTopology> LlamaReduceScatterDeviceOperation::compute_output_topologies(
+    const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    // The output holds this device's `dim` slice of the sum along `cluster_axis`: Shard{dim} on the cluster axis, the
+    // input's placement on the other axis. The intermediate packet buffer is caller-owned scratch outside the return
+    // value. With no honest label (nullopt, already reported) the output keeps the input's label.
+    const auto output_topology = ttnn::operations::ccl::common::reduce_scatter_output_topology(
+        tensor_args.input_tensor, attributes.cluster_axis, static_cast<int32_t>(attributes.dim));
+    return {output_topology.value_or(tensor_args.input_tensor.tensor_topology())};
 }
 
 }  // namespace ttnn::operations::experimental::ccl

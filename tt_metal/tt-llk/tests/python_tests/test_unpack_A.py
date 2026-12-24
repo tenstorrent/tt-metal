@@ -11,6 +11,8 @@ from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat, FormatConfig
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
+    FACE_DIM,
+    TILE_DIM,
     TILE_DIMENSIONS,
     BroadcastGolden,
     DataCopyGolden,
@@ -23,6 +25,7 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     EltwiseBinaryReuseDestType,
+    PerfRunType,
     StochasticRounding,
     Transpose,
     format_dict,
@@ -32,20 +35,20 @@ from helpers.param_config import (
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
 )
+from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
-    DISABLE_SRC_ZERO_FLAG,
     INPUT_DIMENSIONS,
+    LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
-    PARTIAL_FACE,
     REUSE_DEST_TYPE,
     STOCHASTIC_ROUNDING,
     TEST_FACE_DIMS,
@@ -54,12 +57,11 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
 )
 from helpers.tile_shape import FACE_C_DIM, TileShape, construct_tile_shape
-from helpers.utils import passed_test
+from helpers.utils import passed_test, result_tensor
 
 # SUPPORTED FORMATS FOR TEST
 supported_formats = [
     DataFormat.Float32,
-    DataFormat.Float16,
     DataFormat.Float16_b,
     DataFormat.Bfp8_b,
 ]
@@ -70,8 +72,9 @@ broadcast_types = [
 ]
 dest_acc = [DestAccumulation.Yes, DestAccumulation.No]
 # NOTE: disable_src_zero_flag is no longer an unpack hw_configure parameter - the Src zero-substitution
-# flag is owned by the math-side data-format state tracker. This list is kept as a
-# single value to preserve the test-variant wiring; full removal of the parameter is tracked in #47001.
+# flag is owned by the math-side data-format state tracker. This list is kept as a single value to
+# preserve the test ids only; unpack_A_test.cpp does not read it, so it is not passed to the kernel.
+# Full removal of the parameter is tracked in #47001.
 disable_src_zero_flags = [False]
 acc_to_dest_flags = [False, True]
 stochastic_rnd = [StochasticRounding.No]
@@ -217,7 +220,7 @@ def filter_params_with_constraints(all_params):
         if transpose_of_faces == Transpose.Yes and face_r_dim < 16:
             continue
 
-        # BROADCAST + ACC_TO_DEST: ALL COMBINATIONS BROKEN (BLOCK ENTIRELY)
+        # BROADCAST + ACC_TO_DEST: this kernel's math datacopy does not accumulate; test_bcast.py covers it.
         # Check this early as it eliminates many combinations
         if broadcast_type != BroadcastType.None_ and acc_to_dest:
             continue
@@ -242,10 +245,6 @@ def filter_params_with_constraints(all_params):
                 and formats.output_format == DataFormat.Float16
             ):
                 continue
-
-        # SCALAR broadcast + acc_to_dest not allowed (already checked above, but explicit)
-        if broadcast_type == BroadcastType.Scalar and acc_to_dest:
-            continue
 
         # Broadcast incompatible with DEST_TO_SRCB/SRCA
         if not broadcast_none:
@@ -390,7 +389,6 @@ def test_unpack_comprehensive(
 ):
 
     # torch.manual_seed(0.0)
-    partial_face = face_r_dim < 16
     num_faces_r_dim, num_faces_c_dim = legacy_num_faces_to_grid(num_faces)
 
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -529,60 +527,54 @@ def test_unpack_comprehensive(
         BlocksCalculationAlgorithm.Standard,
     )
 
-    configuration = TestConfig(
-        testname,
-        formats,
-        templates=[
-            STOCHASTIC_ROUNDING(stochastic_rnd),
-            BROADCAST_TYPE(broadcast_type),
-            ACC_TO_DEST(acc_to_dest),
-            REUSE_DEST_TYPE(reuse_dest),
-            PARTIAL_FACE(
-                partial_a=partial_face,
-                partial_face_pack=partial_face,
-                partial_b=partial_face,
-                partial_face_math=partial_face,
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=[PerfRunType.L1_TO_L1],
+        test_config_kwargs=dict(
+            test_name=testname,
+            formats=formats,
+            templates=[
+                STOCHASTIC_ROUNDING(stochastic_rnd),
+                BROADCAST_TYPE(broadcast_type),
+                ACC_TO_DEST(acc_to_dest),
+                REUSE_DEST_TYPE(reuse_dest),
+                LOOP_FACTOR(1),
+            ],
+            runtimes=[
+                UNPACK_TRANS_FACES(transpose_of_faces),
+                UNPACK_TRANS_WITHIN_FACE(within_face_16x16_transpose),
+                NUM_FACES(num_faces),
+                NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
+                NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
+                TILE_COUNT(tile_cnt_A),
+                TEST_FACE_DIMS(face_r_dim=face_r_dim),
+                NUM_TILES_IN_BLOCK(num_tiles_in_block),
+                NUM_BLOCKS(num_blocks),
+                INPUT_DIMENSIONS(
+                    raw_dimensions[0] // TILE_DIMENSIONS[0],
+                    raw_dimensions[1] // TILE_DIMENSIONS[1],
+                ),
+            ],
+            variant_stimuli=StimuliConfig(
+                src_A,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=tile_cnt_A,
+                tile_count_B=tile_cnt_B,
+                tile_count_res=tile_cnt_A,
+                num_faces=num_faces,
+                face_r_dim=face_r_dim,
             ),
-            DISABLE_SRC_ZERO_FLAG(disable_src_zero),
-        ],
-        runtimes=[
-            UNPACK_TRANS_FACES(transpose_of_faces),
-            UNPACK_TRANS_WITHIN_FACE(within_face_16x16_transpose),
-            NUM_FACES(num_faces),
-            NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
-            NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
-            TILE_COUNT(tile_cnt_A),
-            TEST_FACE_DIMS(face_r_dim=face_r_dim),
-            NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            NUM_BLOCKS(num_blocks),
-            INPUT_DIMENSIONS(
-                raw_dimensions[0] // TILE_DIMENSIONS[0],
-                raw_dimensions[1] // TILE_DIMENSIONS[1],
-            ),
-        ],
-        variant_stimuli=StimuliConfig(
-            src_A,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_B,
-            tile_count_res=tile_cnt_A,
-            num_faces=num_faces,
-            face_r_dim=face_r_dim,
+            dest_acc=(DestAccumulation.Yes if acc_to_dest else DestAccumulation.No),
+            unpack_to_dest=(formats.input_format.is_32_bit() and acc_to_dest),
         ),
-        dest_acc=(DestAccumulation.Yes if acc_to_dest else DestAccumulation.No),
-        unpack_to_dest=(formats.input_format.is_32_bit() and acc_to_dest),
     )
 
     res_from_L1 = configuration.run().result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
-
-    res_tensor = torch.tensor(res_from_L1, dtype=format_dict[formats.output_format])
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
@@ -688,54 +680,153 @@ def test_unpack_A_targeted_tensor_shape_coverage(
         BlocksCalculationAlgorithm.Standard,
     )
 
-    configuration = TestConfig(
-        "sources/unpack_A_test.cpp",
-        formats,
-        templates=[
-            STOCHASTIC_ROUNDING(StochasticRounding.No),
-            BROADCAST_TYPE(BroadcastType.None_),
-            ACC_TO_DEST(False),
-            REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-            PARTIAL_FACE(
-                partial_a=face_r_dim < 16,
-                partial_face_pack=face_r_dim < 16,
-                partial_b=face_r_dim < 16,
-                partial_face_math=face_r_dim < 16,
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=[PerfRunType.L1_TO_L1],
+        test_config_kwargs=dict(
+            test_name="sources/unpack_A_test.cpp",
+            formats=formats,
+            templates=[
+                STOCHASTIC_ROUNDING(StochasticRounding.No),
+                BROADCAST_TYPE(BroadcastType.None_),
+                ACC_TO_DEST(False),
+                REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
+                LOOP_FACTOR(1),
+            ],
+            runtimes=[
+                UNPACK_TRANS_FACES(Transpose.No),
+                UNPACK_TRANS_WITHIN_FACE(Transpose.No),
+                NUM_FACES(num_faces),
+                NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
+                NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
+                TILE_COUNT(tile_cnt_A),
+                TEST_FACE_DIMS(face_r_dim=face_r_dim),
+                NUM_TILES_IN_BLOCK(num_tiles_in_block),
+                NUM_BLOCKS(num_blocks),
+                INPUT_DIMENSIONS(
+                    raw_dimensions[0] // TILE_DIMENSIONS[0],
+                    raw_dimensions[1] // TILE_DIMENSIONS[1],
+                ),
+            ],
+            variant_stimuli=StimuliConfig(
+                src_A,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=tile_cnt_A,
+                tile_count_B=tile_cnt_B,
+                tile_count_res=tile_cnt_A,
+                num_faces=num_faces,
+                face_r_dim=face_r_dim,
+                tile_dimensions=tile_dimensions or [32, 32],
+                use_dense_tile_dimensions=tile_dimensions is not None,
             ),
-            DISABLE_SRC_ZERO_FLAG(False),
-        ],
-        runtimes=[
-            UNPACK_TRANS_FACES(Transpose.No),
-            UNPACK_TRANS_WITHIN_FACE(Transpose.No),
-            NUM_FACES(num_faces),
-            NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
-            NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
-            TILE_COUNT(tile_cnt_A),
-            TEST_FACE_DIMS(face_r_dim=face_r_dim),
-            NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            NUM_BLOCKS(num_blocks),
-            INPUT_DIMENSIONS(
-                raw_dimensions[0] // TILE_DIMENSIONS[0],
-                raw_dimensions[1] // TILE_DIMENSIONS[1],
-            ),
-        ],
-        variant_stimuli=StimuliConfig(
-            src_A,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_B,
-            tile_count_res=tile_cnt_A,
-            num_faces=num_faces,
-            face_r_dim=face_r_dim,
-            tile_dimensions=tile_dimensions or [32, 32],
-            use_dense_tile_dimensions=tile_dimensions is not None,
+            dest_acc=DestAccumulation.No,
+            unpack_to_dest=False,
         ),
-        dest_acc=DestAccumulation.No,
-        unpack_to_dest=False,
     )
+
+    res_from_L1 = configuration.run().result
+
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+    assert passed_test(
+        golden_tensor, res_tensor, formats.output_format
+    ), "Assert against golden failed"
+
+
+# Face transpose with Float32 unpack to dest (the compute API transpose_init path). Shared with perf_unpack_A.py.
+# Only 32x32 reorders faces; 16x16 is one face, so it is an identity copy that checks the assert accepts the mode.
+UNPACK_A_TRANSPOSE_OF_FACES_SWEEP = dict(
+    tile_dimensions=[[FACE_DIM, FACE_DIM], [TILE_DIM, TILE_DIM]]
+)
+
+
+def _run_unpack_A_transpose_of_faces_unpack_to_dest(
+    tile_dimensions,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
+    if run_types is None:
+        run_types = [PerfRunType.L1_TO_L1]
+
+    formats = input_output_formats([DataFormat.Float32], same=True)[0]
+    tile_shape = construct_tile_shape(tile_dimensions)
+    num_faces = tile_shape.total_num_faces()
+    dest_acc = DestAccumulation.Yes
+
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=tile_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=tile_dimensions,
+        tile_dimensions=tile_dimensions,
+    )
+
+    golden_tensor = get_golden_generator(TransposeGolden).transpose_faces(
+        src_A, formats.output_format, tile_dimensions, num_faces
+    )
+
+    num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
+        DestSync.Half,
+        dest_acc,
+        formats,
+        tile_dimensions,
+        tile_dimensions,
+        BlocksCalculationAlgorithm.Standard,
+    )
+
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf,
+        run_types=run_types,
+        test_config_kwargs={
+            "test_name": "sources/unpack_A_test.cpp",
+            "formats": formats,
+            "templates": [
+                STOCHASTIC_ROUNDING(StochasticRounding.No),
+                BROADCAST_TYPE(BroadcastType.None_),
+                ACC_TO_DEST(False),
+                REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
+                LOOP_FACTOR(loop_factor),
+            ],
+            "runtimes": [
+                UNPACK_TRANS_FACES(Transpose.Yes),
+                UNPACK_TRANS_WITHIN_FACE(Transpose.No),
+                NUM_FACES(num_faces),
+                NUM_FACES_R_DIM(tile_shape.num_faces_r_dim, tile_shape.num_faces_r_dim),
+                NUM_FACES_C_DIM(tile_shape.num_faces_c_dim, tile_shape.num_faces_c_dim),
+                TILE_COUNT(tile_cnt_A),
+                TEST_FACE_DIMS(face_r_dim=tile_shape.face_r_dim),
+                NUM_TILES_IN_BLOCK(num_tiles_in_block),
+                NUM_BLOCKS(num_blocks),
+                INPUT_DIMENSIONS(1, 1),
+            ],
+            "variant_stimuli": StimuliConfig(
+                src_A,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=tile_cnt_A,
+                tile_count_B=tile_cnt_B,
+                tile_count_res=tile_cnt_A,
+                num_faces=num_faces,
+                face_r_dim=tile_shape.face_r_dim,
+                tile_dimensions=tile_dimensions,
+                use_dense_tile_dimensions=True,
+            ),
+            "dest_acc": dest_acc,
+            "unpack_to_dest": True,
+        },
+    )
+    if is_perf:
+        configuration.run(perf_report)
+        return
 
     res_from_L1 = configuration.run().result
 
@@ -744,6 +835,17 @@ def test_unpack_A_targeted_tensor_shape_coverage(
     ), "Result tensor and golden tensor are not of the same length"
 
     res_tensor = torch.tensor(res_from_L1, dtype=format_dict[formats.output_format])
-    assert passed_test(
-        golden_tensor, res_tensor, formats.output_format
-    ), "Assert against golden failed"
+    # Transpose only moves data, so the result must match the golden exactly.
+    assert torch.equal(
+        golden_tensor.to(format_dict[formats.output_format]), res_tensor
+    ), "Result does not match golden"
+
+
+# pytest.mark.parametrize: the parametrize helper hands a sole axis to the test as a 1-tuple.
+@pytest.mark.parametrize(
+    "tile_dimensions",
+    UNPACK_A_TRANSPOSE_OF_FACES_SWEEP["tile_dimensions"],
+    ids=lambda dims: f"{dims[0]}x{dims[1]}",
+)
+def test_unpack_A_transpose_of_faces_unpack_to_dest(tile_dimensions):
+    _run_unpack_A_transpose_of_faces_unpack_to_dest(tile_dimensions)

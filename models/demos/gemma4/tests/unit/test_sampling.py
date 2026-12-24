@@ -22,16 +22,31 @@ shard 32768). The host-argmax fallback for TP=1 is covered by ``test_full_model`
     pytest -k "1x8 and sampling"   # T3K (on-device sampling active)
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
-from models.common.sampling.generator import SamplingGenerator, SamplingParams, format_sampling_params
+from models.common.sampling.generator import (
+    MAX_UINT32,
+    SamplingGenerator,
+    SamplingParams,
+    SeedManager,
+    _hash_request_seed_to_device_seed,
+    format_sampling_params,
+)
 
 from ...config import MeshConfig, ModeConfig
 from ...tests.test_factory import compare_tensors, get_pcc_threshold, parametrize_mesh_with_fabric
-from ...tt.model import Gemma4Model, _compute_per_device_vocab
+from ...tt.model import (
+    Gemma4Model,
+    _compute_per_device_vocab,
+    _Gemma4HostSeedManager,
+    _Gemma4SamplingGenerator,
+    _LaneSamplingGenerator,
+)
 
 LOG_PROBS_SUPPORTED_DEVICE_COUNTS = (8, 32)
 
@@ -63,6 +78,81 @@ def test_gemma4_make_sampling_args_sets_sampling_dp_from_mesh_rows():
     assert args.sampling_dp == 4
     # Same-seed requests must stay bit-identical on the vLLM path (spec test non_uniform_seeding).
     assert args.salt_duplicate_seeds is False
+
+
+class _RecordingHostSeedManager(_Gemma4HostSeedManager):
+    """``_Gemma4HostSeedManager`` on a host stand-in sampler: records each step's device seed vector."""
+
+    def __init__(self, *, force_argmax):
+        super().__init__(SimpleNamespace(_sampling_dp=1, force_argmax_sampling=force_argmax), max_batch_size=4)
+        self.pushed = []
+
+    def write_device_seed_values(self, seed_values):
+        self.pushed.append(list(seed_values))
+
+
+def test_gemma4_host_seed_manager_seeds_every_drawing_step():
+    """Every device replica draws the sampled token and the next decode step embeds each replica's own copy: an
+    unseeded drawing step pushes one host seed per slot every step (never the stock SKIP / no-push steady state, in
+    which each device's PRNG advanced on its own and the replicas drew different tokens: "was joined joined by")
+    and samples eagerly (its seed tensor changes every step). Pure Python."""
+    manager = _RecordingHostSeedManager(force_argmax=False)
+    manager.reset_seed(None, [0, 1, 2, 3])
+    pushes = [manager.get_new_values([0, 1, 2, 3]) for _ in range(4)]
+    for push in pushes:
+        assert push is not None and all(0 < seed < MAX_UINT32 for seed in push)
+    assert len(set(pushes)) == len(pushes), "each step must push fresh seeds"
+    assert manager.pushed == [list(push) for push in pushes]
+    assert manager.has_active_request_seed()
+
+
+def test_gemma4_host_seed_manager_keeps_the_stock_path_for_force_argmax():
+    """A force-argmax (all-greedy) step reads no seed: the stock sequence (entropy, SKIP, then no push) and its
+    sampling trace stay. Pure Python."""
+    manager = _RecordingHostSeedManager(force_argmax=True)
+    manager.reset_seed(None, [0, 1, 2, 3])
+    first = manager.get_new_values([0, 1, 2, 3])
+    assert all(0 < seed < MAX_UINT32 for seed in first)
+    assert manager.get_new_values([0, 1, 2, 3]) == (MAX_UINT32,) * 4
+    assert manager.get_new_values([0, 1, 2, 3]) is None
+    assert not manager.has_active_request_seed()
+
+
+def test_gemma4_host_seed_manager_transitions():
+    """The override leaves the stock state machine consistent across drawing -> greedy -> drawing, a finished
+    explicit seed (``deactivate_slots_except`` re-arms the unseeded push) and a prefill-style call. Pure Python."""
+    manager = _RecordingHostSeedManager(force_argmax=False)
+    manager.reset_seed(None, [0, 1, 2, 3])
+    drawn = manager.get_new_values([0, 1, 2, 3])
+    manager.tt_sampling.force_argmax_sampling = True
+    assert manager.get_new_values([0, 1, 2, 3]) is None  # greedy: the stock steady state, no copy
+    assert not manager.has_active_request_seed()
+    manager.tt_sampling.force_argmax_sampling = False
+    again = manager.get_new_values([0, 1, 2, 3])
+    assert again != drawn and all(0 < seed < MAX_UINT32 for seed in again)
+    manager.reset_seed([42], [0])
+    assert manager.get_new_values([0])[0] == _hash_request_seed_to_device_seed(42, 0)  # explicit seed: stock path
+    manager.deactivate_slots_except([])
+    after = manager.get_new_values([0, 1, 2, 3])
+    assert all(0 < seed < MAX_UINT32 for seed in after) and manager.has_active_request_seed()
+    prefill = manager.get_new_values([2], replicate_seeds=True)
+    assert all(0 < seed < MAX_UINT32 for seed in prefill)
+
+
+def test_gemma4_samplers_install_the_host_seed_manager(monkeypatch):
+    """Both Gemma 4 samplers (plain and lane) end up with a ``_Gemma4HostSeedManager`` that keeps the stock manager's
+    fields: the stock constructor's manager is re-classed, not rebuilt. Pure Python (stock constructor stubbed)."""
+
+    def stock_init(self, *, args, mesh_device, tt_ccl, cq_id=0):
+        self.tt_sampling = SimpleNamespace(_sampling_dp=1, force_argmax_sampling=False)
+        self.seed_manager = SeedManager(self.tt_sampling, max_batch_size=64, salt_duplicate_seeds=False)
+
+    monkeypatch.setattr(SamplingGenerator, "__init__", stock_init)
+    for cls in (_Gemma4SamplingGenerator, _LaneSamplingGenerator):
+        sampler = cls(args=None, mesh_device=None, tt_ccl=None)
+        assert type(sampler.seed_manager) is _Gemma4HostSeedManager
+        assert sampler.seed_manager.max_batch_size == 64 and sampler.seed_manager.salt_duplicate_seeds is False
+        assert sampler.seed_manager.tt_sampling is sampler.tt_sampling
 
 
 def _make_sampling_args(mesh_device, *, use_topk_logprobs=False):
@@ -214,6 +304,41 @@ def test_sampling_top_k_constrained(mesh_device, reset_seeds):
             seen.add(tok)
     assert len(seen) >= 2, f"Top-k sampler stuck on single token: {seen}"
     logger.info(f"Top-k={top_k} sampling stayed within {expected_set}; sampled {len(seen)} unique tokens")
+
+
+@parametrize_mesh_with_fabric(mesh_shapes=[(1, 4), (1, 8)])
+def test_device_grammar_mask_keeps_draws_inside_the_allowed_tokens(mesh_device, reset_seeds):
+    """A grammar mask over the sharded vocab: greedy picks the best allowed token and top-k draws only allowed ones.
+
+    The two allowed tokens are the coldest hot tokens and sit on different shards, so the mask must remove the
+    better hot tokens on every device before the cross-device top-k.
+    """
+    args = _make_sampling_args(mesh_device)
+    logits_cpu, hot_tokens = _make_hot_logits(BATCH_SIZE, mesh_device)
+    allowed = hot_tokens[-2:]
+    mask = torch.zeros(BATCH_SIZE, VOCAB_SIZE // 32, dtype=torch.int64)
+    for tok in allowed:
+        mask[:, tok // 32] |= 1 << (tok % 32)
+    mask = mask.to(torch.int32)
+
+    sampling = SamplingGenerator(args=args, mesh_device=mesh_device, tt_ccl=None)
+    sampling.enable_device_grammar()
+    logits_tt = _shard_logits(logits_cpu, mesh_device)
+
+    tt_tokens, _ = sampling.sample(logits_tt, enable_trace=False, grammar_bitmask=mask)
+    assert _extract_tokens(tt_tokens, BATCH_SIZE) == [allowed[0]] * BATCH_SIZE
+
+    # The mask is added to the logits in place; sample unmasked logits so this stage tests the mask itself.
+    logits_tt = _shard_logits(logits_cpu, mesh_device)
+    params = format_sampling_params(SamplingParams(temperature=1.0, top_k=MAX_TOP_K, top_p=1.0), BATCH_SIZE)
+    sampling.reset_sampling_params(params)
+    sampling.seed_manager.reset_seed(None, list(range(BATCH_SIZE)))
+    seen = set()
+    for _ in range(8):
+        sampling.seed_manager.get_new_values()
+        tt_tokens, _ = sampling.sample(logits_tt, enable_trace=False, grammar_bitmask=mask)
+        seen.update(_extract_tokens(tt_tokens, BATCH_SIZE))
+    assert seen <= set(allowed), f"drew {sorted(seen - set(allowed))} outside the allowed tokens {allowed}"
 
 
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 4), (1, 8)])

@@ -47,6 +47,17 @@ struct RingJointSDPAParams {
     bool circular_kv_cache = false;
     // Internal structural ratio, derived from Q/KV sequence distributions.
     uint32_t kv_stripe_split = 1;
+    // The per-chip padded length N_local is a runtime quantity: the hash ignores it and the kernels take it
+    // from one common runtime word. Supported feature set: validate_dynamic_local_n.
+    bool dynamic_local_n = false;
+    // false: output [B, NH, N_local, vDH]. true: the writer packs the heads side by side, output
+    // [B, 1, N_local, NH * vDH] (what nlp_concat_heads makes of the false layout); non-causal, unbalanced MHA
+    // self-attention only, tile-aligned vDH
+    bool output_concat_heads = false;
+    // false: V is [B, NHK, N_local, vDH]. true: V arrives as [B, 1, N_local, NHK * vDH], the heads side by side in
+    // each row (the QKV projection's v chunk, no head split); the reader takes head h's columns
+    // [h * vDHt, (h + 1) * vDHt). Non-causal, unbalanced MHA self-attention only, tile-aligned vDH
+    bool v_heads_in_row = false;
 
     // We need a constructor, because all_gather_struct is not default initializable.
     RingJointSDPAParams(
@@ -71,7 +82,10 @@ struct RingJointSDPAParams {
         uint32_t kv_cache_layer_idx = 0,
         std::optional<uint32_t> sliding_window_size = std::nullopt,
         bool circular_kv_cache = false,
-        uint32_t kv_stripe_split = 1) :
+        uint32_t kv_stripe_split = 1,
+        bool dynamic_local_n = false,
+        bool output_concat_heads = false,
+        bool v_heads_in_row = false) :
         joint_strategy(std::move(joint_strategy)),
         scale(scale),
         is_causal(is_causal),
@@ -93,7 +107,10 @@ struct RingJointSDPAParams {
         kv_cache_layer_idx(kv_cache_layer_idx),
         sliding_window_size(sliding_window_size),
         circular_kv_cache(circular_kv_cache),
-        kv_stripe_split(kv_stripe_split) {}
+        kv_stripe_split(kv_stripe_split),
+        dynamic_local_n(dynamic_local_n),
+        output_concat_heads(output_concat_heads),
+        v_heads_in_row(v_heads_in_row) {}
 
     std::uint32_t get_q_chunk_size() const { return program_config.has_value() ? program_config->q_chunk_size : 32; }
 
@@ -132,8 +149,11 @@ struct RingJointSDPAParams {
         "sliding_window_size",
         "circular_kv_cache",
         "kv_stripe_split",
+        "dynamic_local_n",
         "all_gather_operation_attributes",
-        "all_gather_tensor_args");
+        "all_gather_tensor_args",
+        "output_concat_heads",
+        "v_heads_in_row");
     auto attribute_values() const {
         return std::make_tuple(
             std::cref(joint_strategy),
@@ -154,8 +174,11 @@ struct RingJointSDPAParams {
             std::cref(sliding_window_size),
             std::cref(circular_kv_cache),
             std::cref(kv_stripe_split),
+            std::cref(dynamic_local_n),
             std::cref(all_gather_operation_attributes),
-            std::cref(all_gather_tensor_args));
+            std::cref(all_gather_tensor_args),
+            std::cref(output_concat_heads),
+            std::cref(v_heads_in_row));
     }
 };
 
@@ -188,11 +211,16 @@ struct RingJointSDPAInputs {
     std::optional<Tensor> logical_n_tensor;
     std::optional<Tensor> logical_l_tensor;
 
+    // Global real-token count (metadata path only); attention stops at the tile holding the last real token.
+    std::optional<Tensor> kv_valid_end;
+
     bool has_metadata() const { return slot_id.has_value() && kv_actual_isl.has_value(); }
 
     bool has_logical_n_tensor() const { return logical_n_tensor.has_value(); }
 
     bool has_logical_l_tensor() const { return logical_l_tensor.has_value(); }
+
+    bool has_kv_valid_end() const { return kv_valid_end.has_value(); }
 
     // Chunked-prefill is signalled implicitly by Q being shorter than the per-device K shard:
     // Q is the latest slab, K is the populated prefix from chunk 0 through the current chunk.
@@ -221,13 +249,18 @@ struct RingJointSDPAInputs {
     // Latent V copied from the K chunk in L1.
     bool v_shares_k_buffer() const { return has_latent_v() && !has_packed_kv(); }
 
-    uint32_t v_num_heads() const {
-        return input_v.has_value() ? static_cast<uint32_t>(input_v->logical_shape()[1])
-                                   : static_cast<uint32_t>(input_k.logical_shape()[1]);
+    // v_heads_in_row: V is [B, 1, N, NHK * vDH] (RingJointSDPAParams::v_heads_in_row)
+    uint32_t v_num_heads(bool v_heads_in_row) const {
+        return input_v.has_value() && !v_heads_in_row ? static_cast<uint32_t>(input_v->logical_shape()[1])
+                                                      : static_cast<uint32_t>(input_k.logical_shape()[1]);
     }
 
-    uint32_t v_head_dim(uint32_t latent_v_head_dim) const {
-        return input_v.has_value() ? static_cast<uint32_t>(input_v->logical_shape()[3]) : latent_v_head_dim;
+    uint32_t v_head_dim(uint32_t latent_v_head_dim, bool v_heads_in_row) const {
+        if (!input_v.has_value()) {
+            return latent_v_head_dim;
+        }
+        const auto v_width = static_cast<uint32_t>(input_v->logical_shape()[3]);
+        return v_heads_in_row ? v_width / static_cast<uint32_t>(input_k.logical_shape()[1]) : v_width;
     }
 
     // True iff the joint/prompt set is sequence-sharded (L/P per device).
@@ -245,6 +278,19 @@ inline bool kv_pad_rotation_active(const RingJointSDPAParams& args, const RingJo
 // Single-slot indexed KV cache: the host passes kv_cache_batch_idx, or the metadata path supplies the slot on-device.
 inline bool indexed_kv_cache_active(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
     return args.has_indexed_kv_cache() || tensor_args.has_metadata();
+}
+
+// Self-attention with no sliding window, KV-cache path (chunked prefill, indexed cache, KV-pad rotation), attention
+// sink or K / V dtype other than Q's. kv_valid_end needs the metadata path
+// (validate_metadata_tensors), so indexed_kv_cache_active covers it.
+inline bool plain_self_attention(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
+    const auto dtype = tensor_args.input_q.dtype();
+    const auto same_dtype = [dtype](const std::optional<Tensor>& t) { return !t.has_value() || t->dtype() == dtype; };
+    return !args.is_cross && !args.has_sliding_window() && !tensor_args.is_chunked(args.kv_stripe_split) &&
+           !indexed_kv_cache_active(args, tensor_args) && !kv_pad_rotation_active(args, tensor_args) &&
+           !tensor_args.attention_sink.has_value() && tensor_args.input_k.dtype() == dtype &&
+           tensor_args.gathered_k.dtype() == dtype && same_dtype(tensor_args.input_v) &&
+           same_dtype(tensor_args.gathered_v);
 }
 
 // Index constants for RingJointSDPAResult vector

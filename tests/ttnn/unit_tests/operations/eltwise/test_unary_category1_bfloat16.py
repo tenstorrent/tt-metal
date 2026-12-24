@@ -13,6 +13,7 @@ from tests.ttnn.utils_for_testing import (
     flush_subnormal_values_to_zero,
 )
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
+    assert_all_nonfinite,
     generate_bfloat16_bits,
     generate_bfloat16_bits_in_range,
     flush_to_zero,
@@ -20,6 +21,9 @@ from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     MAX_BF16,
     SMALLEST_NORMAL_BF16,
 )
+from tt_py_test_utils_common.utility_functions import is_quasar
+
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 pytestmark = pytest.mark.use_module_device
 
@@ -138,12 +142,12 @@ def test_spl_value_check_ops(device, ttnn_op):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Logical NOT (-0.0) returns False while golden returns True
+# Logical NOT
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 def test_logical_not_ops(device):
-    input_tensor = generate_bfloat16_bits(dtype=torch.bfloat16)
+    input_tensor = generate_bfloat16_bits(dtype=torch.bfloat16, include_spl_values=True)
     ttnn_op = ttnn.logical_not
     tt_in = to_tt_tensor(input_tensor, device)
 
@@ -280,6 +284,26 @@ def test_trig_ops_out_ftz(device, ttnn_op, low, high):
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1)
 
 
+@pytest.mark.skipif(not is_quasar(), reason="0-ULP asin/acos is only guaranteed by the Quasar kernels")
+@pytest.mark.parametrize("ttnn_op, golden_fn", [(ttnn.asin, torch.asin), (ttnn.acos, torch.acos)], ids=["asin", "acos"])
+def test_asin_acos_all_bitpatterns(device, ttnn_op, golden_fn):
+    """asin and acos on every bf16 value: correctly rounded, |x| > 1 and NaN -> NaN.
+
+    0 ULP is verified against ttsim's model of the SFPNONLINEAR sqrt/recip estimates.
+    """
+    input_tensor = generate_bfloat16_bits(include_spl_values=True)
+
+    result = ttnn.to_torch(ttnn_op(to_tt_tensor(input_tensor, device)))
+    golden = golden_fn(input_tensor.double()).to(torch.bfloat16)
+
+    assert_with_ulp(
+        expected_result=flush_to_zero(golden),
+        actual_result=flush_to_zero(result),
+        ulp_threshold=0,
+        allow_nonfinite=True,
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # atanh - uses PCC due to inherently higher SFPU error
 # ─────────────────────────────────────────────────────────────────────────────
@@ -355,6 +379,38 @@ def test_error_functions(device, ttnn_op, low, high):
     result = ttnn.to_torch(tt_result)
 
     assert_with_pcc(golden, result, 0.999)
+
+
+def test_erfinv_error_bound(device):
+    # PCC misses a scaled result: bound every bf16 in [-0.95, 0.95] against the float64 erfinv with
+    # the unit_tests_llk erfinv tolerance, |err| <= max(0.02, 0.06 * |ref|). ±1 return signed inf, NaN returns NaN,
+    # which WH/BH bf16 Dest reads back as inf (tenstorrent/tt-llk#675).
+    x = generate_bfloat16_bits_in_range(-0.95, 0.95)
+    ref = torch.erfinv(x.double())
+    result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(x, device))).double()
+    err = (result - ref).abs()
+    # The 0.02 floor covers tiny |x| (1e-3 to 1e-2), where calculated_value cancels toward 0.
+    assert torch.all(err <= torch.clamp(0.06 * ref.abs(), min=0.02)), err.max()
+
+    if is_quasar():
+        # (0.95, 1): a = 1 - x^2 is small, the 16-bit Dest log reduction matters most and erfinv grows fastest.
+        near_one = torch.cat(
+            [generate_bfloat16_bits_in_range(0.95, 0.999), generate_bfloat16_bits_in_range(-0.999, -0.95)]
+        )
+        ref = torch.erfinv(near_one.double())
+        result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(near_one, device))).double()
+        rel = (result - ref).abs() / ref.abs()
+        assert torch.all(rel <= 2.0**-7), rel.max()
+
+    edges = torch.tensor([[1.0, -1.0, float("nan"), -float("nan")] * 8], dtype=torch.bfloat16)
+    edge_result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(edges, device)))
+    assert torch.all(torch.isposinf(edge_result[:, 0::4])), edge_result
+    assert torch.all(torch.isneginf(edge_result[:, 1::4])), edge_result
+    nan_lanes = torch.cat([edge_result[:, 2::4], edge_result[:, 3::4]])
+    if is_quasar():
+        assert torch.all(torch.isnan(nan_lanes)), edge_result
+    else:
+        assert_all_nonfinite(nan_lanes, "erfinv(NaN)")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -578,6 +634,35 @@ def test_exp2_allclose(device):
     assert_allclose(actual_result=result, expected_result=golden, atol=8.5e-39, rtol=0)
 
 
+def test_exp2_special_values(device):
+    """exp2 saturation and infinity handling, which the bfloat16 sweeps replace with 0 (see #44507).
+
+    | Input                    | Expected                                   |
+    |--------------------------|--------------------------------------------|
+    | -inf                     | 0                                          |
+    | -127                     | 0 (golden 2^-127 is subnormal; device FTZ) |
+    | -126                     | 2^-126, smallest normal (ULP ≤ 1)          |
+    | 0, ±1, ±10, 127          | ULP ≤ 1                                    |
+    | 128, +inf                | +inf                                       |
+
+    NaN is excluded: ttnn.bfloat16 host-side packing turns NaN into +inf before
+    the tensor reaches the device, so NaN propagation can't be tested at this dtype.
+    """
+    input_tensor = torch.tensor(
+        [0.0, 1.0, -1.0, 10.0, -10.0, 127.0, -126.0, float("inf"), -float("inf"), 128.0, -127.0],
+        dtype=torch.bfloat16,
+    )
+
+    tt_in = to_tt_tensor(input_tensor, device)
+
+    golden_function = ttnn.get_golden_function(ttnn.exp2)
+    golden = flush_subnormal_values_to_zero(golden_function(input_tensor, device=device))
+
+    result = ttnn.to_torch(ttnn.exp2(tt_in))
+
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1, allow_nonfinite=True)
+
+
 @pytest.mark.parametrize(
     "low, high, expected_atol, expected_rtol",
     [
@@ -668,6 +753,23 @@ def test_digamma_small_x(device):
     assert_with_ulp(expected_result=golden, actual_result=output_tensor, ulp_threshold=2)
 
 
+@pytest.mark.parametrize(
+    "xs",
+    [
+        generate_bfloat16_bits_in_range(1.0, 102.0),
+        torch.tensor([[102.5, 150.0, 1000.0, 1e5, 1e7, float("inf")]], dtype=torch.bfloat16),
+    ],
+    ids=["fit", "large"],
+)
+def test_digamma_float32_output(device, xs):
+    """A bfloat16 input into a float32 output runs digamma's bfloat16 table on a 32-bit Dest."""
+    golden = torch.digamma(xs.to(torch.float64)).to(torch.bfloat16)
+    output_tensor = to_tt_tensor(torch.zeros(xs.shape), device, dtype=ttnn.float32)
+    ttnn.digamma(to_tt_tensor(xs, device), output_tensor=output_tensor)
+    result = ttnn.to_torch(output_tensor).to(torch.bfloat16)
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2, allow_nonfinite=True)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # lgamma: defined for all reals except poles at 0, -1, -2, ...
 # ─────────────────────────────────────────────────────────────────────────────
@@ -689,6 +791,39 @@ def test_lgamma(device):
     result = ttnn.to_torch(tt_result)
 
     assert_with_pcc(golden, result, 0.999)
+
+
+def test_lgamma_inf(device):
+    """+inf and -inf both return +inf, matching torch.lgamma.
+
+    Stirling's (z - 0.5) * log(z) - z is inf - inf = NaN for an infinite z, so the
+    kernel must override the result for infinite inputs in bf16 Dest mode as well
+    as in fp32 Dest mode.
+    """
+    xs = torch.tensor([[float("inf"), float("-inf")]], dtype=torch.bfloat16)
+    golden = ttnn.get_golden_function(ttnn.lgamma)(xs, device=device)
+    result = ttnn.to_torch(ttnn.lgamma(to_tt_tensor(xs, device)))
+
+    assert torch.all(torch.isposinf(golden))
+    assert torch.all(torch.isposinf(result)), result
+
+
+def test_lgamma_large_negative(device):
+    """Negative inputs of magnitude >= ~4e36 return +inf, matching torch.
+
+    Every bfloat16 of that magnitude is an integer, so these are poles. Above ~4e36 the
+    reflection's Stirling term (z - 0.5) * log(z) also overflows to +inf, and the
+    kernel must let the pole win instead of producing inf - inf.
+    """
+    # -1e30 is a finite-Stirling control: (z - 0.5) * log(z) = 6.9e31 stays finite, so the
+    # old kernel already returned inf - finite = +inf there. The Stirling term overflows from
+    # about 4.04e36 onwards; -1e37 and -3e38 are the lanes that need the pole override.
+    xs = torch.tensor([[-1e30, -1e37, -3e38]], dtype=torch.bfloat16)
+    golden = ttnn.get_golden_function(ttnn.lgamma)(xs, device=device)
+    result = ttnn.to_torch(ttnn.lgamma(to_tt_tensor(xs, device)))
+
+    assert torch.all(torch.isposinf(golden))
+    assert torch.all(torch.isposinf(result)), result
 
 
 # ─────────────────────────────────────────────────────────────────────────────

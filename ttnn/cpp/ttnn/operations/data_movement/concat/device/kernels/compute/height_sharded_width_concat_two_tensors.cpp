@@ -5,12 +5,13 @@
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/pack.h"
 #include "api/compute/transpose.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
-template <uint32_t BatchSize = 1>
-FORCE_INLINE void transpose(uint32_t dfb_in_id, uint32_t dfb_out_id, DataflowBuffer& dfb_in, DataflowBuffer& dfb_out) {
+template <uint32_t BatchSize = 1, typename DFBIn, typename DFBOut>
+FORCE_INLINE void transpose(uint32_t dfb_in_id, uint32_t dfb_out_id, DFBIn& dfb_in, DFBOut& dfb_out) {
     dfb_in.wait_front(BatchSize);
 
     tile_regs_acquire();
@@ -19,6 +20,11 @@ FORCE_INLINE void transpose(uint32_t dfb_in_id, uint32_t dfb_out_id, DataflowBuf
     dfb_out.reserve_back(BatchSize);
 
     transpose_init(dfb_in_id);
+#ifdef ARCH_QUASAR
+    // Quasar picks the pack destination at pack_init; pack_reconfig_data_format only changes the
+    // format there. This kernel packs into three buffers, so name the destination each time.
+    pack_init(dfb_out_id);
+#endif
     for (uint32_t i = 0; i < BatchSize; i++) {
         transpose_tile(dfb_in_id, i, i);
         pack_tile(i, dfb_out_id);

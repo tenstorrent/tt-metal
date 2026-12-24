@@ -28,20 +28,23 @@ void kernel_main() {
 
     // Tile size in bytes for parameters and moving averages (can be bf16 or fp32)
     const uint32_t tile_size_bytes = get_tile_size(cb_param_idx);
-    // Gradient is always bf16
+    // Gradient tile size in bytes (bf16 or fp32, independently of the parameter)
     const uint32_t grad_tile_size_bytes = get_tile_size(cb_grad_idx);
 
     constexpr auto param_args = TensorAccessorArgs<1U>();
     constexpr auto grad_args = TensorAccessorArgs<param_args.next_compile_time_args_offset()>();
     constexpr auto exp_avg_args = TensorAccessorArgs<grad_args.next_compile_time_args_offset()>();
     constexpr auto exp_avg_sq_args = TensorAccessorArgs<exp_avg_args.next_compile_time_args_offset()>();
-    constexpr auto max_exp_avg_sq_args = TensorAccessorArgs<exp_avg_sq_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] constexpr auto max_exp_avg_sq_args =
+        TensorAccessorArgs<exp_avg_sq_args.next_compile_time_args_offset()>();
 
     const auto param_addr_gen = TensorAccessor(param_args, param_addr);
     const auto grad_addr_gen = TensorAccessor(grad_args, grad_addr);
     const auto exp_avg_addr_gen = TensorAccessor(exp_avg_args, exp_avg_addr);
     const auto exp_avg_sq_addr_gen = TensorAccessor(exp_avg_sq_args, exp_avg_sq_addr);
+#if AMSGRAD
     const auto max_exp_avg_sq_addr_gen = TensorAccessor(max_exp_avg_sq_args, max_exp_avg_sq_addr);
+#endif
 
     uint32_t end_tile = start_tile + num_tiles_to_process;
     for (uint32_t tile_idx = start_tile; tile_idx < end_tile; tile_idx += block_size) {

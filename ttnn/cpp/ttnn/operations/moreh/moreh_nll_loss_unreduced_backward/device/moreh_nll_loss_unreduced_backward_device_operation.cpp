@@ -5,6 +5,7 @@
 #include "moreh_nll_loss_unreduced_backward_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 namespace ttnn::operations::moreh::moreh_nll_loss_unreduced_backward {
 void MorehNllLossUnreducedBackwardDeviceOperation::validate_inputs(
@@ -18,8 +19,7 @@ void MorehNllLossUnreducedBackwardDeviceOperation::validate_inputs(
 
     TT_FATAL(
         target_tensor.storage_type() == StorageType::DEVICE, "Operands to nll_loss_unreduced need to be on device!");
-    TT_FATAL(
-        target_tensor.buffer() != nullptr, "Operands to nll_loss_unreduced need to be allocated in buffers on device!");
+    TT_FATAL(target_tensor.is_allocated(), "Operands to nll_loss_unreduced need to be allocated in buffers on device!");
     TT_FATAL((target_tensor.layout() == Layout::TILE), "target_tensor to nll_loss_unreduced must be tilized");
     TT_FATAL(target_tensor.dtype() == DataType::INT32, "Invalid target_tensor dtype {}", target_tensor.dtype());
 
@@ -27,8 +27,7 @@ void MorehNllLossUnreducedBackwardDeviceOperation::validate_inputs(
         output_grad_tensor.storage_type() == StorageType::DEVICE,
         "Operands to nll_loss_unreduced need to be on device!");
     TT_FATAL(
-        output_grad_tensor.buffer() != nullptr,
-        "Operands to nll_loss_unreduced need to be allocated in buffers on device!");
+        output_grad_tensor.is_allocated(), "Operands to nll_loss_unreduced need to be allocated in buffers on device!");
     TT_FATAL((output_grad_tensor.layout() == Layout::TILE), "target_tensor to nll_loss_unreduced must be tilized");
     TT_FATAL(
         output_grad_tensor.dtype() == DataType::BFLOAT16,
@@ -40,7 +39,7 @@ void MorehNllLossUnreducedBackwardDeviceOperation::validate_inputs(
             input_grad_tensor.value().storage_type() == StorageType::DEVICE,
             "Operands to nll_loss need to be on device!");
         TT_FATAL(
-            input_grad_tensor.value().buffer() != nullptr,
+            input_grad_tensor.value().is_allocated(),
             "Operands to nll_loss need to be allocated in buffers on device!");
         TT_FATAL(
             (input_grad_tensor.value().layout() == Layout::TILE),
@@ -56,7 +55,7 @@ void MorehNllLossUnreducedBackwardDeviceOperation::validate_inputs(
             weight_tensor.value().storage_type() == StorageType::DEVICE,
             "weight_tensor to nll_loss need to be on device!");
         TT_FATAL(
-            weight_tensor.value().buffer() != nullptr,
+            weight_tensor.value().is_allocated(),
             "weight_tensor to nll_loss need to be allocated in buffers on device!");
         TT_FATAL(
             (weight_tensor.value().layout() == Layout::TILE), "weight_tensor to nll_loss_unreduced must be in tilized");
@@ -109,6 +108,7 @@ ttnn::operations::moreh::moreh_nll_loss_unreduced_backward::MorehNllLossUnreduce
         std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config) {
     using OperationType =
         ttnn::operations::moreh::moreh_nll_loss_unreduced_backward::MorehNllLossUnreducedBackwardDeviceOperation;
+    operations::check_tensor_on_device(target_tensor, "moreh_nll_loss_unreduced_backward", "target_tensor");
     auto operation_attributes = OperationType::operation_attributes_t{
         ignore_index < 0 ? std::numeric_limits<uint32_t>::max() : static_cast<uint32_t>(ignore_index),
         memory_config.value_or(target_tensor.memory_config()),

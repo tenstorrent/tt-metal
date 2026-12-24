@@ -26,12 +26,13 @@ constexpr uint32_t dispatch_cb_page_size = 1 << dispatch_cb_log_page_size;
 constexpr uint32_t dispatch_cb_end = dispatch_cb_base + dispatch_cb_page_size * dispatch_cb_pages;
 
 void kernel_main() {
+    fd_seed_upstream_sem<spoof_my_sem>();
     int iterations = get_arg_val<int>(0);
 
     uint32_t cmd_ptr;
     uint32_t dispatch_data_ptr = dispatch_cb_base;
     // my_sem_id=spoof_my_sem (credit pool), downstream_sem_id=dispatch_cb_sem (produced-count on dispatch).
-    CBWriter<spoof_my_sem, my_noc_index, dispatch_noc_xy, dispatch_cb_sem> writer;
+    CBWriter<spoof_my_sem, my_noc_index, dispatch_noc_xy, dispatch_cb_sem, 0, 0, 0, fd_upstream_sem_scope> writer;
     for (int i = 0; i < iterations; i++) {
         cmd_ptr = cmd_cb_base;
         for (uint32_t j = 0; j < (cmd_cb_pages - 1) / page_batch_size; j++) {

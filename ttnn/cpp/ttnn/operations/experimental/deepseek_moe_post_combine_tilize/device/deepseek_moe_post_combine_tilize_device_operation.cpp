@@ -15,7 +15,7 @@ void DeepseekMoEPostCombineTilizeDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t&, const tensor_args_t& tensor_args) {
     const ttnn::Tensor& input_tensor = tensor_args.input_tensor;
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Input tensor must have a buffer");
+    TT_FATAL(input_tensor.is_allocated(), "Input tensor must have a buffer");
 }
 
 void DeepseekMoEPostCombineTilizeDeviceOperation::validate_on_program_cache_miss(
@@ -35,6 +35,13 @@ void DeepseekMoEPostCombineTilizeDeviceOperation::validate_on_program_cache_miss
 
     // rank 2+
     TT_FATAL(input_rank >= 2, "DeepseekMoEPostCombineTilize requires rank >= 2, but has {}", input_rank);
+
+    // The output is tile-padded per dim[-2], while the shards are counted over the flat upper dims.
+    TT_FATAL(
+        input_shape[-2] % tt::constants::TILE_HEIGHT == 0,
+        "DeepseekMoEPostCombineTilize requires dim[-2] ({}) to be a multiple of {}",
+        input_shape[-2],
+        tt::constants::TILE_HEIGHT);
 
     // input must be bfloat16
     TT_FATAL(

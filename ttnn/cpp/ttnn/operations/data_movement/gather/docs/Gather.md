@@ -17,7 +17,7 @@ Both input tensors must have the same number of dimensions, and for all dimensio
 - **input_tensor (Tensor)**: The source tensor from which values are gathered.
 - **dim (int)**: The dimension along which values are gathered.
 - **input_index_tensor (Tensor)**: A tensor containing the indices of elements to gather, with the same number of dimensions as the input tensor. Must be of type UINT32 or UINT16.
-- **sparse_grad (bool, optional)**: If True, the gradient computation will be sparse. Defaults to False. **Note: Currently not supported.**
+- **sparse_grad (bool, optional)**: Deprecated since 0.85; passing it emits a `FutureWarning`. Only False is accepted. Defaults to None.
 - **memory_config (MemoryConfig, optional)**: Specifies memory configuration for the output tensor. Defaults to None.
 - **optional_output_tensor (Tensor, optional)**: Preallocated tensor for the gathered values. Defaults to None.
 - **sub_core_grids (CoreRangeSet, optional)**: Custom core range set for operation execution. Allows specification of which cores should be used for the operation. Defaults to None (uses all available cores).
@@ -57,9 +57,6 @@ const ttnn::Tensor input_index_tensor = ...;
 // Set gather dimension
 const int8_t dim = 1;
 
-// Set sparse gradient flag
-const bool sparse_grad = false;
-
 // Optional parameters
 const std::optional<ttnn::MemoryConfig> memory_config = std::nullopt;
 std::optional<ttnn::Tensor> optional_output_tensor = std::nullopt;
@@ -68,7 +65,6 @@ ttnn::Tensor gathered_tensor = ttnn::gather(
     input_tensor,
     dim,
     input_index_tensor,
-    sparse_grad,
     memory_config,
     optional_output_tensor
 );
@@ -80,7 +76,7 @@ ttnn::Tensor gathered_tensor = ttnn::gather(
 - **Supported index tensor types**: `UINT32`, `UINT16`
 - **Layout**: Both tensors must be in `TILE` layout
 - **Memory**: Interleaved DRAM and L1 memory supported; **sharded memory not supported**
-- **Gradient**: `sparse_grad=True` is not supported in this implementation
+- **Gradient**: `sparse_grad` is deprecated; only `sparse_grad=False` is accepted
 - **Dimension constraints**: `input_index_tensor.size(d) <= input_tensor.size(d)` for all dimensions `d != dim`
 - **Core grids**: When `sub_core_grids` is specified, the provided cores will be used for execution; otherwise, the operation uses all available compute cores
 
@@ -127,23 +123,25 @@ The implementation ensures proper tensor alignment through:
 - **Index Tensor**: Padded with zeros using `ttnn::fill_implicit_tile_padding(transformed_tensor, 0)`
 - **Input Tensor**: Sliced to match index tensor dimensions and padded with minimum float values
 - **Shape Matching**: Input tensor is sliced to align with index tensor shape for efficient cell mapping
+- **Rank > 4**: Input is sliced to the index tensor's extents on the leading `rank - 3` dimensions before they are merged to 4D
 
 #### 3. **Post-Processing Reconstruction**
 
 After gather execution, tensors are transformed back to original shape:
 
 ```cpp
+// For rank 1: reshape straight to the logical shape
 // For rank ≤ 4: squeeze from 4D, then transpose if needed
 output_tensor = ttnn::squeeze_from_4D(output_tensor, orig_rank);
 if (!is_dim_last_idx) {
     output_tensor = ttnn::transpose(output_tensor, dim, -1, memory_config);
 }
 
-// For rank > 4: transpose in 4D, then reshape to original dimensions
+// For rank > 4: reshape to the transposed original-rank shape, then transpose if needed
+output_tensor = ttnn::reshape(output_tensor, transposed_shape);
 if (!is_dim_last_idx) {
-    output_tensor = ttnn::transpose(output_tensor, dim_adj, -1, memory_config);
+    output_tensor = ttnn::transpose(output_tensor, dim, -1, memory_config);
 }
-output_tensor = ttnn::reshape(output_tensor, original_shape);
 ```
 
 ## Strategy Implementation Details

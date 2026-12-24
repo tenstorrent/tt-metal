@@ -9,8 +9,7 @@
 // it is a core-wide constant every other SFPU kernel reads as -1.0. The file's own
 // comment states the constraint ("this clobbers the HW -1.0 constant") but scopes it to
 // sinkhorn's own row-norm body; nothing takes the mask down when sinkhorn returns.
-// Sinkhorn is the only site in the tree that programs register 11 without restoring it --
-// ckernel_sfpu_softmax_k.h programs it too, and puts -1.0 back before it returns.
+// Sinkhorn is the only site in the tree that programs register 11 without restoring it.
 //
 // This driver composes two ops the public compute API exposes side by side, in the order
 // a kernel would call them, and checks only the SECOND one:
@@ -75,7 +74,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_math_wrappers.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "llk_math_eltwise_unary_sfpu_params.h"
-#include "sfpu/ckernel_sfpu_rounding_ops.h"
+#include "llk_sfpu/ckernel_sfpu_rounding_ops.h"
 #include "sfpu/experimental/ckernel_sfpu_sinkhorn.h"
 
 using namespace ckernel;
@@ -89,7 +88,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_math_pack_sync_init_<DST_SYNC, is_fp32_dest_acc_en>();
 
     _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /* is_int_fpu_en */, PackMode::Default>(
-        TILE_NUM_FACES, formats.math);
+        ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
     _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
 
     _llk_math_wait_for_dest_available_<DST_SYNC>();

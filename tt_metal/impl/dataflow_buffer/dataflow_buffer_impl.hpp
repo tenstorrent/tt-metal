@@ -14,7 +14,7 @@
 
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "impl/context/context_types.hpp"
 #include "impl/dataflow_buffer/dataflow_buffer.hpp"
 
@@ -61,6 +61,7 @@ struct DfbGroup {
     std::vector<std::pair<CoreCoord, uint32_t>> l1_by_core; // (core, alloc_addr)
 };
 
+// Host configuration and backing-memory state for a DFB.
 struct DataflowBufferImpl {
     // Unique, program-wide handle
     uint32_t id{};
@@ -70,12 +71,14 @@ struct DataflowBufferImpl {
     // used as the config-table index in the dispatch payload.
     uint32_t device_slot{};
     CoreRangeSet core_ranges;
+    // Unset uses core_ranges for backing-memory allocation.
+    std::optional<CoreRangeSet> allocation_placement;
     DataflowBufferConfig config;
 
     ContextId get_context_id() const { return context_id_; }
 
     uint16_t risc_mask = 0;  // bits 0-7 = DM riscs, bits 8-15 = Tensix riscs
-    uint8_t tensix_trisc_mask = 0;  // bits 0-3: which TRISC(s) use DFB (producer=bit2, consumer=bit0 or bit3)
+    uint8_t tensix_trisc_mask = 0;  // DFB_TRISC_ROLE_* bits: which TRISC produces / consumes this DFB (Quasar)
     uint16_t capacity = 0;
 
     // Per-CoreRangeSet groups of cores sharing identical HW config (TC/remapper).
@@ -91,6 +94,11 @@ struct DataflowBufferImpl {
 
     // Flag to track if TC/remapper allocation has been finalized
     bool configs_finalized = false;
+    // Chosen at finalize based on the tensors the DM kernels bind.
+    uint8_t block_banks = 1;  // number of DRAM banks (1 = page order)
+    // An implicit-sync BLOCKED DM side that moves a block one entry per NoC transaction, on a ring in page order.
+    bool producer_entry_transfers = false;
+    bool consumer_entry_transfers = false;
     // Flag to track if this DFB uses remapper (set during finalization)
     bool use_remapper = false;
     // Signals who programs the remapper pairs on device
@@ -98,6 +106,11 @@ struct DataflowBufferImpl {
 
     // Set by set_borrowed_memory_base_addr()
     uint32_t borrowed_addr_ = 0;
+
+    // Bumped whenever a size or address that the serialized config depends on changes, so cached
+    // dispatch commands re-serialize only DFBs that changed.
+    uint64_t config_generation_ = 0;
+    uint64_t config_generation() const { return config_generation_; }
 
     // Aliased DFBs share the same L1 data-buffer
     // alias_primary_id: set on secondaries; holds the primary's DFB id.
@@ -108,8 +121,21 @@ struct DataflowBufferImpl {
 
     bool borrows_memory() const { return config.borrows_memory; }
 
+    // Return the nodes on which backing memory is reserved.
+    const CoreRangeSet& allocation_core_ranges() const {
+        return allocation_placement ? *allocation_placement : core_ranges;
+    }
+
+    // Apply a backing-memory address to every configured node.
+    // precondition: The DFB's device configuration is finalized.
+    // side-effect: Marks device configuration for refresh when the address is first set or changes.
+    void set_configured_address(uint32_t alloc_addr);
+
     void set_borrowed_memory_base_addr(uint32_t new_addr) {
         TT_FATAL(borrows_memory(), "Cannot set borrowed address on DFB {} that does not borrow memory", id);
+        if (new_addr != borrowed_addr_) {
+            ++config_generation_;
+        }
         borrowed_addr_ = new_addr;
         // If allocate_dataflow_buffers() has already run, update the live tables so that
         // a subsequent run picks up the new address.
@@ -157,6 +183,9 @@ void verify_dfb_global_header_participation(
 void verify_dfb_hart_blobs(
     std::span<const uint8_t> config_bytes, const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core);
 
+// DFB_TRISC_ROLE_* bits for this config: which TRISC consumes and which produces the DFB (Quasar).
+uint8_t tensix_trisc_mask_for(const DataflowBufferConfig& config);
+
 // Packed Quasar config size for [prefix | DM1 blobs | DM0 blobs | layouts], including L1 transfer padding.
 uint32_t compute_dfb_config_serialized_size(
     const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core);
@@ -170,14 +199,25 @@ uint32_t dm1_remapper_blob_core_size(const std::vector<std::shared_ptr<DataflowB
 std::vector<uint8_t> serialize_dm1_remapper_core_blob(
     const CoreCoord& core, const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core);
 
+// A word of a serialized per-core DFB config that holds `address >> shift`, where address lies in the L1 buffer of DFB
+// dfb_id.
+struct DfbConfigAddressWord {
+    uint32_t dfb_id;
+    uint32_t byte_offset;
+    uint32_t address;
+    uint8_t shift;
+};
+
 // Packs the architecture-specific per-core DFB config into caller-owned storage.
 // WH/BH uses a sparse, device-slot-indexed format table; Quasar uses
 // [header | offset table | DM1 blobs | DM0 blobs | per-DFB layouts].
-// Returns the number of bytes to transfer.
+// Returns the number of bytes to transfer. If address_words is set, appends every word of the config that holds an
+// address in a DFB's buffer.
 size_t serialize_dfb_config_for_core(
     const CoreCoord& core,
     const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core,
-    std::span<uint8_t> out);
+    std::span<uint8_t> out,
+    std::vector<DfbConfigAddressWord>* address_words = nullptr);
 
 class TileCounterAllocator {
 public:

@@ -7,39 +7,17 @@
 #include "all_to_all_async_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <vector>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct AllToAllAsyncProgram {
-    struct shared_variables_t {
-        tt::tt_metal::KernelHandle worker_sender_reader_kernel_id;
-        tt::tt_metal::KernelHandle worker_sender_writer_kernel_id;
-        tt::tt_metal::KernelHandle receiver_reader_kernel_id;
-        tt::tt_metal::KernelHandle receiver_writer_kernel_id;
-        std::vector<CoreCoord> sender_worker_cores;
-        std::vector<CoreCoord> receiver_worker_cores;
-    };
-    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
-
-    static cached_mesh_workload_t create_mesh_workload(
-        const AllToAllAsyncParams& operation_attributes,
-        const ttnn::MeshCoordinateRangeSet& tensor_coords,
-        const AllToAllAsyncInputs& tensor_args,
-        Tensor& tensor_return_value);
-
-    static ttnn::device_operation::CachedProgram<shared_variables_t> create_at(
-        const AllToAllAsyncParams& operation_attributes,
-        const ttnn::MeshCoordinate& mesh_coordinate,
-        const AllToAllAsyncInputs& tensor_args,
-        Tensor& tensor_return_value);
-
-    static void override_runtime_arguments(
-        cached_mesh_workload_t& cached_workload,
+    // One ProgramSpec per coordinate: the ring index and the fabric routes differ per device.
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllToAllAsyncParams& operation_attributes,
         const AllToAllAsyncInputs& tensor_args,
-        Tensor& tensor_return_value);
+        Tensor& tensor_return_value,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
 };
 
 }  // namespace ttnn::experimental::prim

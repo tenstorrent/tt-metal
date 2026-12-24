@@ -10,18 +10,18 @@
 #include "ttnn/operations/normalization/layernorm/device/layernorm_common.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_device_operation_types.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_stats_selector.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/math.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include <optional>
 #include <bit>
@@ -35,7 +35,7 @@ namespace ttnn::prim {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
-namespace m2 = tt::tt_metal::experimental;
+namespace m2 = tt::tt_metal;
 
 struct LayerNormCbFootprint {
     std::uint64_t input = 0;
@@ -234,7 +234,7 @@ LayerNormInterleavedPlan LayerNormMultiCoreProgramFactory::select_plan(
     const std::uint32_t block_size = fp32_dest_acc_en ? 4 : 8;
 
     const auto input_format = datatype_to_dataformat_converter(input.dtype());
-    const auto output_format = input_format;
+    const auto output_format = datatype_to_dataformat_converter(operation_attributes.dtype.value_or(input.dtype()));
     const bool row_major_affine = (gamma.has_value() && gamma->layout() == Layout::ROW_MAJOR) ||
                                   (beta.has_value() && beta->layout() == Layout::ROW_MAJOR);
     const bool fp32_finalizer_arch = device->arch() == tt::ARCH::BLACKHOLE || device->arch() == tt::ARCH::WORMHOLE_B0;
@@ -321,9 +321,16 @@ LayerNormInterleavedPlan LayerNormMultiCoreProgramFactory::select_plan(
 
     const bool tile_fits = footprint(false).fits(usable_l1);
     const bool two_pass_fits = footprint(true).fits(usable_l1);
+    // The tile reducer reads FP32 through TF32 SrcA/SrcB, which loses variation below a large row mean, so
+    // Blackhole FP32 layer norm takes the two-pass statistics by default. Only where they need no
+    // reciprocal table: the streaming two-pass kernels read one from the caller.
+    const bool fp32_two_pass_by_default =
+        device->arch() == tt::ARCH::BLACKHOLE && !rms_norm && input_format == tt::DataFormat::Float32 &&
+        (tensor_args.recip_tensor.has_value() ||
+         (two_pass_fits && (!fp32_finalizer_eligible || compact_fp32_finalizer_eligible)));
     plan.use_welford =
         layernorm::select_interleaved_statistics_backend(
-            requested_use_welford,
+            requested_use_welford || fp32_two_pass_by_default,
             device->arch(),
             input_is_row_major,
             fp32_dest_acc_en,
@@ -410,6 +417,30 @@ LayerNormInterleavedPlan LayerNormMultiCoreProgramFactory::select_plan(
         if (read_ahead_footprint.fits(usable_l1)) {
             plan.input_tiles = read_ahead_input;
             plan.residual_tiles = read_ahead_residual;
+        }
+    }
+    // Quasar RMSNorm: sum x^2 in DEST, read the next row while this one is normalised and, on up to 8 cores, keep
+    // 4 blocks of a row in flight. Gamma goes on in chunks: 8 tiles with one row a core, where the writes of a busy
+    // grid must start early, else 32.
+    if (device->arch() == tt::ARCH::QUASAR && rms_norm && !plan.use_welford && !plan.large_tensor &&
+        !residual.has_value() && !input_is_row_major) {
+        plan.accumulate_squares = input.logical_shape()[-1] % tile_width == 0;
+        if (plan.accumulate_squares) {
+            plan.squared_tiles = block_size;
+        }
+        auto read_ahead = footprint(false);
+        read_ahead.input *= 2;
+        if (read_ahead.fits(usable_l1)) {
+            plan.input_tiles *= 2;
+        }
+        plan.pipelined_reader = num_cores <= 8;
+        if (gamma.has_value() && !beta.has_value() && !row_major_affine) {
+            const std::uint32_t chunk = std::min(plan.width_block_tiles, rows_per_core_group_1 > 1 ? 32u : 8u);
+            auto chunked = footprint(false);
+            chunked.affine_intermediate = static_cast<std::uint64_t>(chunk) * intermediate_tile_size;
+            if (chunked.fits(usable_l1)) {
+                plan.affine_chunk_tiles = chunk;
+            }
         }
     }
     return plan;
@@ -553,8 +584,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     const uint32_t in5_t = selected_plan.gamma_tiles;
     const uint32_t in6_t = selected_plan.beta_tiles;
     const uint32_t im6_t = selected_plan.residual_value_tiles;
-    std::uint32_t im5_t = 2 * block_size;  // for buffering to/from *gamma/+beta
-    std::uint32_t im4_t = 8;               // 8 just in case, 4 would prob suffice
+    // for buffering to/from *gamma/+beta
+    std::uint32_t im5_t = selected_plan.affine_chunk_tiles ? selected_plan.affine_chunk_tiles : 2 * block_size;
+    std::uint32_t im4_t = 8;  // 8 just in case, 4 would prob suffice
     std::uint32_t im1_t = 2;
     std::uint32_t in2_t = 2;  // scaler for reduce coming from reader
     std::uint32_t in3_t = 2;  // epsilon coming from reader
@@ -576,15 +608,16 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     if (uses_reciprocal_lut) {
         TT_FATAL(tensor_args.recip_tensor.has_value(), "Reciprocal tensor not provided for Welford layernorm");
         recip_tensor = tensor_args.recip_tensor;
-        reciprocal_buffer_size_bytes = recip_tensor->buffer()->aligned_size_per_bank();
+        reciprocal_buffer_size_bytes = recip_tensor->mesh_buffer().aligned_size_per_bank();
     }
 
     const bool compact_fp32_finalizer = selected_plan.compact_fp32_finalizer;
     const bool compact_fp32_pre_add = compact_fp32_finalizer && b.has_value();
+    // The large-tensor reader reads gamma/beta as whole tiles, so row-major gamma/beta (32-wide pages) would be
+    // misread as tiles and silently give wrong results. TILE gamma/beta work with both input layouts.
     TT_FATAL(
-        !large_tensor_needed || !use_row_major_kernel || input_is_row_major,
-        "The LayerNorm large-tensor reader and compute kernel do not support row-major affine tensors with tiled "
-        "input");
+        !large_tensor_needed || !use_row_major_kernel,
+        "The LayerNorm large-tensor path does not support row-major gamma/beta; pass gamma/beta in TILE layout");
 
     // When the input is ROW_MAJOR and float32, the in-flight tilize_block path requires
     // fp32_dest_acc_en=True. Without it, UNPACK's SRCA register file is 16-bit and
@@ -893,6 +926,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     if (rms_norm) {
         reader.compiler_options.defines.emplace("RMSNORM", "1");
     }
+    if (selected_plan.pipelined_reader) {
+        reader.compiler_options.defines.emplace("LN_PIPELINED_ROW_READ", "1");
+    }
     if (input_is_row_major) {
         reader.compiler_options.defines.emplace("TILIZE_IN", "1");
     }
@@ -1069,6 +1105,12 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     if (rms_norm) {
         compute.compiler_options.defines.emplace("RMSNORM", "1");
     }
+    if (selected_plan.accumulate_squares) {
+        compute.compiler_options.defines.emplace("RMS_ACC_SQUARES", "1");
+    }
+    if (selected_plan.affine_chunk_tiles) {
+        compute.compiler_options.defines.emplace("RMS_AFFINE_CHUNK", std::to_string(selected_plan.affine_chunk_tiles));
+    }
     if (input_is_row_major) {
         compute.compiler_options.defines.emplace("TILIZE_IN", "1");
         compute.compiler_options.defines.emplace("UNTILIZE_OUT", "1");
@@ -1193,7 +1235,13 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
         // Each entry is gated on the same condition as its binding: an entry naming a buffer the
         // kernel does not bind is rejected, and legacy set this one from float32_reduction alone,
         // writing into a vector slot for a buffer index that may not have been allocated.
-        if (large_tensor_needed && !use_welford && float32_reduction) {
+        //
+        // Not on Quasar: there unpack-to-dest is a kernel-wide sync mode (UnpackToDestEn), so one
+        // UnpackToDest buffer makes every tile_regs_acquire on the math thread wait on the
+        // UNPACK_MATH semaphore, which only unpack-to-dest unpacks post. The large-tensor kernel's
+        // reduces unpack to SrcA/SrcB, so math would stall at its first acquire. The accumulator
+        // is then restored through SrcA instead.
+        if (large_tensor_needed && !use_welford && float32_reduction && device->arch() != tt::ARCH::QUASAR) {
             unpack_to_dest.push_back(ACCUMULATE);
         }
         if (welford_fp32_alias) {

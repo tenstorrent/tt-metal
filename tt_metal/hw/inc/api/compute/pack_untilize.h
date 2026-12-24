@@ -5,6 +5,7 @@
 #pragma once
 
 #include "api/compute/common.h"
+#include "api/compute/reg_api.h"
 #include "llk_assert.h"
 #ifdef TRISC_MATH
 #include "llk_math_unary_datacopy_api.h"
@@ -27,10 +28,11 @@ template <
     bool narrow_row,
     std::uint32_t row_num_datums,
     bool dense,
-    bool configure_remap, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+    bool configure_remap,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
-#ifndef ARCH_QUASAR
     state_configure<Operand::PACK>(ocb, call_line);
+#ifndef ARCH_QUASAR
 #ifdef ARCH_BLACKHOLE
     // Needed for setting swizzle_32b on Blackhole; llk_math_reconfig_remap is a no-op on Wormhole.
     // TODO NC: A workaround for tt-metal#17132. Should be addressed more systematically in tt-llk#989
@@ -52,8 +54,8 @@ ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __buil
 
 template <uint32_t block_ct_dim, uint32_t full_ct_dim, bool configure_remap, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
-#ifndef ARCH_QUASAR
     state_configure<Operand::SRCA, Operand::PACK>(icb, ocb, call_line);
+#ifndef ARCH_QUASAR
     UNPACK((
         llk_unpack_A_init<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
             false /*transpose_of_faces*/,
@@ -61,12 +63,17 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
             icb)));  // init must be after configure
     MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(icb)));
 #else
-    UNPACK((llk_unpack_A_init<
-            BroadcastType::NONE,
-            false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE,
-            false /*unpack_to_dest*/>(false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
-    MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en>(icb)));
+    // UnpackToDestEn is kernel-wide on Quasar (set once any DFB unpacks to DEST) and llk_unpack_A routes on it alone,
+    // so icb goes straight into DEST whatever its format. 32-bit inputs require it: a 32-bit unpack into SrcA is
+    // illegal on Quasar (tt-metal #62275). Math then only forwards each section.
+    UNPACK((
+        llk_unpack_A_init<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+            false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
+    MATH((llk_math_eltwise_unary_datacopy_init<
+          DataCopyType::A2D,
+          is_fp32_dest_acc_en,
+          BroadcastType::NONE,
+          UnpackToDestEn>(icb)));
 #endif
     pack_untilize_dest_init_impl<
         block_ct_dim,
@@ -113,7 +120,7 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
  * | Template   | block_ct_dim    | Width of a single block in tiles                    | uint32_t  | 1 to max (see note)       | False (default = 8)   |
  * | Template   | full_ct_dim     | Width of a full input in tiles                      | uint32_t  | Divisible by block_ct_dim | False                 |
  * | Template   | narrow_row      | Whether the provided input is narrow                | bool      | true/false                | False                 |
- * | Template   | row_num_datums  | Number of datums per row                            | uint32_t  | >= 1                      | False                 |
+ * | Template   | row_num_datums  | Number of datums per row                            | uint32_t  | >= 1; <= 16 if narrow_row | False                 |
  * | Template   | dense           | Packs two 2 face tiles in a single 4 face region    | bool      | true/false                | False (default false) |
  * | Template   | configure_remap      | Whether to (re)configure BH DEST remap (BH only)    | bool      | true/false                | False (default true)  |
  * | Template   | is_fp32_dest_acc_en  | DEST accumulation mode                              | bool      | true/false                | False                 |
@@ -250,6 +257,7 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
     LLK_SAN_FUNCTION();
     for (uint32_t r = 0; r < block_rt_dim; ++r) {
         MATH((llk_math_wait_for_dest_available()));
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         for (uint32_t c = 0; c < block_ct_dim; ++c) {
 #ifndef ARCH_QUASAR
             UNPACK((llk_unpack_A<
@@ -265,10 +273,15 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
                     BroadcastType::NONE,
                     false /*acc_to_dest*/,
                     EltwiseBinaryReuseDestType::NONE,
-                    false /*unpack_to_dest*/>(icb, c)));
-            MATH((llk_math_eltwise_unary_datacopy(c, icb)));
+                    UnpackToDestEn>(icb, c, c /*dst_tile_index*/)));
+            MATH((llk_math_eltwise_unary_datacopy<
+                  DataCopyType::A2D,
+                  is_fp32_dest_acc_en,
+                  BroadcastType::NONE,
+                  UnpackToDestEn>(c, icb)));
 #endif
         }
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
         PACK((llk_packer_wait_for_math_done()));
         PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
@@ -298,7 +311,7 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
  * | Template   | full_ct_dim        | Width of a full input in tiles                                               | uint32_t  | Divisible by block_ct_dim               | False                 |
  * | Template   | diagonal           | Whether to use diagonal packing                                              | bool      | true/false                              | False                 |
  * | Template   | narrow_row         | Whether the provided input is narrow                                         | bool      | true/false                              | False                 |
- * | Template   | row_num_datums     | Number of datums per row                                                     | uint32_t  | >= 1                                    | False                 |
+ * | Template   | row_num_datums     | Number of datums per row                                                     | uint32_t  | >= 1; <= 16 if narrow_row               | False                 |
  * | Template   | tile_dst_ct_offset | Compile time offset for the index of the tile in the dest from which to pack | uint32_t  | 0 to 7 (0 to 3 if fp32 dest is enabled) | False (default=0)     |
  * | Template   | dense              | Packs two 2 face tiles in a single 4 face region                             | bool      | true/false                              | False (default false) |
  * | Function   | ocb                | Output circular buffer identifier                                            | uint32_t  | 0 to 31                                 | True                  |

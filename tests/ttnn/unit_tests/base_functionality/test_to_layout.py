@@ -4,7 +4,7 @@
 
 from loguru import logger
 import pytest
-from models.common.utility_functions import nearest_32
+from tt_py_test_utils_common.utility_functions import nearest_32
 
 import torch
 
@@ -16,7 +16,7 @@ from tests.ttnn.utils_for_testing import (
     check_with_pcc_without_tensor_printout,
 )
 from tests.ttnn.unit_tests.base_functionality.test_narrow import assert_quality
-from models.common.utility_functions import torch_random, run_for_blackhole
+from tt_py_test_utils_common.utility_functions import torch_random, run_for_blackhole
 
 
 @pytest.mark.parametrize("mesh_device", [(2, 4)], ids=["t3k"], indirect=True)
@@ -349,6 +349,53 @@ def test_to_layout_sharded_batched_unpad(dtype, device):
     output = ttnn.to_layout(ttnn_input_tensor, ttnn.ROW_MAJOR_LAYOUT)
 
     assert_quality(torch_input_tensor, ttnn.to_torch(output), dtype)
+
+
+def _straddling_height_sharded_input(device, shape, num_shards, shard_h):
+    # The padded matrices (96 and 64 rows) straddle the shards.
+    torch.manual_seed(0)
+    torch_input = torch.randn(shape).bfloat16()
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_shards - 1, 0))})
+    shard_spec = ttnn.ShardSpec(grid, [shard_h, shape[-1]], ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    return torch_input, ttnn.to_memory_config(tensor, memory_config)
+
+
+# The last case's second shard holds 64 rows past the last matrix.
+_STRADDLING_CASES = [([1, 2, 80, 64], 6, 32), ([2, 1, 33, 32], 4, 32), ([1, 2, 80, 64], 2, 128)]
+
+
+@pytest.mark.parametrize("shape, num_shards, shard_h", _STRADDLING_CASES)
+def test_to_layout_height_sharded_matrices_straddle_shards(device, shape, num_shards, shard_h):
+    torch_input, tensor = _straddling_height_sharded_input(device, shape, num_shards, shard_h)
+    output = ttnn.to_layout(tensor, ttnn.ROW_MAJOR_LAYOUT)
+    assert output.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert_equal(torch_input, ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("shape, num_shards, shard_h", _STRADDLING_CASES)
+def test_untilize_with_unpadding_height_sharded_rejects_straddling_matrices(
+    device, shape, num_shards, shard_h, expect_error
+):
+    _, tensor = _straddling_height_sharded_input(device, shape, num_shards, shard_h)
+    output_end = [dim - 1 for dim in shape]
+    with expect_error(RuntimeError, "needs each shard to hold whole padded matrices"):
+        ttnn.untilize_with_unpadding(tensor, output_end)
+
+
+def test_untilize_with_unpadding_height_sharded_last_shard_padding_stays_in_output(device):
+    # Rows 192-255 of the second shard are past the last matrix. A tensor allocated right after the output must not
+    # be written.
+    torch_input, tensor = _straddling_height_sharded_input(device, [1, 2, 80, 64], 2, 128)
+    hole = ttnn.from_torch(torch_input, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    sentinel = ttnn.from_torch(
+        torch.full((1, 1, 2048, 64), 7.0).bfloat16(), device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    ttnn.deallocate(hole)
+    output = ttnn.untilize_with_unpadding(tensor, [0, 1, 79, 63], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert_equal(torch_input, ttnn.to_torch(output))
+    assert torch.all(ttnn.to_torch(sentinel) == 7.0)
 
 
 def _height_sharded_l1_config(grid_end, shard_shape):
@@ -1782,3 +1829,13 @@ def test_to_layout_fp8_input_to_tile(device, shape, out_dtype, min_pcc):
     tt_out = ttnn.to_layout(tt_in, ttnn.TILE_LAYOUT, dtype=out_dtype)
     assert tt_out.layout == ttnn.TILE_LAYOUT and tt_out.dtype == out_dtype
     assert_with_pcc(golden, ttnn.to_torch(tt_out).float(), min_pcc)
+
+
+# UINT8 regression: to_layout(TILE→RM) lowers to untilize whose compute kernel zeroed UINT8 in 16-bit Dest.
+@pytest.mark.parametrize("tensor_shape", [[1, 1, 64, 64], [2, 2, 128, 128]])
+def test_to_layout_dtype_uint8_tile_to_rm(device, tensor_shape):
+    torch.manual_seed(0)
+    x = torch.randint(0, 256, tensor_shape, dtype=torch.uint8)
+    t = ttnn.from_torch(x, dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=device)
+    got = ttnn.to_torch(ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT))
+    assert torch.equal(got, x)

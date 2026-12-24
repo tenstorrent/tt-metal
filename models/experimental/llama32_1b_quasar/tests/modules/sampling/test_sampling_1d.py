@@ -3,6 +3,8 @@
 
 """Tests for Sampling1D module."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -778,6 +780,97 @@ def test_sampling1d_argmax_slices_qwen3_32b_padded_tail(ttnn_mesh_device):
     tokens_host = to_torch_auto_compose(tokens_tt).flatten()[:B].long()
 
     assert torch.all(tokens_host < valid_vocab_size)
+
+
+def test_sampling1d_topk_logprobs_take_vocab_masked_logits(monkeypatch):
+    """Host-only: the logprob calculator gets the same vocab-masked logits top-k selects from.
+
+    The calculator normalises over every column it is handed, so handing it the raw logits puts
+    the LM head's padded vocab columns into sum(exp) (tenstorrent/tt-metal#61329).
+    """
+    raw_logits = SimpleNamespace(name="raw")
+    typecast_logits = SimpleNamespace(name="typecast")
+    masked_logits = SimpleNamespace(name="masked")
+    sampled_tokens = SimpleNamespace(name="tokens")
+    log_probs_out = SimpleNamespace(name="log_probs")
+    calls = []
+
+    sampler = object.__new__(Sampling1D)
+    sampler.config = SimpleNamespace(sub_core_grids=None, sampling_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    sampler._index_offsets = None
+    sampler._seeds = None
+    sampler._user_ids = None
+    sampler._sampling_sub_core_grids = None
+
+    def mask(value):
+        assert value is typecast_logits
+        return masked_logits
+
+    def topk(value):
+        assert value is masked_logits, "top-k must select from the masked logits"
+        return SimpleNamespace(), SimpleNamespace()
+
+    def calculate_log_probs(logits, tokens):
+        calls.append(logits)
+        assert tokens is sampled_tokens
+        return log_probs_out
+
+    sampler._mask_invalid_vocab_logits = mask
+    sampler._topk = topk
+    sampler._prepare_topk_memory = lambda values, indices: (values, indices)
+    sampler._log_probs_calculator = SimpleNamespace(enable_log_probs=True, calculate_log_probs=calculate_log_probs)
+
+    monkeypatch.setattr(
+        ttnn, "typecast", lambda value, *a, **kw: typecast_logits if value is raw_logits else SimpleNamespace()
+    )
+    for op in ("add", "to_memory_config", "untilize"):
+        monkeypatch.setattr(ttnn, op, lambda *a, **kw: SimpleNamespace())
+    for op in ("deallocate", "manual_seed"):
+        monkeypatch.setattr(ttnn, op, lambda *a, **kw: None)
+    monkeypatch.setattr(ttnn, "sampling", lambda *a, **kw: sampled_tokens)
+
+    tokens, log_probs = sampler._sample_topk(raw_logits, k=None, p=None, temp=None, seeds=None, tt_out_tok=None)
+
+    assert tokens is sampled_tokens
+    assert log_probs is log_probs_out
+    assert calls == [masked_logits], "logprobs must be normalised over the vocab-masked logits, not the raw ones"
+
+
+@pytest.mark.parametrize("ttnn_mesh_device", [(1, 8)], ids=["1x8"], indirect=True)
+def test_sampling1d_topk_logprobs_exclude_qwen3_32b_padded_tail(ttnn_mesh_device):
+    """Device logprobs match a CPU log-softmax restricted to the real vocabulary.
+
+    The valid prefix sits near -10 and the 128 padded tail columns at 0, so if the tail leaks into
+    the denominator every reported logprob shifts by roughly log(128 / sum(exp(valid))) ~ 2.4.
+    """
+    B = 32
+    valid_vocab_size = 151936
+    padded_vocab_size = 152064
+    sampler = Sampling1D(vocab_size=padded_vocab_size, valid_vocab_size=valid_vocab_size, mesh_device=ttnn_mesh_device)
+
+    torch.manual_seed(61329)
+    logits_host = torch.zeros((1, 1, B, padded_vocab_size), dtype=torch.bfloat16)
+    logits_host[..., :valid_vocab_size] = torch.randn(1, 1, B, valid_vocab_size, dtype=torch.bfloat16) - 10.0
+    logits_tt = _make_logits_tt(logits_host, ttnn_mesh_device, shard_vocab=True)
+
+    cluster_shape = tuple(ttnn_mesh_device.shape)
+    k, p, temp = _make_sampling_params(
+        ttnn_mesh_device, B, k_val=32, p_val=1.0, temp_val=1.0, cluster_shape=cluster_shape
+    )
+    tokens_tt, log_probs_tt = sampler.decode_forward(logits_tt, k=k, p=p, temp=temp, enable_log_probs=True)
+    assert log_probs_tt is not None, "1x8 top-k sampling must report logprobs when enabled"
+
+    tokens_host = to_torch_auto_compose(tokens_tt).flatten()[:B].long()
+    assert torch.all(tokens_host < valid_vocab_size)
+
+    log_probs_host = ttnn.to_torch(ttnn.get_device_tensors(log_probs_tt)[0]).reshape(-1)[:B].float()
+    ref_log_softmax = torch.log_softmax(logits_host[0, 0, :, :valid_vocab_size].float(), dim=-1)
+    ref_log_probs = ref_log_softmax[torch.arange(B), tokens_host]
+    max_abs = (ref_log_probs - log_probs_host).abs().max().item()
+    assert max_abs <= 5e-2, (
+        f"padded-tail logprob error {max_abs:.4f} exceeds bf16 tolerance; "
+        "a value near 2.4 means the padded vocab columns joined the softmax denominator"
+    )
 
 
 @pytest.mark.parametrize("ttnn_mesh_device", [(1, 1), (1, 2), (1, 8)], ids=["1x1", "1x2", "1x8"], indirect=True)

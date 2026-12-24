@@ -8,6 +8,8 @@
 //      Need to make sure no other file includes these lists since it also include global parameter definitions
 // 2) instantiate global variables
 
+#include "defines_generated.h"
+
 #include "internal/firmware_common.h"
 #include "api/compile_time_args.h"
 
@@ -19,6 +21,7 @@
 #include "api/remote_circular_buffer.h"
 #endif
 #include "internal/debug/stack_usage.h"
+#include "internal/profiler/riscv_pmc.hpp"
 
 #include "sanitizer/api.h"
 
@@ -89,7 +92,9 @@ uint32_t _start() {
     DeviceZoneScopedMainChildN("TRISC-KERNEL");
     EARLY_RETURN_FOR_DEBUG
     WAYPOINT("K");
+    RiscvPmcBegin();
     run_kernel();
+    RiscvPmcEnd();
     WAYPOINT("KD");
     EARLY_RETURN_FOR_DEBUG_EXIT;
 #endif

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -17,30 +18,32 @@
 #include <gtest/gtest.h>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/span.hpp>
-#include <umd/device/types/arch.hpp>
+#include <tt-umd/types/arch.hpp>
 
 #include "impl/program/program_impl.hpp"
 #include "llk_device_fixture.hpp"
 #include "test_golden_impls.hpp"
 #include "tt_metal/test_utils/packing.hpp"
 
-// Metal-layer coverage for the Quasar SFPU reduce through the public Compute API; the tt-llk sweep
-// covers the kernel itself. Only the reduced axis is compared (row 0 per tile for REDUCE_COL,
-// column 0 per row for REDUCE_ROW): the kernel leaves fold leftovers in the rest of the tile.
+// Metal-layer coverage for the SFPU reduce through the public Compute API; the tt-llk sweep covers
+// the kernel itself. Only the reduced axis is compared (row 0 per tile for REDUCE_COL, column 0 per
+// row for REDUCE_ROW, element [0][0] per tile for REDUCE_SCALAR): the kernel leaves fold leftovers
+// in the rest of the tile. The column/row tests are Quasar-only; scalar PROD runs on every arch.
 
 namespace tt::tt_metal {
 
@@ -54,8 +57,8 @@ constexpr std::uint32_t kTileWidth = 32;
 
 constexpr float kFloatStimulusBound = 4.0f;
 
-enum class ReduceAxis { Column, Row };
-enum class ReducePool { Sum, Avg, Max, Min };
+enum class ReduceAxis { Column, Row, Scalar };
+enum class ReducePool { Sum, Avg, Max, Min, Prod };
 
 struct SfpuReduceConfig {
     // Tiles per tile row, and tile rows per block. A row reduce needs its whole block resident in
@@ -75,6 +78,7 @@ std::string pool_type_define(ReducePool pool) {
         case ReducePool::Avg: return "PoolType::AVG";
         case ReducePool::Max: return "PoolType::MAX";
         case ReducePool::Min: return "PoolType::MIN";
+        case ReducePool::Prod: return "PoolType::PROD";
     }
     TT_THROW("unreachable pool type");
 }
@@ -95,6 +99,7 @@ std::string pool_name(ReducePool pool) {
         case ReducePool::Avg: return "AVG";
         case ReducePool::Max: return "MAX";
         case ReducePool::Min: return "MIN";
+        case ReducePool::Prod: return "PROD";
     }
     TT_THROW("unreachable pool type");
 }
@@ -192,6 +197,20 @@ std::vector<double> as_seen_by_device(const std::vector<std::uint32_t>& encoded,
     return values;
 }
 
+// Scalar PROD tiles cycle through the stimuli before Count, by tile index.
+enum class ProdTile { PowerOfTwo, NearOne, Zero, Count };
+constexpr std::uint32_t kProdTileKinds = static_cast<std::uint32_t>(ProdTile::Count);
+// NearOne magnitudes lie in [1 - spread, 1 + spread]: the fp32 multiply chain rounds, and a 1024-value
+// product stays far inside fp16's range.
+constexpr double kProdNearOneSpread = 0.05;
+// Relative error the ~1023 fp32 multiplies may build up; covers 1023 * 2^-23, the all-truncating worst case.
+constexpr double kProdFp32ChainRtol = 3e-4;
+// A PowerOfTwo tile holds this many 0.5s and (tile % kProdPow2ExtraTwosCycle) + 1 more 2s than that.
+constexpr std::uint32_t kProdPow2HalvesPerTile = 64;
+constexpr std::uint32_t kProdPow2ExtraTwosCycle = 4;
+
+ProdTile prod_tile_kind(std::uint32_t tile) { return static_cast<ProdTile>(tile % kProdTileKinds); }
+
 // Stimulus in a range the accumulating pools can hold. A row reduce folds block_ct_dim * 32 terms,
 // so the bound is chosen against the widest fold the config asks for rather than a fixed span.
 std::vector<double> generate_stimulus(
@@ -200,7 +219,37 @@ std::vector<double> generate_stimulus(
     std::mt19937 gen(seed);
 
     std::vector<double> values(static_cast<size_t>(rows) * cols);
-    if (is_int_format(config.format)) {
+    if (config.pool == ReducePool::Prod) {
+        // PowerOfTwo is exact even in TF32: a lost sign or a dropped or duplicated +-2/+-0.5 mismatches; a dropped +-1
+        // does not. NearOne exercises fp32 rounding; Zero plants one 0, so its product must be exactly 0.
+        std::uniform_int_distribution<int> sign(0, 1);
+        std::uniform_real_distribution<double> near_one(1.0 - kProdNearOneSpread, 1.0 + kProdNearOneSpread);
+        std::uniform_int_distribution<std::uint32_t> position(0, kTileHeight * kTileWidth - 1);
+        std::uint32_t tile = 0;
+        for (std::uint32_t tr = 0; tr < rows / kTileHeight; ++tr) {
+            for (std::uint32_t tc = 0; tc < cols / kTileWidth; ++tc, ++tile) {
+                std::vector<double> tile_values(kTileHeight * kTileWidth, 1.0);
+                if (prod_tile_kind(tile) == ProdTile::PowerOfTwo) {
+                    const std::uint32_t twos = kProdPow2HalvesPerTile + (tile % kProdPow2ExtraTwosCycle) + 1;
+                    std::fill_n(tile_values.begin(), twos, 2.0);
+                    std::fill_n(tile_values.begin() + twos, kProdPow2HalvesPerTile, 0.5);
+                    std::shuffle(tile_values.begin(), tile_values.end(), gen);
+                } else {
+                    for (auto& v : tile_values) {
+                        v = near_one(gen);
+                    }
+                    if (prod_tile_kind(tile) == ProdTile::Zero) {
+                        tile_values[position(gen)] = 0.0;
+                    }
+                }
+                for (std::uint32_t i = 0; i < kTileHeight * kTileWidth; ++i) {
+                    const size_t row = static_cast<size_t>(tr) * kTileHeight + i / kTileWidth;
+                    const size_t col = static_cast<size_t>(tc) * kTileWidth + i % kTileWidth;
+                    values[row * cols + col] = sign(gen) ? -tile_values[i] : tile_values[i];
+                }
+            }
+        }
+    } else if (is_int_format(config.format)) {
         // Keep |sum| well inside Int32 so SUM stays exact and the test measures the fold, not
         // overflow. Signed, so MIN and MAX both see negatives.
         const std::int32_t bound = static_cast<std::int32_t>(1'000'000 / fold_width);
@@ -220,6 +269,7 @@ std::vector<double> generate_stimulus(
 // Fold `values` (row-major rows x cols) and return only the lane the kernel writes:
 //   Column -> one value per column, for each tile row       (block_rt_dim * num_blocks * cols)
 //   Row    -> one value per row                             (rows)
+//   Scalar -> one product per tile, its element [0][0]      (rows / 32 * cols / 32)
 std::vector<double> gold_sfpu_reduce(
     const std::vector<double>& values, const SfpuReduceConfig& config, std::uint32_t rows, std::uint32_t cols) {
     const auto fold = [&config](double acc, double x, bool first) {
@@ -231,11 +281,29 @@ std::vector<double> gold_sfpu_reduce(
             case ReducePool::Avg: return acc + x;
             case ReducePool::Max: return std::max(acc, x);
             case ReducePool::Min: return std::min(acc, x);
+            case ReducePool::Prod: return acc * x;
         }
         TT_THROW("unreachable pool type");
     };
 
     std::vector<double> golden;
+
+    if (config.axis == ReduceAxis::Scalar) {
+        // One product per tile, in tile order.
+        golden.reserve(static_cast<size_t>(rows / kTileHeight) * (cols / kTileWidth));
+        for (std::uint32_t tr = 0; tr < rows / kTileHeight; ++tr) {
+            for (std::uint32_t tc = 0; tc < cols / kTileWidth; ++tc) {
+                double product = 1.0;
+                for (std::uint32_t r = 0; r < kTileHeight; ++r) {
+                    for (std::uint32_t c = 0; c < kTileWidth; ++c) {
+                        product *= values[(static_cast<size_t>(tr) * kTileHeight + r) * cols + tc * kTileWidth + c];
+                    }
+                }
+                golden.push_back(product);
+            }
+        }
+        return golden;
+    }
 
     if (config.axis == ReduceAxis::Column) {
         const std::uint32_t tile_rows = rows / kTileHeight;
@@ -279,6 +347,15 @@ std::vector<double> gold_sfpu_reduce(
 std::vector<double> extract_written_lane(
     const std::vector<double>& values, const SfpuReduceConfig& config, std::uint32_t rows, std::uint32_t cols) {
     std::vector<double> lane;
+    if (config.axis == ReduceAxis::Scalar) {
+        lane.reserve(static_cast<size_t>(rows / kTileHeight) * (cols / kTileWidth));
+        for (std::uint32_t tr = 0; tr < rows / kTileHeight; ++tr) {
+            for (std::uint32_t tc = 0; tc < cols / kTileWidth; ++tc) {
+                lane.push_back(values[static_cast<size_t>(tr) * kTileHeight * cols + tc * kTileWidth]);
+            }
+        }
+        return lane;
+    }
     if (config.axis == ReduceAxis::Column) {
         const std::uint32_t tile_rows = rows / kTileHeight;
         lane.reserve(static_cast<size_t>(tile_rows) * cols);
@@ -309,9 +386,20 @@ double output_ulp(tt::DataFormat format, double value) {
     return std::ldexp(1.0, std::ilogb(value) - mantissa_bits);
 }
 
-// Allowed |device - golden| per element. MAX/MIN and the integer pools are exact. SUM/AVG fold in
-// fp32 and round once at the final store, so they get one ulp of the result plus fp32 fold headroom
-// (~1e-6 real error; the bound stays well below a result rounded to bf16 or tf32 precision).
+// Smallest normal magnitude of the output format. The device flushes a subnormal result to zero.
+double smallest_normal(tt::DataFormat format) {
+    if (format == tt::DataFormat::Float16) {
+        return 0x1p-14;
+    }
+    if (format == tt::DataFormat::Float16_b || format == tt::DataFormat::Float32) {
+        return std::numeric_limits<float>::min();
+    }
+    return 0.0;
+}
+
+// Allowed |device - golden| per element. MAX/MIN and the integer pools are exact. SUM/AVG fold in fp32 and round once
+// at the final store, so they get one ulp of the result plus fp32 fold headroom (~1e-6 real error; the bound stays well
+// below a result rounded to bf16 or tf32 precision).
 double reduce_tolerance(const SfpuReduceConfig& config, std::uint32_t cols, double golden) {
     if (is_int_format(config.format) || config.pool == ReducePool::Max || config.pool == ReducePool::Min) {
         return 0.0;
@@ -324,10 +412,20 @@ double reduce_tolerance(const SfpuReduceConfig& config, std::uint32_t cols, doub
     return fold + kFp32FoldRtol * std::abs(golden) + output_ulp(config.format, golden);
 }
 
+// Allowed |device - golden| for scalar PROD tile `tile`. PowerOfTwo and Zero tiles are exact. A NearOne tile gets the
+// fp32 chain's error plus two output ulps: the store narrows once, truncating into a 16-bit Dest, and the chain's
+// result may sit in a different binade than the golden.
+double prod_tolerance(tt::DataFormat format, std::uint32_t tile, double golden) {
+    if (prod_tile_kind(tile) != ProdTile::NearOne) {
+        return 0.0;
+    }
+    return kProdFp32ChainRtol * std::abs(golden) + 2.0 * output_ulp(format, golden);
+}
+
 void run_single_core_sfpu_reduce(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const SfpuReduceConfig& config) {
-    auto& cq = mesh_device->mesh_command_queue();
-    const experimental::NodeCoord node{0, 0};
+    auto& cq = mesh_device->mesh_command_queue(0);
+    const NodeCoord node{0, 0};
 
     const std::uint32_t elem_bytes = datum_bytes(config.format);
     const std::uint32_t single_tile_size = kTileWidth * kTileHeight * elem_bytes;
@@ -352,86 +450,88 @@ void run_single_core_sfpu_reduce(
     auto dst_dram_buffer = distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = buffer_size}, dram_config, mesh_device.get());
 
-    const experimental::DFBSpecName IN_DFB{"in_dfb"};
-    const experimental::DFBSpecName OUT_DFB{"out_dfb"};
-    const experimental::KernelSpecName READER{"reader"};
-    const experimental::KernelSpecName WRITER{"writer"};
-    const experimental::KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName IN_DFB{"in_dfb"};
+    const DFBSpecName OUT_DFB{"out_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
     // Room for two blocks, not one. A block has to be resident all at once (a row reduce reaches
     // across every tile in its tile row), and sizing to exactly one block leaves no slack: the
     // reader cannot fill the next block while this one is in flight, and the writer cannot drain
     // the last one while the next is being packed.
-    experimental::DataflowBufferSpec in_dfb_spec{
+    DataflowBufferSpec in_dfb_spec{
         .unique_id = IN_DFB,
         .entry_size = single_tile_size,
         .num_entries = 2 * tiles_per_block,
         .data_format_metadata = config.format,
     };
-    experimental::DataflowBufferSpec out_dfb_spec{
+    DataflowBufferSpec out_dfb_spec{
         .unique_id = OUT_DFB,
         .entry_size = single_tile_size,
         .num_entries = 2 * tiles_per_block,
         .data_format_metadata = config.format,
     };
 
-    experimental::KernelSpec reader_spec{
+    KernelSpec reader_spec{
         .unique_id = READER,
         .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_unary_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ProducerOf(IN_DFB, "out")},
+        .dfb_bindings = {ProducerOf(IN_DFB, "out")},
         .runtime_arg_schema = {.runtime_arg_names = {"src_addr", "src_bank_id", "num_tiles", "dram_page_stride"}},
-        .hw_config = experimental::DataMovementHardwareConfig{},
+        .hw_config = CreateReaderDataMovementConfig(),
     };
 
-    experimental::KernelSpec writer_spec{
+    KernelSpec writer_spec{
         .unique_id = WRITER,
         .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_unary_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ConsumerOf(OUT_DFB, "in")},
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
         .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "dst_bank_id", "num_tiles", "dram_page_stride"}},
-        .hw_config = experimental::DataMovementHardwareConfig{},
+        .hw_config = CreateWriterDataMovementConfig(),
     };
 
-    experimental::KernelSpec::CompilerOptions::Defines defines{
+    KernelSpec::CompilerOptions::Defines defines{
         {"REDUCE_POOL_TYPE", pool_type_define(config.pool)},
         {"REDUCE_FORMAT", format_define(config.format)},
     };
     if (config.axis == ReduceAxis::Row) {
         defines["REDUCE_AXIS_ROW"] = "1";
+    } else if (config.axis == ReduceAxis::Scalar) {
+        defines["REDUCE_AXIS_SCALAR"] = "1";
     }
 
-    experimental::KernelSpec compute_spec{
+    KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = "tests/tt_metal/tt_metal/test_kernels/compute/sfpu_reduce_quasar.cpp",
         .num_threads = 1,
         .compiler_options = {.defines = defines},
-        .dfb_bindings = {experimental::ConsumerOf(IN_DFB, "in"), experimental::ProducerOf(OUT_DFB, "out")},
+        .dfb_bindings = {ConsumerOf(IN_DFB, "in"), ProducerOf(OUT_DFB, "out")},
         .compile_time_args =
             {{"block_ct_dim", config.block_ct_dim},
              {"block_rt_dim", config.block_rt_dim},
              {"num_blocks", config.num_blocks}},
         // A 32-bit Dest makes the unpack mode a mandatory choice; see unpack_mode_for.
         .hw_config =
-            experimental::ComputeHardwareConfig{
+            ComputeHardwareConfig{
                 .enable_32_bit_dest = config.wide_dest || needs_fp32_dest_acc(config.format),
                 .unpack_modes = {{IN_DFB, unpack_mode_for(config.format)}}},
     };
 
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {READER, WRITER, COMPUTE},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "sfpu_reduce",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {in_dfb_spec, out_dfb_spec},
         .work_units = {wu},
     };
 
-    Program program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+    Program program(*mesh_device, spec);
 
     const auto seed = static_cast<std::uint32_t>(std::chrono::system_clock::now().time_since_epoch().count());
     const std::vector<double> input = generate_stimulus(config, rows, cols, seed);
@@ -450,26 +550,26 @@ void run_single_core_sfpu_reduce(
     const std::uint32_t src_page_stride = single_tile_size;
     const std::uint32_t dst_page_stride = single_tile_size;
 
-    experimental::ProgramRunArgs params;
+    ProgramRunArgs params;
     params.kernel_run_args = {
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = READER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node,
                 {{"src_addr", src_dram_buffer->address()},
                  {"src_bank_id", 0u},
                  {"num_tiles", num_tiles},
                  {"dram_page_stride", src_page_stride}})},
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = WRITER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node,
                 {{"dst_addr", dst_dram_buffer->address()},
                  {"dst_bank_id", 0u},
                  {"num_tiles", num_tiles},
                  {"dram_page_stride", dst_page_stride}})},
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     LaunchProgram(*mesh_device, std::move(program));
 
@@ -487,7 +587,7 @@ void run_single_core_sfpu_reduce(
     log_info(
         tt::LogTest,
         "sfpu_reduce {} {} ct_dim={} rt_dim={} blocks={} format={} dest={}-bit seed={}",
-        config.axis == ReduceAxis::Row ? "row" : "column",
+        config.axis == ReduceAxis::Row ? "row" : (config.axis == ReduceAxis::Scalar ? "scalar" : "column"),
         pool_name(config.pool),
         config.block_ct_dim,
         config.block_rt_dim,
@@ -500,7 +600,13 @@ void run_single_core_sfpu_reduce(
 
     for (size_t i = 0; i < golden.size(); ++i) {
         const double diff = std::abs(golden[i] - device[i]);
-        const double tolerance = reduce_tolerance(config, cols, golden[i]);
+        // A zero from the device also matches any golden whose result could have landed in the
+        // subnormal range and been flushed. A column AVG of Float16 can be that small.
+        const double flush_band = (device[i] == 0.0) ? smallest_normal(config.format) : 0.0;
+        const double tolerance = ((config.pool == ReducePool::Prod)
+                                      ? prod_tolerance(config.format, static_cast<std::uint32_t>(i), golden[i])
+                                      : reduce_tolerance(config, cols, golden[i])) +
+                                 flush_band;
         ASSERT_LE(diff, tolerance) << fmt::format(
             "mismatch at {}: golden={} device={} (tolerance={} seed={})", i, golden[i], device[i], tolerance, seed);
     }
@@ -621,6 +727,34 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeSfpuReduceWideDest) {
                 .pool = pool,
                 .format = tt::DataFormat::Float16_b,
                 .wide_dest = true});
+    }
+}
+
+// Scalar PROD on every arch: one product per tile into its element [0][0]. Streams three tiles through Dest one at a
+// time and holds two two-tile blocks, so both cover every ProdTile kind; Float16_b also runs in a 32-bit Dest.
+TEST_F(LLKMeshDeviceSingleCardFixture, TensixComputeSfpuReduceScalarProd) {
+    std::vector<tt::DataFormat> formats = {tt::DataFormat::Float16_b, tt::DataFormat::Float32};
+    if (this->devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        formats.push_back(tt::DataFormat::Float16);  // WH/BH sfpu_reduce has no Float16
+    }
+    for (auto format : formats) {
+        for (const bool wide_dest : {false, true}) {
+            if (wide_dest && format != tt::DataFormat::Float16_b) {
+                continue;
+            }
+            for (const std::uint32_t block_ct_dim : {1u, 2u}) {
+                run_single_core_sfpu_reduce(
+                    this->devices_.at(0),
+                    SfpuReduceConfig{
+                        .block_ct_dim = block_ct_dim,
+                        .block_rt_dim = 1,
+                        .num_blocks = (block_ct_dim == 1) ? 3u : 2u,
+                        .axis = ReduceAxis::Scalar,
+                        .pool = ReducePool::Prod,
+                        .format = format,
+                        .wide_dest = wide_dest});
+            }
+        }
     }
 }
 }  // namespace tt::tt_metal

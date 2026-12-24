@@ -9,11 +9,12 @@
 #include <tt_stl/reflection.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "slice_write_device_operation_types.hpp"
 #include "slice_write_rm_sharded_input_program_factory.hpp"
 #include "slice_write_tiled_sharded_input_program_factory.hpp"
+#include "slice_write_tiled_interleaved_program_factory.hpp"
 #include "slice_write_rm_interleaved_program_factory.hpp"
 
 namespace ttnn::experimental::prim {
@@ -26,6 +27,7 @@ struct SliceWriteDeviceOperation {
     using program_factory_t = std::variant<
         SliceWriteRMShardedInputProgramFactory,
         SliceWriteTiledShardedInputProgramFactory,
+        SliceWriteTiledInterleavedProgramFactory,
         SliceWriteRMInterleavedProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);

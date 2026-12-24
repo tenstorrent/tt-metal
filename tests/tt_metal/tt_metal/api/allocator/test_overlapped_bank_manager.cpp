@@ -5,13 +5,13 @@
 #include <gtest/gtest.h>
 #include "gmock/gmock.h"
 #include <cstdint>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <vector>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "device_fixture.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/impl/allocator/bank_manager.hpp"
 
@@ -1232,9 +1232,14 @@ TEST(OverlappedAllocators, CPU_NonzeroAllocOffset) {
     // Create a BankManager mocking how L1BankingAllocator is setup
     std::unordered_map<uint32_t, int64_t> bank_id_to_offset = {{0, 0}};
     const uint64_t allocatable_l1_size = 1398720;
-    const DeviceAddr interleaved_address_limit = 100432;  // address_limit
     const uint32_t l1_alignment = 16;
+    const uint32_t dram_alignment = get_dram_alignment_from_hal();
     const DeviceAddr l1_unreserved_base = 100416;  // offset
+    // The offset must be DRAM-aligned so the limit is too: bottom-up allocations below start at the limit.
+    ASSERT_EQ(l1_unreserved_base % dram_alignment, 0);
+    const DeviceAddr interleaved_address_limit = l1_unreserved_base + dram_alignment;
+    // Bottom-up allocations are clamped to the limit only if it is above the offset.
+    ASSERT_GT(interleaved_address_limit, l1_unreserved_base);
     const bool disable_interleaved = false;
     BankManager bank_manager(
         BufferType::L1,
@@ -1242,13 +1247,15 @@ TEST(OverlappedAllocators, CPU_NonzeroAllocOffset) {
         allocatable_l1_size,
         interleaved_address_limit,
         l1_alignment,
-        get_dram_alignment_from_hal(),
+        dram_alignment,
         l1_unreserved_base,
         disable_interleaved,
         deps);
 
     // Two consecutive top-down allocations
     const uint32_t alloc_size_4K = 4096;
+    // The bugs this test guards against show only when the offset exceeds the allocation size.
+    ASSERT_GT(l1_unreserved_base, alloc_size_4K);
     const auto alloc0_addr0 = bank_manager.allocate_buffer(
         alloc_size_4K,
         alloc_size_4K,
@@ -1288,4 +1295,55 @@ TEST(OverlappedAllocators, CPU_NonzeroAllocOffset) {
         std::nullopt,
         AllocatorID{0});
     EXPECT_EQ(alloc0_addr3, alloc0_addr2 + alloc_size_4K);
+}
+
+// The L1_SMALL out-of-memory hint has to name l1_small_size in both exhausted-region cases and stay
+// out of every other buffer type's message.
+TEST(OverlappedAllocators, CPU_L1SmallOutOfMemoryHintWhenRegionIsZero) {
+    const uint32_t alignment = get_dram_alignment_from_hal();
+    BankManager bank_manager(BufferType::L1_SMALL, std::vector<int64_t>{0}, /*size_bytes=*/0, alignment, alignment);
+    EXPECT_THAT(
+        [&]() {
+            bank_manager.allocate_buffer(
+                alignment, alignment, /*bottom_up=*/true, CoreRangeSet(std::vector<CoreRange>{}), std::nullopt);
+        },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
+            ::testing::HasSubstr("Out of Memory: Not enough space to allocate"),
+            ::testing::HasSubstr("The L1_SMALL region is 0 B"),
+            ::testing::HasSubstr("set l1_small_size"))));
+}
+
+TEST(OverlappedAllocators, CPU_L1SmallOutOfMemoryHintWhenRegionIsTooSmall) {
+    const uint32_t alignment = get_dram_alignment_from_hal();
+    const uint64_t region_size = 1024;
+    BankManager bank_manager(BufferType::L1_SMALL, std::vector<int64_t>{0}, region_size, alignment, alignment);
+    EXPECT_THAT(
+        [&]() {
+            bank_manager.allocate_buffer(
+                4 * region_size,
+                4 * region_size,
+                /*bottom_up=*/true,
+                CoreRangeSet(std::vector<CoreRange>{}),
+                std::nullopt);
+        },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
+            ::testing::HasSubstr("bank size is 1024 B"), ::testing::HasSubstr("increase l1_small_size"))));
+}
+
+TEST(OverlappedAllocators, CPU_NonL1SmallOutOfMemoryHasNoL1SmallHint) {
+    const uint64_t region_size = 1024;
+    auto bank_manager = get_bank_manager_with_allocator_dependencies(
+        region_size, get_dram_alignment_from_hal(), BankManager::AllocatorDependencies());
+    EXPECT_THAT(
+        [&]() {
+            bank_manager.allocate_buffer(
+                4 * region_size,
+                4 * region_size,
+                /*bottom_up=*/true,
+                CoreRangeSet(std::vector<CoreRange>{}),
+                std::nullopt);
+        },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
+            ::testing::HasSubstr("Out of Memory: Not enough space to allocate 4096 B DRAM"),
+            ::testing::Not(::testing::HasSubstr("l1_small_size")))));
 }

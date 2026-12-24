@@ -4,64 +4,48 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/dataflow/endpoints.h"
-#include <tt-metalium/buffer_types.hpp>
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/scratchpad.h"
 #include <cstdint>
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
-using address_t = uint32_t;
-
-constexpr uint32_t cb_output_id = get_compile_time_arg_val(0);
-constexpr uint32_t stick_size = get_compile_time_arg_val(1);
-// TensorAccessorArgs at index 2 (variable length)
-constexpr auto dst_args = TensorAccessorArgs<2>();
-
-template <uint32_t stick_size_bytes>
-inline void zeroWrite(uint64_t dst_noc_addr) {
-    constexpr uint32_t num_full_writes = stick_size_bytes / MEM_ZEROS_SIZE;
-    constexpr uint32_t partial_write_size = stick_size_bytes % MEM_ZEROS_SIZE;
-    for (uint32_t i = 0; i < num_full_writes; ++i) {
-        noc_async_write((uint32_t)MEM_ZEROS_BASE, dst_noc_addr, MEM_ZEROS_SIZE);
-        dst_noc_addr += MEM_ZEROS_SIZE;
-    }
-    if constexpr (partial_write_size > 0) {
-        noc_async_write((uint32_t)MEM_ZEROS_BASE, dst_noc_addr, partial_write_size);
-    }
-}
+constexpr uint32_t stick_size = get_arg(args::stick_size);
 
 void kernel_main() {
-    // Common runtime args (multicast once per kernel, not unicast per core)
-    // CRTA[0] = input_addr (unused by writer, reserved for consistency with reader)
-    const address_t output_tensor_address = get_common_arg_val<address_t>(1);
-    const uint32_t stick_start_id = get_common_arg_val<uint32_t>(2);
-    const uint32_t input_halo_dim_size = get_common_arg_val<uint32_t>(3);
-    const uint32_t output_halo_dim_size = get_common_arg_val<uint32_t>(4);
-    const uint32_t padding_left = get_common_arg_val<uint32_t>(5);
-    const uint32_t num_sticks_to_read = get_common_arg_val<uint32_t>(6);
-    const uint32_t num_sticks_per_halo_dim = get_common_arg_val<uint32_t>(7);
-    const uint32_t logical_h = get_common_arg_val<uint32_t>(8);
-    const uint32_t device_h_offset = get_common_arg_val<uint32_t>(9);
-    const uint32_t t_front_pad_stick_offset = get_common_arg_val<uint32_t>(10);
+    // Common runtime args
+    const uint32_t stick_start_id = get_arg(args::stick_start_id);
+    const uint32_t input_halo_dim_size = get_arg(args::input_halo_dim_size);
+    const uint32_t output_halo_dim_size = get_arg(args::output_halo_dim_size);
+    const uint32_t padding_left = get_arg(args::padding_left);
+    const uint32_t num_sticks_to_read = get_arg(args::num_sticks_to_read);
+    const uint32_t num_sticks_per_halo_dim = get_arg(args::num_sticks_per_halo_dim);
+    const uint32_t logical_h = get_arg(args::logical_h);
+    const uint32_t device_h_offset = get_arg(args::device_h_offset);
+    const uint32_t t_front_pad_stick_offset = get_arg(args::t_front_pad_stick_offset);
     const bool do_masking = (logical_h > 0);
 
     // Per-core runtime args (only work distribution — truly unique per core)
-    uint32_t arg_idx = 0;
-    const uint32_t total_rows_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t rows_count = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t zero_fill_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t zero_fill_count = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t total_rows_start = get_arg(args::total_rows_start);
+    const uint32_t rows_count = get_arg(args::rows_count);
+    const uint32_t zero_fill_start = get_arg(args::zero_fill_start);
+    const uint32_t zero_fill_count = get_arg(args::zero_fill_count);
 
-    const auto dst_accessor = TensorAccessor(dst_args, output_tensor_address);
+    const auto dst_accessor = TensorAccessor(tensor::output);
 
     Noc noc_obj;
-    CircularBuffer cb_output(cb_output_id);
+    DataflowBuffer cb_output(dfb::out);
+    // One zeroed stick: the source of the zero sticks this kernel writes to the output.
+    Scratchpad<uint8_t> zero_stick(scratch::zero_stick);
+    if (zero_fill_count > 0 || do_masking) {
+        noc_obj.async_write_zeros(zero_stick, stick_size);
+        noc_obj.write_zeros_l1_barrier();
+    }
 
     // Phase A: zero-fill this core's slice of the T-front output region.
     // Covers all H positions (interior + H-halo) at T < t_front_pad.
     for (uint32_t s = 0; s < zero_fill_count; ++s) {
-        uint64_t dst_noc_addr = dst_accessor.get_noc_addr(zero_fill_start + s);
-        zeroWrite<stick_size>(dst_noc_addr);
+        noc_obj.async_write(zero_stick, dst_accessor, stick_size, {}, {.page_id = zero_fill_start + s});
         noc_obj.async_write_barrier();
     }
 
@@ -78,8 +62,7 @@ void kernel_main() {
         for (uint32_t iter = 0; iter < num_sticks_to_read; ++iter) {
             cb_output.wait_front(1);
             if (masked) {
-                uint64_t dst_noc_addr = dst_accessor.get_noc_addr(dst_stick_id);
-                zeroWrite<stick_size>(dst_noc_addr);
+                noc_obj.async_write(zero_stick, dst_accessor, stick_size, {}, {.page_id = dst_stick_id});
             } else {
                 noc_obj.async_write(cb_output, dst_accessor, stick_size, {}, {.page_id = dst_stick_id});
             }

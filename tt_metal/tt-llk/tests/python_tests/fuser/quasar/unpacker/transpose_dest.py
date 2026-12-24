@@ -14,6 +14,7 @@ from .unpack_a import UnpackerA
 
 class TransposeDestUnpacker(UnpackerA):
     granularity = InvocationGranularity.TILE
+    emits_dummy_srcb_valid = True
 
     golden_fn = staticmethod(unpack_transpose_dest_golden)
 
@@ -52,12 +53,3 @@ class TransposeDestUnpacker(UnpackerA):
         block: BlockData,
     ) -> str:
         return "_llk_unpack_set_srcB_dummy_valid_();\n"
-
-    def uninit(
-        self,
-        operation: L1Operation,
-        config: GlobalConfig,
-        compute_unit: FpuNode,
-        block: BlockData,
-    ) -> str:
-        return ""

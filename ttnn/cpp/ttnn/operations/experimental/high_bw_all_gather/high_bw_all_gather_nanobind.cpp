@@ -16,18 +16,21 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
     ttnn::bind_function<"high_bw_all_gather", "ttnn.experimental.">(
         mod,
         R"doc(
-            Gathers a large row-major or tile-layout DRAM tensor over one device-mesh
-            axis, or over a direct-neighbor ring linearized across a complete 2D mesh.
-            This is a one-dimensional Fabric line or ring collective. The
-            operation uses a native one-hop store-and-forward transport and does not
-            provide a composite fallback.
+            Gathers a row-major or tile-layout DRAM tensor over one device-mesh axis, or over the
+            whole 2D mesh, into a preallocated DRAM output.
 
-            Fabric2D supports a direct physical line or ring. A Torus may wrap
-            ``cluster_axis`` when the axis has a distinct wrap neighbor and every
-            ring edge is one physical hop. A size-two torus axis is treated as a
-            line because its ordinary and wrap neighbors are the same device.
-            Plain ``FABRIC_2D`` uses the direct-line schedule; only a Torus
-            configuration that wraps ``cluster_axis`` selects the ring schedule.
+            Per chip, per ring direction and per link one fabric link worker core reads (its own shard
+            from the input, forwarded shards from the output) and sends each fabric chunk one fabric hop
+            into the same pages of the neighbour's output; local copy cores write the chip's own shard
+            (an ND-sharded input: the link workers write it). Link workers sit as close as the core grid allows to their
+            link's Ethernet core. Calls are fenced: no chip writes into a neighbour's output before the
+            neighbour has started the same call. Even rings are balanced (the opposite shard travels half
+            each way). With ``cluster_axis=None`` on a torus whose sides are both at least 3, the mesh is
+            covered by two edge-disjoint Hamiltonian cycles, so every chip uses all four neighbours;
+            otherwise by a snake ring. The output is always in row-major chip order.
+
+            Pages move whole, so a ROW_MAJOR tensor cannot be gathered along its innermost dim (every
+            output row would mix ranks); gather a TILE_LAYOUT tensor or another dim instead.
 
             Channel trimming compatibility:
                 Channel trimming is selected during Fabric initialization and is shared
@@ -43,34 +46,35 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
             Args:
                 input_tensor: Row-major or tile-layout device tensor in DRAM.
                 dim: Tensor dimension along which device shards are concatenated.
-                output_tensor: Preallocated persistent output tensor.
+                output_tensor: Preallocated persistent output tensor: the worst-case gathered shape, or that with
+                    fewer rows along dim (a bounded output) for a partial gather. Rank r writes its rows at
+                    r * output_tensor.shape[dim] / num_devices, and a gathered prefix longer than that is clipped.
 
             Keyword Args:
-                cluster_axis: Device-mesh axis (0 or 1) participating in the
-                    one-dimensional collective. Other mesh axes run independent
-                    all-gathers. Pass ``None`` to gather across every device in a 2D
-                    mesh using a snake Hamiltonian ring. The full-mesh mode requires
-                    at least one even mesh dimension, direct links for every edge of
-                    a row or column snake, and a tensor sharded over ``dim`` across
-                    all mesh devices. The host prefers a row snake, then tries a
-                    column snake if the row route cannot close directly.
+                cluster_axis: Device-mesh axis (0 or 1) participating in the collective; other
+                    mesh axes run independent all-gathers. ``None`` gathers across every device of
+                    the 2D mesh (two Hamiltonian cycles on a torus with both sides >= 3, else a snake
+                    ring); the tensor must be sharded over ``dim`` across all mesh devices.
                 num_links: Optional number of Fabric links to use. ``None`` uses every
                     link reported usable across the selected axis, or the minimum
                     discovered across both axes in full-mesh mode. An explicit value
                     must be greater than zero and cannot exceed that discovered count;
                     use ``2`` to keep the same link count across QuietBox, LoudBox, and
-                    Galaxy.
+                    Galaxy. It counts links per neighbour hop: on a 4x4 cylinder, where
+                    two Hamiltonian cycles share a hop, each gets half of them, and
+                    fewer than two selects the snake.
                 subdevice_id: Subdevice containing the worker cores.
                 sub_core_grids: Optional worker-core restriction.
                 input_batch_index: Optional batch slot selected from a persistent input cache.
                     When set, input has shape [B, 1, ...], output has batch 1, and only that
                     slot is transported.
-                gathered_dim_size: Optional active global gathered extent along ``dim``. The
-                    output tensor must still be allocated at its worst-case full gathered size.
-                    Each rank writes its active local prefix into that rank's fixed worst-case
-                    slot; bytes outside those prefixes are left unchanged. ``gathered_dim_size``
-                    is the total valid extent, not a contiguous output prefix: consumers must
-                    preserve the fixed per-rank stride when locating every rank's valid data.
+                gathered_dim_size: Optional active global gathered extent along ``dim``, at most
+                    the output's extent. Each rank writes its active local prefix into its own
+                    equal share of the output (output extent / ranks); bytes outside those
+                    prefixes are left unchanged. ``gathered_dim_size`` is the total valid extent,
+                    not a contiguous output prefix: consumers must preserve the per-rank stride
+                    when locating every rank's valid data. With it the output may be smaller than
+                    ranks x the input's extent, holding only the prefixes that fit a share.
                 input_batch_index_tensor: TRACE-SAFE form of ``input_batch_index``. A 1-element
                     uint32 ROW_MAJOR DRAM tensor holding the USER id; the reader reads it on-device
                     and recomposes the flat cache slot as
@@ -102,6 +106,10 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
                 data_valid_semaphore: Optional caller-owned persistent relay/completion semaphore.
                     Supplying both semaphore handles selects the allocation-free, no-internal-sync
                     dispatch path intended for sub-device overlap.
+                full_mesh_outer_axis: Full-mesh mode (``cluster_axis=None``) only. The mesh axis that is
+                    outermost in the gathered order: ``0`` (default) gathers rank ``r * cols + c``
+                    row-major, ``1`` gathers rank ``c * rows + r`` column-major. Pass the SP axis when the
+                    shards are SP-major, e.g. a TP-deduplicated cache with SP on mesh axis 1.
         )doc",
         &high_bw_all_gather,
         nb::arg("input_tensor").noconvert(),
@@ -120,7 +128,8 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
         nb::arg("gathered_prefix_tensor") = nb::none(),
         nb::arg("gathered_slab_global") = 0,
         nb::arg("ready_semaphore") = nb::none(),
-        nb::arg("data_valid_semaphore") = nb::none());
+        nb::arg("data_valid_semaphore") = nb::none(),
+        nb::arg("full_mesh_outer_axis") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::high_bw_all_gather::detail

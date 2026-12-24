@@ -16,6 +16,7 @@ from ttnn.tools import trace_allocation_tracker
 import ttnn
 
 from ._utils import clamp, is_default_value, split_list
+from .full_vocab import NO_TOP_K, has_request_seed
 from .tt_log_probs import LogProbsResult
 from .tt_penalties import TTPenalties
 from .tt_sampling import TTSampling
@@ -79,6 +80,7 @@ class SamplingParams:
     seed: int | list[int] | None = None
     enable_log_probs: bool | list[bool] = False
     num_logprobs: int | list[int] = 0
+    log_probs_enable_temperature: bool | list[bool] = False
 
 
 SAMPLING_PARAM_FIELDS = tuple(f.name for f in fields(SamplingParams))
@@ -89,6 +91,7 @@ class _TraceKey:
     penalties_on: bool
     log_probs_on: bool
     force_argmax: bool
+    full_vocab: bool
     grammar_on: bool
     bucket: int | None = None
 
@@ -96,7 +99,7 @@ class _TraceKey:
 # ``all_configs`` sweeps the ordinary sampler axes for one selected grammar
 # mode. Grammar requires a staged mask and is therefore not an independent
 # warmup dimension.
-_PRECOMPILE_CONFIG_FLAGS = ("penalties_on", "log_probs_on", "force_argmax")
+_PRECOMPILE_CONFIG_FLAGS = ("penalties_on", "log_probs_on", "force_argmax", "full_vocab")
 _TRACE_KEY_BOOL_FIELDS = tuple(f.name for f in fields(_TraceKey) if f.type in (bool, "bool"))
 if _TRACE_KEY_BOOL_FIELDS != (
     *_PRECOMPILE_CONFIG_FLAGS,
@@ -166,11 +169,13 @@ class SamplingGenerator:
         log_probs_on: bool,
         force_argmax: bool,
         grammar_on: bool = False,
+        full_vocab: bool = False,
     ):
         key = _TraceKey(
             penalties_on=penalties_on,
             log_probs_on=log_probs_on,
             force_argmax=force_argmax,
+            full_vocab=full_vocab,
             grammar_on=grammar_on,
             bucket=self._active_trace_bucket,
         )
@@ -190,7 +195,7 @@ class SamplingGenerator:
             logger.debug(
                 f"Resetting sampling trace (bucket={key.bucket}, penalties={key.penalties_on}, "
                 f"log_probs={key.log_probs_on}, force_argmax={key.force_argmax}, "
-                f"grammar={key.grammar_on}, trace_id={slot['id']})"
+                f"full_vocab={key.full_vocab}, grammar={key.grammar_on}, trace_id={slot['id']})"
             )
             try:
                 ttnn.release_trace(self.mesh_device, slot["id"])
@@ -318,13 +323,20 @@ class SamplingGenerator:
             chunks_per_model = len(sampling_params_chunks)
             max_batch_size = self.tt_sampling.max_batch_size
 
+            # The full-vocab path needs to see which rows ask for no top-k filter.
+            clamp_top_k = not getattr(self.tt_sampling, "full_vocab_enabled", False)
             if chunks_per_model == 1:
-                formatted_params = format_sampling_params(sampling_params_chunks[0], max_batch_size)
+                formatted_params = format_sampling_params(
+                    sampling_params_chunks[0], max_batch_size, clamp_top_k=clamp_top_k
+                )
                 self.reset_sampling_params(formatted_params)
             else:
                 # Row-sharded case: format each chunk to max_batch_size,
                 # concatenate, then upload one merged parameter set.
-                formatted_chunks = [format_sampling_params(chunk, max_batch_size) for chunk in sampling_params_chunks]
+                formatted_chunks = [
+                    format_sampling_params(chunk, max_batch_size, clamp_top_k=clamp_top_k)
+                    for chunk in sampling_params_chunks
+                ]
                 concat_fields = {}
                 for field in SAMPLING_PARAM_FIELDS:
                     lists = [getattr(fc, field) for fc in formatted_chunks]
@@ -353,6 +365,12 @@ class SamplingGenerator:
     # ---------------------------------------------------------------------
     def reset_sampling_params(self, sampling_params, empty_slots: list[int] | None = None):
         num_logprobs = getattr(sampling_params, "num_logprobs", None)
+        # Only samplers with the full-vocab path take request_seeded (subclasses may override reset_params).
+        full_vocab_kwargs = (
+            {"request_seeded": has_request_seed(getattr(sampling_params, "seed", None))}
+            if getattr(self.tt_sampling, "full_vocab_enabled", False)
+            else {}
+        )
         self.tt_sampling.reset_params(
             k=sampling_params.top_k,
             p=sampling_params.top_p,
@@ -360,6 +378,8 @@ class SamplingGenerator:
             enable_log_probs=sampling_params.enable_log_probs,
             num_logprobs=num_logprobs,
             empty_slots=empty_slots,
+            log_probs_enable_temperature=getattr(sampling_params, "log_probs_enable_temperature", None),
+            **full_vocab_kwargs,
         )
 
         old_penalties_active = self._penalties_active
@@ -416,14 +436,21 @@ class SamplingGenerator:
         tt_out_tok: ttnn.Tensor | None = None,
         count_tokens: bool = True,
     ):
+        raw_logits = None
         if penalties_on:
-            logits = self.tt_penalties.apply(logits)
+            log_probs = self.tt_sampling.log_probs_calculator
+            if log_probs.enable_log_probs and not log_probs._use_topk_logprobs:
+                raw_logits = logits
+            logits = self.tt_penalties.apply(logits, keep_input=raw_logits is not None)
 
         tt_tokens, tt_log_probs = self.tt_sampling(
             logits,
             tt_out_tok=tt_out_tok,
             apply_grammar=grammar_on,
+            **({"log_prob_logits": raw_logits} if raw_logits is not None else {}),
         )
+        if raw_logits is not None:
+            ttnn.deallocate(logits)
 
         if penalties_on and count_tokens:
             # Fold the penalty bookkeeping into the sampled step rather than running it afterwards in
@@ -507,14 +534,21 @@ class SamplingGenerator:
         log_probs = self.tt_sampling.log_probs_calculator
         saved_penalties = self._penalties_active
         saved_force_argmax = self.tt_sampling._force_argmax_sampling
+        saved_full_vocab = getattr(self.tt_sampling, "_full_vocab_sampling", False)
         saved_enabled = list(log_probs.logprobs_enabled)
         saved_num_logprobs = list(log_probs.num_logprobs)
         try:
-            for penalties_on, log_probs_on, force_argmax in itertools.product(
+            for penalties_on, log_probs_on, force_argmax, full_vocab in itertools.product(
                 (False, True),
                 repeat=len(_PRECOMPILE_CONFIG_FLAGS),
             ):
                 if grammar_on and log_probs_on:
+                    continue
+                # The full-vocab path exists only when the model built it, never with force-argmax (which wins the
+                # selection) or log-probs (routed to the top-k path).
+                if full_vocab and (
+                    force_argmax or log_probs_on or not getattr(self.tt_sampling, "full_vocab_enabled", False)
+                ):
                     continue
                 # Models that disable force-argmax never reach that program, and it is not runnable
                 # under their sub-device config (untilize with sub_core_grids=None).
@@ -526,12 +560,16 @@ class SamplingGenerator:
                     continue
                 # Same opt-out for the top-k/top-p program, whose global-index
                 # reconstruction assumes a (1,N) mesh.
-                if (not force_argmax) and not getattr(self.tt_sampling, "_allow_topk_sampling", True):
+                if (not force_argmax and not full_vocab) and not getattr(
+                    self.tt_sampling, "_allow_topk_sampling", True
+                ):
                     continue
                 self._penalties_active = penalties_on
-                # Set the flag directly: reset_params() would re-derive it from k/p/temp and overwrite
-                # the live request params, and only the flag selects the program being compiled.
+                # Set the flags directly: reset_params() would re-derive them from k/p/temp and overwrite
+                # the live request params, and only the flags select the program being compiled.
                 self.tt_sampling._force_argmax_sampling = force_argmax
+                if hasattr(self.tt_sampling, "_full_vocab_sampling"):
+                    self.tt_sampling._full_vocab_sampling = full_vocab
                 log_probs.set_log_probs_mode(log_probs_on, num_logprobs=0)
                 self._run_sampling(
                     logits,
@@ -545,6 +583,8 @@ class SamplingGenerator:
         finally:
             self._penalties_active = saved_penalties
             self.tt_sampling._force_argmax_sampling = saved_force_argmax
+            if hasattr(self.tt_sampling, "_full_vocab_sampling"):
+                self.tt_sampling._full_vocab_sampling = saved_full_vocab
             # Restore through the setter that owns the derived flags rather than re-deriving them here.
             log_probs.set_log_probs_mode(saved_enabled, num_logprobs=saved_num_logprobs)
             self._log_probs_active = log_probs.enable_log_probs
@@ -563,6 +603,7 @@ class SamplingGenerator:
         penalties_on = self._penalties_active
         log_probs_on = getattr(self, "_log_probs_active", False)
         force_argmax = self.tt_sampling.force_argmax_sampling
+        full_vocab = getattr(self.tt_sampling, "full_vocab_sampling", False)
         grammar_on = grammar_bitmask is not None
 
         if grammar_on:
@@ -573,13 +614,14 @@ class SamplingGenerator:
             log_probs_on,
             force_argmax,
             grammar_on,
+            full_vocab=full_vocab,
         )
 
         if not skip_precompile:
             logger.debug(
                 f"Pre-compiling sampling path before trace capture "
                 f"(penalties={penalties_on}, log_probs={log_probs_on}, "
-                f"force_argmax={force_argmax}, grammar={grammar_on})"
+                f"force_argmax={force_argmax}, full_vocab={full_vocab}, grammar={grammar_on})"
             )
             # TTPenalties.apply() rewrites its input in place, so compiling on `logits` itself would
             # leave the capture buffer already penalized and make the first replay penalize it twice.
@@ -659,6 +701,7 @@ class SamplingGenerator:
         penalties_on = self._penalties_active
         log_probs_on = getattr(self, "_log_probs_active", False)
         force_argmax = self.tt_sampling.force_argmax_sampling
+        full_vocab = getattr(self.tt_sampling, "full_vocab_sampling", False)
         grammar_on = grammar_bitmask is not None
 
         # Explicit request seeds update a persistent seed tensor every token;
@@ -682,6 +725,7 @@ class SamplingGenerator:
                 log_probs_on,
                 force_argmax,
                 grammar_on,
+                full_vocab=full_vocab,
             )
             if slot["id"] is None:
                 self.capture_trace(
@@ -705,9 +749,13 @@ class SamplingGenerator:
         return tt_out
 
 
-def format_sampling_params(sampling_params, max_batch_size):
+def format_sampling_params(sampling_params, max_batch_size, *, clamp_top_k: bool = True):
     """
     Format sampling parameters for on-device use.
+
+    ``clamp_top_k=False`` (samplers with the full-vocab path, TTSampling.full_vocab_enabled) keeps the
+    request's top-k instead of capping it at 32: "no restriction" (k < 1) becomes 0 and k > 32 stays, so the
+    sampler can tell a row without a top-k filter from top_k 32. TTSampling clamps for its top-k path itself.
 
     Converts scalar fields to lists, pads all lists to ``max_batch_size``, inverts
     temperature, clamps top-p/top-k, and normalises penalties.
@@ -749,6 +797,7 @@ def format_sampling_params(sampling_params, max_batch_size):
         "seed": None,
         "num_logprobs": 0,
         "enable_log_probs": False,
+        "log_probs_enable_temperature": False,
     }
 
     def _pad(lst, name):
@@ -798,6 +847,9 @@ def format_sampling_params(sampling_params, max_batch_size):
         return _pad(lst, name)
 
     enable_log_probs = _broadcast_pad(sampling_params.enable_log_probs, "enable_log_probs")
+    log_probs_enable_temperature = _broadcast_pad(
+        getattr(sampling_params, "log_probs_enable_temperature", False), "log_probs_enable_temperature"
+    )
     if getattr(sampling_params, "num_logprobs", None) is not None:
         num_logprobs = _broadcast_pad(sampling_params.num_logprobs, "num_logprobs")
     else:
@@ -840,9 +892,10 @@ def format_sampling_params(sampling_params, max_batch_size):
 
         # top_k contract: TT sampling supports up to 32 today.
         # k < 1 means "no restriction" → max (32); k > 32 → capped to 32.
+        # Without clamping: "no restriction" → NO_TOP_K and k > 32 stays (TTSampling caps its top-k path itself).
         if top_k[i] < 1:
-            top_k[i] = 32
-        if top_k[i] > 32:
+            top_k[i] = 32 if clamp_top_k else NO_TOP_K
+        elif clamp_top_k and top_k[i] > 32:
             top_k[i] = 32
 
         if repetition_penalty[i] == 0:
@@ -864,6 +917,8 @@ def format_sampling_params(sampling_params, max_batch_size):
         kwargs["num_logprobs"] = num_logprobs
     if "enable_log_probs" in input_fields:
         kwargs["enable_log_probs"] = enable_log_probs
+    if "log_probs_enable_temperature" in input_fields:
+        kwargs["log_probs_enable_temperature"] = log_probs_enable_temperature
 
     return replace(sampling_params, **kwargs)
 

@@ -129,12 +129,10 @@ The default is `/tmp/tt-metal-cache/`. Relocate it when `/tmp` is too small or e
 objects and ELFs accumulate for every unique kernel, with no garbage collection, and a few
 large workloads can fill a tmpfs. Use a node-local disk with headroom.
 
-Keep it distinct from any client `TT_METAL_CACHE`; the two layouts differ. There is a real
-collision to avoid when the server shares a host with its clients (§4a, §4b): a client
-whose `TT_METAL_CACHE` is unset falls back to `$HOME/.cache/tt-metal-cache/`, but if
-`$HOME` is also unset or missing — common in containers — it falls back to
-`/tmp/tt-metal-cache/`, which is exactly the server's default. Set both variables
-explicitly in that case.
+Keep it distinct from any client `TT_METAL_CACHE`; the two layouts differ. A client whose
+`TT_METAL_CACHE` is unset uses `$XDG_CACHE_HOME/tt-metal-cache/`, else
+`$HOME/.cache/tt-metal-cache/` (from `HOME` or the passwd entry), else
+`${TMPDIR:-/tmp}/tt-metal-cache-<uid>/`, so it doesn't fall back to the server's default.
 
 ### Point a client at it
 
@@ -309,6 +307,11 @@ conservatively recompiles next time. Use this only when the farm cannot see your
 After a successful preprocess compile, the client writes `.fulldephash` and `.build_state`
 next to the ELF. A later run that finds those still valid **skips the RPC** and loads the
 local ELF.
+
+The client rewrites a kernel's JIT-generated files before it checks them, so a cache that
+holds only the ELFs, their `.fulldephash` sidecars and the `.build_state` files is enough
+for that skip. A cache warmed on another machine can be stripped to those three before it
+is copied over.
 
 ### 5c. Other limitations and gotchas
 

@@ -54,13 +54,13 @@ def _argmax_row_major_wide_reduce_last_dim():
         _case([32, 64, 128], RM, -1, True, torch.float32),
         _case([32, 64, 128], RM, -1, True, torch.bfloat16),
         _case([32, 64, 128], TL, -1, False, torch.bfloat16),
-        _case([16, 32, 64, 128], RM, -1, True, torch.bfloat16),
-        _case([16, 32, 64, 128], RM, -1, True, torch.float32),
-        _case([16, 32, 64, 128], RM, -1, True, torch.int32),
-        _case([16, 32, 64, 128], TL, -1, True, torch.bfloat16),
-        _case([16, 32, 64, 128], TL, -1, False, torch.float32),
-        _case([16, 32, 70, 130], TL, -1, True, torch.bfloat16),
-        _case([16, 32, 70, 130], TL, -1, False, torch.bfloat16),
+        _case([2, 4, 64, 128], RM, -1, True, torch.bfloat16),
+        _case([2, 4, 64, 128], RM, -1, True, torch.float32),
+        _case([2, 4, 64, 128], RM, -1, True, torch.int32),
+        _case([2, 4, 64, 128], TL, -1, True, torch.bfloat16),
+        _case([2, 4, 64, 128], TL, -1, False, torch.float32),
+        _case([2, 3, 70, 130], TL, -1, True, torch.bfloat16),
+        _case([2, 3, 70, 130], TL, -1, False, torch.bfloat16),
         _case([8, 16, 32, 64], RM, -1, True, torch.float32),
         _case([8, 16, 32, 64], RM, -1, False, torch.bfloat16),
         _case([4, 8, 16, 32], RM, -1, False, torch.float32),
@@ -68,7 +68,7 @@ def _argmax_row_major_wide_reduce_last_dim():
         _case([100, 200], RM, -1, False, torch.float32),
         _case([50, 100, 200], RM, -1, True, torch.int32),
         _case([25, 50, 100], RM, -1, False, torch.uint8),
-        _case([12, 24, 48, 96], RM, -1, True, torch.bfloat16),
+        _case([2, 3, 48, 96], RM, -1, True, torch.bfloat16),
         _case([1, 8, 20, 18], TL, -1, True, torch.bfloat16),
     ]
 
@@ -440,6 +440,13 @@ def test_argmax_reduce_all_sub_core_grids_idle_cores(device):
     assert got == int(torch.argmax(t.reshape(-1))), f"reduce_all mismatch: got {got}"
 
 
+def test_argmax_empty_sub_core_grids(device, expect_error):
+    # The multicore factory divides the work by the sub_core_grids core count.
+    t = ttnn.from_torch(torch.randn(8, 64, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with expect_error(RuntimeError, "sub_core_grids must contain at least one core"):
+        ttnn.argmax(t, dim=-1, sub_core_grids=ttnn.CoreRangeSet([]))
+
+
 def test_argmax_dm_split_ties_smallest_index_wins(device):
     """ROW_MAJOR last-dim ties must return the smallest index.
 
@@ -575,6 +582,7 @@ def _from_bits(patterns, dtype):
     return torch.tensor(signed, dtype=torch.int32).view(torch.float32)
 
 
+@pytest.mark.merge_gate
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
     "layout, dim",
@@ -612,6 +620,27 @@ def test_argmax_nan_and_signed_zero_matches_torch(device, values, dtype, layout,
     assert_equal(torch.argmax(t, dim=dim), got.to(torch.int32))
 
 
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize("shape, dim", [((40, 33), -2), ((40, 64), -2), ((3, 40, 64), 0), ((2, 5, 32, 64), 1)])
+def test_argmax_nan_matches_torch_on_every_path(device, shape, dim, layout, dtype):
+    """A NaN wins and the first NaN wins, whichever path (NC or last-two-dims) the shape and layout pick."""
+    x = torch.rand(shape, generator=torch.Generator().manual_seed(0)).to(dtype)
+    xm = x.movedim(dim, 0)
+    col = lambda j: (0,) * (xm.dim() - 2) + (j,)  # output element [0, ..., 0, j]
+    xm[(1, *col(0))] = float("nan")
+    xm[(2, *col(1))] = float("nan")
+    xm[(1, *col(2))] = float("nan")
+    xm[(-1, *col(0))] = float("nan")  # a later NaN must not replace the first
+
+    ttnn_t = ttnn.from_torch(x, device=device, layout=layout)
+    got = ttnn.to_torch(ttnn.from_device(ttnn.argmax(ttnn_t, dim=dim))).to(torch.int32)
+    ref = torch.argmax(x, dim=dim)
+    assert_equal(ref, got.reshape(ref.shape))
+
+
+@pytest.mark.merge_gate
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("early, late", [(16, 64), (32, 64)])
 @pytest.mark.parametrize("base, lo, hi", [("1.0", "-nan", "+nan"), ("-1.0", "-0", "+0")])

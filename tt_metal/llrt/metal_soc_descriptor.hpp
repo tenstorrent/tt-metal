@@ -4,18 +4,46 @@
 
 #pragma once
 
-#include <stdint.h>
+#include <cstdint>
 #include <cstddef>
 #include <map>
+#include <optional>
+#include <string>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <umd/device/cluster_descriptor.hpp>
-#include <umd/device/types/core_coordinates.hpp>
-#include <umd/device/soc_descriptor.hpp>
-#include <umd/device/types/xy_pair.hpp>
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
+#include <tt-umd/soc_descriptor.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
+
+#include "llrt/tt_target_device.hpp"
+
+namespace tt::umd {
+class TTDevice;
+}
+
+namespace tt::llrt {
+class RunTimeOptions;
+}
+
+// The SoC descriptor YAML for `arch`: the simulator's own when it ships one, else the one under the runtime root.
+std::string get_soc_description_file(
+    const tt::ARCH& arch, tt::TargetDevice target_device, const tt::llrt::RunTimeOptions& rtoptions);
+
+namespace YAML {
+class Node;
+}
+
+// CMFW's GDDR_MRISC_NOC2AXI_PORT telemetry word for `tt_device`, or nullopt when the entry is absent
+// (CMFW older than 19.12) or there is no device to ask.
+std::optional<uint32_t> read_mrisc_noc2axi_ports(tt::umd::TTDevice* tt_device);
+
+// The noc2axi port MRISC runs on for GDDR `channel`, decoded from a GDDR_MRISC_NOC2AXI_PORT word.
+uint32_t mrisc_port_for_channel(uint32_t mrisc_noc2axi_ports, size_t channel);
+
+// The GDDR controller MPFE port (1..3, for the P1..P3 registers) that Blackhole DRAM subchannel `subchannel` of
+// `physical_channel` (device-descriptor numbering, as in dram_view_channels) enters through.
+uint32_t blackhole_gddr_mpfe_port(size_t physical_channel, size_t subchannel);
 
 //! SocDescriptor contains information regarding the SOC configuration targeted.
 /*!
@@ -40,7 +68,20 @@ public:
 
     std::map<tt::tt_metal::CoreCoord, int> logical_eth_core_to_chan_map;
 
-    metal_SocDescriptor(const SocDescriptor& other, const tt::BoardType& board_type);
+    // On Blackhole, `mrisc_noc2axi_ports` selects the DRAM endpoint table whose NOC0 endpoints sit on
+    // the ports MRISC runs on (see blackhole_140_arch.yaml); nullopt keeps the pre-relocation one. On a
+    // DRAM-harvested chip whose firmware places MRISC by translated position, views are numbered by
+    // translated position, so view k has the same endpoints whichever channel is harvested.
+    // `dram_metadata_yaml_path` is the device descriptor YAML the DRAM views are read from; nullopt uses the one
+    // `other` was built from.
+    metal_SocDescriptor(
+        const SocDescriptor& other,
+        const tt::BoardType& board_type,
+        std::optional<uint32_t> mrisc_noc2axi_ports,
+        std::optional<std::string> dram_metadata_yaml_path = std::nullopt,
+        std::optional<uint64_t> dram_view_size_limit = std::nullopt);
+
+    const std::string& get_dram_metadata_yaml_path() const { return dram_metadata_yaml_path_; }
 
     tt::tt_metal::CoreCoord get_preferred_worker_core_for_dram_view(int dram_view, uint8_t noc) const;
     tt::tt_metal::CoreCoord get_preferred_eth_core_for_dram_view(int dram_view, uint8_t noc) const;
@@ -63,6 +104,9 @@ public:
     // index}, the space get_physical_dram_core_from_logical and CreateKernel(DramConfig) use), not
     // UMD's {channel, raw subchannel}.
     std::vector<tt::tt_metal::CoreCoord> get_metal_dram_cores(tt::CoordSystem coord_system) const;
+    // Narrows get_metal_dram_cores to `translated_cores` (TRANSLATED coords): the DRAM cores Metal reserved, where
+    // it shares the chip's DRAM cores with another owner. Every core named must be one get_metal_dram_cores returns.
+    void restrict_metal_dram_cores(const std::vector<tt::tt_metal::CoreCoord>& translated_cores);
     tt::tt_metal::CoreCoord get_logical_core_for_dram_view(int dram_view) const;
     size_t get_address_offset(int dram_view) const;
     size_t get_channel_for_dram_view(int dram_view) const;
@@ -74,6 +118,8 @@ public:
     tt::tt_metal::CoreCoord get_logical_ethernet_core_from_physical(const tt::tt_metal::CoreCoord& physical_coord) const;
     tt::tt_metal::CoreCoord get_physical_tensix_core_from_logical(const tt::tt_metal::CoreCoord& logical_coord) const;
     tt::tt_metal::CoreCoord get_physical_dram_core_from_logical(const tt::tt_metal::CoreCoord& logical_coord) const;
+    // Blackhole only: the GDDR MPFE port (1..3) of a Metal logical DRAM core ({dram_view, endpoint index}).
+    uint32_t get_gddr_mpfe_port(const tt::tt_metal::CoreCoord& dram_logical_core) const;
     // Map a DRAM view + hardware subchannel to the logical CoreCoord used by CreateKernel(DramConfig).
     // logical.y indexes dram_bank_endpoint_coords (ordered by endpoint role), not the raw subchannel id.
     tt::tt_metal::CoreCoord get_logical_dram_core_for_subchannel(int dram_view, int subchannel) const;
@@ -108,7 +154,18 @@ private:
     // Argument must be a TRANSLATED (UMD) coord; a metal-logical {view, subchannel} coord never matches.
     bool is_noc0_dram_endpoint(const tt::tt_metal::CoreCoord& translated_coord) const;
 
-    void load_dram_metadata_from_device_descriptor();
+    void load_dram_metadata_from_device_descriptor(
+        const std::optional<uint32_t>& mrisc_noc2axi_ports, std::optional<uint64_t> dram_view_size_limit);
+    // Appends a DRAM view on `channel` (device-descriptor numbering, with harvested-channel gaps) whose
+    // address offset and endpoints come from `dram_view`, an entry of dram_views or harvested_dram_views,
+    // with the endpoints read from the given keys.
+    void add_dram_view(
+        size_t channel, const YAML::Node& dram_view, const char* eth_endpoint_key, const char* worker_endpoint_key);
     void generate_logical_eth_coords_mapping();
     void generate_physical_routing_to_profiler_flat_id();
+
+    std::string dram_metadata_yaml_path_;
+
+    // Set by restrict_metal_dram_cores: the only DRAM cores get_metal_dram_cores returns, as TRANSLATED coords.
+    std::optional<std::vector<tt::tt_metal::CoreCoord>> reserved_metal_dram_cores_;
 };

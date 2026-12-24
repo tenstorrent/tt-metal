@@ -29,20 +29,21 @@
 #include <fmt/core.h>
 #include <tt-logger/tt-logger.hpp>
 
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_device_view.hpp>
-#include <tt-metalium/tt_align.hpp>
-#include <tt_metal.hpp>
-#include <umd/device/types/core_coordinates.hpp>
-#include <umd/device/types/xy_pair.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <internal/mesh_device.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
+#include <tt-umd/types/xy_pair.hpp>
 
 #include <common/TracySystem.hpp>
-#include <common/TracyTTDeviceData.hpp>
 #include <llrt/tt_cluster.hpp>
 #include <tracy/TracyTTDevice.hpp>
 
@@ -180,6 +181,19 @@ RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* devi
             "addressing for the D2H socket, which requires IOMMU to be enabled on the host. "
             "IOMMU is currently disabled and no hugepage fallback is available. Enable IOMMU "
             "(or run on a system that has it) to re-enable RT profiler.",
+            device_id);
+        return {};
+    }
+
+    // Where the D2H socket falls back to the hugepage path, that path relies on x86
+    // cache-line flush instructions (see d2h_socket.cpp). Decide here rather than letting
+    // D2HSocket TT_FATAL (and log "critical") on every device open on non-x86 hosts.
+    if (cluster.needs_d2h_hugepage_fallback() && !D2HSocket::hugepage_fallback_supported_on_host()) {
+        log_debug(
+            tt::LogMetal,
+            "Real-time profiler disabled on device {}: the D2H socket hugepage fallback is only "
+            "implemented for x86 hosts and IOMMU is disabled. Enable IOMMU to re-enable RT "
+            "profiler on this host.",
             device_id);
         return {};
     }
@@ -603,7 +617,7 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
             continue;
         }
 
-        IDevice* device = mesh_device->get_device(coord);
+        IDevice* device = internal::get_device(*mesh_device, coord);
         auto device_id = device->id();
 
         auto eligibility = evaluate_realtime_profiler_eligibility(device, context_id_);
@@ -708,7 +722,7 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
         // Compile and launch RT-profiler kernels (BRISC reader + NCRISC pusher); Program owned by dev_state so its
         // kernel metadata outlives this scope for tt-inspector.
         {
-            dev_state.realtime_profiler_program = std::make_unique<Program>();
+            dev_state.realtime_profiler_program = std::make_unique<Program>(CreateProgram(*mesh_device));
             auto& realtime_profiler_program = *dev_state.realtime_profiler_program;
 
             uint32_t dispatch_core_noc_x = 0;

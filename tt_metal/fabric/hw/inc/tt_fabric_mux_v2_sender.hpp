@@ -8,10 +8,13 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/fabric_mux_binding_token.h"
+#include "internal/dataflow/fabric_mux_binding_args.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
+#include <hostdevcommon/fabric_mux_v2_common.h>
 
 namespace tt::tt_fabric {
 
@@ -48,7 +51,9 @@ static constexpr uint8_t kInvalidStatusReadTrid = 0xFF;
  *
  * Runtime args (FabricMuxV2Config::append_client_connection_rt_args):
  *   mux_x, mux_y, logical_channel_id, num_buffers, channel_buffer_size_bytes,
- *   channel_base, connection_info, handshake, flow_control_sem, teardown_sem, mux_status
+ *   channel_base, connection_info, handshake, flow_control_sem, teardown_sem, mux_status, l1_base_sem
+ * For a mux in program-local L1, the four addresses are offsets from the address the mux publishes in semaphore
+ * l1_base_sem when it starts; open() waits for it. Otherwise l1_base_sem is kFabricMuxV2NoL1BaseSemaphore.
  */
 template <bool EAGER_STAGING = false, uint8_t NUM_BUFFERS = 0>
 class FabricMuxV2Sender {
@@ -56,6 +61,15 @@ public:
     static constexpr bool USER_DEFINED_NUM_BUFFERS = NUM_BUFFERS != 0;
 
     FabricMuxV2Sender() = default;
+
+    // Builds a Mux sender using a binding token specified in KernelAdvancedOptions::FabricMuxBinding.
+    //
+    // To terminate the mux client, call open() and then close() on the sender. Failure to terminate the mux clients
+    // before kernel exit will put the runtime in an undefined state.
+    static FabricMuxV2Sender build_from_binding(FabricMuxV2BindingToken token) {
+        std::size_t arg_idx = ::binding_details::fabric_mux_v2::get_args(token).first_rta_word;
+        return build_from_args(arg_idx);
+    }
 
     static FabricMuxV2Sender build_from_args(std::size_t& arg_idx) {
         FabricMuxV2Sender sender;
@@ -70,6 +84,7 @@ public:
         const uint32_t flow_control_sem_id = get_arg_val<uint32_t>(arg_idx++);
         const uint32_t teardown_sem_id = get_arg_val<uint32_t>(arg_idx++);
         sender.mux_status_address = get_arg_val<uint32_t>(arg_idx++);
+        sender.l1_base_semaphore_id = get_arg_val<uint32_t>(arg_idx++);
 
         sender.num_buffers = USER_DEFINED_NUM_BUFFERS ? NUM_BUFFERS : static_cast<uint8_t>(num_buffers_rt);
         // Clients are always Tensix workers.
@@ -84,6 +99,7 @@ public:
     // Wait for READY (unless EAGER_STAGING), publish location info, request open.
     // With EAGER_STAGING: enter Staging immediately; optional status_trid enables
     // non-blocking READY polls during staging.
+    // The kernel must call close() before it exits.
     void open(uint8_t status_trid = kInvalidStatusReadTrid) {
         if constexpr (EAGER_STAGING) {
             open_staging(status_trid);
@@ -168,14 +184,14 @@ public:
 
     // Write payload after the header region; does not commit (pair with flush below).
     FORCE_INLINE void send_payload_without_header_non_blocking_from_address(
-        uint32_t source_address, size_t size_bytes) {
+        uintptr_t source_address, size_t size_bytes) {
         const uint64_t slot_noc_addr = this->current_slot_noc_addr();
         send_chunk_from_address<EDM_IO_BLOCKING_MODE::NON_BLOCKING>(
             source_address, 1, size_bytes, slot_noc_addr + sizeof(PACKET_HEADER_TYPE));
     }
 
     // Write header (+ optional co-located payload) at slot start, then commit.
-    FORCE_INLINE void send_payload_flush_non_blocking_from_address(uint32_t source_address, size_t size_bytes) {
+    FORCE_INLINE void send_payload_flush_non_blocking_from_address(uintptr_t source_address, size_t size_bytes) {
         ASSERT(size_bytes <= channel_buffer_size_bytes);
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(source_address))));
@@ -211,14 +227,14 @@ public:
 
     template <bool posted = false>
     FORCE_INLINE void send_current_slot_stateful_non_blocking_from_address(
-        uint32_t packet_source_l1_addr, uint32_t packet_size_bytes, uint8_t noc = noc_index) {
+        uintptr_t packet_source_l1_addr, uint32_t packet_size_bytes, uint8_t noc = noc_index) {
         ASSERT(packet_size_bytes <= channel_buffer_size_bytes);
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_source_l1_addr))));
 
         const uint32_t slot_l1_addr = this->current_slot_l1_addr();
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
-            noc, this->data_noc_cmd_buf, packet_source_l1_addr, slot_l1_addr, packet_size_bytes);
+            noc, this->data_noc_cmd_buf, to_noc_local_l1_addr(packet_source_l1_addr), slot_l1_addr, packet_size_bytes);
         if constexpr (EAGER_STAGING) {
             commit_or_stage_stateful(noc);
         } else {
@@ -228,9 +244,9 @@ public:
 
     template <bool posted = false>
     FORCE_INLINE void send_current_slot_stateful_non_blocking(
-        uint32_t payload_source_l1_addr,
+        uintptr_t payload_source_l1_addr,
         uint32_t payload_size_bytes,
-        uint32_t header_source_l1_addr,
+        uintptr_t header_source_l1_addr,
         uint8_t noc = noc_index) {
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(header_source_l1_addr))));
@@ -239,11 +255,15 @@ public:
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
             noc,
             this->data_noc_cmd_buf,
-            payload_source_l1_addr,
+            to_noc_local_l1_addr(payload_source_l1_addr),
             slot_l1_addr + sizeof(PACKET_HEADER_TYPE),
             payload_size_bytes);
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
-            noc, this->data_noc_cmd_buf, header_source_l1_addr, slot_l1_addr, sizeof(PACKET_HEADER_TYPE));
+            noc,
+            this->data_noc_cmd_buf,
+            to_noc_local_l1_addr(header_source_l1_addr),
+            slot_l1_addr,
+            sizeof(PACKET_HEADER_TYPE));
         if constexpr (EAGER_STAGING) {
             commit_or_stage_stateful(noc);
         } else {
@@ -334,7 +354,23 @@ private:
         advance_local_cursor();
     }
 
+    // For a mux in program-local L1: wait for the mux to publish its map's address, and add it to the offsets.
+    void resolve_l1_base() {
+        if (l1_base_semaphore_id == kFabricMuxV2NoL1BaseSemaphore) {
+            return;
+        }
+        const uint32_t l1_base = poll_fabric_mux_l1_base(
+            mux_noc_x, mux_noc_y, l1_base_semaphore_id, reinterpret_cast<uint32_t>(teardown_ptr), noc_index);
+        channel_base_address += l1_base;
+        connection_info_address += l1_base;
+        connection_handshake_address += l1_base;
+        mux_status_address += l1_base;
+        // Resolved: a later open() reuses the addresses.
+        l1_base_semaphore_id = kFabricMuxV2NoL1BaseSemaphore;
+    }
+
     void open_blocking() {
+        resolve_l1_base();
         wait_until_ready_blocking();
         init_local_state();
         publish_worker_location_info();
@@ -343,6 +379,7 @@ private:
     }
 
     void open_staging(uint8_t status_trid) {
+        resolve_l1_base();
         init_local_state();
         publish_worker_location_info();
         status_read_trid = status_trid;
@@ -477,6 +514,7 @@ private:
     uint32_t connection_info_address = 0;
     uint32_t connection_handshake_address = 0;
     uint32_t mux_status_address = 0;
+    uint32_t l1_base_semaphore_id = kFabricMuxV2NoL1BaseSemaphore;
     uint32_t credit_stream_reg_write_addr = 0;
 
     // flow_control: manager-published read counter. teardown: close ack; also READY scratch.

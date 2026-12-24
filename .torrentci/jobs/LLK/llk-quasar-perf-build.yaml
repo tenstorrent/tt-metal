@@ -1,0 +1,49 @@
+---
+# Compiles the Quasar perf tests in the llk-ci image so a build break is caught
+# without a card. The JUnit report is published for failure triage.
+jobs:
+  - id: llk-build-quasar-perf
+    name: Build Quasar Perf
+    description: Compile the Quasar performance tests (pytest --compile-producer, no card)
+    # Hung compiles are killed well above the normal runtime.
+    timeout: 15m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        resources:
+          requests:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 20Gi
+          limits:
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+    artifacts:
+      publish:
+        - name: perf-junit-report-quasar-compile
+          path: tt_metal/tt-llk/tests/python_tests/pytest-report-quasar-compile.xml
+          content-type: application/junit+xml
+          when: always
+    env:
+      CHIP_ARCH: quasar
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: compile
+        kind: shell
+        shell:
+          run:
+            - >-
+              cd tt_metal/tt-llk/tests/python_tests &&
+              pytest -q --compile-producer -n 8
+              -m "perf and quasar"
+              --override-ini="log_cli=false" --tb=short --timeout=60
+              --junitxml=pytest-report-quasar-compile.xml
+              quasar/perf_*_quasar.py

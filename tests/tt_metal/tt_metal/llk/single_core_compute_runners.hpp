@@ -15,11 +15,12 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/tile.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/program/program_impl.hpp"
 
 namespace tt::tt_metal::unit_tests::llk::single_core {
@@ -29,6 +30,8 @@ using std::vector;
 // Run a single-input datacopy-style kernel (c_0 -> c_16). The unpacker reads input_fmt, the packer writes
 // output_fmt, so a format mismatch performs an implicit typecast. fp32_dest_acc_en selects Dest 32-bit mode.
 // cb_depth_tiles must be >= any block size the kernel keeps resident (a 1-tile CB deadlocks wait_front(BLOCK)).
+// unpack_to_dest_fp32 marks c_0 UnpackToDestFp32 (Blackhole: needed for a Float32 unpack-to-Dest source, else the
+// host programs the unpacker's output format as Tf32).
 inline vector<std::uint32_t> run_unary(
     distributed::MeshDevice& mesh_device,
     tt::DataFormat input_fmt,
@@ -37,8 +40,9 @@ inline vector<std::uint32_t> run_unary(
     std::uint32_t num_tiles,
     bool fp32_dest_acc_en,
     const std::string& compute_kernel,
-    std::uint32_t cb_depth_tiles = 1) {
-    Program program = CreateProgram();
+    std::uint32_t cb_depth_tiles = 1,
+    bool unpack_to_dest_fp32 = false) {
+    Program program = CreateProgram(mesh_device);
     CoreCoord core = {0, 0};
 
     std::uint32_t input_tile_size = tt::tile_size(input_fmt);
@@ -75,13 +79,20 @@ inline vector<std::uint32_t> run_unary(
         core,
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
 
+    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+    if (unpack_to_dest_fp32) {
+        unpack_to_dest_mode[tt::CBIndex::c_0] = UnpackToDestMode::UnpackToDestFp32;
+    }
     CreateKernel(
         program,
         compute_kernel,
         core,
-        ComputeConfig{.fp32_dest_acc_en = fp32_dest_acc_en, .compile_args = {num_tiles}});
+        ComputeConfig{
+            .fp32_dest_acc_en = fp32_dest_acc_en,
+            .unpack_to_dest_mode = unpack_to_dest_mode,
+            .compile_args = {num_tiles}});
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, src_buffer, src_vec, /*blocking=*/true);
     SetRuntimeArgs(program, reader, core, {src_buffer->address(), 0, num_tiles});
     SetRuntimeArgs(program, writer, core, {dst_buffer->address(), 0, num_tiles});
@@ -108,7 +119,7 @@ inline vector<std::uint32_t> run_unary_tiled(
     bool fp32_dest_acc_en,
     const std::string& compute_kernel,
     std::uint32_t cb_depth_tiles) {
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
     CoreCoord core = {0, 0};
 
     const std::uint32_t input_tile_size = tile.get_tile_size(input_fmt);
@@ -153,7 +164,7 @@ inline vector<std::uint32_t> run_unary_tiled(
         core,
         ComputeConfig{.fp32_dest_acc_en = fp32_dest_acc_en, .compile_args = {num_tiles}});
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, src_buffer, src_vec, /*blocking=*/true);
     SetRuntimeArgs(program, reader, core, {src_buffer->address(), 0, num_tiles});
     SetRuntimeArgs(program, writer, core, {dst_buffer->address(), 0, num_tiles});
@@ -184,7 +195,7 @@ inline vector<std::uint32_t> run_binary(
     if (out_tiles == 0) {
         out_tiles = num_tiles;
     }
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
     CoreCoord core = {0, 0};
 
     const tt::DataFormat fmt = tt::DataFormat::Float16_b;
@@ -230,7 +241,7 @@ inline vector<std::uint32_t> run_binary(
         core,
         ComputeConfig{.fp32_dest_acc_en = false, .compile_args = compile_args, .defines = compute_defines});
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, src0_buffer, src0_vec, /*blocking=*/true);
     distributed::EnqueueWriteMeshBuffer(cq, src1_buffer, src1_vec, /*blocking=*/true);
     SetRuntimeArgs(program, reader, core, {src0_buffer->address(), 0, src1_buffer->address(), 0, num_tiles});
@@ -252,7 +263,7 @@ inline vector<std::uint32_t> run_matmul_single(
     const vector<std::uint32_t>& src0_vec,
     const vector<std::uint32_t>& src1_vec,
     const std::string& compute_kernel) {
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
     CoreCoord core = {0, 0};
 
     const tt::DataFormat fmt = tt::DataFormat::Float16_b;
@@ -292,7 +303,7 @@ inline vector<std::uint32_t> run_matmul_single(
     CreateKernel(
         program, compute_kernel, core, ComputeConfig{.fp32_dest_acc_en = false, .compile_args = {1, 1, 1, 1, 1, 1, 1}});
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, src0_buffer, src0_vec, /*blocking=*/true);
     distributed::EnqueueWriteMeshBuffer(cq, src1_buffer, src1_vec, /*blocking=*/true);
     SetRuntimeArgs(program, reader, core, {src0_buffer->address(), 0, src1_buffer->address(), 0, 1});
@@ -316,7 +327,7 @@ inline vector<std::uint32_t> run_matmul_block(
     std::uint32_t rt_dim,
     std::uint32_t kt_dim,
     const std::string& compute_kernel) {
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
     CoreCoord core = {0, 0};
 
     const tt::DataFormat fmt = tt::DataFormat::Float16_b;
@@ -365,7 +376,7 @@ inline vector<std::uint32_t> run_matmul_block(
         core,
         ComputeConfig{.fp32_dest_acc_en = false, .compile_args = {ct_dim, rt_dim, kt_dim}});
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, src0_buffer, src0_vec, /*blocking=*/true);
     distributed::EnqueueWriteMeshBuffer(cq, src1_buffer, src1_vec, /*blocking=*/true);
     SetRuntimeArgs(program, reader, core, {src0_buffer->address(), 0, src1_buffer->address(), 0, in0_tiles});

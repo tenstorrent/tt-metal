@@ -156,8 +156,7 @@ inline std::uint32_t _llk_unpack_matmul_load_tile_replay_(
             {
                 if (needs_src_clear)
                 {
-                    TTI_UNPACR_NOP(
-                        UNP_SEL, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /*clear current bank*/, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC_ZERO /*UNP_CLR_SRC*/);
+                    TTI_UNPACR_NOP(UNP_SEL, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /*clear current bank*/, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
                 }
 
                 for (std::uint32_t tile = 0; tile < num_hw_tiles; tile++)
@@ -261,6 +260,9 @@ inline void _llk_unpack_matmul_init_(
     const TensorShape src_b_shape = DEFAULT_TENSOR_SHAPE,
     const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE)
 {
+    // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     LLK_ASSERT(!TRANSPOSE_EN || src_a_shape.total_num_faces() == NUM_FACES, "matmul SrcA transpose requires a full four-face SrcA operand");
     LLK_ASSERT(validate_matmul_tensor_shapes_(src_b_shape, src_a_shape), "unsupported SrcB/SrcA TensorShape pair for matmul");
 

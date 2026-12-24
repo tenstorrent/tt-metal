@@ -27,7 +27,7 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 def _nearest_32(x):
@@ -41,6 +41,8 @@ _VAL_PADDING_CASES = [
     pytest.param(False, (1, 1, 1, 1), (1, 1, 32, 32), id="single_core-heavy_pad"),
     pytest.param(False, (1, 1, 64, 64), (1, 1, 64, 64), id="single_core-no_pad"),
     pytest.param(False, (1, 2, 33, 31), (1, 2, 64, 32), id="single_core-rank4"),
+    # odd bf16 widths: row bytes (66) not a multiple of 4 -> unaligned row-tail pad fill (#60285)
+    pytest.param(False, (1, 1, 32, 33), (1, 1, 32, 64), id="single_core-odd_width_unaligned_tail"),
     # ---- multi_core_default (use_multicore=True, narrow width -> not block-interleaved) ----
     # height + width padding with non-tile-aligned input rows -> varied BlockReps (data/mixed/pad)
     pytest.param(True, (1, 1, 400, 62), (1, 1, 416, 64), id="mc_default-mixed_blocks"),
@@ -48,6 +50,9 @@ _VAL_PADDING_CASES = [
     # block count chosen high + non-round to make a compute cliff likely (grid-dependent)
     pytest.param(True, (1, 1, 4130, 62), (1, 1, 4160, 64), id="mc_default-cliff_likely"),
     pytest.param(True, (1, 1, 100, 30), (1, 1, 128, 32), id="mc_default-small_pad"),
+    # odd bf16 widths: each row's pad columns start 2 bytes past a word boundary (#70124)
+    pytest.param(True, (1, 1, 400, 33), (1, 1, 416, 64), id="mc_default-odd_width_unaligned_tail"),
+    pytest.param(True, (1, 1, 64, 63), (1, 1, 64, 64), id="mc_default-odd_width_one_pad_elem"),
 ]
 
 
@@ -83,6 +88,14 @@ def test_quasar_tilize_with_val_padding(device, use_multicore, input_shape, outp
     got = ttnn.to_torch(out).to(torch.bfloat16)
     assert tuple(got.shape) == tuple(input_shape)
     assert_with_pcc(x, got, 0.9999)
+
+    # Also inspect the padded storage: every element outside the input region must equal pad_value.
+    # (to_torch above only returns the logical region, so stale bytes in the pad columns would go unnoticed.)
+    got_padded = ttnn.from_device(out).to_torch_with_padded_shape().to(torch.bfloat16)
+    assert tuple(got_padded.shape) == tuple(output_shape)
+    expected = torch.full(output_shape, pad_value, dtype=torch.bfloat16)
+    expected[tuple(slice(0, d) for d in input_shape)] = x
+    assert torch.equal(got_padded, expected), "padded region does not match pad_value"
 
 
 # tilize_with_zero_padding routes through the same device op / factories (output padded to the

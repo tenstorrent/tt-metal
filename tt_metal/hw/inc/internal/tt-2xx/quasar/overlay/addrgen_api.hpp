@@ -20,6 +20,11 @@
  * - `xxx_addrgen<ADDRGEN_1>()` - Functions for address generator 1
  * `xxx_addrgen_0()` / `xxx_addrgen_1()` aliases are provided at the end of the file.
  *
+ * The DM firmware resets both address generators before each kernel, so a kernel starts with clean generators.
+ * On Quasar DM cores with the ATT backend, TensorAccessor NoC transfers already use both address generators (the
+ * sequencer, tensor/addrgen_sequencer.h). A kernel that programs them directly with this API must be built with
+ * TT_TA_ADDRGEN_DISABLE, or the two will overwrite each other's state.
+ *
  * ## Hardware Loop Implementation
  *
  * Each address generator implements following loops in hardware:
@@ -66,6 +71,18 @@ enum AddrGen : uint32_t { ADDRGEN_0 = CMDBUF_0, ADDRGEN_1 = CMDBUF_1 };
 constexpr CmdBuf paired_cmdbuf(AddrGen addrgen) { return static_cast<CmdBuf>(static_cast<uint32_t>(addrgen)); }
 
 enum bank_order_e { BANK_INNER = 0, BANK_MIDDLE, BANK_OUTER };
+
+/* AIHWE-6506: the overlay can drop an address generator command. The workaround (tt-metal #59836) is a RoCC
+ * instruction that returns nothing, rocc_nop() (tt.rocc.nop), issued:
+ *  - before a value-returning address generator instruction whenever any of these has occurred since the last one:
+ *    an address generator instruction other than a push, a value-returning instruction of another RoCC unit (command
+ *    buffers, simple command buffer, MISC: they fill the same response FIFO), a function entry or a call return;
+ *  - after a push, before the next instruction to the same address generator and before a call or return.
+ * Pushes and the other units' instructions that return nothing do not create the need. The compiler
+ * (-mtt-fix-qsrrocc, default for -mcpu=tt-qsr64-rocc) inserts it for builtins, except after another unit's
+ * value-returning instruction: there the author writes rocc_nop(). Inline asm is invisible to the compiler: its
+ * author writes rocc_nop() in every case. */
+inline __attribute__((always_inline)) void rocc_nop() { __builtin_riscv_ttrocc_nop(); }
 
 /*
  * Configuration structs for address generators.
@@ -120,6 +137,15 @@ template <AddrGen ADDRGEN>
 inline __attribute__((always_inline)) void reset_counters_addrgen() {
     __builtin_riscv_ttrocc_addrgen_reset_counters(ADDRGEN);
 }
+
+// AIHWE-6064: an addrgen register-file read at offset 0xC8 or above returns X, which hangs the core's TileLink
+// crossbar; the register file is 0xC8 bytes.
+static_assert(
+    TT_ROCC_ACCEL_TT_ROCC_CPU0_ADDRESS_GEN_R_REG_FILE_SIZE == 0xC8,
+    "the address generator register file is 0xC8 bytes (register index 0..24)");
+static_assert(
+    TT_ROCC_ACCEL_TT_ROCC_CPU0_ADDRESS_GEN_R_MISC_REG_OFFSET + 8 <= 0xC8,
+    "MISC is the highest address generator register offset this file uses; it must lie inside the register file");
 
 /*
  * @fn setup_src_banking_addrgen<ADDRGEN>()
@@ -413,7 +439,7 @@ inline __attribute__((always_inline)) uint64_t peek_src_addrgen() {
  */
 template <AddrGen ADDRGEN>
 inline __attribute__((always_inline)) uint64_t pop_src_addrgen() {
-    return __builtin_riscv_ttrocc_addrgen_pop_src(ADDRGEN);
+    return __builtin_riscv_ttrocc_addrgen_pop_x_src(ADDRGEN, 1);
 }
 template <AddrGen ADDRGEN>
 inline __attribute__((always_inline)) uint64_t pop_src_addrgen(uint64_t pop_amount) {
@@ -438,7 +464,7 @@ inline __attribute__((always_inline)) uint64_t peek_dest_addrgen() {
  */
 template <AddrGen ADDRGEN>
 inline __attribute__((always_inline)) uint64_t pop_dest_addrgen() {
-    return __builtin_riscv_ttrocc_addrgen_pop_dest(ADDRGEN);
+    return __builtin_riscv_ttrocc_addrgen_pop_x_dest(ADDRGEN, 1);
 }
 template <AddrGen ADDRGEN>
 inline __attribute__((always_inline)) uint64_t pop_dest_addrgen(uint64_t pop_amount) {
@@ -478,15 +504,13 @@ inline __attribute__((always_inline)) void push_dest_addrgen() {
     __builtin_riscv_ttrocc_addrgen_push_dest(ADDRGEN);
 }
 
-/* __builtin_riscv_ttrocc_addrgen_push_both{,_pop_x} (sfpi 7.79.0) put the address generator id in a
- * register instead of the immediate field, which the assembler rejects. Emit the instruction directly. */
 template <AddrGen ADDRGEN>
 inline __attribute__((always_inline)) void ttrocc_addrgen_push_both() {
-    asm volatile("tt.rocc.addrgen_push_both %0" ::"i"(ADDRGEN));
+    __builtin_riscv_ttrocc_addrgen_push_both(ADDRGEN);
 }
 template <AddrGen ADDRGEN>
 inline __attribute__((always_inline)) void ttrocc_addrgen_push_both_pop_x(uint64_t skip_src, uint64_t skip_dest) {
-    asm volatile("tt.rocc.addrgen_push_both_pop_x %0, %1, %2" ::"i"(ADDRGEN), "r"(skip_src), "r"(skip_dest));
+    __builtin_riscv_ttrocc_addrgen_push_both_pop_x(ADDRGEN, skip_src, skip_dest);
 }
 
 /*

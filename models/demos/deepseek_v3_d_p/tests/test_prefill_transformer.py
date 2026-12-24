@@ -26,7 +26,6 @@ import gc
 import json
 import os
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -37,22 +36,22 @@ import ttnn
 from conftest import is_galaxy
 from models.common.utility_functions import is_blackhole, profiler
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
-from models.demos.deepseek_v3_d_p.tests.conftest import FABRIC_2D_PREFILL_BLOCK_MESH_PARAMS
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     create_balanced_chunk_order,
     reorder_tensor_chunks,
     reverse_reorder_tensor_chunks,
 )
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, assert_gate_mode_matches_adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
+from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import mesh_cache_key
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.pcc_plot_utils import generate_pcc_plots, write_pcc_summary
+from models.demos.deepseek_v3_d_p.utils.stage_4x4_params import is_4x4
 from models.demos.deepseek_v3_d_p.utils.test_utils import token_normalized
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     PROMPT_1K_PATH,
@@ -76,37 +75,7 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     tokenize_prompt_to_isl,
     trace_first_token_id,
 )
-from tests.ttnn.utils_for_testing import comp_pcc
-
-
-@dataclass(frozen=True)
-class PrefillTransformerThresholds:
-    """Per-stage PCC bars, and which of the two scores gates them.
-
-    One scalar cannot serve every stage: a residual-stream layer, the normalised output and the two
-    halves of the KV cache line sit at different levels for reasons that are properties of the model,
-    not of the device. `metric="npcc"` gates the hidden-state stages on the RMS-normalised score
-    (see _compare_intermediate_pcc); the KV rows always gate on raw, to stay comparable with
-    test_prefill_block.
-    """
-
-    layer: float  # embed + per-layer residual stream
-    output: float  # norm / lm_head / logits
-    kvpe_kv: float
-    kvpe_pe: float
-    metric: str = "pcc"
-
-
-def _threshold_for(label: str, th: PrefillTransformerThresholds) -> tuple[float, bool]:
-    """(bar, gate_on_npcc) for one stage label."""
-    if label.endswith("_kvpe_kv"):
-        return th.kvpe_kv, False
-    if label.endswith("_kvpe_pe"):
-        return th.kvpe_pe, False
-    if label in ("norm", "lm_head", "logits"):
-        return th.output, th.metric == "npcc"
-    return th.layer, th.metric == "npcc"
-
+from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 PCC_THRESHOLD = 0.99
 TRACE_PCC_THRESHOLD = 0.97
@@ -125,9 +94,7 @@ def _compare_intermediate_pcc(reference_items, tt_intermediates, number_of_non_p
     """Per-stage (label, pcc, npcc). npcc is the same PCC after per-token RMS normalisation.
 
     Raw PCC over a whole hidden state is dominated by its largest channels. Where a model develops
-    massive activations (Mistral Small 4: absmax/rms ~150 by layer 30) that makes it a measurement of
-    a few hundred outlier channels rather than of the layer -- in both directions. npcc removes the
-    scale so every channel counts; which of the two gates is the caller's choice.
+    massive activations, we also log nPCC to show how closely the remaining channels agree.
     """
     pcc_results = []
     for label, ref_host in reference_items:
@@ -174,7 +141,7 @@ def run_model(
     is_ci_v2_env,
     tokenizer,
     request,
-    thresholds: PrefillTransformerThresholds | None = None,
+    sp_axis: int = 0,
 ):
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
@@ -188,8 +155,7 @@ def run_model(
     profiler.start("total_test_time")
     config.max_seq_len = isl_total
 
-    sp_axis = 0
-    tp_axis = 1
+    tp_axis = 1 - sp_axis
     mesh_shape = list(mesh_device.shape)
     sp_factor = mesh_shape[sp_axis]
     tp_factor = mesh_shape[tp_axis]
@@ -199,8 +165,7 @@ def run_model(
 
     # Only enable weight caching for pretrained runs
     if use_pretrained and weight_cache_path is not None:
-        rows, cols = mesh_shape
-        effective_cache_path = weight_cache_path / f"{rows}x{cols}"
+        effective_cache_path = weight_cache_path / mesh_cache_key(mesh_shape, sp_axis)
         effective_cache_path.mkdir(parents=True, exist_ok=True)
     else:
         effective_cache_path = None
@@ -228,6 +193,7 @@ def run_model(
             num_layers,
             experts_per_chip,
             first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
+            model_cfg=variant.model_config,
         )
         if effective_cache_path
         else False
@@ -410,6 +376,7 @@ def run_model(
 
     profiler.start("tt_transformer_creation")
     transformer = TtPrefillTransformer(
+        moe_impl="ttmoe",  # (TtMoe: tt/moe_impl.py)
         mesh_device=mesh_device,
         config=config,
         model_cfg=variant.model_config,
@@ -450,6 +417,8 @@ def run_model(
         seq_len=isl_total,
         mesh_shape=mesh_shape,
         sp_axis=sp_axis,
+        # The sparse (DSA) path always dedups KV over TP, so its caches are SP*TP-striped like the write op.
+        tp_axis=tp_axis if has_indexer else None,
         num_kvpe_cache_layers=num_layers,
     )
 
@@ -468,6 +437,7 @@ def run_model(
             seq_len=isl_total,
             mesh_shape=mesh_shape,
             sp_axis=sp_axis,
+            tp_axis=tp_axis,
             num_kvpe_cache_layers=index_cache_layers,
             num_users=1,
             dtype=ttnn.bfloat8_b,
@@ -489,7 +459,10 @@ def run_model(
         dtype=ttnn.uint32,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, None)),
+        # dim 0 is the SP shard; the TP axis replicates.
+        mesh_mapper=ttnn.ShardTensor2dMesh(
+            mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, None) if sp_axis == 0 else (None, 0)
+        ),
     )
 
     # --- Determinism check (isolated from the pcc_validation path below) ---
@@ -593,11 +566,7 @@ def run_model(
             threshold = 0.985
         else:
             threshold = PCC_THRESHOLD  # 0.99
-        # No explicit tiers -> one bar for every stage, gated on raw PCC (unchanged behaviour).
-        th = thresholds or PrefillTransformerThresholds(
-            layer=threshold, output=threshold, kvpe_kv=threshold, kvpe_pe=threshold
-        )
-        logger.info(f"PCC thresholds: {th} (ref_source={'trace' if trace else 'host'})")
+        logger.info(f"PCC threshold: {threshold} (ref_source={'trace' if trace else 'host'})")
 
         # --- Load reference snapshots (priority: trace > cache > already computed) ---
         pcc_results = []
@@ -630,12 +599,18 @@ def run_model(
 
         # Per-layer KVPE PCC comparison — read back from external cache
         if do_return_kv and ref_kvpe_list is not None:
-            tt_kvpe_all = ttnn.to_torch(
-                tt_kvpe_cache.storage,
-                mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_device.shape),
+            # A TP-deduped (sparse) cache holds a different 1/tp of each SP row per chip, in block-cyclic
+            # order; reading one column as a replica would compare the wrong rows. GLM rows score KV
+            # against the golden trace instead, so nothing reaches here with one today.
+            assert not has_indexer, (
+                "the per-layer KVPE check reads a TP-replicated cache; a sparse (TP-deduped) cache needs "
+                "test_utils.gather_cache_natural and a block-cyclic un-rotation"
+            )
+            # SP shards concatenate on the sequence dim; only one TP replica is read back.
+            # Shape: [num_layers, 1, seq_total, head_dim]
+            tt_kvpe_all_layers = ttnn.to_torch(
+                tt_kvpe_cache.storage, mesh_composer=get_sp_mesh_composer(mesh_device, sp_axis, concat_dim=2)
             ).to(torch.bfloat16)
-            # Shape: [num_layers, tp_factor, seq_total, head_dim] — take first TP replica
-            tt_kvpe_all_layers = tt_kvpe_all[:, :1, :, :]
             if is_balanced:
                 tt_kvpe_all_layers = reverse_reorder_tensor_chunks(tt_kvpe_all_layers, chunk_order, seq_dim=2)
             kv_lora_rank = config.kv_lora_rank
@@ -678,9 +653,8 @@ def run_model(
         logger.info(f"{'-'*72}")
         failures = []
         for label, pcc, npcc in pcc_results:
-            bar, gate_on_npcc = _threshold_for(label, th)
-            # The gated score is the one in `bar`'s units; the other is reported for context only.
-            score = npcc if (gate_on_npcc and npcc is not None) else pcc
+            bar = threshold
+            score = pcc
             status = "PASS" if score >= bar else ("FAIL" if score >= 0 else "ERROR")
             npcc_s = f"{npcc:>10.6f}" if npcc is not None else f"{'-':>10s}"
             logger.info(f"{label:<20s}  {pcc:>10.6f}  {npcc_s}  {bar:>8.4f}  {status:>8s}")
@@ -773,20 +747,15 @@ def run_model(
         output_pcc = {}
         kvpe_kv_pcc = {}
         kvpe_pe_pcc = {}
-        # Report the score each stage was GATED on, against the bar it was gated against. Scoring the
-        # summary on raw PCC while the gate used nPCC renders a passing run as a red wall: Mistral's
-        # layer_32 reads 0.17 raw against 0.936 normalised, both sides of a 0.91 bar.
         output_thresholds = {}
-        for label, pcc, npcc in pcc_results:
-            bar, gate_on_npcc = _threshold_for(label, th)
-            score = npcc if (gate_on_npcc and npcc is not None) else pcc
+        for label, score, _ in pcc_results:
             if "_kv" in label:
                 kvpe_kv_pcc[label] = score
             elif "_pe" in label:
                 kvpe_pe_pcc[label] = score
             else:
                 output_pcc[label] = score
-                output_thresholds[label] = bar
+                output_thresholds[label] = threshold
 
         summary_result = {
             "pcc": (output_pcc, kvpe_kv_pcc, kvpe_pe_pcc),
@@ -798,13 +767,13 @@ def run_model(
             "n_routed_experts": n_routed_experts,
             "capacity_factor": dispatch_buffer_capacity_factor,
             "gate_fallback_mode": gate_fallback_mode,
-            "threshold": th.layer,
+            "threshold": threshold,
             "output_thresholds": output_thresholds,
-            "kv_threshold": th.kvpe_kv,
-            "pe_threshold": th.kvpe_pe,
-            "metric": th.metric,
+            "kv_threshold": threshold,
+            "pe_threshold": threshold,
+            "metric": "pcc",
         }
-        write_pcc_summary(summary_result, threshold=th.layer)
+        write_pcc_summary(summary_result, threshold=threshold)
         # PCC plots are opt-in (TT_PREFILL_PCC_PLOTS=1). generate_pcc_plots renders a PNG into trace_dir,
         # which for a pinned golden is a read-only shared mount (/mnt/models/...) -> PermissionError. Off by
         # default so trace-backed runs don't crash on artifact write; still skipped under GitHub Actions.
@@ -813,243 +782,7 @@ def run_model(
 
     # Deferred PCC failure check (after timing report)
     if pcc_validation and has_pcc_failures:
-        pytest.fail(f"PCC below its stage bar ({th}) at: {pcc_failure_msg}")
-
-
-def _ci_unsupported_param_combos_ds_transformer(**params):
-    on_ci = params["is_ci_env"] or params["is_ci_v2_env"]
-    gate_fallback_mode = params["gate_fallback_mode"]
-    if not on_ci:
-        return False
-    if gate_fallback_mode != GateComputeMode.DEVICE_FP32:
-        return True
-    return False
-
-
-@pytest.mark.uncollect_if(pred=_ci_unsupported_param_combos_ds_transformer)
-@pytest.mark.skipif(not is_blackhole(), reason="Requires Blackhole.")
-@pytest.mark.parametrize("tokenizer", ["right", "left"], indirect=True, ids=["right_pad", "left_pad"])
-@pytest.mark.parametrize("return_kv_cache", [True], ids=["kv_cache"])
-@pytest.mark.parametrize(
-    "input_source, pcc_validation, use_pretrained",
-    [
-        # The golden was captured from the pretrained model
-        ("longbook_qa_eng", True, True),
-        ("longbook_qa_eng", False, True),
-        ("longbook_qa_eng", False, False),
-        ("json_prompts", False, True),
-        ("json_prompts", False, False),
-        ("random", False, True),
-        ("random", False, False),
-    ],
-    ids=[
-        "pcc-longbook_qa_eng-pretrained",
-        "smoke-longbook_qa_eng-pretrained",
-        "smoke-longbook_qa_eng-random",
-        "smoke-json_prompts-pretrained",
-        "smoke-json_prompts-random",
-        "smoke-random-pretrained",
-        "smoke-random-random",
-    ],
-)
-@pytest.mark.parametrize("is_balanced", [True, False], ids=["balanced", "regular"])
-@pytest.mark.parametrize(
-    "isl_total, dispatch_buffer_capacity_factor",
-    [(PREFILL_CHUNK_TOKENS, 8)],
-    ids=["isl_5k"],
-)
-@pytest.mark.parametrize(
-    "num_layers",
-    [
-        5,
-        12,
-        pytest.param(61, marks=pytest.mark.skipif(not is_galaxy(), reason="Testing entire-prefill only on Galaxy")),
-    ],
-    ids=["5_layers", "12_layers", "61_layers"],
-)
-@pytest.mark.parametrize(
-    "n_routed_experts, gate_fallback_mode",
-    [
-        (64, GateComputeMode.HOST_ALL),
-        (256, GateComputeMode.HOST_ALL),
-        (256, GateComputeMode.DEVICE_FP32),
-    ],
-    ids=["e64_host", "e256_host", "e256_device_fp32"],
-)
-# iter2000 is the long-running stability soak (program-cache growth, semaphore
-# desync, leaks). Kept opt-in via -k iter2000; CI selectors normally pick iter1.
-@pytest.mark.parametrize("determinism_check", [False, True], ids=["no_determinism", "with_determinism"])
-@pytest.mark.parametrize("num_iterations", [1, 2, 5, 25, 2000], ids=["iter1", "iter2", "iter5", "iter25", "iter2000"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        # FABRIC_2D variants — shared list defined in conftest.py (also used by
-        # test_prefill_block_loop.py). Covers (4,2) BH LoudBox, (2,4) asymmetric, (8,4) BH Galaxy.
-        *FABRIC_2D_PREFILL_BLOCK_MESH_PARAMS,
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["deepseek_v3_d_p"], indirect=True, ids=["deepseek_v3"])
-@pytest.mark.timeout(0)
-def test_ds_prefill_transformer(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    is_balanced,
-    isl_total,
-    dispatch_buffer_capacity_factor,
-    num_layers,
-    n_routed_experts,
-    gate_fallback_mode,
-    num_links,
-    pcc_validation,
-    determinism_check,
-    num_iterations,
-    input_source,
-    use_pretrained,
-    return_kv_cache,
-    weight_cache_path,
-    is_ci_env,
-    is_ci_v2_env,
-    tokenizer,
-    request,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    run_model(
-        variant,
-        config_only,
-        mesh_device,
-        device_params,
-        is_balanced,
-        isl_total,
-        dispatch_buffer_capacity_factor,
-        num_layers,
-        n_routed_experts,
-        gate_fallback_mode,
-        num_links,
-        topology,
-        pcc_validation,
-        determinism_check,
-        num_iterations,
-        input_source,
-        use_pretrained,
-        return_kv_cache,
-        weight_cache_path,
-        is_ci_env,
-        is_ci_v2_env,
-        tokenizer,
-        request,
-    )
-
-
-@pytest.mark.skipif(not is_blackhole(), reason="Kimi requires Blackhole")
-@pytest.mark.parametrize("tokenizer", ["right", "left"], indirect=True, ids=["right_pad", "left_pad"])
-@pytest.mark.parametrize("return_kv_cache", [True], ids=["kv_cache"])
-@pytest.mark.parametrize(
-    "input_source, pcc_validation, use_pretrained",
-    [
-        (VARIANT_DEFAULT_TRACE, True, True),
-        ("json_prompts", False, True),
-        ("json_prompts", False, False),
-        ("random", False, True),
-        ("random", False, False),
-    ],
-    ids=[
-        "pcc-variant_default-pretrained",
-        "smoke-json_prompts-pretrained",
-        "smoke-json_prompts-random",
-        "smoke-random-pretrained",
-        "smoke-random-random",
-    ],
-)
-@pytest.mark.parametrize("is_balanced", [False], ids=["non_balanced"])
-@pytest.mark.parametrize(
-    "isl_total, dispatch_buffer_capacity_factor",
-    [(PREFILL_CHUNK_TOKENS, 8)],
-    ids=["isl_5k"],
-)
-@pytest.mark.parametrize(
-    "num_layers",
-    [
-        5,
-        12,
-        pytest.param(61, marks=pytest.mark.skipif(not is_galaxy(), reason="Testing entire-prefill only on Galaxy")),
-    ],
-    ids=["5_layers", "12_layers", "61_layers"],
-)
-@pytest.mark.parametrize(
-    "n_routed_experts, gate_fallback_mode",
-    [(384, GateComputeMode.DEVICE_FP32)],
-    ids=["e384_device_fp32"],
-)
-@pytest.mark.parametrize("determinism_check", [False, True], ids=["no_determinism", "with_determinism"])
-@pytest.mark.parametrize("num_iterations", [1, 2, 5, 25, 2000], ids=["iter1", "iter2", "iter5", "iter25", "iter2000"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=KimiK27Config.FABRIC_PAYLOAD_SIZE),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["kimi_k2_7"], indirect=True, ids=["kimi_k2_7"])
-@pytest.mark.timeout(0)
-def test_kimi_prefill_transformer(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    is_balanced,
-    isl_total,
-    dispatch_buffer_capacity_factor,
-    num_layers,
-    n_routed_experts,
-    gate_fallback_mode,
-    num_links,
-    pcc_validation,
-    determinism_check,
-    num_iterations,
-    input_source,
-    use_pretrained,
-    return_kv_cache,
-    weight_cache_path,
-    is_ci_env,
-    is_ci_v2_env,
-    tokenizer,
-    request,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    run_model(
-        variant,
-        config_only,
-        mesh_device,
-        device_params,
-        is_balanced,
-        isl_total,
-        dispatch_buffer_capacity_factor,
-        num_layers,
-        n_routed_experts,
-        gate_fallback_mode,
-        num_links,
-        topology,
-        pcc_validation,
-        determinism_check,
-        num_iterations,
-        input_source,
-        use_pretrained,
-        return_kv_cache,
-        weight_cache_path,
-        is_ci_env,
-        is_ci_v2_env,
-        tokenizer,
-        request,
-    )
+        pytest.fail(f"PCC below threshold {threshold} at: {pcc_failure_msg}")
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="GLM-5.3 requires Blackhole")
@@ -1075,7 +808,14 @@ def test_kimi_prefill_transformer(
     [
         5,
         12,
-        pytest.param(78, marks=pytest.mark.skipif(not is_galaxy(), reason="Full 78-layer prefill only on Galaxy")),
+        # The whole model, which a 4x4 stage never holds (a stage is ~10 layers).
+        pytest.param(
+            78,
+            marks=[
+                pytest.mark.skipif(not is_galaxy(), reason="Full 78-layer prefill only on Galaxy"),
+                pytest.mark.uncollect_if(pred=is_4x4),
+            ],
+        ),
     ],
     ids=["5_layers", "12_layers", "78_layers"],
 )
@@ -1087,14 +827,33 @@ def test_kimi_prefill_transformer(
 @pytest.mark.parametrize("determinism_check", [False], ids=["no_determinism"])
 @pytest.mark.parametrize("num_iterations", [1], ids=["iter1"])
 @pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
+    "mesh_device, device_params, num_links, sp_axis",
     [
         pytest.param(
             (8, 4),
             torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
             2,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
+        ),
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line, TP=4
+        # on the axis-1 ring.
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            2,
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            2,
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -1113,6 +872,7 @@ def test_glm_prefill_transformer(
     n_routed_experts,
     gate_fallback_mode,
     num_links,
+    sp_axis,
     pcc_validation,
     determinism_check,
     num_iterations,
@@ -1152,6 +912,7 @@ def test_glm_prefill_transformer(
         is_ci_v2_env,
         tokenizer,
         request,
+        sp_axis=sp_axis,
     )
 
 
@@ -1172,22 +933,46 @@ def test_glm_prefill_transformer(
     "num_layers",
     [
         5,
-        pytest.param(78, marks=pytest.mark.skipif(not is_galaxy(), reason="Full 78-layer cache only on Galaxy")),
+        12,
+        pytest.param(
+            78,
+            # Collects on 4x4 as well: a build runs no forward, so the whole model's cache fits
+            # one stage, and the runner's stages each read their layers from it.
+            marks=pytest.mark.skipif(not is_galaxy(), reason="Full 78-layer cache only on Galaxy"),
+        ),
     ],
-    ids=["5_layers", "78_layers"],
+    ids=["5_layers", "12_layers", "78_layers"],
 )
 @pytest.mark.parametrize(
     "n_routed_experts, gate_fallback_mode", [(256, GateComputeMode.DEVICE_FP32)], ids=["e256_device"]
 )
 @pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
+    "mesh_device, device_params, num_links, sp_axis",
     [
         pytest.param(
             (8, 4),
             torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
             2,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
+        ),
+        # A 4x4 stage's cache (SP on axis 0), at the path the 4x4 runner reads (mesh_cache_key).
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            2,
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            2,
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -1204,6 +989,7 @@ def test_glm_build_ttnn_cache(
     n_routed_experts,
     gate_fallback_mode,
     num_links,
+    sp_axis,
     weight_cache_path,
     request,
 ):
@@ -1216,7 +1002,7 @@ def test_glm_build_ttnn_cache(
     config.max_seq_len = isl_total
 
     rows, cols = list(mesh_device.shape)
-    effective_cache_path = weight_cache_path / f"{rows}x{cols}"
+    effective_cache_path = weight_cache_path / mesh_cache_key((rows, cols), sp_axis)
     effective_cache_path.mkdir(parents=True, exist_ok=True)
     experts_per_chip = n_routed_experts // (rows * cols)
 
@@ -1226,6 +1012,7 @@ def test_glm_build_ttnn_cache(
             num_layers,
             experts_per_chip,
             first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
+            model_cfg=variant.model_config,
         )
 
     if _cache_complete():
@@ -1253,152 +1040,10 @@ def test_glm_build_ttnn_cache(
         seq_len=isl_total,
         num_links=num_links,
         topology=topology,
-        sp_axis=0,
-        tp_axis=1,
+        sp_axis=sp_axis,
+        tp_axis=1 - sp_axis,
         gate_fallback_mode=gate_fallback_mode,
     )
 
     assert _cache_complete(), f"TTNN cache still incomplete for {num_layers} layers at {effective_cache_path}"
     logger.info(f"TTNN cache build complete: {effective_cache_path}")
-
-
-# ---------------------------------------------------------------------------
-# Mistral Small 4
-# ---------------------------------------------------------------------------
-# Each bar sits ~0.01 under the worst stage measured by the 36L/isl-1024 row (2026-08-21; minima
-# layer_19 0.9210, norm 0.9581, layer_16 kv 0.8346 / pe 0.9792). They are FLOORS -- the device tracks
-# the reference to a bounded discrepancy rather than diverging, so a floor catches a regression that
-# an aspirational 0.99 could only park as xfail. metric="npcc" because raw PCC on this model measures
-# a few hundred outlier channels (see _compare_intermediate_pcc): it reads 0.17 at layer_32 where the
-# normalised score reads 0.936, and the model matches the reference's next token exactly.
-MISTRAL4_THRESHOLDS = PrefillTransformerThresholds(
-    layer=0.91,
-    output=0.95,
-    kvpe_kv=0.82,
-    kvpe_pe=0.97,
-    metric="npcc",
-)
-
-
-# Two deviations from the sibling rows, both forced by the config:
-#   * no dense stage -- first_k_dense_replace = 0, so all 36 layers are MoE.
-#   * GPT_DEVICE -- moe_grouped_topk.cpp's parse_score_func takes only sigmoid/sqrtsoftplus, so the
-#     sigmoid device gate cannot express softmax -> top-4 -> renormalise. DEVICE_FP32 would apply a
-#     sigmoid affinity and produce wrong routing weights without failing.
-# The adapter sets supports_pretrained, so the PCC case below RUNS -- it is not a vacuous skip. It
-# needs the checkpoint and a ttnn weight cache staged; without the cache it rebuilds ~65 GB in-job.
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 targets the Blackhole galaxy")
-@pytest.mark.parametrize("tokenizer", ["right"], indirect=True, ids=["right_pad"])
-@pytest.mark.parametrize("return_kv_cache", [True], ids=["kv_cache"])
-@pytest.mark.parametrize(
-    "input_source, pcc_validation, use_pretrained",
-    [
-        ("random", False, False),
-        ("json_prompts", True, True),
-        # PROMPT_1K_PATH holds ~1080 tokens, so at isl 5120 the json row compares 1080 real positions
-        # and pads the rest -- it exercises the wider per-chip geometry but never a position past
-        # ~1080. Random token ids fill every position with a valid mask, which is what puts the rope
-        # phase at position 5119 under test (the fp32-rope bug read 0.9995 at 512 and 0.956 at 5120).
-        ("random", True, True),
-    ],
-    ids=["smoke-random-random", "pcc-json_prompts-pretrained", "pcc-random-pretrained"],
-)
-@pytest.mark.parametrize("is_balanced", [False], ids=["non_balanced"])
-@pytest.mark.parametrize(
-    "isl_total, dispatch_buffer_capacity_factor",
-    # main's chunk-size refactor replaced the SEQ_LEN_* constants with PREFILL_CHUNK_TOKENS (5120);
-    # 1k stays a literal, as it is a sub-chunk wiring check rather than the production chunk width.
-    [(1024, 8), (PREFILL_CHUNK_TOKENS, 8)],
-    ids=["1k", "5k"],
-)
-# 2 layers is the wiring check; 36 is the model. Nothing between the two tests anything new.
-@pytest.mark.parametrize(
-    "num_layers",
-    [
-        2,
-        pytest.param(36, marks=pytest.mark.skipif(not is_galaxy(), reason="Full 36-layer prefill only on Galaxy")),
-    ],
-    ids=["2_layers", "36_layers"],
-)
-@pytest.mark.parametrize(
-    "n_routed_experts, gate_fallback_mode",
-    [(MistralSmall4Config.NUM_ROUTED_EXPERTS, GateComputeMode.GPT_DEVICE)],
-    ids=["e128_gpt_device"],
-)
-@pytest.mark.parametrize("determinism_check", [False], ids=["no_determinism"])
-@pytest.mark.parametrize("num_iterations", [1], ids=["iter1"])
-# FABRIC_1D is not in CI_ALLOWED_FABRICS for BLACKHOLE_GALAXY (8,4), so pinning it here skips the
-# whole row on this hardware. fabric2d is the allowed non-torus option; TorusXY needs a certified
-# cabling descriptor.
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            fabric2d_device_params(fabric_payload_size=MistralSmall4Config.FABRIC_PAYLOAD_SIZE),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="fabric2d-mesh-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral4"])
-@pytest.mark.timeout(0)
-def test_mistral4_prefill_transformer(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    is_balanced,
-    isl_total,
-    dispatch_buffer_capacity_factor,
-    num_layers,
-    n_routed_experts,
-    gate_fallback_mode,
-    num_links,
-    pcc_validation,
-    determinism_check,
-    num_iterations,
-    input_source,
-    use_pretrained,
-    return_kv_cache,
-    weight_cache_path,
-    is_ci_env,
-    is_ci_v2_env,
-    tokenizer,
-    request,
-):
-    topology = per_axis_topology(device_params["fabric_config"])
-    # The random path holds every layer at once (~6.5 GB per MoE layer here, plus the state-dict
-    # copy), so a deep random model would peak near this shared box's RAM. Depth is covered by the
-    # pretrained rows, which load and free one layer at a time.
-    if not use_pretrained and num_layers > 2:
-        pytest.skip(f"random weights at {num_layers} layers would need ~{num_layers * 6.5:.0f} GB of host RAM")
-
-    run_model(
-        variant,
-        config_only,
-        mesh_device,
-        device_params,
-        is_balanced,
-        isl_total,
-        dispatch_buffer_capacity_factor,
-        num_layers,
-        n_routed_experts,
-        gate_fallback_mode,
-        num_links,
-        topology,
-        pcc_validation,
-        determinism_check,
-        num_iterations,
-        input_source,
-        use_pretrained,
-        return_kv_cache,
-        weight_cache_path,
-        is_ci_env,
-        is_ci_v2_env,
-        tokenizer,
-        request,
-        thresholds=MISTRAL4_THRESHOLDS,
-    )

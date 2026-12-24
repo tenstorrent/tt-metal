@@ -16,7 +16,8 @@ operation_attributes_t::attribute_values(): binary_op_type, lhs/rhs/post_activat
 
 tensor_args_t::to_hash(): input tensor dtypes, memory_configs, Alignment, and Tile,
            plus each sharded input's tensor shape in pages
-           (BufferDistributionSpec::tensor_shape_in_pages)
+           (BufferDistributionSpec::tensor_shape_in_pages), a preallocated output's
+           dtype, and its Alignment when that is not the default for its layout
 
 The default compute_program_hash() combines both of the above.
 
@@ -39,7 +40,7 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc, assert_with_ulp
 
 
 @pytest.fixture
@@ -334,6 +335,40 @@ def test_ng_cache_miss_different_alignment(device, isolate_program_cache):
     assert device.cache_entries_counter.total == 2
 
 
+def test_ng_cache_miss_preallocated_output_alignment(device, isolate_program_cache):
+    """A preallocated output's non-default alignment is keyed: an output padded to Alignment{64,32} and one with
+    the default Alignment{32,32} get their own cache entries, in either order."""
+    shape = [1, 1, 32, 32]
+    padded = [1, 1, 64, 32]  # > round_up(32, 32); produces Alignment{64,32} not {32,32}
+
+    torch.manual_seed(0)
+    torch_a = torch.rand(shape, dtype=torch.bfloat16)
+    torch_b = torch.rand(shape, dtype=torch.bfloat16)
+    tt_a = ttnn.from_torch(torch_a, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_b = ttnn.from_torch(torch_b, layout=ttnn.TILE_LAYOUT, device=device)
+
+    def padded_output():
+        out = ttnn.tilize_with_val_padding(
+            ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device),
+            padded,
+            0.0,
+        )
+        assert list(out.padded_shape) == padded
+        return out
+
+    def default_output():
+        return ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = torch.add(torch_a, torch_b)
+    for make_output in (padded_output, default_output, padded_output):
+        out = make_output()
+        with device.cache_entries_counter.measure():
+            ttnn.add(tt_a, tt_b, output_tensor=out)
+        assert_with_pcc(expected, ttnn.to_torch(out), 0.999)
+
+    assert device.cache_entries_counter.total == 2
+
+
 def test_ng_cache_miss_different_subtile_broadcast(device, isolate_program_cache):
     """Different subtile broadcast types -> different cache entries.
     subtile_broadcast_type is in attribute_values() and depends on last-2-dim shapes."""
@@ -499,6 +534,58 @@ def test_ng_cache_reuse_different_logical_shapes_correctness(device, isolate_pro
     assert device.cache_entries_counter.total == 1
 
 
+@pytest.mark.parametrize(
+    "first_shape, second_shape",
+    [
+        ([1, 1, 64, 128], [64, 128]),  # rank 4 -> 2, same volume
+        ([2, 3, 32, 64], [4, 32, 96]),  # rank 4 -> 3, different volume and width
+        ([96, 64], [1, 2, 2, 64, 32]),  # rank 2 -> 5
+    ],
+)
+def test_ng_cache_reuse_different_logical_ranks(device, isolate_program_cache, first_shape, second_shape):
+    """TILE layout: operands of another rank share the cache entry. The hit must be accepted (the program's tensor
+    parameters relax the logical rank) and must re-derive the work split and tensor arguments for the second call."""
+    for shape in (first_shape, second_shape):
+        torch_ref, tt_out = run_binary_ng_op(device, ttnn.add, shape, shape, dtype=ttnn.float32)
+        assert list(tt_out.shape) == shape
+        assert_equal(torch_ref, tt_out)
+
+    assert device.cache_entries_counter.total == 1
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
+@pytest.mark.parametrize(
+    "pairs",
+    [
+        # Each call changes the row width, so the row-major page size the accessors take from the tensors changes.
+        [([1, 1, 32, 64], [1, 1, 32, 64]), ([1, 1, 32, 96], [1, 1, 32, 96]), ([2, 3, 7, 40], [2, 3, 7, 40])],
+        # b broadcast along the rows: b's page size changes with a's.
+        [([1, 1, 32, 64], [1, 1, 1, 64]), ([1, 1, 32, 96], [1, 1, 1, 96]), ([2, 3, 7, 40], [2, 3, 1, 40])],
+    ],
+    ids=["no_bcast", "row_bcast"],
+)
+def test_ng_rm_cache_reuse_different_widths(device, isolate_program_cache, dtype, pairs):
+    """ROW_MAJOR layout: operands of another width (and so another page size) hit the cache entry of the first call,
+    and every hit reads and writes with the current tensors' page sizes."""
+    torch_dtype = {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32}[dtype]
+    torch.manual_seed(0)
+    for shape_a, shape_b in pairs:
+        torch_a = torch.rand(shape_a, dtype=torch_dtype)
+        torch_b = torch.rand(shape_b, dtype=torch_dtype)
+        tt_a = ttnn.from_torch(torch_a, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        tt_b = ttnn.from_torch(torch_b, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        with device.cache_entries_counter.measure():
+            tt_out = ttnn.add(tt_a, tt_b)
+        assert tt_out.layout == ttnn.ROW_MAJOR_LAYOUT
+        # The device may round a bf16 sum differently from torch, by at most one ULP.
+        assert_with_ulp(
+            expected_result=torch.add(torch_a, torch_b), actual_result=ttnn.to_torch(tt_out), ulp_threshold=1
+        )
+
+    # One program per subtile broadcast type; widths and page sizes never fragment the cache.
+    assert device.cache_entries_counter.total == 1
+
+
 # =============================================================================
 # Correctness under cache reuse
 # =============================================================================
@@ -652,6 +739,67 @@ def test_ng_scalar_interleaved_memcfg_with_sharded_output_cache_miss(device, iso
     assert device.cache_entries_counter.total == 2
 
 
+def test_ng_tensor_interleaved_memcfg_with_sharded_output_cache_miss(device, isolate_program_cache):
+    """Tensor-tensor form of the scalar guard above.
+
+    An explicit INTERLEAVED memory_config plus a SHARDED preallocated output leaves mem_config_actual
+    interleaved, while the real output is sharded. The fast path must still record that output's shape
+    in pages, or two shapes that share a shard spec collide on one cache entry."""
+    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    shard_spec = ttnn.ShardSpec(core_grid, [32, 128], ttnn.ShardOrientation.ROW_MAJOR)
+    sharded = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+    def add_into(shape, seed):
+        torch.manual_seed(seed)
+        a = torch.rand(shape, dtype=torch.bfloat16)
+        b = torch.rand(shape, dtype=torch.bfloat16)
+        tt_a = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        tt_b = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        tt_out = ttnn.from_torch(
+            torch.zeros(shape, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded
+        )
+        with device.cache_entries_counter.measure():
+            tt_c = ttnn.add(tt_a, tt_b, memory_config=ttnn.DRAM_MEMORY_CONFIG, output_tensor=tt_out)
+        return a + b, ttnn.to_torch(tt_c)
+
+    ref_small, out_small = add_into([1, 1, 64, 128], 0)
+    assert_with_pcc(ref_small, out_small, 0.999)
+
+    ref_big, out_big = add_into([1, 1, 128, 128], 1)
+    assert_with_pcc(ref_big, out_big, 0.999)
+
+    assert device.cache_entries_counter.total == 2
+
+
+def test_ng_interleaved_a_sharded_b_cache_miss_across_page_counts(device, isolate_program_cache):
+    """Interleaved DRAM A with L1-sharded B, two shapes that share a shard spec.
+
+    The second call misses because B's shape in pages is in the tensor hash, and because the
+    output config is taken from B. This checks that mixed layout stays correct across that miss.
+    It does not isolate the sharded-config guard: that guard is already true from the output config."""
+    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    shard_spec = ttnn.ShardSpec(core_grid, [32, 128], ttnn.ShardOrientation.ROW_MAJOR)
+    sharded = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+    def add_mixed(shape, seed):
+        torch.manual_seed(seed)
+        a = torch.rand(shape, dtype=torch.bfloat16)
+        b = torch.rand(shape, dtype=torch.bfloat16)
+        tt_a = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        tt_b = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded)
+        with device.cache_entries_counter.measure():
+            tt_c = ttnn.add(tt_a, tt_b)
+        return a + b, ttnn.to_torch(tt_c)
+
+    ref_small, out_small = add_mixed([1, 1, 64, 128], 0)
+    assert_with_pcc(ref_small, out_small, 0.999)
+
+    ref_big, out_big = add_mixed([1, 1, 128, 128], 1)
+    assert_with_pcc(ref_big, out_big, 0.999)
+
+    assert device.cache_entries_counter.total == 2
+
+
 def test_ng_scalar_dram_sharded_cache_miss_across_page_counts(device, isolate_program_cache):
     """REGRESSION: on the accessor path the cache key must carry each sharded operand's shape in pages.
 
@@ -770,6 +918,60 @@ def test_scalar_side_is_in_hash(device, isolate_program_cache, op):
     assert device.num_program_cache_entries() == after_first + 1
     assert_with_pcc(_torch_scalar_op(op)(scalar, torch_a), scalar_first, 0.999)
     assert_with_pcc(_torch_tensor_op(op)(torch_a, scalar), tensor_first, 0.999)
+
+
+@pytest.mark.parametrize("variant", ["add", "add_scalar", "where_tts", "where_tst"])
+@pytest.mark.parametrize("pass_memory_config", [True, False])
+def test_ng_preallocated_output_memory_distinguishes_cache_entries(
+    device, isolate_program_cache, variant, pass_memory_config
+):
+    """REGRESSION: the cache key must carry the preallocated output's memory, not the memory_config argument.
+
+    The same call runs twice with the output in DRAM and L1. Each needs its own kernel, and the cache
+    must end up with 2 entries. Before the fix, both keys recorded memory_config and the L1 call
+    reused the DRAM program and returned garbage. add_scalar covers the tensor-scalar overload. The other
+    variants reach tensor-tensor."""
+    shape = (1, 1, 64, 64)
+    torch.manual_seed(0)
+    pred = torch.rand(shape, dtype=torch.bfloat16) > 0.5
+    lhs = torch.rand(shape, dtype=torch.bfloat16)
+    rhs = torch.rand(shape, dtype=torch.bfloat16)
+    scalar = 7.5
+
+    def to_dev(host, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+        return ttnn.from_torch(
+            host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+        )
+
+    # Same call twice, differing ONLY in where the preallocated output lives.
+    for out_memory_config in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG):
+        out = to_dev(torch.zeros(shape, dtype=torch.bfloat16), out_memory_config)
+        kwargs = {"memory_config": ttnn.DRAM_MEMORY_CONFIG} if pass_memory_config else {}
+        kwargs["output_tensor"] = out
+
+        if variant == "add":
+            result = ttnn.add(to_dev(lhs), to_dev(rhs), **kwargs)
+            expected = lhs + rhs
+        elif variant == "add_scalar":
+            result = ttnn.add(to_dev(lhs), scalar, **kwargs)
+            expected = lhs + scalar
+        elif variant == "where_tts":
+            result = ttnn.where(to_dev(pred.to(torch.bfloat16)), to_dev(lhs), scalar, **kwargs)
+            expected = torch.where(pred, lhs, torch.tensor(scalar, dtype=torch.bfloat16))
+        else:
+            result = ttnn.where(to_dev(pred.to(torch.bfloat16)), scalar, to_dev(rhs), **kwargs)
+            expected = torch.where(pred, torch.tensor(scalar, dtype=torch.bfloat16), rhs)
+
+        if variant.startswith("where"):
+            assert_equal(expected, ttnn.to_torch(result))
+        else:
+            assert_with_ulp(expected_result=expected, actual_result=ttnn.to_torch(result), ulp_threshold=1)
+
+    assert device.num_program_cache_entries() == 2, (
+        "outputs in different memories must get their own cache entries -- sharing one means the key "
+        "does not carry the preallocated output's memory, so the cached program addresses the wrong "
+        "address space"
+    )
 
 
 def _torch_scalar_op(op):

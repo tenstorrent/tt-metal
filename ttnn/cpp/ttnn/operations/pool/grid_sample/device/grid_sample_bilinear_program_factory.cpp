@@ -6,20 +6,22 @@
 #include <cstdint>
 #include <optional>
 #include <utility>
-#include "tt-metalium/kernel_types.hpp"
-#include "tt-metalium/tensor_accessor_args.hpp"
-#include "tt-metalium/work_split.hpp"
+#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include "tt-metalium/workload/legacy/tensor_accessor_args.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "grid_sample_utils.hpp"
 #include "ttnn/operations/pool/pool_utils.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/operations/pool/grid_sample/device/grid_sample_device_operation.hpp"
 
 namespace ttnn::prim {
+
+using operations::pool::get_aligned_stick_size;
 
 using namespace tt::tt_metal;
 
@@ -95,8 +97,8 @@ ProgramDescriptor GridSampleBilinearProgramFactory::create_descriptor(
         single_partial_output_fits_in_face ? std::optional{TileDescriptor{1, tt::constants::FACE_WIDTH, false}}
                                            : std::nullopt;
 
-    const uint32_t grid_stick_size =
-        is_sharded ? grid_shape[-1] * grid_tensor.element_size() : get_aligned_stick_size(grid_shape, grid_tensor);
+    // Sharded grid rows are stored at the buffer's aligned page size, so stride by the aligned stick size too.
+    const uint32_t grid_stick_size = get_aligned_stick_size(grid_shape, grid_tensor);
     const uint32_t grid_cb_index = cb_idx++;
     const uint32_t grid_cb_num_pages = is_sharded ? grid_nsticks_per_core : 1;
     desc.cbs.push_back(CBDescriptor{
@@ -107,7 +109,7 @@ ProgramDescriptor GridSampleBilinearProgramFactory::create_descriptor(
             .data_format = grid_cb_data_format,
             .page_size = grid_stick_size,
         }}},
-        .buffer = is_sharded ? grid_tensor.buffer() : nullptr,
+        .tensor = is_sharded ? &grid_tensor.mesh_tensor() : nullptr,
     });
 
     // Resolve compute kernel config early: under fp32_dest_acc_en + half-sync, DEST holds only 4
@@ -212,13 +214,11 @@ ProgramDescriptor GridSampleBilinearProgramFactory::create_descriptor(
             .tile = output_tile,
             .face_geometry = output_face_geometry,
         }}},
-        .buffer = is_sharded ? output_tensor.buffer() : nullptr,
+        .tensor = is_sharded ? &output_tensor.mesh_tensor() : nullptr,
     });
 
     // Prepare stick size arguments with proper names
     const uint32_t input_stick_size = get_aligned_stick_size(input_shape, input_tensor);
-    const uint32_t grid_stick_size_arg =
-        is_sharded ? grid_shape[-1] * grid_tensor.element_size() : get_aligned_stick_size(grid_shape, grid_tensor);
 
     // Reader compile-time arguments - shared arguments first, then specific ones
     std::vector<uint32_t> reader_compile_time_args = {
@@ -226,7 +226,7 @@ ProgramDescriptor GridSampleBilinearProgramFactory::create_descriptor(
         grid_cb_index,                                 // ct_arg[1]: grid_cb_index
         scalar_cb_index_0,                             // ct_arg[2]: scalar_cb_index_0
         input_stick_size,                              // ct_arg[3]: input_stick_size
-        grid_stick_size_arg,                           // ct_arg[4]: grid_stick_size
+        grid_stick_size,                               // ct_arg[4]: grid_stick_size
         input_batch,                                   // ct_arg[5]: input_batch
         input_height,                                  // ct_arg[6]: input_height
         input_width,                                   // ct_arg[7]: input_width
@@ -246,9 +246,9 @@ ProgramDescriptor GridSampleBilinearProgramFactory::create_descriptor(
         reader_compile_time_args.push_back(grid_nsticks_per_core);  // ct_arg[18]: grid_nsticks_per_core
     }
 
-    tt::tt_metal::TensorAccessorArgs(*input_tensor.buffer()).append_to(reader_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_time_args);
     if (!is_sharded) {
-        tt::tt_metal::TensorAccessorArgs(*grid_tensor.buffer()).append_to(reader_compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(grid_tensor.mesh_tensor()).append_to(reader_compile_time_args);
     }
 
     const std::string reader_kernel_path =
@@ -385,7 +385,7 @@ ProgramDescriptor GridSampleBilinearProgramFactory::create_descriptor(
             get_aligned_stick_size(output_shape, output_tensor),  // ct_arg[1]: output_stick_size
             out_ntiles_c                                          // ct_arg[2]: out_ntiles_c
         };
-        tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(writer_compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_time_args);
 
         writer_desc.kernel_source =
             "ttnn/cpp/ttnn/operations/pool/grid_sample/device/kernels/dataflow/writer_grid_sample_interleaved.cpp";
@@ -406,15 +406,15 @@ ProgramDescriptor GridSampleBilinearProgramFactory::create_descriptor(
             reader0_desc.emplace_runtime_args(
                 core,
                 {
-                    input_tensor.buffer(),     // rt_arg[0]: input_buffer_address
-                    i * grid_nsticks_per_core  // rt_arg[1]: grid_stick_offset
+                    input_tensor.mesh_tensor(),  // rt_arg[0]: input_buffer_address
+                    i * grid_nsticks_per_core    // rt_arg[1]: grid_stick_offset
                 });
             if (enable_split_reader) {
                 reader1_desc.emplace_runtime_args(
                     core,
                     {
-                        input_tensor.buffer(),     // rt_arg[0]: input_buffer_address
-                        i * grid_nsticks_per_core  // rt_arg[1]: grid_stick_offset
+                        input_tensor.mesh_tensor(),  // rt_arg[0]: input_buffer_address
+                        i * grid_nsticks_per_core    // rt_arg[1]: grid_stick_offset
                     });
             }
         }
@@ -432,19 +432,19 @@ ProgramDescriptor GridSampleBilinearProgramFactory::create_descriptor(
             reader0_desc.emplace_runtime_args(
                 core,
                 {
-                    input_tensor.buffer(),  // rt_arg[0]: input_buffer_address
-                    grid_tensor.buffer(),   // rt_arg[1]: grid_buffer_address
-                    grid_sticks,            // rt_arg[2]: grid_sticks
-                    grid_processed          // rt_arg[3]: grid_processed
+                    input_tensor.mesh_tensor(),  // rt_arg[0]: input_buffer_address
+                    grid_tensor.mesh_tensor(),   // rt_arg[1]: grid_buffer_address
+                    grid_sticks,                 // rt_arg[2]: grid_sticks
+                    grid_processed               // rt_arg[3]: grid_processed
                 });
 
             // Runtime arguments for interleaved writer - expanded row by row
             writer_desc.emplace_runtime_args(
                 core,
                 {
-                    output_tensor.buffer(),  // rt_arg[0]: output_buffer_address
-                    output_sticks,           // rt_arg[1]: output_sticks
-                    output_processed         // rt_arg[2]: output_processed
+                    output_tensor.mesh_tensor(),  // rt_arg[0]: output_buffer_address
+                    output_sticks,                // rt_arg[1]: output_sticks
+                    output_processed              // rt_arg[2]: output_processed
                 });
 
             grid_processed += grid_sticks;

@@ -14,6 +14,11 @@
 #define MEM_PORT_NONCACHEABLE_BASE_ADDR (uint64_t)MEMORY_PORT_NONCACHEABLE_MEM_PORT_MEM_BASE_ADDR
 #define PERIPH_PORT_BASE_ADDR (uint64_t)TT_CLUSTER_CTRL_REG_MAP_BASE_ADDR
 
+#define MEM_L1_SIZE MEMORY_PORT_CACHEABLE_MEM_PORT_MEM_SIZE
+// Note: RISC-V LR/SC and AMO atomics don't work with uncached L1 (they hang).
+// Both require the cache coherence system. Only plain loads/stores with fences work uncached.
+#define MEM_L1_UNCACHED_BASE MEMORY_PORT_NONCACHEABLE_MEM_PORT_MEM_BASE_ADDR
+
 // =============================================================================
 // L2 Cache Controller Registers
 // =============================================================================
@@ -24,6 +29,9 @@
 //   - FLUSH64 (0x04010200): Takes raw byte address
 //   - FLUSH32 (0x04010240): Takes (byte_address >> 4)
 //
+// Invalidate register (INVALIDATEFLUSHDIRTY, 0x04010340): takes a raw byte address; writes the line back if it is
+// dirty, then drops it from L2 and every core's L1 D$.
+//
 // Full invalidation register (0x04010300):
 //   - Each core writes its bit (1 << hartid) to signal ready
 //   - HW starts wipe when all core bits are set
@@ -32,7 +40,7 @@
 //
 #define L2_FLUSH_ADDR (uint64_t)TT_CACHE_CONTROLLER_FLUSH64_REG_ADDR
 #define L2_FLUSH32_ADDR (uint64_t)TT_CACHE_CONTROLLER_FLUSH32_REG_ADDR  // NOTE: takes (addr >> 4)
-#define L2_INVALIDATE_ADDR (uint64_t)TT_CACHE_CONTROLLER_INVALIDATE64_REG_ADDR
+#define L2_INVALIDATE_ADDR (uint64_t)TT_CACHE_CONTROLLER_INVALIDATEFLUSHDIRTY_REG_ADDR
 #define L2_FULL_INVALIDATE_ADDR (uint64_t)TT_CACHE_CONTROLLER_FULLINVALIDATE_REG_ADDR
 
 // L2 cache geometry: 128KB, 4-way associative, 64B lines

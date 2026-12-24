@@ -9,13 +9,20 @@
 #include <gmock/gmock.h>
 #include <array>
 #include <cstdint>
+#include <exception>
+#include <memory>
 #include <string>
 #include <utility>
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
+#include "distributed/mesh_device_impl.hpp"
+#include "impl/context/metal_context.hpp"
+#include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
+#include "jit_build/build_env_manager.hpp"
+#include "llrt/hal.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
 
@@ -27,20 +34,75 @@ using test_helpers::MakeMinimalGen1ValidProgramSpec;
 using test_helpers::MakeMinimalValidProgramSpec;
 using test_helpers::MakeShardedTensorParameter;
 using test_helpers::ProgramSpecTestBlackhole;
+using test_helpers::ProgramSpecTestGen1;
 using test_helpers::ProgramSpecTestQuasar;
 
-TEST_F(ProgramSpecTestQuasar, DFBCustomTileCompiles) {
+// MeshWorkload construction runs the full compile, including binary finalization. The checks
+// confirm the build really happened: every kernel has its binaries, and finalization placed them
+// in the kernel config buffer. Kernels link against the firmware ELFs, so this also shows the
+// firmware was built.
+TEST_F(ProgramSpecTestQuasar, CPU_DFBCustomTileCompiles) {
     ProgramSpec spec = MakeMinimalValidProgramSpec();
     spec.dataflow_buffers[0].tile_format_metadata = Tile{{8, 32}};
 
-    Program program = MakeProgramFromSpec(*mesh_device_, spec);
-    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+    distributed::MeshWorkload workload(*mesh_device_, spec);
+    const Program& program = workload.get_programs().begin()->second;
+    MetalContext& metal_context = mesh_device_->impl().metal_context();
+    const uint64_t build_key =
+        metal_context.build_env_manager().get_device_build_env(mesh_device_->build_id()).build_key();
+
+    for (const std::string kernel_name : {"dm_kernel", "compute_kernel"}) {
+        SCOPED_TRACE(kernel_name);
+        const std::shared_ptr<Kernel> kernel = program.impl().get_kernel_by_spec_name(kernel_name);
+        for (const ll_api::memory* binary : kernel->binaries(build_key)) {
+            EXPECT_GT(binary->get_packed_size(), 0u);
+        }
+    }
+
+    const uint32_t tensix_index = metal_context.hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    EXPECT_GT(program.impl().get_program_config(tensix_index).kernel_text_size, 0u);
 }
 
 // LLKOperandFrom pulls experimental/2_0/llk_operand.h (Blackhole-only). Fold checks that name the
 // alias must JIT under a Blackhole mock; WH Gen1 cannot include that header.
 // Fold checks for LLKOperandFrom (SPEC Part II). Reuses ProgramSpecTestBlackhole from mock_device_fixtures.hpp.
 using LLKOperandInterop = ProgramSpecTestBlackhole;
+
+TEST_F(ProgramSpecTestGen1, CPU_ScratchpadWithoutMetadataFailsToGetDataFormat) {
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 1024,
+    }};
+    spec.kernels[0].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    spec.kernels[0].source = KernelSpec::SourceCode{R"(
+#include "api/scratchpad_binding_token.h"
+void kernel_main() {
+    constexpr auto format = get_dataformat(scratch::pad);
+    (void)format;
+}
+)"};
+    EXPECT_THAT(
+        [&] { Program(*mesh_device_, spec); },
+        ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("data_format_metadata_not_set")));
+}
+
+// A compute-bound DFB must have host format metadata; construct an id-only token to exercise the getter's guard.
+TEST_F(ProgramSpecTestGen1, CPU_DFBWithoutMetadataFailsToGetDataFormat) {
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    spec.kernels[0].source = KernelSpec::SourceCode{R"(
+#include "api/dataflow/dfb_binding_token.h"
+void kernel_main() {
+    constexpr DFBBindingToken<> token{0};
+    constexpr auto format = get_dataformat(token);
+    (void)format;
+}
+)"};
+    EXPECT_THAT(
+        [&] { Program(*mesh_device_, spec); },
+        ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("data_format_metadata_not_set")));
+}
 
 TEST_F(LLKOperandInterop, ScratchpadWithoutMetadataFailsToFormOperand) {
     ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
@@ -59,7 +121,7 @@ void kernel_main() {
     spec.kernels[1].scratchpad_bindings.push_back(
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
 
-    EXPECT_ANY_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_ANY_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, ScratchpadFormatAloneSucceeds) {
@@ -75,6 +137,11 @@ void kernel_main() {
     static_assert(PadOp::descriptor.shape.face_c_dim == 16);
     static_assert(PadOp::descriptor.shape.num_faces_r_dim == 2);
     static_assert(PadOp::descriptor.shape.num_faces_c_dim == 2);
+    static_assert(get_dataformat(scratch::pad) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(scratch::pad) == 16);
+    static_assert(get_face_c_dim(scratch::pad) == 16);
+    static_assert(get_num_faces_r_dim(scratch::pad) == 2);
+    static_assert(get_num_faces_c_dim(scratch::pad) == 2);
     (void)pad.operand<PadOp>();
 }
 )"};
@@ -86,7 +153,7 @@ void kernel_main() {
     spec.kernels[1].scratchpad_bindings.push_back(
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, ScratchpadFormatAndTileSucceeds) {
@@ -102,6 +169,11 @@ void kernel_main() {
     static_assert(PadOp::descriptor.shape.face_c_dim == 16);
     static_assert(PadOp::descriptor.shape.num_faces_r_dim == 1);
     static_assert(PadOp::descriptor.shape.num_faces_c_dim == 2);
+    static_assert(get_dataformat(scratch::pad) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(scratch::pad) == 16);
+    static_assert(get_face_c_dim(scratch::pad) == 16);
+    static_assert(get_num_faces_r_dim(scratch::pad) == 1);
+    static_assert(get_num_faces_c_dim(scratch::pad) == 2);
     (void)pad.operand<PadOp>();
 }
 )"};
@@ -114,7 +186,7 @@ void kernel_main() {
     spec.kernels[1].scratchpad_bindings.push_back(
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, ScratchpadCustomFaceTileSucceeds) {
@@ -130,6 +202,11 @@ void kernel_main() {
     static_assert(PadOp::descriptor.shape.face_c_dim == 16);
     static_assert(PadOp::descriptor.shape.num_faces_r_dim == 2);
     static_assert(PadOp::descriptor.shape.num_faces_c_dim == 2);
+    static_assert(get_dataformat(scratch::pad) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(scratch::pad) == 1);
+    static_assert(get_face_c_dim(scratch::pad) == 16);
+    static_assert(get_num_faces_r_dim(scratch::pad) == 2);
+    static_assert(get_num_faces_c_dim(scratch::pad) == 2);
     (void)pad.operand<PadOp>();
 }
 )"};
@@ -142,7 +219,7 @@ void kernel_main() {
     spec.kernels[1].scratchpad_bindings.push_back(
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, DFBDefaultTileCompiles) {
@@ -158,12 +235,17 @@ void kernel_main() {
     static_assert(InOp::descriptor.shape.face_c_dim == 16);
     static_assert(InOp::descriptor.shape.num_faces_r_dim == 2);
     static_assert(InOp::descriptor.shape.num_faces_c_dim == 2);
+    static_assert(get_dataformat(dfb::input_dfb) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(dfb::input_dfb) == 16);
+    static_assert(get_face_c_dim(dfb::input_dfb) == 16);
+    static_assert(get_num_faces_r_dim(dfb::input_dfb) == 2);
+    static_assert(get_num_faces_c_dim(dfb::input_dfb) == 2);
     (void)in.front<InOp>();
     (void)in.back<InOp>();
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, DFBFaceGeometryCompiles) {
@@ -180,12 +262,17 @@ void kernel_main() {
     static_assert(InOp::descriptor.shape.face_c_dim == 16);
     static_assert(InOp::descriptor.shape.num_faces_r_dim == 2);
     static_assert(InOp::descriptor.shape.num_faces_c_dim == 2);
+    static_assert(get_dataformat(dfb::input_dfb) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(dfb::input_dfb) == 1);
+    static_assert(get_face_c_dim(dfb::input_dfb) == 16);
+    static_assert(get_num_faces_r_dim(dfb::input_dfb) == 2);
+    static_assert(get_num_faces_c_dim(dfb::input_dfb) == 2);
     (void)in.front<InOp>();
     (void)in.back<InOp>();
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 // An L1-sharded tensor whose page tile is exactly `tile_shape`, so LLKOperandFrom sees a
@@ -198,6 +285,67 @@ TensorParameter MakeL1ShardedTiledTensor(std::string name, std::array<uint32_t, 
         /*num_cores=*/1,
         tt::tt_metal::Layout::TILE,
         Tile{tile_shape});
+}
+
+// Generated tensor tokens always have a format. Preserve rejection of manually constructed invalid tokens as well.
+TEST_F(ProgramSpecTestGen1, CPU_TensorWithoutMetadataFailsToGetDataFormat) {
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    spec.tensor_parameters = {MakeL1ShardedTiledTensor("a", {32, 32})};
+    BindTensorParameterToKernel(spec.kernels[0], "a", "a");
+    spec.kernels[0].source = KernelSpec::SourceCode{R"(
+#include "api/tensor/tensor_binding_token.h"
+void kernel_main() {
+    constexpr decltype(tensor::a) token{binding_details::LLKMetadata{}};
+    constexpr auto format = get_dataformat(token);
+    (void)format;
+}
+)"};
+    EXPECT_THAT(
+        [&] { Program(*mesh_device_, spec); },
+        ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("data_format_metadata_not_set")));
+}
+
+// The existing dataflow include path must define the token overloads without the Blackhole-only LLK header.
+TEST_F(ProgramSpecTestGen1, TokenMetadataGettersThroughDataflowInclude) {
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    spec.dataflow_buffers[0].tile_format_metadata = Tile{{8, 32}};
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 1024,
+        .data_format_metadata = tt::DataFormat::Float32,
+        .tile_format_metadata = Tile{{32, 16}},
+    }};
+    spec.kernels[0].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    spec.tensor_parameters = {MakeL1ShardedTiledTensor("a", {16, 32}), MakeL1ShardedTiledTensor("b", {32, 16})};
+    BindTensorParameterToKernel(spec.kernels[0], "a", "a");
+    BindTensorParameterToKernel(spec.kernels[0], "b", "b");
+    spec.kernels[0].source = KernelSpec::SourceCode{R"(
+#include "api/dataflow/dataflow_api.h"
+void kernel_main() {
+    static_assert(get_dataformat(dfb::input_dfb) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(dfb::input_dfb) == 8);
+    static_assert(get_face_c_dim(dfb::input_dfb) == 16);
+    static_assert(get_num_faces_r_dim(dfb::input_dfb) == 1);
+    static_assert(get_num_faces_c_dim(dfb::input_dfb) == 2);
+    static_assert(get_dataformat(scratch::pad) == DataFormat::Float32);
+    static_assert(get_face_r_dim(scratch::pad) == 16);
+    static_assert(get_face_c_dim(scratch::pad) == 16);
+    static_assert(get_num_faces_r_dim(scratch::pad) == 2);
+    static_assert(get_num_faces_c_dim(scratch::pad) == 1);
+    static_assert(get_dataformat(tensor::a) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(tensor::a) == 16);
+    static_assert(get_face_c_dim(tensor::a) == 16);
+    static_assert(get_num_faces_r_dim(tensor::a) == 1);
+    static_assert(get_num_faces_c_dim(tensor::a) == 2);
+    static_assert(get_dataformat(tensor::b) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(tensor::b) == 16);
+    static_assert(get_face_c_dim(tensor::b) == 16);
+    static_assert(get_num_faces_r_dim(tensor::b) == 2);
+    static_assert(get_num_faces_c_dim(tensor::b) == 1);
+}
+)"};
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, L1TensorDefaultCompiles) {
@@ -216,11 +364,16 @@ void kernel_main() {
     static_assert(AOp::descriptor.shape.face_c_dim == 16);
     static_assert(AOp::descriptor.shape.num_faces_r_dim == 2);
     static_assert(AOp::descriptor.shape.num_faces_c_dim == 2);
+    static_assert(get_dataformat(tensor::a) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(tensor::a) == 16);
+    static_assert(get_face_c_dim(tensor::a) == 16);
+    static_assert(get_num_faces_r_dim(tensor::a) == 2);
+    static_assert(get_num_faces_c_dim(tensor::a) == 2);
     (void)a.operand<AOp>();
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, L1Tensor16x32Compiles) {
@@ -239,11 +392,16 @@ void kernel_main() {
     static_assert(AOp::descriptor.shape.face_c_dim == 16);
     static_assert(AOp::descriptor.shape.num_faces_r_dim == 1);
     static_assert(AOp::descriptor.shape.num_faces_c_dim == 2);
+    static_assert(get_dataformat(tensor::a) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(tensor::a) == 16);
+    static_assert(get_face_c_dim(tensor::a) == 16);
+    static_assert(get_num_faces_r_dim(tensor::a) == 1);
+    static_assert(get_num_faces_c_dim(tensor::a) == 2);
     (void)a.operand<AOp>();
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 TEST_F(LLKOperandInterop, L1Tensor32x16Compiles) {
@@ -262,11 +420,94 @@ void kernel_main() {
     static_assert(AOp::descriptor.shape.face_c_dim == 16);
     static_assert(AOp::descriptor.shape.num_faces_r_dim == 2);
     static_assert(AOp::descriptor.shape.num_faces_c_dim == 1);
+    static_assert(get_dataformat(tensor::a) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(tensor::a) == 16);
+    static_assert(get_face_c_dim(tensor::a) == 16);
+    static_assert(get_num_faces_r_dim(tensor::a) == 2);
+    static_assert(get_num_faces_c_dim(tensor::a) == 1);
     (void)a.operand<AOp>();
 }
 )"};
 
-    EXPECT_NO_THROW(MakeProgramFromSpec(*mesh_device_, spec));
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
+// Tile getters remain usable without data-format metadata. A DFB bound to a compute kernel must
+// have a format, so exercise its metadata-free constructor directly; the scratchpad is host-generated.
+TEST_F(LLKOperandInterop, TileGettersWithoutMetadataUseDefaults) {
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 1024,
+    }};
+    spec.kernels[1].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+void kernel_main() {
+    constexpr DFBBindingToken bare_dfb{0};
+    static_assert(get_face_r_dim(bare_dfb) == 16);
+    static_assert(get_face_c_dim(bare_dfb) == 16);
+    static_assert(get_num_faces_r_dim(bare_dfb) == 2);
+    static_assert(get_num_faces_c_dim(bare_dfb) == 2);
+    static_assert(get_face_r_dim(scratch::pad) == 16);
+    static_assert(get_face_c_dim(scratch::pad) == 16);
+    static_assert(get_num_faces_r_dim(scratch::pad) == 2);
+    static_assert(get_num_faces_c_dim(scratch::pad) == 2);
+}
+)"};
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, MetadataGettersDistinguishBindings) {
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.dataflow_buffers[0].data_format_metadata = tt::DataFormat::Float32;
+    spec.dataflow_buffers[0].tile_format_metadata = Tile{{32, 16}};
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 1024,
+        .data_format_metadata = tt::DataFormat::Bfp8_b,
+        .tile_format_metadata = Tile{{8, 32}},
+    }};
+    spec.kernels[1].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    auto float_tensor = MakeL1ShardedTiledTensor("b", {32, 16});
+    float_tensor.spec = TensorSpec(
+        float_tensor.spec.logical_shape(),
+        TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE, Tile{{32, 16}}), float_tensor.spec.memory_config()));
+    spec.tensor_parameters = {MakeL1ShardedTiledTensor("a", {16, 32}), std::move(float_tensor)};
+    BindTensorParameterToKernel(spec.kernels[1], "a", "a");
+    BindTensorParameterToKernel(spec.kernels[1], "b", "b");
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+void kernel_main() {
+    static_assert(get_dataformat(dfb::input_dfb) == DataFormat::Float32);
+    static_assert(get_face_r_dim(dfb::input_dfb) == 16);
+    static_assert(get_face_c_dim(dfb::input_dfb) == 16);
+    static_assert(get_num_faces_r_dim(dfb::input_dfb) == 2);
+    static_assert(get_num_faces_c_dim(dfb::input_dfb) == 1);
+    static_assert(get_dataformat(scratch::pad) == DataFormat::Bfp8_b);
+    static_assert(get_face_r_dim(scratch::pad) == 8);
+    static_assert(get_face_c_dim(scratch::pad) == 16);
+    static_assert(get_num_faces_r_dim(scratch::pad) == 1);
+    static_assert(get_num_faces_c_dim(scratch::pad) == 2);
+    static_assert(get_dataformat(tensor::a) == DataFormat::Float16_b);
+    static_assert(get_face_r_dim(tensor::a) == 16);
+    static_assert(get_face_c_dim(tensor::a) == 16);
+    static_assert(get_num_faces_r_dim(tensor::a) == 1);
+    static_assert(get_num_faces_c_dim(tensor::a) == 2);
+    static_assert(get_dataformat(tensor::b) == DataFormat::Float32);
+    static_assert(get_face_r_dim(tensor::b) == 16);
+    static_assert(get_face_c_dim(tensor::b) == 16);
+    static_assert(get_num_faces_r_dim(tensor::b) == 2);
+    static_assert(get_num_faces_c_dim(tensor::b) == 1);
+}
+)"};
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 }  // namespace

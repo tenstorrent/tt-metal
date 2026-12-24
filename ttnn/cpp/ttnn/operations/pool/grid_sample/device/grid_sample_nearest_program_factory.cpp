@@ -3,19 +3,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
-#include "tt-metalium/kernel_types.hpp"
-#include "tt-metalium/tensor_accessor_args.hpp"
-#include "tt-metalium/work_split.hpp"
+#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include "tt-metalium/workload/legacy/tensor_accessor_args.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "grid_sample_utils.hpp"
 #include "ttnn/operations/pool/pool_utils.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/operations/pool/grid_sample/device/grid_sample_device_operation.hpp"
 
 namespace ttnn::prim {
+
+using operations::pool::get_aligned_stick_size;
 
 using namespace tt::tt_metal;
 
@@ -76,8 +78,8 @@ ProgramDescriptor GridSampleNearestProgramFactory::create_descriptor(
     uint32_t cb_idx = tt::CBIndex::c_0;
 
     // Create CBs
-    const uint32_t grid_stick_size =
-        is_sharded ? grid_shape[-1] * grid_tensor.element_size() : get_aligned_stick_size(grid_shape, grid_tensor);
+    // Sharded grid rows are stored at the buffer's aligned page size, so stride by the aligned stick size too.
+    const uint32_t grid_stick_size = get_aligned_stick_size(grid_shape, grid_tensor);
     const uint32_t grid_cb_index0 = cb_idx++;
     const uint32_t grid_cb_num_pages0 = is_sharded ? grid_nsticks_per_core : 1;
     desc.cbs.push_back(CBDescriptor{
@@ -88,7 +90,7 @@ ProgramDescriptor GridSampleNearestProgramFactory::create_descriptor(
             .data_format = grid_cb_data_format,
             .page_size = grid_stick_size,
         }}},
-        .buffer = is_sharded ? grid_tensor.buffer() : nullptr,
+        .tensor = is_sharded ? &grid_tensor.mesh_tensor() : nullptr,
     });
 
     uint32_t grid_cb_index1 = DUMMY_CB_ID;
@@ -131,20 +133,18 @@ ProgramDescriptor GridSampleNearestProgramFactory::create_descriptor(
             .data_format = output_cb_data_format,
             .page_size = output_cb_page_size,
         }}},
-        .buffer = output_tensor.buffer(),
+        .tensor = &output_tensor.mesh_tensor(),
     });
 
     // Prepare stick size arguments with proper names
     const uint32_t input_stick_size = get_aligned_stick_size(input_shape, input_tensor);
-    const uint32_t grid_stick_size_arg =
-        is_sharded ? grid_shape[-1] * grid_tensor.element_size() : get_aligned_stick_size(grid_shape, grid_tensor);
 
     // Writer for nearest mode with sharded grid - matches sharded reader argument structure
     std::vector<uint32_t> writer_compile_time_args = {
         grid_cb_index0,                              // ct_arg[0]: grid_cb_index
         output_cb_index,                             // ct_arg[1]: output_cb_index (replaces scalar_cb_index)
         input_stick_size,                            // ct_arg[2]: input_stick_size
-        grid_stick_size_arg,                         // ct_arg[3]: grid_stick_size
+        grid_stick_size,                             // ct_arg[3]: grid_stick_size
         input_height,                                // ct_arg[4]: input_height
         input_width,                                 // ct_arg[5]: input_width
         grid_batching_factor,                        // ct_arg[6]: grid_batching_factor
@@ -161,11 +161,11 @@ ProgramDescriptor GridSampleNearestProgramFactory::create_descriptor(
     };
 
     // Add tensor accessor args for input tensor (17 compile time args offset)
-    tt::tt_metal::TensorAccessorArgs(*input_tensor.buffer()).append_to(writer_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(writer_compile_time_args);
     if (!is_sharded) {
-        tt::tt_metal::TensorAccessorArgs(*grid_tensor.buffer()).append_to(writer_compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(grid_tensor.mesh_tensor()).append_to(writer_compile_time_args);
     } else {
-        tt::tt_metal::TensorAccessorArgs(*input_tensor.buffer()).append_to(writer_compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(writer_compile_time_args);
     }
 
     KernelDescriptor writer_desc;
@@ -205,15 +205,15 @@ ProgramDescriptor GridSampleNearestProgramFactory::create_descriptor(
             writer_desc.emplace_runtime_args(
                 core,
                 {
-                    input_tensor.buffer(),     // rt_arg[0]: input_buffer_address
-                    i * grid_nsticks_per_core  // rt_arg[1]: grid_stick_offset
+                    input_tensor.mesh_tensor(),  // rt_arg[0]: input_buffer_address
+                    i * grid_nsticks_per_core    // rt_arg[1]: grid_stick_offset
                 });
             if (enable_split_reader) {
                 writer1_desc.emplace_runtime_args(
                     core,
                     {
-                        input_tensor.buffer(),     // rt_arg[0]: input_buffer_address
-                        i * grid_nsticks_per_core  // rt_arg[1]: grid_stick_offset
+                        input_tensor.mesh_tensor(),  // rt_arg[0]: input_buffer_address
+                        i * grid_nsticks_per_core    // rt_arg[1]: grid_stick_offset
                     });
             }
         }
@@ -228,10 +228,10 @@ ProgramDescriptor GridSampleNearestProgramFactory::create_descriptor(
             writer_desc.emplace_runtime_args(
                 core,
                 {
-                    input_tensor.buffer(),  // rt_arg[0]: input_buffer_address
-                    grid_tensor.buffer(),   // rt_arg[1]: grid_buffer_address
-                    grid_sticks,            // rt_arg[2]: grid_sticks
-                    grid_processed          // rt_arg[3]: grid_processed
+                    input_tensor.mesh_tensor(),  // rt_arg[0]: input_buffer_address
+                    grid_tensor.mesh_tensor(),   // rt_arg[1]: grid_buffer_address
+                    grid_sticks,                 // rt_arg[2]: grid_sticks
+                    grid_processed               // rt_arg[3]: grid_processed
                 });
             if (enable_split_reader) {
                 // For split reader in nearest mode, second writer needs same runtime args
@@ -239,10 +239,10 @@ ProgramDescriptor GridSampleNearestProgramFactory::create_descriptor(
                 writer1_desc.emplace_runtime_args(
                     core,
                     {
-                        input_tensor.buffer(),  // rt_arg[0]: input_buffer_address
-                        grid_tensor.buffer(),   // rt_arg[1]: grid_buffer_address
-                        grid_sticks,            // rt_arg[2]: grid_sticks
-                        grid_processed          // rt_arg[3]: grid_processed
+                        input_tensor.mesh_tensor(),  // rt_arg[0]: input_buffer_address
+                        grid_tensor.mesh_tensor(),   // rt_arg[1]: grid_buffer_address
+                        grid_sticks,                 // rt_arg[2]: grid_sticks
+                        grid_processed               // rt_arg[3]: grid_processed
                     });
             }
 

@@ -7,6 +7,10 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
+
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::prim {
 void AllBroadcastDeviceOperation::validate_on_program_cache_miss(
@@ -17,7 +21,7 @@ void AllBroadcastDeviceOperation::validate_on_program_cache_miss(
         input_tensor.storage_type() == StorageType::DEVICE,
         "Operands to all_broadcast need to be on device! Storage type: {}",
         static_cast<int>(input_tensor.storage_type()));
-    TT_FATAL(input_tensor.buffer() != nullptr, "Operands to all_broadcast need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor.is_allocated(), "Operands to all_broadcast need to be allocated in buffers on device!");
 
     TT_FATAL(
         operation_attributes.num_links > 0,
@@ -34,6 +38,33 @@ void AllBroadcastDeviceOperation::validate_on_program_cache_miss(
             input_tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED,
         "Unsupported memory layout {}.",
         input_tensor.memory_config().memory_layout());
+
+    // The writer walks the output with the input's page geometry: the page size and, for row-major
+    // width/block-sharded tensors, the pages per row. Reject an output whose pages differ.
+    const auto& output_mem_config = operation_attributes.output_mem_config;
+    if (input_tensor.layout() == Layout::ROW_MAJOR) {
+        const auto splits_rows = [](TensorMemoryLayout layout) {
+            return layout == TensorMemoryLayout::WIDTH_SHARDED || layout == TensorMemoryLayout::BLOCK_SHARDED;
+        };
+        TT_FATAL(
+            !(splits_rows(input_tensor.memory_config().memory_layout()) ||
+              splits_rows(output_mem_config.memory_layout())) ||
+                output_mem_config == input_tensor.memory_config(),
+            "all_broadcast: a row-major width- or block-sharded input or output needs the output memory config to "
+            "match the input's. Input: {}, output: {}",
+            input_tensor.memory_config(),
+            output_mem_config);
+    }
+    const auto output_page_size = compute_output_specs(operation_attributes, input).front().compute_page_size_bytes();
+    const auto output_aligned_page_size =
+        tt::align(output_page_size, input_tensor.device()->allocator()->get_alignment(output_mem_config.buffer_type()));
+    TT_FATAL(
+        output_aligned_page_size == input_tensor.buffer()->aligned_page_size(),
+        "all_broadcast: the output's aligned page size ({} B) must match the input's ({} B). Input: {}, output: {}",
+        output_aligned_page_size,
+        input_tensor.buffer()->aligned_page_size(),
+        input_tensor.memory_config(),
+        output_mem_config);
 }
 
 std::vector<tt::tt_metal::TensorSpec> AllBroadcastDeviceOperation::compute_output_specs(
@@ -67,33 +98,15 @@ std::vector<Tensor> AllBroadcastDeviceOperation::create_output_tensors(
 
 std::vector<tt::tt_metal::TensorTopology> AllBroadcastDeviceOperation::compute_output_topologies(
     const operation_attributes_t& operation_attributes, const Tensor& input) {
-    // all_broadcast produces `ring_size` tensors, each carrying the full data of one source
-    // device on `cluster_axis` and replicated across the remaining devices on that axis.
-    // So every output's placement on `cluster_axis` is Replicate; placements on the other
-    // mesh axes are inherited from the input.
-    const auto& input_topology = input.tensor_topology();
-    auto output_placements = input_topology.placements();
-
-    if (operation_attributes.cluster_axis.has_value()) {
-        const auto axis = operation_attributes.cluster_axis.value();
-        if (axis < output_placements.size()) {
-            output_placements[axis] = tt::tt_metal::distributed::MeshMapperConfig::Replicate{};
-        }
-    } else {
-        for (auto& placement : output_placements) {
-            placement = tt::tt_metal::distributed::MeshMapperConfig::Replicate{};
-        }
-    }
-
-    tt::tt_metal::TensorTopology output_topology(
-        input_topology.distribution_shape(), std::move(output_placements), input_topology.mesh_coords());
-
-    std::vector<tt::tt_metal::TensorTopology> topologies;
-    topologies.reserve(operation_attributes.ring_size);
-    for (uint32_t i = 0; i < operation_attributes.ring_size; ++i) {
-        topologies.push_back(output_topology);
-    }
-    return topologies;
+    // all_broadcast produces `ring_size` tensors, each carrying the full data of one source device on
+    // `cluster_axis` and replicated across the remaining devices on that axis. Every output is therefore
+    // Replicate on `cluster_axis` with the other mesh axes inherited from the input. Nothing is concatenated, so
+    // the helper's contiguity requirement does not apply (it is the all_reduce / all_broadcast label). No honest
+    // label (nullopt, already reported): every output keeps the input's label.
+    const auto output_topology =
+        ttnn::operations::ccl::common::all_broadcast_output_topology(input, operation_attributes.cluster_axis);
+    return std::vector<tt::tt_metal::TensorTopology>(
+        operation_attributes.ring_size, output_topology.value_or(input.tensor_topology()));
 }
 
 std::vector<ttnn::Tensor> all_broadcast(

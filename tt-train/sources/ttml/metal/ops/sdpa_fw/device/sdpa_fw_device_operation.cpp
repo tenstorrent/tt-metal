@@ -4,9 +4,10 @@
 
 #include "sdpa_fw_device_operation.hpp"
 
-#include <enchantum/enchantum.hpp>
-
+#include "metal/common/program_utils.hpp"
+#include "metal/common/tensor_validation.hpp"
 #include "metal/ops/sdpa_fw/device/sdpa_fw_device_operation_types.hpp"
+#include "sdpa_fw_config.hpp"
 #include "sdpa_fw_program_factory.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -23,39 +24,13 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
                                  const std::string& name,
                                  const tt::tt_metal::Layout required_layout,
                                  const tt::tt_metal::DataType required_dtype) {
-        TT_FATAL(
-            tensor.storage_type() == ttnn::StorageType::DEVICE,
-            "SDPAForward operation requires '{}' to be on DEVICE. Got storage type: '{}'",
-            name,
-            enchantum::to_string(tensor.storage_type()));
-
-        TT_FATAL(tensor.buffer() != nullptr, "Tensor '{}' must be allocated on device (buffer is null).", name);
+        check_device_tensor(tensor, "SDPAForward", name, {.dtypes = {required_dtype}, .layout = required_layout});
 
         TT_FATAL(
             tensor.padded_shape().rank() == 4U,
             "Tensor '{}' must have rank 4, but got rank {}",
             name,
             tensor.padded_shape().rank());
-
-        TT_FATAL(
-            tensor.layout() == required_layout,
-            "Tensor '{}' must have layout '{}', but got '{}'",
-            name,
-            enchantum::to_string(required_layout),
-            enchantum::to_string(tensor.layout()));
-
-        TT_FATAL(
-            tensor.dtype() == required_dtype,
-            "Tensor '{}' must have data type '{}', but got '{}'",
-            name,
-            enchantum::to_string(required_dtype),
-            enchantum::to_string(tensor.dtype()));
-
-        TT_FATAL(
-            tensor.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
-            "Tensor '{}' must use INTERLEAVED memory layout, but got '{}'",
-            name,
-            enchantum::to_string(tensor.memory_config().memory_layout()));
     };
     check_tensor(query, "Query", tt::tt_metal::Layout::TILE, tt::tt_metal::DataType::BFLOAT16);
     check_tensor(key, "Key", tt::tt_metal::Layout::TILE, tt::tt_metal::DataType::BFLOAT16);
@@ -100,13 +75,19 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
         kHt);
 
     TT_FATAL(
-        qBt == kBt && qBt == vBt && qSt == kSt && qSt == vSt && qEt == kEt,
-        "Query and Key must have the same batch size, sequence length, and inner dimension. "
-        "Value must have the same batch size and sequence length (inner dimension can differ). Got "
+        qBt == kBt && qBt == vBt && qEt == kEt,
+        "Query, Key and Value must have the same batch size, and Query and Key the same inner dimension. Got "
         "shapes: Query={}, Key={}, Value={}",
         query_shape,
         key_shape,
         value_shape);
+    // Queries may attend a key sequence of another length (for example a context plus the queries' own rows), unless
+    // the mask is causal: the causal diagonal assumes row i of Q and row i of K sit at the same position.
+    TT_FATAL(
+        qSt == kSt || args.mask_type != AttentionMaskType::Causal,
+        "A causal mask needs equal query and key lengths; got Query={}, Key={}. Pass an arbitrary mask instead.",
+        query_shape,
+        key_shape);
 
     TT_FATAL(
         kBt == vBt && kHt == vHt && kSt == vSt,
@@ -115,7 +96,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
         key_shape,
         value_shape);
 
-    // Validate mask shape if provided - must be (1, 1, S, S)
+    // Validate mask shape if provided - must be (1, 1, Sq, Sk)
     if (tensor_args.mask.has_value()) {
         const auto& mask = tensor_args.mask.value();
         check_tensor(mask, "Attention Mask", tt::tt_metal::Layout::TILE, tt::tt_metal::DataType::BFLOAT16);
@@ -125,24 +106,24 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(
             mB == 1 && mH == 1,
-            "Attention mask must have shape (1, 1, S, S) for broadcasting. "
+            "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
-            "Full (B, H, S, S) masks will be supported in a future PR.",
+            "Full (B, H, Sq, Sk) masks will be supported in a future PR.",
             mB,
             mH,
             mS1,
             mS2);
 
         TT_FATAL(
-            mS1 == qSt && mS2 == qSt,
-            "Attention mask sequence dimensions must match query sequence length. "
+            mS1 == qSt && mS2 == kSt,
+            "Attention mask must be (1, 1, query length, key length). "
             "Got mask shape ({}, {}, {}, {}), expected (1, 1, {}, {})",
             mB,
             mH,
             mS1,
             mS2,
             qSt,
-            qSt);
+            kSt);
     }
 
     // Validate mask type and mask tensor consistency
@@ -155,6 +136,29 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
         "Mask tensor provided but mask_type is not Arbitrary. "
         "Use AttentionMaskType::Arbitrary to apply a custom mask, "
         "or remove the mask tensor for None/Causal modes.");
+
+    // Validate gate input shape if provided
+    if (tensor_args.gate.has_value()) {
+        const auto& gate = tensor_args.gate.value();
+        check_tensor(gate, "Gate", tt::tt_metal::Layout::TILE, tt::tt_metal::DataType::BFLOAT16);
+        TT_FATAL(gate.device() == query.device(), "Gate must be on the same device as query");
+        const auto gate_shape = gate.logical_shape();
+        // Gate shape (B, H, S, vE) - heads NOT fused, inner dim matches V
+        TT_FATAL(
+            gate_shape[0] == query_shape[0] &&      // B
+                gate_shape[1] == qHt &&             // H (heads NOT fused)
+                gate_shape[2] == query_shape[2] &&  // S
+                gate_shape[3] == vEt,               // D (matches V inner dim)
+            "Invalid gate shape. Expected (B, H, S, vE) = ({}, {}, {}, {}), got {}. "
+            "Query shape={}, Value shape={}",
+            query_shape[0],
+            qHt,
+            query_shape[2],
+            vEt,
+            gate_shape,
+            query_shape,
+            value_shape);
+    }
 
     if (preallocated_output.has_value()) {
         check_tensor(
@@ -209,6 +213,13 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             interm_shape,
             qHt);
     }
+
+    // Program config: knob checks and the L1 budget of a fully specified config. The unset knobs are picked
+    // by the program factory on a cache miss (this validator also runs on cache hits).
+    check_chunks(
+        args.program_config,
+        shape_of(query, key, value, args.mask_type, args.has_gate, args.return_intermediates),
+        available_l1_bytes(*query.device()));
 }
 
 spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
@@ -281,14 +292,18 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const std::optional<ttnn::Tensor>& mask,
     const float dropout_probability,
     const bool return_intermediates,
+    const ttml::metal::SDPAForwardProgramConfig& program_config,
     const std::optional<ttnn::Tensor>& preallocated_intermediate,
-    const std::optional<ttnn::Tensor>& preallocated_output) {
+    const std::optional<ttnn::Tensor>& preallocated_output,
+    const std::optional<ttnn::Tensor>& gate) {
     using OperationType = ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
         .return_intermediates = return_intermediates,
         .mask_type = mask_type,
-        .dropout_probability = dropout_probability};
+        .dropout_probability = dropout_probability,
+        .has_gate = gate.has_value(),
+        .program_config = program_config};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query_tensor,
         .key = key_tensor,
@@ -296,6 +311,7 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
         .mask = mask,
         .preallocated_intermediate = preallocated_intermediate,
         .preallocated_output = preallocated_output,
+        .gate = gate,
     };
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);

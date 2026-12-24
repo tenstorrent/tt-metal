@@ -5,38 +5,42 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#if COL_GROUP_B
+#include "ttnn/operations/eltwise/binary_ng/device/kernels_ng/dataflow/col_group_walk.hpp"
+#endif
 
 void kernel_main() {
-    uint32_t index = 0;
-    const uint32_t dst_addr = get_arg_val<uint32_t>(index++);
-    const uint32_t start_tile_id = get_arg_val<uint32_t>(index++);
-    const uint32_t dst_num_tiles = get_arg_val<uint32_t>(index++);
-    const uint32_t dst_shard_width = get_arg_val<uint32_t>(index++);
-    const uint32_t D = get_arg_val<uint32_t>(index++);
-    const uint32_t N = get_arg_val<uint32_t>(index++);
-    const uint32_t C = get_arg_val<uint32_t>(index++);
-    const uint32_t Ht = get_arg_val<uint32_t>(index++);
-    const uint32_t Wt = get_arg_val<uint32_t>(index++);
-    const uint32_t cND = get_arg_val<uint32_t>(index++);  // collapsed dims > 5
+    const uint32_t start_tile_id = get_arg(args::start_tile_id);
+    const uint32_t dst_num_tiles = get_arg(args::dst_num_tiles);
+    const uint32_t dst_shard_width = get_arg(args::dst_shard_width);
+    const uint32_t D = get_arg(args::D);
+    const uint32_t N = get_arg(args::N);
+    const uint32_t C = get_arg(args::C);
+    const uint32_t Ht = get_arg(args::Ht);
+    const uint32_t Wt = get_arg(args::Wt);
+    const uint32_t cND = get_arg(args::cND);  // collapsed dims > 5
 
     constexpr uint32_t onetile = 1;
 
-    constexpr auto cb_id_dst = tt::CBIndex::c_2;
-
     Noc noc;
-    DataflowBuffer dfb_dst(cb_id_dst);
+    DataflowBuffer dfb_dst(dfb::out);
 
-#if !DST_SHARDED
-    constexpr auto dst_args = TensorAccessorArgs<0, 0>();
-    const uint32_t dst_tile_bytes = dfb_dst.get_entry_size();
-    const auto dst = TensorAccessor(dst_args, dst_addr);
+#if DST_SHARDED
+    // The compute kernel packs a natively sharded output straight into its shard. Quasar's kernel exit waits for
+    // every DFB to drain, so pop what it pushed there; elsewhere the extra handshake only costs time.
+#ifdef ARCH_QUASAR
+    dfb_dst.wait_front(dst_num_tiles);
+    dfb_dst.pop_front(dst_num_tiles);
 #endif
+#else
+    const uint32_t dst_tile_bytes = dfb_dst.get_entry_size();
+    const auto dst = TensorAccessor(tensor::dst);
 
-#if !DST_SHARDED
-    constexpr bool has_sharding = get_compile_time_arg_val(dst_args.next_compile_time_args_offset()) == 1;
+    constexpr bool has_sharding = get_arg(args::has_sharding) == 1;
     const uint32_t HtWt = Ht * Wt;
 
     const uint32_t tiles_per_n = C * HtWt;
@@ -54,6 +58,25 @@ void kernel_main() {
     uint32_t start_tw = offset_c % Wt;
     uint32_t end_tw = has_sharding ? start_tw + dst_shard_width : Wt;
 
+#if COL_GROUP_B
+    // Same column-group order as the reader; 0 = page order.
+    const uint32_t group = get_arg(args::col_group);
+    if (group != 0) {
+        uint32_t channel_base = start_tile_id / HtWt * HtWt;
+        ColGroupWalk walk(start_tile_id % HtWt, Ht, Wt, group);
+        for (uint32_t i = 0; i < dst_num_tiles; ++i) {
+            dfb_dst.wait_front(onetile);
+            noc.async_write(dfb_dst, dst, dst_tile_bytes, {}, {.page_id = channel_base + walk.th * Wt + walk.tw()});
+            // Full barrier per tile: with many writes in flight, cores far from DRAM fall behind.
+            noc.async_write_barrier();
+            dfb_dst.pop_front(onetile);
+            if (walk.next()) {
+                channel_base += HtWt;
+            }
+        }
+        return;
+    }
+#endif
     uint32_t num_tiles_written = 0;
     uint32_t dst_tile_offset = start_tile_id;
 

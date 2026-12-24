@@ -22,6 +22,7 @@
 #include "tt_metal/impl/dispatch/kernels/cq_common.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_prefetch.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_relay.hpp"
+#include "tt_metal/impl/dispatch/kernels/dispatch_noc_trids.hpp"
 #include "tt_metal/impl/dispatch/kernels/telemetry.hpp"
 #include "api/debug/dprint.h"
 #include "noc/noc_parameters.h"  // PCIE_ALIGNMENT
@@ -134,6 +135,42 @@ constexpr uint32_t is_h_variant = IS_H_VARIANT;
 
 constexpr uintptr_t prefetch_q_end = prefetch_q_base + prefetch_q_size;
 constexpr uintptr_t cmddat_q_end = cmddat_q_base + cmddat_q_size;
+
+// The alias the prefetcher polls fetch queue entries through. Host writes on Quasar skip the DM caches, so
+// entries are read uncached unless PREFETCH_Q_CACHED, where the prefetcher reads them through its cache and
+// invalidates queue lines itself to pick up new host writes.
+#if defined(PREFETCH_Q_CACHED)
+constexpr uintptr_t prefetch_q_view_base = prefetch_q_base;
+#else
+constexpr uintptr_t prefetch_q_view_base = l1_uncached_addr(prefetch_q_base);
+#endif
+constexpr uintptr_t prefetch_q_view_end = prefetch_q_view_base + prefetch_q_size;
+
+#if defined(PREFETCH_Q_CACHED)
+static_assert(sizeof(prefetch_q_entry_type) == 4, "Cached fetch queue entries carry a phase bit in a 4-byte entry");
+static_assert(
+    prefetch_q_base % L2_CACHE_LINE_SIZE == 0 && prefetch_q_size % L2_CACHE_LINE_SIZE == 0 &&
+        cmddat_q_base % L2_CACHE_LINE_SIZE == 0 && cmddat_q_base >= prefetch_q_end,
+    "Fetch queue lines are invalidated to pick up host writes, so they must not hold anything else");
+// Phase the current lap's entries carry. Slots still holding the previous lap's phase are not ready yet.
+static uint32_t prefetch_q_expected_phase = 1U;
+#endif
+
+// With PREFETCH_Q_CACHED, a slot from the previous lap reads as empty and a ready slot has its phase bit
+// stripped, so callers see the same encoding as the clearing scheme. A stale cached line only ever reads
+// as empty this way.
+FORCE_INLINE uint32_t prefetch_q_read_slot(volatile tt_l1_ptr prefetch_q_entry_type* slot) {
+    const uint32_t entry = *slot;
+#if defined(PREFETCH_Q_CACHED)
+    constexpr uint32_t phase_bit = tt::tt_metal::PrefetchConstants::PREFETCH_Q_PHASE_BIT;
+    if (((entry >> phase_bit) & 1U) != prefetch_q_expected_phase) {
+        return 0U;
+    }
+    return entry & ~(1U << phase_bit);
+#else
+    return entry;
+#endif
+}
 
 // Read and store telemetry values via local variables to avoid L1 reads
 static uint32_t command_counter = 0;
@@ -299,7 +336,14 @@ struct DispatchSRelayInlineState {
         cb_writer{};
 };
 
+// NoC read transaction ids of relay_linear's two scratch halves, one per half.
+constexpr dispatch_noc_trids::TridRange RELAY_LINEAR_TRIDS = dispatch_noc_trids::kPrefetchRelayLinear;
+static_assert(RELAY_LINEAR_TRIDS.size() == 2);
+
 struct PrefetchExecBufState {
+    // NoC transaction ID for exec_buf DRAM reads into cmddat_q
+    static constexpr uint32_t READ_TRID = dispatch_noc_trids::kPrefetchExecBuf[0];
+
     uint32_t page_id;
     uint32_t base_addr;
     uint32_t log_page_size;
@@ -558,21 +602,38 @@ FORCE_INLINE uint32_t read_from_pcie(
         fence);
 #endif
 
+#if defined(PREFETCH_Q_CACHED)
+    // Nothing to clear: next lap the slot still carries this lap's phase, which reads as empty.
+    const uintptr_t consumed_entry_addr = reinterpret_cast<uintptr_t>(prefetch_q_rd_ptr);
+#else
     *prefetch_q_rd_ptr = 0U;
+    const uintptr_t consumed_entry_addr = l1_cached_addr(reinterpret_cast<uintptr_t>(prefetch_q_rd_ptr));
+#endif
 
     // Tell host we read. Store the cached-form pointer value so host comparisons against
     // prefetch_q_dev_ptrs (which are cached offsets) match. Write through the uncached L1 alias
     // so the value lands in L1 SRAM directly (otherwise it sits in DM0's L1 D$ and the host's
     // NOC poll reads stale). l1_uncached_addr/l1_cached_addr are identity on WH/BH.
-    *uncached_l1_ptr<uint32_t>(prefetch_q_rd_ptr_addr) = l1_cached_addr(reinterpret_cast<uintptr_t>(prefetch_q_rd_ptr));
+    *uncached_l1_ptr<uint32_t>(prefetch_q_rd_ptr_addr) = consumed_entry_addr;
 
     ++prefetch_q_rd_ptr;
-
-    // Wrap prefetch_q. prefetch_q_rd_ptr lives in the uncached alias on Quasar, so compare and
-    // reset via l1_uncached_addr (identity on WH/BH, so no change there).
-    if (reinterpret_cast<uintptr_t>(prefetch_q_rd_ptr) == l1_uncached_addr(prefetch_q_end)) {
-        prefetch_q_rd_ptr = uncached_l1_ptr<prefetch_q_entry_type>(prefetch_q_base);
+    if (reinterpret_cast<uintptr_t>(prefetch_q_rd_ptr) == prefetch_q_view_end) {
+        prefetch_q_rd_ptr = reinterpret_cast<volatile tt_l1_ptr prefetch_q_entry_type*>(prefetch_q_view_base);
+#if defined(PREFETCH_Q_CACHED)
+        prefetch_q_expected_phase ^= 1U;
+#endif
     }
+#if defined(PREFETCH_Q_CACHED)
+    // On entering a line, drop the next one from the cache, so its first read comes fresh from TL1 and the rest
+    // of it hits. Skipping the fences is fine since the invalidate has a whole line of entries to land first.
+    if ((reinterpret_cast<uintptr_t>(prefetch_q_rd_ptr) & (L2_CACHE_LINE_SIZE - 1)) == 0) {
+        uintptr_t next_line = reinterpret_cast<uintptr_t>(prefetch_q_rd_ptr) + L2_CACHE_LINE_SIZE;
+        if (next_line == prefetch_q_view_end) {
+            next_line = prefetch_q_view_base;
+        }
+        invalidate_l2_cache_line_async(next_line);
+    }
+#endif
     return pending_read_size;
 }
 
@@ -610,30 +671,20 @@ void fetch_q_get_cmds(uintptr_t& fence, uintptr_t& cmd_ptr, uint32_t& pcie_read_
     static uint32_t inflight_count = 0U;
     static uint32_t inflight_head = 0U;
 
-    // Reserve trid 0/1 for other traffic (0 is the default; 1 is used by exec_buf DRAM reads).
-    // Keep TRIDs unique across in-flight reads so retirement barriers only wait for the oldest read.
-    static constexpr uint32_t MIN_TRID = 2U;
-    static constexpr std::array<uint32_t, tt::tt_metal::PrefetchConstants::PREFETCH_MAX_OUTSTANDING_PCIE_READS>
-        PREFETCH_TRIDS = {{
-            MIN_TRID,
-            MIN_TRID + 1U,
-            MIN_TRID + 2U,
-            MIN_TRID + 3U,
-        }};
-    static_assert((PREFETCH_TRIDS.size() & (PREFETCH_TRIDS.size() - 1U)) == 0U);  // power-of-two for masking
-    static_assert(tt::tt_metal::PrefetchConstants::PREFETCH_MAX_OUTSTANDING_PCIE_READS <= PREFETCH_TRIDS.size());
+    // In-flight fetch_q reads, one NoC read id each (the prefetcher's ids are in dispatch_noc_trids.hpp). Keep TRIDs
+    // unique across in-flight reads so retirement barriers only wait for the oldest read.
+    static constexpr dispatch_noc_trids::TridRange PREFETCH_TRIDS = dispatch_noc_trids::kPrefetchFetchQ;
 
     static uint32_t next_trid_idx = 0U;
 
     // End of reserved (possibly-not-yet-committed) region in cmddat_q for issued reads.
     // `fence` remains the committed boundary used for cmd_ready checks.
     static uintptr_t issue_fence = cmddat_q_base;
-    // On Quasar prefetch_q_rd_ptr lives in the uncached L1 alias so every deref bypasses the DM core's
-    // L1 D$/L2. l1_uncached_addr is identity on non-Quasar, so this is unchanged on WH/BH. The bare
-    // reinterpret_cast (rather than uncached_l1_ptr) keeps this a constant initializer; the kernel
-    // environment disallows dynamic initialization of static storage.
+    // prefetch_q_rd_ptr points into prefetch_q_view_base's alias, uncached on Quasar unless PREFETCH_Q_CACHED.
+    // The bare reinterpret_cast keeps this a constant initializer; the kernel environment
+    // disallows dynamic initialization of static storage.
     static volatile tt_l1_ptr prefetch_q_entry_type* prefetch_q_rd_ptr =
-        reinterpret_cast<volatile tt_l1_ptr prefetch_q_entry_type*>(l1_uncached_addr(prefetch_q_base));
+        reinterpret_cast<volatile tt_l1_ptr prefetch_q_entry_type*>(prefetch_q_view_base);
     static constexpr uint32_t prefetch_q_msb_mask = 1u << (sizeof(prefetch_q_entry_type) * CHAR_BIT - 1U);
 
     if (stall_state == StallState::STALLED) {
@@ -708,7 +759,7 @@ void fetch_q_get_cmds(uintptr_t& fence, uintptr_t& cmd_ptr, uint32_t& pcie_read_
             bool pcie_state_set = false;
 #endif
             while (inflight_count < tt::tt_metal::PrefetchConstants::PREFETCH_MAX_OUTSTANDING_PCIE_READS) {
-                const uint32_t prefetch_q_rd_ptr_local = *prefetch_q_rd_ptr;
+                const uint32_t prefetch_q_rd_ptr_local = prefetch_q_read_slot(prefetch_q_rd_ptr);
                 const uint32_t fetch_size = (prefetch_q_rd_ptr_local & ~prefetch_q_msb_mask) << prefetch_q_log_minsize;
                 if (fetch_size == 0U) {
                     break;
@@ -868,12 +919,20 @@ void fetch_q_get_cmds(uintptr_t& fence, uintptr_t& cmd_ptr, uint32_t& pcie_read_
                 WAYPOINT("HQW");
                 uint32_t heartbeat = 0U;
 
-                if (*prefetch_q_rd_ptr == 0U) {
+#if defined(PREFETCH_Q_CACHED)
+                // The host may have written this slot after its line was cached. Nothing else to do, so wait
+                // for the invalidate before rereading.
+                invalidate_l2_cache_line(reinterpret_cast<uintptr_t>(prefetch_q_rd_ptr));
+#endif
+                if (prefetch_q_read_slot(prefetch_q_rd_ptr) == 0U) {
                     PrefetchTelemetryBlockGuard block_guard;
                     do {
                         invalidate_l1_cache();
+#if defined(PREFETCH_Q_CACHED)
+                        invalidate_l2_cache_line(reinterpret_cast<uintptr_t>(prefetch_q_rd_ptr));
+#endif
                         IDLE_ERISC_HEARTBEAT_AND_RETURN(heartbeat);
-                    } while (*prefetch_q_rd_ptr == 0U);
+                    } while (prefetch_q_read_slot(prefetch_q_rd_ptr) == 0U);
                 }
                 // Host has work now; restart without recursion.
                 continue;
@@ -904,14 +963,17 @@ static uint32_t process_relay_inline_cmd(uintptr_t cmd_ptr, uint32_t& local_down
 
     uint32_t remaining = cmddat_q_end - data_ptr;
     if (cmddat_wrap_enable && length > remaining) {
-        // wrap cmddat
-        write_downstream<RelayInlineState::downstream_cb_base_addr, RelayInlineState::downstream_write_cmd_buf>(
-            data_ptr,
-            local_downstream_data_ptr,
-            remaining,
-            RelayInlineState::downstream_cb_end_addr,
-            RelayInlineState::downstream_noc_encoding);
-        length -= remaining;
+        // wrap cmddat. When the header ends exactly at cmddat_q_end the whole payload is in the wrapped part, and
+        // the first part is empty: skip it rather than issue a zero-length NOC write.
+        if (remaining > 0) {
+            write_downstream<RelayInlineState::downstream_cb_base_addr, RelayInlineState::downstream_write_cmd_buf>(
+                data_ptr,
+                local_downstream_data_ptr,
+                remaining,
+                RelayInlineState::downstream_cb_end_addr,
+                RelayInlineState::downstream_noc_encoding);
+            length -= remaining;
+        }
         data_ptr = cmddat_q_base;
     }
 
@@ -948,11 +1010,13 @@ static uint32_t process_relay_inline_noflush_cmd(uintptr_t cmd_ptr, uint32_t& di
     // last transfer covers all packets before it.
     uint32_t remaining = cmddat_q_end - data_ptr;
     if (cmddat_wrap_enable && length > remaining) {
-        // wrap cmddat
-        noc_async_write(
-            static_cast<uint32_t>(data_ptr), get_noc_addr_helper(downstream_noc_xy, dispatch_data_ptr), remaining);
-        dispatch_data_ptr += remaining;
-        length -= remaining;
+        // wrap cmddat; an empty first part (header ending at cmddat_q_end) issues no write
+        if (remaining > 0) {
+            noc_async_write(
+                static_cast<uint32_t>(data_ptr), get_noc_addr_helper(downstream_noc_xy, dispatch_data_ptr), remaining);
+            dispatch_data_ptr += remaining;
+            length -= remaining;
+        }
         data_ptr = cmddat_q_base;
     }
     noc_async_write(static_cast<uint32_t>(data_ptr), get_noc_addr_helper(downstream_noc_xy, dispatch_data_ptr), length);
@@ -1493,17 +1557,16 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
     // Writes are fast, reads are slow
     uint32_t db_cur = 0;
     uint32_t scratch_write_addr;
-    // Value of the nonposted-writes-issued counter right after the write that last sourced from each buffer.
+    // Checkpoint of the nonposted writes issued right after the write that last sourced from each buffer.
     // Waiting on it before refilling that buffer replaces the global flush. At depth two the buffer being
     // refilled always sourced the immediately preceding write, so there is nothing to be gained over a flush
     // and the bookkeeping is compiled out.
     constexpr bool track_writes_per_buf = scratch_db_max_nbuf > 2;
-    [[maybe_unused]] uint32_t buf_writes_issued[scratch_db_max_nbuf] = {};
+    [[maybe_unused]] uint32_t buf_writes_checkpoint[scratch_db_max_nbuf] = {};
     [[maybe_unused]] uint32_t buf_written_mask = 0;
     read_wlength -= amt_read;
     while (read_wlength != 0) {
-        uint32_t read_length = (read_wlength > max_batch_size) ? max_batch_size : static_cast<uint32_t>(read_wlength);
-        read_wlength -= read_length;
+        transfer_length_t read_length = take_transfer_length(read_wlength, max_batch_size);
         while (read_length != 0) {
             uint32_t db_next = db_cur + 1;
             if (db_next == scratch_db_nbuf) {
@@ -1515,7 +1578,7 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
             if constexpr (track_writes_per_buf) {
                 if (buf_written_mask & (1u << db_next)) {
                     WAYPOINT("RPBW");
-                    while (!noc_nonposted_writes_sent_at_count(noc_index, buf_writes_issued[db_next]));
+                    while (!noc_nonposted_writes_sent_since(noc_index, buf_writes_checkpoint[db_next]));
                     WAYPOINT("RPBD");
                 }
             } else {
@@ -1535,7 +1598,7 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
                 write_pages_to_dispatcher<0, false>(downstream_data_ptr, scratch_write_addr, amt_to_write);
             DispatchRelayInlineState::cb_writer.release_pages(npages, downstream_data_ptr, /*round_to_page_size*/ true);
             if constexpr (track_writes_per_buf) {
-                buf_writes_issued[db_cur] = noc_get_nonposted_writes_issued(noc_index);
+                buf_writes_checkpoint[db_cur] = noc_nonposted_writes_checkpoint(noc_index);
                 buf_written_mask |= (1u << db_cur);
             }
 
@@ -1762,11 +1825,10 @@ uint32_t process_relay_linear_cmd(uintptr_t cmd_ptr, uint32_t& downstream_data_p
     // DPRINT("relay_linear: cmd_ptr={} length={} read_addr={} noc_xy_addr={}\n", cmd_ptr, wlength, read_addr,
     // noc_xy_addr);
 
-    // TRIDs for the two scratch DB halves (unique from fetch_q's 2-5 and exec_buf's 1).
+    // TRIDs for the two scratch DB halves (unique from the others, see the table in fetch_q_get_cmds).
     // Each TRID is barriered before the next read to the same half, so the max outstanding
     // per TRID is ceil(scratch_db_half_size / NOC_MAX_BURST_SIZE).
     static_assert((scratch_db_half_size + NOC_MAX_BURST_SIZE - 1) / NOC_MAX_BURST_SIZE <= NOC_MAX_TRANSACTION_ID_COUNT);
-    static constexpr uint32_t RELAY_LINEAR_TRIDS[2] = {6U, 7U};
 
     // First step - read into DB0
     uint32_t scratch_read_addr = scratch_db_top[0];
@@ -1783,8 +1845,7 @@ uint32_t process_relay_linear_cmd(uintptr_t cmd_ptr, uint32_t& downstream_data_p
     uint32_t scratch_write_addr;
     constexpr uint32_t max_batch_size = ~(scratch_db_half_size - 1);
     while (wlength != 0) {
-        uint32_t read_length = (wlength > max_batch_size) ? max_batch_size : wlength;
-        wlength -= read_length;
+        transfer_length_t read_length = take_transfer_length(wlength, max_batch_size);
         while (read_length != 0) {
             noc_async_writes_flushed();
 
@@ -1871,8 +1932,7 @@ void paged_read_into_cmddat_q(uintptr_t& cmd_ptr, PrefetchExecBufState& exec_buf
     }
 
     auto addr_gen = TensorAccessor(tensor_accessor::make_interleaved_dspec</*is_dram=*/true>(), base_addr, page_size);
-    // set transaction ID to 1 for all read
-    noc_async_read_set_trid(1);
+    noc_async_read_set_trid(PrefetchExecBufState::READ_TRID);
     ASSERT(page_size <= NOC_MAX_BURST_SIZE);
     // Initialize the read size for all later commands.
     noc_read_with_state<DM_DEDICATED_NOC, read_cmd_buf, CQ_NOC_sndL, CQ_NOC_send, CQ_NOC_WAIT>(0, 0, 0, page_size);
@@ -1885,7 +1945,7 @@ void paged_read_into_cmddat_q(uintptr_t& cmd_ptr, PrefetchExecBufState& exec_buf
         pages -= initial_pages_at_once;
 
         while (initial_pages_at_once != 0) {
-            uint32_t pages_to_read = noc_available_transactions(noc_index, 1);
+            uint32_t pages_to_read = noc_available_transactions(noc_index, PrefetchExecBufState::READ_TRID);
             if (pages_to_read > initial_pages_at_once) {
                 pages_to_read = initial_pages_at_once;
             }
@@ -1899,7 +1959,7 @@ void paged_read_into_cmddat_q(uintptr_t& cmd_ptr, PrefetchExecBufState& exec_buf
                 pages_to_read--;
             }
         }
-        noc_async_read_barrier_with_trid(1);
+        noc_async_read_barrier_with_trid(PrefetchExecBufState::READ_TRID);
         // update length always after barrier to make sure data in cmddat_q
         exec_buf_state.page_id = page_id;
         exec_buf_state.pages = pages;
@@ -1908,7 +1968,7 @@ void paged_read_into_cmddat_q(uintptr_t& cmd_ptr, PrefetchExecBufState& exec_buf
     } else {
         ASSERT(exec_buf_state.length == 0);
         // add barrier to wait for prefetch noc read to complete
-        noc_async_read_barrier_with_trid(1);
+        noc_async_read_barrier_with_trid(PrefetchExecBufState::READ_TRID);
         // update always after barrier to make sure data in cmddat_q
         exec_buf_state.length += exec_buf_state.prefetch_length;
         exec_buf_state.prefetch_length = 0;
@@ -1928,7 +1988,7 @@ void paged_read_into_cmddat_q(uintptr_t& cmd_ptr, PrefetchExecBufState& exec_buf
         pages -= prefetch_pages_at_once;
 
         while (prefetch_pages_at_once != 0) {
-            uint32_t pages_to_read = noc_available_transactions(noc_index, 1);
+            uint32_t pages_to_read = noc_available_transactions(noc_index, PrefetchExecBufState::READ_TRID);
             if (pages_to_read > prefetch_pages_at_once) {
                 pages_to_read = prefetch_pages_at_once;
             }
@@ -1949,7 +2009,7 @@ void paged_read_into_cmddat_q(uintptr_t& cmd_ptr, PrefetchExecBufState& exec_buf
         exec_buf_state.read_ptr = read_ptr;
     }
 
-    // set transaction ID to 0 for other noc read to not use transaction id 1
+    // set transaction ID to 0 for other noc read to not use READ_TRID
     // to remove unnecessary barrier delay
     noc_async_read_set_trid(0);
     // Ensure reads receive the updated data.
@@ -1980,14 +2040,17 @@ FORCE_INLINE static uint32_t process_exec_buf_relay_inline_cmd(
     uint32_t remaining_stride = exec_buf_state.length;
     uint32_t remaining = exec_buf_state.length - sizeof(CQPrefetchCmd);
     while (length > remaining) {
-        // wrap cmddat
-        write_downstream<RelayInlineState::downstream_cb_base_addr, RelayInlineState::downstream_write_cmd_buf>(
-            data_ptr,
-            local_downstream_data_ptr,
-            remaining,
-            RelayInlineState::downstream_cb_end_addr,
-            RelayInlineState::downstream_noc_encoding);
-        length -= remaining;
+        // wrap cmddat. When the header ends exactly at the end of the fetched exec_buf data the whole payload is in
+        // the next fetch, and this part is empty: skip it rather than issue a zero-length NOC write.
+        if (remaining > 0) {
+            write_downstream<RelayInlineState::downstream_cb_base_addr, RelayInlineState::downstream_write_cmd_buf>(
+                data_ptr,
+                local_downstream_data_ptr,
+                remaining,
+                RelayInlineState::downstream_cb_end_addr,
+                RelayInlineState::downstream_noc_encoding);
+            length -= remaining;
+        }
         stride -= remaining_stride;
         exec_buf_state.length = 0;
         cmd_ptr += remaining_stride;
@@ -2033,20 +2096,22 @@ static uint32_t process_exec_buf_relay_inline_noflush_cmd(
     uint32_t remaining_stride = exec_buf_state.length;
     uint32_t remaining = exec_buf_state.length - sizeof(CQPrefetchCmd);
     while (length > remaining) {
-        // wrap cmddat
+        // wrap cmddat; an empty part (header ending at the end of the fetched exec_buf data) issues no write
+        if (remaining > 0) {
 #if defined(FABRIC_RELAY)
-        noc_async_write(
-            static_cast<uint32_t>(data_ptr), get_noc_addr_helper(downstream_noc_xy, dispatch_data_ptr), remaining);
+            noc_async_write(
+                static_cast<uint32_t>(data_ptr), get_noc_addr_helper(downstream_noc_xy, dispatch_data_ptr), remaining);
 #else
-        cq_noc_async_write_with_state_any_len<
-            true,
-            true,
-            CQNocWait::CQ_NOC_WAIT,
-            DispatchRelayInlineState::downstream_write_cmd_buf>(
-            static_cast<uint32_t>(data_ptr), get_noc_addr_helper(downstream_noc_xy, dispatch_data_ptr), remaining);
+            cq_noc_async_write_with_state_any_len<
+                true,
+                true,
+                CQNocWait::CQ_NOC_WAIT,
+                DispatchRelayInlineState::downstream_write_cmd_buf>(
+                static_cast<uint32_t>(data_ptr), get_noc_addr_helper(downstream_noc_xy, dispatch_data_ptr), remaining);
 #endif
-        dispatch_data_ptr += remaining;
-        length -= remaining;
+            dispatch_data_ptr += remaining;
+            length -= remaining;
+        }
         stride -= remaining_stride;
         exec_buf_state.length = 0;
         cmd_ptr += remaining_stride;
@@ -2550,6 +2615,8 @@ bool process_cmd(
         case CQ_PREFETCH_CMD_EXEC_BUF_END:
             // DPRINT("exec_buf_end: {}\n", cmd_ptr);
             ASSERT(exec_buf);
+            // Read-ahead may still be landing in cmddat_q, which upstream reuses once exec_buf_end is relayed
+            noc_async_read_barrier_with_trid(PrefetchExecBufState::READ_TRID);
             stride = process_exec_buf_relay_inline_cmd<DispatchRelayInlineState>(
                 cmd_ptr, downstream_data_ptr, exec_buf_state);
             done = true;
@@ -2695,7 +2762,6 @@ uint32_t process_relay_linear_h_cmd(uintptr_t cmd_ptr, uint32_t& downstream_data
     // Each TRID is barriered before the next read to the same half, so the max outstanding
     // per TRID is ceil(scratch_db_half_size / NOC_MAX_BURST_SIZE).
     static_assert((scratch_db_half_size + NOC_MAX_BURST_SIZE - 1) / NOC_MAX_BURST_SIZE <= NOC_MAX_TRANSACTION_ID_COUNT);
-    static constexpr uint32_t RELAY_LINEAR_TRIDS[2] = {6U, 7U};
 
     // First step - read into DB0
     uint32_t amt_to_read =
@@ -2717,8 +2783,7 @@ uint32_t process_relay_linear_h_cmd(uintptr_t cmd_ptr, uint32_t& downstream_data
     // to be done in 32 bits.
     constexpr uint32_t max_batch_size = ~(scratch_db_half_size - 1);
     while (wlength != 0) {
-        uint32_t read_length = (wlength > max_batch_size) ? max_batch_size : wlength;
-        wlength -= read_length;
+        transfer_length_t read_length = take_transfer_length(wlength, max_batch_size);
         while (read_length != 0) {
             noc_async_writes_flushed();
 
@@ -3044,7 +3109,7 @@ void kernel_main_h() {
     uintptr_t fence = cmddat_q_base;
     bool done = false;
     uint32_t heartbeat = 0;
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
 
     // Fetch q uses read buf. Write buf for process_relay_inline_all/process_relay_linear_h_cmd can be setup once
     relay_client.init<
@@ -3109,7 +3174,7 @@ void kernel_main_d() {
 
     bool done = false;
     uint32_t heartbeat = 0;
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
 
     // Cmdbuf allocation is not defined yet for fabric so we can't use stateful APIs on Dispatch D
 #if defined(FABRIC_RELAY)
@@ -3185,7 +3250,7 @@ void kernel_main_hd() {
     uintptr_t fence = cmddat_q_base;
     bool done = false;
     uint32_t heartbeat = 0;
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
     PrefetchExecBufState exec_buf_state;
 
     // Must precede any downstream traffic. Only these three qualify for the cached pool: every writer is
@@ -3218,6 +3283,11 @@ void kernel_main() {
     noc_v3_cq_state_reset();
 #endif
     set_l1_data_cache<true>();
+#if defined(PREFETCH_Q_CACHED)
+    // Lines of the queue can still be cached from an earlier run on this core. Invalidating a clean L2 line also
+    // drops its L1 D$ copy, and the prefetcher never writes the queue, so the L2 invalidate covers both levels.
+    invalidate_l2_cache_range(prefetch_q_view_base, prefetch_q_size);
+#endif
 #if defined(FABRIC_RELAY)
     DPRINT("prefetcher_{}{}: start (fabric relay. 2d = {})\n", is_h_variant, is_d_variant, is_2d_fabric);
 #else

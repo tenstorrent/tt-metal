@@ -14,6 +14,7 @@ import shutil
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+from typing import Optional
 
 import pytest
 import torch
@@ -25,30 +26,21 @@ from models.common.utility_functions import is_blackhole, is_wormhole_b0
 from models.demos.common.prefill.adapter import ADAPTER_PATHS, PrefillModelAdapter, get_adapter
 from models.demos.deepseek_v3.utils.config_helpers import sub_state_dict
 from models.demos.deepseek_v3.utils.test_utils import load_state_dict
+from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
 
-# The per-model registry now lives in models/demos/common/prefill/adapter.py and is shared by the
-# runner and the tests. These aliases keep the existing fixture/test references (TestVariant /
-# TEST_VARIANTS / DSV3) working.
 TestVariant = PrefillModelAdapter
 TEST_VARIANTS = {name: get_adapter(name) for name in ADAPTER_PATHS}
-DSV3 = get_adapter("deepseek_v3_d_p")
+DENSE_REFERENCE = DenseReference()
+TEST_VARIANTS[DENSE_REFERENCE.name] = DENSE_REFERENCE
 
 from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
-    assert_torus_xy_descriptor,
+    certified_torus_fabric,
     fabric2d_device_params,
     torus_x_device_params,
     torus_xy_device_params,
     torus_y_device_params,
 )
-
-# glm_5_3 is a TEST-ONLY variant here: its adapter is intentionally kept out of the shared common
-# ADAPTER_PATHS (prefill serving is not wired), so register it locally for the `variant` fixture
-# without modifying the common prefill registry.
-from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
-
-TEST_VARIANTS["glm_5_3"] = GLM53Adapter()
-
 from models.demos.deepseek_v3_d_p.utils.test_utils import convert_state_dict, detect_language_model_prefix
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     download_infinitebench_subset,
@@ -116,6 +108,13 @@ def pytest_addoption(parser):
             help="Set by wrapper tests on the child pytest they spawn: every uncollect_if trim "
             "is bypassed, so the wrapper's -k filter fully owns the selection.",
         )
+        parser.addoption(
+            "--mla-determinism-reps",
+            type=int,
+            default=None,
+            help="Eager forwards per chunk in test_mla_chunked_prefill's with_determinism rows, the first being the "
+            "reference (default tests/measure/determinism.py RUNS). A soak raises it; trace replays stay at RUNS.",
+        )
     except ValueError:
         pass
 
@@ -139,8 +138,10 @@ def _test_defined_uncollection(items, is_ci_env, is_ci_v2_env):
     kept = []
     is_bh = is_blackhole()
     for item in items:
-        marker = item.get_closest_marker("uncollect_if")
-        if marker is None:
+        # Every uncollect_if mark counts, not just the closest: a function-level one and a per-param one
+        # (utils/stage_4x4_params.py) can sit on the same case.
+        markers = list(item.iter_markers("uncollect_if"))
+        if not markers:
             kept.append(item)
             continue
         params = dict(getattr(getattr(item, "callspec", None), "params", {}))
@@ -148,7 +149,7 @@ def _test_defined_uncollection(items, is_ci_env, is_ci_v2_env):
         params.setdefault("is_ci_env", is_ci_env)
         params.setdefault("is_ci_v2_env", is_ci_v2_env)
         params.setdefault("is_bh", is_bh)
-        if not marker.kwargs["pred"](**params):
+        if not any(marker.kwargs["pred"](**params) for marker in markers):
             kept.append(item)
 
     return kept
@@ -164,7 +165,8 @@ def pytest_collection_modifyitems(config, items):
 
     Galaxy TorusXY guard (CI): the production ring/ring fabric requires an explicit descriptor and
     a cabling-certified allocation. Generic Galaxy jobs skip it before device open. Certified jobs
-    set PREFILL_TORUS_XY_CERTIFIED=1 and TT_MESH_GRAPH_DESC_PATH. Native Nx1 ring proxies use
+    set PREFILL_TORUS_XY_CERTIFIED=1 and TT_MESH_GRAPH_DESC_PATH. A certified job whose descriptor is
+    the 4x4 Line/Ring stage (one tray half) runs TorusX instead, on the same cabling's X wraps. Native Nx1 ring proxies use
     Fabric2D TorusY and 1xN ring proxies use TorusX; non-ring local shapes remain unwrapped Fabric2D.
     """
     is_ci_env = os.getenv("CI") == "true"
@@ -193,14 +195,14 @@ def pytest_collection_modifyitems(config, items):
     CI_ALLOWED_FABRICS = {
         CT.P150: {(1, 1): [FC.DISABLED, FC.FABRIC_2D]},  # single chip
         CT.P300_X2: {  # 4-chip QuietBox
-            (4, 1): [FC.FABRIC_1D, FC.FABRIC_2D_TORUS_Y],
+            (4, 1): [FC.FABRIC_1D, FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_Y],  # KDA's QuietBox SP4xTP1 ring
             (2, 2): [FC.FABRIC_2D],
-            (1, 4): [FC.FABRIC_2D_TORUS_X],
+            (1, 4): [FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_X],  # KDA's QKV exchange rings SP4
         },
         CT.P150_X8: {
-            (8, 1): [FC.FABRIC_1D, FC.FABRIC_2D_TORUS_Y],
+            (8, 1): [FC.FABRIC_1D, FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_Y],  # KDA's LoudBox SP8xTP1 rings SP8
             (4, 2): [FC.FABRIC_2D],
-            (2, 4): [FC.FABRIC_2D],
+            (2, 4): [FC.FABRIC_1D, FC.FABRIC_2D],  # KDA's LoudBox SP4xTP2 and TP4 line
             (1, 8): [FC.FABRIC_2D_TORUS_X],
         },
         CT.T3K: {
@@ -250,22 +252,22 @@ def pytest_collection_modifyitems(config, items):
         else:
             return None
 
-    def _is_torus_xy(item):
-        return _get_requested_fabric_cfg(item) == torus_xy_fabric
-
-    torus_xy_items_collected = any(_is_torus_xy(item) for item in items)
-    if torus_xy_items_collected and torus_xy_certified and not os.getenv("TT_MESH_GRAPH_DESC_PATH"):
-        pytest.exit("PREFILL_TORUS_XY_CERTIFIED=1 requires explicit TT_MESH_GRAPH_DESC_PATH", returncode=2)
-    if torus_xy_items_collected and torus_xy_certified:
-        assert_torus_xy_descriptor(os.environ["TT_MESH_GRAPH_DESC_PATH"])
+    # The wrapped fabric this certified allocation may open, which its explicit descriptor decides.
+    certified_fabric = None
+    certifiable = {torus_xy_fabric, FC.FABRIC_2D_TORUS_X}
+    if torus_xy_certified and any(_get_requested_fabric_cfg(item) in certifiable for item in items):
+        if not os.getenv("TT_MESH_GRAPH_DESC_PATH"):
+            pytest.exit("PREFILL_TORUS_XY_CERTIFIED=1 requires explicit TT_MESH_GRAPH_DESC_PATH", returncode=2)
+        certified_fabric = certified_torus_fabric(os.environ["TT_MESH_GRAPH_DESC_PATH"])
 
     # Generic CI galaxies are not wrap-cabling certified. get_cluster_type() opens the chip cluster as a
     # side effect, so call it only when this session collects a wrapped device configuration. This keeps
     # device-free tracy perf wrappers from opening devices in the parent; their parametrized child session
     # performs the detection instead. On detection failure default to skipping (a missed skip can hang).
+    # A 1D ring is not skipped on Galaxy, but it is allowed only per cluster, so it needs the cluster type too.
     skip_rings = False
     cluster_type = None
-    if any((_get_requested_fabric_cfg(item) in ring_or_torus_fabrics) for item in items):
+    if any((_get_requested_fabric_cfg(item) in ring_or_torus_fabrics | {FC.FABRIC_1D_RING}) for item in items):
         try:
             cluster_type = ttnn.cluster.get_cluster_type()
             skip_rings = on_ci and cluster_type in [CT.GALAXY, CT.BLACKHOLE_GALAXY, CT.TG]
@@ -277,8 +279,7 @@ def pytest_collection_modifyitems(config, items):
         # not they carry a requires_mesh_topology mark.
         requested_fabric_cfg = _get_requested_fabric_cfg(item)
         if skip_rings:
-            certified_production_torus = requested_fabric_cfg == torus_xy_fabric and torus_xy_certified
-            if requested_fabric_cfg in ring_or_torus_fabrics and not certified_production_torus:
+            if requested_fabric_cfg in ring_or_torus_fabrics and requested_fabric_cfg != certified_fabric:
                 item.add_marker(
                     pytest.mark.skip(
                         reason="Wrapped fabric requires a compatible physical ring; Galaxy TorusXY additionally "
@@ -300,6 +301,14 @@ def pytest_collection_modifyitems(config, items):
 
         if mesh_shape is None or topology is None:
             continue
+
+        # get_num_devices counts the chips this process can open. A mesh that several hosts share has the
+        # chips of all of them, and a job that launches both such meshes and single-host ones (every rank of
+        # one launch runs the same tests) says how many hosts the largest mesh spans, so a mesh of any whole
+        # number of hosts up to that is as large as this process can see.
+        host_counts = range(1, int(os.getenv("PREFILL_HOSTS_PER_MESH", "1")) + 1)
+        if mesh_shape[0] * mesh_shape[1] in {num_devices * hosts for hosts in host_counts}:
+            num_devices = mesh_shape[0] * mesh_shape[1]
 
         # Unsupported fabric rings on QB/LB meshes
         allowed_fabric_cfgs = DEFAULT_ALLOWED_FABRICS
@@ -368,27 +377,35 @@ if _reuse.reuse_enabled():
 
 @pytest.fixture(autouse=True)
 def _assert_certified_torus_profile(request):
-    """Fail closed after mesh open for every certified TorusXY parametrized case."""
+    """Fail closed after mesh open for every certified TorusXY (or 4x4-stage TorusX) parametrized case."""
     params = getattr(getattr(request.node, "callspec", None), "params", {})
     device_params = params.get("device_params")
     if not isinstance(device_params, dict):
         return
-    if device_params.get("fabric_config") != ttnn.FabricConfig.FABRIC_2D_TORUS_XY:
+    expected_topology = {
+        ttnn.FabricConfig.FABRIC_2D_TORUS_XY: (ttnn.Topology.Ring, ttnn.Topology.Ring),
+        ttnn.FabricConfig.FABRIC_2D_TORUS_X: (ttnn.Topology.Linear, ttnn.Topology.Ring),
+    }
+    requested = device_params.get("fabric_config")
+    if requested not in expected_topology:
         return
     if os.getenv("PREFILL_TORUS_XY_CERTIFIED") != "1":
         return
-    request.getfixturevalue("mesh_device")
-    assert ttnn.get_fabric_config() == ttnn.FabricConfig.FABRIC_2D_TORUS_XY
+    # Collection skipped every wrapped case the descriptor does not certify.
+    if certified_torus_fabric(os.environ["TT_MESH_GRAPH_DESC_PATH"]) != requested:
+        return
+    mesh_device = request.getfixturevalue("mesh_device")
+    assert ttnn.get_fabric_config(mesh_device) == requested
     from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
-    assert per_axis_topology() == (ttnn.Topology.Ring, ttnn.Topology.Ring)
+    assert per_axis_topology(mesh_device=mesh_device) == expected_topology[requested]
 
 
 @pytest.fixture
 def variant(request) -> TestVariant:
     param = getattr(request, "param", None)
     if param is None:
-        return DSV3
+        return DENSE_REFERENCE
     return TEST_VARIANTS[param] if isinstance(param, str) else param
 
 
@@ -610,18 +627,12 @@ def _resolve_hf_snapshot_dir(path: Path) -> Path:
     return path
 
 
-def get_or_download_model(variant: TestVariant, layer_idx: int = 0, num_layers: int = 6) -> Path:
-    """
-    Get model path, downloading from HuggingFace if necessary.
+def find_local_model(variant: TestVariant) -> Optional[Path]:
+    """The variant's checkpoint directory if one is already on this host, else None. Never downloads.
 
-    Args:
-        variant: The TestVariant to resolve weights for.
-        layer_idx: Which layer weights to ensure are available.
-        num_layers: Number of layers to download (default: 6).
-                    When >1, downloads the additional per-layer shards.
-
-    Returns:
-        Path to model directory with weights.
+    Checks, in order: the variant's env var, its default location, its shared location. A
+    random-weight test calls this to decide whether pretrained weights are an option at all, rather
+    than requesting the model_path fixture, which downloads the checkpoint when none is found.
     """
     # Check environment variable first
     env_path = os.getenv(variant.env_var)
@@ -656,6 +667,26 @@ def get_or_download_model(variant: TestVariant, layer_idx: int = 0, num_layers: 
         if index_file.exists():
             logger.info(f"Using model from shared location: {variant.shared_path}")
             return variant.shared_path.resolve()
+
+    return None
+
+
+def get_or_download_model(variant: TestVariant, layer_idx: int = 0, num_layers: int = 6) -> Path:
+    """
+    Get model path, downloading from HuggingFace if necessary.
+
+    Args:
+        variant: The TestVariant to resolve weights for.
+        layer_idx: Which layer weights to ensure are available.
+        num_layers: Number of layers to download (default: 6).
+                    When >1, downloads the additional per-layer shards.
+
+    Returns:
+        Path to model directory with weights.
+    """
+    local = find_local_model(variant)
+    if local is not None:
+        return local
 
     # Download from HuggingFace
     logger.info(f"Model not found locally. Downloading {variant.hf_repo_id} from HuggingFace...")
@@ -900,7 +931,9 @@ def weight_cache_path(variant, model_path):
     env_name = variant.ttnn_cache_env or "TT_DS_PREFILL_TTNN_CACHE"
     env_cache = os.getenv(env_name)
     if env_cache:
-        cache_dir = Path(env_cache) / f"{variant.name}_{arch}_{num_devices}dev"
+        # Reuse existing component-test tensors after separating the fixture from the serving registry.
+        cache_name = "deepseek_v3_d_p" if variant is DENSE_REFERENCE else variant.name
+        cache_dir = Path(env_cache) / f"{cache_name}_{arch}_{num_devices}dev"
     else:
         cache_dir = model_path / f"tensor_cache_{arch}_{num_devices}dev"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1174,3 +1207,20 @@ def pytest_collection_finish(session):
     if summary_path:
         with open(summary_path, "a") as fh:
             fh.write(f"⚠️ **Unexpected test count** — {msg}\n")
+
+
+@pytest.fixture
+def ml4_prepared_cache(monkeypatch):
+    """The prepared cache's mesh directory, by the adapter's weight_cache_path rule under the test cache root."""
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import (
+        STAGE_MESH_SHAPE,
+        STAGE_SP_AXIS,
+        MistralLarge4Adapter,
+    )
+
+    adapter = MistralLarge4Adapter()
+    root = os.environ.get(adapter.ttnn_cache_env)
+    if not root:
+        pytest.skip(f"set {adapter.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
+    return adapter.weight_cache_path(STAGE_MESH_SHAPE, STAGE_SP_AXIS)

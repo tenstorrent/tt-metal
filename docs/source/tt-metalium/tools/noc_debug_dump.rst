@@ -14,18 +14,21 @@ The host can collect NOC traces from the device to identify potential kernel pro
 
 Each NOC transaction is instrumented to record metadata such as type, src/dst, NOC counters, and size. These packets are collected by the host and bucketed into events per core and RISC processor. As the host collects the trace, it compares it to previous traces as well as traces on other cores on the same device.
 
-When the program finishes, the device closes, or ``tt::tt_metal::detail::ReadDeviceProfilerResults`` is manually called, the host will analyze the trace and print out any issues found grouped by core.
+When the program finishes, the device closes, or ``tt::tt_metal::ReadMeshDeviceProfilerResults`` is manually called, the host will analyze the trace and print out any issues found grouped by core.
 
 
 Enabling
 --------
 
 This feature is enabled by setting the environment variable ``TT_METAL_NOC_DEBUG_DUMP=1`` before running your application.
+It requires a build with ``ENABLE_TRACY=ON`` (the default); otherwise the variable is ignored with a warning.
 
 No kernel changes are needed to enable this feature. Trace collection is instrumented automatically.
 
 .. note::
-    Watcher, Profiler, or DPrint cannot be enabled at the same time as this feature due to kernel size constraints.
+    Watcher or DPrint cannot be enabled at the same time as this feature due to kernel size constraints.
+    The NOC debug dump enables the profiler itself and cannot be combined with ``TT_METAL_TRACE_PROFILER`` or
+    ``TT_METAL_PROFILER_ACCUMULATE``.
 
 Example
 -------

@@ -7,7 +7,6 @@ from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
     PERF_RUN_TYPES_QUASAR,
     ApproximationMode,
-    ImpliedMathFormat,
     MathOperation,
 )
 from helpers.param_config import parametrize
@@ -36,10 +35,24 @@ def _perf_approx_modes(mathop):
     return [ApproximationMode.No]
 
 
-# implied_math_format is QSR-only. One value so a BH/WH cell joins a single QSR row.
+def _perf_int_sign_magnitude(mathop):
+    # Quasar add_int_tile and mul_int_tile pass SIGN_MAGNITUDE_FORMAT=true.
+    return [mathop in (MathOperation.SfpuElwadd, MathOperation.SfpuMulInt32)]
+
+
+_INT_PERF_SWEEP = {
+    **_func.INT_SWEEP,
+    "sign_magnitude": _perf_int_sign_magnitude,
+}
+
+# The quantization tile calls leave SIGN_MAGNITUDE_FORMAT false.
+_QUANT_PERF_SWEEP = {
+    **_func.QUANT_SWEEP,
+    "sign_magnitude": [False],
+}
+
 _FLOAT_PERF_SWEEP = {
     **_func.FLOAT_SWEEP,
-    "implied_math_format": [ImpliedMathFormat.Yes],
     "approx_mode": _perf_approx_modes,
 }
 
@@ -47,7 +60,7 @@ _FLOAT_PERF_SWEEP = {
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    **_func.INT_SWEEP,
+    **_INT_PERF_SWEEP,
     approx_mode=[ApproximationMode.No],
     **_PERF_AXES,
 )
@@ -56,6 +69,7 @@ def test_perf_eltwise_binary_sfpu_int_quasar(
     formats,
     dest_acc,
     mathop,
+    sign_magnitude,
     approx_mode,
     run_types,
     loop_factor,
@@ -66,6 +80,7 @@ def test_perf_eltwise_binary_sfpu_int_quasar(
         dest_acc,
         mathop,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        sign_magnitude=sign_magnitude,
         approx_mode=approx_mode,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
@@ -81,9 +96,9 @@ def test_perf_eltwise_binary_sfpu_float_quasar(
     perf_report,
     formats,
     dest_acc,
+    unpack_to_dest,
     mathop,
     approx_mode,
-    implied_math_format,
     run_types,
     loop_factor,
     is_perf,
@@ -91,9 +106,9 @@ def test_perf_eltwise_binary_sfpu_float_quasar(
     _func.test_eltwise_binary_sfpu_float_quasar(
         formats,
         dest_acc,
+        unpack_to_dest,
         mathop,
         approx_mode,
-        implied_math_format,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
@@ -107,13 +122,15 @@ def test_perf_eltwise_binary_sfpu_float_quasar(
 )
 def test_perf_eltwise_binary_sfpu_bf16_rne_quasar(
     perf_report,
-    binary_op_mathop,
+    mathop,
+    unpack_to_dest,
     run_types,
     loop_factor,
     is_perf,
 ):
     _func.test_eltwise_binary_sfpu_bf16_rne_quasar(
-        binary_op_mathop,
+        mathop,
+        unpack_to_dest,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
@@ -121,7 +138,6 @@ def test_perf_eltwise_binary_sfpu_bf16_rne_quasar(
 
 _BCAST_PERF_SWEEP = {
     **_func.BCAST_SWEEP,
-    "implied_math_format": [ImpliedMathFormat.Yes],
 }
 
 
@@ -135,9 +151,9 @@ def test_perf_eltwise_binary_sfpu_bcast_quasar(
     perf_report,
     formats,
     dest_acc,
+    unpack_to_dest,
     mathop,
-    broadcast_type,
-    implied_math_format,
+    sfpu_bcast_dim,
     run_types,
     loop_factor,
     is_perf,
@@ -145,37 +161,59 @@ def test_perf_eltwise_binary_sfpu_bcast_quasar(
     _func.test_eltwise_binary_sfpu_bcast_quasar(
         formats,
         dest_acc,
+        unpack_to_dest,
         mathop,
-        broadcast_type,
-        implied_math_format,
+        sfpu_bcast_dim,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
 
 
-_MAX_MIN_FLOAT_PERF_SWEEP = dict(
-    formats_dest_acc_implied_math_is_max_input_dims=_func._generate_max_min_combinations(
-        _func.SFPU_BINARY_MAX_MIN_FLOAT_FORMATS,
-        implied_math_formats=(ImpliedMathFormat.Yes,),
-    ),
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    data_format=_func.ADD_TOP_ROW_FORMATS,
+    **_PERF_AXES,
 )
+def test_perf_eltwise_binary_sfpu_add_top_row_quasar(
+    perf_report,
+    data_format,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_add_top_row_quasar(
+        data_format,
+        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
 
 
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    **_MAX_MIN_FLOAT_PERF_SWEEP,
+    **_func.MAX_MIN_FLOAT_SWEEP,
     **_PERF_AXES,
 )
 def test_perf_eltwise_binary_sfpu_max_min_float_quasar(
     perf_report,
-    formats_dest_acc_implied_math_is_max_input_dims,
+    formats,
+    dest_acc,
+    mathop,
+    input_dimensions,
+    unpack_to_dest,
+    vector_mode,
     run_types,
     loop_factor,
     is_perf,
 ):
     _func.test_eltwise_binary_sfpu_max_min_float_quasar(
-        formats_dest_acc_implied_math_is_max_input_dims,
+        formats,
+        dest_acc,
+        mathop,
+        input_dimensions,
+        unpack_to_dest,
+        vector_mode,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
@@ -189,13 +227,19 @@ def test_perf_eltwise_binary_sfpu_max_min_float_quasar(
 )
 def test_perf_eltwise_binary_sfpu_max_min_int32_quasar(
     perf_report,
-    formats_dest_acc_implied_math_is_max_input_dims,
+    formats,
+    dest_acc,
+    mathop,
+    input_dimensions,
     run_types,
     loop_factor,
     is_perf,
 ):
     _func.test_eltwise_binary_sfpu_max_min_int32_quasar(
-        formats_dest_acc_implied_math_is_max_input_dims,
+        formats,
+        dest_acc,
+        mathop,
+        input_dimensions,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
@@ -204,20 +248,87 @@ def test_perf_eltwise_binary_sfpu_max_min_int32_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    **_func.QUANT_SWEEP,
+    **_QUANT_PERF_SWEEP,
     **_PERF_AXES,
 )
 def test_perf_eltwise_binary_sfpu_quant_quasar(
     perf_report,
-    binary_op,
+    mathop,
     sign_magnitude,
     run_types,
     loop_factor,
     is_perf,
 ):
     _func.test_eltwise_binary_sfpu_quant_quasar(
-        binary_op,
+        mathop,
         sign_magnitude,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **_func.FLOAT_VARIANT_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_fmod_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_fmod_quasar(
+        formats,
+        dest_acc,
+        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **_func.FLOAT_VARIANT_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_logsigmoid_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_logsigmoid_quasar(
+        formats,
+        dest_acc,
+        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **_func.MASK_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_mask_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_mask_quasar(
+        formats,
+        dest_acc,
+        mathop,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <bit>
+#include <limits>
 
 #include "sort_device_operation.hpp"
 #include "tt_stl/assert.hpp"
@@ -78,7 +79,7 @@ void SortDeviceOperation::validate_on_program_cache_miss(
     const auto input_lshape = input.logical_shape();
     const auto input_pshape = input.padded_shape();
 
-    TT_FATAL(input.buffer() != nullptr, "Operands need to be allocated in buffers on the device. Buffer is null.");
+    TT_FATAL(input.is_allocated(), "Operands need to be allocated in buffers on the device. Buffer is null.");
     TT_FATAL(
         input.storage_type() == StorageType::DEVICE,
         "Operation requires input to be on Device. Input storage type: {}",
@@ -179,6 +180,16 @@ void SortDeviceOperation::validate_on_program_cache_miss(
                     tensor_args.output_tensors.at(1)->dtype() == DataType::UINT32,
                 "Output indices tensor dtype must be UINT16 or UINT32. Got output indices tensor dtype: {}",
                 tensor_args.output_tensors.at(1)->dtype());
+            // UINT16 indices hold the positions 0 to 65535, so a longer (padded) sort dimension needs UINT32 indices.
+            // checked_w is that dimension: the padded width for TILE, which gets an index at every position.
+            constexpr uint32_t max_uint16_sort_dim = std::numeric_limits<uint16_t>::max() + 1;
+            TT_FATAL(
+                tensor_args.output_tensors.at(1)->dtype() == DataType::UINT32 || checked_w <= max_uint16_sort_dim,
+                "Output indices tensor dtype must be UINT32 when the sort dimension has more than {} elements. Got: {} "
+                "for {} elements",
+                max_uint16_sort_dim,
+                tensor_args.output_tensors.at(1)->dtype(),
+                checked_w);
             if (tensor_args.input_tensor.dtype() == DataType::FLOAT32 ||
                 tensor_args.input_tensor.dtype() == DataType::UINT16) {
                 TT_FATAL(
@@ -201,7 +212,7 @@ SortDeviceOperation::spec_return_value_t SortDeviceOperation::compute_output_spe
     // Create output tensors specs
     auto output_shape = tensor_args.input_tensor.logical_shape();
 
-    // Indices are always stored as unsigned integers.  The topk LLK uses LO16
+    // Indices are always stored as unsigned integers.  The topk LLK uses UINT16
     // (uint16) or INT32 (uint32) mode in the SFPU to track indices, so the CB
     // format must match.
     //
@@ -265,10 +276,11 @@ ttnn::prim::SortDeviceOperation::tensor_return_value_t sort(
     bool descending,
     bool stable,
     const MemoryConfig& output_memory_config,
-    const std::vector<std::optional<Tensor>>& output_tensors) {
+    const std::vector<std::optional<Tensor>>& output_tensors,
+    bool sort_dim_padded) {
     using OperationType = ttnn::prim::SortDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t{dim, descending, stable, output_memory_config},
+        OperationType::operation_attributes_t{dim, descending, stable, output_memory_config, sort_dim_padded},
         OperationType::tensor_args_t{input_tensor, output_tensors});
 }
 }  // namespace ttnn::prim

@@ -5,16 +5,52 @@
 #pragma once
 
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 
 #include <tt_stl/assert.hpp>
 #include "llrt/rtoptions.hpp"
 #include "tracy/Tracy.hpp"
-#include <umd/device/pcie/pci_device.hpp>
-#include <umd/device/soc_descriptor.hpp>
-#include <umd/device/simulation/simulation_chip.hpp>
+#include <tt-umd/cluster_descriptor.hpp>
+#include <tt-umd/pcie/pci_device.hpp>
+#include <tt-umd/soc_arch_descriptor.hpp>
+#include <tt-umd/tt_device/tt_device_factory.hpp>
+#include <tt-umd/simulation/tt_sim_communicator.hpp>
+#include <tt-umd/simulation/simulator_paths.hpp>
 
 namespace tt::tt_metal {
+
+// The simulator's soc_descriptor.yaml when it ships one, else empty: a wh/bh ttsim image needs none.
+inline std::string find_simulator_soc_descriptor_path(const std::filesystem::path& simulator_path) {
+    std::string soc_desc = umd::get_simulator_soc_descriptor_path(simulator_path);
+    return std::filesystem::exists(soc_desc) ? soc_desc : "";
+}
+
+// Declared by the simulator's soc_descriptor.yaml when it ships one, else read from the PCI device id its
+// ttsim image reports. The first probe of an image must come before any simulator is brought up; UMD caches
+// the answer per image, so later calls are safe once a simulator is running.
+inline tt::ARCH get_simulator_architecture(const std::filesystem::path& simulator_path) {
+    const std::string soc_desc = find_simulator_soc_descriptor_path(simulator_path);
+    if (!soc_desc.empty()) {
+        return umd::SocArchDescriptor::get_arch_from_path(soc_desc);
+    }
+    const std::string expected_soc_desc =
+        umd::get_simulator_soc_descriptor_path(simulator_path);
+    TT_FATAL(
+        simulator_path.extension() == ".so",
+        "{} not found: an RTL simulator declares its architecture only through its SoC descriptor.",
+        expected_soc_desc);
+    const tt::ARCH arch = umd::arch_from_pci_device_id(umd::TTSimCommunicator::read_pci_device_id(simulator_path));
+    TT_FATAL(
+        arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE,
+        "Simulator {} reports {}, which has no built-in SoC descriptor. Place its soc_descriptor.yaml at {}.",
+        simulator_path.string(),
+        tt::arch_to_str(arch),
+        expected_soc_desc);
+    return arch;
+}
 
 inline tt::ARCH get_physical_architecture() {
     ZoneScoped;
@@ -22,19 +58,24 @@ inline tt::ARCH get_physical_architecture() {
     static std::once_flag current_arch_once_flag;
     std::call_once(current_arch_once_flag, []() {
         // Issue tt_umd#361: ClusterDescriptor::create() won't work here.
-        // This map holds PCI info for each mmio chip.
-        auto devices_info = umd::PCIDevice::enumerate_devices_info();
-        if (!devices_info.empty()) {
-            current_arch = devices_info.begin()->second.get_arch();
-            for (auto& [device_id, device_info] : devices_info) {
-                tt::ARCH detected_arch = device_info.get_arch();
-                TT_FATAL(
-                    current_arch == detected_arch,
-                    "Expected all devices to be {} but device {} is {}",
-                    tt::arch_to_str(current_arch),
-                    device_id,
-                    tt::arch_to_str(detected_arch));
+        // UMD's device queries list every locally attached device, whichever kernel driver it is behind.
+        for (int device_number : umd::enumerate_tt_devices()) {
+            tt::ARCH detected_arch = tt::ARCH::Invalid;
+            try {
+                detected_arch = umd::get_tt_device_arch(device_number);
+            } catch (...) {
+                // An unreadable device is skipped so it doesn't hide the architecture of the others.
+                continue;
             }
+            if (current_arch == tt::ARCH::Invalid) {
+                current_arch = detected_arch;
+            }
+            TT_FATAL(
+                current_arch == detected_arch,
+                "Expected all devices to be {} but device {} is {}",
+                tt::arch_to_str(current_arch),
+                device_number,
+                tt::arch_to_str(detected_arch));
         }
     });
     return current_arch;
@@ -60,7 +101,7 @@ inline tt::ARCH get_physical_architecture() {
  *
  * Example usage:
  * @code
- * #include "tt_backend_api_types.hpp"
+ * #include "tt-metalium/data_formats/data_format.hpp"
  *
  * tt::ARCH arch = tt::tt_metal::get_platform_architecture();
  * if (arch == tt::ARCH::Invalid) {
@@ -71,7 +112,7 @@ inline tt::ARCH get_physical_architecture() {
  * @endcode
  *
  * @see tt::get_arch_from_string
- * @see PCIDevice::enumerate_devices_info
+ * @see umd::enumerate_tt_devices
  */
 
 inline tt::ARCH get_platform_architecture(const tt::llrt::RunTimeOptions& rtoptions) {
@@ -79,17 +120,30 @@ inline tt::ARCH get_platform_architecture(const tt::llrt::RunTimeOptions& rtopti
     // If running in mock mode, derive architecture from provided cluster descriptor
     if (rtoptions.get_target_device() == tt::TargetDevice::Mock ||
         rtoptions.get_target_device() == tt::TargetDevice::Emule) {
-        auto cluster_desc = umd::ClusterDescriptor::create_from_yaml(rtoptions.get_mock_cluster_desc_path());
+        // Parse each descriptor once: ttnn.get_arch_name() lands here per op in model code. Keyed by path
+        // rather than call_once because tests open several mock descriptors in one process.
+        static std::mutex mock_arch_mutex;
+        static std::unordered_map<std::string, tt::ARCH> mock_arch_by_path;
+        const std::string& path = rtoptions.get_mock_cluster_desc_path();
+        {
+            std::lock_guard<std::mutex> lock(mock_arch_mutex);
+            if (auto it = mock_arch_by_path.find(path); it != mock_arch_by_path.end()) {
+                return it->second;
+            }
+        }
+        auto cluster_desc = umd::ClusterDescriptor::create_from_yaml(path);
         if (cluster_desc && cluster_desc->get_number_of_chips() > 0) {
             auto chips = cluster_desc->get_all_chips();
             arch = cluster_desc->get_arch(*chips.begin());
         }
+        if (arch != tt::ARCH::Invalid) {
+            std::lock_guard<std::mutex> lock(mock_arch_mutex);
+            mock_arch_by_path.emplace(path, arch);
+        }
         return arch;
     }
     if (rtoptions.get_target_device() == tt::TargetDevice::Simulator) {
-        auto soc_desc =
-            umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(rtoptions.get_simulator_path());
-        arch = umd::SocDescriptor::get_arch_from_soc_descriptor_path(soc_desc);
+        arch = get_simulator_architecture(rtoptions.get_simulator_path());
     } else {
         arch = get_physical_architecture();
     }

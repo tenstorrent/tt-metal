@@ -5,9 +5,9 @@
 #include "dummy_mesh_command_queue.hpp"
 #include <distributed/mesh_device_impl.hpp>
 #include "tt_metal/impl/threading/thread_pool.hpp"
-#include <mesh_device.hpp>
-#include <mesh_event.hpp>
-#include <mesh_workload.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 namespace tt::tt_metal::distributed {
 
@@ -32,7 +32,8 @@ bool DummyMeshCommandQueue::write_shard_to_device(
     const std::optional<BufferRegion>& /*region*/,
     ttsl::Span<const SubDeviceId> /*sub_device_ids*/,
     std::shared_ptr<experimental::PinnedMemory> /*pinned_memory*/,
-    const tt::tt_metal::CoreRangeSet* /*logical_core_filter*/) {
+    const tt::tt_metal::CoreRangeSet* /*logical_core_filter*/,
+    uint64_t /*host_page_stride*/) {
     // No-op for inactive rank; no pinned memory used
     return false;
 }
@@ -66,7 +67,10 @@ MeshEvent DummyMeshCommandQueue::enqueue_record_event_to_host_nolock(
 }
 
 void DummyMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& /*mesh_workload*/, bool /*blocking*/) {
-    // No-op for inactive rank
+    // Nothing runs on an inactive rank, so no workload held for this queue still runs.
+    ReleasedWorkloads released;
+    auto lock = lock_api_function_();
+    this->take_held_workloads_nolock(released);
 }
 
 MeshEvent DummyMeshCommandQueue::enqueue_record_event(
@@ -94,7 +98,10 @@ void DummyMeshCommandQueue::enqueue_write_dram_core_counter(
 }
 
 void DummyMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> /*sub_device_ids*/) {
-    // No-op for inactive rank
+    // Nothing to wait for on an inactive rank, but the workloads held for this queue have finished.
+    ReleasedWorkloads released;
+    auto lock = lock_api_function_();
+    this->take_held_workloads_nolock(released);
 }
 
 void DummyMeshCommandQueue::reset_worker_state(
@@ -116,6 +123,13 @@ void DummyMeshCommandQueue::record_end() {
 
 void DummyMeshCommandQueue::enqueue_trace(const MeshTraceId& /*trace_id*/, bool /*blocking*/) {
     TT_THROW("Trace operations not supported for DummyMeshCommandQueue (inactive rank)");
+}
+
+void DummyMeshCommandQueue::release_completed_workloads() {
+    // Nothing runs on an inactive rank, so every workload held for this queue is already complete.
+    ReleasedWorkloads released;
+    auto lock = lock_api_function_();
+    this->take_held_workloads_nolock(released);
 }
 
 }  // namespace tt::tt_metal::distributed

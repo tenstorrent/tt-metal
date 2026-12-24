@@ -10,10 +10,18 @@
 
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
 
 namespace ttnn::experimental::prim {
 void StridedAllGatherAsync::validate_on_program_cache_miss(
-    const operation_attributes_t& /*attributes*/, const tensor_args_t& /*tensors_args*/) {}
+    const operation_attributes_t& attributes, const tensor_args_t& /*tensors_args*/) {
+    TT_FATAL(
+        attributes.mm_block_wt.value_or(0) > 0,
+        "strided_all_gather_async: mm_block_wt (matmul K block size) must be set and > 0");
+    TT_FATAL(
+        attributes.mm_cores_y.value_or(0) > 0 && attributes.mm_block_ht.value_or(0) > 0,
+        "strided_all_gather_async: mm_cores_y and mm_block_ht must be set and > 0");
+}
 
 StridedAllGatherAsync::spec_return_value_t StridedAllGatherAsync::compute_output_specs(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
@@ -33,9 +41,22 @@ StridedAllGatherAsync::tensor_return_value_t StridedAllGatherAsync::create_outpu
     return {create_device_tensor(compute_output_specs(attributes, tensor_args), tensor_args.input_tensor.device())};
 }
 
+std::vector<tt::tt_metal::TensorTopology> StridedAllGatherAsync::compute_output_topologies(
+    const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    // The output (or the caller's persistent output buffer, which is the output) holds every device's `dim` piece
+    // along `cluster_axis`: Replicate on the cluster axis, the input's placements elsewhere; a gather that would
+    // interleave the shards of a 1-D-mapped tensor is refused. With no honest label (nullopt, already reported) the
+    // output keeps the input's label.
+    const auto output_topology = ttnn::operations::ccl::common::all_gather_output_topology(
+        tensor_args.input_tensor, attributes.cluster_axis, static_cast<int32_t>(attributes.dim));
+    return {output_topology.value_or(tensor_args.input_tensor.tensor_topology())};
+}
+
 tt::tt_metal::operation::Hash StridedAllGatherAsync::compute_program_hash(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     log_trace(tt::LogOp, "StridedAllGatherAsync::compute_program_hash is called");
+    // `semaphore` is not hashed: its addresses are re-applied by
+    // StridedAllGatherAsyncProgramFactory::override_runtime_arguments.
     return tt::tt_metal::operation::hash_operation<StridedAllGatherAsync>(
         attributes.dim,
         attributes.num_links,
@@ -86,7 +107,6 @@ Tensor strided_all_gather_async(
     log_debug(tt::LogOp, "DEBUG: line_fabric is created");
 
     auto operation_attributes = OperationType::operation_attributes_t{
-        ttnn::ccl::get_active_physical_devices(input_tensor),
         dim,
         num_links,
         num_devices,

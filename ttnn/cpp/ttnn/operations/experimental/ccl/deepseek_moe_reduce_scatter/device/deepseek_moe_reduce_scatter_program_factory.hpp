@@ -6,38 +6,30 @@
 
 #include "deepseek_moe_reduce_scatter_device_operation_types.hpp"
 
-#include "ttnn/device_operation.hpp"
-#include "ttnn/operations/ccl/ccl_host_datastructures.hpp"
+#include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
+
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+
+#include <vector>
 
 namespace ttnn::experimental::prim {
 
 struct DeepseekMoEReduceScatterMeshWorkloadFactory {
-    struct shared_variables_t {
-        tt::tt_metal::GlobalSemaphore op_semaphore;
-        tt::tt_metal::GlobalSemaphore pre_op_barrier_semaphore;
-        DeepseekMoEReduceScatterProgramArtifacts program_artifacts;
-    };
-    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
-
-    static cached_mesh_workload_t create_mesh_workload(
+    // One ProgramSpec per coordinate (the ring index is a compile-time arg). The two GlobalSemaphores are parked on
+    // MeshWorkloadArtifacts::global_semaphores: [0] in-op synchronization, [1] pre-op barrier.
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const DeepseekMoEReduceScatterParams& operation_attributes,
-        const ttnn::MeshCoordinateRangeSet& tensor_coords,
-        const DeepseekMoEReduceScatterInputs& tensor_args,
-        std::vector<ttnn::Tensor>& tensor_return_value);
-
-    static ttnn::device_operation::CachedProgram<shared_variables_t> create_at(
-        const DeepseekMoEReduceScatterParams& operation_attributes,
-        const ttnn::MeshCoordinate& mesh_coordinate,
         const DeepseekMoEReduceScatterInputs& tensor_args,
         std::vector<ttnn::Tensor>& tensor_return_value,
-        const tt::tt_metal::GlobalSemaphore& op_semaphore,
-        const tt::tt_metal::GlobalSemaphore& pre_op_barrier_semaphore);
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    static void override_runtime_arguments(
-        cached_mesh_workload_t& cached_workload,
+    // Binds every tensor by name: input slices may alias, which the pointer-matched default refresh cannot tell apart.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const DeepseekMoEReduceScatterParams& operation_attributes,
         const DeepseekMoEReduceScatterInputs& tensor_args,
-        std::vector<ttnn::Tensor>& tensor_return_value);
+        std::vector<ttnn::Tensor>& tensor_return_value,
+        const ttnn::MeshCoordinateRange& range);
 };
 
 }  // namespace ttnn::experimental::prim

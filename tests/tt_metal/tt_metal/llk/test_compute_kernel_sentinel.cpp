@@ -11,13 +11,16 @@
 #include <gtest/gtest.h>
 
 #include <impl/context/metal_context.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-logger/tt-logger.hpp>
 
+#include "impl/program/program_impl.hpp"
 #include "llk_device_fixture.hpp"
 
 namespace tt::tt_metal {
@@ -61,11 +64,11 @@ bool single_core_compute_kernel_sentinel(
 
     CoreCoord core = {0, 0};
 
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
-    tt_metal::Program program = tt_metal::CreateProgram();
+    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
     workload.add_program(device_range, std::move(program));
     auto& program_ = workload.get_programs().at(device_range);
 
@@ -127,6 +130,138 @@ bool single_core_compute_kernel_sentinel(
     // assert info and callstack.
     return true;
 }
+
+/// Quasar version over the 2.0 host API (compute_kernel_sentinel_2_0.cpp). The kernel only passes DFB ids to the
+/// inits, so the data DFBs have no reader or writer, and compute is both their producer and consumer. Instead of
+/// trapping on the first failed check, the kernel reports every check through the `status` DFB.
+bool single_core_compute_kernel_sentinel_quasar(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+    // Quasar has no Bfp8_b, so in0 and out1 use MxFp8P, which keeps them in a different format from the others.
+    constexpr tt::DataFormat mx_format = tt::DataFormat::MxFp8P;
+    // The PACK thread writes the status words itself. The report's one PACR reads the 16-bit Dest, and the packer
+    // faults on a Float16_b Dest to Float32 output, so status is Float16_b.
+    constexpr tt::DataFormat status_format = tt::DataFormat::Float16_b;
+    const std::uint32_t status_tile_size = tt::tile_size(status_format);
+    const CoreCoord core = {0, 0};
+    auto& cq = mesh_device->mesh_command_queue();
+    auto zero_coord = distributed::MeshCoordinate(0, 0);
+    const NodeCoord node{static_cast<std::uint32_t>(core.x), static_cast<std::uint32_t>(core.y)};
+
+    auto status_dram = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = status_tile_size},
+        distributed::DeviceLocalBufferConfig{
+            .page_size = status_tile_size, .buffer_type = tt::tt_metal::BufferType::DRAM, .bottom_up = false},
+        mesh_device.get());
+
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const std::vector<std::pair<std::string, tt::DataFormat>> data_dfbs = {
+        {"in0", mx_format},
+        {"in1", tt::DataFormat::Float16_b},
+        {"in2", tt::DataFormat::Float16_b},
+        {"out0", tt::DataFormat::Float16_b},
+        {"out1", mx_format},
+    };
+    const DFBSpecName STATUS_DFB{"status"};
+
+    std::vector<DataflowBufferSpec> dfb_specs;
+    decltype(KernelSpec::dfb_bindings) compute_bindings;
+    for (const auto& [name, format] : data_dfbs) {
+        dfb_specs.push_back(DataflowBufferSpec{
+            .unique_id = DFBSpecName{name},
+            .entry_size = tt::tile_size(format),
+            .num_entries = 1,
+            .data_format_metadata = format,
+        });
+        for (auto endpoint : {DFBEndpointType::PRODUCER, DFBEndpointType::CONSUMER}) {
+            compute_bindings.push_back(DFBBinding{
+                .dfb_spec_name = DFBSpecName{name},
+                .accessor_name = name,
+                .endpoint_type = endpoint,
+                .access_pattern = DFBAccessPattern::STRIDED,
+            });
+        }
+    }
+    dfb_specs.push_back(DataflowBufferSpec{
+        .unique_id = STATUS_DFB,
+        .entry_size = status_tile_size,
+        .num_entries = 1,
+        .data_format_metadata = status_format,
+    });
+    compute_bindings.push_back(ProducerOf(STATUS_DFB, "status"));
+
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(STATUS_DFB, "in")},
+        .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_2xx =
+                    DataMovementHardwareConfig::DataMovement2XXConfig{
+                        .disable_dfb_implicit_sync_for_all = true,
+                    },
+            },
+    };
+    const KernelSpec::CompilerOptions::Defines compute_defines{
+        {"TT_METAL_COMPUTE_KERNEL_SENTINEL_TESTING_ENABLED", "1"},
+        {"TT_METAL_COMPUTE_KERNEL_SENTINEL_ENABLED", "1"},
+        {"TT_METAL_COMPUTE_KERNEL_SENTINEL_DEFAULT_INJECTION", "1"},
+        {"REDUCE_OP", "PoolType::SUM"},
+        {"REDUCE_DIM", "ReduceDim::REDUCE_ROW"}};
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/compute_kernel_sentinel_2_0.cpp",
+        .num_threads = 1,
+        .compiler_options = {.defines = compute_defines},
+        .dfb_bindings = compute_bindings,
+        .hw_config = ComputeHardwareConfig{},
+    };
+    ProgramSpec spec{
+        .name = "compute_kernel_sentinel_quasar",
+        .kernels = {writer_spec, compute_spec},
+        .dataflow_buffers = dfb_specs,
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {WRITER, COMPUTE}, .target_nodes = node}},
+    };
+    Program program(*mesh_device, spec);
+
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"dst_addr", static_cast<std::uint32_t>(status_dram->address())}, {"bank_id", 0u}, {"num_tiles", 1u}}),
+        },
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+    };
+    program.set_program_run_args(params);
+    LaunchProgram(*mesh_device, std::move(program));
+
+    std::vector<std::uint32_t> status;
+    distributed::ReadShard(cq, status, status_dram, zero_coord, false);
+    distributed::Finish(cq);
+
+    // kMaxChecks in the kernel. Checks past it are counted but not recorded.
+    constexpr std::uint32_t max_recorded_checks = 64;
+    // One per CHECK in compute_kernel_sentinel_2_0.cpp, so a dropped check fails the test.
+    constexpr std::uint32_t expected_checks = 31;
+    const std::uint32_t num_checks = status.at(0);
+    bool pass = num_checks == expected_checks;
+    if (!pass) {
+        log_error(tt::LogTest, "{} checks ran, expected {}", num_checks, expected_checks);
+    }
+    for (std::uint32_t i = 0; i < num_checks && i < max_recorded_checks; ++i) {
+        const std::uint32_t expected = (status[1 + i] >> 8) & 0xFF;
+        const std::uint32_t recorded = status[1 + i] & 0xFF;
+        if (expected != recorded) {
+            pass = false;
+            log_error(tt::LogTest, "check {}: expected reconfig bits {:#x}, recorded {:#x}", i, expected, recorded);
+        }
+    }
+    log_info(tt::LogTest, "{} sentinel checks, {}", num_checks, pass ? "all match" : "mismatches above");
+    return pass;
+}
 }  // namespace unit_tests::compute::compute_kernel_sentinel
 
 ////////////////////////////////////////////////////////////////////////////
@@ -136,6 +271,13 @@ bool single_core_compute_kernel_sentinel(
 ////////////////////////////////////////////////////////////////////////////
 
 TEST_F(LLKMeshDeviceFixture, TensixComputeKernelSentinel) {
+    if (this->arch_ == ARCH::QUASAR) {
+        for (const auto& device : devices_) {
+            EXPECT_TRUE(
+                unit_tests::compute::compute_kernel_sentinel::single_core_compute_kernel_sentinel_quasar(device));
+        }
+        return;
+    }
     unit_tests::compute::compute_kernel_sentinel::ComputeKernelSentinelTestConfig test_config = {
         .num_tiles = 1, .fp32_dest_acc_en = false, .dst_full_sync_en = false};
 

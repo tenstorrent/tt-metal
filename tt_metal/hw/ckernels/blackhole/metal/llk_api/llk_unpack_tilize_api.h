@@ -16,7 +16,7 @@
 // Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/). They take
 // already-resolved scalar format/geometry (+ the runtime base address for the op); the per-source
 // prologue (resolving these from a CB id, or from an MemDescriptor) lives in the callers.
-inline void llk_unpack_tilize_init_impl(
+__attribute__((always_inline)) inline void llk_unpack_tilize_init_impl(
     const std::uint32_t src_format,
     const std::uint32_t dst_format,
     const std::uint32_t ct_dim,
@@ -34,7 +34,7 @@ inline void llk_unpack_tilize_init_impl(
     _llk_unpack_tilize_init_(src_format, dst_format, ct_dim, face_r_dim, narrow_tile, num_faces);
 }
 
-inline void llk_unpack_tilize_impl(
+__attribute__((always_inline)) inline void llk_unpack_tilize_impl(
     const std::uint32_t base_address,
     const std::uint32_t tile_index,
     const std::uint32_t src_format,
@@ -63,7 +63,8 @@ inline void llk_unpack_tilize_impl(
  * @param operand Input circular buffer / operand index.
  * @param ct_dim  Number of tiles along the column (tilize block width).
  */
-inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint32_t ct_dim) {
+__attribute__((always_inline)) inline void llk_unpack_tilize_init(
+    const std::uint32_t operand, const std::uint32_t ct_dim) {
     const std::uint32_t operand_id = get_operand_id(operand);
     llk_unpack_tilize_init_impl(
         unpack_src_format[operand_id],
@@ -108,7 +109,7 @@ inline void llk_unpack_tilize_uninit(const std::uint32_t operand) {
  * @param operand    Input circular buffer / operand index.
  * @param tile_index Tile index within the input to tilize.
  */
-inline void llk_unpack_tilize(std::uint32_t operand, std::uint32_t tile_index) {
+__attribute__((always_inline)) inline void llk_unpack_tilize(std::uint32_t operand, std::uint32_t tile_index) {
     std::uint32_t operand_id = get_operand_id(operand);
     std::uint32_t base_address =
         get_local_cb_interface(operand_id).fifo_rd_ptr - 1;  // Remove header size added by descriptor
@@ -130,7 +131,8 @@ inline void llk_unpack_tilize(std::uint32_t operand, std::uint32_t tile_index) {
  * @param block_c_tiles    Number of column tiles in the block.
  * @param input_tile_index Starting tile index within the input (defaults to 0).
  */
-inline void llk_unpack_tilize_block(std::uint32_t operand, std::uint32_t block_c_tiles, std::uint32_t input_tile_index = 0) {
+__attribute__((always_inline)) inline void llk_unpack_tilize_block(
+    std::uint32_t operand, std::uint32_t block_c_tiles, std::uint32_t input_tile_index = 0) {
     // Not sure if input_tile_index can be arbitrary but it works for moving across rows of files,
     // i.e. input_tile_index % block_c_tiles == 0
     const std::uint32_t tile_r_dim = get_operand_tile_r_dim(get_operand_id(operand));
@@ -272,6 +274,9 @@ inline void llk_unpack_tilizeA_B(
 /**
  * Unpack and tilize a block of srcA column tiles against srcB by repeatedly calling
  * llk_unpack_tilizeA_B.
+ *
+ * On Blackhole this sets one dvalid per tile, so pair it only with reduce consumers and not with a consumer
+ * that waits for every face, such as eltwise binary.
  *
  * @tparam neginf_srcA      Initialize srcA padding with negative infinity (for reduce-max).
  * @tparam reload_srcB      Whether srcB is reloaded each iteration.

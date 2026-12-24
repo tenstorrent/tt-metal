@@ -32,8 +32,8 @@
 #include "llk_math_reduce_api.h"
 // SFPU op kernels invoked directly via the unary macros below. The macros
 // themselves come from llk_math_eltwise_unary_sfpu_macros.h. The Quasar
-// branch below includes the subset Quasar implements (Quasar has no signbit,
-// unary max/min or pack-thread SFPU).
+// branch below includes the subset Quasar implements (Quasar has no pack-thread
+// SFPU).
 #include "ckernel_sfpu_sigmoid.h"
 #include "ckernel_sfpu_silu.h"
 #include "ckernel_sfpu_log.h"
@@ -57,7 +57,9 @@
 #include "ckernel_sfpu_square.h"
 // Ported SFPI kernels behind the log, abs, sign, tiled_prod, power, exp2, heaviside, expm1,
 // add_top_row and alt_complex_rotate90 entry points below.
+// Codegen SFPU kernels behind the signbit (SFPLOADMACRO, SFPI fallback) and unary max/min entry points.
 #include "ckernel_sfpu_log.h"
+#include "ckernel_sfpu_signbit.h"
 #include "ckernel_sfpu_abs.h"
 #include "ckernel_sfpu_sign.h"
 #include "ckernel_sfpu_tiled_prod.h"
@@ -67,6 +69,7 @@
 #include "ckernel_sfpu_expm1.h"
 #include "ckernel_sfpu_add_top_row.h"
 #include "ckernel_sfpu_alt_complex_rotate90.h"
+#include "llk_math_unary_max_min_sfpu_entry.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "ckernel_sfpu_binary.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
@@ -98,15 +101,20 @@
 #define PACK(...)
 #endif
 
+// Quasar SFPU thread (TRISC3). Expands to nothing on the other three threads.
+#if defined(ARCH_QUASAR) && defined(TRISC_ISOLATE_SFPU)
+#define SFPU(...) __VA_ARGS__
+#else
+#define SFPU(...)
+#endif
+
 #ifdef TRISC_UNPACK
 #include "llk_unpack_common_api.h"
 #include "llk_unpack_AB_matmul_api.h"
 #include "llk_unpack_A_api.h"
 #ifndef ARCH_QUASAR
 #include "llk_unpack_AB_api.h"
-#include "llk_unpack_reduce_api.h"
 #include "llk_unpack_tilize_api.h"
-#include "llk_unpack_untilize_api.h"
 #endif
 #include "llk_io_unpack.h"
 #define UNPACK(...) __VA_ARGS__
@@ -136,23 +144,39 @@ ALWI void sigmoid_tile_init() {
  * acquired state via *acquire_dst* call. This call is blocking and is only
  * available on the compute engine.
  *
+ * Call sigmoid_tile_init immediately before: another SFPU op's init in between overwrites the programmable
+ * constants (vConstFloatPrgm0..2) this op reads. On Quasar the op reads no programmable constants; the init
+ * programs SFPLOADMACRO sequence 0, macro templates 4 and 5 and MACRO_CTRL, which the signbit and exp inits
+ * overwrite.
+ *
  * Return value: None
+ *
+ * | Template Parameter  | Description                                                    | Type       | Valid Range      | Default |
+ * |---------------------|----------------------------------------------------------------|------------|------------------|---------|
+ * | vec_mode            | The faces to compute                                           | VectorMode | R, C, RC         | RC      |
+ * | fast_and_approx     | Enable approximate mode                                        | bool       | true, false      | false   |
+ * | is_fp32_dest_acc_en | Whether DST holds 32-bit data                                  | bool       | true, false      | DST_ACCUM_MODE |
+ * | iterations          | Number of iterations over 32-SFPU lanes to run (8 = whole face)| int        | Positive integer | 8       |
  *
  * | Argument        | Description                                                                | Type     | Valid Range                                           | Required |
  * |-----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | idst            | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
  */
 // clang-format on
-template <VectorMode vec_mode = VectorMode::RC, bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <
+    VectorMode vec_mode = VectorMode::RC,
+    bool fast_and_approx = false,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    int iterations = 8>
 ALWI void sigmoid_tile(uint32_t idst) {
 #ifdef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_sigmoid, (8 /*ITERATIONS*/), idst, vec_mode));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_sigmoid, (iterations), idst, vec_mode));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sigmoid,
-        (fast_and_approx, is_fp32_dest_acc_en, 8 /* ITERATIONS */),
+        (fast_and_approx, is_fp32_dest_acc_en, iterations),
         idst,
         vec_mode));
 #endif
@@ -165,6 +189,9 @@ ALWI void sigmoid_tile(uint32_t idst) {
  * Silu[x] = x*Sigmoid[x]
  *
  * Ref: https://pytorch.org/docs/stable/generated/torch.nn.SiLU.html?highlight=silu#torch.nn.SiLU
+ *
+ * Call silu_tile_init immediately before. On Quasar the init programs SFPLOADMACRO sequence 0, macro templates 4 and
+ * 5 and MACRO_CTRL, which another SFPU op's init (signbit, exp) in between overwrites.
  *
  * Return value: None
  *
@@ -252,17 +279,29 @@ ALWI void tanh_tile(uint32_t idst) {
  *
  * Return value: None
  *
+ * | Template Parameter  | Description                                                    | Type       | Valid Range                  | Default |
+ * |---------------------|----------------------------------------------------------------|------------|------------------------------|---------|
+ * | is_fp32_dest_acc_en | Whether DST holds 32-bit data                                  | bool       | true, false                  | DST_ACCUM_MODE |
+ * | vec_mode            | The faces to compute (Quasar: RC only)                         | VectorMode | R, C, RC                     | RC      |
+ * | iterations          | Number of iterations over 32-SFPU lanes to run (8 = whole face)| int        | Even positive integer (Quasar: 8) | 8 |
+ *
  * | Argument        | Description                                                                | Type     | Valid Range                                           | Required |
  * |-----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | idst            | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, VectorMode vec_mode = VectorMode::RC, int iterations = 8>
 ALWI void square_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_square, (APPROX, is_fp32_dest_acc_en), idst, VectorMode::RC));
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        calculate_square,
+        (APPROX, is_fp32_dest_acc_en, iterations),
+        idst,
+        vec_mode));
 #else
+    static_assert(vec_mode == VectorMode::RC && iterations == 8, "Quasar square_tile computes whole tiles only");
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_square, (SFPU_ITERATIONS), idst, VectorMode::RC));
 #endif
 }
@@ -372,7 +411,7 @@ ALWI void log_with_base_tile(uint32_t idst, uint32_t base_scale) {
         base_scale));
 }
 
-#ifndef ARCH_QUASAR  // pack-thread SFPU and signbit are BH/WH only
+#ifndef ARCH_QUASAR  // pack-thread SFPU is BH/WH only
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tanh_tile_init_pack() {
     PACK(SFPU_UNARY_INIT_FN(tanh, sfpu::tanh_init, (fast_and_approx, is_fp32_dest_acc_en)));
@@ -388,6 +427,8 @@ ALWI void tanh_tile_pack(uint32_t idst) {
         idst,
         VectorMode::RC));
 }
+
+#endif  // !ARCH_QUASAR
 
 /**
  * Please refer to documentation for any_init.
@@ -411,6 +452,19 @@ ALWI void signbit_tile_init() {
  */
 // clang-format on
 ALWI void signbit_tile(uint32_t idst) {
+    // Where the architecture's kernel supports it (ckernel::sfpu::signbit_whole_tile), one kernel call covers the
+    // whole tile: the Dest step of each row's SFPLOADMACRO carries across the faces, and the SFPNOPs behind the
+    // last row are issued once per tile.
+    MATH(if constexpr (ckernel::sfpu::signbit_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_signbit,
+            (APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_signbit, (APPROX, 8 /* ITERATIONS */), idst, VectorMode::RC));
 }
@@ -437,11 +491,20 @@ ALWI void signbit_tile_int32_init() {
  */
 // clang-format on
 ALWI void signbit_tile_int32(uint32_t idst) {
+    // One kernel call for the whole tile where the kernel supports it, as in signbit_tile.
+    MATH(if constexpr (ckernel::sfpu::signbit_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_signbit_int32,
+            (APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_signbit_int32, (APPROX, 8 /* ITERATIONS */), idst, VectorMode::RC));
 }
-
-#endif  // !ARCH_QUASAR
 
 // clang-format off
 /**
@@ -458,7 +521,18 @@ ALWI void signbit_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void abs_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs, (APPROX), idst, VectorMode::RC));
+    MATH(if constexpr (ckernel::sfpu::abs_bf16_whole_tile && !DST_ACCUM_MODE) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_abs,
+            (APPROX, 32 /*ITERATIONS*/, DST_ACCUM_MODE),
+            idst,
+            VectorMode::None);
+        return;
+    });
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs, (APPROX, 8, DST_ACCUM_MODE), idst, VectorMode::RC));
 }
 
 /**
@@ -474,6 +548,10 @@ ALWI void abs_tile_init() { MATH(SFPU_UNARY_INIT(abs)); }
  * available on the compute engine.
  *
  * Note: This version of the function is for int32 datatype
+ *
+ * On Wormhole, this operation records replay slots 0-2 and relies on the
+ * ADDR_MOD_6 programmed by *abs_tile_init*. Callers sharing the replay buffer
+ * with other SFPU operations must reinitialize it as needed.
  *
  * Return value: None
  *
@@ -525,7 +603,7 @@ ALWI void sign_tile_init() { MATH(SFPU_UNARY_INIT(sign)); }
  */
 // clang-format on
 ALWI void tiled_prod_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_tiled_prod, (APPROX), idst, VectorMode::RC));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_tiled_prod, (APPROX), idst, VectorMode::RC_custom));
 }
 
 /**
@@ -619,6 +697,16 @@ ALWI void power_iterative_tile_init() { MATH(SFPU_UNARY_INIT(power)); }
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void exp2_tile(uint32_t idst) {
+    MATH(if constexpr (ckernel::sfpu::exp2_bf16_whole_tile && !is_fp32_dest_acc_en) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            is_fp32_dest_acc_en,
+            calculate_exp2,
+            (true /* APPROXIMATE */, is_fp32_dest_acc_en, 32 /*ITERATIONS*/),
+            idst,
+            VectorMode::None);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -671,20 +759,27 @@ ALWI void heaviside_tile_init() { MATH(SFPU_UNARY_INIT(heaviside)); }
  *
  * Return value: None
  *
+ * | Template Parameter  | Description                                    | Type | Valid Range      | Default        |
+ * |---------------------|------------------------------------------------|------|------------------|----------------|
+ * | approx              | Enable approximate mode.                       | bool | true, false      | false          |
+ * | is_fp32_dest_acc_en | DST holds FP32 values.                         | bool | true, false      | DST_ACCUM_MODE |
+ * | iterations          | Number of iterations over 32-SFPU lanes to run | int  | Positive integer | 8              |
+ *
  * | Argument        | Description                                                                | Type     | Valid Range                                           | Required |
  * |-----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | idst            | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | vector_mode     | Specifies the vector mode for computation (default: VectorMode::RC)        | VectorMode | Subject to specific hardware/kernel limits          | False    |
  */
 // clang-format on
-template <bool approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void expm1_tile(uint32_t idst) {
+template <bool approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int iterations = 8>
+ALWI void expm1_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_expm1,
-        (approx, is_fp32_dest_acc_en, 8 /* ITERATIONS */),
+        (approx, is_fp32_dest_acc_en, iterations),
         idst,
-        VectorMode::RC));
+        vector_mode));
 }
 
 /**
@@ -710,7 +805,7 @@ ALWI void silu_tile_init_pack() { PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init,
 
 #endif  // !ARCH_QUASAR
 
-// Formats the SFPU reduce kernel implements on this arch. Mirrors is_supported_reduce_format() in the
+// Formats the SFPU reduce kernel implements on this arch, overall and for PROD. Mirrors the format checks in the
 // arch's ckernel_sfpu_reduce.h, which is only included on the MATH TRISC and so cannot be used here.
 #ifdef ARCH_QUASAR
 #define SFPU_REDUCE_SUPPORTED_FORMATS "Float32, Float16_b, Float16, Int32"
@@ -718,35 +813,44 @@ constexpr bool sfpu_reduce_format_supported(DataFormat format) {
     return format == DataFormat::Float32 || format == DataFormat::Float16_b || format == DataFormat::Float16 ||
            format == DataFormat::Int32;
 }
+#define SFPU_REDUCE_PROD_SUPPORTED_FORMATS "Float32, Float16_b, Float16"
+constexpr bool sfpu_reduce_prod_format_supported(DataFormat format) {
+    return format == DataFormat::Float32 || format == DataFormat::Float16_b || format == DataFormat::Float16;
+}
 #else
 #define SFPU_REDUCE_SUPPORTED_FORMATS "Float32, Int32, UInt32, UInt16, Float16_b"
 constexpr bool sfpu_reduce_format_supported(DataFormat format) {
     return format == DataFormat::Float32 || format == DataFormat::Int32 || format == DataFormat::UInt32 ||
            format == DataFormat::UInt16 || format == DataFormat::Float16_b;
 }
+#define SFPU_REDUCE_PROD_SUPPORTED_FORMATS "Float32, Float16_b"
+constexpr bool sfpu_reduce_prod_format_supported(DataFormat format) {
+    return format == DataFormat::Float32 || format == DataFormat::Float16_b;
+}
 #endif
 
 // clang-format off
 /**
- * Performs reduce operation (sum, average, max, min) on a 32x32 tile for column reduction and multiple tiles for row reduction, placing output values into the first row.
+ * Performs reduce operation (sum, average, max, min, product) on a 32x32 tile for column and scalar reduction and multiple tiles for row reduction, placing output values into the first row (column), first column (row) or element [0][0] (scalar).
  * The DST register buffer must be in acquired state via *acquire_dst* call. This call is blocking and is only
  * available on the compute engine.
  *
  * Only 32x32 tile dimensions are supported
  *  - This kernel is optimized for 32x32 tile dimensions and uses VectorMode::RC_custom for customized reduction
- *  - Column reduction (REDUCE_COL) is supported for all pool types; row reduction (REDUCE_ROW) is supported for SUM, MAX and MIN only.
- *  - REDUCE_COL operates on a single tile only (ct_dim = 1, rt_dim = 1).
+ *  - Column reduction (REDUCE_COL) is supported for SUM, AVG, MAX and MIN; row reduction (REDUCE_ROW) is supported for SUM, MAX and MIN only.
+ *  - Scalar reduction (REDUCE_SCALAR) is supported for PROD only, on float formats, and multiplies all 1024 values of the tile.
+ *  - REDUCE_COL and REDUCE_SCALAR operate on a single tile only (ct_dim = 1, rt_dim = 1).
  *  - REDUCE_ROW supports multiple tiles: ct_dim and rt_dim specify the tile block dimensions to reduce over.
  *  - Int32 SUM and AVG accumulate modulo 2^32: a sum that leaves the Int32 range wraps silently.
  *
  * | Argument        | Description                                                                     | Type      | Valid Range
  * |-----------------|---------------------------------------------------------------------------------|-----------|-------------------------------------------------------
- * | pool_type       | The type of reduction operation                                                 | PoolType  | SUM, AVG, MAX, MIN
- * | format          | The data format for the reduction operation                                     | DataFormat| WH/BH: Float32, Int32, UInt32, UInt16, Float16_b. Quasar: Float32, Float16_b, Float16, Int32
- * | reduce_dim      | The reduction dimension                                                         | ReduceDim | REDUCE_COL or REDUCE_ROW (REDUCE_ROW only for SUM, MAX and MIN)
+ * | pool_type       | The type of reduction operation                                                 | PoolType  | SUM, AVG, MAX, MIN, PROD
+ * | format          | The data format for the reduction operation                                     | DataFormat| WH/BH: Float32, Int32, UInt32, UInt16, Float16_b. Quasar: Float32, Float16_b, Float16, Int32. PROD: float formats only
+ * | reduce_dim      | The reduction dimension                                                         | ReduceDim | REDUCE_COL, REDUCE_ROW (SUM, MAX and MIN only) or REDUCE_SCALAR (PROD only)
  * | idst            | The index of the tile in DST register containing the data to be reduced         | uint32_t  | Must be less than the size of the DST register buffer
- * | ct_dim          | Tile dimension along columns (runtime); must be 1 when reduce_dim is REDUCE_COL | uint32_t  | >= 1; default 1
- * | rt_dim          | Tile dimension along rows (runtime); must be 1 when reduce_dim is REDUCE_COL    | uint32_t  | >= 1; default 1
+ * | ct_dim          | Tile dimension along columns (runtime); must be 1 unless reduce_dim is REDUCE_ROW | uint32_t  | >= 1; default 1
+ * | rt_dim          | Tile dimension along rows (runtime); must be 1 unless reduce_dim is REDUCE_ROW    | uint32_t  | >= 1; default 1
  */
 // clang-format on
 template <
@@ -756,18 +860,22 @@ template <
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
     static_assert(
-        reduce_dim == ReduceDim::REDUCE_COL ||
-            (reduce_dim == ReduceDim::REDUCE_ROW &&
-             (pool_type == PoolType::SUM || pool_type == PoolType::MAX || pool_type == PoolType::MIN)),
-        "Only column reduction (REDUCE_COL) is supported for all pool types; row reduction (REDUCE_ROW) is only "
-        "supported for SUM, MAX and MIN");
+        (pool_type == PoolType::PROD) == (reduce_dim == ReduceDim::REDUCE_SCALAR),
+        "PROD reduces the whole tile (REDUCE_SCALAR only), and REDUCE_SCALAR is supported for PROD only");
+    static_assert(
+        reduce_dim != ReduceDim::REDUCE_ROW ||
+            (pool_type == PoolType::SUM || pool_type == PoolType::MAX || pool_type == PoolType::MIN),
+        "Row reduction (REDUCE_ROW) is only supported for SUM, MAX and MIN");
     static_assert(
         sfpu_reduce_format_supported(format),
         "Unsupported data format. Supported formats: " SFPU_REDUCE_SUPPORTED_FORMATS);
     static_assert(
         pool_type == PoolType::SUM || pool_type == PoolType::AVG || pool_type == PoolType::MAX ||
-            pool_type == PoolType::MIN,
-        "Unsupported pool type. Supported pool types: SUM, AVG, MAX, MIN");
+            pool_type == PoolType::MIN || pool_type == PoolType::PROD,
+        "Unsupported pool type. Supported pool types: SUM, AVG, MAX, MIN, PROD");
+    static_assert(
+        pool_type != PoolType::PROD || sfpu_reduce_prod_format_supported(format),
+        "Unsupported data format for PROD. Supported formats: " SFPU_REDUCE_PROD_SUPPORTED_FORMATS);
 
     // This kernel is optimized for 32x32 tiles and uses RC_custom vector mode for custom reduction
 #ifdef ARCH_QUASAR
@@ -798,20 +906,23 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
 /**
  * @brief Initialization for SFPU reduce kernel.
  *        Must be called before sfpu_reduce() to set up the necessary configurations for reduction operations.
- *        The same init is used for both REDUCE_COL and REDUCE_ROW; it does not take tile dimensions.
- * @tparam pool_type The reduction operation, currently supported: (SUM, AVG, MAX, MIN)
+ *        The same init is used for every reduce_dim; it does not take tile dimensions.
+ * @tparam pool_type The reduction operation, currently supported: (SUM, AVG, MAX, MIN, PROD)
  * @tparam format The data format. WH/BH: Float32, Int32, UInt32, UInt16, Float16_b.
- *                Quasar: Float32, Float16_b, Float16, Int32.
+ *                Quasar: Float32, Float16_b, Float16, Int32. PROD: float formats only.
  */
 template <PoolType pool_type, DataFormat format, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sfpu_reduce_init() {
     static_assert(
         pool_type == PoolType::SUM || pool_type == PoolType::AVG || pool_type == PoolType::MAX ||
-            pool_type == PoolType::MIN,
-        "Unsupported pool type. Supported pool types: SUM, AVG, MAX, MIN");
+            pool_type == PoolType::MIN || pool_type == PoolType::PROD,
+        "Unsupported pool type. Supported pool types: SUM, AVG, MAX, MIN, PROD");
     static_assert(
         sfpu_reduce_format_supported(format),
         "Unsupported data format. Supported formats: " SFPU_REDUCE_SUPPORTED_FORMATS);
+    static_assert(
+        pool_type != PoolType::PROD || sfpu_reduce_prod_format_supported(format),
+        "Unsupported data format for PROD. Supported formats: " SFPU_REDUCE_PROD_SUPPORTED_FORMATS);
 
     MATH(SFPU_UNARY_INIT_FN_ARGS(
         reduce, sfpu::init_reduce, (pool_type, format, is_fp32_dest_acc_en), 1 /* block_ct_dim */));
@@ -875,6 +986,9 @@ ALWI void max_reduce_with_indices_init() {
  *
  * Only 32x32 tile dimensions are supported.
  * All tile indices must reference valid tiles within the DST register.
+ * Int32 assumes a native Int32 tile brought into DST by unpack-to-dest (a two's-complement word). A
+ * sign-magnitude DST, as produced by promoting an Int8 tile through the FPU with a 32-bit DST, is only
+ * correct for non-negative values.
  *
  * | Argument        | Description                                                              | Type      | Valid Range                                           | Required |
  * |-----------------|--------------------------------------------------------------------------|-----------|-------------------------------------------------------|----------|
@@ -906,16 +1020,16 @@ ALWI void sfpu_add_top_row(uint32_t dst_tile_0, uint32_t dst_tile_1, uint32_t ds
  */
 ALWI void sfpu_add_top_row_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(add_top_row, sfpu::init_add_top_row))); }
 
-#ifndef ARCH_QUASAR  // BH/WH-only ops below
+#ifndef ARCH_QUASAR  // debug halt and Dest readback are BH/WH only
 /**
  * Pauses the cores so that the debug interface can be used to inspect the value of the registers.
  *
  * Return value: None
  */
 ALWI void dbg_halt() {
-    PACK(dbg_thread_halt<PackThreadId>());
-    UNPACK(dbg_thread_halt<UnpackThreadId>());
-    MATH(dbg_thread_halt<MathThreadId>());
+    PACK(dbg_thread_halt<ThreadId::PackThreadId>());
+    UNPACK(dbg_thread_halt<ThreadId::UnpackThreadId>());
+    MATH(dbg_thread_halt<ThreadId::MathThreadId>());
 }
 
 /**
@@ -924,9 +1038,9 @@ ALWI void dbg_halt() {
  * Return value: None
  */
 ALWI void dbg_unhalt() {
-    PACK(dbg_thread_unhalt<PackThreadId>());
-    UNPACK(dbg_thread_unhalt<UnpackThreadId>());
-    MATH(dbg_thread_unhalt<MathThreadId>());
+    PACK(dbg_thread_unhalt<ThreadId::PackThreadId>());
+    UNPACK(dbg_thread_unhalt<ThreadId::UnpackThreadId>());
+    MATH(dbg_thread_unhalt<ThreadId::MathThreadId>());
 }
 
 // clang-format off
@@ -944,6 +1058,8 @@ ALWI void dbg_unhalt() {
 ALWI void dbg_read_dest_acc_row(int row_addr, uint32_t* rd_data) {
     MATH((dbg_get_array_row(dbg_array_id::DEST, row_addr, rd_data)));
 }
+
+#endif  // !ARCH_QUASAR
 
 // unary_max : if x > value --> x, else value
 // clang-format off
@@ -979,6 +1095,18 @@ ALWI void unary_max_int32_tile_init() {
     MATH(SFPU_UNARY_INIT_FN(unary_max_int32, sfpu::unary_max_min_int32_init, (true /* IS_MAX */, false /* IS_UINT */)));
 }
 
+#ifdef ARCH_QUASAR
+// Quasar has no UInt32 data format. The wrappers are templates so the static_assert fires only when called.
+template <bool quasar_unsupported = false>
+ALWI void unary_max_uint32_tile([[maybe_unused]] uint32_t idst, [[maybe_unused]] uint32_t param0) {
+    static_assert(quasar_unsupported, "unary_max_uint32_tile is not supported on Quasar");
+}
+
+template <bool quasar_unsupported = false>
+ALWI void unary_max_uint32_tile_init() {
+    static_assert(quasar_unsupported, "unary_max_uint32_tile_init is not supported on Quasar");
+}
+#else
 // unary_max : if x > value --> x, else value
 // clang-format off
 /**
@@ -1012,6 +1140,7 @@ ALWI void unary_max_uint32_tile(uint32_t idst, uint32_t param0) {
 ALWI void unary_max_uint32_tile_init() {
     MATH(SFPU_UNARY_INIT_FN(unary_max_uint32, sfpu::unary_max_min_int32_init, (true /* IS_MAX */, true /* IS_UINT */)));
 }
+#endif  // !ARCH_QUASAR
 
 // unary_max : if x > value --> x, else value
 // clang-format off
@@ -1045,8 +1174,6 @@ ALWI void unary_max_tile(uint32_t idst, uint32_t param0) {
  */
 ALWI void unary_max_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_max, sfpu::unary_max_min_init, (true /* IS_MAX */))); }
 
-#endif  // !ARCH_QUASAR
-
 // clang-format off
 /**
  * Treats pairs of numbers as complex numbers and rotates them 90 degrees
@@ -1071,8 +1198,6 @@ ALWI void alt_complex_rotate90_tile(uint32_t idst) {
  * Please refer to documentation for any_init.
  */
 ALWI void alt_complex_rotate90_tile_init() { MATH(SFPU_UNARY_INIT(alt_complex_rotate90)); }
-
-#ifndef ARCH_QUASAR  // BH/WH-only ops below
 
 // unary_min : if x < value --> x, else value
 // clang-format off
@@ -1109,6 +1234,18 @@ ALWI void unary_min_int32_tile_init() {
         SFPU_UNARY_INIT_FN(unary_min_int32, sfpu::unary_max_min_int32_init, (false /* IS_MAX */, false /* IS_UINT */)));
 }
 
+#ifdef ARCH_QUASAR
+// Quasar has no UInt32 data format. The wrappers are templates so the static_assert fires only when called.
+template <bool quasar_unsupported = false>
+ALWI void unary_min_uint32_tile([[maybe_unused]] uint32_t idst, [[maybe_unused]] uint32_t param0) {
+    static_assert(quasar_unsupported, "unary_min_uint32_tile is not supported on Quasar");
+}
+
+template <bool quasar_unsupported = false>
+ALWI void unary_min_uint32_tile_init() {
+    static_assert(quasar_unsupported, "unary_min_uint32_tile_init is not supported on Quasar");
+}
+#else
 // unary_min : if x < value --> x, else value
 // clang-format off
 /**
@@ -1143,6 +1280,7 @@ ALWI void unary_min_uint32_tile_init() {
     MATH(
         SFPU_UNARY_INIT_FN(unary_min_uint32, sfpu::unary_max_min_int32_init, (false /* IS_MAX */, true /* IS_UINT */)));
 }
+#endif  // !ARCH_QUASAR
 
 // unary_min : if x < value --> x, else value
 // clang-format off
@@ -1196,8 +1334,6 @@ ALWI uint32_t get_compute_special_value_flags_sfpu(uint32_t special_value_flags_
 }
 
 ALWI void clear_compute_special_value_flags() { MATH((llk_math_clear_compute_special_value_flags())); }
-#endif
-
 #endif
 
 }  // namespace ckernel

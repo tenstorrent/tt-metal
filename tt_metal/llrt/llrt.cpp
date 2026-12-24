@@ -6,12 +6,16 @@
 #include <fmt/base.h>
 #include <fmt/ranges.h>
 #include <tt-logger/tt-logger.hpp>
+#include <elf.h>
 #include <unistd.h>
+#include <array>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -19,19 +23,21 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "hal.hpp"
+#include "llrt/hal.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include <impl/debug/watcher_server.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include "hal_types.hpp"
+#include <internal/l1_ecc_halt.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "llrt/hal_types.hpp"
+#include "internal/tt-1xx/blackhole/eth_fw_api.h"
 #include "llrt.hpp"
 #include "binary_metadata.hpp"
 #include "tt_elffile.hpp"
-#include "zone_meta.hpp"
-#include <umd/device/driver_atomics.hpp>
-#include <umd/device/types/core_coordinates.hpp>
+#include "observability_event_meta.hpp"
+#include <tt-umd/driver_atomics.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
 #include <llrt/tt_cluster.hpp>
 
 // llrt = lower-level runtime
@@ -77,17 +83,29 @@ const CachedBinary& get_cached_binary(
     if (inserted) {
         // We're the first with PATH. Create and insert.
         lock.unlock();
+        ll_api::ElfFile elf;
+#ifdef TT_METAL_USE_EMULE
+        // An emulated kernel's binary is the host shared object the emulator runs: only its metadata is read. The
+        // binary says which it is, so a mock or silicon context next to an emulated one keeps its device images.
+        if (ll_api::ElfFile::IsHostSharedObject(path)) {
+            elf.ReadSections(path);
+            auto* mutable_ptr = new CachedBinary{.image = {}, .metadata = ll_api::parse_binary_metadata(elf)};
+            lock.lock();
+            slot->second = decltype(slot->second)(mutable_ptr);
+            cache.cvar.notify_all();
+            return *mutable_ptr;
+        }
+#endif
         // Single ELF open: harvest metadata from the pristine ELF first (from_elf may transform it in
         // place for XIP), then pack the device image.
-        ll_api::ElfFile elf;
         elf.ReadImage(path);
         ll_api::BinaryMetadata metadata = ll_api::parse_binary_metadata(elf);
         // Every device-executed image, kernel or firmware, passes through here before it can run, so
-        // harvesting .tt_zone_meta registers a zone's name strictly before that zone can reach the host.
-        // Not gated on the streaming profiler: only ELFs built with PROFILE_STREAMING (part of the JIT build key)
-        // carry .tt_zone_meta, and ingest_elf returns immediately for the rest. Must run before from_elf, which may
-        // XIP-transform the ELF in place.
-        ZoneMetaRegistry::instance().ingest_elf(elf, path);
+        // harvesting .tt_event_descriptor_meta registers an event's name strictly before that event can reach the
+        // host. Not gated on the streaming profiler: only ELFs built with PROFILE_STREAMING (part of the JIT build key)
+        // carry .tt_event_descriptor_meta, and ingest_elf returns immediately for the rest. Must run before
+        // from_elf, which may XIP-transform the ELF in place.
+        ObservabilityEventMetaRegistry::instance().ingest_elf(elf, path);
         ll_api::memory image = ll_api::memory::from_elf(elf, path, loading);
         if (update_callback) {
             update_callback(image);
@@ -107,7 +125,8 @@ const CachedBinary& get_cached_binary(
             cache.cvar.wait(lock, [=] { return bool(slot->second); });
         }
         ptr = slot->second.get();
-        TT_ASSERT(ptr->image.get_loading() == loading);
+        // A metadata-only entry (an emulated kernel's host binary) has no device image, so no loading mode.
+        TT_ASSERT(ptr->image.num_spans() == 0 || ptr->image.get_loading() == loading);
     }
 
     return *ptr;
@@ -184,8 +203,14 @@ void send_reset_go_signal(
     cluster.write_core_immediate(
         reset_msg.data(), reset_msg.size(), {static_cast<size_t>(chip), virtual_core}, go_signal_addr);
     cluster.l1_barrier(chip);
-    uint64_t go_message_index_addr = hal.get_dev_noc_addr(dispatch_core_type, tt_metal::HalL1MemAddrType::GO_MSG_INDEX);
+    // The reset is in slot 0 of row 0. Point the core there: it may be waiting on another launch message slot or row
+    // after fast dispatch.
     uint32_t zero = 0;
+    uint64_t launch_msg_rd_ptr_addr =
+        hal.get_dev_noc_addr(dispatch_core_type, tt_metal::HalL1MemAddrType::LAUNCH_MSG_BUFFER_RD_PTR);
+    cluster.write_core_immediate(
+        &zero, sizeof(uint32_t), {static_cast<size_t>(chip), virtual_core}, launch_msg_rd_ptr_addr);
+    uint64_t go_message_index_addr = hal.get_dev_noc_addr(dispatch_core_type, tt_metal::HalL1MemAddrType::GO_MSG_INDEX);
     cluster.write_core_immediate(
         &zero, sizeof(uint32_t), {static_cast<size_t>(chip), virtual_core}, go_message_index_addr);
 }
@@ -316,6 +341,92 @@ void write_binary_to_address(
     });
 }
 
+std::string eth_fw_stage_to_string(uint32_t stage) {
+    switch (stage) {
+        case ETH_FW_STAGE_UNKNOWN: return "UNKNOWN";
+        case ETH_FW_STAGE_BASE_FW: return "BASE_FW";
+        case ETH_FW_STAGE_FW_INIT: return "APP_FW_INIT";
+        case ETH_FW_STAGE_FW_LOOP: return "APP_FW";
+        case ETH_FW_STAGE_KERNEL: return "KERNEL";
+        case ETH_FW_STAGE_BASE_INIT: return "BASE_INIT";
+        case ETH_FW_STAGE_BASE_MSG: return "BASE_MSG";
+        case ETH_FW_STAGE_API_REQUEST: return "API_REQUEST";
+        default: break;
+    }
+    // Unrecognized value: render the packed ASCII bytes (if printable) alongside the raw hex.
+    std::string ascii;
+    for (int i = 0; i < 4; i++) {
+        char c = static_cast<char>((stage >> (8 * i)) & 0xff);
+        ascii += (std::isprint(static_cast<unsigned char>(c)) ? c : '.');
+    }
+    return fmt::format("0x{:08x} ('{}')", stage, ascii);
+}
+
+uint32_t eth_fw_stage_slot(const tt_metal::Hal& hal, tt_metal::HalProgrammableCoreType core_type, uint32_t processor) {
+    // On active eth a logical processor need not run on the erisc of the same index: in single-erisc mode it
+    // runs on erisc1, and slot 0 belongs to base FW on erisc0.
+    return core_type == tt_metal::HalProgrammableCoreType::ACTIVE_ETH ? hal.get_active_eth_physical_erisc(processor)
+                                                                      : processor;
+}
+
+std::vector<uint32_t> read_eth_fw_stage_slots(
+    const tt_metal::Hal& hal,
+    const tt::Cluster& cluster,
+    ChipId device_id,
+    const tt::tt_metal::CoreCoord& virtual_core,
+    tt_metal::HalProgrammableCoreType core_type) {
+    const uint32_t num_slots = hal.get_dev_size(core_type, tt_metal::HalL1MemAddrType::FW_STAGE) / sizeof(uint32_t);
+    std::vector<uint32_t> slots(num_slots, 0);
+    if (num_slots != 0) {
+        cluster.read_core(
+            slots.data(),
+            num_slots * sizeof(uint32_t),
+            tt_cxy_pair(device_id, virtual_core),
+            hal.get_dev_noc_addr(core_type, tt_metal::HalL1MemAddrType::FW_STAGE));
+    }
+    return slots;
+}
+
+std::vector<uint32_t> read_eth_fw_stages(
+    const tt_metal::Hal& hal,
+    const tt::Cluster& cluster,
+    ChipId device_id,
+    const tt::tt_metal::CoreCoord& virtual_core,
+    tt_metal::HalProgrammableCoreType core_type) {
+    const std::vector<uint32_t> slots = read_eth_fw_stage_slots(hal, cluster, device_id, virtual_core, core_type);
+    std::vector<uint32_t> stages;
+    for (uint32_t processor = 0; processor < hal.get_num_risc_processors(core_type); processor++) {
+        const uint32_t slot = eth_fw_stage_slot(hal, core_type, processor);
+        if (slot < slots.size()) {
+            stages.push_back(slots[slot]);
+        }
+    }
+    return stages;
+}
+
+std::string format_eth_fw_stage_slots(
+    const tt_metal::Hal& hal,
+    tt_metal::HalProgrammableCoreType core_type,
+    const std::vector<uint32_t>& slots,
+    std::string_view separator) {
+    if (slots.empty()) {
+        return "n/a";
+    }
+    std::vector<bool> metal_slot(slots.size(), false);
+    for (uint32_t processor = 0; processor < hal.get_num_risc_processors(core_type); processor++) {
+        if (const uint32_t slot = eth_fw_stage_slot(hal, core_type, processor); slot < slots.size()) {
+            metal_slot[slot] = true;
+        }
+    }
+    std::vector<std::string> entries;
+    entries.reserve(slots.size());
+    for (uint32_t slot = 0; slot < slots.size(); slot++) {
+        entries.push_back(
+            fmt::format("erisc{}{}={}", slot, metal_slot[slot] ? "" : "(base)", eth_fw_stage_to_string(slots[slot])));
+    }
+    return fmt::format("{}", fmt::join(entries, separator));
+}
+
 namespace internal_ {
 
 namespace {
@@ -389,12 +500,21 @@ void print_aerisc_training_status(
 
     const uint32_t heartbeat_end = read_u32(heartbeat_addr);
 
+    // Always-on eth firmware stage breadcrumbs (independent of watcher). Distinguishes whether each erisc
+    // is in base FW, Metal application FW, or a launched kernel when it stalled.
+    const std::string fw_stages = format_eth_fw_stage_slots(
+        hal,
+        tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH,
+        read_eth_fw_stage_slots(
+            hal, cluster, device_id, virtual_core, tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH));
+
     log_critical(
         tt::LogMetal,
         "Device {}: Virtual core {}, Port status: {:#x}, Retrain count: {:#x}, Rx link up: {:#x}, "
         "Train status: {:#x}, PCS status: {:#x}, SerDes reset status: {:#x}, Postcode: {:#x}, "
         "ERISC0 reset PC: {:#x}, ERISC1 reset PC: {:#x}, RISC soft reset: {:#x}, "
-        "Heartbeat start: {:#x}, Heartbeat end: {:#x}, Heartbeat changed: {}",
+        "Heartbeat start: {:#x}, Heartbeat end: {:#x}, Heartbeat changed: {}, "
+        "Eth FW stage: {}",
         device_id,
         virtual_core.str(),
         port_status,
@@ -409,7 +529,8 @@ void print_aerisc_training_status(
         risc_soft_reset,
         heartbeat_start,
         heartbeat_end,
-        heartbeat_start != heartbeat_end);
+        heartbeat_start != heartbeat_end,
+        fw_stages);
 }
 
 }  // namespace
@@ -421,9 +542,7 @@ std::optional<std::string> get_watcher_error_message_in_test_mode(
         auto& watcher = *context.watcher_server();
         if (watcher.killed_due_to_error() || !watcher.exception_message().empty()) {
             return fmt::format(
-                "Device {}: Aborting wait due to watcher error: {}",
-                device_id,
-                watcher.exception_message());
+                "Device {}: Aborting wait due to watcher error: {}", device_id, watcher.exception_message());
         }
     }
     return std::nullopt;
@@ -451,6 +570,7 @@ void wait_until_cores_done(
     auto start = std::chrono::high_resolution_clock::now();
     const auto& rtoptions = env.get_rtoptions();
     bool is_simulator = rtoptions.get_simulator_enabled();
+    const bool is_remote_device = env.get_cluster().get_associated_mmio_device(device_id) != device_id;
     // timeout_ms == 0 means infinite wait on sim; on silicon it means use configured operation timeout.
     // Callers that need a bounded wait on sim (e.g. dispatch-core teardown) pass an explicit timeout_ms > 0.
     if (timeout_ms == 0 && !is_simulator) {
@@ -458,8 +578,10 @@ void wait_until_cores_done(
             std::chrono::duration_cast<std::chrono::milliseconds>(rtoptions.get_timeout_duration_for_operations())
                 .count();
     }
+    tt::tt_metal::internal::DeviceErrorWatch error_watch(context, device_id);
     while (!not_done_phys_cores.empty()) {
         throw_if_watcher_tripped_in_test_mode(context, device_id);
+        error_watch.poll();
 
         if (timeout_ms > 0) {
             auto now = std::chrono::high_resolution_clock::now();
@@ -471,6 +593,7 @@ void wait_until_cores_done(
                 }
                 std::string cores = fmt::format("{}", fmt::join(not_done_phys_cores, ", "));
 
+                error_watch.check_now();
                 context.on_dispatch_timeout_detected();
 
                 TT_THROW(
@@ -508,7 +631,8 @@ void wait_until_cores_done(
         // Continuously polling cores here can cause other host-driven noc transactions (dprint, watcher) to drastically
         // slow down for remote devices. So when debugging with these features, add a small delay to allow other
         // host-driven transactions through.
-        if (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint)) {
+        if (is_remote_device &&
+            (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint))) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }

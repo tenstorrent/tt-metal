@@ -4,15 +4,14 @@
 
 #include "pad_tile_program_factory.hpp"
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 using ttnn::operations::data_movement::float_to_uint16;
@@ -24,7 +23,7 @@ namespace CMAKE_UNIQUE_NAMESPACE {
 const KernelSpecName READER{"reader"};
 const KernelSpecName WRITER{"writer"};
 const DFBSpecName SRC0{"src0"};  // c_0: reader produces, writer consumes (real FIFO)
-const DFBSpecName PAD{"pad"};    // c_1: writer-only scratch (fake CB -> self-loop)
+const ScratchpadSpecName PAD{"pad"};  // c_1: the pad tile, writer-private
 const TensorParamName INPUT{"input"};
 const TensorParamName OUTPUT{"output"};
 const std::string WU{"wu"};
@@ -90,12 +89,12 @@ ttnn::device_operation::ProgramArtifacts PadTileCoreProgramFactory::create_progr
             .num_entries = num_input_tiles,
             .data_format_metadata = cb_data_format,
         },
-        DataflowBufferSpec{
-            .unique_id = PAD,
-            .entry_size = single_tile_size,
-            .num_entries = num_pad_tiles,
-            .data_format_metadata = cb_data_format,
-        },
+    };
+    // The writer fills the pad tile and copies it out by address, with no FIFO ops, so it is a
+    // writer-private scratchpad: Gen2 rejects a data-movement kernel that binds a DFB as both producer
+    // and consumer.
+    Group<ScratchpadSpec> scratchpads = {
+        ScratchpadSpec{.unique_id = PAD, .size_per_node = num_pad_tiles * single_tile_size},
     };
 
     // -------- TensorParameters (was: TensorAccessorArgs + buffer-address RTAs) --------
@@ -130,9 +129,6 @@ ttnn::device_operation::ProgramArtifacts PadTileCoreProgramFactory::create_progr
         .unique_id = WRITER,
         .source = std::filesystem::path("ttnn/cpp/ttnn/operations/experimental/quasar/pad/device/kernels/dataflow/"
                                         "writer_unary_pad_dims_interleaved.cpp"),
-        // PAD is a fake/scratch CB the writer only fills and reads by base pointer.
-        // Self-loop it (PRODUCER + CONSUMER on the writer) so the validator's
-        // producer-and-consumer rule is satisfied; see METAL2_PORT_REPORT.md.
         .dfb_bindings =
             {
                 DFBBinding{
@@ -140,17 +136,8 @@ ttnn::device_operation::ProgramArtifacts PadTileCoreProgramFactory::create_progr
                     .accessor_name = "src0",
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
-                DFBBinding{
-                    .dfb_spec_name = PAD,
-                    .accessor_name = "pad",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = PAD,
-                    .accessor_name = "pad",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
             },
+        .scratchpad_bindings = {KernelSpec::ScratchpadBinding{.scratchpad_spec_name = PAD, .accessor_name = "pad"}},
         .tensor_bindings =
             {
                 TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
@@ -173,6 +160,7 @@ ttnn::device_operation::ProgramArtifacts PadTileCoreProgramFactory::create_progr
         .name = "pad_tile_single_core",
         .kernels = {reader, writer},
         .dataflow_buffers = std::move(dataflow_buffers),
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = {WorkUnitSpec{.name = WU, .kernels = {READER, WRITER}, .target_nodes = core}},
     };

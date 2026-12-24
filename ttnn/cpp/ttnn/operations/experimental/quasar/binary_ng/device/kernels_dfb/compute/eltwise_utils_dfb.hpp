@@ -20,10 +20,10 @@
 // in DST, writes the results into dfb_post. dfb_out's id is used only to briefly retarget the packer
 // at dfb_post and then restore it to dfb_out's data format. FPU variant: also reconfigures the
 // unpacker SrcA temporarily, then restores the physical-LHS format for the next pass.
-template <typename ActivationFn>
+template <typename ActivationFn, typename DFBPre, typename DFBPost>
 ALWI void preprocess_fpu_impl_dfb(
-    DataflowBuffer& dfb_pre,
-    DataflowBuffer& dfb_post,
+    DFBPre& dfb_pre,
+    DFBPost& dfb_post,
     uint32_t dfb_out_id,
     uint32_t per_core_block_size,
     ActivationFn&& process_activations) {
@@ -49,7 +49,10 @@ ALWI void preprocess_fpu_impl_dfb(
     tile_regs_acquire();
     for (uint32_t i = 0; i < per_core_block_size; ++i) {
         copy_init(dfb_pre_id);
+        // One loan per tile: the activation works on Dest from MATH, so it cannot run under the loan.
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         copy_tile(dfb_pre_id, i, i);
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         process_activations(i);
     }
     tile_regs_commit();

@@ -25,7 +25,7 @@ struct MatmulDeviceOperation {
         MatmulMultiCoreProgramFactory,
         MatmulMultiCoreReuseOptimizedProgramFactory,
         MatmulMultiCoreReuseMcast1DProgramFactory,
-        MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory,  // gather_in0 legacy path
+        MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory,  // GlobalCircularBuffer in1
         MatmulMultiCoreReuseMcast2DProgramFactory,
         MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory,
         MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory>;
@@ -42,6 +42,13 @@ struct MatmulDeviceOperation {
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
+    // The output's mesh label when the default label (the union of the operands' labels, each Shard keeping its dim
+    // number) would be wrong: a transposed operand, whose Shard lands on another output dim than the one it names, or
+    // operands split on their contracted dim K, whose output holds partial sums. Empty otherwise, which leaves
+    // launch() its default label. See the definition for the rules.
+    static std::vector<tt::tt_metal::TensorTopology> compute_output_topologies(
+        const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
+
     // NOTE: intentionally NOT named compute_program_hash so the device-operation framework does
     // NOT detect a custom program-cache hash (DeviceOperationWithCustomProgramCacheConcept) and
     // instead keys the program cache on the default hash (attributes + tensor_args). This helper is
@@ -53,6 +60,15 @@ struct MatmulDeviceOperation {
     static tt::tt_metal::operation::OpPerformanceModelGeneral<tensor_return_value_t> create_op_performance_model(
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
+
+// The in1 transport and output geometry that mcast_in0 over prefetcher_pipes requires: one output block
+// per worker, pipes of one kind and ring size whose ring holds the reader's lookahead, and, for DRAM-sender
+// pipes, a receiver-contiguous weight whose shards match this matmul's per-worker blocks.
+void validate_prefetcher_pipes_mcast_in0_geometry(
+    const ttnn::PrefetcherPipeList& prefetcher_pipes,
+    const Tensor& input_tensor_b,
+    const tt::tt_metal::Tile& in1_tile,
+    const operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig& program_config);
 
 MatmulParams create_matmul_attributes(
     const Tensor& input_tensor_a,

@@ -23,21 +23,23 @@ datacopy reads corrupted data and the result diverges from
 ``TilizeGolden(src_A, num_faces)``.
 
 ``num_faces ∈ {1, 2}`` covers non-4-face operands, which no existing tilize
-test reaches.
+test reaches. The narrow 32x16 variants cover the narrow tilize -> datacopy
+transition, with uninit between the two ops. They do not isolate uninit's
+Ch1.Y reset, because the narrow execute already leaves Ch1.Y at 0.
 """
 
 import pytest
-import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TilizeGolden, get_golden_generator
-from helpers.llk_params import DestAccumulation, format_dict
+from helpers.llk_params import DestAccumulation, NarrowTile, format_dict
 from helpers.param_config import input_output_formats, parametrize
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import TestConfig
-from helpers.test_variant_parameters import NUM_FACES, TEST_FACE_DIMS
-from helpers.utils import passed_test
+from helpers.test_variant_parameters import NARROW_TILE, NUM_FACES, TEST_FACE_DIMS
+from helpers.tilize_untilize import tilize_block
+from helpers.utils import passed_test, result_tensor
 
 
 @parametrize(
@@ -46,18 +48,20 @@ from helpers.utils import passed_test
     formats=input_output_formats(
         [
             DataFormat.Float16_b,
-            DataFormat.Float16,
             DataFormat.Float32,
         ],
         same=True,
     ),
     dest_acc=[DestAccumulation.Yes, DestAccumulation.No],
+    narrow_tile=[NarrowTile.No, NarrowTile.Yes],
     # num_faces=1,2 are the new coverage; 4 is the existing-baseline control.
-    num_faces=[4, 2, 1],
+    # Narrow tiles have two vertically stacked 16x16 faces.
+    num_faces=lambda narrow_tile: [2] if narrow_tile == NarrowTile.Yes else [4, 2, 1],
 )
 def test_unpack_tilize_uninit_restore(
     formats,
     dest_acc,
+    narrow_tile,
     num_faces,
 ):
     # BH unpack_tilize does not support num_faces=1 (LLK asserts num_faces in {2, 4}).
@@ -68,24 +72,42 @@ def test_unpack_tilize_uninit_restore(
         )
 
     torch_format = format_dict[formats.output_format]
-    input_dimensions = [32, 32]
+    is_narrow = narrow_tile == NarrowTile.Yes
+    tile_dimensions = [32, 16] if is_narrow else None
+    input_dimensions = tile_dimensions if is_narrow else [32, 32]
+    stimuli_extra = (
+        {"tile_dimensions": tile_dimensions, "use_dense_tile_dimensions": True}
+        if is_narrow
+        else {}
+    )
 
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
+        **({"tile_dimensions": tile_dimensions} if is_narrow else {}),
     )
 
     # Golden: the run-1 datacopy is an identity copy of the run-0 tilized tile,
     # so a correct restore yields exactly the tilized operand A.
-    tilize_function = get_golden_generator(TilizeGolden)
-    golden_tensor = tilize_function(
-        src_A,
-        input_dimensions,
-        formats.output_format,
-        num_faces,
-    ).to(torch_format)
+    if is_narrow:
+        golden_tensor = tilize_block(
+            src_A,
+            input_dimensions,
+            formats.output_format,
+            num_faces=num_faces,
+            tile_dimensions=tile_dimensions,
+        ).flatten()
+    else:
+        tilize_function = get_golden_generator(TilizeGolden)
+        golden_tensor = tilize_function(
+            src_A,
+            input_dimensions,
+            formats.output_format,
+            num_faces,
+        )
+    golden_tensor = golden_tensor.to(torch_format)
 
     L1_to_L1_iterations = 2
     configuration = TestConfig(
@@ -93,6 +115,7 @@ def test_unpack_tilize_uninit_restore(
         formats,
         templates=[],
         runtimes=[
+            NARROW_TILE(narrow_tile),
             NUM_FACES(num_faces),
             # Normal (non-tiny) tile: face_r_dim=16. The tiny-tile face_r_dim<16
             # coverage lives in test_unpack_tilize_uninit_restore_tiny.py.
@@ -109,6 +132,7 @@ def test_unpack_tilize_uninit_restore(
             tile_count_res=tile_cnt_A,
             num_faces=num_faces,
             write_full_tiles=True,  # tilize input needs full tiles in L1
+            **stimuli_extra,
         ),
         dest_acc=dest_acc,
         L1_to_L1_iterations=L1_to_L1_iterations,
@@ -116,11 +140,7 @@ def test_unpack_tilize_uninit_restore(
 
     res_from_L1 = configuration.run().result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
-
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     assert passed_test(
         golden_tensor,

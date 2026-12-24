@@ -21,7 +21,8 @@ from loguru import logger
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.tt.moe.debug_logging import DEBUG_LOGGING_ENABLED
-from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping, get_ep_mesh_mapper
+from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import resolve_cache_dump_mode, weight_cache_dump_mode
 
 
 def _fused_compute_config(config):
@@ -172,7 +173,8 @@ class TtRoutedExpert(LightweightModule):
         emb_dim: int | None = None,
         hidden_dim: int | None = None,
         weights_dram_nd_sharded: bool = False,
-        cache_dump_mode: ttnn.DumpTensorMode = ttnn.DumpTensorMode.DISTRIBUTED_GATHER,
+        cache_dump_mode: Optional[ttnn.DumpTensorMode] = None,
+        sp_axis: int = 0,
     ):
         """
         Shared logic for converting expert weights to ttnn with caching.
@@ -192,6 +194,8 @@ class TtRoutedExpert(LightweightModule):
                 DRAM-interleaved (see routed_expert_weight_memory_config). A device-side choice
                 only: the cache holds the plain host tensor either way, so one cache serves both
                 placements and check_cache_complete needs no placement in its key.
+            sp_axis: Mesh axis the dispatch groups run along; decides which expert each mesh
+                position holds (see ExpertMapping.gather_weights_for_mesh_distribution).
 
         Returns:
             (gate_projs, up_projs, down_projs) if device is not None, else None
@@ -223,7 +227,7 @@ class TtRoutedExpert(LightweightModule):
         for local_expert_idx in tqdm(range(experts_per_chip), desc=f"Expert weights ({mode})"):
             if torch_weights is not None:
                 gate_weights, up_weights, down_weights = ExpertMapping.gather_weights_for_mesh_distribution(
-                    torch_weights, local_expert_idx, mesh_rows, mesh_cols, experts_per_chip
+                    torch_weights, local_expert_idx, mesh_rows, mesh_cols, experts_per_chip, sp_axis=sp_axis
                 )
 
                 stacked_gate = torch.stack([w.T.contiguous() for w in gate_weights], dim=0)
@@ -256,7 +260,7 @@ class TtRoutedExpert(LightweightModule):
                 layout=ttnn.TILE_LAYOUT,
                 dtype=weights_dtype,
                 cache_file_name=_cache_name(f"local_{local_expert_idx}_gate"),
-                cache_dump_mode=cache_dump_mode,
+                cache_dump_mode=resolve_cache_dump_mode(cache_dump_mode),
             )
             up_tt = ttnn.as_tensor(
                 stacked_up,
@@ -264,7 +268,7 @@ class TtRoutedExpert(LightweightModule):
                 layout=ttnn.TILE_LAYOUT,
                 dtype=weights_dtype,
                 cache_file_name=_cache_name(f"local_{local_expert_idx}_up"),
-                cache_dump_mode=cache_dump_mode,
+                cache_dump_mode=resolve_cache_dump_mode(cache_dump_mode),
             )
             down_tt = ttnn.as_tensor(
                 stacked_down,
@@ -272,7 +276,7 @@ class TtRoutedExpert(LightweightModule):
                 layout=ttnn.TILE_LAYOUT,
                 dtype=weights_dtype,
                 cache_file_name=_cache_name(f"local_{local_expert_idx}_down"),
-                cache_dump_mode=cache_dump_mode,
+                cache_dump_mode=resolve_cache_dump_mode(cache_dump_mode),
             )
 
             if device is None:
@@ -290,6 +294,7 @@ class TtRoutedExpert(LightweightModule):
         experts_per_chip: int,
         mesh_device: ttnn.MeshDevice,
         bias_dtype=ttnn.bfloat16,
+        sp_axis: int = 0,
     ):
         """Convert per-expert gate/up/down biases to mesh-distributed ttnn tensors.
 
@@ -322,13 +327,14 @@ class TtRoutedExpert(LightweightModule):
                 device=mesh_device,
                 dtype=bias_dtype,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                cache_dump_mode=weight_cache_dump_mode(),
             )
             return ttnn.squeeze(ttnn.squeeze(tt, dim=0), dim=0)  # per device: (1, N)
 
         gate_biases, up_biases, down_biases = [], [], []
         for local_expert_idx in range(experts_per_chip):
             gb, ub, db = ExpertMapping.gather_weights_for_mesh_distribution(
-                as_weights, local_expert_idx, mesh_rows, mesh_cols, experts_per_chip
+                as_weights, local_expert_idx, mesh_rows, mesh_cols, experts_per_chip, sp_axis=sp_axis
             )
             gate_biases.append(_to_tt(gb))
             up_biases.append(_to_tt(ub))
@@ -343,7 +349,8 @@ class TtRoutedExpert(LightweightModule):
         weights_dtype: ttnn.DataType,
         cache_path: Path,
         cache_name_prefix: str,
-        cache_dump_mode: ttnn.DumpTensorMode = ttnn.DumpTensorMode.DISTRIBUTED_GATHER,
+        cache_dump_mode: Optional[ttnn.DumpTensorMode] = None,
+        sp_axis: int = 0,
     ):
         """Build TTNN cache for routed experts without device copy."""
         TtRoutedExpert._convert_and_cache_expert_weights(
@@ -354,7 +361,8 @@ class TtRoutedExpert(LightweightModule):
             cache_path,
             cache_name_prefix,
             device=None,
-            cache_dump_mode=cache_dump_mode,
+            cache_dump_mode=resolve_cache_dump_mode(cache_dump_mode),
+            sp_axis=sp_axis,
         )
 
     """
@@ -398,7 +406,8 @@ class TtRoutedExpert(LightweightModule):
         activation: "ttnn.RoutedExpertActivation",
         hybrid_token_threshold: Optional[int] = None,
         weights_dram_nd_sharded: Optional[bool] = None,
-        cache_dump_mode: ttnn.DumpTensorMode = ttnn.DumpTensorMode.DISTRIBUTED_GATHER,
+        cache_dump_mode: Optional[ttnn.DumpTensorMode] = None,
+        sp_axis: int = 0,
     ):
         """
         Initialize TtRoutedExpert module.
@@ -434,14 +443,16 @@ class TtRoutedExpert(LightweightModule):
                           the arch default: ND-sharded on Blackhole, interleaved elsewhere. True
                           forces ND-sharded (Blackhole only), False forces interleaved. See
                           routed_expert_weight_memory_config for the placement itself.
-            cache_dump_mode: How a weight-cache miss is written (see ttnn.as_tensor). Pass
-                          ttnn.DumpTensorMode.LOCAL when each rank builds different layers
-                          (pipeline parallel).
+            cache_dump_mode: How a weight-cache miss is written (see ttnn.as_tensor). None (default)
+                          follows utils/weight_cache_dump.py, which TtPrefillRuntime sets to LOCAL for a
+                          pipeline-parallel build, where each rank builds different layers.
+            sp_axis: Mesh axis the dispatch groups run along (0 or 1). Decides which global
+                          expert each mesh position holds; must match the dispatch table and
+                          global_expert_idx_table sharding.
         """
         super().__init__()
         self.mesh_device = mesh_device
         self._is_blackhole = mesh_device.arch() == ttnn.Arch.BLACKHOLE
-        self.experts_per_chip = experts_per_chip
         self.emb_dim = emb_dim
         self.hidden_dim = hidden_dim
         self.max_tokens = max_tokens
@@ -452,6 +463,7 @@ class TtRoutedExpert(LightweightModule):
         self.weight_cache_path = weight_cache_path
         self.cache_name_prefix = cache_name_prefix
         self.cache_dump_mode = cache_dump_mode
+        self.sp_axis = sp_axis
         self.global_expert_idx_table = global_expert_idx_table
         # Activation variant for the fused unified_routed_expert_moe kernel.
         # Required RoutedExpertActivation, chosen explicitly by the caller (no
@@ -489,26 +501,12 @@ class TtRoutedExpert(LightweightModule):
 
         # DRAM placement of the expert weights. The Blackhole default is ND-sharded: both fused
         # routed-expert ops then read a per-core weight slice as ONE NoC transaction per K-row
-        # instead of one per tile (see routed_expert_weight_memory_config). Elsewhere the
-        # fallback routed_expert_ffn reads DRAM-interleaved weights only, so the default is
-        # interleaved and an explicit True is rejected rather than failing on device.
+        # instead of one per tile (see routed_expert_weight_memory_config).
         if weights_dram_nd_sharded is None:
             weights_dram_nd_sharded = self._is_blackhole
         elif weights_dram_nd_sharded and not self._is_blackhole:
-            raise NotImplementedError(
-                "weights_dram_nd_sharded requires the Blackhole fused path; the fallback "
-                "routed_expert_ffn reads DRAM-interleaved weights only"
-            )
+            raise NotImplementedError("weights_dram_nd_sharded requires Blackhole")
         self.weights_dram_nd_sharded = weights_dram_nd_sharded
-
-        # Every non-SiLU activation lives in the fused Blackhole kernel only; the Wormhole
-        # fallback in forward() calls routed_expert_ffn, which has no activation parameter and
-        # always computes SiLU. Reject here rather than silently returning SiLU output.
-        if activation != ttnn.RoutedExpertActivation.Silu and not self._is_blackhole:
-            raise NotImplementedError(
-                f"TtRoutedExpert {activation} is only supported on the Blackhole fused path; "
-                "the fallback path computes SiLU"
-            )
 
         # Optional per-expert projection biases (gpt-oss). Converted + distributed like the
         # weights below.
@@ -548,7 +546,8 @@ class TtRoutedExpert(LightweightModule):
                 self.cache_name_prefix,
                 device=self.mesh_device,
                 weights_dram_nd_sharded=self.weights_dram_nd_sharded,
-                cache_dump_mode=self.cache_dump_mode,
+                cache_dump_mode=resolve_cache_dump_mode(self.cache_dump_mode),
+                sp_axis=self.sp_axis,
             )
         elif weight_cache_path is not None:
             logger.debug(f"Loading weights from cache ({experts_per_chip} local experts)")
@@ -561,7 +560,8 @@ class TtRoutedExpert(LightweightModule):
                 self.cache_name_prefix,
                 device=self.mesh_device,
                 weights_dram_nd_sharded=self.weights_dram_nd_sharded,
-                cache_dump_mode=self.cache_dump_mode,
+                cache_dump_mode=resolve_cache_dump_mode(self.cache_dump_mode),
+                sp_axis=self.sp_axis,
                 emb_dim=emb_dim,
                 hidden_dim=hidden_dim,
             )
@@ -585,12 +585,12 @@ class TtRoutedExpert(LightweightModule):
                 None,
                 device=self.mesh_device,
                 weights_dram_nd_sharded=self.weights_dram_nd_sharded,
-                cache_dump_mode=self.cache_dump_mode,
+                cache_dump_mode=resolve_cache_dump_mode(self.cache_dump_mode),
+                sp_axis=self.sp_axis,
             )
 
         assert result is not None, "Expected weight tensors to be returned when device is provided"
         self.gate_projs, self.up_projs, self.down_projs = result
-
         # Convert + distribute optional per-expert biases (gpt-oss), one (1, N)
         # tensor per local expert, mesh-distributed like the weights.
         self.gate_biases = None
@@ -601,13 +601,14 @@ class TtRoutedExpert(LightweightModule):
                 len(torch_biases) == total_experts
             ), f"Expected {total_experts} expert biases, got {len(torch_biases)}"
             self.gate_biases, self.up_biases, self.down_biases = self._convert_expert_biases(
-                torch_biases, experts_per_chip, self.mesh_device
+                torch_biases, experts_per_chip, self.mesh_device, sp_axis=self.sp_axis
             )
 
     @staticmethod
     def shard_expert_token_counts(
         mesh_device: ttnn.MeshDevice,
         expert_token_counts: torch.Tensor,
+        sp_axis: int = 0,
     ) -> ttnn.Tensor:
         """
         Convert and shard the expert token counts tensor across mesh devices.
@@ -622,11 +623,7 @@ class TtRoutedExpert(LightweightModule):
             Per-device shape: (1, num_routed_experts)
         """
         logger.debug(f"[shard_expert_token_counts] INPUT: expert_token_counts.shape={expert_token_counts.shape}")
-        mesh_mapper = ttnn.ShardTensor2dMesh(
-            mesh_device,
-            mesh_shape=mesh_device.shape,
-            dims=(1, 0),
-        )
+        mesh_mapper = get_ep_mesh_mapper(mesh_device, sp_axis)
         result = ttnn.from_torch(
             expert_token_counts,
             mesh_mapper=mesh_mapper,
@@ -673,11 +670,7 @@ class TtRoutedExpert(LightweightModule):
         expert_region_offsets: ttnn.Tensor,
     ) -> ttnn.Tensor:
         """
-        On Blackhole, delegates the per-local-expert work to the
-        `unified_routed_expert_moe` C++ composite (no Python per-expert loop,
-        no host-device count sync). On non-Blackhole archs (Wormhole), falls
-        back to the per-expert Python loop with extract → routed_expert_ffn
-        → insert.
+        Execute the Blackhole routed experts without synchronizing counts to the host.
 
         Args:
             dispatched_buffer: Dispatched tokens
@@ -694,144 +687,93 @@ class TtRoutedExpert(LightweightModule):
         if DEBUG_LOGGING_ENABLED:
             logger.debug(f"Forward pass: dispatched_buffer shape={dispatched_buffer.shape}")
 
-        if self._is_blackhole:
-            # Fused path. The composite op selects its strategy from the input
-            # layout: a ROW_MAJOR bf16 buffer is consumed directly (x tilized and
-            # bf8-packed internally, fresh output); a TILE buffer takes the
-            # non-fused read path and is written in place. TILE mode requires x to
-            # be bf8, so cast a mismatched TILE input; the ROW_MAJOR fast path is
-            # left untouched.
-            if dispatched_buffer.layout == ttnn.TILE_LAYOUT and dispatched_buffer.dtype != self.activations_dtype:
-                logger.warning(f"{dispatched_buffer.dtype=} typecasting to {self.activations_dtype}")
-                dispatched_buffer = ttnn.typecast(dispatched_buffer, self.activations_dtype)
-            threshold = self.hybrid_token_threshold
-            # A count can never exceed the expert's own region, so a threshold at or above
-            # max_tokens leaves the composite an empty band: it would launch, read the counts
-            # and skip every expert. Drop that dispatch and let the fused op own the layer.
-            fused_only = threshold is not None and threshold >= self.max_tokens
+        if not self._is_blackhole:
+            raise NotImplementedError("TtRoutedExpert.forward requires Blackhole")
 
-            # The composite runs FIRST in a hybrid because it ALLOCATES the shared output the
-            # fused half then writes its own expert regions into. Both ops skip every expert
-            # outside their band, and both already skip count 0, so the two bands tile the
-            # experts exactly once with no double-write and no gap.
-            # On a TILE buffer the composite writes IN PLACE and hands x straight back, so its
-            # output IS x. In a hybrid that makes the fused band's output alias its own
-            # activations, which moe_fused_swiglu rejects outright. Give the composite a copy to
-            # consume, so the shared output is a distinct buffer and x stays pristine for the fused
-            # read rather than depending on the two bands' regions never overlapping. ROW_MAJOR x
-            # already gets a fresh output from the op, and a composite-only forward has no second
-            # reader, so neither pays for the copy.
-            composite_input = dispatched_buffer
-            if threshold is not None and not fused_only and dispatched_buffer.layout == ttnn.TILE_LAYOUT:
-                composite_input = ttnn.clone(dispatched_buffer)
+        # Fused path. The composite op selects its strategy from the input
+        # layout: a ROW_MAJOR bf16 buffer is consumed directly (x tilized and
+        # bf8-packed internally, fresh output); a TILE buffer takes the
+        # non-fused read path and is written in place. TILE mode requires x to
+        # be bf8, so cast a mismatched TILE input; the ROW_MAJOR fast path is
+        # left untouched.
+        if dispatched_buffer.layout == ttnn.TILE_LAYOUT and dispatched_buffer.dtype != self.activations_dtype:
+            logger.warning(f"{dispatched_buffer.dtype=} typecasting to {self.activations_dtype}")
+            dispatched_buffer = ttnn.typecast(dispatched_buffer, self.activations_dtype)
+        threshold = self.hybrid_token_threshold
+        # A count can never exceed the expert's own region, so a threshold at or above
+        # max_tokens leaves the composite an empty band: it would launch, read the counts
+        # and skip every expert. Drop that dispatch and let the fused op own the layer.
+        fused_only = threshold is not None and threshold >= self.max_tokens
 
-            expert_outputs = None
-            if not fused_only:
-                ttnn.tracy_message("`TT_SIGNPOST: UnifiedRoutedExpertMoe`")
-                expert_outputs = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
-                    composite_input,
-                    expert_region_offsets,
-                    expert_token_counts,
-                    self.global_expert_idx_table,
-                    self.gate_projs,
-                    self.up_projs,
-                    self.down_projs,
-                    max_dispatched_tokens_per_expert=self.max_tokens,
-                    compute_kernel_config=self.compute_kernel_config,
-                    activation=self.activation,
-                    gate_biases=self.gate_biases,
-                    up_biases=self.up_biases,
-                    down_biases=self.down_biases,
-                    min_active_tokens=0 if threshold is None else threshold + 1,
-                )
-            else:
-                # Nobody allocated for us. Match what the composite hands back: one shared
-                # bf8 TILE buffer, each expert writing only its own region, the rest left
-                # untouched (downstream combine reads only the written rows).
-                expert_outputs = ttnn.empty(
-                    dispatched_buffer.shape,
-                    dtype=ttnn.bfloat8_b,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.mesh_device,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-            if threshold is not None:
-                ttnn.tracy_message("`TT_SIGNPOST: MoeFusedSwiGlu`")
-                ttnn.experimental.deepseek_prefill.moe_fused_swiglu(
-                    dispatched_buffer,
-                    self.gate_projs,
-                    self.up_projs,
-                    self.down_projs,
-                    expert_token_counts,
-                    self.global_expert_idx_table,
-                    input_m_tiles=self.max_tokens // ttnn.TILE_SIZE,
-                    # The grid the composite fixes, read from the op rather than restated: the
-                    # two halves of a hybrid forward must block identically or the measured
-                    # crossover between them stops applying.
-                    core_grid=ttnn.UNIFIED_ROUTED_EXPERT_CORE_GRID,
-                    compute_kernel_config=_fused_compute_config(self.compute_kernel_config),
-                    activation=self.activation,
-                    output=expert_outputs,
-                    expert_region_offsets=expert_region_offsets,
-                    read_x_at_offset=True,
-                    max_active_tokens=threshold,
-                    gate_biases=self.gate_biases,
-                    up_biases=self.up_biases,
-                    down_biases=self.down_biases,
-                )
-            if DEBUG_LOGGING_ENABLED:
-                logger.debug(f"Final expert_outputs shape: {expert_outputs.shape}")
-            return expert_outputs
+        # The composite runs FIRST in a hybrid because it ALLOCATES the shared output the
+        # fused half then writes its own expert regions into. Both ops skip every expert
+        # outside their band, and both already skip count 0, so the two bands tile the
+        # experts exactly once with no double-write and no gap.
+        # On a TILE buffer the composite writes IN PLACE and hands x straight back, so its
+        # output IS x. In a hybrid that makes the fused band's output alias its own
+        # activations, which moe_fused_swiglu rejects outright. Give the composite a copy to
+        # consume, so the shared output is a distinct buffer and x stays pristine for the fused
+        # read rather than depending on the two bands' regions never overlapping. ROW_MAJOR x
+        # already gets a fresh output from the op, and a composite-only forward has no second
+        # reader, so neither pays for the copy.
+        composite_input = dispatched_buffer
+        if threshold is not None and not fused_only and dispatched_buffer.layout == ttnn.TILE_LAYOUT:
+            composite_input = ttnn.clone(dispatched_buffer)
 
-        if self.gate_biases is not None:
-            raise NotImplementedError("Expert bias is only supported on the Blackhole fused path")
-
-        # Wormhole fallback: the per-expert extract → FFN → insert loop needs a
-        # TILE activations_dtype buffer. A ROW_MAJOR input is tilized and cast in
-        # one to_layout; an already-TILE input only needs the dtype cast (to_layout
-        # would not cast a TILE→TILE tensor). expert_outputs aliases this buffer;
-        # the insert writes each expert's result back in place.
-        if dispatched_buffer.layout == ttnn.TILE_LAYOUT:
-            if dispatched_buffer.dtype != self.activations_dtype:
-                logger.warning(f"{dispatched_buffer.dtype=} typecasting to {self.activations_dtype}")
-                dispatched_buffer = ttnn.typecast(dispatched_buffer, self.activations_dtype)
-        else:
-            dispatched_buffer = ttnn.to_layout(dispatched_buffer, ttnn.TILE_LAYOUT, dtype=self.activations_dtype)
-        expert_outputs = dispatched_buffer
-        for local_expert in range(self.experts_per_chip):
-            ttnn.tracy_message(f"`TT_SIGNPOST: Expert {local_expert+1}/{self.experts_per_chip}`")
-
-            tokens = ttnn.experimental.deepseek_prefill.extract(
-                dispatched_buffer,
+        expert_outputs = None
+        if not fused_only:
+            ttnn.tracy_message("`TT_SIGNPOST: UnifiedRoutedExpertMoe`")
+            expert_outputs = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+                composite_input,
                 expert_region_offsets,
                 expert_token_counts,
                 self.global_expert_idx_table,
-                local_expert_id=local_expert,
+                self.gate_projs,
+                self.up_projs,
+                self.down_projs,
                 max_dispatched_tokens_per_expert=self.max_tokens,
-            )
-            if DEBUG_LOGGING_ENABLED:
-                logger.debug(f"Expert {local_expert}: input shape {tokens.shape}")
-
-            output = ttnn.experimental.deepseek_prefill.routed_expert_ffn(
-                tokens,
-                self.gate_projs[local_expert],
-                self.up_projs[local_expert],
-                self.down_projs[local_expert],
                 compute_kernel_config=self.compute_kernel_config,
-                output=None,
+                activation=self.activation,
+                gate_biases=self.gate_biases,
+                up_biases=self.up_biases,
+                down_biases=self.down_biases,
+                min_active_tokens=0 if threshold is None else threshold + 1,
             )
-            if DEBUG_LOGGING_ENABLED:
-                logger.debug(f"Expert {local_expert}: output shape {output.shape}")
-
-            expert_outputs = ttnn.experimental.deepseek_prefill.insert(
-                expert_outputs,
-                output,
-                expert_region_offsets,
+        else:
+            # Nobody allocated for us. Match what the composite hands back: one shared
+            # bf8 TILE buffer, each expert writing only its own region, the rest left
+            # untouched (downstream combine reads only the written rows).
+            expert_outputs = ttnn.empty(
+                dispatched_buffer.shape,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        if threshold is not None:
+            ttnn.tracy_message("`TT_SIGNPOST: MoeFusedSwiGlu`")
+            ttnn.experimental.deepseek_prefill.moe_fused_swiglu(
+                dispatched_buffer,
+                self.gate_projs,
+                self.up_projs,
+                self.down_projs,
                 expert_token_counts,
                 self.global_expert_idx_table,
-                local_expert_id=local_expert,
+                input_m_tiles=self.max_tokens // ttnn.TILE_SIZE,
+                # The grid the composite fixes, read from the op rather than restated: the
+                # two halves of a hybrid forward must block identically or the measured
+                # crossover between them stops applying.
+                core_grid=ttnn.UNIFIED_ROUTED_EXPERT_CORE_GRID,
+                compute_kernel_config=_fused_compute_config(self.compute_kernel_config),
+                activation=self.activation,
+                output=expert_outputs,
+                expert_region_offsets=expert_region_offsets,
+                read_x_at_offset=True,
+                max_active_tokens=threshold,
+                gate_biases=self.gate_biases,
+                up_biases=self.up_biases,
+                down_biases=self.down_biases,
             )
-
         if DEBUG_LOGGING_ENABLED:
             logger.debug(f"Final expert_outputs shape: {expert_outputs.shape}")
         return expert_outputs
