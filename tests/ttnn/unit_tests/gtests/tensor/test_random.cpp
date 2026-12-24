@@ -32,22 +32,25 @@ TEST(RandomTest, Uint16DrawsValuesInRange) { expect_zeros_and_ones<uint16_t>(tt:
 
 // Two draws of 32 values must continue one sequence, i.e. match a single draw of 64.
 template <typename T>
-void expect_random_draws_continue_sequence(tt::tt_metal::DataType dtype) {
+void expect_draws_continue_sequence(T low, T high) {
     seed(0);
-    auto draws = random(ttnn::Shape({1, 32}), dtype).to_vector<T>();
-    const auto next = random(ttnn::Shape({1, 32}), dtype).to_vector<T>();
+    auto draws = uniform(low, high, ttnn::Shape({1, 32})).template to_vector<T>();
+    const auto next = uniform(low, high, ttnn::Shape({1, 32})).template to_vector<T>();
     draws.insert(draws.end(), next.begin(), next.end());
 
     seed(0);
-    const auto single = random(ttnn::Shape({1, 64}), dtype).to_vector<T>();
+    const auto single = uniform(low, high, ttnn::Shape({1, 64})).template to_vector<T>();
     EXPECT_EQ(draws, single);
+    seed(0);
 }
 
 // Regression: each call drew from a copy of the generator, so every call repeated the same tensor.
-TEST(RandomTest, Uint8Uint16DrawsAdvanceTheGenerator) {
-    expect_random_draws_continue_sequence<uint8_t>(tt::tt_metal::DataType::UINT8);
-    expect_random_draws_continue_sequence<uint16_t>(tt::tt_metal::DataType::UINT16);
-    seed(0);
+TEST(RandomTest, SuccessiveDrawsAdvanceTheGenerator) {
+    expect_draws_continue_sequence(0.0f, 1.0f);
+    expect_draws_continue_sequence(0u, 100000u);
+    expect_draws_continue_sequence(::bfloat16(0.0f), ::bfloat16(1.0f));
+    expect_draws_continue_sequence(uint8_t{0}, uint8_t{255});
+    expect_draws_continue_sequence(uint16_t{0}, uint16_t{65535});
 }
 
 // seed(k) must make random() reproducible.
