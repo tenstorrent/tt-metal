@@ -37,7 +37,10 @@ ALWI void check_row_norm_dest_range(const std::uint32_t first_tile) {
 #endif  // TRISC_MATH
 
 /** @brief Initialize SFPU address modes and rsqrt constants for `row_*` norm ops. */
-ALWI void row_norm_init() { MATH(SFPU_UNARY_INIT_FN(rsqrt, sfpu::_row_norm_init_, (APPROX))); }
+ALWI void row_norm_init() {
+    PACK_MATH_CONTEXT(false /*matmul*/);
+    MATH(SFPU_UNARY_INIT_FN(rsqrt, sfpu::_row_norm_init_, (APPROX)));
+}
 
 /**
  * @brief In-place per-row RMSNorm across `[first_tile, first_tile + num_tiles)`.
