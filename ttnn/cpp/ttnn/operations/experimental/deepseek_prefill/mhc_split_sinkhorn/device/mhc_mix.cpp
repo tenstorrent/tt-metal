@@ -42,14 +42,21 @@ struct MhcMixDeviceOperation {
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<MhcMixProgramFactory>;
 
+    static void validate_streams(const Tensor& streams) {
+        const auto& s = streams.logical_shape();
+        TT_FATAL(s.rank() == 4 && s[0] == 1 && s[1] == 1, "mHC streams must be [1,1,T,4*C]");
+        TT_FATAL(
+            s[-2] > 0 && s[-1] > 0 && s[-1] % (4 * tt::constants::TILE_WIDTH) == 0,
+            "mHC needs nonempty rows and four tile-aligned streams");
+        TT_FATAL(
+            streams.storage_type() == StorageType::DEVICE && streams.is_allocated(),
+            "mHC streams must be allocated on device");
+    }
+
     static void validate_on_program_cache_miss(const MhcMixParams& params, const MhcMixInputs& in) {
         const auto& x = in.streams;
-        TT_FATAL(x.logical_shape().rank() == 4, "mHC streams must be [1,1,T,4*C]");
         const auto rows = x.logical_shape()[-2];
         const auto width = x.logical_shape()[-1];
-        TT_FATAL(
-            rows > 0 && width > 0 && width % (4 * tt::constants::TILE_WIDTH) == 0,
-            "mHC needs nonempty rows and four tile-aligned streams");
         auto check = [&](const Tensor& t, uint32_t cols) {
             TT_FATAL(
                 t.storage_type() == StorageType::DEVICE && t.is_allocated() && t.device() == x.device(),
@@ -76,6 +83,7 @@ struct MhcMixDeviceOperation {
     }
 
     static TensorSpec compute_output_specs(const MhcMixParams& params, const MhcMixInputs& in) {
+        validate_streams(in.streams);
         const auto& s = in.streams.logical_shape();
         return TensorSpec(
             Shape({1, 1, s[-2], params.pre ? s[-1] / 4 : s[-1]}),
@@ -172,11 +180,13 @@ namespace ttnn::operations::experimental::deepseek_prefill::mhc_split_sinkhorn {
 using Mix = ttnn::experimental::prim::MhcMixDeviceOperation;
 
 Tensor mhc_pre_mix(const Tensor& streams, const Tensor& pre) {
+    Mix::validate_streams(streams);
     return device_operation::launch<Mix>(
         Mix::operation_attributes_t{true}, Mix::tensor_args_t{streams, pre, std::nullopt, std::nullopt});
 }
 
 Tensor mhc_post_mix(const Tensor& streams, const Tensor& sublayer, const Tensor& post, const Tensor& comb) {
+    Mix::validate_streams(streams);
     return device_operation::launch<Mix>(
         Mix::operation_attributes_t{false}, Mix::tensor_args_t{streams, post, sublayer, comb});
 }

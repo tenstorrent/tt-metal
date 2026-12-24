@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "mhc_mix_pages.hpp"
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
@@ -39,7 +41,7 @@ void kernel_main() {
         }
         cbx.reserve_back(n);
         for (uint32_t i = 0; i < n; ++i) {
-            noc.async_read(x, cbx, page, {.page_id = (r * n + i) * Ct + c}, {.offset_bytes = i * page});
+            noc.async_read(x, cbx, page, {.page_id = packed_stream_page(r, n, i, Ct, c)}, {.offset_bytes = i * page});
         }
         if constexpr (!pre) {
             const auto y = TensorAccessor(args, get_arg_val<uint32_t>(4));

@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "mhc_mix_pages.hpp"
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
@@ -29,7 +31,7 @@ void kernel_main() {
         const uint32_t c = p - r * Ct;
         cbo.wait_front(tiles_per_pos);
         for (uint32_t j = 0; j < tiles_per_pos; ++j) {
-            const uint32_t page = collapse ? (r * Ct + c) : ((r * n + j) * Ct + c);
+            const uint32_t page = collapse ? p : packed_stream_page(r, n, j, Ct, c);
             noc.async_write(cbo, s_out, out_page, {.offset_bytes = j * out_page}, {.page_id = page});
         }
         noc.async_write_barrier();

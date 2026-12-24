@@ -3,6 +3,7 @@
 
 """V4.1 Flash mHC, one 160-token slice with an identity sublayer on one Blackhole."""
 
+import os
 from math import prod
 
 import pytest
@@ -12,6 +13,8 @@ import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free, time_untraced
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, time_traced
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCWrap
@@ -48,6 +51,12 @@ def handoff(device):
     free([streams, carry, wrap.fn_T, wrap.consts])
 
 
+def test_mhc_is_deterministic(device, handoff):
+    step, _ = handoff
+    failure = check_determinism(device, step, lambda: TracedStep(device, step))
+    assert failure is None, failure
+
+
 def test_mhc_performance(device, handoff, request, capsys):
     step, payload = handoff
     clock = hold_full_cpu_clock()
@@ -59,18 +68,23 @@ def test_mhc_performance(device, handoff, request, capsys):
         free(output)
     with TracedStep(device, step) as traced:
         traced.capture()
-        replay = [time_traced(traced)[0] for _ in range(10)]
+        replay = time_traced(traced)
         for name, ref, got in zip(("streams", "carry"), expected, traced.output, strict=True):
             assert_equal(ref, ttnn.to_torch(got), name=name, bitwise=True)
 
     # Blackhole peak DRAM GB/s from ttnn/core/operation.cpp. These ratios compare
     # the compulsory I/O floor with synchronized wall time, including dispatch.
     floor_ms = payload / (512 * 1e6)
-    samples = {"eager": eager, "traced": replay}
+    samples = {"untraced": eager, "traced": replay}
+    # Fused inverse RMS scaling, Blaze bh_sc1_high_power run 50195726191 job 154808000553.
+    # Medians of five processes. Eager minima (10 timed after 10 warm): 0.581, 0.585, 0.581, 0.583, 0.588 ms.
+    # Single synchronized replays: 0.355, 0.358, 0.358, 0.360, 0.360 ms.
+    targets = {"untraced": 0.583, "traced": 0.358} if os.getenv("DSV41_GATE_MHC") == "1" else {}
+    results = {mode: (times, min(times), targets.get(mode), MARGIN[mode]) for mode, times in samples.items()}
     with capsys.disabled():
-        for mode, times in samples.items():
-            print(
-                f"mHC 160 {mode}, CPU clock {clock.status}, synchronized ms {times}, "
-                f"{payload} B compulsory I/O, DRAM floor {floor_ms:.6f} ms, "
-                f"effective peak fraction {floor_ms / min(times):.2%}"
-            )
+        print(
+            f"mHC clock {clock.status}, {payload} B, DRAM floor {floor_ms:.6f} ms, "
+            f"eager {floor_ms/min(eager):.2%}, traced {floor_ms/min(replay):.2%}, "
+            f"gap {min(eager)-min(replay):.3f} ms"
+        )
+        gate("mHC 160", results)
