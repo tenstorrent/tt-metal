@@ -41,8 +41,9 @@ void bind_outbound_socket_service_sync(nb::module_& mod) {
         Keyword Args:
             input (ttnn.Tensor | list[ttnn.Tensor]): payload(s); each must match its backing
                 per-shard spec. Default: None.
-            metadata (ttnn.Tensor): ``[1, 1, 1, N]`` uint32 blob; size must match the
-                service's ``metadata_size_bytes``. Default: None.
+            metadata (ttnn.Tensor): ``[1, 1, 1, N]`` uint32 blob. Packed D2D sends require
+                all ``metadata_size_bytes`` on every call, with the live chunk count in word 0.
+                Default: None.
 
         Returns:
             ttnn.Tensor | list[ttnn.Tensor]: the (now-filled) service backing tensor(s).

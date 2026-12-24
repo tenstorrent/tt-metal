@@ -61,7 +61,7 @@
 // CT-arg layout (must stay in sync with build_sender_program in
 // ttnn/core/tensor/d2d_stream_service.cpp). The SAME full layout is passed to both
 // the master and the sub kernel; per-lane fields (scratch/header CB, page range,
-// is_master) differ, master-only fields (worker-sync, metadata, lease) are provided
+// is_master) differ, master-only fields (worker-sync, lease) are provided
 // to both and simply unread by the sub.
 constexpr uint32_t socket_config_addr = get_compile_time_arg_val(0);
 constexpr uint32_t termination_semaphore_addr = get_compile_time_arg_val(1);
@@ -83,7 +83,7 @@ constexpr uint32_t worker_mcast_noc_y_start = get_compile_time_arg_val(14);
 constexpr uint32_t worker_mcast_noc_x_end = get_compile_time_arg_val(15);
 constexpr uint32_t worker_mcast_noc_y_end = get_compile_time_arg_val(16);
 constexpr uint32_t num_workers = get_compile_time_arg_val(17);
-// Metadata block (indices 18..20). Master only. The designated worker wrote the blob
+// Metadata block (indices 18..20). Both lanes can read the count. The designated worker wrote the blob
 // into the master service core's L1 at sender_metadata_l1_addr before acking.
 // metadata_span_bytes is the user metadata size rounded up to the L1 alignment: the host
 // sizes (and zero-inits) the staging buffer to exactly this, so it is what we ship. It is
@@ -184,7 +184,12 @@ FORCE_INLINE void stream_half(
     uint32_t page_start_,
     uint32_t page_end_,
     volatile tt_l1_ptr PACKET_HEADER_TYPE* data_packet_header_addr) {
-    stream_pages(noc, conn, in_acc, out_acc, cb_l1_addr, page_start_, page_end_, PageSize, data_packet_header_addr);
+    d2d_relay::for_each_primary_span(
+        page_start_, page_end_, sender_metadata_l1_addr, [&](uint32_t first, uint32_t last, bool) {
+            if (first < last) {
+                stream_pages(noc, conn, in_acc, out_acc, cb_l1_addr, first, last, PageSize, data_packet_header_addr);
+            }
+        });
 }
 
 // Stream this lane's range of each extra segment, in order. stream_pages leaves no read

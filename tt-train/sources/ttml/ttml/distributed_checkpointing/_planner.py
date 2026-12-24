@@ -40,7 +40,7 @@ from ._errors import (
     TopologyError,
 )
 from ._index import FORMAT, VERSION, ChunkRecord, Entry, Index, _gc_paused
-from ._layouts import Transform
+from ._layouts import FusedSegments, Transform
 from ._safetensors import ITEMSIZE, build_header
 from ._topology import (
     Chunk,
@@ -66,6 +66,7 @@ class TensorInfo:
     param_ref: str | None = None
     state_path: tuple[str, ...] = ()
     tp_split: tuple[int, ...] = field(kw_only=True)  # recorded in the index entry; see ``Entry.tp_split``
+    fused: FusedSegments | None = field(default=None, kw_only=True)  # the declared segments; see ``Entry.fused``
 
     @property
     def itemsize(self) -> int:
@@ -149,6 +150,7 @@ class SavePlan:
                 param_ref=info.param_ref,
                 state_path=info.state_path,
                 tp_split=info.tp_split,
+                fused=info.fused,
             )
         return entries
 

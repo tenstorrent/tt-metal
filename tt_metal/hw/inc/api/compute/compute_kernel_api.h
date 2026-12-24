@@ -452,6 +452,19 @@ ALWI void signbit_tile_init() {
  */
 // clang-format on
 ALWI void signbit_tile(uint32_t idst) {
+    // Where the architecture's kernel supports it (ckernel::sfpu::signbit_whole_tile), one kernel call covers the
+    // whole tile: the Dest step of each row's SFPLOADMACRO carries across the faces, and the SFPNOPs behind the
+    // last row are issued once per tile.
+    MATH(if constexpr (ckernel::sfpu::signbit_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_signbit,
+            (APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_signbit, (APPROX, 8 /* ITERATIONS */), idst, VectorMode::RC));
 }
@@ -478,6 +491,17 @@ ALWI void signbit_tile_int32_init() {
  */
 // clang-format on
 ALWI void signbit_tile_int32(uint32_t idst) {
+    // One kernel call for the whole tile where the kernel supports it, as in signbit_tile.
+    MATH(if constexpr (ckernel::sfpu::signbit_whole_tile) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_signbit_int32,
+            (APPROX, 32 /* ITERATIONS */),
+            idst,
+            VectorMode::RC_custom);
+        return;
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_signbit_int32, (APPROX, 8 /* ITERATIONS */), idst, VectorMode::RC));
 }

@@ -503,12 +503,12 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             if (deferred) {
                 deferred_next = args.handoffs - deferred;
                 deferred_end = args.handoffs;
-            } else if constexpr (row_chunks > 1 || row_block::BLOCKS > 1) {
+            } else if constexpr (row_chunks > 1 || row_block::TOTAL_BLOCKS > 1) {
                 pop_handoffs(args.handoffs);
             }
         }
     }
-    if constexpr (latent_enabled && row_block::BLOCKS > 1) {
+    if constexpr (latent_enabled && row_block::TOTAL_BLOCKS > 1) {
         // (row blocks: the latent's whole region popped - the compute pads the skipped chunks - so the next block's
         // packs start at its start, where the ports read them)
         cb_wait_front(latent_cb, row_chunks * latent_pages);
@@ -526,7 +526,7 @@ void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const RowDataflowArgs args = read_row_dataflow_args();
     uint32_t chunks_before_block = 0;  // (a launch starts the count)
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args, block, chunks_before_block);
         row_block::end(block);
