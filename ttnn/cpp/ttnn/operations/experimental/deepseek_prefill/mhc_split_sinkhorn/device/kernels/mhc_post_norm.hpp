@@ -29,5 +29,5 @@ enum Buffer : uint8_t {
     normalized,
     mixes,
 };
-enum Signal : uint32_t { partials_ready, inverse_ready };
+enum Signal : uint32_t { partials_ready, inverse_ready, weights_ready };
 }  // namespace mhcn
