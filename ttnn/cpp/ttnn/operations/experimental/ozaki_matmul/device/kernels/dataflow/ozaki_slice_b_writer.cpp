@@ -7,26 +7,24 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t output_addr = get_arg_val<uint32_t>(0);
-    const uint32_t tile_start = get_arg_val<uint32_t>(1);
-    const uint32_t num_tiles = get_arg_val<uint32_t>(2);
+    const uint32_t tile_start = get_arg(args::tile_start);
+    const uint32_t num_tiles = get_arg(args::num_tiles);
 
-    constexpr uint32_t k_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t n_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t num_slices = get_compile_time_arg_val(2);
+    constexpr uint32_t k_tiles = get_arg(args::k_tiles);
+    constexpr uint32_t n_tiles = get_arg(args::n_tiles);
+    constexpr uint32_t num_slices = get_arg(args::num_slices);
 
-    constexpr auto output_accessor_args = TensorAccessorArgs<3>();
-    const auto output_accessor = TensorAccessor(output_accessor_args, output_addr);
+    const auto output_accessor = TensorAccessor(tensor::output);
 
-    constexpr uint32_t cb_slices_out = 16;
     constexpr uint32_t kOutCbSlots = 8u;
     constexpr uint32_t kWriteBatch = 4u;
-    const uint32_t tile_bytes = get_local_cb_interface(cb_slices_out).fifo_page_size;
 
     Noc noc;
-    DataflowBuffer slices_out_cb(cb_slices_out);
+    DataflowBuffer slices_out_cb(dfb::slices_out);
+    const uint32_t tile_bytes = slices_out_cb.get_entry_size();
 
     const uint32_t tiles_per_batch = k_tiles * n_tiles;
     const uint32_t out_tiles_per_batch = num_slices * tiles_per_batch;

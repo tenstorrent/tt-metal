@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
-#include <type_traits>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -34,30 +33,6 @@ void kernel_main() {
     const auto s = TensorAccessor(tensor::input);
     uint32_t src_addr = noc_address_backend::extract_local_address(s.get_noc_addr(0));
 
-#ifdef ARCH_QUASAR
-    // Quasar: a NoC read addressed to this core's own coordinates does not complete, so copy locally.
-    // The previous op wrote the shard without going through this core's cache; drop any stale lines first.
-    invalidate_l2_cache_range(
-        src_addr, num_hw_blocks_per_core * ((Ht - 1) * H_per_tile + H_per_tile_last) * stick_size_bytes);
-    for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
-        for (uint32_t h = 0; h < Ht; ++h) {
-            dfb_dst.reserve_back(Wt);
-            uint32_t l1_write_addr = dfb_dst.get_write_ptr();
-            uint32_t H_curr = h == Ht - 1 ? H_per_tile_last : H_per_tile;
-            for (uint32_t h_datum = 0; h_datum < H_curr; ++h_datum) {
-                using copy_t = std::conditional_t<W_size_bytes % sizeof(uint32_t) == 0, uint32_t, uint8_t>;
-                auto src = reinterpret_cast<volatile tt_l1_ptr copy_t*>(src_addr);
-                auto dst = reinterpret_cast<volatile tt_l1_ptr copy_t*>(l1_write_addr);
-                for (uint32_t i = 0; i < stick_size_bytes / sizeof(copy_t); ++i) {
-                    dst[i] = src[i];
-                }
-                l1_write_addr += l1_write_offset_bytes;
-                src_addr += stick_size_bytes;
-            }
-            dfb_dst.push_back(Wt);
-        }
-    }
-#else
     noc.set_async_read_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
         UnicastEndpoint{},
         stick_size_bytes,
@@ -85,5 +60,4 @@ void kernel_main() {
             dfb_dst.push_back(Wt);
         }
     }
-#endif
 }

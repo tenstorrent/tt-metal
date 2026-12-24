@@ -42,7 +42,8 @@ inline constexpr uint32_t kEndBit = 1u << 31, kSkipBit = 1u << 30;
 namespace relay {
 // The logical 8x8 worker grid straddles a gap in the Blackhole virtual X coordinates.
 // The host validates this mapping before the ports use it for remote L1 addresses.
-constexpr uint32_t kOriginX = 2, kOriginY = 1;
+// Leave the first two rows available for ports near Ethernet.
+constexpr uint32_t kOriginX = 2, kOriginY = 2;
 constexpr uint32_t kWidth = 8, kHeight = 8;
 constexpr uint32_t kWorkers = kWidth * kHeight;
 constexpr uint32_t virtual_x_offset(uint32_t x) {
