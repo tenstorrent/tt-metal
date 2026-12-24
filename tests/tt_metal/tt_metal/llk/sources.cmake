@@ -24,6 +24,8 @@ set(UNIT_TESTS_LLK_SRC
     test_norm_fidelity.cpp
     test_quasar_mailboxes.cpp
     test_quasar_bfd_datacopy.cpp
+    test_compute_api_2_0_datacopy.cpp
+    test_compute_api_2_0_eltwise_binary.cpp
     test_rand_sfpu_compute.cpp
     test_reconfig.cpp
     test_reduce.cpp
@@ -36,6 +38,7 @@ set(UNIT_TESTS_LLK_SRC
     test_sfpu_binary_int32_after_fpu_init.cpp
     test_sfpu_compute.cpp
     test_sfpu_exp_fp32_replay.cpp
+    test_sfpu_exp_scaled.cpp
     test_sfpu_reduce.cpp
     test_single_core_binary_compute.cpp
     test_single_core_matmul_compute.cpp

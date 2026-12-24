@@ -48,6 +48,9 @@ namespace ckernel {
  *   - `REDUCE_SCALAR`: the scalar result is at face-0 `[0, 0]`; every other datum in the tile is zero.
  *   - `REDUCE_ROW`:    each row's reduced value is at column 0 of that row; every other datum in the tile is zero.
  *   - `REDUCE_COL`:    each column's reduced value is at row 0 of that column; every other datum in the tile is zero.
+ * Exception: on Quasar with `dense_tiles`, a `REDUCE_ROW` max on tiles shorter than 8 rows leaves -inf instead of zero in the unused rows.
+ * NOTE: On Quasar with `dense_tiles`, pack reads Dest according to `ocb`, so `ocb` must use the dense output tile shape.
+ * That is 1x32 for `REDUCE_COL` (16x16 for one face column inputs), 32x16 for `REDUCE_ROW` (16x16 under 32 rows) and 16x16 for `REDUCE_SCALAR`.
  * A reset to the default packer mask happens via `reduce_uninit` (or by the next non-reduce init); until then this
  * contract holds for every pack into `ocb`.
  *
@@ -57,12 +60,17 @@ namespace ckernel {
  * |------------|---------------------------|-----------------------------------------------------------------------------------------|-----------|------------------------------------------------|----------|
  * | Template   | reduce_type               | The type of reduce op - sum, average or maximum                                         | PoolType  | {SUM, AVG, MAX}                                | True     |
  * | Template   | reduce_dim                | The dimension of reduce op - row, column or both                                        | ReduceDim | {REDUCE_ROW, REDUCE_COL, REDUCE_SCALAR}        | True     |
+ * | Template   | dense_tiles               | Quasar only. Write the result in the compact Dest layout of the tiny output tile        | bool      | {false, true}                                  | False    |
  * | Function   | icb                       | The identifier of the circular buffer (CB) containing operand A                         | uint32_t  | 0 to 31                                        | True     |
  * | Function   | icb_scaler                | CB holding scaling factors (see above)                                                  | uint32_t  | 0 to 31                                        | True     |
  * | Function   | ocb                       | The identifier of the output circular buffer (CB)                                       | uint32_t  | 0 to 31                                        | True     |
  */
 // clang-format on
-template <PoolType reduce_type, ReduceDim reduce_dim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <
+    PoolType reduce_type,
+    ReduceDim reduce_dim,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    bool dense_tiles = false>
 ALWI void reduce_init(
     std::uint32_t icb, std::uint32_t icb_scaler, std::uint32_t ocb, std::uint32_t call_line = __builtin_LINE()) {
     // REDUCE_ROW SUM/AVG uses MVMUL with swapped operands (scaler→SrcA, data→SrcB)
@@ -74,7 +82,8 @@ ALWI void reduce_init(
         state_configure(icb, icb_scaler, ocb, call_line);
     }
     UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(icb, icb_scaler)));
-    MATH((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(icb, icb_scaler)));
+    MATH((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY, dense_tiles>(
+        icb, icb_scaler)));
     PACK((llk_pack_reduce_mask_config<reduce_dim, PackMode::Default>(ocb)));
 }
 

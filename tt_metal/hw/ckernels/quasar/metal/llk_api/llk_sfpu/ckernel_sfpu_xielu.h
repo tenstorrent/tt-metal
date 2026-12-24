@@ -99,7 +99,7 @@ sfpi_inline sfpi::vFloat _sfpu_neg_exp_f32_(sfpi::vFloat val) {
     // Only the underflow half is needed here: this helper is called exclusively
     // with negative inputs, so exp(val) < 1 and the exponent cannot overflow.
     v_if(new_exp >= 1) { result = sfpi::setexp(p, new_exp); }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -246,7 +246,7 @@ inline void calculate_xielu(const uint32_t param0, const uint32_t param1) {
             sfpi::vFloat exp_term = _sfpu_neg_exp_f32_(x) - 1.0f - x;
             _xielu_mad_<is_fp32_dest_acc_en>(Converter::as_float(param1), exp_term, 0.5f * x);
         }
-        v_endif;
+        v_endif
         sfpi::dst_reg++;
     }
 }

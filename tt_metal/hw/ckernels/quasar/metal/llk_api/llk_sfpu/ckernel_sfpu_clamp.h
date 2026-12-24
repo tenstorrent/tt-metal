@@ -67,7 +67,7 @@ inline void calculate_clamp(std::uint32_t min_val, std::uint32_t max_val) {
 
         v_if(val < min_bound) { val = min_bound; }
         v_elseif(val >= max_bound) { val = max_bound; }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg[0] = val;
         sfpi::dst_reg++;

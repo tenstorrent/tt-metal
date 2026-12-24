@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Test for eltwise binary operations with reuse_dest on Quasar.
+import copy
+
 import pytest
 import torch
 from helpers.constraints import (
@@ -15,6 +17,8 @@ from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     Op,
+    Reg,
+    Step,
     get_golden,
 )
 from helpers.llk_params import (
@@ -22,12 +26,14 @@ from helpers.llk_params import (
     DestSync,
     EltwiseBinaryReuseDestType,
     MathFidelity,
+    MathOperation,
     PerfRunType,
 )
 from helpers.param_config import (
     BlocksCalculationAlgorithm,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
+    max_dest_tiles,
     parametrize,
     quasar_dest_sync_modes,
     quasar_mx_smoke,
@@ -35,7 +41,7 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
-from helpers.stimuli_generator import generate_stimuli
+from helpers.stimuli_generator import DistributionKind, StimuliSpec, generate_stimuli
 from helpers.test_config import (
     BootMode,
     should_compute_direct_golden,
@@ -108,14 +114,16 @@ def reuse_dest_input_dimensions(tile_dimensions) -> list:
     return [[INPUT_TILE_COUNT * tile_rows, tile_cols]]
 
 
-def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
+def output_dimensions_for(
+    formats, dest_sync, tile_dimensions, dest_acc, output_tile_count=OUTPUT_TILE_COUNT
+) -> list:
     # Multi-block output accumulates wrongly: the kernel uses block-relative indexing.
     tile_rows, tile_cols = tile_dimensions
-    out_dims = [OUTPUT_TILE_COUNT * tile_rows, tile_cols]
+    out_dims = [output_tile_count * tile_rows, tile_cols]
     try:
         num_blocks, _ = get_num_blocks_and_num_tiles_in_block(
             dest_sync,
-            DestAccumulation.No,
+            dest_acc,
             formats,
             out_dims,
             (tile_rows, tile_cols),
@@ -126,6 +134,46 @@ def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
     if num_blocks > 1:
         return []
     return [out_dims]
+
+
+# The kernel datacopies every input tile into Dest before the first multiply, so the input tiles of a
+# block must fit in the whole Dest (the sync mode only splits it for the pack handshake). A 32-bit Dest
+# holds half as many tiles as a 16-bit one, so the wide-Dest cases take half the tiles and keep the same
+# accumulation depth (four input tiles per output tile). With 16 input tiles a 32-bit Dest wraps the
+# datacopy onto its first tiles and the multiply reads the wrong tiles.
+WIDE_DEST_INPUT_TILE_COUNT = INPUT_TILE_COUNT // 2
+WIDE_DEST_OUTPUT_TILE_COUNT = OUTPUT_TILE_COUNT // 2
+
+
+def wide_dest_input_dimensions(tile_dimensions) -> list:
+    tile_rows, tile_cols = tile_dimensions
+    return [[WIDE_DEST_INPUT_TILE_COUNT * tile_rows, tile_cols]]
+
+
+def wide_dest_output_dimensions(formats, dest_sync, tile_dimensions, dest_acc) -> list:
+    return output_dimensions_for(
+        formats, dest_sync, tile_dimensions, dest_acc, WIDE_DEST_OUTPUT_TILE_COUNT
+    )
+
+
+def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
+    return output_dimensions_for(
+        formats, dest_sync, tile_dimensions, DestAccumulation.No
+    )
+
+
+def _dest_to_srca_unnarrowed(cfg, source=Reg.DEST, into=Reg.SRC_A, src_format=None):
+    """A golden Dest-to-SrcA step that keeps every Dest bit, where the move keeps what a source register holds."""
+
+    def run(regs):
+        regs[into] = regs[source]
+
+    return Step("dest_to_srcA(unnarrowed)", run, reads=(source,), writes=(into,))
+
+
+# Fraction of datums that must sit more than 8 Float32 steps (2^-20 relative) from the unnarrowed chain for a result to count as narrowed.
+NARROWING_MIN_FRACTION = 0.5
+NARROWING_REL_GAP = 2.0**-20
 
 
 @pytest.mark.quasar
@@ -142,7 +190,8 @@ def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
     input_dimensions=runtime(reuse_dest_input_dimensions),
     output_dimensions=runtime(valid_output_dimensions),
     run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
+    # Two passes run both SyncHalf sections; one pass is kept.
+    loop_factor=[1, 2],
 )
 def test_eltwise_binary_reuse_dest_quasar(
     formats,
@@ -159,6 +208,10 @@ def test_eltwise_binary_reuse_dest_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    dest_acc=DestAccumulation.No,
+    spec_A=None,
+    spec_B=None,
+    require_narrowing=False,
 ):
 
     tile_rows, tile_cols = tile_dimensions
@@ -176,10 +229,17 @@ def test_eltwise_binary_reuse_dest_quasar(
 
     inner_dim = tile_cnt_input // tile_cnt_output
 
+    # The kernel datacopies all input tiles into Dest first; more than the whole Dest holds would wrap.
+    dest_tile_capacity = max_dest_tiles(dest_acc, DestSync.Full)
+    assert tile_cnt_input <= dest_tile_capacity, (
+        f"{tile_cnt_input} input tiles do not fit in a Dest that holds {dest_tile_capacity} tiles "
+        f"(dest_acc {dest_acc.name})"
+    )
+
     tile_dimensions_tuple = (tile_rows, tile_cols)
     output_num_blocks, output_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
         dest_sync,
-        DestAccumulation.No,
+        dest_acc,
         formats,
         output_dimensions,
         tile_dimensions_tuple,
@@ -193,6 +253,8 @@ def test_eltwise_binary_reuse_dest_quasar(
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
+        spec_A=spec_A,
+        spec_B=spec_B,
         tile_dimensions=[tile_rows, tile_cols],
     )
     src_A_tilized = tilize_block(
@@ -222,6 +284,7 @@ def test_eltwise_binary_reuse_dest_quasar(
     # Bound either way, so a run mode that reaches the comparison without a
     # golden fails on the assert instead of a NameError.
     golden_tensor = None
+    unnarrowed_tensor = None
     if not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
     if not is_perf and should_compute_direct_golden():
@@ -237,24 +300,44 @@ def test_eltwise_binary_reuse_dest_quasar(
             num_faces=num_faces,
             face_r_dim=face_r_dim,
         )
-        golden_tensor = generate_golden.run(
-            [stimuli_A, stimuli_B],
-            formats.input_format,
-            formats.output_format,
+        golden_kwargs = dict(
             # A Float32 input does not name its own register family and the
             # golden refuses to guess. Read it off the same rule the kernel was
             # configured from rather than restating the answer here.
-            dest_format=infer_unpack_out(
-                formats.input_format, formats.output_format, DestAccumulation.No
+            # Dest is 32-bit exactly when accumulation is on, and the golden then derives
+            # Float32 itself; a 16-bit register format would contradict dest_acc.
+            dest_format=(
+                None
+                if dest_acc == DestAccumulation.Yes
+                else infer_unpack_out(
+                    formats.input_format, formats.output_format, dest_acc
+                )
             ),
+            dest_acc=dest_acc,
             inner_dim=inner_dim,
             output_tiles_in_block=output_tiles_in_block,
             num_faces=num_faces,
             face_r_dim=face_r_dim,
+        )
+        golden_tensor = generate_golden.run(
+            [stimuli_A, stimuli_B],
+            formats.input_format,
+            formats.output_format,
             # Keep the golden's Dest as it stood before the pack, to show the
             # expected intermediate value beside a packed-output mismatch.
             dest_out=golden_dest,
+            **golden_kwargs,
         )
+        if require_narrowing:
+            # The same chain with the Dest-to-SrcA step passing Dest through unrounded: what a Dest operand that skipped the move's narrowing would give.
+            unnarrowed_golden = copy.copy(generate_golden)
+            unnarrowed_golden.dest_to_srcA = _dest_to_srca_unnarrowed
+            unnarrowed_tensor = unnarrowed_golden.run(
+                [stimuli_A, stimuli_B],
+                formats.input_format,
+                formats.output_format,
+                **golden_kwargs,
+            )
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -305,7 +388,7 @@ def test_eltwise_binary_reuse_dest_quasar(
             use_dense_tile_dimensions=True,
         ),
         "unpack_to_dest": False,
-        "dest_acc": DestAccumulation.No,
+        "dest_acc": dest_acc,
     }
 
     configuration = create_test_or_perf_config(
@@ -332,6 +415,17 @@ def test_eltwise_binary_reuse_dest_quasar(
         and formats.input_format in ULP_GATED_INPUT_FORMATS
         else None
     )
+    if unnarrowed_tensor is not None:
+        # The golden agrees with the device to a few source register steps, not to a Float32 step, so the narrowing is shown from the other side: the device
+        # must sit away from the chain that never narrows Dest. A Dest operand that skipped the narrowing reproduces that chain datum for datum.
+        reference = unnarrowed_tensor.to(torch.float32)
+        gap = (res_tensor.to(torch.float32) - reference).abs() > (
+            reference.abs() * NARROWING_REL_GAP
+        )
+        assert gap.float().mean().item() >= NARROWING_MIN_FRACTION, (
+            f"only {gap.float().mean().item():.3f} of the datums differ from the chain that keeps Dest unrounded, so the Dest-to-SrcA narrowing did not "
+            f"happen (need {NARROWING_MIN_FRACTION})"
+        )
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     ), describe_mismatch(
@@ -340,7 +434,7 @@ def test_eltwise_binary_reuse_dest_quasar(
         context=(
             f"{formats.input_format}->{formats.output_format} "
             f"{mathop.name} {math_fidelity.name} {reuse_dest_type.name} "
-            f"{dest_sync_mode.name} in={input_dimensions} "
+            f"{dest_sync.name} in={input_dimensions} "
             f"out={output_dimensions} inner_dim={inner_dim} "
             f"tiles_in_block={output_tiles_in_block}"
         ),
@@ -391,6 +485,61 @@ def test_eltwise_binary_reuse_dest_float32_quasar(
     input_dimensions,
     output_dimensions,
 ):
+    # The ids carry no loop_factor, so one id runs the one-pass form and the two-pass form that
+    # runs both SyncHalf sections.
+    for loop_factor in (1, 2):
+        test_eltwise_binary_reuse_dest_quasar(
+            formats,
+            mathop,
+            reuse_dest_type,
+            math_fidelity,
+            dest_sync,
+            tile_dimensions,
+            input_dimensions,
+            output_dimensions,
+            [PerfRunType.L1_TO_L1],
+            loop_factor,
+        )
+
+
+# 32-bit Dest. A Float16_b Dest operand then reaches its source register as Tf32 while the L1 operand stays
+# Float16_b, so DEST_TO_SRCB gives a narrow SrcA with a wide SrcB (2 phases at HiFi3 and HiFi4, fidelity
+# step 2) and DEST_TO_SRCA gives two phases at step 1. Float16 and Float32 take the schedule of their own
+# width. The 16-bit sweeps above reach a HiFi schedule only with Float16 on both operands, so none of
+# these combinations ran the phase-major path with a step other than 1 or with a 32-bit Dest.
+REUSE_DEST_WIDE_DEST_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=REUSE_DEST_WIDE_DEST_FORMATS,
+    mathop=[MathOperation.Elwmul],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    reuse_dest_type=[
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(wide_dest_input_dimensions),
+    output_dimensions=runtime(wide_dest_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_wide_dest_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
     test_eltwise_binary_reuse_dest_quasar(
         formats,
         mathop,
@@ -402,4 +551,104 @@ def test_eltwise_binary_reuse_dest_float32_quasar(
         output_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+        dest_acc=dest_acc,
+    )
+
+
+# Operands for the Float32 add and subtract below. Seed A is 128..1024 and the operand B of every reuse step is 1..8, so each step adds a value about seven
+# binades under the running Dest: the sum carries mantissa bits far below the 10 bits a source register keeps, and the Dest-to-SrcA move narrows them away.
+# A Dest operand that skipped the narrowing would differ by up to 2^-10 of its magnitude per step. The tolerance (0.05 absolute and relative) does not see
+# that, and the golden does not match the device to a Float32 step either, so these ids also require the device to sit away from the chain that never narrows.
+WIDE_DEST_ADD_SUB_SPEC_A = StimuliSpec(
+    distribution=DistributionKind.UNIFORM, low=128.0, high=1024.0
+)
+WIDE_DEST_ADD_SUB_SPEC_B = StimuliSpec(
+    distribution=DistributionKind.UNIFORM, low=1.0, high=8.0
+)
+
+
+# Add and subtract into a 32-bit Dest. With DEST_TO_SRCA they keep the Dest-to-SrcA move (the move-free path is for a 16-bit Dest only): the move narrows the
+# Dest operand to the source register format, which the golden models, and a move-free add would not.
+@pytest.mark.quasar
+@parametrize(
+    formats=REUSE_DEST_WIDE_DEST_FORMATS,
+    mathop=[MathOperation.Elwadd, MathOperation.Elwsub],
+    math_fidelity=[MathFidelity.LoFi],
+    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCA],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(wide_dest_input_dimensions),
+    output_dimensions=runtime(wide_dest_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_wide_dest_add_sub_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    narrowing_sensitive = formats.input_format == DataFormat.Float32
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        dest_acc=dest_acc,
+        spec_A=WIDE_DEST_ADD_SUB_SPEC_A if narrowing_sensitive else None,
+        spec_B=WIDE_DEST_ADD_SUB_SPEC_B if narrowing_sensitive else None,
+        require_narrowing=narrowing_sensitive,
+    )
+
+
+# The kernel runs datacopy, binary init and the multiplies once per loop, so with loop_factor 2 the second pass starts from the
+# Dest the first pass left, with init format equal to the data format.
+@pytest.mark.quasar
+@parametrize(
+    formats=REUSE_DEST_WIDE_DEST_FORMATS,
+    mathop=[MathOperation.Elwmul],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    reuse_dest_type=[
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
+    dest_sync=[DestSync.Half],
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(wide_dest_input_dimensions),
+    output_dimensions=runtime(wide_dest_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_run_twice_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        2,
+        dest_acc=dest_acc,
     )

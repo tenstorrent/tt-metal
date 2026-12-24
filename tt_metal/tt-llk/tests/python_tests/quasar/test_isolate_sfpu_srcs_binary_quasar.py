@@ -23,6 +23,7 @@ from helpers.param_config import (
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
+    StimuliSpec,
     apply_log_uniform_magnitudes,
     compute_safe_input_magnitude_range,
     format_elem_max,
@@ -101,10 +102,17 @@ def _srcs_binary_golden(mathop, formats, input_dimensions, src_A, src_B, tile_cn
 
 
 def _run_srcs_binary(
-    mathop, formats, dest_acc, src_A, src_B, tile_cnt_A, golden_tensor
+    mathop,
+    formats,
+    dest_acc,
+    src_A,
+    src_B,
+    tile_cnt_A,
+    golden_tensor,
+    source="sources/quasar/isolate_sfpu_srcs_binary_quasar_test.cpp",
 ):
     configuration = TestConfig(
-        "sources/quasar/isolate_sfpu_srcs_binary_quasar_test.cpp",
+        source,
         formats,
         templates=[MATH_OP(mathop=mathop)],
         runtimes=[TILE_COUNT(tile_cnt_A)],
@@ -508,4 +516,78 @@ def test_isolate_sfpu_srcs_quant_quasar(formats, dest_acc):
         scale.to(torch.float32),
         1,
         golden_tensor,
+    )
+
+
+SRCS_COMPARE_INT_FLAT_NAMES = ("mathop", "formats", "dest_acc")
+
+SRCS_COMPARE_INT_COMBINATIONS = [
+    (mathop, fmt, dest_acc)
+    for mathop in SRCS_COMPARE_OPS
+    for fmt, dest_acc in generate_quasar_srcs_format_dest_acc_combinations(
+        input_output_formats([DataFormat.Int32], same=True)
+    )
+]
+
+INT32_MAX = torch.iinfo(torch.int32).max
+
+# (in0, in1) at the ends of the Int32 range: opposite signs whose difference leaves the Int32 range, in both operand
+# orders, neighbours of the same sign, and equal operands.
+SRCS_COMPARE_INT_EDGE_PAIRS = [
+    (INT32_MAX, -1),
+    (-1, INT32_MAX),
+    (1, -INT32_MAX),
+    (-INT32_MAX, 1),
+    (2, -INT32_MAX),
+    (-INT32_MAX, 2),
+    (INT32_MAX, -INT32_MAX),
+    (-INT32_MAX, INT32_MAX),
+    (INT32_MAX - 1, INT32_MAX),
+    (INT32_MAX, INT32_MAX - 1),
+    (-INT32_MAX, 1 - INT32_MAX),
+    (1 - INT32_MAX, -INT32_MAX),
+    (INT32_MAX, INT32_MAX),
+    (-INT32_MAX, -INT32_MAX),
+    (0, 0),
+    (-1, -1),
+]
+
+
+@pytest.mark.quasar
+@parametrize(**flat_axes(SRCS_COMPARE_INT_FLAT_NAMES, SRCS_COMPARE_INT_COMBINATIONS))
+def test_isolate_sfpu_srcs_compare_int_quasar(mathop, formats, dest_acc):
+    """Int32 out = (in0 OP in1) on the SrcS path, for the ordering compares, over the whole Int32 range.
+
+    A regression test with no perf pair: operands of opposite signs whose difference leaves the Int32 range.
+    """
+
+    torch.manual_seed(42)
+
+    input_dimensions = [32, 32]
+    # INT32_MIN is left out, as in the Int32 SrcS tests above.
+    spec = StimuliSpec.uniform(low=float(-INT32_MAX), high=float(INT32_MAX - 1))
+    src_A, tile_cnt_A, src_B, _ = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+        spec_A=spec,
+        spec_B=spec,
+    )
+    edge_pairs = torch.tensor(SRCS_COMPARE_INT_EDGE_PAIRS, dtype=src_A.dtype)
+    src_A[: len(edge_pairs)] = edge_pairs[:, 0]
+    src_B[: len(edge_pairs)] = edge_pairs[:, 1]
+
+    golden_tensor = _srcs_binary_golden(
+        mathop, formats, input_dimensions, src_A, src_B, tile_cnt_A
+    )
+    _run_srcs_binary(
+        mathop,
+        formats,
+        dest_acc,
+        src_A,
+        src_B,
+        tile_cnt_A,
+        golden_tensor,
+        source="sources/quasar/isolate_sfpu_srcs_compare_int_quasar_test.cpp",
     )

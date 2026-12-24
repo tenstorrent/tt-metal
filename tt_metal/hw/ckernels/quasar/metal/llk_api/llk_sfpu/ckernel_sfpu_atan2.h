@@ -109,18 +109,18 @@ sfpi_inline sfpi::vFloat _sfpu_atan2_(sfpi::vFloat y, sfpi::vFloat x) {
                 // is handled by that path.
                 r = 0.0f;
             }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // if sign of x is negative (including x=-0), then r = π - r
     v_if(x < 0.0f) {
         sfpi::vFloat pi = sfpi::addexp(half_pi, 1 /* exp */);
         r = pi - r;
     }
-    v_endif;
+    v_endif
 
     // 16-bit Dest only. FP32 Dest keeps the full-width result, including APPROXIMATION_MODE.
     if constexpr (!is_fp32_dest_acc_en) {
@@ -133,7 +133,7 @@ sfpi_inline sfpi::vFloat _sfpu_atan2_(sfpi::vFloat y, sfpi::vFloat x) {
     // into max (see above), so this one compare catches NaN in either operand.
     sfpi::vFloat infinity = std::numeric_limits<float>::infinity();
     v_if(sfpi::as<sfpi::vInt>(infinity) < sfpi::as<sfpi::vInt>(max)) { r = std::numeric_limits<float>::quiet_NaN(); }
-    v_endif;
+    v_endif
 
     return r;
 }

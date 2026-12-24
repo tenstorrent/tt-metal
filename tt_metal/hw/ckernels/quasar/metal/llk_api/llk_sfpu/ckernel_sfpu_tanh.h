@@ -88,9 +88,9 @@ sfpi_inline sfpi::vFloat _sfpu_tanh_fp32_accurate_(sfpi::vFloat x) {
         // 115 is 127 - 12; keep y=x for |x| < 2^-12 and use the corrected
         // ratio otherwise.
         v_if(x_exp >= 115) { y = t * rcp + y0; }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     return sfpi::copysgn(y, x);
 }

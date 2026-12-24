@@ -109,12 +109,12 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
                 r = jm2 * infinity;
 
                 v_if(jm2 < 0.0f) { r = -0.5f; }
-                v_endif;
+                v_endif
             }
-            v_endif;
+            v_endif
             r *= 2.0f;
         }
-        v_endif;
+        v_endif
     } else {
         sfpi::vFloat s, t, u, x, y;
 
@@ -140,7 +140,7 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
         sfpi::vFloat jm1 = j + -1.0f;
         r = r * f + c0;
         v_if(jm1 == 0.0f) { u += 0.5f; }
-        v_endif;
+        v_endif
         r = r * s + u;
 
         v_if(j != 0.0f) {
@@ -166,14 +166,14 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
                         // Negative case; result will be -1 (note: -NaN was excluded earlier).
                         r = -0.5f;
                     }
-                    v_endif;
+                    v_endif
                 }
-                v_endif;
+                v_endif
             }
-            v_endif;
+            v_endif
             r *= 2.0f;
         }
-        v_endif;
+        v_endif
     }
 
     return r;

@@ -255,7 +255,7 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
             }
             return {
                 "fill_tile_init();",
-                fmt::format("fill_tile_bitcast({}, {});", idst, scalar(std::bit_cast<uint32_t>(param0)))};
+                fmt::format("fill_tile_bitcast({}, {});", idst, scalar(float_scalar_bits(param0, input_dtype)))};
         case UnaryOpType::ROUND:
             return {"rounding_op_tile_init();", fmt::format("round_tile({}, {});", idst, (int)params[0])};
         case UnaryOpType::RELU_MAX:

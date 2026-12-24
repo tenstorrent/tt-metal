@@ -254,6 +254,7 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline(
     // simple command buffer's ack tracking, hanging every later barrier.
     // AIHWE-6388: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
     ASSERT(be == 0xF);  // the Quasar RoCC path exposes no byte-enable mask for inline writes
+    ASSERT(!mcast);     // AIHWE-8610: see noc_inline_mcast_supported
     uint64_t misc = CMD_BUF_MISC_WRITE_TRANS | (mcast ? (CMD_BUF_MISC_MULTICAST | CMD_BUF_MISC_LINKED) : 0) |
                     (posted ? CMD_BUF_MISC_POSTED : 0);
     __builtin_riscv_ttrocc_scmdbuf_wr_reg(TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_MISC_REG_OFFSET / 8, misc);
@@ -299,6 +300,7 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline_multicast(
     // Same register recipe as noc_fast_write_dw_inline (see there).
     // AIHWE-6388: byte-enabled writes bypass the security fence (checks 64 B of 256 B).
     ASSERT(be == 0xF);  // the Quasar RoCC path exposes no byte-enable mask for inline writes
+    ASSERT(!mcast);     // AIHWE-8610: see noc_inline_mcast_supported
     uint64_t misc = CMD_BUF_MISC_WRITE_TRANS | (mcast ? (CMD_BUF_MISC_MULTICAST | CMD_BUF_MISC_LINKED) : 0) |
                     (posted ? CMD_BUF_MISC_POSTED : 0);
     __builtin_riscv_ttrocc_scmdbuf_wr_reg(TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_MISC_REG_OFFSET / 8, misc);
@@ -931,6 +933,8 @@ enum CQNocSend {
 template <uint32_t cmd_buf, enum CQNocCmdFlags cmd_flags = CQ_NOC_mkp>
 inline __attribute__((always_inline)) void noc_inline_dw_write_init_state(uint32_t noc, uint32_t vc) {
     static_assert(cmd_buf <= 2, "Qsr has 2 complex cmd buffers (0,1) and one simple (2) command buffer");
+    // AIHWE-8610: a RoCC inline multicast write reaches the wrong nodes.
+    static_assert((cmd_flags & CQ_NOC_CMD_FLAG_MCAST) == 0, "inline-write multicast is not supported on Quasar");
     (void)noc;
     // Same register recipe as noc_fast_write_dw_inline (see there).
     uint64_t misc = CMD_BUF_MISC_WRITE_TRANS |

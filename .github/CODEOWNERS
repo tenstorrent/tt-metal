@@ -200,7 +200,7 @@ tt_metal/hw/inc/api/compute/compute_kernel_api.h @davorchap @rtawfik01 @nvelicko
 tt_metal/hw/inc/api/compute/ @rtawfik01 @nvelickovicTT @amahmudTT @lpremovicTT @ncvetkovicTT @ndivnicTT @fvranicTT @ldjurovicTT
 tt_metal/hw/inc/api/compute/experimental/ @rtawfik01 @nvelickovicTT @amahmudTT @lpremovicTT @ncvetkovicTT @ndivnicTT @fvranicTT @ldjurovicTT @atatuzunerTT
 tt_metal/hw/inc/experimental/udm/ @yugaoTT @SeanNijjar
-tt_metal/impl/allocator/ @abhullar-tt @tt-aho
+tt_metal/impl/allocator/ @abhullar-tt @tt-aho @obacherikovTT
 tt_metal/impl/buffers/ @abhullar-tt @jbaumanTT @cfjchu @TT-BrianLiu
 tt_metal/impl/context/ @jbaumanTT @aliuTT @cfjchu @ruizhangTT @abhullar-tt
 tt_metal/impl/data_format/ @rtawfik01 @nvelickovicTT @amahmudTT @lpremovicTT @ncvetkovicTT @fvranicTT
@@ -531,7 +531,7 @@ ttnn/cpp/ttnn/operations/reduction/**/CMakeLists.txt @tenstorrent/metalium-devel
 ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/ @tenstorrent/metalium-developers-gdn
 ttnn/cpp/ttnn/operations/transformer/sdpa/ @tenstorrent/metalium-developers-sdpa
 ttnn/cpp/ttnn/operations/transformer/sdpa_decode/ @tenstorrent/metalium-developers-sdpa
-ttnn/sources.cmake @mbezuljTT @ppetrovicTT @pavlepopovic
+ttnn/sources.cmake @tenstorrent/metalium-developers-ttnn-core @tenstorrent/metalium-developers-ops-leads
 ttnn/ttnn/operations/binary* @tenstorrent/metalium-developers-eltwise
 ttnn/ttnn/operations/complex* @tenstorrent/metalium-developers-eltwise
 ttnn/ttnn/operations/ternary* @tenstorrent/metalium-developers-eltwise
@@ -564,7 +564,7 @@ tests/nightly/t3000/ccl/test_ring_joint_attention.py @tenstorrent/metalium-devel
 tests/nightly/tg/ccl/test_all_reduce.py @tenstorrent/metalium-developers-ops-data-movement
 tests/nightly/tg/ @tenstorrent/metalium-developers-ops-data-movement
 tests/nightly/tg/ccl/test_ring_joint_attention.py @tenstorrent/metalium-developers-sdpa
-tests/sweep_framework/ @stevendae @tenstorrent/metalium-developers-mmfusedreduce @ntarafdar @pavlejosipovic
+tests/sweep_framework/ @stevendae @tenstorrent/metalium-developers-mmfusedreduce @ntarafdar
 tests/sweep_framework/sweep_utils/adaptive_pool2d_common.py @tenstorrent/metalium-developers-convolutions
 tests/sweep_framework/sweep_utils/conv2d_common.py @tenstorrent/metalium-developers-convolutions
 tests/sweep_framework/sweep_utils/conv_transpose2d_common.py @tenstorrent/metalium-developers-convolutions
@@ -798,6 +798,8 @@ ttnn/api/ttnn/prefetcher_pipe.hpp @jbaumanTT @abhullar-tt
 ttnn/ttnn/_experimental/tensor_prefetcher_matmul.py @jbaumanTT @abhullar-tt
 # Bindings and tests for fabric, mesh sockets and disaggregation.
 ttnn/cpp/ttnn-nanobind/fabric.* @nsextonTT @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT
+ttnn/ttnn/_host_rdma_services.py @aagarwalTT @SeanNijjar @ubcheema @kzhaoTT @nnyamagoudar-TT
+tests/ttnn/unit_tests/test_host_rdma_services.py @aagarwalTT @SeanNijjar @ubcheema @kzhaoTT @nnyamagoudar-TT
 ttnn/cpp/ttnn-nanobind/mesh_socket.* @nsextonTT @tenstorrent/metalium-developers-metal-distributed
 tests/ttnn/unit_tests/base_functionality/*fabric* @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
 ttnn/cpp/ttnn-nanobind/disaggregation.* @nsextonTT @SeanNijjar @ubcheema
@@ -916,7 +918,7 @@ tools/tt-triage.py @tenstorrent/metalium-developers-triage
 # docs
 docs/Makefile @tenstorrent/metalium-developers-infra
 docs/realtime_profiler_architecture.md @mo-tenstorrent @akerteszTT @yusufbashiTT
-docs/source/tt-metalium/* @bbradelTT @pavlejosipovic @aczajkowskiTT @ntarafdar
+docs/source/tt-metalium/* @bbradelTT @aczajkowskiTT @ntarafdar
 docs/source/tt-metalium/tt_metal/apis/kernel_apis* @bbradelTT @pavlejosipovic @aczajkowskiTT @ntarafdar
 docs/source/tt-metalium/tt_metal/apis/kernel_apis/data_movement/ @abhullar-tt @rtawfik01 @vvukomanovicTT @atatuzunerTT
 docs/source/ttnn/ @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @aczajkowskiTT

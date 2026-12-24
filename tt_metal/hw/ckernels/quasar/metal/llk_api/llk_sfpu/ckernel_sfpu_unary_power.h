@@ -80,7 +80,7 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
     sfpi::vFloat z_f32 = pow * log2_result;
     const sfpi::vFloat low_threshold = sfpi::vConstFloatPrgm1;
     v_if(z_f32 < low_threshold) { z_f32 = low_threshold; }
-    v_endif;
+    v_endif
 
     // The paper relies on the following formula (c.f. Sections 1 and 5):
     // z = (bias + x * log2(a)) * N_m; where:
@@ -135,9 +135,9 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
         v_if(pow_rounded != pow) {  // negative base and non-integer power => set to NaN
             y = sfpi::vConstFloatPrgm2;
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
     // Must follow the sign branch: SFPU `<` is sign-bit based, so v_if(base < 0)
@@ -145,12 +145,12 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
     // pow == 0 falls through the guard and keeps 1.
     if constexpr (IS_POSITIVE_EXPONENT) {
         v_if(abs_base == 0.f && pow > 0.f) { y = 0.0f; }
-        v_endif;
+        v_endif
     } else {
         v_if(abs_base == 0.f) {
             y = sfpi::vConstFloatPrgm2;  // negative powers of 0 are NaN, e.g. pow(0, -1.5)
         }
-        v_endif;
+        v_endif
     }
 
     // LRegs work on float32 data. If DST is bfloat16 then SFPSTORE will truncate it.
@@ -186,7 +186,7 @@ sfpi_inline sfpi::vFloat _sfpu_pow2_f32_accurate_(sfpi::vFloat z) {
 
     // Handle overflow
     v_if(z >= 128.0f) { result = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -228,7 +228,7 @@ sfpi_inline sfpi::vFloat _sfpu_pow2_f32_accurate_hilo_(sfpi::vFloat z_hi, sfpi::
     sfpi::vFloat result = sfpi::setexp(p, sfpi::exexp(p, sfpi::ExponentMode::Biased) + k_int);
 
     v_if(s >= 128.0f) { result = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -251,7 +251,7 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
         m = sfpi::addexp(m, -1);
         exp = exp + 1;
     }
-    v_endif;
+    v_endif
 
     // Transform to z = (m - 1) / (m + 1)
     sfpi::vFloat m_plus_1 = m + 1.0f;  // t in [1.707, 2.414] since m in [sqrt(2)/2, sqrt(2)]
@@ -325,9 +325,9 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
         v_if(pow_rounded != pow) {  // negative base and non-integer power => set to NaN
             y = sfpi::vConstFloatPrgm2;
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
     // Must follow the sign branch: SFPU `<` is sign-bit based, so v_if(base < 0)
@@ -335,12 +335,12 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
     // pow == 0 falls through the guard and keeps 1.
     if constexpr (IS_POSITIVE_EXPONENT) {
         v_if(abs_base == 0.f && pow > 0.f) { y = 0.0f; }
-        v_endif;
+        v_endif
     } else {
         v_if(abs_base == 0.f) {
             y = sfpi::vConstFloatPrgm2;  // negative powers of 0 are NaN, e.g. pow(0, -1.5)
         }
-        v_endif;
+        v_endif
     }
 
     return y;

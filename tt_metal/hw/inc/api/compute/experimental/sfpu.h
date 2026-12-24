@@ -427,6 +427,8 @@ private:
 template <typename OP, auto... IN_DFB_IDS, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op. values: those the init of the op takes.
+    // The macro state is shared with other SFPU macro inits (other SrcS ops, Dest-side signbit): call init() again
+    // after any of them.
     template <typename... VALUES>
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));
@@ -517,6 +519,8 @@ private:
 template <typename OP, typename DEST, auto IN_DFB_ID, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op. values: those the init of the op takes.
+    // The macro state is shared with other SFPU macro inits (other SrcS ops, Dest-side signbit): call init() again
+    // after any of them.
     template <typename... VALUES>
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));

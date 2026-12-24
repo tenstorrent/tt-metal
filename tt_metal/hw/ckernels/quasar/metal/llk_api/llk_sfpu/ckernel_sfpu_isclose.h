@@ -158,7 +158,7 @@ inline void calculate_sfpu_isclose(
         // are corrected in the single fix-up branch below.
         sfpi::vFloat result = 0.0f;
         v_if(abs_diff <= tol) { result = 1.0f; }
-        v_endif;
+        v_endif
 
         // Single fix-up branch covering every "special" lane (Inf or NaN).
         // Detected by `abs_bits >= inf_bits` which holds iff exp == 0xFF.
@@ -172,13 +172,13 @@ inline void calculate_sfpu_isclose(
         v_if(a_abs_bits >= inf_bits || b_abs_bits >= inf_bits) {
             result = 0.0f;
             v_if(a_abs_bits == inf_bits && a_bits == b_bits) { result = 1.0f; }
-            v_endif;
+            v_endif
             if constexpr (EQUAL_NAN) {
                 v_if(a_abs_bits > inf_bits && b_abs_bits > inf_bits) { result = 1.0f; }
-                v_endif;
+                v_endif
             }
         }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
         sfpi::dst_reg++;

@@ -31,6 +31,7 @@ set(TTNN_OP_REDUCTION_SRCS
     generic/device/common.cpp
     generic/device/welford_reduce_device_operation.cpp
     generic/device/welford_reduce_program_factory.cpp
+    generic/device/welford_reduce_parallel_width.cpp
     generic/generic_reductions.cpp
     prod/device/prod_all_device_operation.cpp
     prod/device/prod_nc_op.cpp

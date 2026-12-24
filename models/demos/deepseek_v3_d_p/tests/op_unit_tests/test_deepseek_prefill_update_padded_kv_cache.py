@@ -1591,7 +1591,7 @@ def test_update_padded_kv_cache_input_row_window_rejects(mesh_device, expect_err
 
 # KV dedup: the op gets a TP-REPLICATED input and each chip persists only its own 1/tp window, so the two
 # mesh axes linearize into one block-cyclic axis of sp*tp with per-chip chunk Cl = chunk_local/tp.
-# With fabric up the op runs one program for the mesh, else one per chip; both must match the reference.
+# The per-device rank must produce the same result with and without fabric.
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [

@@ -53,6 +53,7 @@ from helpers.sfpu_dispatch_constants import (
     RELU_MIN_THRESHOLD,
     THRESHOLD_T,
     THRESHOLD_V,
+    UNARY_BITWISE_SCALAR,
     UNARY_MAX_MIN_VALUE,
 )
 from helpers.sfpu_domains import (
@@ -61,7 +62,7 @@ from helpers.sfpu_domains import (
     op_edge_points,
     sfpu_unary_ops,
 )
-from helpers.sfpu_op_types import op_types_templates, op_types_twin
+from helpers.sfpu_op_types import op_types, op_types_templates, op_types_twin
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
     StimuliSpec,
@@ -86,9 +87,11 @@ from helpers.test_variant_parameters import (
     SFPU_POWER_ITERATIVE_EXPONENT,
     SFPU_RELU_MAX_INT_THRESHOLD,
     SFPU_RELU_MIN_INT_THRESHOLD,
+    SFPU_SOFTPLUS_PARAMS,
     SFPU_TEST_ITERATIONS,
     SFPU_UNARY_MAX_MIN_SCALAR,
     SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE,
+    SFPU_UNARY_SIGN_MAGNITUDE,
     TEST_FACE_DIMS,
     TILE_COUNT,
     TYPECAST_FORMATS,
@@ -102,7 +105,7 @@ from helpers.tile_constants import (
     MAX_NUM_FACES,
 )
 from helpers.ulp import ulp_distance, ulp_dtype
-from helpers.utils import passed_test, result_tensor
+from helpers.utils import int32_to_smag32, passed_test, result_tensor
 
 
 @pytest.fixture(autouse=True)
@@ -169,14 +172,14 @@ def _erf_fp32_table(mathop, formats):
 
 
 def _inp_float32(mathop, formats):
-    # Digamma's fp32 table and its x > 102 series also sit behind INP_FLOAT32.
+    # Digamma's fp32 table and its x >= 51.005 series also sit behind INP_FLOAT32.
     return _erf_fp32_table(mathop, formats) or (
         mathop == MathOperation.Digamma and formats.input_format == DataFormat.Float32
     )
 
 
-# Digamma inputs either side of the fp32 table's 51.005 segment split, in its [51.005, 102]
-# tail, past the x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b).
+# Digamma inputs either side of the fp32 table's 51.005 switch to the asymptotic series, past the
+# bf16 table's x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b).
 # +NaN only in Float32: the Float16_b golden turns NaN into +inf.
 DIGAMMA_SPECIAL_VALUES = (
     51.0,
@@ -203,7 +206,8 @@ def _digamma_special_values(torch_format) -> tuple:
 DIGAMMA_SERIES_SWITCH = 102.0
 
 # Relative bound on those inputs by output format and side of x = 102: two Float16_b steps; for
-# Float32 the rational tail holds 2**-19 and the 3rd-order log polynomial 2**-11.
+# Float32 the rational holds 2**-19 and the bf16 table's 3rd-order log polynomial 2**-11. With
+# INP_FLOAT32 the series uses an fp32 log, so 2**-19 holds on both sides.
 DIGAMMA_RTOL = {
     DataFormat.Float16_b: (2.0**-6, 2.0**-6),
     DataFormat.Float32: (2.0**-19, 2.0**-11),
@@ -212,6 +216,10 @@ DIGAMMA_RTOL = {
 # Largest Float16_b ULP error of digamma against the golden over the whole tile (measured 1 with one
 # or two Newton steps on the bf16 table's reciprocal, 2 with none).
 DIGAMMA_MAX_ULP = {DataFormat.Float16_b: 1}
+
+# Largest Float16_b ULP error of erfinv against the golden over the whole tile, near-zero lanes included
+# (measured 1).
+ERFINV_MAX_ULP = {DataFormat.Float16_b: 1}
 
 
 def _erf_erfc_atol(mathop, approx_mode, formats):
@@ -540,6 +548,12 @@ TANHSHRINK_SPECIAL_VALUES = (
     -math.inf,
 )
 
+# Largest ULP error of fp32 softplus on [-80, 30] (measured 5).
+SOFTPLUS_FP32_MAX_ULP = 16
+
+# fp32 inputs at and past the kernel's 87.5 clamp, where exp(-|t|) is below the fp32 normal range: softplus is 0.
+SOFTPLUS_FP32_FTZ_INPUTS = (-87.5, -100.0, -1000.0)
+
 
 def _plant_tanhshrink_special_values(src_A: torch.Tensor) -> torch.Tensor:
     flat = src_A.flatten().clone()
@@ -744,6 +758,12 @@ def prepare_inputs_for_operation(
             src_A = _plant_erf_special_values(src_A, mathop)
         if mathop == MathOperation.Tanhshrink:
             src_A = _plant_tanhshrink_special_values(src_A)
+        if mathop == MathOperation.Softplus and output_format == DataFormat.Float32:
+            flat = src_A.flatten().clone()
+            flat[: len(SOFTPLUS_FP32_FTZ_INPUTS)] = torch.tensor(
+                SOFTPLUS_FP32_FTZ_INPUTS, dtype=torch.float32
+            ).to(flat.dtype)
+            src_A = flat.view(src_A.shape)
         if mathop == MathOperation.Digamma:
             values = _digamma_special_values(src_A.dtype)
             flat = src_A.flatten().clone()
@@ -1935,7 +1955,7 @@ OP_CONFIGS = [
         MathOperation.LogWithBase, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True
     ),
     OpConfig(MathOperation.Log10, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
-    # Shares the log kernel's calculate_log_body.
+    # On fp32 Dest, shares the log kernel's calculate_log_body.
     OpConfig(MathOperation.Erfinv, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Tanh, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Sigmoid, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
@@ -2219,6 +2239,7 @@ def run_eltwise_unary_sfpu_quasar(
     sigmoid_edges=False,
     int32_case=None,
     sfpu_iterations=None,
+    softplus_params=None,
 ):
     """Shared unary SFPU runner for the functional and perf tests.
 
@@ -2232,8 +2253,10 @@ def run_eltwise_unary_sfpu_quasar(
     *zero_comp_edges* swaps it for prepare_zero_comp_edge_inputs and the golden for zero_comp_expected.
     *sigmoid_edges* swaps the stimulus for prepare_sigmoid_edge_inputs and holds the result to assert_sigmoid_edge_result.
     *int32_case* (an :class:`Int32TwosComplementCase`) supplies the stimuli, kernel parameters
-    and exact integer reference of a two's-complement Int32 run.
+    and exact integer reference of an Int32 run, staged as two's complement or, with its
+    *sign_magnitude*, as sign-magnitude words.
     *sfpu_iterations* runs that many SFPU iterations per face; the elements past them must come back unchanged.
+    *softplus_params* (beta, threshold) replaces softplus's defaults in the kernel and the golden.
     """
     if format_variant is None:
         format_variant = resolve_quasar_sfpu_variant(mathop, formats, dest_acc)
@@ -2303,6 +2326,8 @@ def run_eltwise_unary_sfpu_quasar(
                 [int32_case.reference(int(x)) for x in src_A.flatten().tolist()],
                 dtype=format_dict[formats.output_format],
             )
+            if int32_case.sign_magnitude:
+                golden_tensor = int32_to_smag32(golden_tensor)
         elif is_max_min:
             generate_golden = get_golden_generator(UnarySFPUGolden)
             golden_tensor = generate_golden(
@@ -2364,6 +2389,16 @@ def run_eltwise_unary_sfpu_quasar(
                     op_res, dtype=format_dict[formats.output_format]
                 )
 
+    if softplus_params is not None:
+        beta, threshold = softplus_params
+        golden_tensor = (
+            torch.nn.functional.softplus(
+                src_A.to(torch.float32), beta=beta, threshold=threshold
+            )
+            .to(golden_tensor.dtype)
+            .reshape(golden_tensor.shape)
+        )
+
     if sfpu_iterations is not None:
         untouched = _untouched_by_iterations(src_A.numel(), sfpu_iterations)
         if not is_perf:
@@ -2381,6 +2416,8 @@ def run_eltwise_unary_sfpu_quasar(
         if is_layout_sensitive
         else src_A
     )
+    if int32_case is not None and int32_case.sign_magnitude:
+        device_src_A = int32_to_smag32(device_src_A)
 
     unpack_to_dest = format_variant.unpack_to_dest
     if is_perf and perf_report is None:
@@ -2442,6 +2479,11 @@ def run_eltwise_unary_sfpu_quasar(
             *(
                 [SFPU_TEST_ITERATIONS(sfpu_iterations)]
                 if sfpu_iterations is not None
+                else []
+            ),
+            *(
+                [SFPU_SOFTPLUS_PARAMS(*softplus_params)]
+                if softplus_params is not None
                 else []
             ),
         ],
@@ -2632,6 +2674,8 @@ def run_eltwise_unary_sfpu_quasar(
         got = res_tensor.flatten()[:n].to(torch.float64)
         want = golden_tensor.flatten()[:n].to(torch.float64)
         lo, hi = DIGAMMA_RTOL[formats.output_format]
+        if _inp_float32(mathop, formats):
+            hi = lo
         rtol = torch.where(x > DIGAMMA_SERIES_SWITCH, hi, lo)
         ok = (
             (got == want)
@@ -2650,6 +2694,14 @@ def run_eltwise_unary_sfpu_quasar(
             assert (
                 worst <= budget
             ), f"digamma is {worst} ULP from the golden (budget {budget})"
+
+    if mathop == MathOperation.Erfinv and formats.output_format in ERFINV_MAX_ULP:
+        budget = ERFINV_MAX_ULP[formats.output_format]
+        dtype = ulp_dtype(formats.output_format)
+        worst = int(ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max())
+        assert (
+            worst <= budget
+        ), f"erfinv is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Mish:
         values = _mish_large_negatives(src_A.dtype)
@@ -2675,16 +2727,51 @@ def run_eltwise_unary_sfpu_quasar(
             worst <= budget
         ), f"tanhshrink is {worst} ULP from the golden (budget {budget})"
 
-    if mathop == MathOperation.Softplus:
+    if mathop == MathOperation.Softplus and softplus_params is None:
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive
         # where the output format's golden is still positive (Float16 underflows below ~-16).
         tail = src_A.to(torch.float32) < -5.0
+        if formats.output_format == DataFormat.Float32:
+            n = len(SOFTPLUS_FP32_FTZ_INPUTS)
+            got = res_tensor.flatten()[:n].to(torch.float32)
+            if sfpu_iterations is not None:
+                got = got[~untouched[:n]]
+            assert bool(
+                (got == 0).all()
+            ), f"softplus of {list(SOFTPLUS_FP32_FTZ_INPUTS)} is {got.tolist()}, not 0"
+            tail.view(-1)[:n] = False
+            worst = int(
+                ulp_distance(
+                    golden_tensor.flatten()[n:].to(torch.float32),
+                    res_tensor.flatten()[n:].to(torch.float32),
+                ).max()
+            )
+            assert (
+                worst <= SOFTPLUS_FP32_MAX_ULP
+            ), f"fp32 softplus is {worst} ULP from the golden (budget {SOFTPLUS_FP32_MAX_ULP})"
         assert bool(tail.any()), "softplus stimulus never reaches t < -5"
         kept = golden_tensor.to(torch.float32)[tail] > 0
         assert bool(kept.any()), "softplus golden is 0 across the whole negative tail"
         assert torch.all(
             res_tensor.to(torch.float32)[tail][kept] > 0
         ), "softplus flushed the negative tail to 0"
+
+    if (
+        mathop == MathOperation.Softplus
+        and softplus_params is not None
+        and formats.output_format == DataFormat.Float32
+    ):
+        # torch keeps subnormal goldens that the kernel flushes to 0: budget the normal ones.
+        want = golden_tensor.flatten().to(torch.float32)
+        normal = want.abs() >= torch.finfo(torch.float32).tiny
+        worst = int(
+            ulp_distance(
+                want[normal], res_tensor.flatten().to(torch.float32)[normal]
+            ).max()
+        )
+        assert (
+            worst <= SOFTPLUS_FP32_MAX_ULP
+        ), f"fp32 softplus with beta, threshold {softplus_params} is {worst} ULP from the golden (budget {SOFTPLUS_FP32_MAX_ULP})"
 
 
 def _untouched_by_iterations(numel: int, sfpu_iterations: int) -> torch.Tensor:
@@ -2768,13 +2855,18 @@ def test_eltwise_unary_sfpu_quasar(
 
 
 # Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
-# counts also run silu's single-pair tail group, alone (1) and after full groups (3, 5, 7).
+# counts also run silu's single-pair tail group and the one-row tail of the two-row bf16 softplus kernel, alone (1)
+# and after full groups (3, 5, 7).
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
+    mathop=[
+        MathOperation.Sigmoid,
+        MathOperation.Silu,
+        MathOperation.Softplus,
+    ],
     formats=_float_formats_for_mathop,
     dest_acc=_dest_acc_for_mathop_formats,
     sfpu_iterations=SFPU_TAIL_ITERATIONS,
@@ -2829,6 +2921,33 @@ def test_eltwise_unary_sfpu_init_func_overload_quasar(
         ApproximationMode.No,
         input_dimensions,
         compute_api_kernels=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    ],
+    softplus_params=[(2.0, 1.0), (0.5, 4.0)],
+    input_dimensions=runtime([[32, 32]]),
+)
+def test_eltwise_unary_sfpu_softplus_beta_quasar(
+    formats, softplus_params, input_dimensions
+):
+    """beta != 1 and a non-default threshold: the bf16 kernel's general-beta path and the fp32 path."""
+    run_eltwise_unary_sfpu_quasar(
+        formats,
+        (
+            DestAccumulation.Yes
+            if formats.output_format == DataFormat.Float32
+            else DestAccumulation.No
+        ),
+        MathOperation.Softplus,
+        ApproximationMode.No,
+        input_dimensions,
+        softplus_params=softplus_params,
     )
 
 
@@ -3013,6 +3132,9 @@ class Int32TwosComplementCase:
     templates: tuple = ()
     # StimuliSpec clamps Int32 at INT_MIN + 1, so the runner writes INT_MIN after *values* in each face.
     plant_int_min: bool = False
+    # Dest holds sign-magnitude words: the runner stages the stimuli and the reference as SMAG32. A planted
+    # INT_MIN is then the word 0x80000000, sign-magnitude -0.
+    sign_magnitude: bool = False
 
     def __str__(self) -> str:
         return self.name
@@ -3931,7 +4053,7 @@ def _reshuffle_mask_buffer(mask: List[int]) -> torch.Tensor:
 )
 def test_reshuffle_rows_quasar(reshuffle_variant_mask):
     """Accumulators must match exactly and input tiles must come back unchanged."""
-    (format_variant, mask_name) = reshuffle_variant_mask[0]
+    format_variant, mask_name = reshuffle_variant_mask[0]
     formats = format_variant.formats
     dest_acc = format_variant.dest_acc
     mask = RESHUFFLE_MASKS[mask_name]
@@ -4216,12 +4338,18 @@ _UINT8_EDGE_GROUPS = (
 
 
 def _run_fp32_to_int_edge_case(
-    dest_sync, out_format, groups, label, src_format=DataFormat.Float32
+    dest_sync,
+    out_format,
+    groups,
+    label,
+    src_format=DataFormat.Float32,
+    dest_acc=None,
 ):
     """Run one float -> integer edge tile. `groups` is (name, [(input, expected), ...]).
 
     The cases are repeated across the tile. The count stays coprime with the face row so each
     case lands on a different lane; a clamp that is wrong on only some lanes still shows up.
+    `dest_acc` picks the route for a pair that resolves more than one; None expects a single route.
     """
     cases = tuple(case for _, group in groups for case in group)
     assert (
@@ -4230,6 +4358,8 @@ def _run_fp32_to_int_edge_case(
 
     formats = InputOutputFormat(src_format, out_format)
     variants = generate_quasar_sfpu_format_variants(MathOperation.Typecast, [formats])
+    if dest_acc is not None:
+        variants = [v for v in variants if v.dest_acc == dest_acc]
     assert (
         len(variants) == 1
     ), f"expected exactly one {label} Quasar variant, got {len(variants)}: {variants}"
@@ -4435,15 +4565,22 @@ def test_typecast_fp16b_to_int8_edge_cases_quasar(dest_sync):
 
 
 @pytest.mark.quasar
-@parametrize(dest_sync=[DestSync.Half, DestSync.Full])
-def test_typecast_fp16b_to_uint8_edge_cases_quasar(dest_sync):
-    """Float16_b -> UInt8 clamps negatives to 0 and saturates at 255."""
+@parametrize(
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+)
+def test_typecast_fp16b_to_uint8_edge_cases_quasar(dest_sync, dest_acc):
+    """Float16_b -> UInt8 clamps negatives to 0 and saturates at 255.
+
+    Runs in a 16-bit Dest and in the 32-bit Dest tt-metal uses (SrcA widening, Int32 pack source).
+    """
     _run_fp32_to_int_edge_case(
-        dest_sync[0],
+        dest_sync,
         DataFormat.UInt8,
         _FP16B_UINT8_EDGE_GROUPS,
-        "Float16_b -> UInt8",
+        f"Float16_b -> UInt8, dest_acc={dest_acc.name}",
         DataFormat.Float16_b,
+        dest_acc=dest_acc,
     )
 
 
@@ -4739,10 +4876,11 @@ def test_dropout_reseed_quasar(dropout_variant):
     )
 
 
-# The tests above run the named kernels (calculate_*), exp and square excepted. These are the same tests, with the
-# same cases, built with SFPU_OP_TYPES: every op that has an op type runs through it. The tests with no twin run ops
-# that have no op type, or are the SFPU_COMPUTE_API_KERNELS test; the typecast pairs have their twins in
-# test_eltwise_unary_typecast_quasar.py.
+# The tests above run the named kernels (calculate_*), exp and square excepted. These are the same tests built with
+# SFPU_OP_TYPES, which runs every op through its op type and never through a named kernel: a case whose op has no
+# op type on its Dest family does not build or stops at an LLK_ASSERT, so a twin leaves such cases out (keep=).
+# The tests with no twin run ops that have no op type, or are the SFPU_COMPUTE_API_KERNELS test; the typecast
+# pairs have their twins in test_eltwise_unary_typecast_quasar.py.
 test_eltwise_unary_sfpu_dest_depth_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_dest_depth_quasar
 )
@@ -4750,20 +4888,34 @@ test_eltwise_unary_sfpu_op_types_quasar = op_types_twin(test_eltwise_unary_sfpu_
 test_eltwise_unary_sfpu_tail_iterations_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_tail_iterations_quasar
 )
+# The comparisons with zero have an op type on a float and on an Int32 Dest, signbit on a float Dest.
 test_eltwise_unary_sfpu_comp_op_types_quasar = op_types_twin(
-    test_eltwise_unary_sfpu_comp_quasar
+    test_eltwise_unary_sfpu_comp_quasar,
+    keep=lambda mathop, formats, **_: mathop in COMP_OPS
+    and formats.input_format == DataFormat.Int32,
 )
 test_eltwise_unary_sfpu_int32_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_int32_quasar
 )
+# Dropout, cumsum and ema have no op type.
 test_eltwise_unary_sfpu_qsr_extra_op_types_quasar = op_types_twin(
-    test_eltwise_unary_sfpu_qsr_extra_quasar
+    test_eltwise_unary_sfpu_qsr_extra_quasar,
+    keep=lambda mathop, **_: mathop
+    not in (MathOperation.Dropout, MathOperation.Cumsum, MathOperation.Ema),
 )
 test_unary_max_min_scalar_op_types_quasar = op_types_twin(
     test_unary_max_min_scalar_quasar
 )
+# Relu, relu_max and clamp have a float op type only.
 test_eltwise_unary_sfpu_int32_twos_complement_op_types_quasar = op_types_twin(
-    test_eltwise_unary_sfpu_int32_twos_complement_quasar
+    test_eltwise_unary_sfpu_int32_twos_complement_quasar,
+    keep=lambda int32_case, **_: int32_case.mathop
+    in [
+        MathOperation.Neg,
+        MathOperation.BitwiseNot,
+        MathOperation.ReluMin,
+        *COMP_OPS,
+    ],
 )
 test_eltwise_unary_sfpu_heaviside_edges_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_heaviside_edges_quasar
@@ -4780,8 +4932,10 @@ test_eltwise_unary_sfpu_inverse_trig_edges_op_types_quasar = op_types_twin(
 test_eltwise_unary_sfpu_sigmoid_edges_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_sigmoid_edges_quasar
 )
+# Signbit has an op type on a float Dest.
 test_eltwise_unary_sfpu_signbit_fpu_route_op_types_quasar = op_types_twin(
-    test_eltwise_unary_sfpu_signbit_fpu_route_quasar
+    test_eltwise_unary_sfpu_signbit_fpu_route_quasar,
+    keep=lambda format_variant, **_: not format_variant.formats.input_format.is_integer(),
 )
 test_eltwise_unary_sfpu_overwrite_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_overwrite_quasar
@@ -4789,3 +4943,156 @@ test_eltwise_unary_sfpu_overwrite_op_types_quasar = op_types_twin(
 test_eltwise_unary_sfpu_power_iterative_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_power_iterative_quasar
 )
+
+
+# Int32 op types on a sign-magnitude Dest (SM32). Op types only: the named kernels the dispatch calls for these
+# ops take a two's-complement Dest. Functional only, with no perf pair.
+# The fill value sfpu_operations_quasar.h passes on a sign-magnitude Dest (the negated fill default) and the
+# comparand it passes to the Int32 comparisons with a scalar (kUnaryCompInt32Scalar). Negative: positive
+# values have one word in both encodings.
+_SM32_FILL_VALUE = -5
+_INT32_COMP_SCALAR = -1000
+# The value whose sign-magnitude word is the two's-complement word of the comparand.
+_SM32_COMP_SCALAR_WORD_ALIAS = -(_INT32_COMP_SCALAR & _INT32_MAX)
+_INT32_SCALAR_COMP_REFERENCES = (
+    ("gt", MathOperation.UnaryGt, lambda x: int(x > _INT32_COMP_SCALAR)),
+    ("lt", MathOperation.UnaryLt, lambda x: int(x < _INT32_COMP_SCALAR)),
+    ("ge", MathOperation.UnaryGe, lambda x: int(x >= _INT32_COMP_SCALAR)),
+    ("le", MathOperation.UnaryLe, lambda x: int(x <= _INT32_COMP_SCALAR)),
+    ("eq", MathOperation.UnaryEq, lambda x: int(x == _INT32_COMP_SCALAR)),
+    ("ne", MathOperation.UnaryNe, lambda x: int(x != _INT32_COMP_SCALAR)),
+)
+_SM32_RANDOM_LANES = 128
+
+
+def _sm32_values(reference, *centres: int) -> tuple:
+    """_int32_straddle lanes, then seeded draws over the whole sign-magnitude range (INT32_MIN has no
+    encoding there), without the lanes whose result would be INT32_MIN.
+    """
+    draws = np.random.default_rng(0).integers(
+        -_INT32_MAX, _INT32_MAX, size=_SM32_RANDOM_LANES, endpoint=True
+    )
+    values = _int32_straddle(*centres) + tuple(int(v) for v in draws)
+    return tuple(v for v in values if reference(v) != _INT32_MIN)
+
+
+def _sm32_case(
+    name, mathop, reference, *centres, zero_comp_casts=False, plant_int_min=False
+) -> Int32TwosComplementCase:
+    return Int32TwosComplementCase(
+        name,
+        mathop,
+        _sm32_values(reference, *centres),
+        reference,
+        (SFPU_UNARY_SIGN_MAGNITUDE(True, zero_comp_casts),),
+        plant_int_min=plant_int_min,
+        sign_magnitude=True,
+    )
+
+
+def _int32_sign_magnitude_cases() -> List[Int32TwosComplementCase]:
+    scalar = UNARY_BITWISE_SCALAR
+    comparand = _INT32_COMP_SCALAR
+    cases = [
+        _sm32_case("abs", MathOperation.AbsInt32, abs, 0, 123456789, -123456789),
+        _sm32_case("fill", MathOperation.Fill, lambda x: _SM32_FILL_VALUE, 0),
+        _sm32_case(
+            "not", MathOperation.BitwiseNot, lambda x: ~x, 0, 123456789, -123456789
+        ),
+    ]
+    for name, mathop, reference in (
+        ("and", MathOperation.UnaryBitwiseAnd, lambda x: x & scalar),
+        ("or", MathOperation.UnaryBitwiseOr, lambda x: x | scalar),
+        ("xor", MathOperation.UnaryBitwiseXor, lambda x: x ^ scalar),
+    ):
+        cases.append(_sm32_case(name, mathop, reference, 0, scalar, -scalar))
+    for name, mathop, reference in _INT32_SCALAR_COMP_REFERENCES:
+        cases.append(
+            _sm32_case(
+                name,
+                mathop,
+                reference,
+                comparand,
+                -comparand,
+                0,
+                _SM32_COMP_SCALAR_WORD_ALIAS,
+            )
+        )
+    for name, mathop, reference in _INT32_ZERO_COMP_REFERENCES:
+        # The planted word is -0, which both op types take as zero: op::ZeroComp reads the sign-magnitude
+        # word, and the cast op::CompIntZero starts with turns -0 into 0. Read as two's complement the word
+        # is INT32_MIN, so eqz, nez, ltz and gez tell the two layouts apart on it; gtz and lez cannot.
+        def reference_with_negative_zero(x, reference=reference):
+            return reference(0 if x == _INT32_MIN else x)
+
+        for suffix, zero_comp_casts in (("", False), ("_cast", True)):
+            cases.append(
+                _sm32_case(
+                    f"{name}{suffix}",
+                    mathop,
+                    reference_with_negative_zero,
+                    0,
+                    zero_comp_casts=zero_comp_casts,
+                    plant_int_min=True,
+                )
+            )
+    return cases
+
+
+@pytest.mark.quasar
+@parametrize(
+    int32_case=_int32_sign_magnitude_cases(),
+    input_dimensions=runtime([[64, 64]]),
+)
+def test_eltwise_unary_sfpu_int32_sign_magnitude_op_types_quasar(
+    int32_case, input_dimensions
+):
+    """Int32 abs, fill, bitwise and comparison op types on a sign-magnitude Int32 Dest."""
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    with op_types():
+        run_eltwise_unary_sfpu_quasar(
+            formats,
+            DestAccumulation.Yes,
+            int32_case.mathop,
+            ApproximationMode.No,
+            input_dimensions,
+            DestSync.Half,
+            int32_case=int32_case,
+        )
+
+
+# The Int32 comparisons with a scalar on a two's-complement Dest (op::CompUnaryInt on I32). Op types only: the
+# dispatch calls no named kernel for them on an Int32 Dest. Functional only, with no perf pair.
+def _int32_scalar_comp_cases() -> List[Int32TwosComplementCase]:
+    return [
+        Int32TwosComplementCase(
+            name,
+            mathop,
+            _int32_straddle(_INT32_COMP_SCALAR, -_INT32_COMP_SCALAR, 0),
+            reference,
+            plant_int_min=True,
+        )
+        for name, mathop, reference in _INT32_SCALAR_COMP_REFERENCES
+    ]
+
+
+@pytest.mark.quasar
+@parametrize(
+    int32_case=_int32_scalar_comp_cases(),
+    input_dimensions=runtime([[64, 64]]),
+)
+def test_eltwise_unary_sfpu_int32_scalar_comp_op_types_quasar(
+    int32_case, input_dimensions
+):
+    """Int32 comparison-with-a-scalar op types on a two's-complement Int32 Dest."""
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    with op_types():
+        run_eltwise_unary_sfpu_quasar(
+            formats,
+            DestAccumulation.Yes,
+            int32_case.mathop,
+            ApproximationMode.No,
+            input_dimensions,
+            DestSync.Half,
+            int32_case=int32_case,
+        )

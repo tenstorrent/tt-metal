@@ -6,8 +6,8 @@
 the model) and fed the dtype it reads there, against its `nn.RMSNorm` of the reference, at the row count it
 sees in the model.
 
-The encoder norms have `eps=None`, which torch resolves to `finfo(bf16).eps` for bf16 input, so the
-golden runs in bf16 and the TT norm uses `config.norm_eps`.
+The encoder norms have `eps=None`, which torch resolves to float32's epsilon, also for bf16 input; the
+golden runs in bf16 and the TT norm uses the same value, `config.norm_eps`.
 """
 
 from __future__ import annotations

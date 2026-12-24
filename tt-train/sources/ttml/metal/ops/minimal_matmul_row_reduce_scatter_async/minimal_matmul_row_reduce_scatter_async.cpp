@@ -20,7 +20,8 @@ ttnn::Tensor minimal_matmul_row_reduce_scatter_async(
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     bool transpose_a,
     bool transpose_b,
-    bool bidirectional) {
+    bool bidirectional,
+    const std::optional<tt::tt_metal::GlobalSemaphore>& barrier_semaphore) {
     return ttnn::prim::ttml_minimal_matmul_row_reduce_scatter_async(
         input_tensor,
         weight_tensor,
@@ -34,6 +35,7 @@ ttnn::Tensor minimal_matmul_row_reduce_scatter_async(
         compute_kernel_config,
         transpose_a,
         transpose_b,
-        bidirectional);
+        bidirectional,
+        barrier_semaphore);
 }
 }  // namespace ttml::metal

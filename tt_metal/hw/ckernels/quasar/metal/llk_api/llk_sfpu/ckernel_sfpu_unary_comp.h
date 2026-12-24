@@ -75,7 +75,7 @@ inline void calculate_unary_ne(uint value) {
         const sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::dst_reg[0] = 1.0f;
         v_if(v == s) { sfpi::dst_reg[0] = 0.0f; }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg++;
     }
@@ -93,7 +93,7 @@ inline void calculate_unary_eq(uint value) {
         const sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::dst_reg[0] = 0.0f;
         v_if(v == s) { sfpi::dst_reg[0] = 1.0f; }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg++;
     }
@@ -111,7 +111,7 @@ inline void calculate_unary_gt(uint value) {
         const sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::dst_reg[0] = 0.0f;
         v_if(v > s) { sfpi::dst_reg[0] = 1.0f; }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg++;
     }
@@ -129,7 +129,7 @@ inline void calculate_unary_lt(uint value) {
         const sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::dst_reg[0] = 0.0f;
         v_if(v < s) { sfpi::dst_reg[0] = 1.0f; }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg++;
     }
@@ -147,7 +147,7 @@ inline void calculate_unary_ge(uint value) {
         const sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::dst_reg[0] = 1.0f;
         v_if(v < s) { sfpi::dst_reg[0] = 0.0f; }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg++;
     }
@@ -165,7 +165,7 @@ inline void calculate_unary_le(uint value) {
         const sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::dst_reg[0] = 1.0f;
         v_if(v > s) { sfpi::dst_reg[0] = 0.0f; }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg++;
     }

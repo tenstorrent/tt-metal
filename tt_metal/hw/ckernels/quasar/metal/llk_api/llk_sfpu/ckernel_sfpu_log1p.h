@@ -123,9 +123,9 @@ sfpi_inline sfpi::vFloat calculate_log1p_fp32(sfpi::vFloat a) {
 
         // since u>=0, safely checks for u == NaN or u == inf
         v_if(sfpi::as<sfpi::vInt>(u) >= sfpi::as<sfpi::vInt>(infinity)) { r = u; }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     return r;
 }

@@ -20,6 +20,9 @@ namespace ckernel::sfpu {
 
 inline void selu_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
+// The compute API (selu_tile) calls this kernel once per face on this architecture.
+inline constexpr bool selu_whole_tile = false;
+
 /** @brief SELU math policy, shared by Dest and SrcS; IS_FP32 false rounds the result to bfloat16. */
 template <bool IS_FP32>
 struct SeluMath {
@@ -67,7 +70,7 @@ inline void calculate_selu(uint32_t scale, uint32_t alpha) {
         sfpi::vFloat result = scale_alpha * expm1_cw_clamped(x);
 
         v_if(x >= 0.0f) { result = scale_val * x; }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);

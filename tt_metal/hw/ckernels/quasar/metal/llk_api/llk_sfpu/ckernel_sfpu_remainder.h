@@ -46,7 +46,7 @@ inline void calculate_remainder_uint32_scalar(uint scalar) {
 
             sfpi::vInt r = a;
             v_if(a < 0 && sfpi::vUInt(a) >= sfpi::vUInt(b)) { r = a - b; }
-            v_endif;
+            v_endif
 
             sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = r;
             sfpi::dst_reg++;
@@ -82,7 +82,7 @@ inline void calculate_remainder_uint32_scalar(uint scalar) {
             // which leaves the lane mask unchanged on Quasar.
             sfpi::vInt x_minus_b = x - b;
             v_if(x_minus_b >= 0) { r = x_minus_b; }
-            v_endif;
+            v_endif
 
             sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = r;
             sfpi::dst_reg++;
@@ -184,28 +184,26 @@ inline void calculate_remainder() {
         v_else { quotient = v * recip_val; }
         v_endif
 
-        v_if(quotient > v * recip_val) {
-            quotient = quotient - 1;
-        }
-        v_endif;
+        v_if(quotient > v * recip_val) { quotient = quotient - 1; }
+        v_endif
         v = v - quotient * s;
 
         v_if(val < 0 && v != 0) { v = s - v; }
-        v_endif;
+        v_endif
 
         v_if(value_tmp < 0 && v != 0) { v = v + value_tmp; }
-        v_endif;
+        v_endif
         v = sfpi::copysgn(v, value_tmp);
         v_if(s == 0) { v = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
 
         constexpr auto iter = 10;
         for (int l = 0; l < iter; l++) {
             v_if(v >= s) { v = v - s; }
-            v_endif;
+            v_endif
         }
         v_if(sfpi::abs(v) - s == 0.0f) { v = 0.0f; }
-        v_endif;
+        v_endif
         sfpi::dst_reg[0] = v;
         sfpi::dst_reg++;
     }

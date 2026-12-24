@@ -56,7 +56,7 @@ inline void calculate_softshrink(uint32_t param0) {
         sfpi::dst_reg[0] = 0.0f;
         v_if(v > lambda) { sfpi::dst_reg[0] = v - lambda; }
         v_elseif(v < (-lambda)) { sfpi::dst_reg[0] = v + lambda; }
-        v_endif;
+        v_endif
         sfpi::dst_reg++;
     }
 }

@@ -73,6 +73,12 @@ dashboards:
       - job: llk-smoke-p150b-g3
         when:
           changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-smoke-p150b-g4
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-smoke-p150b-g5
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
       - job: llk-sfpu-ulp-p150b
         when:
           changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]

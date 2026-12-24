@@ -687,6 +687,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     // Compute and in1 sender/writer runtime args
     std::vector<uint32_t> bank_ids;
     bank_ids.reserve(all_worker_cores_ordered.size());
+    std::vector<uint32_t> reader_vcs;
+    reader_vcs.reserve(all_worker_cores_ordered.size());
     uint32_t curr_storage_core_idx = 0;
     uint32_t per_core_N_storage_curr_stride = 0;
 
@@ -778,10 +780,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
             auto core_prev = all_worker_cores_ordered[j];
 
             if (core_prev.y == core.y and ((bank_id & 0x3) == (bank_ids[j] & 0x3))) {
-                vc = (vc + 1) & 0x3;
+                // Readers of the same bank on one row form one request stream to the same endpoint: keep them on
+                // one VC. A second VC for that stream runs along the whole row and blocks other banks' requests
+                // that cross the row on that VC (it stalled the bank-1 secondary reader on Blackhole).
+                vc = (bank_ids[j] == bank_id) ? reader_vcs[j] : ((vc + 1) & 0x3);
                 break;
             }
         }
+        reader_vcs.push_back(vc);
         mm_in1_sender_writer_args.push_back((std::uint32_t)bank_id);
         mm_in1_sender_writer_args.push_back((std::uint32_t)vc);
         mm_in1_sender_writer_args.push_back(reader_assignment.worker_index);

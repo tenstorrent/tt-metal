@@ -233,7 +233,7 @@ inline void calculate_tanhshrink() {
                 result = x - tanhx;
             }
         }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);

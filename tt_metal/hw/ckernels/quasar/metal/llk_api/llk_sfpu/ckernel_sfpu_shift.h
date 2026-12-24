@@ -114,7 +114,7 @@ inline void calculate_binary_left_shift(
 
         // A shift amount outside [0, 32) produces 0.
         v_if((shift & out_of_range) != 0) { result = 0; }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = sfpi::as<vType>(result);
         sfpi::dst_reg++;
@@ -194,7 +194,7 @@ inline void calculate_binary_right_shift(
         // negative operand would give. Zeroing the operand rather than the result keeps the single
         // shift below correct for those lanes and lets the negation happen in place.
         v_if((shift & out_of_range) != 0) { value = 0; }
-        v_endif;
+        v_endif
 
         // Blackhole's SFPSHFT fills the vacated high bits from the sign bit in arithmetic mode, so
         // a negative operand needs no hand-rolled mask of 1's. A negative amount shifts right.
@@ -278,7 +278,7 @@ inline void calculate_logical_right_shift(
         // keeps the single shift below correct for those lanes and lets the negation happen in
         // place.
         v_if((shift & out_of_range) != 0) { value = 0; }
-        v_endif;
+        v_endif
 
         // A negative amount shifts right.
         sfpi::vUInt result = sfpi::shft(value, -shift, sfpi::ShiftMode::Logical);
@@ -341,7 +341,7 @@ inline void calculate_clamped_logical_right_shift(
         sfpi::vUInt value = sfpi::as<sfpi::vUInt>(a);
 
         v_if((shift & out_of_range) != 0) { shift = 31; }
-        v_endif;
+        v_endif
 
         sfpi::vUInt result = sfpi::shft(value, -shift, sfpi::ShiftMode::Logical);
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = sfpi::as<sfpi::vInt>(result);

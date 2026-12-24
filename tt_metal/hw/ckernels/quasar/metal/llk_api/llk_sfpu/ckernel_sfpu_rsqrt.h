@@ -53,10 +53,10 @@ sfpi_inline sfpi::vFloat _sfpu_rsqrt_body_(const sfpi::vFloat x) {
     v_if(infinity_minus_x_bits != 0 && x_bits != 0) { y = one_minus_xyy * half_y + y; }
     // Otherwise, if x = 0 then y = inf; if x = inf then y = 0.
     v_else { y = sfpi::as<sfpi::vFloat>(infinity_minus_x_bits); }
-    v_endif;
+    v_endif
 
     v_if(x < 0.0f) { y = std::numeric_limits<float>::quiet_NaN(); }
-    v_endif;
+    v_endif
 
     return y;
 }

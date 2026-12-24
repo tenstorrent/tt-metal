@@ -74,9 +74,6 @@ struct AddrgenPosition {
     uint32_t bank_current;
 };
 
-// Address-generator register reads (rd_reg) must not be in flight together: two value-returning RoCC instructions
-// outstanding at once can hang the core (AIHWE-6506). The hardware workaround is a no-result RoCC
-// instruction between them (rocc_nop); a fence after each read also works but costs more.
 // AIHWE-6064: an addrgen register-file read past 0xC8 bytes returns X; reg_offset <= 0xC0.
 template <AddrGen ADDRGEN>
 inline __attribute__((always_inline)) uint64_t read_reg_addrgen(uint32_t reg_offset) {
@@ -86,14 +83,6 @@ inline __attribute__((always_inline)) uint64_t read_reg_addrgen(uint32_t reg_off
     return __builtin_riscv_ttrocc_addrgen_rd_reg(ADDRGEN, reg_offset / 8);
 }
 
-// A register read, then rocc_nop (AIHWE-6506): the form every read here uses.
-template <AddrGen ADDRGEN>
-inline __attribute__((always_inline)) uint64_t read_reg_separated(uint32_t reg_offset) {
-    const uint64_t value = read_reg_addrgen<ADDRGEN>(reg_offset);
-    rocc_nop();
-    return value;
-}
-
 // SRC_/DEST_ register offset by side: OVERLAY_AG_REG(SIDE, BANK_CURRENT) etc.
 #define OVERLAY_AG_REG(SIDE, name)                                                                     \
     ((SIDE) == ::overlay::Side::Src ? TT_ROCC_ACCEL_TT_ROCC_CPU0_ADDRESS_GEN_R_SRC_##name##_REG_OFFSET \
@@ -101,9 +90,9 @@ inline __attribute__((always_inline)) uint64_t read_reg_separated(uint32_t reg_o
 
 template <AddrGen ADDRGEN, Side SIDE>
 inline __attribute__((always_inline)) void save_position_addrgen(AddrgenPosition& p) {
-    p.bank_current = read_reg_separated<ADDRGEN>(OVERLAY_AG_REG(SIDE, BANK_CURRENT));
-    p.inner_address = read_reg_separated<ADDRGEN>(OVERLAY_AG_REG(SIDE, INNER_ADDRESS));
-    p.outer_address = read_reg_separated<ADDRGEN>(OVERLAY_AG_REG(SIDE, OUTER_ADDRESS));
+    p.bank_current = read_reg_addrgen<ADDRGEN>(OVERLAY_AG_REG(SIDE, BANK_CURRENT));
+    p.inner_address = read_reg_addrgen<ADDRGEN>(OVERLAY_AG_REG(SIDE, INNER_ADDRESS));
+    p.outer_address = read_reg_addrgen<ADDRGEN>(OVERLAY_AG_REG(SIDE, OUTER_ADDRESS));
 }
 
 // Move a side to another position of its current program: write only the three position registers. The program (loop
