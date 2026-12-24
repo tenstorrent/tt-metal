@@ -1,0 +1,2 @@
+chip_map_8x4.json: synthetic. Mesh -> tray/asic layout of one measured galaxy (tray 1 at mesh rows 0-3 cols 0-1,
+trays 2/3 swap per galaxy); bdf from the tray bus nibble, dev = bdf rank, asic_id made up.
