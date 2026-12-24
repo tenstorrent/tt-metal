@@ -10,10 +10,10 @@ cleanup error never replaces the error in flight."""
 import time
 
 from loguru import logger
+from ttnn._sub_device_trace import SubDeviceTraceController
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free, time_untraced
-from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 
 def drain(mesh_device) -> None:

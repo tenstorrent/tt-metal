@@ -20,13 +20,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from ttnn._sub_device_trace import CapturedCall
 
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_mla_kv_cache
-from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
 
 CHUNK = 5120
 KV_LAYERS = 28  # loop layers 27-54
