@@ -11,14 +11,14 @@ per-split mask-validation guards.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import numpy as np
 import pytest
-from sft_test_helpers import causal_lm_loader, tiny_llama
+from sft_test_helpers import FakeTensor, MockOptimizer, NoParamsModel, causal_lm_loader, tiny_llama
 
 import ttml
 from ttml.datasets import Batch
-from ttml.modules import AbstractModuleBase
 from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
 
 ON_START_AND_END = {"eval_on_start": True, "eval_on_end": True, "save_on_end": True}
@@ -63,17 +63,30 @@ def _noop_saver(trainer, path):
 
 
 @pytest.mark.parametrize(
-    "save_interval, save_on_end, checkpoint_dir",
+    "save_interval, save_on_end, checkpoint_dir, exc_type, match",
     [
-        (0, True, ""),
-        (1, False, ""),
-        (0, True, "   "),
-        (1, False, "   "),
+        (0, True, "", ValueError, "checkpoint_dir must be a non-empty path"),
+        (1, False, "", ValueError, "checkpoint_dir must be a non-empty path"),
+        (0, True, "   ", ValueError, "checkpoint_dir must be a non-empty path"),
+        (1, False, "   ", ValueError, "checkpoint_dir must be a non-empty path"),
+        (0, True, Path("   "), ValueError, "checkpoint_dir must be a non-empty path"),
+        (0, True, None, ValueError, "checkpoint_dir must be a non-empty path"),
+        (0, True, b"/tmp/ckpt", TypeError, r"checkpoint_dir must be str or os.PathLike\[str\]"),
     ],
-    ids=["save_on_end_empty", "save_interval_empty", "save_on_end_whitespace", "save_interval_whitespace"],
+    ids=[
+        "save_on_end_empty",
+        "save_interval_empty",
+        "save_on_end_whitespace",
+        "save_interval_whitespace",
+        "save_on_end_path_whitespace",
+        "save_on_end_none",
+        "save_on_end_bytes",
+    ],
 )
-def test_saving_requires_non_empty_checkpoint_dir(save_interval, save_on_end, checkpoint_dir, expect_error):
-    with expect_error(ValueError, "checkpoint_dir must be a non-empty path"):
+def test_saving_requires_non_empty_checkpoint_dir(
+    save_interval, save_on_end, checkpoint_dir, exc_type, match, expect_error
+):
+    with expect_error(exc_type, match):
         SFTTrainer(
             object(),
             [],
@@ -82,38 +95,18 @@ def test_saving_requires_non_empty_checkpoint_dir(save_interval, save_on_end, ch
                 max_steps=1,
                 save_interval=save_interval,
                 save_on_end=save_on_end,
-                checkpoint_dir=checkpoint_dir,
+                checkpoint_dir=checkpoint_dir,  # type: ignore[arg-type]
             ),
         )
 
 
 def test_empty_checkpoint_dir_is_allowed_when_saving_disabled():
-    class _NoParamsModel(AbstractModuleBase):
-        def forward(self, input_ids, attention_mask):
-            return None
-
-    class _MockOpt(ttml.optimizers.OptimizerBase):
-        def __init__(self):
-            super().__init__(ttml.NamedParameters())
-
-        def zero_grad(self):
-            pass
-
-        def step(self):
-            pass
-
-        def get_group_lrs(self):
-            return [1e-3]
-
-        def set_group_lrs(self, lrs):
-            pass
-
     trainer = SFTTrainer(
-        _NoParamsModel(),
+        NoParamsModel(),
         [],
         None,
         SFTConfig(max_steps=0, save_interval=0, save_on_end=False, checkpoint_dir=""),
-        optimizer=_MockOpt(),
+        optimizer=MockOptimizer(),
         loss_composer=object(),
     )
     assert trainer.config.checkpoint_dir == ""
@@ -121,50 +114,18 @@ def test_empty_checkpoint_dir_is_allowed_when_saving_disabled():
 
 def test_eval_on_start_does_not_suppress_train_loss_mask_warning(monkeypatch, caplog):
     """Validating an eval batch on ``eval_on_start`` must still validate ``train_dataloader``'s first ``loss_mask``."""
-
-    class _FakeArr:
-        def __init__(self, arr: np.ndarray) -> None:
-            self._arr = arr
-
-        def to_numpy(self, *_a, **_kw) -> np.ndarray:
-            return self._arr
-
-        def __mul__(self, other):
-            return self
-
-        def backward(self, _retain):
-            pass
-
-    class _NoParamsModel(AbstractModuleBase):
-        def forward(self, input_ids, attention_mask):
-            return _FakeArr(np.ones((1, 1, 2, 1), dtype=np.float32))
-
-    class _MockOpt(ttml.optimizers.OptimizerBase):
-        def __init__(self):
-            super().__init__(ttml.NamedParameters())
-
-        def zero_grad(self):
-            pass
-
-        def step(self):
-            pass
-
-        def get_group_lrs(self):
-            return [1e-3]
-
-        def set_group_lrs(self, lrs):
-            pass
-
     monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *_a, **_kw: None)
     monkeypatch.setattr(ttml, "sync_gradients", lambda _p: None)
     monkeypatch.setattr(ttml.parallel, "cross_entropy_loss", lambda logits, _labels, _red: logits)
     monkeypatch.setattr(ttml.ops.unary, "mean", lambda x: x)
 
     # Eval mask is normalized (sum == B*T == 2); train mask is unnormalized (sum == 1 != 2).
-    eval_batch = Batch(input_ids=None, labels=None, loss_mask=_FakeArr(np.ones((1, 1, 2, 1), dtype=np.float32)))
-    train_batch = Batch(input_ids=None, labels=None, loss_mask=_FakeArr(np.array([[[[1.0], [0.0]]]], dtype=np.float32)))
+    eval_batch = Batch(input_ids=None, labels=None, loss_mask=FakeTensor(np.ones((1, 1, 2, 1), dtype=np.float32)))
+    train_batch = Batch(
+        input_ids=None, labels=None, loss_mask=FakeTensor(np.array([[[[1.0], [0.0]]]], dtype=np.float32))
+    )
     trainer = SFTTrainer(
-        _NoParamsModel(),
+        NoParamsModel(FakeTensor(np.ones((1, 1, 2, 1), dtype=np.float32))),
         [train_batch],
         [eval_batch],
         SFTConfig(
@@ -174,7 +135,7 @@ def test_eval_on_start_does_not_suppress_train_loss_mask_warning(monkeypatch, ca
             eval_on_start=True,
             disable_progress_bar=True,
         ),
-        optimizer=_MockOpt(),
+        optimizer=MockOptimizer(),
         loss_composer=object(),
     )
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
@@ -197,7 +158,6 @@ def _make_trainer(
     resume_at: int | None = None,
     callbacks=(),
     gradient_accumulation_steps: int = 1,
-    checkpoint_saver=_noop_saver,
     **flags,
 ) -> tuple[SFTTrainer, _Events]:
     train_loader, eval_loader = loaders or (
@@ -220,7 +180,7 @@ def _make_trainer(
         ),
         optimizer={"type": "AdamW", "lr": 1e-2},
         callbacks=[record, *callbacks],
-        checkpoint_saver=checkpoint_saver,
+        checkpoint_saver=_noop_saver,
         checkpoint_loader=(lambda trainer, path: resume_at) if resume_at is not None else None,
     )
     if resume_at is not None:
