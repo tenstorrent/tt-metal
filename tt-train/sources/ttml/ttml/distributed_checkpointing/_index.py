@@ -389,7 +389,7 @@ def _scalar_from_json(value: dict) -> Any:
 
 # --- naming -------------------------------------------------------------------------------------------------------
 
-_DIR_NAME = re.compile(r"^(?:(?P<prefix>.+)_)?step_(?P<step>\d+)$")
+_DIR_NAME = re.compile(r"^(?:(?P<prefix>.+)_)?step_(?P<step>[0-9]+)$")
 
 
 def validate_prefix(prefix: str) -> str:

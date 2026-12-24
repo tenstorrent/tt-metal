@@ -44,7 +44,13 @@ import numpy as np
 import ttnn
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import resolve_str_path, tt_metal_version, validate_int_arg, validate_positive_int
+from ttml.common.utils import (
+    resolve_str_path,
+    tt_metal_version,
+    validate_int_arg,
+    validate_non_empty_str,
+    validate_positive_int,
+)
 from ttml.datasets import TTMLDataloader
 from ttml.distributed_checkpointing import _coordinator, _index
 
@@ -55,20 +61,34 @@ _AUTO_DIR = object()
 TRAINER_METRICS = ("train_loss", "val_loss")
 
 
+def _json_metric(value: Any) -> Any:
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def recorded_metrics(trainer: Any) -> dict:
-    """The trainer's ``metrics`` as a checkpoint records them: numpy scalars become Python numbers, for JSON."""
+    """The trainer's ``metrics`` as a checkpoint records them: numpy scalars become Python numbers and non-finite floats
+    become ``None``, for strict JSON."""
     metrics = getattr(trainer, "metrics", None) or {}
-    return {name: value.item() if isinstance(value, np.generic) else value for name, value in metrics.items()}
+    return {name: _json_metric(value) for name, value in metrics.items()}
 
 
 def measured_at(metrics: Mapping[str, Any], step: int, name: str) -> Optional[float]:
     """Metric *name* of a checkpoint of *step*, from the metrics it recorded; None when it has no number for it. A
-    validation loss counts only at the step it was measured at (``val_step``): the last validation of an earlier
-    step says nothing about this checkpoint."""
+    validation loss counts only at the step it was measured at (``val_step``), and any custom metric paired with a
+    ``<name>_step`` stamp counts only at that step."""
+    if not isinstance(metrics, Mapping):
+        return None
     value = metrics.get(name)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if name == "val_loss" and metrics.get("val_step") != step:
+        return None
+    step_key = f"{name}_step"
+    if step_key in metrics and metrics.get(step_key) != step:
         return None
     return float(value)
 
@@ -82,6 +102,12 @@ def select_checkpoints(
     """The steps to keep of a run's checkpoints, ``(step, metric)`` each (None when the metric was not measured at that
     step): the newest ``keep_last``, the ``keep_best`` best by the metric, and always the newest, which a resume needs.
     A metric that isn't a finite number never ranks. With neither ``keep_last`` nor ``keep_best``, every step."""
+    if mode not in ("min", "max"):
+        raise ValueError(f"mode must be 'min' or 'max', got {mode!r}")
+    if keep_last is not None:
+        validate_positive_int(keep_last, what="keep_last")
+    if keep_best is not None:
+        validate_positive_int(keep_best, what="keep_best")
     entries = sorted(entries, key=lambda entry: entry[0])
     if keep_last is None and keep_best is None:
         return {step for step, _ in entries}
@@ -160,7 +186,7 @@ def _validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], dire
     _parse_header_step(saved, directory)
     mismatches: list[str] = []
     for key, value in expected.items():
-        if key in ("step", "tt_metal_version"):
+        if key in ("step", "tt_metal_version", "metrics"):
             continue
         if key not in saved:
             mismatches.append(f"{key}: missing (expected {value!r})")
@@ -177,8 +203,8 @@ class DcpCheckpointing:
     Attributes:
         header: JSON-encodable fields every checkpoint's header carries (alongside the managed ``step``,
             ``tt_metal_version``, and ``metrics`` keys) and that ``load`` verifies match the checkpoint's stored
-            header before restoring state. ``step`` and ``tt_metal_version`` are always overwritten by ``save`` and
-            excluded from equality matching in ``load``.
+            header before restoring state. ``step``, ``tt_metal_version``, and ``metrics`` are always overwritten by
+            ``save`` and excluded from equality matching in ``load``.
         trainable_only: Save and load only the parameters that require a gradient (dcp's ``trainable_only``).
         overwrite: When ``True`` (default), ``save`` atomically replaces an existing complete checkpoint (or empty
             directory) at its target path while refusing non-empty non-checkpoint directories, files, and symlinks.
@@ -215,6 +241,7 @@ class DcpCheckpointing:
             value = getattr(self, name)
             if value is not None:
                 validate_positive_int(value, what=name)
+        validate_non_empty_str(self.best_metric, name="best_metric")
         if self.best_mode not in ("min", "max"):
             raise ValueError(f"best_mode must be 'min' or 'max', got {self.best_mode!r}")
 
@@ -317,23 +344,41 @@ class DcpCheckpointing:
             _index.validate_prefix(prefix)
         return dcp.find_latest(resolved, prefix or "")
 
-    def _rotate(self, checkpoint_dir: str, prefix: str, *, keep: str | os.PathLike[str] | None = None) -> None:
+    def _rotate(
+        self, checkpoint_dir: str, prefix: str | None = "", *, keep: str | os.PathLike[str] | None = None
+    ) -> None:
         """Delete the run's complete checkpoints that ``select_checkpoints`` doesn't keep, from the active context's
         coordinator rank only (the directory is shared). Symlinks and *keep* (the just-saved checkpoint) are preserved.
         """
         if not _is_coordinator():
             return
+        expected_prefix = prefix or ""
         keep_abs = os.path.abspath(os.fspath(keep)) if keep is not None else None
         scan_dir = os.path.dirname(keep_abs) if keep_abs is not None else (checkpoint_dir or ".")
-        paths, entries = {}, []
-        for name in os.listdir(scan_dir):
+        paths: dict[int, list[str]] = {}
+        metrics_by_step: dict[int, Optional[float]] = {}
+        for name in sorted(os.listdir(scan_dir)):
             parsed = dcp.parse_dir_name(name)
             path = os.path.join(scan_dir, name)
-            if parsed is not None and parsed[0] == prefix and not os.path.islink(path) and dcp.is_complete(path):
+            if (
+                parsed is not None
+                and parsed[0] == expected_prefix
+                and not os.path.islink(path)
+                and dcp.is_complete(path)
+            ):
                 step = parsed[1]
-                paths[step] = path
-                entries.append((step, measured_at(dcp.read_header(path).get("metrics", {}), step, self.best_metric)))
-        selected = select_checkpoints(entries, self.keep_last, self.keep_best, self.best_mode)
-        for step, path in paths.items():
-            if step not in selected and (keep_abs is None or os.path.abspath(path) != keep_abs):
-                shutil.rmtree(path, ignore_errors=True)
+                paths.setdefault(step, []).append(path)
+                if self.keep_best is not None and step not in metrics_by_step:
+                    try:
+                        raw_metrics = dcp.read_header(path).get("metrics") or {}
+                    except (dcp.CheckpointError, OSError):
+                        raw_metrics = {}
+                    metrics_by_step[step] = measured_at(raw_metrics, step, self.best_metric)
+                elif step not in metrics_by_step:
+                    metrics_by_step[step] = None
+        selected = select_checkpoints(metrics_by_step.items(), self.keep_last, self.keep_best, self.best_mode)
+        for step, step_paths in paths.items():
+            if step not in selected:
+                for path in step_paths:
+                    if keep_abs is None or os.path.abspath(path) != keep_abs:
+                        shutil.rmtree(path, ignore_errors=True)

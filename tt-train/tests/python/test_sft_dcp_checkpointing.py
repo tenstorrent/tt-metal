@@ -131,7 +131,6 @@ def test_latest_skips_incomplete_and_validates_path(tmp_path, expect_error):
 
 
 def test_rotate_uses_active_context_coordinator_and_preserves_symlinks_and_keep(tmp_path, monkeypatch, expect_error):
-    import os
     import ttnn
 
     def _make_complete(name: str, parent: Path = tmp_path) -> Path:
@@ -151,7 +150,6 @@ def test_rotate_uses_active_context_coordinator_and_preserves_symlinks_and_keep(
     link_ckpt.symlink_to(ext_ckpt)
 
     io = DcpCheckpointing(keep_last=2)
-    monkeypatch.setattr(dcp, "read_header", lambda _p: {})
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 1)
     io._rotate(str(tmp_path), "run")
@@ -489,11 +487,11 @@ def test_the_header_records_the_trainer_metrics(tmp_path):
 @pytest.mark.requires_device
 def test_keep_best_ranks_the_validation_loss_only_where_it_was_measured(tmp_path):
     losses = _Losses()
-    io = DcpCheckpointing(keep_best=1)
+    # With keep_best=2 and eval_interval=2 (validated at steps 2 and 4), stale val_loss on step 3 would cause step 3
+    # to be kept if val_step freshness were not checked.
+    io = DcpCheckpointing(keep_best=2)
     _trainer(_model(seed=0), tmp_path, io, save_interval=1, callbacks=[losses], eval_interval=2).train()
-    best = min(losses.val, key=losses.val.get)
-    # Steps 1 and 3 hold no validation of their own (3 carries step 2's), so they never rank.
-    assert sorted(os.listdir(tmp_path)) == sorted({dcp.step_dir_name(best), dcp.step_dir_name(STEPS)})
+    assert sorted(os.listdir(tmp_path)) == [dcp.step_dir_name(2), dcp.step_dir_name(4)]
 
 
 @pytest.mark.requires_device
@@ -518,6 +516,7 @@ def test_keep_best_by_a_metric_the_trainer_does_not_record_is_warned_about_once(
     warned = [r.getMessage() for r in caplog.records if "best_metric 'val_los' is not a metric" in r.getMessage()]
     assert len(warned) == 1, warned
     assert os.listdir(tmp_path) == [dcp.step_dir_name(STEPS)], "nothing ranks: only the newest stays"
+
 
 def _optimizer_state(checkpoint: str) -> dict[str, bytes]:
     return {name: a.tobytes() for name, a in dcp.iter_canonical(checkpoint, "optimizer/", role="optimizer_state")}

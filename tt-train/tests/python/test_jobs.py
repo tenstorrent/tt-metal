@@ -2048,8 +2048,8 @@ def test_checkpoints_record_the_trainer_metrics_and_keep_the_best(hf_dir, tmp_pa
 def test_keep_best_by_a_metric_the_trainer_does_not_record_is_warned_about_once(hf_dir, tmp_path, caplog):
     config = _config(hf_dir, tmp_path, eval_every=2, model_save_interval=1)
     _sft(config)["checkpoint"].update(keep_best=1, best_metric="scroe")
-    with caplog.at_level(logging.WARNING, logger="ttml.training.checkpoint"):
-        _run(Training(dataset=_provider()), config)
+    with caplog.at_level(logging.WARNING, logger="ttml.jobs.checkpoint"):
+        _run(TrainingJob(dataset=_provider()), config)
     warned = [r.getMessage() for r in caplog.records if "best_metric 'scroe' is not a metric" in r.getMessage()]
     assert len(warned) == 1, warned
     assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-step-4"], "nothing ranks: only the newest stays"

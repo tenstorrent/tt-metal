@@ -341,13 +341,21 @@ class Checkpoints:
             self.identity = dcp.check_json(IDENTITY, dict(identity))
         except dcp.CheckpointError as error:
             raise ValueError(f"checkpoint identity is not valid JSON: {error}") from error
-        if settings.keep_last is not None:
-            try:
-                validate_positive_int(settings.keep_last, what="checkpoint.keep_last")
-            except TypeError as error:
-                raise ValueError(
-                    f"checkpoint.keep_last must be a positive integer, got {settings.keep_last!r}"
-                ) from error
+        for field_name in ("keep_last", "keep_best"):
+            raw_keep = getattr(settings, field_name)
+            if raw_keep is not None:
+                try:
+                    validate_positive_int(raw_keep, what=f"checkpoint.{field_name}")
+                except TypeError as error:
+                    raise ValueError(f"checkpoint.{field_name} must be a positive integer, got {raw_keep!r}") from error
+        try:
+            validate_non_empty_str(settings.best_metric, name="checkpoint.best_metric")
+        except TypeError as error:
+            raise ValueError(
+                f"checkpoint.best_metric must be a non-empty string, got {settings.best_metric!r}"
+            ) from error
+        if settings.best_mode not in ("min", "max"):
+            raise ValueError(f"checkpoint.best_mode must be 'min' or 'max', got {settings.best_mode!r}")
         self.lora = lora
         self.revision = revision
         fmt = validate_checkpoint_format(settings.format, has_lora=lora is not None, where="checkpoint")
@@ -510,7 +518,7 @@ class Checkpoints:
         state = {
             "step": step,
             "epoch": getattr(trainer, "epoch", None),
-            "train_loss": _finite_or_none(metrics.get("train_loss")),
+            "train_loss": _finite_or_none(measured_at(metrics, step, "train_loss")),
             "val_loss": _finite_or_none(measured_at(metrics, step, "val_loss")),  # None when this step wasn't validated
             "metrics": {k: (_finite_or_none(v) if isinstance(v, float) else v) for k, v in metrics.items()},
             "format": settings.format,

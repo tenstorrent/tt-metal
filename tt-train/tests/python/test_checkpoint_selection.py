@@ -111,3 +111,51 @@ def test_a_metric_the_trainer_does_not_record_is_named():
     assert unrecorded_metric(Trainer(), "score") is None, "a callback set it"
     problem = unrecorded_metric(Trainer(), "val_los")
     assert "best_metric 'val_los' is not a metric the trainer records (score, train_loss, val_loss so far)" in problem
+
+
+def test_metrics_sanitization_header_validation_and_rotate_guards(tmp_path, monkeypatch, expect_error):
+    from types import SimpleNamespace
+
+    import numpy as np
+    import ttml.distributed_checkpointing as dcp
+    from ttml.jobs.checkpoint import Checkpoints, CheckpointSettings
+    from ttml.trainers.dcp_checkpointing import _validate_header, measured_at, recorded_metrics, select_checkpoints
+
+    # Non-finite floats & numpy scalars are sanitized to None for strict JSON headers.
+    rec = recorded_metrics(
+        SimpleNamespace(metrics={"train_loss": np.float32("nan"), "inf": float("inf"), "ok": np.float32(1.5)})
+    )
+    assert rec == {"train_loss": None, "inf": None, "ok": pytest.approx(1.5)}
+
+    # Custom callback metric paired with <name>_step counts only at its measured step.
+    assert measured_at({"acc": 0.9, "acc_step": 2}, 2, "acc") == pytest.approx(0.9)
+    assert measured_at({"acc": 0.9, "acc_step": 2}, 3, "acc") is None
+    assert measured_at(None, 2, "val_loss") is None  # type: ignore[arg-type]
+
+    # _validate_header skips managed "metrics" key alongside "step" and "tt_metal_version".
+    _validate_header(
+        {"tag": "a", "metrics": {"old": 1}}, {"step": 2, "tag": "a", "metrics": {"train_loss": 0.5}}, str(tmp_path)
+    )
+
+    # Validation guards on select_checkpoints, DcpCheckpointing, Checkpoints, and ASCII-only parse_dir_name.
+    with expect_error(ValueError, "mode must be"):
+        select_checkpoints([(1, 1.0)], keep_last=1, keep_best=None, mode="MAX")  # type: ignore[arg-type]
+    with expect_error(ValueError, "keep_last must be positive"):
+        select_checkpoints([(1, 1.0)], keep_last=0, keep_best=1)
+    with expect_error(ValueError, "best_metric"):
+        DcpCheckpointing(keep_best=1, best_metric="   ")
+    fake_provider = SimpleNamespace(exports_hf=False, base_model=None, tokenizer=None)
+    with expect_error(ValueError, "keep_best must be positive"):
+        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt", keep_best=0), {}, fake_provider)
+    with expect_error(ValueError, "best_mode must be"):
+        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt", best_mode="median"), {}, fake_provider)
+    assert dcp.parse_dir_name("step_٢") is None
+
+    # _rotate handles prefix=None and missing/corrupt header.json without crashing.
+    for step in (1, 2, 3):
+        p = tmp_path / dcp.step_dir_name(step)
+        p.mkdir()
+        (p / "index.json").write_text("{}", encoding="utf-8")
+    io = DcpCheckpointing(keep_last=1, keep_best=1)
+    io._rotate(str(tmp_path), None)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [dcp.step_dir_name(3)]

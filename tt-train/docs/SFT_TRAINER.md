@@ -398,21 +398,22 @@ generator, on any mesh. `io.save(trainer, directory)` and `io.load(trainer, dire
 a directory of your own (`ttml.jobs` keeps the state in `ckpt-step-<N>/state`).
 
 ```python
-import os
-import ttml.distributed_checkpointing as dcp
 from ttml.trainers import DcpCheckpointing
 
-io = DcpCheckpointing(header={"model": model_name}, trainable_only=True)  # LoRA: adapters only
+io = DcpCheckpointing(header={"model": model_name}, trainable_only=True, keep_last=2, keep_best=1)
 trainer = SFTTrainer(
     ...,
     config=SFTConfig(save_interval=100, checkpoint_dir="runs/a"),
-    checkpoint_saver=lambda tr, _p: io.save(tr, os.path.join(tr.config.checkpoint_dir, dcp.step_dir_name(tr.step))),
-    checkpoint_loader=io.load,
+    checkpoint_saver=io.saver,
+    checkpoint_loader=io.loader,
 )
-if (latest := dcp.find_latest("runs/a")) is not None:
+if (latest := io.latest("runs/a")) is not None:
     trainer.load_checkpoint(latest)
 trainer.train()
 ```
+
+Use `io.save(trainer, directory)` / `io.load(trainer, directory)` when writing DCP state into a custom directory layout
+without automatic step-directory naming or rotation.
 
 Each header records the step, the tt-metal build and the trainer's `metrics` (`dcp.read_header(path)["metrics"]`).
 `keep_last=N` keeps the newest N checkpoints. `keep_best=N` also keeps the N with the best `best_metric` (`val_loss`
