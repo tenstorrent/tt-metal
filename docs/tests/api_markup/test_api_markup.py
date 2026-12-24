@@ -231,3 +231,29 @@ def test_cpp_parameter_rows_show_type_range_and_required(page):
     assert meta.get("Argument") is None
     # A table with only a name and a description has nothing to add.
     assert set(_cpp_param_meta(page, "tt_metal_launch").values()) == {None}
+
+
+def test_cpp_parameter_rows_take_name_and_description_by_header_label(page):
+    """Compute API tables start with "Param Type": the name and description are the columns labelled so."""
+    rows = []
+    for definition in page.cssselect("dl.cpp.function"):
+        if definition.cssselect("dt .sig-name")[-1].text_content().strip() == "tt_metal_add_tiles":
+            for row in definition.cssselect(".tt-api-param-row"):
+                meta = row.cssselect(".tt-api-param-meta")
+                if not meta:
+                    continue  # the header row, which has no metadata
+                name = row.cssselect(".tt-api-param-name")[0].text_content().strip()
+                desc = [d for d in row.cssselect(".tt-api-param-desc") if d not in meta][0].text_content().strip()
+                rows.append((name, desc, " ".join(meta[0].text_content().split())))
+    assert rows == [
+        (
+            "reuse_dest",
+            "whether to reuse the destination register",
+            "Param Type: Template · Type: bool · Valid Range: true or false · Required: False",
+        ),
+        (
+            "icb",
+            "the input circular buffer",
+            "Param Type: Function · Type: uint32_t · Valid Range: 0 - 31 · Required: True",
+        ),
+    ]
