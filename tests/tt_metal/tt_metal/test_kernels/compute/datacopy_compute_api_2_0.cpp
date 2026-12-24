@@ -49,6 +49,9 @@ namespace ex = ckernel::experimental;
 
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
 constexpr std::uint32_t MODE = get_arg(args::mode);
+#ifdef ARCH_QUASAR
+static_assert(MODE != 41 && MODE != 42, "modes 41 and 42 are Blackhole-only: their bodies are empty on Quasar");
+#endif
 
 // N tiles of `in` into Dest[0 .. N): the block copy, or what MODE 40 - 42 put in its place.
 template <std::uint32_t N, typename In>
