@@ -1750,7 +1750,7 @@
     export MESH_DEVICE=TG
     mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=4
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/flash41/test_flash41_engram.py -vvv --tb=short
+      DSV41_ENGRAM_PERF_LANE=blaze_sc1 python3 -m pytest models/demos/deepseek_v3_d_p/tests/flash41/test_flash41_engram.py -vvv --tb=short
     '
   test_type: engram_lookup
   test_tags: [ccl, determinism]

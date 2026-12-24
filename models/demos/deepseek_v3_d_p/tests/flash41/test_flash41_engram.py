@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the production Galaxy lookup with small, fully populated tables."""
 
+import os
 import statistics
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -284,7 +285,9 @@ def test_engram_lookup_is_deterministic(mesh_device):
 
 # 2026-12-24, 8x4 Blackhole Galaxy. Max-chip latency per dispatch, then median.
 # Upload measures five isolated dispatches; lookup measures 15 back-to-back tile lookups.
-UPLOAD_MEDIAN_NS = 1_687_280
+# Five max-chip samples on each host, same upload, 8x4 Galaxy, 1.35 GHz.
+# Local b06u08: 1,687,280 ns. Blaze SC1 job 159496734717: 1,589,336–1,608,521 ns.
+UPLOAD_MEDIAN_NS = {"local": 1_687_280, "blaze_sc1": 1_598_899}
 LOOKUP_MEDIAN_NS = 255_843
 TIMING_MARGIN_FRACTION = 0.05
 # Blackhole: ttnn/core/operation.cpp (512 decimal GB/s), tech_reports/CCLs/CCL_bandwidth.md
@@ -345,7 +348,8 @@ def test_engram_upload_performance(mesh_device):
     dram_bytes = 2 * pages * PAGE_WORDS * 4  # one DRAM read and write per chip, zero Ethernet traffic
     floor_ns = dram_bytes / DRAM_BYTES_PER_NS
     logger.info("Upload {} B/chip, DRAM floor {:.0f} ns, {:.1%} of peak", dram_bytes, floor_ns, floor_ns / actual)
-    _check_time(actual, UPLOAD_MEDIAN_NS)
+    lane = os.environ.get("DSV41_ENGRAM_PERF_LANE", "local")
+    _check_time(actual, UPLOAD_MEDIAN_NS[lane])
 
 
 def _lookup_traffic(prompts, hasher):
