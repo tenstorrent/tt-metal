@@ -340,7 +340,7 @@ inline void matmul_configure_addrmod(
  * @param in1_tile_c_dim: Column dimension of an in1 tile.
  * @param partial_face: True when the tile has fewer than the full set of faces.
  */
-template <MathFidelity math_fidelity, bool ROW_MOP>
+template <MathFidelity math_fidelity, bool ROW_MOP, int THROTTLE_LEVEL = 0>
 inline void matmul_configure_mop(
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
@@ -481,6 +481,22 @@ inline void matmul_configure_mop(
                               .patch(hal::mop::last_inner, last_phase_op)
                               .patch(hal::mop::last_outer, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both>));
         return;
+    }
+
+    if constexpr ((math_fidelity == MathFidelity::HiFi2) && (THROTTLE_LEVEL == 0) && !ROW_MOP)
+    {
+        const bool full_32x32 = matmul_row_mop_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        if (full_32x32 && reuse_a)
+        {
+            hal::mop::program(hal::mop::foreach_mask_bit(
+                hal::mop::if_clear(
+                    replay_op,
+                    hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>,
+                    replay_op,
+                    hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcA>),
+                hal::mop::otherwise(hal_lib::matmul_reset_ab_f_release<hal::counters::rwc::Src::B>.operation())));
+            return;
+        }
     }
 
     if constexpr (high_fidelity)
@@ -864,14 +880,15 @@ inline void _llk_math_matmul_init_(
         }
         else
         {
-            matmul_configure_mop<math_fidelity, false /*ROW_MOP*/>(
+            matmul_configure_mop<math_fidelity, false /*ROW_MOP*/, THROTTLE_LEVEL>(
                 ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
             math::matmul_mop_throttle_level = 0;
         }
     }
     else
     {
-        matmul_configure_mop<math_fidelity, row_mop>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        matmul_configure_mop<math_fidelity, row_mop, THROTTLE_LEVEL>(
+            ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
         math::matmul_mop_throttle_level = 0;
     }
     hal_lib::reset_counters_abd_f();
@@ -988,6 +1005,45 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
         {
             if (t_dim == 0 || rut_dim == 0)
             {
+                return;
+            }
+            if constexpr (math_fidelity == MathFidelity::HiFi2)
+            {
+                const std::uint32_t count = t_dim * rut_dim + (t_dim - 1);
+                std::uint32_t mask        = 0;
+                if (count <= 16)
+                {
+                    for (std::uint32_t r = 0; r < t_dim - 1; r++)
+                    {
+                        mask |= (1u << ((r + 1) * (rut_dim + 1) - 1));
+                    }
+                }
+                for (std::uint32_t k = 0; k < k_steps; k++)
+                {
+                    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+                    if (count <= 16)
+                    {
+                        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(count, mask);
+                    }
+                    else
+                    {
+                        for (std::uint32_t t = 0; t < t_dim; t++)
+                        {
+                            std::uint32_t rem = rut_dim;
+                            while (rem > 0)
+                            {
+                                const std::uint32_t chunk = rem > 16 ? 16 : rem;
+                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(chunk, 0);
+                                rem -= chunk;
+                            }
+                            if (t < t_dim - 1)
+                            {
+                                hal::counters::rwc::set<hal_lib::matmul_reset_ab_f_release<hal::counters::rwc::Src::B>>();
+                            }
+                        }
+                    }
+                    hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::B>>();
+                }
                 return;
             }
             for (std::uint32_t k = 0; k < k_steps; k++)
