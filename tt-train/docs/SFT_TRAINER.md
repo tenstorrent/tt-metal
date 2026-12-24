@@ -64,8 +64,7 @@ from ttml.trainers import SFTConfig
 The last step's validation and save come before `on_train_end`. Without an `eval_dataloader` the run validates
 nothing, at its `eval_interval` or at its start and end.
 
-A validation's loss is the mean over every token the eval data scores: each batch counts as many tokens as its
-`loss_mask` scores (every position without a mask), so a short or padded last batch counts for what it holds.
+A validation's loss is the unweighted mean of the per-batch validation losses across `eval_dataloader`.
 
 ---
 
@@ -93,6 +92,8 @@ SFTTrainer(
     *,
     lr_lambda=None,
     precision=None,
+    checkpoint_saver=None,
+    checkpoint_loader=None,
 )
 ```
 
@@ -111,6 +112,8 @@ SFTTrainer(
 | `attention_mask` | `Any \| None` | Attention mask passed as the second argument to `model(input_ids, mask)`. `None` (default) lets the model generate a causal mask on the fly. |
 | `lr_lambda` | `Callable[[int], float] \| None` | Keyword argument. Custom `step -> factor` schedule: every step, each param group's LR is set to `factor` times its initial LR, so param groups keep their ratios. Overrides the default linear-warmup-then-constant. |
 | `precision` | `dict \| None` | Keyword argument. The YAML's `training_config.precision` block as a dict (`master_dtype`, `reduce_dtype`; see [Precision](#precision)). Applied after the LoRA wrapping and before the optimizer is built from a dict or the default. `None` (default) means no block. Raises `ValueError` together with a ready optimizer instance, whose state is already sized. |
+| `checkpoint_saver` | `Callable[[SFTTrainer, str], Any] \| None` | Keyword argument. Custom checkpoint writer called when saving at `save_interval` / `save_on_end` (e.g. `DcpCheckpointing.save` or `Checkpoints.save`). |
+| `checkpoint_loader` | `Callable[[SFTTrainer, str], int] \| None` | Keyword argument. Custom checkpoint reader called by `load_checkpoint(path)`, returning the restored step. |
 
 ### Methods
 

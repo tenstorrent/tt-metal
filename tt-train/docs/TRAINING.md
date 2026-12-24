@@ -17,10 +17,10 @@ from ttml.jobs import TrainingJob
 
 job = TrainingJob(callbacks=[...])
 try:
-    training.setup(config)  # the YAML below, as a dict: a file's content, or a request mapped to it
-    training.train()
+    job.setup(config)  # the YAML below, as a dict: a file's content, or a request mapped to it
+    job.train()
 finally:
-    training.cleanup()
+    job.cleanup()
 ```
 
 ---
@@ -78,7 +78,7 @@ are refused before a device opens.
 |---|---|---|---|
 | The model | `sft_config.model.provider` + `options` | `hf` (Llama, Qwen3) | `ttml.jobs.register_model_provider(name, factory)` |
 | The data | `sft_config.data.provider` + `options` | `sst2`, `alpaca`, `custom` | `ttml.jobs.register_dataset_provider(name, factory)` |
-| The loss | `sft_config.loss.type` + `options` | none: `SFTTrainer`'s own | `ttml.jobs.sft.register_loss(name, factory)` |
+| The loss | `sft_config.loss.type` + `options` | `cross_entropy` (default: `SFTTrainer`'s own) | `ttml.jobs.register_loss(name, factory)` |
 | The optimizer | `training_config.optimizer.type` + its keys | ttml's (`AdamW`, `SGD`, ...) | `ttml.optimizers.register_optimizer(type, creator)` |
 
 `setup` looks every name up before a device opens; an unknown one is refused with the registered names.
@@ -165,9 +165,8 @@ A plug-in that provides every component:
 import ttml
 from dataclasses import replace
 
-from ttml.jobs import InMemoryProvider, register_dataset_provider, register_model_provider
+from ttml.jobs import InMemoryProvider, register_dataset_provider, register_loss, register_model_provider
 from ttml.jobs.model import HfModelProvider
-from ttml.jobs.sft import register_loss
 
 
 class Store(HfModelProvider):
@@ -239,12 +238,8 @@ A HuggingFace model of a type ttml doesn't build yet:
 | `tt` | The dcp state alone: the weights the run trains (a LoRA run's adapters, or every weight), the optimizer state, the data position and the generators. The cheapest save: every device writes its own shards, nothing is gathered. | Any |
 
 A format that does not suit the run is refused before anything is downloaded or opened, and so are `peft` and `hf`
-for a model provider without an HF spec. A `tt` checkpoint converts on the host, with no device. A full fine-tune's
-becomes a HuggingFace directory with `ttml.formats.hf.export_from_checkpoint(<ckpt>/state, (Llama, config), out_dir)`;
-a LoRA run's becomes a PEFT adapter with
-`ttml.formats.peft.export_peft_from_checkpoint(<ckpt>/state, hf_spec, out_dir, base_model, target_modules, lora_alpha)`,
-given the run's `sft_config.lora.target_modules` and `alpha` and the base model's spec
-(`ttml.models.check_hf(model_dir, max_sequence_length=...).hf_spec`).
+for a model provider without an HF spec. A full fine-tune's `tt` checkpoint converts on the host, with no device, into
+a HuggingFace directory with `ttml.formats.hf.export_from_checkpoint(<ckpt>/state, (Llama, config), out_dir)`.
 
 `<checkpoint_dir>/ckpt-step-<N>/` holds:
 
@@ -262,13 +257,15 @@ opens, naming every field that differs:
 
 - the model: `training_config.model_source`, `sft_config.model` (`provider`, `revision`, `options`),
   `sft_config.lora` and `transformer_config.model_type`;
-- the optimizer's `type`;
+- `training_config.precision` and the optimizer's structural fields (`type`, `amsgrad`, `kahan_summation`,
+  `param_groups` modules, SGD momentum presence, and `MuonWithAdamW`'s `adamw_modules` / nested sub-optimizer flags);
 - the data and its order: `sft_config.data` (`provider`, `options`, `shuffle`), `training_config.batch_size` and
   `seed`, and `transformer_config.max_sequence_length`.
 
-Everything else may change on resume: the run's length, the validation and checkpoint cadence, the LR schedule, the
-optimizer's hyperparameters, the loss, accumulation, clipping, the runner, the mesh. A state at or past the run's last step is
-reported: the run has nothing left to train. `keep_last` deletes all but the newest checkpoints after each save.
+Everything else may change on resume: the run's length, the validation and checkpoint cadence, the LR schedule, mutable
+optimizer hyperparameters (such as `lr` or `weight_decay`), the loss, accumulation, clipping, the runner, the mesh. A
+state at or past the run's last step is reported: the run has nothing left to train. `keep_last` deletes all but the
+newest checkpoints after each save.
 
 ## Callbacks
 
@@ -282,7 +279,7 @@ class Report(JobCallback):
     def on_step_end(self, trainer, step, loss, lr):
         print(step, trainer.config.max_steps, trainer.epoch, loss)
 
-    def on_setup_error(self, training, exception):  # setup failed; there may be no trainer
+    def on_setup_error(self, job, exception):  # setup failed; there may be no trainer
         ...
 
     def on_train_error(self, trainer, exception):  # train failed (a callback raising to cancel, say)
@@ -300,8 +297,5 @@ The pieces the `hf` provider and the checkpoints use work on their own:
   `ttml.models.from_hf(spec)` (or `from_hf(path, max_sequence_length=...)`): builds a built-in model (`llama`,
   `qwen3`), its LoRA, and its `hf_spec`, loading every base weight through `ttml.formats.hf.load`.
 - `ttml.formats.hf.export(model, out_dir)`: any DP/FSDP/TP model as a HuggingFace directory.
-- `ttml.formats.peft.export_peft(model, hf_spec, out_dir, base_model_name_or_path=...)` and `load_peft(...)`: PEFT
-  adapters.
+- `ttml.formats.peft.export_peft(model, hf_spec, out_dir, base_model_name_or_path=...)`: PEFT adapters.
 - `ttml.formats.hf.export_from_checkpoint(ckpt_dir, (ModelClass, config), out_dir)`: a dcp checkpoint as HF, on the host with no device.
-- `ttml.formats.peft.export_peft_from_checkpoint(ckpt_dir, hf_spec, out_dir, ...)`: a LoRA run's dcp checkpoint as a
-  PEFT adapter, on the host with no device.
