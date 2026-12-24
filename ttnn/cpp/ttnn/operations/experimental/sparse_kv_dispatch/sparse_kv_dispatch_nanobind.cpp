@@ -12,8 +12,70 @@
 #include "dispatch/sparse_kv_dispatch.hpp"
 #include "common/sparse_kv_dispatch_common.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 
 namespace ttnn::operations::experimental::sparse_kv_dispatch::detail {
+
+static Tensor dispatch_with_legacy_keyword(
+    const Tensor& input_tensor,
+    const Tensor& output_tensor,
+    const Tensor& table,
+    const Tensor& rank_table,
+    const Tensor& inbox,
+    uint32_t stripe_chunk,
+    uint32_t max_rows,
+    const GlobalSemaphore& fence_semaphore,
+    const GlobalSemaphore& arrived_semaphore,
+    const GlobalSemaphore& barrier_semaphore,
+    const GlobalSemaphore& inbox_semaphore,
+    uint32_t num_links,
+    uint32_t batch_index,
+    const std::optional<Tensor>& batch_index_tensor,
+    uint32_t batch_slot_num_layers,
+    uint32_t batch_slot_layer_idx,
+    const std::optional<CoreRangeSet>& core_grid,
+    uint32_t part,
+    bool skip_exchange,
+    uint32_t sp_axis,
+    uint32_t replay,
+    const std::optional<Tensor>& replay_buffer,
+    uint32_t replay_generation,
+    std::optional<bool> pack_ports,
+    const std::optional<Tensor>& workspace,
+    std::optional<bool> single_program) {
+    if (single_program.has_value()) {
+        ttnn::warn_deprecated("the single_program argument of ttnn.experimental.sparse_kv_dispatch", "pack_ports");
+        if (pack_ports.has_value()) {
+            throw nb::type_error("Specify only one of pack_ports and single_program");
+        }
+    }
+    return sparse_kv_dispatch(
+        input_tensor,
+        output_tensor,
+        table,
+        rank_table,
+        inbox,
+        stripe_chunk,
+        max_rows,
+        fence_semaphore,
+        arrived_semaphore,
+        barrier_semaphore,
+        inbox_semaphore,
+        num_links,
+        batch_index,
+        batch_index_tensor,
+        batch_slot_num_layers,
+        batch_slot_layer_idx,
+        core_grid,
+        part,
+        skip_exchange,
+        sp_axis,
+        replay,
+        replay_buffer,
+        replay_generation,
+        pack_ports.value_or(single_program.value_or(false)),
+        workspace);
+}
 
 void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
     nb::enum_<SparseKvDispatchPart>(
@@ -133,10 +195,13 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     Plan over both capacities and set chunk_start to the split for PREFIX/REST.
                 pack_ports: group TX cores on an edge row when possible to reduce launch overhead for short
                     sends. The default minimizes NoC hops. Use separate semaphores for each placement.
+                single_program:
+                    .. deprecated:: 0.86
+                       Use ``pack_ports`` instead. Compatible chips now share programs automatically.
                 core_grid: At least 2 cores a port (8 ports on a 2-link torus); 4 a port (32) for the default 3
                     workers a port.
         )doc",
-        &sparse_kv_dispatch,
+        &dispatch_with_legacy_keyword,
         nb::arg("input_tensor").noconvert(),
         nb::kw_only(),
         nb::arg("output_tensor").noconvert(),
@@ -161,8 +226,9 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("replay") = 0,
         nb::arg("replay_buffer") = nb::none(),
         nb::arg("replay_generation") = 0,
-        nb::arg("pack_ports") = false,
-        nb::arg("workspace") = nb::none());
+        nb::arg("pack_ports") = nb::none(),
+        nb::arg("workspace") = nb::none(),
+        nb::arg("single_program") = nb::none());
 
     ttnn::bind_function<"is_sparse_kv_dispatch_supported", "ttnn.experimental.">(
         mod,

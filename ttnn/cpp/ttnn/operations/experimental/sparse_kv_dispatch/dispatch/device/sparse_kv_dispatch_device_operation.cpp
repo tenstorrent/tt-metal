@@ -4,6 +4,8 @@
 
 #include "sparse_kv_dispatch_device_operation.hpp"
 
+#include <tt-metalium/workload/mesh_workload.hpp>
+
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
@@ -270,9 +272,11 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
                                 : std::nullopt;
     // The chips in mesh order (placement and destinations), as fabric nodes: the same on every rank of a mesh shared
     // by several hosts, where device ids are rank-local.
+    auto* mesh_device = t.input_tensor.device();
+    const ttnn::MeshCoordinateRange mesh_range(mesh_device->shape());
     std::vector<uint32_t> fabric_nodes;
-    for (const auto& coord : ttnn::MeshCoordinateRange(t.input_tensor.device()->shape())) {
-        const auto node = t.input_tensor.device()->get_fabric_node_id(coord);
+    for (const auto& coord : mesh_range) {
+        const auto node = mesh_device->get_fabric_node_id(coord);
         fabric_nodes.push_back(*node.mesh_id);
         fabric_nodes.push_back(node.chip_id);
     }
@@ -282,11 +286,13 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.max_rows,
             p.num_links,
             p.pack_ports,
+            // Light Metal capture cannot reuse a merged workload from a normal dispatch.
+            tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(*mesh_device, mesh_range),
             p.core_grid,
             p.fabric_config,
-            t.input_tensor.device()->shape(),
+            mesh_device->shape(),
             fabric_nodes,
-            sparse_kv_dispatch_l1_budget(t.input_tensor.device()),
+            sparse_kv_dispatch_l1_budget(mesh_device),
             t.input_tensor.tensor_spec(),
             t.workspace ? std::optional(t.workspace->tensor_spec()) : std::nullopt,
             t.output_tensor.tensor_spec(),
