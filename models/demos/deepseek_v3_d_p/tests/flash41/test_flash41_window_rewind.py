@@ -17,9 +17,10 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, Slo
     [dict(trace_region_size=64 << 20, l1_small_size=24576, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
     indirect=True,
 )
-def test_window_rewind(mesh_device):
+@pytest.mark.parametrize(("slots", "layer"), [(1, 0), (2, 0), (2, 2)])
+def test_window_rewind(mesh_device, slots, layer, expect_error):
     mesh = mesh_device
-    window = Window(SlotStorage(mesh, 2, 3 * 5120), 0)
+    window = Window(SlotStorage(mesh, slots, 3 * 5120), layer)
     replicas = ttnn.ReplicateTensorToMesh(mesh)
     shard = ttnn.ShardTensorToMesh(mesh, dim=2)
     rows = torch.arange(5120)[:, None]
@@ -27,7 +28,7 @@ def test_window_rewind(mesh_device):
     data = [((rows * 17 + channels * 3 + i) % 251).bfloat16().reshape(1, 1, 5120, 512) for i in (5, 113)]
     payloads = [ttnn.from_torch(x, mesh_mapper=shard) for x in data]
     local = ttnn.to_device(payloads[0], mesh)
-    expected = torch.full((2, DEPTH, 512), -19, dtype=torch.bfloat16)
+    expected = torch.full((slots, DEPTH, 512), -19, dtype=torch.bfloat16)
     ttnn.copy_host_to_device_tensor(
         ttnn.from_torch(expected.reshape(1, 1, -1, 512), mesh_mapper=replicas), window.cache
     )
@@ -38,24 +39,36 @@ def test_window_rewind(mesh_device):
         )
 
     meta = ttnn.to_device(record(0, 0, 5120), mesh)
+    if slots == 1 and layer == 0:
+        different_records = torch.arange(32 * 3).reshape(1, 1, 32, 3)
+        sharded_meta = ttnn.from_torch(different_records, dtype=ttnn.uint32, device=mesh, mesh_mapper=shard)
+        with expect_error(RuntimeError, "replicated placement"):
+            window.transfer.land(local, sharded_meta, window.cache, window.indices)
     window(local, meta)
     with recorded_call(mesh, window, local, meta) as (trace, _):
         for n, (slot, start, end) in enumerate(
             ((0, 0, 5120), (1, 0, 2536), (0, 5120, 10240), (1, 2464, 5750), (0, 5152, 5220), (1, 5696, 5702))
         ):
+            slot %= slots
             valid_end = end // 64 * 64
             valid = max(0, valid_end - start)
             expected[slot, torch.arange(start, start + valid) % DEPTH] = data[n % 2].reshape(5120, 512)[:valid]
             ttnn.copy_host_to_device_tensor(record(slot, start, end), meta)
             ttnn.copy_host_to_device_tensor(payloads[n % 2], local)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-            caches, indices = [ttnn.get_device_tensors(ttnn.from_device(x)) for x in (window.cache, window.indices)]
-            assert len(caches) == len(indices) == 32
-            k = torch.arange(128)
-            for rank, (cache, ids) in enumerate(zip(caches, indices, strict=True)):
+            caches = ttnn.get_device_tensors(ttnn.from_device(window.cache))
+            assert len(caches) == 32
+            for rank, cache in enumerate(caches):
                 assert torch.equal(
                     ttnn.to_torch(cache).reshape_as(expected).view(torch.int16), expected.view(torch.int16)
                 ), (n, rank)
+            if window.indices is None:
+                assert layer >= 2
+                continue
+            indices = ttnn.get_device_tensors(ttnn.from_device(window.indices))
+            assert len(indices) == 32
+            k = torch.arange(128)
+            for rank, ids in enumerate(indices):
                 pos = (start + rank * 160 + torch.arange(160))[:, None]
                 count = torch.where(pos < valid_end, (pos + 1).clamp_max(128), 1)
                 first = torch.where(pos < valid_end, pos + 1 - count, start)

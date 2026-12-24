@@ -39,3 +39,7 @@ class WindowTransfer:
             ready_semaphore=self.ready,
             data_valid_semaphore=self.valid,
         )
+
+    def land(self, kv, metadata, ring, indices):
+        kv.update_tensor_topology(self.topology)
+        ttnn.experimental.gather_flash_window(kv, metadata, ring, indices, self.ready, self.valid)

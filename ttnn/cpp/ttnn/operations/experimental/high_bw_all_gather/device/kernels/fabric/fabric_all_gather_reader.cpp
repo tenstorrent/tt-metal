@@ -36,7 +36,7 @@ void kernel_main() {
     // [6] cache slot first page (host) [7] pages per cache slot, then the chip shard geometry (common.hpp).
     constexpr uint32_t kGeometryCommonArgs = 8;
     const uint32_t landing_l1 = CircularBuffer(metadata_cb_id).get_write_ptr();
-    const ChipShardGeometry geometry =
+    const ChipShardGeometry base_geometry =
         read_chip_shard_geometry<kValidPrefixFromMetadata, kGeometryCommonArgs>(noc, landing_l1, valid_prefix_args);
     const uint32_t cache_slot_first_page =
         read_cache_slot_first_page<kCacheSlotFromMetadata>(noc, landing_l1, cache_slot_args);
@@ -78,10 +78,11 @@ void kernel_main() {
 
     for (uint32_t outgoing_index = 0; outgoing_index < num_outgoing_shards; ++outgoing_index) {
         const uint32_t outgoing_shard = get_arg_val<uint32_t>(kOutgoingShardsArg + outgoing_index);
+        const auto geometry = geometry_for_rank(base_geometry, outgoing_shard_rank(outgoing_shard));
         if (count_fabric_chunks(
                 geometry,
                 num_dram_banks,
-                pages_per_fabric_chunk,
+                contiguous_chunk_pages(geometry, num_dram_banks, pages_per_fabric_chunk),
                 first_owned_chunk,
                 owned_chunk_stride,
                 outgoing_shard_chunk_half(outgoing_shard)) == 0) {
@@ -94,7 +95,7 @@ void kernel_main() {
         for_each_fabric_chunk(
             geometry,
             num_dram_banks,
-            pages_per_fabric_chunk,
+            contiguous_chunk_pages(geometry, num_dram_banks, pages_per_fabric_chunk),
             first_owned_chunk,
             owned_chunk_stride,
             outgoing_shard_chunk_half(outgoing_shard),
